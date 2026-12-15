@@ -1,5 +1,7 @@
 //! The only signing entry points accept typed Space records.
 pub mod directory;
+mod signer;
+pub use signer::{Purpose, SpaceRecord, SpaceSigner};
 
 use crate::{label, Id, PublicKey, Selection, MAX_BOTS, MAX_PEOPLE};
 pub use mousse_net_core::cbor::{Fields, Value};
@@ -219,9 +221,23 @@ impl Login {
     }
     pub fn body(&self, c: &Challenge, g: Option<Id>, id: Id, k: &SoftwareKey) -> Vec<u8> {
         let proof = sign(self.record(c, g, id, k.public_key()), k);
+        self.proof_body(k.public_key(), proof)
+    }
+    pub fn open_body(
+        c: &Challenge,
+        group: Id,
+        id: Id,
+        k: &(impl SpaceSigner + ?Sized),
+    ) -> Result<Vec<u8>> {
+        let public = k.public_key();
+        let record = Self::Open.record(c, Some(group), id, public);
+        let proof = signer::envelope(k, public, group, Purpose::Open, record)?;
+        Ok(Self::Open.proof_body(public, proof))
+    }
+    fn proof_body(&self, public: PublicKey, proof: Vec<u8>) -> Vec<u8> {
         let mut m = vec![
             (1, text(self.purpose())),
-            (2, key(k.public_key())),
+            (2, key(public)),
             (3, Bytes(proof)),
         ];
         if let Self::Join { invite, display } = self {
@@ -604,13 +620,20 @@ pub struct Message {
 }
 impl Message {
     pub fn signed(&self, k: &SoftwareKey) -> Result<Vec<u8>> {
+        self.signed_with(k)
+    }
+    pub fn signed_with(&self, k: &(impl SpaceSigner + ?Sized)) -> Result<Vec<u8>> {
         ensure(
             self.author == k.public_key()
                 && self.created <= MAX
                 && !self.text.trim().is_empty()
                 && self.text.len() <= MESSAGE,
         )?;
-        Ok(sign(
+        signer::envelope(
+            k,
+            self.author,
+            self.group,
+            Purpose::Message,
             pack(vec![
                 (1, text("mousse-spaces-message-v1")),
                 (2, Uint(1)),
@@ -624,8 +647,7 @@ impl Message {
                 (10, text(&self.text)),
                 (11, Array(vec![])),
             ]),
-            k,
-        ))
+        )
     }
     pub fn verify(raw: &[u8]) -> Result<(Self, Hash)> {
         ensure(raw.len() <= MESSAGE + 512)?;
