@@ -52,6 +52,76 @@ fn issue(expires: u64) -> Command {
     Command::Issue { expires, now: 1 }
 }
 
+fn permissions(channels: bool, invites: bool) -> Command {
+    Command::Permissions {
+        members_can_add_channels: channels,
+        members_can_invite: invites,
+    }
+}
+
+#[test]
+fn legacy_v2_extends_only_on_a_committed_settings_edit() {
+    let root = tempfile::tempdir().unwrap();
+    let mut service = Service::open(root.path()).unwrap();
+    let group = service
+        .create(&key(1), [1; 16], "Atlas", "Owner")
+        .unwrap()
+        .group;
+    let owner = service.session(group, &key(1)).unwrap();
+    let invite = owner.apply([2; 16], 1, issue(100)).unwrap();
+    let pending = service
+        .request_join(&join(group, &key(2), invite.id), 2)
+        .unwrap();
+    owner
+        .apply([3; 16], 2, Command::AllowChannelCreation(false))
+        .unwrap();
+    drop(service);
+    let db = offline(root.path(), group);
+    db.execute_batch(
+        "DROP VIEW live_invites;
+         ALTER TABLE invites DROP COLUMN member_issued;
+         ALTER TABLE space DROP COLUMN members_can_invite;
+         CREATE VIEW live_invites AS
+         SELECT i.* FROM invites i JOIN devices d ON d.id=i.issuer
+         JOIN members m ON m.id=d.member_id
+         WHERE NOT i.closed AND NOT d.revoked AND m.active AND m.role IN ('owner','admin');",
+    )
+    .unwrap();
+    drop(db);
+
+    let service = Service::open(root.path()).unwrap();
+    let owner = service.session(group, &key(1)).unwrap();
+    let roster = owner.view().unwrap().people.unwrap();
+    assert!(!roster.members_can_add_channels && !roster.members_can_invite);
+    assert!(matches!(
+        owner.apply([4; 16], 2, permissions(true, true)),
+        Err(Policy(spaces_core::Error::Stale))
+    ));
+    drop(service);
+    let columns: i64 = offline(root.path(), group)
+        .query_row(
+            "SELECT count(*) FROM pragma_table_info('space') WHERE name='members_can_invite'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(columns, 0);
+
+    let service = Service::open(root.path()).unwrap();
+    let owner = service.session(group, &key(1)).unwrap();
+    owner.apply([4; 16], 3, permissions(true, true)).unwrap();
+    owner
+        .apply([5; 16], 4, Command::AllowChannelCreation(false))
+        .unwrap();
+    drop(service);
+    let service = Service::open(root.path()).unwrap();
+    let owner = service.session(group, &key(1)).unwrap();
+    let roster = owner.view().unwrap().people.unwrap();
+    assert!(!roster.members_can_add_channels && roster.members_can_invite);
+    owner.apply([6; 16], 5, permissions(false, false)).unwrap();
+    owner.apply([7; 16], 6, approve(&pending, 3)).unwrap();
+}
+
 fn approve(p: &Pending, now: u64) -> Command {
     Command::Decide {
         id: p.id,
@@ -453,12 +523,19 @@ fn version_one_rejects_open_and_join_before_querying_enrollment_tables() {
          DROP TABLE pending;
          DROP TABLE invites;
          DROP TABLE messages;
+         ALTER TABLE space DROP COLUMN members_can_invite;
          PRAGMA user_version=1;",
     )
     .unwrap();
     drop(db);
 
     let service = Service::open(root.path()).unwrap();
+    let local = service.session(group, &key(1)).unwrap();
+    assert!(!local.view().unwrap().people.unwrap().members_can_invite);
+    assert!(matches!(
+        local.apply([2; 16], 1, permissions(true, true)),
+        Err(Policy(Denied))
+    ));
     assert!(matches!(
         service.remote(&proof(group, &key(1), Login::Open)),
         Err(Policy(Denied))

@@ -236,6 +236,7 @@ impl Service {
             files::enable_wal(&db)?;
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
             tx.execute_batch(include_str!("schema.sql"))?;
+            tx.execute_batch(include_str!("permissions.sql"))?;
             let owner = random_id()?;
             let general = random_id()?;
             tx.execute(

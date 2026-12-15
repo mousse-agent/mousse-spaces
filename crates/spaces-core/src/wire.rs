@@ -60,6 +60,13 @@ pub fn count(f: &mut Fields, n: u64) -> Result<u64> {
     ensure(v <= MAX)?;
     Ok(v)
 }
+pub fn flag(f: &mut Fields, n: u64) -> Result<bool> {
+    match f.uint(n)? {
+        0 => Ok(false),
+        1 => Ok(true),
+        _ => Err(Invalid),
+    }
+}
 fn name(f: &mut Fields, n: u64) -> Result<String> {
     let s = f.text(n)?;
     ensure(label(&s).map_err(|_| Invalid)? == s)?;
@@ -316,11 +323,21 @@ impl Owner {
 }
 pub enum Action {
     Create(Owner),
+    Permissions {
+        members_can_add_channels: bool,
+        members_can_invite: bool,
+    },
     Invite(u64),
     Withdraw(Id),
-    Decide { pending: Pending, approve: bool },
+    Decide {
+        pending: Pending,
+        approve: bool,
+    },
     Private(String),
-    Revoke { member: Id, device: Id },
+    Revoke {
+        member: Id,
+        device: Id,
+    },
 }
 impl Action {
     fn parts(&self, actor: Id) -> (&'static str, Vec<u8>) {
@@ -332,6 +349,16 @@ impl Action {
                     (2, text(&o.display)),
                     (3, key(o.device)),
                     (4, bytes(&o.proof)),
+                ]),
+            ),
+            Self::Permissions {
+                members_can_add_channels,
+                members_can_invite,
+            } => (
+                "group.permissions",
+                pack(vec![
+                    (1, Uint(u64::from(*members_can_add_channels))),
+                    (2, Uint(u64::from(*members_can_invite))),
                 ]),
             ),
             Self::Invite(t) => ("invite.issue", pack(vec![(1, text("join")), (2, Uint(*t))])),
@@ -383,6 +410,10 @@ impl Action {
                 Self::Create(o)
             }
             _ if member.is_none() => return Err(Invalid),
+            "group.permissions" => Self::Permissions {
+                members_can_add_channels: flag(&mut p, 1)?,
+                members_can_invite: flag(&mut p, 2)?,
+            },
             "invite.issue" => {
                 ensure(p.text(1)? == "join")?;
                 Self::Invite(count(&mut p, 2)?)
@@ -396,11 +427,9 @@ impl Action {
                     display: String::new(),
                     expires: count(&mut p, 6)?,
                 };
-                let flag = p.uint(5)?;
-                ensure(flag <= 1)?;
                 Self::Decide {
                     pending,
-                    approve: flag == 1,
+                    approve: flag(&mut p, 5)?,
                 }
             }
             "channel.create" => {
@@ -561,6 +590,36 @@ impl Message {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn permissions_require_exact_flags_member_and_revision() {
+        let device = SoftwareKey::from_secret_bytes(&[1; 32]).unwrap();
+        let actor = device.public_key();
+        let member = Some([2; 16]);
+        let group = Some([3; 16]);
+        let op = [4; 16];
+        let parse = |fields, who| Action::parse("group.permissions", &pack(fields), op, actor, who);
+        assert!(parse(vec![(1, Uint(1)), (2, Uint(0))], None).is_err());
+        for bad in [
+            vec![(1, Uint(1))],
+            vec![(2, Uint(0))],
+            vec![(1, Uint(2)), (2, Uint(1))],
+            vec![(1, Uint(0)), (2, text("true"))],
+            vec![(1, Uint(1)), (2, Uint(0)), (3, Uint(1))],
+        ] {
+            assert!(parse(bad, member).is_err());
+        }
+        let signed = Mutation {
+            op,
+            revision: None,
+            action: Action::Permissions {
+                members_can_add_channels: false,
+                members_can_invite: true,
+            },
+        }
+        .signed(&device, group, member, 10);
+        assert!(Mutation::verify(&signed, actor, group, member, 1).is_err());
+    }
+
     #[test]
     fn channel_name_policy_does_not_relax_payload_shape() {
         let actor = SoftwareKey::from_secret_bytes(&[1; 32])

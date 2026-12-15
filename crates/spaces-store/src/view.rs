@@ -19,6 +19,7 @@ pub struct Roster {
     pub me: Id,
     pub device: Id,
     pub members_can_add_channels: bool,
+    pub members_can_invite: bool,
     pub members: Vec<Person>,
     pub bots: Vec<Bot>,
 }
@@ -151,6 +152,7 @@ impl Session<'_> {
                     me: id,
                     device,
                     members_can_add_channels,
+                    members_can_invite: crate::exchange::members_can_invite(db)?,
                     members,
                     bots,
                 })

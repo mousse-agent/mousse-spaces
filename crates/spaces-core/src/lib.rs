@@ -106,6 +106,10 @@ pub enum Command {
     },
     Rename(String),
     AllowChannelCreation(bool),
+    Permissions {
+        members_can_add_channels: bool,
+        members_can_invite: bool,
+    },
     Create(Selection),
     Update(Id, Selection),
 }
@@ -183,6 +187,14 @@ impl Command {
                 vec![Text("rename".into()), Text(name.clone())]
             }
             Self::AllowChannelCreation(value) => vec![Text("channels".into()), Uint(*value as u64)],
+            Self::Permissions {
+                members_can_add_channels,
+                members_can_invite,
+            } => vec![
+                Text("group.permissions".into()),
+                Uint(u64::from(*members_can_add_channels)),
+                Uint(u64::from(*members_can_invite)),
+            ],
             Self::Create(selection) | Self::Update(_, selection) => {
                 selection.normalize()?;
                 let mut values = vec![

@@ -33,6 +33,37 @@ fn supports_enrollment(db: &Connection) -> Result<bool> {
     Ok(db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? == 2)
 }
 
+fn has_permissions(db: &Connection) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('space') WHERE name='members_can_invite')",
+        [],
+        |r| r.get(0),
+    )?)
+}
+
+pub(super) fn members_can_invite(db: &Connection) -> Result<bool> {
+    if !supports_enrollment(db)? || !has_permissions(db)? {
+        return Ok(false);
+    }
+    Ok(db.query_row("SELECT members_can_invite=1 FROM space", [], |r| r.get(0))?)
+}
+
+pub(super) fn set_permissions(db: &Connection, channels: bool, invites: bool) -> Result<()> {
+    if !supports_enrollment(db)? {
+        return Err(Denied.into());
+    }
+    // Only extend older files inside the authorized, revision-checked write.
+    if !has_permissions(db)? {
+        db.execute_batch(include_str!("permissions.sql"))?;
+    }
+    db.execute(
+        "UPDATE space SET members_can_add_channels=?,members_can_invite=?",
+        params![channels, invites],
+    )?;
+    // Delete dependent requests and invitations before authority can return.
+    prune(db, 0)
+}
+
 // Call inside a write transaction. Registered keys can never apply again,
 // including after revocation. Keep all other denials until the invite dies.
 pub(super) fn prune(db: &Connection, now: u64) -> Result<()> {
@@ -337,6 +368,13 @@ impl Session<'_> {
         let now = execute_at.unwrap_or_default();
         let command = match &m.action {
             Action::Create(_) => return Err(Denied.into()),
+            Action::Permissions {
+                members_can_add_channels,
+                members_can_invite,
+            } => Command::Permissions {
+                members_can_add_channels: *members_can_add_channels,
+                members_can_invite: *members_can_invite,
+            },
             Action::Invite(t) => Command::Issue { expires: *t, now },
             Action::Withdraw(id) => Command::Withdraw(*id),
             Action::Decide {

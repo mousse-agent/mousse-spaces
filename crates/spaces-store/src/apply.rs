@@ -74,7 +74,7 @@ impl Session<'_> {
                         })?
                 }
                 Issue { .. } | Withdraw(_) | Decide { .. } => moderator,
-                Rename(_) | AllowChannelCreation(_) => moderator,
+                Rename(_) | AllowChannelCreation(_) | Permissions { .. } => moderator,
                 Create(_) => {
                     moderator
                         || db.query_row("SELECT members_can_add_channels FROM space", [], |r| {
@@ -264,6 +264,10 @@ impl Session<'_> {
                 }
                 AllowChannelCreation(value) => {
                     db.execute("UPDATE space SET members_can_add_channels=?", [value])?;
+                    self.group
+                }
+                Permissions { members_can_add_channels, members_can_invite } => {
+                    crate::exchange::set_permissions(db, members_can_add_channels, members_can_invite)?;
                     self.group
                 }
                 Create(spec) => save_channel(db, id, None, spec)?,
