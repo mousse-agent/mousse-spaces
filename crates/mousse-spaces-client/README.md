@@ -84,7 +84,7 @@ Terminate the process to cancel an in-flight call and treat writes as uncertain.
 | `groups.list` | optional `cursor` | Returns `groups` with up to one authorized summary and optional `next`. Follow the cursor until absent. |
 | `groups.info` | `groupId` | Current summary with retention, members and bots at one revision. |
 | `groups.channels.info` | `groupId, channelId` | Current selection and caller-specific controls. |
-| `groups.open` | `groupId, channelId`, optional `after` | Returns the latest 12 verified messages at most, ascending, with the head. A gap after the supplied sequence returns `limit`. |
+| `groups.open` | `groupId, channelId`, optional `after` | Returns the newest contiguous window that fits the encoded reply (up to 12 verified messages), ascending, with the head. If the entire range after an explicit cursor cannot fit, the read position stays unchanged and the call returns `limit`. |
 | `groups.send` | `groupId, channelId, clientMessageId, text, mentions` | Nonblank text up to 16384 UTF-8 bytes, empty mentions array only. Returns the scoped IDs, actual message ID and sequence. |
 
 Use the opaque `groupId` from the list. It binds the profile, server signing

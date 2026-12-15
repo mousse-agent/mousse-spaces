@@ -150,22 +150,34 @@ async fn open(profile: &Profile, req: Open) -> Result<Value> {
             return Err(FULL);
         }
     }
-    let messages: Vec<_> = history
-        .rows
-        .into_iter()
-        .rev()
-        .filter(|r| r.seq > after.unwrap_or_default())
-        .map(|r| {
-            json!({"messageId":hex::encode(r.message.id),"sequence":r.seq.to_string(),
-            "memberId":hex::encode(r.message.member),"text":r.message.text})
-        })
-        .collect();
-    let result = json!({"groupId":req.group_id,"channelId":req.channel_id,
-        "head":history.head.to_string(),"messages":messages});
-    // Escaped text can exceed the pipe limit even when the signed page fits.
-    if serde_json::to_vec(&result).map_err(|_| FULL)?.len() + 40 > crate::LIMIT {
-        return Err(FULL);
+    let mut result = json!({"groupId":req.group_id,"channelId":req.channel_id,
+        "head":history.head.to_string(),"messages":[]});
+    // Budget the frame tag and widest reply ID. The signed page is bounded
+    // separately and JSON escaping can expand its text several times over.
+    let mut size = 1 + serde_json::to_vec(&json!({"re":u32::MAX,"result":&result}))
+        .map_err(|_| FULL)?
+        .len();
+    let mut messages = Vec::new();
+    for row in history.rows {
+        if row.seq <= after.unwrap_or_default() {
+            break;
+        }
+        let message = json!({"messageId":hex::encode(row.message.id),"sequence":row.seq.to_string(),
+            "memberId":hex::encode(row.message.member),"text":row.message.text});
+        size += serde_json::to_vec(&message).map_err(|_| FULL)?.len()
+            + usize::from(!messages.is_empty());
+        if size > crate::LIMIT {
+            // Only an initial open may omit older messages. An explicit
+            // continuation must cover every sequence or leave unread intact.
+            if after.is_some() || messages.is_empty() {
+                return Err(FULL);
+            }
+            break;
+        }
+        messages.push(message);
     }
+    messages.reverse();
+    result["messages"] = Value::Array(messages);
     profile.db.execute(
         "INSERT INTO positions VALUES(?,?,?)
         ON CONFLICT(scope,channel) DO UPDATE SET head=max(head,excluded.head)",
