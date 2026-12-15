@@ -1,7 +1,8 @@
-use rusqlite::Connection;
+use rusqlite::{params, Connection};
 use spaces_core::{
-    wire::{Challenge, Frame, Login, Proof},
-    Error::Denied,
+    wire::{Action, Challenge, Frame, Login, Mutation, Pending, Proof},
+    Command,
+    Error::{Denied, Limit},
     Id,
 };
 use spaces_store::{Error::Policy, Service, SoftwareKey};
@@ -45,6 +46,282 @@ fn offline(root: &Path, group: Id) -> Connection {
             .join("space.sqlite"),
     )
     .unwrap()
+}
+
+fn issue(expires: u64) -> Command {
+    Command::Issue { expires, now: 1 }
+}
+
+fn approve(p: &Pending, now: u64) -> Command {
+    Command::Decide {
+        id: p.id,
+        applicant: p.applicant,
+        expires: p.expires,
+        approve: true,
+        now,
+    }
+}
+
+fn enrollment_rows(root: &Path, group: Id) -> (i64, i64) {
+    offline(root, group)
+        .query_row(
+            "SELECT (SELECT count(*) FROM invites), (SELECT count(*) FROM pending)",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap()
+}
+
+// Reach both live limits and one below the combined limit in nine statements.
+fn fill(db: &mut Connection, keep: Id) {
+    let tx = db.transaction().unwrap();
+    tx.execute_batch(
+        "WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n<1023)
+         INSERT INTO invites(id,issuer,expires)
+         SELECT randomblob(16),(SELECT issuer FROM invites LIMIT 1),80 FROM seq;",
+    )
+    .unwrap();
+    for byte in 2..=9 {
+        let denied = byte >= 6;
+        tx.execute(
+            "INSERT INTO pending(id,invite,applicant,display,denied)
+             SELECT randomblob(16),id,?1,'Jo',?2 FROM invites WHERE ?3 OR id<>?4",
+            params![
+                key(byte).public_key().as_bytes().as_slice(),
+                denied,
+                byte != 9,
+                keep
+            ],
+        )
+        .unwrap();
+    }
+    tx.commit().unwrap();
+}
+
+#[test]
+fn live_limits_preserve_pending_retries_denials_and_signed_receipts() {
+    let root = tempfile::tempdir().unwrap();
+    let mut service = Service::open(root.path()).unwrap();
+    let owner = key(1);
+    let g = service.create(&owner, [99; 16], "Atlas", "Owner").unwrap();
+    let group = g.group;
+    let sign = |n: u8, action| {
+        Mutation {
+            op: [n; 16],
+            revision: Some(u64::from(n)),
+            action,
+        }
+        .signed(&owner, Some(group), Some(g.owner), 500)
+    };
+    let open = || proof(group, &owner, Login::Open);
+    let decision = |n, pending, approve| sign(n, Action::Decide { pending, approve });
+    let first = sign(1, Action::Invite(100));
+    let issued = service
+        .remote(&open())
+        .unwrap()
+        .apply_signed(&first, 1)
+        .unwrap()
+        .0;
+    let invite = issued.id;
+    drop(service);
+    fill(&mut offline(root.path(), group), invite);
+    assert_eq!(enrollment_rows(root.path(), group), (1024, 8191));
+
+    let service = Service::open(root.path()).unwrap();
+    let remote = service.remote(&open()).unwrap();
+    let extra = sign(2, Action::Invite(120));
+    assert!(matches!(remote.apply_signed(&extra, 2), Err(Policy(Limit))));
+    assert_eq!(remote.apply_signed(&first, 2).unwrap().0, issued);
+    let next = join(group, &key(10), invite);
+    assert!(matches!(service.request_join(&next, 2), Err(Policy(Limit))));
+    let jo = join(group, &key(2), invite);
+    let pending = service.request_join(&jo, 2).unwrap();
+    assert_eq!(service.request_join(&jo, 3).unwrap().id, pending.id);
+    let deny = decision(2, pending.clone(), false);
+    let denied = remote.apply_signed(&deny, 3).unwrap().0;
+    assert!(matches!(
+        remote.apply_signed(&decision(3, pending, true), 3),
+        Err(Policy(Denied))
+    ));
+    let accepted = service.request_join(&next, 3).unwrap();
+    let second = service
+        .request_join(&join(group, &key(3), invite), 3)
+        .unwrap();
+    remote.apply_signed(&decision(3, second, false), 3).unwrap();
+    // 4,095 open and 4,097 denied. Do not evict a denial for a new key.
+    let other = join(group, &key(11), invite);
+    assert!(matches!(
+        service.request_join(&other, 4),
+        Err(Policy(Limit))
+    ));
+    drop(service);
+
+    let service = Service::open(root.path()).unwrap();
+    let remote = service.remote(&open()).unwrap();
+    assert!(matches!(service.request_join(&jo, 5), Err(Policy(Denied))));
+    assert_eq!(service.request_join(&next, 5).unwrap().id, accepted.id);
+    // The other 1,023 invites expire exactly at 80, freeing both budgets.
+    remote
+        .apply_signed(&sign(4, Action::Invite(120)), 80)
+        .unwrap();
+    let sibling = service.request_join(&other, 80).unwrap();
+    let decide = decision(5, accepted, true);
+    let approved = remote.apply_signed(&decide, 80).unwrap().0;
+    drop(service);
+    // Only the replacement invite survives, even before another cleanup pass.
+    assert_eq!(enrollment_rows(root.path(), group), (1, 0));
+
+    let service = Service::open(root.path()).unwrap();
+    let remote = service.remote(&open()).unwrap();
+    for (raw, receipt) in [(first, issued), (deny, denied), (decide, approved)] {
+        assert_eq!(remote.apply_signed(&raw, 101).unwrap().0, receipt);
+    }
+    assert!(matches!(
+        service.request_join(&other, 4),
+        Err(Policy(Denied))
+    ));
+    let again = decision(6, sibling, true);
+    assert!(matches!(
+        remote.apply_signed(&again, 4),
+        Err(Policy(Denied))
+    ));
+    assert_eq!(remote.view().unwrap().revision, 6);
+    assert!(remote.pending(4, None, 16).unwrap().is_empty());
+}
+
+#[test]
+fn observed_expiry_survives_rejected_requests_restart_and_clock_rollback() {
+    let root = tempfile::tempdir().unwrap();
+    let mut service = Service::open(root.path()).unwrap();
+    let group = service
+        .create(&key(1), [1; 16], "Atlas", "Owner")
+        .unwrap()
+        .group;
+    let owner = service.session(group, &key(1)).unwrap();
+    let a = owner.apply([2; 16], 1, issue(10)).unwrap();
+    let b = owner.apply([3; 16], 2, issue(20)).unwrap();
+    let c = owner.apply([4; 16], 3, issue(30)).unwrap();
+    let first = join(group, &key(2), a.id);
+    let second = join(group, &key(2), b.id);
+    let third = join(group, &key(2), c.id);
+    let pending = service.request_join(&second, 2).unwrap();
+    service.request_join(&third, 2).unwrap();
+    assert!(matches!(
+        service.request_join(&first, 10),
+        Err(Policy(Denied))
+    ));
+    assert!(matches!(
+        service.request_join(&first, 9),
+        Err(Policy(Denied))
+    ));
+    assert!(matches!(
+        owner.apply([5; 16], 4, approve(&pending, 20)),
+        Err(Policy(Denied))
+    ));
+    drop(service);
+
+    let service = Service::open(root.path()).unwrap();
+    let owner = service.session(group, &key(1)).unwrap();
+    assert!(matches!(
+        owner.apply([5; 16], 4, approve(&pending, 19)),
+        Err(Policy(Denied))
+    ));
+    assert_eq!(owner.apply([3; 16], 2, issue(20)).unwrap(), b);
+    assert!(matches!(
+        service.request_join(&second, 2),
+        Err(Policy(Denied))
+    ));
+    assert_eq!(owner.pending(29, None, 16).unwrap().len(), 1);
+    assert!(owner.pending(30, None, 16).unwrap().is_empty());
+    assert!(matches!(
+        service.request_join(&third, 2),
+        Err(Policy(Denied))
+    ));
+    assert_eq!(owner.view().unwrap().revision, 4);
+}
+
+#[test]
+fn issuer_authority_loss_and_withdrawal_retire_applications_permanently() {
+    let root = tempfile::tempdir().unwrap();
+    let mut service = Service::open(root.path()).unwrap();
+    let group = service
+        .create(&key(1), [1; 16], "Atlas", "Owner")
+        .unwrap()
+        .group;
+    let owner = service.session(group, &key(1)).unwrap();
+    let member = owner
+        .apply(
+            [2; 16],
+            1,
+            Command::Admit {
+                display: "Moderator".into(),
+                key: key(2).public_key(),
+                admin: true,
+            },
+        )
+        .unwrap()
+        .id;
+    let admin = service.session(group, &key(2)).unwrap();
+    let a = admin.apply([3; 16], 2, issue(100)).unwrap();
+    let first = join(group, &key(3), a.id);
+    let pending = service.request_join(&first, 2).unwrap();
+    owner
+        .apply(
+            [4; 16],
+            3,
+            Command::SetAdmin {
+                member,
+                admin: false,
+            },
+        )
+        .unwrap();
+    assert!(matches!(
+        admin.apply([3; 16], 2, issue(100)),
+        Err(Policy(Denied))
+    ));
+    owner
+        .apply(
+            [5; 16],
+            4,
+            Command::SetAdmin {
+                member,
+                admin: true,
+            },
+        )
+        .unwrap();
+    assert_eq!(admin.apply([3; 16], 2, issue(100)).unwrap(), a);
+    assert!(matches!(
+        service.request_join(&first, 2),
+        Err(Policy(Denied))
+    ));
+    assert!(matches!(
+        owner.apply([6; 16], 5, approve(&pending, 2)),
+        Err(Policy(Denied))
+    ));
+
+    let b = admin.apply([7; 16], 5, issue(100)).unwrap();
+    let second = join(group, &key(3), b.id);
+    service.request_join(&second, 2).unwrap();
+    let withdrawal = Command::Withdraw(b.id);
+    let receipt = owner.apply([8; 16], 6, withdrawal.clone()).unwrap();
+    assert_eq!(owner.apply([8; 16], 6, withdrawal).unwrap(), receipt);
+    assert!(matches!(
+        service.request_join(&second, 2),
+        Err(Policy(Denied))
+    ));
+    let c = admin.apply([9; 16], 7, issue(100)).unwrap();
+    let third = join(group, &key(3), c.id);
+    service.request_join(&third, 2).unwrap();
+    let (device, revision) = owner.member_device(member).unwrap();
+    owner
+        .apply([10; 16], revision, Command::RevokeBound { member, device })
+        .unwrap();
+    assert!(matches!(
+        admin.apply([9; 16], 7, issue(100)),
+        Err(Policy(Denied))
+    ));
+    drop(service);
+    assert_eq!(enrollment_rows(root.path(), group), (0, 0));
 }
 
 #[test]
