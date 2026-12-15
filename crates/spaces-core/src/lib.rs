@@ -15,6 +15,7 @@ pub type Id = [u8; 16];
 pub const MAX_PEOPLE: usize = 256;
 pub const MAX_BOTS: usize = 256;
 pub const MAX_CHANNELS: usize = 256;
+pub const MAX_LABEL_BYTES: usize = 4096;
 
 #[derive(Debug, thiserror::Error, PartialEq)]
 pub enum Error {
@@ -33,7 +34,7 @@ pub enum Error {
 }
 
 pub fn label(raw: &str) -> Result<String, Error> {
-    if raw.len() > 4096 || raw.chars().any(char::is_control) {
+    if raw.len() > MAX_LABEL_BYTES || raw.chars().any(char::is_control) {
         return Err(Error::InvalidName);
     }
     let name: String = raw.trim().nfc().collect();
@@ -56,6 +57,11 @@ impl Selection {
         if self.name.eq_ignore_ascii_case("general") {
             return Err(Error::NameUnavailable);
         }
+        self.normalize_roster()
+    }
+
+    /// Bound and order both lists without deduplicating or adding principals.
+    pub fn normalize_roster(&mut self) -> Result<(), Error> {
         if self.members.len() > MAX_PEOPLE || self.bots.len() > MAX_BOTS {
             return Err(Error::Limit);
         }

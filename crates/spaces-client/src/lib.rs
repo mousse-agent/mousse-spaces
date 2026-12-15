@@ -306,7 +306,13 @@ impl CommandInFlight<'_> {
                 }
                 (count(&mut f, 3)?, Some(f.fixed(1)?))
             }
-            Action::Private(_) => (count(&mut f, 1)?, Some(f.fixed(2)?)),
+            Action::Private(_) | Action::CreateChannel(_) => (count(&mut f, 1)?, Some(f.fixed(2)?)),
+            Action::UpdateChannel(channel, _) => {
+                if f.fixed::<16>(2)? != channel {
+                    return Err(Error::Invalid);
+                }
+                (count(&mut f, 1)?, Some(channel))
+            }
             _ => (count(&mut f, 1)?, None),
         };
         f.finish()?;
@@ -371,12 +377,39 @@ impl Client<'_> {
     }
 
     pub fn prepare_command(&self, op: Id, action: Action) -> Result<PreparedCommand> {
-        if matches!(action, Action::Create(_)) {
-            return Err(Error::Invalid);
+        self.prepare_command_at(op, self.revision, action)
+    }
+
+    /// Bind a new edit to the revision the caller reviewed, even after reconnect.
+    /// Use the original PreparedCommand for retries.
+    pub fn prepare_command_at(
+        &self,
+        op: Id,
+        expected: u64,
+        mut action: Action,
+    ) -> Result<PreparedCommand> {
+        if expected != self.revision {
+            return Err(Error::Stale);
+        }
+        match &mut action {
+            Action::Create(_) => return Err(Error::Invalid),
+            Action::CreateChannel(s) | Action::UpdateChannel(_, s) => {
+                s.normalize_roster().map_err(|e| match e {
+                    spaces_core::Error::Limit => Error::Limit,
+                    _ => Error::Invalid,
+                })?;
+                if !s.members.contains(&self.member) {
+                    return Err(Error::Invalid);
+                }
+                if s.name.len() > spaces_core::MAX_LABEL_BYTES {
+                    return Err(Error::InvalidName);
+                }
+            }
+            _ => {}
         }
         let command = Mutation {
             op,
-            revision: Some(self.revision),
+            revision: Some(expected),
             action,
         };
         let signed = command.signed(

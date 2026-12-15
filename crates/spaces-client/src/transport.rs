@@ -2,7 +2,9 @@ use crate::{now, random, Endpoint, Error, Result, SoftwareKey};
 use futures_util::{SinkExt, StreamExt};
 use sha2::{Digest, Sha256};
 use spaces_core::{
-    wire::{bytes, pack, Challenge, Fields, Frame, Login, Value::*, FRAME, PATH, PROTOCOL},
+    wire::{
+        bytes, pack, Challenge, Fields, Frame, Login, Value::*, CONTROL, FRAME, PATH, PROTOCOL,
+    },
     Id,
 };
 use std::{sync::Arc, time::Duration};
@@ -132,7 +134,7 @@ impl Transport {
             body,
         }
         .encode();
-        if raw.len() > FRAME {
+        if raw.len() > FRAME || (matches!(kind, "command" | "status") && raw.len() > CONTROL) {
             return Err(Error::Invalid);
         }
         timeout(TIMEOUT, self.socket.send(Message::Binary(raw.into())))

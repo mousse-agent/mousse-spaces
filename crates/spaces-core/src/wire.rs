@@ -322,6 +322,9 @@ impl Owner {
     }
 }
 fn sorted_ids(ids: &[Id]) -> Value {
+    if ids.is_sorted() {
+        return crate::ids(ids);
+    }
     let mut sorted = ids.to_vec();
     sorted.sort_unstable();
     crate::ids(&sorted)
