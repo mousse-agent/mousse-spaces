@@ -40,6 +40,57 @@ fn reject_hard_linked_databases_and_sidecars() {
 }
 
 #[test]
+fn misplaced_rollback_files_keep_their_bytes_and_journal_mode() {
+    let root = tempfile::tempdir().unwrap();
+    let key = SoftwareKey::from_secret_bytes(&[1; 32]).unwrap();
+    let mut service = Service::open(root.path()).unwrap();
+    let a = service.create(&key, [1; 16], "Atlas", "Mina").unwrap();
+    let b = service.create(&key, [2; 16], "Other", "Mina").unwrap();
+    drop(service);
+
+    let file = |id| {
+        root.path()
+            .join("spaces")
+            .join(hex::encode(id))
+            .join("space.sqlite")
+    };
+    let source = file(a.group);
+    let db = rusqlite::Connection::open(&source).unwrap();
+    let mode: String = db
+        .query_row("PRAGMA journal_mode=DELETE", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(mode, "delete");
+    drop(db);
+    let original = fs::read(&source).unwrap();
+    let unchanged = |path: &std::path::Path| {
+        assert_eq!(fs::read(path).unwrap(), original);
+        let db = rusqlite::Connection::open(path).unwrap();
+        let mode: String = db
+            .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(mode, "delete");
+    };
+
+    fs::copy(&source, file(b.group)).unwrap();
+    let mut service = Service::open(root.path()).unwrap();
+    assert!(matches!(
+        service.session(b.group, &key),
+        Err(Error::Invalid)
+    ));
+    assert!(matches!(
+        service.create(&key, [2; 16], "Other", "Mina"),
+        Err(Error::Invalid)
+    ));
+    drop(service);
+    unchanged(&file(b.group));
+
+    let catalog = root.path().join("catalog.sqlite");
+    fs::copy(&source, &catalog).unwrap();
+    assert!(matches!(Service::open(root.path()), Err(Error::Invalid)));
+    unchanged(&catalog);
+}
+
+#[test]
 fn restart_and_file_binding() {
     let root = tempfile::tempdir().unwrap();
     let key = SoftwareKey::from_secret_bytes(&[1; 32]).unwrap();

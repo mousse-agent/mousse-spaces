@@ -47,10 +47,7 @@ fn connect(path: &Path, create: bool) -> Result<Connection> {
     }
     let db = Connection::open_with_flags(path, flags)?;
     db.busy_timeout(Duration::from_secs(2))?;
-    let mode: String = db.query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0))?;
-    if mode != "wal" {
-        return Err(Error::Invalid);
-    }
+    // Keep connection setup local until the file's identity is known.
     db.execute_batch(
         "PRAGMA synchronous=FULL;
         PRAGMA foreign_keys=ON;
@@ -58,6 +55,14 @@ fn connect(path: &Path, create: bool) -> Result<Connection> {
         PRAGMA temp_store=MEMORY;",
     )?;
     Ok(db)
+}
+
+pub(super) fn enable_wal(db: &Connection) -> Result<()> {
+    let mode: String = db.query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0))?;
+    if mode != "wal" {
+        return Err(Error::Invalid);
+    }
+    Ok(())
 }
 
 pub(super) fn empty(db: &Connection) -> Result<bool> {
@@ -97,6 +102,7 @@ pub(super) fn open(root: &Path) -> Result<(PathBuf, Connection, File)> {
     fs::create_dir_all(&spaces)?;
     let catalog = connect(&root.join("catalog.sqlite"), true)?;
     if empty(&catalog)? {
+        enable_wal(&catalog)?;
         catalog.execute_batch(
             "BEGIN IMMEDIATE;
             PRAGMA application_id=0x4d534341;
@@ -111,8 +117,11 @@ pub(super) fn open(root: &Path) -> Result<(PathBuf, Connection, File)> {
             ) STRICT;
             COMMIT;",
         )?;
+    } else {
+        format(&catalog, 0x4d534341)?;
+        catalog.prepare("SELECT id,actor,op,intent,ready FROM groups")?;
+        enable_wal(&catalog)?;
     }
-    format(&catalog, 0x4d534341)?;
     Ok((spaces, catalog, lock))
 }
 

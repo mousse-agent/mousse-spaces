@@ -111,6 +111,7 @@ impl Service {
         }
         let db = files::database(&self.spaces, group, false)?;
         files::verify(&db, group)?;
+        files::enable_wal(&db)?;
         Ok(db)
     }
 
@@ -165,7 +166,9 @@ impl Service {
             }
         };
         let mut db = files::database(&self.spaces, group, !ready)?;
-        if !ready && files::empty(&db)? {
+        let initialize = !ready && files::empty(&db)?;
+        if initialize {
+            files::enable_wal(&db)?;
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
             tx.execute_batch(include_str!("schema.sql"))?;
             let owner = random_id()?;
@@ -210,6 +213,9 @@ impl Service {
             )
             .optional()?
             .ok_or(Denied)?;
+        if !initialize {
+            files::enable_wal(&db)?;
+        }
         if !ready {
             self.catalog
                 .execute("UPDATE groups SET ready=1 WHERE id=?", [group])?;
