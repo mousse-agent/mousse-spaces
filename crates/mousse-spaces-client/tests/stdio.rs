@@ -294,8 +294,11 @@ async fn pinned_child_reconciles_lost_reply_and_rechecks_access() {
     let other_target = json!({"groupId":other["groupId"],"channelId":hex::encode(b.general)});
     assert_eq!(p.call("groups.open", &other_target)["result"]["head"], "0");
 
-    for _ in 0..12 {
-        let draft = observer.prepare(shared, "next").unwrap();
+    // The full signed page fits over TLS, but escaping newlines expands it
+    // past the JSON pipe budget. Use distinct text to check order and bytes.
+    let large = |i| format!("{i:02}{}", "\n".repeat(spaces_core::wire::MESSAGE - 2));
+    for i in 2..=13 {
+        let draft = observer.prepare(shared, &large(i)).unwrap();
         observer
             .transmit(&draft)
             .await
@@ -309,6 +312,26 @@ async fn pinned_child_reconciles_lost_reply_and_rechecks_access() {
     assert_eq!(p.call("groups.open", &page)["error"], "limit");
     page["after"] = json!("01");
     assert_eq!(p.call("groups.open", &page)["error"], "invalid_request");
+    page["after"] = json!("1");
+    assert_eq!(p.call("groups.open", &page)["error"], "limit");
+    assert_eq!(
+        p.call("groups.channels.info", &target)["result"]["unread"],
+        12
+    );
+    let latest = p.call("groups.open", &target);
+    assert_eq!(latest["result"]["head"], "13");
+    let rows = latest["result"]["messages"].as_array().unwrap();
+    assert_eq!(rows.len(), 7);
+    for (seq, row) in (7..=13).zip(rows) {
+        assert_eq!(row["sequence"], seq.to_string());
+        assert_eq!(row["text"], large(seq));
+    }
+    assert_eq!(
+        p.call("groups.channels.info", &target)["result"]["unread"],
+        0
+    );
+    page["after"] = json!("6");
+    assert_eq!(p.call("groups.open", &page)["result"], latest["result"]);
     page["after"] = json!("11");
     let opened = p.call("groups.open", &page);
     assert_eq!(opened["result"]["messages"][0]["sequence"], "12");
