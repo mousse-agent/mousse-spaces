@@ -132,6 +132,115 @@ fn approve(p: &Pending, now: u64) -> Command {
     }
 }
 
+#[test]
+fn member_authority_never_inherits_moderator_receipts_or_queue_access() {
+    let root = tempfile::tempdir().unwrap();
+    let mut service = Service::open(root.path()).unwrap();
+    let group = service
+        .create(&key(1), [1; 16], "Atlas", "Owner")
+        .unwrap()
+        .group;
+    let owner = service.session(group, &key(1)).unwrap();
+    let admit = |n, admin| Command::Admit {
+        display: "Guest".into(),
+        key: key(n).public_key(),
+        admin,
+    };
+    let member = owner.apply([2; 16], 1, admit(2, false)).unwrap().id;
+    let moderator = owner.apply([3; 16], 2, admit(3, true)).unwrap().id;
+    let guest = service.session(group, &key(2)).unwrap();
+    let admin = service.session(group, &key(3)).unwrap();
+    assert!(matches!(
+        guest.apply([4; 16], 3, issue(100)),
+        Err(Policy(Denied))
+    ));
+    admin.apply([4; 16], 3, permissions(false, true)).unwrap();
+    assert!(matches!(
+        guest.apply([5; 16], 4, permissions(true, true)),
+        Err(Policy(Denied))
+    ));
+    let mine = guest.apply([5; 16], 4, issue(100)).unwrap();
+    let theirs = admin.apply([6; 16], 5, issue(100)).unwrap();
+    let pending = service
+        .request_join(&join(group, &key(4), mine.id), 2)
+        .unwrap();
+    assert!(matches!(guest.pending(2, None, 1), Err(Policy(Denied))));
+    assert!(matches!(
+        guest.apply([7; 16], 6, approve(&pending, 2)),
+        Err(Policy(Denied))
+    ));
+    assert!(matches!(
+        guest.apply([7; 16], 6, Command::Withdraw(theirs.id)),
+        Err(Policy(Denied))
+    ));
+    let withdraw = Command::Withdraw(mine.id);
+    let saved = guest.apply([7; 16], 6, withdraw.clone()).unwrap();
+    assert_eq!(guest.apply([7; 16], 6, withdraw.clone()).unwrap(), saved);
+    assert!(admin.pending(2, None, 1).unwrap().is_empty());
+    let next = guest.apply([8; 16], 7, issue(100)).unwrap();
+    let revoke_other = Command::Withdraw(next.id);
+    admin.apply([9; 16], 8, revoke_other.clone()).unwrap();
+    let request = join(group, &key(4), theirs.id);
+    let pending = service.request_join(&request, 2).unwrap();
+    owner
+        .apply(
+            [10; 16],
+            9,
+            Command::SetAdmin {
+                member: moderator,
+                admin: false,
+            },
+        )
+        .unwrap();
+    assert!(matches!(
+        admin.apply([4; 16], 3, permissions(false, true)),
+        Err(Policy(Denied))
+    ));
+    assert!(matches!(
+        admin.apply([6; 16], 5, issue(100)),
+        Err(Policy(Denied))
+    ));
+    assert!(matches!(
+        admin.apply([9; 16], 8, revoke_other),
+        Err(Policy(Denied))
+    ));
+    assert!(matches!(
+        service.request_join(&request, 3),
+        Err(Policy(Denied))
+    ));
+    assert!(matches!(
+        owner.apply([11; 16], 10, approve(&pending, 3)),
+        Err(Policy(Denied))
+    ));
+    let fresh = admin.apply([11; 16], 10, issue(100)).unwrap();
+    assert!(matches!(
+        guest.apply([12; 16], 11, Command::Withdraw(fresh.id)),
+        Err(Policy(Denied))
+    ));
+    let pending = service
+        .request_join(&join(group, &key(4), fresh.id), 3)
+        .unwrap();
+    owner.apply([12; 16], 11, approve(&pending, 4)).unwrap();
+    assert!(service.session(group, &key(4)).is_ok());
+    let last = guest.apply([13; 16], 12, issue(100)).unwrap();
+    let lost = join(group, &key(5), last.id);
+    service.request_join(&lost, 5).unwrap();
+    let (device, revision) = owner.member_device(member).unwrap();
+    owner
+        .apply([14; 16], revision, Command::RevokeDevice(device))
+        .unwrap();
+    assert!(matches!(
+        service.request_join(&lost, 6),
+        Err(Policy(Denied))
+    ));
+    assert!(matches!(
+        guest.apply([7; 16], 6, withdraw),
+        Err(Policy(Denied))
+    ));
+    assert!(matches!(guest.view(), Err(Policy(Denied))));
+    assert!(owner.pending(6, None, 16).unwrap().is_empty());
+}
+
 fn enrollment_rows(root: &Path, group: Id) -> (i64, i64) {
     offline(root, group)
         .query_row(

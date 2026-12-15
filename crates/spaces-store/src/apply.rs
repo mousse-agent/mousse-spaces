@@ -1,5 +1,5 @@
 use crate::{
-    exchange::{moderator, prune, record_approval},
+    exchange::{can_invite, moderator, prune, record_approval, supports_enrollment},
     random_id,
     view::{read_revision, revision},
     Connection, Id, Principal, Result, Session,
@@ -24,7 +24,11 @@ impl Session<'_> {
         // command below still rechecks authority and records its own receipt.
         if let Issue { now, .. } | Decide { now, .. } = &command {
             self.transaction(TransactionBehavior::Immediate, |db, actor| {
-                moderator(actor)?;
+                if matches!(command, Decide { .. }) {
+                    moderator(actor)?;
+                } else if !can_invite(db, &actor)? {
+                    return Err(Denied.into());
+                }
                 prune(db, *now)
             })?;
         }
@@ -73,8 +77,8 @@ impl Session<'_> {
                             r.get::<_, bool>(0)
                         })?
                 }
-                Issue { .. } | Withdraw(_) | Decide { .. } => moderator,
-                Rename(_) | AllowChannelCreation(_) | Permissions { .. } => moderator,
+                Issue { .. } | Withdraw(_) => can_invite(db, &actor)?,
+                Decide { .. } | Rename(_) | AllowChannelCreation(_) | Permissions { .. } => moderator,
                 Create(_) => {
                     moderator
                         || db.query_row("SELECT members_can_add_channels FROM space", [], |r| {
@@ -88,6 +92,7 @@ impl Session<'_> {
             }
 
             let intent = command.intent(expected)?;
+            let member_intent = command.member_invite_intent(intent);
             let key = self.key.as_bytes().as_slice();
             let saved = db
                 .query_row(
@@ -106,7 +111,12 @@ impl Session<'_> {
                 )
                 .optional()?;
             if let Some((hash, receipt)) = saved {
-                if hash != intent {
+                // A promotion permits replay of an own-invite receipt. A
+                // demotion never grants access to a moderator-only receipt.
+                if !moderator && member_intent.is_some() && hash == intent {
+                    return Err(Denied.into());
+                }
+                if hash != intent && Some(hash) != member_intent {
                     return Err(Conflict.into());
                 }
                 if matches!(command, Create(_)) {
@@ -117,6 +127,16 @@ impl Session<'_> {
             if receipt_only {
                 return Err(Denied.into());
             }
+            if let Withdraw(invite) = &command {
+                if !moderator && !db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM live_invites i JOIN devices d ON d.id=i.issuer
+                     WHERE i.id=? AND i.member_issued AND d.member_id=?)",
+                    params![invite, id], |r| r.get::<_, bool>(0),
+                )? {
+                    return Err(Denied.into());
+                }
+            }
+            let intent = if moderator { intent } else { member_intent.unwrap_or(intent) };
             if revision(db)? != expected {
                 return Err(Stale.into());
             }
@@ -187,8 +207,14 @@ impl Session<'_> {
                     }
                     capacity(db, "SELECT count(*) FROM invites", 1024)?;
                     let invite = random_id()?;
+                    // The moderator form also works on unextended v2 files.
+                    let insert = if moderator {
+                        "INSERT INTO invites(id,issuer,expires) VALUES(?,?,?)"
+                    } else {
+                        "INSERT INTO invites(id,issuer,expires,member_issued) VALUES(?,?,?,1)"
+                    };
                     db.execute(
-                        "INSERT INTO invites(id,issuer,expires) VALUES(?,?,?)",
+                        insert,
                         params![invite, device, i64::try_from(expires).map_err(|_| Limit)?],
                     )?;
                     invite
@@ -251,6 +277,15 @@ impl Session<'_> {
                         prune(db, 0)?;
                     } else {
                         preserve_managers(db, member, true)?;
+                        if supports_enrollment(db)? {
+                            // Also retire invitations made before promotion.
+                            db.execute(
+                                "UPDATE invites SET closed=1 WHERE issuer IN
+                                 (SELECT d.id FROM devices d JOIN members m ON m.id=d.member_id
+                                  WHERE m.id=? AND m.role='admin')",
+                                [member],
+                            )?;
+                        }
                     }
                     changed(db.execute(
                         "UPDATE members SET role=? WHERE id=? AND active AND role!='owner'",

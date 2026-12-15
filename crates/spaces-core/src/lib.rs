@@ -131,6 +131,18 @@ pub fn bootstrap_hash(name: &str, display: &str) -> [u8; 32] {
 }
 
 impl Command {
+    /// Mark receipts committed under ordinary invitation rights. Once an
+    /// invitation is pruned, its row cannot prove ownership on a retry.
+    pub fn member_invite_intent(&self, intent: [u8; 32]) -> Option<[u8; 32]> {
+        matches!(self, Self::Issue { .. } | Self::Withdraw(_)).then(|| {
+            Sha256::digest(encode(&Array(vec![
+                Text("member-invite".into()),
+                bytes(&intent),
+            ])))
+            .into()
+        })
+    }
+
     /// Canonicalize before hashing. Receipts are already scoped by Group, key and operation ID.
     pub fn intent(&mut self, expected: u64) -> Result<[u8; 32], Error> {
         if expected > i64::MAX as u64 {

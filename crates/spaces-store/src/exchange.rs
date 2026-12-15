@@ -29,8 +29,18 @@ pub(super) fn moderator(actor: Principal) -> Result<()> {
     }
 }
 
-fn supports_enrollment(db: &Connection) -> Result<bool> {
+pub(super) fn supports_enrollment(db: &Connection) -> Result<bool> {
     Ok(db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? == 2)
+}
+
+pub(super) fn can_invite(db: &Connection, actor: &Principal) -> Result<bool> {
+    match actor {
+        Principal::Person { role, .. } if role == "owner" || role == "admin" => {
+            supports_enrollment(db)
+        }
+        Principal::Person { role, .. } if role == "member" => members_can_invite(db),
+        _ => Ok(false),
+    }
 }
 
 fn has_permissions(db: &Connection) -> Result<bool> {
