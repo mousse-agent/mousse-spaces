@@ -214,6 +214,14 @@ async fn standalone_roundtrip() {
     assert!(matches!(e.open(&guest, b.group).await, Err(Error::Denied)));
     denied_history(e, &guest, a.group, private).await;
     denied_history(e, &guest, a.group, b.general).await;
+    // Visible, hidden and reserved collisions have the same public result.
+    for (device, name) in [(&owner, "notes"), (&guest, "Notes"), (&guest, "GENERAL")] {
+        let mut client = e.open(device, a.group).await.unwrap();
+        assert_eq!(
+            client.command([20; 16], Action::Private(name.into())).await,
+            Err(Error::NameUnavailable)
+        );
+    }
     let mut excluded = e.open(&guest, a.group).await.unwrap();
     let hidden = excluded.prepare(private, "Denied").unwrap();
     assert_eq!(
@@ -321,4 +329,24 @@ async fn standalone_roundtrip() {
     assert!(matches!(e.open(&guest, a.group).await, Err(Error::Denied)));
     assert_eq!(admin.history(a.general, None).await.unwrap().head, 1);
     restarted.shutdown().await;
+}
+
+#[tokio::test]
+async fn storage_failure_has_a_distinct_public_code() {
+    let root = tempfile::tempdir().unwrap();
+    let owner = key(3);
+    let group = Service::open(root.path())
+        .unwrap()
+        .create(&owner, [1; 16], "Atlas", "Owner")
+        .unwrap();
+    let server = Keys::generate().start(root.path()).await;
+    let mut client = server.endpoint.open(&owner, group.group).await.unwrap();
+    // Simulate the Group volume becoming unavailable after authentication.
+    let directory = root.path().join("spaces").join(hex::encode(group.group));
+    let offline = root.path().join("offline");
+    std::fs::rename(&directory, &offline).unwrap();
+    let result = client.history(group.general, None).await;
+    std::fs::rename(offline, directory).unwrap();
+    assert!(matches!(result, Err(Error::StorageUnavailable)));
+    server.shutdown().await;
 }

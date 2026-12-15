@@ -156,6 +156,10 @@ impl Transport {
         match response.kind.as_str() {
             "error" => Err(match fields.text(1)?.as_str() {
                 "access_denied" => Error::Denied,
+                "name_unavailable" => Error::NameUnavailable,
+                "invalid_name" => Error::InvalidName,
+                "storage_unavailable" => Error::StorageUnavailable,
+                "busy" => Error::Busy,
                 "id_conflict" => Error::Conflict,
                 "stale_revision" => Error::Stale,
                 "limit" => Error::Limit,

@@ -29,6 +29,14 @@ pub enum Error {
     Invalid,
     #[error("access_denied")]
     Denied,
+    #[error("name_unavailable")]
+    NameUnavailable,
+    #[error("invalid_name")]
+    InvalidName,
+    #[error("storage_unavailable")]
+    StorageUnavailable,
+    #[error("busy")]
+    Busy,
     #[error("id_conflict")]
     Conflict,
     #[error("stale_revision")]

@@ -28,23 +28,38 @@ fn single(body: &[u8]) -> Result<Vec<u8>> {
     Ok(value)
 }
 
+// Never serialize the underlying SQLite, filesystem or parser error.
+fn failure(error: Option<&spaces_store::Error>) -> (&'static str, u64) {
+    use spaces_core::Error as Policy;
+    use spaces_store::Error;
+    match error {
+        Some(Error::Policy(policy)) => (
+            match policy {
+                Policy::NameUnavailable => "name_unavailable",
+                Policy::InvalidName => "invalid_name",
+                Policy::Conflict => "id_conflict",
+                Policy::Stale => "stale_revision",
+                Policy::Limit => "limit",
+                Policy::Denied => "access_denied",
+            },
+            0,
+        ),
+        Some(Error::Busy) => ("busy", 1),
+        Some(Error::Storage(_) | Error::Io(_) | Error::Invalid | Error::Random) => {
+            ("storage_unavailable", 1)
+        }
+        None => ("access_denied", 0),
+    }
+}
+
 impl Engine {
     pub fn respond(&mut self, state: &mut State, request: Frame) -> Frame {
         let (kind, body) = match self.dispatch(state, &request) {
             Ok(response) => response,
             Err(err) => {
-                let code = match err.downcast_ref::<spaces_store::Error>() {
-                    Some(spaces_store::Error::Policy(spaces_core::Error::Conflict)) => {
-                        "id_conflict"
-                    }
-                    Some(spaces_store::Error::Policy(spaces_core::Error::Stale)) => {
-                        "stale_revision"
-                    }
-                    Some(spaces_store::Error::Policy(spaces_core::Error::Limit)) => "limit",
-                    _ => "access_denied",
-                };
+                let (code, retry) = failure(err.downcast_ref::<spaces_store::Error>());
                 *state = State::Closed;
-                ("error", pack(vec![(1, text(code)), (2, Uint(0))]))
+                ("error", pack(vec![(1, text(code)), (2, Uint(retry))]))
             }
         };
         Frame {
