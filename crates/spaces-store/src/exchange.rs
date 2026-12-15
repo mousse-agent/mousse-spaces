@@ -9,7 +9,7 @@ use rusqlite::{
     TransactionBehavior::{Deferred, Immediate},
 };
 use spaces_core::{
-    wire::{Action, Login, Message, Mutation, Pending, PendingState, Proof, MAX},
+    wire::{directory, Action, Login, Message, Mutation, Pending, PendingState, Proof, MAX},
     Command,
     Error::*,
     PublicKey, Selection,
@@ -29,7 +29,7 @@ pub(super) fn moderator(actor: Principal) -> Result<()> {
     }
 }
 
-fn supports_enrollment(db: &Connection) -> Result<bool> {
+pub(super) fn supports_enrollment(db: &Connection) -> Result<bool> {
     Ok(db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? == 2)
 }
 
@@ -324,6 +324,30 @@ pub struct Page {
 pub struct RemoteSession<'a>(Session<'a>);
 
 impl RemoteSession<'_> {
+    pub fn channel_list(
+        &self,
+        after: Option<Id>,
+        limit: u64,
+    ) -> Result<directory::Page<directory::ChannelSummary>> {
+        self.0.channel_list(after, limit)
+    }
+
+    pub fn channel_info(&self, id: Id) -> Result<directory::ChannelInfo> {
+        self.0.channel_info(id)
+    }
+
+    pub fn members(
+        &self,
+        after: Option<Id>,
+        limit: u64,
+    ) -> Result<directory::Page<directory::Member>> {
+        self.0.members(after, limit)
+    }
+
+    pub fn bots(&self, after: Option<Id>, limit: u64) -> Result<directory::Page<directory::Bot>> {
+        self.0.bots(after, limit)
+    }
+
     pub fn view(&self) -> Result<crate::View> {
         self.0.view()
     }
