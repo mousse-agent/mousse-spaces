@@ -165,3 +165,110 @@ fn invalid_counters_do_not_reserve_a_job() {
     let receipt = store.stage(frozen).unwrap();
     assert_eq!(store.stage(frozen).unwrap(), receipt);
 }
+
+#[test]
+fn standalone_and_managed_files_are_not_interchangeable() {
+    let local = private_root();
+    let root = private_root();
+    let key = spaces_store::SoftwareKey::from_secret_bytes(&[3; 32]).unwrap();
+    let mut service = Service::open(local.path()).unwrap();
+    let created = service.create(&key, [5; 16], "Local", "Jo").unwrap();
+    drop(service);
+    assert!(ManagedStore::open(local.path()).is_err());
+    assert!(!local.path().join("managed.v1").exists());
+
+    // Even for the same Space ID a misplaced file must fail before recovery.
+    let req = StageRequest {
+        space_id: created.group,
+        ..request()
+    };
+    ManagedStore::open(root.path()).unwrap().stage(req).unwrap();
+    let staged = file(root.path(), req);
+    let standalone = file(local.path(), req);
+    assert!(Service::open(staged.parent().unwrap()).is_err());
+    let empty = fs::read(&staged).unwrap();
+    let full = fs::read(&standalone).unwrap();
+    fs::write(&standalone, &empty).unwrap();
+    fs::write(&staged, &full).unwrap();
+    assert!(Service::open(local.path())
+        .unwrap()
+        .session(req.space_id, &key)
+        .is_err());
+    assert!(ManagedStore::open(root.path()).unwrap().stage(req).is_err());
+    assert_eq!(fs::read(&standalone).unwrap(), empty);
+    assert_eq!(fs::read(&staged).unwrap(), full);
+
+    fs::remove_file(root.path().join("catalog.sqlite")).unwrap();
+    assert!(Service::open(root.path()).is_err());
+    assert!(ManagedStore::open(root.path()).is_err());
+    assert!(!root.path().join("catalog.sqlite").exists());
+}
+
+#[test]
+fn verify_the_actual_stage_on_every_replay() {
+    let root = private_root();
+    let req = request();
+    let other = StageRequest {
+        space_id: [7; 16],
+        job_id: [8; 16],
+        ..req
+    };
+    let open = || ManagedStore::open(root.path()).unwrap();
+    let mut store = open();
+    let first = store.stage(req).unwrap();
+    let second = store.stage(other).unwrap();
+    assert_ne!(first.handle, second.handle);
+    drop(store);
+    let path = file(root.path(), req);
+    let original = fs::read(&path).unwrap();
+    for sql in [
+        "UPDATE stage SET handle=zeroblob(16)",
+        "UPDATE stage SET epoch=epoch+1",
+        "UPDATE admission SET max_bytes=max_bytes+1",
+        "INSERT INTO members(id,display,role) VALUES(zeroblob(16),'Jo','owner')",
+    ] {
+        fs::write(&path, &original).unwrap();
+        Connection::open(&path).unwrap().execute_batch(sql).unwrap();
+        let changed = fs::read(&path).unwrap();
+        assert!(open().stage(req).is_err());
+        assert_eq!(fs::read(&path).unwrap(), changed);
+    }
+    fs::remove_file(&path).unwrap();
+    assert!(open().stage(req).is_err());
+    assert!(!path.exists());
+    assert_eq!(open().stage(other).unwrap(), second);
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn unsafe_paths_and_linked_files_fail_closed() {
+    let root = private_root();
+    let outside = private_root();
+    let req = request();
+    assert!(ManagedStore::open(".").is_err());
+    assert!(ManagedStore::open(root.path().join("child/..")).is_err());
+    #[cfg(unix)]
+    {
+        let alias = outside.path().join("alias");
+        std::os::unix::fs::symlink(root.path(), &alias).unwrap();
+        assert!(ManagedStore::open(alias.join(".")).is_err());
+    }
+    let mut store = ManagedStore::open(root.path()).unwrap();
+    let receipt = store.stage(req).unwrap();
+    drop(store);
+    let path = file(root.path(), req);
+    let link = outside.path().join("link");
+    fs::hard_link(&path, &link).unwrap();
+    assert!(ManagedStore::open(root.path()).unwrap().stage(req).is_err());
+    fs::remove_file(&link).unwrap();
+    fs::write(&link, b"untouched").unwrap();
+    let wal = path.with_file_name("space.sqlite-wal");
+    fs::hard_link(&link, &wal).unwrap();
+    assert!(ManagedStore::open(root.path()).unwrap().stage(req).is_err());
+    assert_eq!(fs::read(&link).unwrap(), b"untouched");
+    fs::remove_file(wal).unwrap();
+    assert_eq!(
+        ManagedStore::open(root.path()).unwrap().stage(req).unwrap(),
+        receipt
+    );
+}

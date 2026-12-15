@@ -44,11 +44,10 @@ fn interrupted_stage() {
             fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
         }
         let mut store = ManagedStore::open(root).unwrap();
-        let mut calls = 0usize;
+        let mut barriers = ["reservation", "file", "directory"].into_iter();
         store
             .stage_with_sync(req, |path| {
-                calls += 1;
-                if Some(calls) == point.parse().ok() {
+                if barriers.next() == Some(point.as_str()) {
                     process::exit(73);
                 }
                 files::sync_directory(path)
@@ -58,7 +57,7 @@ fn interrupted_stage() {
         process::exit(73);
     }
 
-    for point in ["1", "2", "3", "reply"] {
+    for point in ["reservation", "file", "directory", "reply"] {
         let tmp = tempfile::tempdir().unwrap();
         fs::write(tmp.path().join(control), point).unwrap();
         let root = tmp.path().join("volume");
@@ -73,7 +72,7 @@ fn interrupted_stage() {
         assert_eq!(complete, point == "reply");
         let spaces = root.join("spaces");
         let dir = spaces.join(hex::encode(req.space_id));
-        assert_eq!(dir.join("space.sqlite").exists(), point != "1");
+        assert_eq!(dir.join("space.sqlite").exists(), point != "reservation");
         assert!(matches!(
             store.stage(StageRequest { epoch: 11, ..req }),
             Err(Error::Policy(Stale))
