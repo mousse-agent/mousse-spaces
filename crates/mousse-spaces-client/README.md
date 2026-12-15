@@ -1,0 +1,160 @@
+# Profile client
+
+## Native Rust host
+
+Depend on the `mousse-spaces-client` package as a Rust library. The native
+host provisions the profile directly. The desktop executable below uses the
+same operations, persistence and result objects. See the
+[two-profile loopback example](tests/native.rs) or run
+`cargo test --locked -p mousse-spaces-client --test native`.
+
+```rust
+use mousse_spaces_client::{Endpoint, Enrollment, Id, Operation, Profile, Result, SpaceSigner};
+use std::path::Path;
+
+async fn start(
+    root: &Path, profile_id: Id, endpoint: Endpoint, group: Id,
+    signer: Box<dyn SpaceSigner>,
+) -> Result<(Profile, serde_json::Value)> {
+    let mut profile = Profile::open(root, profile_id, endpoint, vec![Enrollment { group, signer }])?;
+    let page = profile.request(Operation::List, "{}").await?;
+    Ok((profile, page))
+}
+```
+
+* Supply a stable 16-byte profile ID, 1–16 distinct enrolled Group IDs
+  and one trusted `Endpoint { address, ca, spki, server }`. Use a loopback
+  `SocketAddr` with a nonzero port, DER CA bytes (1–65536), a 32-byte TLS
+  leaf SPKI SHA-256 pin and the server signing `PublicKey`. Each request
+  checks trust and current authorization when connecting. Pairing and
+  non-loopback connections are outside this interface.
+* Implement `SpaceSigner: Send + Sync` with `public_key(&self) -> PublicKey`
+  and `sign(&self, record: &SpaceRecord) -> std::result::Result<RawSignature, SignerError>`.
+  All types are re-exported. Bind the native handle to its enrolled Group
+  and public key (`PublicKey::from_sec1` on the uncompressed point). Check
+  `record.group()` and `record.purpose()` (`Purpose::Open` or `Purpose::Message`).
+  Use ECDSA P-256 with SHA-256 on `record.as_bytes()`, hashing once.
+  Convert a platform DER result with `RawSignature::from_der`. The library
+  verifies signatures locally. Keep signing, provisioning and key handles
+  inside native code. Never log records or expose a signing bridge to scripts.
+* Give each profile its own existing absolute directory on encrypted private
+  storage with trusted parents, no links and mode 0700 on Unix or an equivalent
+  private ACL. The library opens `client.sqlite` exclusively under that root.
+  It stores readable signed messages and positions, with no application-level
+  encryption. No cwd changes, key files or desktop configuration are needed.
+  Drop the profile before replacing its bindings or reopening its root.
+* Run one ordered worker per profile on a host Tokio runtime with I/O and
+  time enabled. `request(&mut self, op: Operation, input: &str)` accepts
+  the raw JSON input object for `List`, `Info`, `ChannelInfo`, `Open` or
+  `Send` in the table below. It returns the result as `serde_json::Value`
+  or a `Failure` with `code()`. Omit framing and hello. Both input and
+  serialized result must be under 262144 bytes. The 30-second timeout is
+  cooperative. Bound synchronous signer calls and keep them and SQLite off
+  the UI thread. The host owns cancellation and shutdown. After interruption,
+  retry the identical send with its original token as described below.
+
+## Desktop executable
+
+Build with `cargo build --locked -p mousse-spaces-client`. Run the
+[process integration test](tests/stdio.rs) with
+`cargo test --locked -p mousse-spaces-client --test stdio`.
+The child owns the device keys and outbound pinned connections. It has no
+control listener, discovery, setup or pairing commands.
+
+## Bootstrap one disposable local profile
+
+1. Use the [standalone server instructions](../../README.md#standalone-loopback-server)
+   to prepare a new server root, dedicated signing identity, separate creator
+   public key and directly CA-signed loopback TLS certificate. Keep the server
+   stopped during local CLI changes. Keep its private files outside the profile.
+2. Provision a new durable, private working directory on encrypted local
+   storage. Only the app account may access or modify it. On Unix use mode
+   0700 and private keys with mode 0600. On Windows the provisioner must set
+   and verify an equivalent private ACL. Trust the parent directory chain.
+   Never use a shared directory or links. This file-based provisioning
+   boundary requires OS protection. SQLite and the raw keys have no separate
+   application-level encryption.
+3. For a new test Group, use the local CLI with a fresh operator owner key.
+   In the following commands replace each uppercase token with its value.
+   Use fresh operation IDs from `mousse-spaces op` for each write.
+   The first field printed by `create` is GROUP, its 32-character lowercase
+   hex ID. Create the device key **in the client directory**. Transfer only
+   the public hex printed by `keygen` to the operator for admission.
+
+   ```sh
+   mousse-spaces keygen OWNER.key
+   mousse-spaces DATA OWNER.key create CREATE_OP Atlas Mina
+   mousse-spaces keygen CLIENT_DIR/GROUP.key
+   mousse-spaces DATA OWNER.key GROUP apply ADMIT_OP 1 member Jo DEVICE_PUBLIC_HEX
+   ```
+
+4. Place the trusted CA certificate in `ca.der` and write UTF-8
+   `profile.json` without a BOM in the same client directory. Replace the
+   placeholders below. Generate PROFILE_ID once with `mousse-spaces op`.
+   SERVER_PUBLIC_HEX is the 65-byte uncompressed signing public key printed
+   when creating the server key. PIN is the lowercase hex SHA-256 digest of
+   the TLS leaf's DER SubjectPublicKeyInfo. Derive it offline from a trusted
+   leaf with `hex::encode(spaces_client::pin(&leaf_der)?)`. Verify both values
+   independently. Use the exact listener IP and port.
+
+   ```json
+   {
+     "version": 1,
+     "profileId": "PROFILE_ID",
+     "address": "127.0.0.1:8443",
+     "serverKey": "SERVER_PUBLIC_HEX",
+     "spki": "PIN",
+     "groups": ["GROUP"]
+   }
+   ```
+
+   Use 1–16 distinct Group IDs on one server, each with its own
+   `<group-id>.key` containing exactly 32 raw bytes. All hex is lowercase.
+   The JSON and CA files are limited to 64 KiB each.
+5. Start the isolated listener as described above. Launch the trusted
+   executable by absolute path with the sole argument `stdio`, the private
+   directory as cwd and anonymous stdin/stdout pipes. No environment settings
+   are needed. Launch one process per profile. Stop it on profile or trust
+   changes. Never log frames or forward keys, file paths or endpoint data
+   through the pipes.
+
+## IPC v1
+
+Prefix each UTF-8 JSON object with a four-byte big-endian length and a byte
+of value 1. Length includes the type byte, excludes the prefix and cannot
+exceed 262144. Exchange one request at a time. Start with
+`{"id":1,"op":"hello","input":{"version":1}}`. Expect
+`{"re":1,"result":{"version":1,"capabilities":["groups.list","groups.info","groups.channels.info","groups.open","groups.send"]}}`.
+Hello validates local provisioning. Remote access is checked on each operation.
+
+Use unique positive u32 IDs, at most 65536 requests per process. Malformed
+frames, envelopes or duplicate IDs close the pipe. Operation failures carry
+`re` and a bounded `error` code instead of `result`. A reply too large for one
+frame returns `limit`. Remote work has a 30-second deadline and a 45-second
+watchdog covers startup and each active frame. Close stdin for normal shutdown.
+Terminate the process to cancel an in-flight call and treat writes as uncertain.
+
+| Operation | Input fields | Behavior |
+| --- | --- | --- |
+| `groups.list` | optional `cursor` | Returns `groups` with up to one authorized summary and optional `next`. Follow the cursor until absent. A denied Group is omitted even if access changes during the read. Other errors fail the list. |
+| `groups.info` | `groupId` | Current summary with retention, members and bots at one revision. |
+| `groups.channels.info` | `groupId, channelId` | Current selection and caller-specific controls. |
+| `groups.open` | `groupId, channelId`, optional `after` | Returns the newest contiguous window that fits the encoded reply (up to 12 verified messages), ascending, with the head. If the entire range after an explicit cursor cannot fit, the read position stays unchanged and the call returns `limit`. |
+| `groups.send` | `groupId, channelId, clientMessageId, text, mentions` | Nonblank text up to 16384 UTF-8 bytes, empty mentions array only. Returns the scoped IDs, actual message ID and sequence. |
+
+Use the opaque `groupId` from the list. It binds the profile, server signing
+key, Group and enrolled device. Other wire IDs use 32 lowercase hex digits.
+Revisions, sequences and heads are decimal strings. Unread is the channel
+head minus the last locally opened head, floored at zero. It is local to this
+profile and counts own messages too. An initial open shows the latest window
+and marks through its head. It does not establish a complete archive.
+
+Use a durable client message ID (1–128 ASCII letters, digits or `-_:.`)
+unique within the Group handle. Preserve `client.sqlite` with the profile.
+It holds read positions and up to 4096 signed drafts including acknowledged
+messages. Its page cap is 24576. A send commits the exact signed record
+before transmission. On an uncertain outcome, explicitly retry the same
+request with a fresh IPC request ID. The child rechecks current access and
+requires a live matching receipt even after earlier success. Changed text
+or channel cannot reuse a token. No automatic replay or eviction occurs.
+Deleting the database loses retry identity. Never reset it to bypass a limit.

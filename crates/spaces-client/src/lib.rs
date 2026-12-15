@@ -1,0 +1,660 @@
+//! Headless native client. Provision trust and scoped signing keys out of band.
+//! Each connection is bound to one Group and one fresh authentication proof.
+mod directory;
+mod transport;
+pub use directory::{Bot, ChannelInfo, ChannelSummary, GroupDirectory, Member, Page, PAGE_LIMIT};
+use mousse_net_core::identity::SoftwareKey;
+pub use spaces_core::locator;
+pub use spaces_core::wire::{PendingState, SpaceSigner};
+use spaces_core::{
+    wire::{
+        self, bytes, count, pack, public, Action, Fields, Login, Message, Mutation, Owner, Pending,
+        Value::*,
+    },
+    Id, PublicKey,
+};
+use std::{
+    fs::File,
+    io::{Read, Write},
+    net::SocketAddr,
+    path::Path,
+    time::{SystemTime, UNIX_EPOCH},
+};
+pub use transport::pin;
+use transport::Transport;
+
+#[derive(Debug, thiserror::Error, PartialEq)]
+pub enum Error {
+    #[error("trust_failed")]
+    Trust,
+    #[error("transport_unavailable")]
+    Transport,
+    #[error("invalid_record")]
+    Invalid,
+    #[error("access_denied")]
+    Denied,
+    #[error("name_unavailable")]
+    NameUnavailable,
+    #[error("invalid_name")]
+    InvalidName,
+    #[error("storage_unavailable")]
+    StorageUnavailable,
+    #[error("busy")]
+    Busy,
+    #[error("id_conflict")]
+    Conflict,
+    #[error("stale_revision")]
+    Stale,
+    #[error("limit")]
+    Limit,
+    #[error("outbox_unavailable")]
+    Outbox,
+}
+impl From<wire::Invalid> for Error {
+    fn from(_: wire::Invalid) -> Self {
+        Self::Invalid
+    }
+}
+impl From<mousse_net_core::cbor::FieldError> for Error {
+    fn from(_: mousse_net_core::cbor::FieldError) -> Self {
+        Self::Invalid
+    }
+}
+pub type Result<T> = std::result::Result<T, Error>;
+pub fn random<const N: usize>() -> Result<[u8; N]> {
+    let mut b = [0; N];
+    getrandom::fill(&mut b).map_err(|_| Error::Invalid)?;
+    Ok(b)
+}
+pub fn now() -> Result<u64> {
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| Error::Invalid)?;
+    u64::try_from(ts.as_millis()).map_err(|_| Error::Invalid)
+}
+
+/// Review an untrusted app URI or paste locally, without DNS, keys or a session.
+/// Use the returned action and destination for explicit confirmation.
+pub fn preview_locator(
+    input: &str,
+    context: locator::Context,
+) -> locator::Result<locator::Preview> {
+    let time = now().map_err(|_| locator::Error::Invalid)?;
+    locator::Locator::parse(input, time, context)?.preview(time, context)
+}
+
+#[derive(Clone)]
+pub struct Endpoint {
+    pub address: SocketAddr,
+    pub ca: Vec<u8>,
+    pub spki: [u8; 32],
+    pub server: PublicKey,
+}
+pub struct Created {
+    pub group: Id,
+    pub owner: Id,
+    pub general: Id,
+}
+#[derive(Debug, PartialEq)]
+pub struct GroupInfo {
+    pub name: String,
+    pub revision: u64,
+    /// Zero means the standalone server has no automatic cutoff.
+    pub retention_days: u64,
+    pub members_can_add_channels: bool,
+    pub members_can_invite: bool,
+}
+pub struct Client<'a, K: SpaceSigner + ?Sized = SoftwareKey> {
+    transport: Transport,
+    device: &'a K,
+    group: Id,
+    member: Id,
+    device_id: Id,
+    revision: u64,
+    server: PublicKey,
+}
+impl Endpoint {
+    pub async fn create(&self, creator: &SoftwareKey, op: Id, owner: Owner) -> Result<Created> {
+        let (mut transport, mut auth) =
+            Transport::authenticate(self, creator, None, Login::Creator).await?;
+        if auth.text(7)? != "creator" {
+            return Err(Error::Invalid);
+        }
+        let command = Mutation {
+            op,
+            revision: None,
+            action: Action::Create(owner),
+        };
+        let signed = command.signed(creator, None, None, now()? + 60_000);
+        let mut f = transport
+            .exchange("command", pack(vec![(1, Bytes(signed))]), "ok")
+            .await?;
+        if f.uint(4)? != 1 {
+            return Err(Error::Invalid);
+        }
+        Ok(Created {
+            group: f.fixed(1)?,
+            owner: f.fixed(2)?,
+            general: f.fixed(3)?,
+        })
+    }
+    pub async fn join(
+        &self,
+        device: &SoftwareKey,
+        group: Id,
+        invite: Id,
+        display: &str,
+    ) -> Result<Pending> {
+        let login = Login::Join {
+            invite,
+            display: display.into(),
+        };
+        let (_, mut f) = Transport::authenticate(self, device, Some(group), login).await?;
+        Ok(Pending {
+            id: f.fixed(1)?,
+            applicant: device.public_key(),
+            display: display.into(),
+            expires: count(&mut f, 2)?,
+        })
+    }
+    pub async fn pending_status(
+        &self,
+        device: &SoftwareKey,
+        group: Id,
+        id: Id,
+    ) -> Result<PendingState> {
+        self.applicant_request(device, group, id, Login::PendingStatus(id))
+            .await
+    }
+
+    /// An approval that committed first is reported as Approved, never undone.
+    pub async fn cancel_pending(
+        &self,
+        device: &SoftwareKey,
+        group: Id,
+        id: Id,
+    ) -> Result<PendingState> {
+        self.applicant_request(device, group, id, Login::PendingCancel(id))
+            .await
+    }
+
+    async fn applicant_request(
+        &self,
+        device: &SoftwareKey,
+        group: Id,
+        id: Id,
+        login: Login,
+    ) -> Result<PendingState> {
+        let status = matches!(login, Login::PendingStatus(_));
+        let (_, mut f) = Transport::authenticate(self, device, Some(group), login).await?;
+        if f.fixed::<16>(1)? != id {
+            return Err(Error::Invalid);
+        }
+        let state = match f.text(2)?.as_str() {
+            "pending" if status => PendingState::Pending,
+            "closed" => PendingState::Closed,
+            "approved" => PendingState::Approved,
+            _ => return Err(Error::Invalid),
+        };
+        f.finish()?;
+        Ok(state)
+    }
+
+    pub async fn open<'a>(&self, device: &'a SoftwareKey, group: Id) -> Result<Client<'a>> {
+        self.open_with_signer(device, group).await
+    }
+
+    /// Use a stable enrolled key for Group reads and text messages.
+    pub async fn open_with_signer<'a, K: SpaceSigner + ?Sized>(
+        &self,
+        device: &'a K,
+        group: Id,
+    ) -> Result<Client<'a, K>> {
+        let (transport, mut f) = Transport::authenticate_with(
+            self,
+            Some(group),
+            Login::Open,
+            |_, challenge, request| Ok(Login::open_body(challenge, group, request, device)?),
+        )
+        .await?;
+        if f.text(7)? != "standalone" || count(&mut f, 5)? != 1 {
+            return Err(Error::Invalid);
+        }
+        Ok(Client {
+            transport,
+            device,
+            group,
+            server: self.server,
+            member: f.fixed(1)?,
+            device_id: f.fixed(3)?,
+            revision: count(&mut f, 6)?,
+        })
+    }
+}
+
+pub struct Draft {
+    server: PublicKey,
+    message: Message,
+    signed: Vec<u8>,
+}
+impl Draft {
+    pub fn id(&self) -> Id {
+        self.message.id
+    }
+    /// Store this private record transactionally before the first transmission.
+    pub fn record(&self) -> Vec<u8> {
+        encode_record(self.server, &self.signed)
+    }
+    /// Use one new file per message in a private, profile-specific outbox.
+    pub fn save(&self, path: &Path) -> Result<()> {
+        save_record(path, self.server, &self.signed)
+    }
+    pub fn load(path: &Path) -> Result<Self> {
+        let (server, signed) = load_record(path)?;
+        let (message, _) = Message::verify(&signed)?;
+        Ok(Self {
+            server,
+            message,
+            signed,
+        })
+    }
+}
+
+fn encode_record(server: PublicKey, signed: &[u8]) -> Vec<u8> {
+    pack(vec![(1, wire::key(server)), (2, bytes(signed))])
+}
+
+fn save_record(path: &Path, server: PublicKey, signed: &[u8]) -> Result<()> {
+    let mut options = File::options();
+    options.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path).map_err(|_| Error::Outbox)?;
+    file.write_all(&encode_record(server, signed))
+        .and_then(|_| file.sync_all())
+        .map_err(|_| Error::Outbox)?;
+    #[cfg(unix)]
+    File::open(
+        path.parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new(".")),
+    )
+    .and_then(|dir| dir.sync_all())
+    .map_err(|_| Error::Outbox)?;
+    Ok(())
+}
+fn load_record(path: &Path) -> Result<(PublicKey, Vec<u8>)> {
+    let mut data = Vec::new();
+    File::open(path)
+        .and_then(|file| file.take(18_000).read_to_end(&mut data))
+        .map_err(|_| Error::Outbox)?;
+    decode_record(&data)
+}
+
+fn decode_record(data: &[u8]) -> Result<(PublicKey, Vec<u8>)> {
+    if data.len() >= 18_000 {
+        return Err(Error::Invalid);
+    }
+    let mut f = Fields::decode(data)?;
+    let server = public(&mut f, 1)?;
+    let signed = f.bytes(2)?;
+    f.finish()?;
+    Ok((server, signed))
+}
+
+/// A signed member command, including its original revision and expiry.
+pub struct PreparedCommand {
+    server: PublicKey,
+    signed: Vec<u8>,
+}
+
+impl PreparedCommand {
+    pub fn save(&self, path: &Path) -> Result<()> {
+        save_record(path, self.server, &self.signed)
+    }
+}
+
+pub struct CommandInFlight<'s> {
+    transport: &'s mut Transport,
+    revision: &'s mut u64,
+    request: Id,
+    command: Mutation,
+}
+
+impl CommandInFlight<'_> {
+    pub async fn acknowledge(self) -> Result<Option<Id>> {
+        let mut f = self.transport.read(self.request, "ok").await?;
+        let (revision, id) = match self.command.action {
+            Action::Invite(expires) => {
+                if count(&mut f, 2)? != expires {
+                    return Err(Error::Invalid);
+                }
+                (count(&mut f, 3)?, Some(f.fixed(1)?))
+            }
+            Action::Private(_) | Action::CreateChannel(_) => (count(&mut f, 1)?, Some(f.fixed(2)?)),
+            Action::UpdateChannel(channel, _) => {
+                if f.fixed::<16>(2)? != channel {
+                    return Err(Error::Invalid);
+                }
+                (count(&mut f, 1)?, Some(channel))
+            }
+            _ => (count(&mut f, 1)?, None),
+        };
+        f.finish()?;
+        if self.command.revision.and_then(|r| r.checked_add(1)) != Some(revision) {
+            return Err(Error::Invalid);
+        }
+        *self.revision = (*self.revision).max(revision);
+        Ok(id)
+    }
+}
+#[derive(Debug, PartialEq)]
+pub struct Ack {
+    pub id: Id,
+    pub seq: u64,
+    pub committed: u64,
+}
+pub struct Row {
+    pub message: Message,
+    pub seq: u64,
+    pub committed: u64,
+}
+pub struct History {
+    pub rows: Vec<Row>,
+    pub head: u64,
+}
+pub struct InFlight<'s> {
+    transport: &'s mut Transport,
+    request: Id,
+    id: Id,
+}
+impl InFlight<'_> {
+    pub async fn acknowledge(self) -> Result<Ack> {
+        let mut f = self.transport.read(self.request, "ok").await?;
+        let seq = count(&mut f, 2)?;
+        if f.fixed::<16>(1)? != self.id || seq == 0 || count(&mut f, 3)? != seq {
+            return Err(Error::Invalid);
+        }
+        Ok(Ack {
+            id: self.id,
+            seq,
+            committed: count(&mut f, 4)?,
+        })
+    }
+}
+
+impl<K: SpaceSigner + ?Sized> Client<'_, K> {
+    pub fn member(&self) -> Id {
+        self.member
+    }
+    pub fn device_id(&self) -> Id {
+        self.device_id
+    }
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+}
+
+impl Client<'_> {
+    /// Convenience for a new command. To recover a lost reply use prepare_command
+    /// once and keep the returned record until acknowledgement.
+    pub async fn command(&mut self, op: Id, action: Action) -> Result<Option<Id>> {
+        let saved = self.prepare_command(op, action)?;
+        self.transmit_command(&saved).await?.acknowledge().await
+    }
+
+    pub fn prepare_command(&self, op: Id, action: Action) -> Result<PreparedCommand> {
+        self.prepare_command_at(op, self.revision, action)
+    }
+
+    /// Bind a new edit to the revision the caller reviewed, even after reconnect.
+    /// Use the original PreparedCommand for retries.
+    pub fn prepare_command_at(
+        &self,
+        op: Id,
+        expected: u64,
+        mut action: Action,
+    ) -> Result<PreparedCommand> {
+        if expected != self.revision {
+            return Err(Error::Stale);
+        }
+        match &mut action {
+            Action::Create(_) => return Err(Error::Invalid),
+            Action::CreateChannel(s) | Action::UpdateChannel(_, s) => {
+                s.normalize_roster().map_err(|e| match e {
+                    spaces_core::Error::Limit => Error::Limit,
+                    _ => Error::Invalid,
+                })?;
+                if !s.members.contains(&self.member) {
+                    return Err(Error::Invalid);
+                }
+                if s.name.len() > spaces_core::MAX_LABEL_BYTES {
+                    return Err(Error::InvalidName);
+                }
+            }
+            _ => {}
+        }
+        let command = Mutation {
+            op,
+            revision: Some(expected),
+            action,
+        };
+        let signed = command.signed(
+            self.device,
+            Some(self.group),
+            Some(self.member),
+            now()? + 60_000,
+        );
+        Ok(PreparedCommand {
+            server: self.server,
+            signed,
+        })
+    }
+
+    fn verify_command(&self, saved: &PreparedCommand) -> Result<Mutation> {
+        if saved.server != self.server {
+            return Err(Error::Trust);
+        }
+        let (command, _) = Mutation::verify_record(
+            &saved.signed,
+            self.device.public_key(),
+            Some(self.group),
+            Some(self.member),
+        )?;
+        Ok(command)
+    }
+
+    pub fn load_command(&self, path: &Path) -> Result<PreparedCommand> {
+        let (server, signed) = load_record(path)?;
+        let saved = PreparedCommand { server, signed };
+        self.verify_command(&saved)?;
+        Ok(saved)
+    }
+
+    pub async fn transmit_command(
+        &mut self,
+        saved: &PreparedCommand,
+    ) -> Result<CommandInFlight<'_>> {
+        self.send_command("command", saved).await
+    }
+
+    /// Read an authorized receipt even after expiry. Never executes a missing command.
+    pub async fn command_status(&mut self, saved: &PreparedCommand) -> Result<Option<Id>> {
+        self.send_command("status", saved)
+            .await?
+            .acknowledge()
+            .await
+    }
+
+    async fn send_command(
+        &mut self,
+        kind: &str,
+        saved: &PreparedCommand,
+    ) -> Result<CommandInFlight<'_>> {
+        let command = self.verify_command(saved)?;
+        let request = random()?;
+        self.transport
+            .write(kind, request, pack(vec![(1, bytes(&saved.signed))]))
+            .await?;
+        Ok(CommandInFlight {
+            transport: &mut self.transport,
+            revision: &mut self.revision,
+            request,
+            command,
+        })
+    }
+}
+
+impl<K: SpaceSigner + ?Sized> Client<'_, K> {
+    /// Refresh the current Group settings and revision in one authorized read.
+    pub async fn group_info(&mut self) -> Result<GroupInfo> {
+        let mut f = self
+            .transport
+            .exchange("group.info", pack(vec![]), "ok")
+            .await?;
+        let info = GroupInfo {
+            name: f.text(1)?,
+            revision: count(&mut f, 2)?,
+            retention_days: count(&mut f, 3)?,
+            members_can_add_channels: wire::flag(&mut f, 4)?,
+            members_can_invite: wire::flag(&mut f, 5)?,
+        };
+        if info.revision < self.revision
+            || spaces_core::label(&info.name).as_ref() != Ok(&info.name)
+        {
+            return Err(Error::Invalid);
+        }
+        self.revision = info.revision;
+        Ok(info)
+    }
+
+    pub async fn pending(&mut self, after: Option<Id>) -> Result<Vec<Pending>> {
+        let mut body = vec![(2, Uint(16))];
+        if let Some(id) = after {
+            body.push((1, bytes(&id)))
+        }
+        let mut f = self
+            .transport
+            .exchange("pending.list", pack(body), "ok")
+            .await?;
+        let rows = f.array(1)?;
+        if rows.len() > 16 {
+            return Err(Error::Invalid);
+        }
+        rows.into_iter()
+            .map(|row| {
+                let mut p = Fields::from_value(row)?;
+                if p.text(2)? != "join" {
+                    return Err(Error::Invalid);
+                }
+                Ok(Pending {
+                    id: p.fixed(1)?,
+                    display: p.text(3)?,
+                    applicant: public(&mut p, 4)?,
+                    expires: count(&mut p, 6)?,
+                })
+            })
+            .collect()
+    }
+
+    pub fn prepare(&self, channel: Id, text: &str) -> Result<Draft> {
+        let message = Message {
+            group: self.group,
+            member: self.member,
+            author: self.device.public_key(),
+            id: random()?,
+            channel,
+            text: text.into(),
+            created: now()?,
+        };
+        let signed = message.signed_with(self.device)?;
+        Ok(Draft {
+            server: self.server,
+            message,
+            signed,
+        })
+    }
+
+    /// Recover only the original signed intent for this authenticated session.
+    pub fn restore_draft(&self, record: &[u8], channel: Id, text: &str) -> Result<Draft> {
+        let (server, signed) = decode_record(record)?;
+        let (message, _) = Message::verify(&signed)?;
+        let draft = Draft {
+            server,
+            message,
+            signed,
+        };
+        self.check_draft(&draft)?;
+        if draft.message.channel != channel || draft.message.text != text {
+            return Err(Error::Conflict);
+        }
+        Ok(draft)
+    }
+
+    fn check_draft(&self, draft: &Draft) -> Result<()> {
+        let m = &draft.message;
+        if draft.server != self.server
+            || m.group != self.group
+            || m.author != self.device.public_key()
+            || m.member != self.member
+        {
+            return Err(Error::Denied);
+        }
+        Ok(())
+    }
+
+    /// If the reply is lost, discard the connection and retry this same draft
+    /// after a fresh open. Never assign a new ID on an uncertain outcome.
+    pub async fn transmit(&mut self, draft: &Draft) -> Result<InFlight<'_>> {
+        self.check_draft(draft)?;
+        let request = random()?;
+        self.transport
+            .write("send", request, pack(vec![(1, bytes(&draft.signed))]))
+            .await?;
+        Ok(InFlight {
+            transport: &mut self.transport,
+            request,
+            id: draft.id(),
+        })
+    }
+
+    pub async fn history(&mut self, channel: Id, before: Option<u64>) -> Result<History> {
+        let mut body = vec![(1, bytes(&channel)), (3, Uint(12))];
+        if let Some(seq) = before {
+            body.push((2, Uint(seq)))
+        }
+        let mut f = self.transport.exchange("history", pack(body), "ok").await?;
+        let head = count(&mut f, 3)?;
+        let data = f.array(1)?;
+        if data.len() > 12 || count(&mut f, 4)? != 1 {
+            return Err(Error::Invalid);
+        }
+        let mut expected = head.min(before.unwrap_or(wire::MAX).saturating_sub(1));
+        if data.len() as u64 != expected.min(12) {
+            return Err(Error::Invalid);
+        }
+        let mut rows = Vec::new();
+        for item in data {
+            let mut row = Fields::from_value(item)?;
+            let seq = count(&mut row, 1)?;
+            let (message, _) = Message::verify(&row.bytes(3)?)?;
+            if seq == 0
+                || seq != expected
+                || message.group != self.group
+                || message.channel != channel
+            {
+                return Err(Error::Invalid);
+            }
+            rows.push(Row {
+                message,
+                seq,
+                committed: count(&mut row, 2)?,
+            });
+            expected -= 1;
+        }
+        Ok(History { rows, head })
+    }
+}

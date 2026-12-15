@@ -1,0 +1,224 @@
+mod common;
+
+use common::{key, serve};
+use mousse_spaces_client::{
+    Endpoint, Enrollment, Id, Operation, Profile, PublicKey, Purpose, RawSignature, SignerError,
+    SpaceRecord, SpaceSigner, LIMIT,
+};
+use rusqlite::Connection;
+use serde_json::json;
+use spaces_store::{Service, SoftwareKey};
+use std::{
+    path::Path,
+    sync::{
+        atomic::{AtomicUsize, Ordering::SeqCst},
+        Arc,
+    },
+};
+
+#[derive(Default)]
+struct Calls {
+    opens: AtomicUsize,
+    messages: AtomicUsize,
+}
+
+// Simulate a device that returns DER and never exports its private key.
+struct Device {
+    group: Id,
+    key: SoftwareKey,
+    calls: Arc<Calls>,
+}
+
+impl SpaceSigner for Device {
+    fn public_key(&self) -> PublicKey {
+        self.key.public_key()
+    }
+
+    fn sign(&self, record: &SpaceRecord) -> Result<RawSignature, SignerError> {
+        assert_eq!(record.group(), self.group);
+        let count = match record.purpose() {
+            Purpose::Open => &self.calls.opens,
+            Purpose::Message => &self.calls.messages,
+        };
+        count.fetch_add(1, SeqCst);
+        let der = self.key.sign_raw(record.as_bytes()).to_der();
+        RawSignature::from_der(&der).map_err(|_| SignerError("invalid signature".into()))
+    }
+}
+
+fn movable<T: Send>(value: T) -> T {
+    value
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_profiles_isolate_positions_and_retry_without_resigning() {
+    let cwd = std::env::current_dir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let first = tempfile::tempdir().unwrap();
+    let second = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    for root in [&first, &second] {
+        common::protect(root.path(), 0o700);
+    }
+    let mut store = Service::open(data.path()).unwrap();
+    let g = store.create(&key(3), [1; 16], "Atlas", "Mina").unwrap();
+    let (endpoint, stop, task) = serve(store).await;
+    let calls = Arc::new(Calls::default());
+    let open = |root: &Path, id: u8, server: &Endpoint| {
+        let signer = Box::new(Device {
+            group: g.group,
+            key: key(3),
+            calls: calls.clone(),
+        });
+        Profile::open(
+            root,
+            [id; 16],
+            server.clone(),
+            vec![Enrollment {
+                group: g.group,
+                signer,
+            }],
+        )
+    };
+    assert!(open(Path::new("."), 1, &endpoint).is_err());
+    let mut wrong = endpoint.clone();
+    wrong.spki[0] ^= 1;
+    let mut untrusted = open(first.path(), 1, &wrong).unwrap();
+    assert_eq!(
+        untrusted
+            .request(Operation::List, "{}")
+            .await
+            .unwrap_err()
+            .code(),
+        "trust_failed"
+    );
+    assert_eq!(calls.opens.load(SeqCst), 0);
+    drop(untrusted);
+
+    let db_path = first.path().join("client.sqlite");
+    let db = Connection::open(&db_path).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER interrupt_ack BEFORE UPDATE OF seq ON drafts
+        BEGIN SELECT RAISE(ABORT,'interrupted'); END;",
+    )
+    .unwrap();
+    drop(db);
+
+    let mut a = open(first.path(), 1, &endpoint).unwrap();
+    let mut b = open(second.path(), 2, &endpoint).unwrap();
+    assert!(open(first.path(), 2, &endpoint).is_err());
+    assert_eq!(
+        a.request(Operation::List, &" ".repeat(LIMIT))
+            .await
+            .unwrap_err()
+            .code(),
+        "limit"
+    );
+    assert_eq!(
+        a.request(Operation::List, r#"{"cursor":null}"#)
+            .await
+            .unwrap_err()
+            .code(),
+        "invalid_request"
+    );
+    let list = movable(a.request(Operation::List, "{}")).await.unwrap();
+    let handle = &list["groups"][0]["groupId"];
+    let other = b.request(Operation::List, "{}").await.unwrap();
+    let second_handle = &other["groups"][0]["groupId"];
+    assert_ne!(handle, second_handle);
+    let info = json!({"groupId":handle}).to_string();
+    assert_eq!(
+        b.request(Operation::Info, &info).await.unwrap_err().code(),
+        "access_denied"
+    );
+    assert_eq!(
+        a.request(Operation::Info, &info).await.unwrap()["members"][0]["name"],
+        "Mina"
+    );
+    let target = |id: &serde_json::Value| {
+        json!({"groupId":id, "channelId":hex::encode(g.general)}).to_string()
+    };
+    let send = |id: &serde_json::Value, text: &str| {
+        json!({
+            "groupId":id,"channelId":hex::encode(g.general),
+            "text":text,"clientMessageId":"same-token","mentions":[]
+        })
+        .to_string()
+    };
+    let original = send(handle, "first");
+    assert_eq!(
+        a.request(Operation::Send, &original)
+            .await
+            .unwrap_err()
+            .code(),
+        "storage_unavailable"
+    );
+    drop(a);
+    let db = Connection::open(&db_path).unwrap();
+    let pending: Vec<u8> = db
+        .query_row("SELECT record FROM drafts WHERE seq IS NULL", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    db.execute_batch("DROP TRIGGER interrupt_ack").unwrap();
+    drop(db);
+
+    let mut a = open(first.path(), 1, &endpoint).unwrap();
+    let page = a.request(Operation::Open, &target(handle)).await.unwrap();
+    assert_eq!(page["head"], "1");
+    assert_eq!(
+        a.request(Operation::Send, &send(handle, "changed"))
+            .await
+            .unwrap_err()
+            .code(),
+        "id_conflict"
+    );
+    let opens = calls.opens.load(SeqCst);
+    let ack = a.request(Operation::Send, &original).await.unwrap();
+    assert!(calls.opens.load(SeqCst) > opens);
+    assert_eq!(calls.messages.load(SeqCst), 1);
+    assert_eq!(ack["messageId"], page["messages"][0]["messageId"]);
+    assert_eq!(ack["sequence"], "1");
+    drop(a);
+    let db = Connection::open(&db_path).unwrap();
+    let recorded: Vec<u8> = db
+        .query_row("SELECT record FROM drafts WHERE seq=1", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(recorded, pending);
+    drop(db);
+
+    let mut a = open(first.path(), 1, &endpoint).unwrap();
+    assert_eq!(
+        a.request(Operation::ChannelInfo, &target(handle))
+            .await
+            .unwrap()["unread"],
+        0
+    );
+    assert_eq!(
+        b.request(Operation::ChannelInfo, &target(second_handle))
+            .await
+            .unwrap()["unread"],
+        1
+    );
+    let another = b
+        .request(Operation::Send, &send(second_handle, "second"))
+        .await
+        .unwrap();
+    assert_eq!(another["sequence"], "2");
+    assert_ne!(another["messageId"], ack["messageId"]);
+    drop((a, b));
+    for root in [&first, &second] {
+        assert!(root.path().join("client.sqlite").is_file());
+        for entry in std::fs::read_dir(root.path()).unwrap() {
+            assert!(entry
+                .unwrap()
+                .file_name()
+                .to_str()
+                .unwrap()
+                .starts_with("client.sqlite"));
+        }
+    }
+    assert_eq!(std::env::current_dir().unwrap(), cwd);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}

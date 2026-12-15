@@ -1,0 +1,452 @@
+use crate::{
+    exchange::{can_invite, ensure_retirement, moderator, prune, record_approval},
+    random_id,
+    view::{read_revision, revision},
+    Connection, Id, Principal, Result, Session,
+};
+use rusqlite::{params, OptionalExtension, TransactionBehavior};
+use spaces_core::{
+    Command::{self, *},
+    Error::*,
+    PublicKey, Selection, MAX_BOTS, MAX_CHANNELS, MAX_PEOPLE,
+};
+
+#[derive(Debug, PartialEq)]
+pub struct Receipt {
+    pub group: Id,
+    pub id: Id,
+    pub revision: u64,
+}
+
+impl Session<'_> {
+    pub fn apply(&self, op: Id, expected: u64, command: Command) -> Result<Receipt> {
+        // A rejected or stale decision must not undo observed expiry. The
+        // command below still rechecks authority and records its own receipt.
+        if let Issue { now, .. } | Decide { now, .. } = &command {
+            self.transaction(TransactionBehavior::Immediate, |db, actor| {
+                if matches!(command, Decide { .. }) {
+                    moderator(actor)?;
+                } else if !can_invite(db, &actor)? {
+                    return Err(Denied.into());
+                }
+                prune(db, *now)
+            })?;
+        }
+        self.resolve(op, expected, command, false)
+    }
+
+    pub(super) fn resolve(
+        &self,
+        op: Id,
+        expected: u64,
+        mut command: Command,
+        receipt_only: bool,
+    ) -> Result<Receipt> {
+        let mode = if receipt_only {
+            TransactionBehavior::Deferred
+        } else {
+            TransactionBehavior::Immediate
+        };
+        self.transaction(mode, |db, actor| {
+            let Principal::Person {
+                id,
+                device,
+                ref role,
+            } = actor
+            else {
+                return Err(Denied.into());
+            };
+            let owner = role == "owner";
+            let moderator = owner || role == "admin";
+            let authorized = match &command {
+                Admit { .. } | SetAdmin { .. } => owner,
+                RegisterBot { .. } => true,
+                RemoveMember(target) => *target == id || moderator,
+                RemoveBot(bot) => {
+                    moderator
+                        || db.query_row(
+                            "SELECT EXISTS(SELECT 1 FROM bots WHERE id=? AND owner=?)",
+                            params![bot, id],
+                            |r| r.get::<_, bool>(0),
+                        )?
+                }
+                RevokeDevice(target) => owner || *target == device,
+                RevokeBound { member, device: target } => {
+                    (owner || *target == device)
+                        && db.query_row("SELECT EXISTS(SELECT 1 FROM devices WHERE id=? AND member_id=?)", params![target, member], |r| {
+                            r.get::<_, bool>(0)
+                        })?
+                }
+                Issue { .. } | Withdraw(_) => can_invite(db, &actor)?,
+                Decide { .. } | Rename(_) | AllowChannelCreation(_) | Permissions { .. } => moderator,
+                Create(_) => {
+                    moderator
+                        || db.query_row("SELECT members_can_add_channels FROM space", [], |r| {
+                            r.get::<_, bool>(0)
+                        })?
+                }
+                Update(channel, _) => actor.channel(db, *channel)?.can_manage,
+            };
+            if !authorized {
+                return Err(Denied.into());
+            }
+
+            let intent = command.intent(expected)?;
+            let member_intent = command.member_invite_intent(intent);
+            let key = self.key.as_bytes().as_slice();
+            let saved = db
+                .query_row(
+                    "SELECT intent,result,revision FROM receipts WHERE actor=? AND op=?",
+                    params![key, op],
+                    |r| {
+                        Ok((
+                            r.get::<_, [u8; 32]>(0)?,
+                            Receipt {
+                                group: self.group,
+                                id: r.get(1)?,
+                                revision: read_revision(r, 2)?,
+                            },
+                        ))
+                    },
+                )
+                .optional()?;
+            if let Some((hash, receipt)) = saved {
+                // A promotion permits replay of an own-invite receipt. A
+                // demotion never grants access to a moderator-only receipt.
+                if !moderator && member_intent.is_some() && hash == intent {
+                    return Err(Denied.into());
+                }
+                if hash != intent && Some(hash) != member_intent {
+                    // v1/v2 receipts store the result ID without a kind. Channels
+                    // persist, so check the saved scope even for a different verb.
+                    let channel: bool = db.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM channels WHERE id=?)",
+                        [receipt.id],
+                        |r| r.get(0),
+                    )?;
+                    if channel {
+                        actor.channel(db, receipt.id)?;
+                    }
+                    return Err(Conflict.into());
+                }
+                if matches!(command, Create(_)) {
+                    actor.channel(db, receipt.id)?;
+                }
+                return Ok(receipt);
+            }
+            if receipt_only {
+                return Err(Denied.into());
+            }
+            if let Withdraw(invite) = &command {
+                if !moderator && !db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM live_invites i JOIN devices d ON d.id=i.issuer
+                     WHERE i.id=? AND i.member_issued AND d.member_id=?)",
+                    params![invite, id], |r| r.get::<_, bool>(0),
+                )? {
+                    return Err(Denied.into());
+                }
+            }
+            let intent = if moderator { intent } else { member_intent.unwrap_or(intent) };
+            if revision(db)? != expected {
+                return Err(Stale.into());
+            }
+            let next = expected.checked_add(1).ok_or(Limit)?;
+            let stored_revision = i64::try_from(next).map_err(|_| Limit)?;
+            let limits = crate::limits::command_limits(db, &actor, &command)?;
+
+            let invalidates_enrollment = matches!(
+                command,
+                Admit { .. } | RegisterBot { .. } | RemoveMember(_) | RevokeDevice(_)
+                    | RevokeBound { .. } | SetAdmin { admin: false, .. } | Withdraw(_)
+                    | Decide { approve: true, .. }
+            );
+            let result = match command {
+                Admit {
+                    display,
+                    key,
+                    admin,
+                } => {
+                    new_key(db, key)?;
+                    capacity(db, "SELECT count(*) FROM members WHERE active", MAX_PEOPLE)?;
+                    let member = random_id()?;
+                    let role = if admin { "admin" } else { "member" };
+                    db.execute(
+                        "INSERT INTO members(id,display,role) VALUES(?,?,?)",
+                        params![member, display, role],
+                    )?;
+                    db.execute(
+                        "INSERT INTO devices(id,member_id,pub) VALUES(?,?,?)",
+                        params![random_id()?, member, key.as_bytes().as_slice()],
+                    )?;
+                    member
+                }
+                RegisterBot { name, key } => {
+                    new_key(db, key)?;
+                    capacity(db, "SELECT count(*) FROM active_bots", MAX_BOTS)?;
+                    let bot = random_id()?;
+                    db.execute(
+                        "INSERT INTO bots(id,name,pub,owner,runner) VALUES(?,?,?,?,?)",
+                        params![bot, name, key.as_bytes().as_slice(), id, device],
+                    )?;
+                    bot
+                }
+                RemoveMember(target) => {
+                    if target == id {
+                        preserve_managers(db, target, false)?;
+                    }
+                    changed(db.execute(
+                        "UPDATE members SET active=0 WHERE id=? AND active AND role!='owner'
+                        AND (role='member' OR ? OR id=?)",
+                        params![target, owner, id],
+                    )?)?;
+                    db.execute("DELETE FROM channel_members WHERE member_id=?", [target])?;
+                    db.execute("UPDATE channels SET creator=NULL WHERE creator=?", [target])?;
+                    db.execute("UPDATE devices SET revoked=1 WHERE member_id=?", [target])?;
+                    disable_orphans(db)?;
+                    target
+                }
+                RemoveBot(bot) => {
+                    changed(
+                        db.execute("UPDATE bots SET enabled=0 WHERE id=? AND enabled", [bot])?,
+                    )?;
+                    db.execute("DELETE FROM channel_bots WHERE bot_id=?", [bot])?;
+                    bot
+                }
+                Issue { expires, now } => {
+                    if expires <= now || expires > now.saturating_add(86_400_000) {
+                        return Err(Denied.into());
+                    }
+                    capacity(db, "SELECT count(*) FROM invites", 1024)?;
+                    ensure_retirement(db)?;
+                    let invite = random_id()?;
+                    // The moderator form also works on unextended v2 files.
+                    let insert = if moderator {
+                        "INSERT INTO invites(id,issuer,expires) VALUES(?,?,?)"
+                    } else {
+                        "INSERT INTO invites(id,issuer,expires,member_issued) VALUES(?,?,?,1)"
+                    };
+                    db.execute(
+                        insert,
+                        params![invite, device, i64::try_from(expires).map_err(|_| Limit)?],
+                    )?;
+                    invite
+                }
+                Withdraw(invite) => {
+                    changed(db.execute("UPDATE invites SET closed=1 WHERE id=? AND NOT closed", [invite])?)?;
+                    invite
+                }
+                Decide {
+                    id,
+                    applicant,
+                    approve,
+                    expires,
+                    now,
+                } => {
+                    let (invite, display): (Id, String) = db
+                        .query_row(
+                            "SELECT i.id,p.display FROM pending p JOIN live_invites i ON i.id=p.invite
+                         WHERE p.id=? AND p.applicant=? AND NOT p.denied
+                           AND i.expires=? AND i.expires>?",
+                            params![
+                                id,
+                                applicant.as_bytes().as_slice(),
+                                i64::try_from(expires).map_err(|_| Limit)?,
+                                i64::try_from(now).map_err(|_| Limit)?
+                            ],
+                            |r| Ok((r.get(0)?, r.get(1)?)),
+                        )
+                        .optional()?
+                        .ok_or(Denied)?;
+                    if approve {
+                        new_key(db, applicant)?;
+                        capacity(db, "SELECT count(*) FROM members WHERE active", MAX_PEOPLE)?;
+                        changed(db.execute("UPDATE invites SET closed=1 WHERE id=? AND NOT closed", [invite])?)?;
+                        let member = random_id()?;
+                        db.execute("INSERT INTO members(id,display,role) VALUES(?,?,'member')", params![member, display])?;
+                        db.execute(
+                            "INSERT INTO devices(id,member_id,pub) VALUES(?,?,?)",
+                            params![random_id()?, member, applicant.as_bytes().as_slice()],
+                        )?;
+                        record_approval(db, id, applicant)?;
+                        member
+                    } else {
+                        changed(db.execute("UPDATE pending SET denied=1,display='' WHERE id=?", [id])?)?;
+                        id
+                    }
+                }
+                RevokeDevice(target) | RevokeBound { device: target, .. } => {
+                    changed(db.execute(
+                        "UPDATE devices SET revoked=1 WHERE id=? AND NOT revoked
+                        AND member_id NOT IN (SELECT id FROM members WHERE role='owner')",
+                        [target],
+                    )?)?;
+                    disable_orphans(db)?;
+                    target
+                }
+                SetAdmin { member, admin } => {
+                    ensure_retirement(db)?;
+                    if admin {
+                        // Older v2 files may still contain a former admin's invites.
+                        prune(db, 0)?;
+                    } else {
+                        preserve_managers(db, member, true)?;
+                    }
+                    changed(db.execute(
+                        "UPDATE members SET role=? WHERE id=? AND active AND role!='owner'",
+                        params![if admin { "admin" } else { "member" }, member],
+                    )?)?;
+                    member
+                }
+                Rename(name) => {
+                    db.execute("UPDATE space SET name=?", [name])?;
+                    self.group
+                }
+                AllowChannelCreation(value) => {
+                    db.execute("UPDATE space SET members_can_add_channels=?", [value])?;
+                    self.group
+                }
+                Permissions { members_can_add_channels, members_can_invite } => {
+                    crate::exchange::set_permissions(db, members_can_add_channels, members_can_invite)?;
+                    self.group
+                }
+                Create(spec) => save_channel(db, id, None, spec)?,
+                Update(channel, spec) => save_channel(db, id, Some(channel), spec)?,
+            };
+            if invalidates_enrollment {
+                prune(db, 0)?;
+            }
+            db.execute("UPDATE space SET revision=?", [stored_revision])?;
+            db.execute(
+                "INSERT INTO receipts VALUES(?,?,?,?,?)",
+                params![key, op, intent, result, stored_revision],
+            )?;
+            if let Some(limits) = limits {
+                limits.check(db)?;
+            }
+            Ok(Receipt {
+                group: self.group,
+                id: result,
+                revision: next,
+            })
+        })
+    }
+}
+
+// Forced revocation may freeze a channel. A voluntary departure or demotion
+// must not strand a channel that the affected person currently manages.
+fn preserve_managers(db: &Connection, target: Id, demoting: bool) -> Result<()> {
+    let stranded: bool = db.query_row(
+        "SELECT EXISTS(
+          SELECT 1 FROM channels c JOIN channel_members cm ON c.id=cm.channel_id
+          JOIN members m ON m.id=cm.member_id
+          JOIN devices current_device ON current_device.member_id=m.id
+          WHERE m.id=?1 AND m.active AND NOT current_device.revoked
+            AND (m.role='admin' OR m.id=c.creator)
+            AND NOT (?2 AND c.creator IS m.id)
+            AND NOT EXISTS (
+                SELECT 1 FROM channel_members others JOIN members p ON p.id=others.member_id
+                JOIN devices d ON d.member_id=p.id
+                WHERE others.channel_id=c.id AND p.id!=?1 AND p.active AND NOT d.revoked
+                AND (p.role IN ('owner','admin') OR p.id=c.creator)))",
+        params![target, demoting],
+        |row| row.get(0),
+    )?;
+    if stranded {
+        return Err(Denied.into());
+    }
+    Ok(())
+}
+
+fn changed(count: usize) -> Result<()> {
+    if count != 1 {
+        return Err(Denied.into());
+    }
+    Ok(())
+}
+
+fn disable_orphans(db: &Connection) -> Result<()> {
+    db.execute(
+        "UPDATE bots SET enabled=0 WHERE runner IN (SELECT id FROM devices WHERE revoked)",
+        [],
+    )?;
+    db.execute(
+        "DELETE FROM channel_bots WHERE bot_id IN (SELECT id FROM bots WHERE NOT enabled)",
+        [],
+    )?;
+    Ok(())
+}
+
+pub(super) fn capacity(db: &Connection, query: &str, max: usize) -> Result<()> {
+    let count: i64 = db.query_row(query, [], |r| r.get(0))?;
+    if usize::try_from(count).map_err(|_| crate::Error::Invalid)? >= max {
+        return Err(Limit.into());
+    }
+    Ok(())
+}
+
+pub(super) fn new_key(db: &Connection, key: PublicKey) -> Result<()> {
+    let used: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM devices WHERE pub=?1
+            UNION ALL SELECT 1 FROM bots WHERE pub=?1)",
+        [key.as_bytes().as_slice()],
+        |r| r.get(0),
+    )?;
+    if used {
+        return Err(Denied.into());
+    }
+    Ok(())
+}
+
+fn save_channel(db: &Connection, actor: Id, current: Option<Id>, spec: Selection) -> Result<Id> {
+    if !spec.members.contains(&actor) {
+        return Err(Denied.into());
+    }
+    let taken: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM channels WHERE name=? AND id IS NOT ?)",
+        params![spec.name, current],
+        |r| r.get(0),
+    )?;
+    if taken {
+        return Err(NameUnavailable.into());
+    }
+
+    let channel = if let Some(channel) = current {
+        changed(db.execute(
+            "UPDATE channels SET name=? WHERE id=? AND NOT is_general",
+            params![spec.name, channel],
+        )?)?;
+        db.execute("DELETE FROM channel_members WHERE channel_id=?", [channel])?;
+        db.execute("DELETE FROM channel_bots WHERE channel_id=?", [channel])?;
+        channel
+    } else {
+        capacity(db, "SELECT count(*) FROM channels", MAX_CHANNELS)?;
+        let channel = random_id()?;
+        db.execute(
+            "INSERT INTO channels(id,name,is_general,creator) VALUES(?,?,0,?)",
+            params![channel, spec.name, actor],
+        )?;
+        channel
+    };
+    // Any single missing grant aborts the surrounding transaction, including the rename.
+    for member in spec.members {
+        changed(db.execute(
+            "INSERT INTO channel_members SELECT ?,id FROM members WHERE id=? AND active",
+            params![channel, member],
+        )?)?;
+    }
+    // Readmission must not restore a former creator's management rights.
+    if current.is_some() {
+        db.execute(
+            "UPDATE channels SET creator=NULL WHERE id=?1 AND creator IS NOT NULL
+             AND NOT EXISTS (SELECT 1 FROM channel_members WHERE channel_id=?1 AND member_id=channels.creator)",
+            [channel],
+        )?;
+    }
+    for bot in spec.bots {
+        changed(db.execute(
+            "INSERT INTO channel_bots SELECT ?,id FROM active_bots WHERE id=?",
+            params![channel, bot],
+        )?)?;
+    }
+    Ok(channel)
+}

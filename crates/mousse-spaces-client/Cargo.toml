@@ -1,0 +1,29 @@
+[package]
+name = "mousse-spaces-client"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+spaces-client = { path = "../spaces-client" }
+spaces-core.workspace = true
+mousse-net-core.workspace = true
+hex.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+zeroize.workspace = true
+rusqlite = { version = "0.38", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
+
+[target.'cfg(windows)'.dependencies]
+winapi-util = "0.1.11"
+
+[dev-dependencies]
+mousse-spaces = { path = "../mousse-spaces" }
+spaces-store.workspace = true
+tempfile.workspace = true
+rcgen = { version = "0.14", default-features = false, features = ["ring"] }

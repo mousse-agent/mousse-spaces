@@ -1,0 +1,129 @@
+use crate::{
+    paths::check, Endpoint, Id, PublicKey, RawSignature, Result, SignerError, SpaceRecord,
+    SpaceSigner, STORAGE,
+};
+use rusqlite::Connection;
+use sha2::{Digest, Sha256};
+use std::{path::Path, time::Duration};
+
+/// Trusted local provisioning. The device must already belong to this Group.
+pub struct Enrollment {
+    pub group: Id,
+    pub signer: Box<dyn SpaceSigner>,
+}
+
+pub(crate) struct Binding {
+    pub handle: String,
+    pub group: Id,
+    public: PublicKey,
+    signer: Box<dyn SpaceSigner>,
+}
+
+// Never silently follow a rotated keystore alias under the old handle.
+impl SpaceSigner for Binding {
+    fn public_key(&self) -> PublicKey {
+        self.public
+    }
+    fn sign(&self, record: &SpaceRecord) -> std::result::Result<RawSignature, SignerError> {
+        if record.group() != self.group || self.signer.public_key() != self.public {
+            return Err(SignerError("device binding changed".into()));
+        }
+        self.signer.sign(record)
+    }
+}
+
+/// One exclusively opened database and its trusted Group bindings.
+pub struct Profile {
+    pub(crate) endpoint: Endpoint,
+    pub(crate) groups: Vec<Binding>,
+    pub(crate) db: Connection,
+}
+
+pub(crate) fn fixed<const N: usize>(s: &str) -> Result<[u8; N]> {
+    if s.bytes().any(|b| b.is_ascii_uppercase()) {
+        return Err(crate::INVALID);
+    }
+    let mut bytes = [0; N];
+    hex::decode_to_slice(s, &mut bytes).map_err(|_| crate::INVALID)?;
+    Ok(bytes)
+}
+
+impl Profile {
+    /// Open an existing absolute, private directory. No key files are read.
+    /// Keep profile_id and the signer bindings stable across restarts.
+    pub fn open(
+        root: &Path,
+        profile_id: Id,
+        endpoint: Endpoint,
+        enrollments: Vec<Enrollment>,
+    ) -> Result<Self> {
+        if !root.is_absolute()
+            || !endpoint.address.ip().is_loopback()
+            || endpoint.address.port() == 0
+            || !(1..=65_536).contains(&endpoint.ca.len())
+            || !(1..=16).contains(&enrollments.len())
+        {
+            return Err(STORAGE);
+        }
+        check(root, true, false, true)?;
+        let mut groups: Vec<Binding> = Vec::with_capacity(enrollments.len());
+        for Enrollment { group, signer } in enrollments {
+            let public = signer.public_key();
+            let digest = Sha256::new()
+                .chain_update(b"spaces-profile-group-v1")
+                .chain_update(profile_id)
+                .chain_update(endpoint.server.as_bytes())
+                .chain_update(group)
+                .chain_update(public.as_bytes())
+                .finalize();
+            let handle = hex::encode(&digest[..16]);
+            if groups
+                .iter()
+                .any(|b| b.group == group || b.handle == handle)
+            {
+                return Err(STORAGE);
+            }
+            groups.push(Binding {
+                handle,
+                group,
+                public,
+                signer,
+            });
+        }
+        groups.sort_by(|a, b| a.handle.cmp(&b.handle));
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            check(
+                &root.join(format!("client.sqlite{suffix}")),
+                false,
+                true,
+                false,
+            )?;
+        }
+        let db = Connection::open(root.join("client.sqlite"))?;
+        db.busy_timeout(Duration::from_millis(250))?;
+        db.execute_batch(
+            "PRAGMA trusted_schema=OFF;
+            PRAGMA synchronous=FULL;
+            PRAGMA max_page_count=24576;
+            PRAGMA locking_mode=EXCLUSIVE;
+            BEGIN EXCLUSIVE;
+            CREATE TABLE IF NOT EXISTS positions (
+                scope TEXT NOT NULL, channel BLOB NOT NULL, head INTEGER NOT NULL,
+                PRIMARY KEY(scope,channel)
+            ) STRICT;
+            CREATE TABLE IF NOT EXISTS drafts (
+                scope TEXT NOT NULL, client_id TEXT NOT NULL,
+                channel BLOB NOT NULL CHECK(length(channel)=16),
+                record BLOB NOT NULL CHECK(length(record)<18000),
+                seq INTEGER CHECK(seq>0),
+                PRIMARY KEY(scope,client_id)
+            ) STRICT;
+            COMMIT;",
+        )?;
+        Ok(Self {
+            endpoint,
+            groups,
+            db,
+        })
+    }
+}

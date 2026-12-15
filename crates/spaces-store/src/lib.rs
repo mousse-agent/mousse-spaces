@@ -1,0 +1,445 @@
+//! Local, synchronous service. The caller controls a private data root.
+//! A local session requires a private key. Remote sessions require a verified
+//! socket proof and current membership in the selected Group.
+mod apply;
+mod exchange;
+mod files;
+mod limits;
+mod managed;
+pub use exchange::{Ack, Entry, Page, RemoteSession};
+pub use limits::{GroupLimits, GroupUsage};
+pub use managed::{ManagedGrant, ManagedStore, StageReceipt, StageRequest};
+mod recovery;
+mod view;
+
+pub use apply::Receipt;
+pub use view::{Bot, Channel, Info, Person, Roster, View};
+
+pub use mousse_net_core::identity::SoftwareKey;
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use spaces_core::{bootstrap_hash, label, Error::*, Id, PublicKey};
+use std::{
+    fs::File,
+    path::{Path, PathBuf},
+};
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error(transparent)]
+    Policy(#[from] spaces_core::Error),
+    #[error("storage_unavailable")]
+    Storage(#[from] rusqlite::Error),
+    #[error("storage_unavailable")]
+    Io(#[from] std::io::Error),
+    #[error("busy")]
+    Busy,
+    #[error("invalid_storage")]
+    Invalid,
+    #[error("randomness_unavailable")]
+    Random,
+}
+pub type Result<T> = std::result::Result<T, Error>;
+
+pub fn random_id() -> Result<Id> {
+    let mut id = [0; 16];
+    getrandom::fill(&mut id).map_err(|_| Error::Random)?;
+    Ok(id)
+}
+
+pub struct Service {
+    spaces: PathBuf,
+    catalog: Connection,
+    _lock: File,
+}
+
+#[derive(Debug, PartialEq)]
+pub struct Created {
+    pub group: Id,
+    pub owner: Id,
+    pub general: Id,
+}
+
+enum Source<'a> {
+    Local(&'a Service),
+    Managed(&'a ManagedStore, ManagedGrant),
+}
+
+pub struct Session<'a> {
+    source: Source<'a>,
+    group: Id,
+    key: PublicKey,
+}
+
+enum Principal {
+    Person { id: Id, device: Id, role: String },
+    Bot(Id),
+}
+
+impl Session<'_> {
+    fn principal(&self, db: &Connection) -> Result<Principal> {
+        let key = self.key.as_bytes().as_slice();
+        let person = db
+            .query_row(
+                "SELECT m.id,d.id,m.role FROM devices d JOIN members m ON m.id=d.member_id
+             WHERE d.pub=? AND NOT d.revoked AND m.active",
+                [key],
+                |r| {
+                    Ok(Principal::Person {
+                        id: r.get(0)?,
+                        device: r.get(1)?,
+                        role: r.get(2)?,
+                    })
+                },
+            )
+            .optional()?;
+        if let Some(person) = person {
+            return Ok(person);
+        }
+        db.query_row("SELECT id FROM active_bots WHERE pub=?", [key], |r| {
+            Ok(Principal::Bot(r.get(0)?))
+        })
+        .optional()?
+        .ok_or(Denied.into())
+    }
+}
+
+fn seed(
+    tx: &Connection,
+    group: Id,
+    actor: &[u8],
+    op: Id,
+    hash: [u8; 32],
+    name: &str,
+    display: &str,
+) -> Result<Created> {
+    let owner = random_id()?;
+    let general = random_id()?;
+    tx.execute(
+        "INSERT INTO space(singleton,id,name,revision) VALUES(1,?,?,1)",
+        params![group, name],
+    )?;
+    tx.execute(
+        "INSERT INTO members(id,display,role) VALUES(?,?,'owner')",
+        params![owner, display],
+    )?;
+    tx.execute(
+        "INSERT INTO devices(id,member_id,pub) VALUES(?,?,?)",
+        params![random_id()?, owner, actor],
+    )?;
+    tx.execute(
+        "INSERT INTO channels(id,name,is_general) VALUES(?,'general',1)",
+        [general],
+    )?;
+    tx.execute(
+        "INSERT INTO receipts VALUES(?,?,?,?,1)",
+        params![actor, op, hash, general],
+    )?;
+    Ok(Created {
+        group,
+        owner,
+        general,
+    })
+}
+
+fn install_schema(tx: &rusqlite::Transaction<'_>) -> Result<()> {
+    tx.execute_batch(include_str!("schema.sql"))?;
+    tx.execute_batch(include_str!("permissions.sql"))?;
+    exchange::ensure_retirement(tx)
+}
+
+impl Service {
+    /// Open a private, already provisioned directory whose own entry is durable.
+    pub fn open(root: impl AsRef<Path>) -> Result<Self> {
+        let (spaces, catalog, lock) = files::open(root.as_ref())?;
+        Ok(Self {
+            spaces,
+            catalog,
+            _lock: lock,
+        })
+    }
+
+    fn database(&self, group: Id) -> Result<Connection> {
+        let ready: bool = self.catalog.query_row(
+            "SELECT EXISTS(SELECT 1 FROM groups WHERE id=? AND ready)",
+            [group],
+            |r| r.get(0),
+        )?;
+        if !ready {
+            return Err(Denied.into());
+        }
+        let db = files::database(&self.spaces, group, false, |_| Ok(()))?;
+        files::verify(&db, group)?;
+        files::enable_wal(&db)?;
+        Ok(db)
+    }
+
+    pub fn session(&self, group: Id, key: &SoftwareKey) -> Result<Session<'_>> {
+        let session = Session {
+            source: Source::Local(self),
+            group,
+            key: key.public_key(),
+        };
+        session.principal(&self.database(group)?)?;
+        Ok(session)
+    }
+
+    /// The trusted local operator may create Groups. Keep the same operation ID
+    /// across interruptions to resume an unpublished file or recover the receipt.
+    pub fn create(
+        &mut self,
+        key: &SoftwareKey,
+        op: Id,
+        name: &str,
+        display: &str,
+    ) -> Result<Created> {
+        self.create_with_sync(key, op, name, display, files::sync_directory)
+    }
+
+    fn create_with_sync(
+        &mut self,
+        key: &SoftwareKey,
+        op: Id,
+        name: &str,
+        display: &str,
+        sync_directory: impl FnMut(&Path) -> Result<()>,
+    ) -> Result<Created> {
+        self.bootstrap(
+            (key.public_key(), key.public_key(), None),
+            op,
+            name,
+            display,
+            None,
+            sync_directory,
+        )
+    }
+
+    fn bootstrap(
+        &mut self,
+        (creator, public, intent): (PublicKey, PublicKey, Option<[u8; 32]>),
+        op: Id,
+        name: &str,
+        display: &str,
+        limits: Option<GroupLimits>,
+        mut sync_directory: impl FnMut(&Path) -> Result<()>,
+    ) -> Result<Created> {
+        let name = label(name)?;
+        let display = label(display)?;
+        let hash = match limits {
+            Some(policy) => spaces_core::limited_bootstrap_hash(
+                &name,
+                &display,
+                policy.version,
+                policy.max_people,
+                policy.max_bytes,
+                policy.read_only,
+            ),
+            None => intent.unwrap_or_else(|| bootstrap_hash(&name, &display)),
+        };
+        let grant = creator.as_bytes().as_slice();
+        let actor = public.as_bytes().as_slice();
+        let pending = self
+            .catalog
+            .query_row(
+                "SELECT id,intent,ready FROM groups WHERE actor=? AND op=?",
+                params![grant, op],
+                |r| {
+                    Ok((
+                        r.get::<_, Id>(0)?,
+                        r.get::<_, [u8; 32]>(1)?,
+                        r.get::<_, bool>(2)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let (group, ready) = match pending {
+            Some((group, intent, ready)) if intent == hash => (group, ready),
+            Some(_) => return Err(Conflict.into()),
+            None => {
+                if let Some(policy) = limits {
+                    policy.check_initial(&name, &display)?;
+                }
+                if intent.is_some()
+                    && self
+                        .catalog
+                        .query_row("SELECT count(*) FROM groups", [], |r| r.get::<_, i64>(0))?
+                        >= 64
+                {
+                    return Err(Limit.into());
+                }
+                let id = random_id()?;
+                self.catalog.execute(
+                    "INSERT INTO groups VALUES(?,?,?,?,0)",
+                    params![id, grant, op, hash],
+                )?;
+                (id, false)
+            }
+        };
+        if !ready {
+            // The operator provisions the root. Its entries include both the
+            // catalog and spaces/, even after an interrupted first creation.
+            files::checkpoint(&self.catalog)?;
+            sync_directory(self.spaces.parent().ok_or(Error::Invalid)?)?;
+        }
+        let receipt = |db: &Connection| -> Result<Created> {
+            db.query_row(
+                "SELECT d.member_id,r.result FROM receipts r JOIN devices d ON r.actor=d.pub
+                 JOIN members m ON m.id=d.member_id JOIN channels c ON c.id=r.result
+                 WHERE r.actor=? AND r.op=? AND r.intent=? AND r.revision=1
+                   AND c.is_general AND m.active AND NOT d.revoked",
+                params![actor, op, hash],
+                |r| {
+                    Ok(Created {
+                        group,
+                        owner: r.get(0)?,
+                        general: r.get(1)?,
+                    })
+                },
+            )
+            .optional()?
+            .ok_or(Denied.into())
+        };
+        let mut db = files::database(&self.spaces, group, !ready, |db| receipt(db).map(|_| ()))?;
+        let initialize = !ready && files::empty(&db)?;
+        if initialize {
+            files::enable_wal(&db)?;
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            install_schema(&tx)?;
+            seed(&tx, group, actor, op, hash, &name, &display)?;
+            if let Some(policy) = limits {
+                policy.install(&tx)?;
+                policy.check(&tx)?;
+            }
+            tx.commit()?;
+        }
+        files::verify(&db, group)?;
+        let created = receipt(&db)?;
+        if !initialize {
+            files::enable_wal(&db)?;
+        }
+        if !ready {
+            // Repeat every barrier on retry, even if the receipt already exists.
+            let directory = self.spaces.join(hex::encode(group));
+            files::flush_group(db, &directory)?;
+            sync_directory(&directory)?;
+            sync_directory(&self.spaces)?;
+            self.catalog
+                .execute("UPDATE groups SET ready=1 WHERE id=?", [group])?;
+        }
+        Ok(created)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pending(service: &Service) -> Id {
+        service
+            .catalog
+            .query_row(
+                "SELECT id FROM groups WHERE NOT ready AND (SELECT count(*) FROM groups)=1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn publication_stops_at_root_under_search_only_parent() {
+        use std::fs::{self, Permissions};
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("data");
+        fs::create_dir(&root).unwrap();
+        let key = SoftwareKey::from_secret_bytes(&[1; 32]).unwrap();
+        let mut calls = Vec::new();
+        fs::set_permissions(tmp.path(), Permissions::from_mode(0o100)).unwrap();
+        let result = Service::open(&root).and_then(|mut service| {
+            service.create_with_sync(&key, [1; 16], "Atlas", "Mina", |path| {
+                calls.push(path.to_owned());
+                files::sync_directory(path)
+            })
+        });
+        fs::set_permissions(tmp.path(), Permissions::from_mode(0o700)).unwrap();
+        let group = result.unwrap().group;
+        let spaces = root.join("spaces");
+        assert_eq!(calls, [root, spaces.join(hex::encode(group)), spaces]);
+    }
+
+    #[test]
+    fn interrupted_publication_retries_the_same_reservation_and_receipt() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("new").join("data");
+        assert!(Service::open(&root).is_err());
+        assert!(!root.exists());
+        std::fs::create_dir_all(&root).unwrap();
+        let key = SoftwareKey::from_secret_bytes(&[1; 32]).unwrap();
+        let op = [2; 16];
+        let mut service = Service::open(&root).unwrap();
+        let spaces = service.spaces.clone();
+        let boundary = spaces.parent().unwrap();
+        let fail_at = |target: &Path, path: &Path| {
+            if path == target {
+                return Err(Error::Io(std::io::Error::other("injected sync failure")));
+            }
+            files::sync_directory(path)
+        };
+        let first = service.create_with_sync(&key, op, "Atlas", "Mina", |p| fail_at(boundary, p));
+        assert!(matches!(first, Err(Error::Io(_))));
+        let group = pending(&service);
+        let directory = spaces.join(hex::encode(group));
+        assert!(!directory.exists());
+        drop(service);
+
+        let mut service = Service::open(&root).unwrap();
+        let mut calls = Vec::new();
+        let second = service.create_with_sync(&key, op, "Atlas", "Mina", |p| {
+            calls.push(p.to_owned());
+            fail_at(&spaces, p)
+        });
+        assert!(matches!(second, Err(Error::Io(_))));
+        assert_eq!(
+            calls,
+            [boundary.to_owned(), directory.clone(), spaces.clone()]
+        );
+        assert_eq!(pending(&service), group);
+        assert!(matches!(
+            service.session(group, &key),
+            Err(Error::Policy(Denied))
+        ));
+        drop(service);
+
+        let db = Connection::open(directory.join("space.sqlite")).unwrap();
+        let saved = db
+            .query_row(
+                "SELECT member_id,result FROM devices JOIN receipts ON pub=actor WHERE op=?",
+                [op],
+                |row| {
+                    Ok(Created {
+                        group,
+                        owner: row.get(0)?,
+                        general: row.get(1)?,
+                    })
+                },
+            )
+            .unwrap();
+        drop(db);
+        let mut service = Service::open(&root).unwrap();
+        let mut retried = Vec::new();
+        let result = service
+            .create_with_sync(&key, op, "Atlas", "Mina", |p| {
+                retried.push(p.to_owned());
+                files::sync_directory(p)
+            })
+            .unwrap();
+        assert_eq!(retried, calls);
+        assert_eq!(result, saved);
+        assert_eq!(service.create(&key, op, "Atlas", "Mina").unwrap(), saved);
+        assert_eq!(std::fs::read_dir(&spaces).unwrap().count(), 1);
+        let view = service.session(group, &key).unwrap().view().unwrap();
+        assert_eq!(view.people.unwrap().me, saved.owner);
+        assert_eq!(view.channels[0].id, saved.general);
+    }
+}

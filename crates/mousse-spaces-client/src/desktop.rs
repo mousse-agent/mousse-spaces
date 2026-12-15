@@ -1,0 +1,85 @@
+//! Only the desktop executable consumes pre-provisioned software keys.
+use crate::{object, paths::check, Result, STORAGE};
+use mousse_net_core::identity::SoftwareKey;
+use mousse_spaces_client::{Endpoint, Enrollment, Profile, PublicKey};
+use serde::Deserialize;
+use std::{fs::File, io::Read, net::SocketAddr, path::Path};
+use zeroize::Zeroizing;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct Config {
+    version: u32,
+    profile_id: String,
+    address: SocketAddr,
+    server_key: String,
+    spki: String,
+    groups: Vec<String>,
+}
+
+fn fixed<const N: usize>(s: &str) -> Result<[u8; N]> {
+    if s.bytes().any(|b| b.is_ascii_uppercase()) {
+        return Err(crate::INVALID);
+    }
+    let mut bytes = [0; N];
+    hex::decode_to_slice(s, &mut bytes).map_err(|_| crate::INVALID)?;
+    Ok(bytes)
+}
+
+fn read(path: &Path) -> Result<Vec<u8>> {
+    check(path, false, false, false)?;
+    let mut data = Vec::new();
+    File::open(path)
+        .and_then(|f| f.take(65_537).read_to_end(&mut data))
+        .map_err(|_| STORAGE)?;
+    if data.is_empty() || data.len() > 65_536 {
+        return Err(STORAGE);
+    }
+    Ok(data)
+}
+
+fn key(path: &Path) -> Result<SoftwareKey> {
+    check(path, false, false, true)?;
+    let mut file = File::open(path).map_err(|_| STORAGE)?;
+    if file.metadata().map_err(|_| STORAGE)?.len() != 32 {
+        return Err(STORAGE);
+    }
+    let mut secret = Zeroizing::new([0; 32]);
+    file.read_exact(&mut *secret).map_err(|_| STORAGE)?;
+    SoftwareKey::from_secret_bytes(&secret).map_err(|_| STORAGE)
+}
+
+pub fn load() -> Result<Profile> {
+    let root = std::env::current_dir().map_err(|_| STORAGE)?;
+    check(&root, true, false, true)?;
+    let config: Config =
+        object(std::str::from_utf8(&read(&root.join("profile.json"))?).map_err(|_| STORAGE)?)
+            .map_err(|_| STORAGE)?;
+    if config.version != 1
+        || !config.address.ip().is_loopback()
+        || config.address.port() == 0
+        || !(1..=16).contains(&config.groups.len())
+    {
+        return Err(STORAGE);
+    }
+    let profile = fixed::<16>(&config.profile_id).map_err(|_| STORAGE)?;
+    let server = PublicKey::from_sec1(&fixed::<65>(&config.server_key).map_err(|_| STORAGE)?)
+        .map_err(|_| STORAGE)?;
+    let endpoint = Endpoint {
+        address: config.address,
+        server,
+        ca: read(&root.join("ca.der"))?,
+        spki: fixed(&config.spki).map_err(|_| STORAGE)?,
+    };
+
+    let mut enrolled = Vec::new();
+    for name in config.groups {
+        let group = fixed(&name).map_err(|_| STORAGE)?;
+        let signer = key(&root.join(format!("{name}.key")))?;
+        enrolled.push(Enrollment {
+            group,
+            signer: Box::new(signer),
+        });
+    }
+    Profile::open(&root, profile, endpoint, enrolled).map_err(|e| e.code())
+}

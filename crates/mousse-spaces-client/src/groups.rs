@@ -1,0 +1,233 @@
+mod outbox;
+#[cfg(test)]
+mod tests;
+
+use crate::{
+    object,
+    profile::{fixed, Binding, Profile},
+    Endpoint, Operation, Result, DENIED, FULL, INVALID,
+};
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::{Deserialize, Deserializer};
+use serde_json::{json, Value};
+use spaces_client::{ChannelSummary, Client, GroupDirectory};
+use spaces_core::{wire::MAX, Id};
+
+fn present<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Option<String>, D::Error> {
+    String::deserialize(d).map(Some)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct List {
+    #[serde(default, deserialize_with = "present")]
+    cursor: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct Group {
+    group_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct Channel {
+    group_id: String,
+    channel_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct Open {
+    group_id: String,
+    channel_id: String,
+    #[serde(default, deserialize_with = "present")]
+    after: Option<String>,
+}
+
+async fn connect<'a>(
+    endpoint: &Endpoint,
+    groups: &'a [Binding],
+    handle: &str,
+) -> Result<Client<'a, Binding>> {
+    let entry = groups.iter().find(|g| g.handle == handle).ok_or(DENIED)?;
+    Ok(endpoint.open_with_signer(entry, entry.group).await?)
+}
+
+fn summary(db: &Connection, handle: &str, c: &ChannelSummary) -> Result<Value> {
+    let seen: Option<i64> = db
+        .query_row(
+            "SELECT head FROM positions WHERE scope=? AND channel=?",
+            params![handle, c.id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let unread = c
+        .head
+        .saturating_sub(seen.unwrap_or_default() as u64)
+        .min(u32::MAX as u64);
+    Ok(
+        json!({"channelId":hex::encode(c.id),"name":c.name,"isGeneral":c.is_general,"unread":unread}),
+    )
+}
+
+fn directory(db: &Connection, handle: &str, d: GroupDirectory, detail: bool) -> Result<Value> {
+    let channels = d
+        .channels
+        .iter()
+        .map(|c| summary(db, handle, c))
+        .collect::<Result<Vec<_>>>()?;
+    let mut output = json!({
+        "groupId":handle,"name":d.settings.name,"revision":d.settings.revision.to_string(),
+        "myMemberId":hex::encode(d.my_member_id),"role":d.role,
+        "membersCanAddChannels":d.settings.members_can_add_channels,
+        "membersCanInvite":d.settings.members_can_invite,"channels":channels
+    });
+    if detail {
+        output["retentionDays"] = json!(d.settings.retention_days);
+        output["members"] = Value::Array(
+            d.members
+                .into_iter()
+                .map(|m| {
+                    json!({
+                        "memberId":hex::encode(m.id),"name":m.name,"role":m.role
+                    })
+                })
+                .collect(),
+        );
+        output["bots"] = Value::Array(
+            d.bots
+                .into_iter()
+                .map(|b| {
+                    json!({
+                        "botId": hex::encode(b.id), "name": b.name,
+                        "ownerMemberId": hex::encode(b.owner_member_id), "online": b.online
+                    })
+                })
+                .collect(),
+        );
+    }
+    Ok(output)
+}
+
+async fn listed_directory(
+    opened: spaces_client::Result<Client<'_, Binding>>,
+) -> Result<Option<GroupDirectory>> {
+    // Authorization can change between login and any page of the directory.
+    // Omit only this enrollment. A transport or trust error still fails the list.
+    let view = match opened {
+        Ok(mut client) => client.group_directory().await,
+        Err(error) => Err(error),
+    };
+    match view {
+        Err(spaces_client::Error::Denied) => Ok(None),
+        other => other.map(Some).map_err(Into::into),
+    }
+}
+
+async fn list(profile: &mut Profile, req: List) -> Result<Value> {
+    let mut iter = profile.groups.iter().peekable();
+    if let Some(cursor) = req.cursor {
+        iter.find(|g| g.handle == cursor).ok_or(INVALID)?;
+    }
+    while let Some(entry) = iter.next() {
+        let opened = profile.endpoint.open_with_signer(entry, entry.group).await;
+        let Some(d) = listed_directory(opened).await? else {
+            continue;
+        };
+        let mut result = json!({"groups":[directory(&profile.db,&entry.handle,d,false)?]});
+        if iter.peek().is_some() {
+            result["next"] = json!(entry.handle);
+        }
+        return Ok(result);
+    }
+    Ok(json!({"groups":[]}))
+}
+
+fn counter(s: &str) -> Result<u64> {
+    let n = s.parse::<u64>().map_err(|_| INVALID)?;
+    if n > MAX || n.to_string() != s {
+        return Err(INVALID);
+    }
+    Ok(n)
+}
+
+async fn open(profile: &mut Profile, req: Open) -> Result<Value> {
+    let id: Id = fixed(&req.channel_id)?;
+    let after = req.after.as_deref().map(counter).transpose()?;
+    let mut client = connect(&profile.endpoint, &profile.groups, &req.group_id).await?;
+    let history = client.history(id, None).await?;
+    if let Some(seq) = after {
+        if seq > history.head {
+            return Err(INVALID);
+        }
+        if history.head - seq > history.rows.len() as u64 {
+            return Err(FULL);
+        }
+    }
+    let mut result = json!({"groupId":req.group_id,"channelId":req.channel_id,
+        "head":history.head.to_string(),"messages":[]});
+    // Budget the frame tag and widest reply ID. The signed page is bounded
+    // separately and JSON escaping can expand its text several times over.
+    let mut size = 1 + serde_json::to_vec(&json!({"re":u32::MAX,"result":&result}))
+        .map_err(|_| FULL)?
+        .len();
+    let mut messages = Vec::new();
+    for row in history.rows {
+        if row.seq <= after.unwrap_or_default() {
+            break;
+        }
+        let message = json!({"messageId":hex::encode(row.message.id),"sequence":row.seq.to_string(),
+            "memberId":hex::encode(row.message.member),"text":row.message.text});
+        size += serde_json::to_vec(&message).map_err(|_| FULL)?.len()
+            + usize::from(!messages.is_empty());
+        if size > crate::LIMIT {
+            // Only an initial open may omit older messages. An explicit
+            // continuation must cover every sequence or leave unread intact.
+            if after.is_some() || messages.is_empty() {
+                return Err(FULL);
+            }
+            break;
+        }
+        messages.push(message);
+    }
+    messages.reverse();
+    result["messages"] = Value::Array(messages);
+    profile.db.execute(
+        "INSERT INTO positions VALUES(?,?,?)
+        ON CONFLICT(scope,channel) DO UPDATE SET head=max(head,excluded.head)",
+        params![req.group_id, id, history.head as i64],
+    )?;
+    Ok(result)
+}
+
+pub(crate) async fn dispatch(profile: &mut Profile, op: Operation, input: &str) -> Result<Value> {
+    match op {
+        Operation::List => list(profile, object(input)?).await,
+        Operation::Info => {
+            let req: Group = object(input)?;
+            let mut client = connect(&profile.endpoint, &profile.groups, &req.group_id).await?;
+            let directory_view = client.group_directory().await?;
+            directory(&profile.db, &req.group_id, directory_view, true)
+        }
+        Operation::ChannelInfo => {
+            let req: Channel = object(input)?;
+            let id = fixed(&req.channel_id)?;
+            let mut client = connect(&profile.endpoint, &profile.groups, &req.group_id).await?;
+            let info = client.channel_info(id).await?;
+            let mut result = summary(&profile.db, &req.group_id, &info.summary)?;
+            result["groupId"] = json!(req.group_id);
+            result["revision"] = json!(info.revision.to_string());
+            result["memberIds"] =
+                json!(info.member_ids.iter().map(hex::encode).collect::<Vec<_>>());
+            result["botIds"] = json!(info.bot_ids.iter().map(hex::encode).collect::<Vec<_>>());
+            result["canManage"] = json!(info.can_manage);
+            result["adminsOnly"] = json!(info.admins_only);
+            result["muted"] = json!(info.muted);
+            Ok(result)
+        }
+        Operation::Open => open(profile, object(input)?).await,
+        Operation::Send => outbox::send(profile, input).await,
+    }
+}

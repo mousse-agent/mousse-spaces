@@ -1,0 +1,20 @@
+[package]
+name = "spaces-store"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+spaces-core.workspace = true
+mousse-net-core.workspace = true
+getrandom.workspace = true
+hex.workspace = true
+thiserror.workspace = true
+rusqlite = { version = "0.38", features = ["bundled"] }
+tempfile.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+winapi-util = "0.1.11"

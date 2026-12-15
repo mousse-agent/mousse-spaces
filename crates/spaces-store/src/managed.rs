@@ -1,0 +1,163 @@
+//! Managed files require the embedding host to authenticate every grant.
+mod owner;
+pub use owner::ManagedGrant;
+mod catalog;
+#[cfg(test)]
+mod tests;
+
+use crate::{files, install_schema, limits, recovery, Error, GroupLimits, Id, Result};
+use rusqlite::{params, Connection, TransactionBehavior};
+use spaces_core::{wire::MAX, Error::Limit};
+use std::{
+    fs::File,
+    path::{Path, PathBuf},
+};
+
+pub(super) const MARKER: &str = "managed.v1";
+
+/// An exclusive managed root. The host authenticates assignments before staging.
+pub struct ManagedStore {
+    spaces: PathBuf,
+    catalog: Connection,
+    _lock: File,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StageRequest {
+    pub space_id: Id,
+    pub epoch: u64,
+    pub job_id: Id,
+    pub limits: GroupLimits,
+}
+
+/// Durable evidence of an empty stage. The opaque handle conveys no authority.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StageReceipt {
+    pub space_id: Id,
+    pub epoch: u64,
+    pub job_id: Id,
+    pub handle: Id,
+}
+
+impl ManagedStore {
+    /// Reserve one assignment and persist its empty database. Retry the exact
+    /// request after any uncertain result. No epoch transition is implied.
+    pub fn stage(&mut self, request: StageRequest) -> Result<StageReceipt> {
+        self.stage_with_sync(request, files::sync_directory)
+    }
+
+    fn stage_with_sync(
+        &mut self,
+        request: StageRequest,
+        mut sync: impl FnMut(&Path) -> Result<()>,
+    ) -> Result<StageReceipt> {
+        if !(1..=MAX).contains(&request.epoch) {
+            return Err(Limit.into());
+        }
+        request.limits.validate()?;
+        if !files::check(&self.spaces, true)? {
+            return Err(Error::Invalid);
+        }
+        let (receipt, complete) = self.reserve(request)?;
+        if !complete {
+            files::checkpoint(&self.catalog)?;
+            sync(self.spaces.parent().ok_or(Error::Invalid)?)?;
+        }
+
+        let dir = files::slot(&self.spaces, request.space_id, !complete)?;
+        let verify = |db: &Connection| receipt.verify(db, request.limits);
+        let mut db = recovery::connect(&dir.join("space.sqlite"), !complete, verify)?;
+        if !complete && files::empty(&db)? {
+            files::enable_wal(&db)?;
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            install_schema(&tx)?;
+            request.limits.install(&tx)?;
+            // Replace the standalone application ID inside the same transaction.
+            tx.execute_batch(
+                "PRAGMA application_id=0x4d535447;
+                 CREATE TABLE stage(
+                     singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+                     space_id BLOB NOT NULL CHECK(length(space_id)=16),
+                     epoch INTEGER NOT NULL CHECK(epoch>0),
+                     job_id BLOB NOT NULL CHECK(length(job_id)=16),
+                     handle BLOB NOT NULL CHECK(length(handle)=16)
+                 ) STRICT;",
+            )?;
+            tx.execute(
+                "INSERT INTO stage VALUES(1,?,?,?,?)",
+                params![
+                    receipt.space_id,
+                    receipt.epoch as i64,
+                    receipt.job_id,
+                    receipt.handle
+                ],
+            )?;
+            tx.commit()?;
+        }
+        verify(&db)?;
+        if !complete {
+            files::flush_group(db, &dir)?;
+            sync(&dir)?;
+            sync(&self.spaces)?;
+            if self.catalog.execute(
+                "UPDATE stages SET complete=1 WHERE handle=? AND complete=0",
+                [receipt.handle],
+            )? != 1
+            {
+                return Err(Error::Invalid);
+            }
+        }
+        Ok(receipt)
+    }
+}
+
+impl StageReceipt {
+    fn verify(&self, db: &Connection, policy: GroupLimits) -> Result<()> {
+        if db.query_row("PRAGMA application_id", [], |r| r.get::<_, i64>(0))? != 0x4d535447
+            || limits::current(db)? != Some(policy)
+        {
+            return Err(Error::Invalid);
+        }
+        let bound: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM stage WHERE singleton=1 AND space_id=? AND epoch=? AND job_id=? AND handle=?)",
+            params![self.space_id,self.epoch as i64,self.job_id,self.handle],|r|r.get(0))?;
+        if !bound {
+            return Err(Error::Invalid);
+        }
+        if db.query_row("SELECT EXISTS(SELECT 1 FROM space)", [], |r| {
+            r.get::<_, bool>(0)
+        })? {
+            let created: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM receipts r JOIN channels c ON c.id=r.result
+                   WHERE r.revision=1 AND c.is_general)",
+                [],
+                |r| r.get(0),
+            )?;
+            if !created {
+                return Err(Error::Invalid);
+            }
+            return files::verify_contents(db, self.space_id);
+        }
+        let valid: bool = db.query_row(
+            "SELECT NOT EXISTS(SELECT 1 FROM space)
+             AND NOT EXISTS(SELECT 1 FROM members)
+             AND NOT EXISTS(SELECT 1 FROM devices)
+             AND NOT EXISTS(SELECT 1 FROM bots)
+             AND NOT EXISTS(SELECT 1 FROM channels)
+             AND NOT EXISTS(SELECT 1 FROM channel_members)
+             AND NOT EXISTS(SELECT 1 FROM channel_bots)
+             AND NOT EXISTS(SELECT 1 FROM receipts)
+             AND NOT EXISTS(SELECT 1 FROM invites)
+             AND NOT EXISTS(SELECT 1 FROM pending)
+             AND NOT EXISTS(SELECT 1 FROM messages)",
+            [],
+            |r| r.get(0),
+        )?;
+        if !valid
+            || db.query_row("PRAGMA integrity_check(1)", [], |r| r.get::<_, String>(0))? != "ok"
+        {
+            return Err(Error::Invalid);
+        }
+        Ok(())
+    }
+}

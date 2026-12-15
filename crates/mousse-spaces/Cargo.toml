@@ -1,0 +1,24 @@
+[package]
+name = "mousse-spaces"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+spaces-store.workspace = true
+spaces-core.workspace = true
+getrandom.workspace = true
+hex.workspace = true
+zeroize.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+tokio-tungstenite.workspace = true
+futures-util.workspace = true
+
+[dev-dependencies]
+spaces-client = { path = "../spaces-client" }
+tempfile.workspace = true
+rcgen = { version = "0.14", default-features = false, features = ["ring"] }

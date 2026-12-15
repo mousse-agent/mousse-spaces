@@ -1,0 +1,565 @@
+# Mousse Spaces
+
+A local Rust service for Groups and channels. Each Group has its own SQLite file,
+owner, roster and permanent `general` channel. Use the local CLI for offline
+administration or start the [standalone listener](#standalone-loopback-server)
+for signed messages and explicit invitation approval.
+
+## Build and verify
+
+Use Rust 1.96, Cargo, a C compiler for bundled SQLite and the build tools
+for AWS-LC (including CMake on Windows). Check out
+[mousse-net](https://github.com/mousse-agent/mousse-net) beside this repository
+at `8230f2da447d8bef8a006c600f2223288b6ecf57`. Cargo resolves the sibling
+`mousse-net-core` by path, so check the revision separately. Both endpoints
+use the AWS-LC provider in Rustls for TLS 1.3.
+
+```sh
+git -C ../mousse-net rev-parse HEAD
+cargo test --locked --test group_isolation
+cargo test --locked --test enrollment
+cargo test --locked -p spaces-store --test limits
+cargo test --locked -p spaces-store --test managed_stage
+cargo test --locked -p spaces-store --lib managed::tests::interrupted_stage
+cargo test --locked --test message
+cargo test --locked --test standalone_roundtrip
+cargo test --locked --test pairing_matrix
+cargo test --workspace --locked
+cargo run --locked -p mousse-spaces -- --help
+```
+
+## Preview a Space link offline
+
+Pass an app URI or prefixed paste directly to the headless client. This
+example takes in-memory input and returns the intended action and destination
+for review. It makes no network requests and needs no keys or command-line
+arguments.
+
+```rust
+use spaces_client::{locator::{self, Action, Context, Destination}, preview_locator};
+
+fn review(input: &str) -> locator::Result<(Action, String)> {
+    let preview = preview_locator(input, Context::Remote)?;
+    let destination = match preview.destination {
+        Destination::Managed => "Managed Group".to_owned(),
+        Destination::Standalone(server) => {
+            format!("{}:{}", server.origin.host(), server.origin.port())
+        }
+    };
+    Ok((preview.action, destination))
+}
+```
+
+The preview contains unverified claims. Compare the full connection details
+independently before trusting a server. Link handling stops at preview.
+See the [proposed locator format](spec/locators.md) for the typed encoder,
+address checks, expiration rules and public vectors.
+
+The [creator code exchange proposal](spec/creator-pairing.md) is available
+for offline protocol review in the core crate's unit tests. The listener
+still requires a separately provisioned creator key.
+
+## Standalone loopback server
+
+For a pre-enrolled desktop profile, see the
+[stdio client bootstrap and protocol](crates/mousse-spaces-client/README.md).
+
+Use an existing, durable private data directory on encrypted local storage.
+Run the server under its own unprivileged account. Protect all private files
+with owner-only permissions or an equivalent Windows ACL. Stop the listener
+before opening this root with the local CLI.
+
+1. On the server, use `mousse-spaces keygen server.key` for a dedicated
+   signing identity. Record the printed public key.
+2. On the creator's client, generate a separate key with `keygen`. Give the
+   operator only its public hex value. This is the single authorized creator.
+   Keep this key separate from every Group device key.
+3. Supply a private CA-signed TLS leaf certificate in DER format with the
+   loopback IP in its subject alternative names and a matching unencrypted
+   PKCS#8 DER key. The leaf must chain directly to the supplied CA.
+
+```sh
+mousse-spaces serve ./data 127.0.0.1:8443 leaf.der tls.pk8 server.key "$CREATOR_PUBLIC_HEX"
+```
+
+The Rust `spaces-client` library is the headless client. Configure its
+`Endpoint` out of band with the exact loopback address, CA certificate DER,
+SHA-256 of the leaf's DER SubjectPublicKeyInfo and server signing public key.
+Derive the pin with `spaces_client::pin` on a trusted copy of the certificate.
+Verify these values independently before connecting. There is no discovery,
+password pairing, public listener, browser access or cleartext fallback.
+The client checks TLS 1.3, the IP and pin before upgrading `/spaces/v1` with
+`mousse.spaces.v1`. It checks a fresh signed challenge before authenticating.
+
+See [the runnable client flow](crates/mousse-spaces/tests/standalone_roundtrip.rs).
+Use random operation IDs in applications. `Endpoint::create` proves both the
+creator key and a distinct owner device. Use `open` for membership operations.
+An authorized inviter can issue a one-use invite for at most 24 hours.
+`join` proves a new device and returns a pending request. Compare all six
+bytes of `Pending::comparison` as 12 hex digits through a known channel
+before signing `Action::Decide`. Approval requires another `open` by the new
+member. Each socket serves one role and Group. Reconnect after errors.
+
+### Group permissions
+
+Active human members can call `Client::group_info()` to refresh the Group name,
+revision and settings. Members can add channels by default. Member invitations
+default to off. Only owners and admins can change these flags. Send both
+values together with `Action::Permissions { members_can_add_channels,
+members_can_invite }` at the revision you reviewed. On `stale_revision`,
+reload and confirm the change again. The local `allow-channels` command
+still changes only channel creation.
+
+Owners and admins can issue and withdraw invitations and are the only people
+who can list and decide join requests. When enabled, ordinary members can
+issue member invitations and withdraw their own. The server checks the
+issuing device, active membership and invitation authority through approval.
+Disabling member invitations permanently removes those invitations and
+their pending requests, including invitations issued before a promotion.
+Moderator invitations remain valid. Demotion retires the affected admin's
+invitations even when members can invite. An authorized retry can recover
+an old receipt, but it cannot restore an invitation or reapply a settings edit.
+
+The signed `group.permissions` payload uses keys 1 and 2 for channel creation
+and invitations, each a required unsigned 0 or 1. It uses the existing
+command revision and returns the committed revision. The empty `group.info`
+request returns keys 1–5 in order for name, revision, retention days
+(0 for no automatic cutoff), channel creation and invitations.
+
+### Checking or cancelling a join
+
+Call `Endpoint::pending_status(device, group, pending.id)` or
+`Endpoint::cancel_pending(device, group, pending.id)` with the applicant's
+device. Each call opens a new connection and signs a single-use challenge
+for that operation, Group and pending ID. Neither call opens a member session.
+
+- `Pending` means the request is still awaiting a decision.
+- `Closed` means cancelled or denied. Repeating cancellation returns the
+  same state while the invite remains live. That key cannot reapply on the
+  same invite, and an outstanding approval can no longer succeed.
+- `Approved` means approval committed first. Cancellation leaves membership
+  intact. Use a fresh `open` to enter the Group.
+
+Once an invite expires, is withdrawn or is consumed, its unapproved requests
+are removed. Unknown, removed and unrelated requests return `access_denied`.
+Approval status requires a matching active device and an approval recorded by
+this version. Older approvals have no pending ID binding. Use `open` for them.
+
+### Recovering an administrative command
+
+For a recoverable member operation, call `Client::prepare_command(op, action)`
+once. Save the returned `PreparedCommand` to a new private outbox file before
+calling `transmit_command(&saved).await?.acknowledge().await`. The convenience
+`command` method prepares a new request at the client's current revision.
+
+If the reply is lost, open a fresh session with the same device, Group and
+trusted server. Call `load_command(path)` and reuse that signed record. Within
+its 60-second lifetime, retransmission can complete a missing write or return
+its original receipt. `command_status(&saved)` only reads a matching receipt,
+even after expiry. Both paths check current authority. Reading an old receipt
+never lowers the client's revision. A missing or inaccessible receipt returns
+`access_denied`. Reconcile current state before deciding on any new operation.
+
+For both status and retry, reusing a channel operation ID with different
+arguments returns `id_conflict` only while the original channel is accessible
+and the submitted action is authorized. Losing access returns `access_denied`
+even if the new target is editable. The ID stays reserved. This check uses
+the result ID already stored in v1 and v2 receipts and needs no migration.
+
+Before Group access is established, storage failures return `access_denied`,
+including during a fresh `open`. An established session can receive `busy`
+or `storage_unavailable` without filesystem paths or database diagnostics.
+
+### Reading channels and the Group roster
+
+On an open member connection, `Client::group_directory()` joins the existing
+`group_info()` settings with the caller's member ID and role, visible channels,
+active people and registered bots. It discards partial pages and reloads once
+if the Group revision changes. Individual `channel_list`, `members`, `bots`
+and `channel_info` reads require the client's current revision. On
+`stale_revision`, discard old cursors and reload before editing. On
+`access_denied`, discard the affected view immediately.
+
+The following reads use canonical maps with keys numbered from 1 in the
+order shown. Omitted fields keep their positions. Flags use unsigned 0 or 1.
+
+| Request | Reply |
+| --- | --- |
+| `channel.list(after?, limit)` | `([summary], next?, revision)` |
+| `channel.info(channelId)` | `(summary, memberIds, botIds, revision, canManage, adminsOnly, muted)` |
+| `group.roster(after?, limit, kind)` | `([row], next?, revision)` |
+
+The standalone roster extension takes text `members` for rows
+`(memberId, name, role)` or `bots` for `(botId, name, ownerMemberId, online)`.
+Both order by ID bytes. Channels order by `general` first, then name with
+ASCII case folding. Start with no cursor. Pass the last returned ID in
+`next` as the exclusive `after` for that same list, Group and revision.
+Only pages with more visible rows include `next`. Limits are 1–24 so even
+maximum-length names fit a 16 KiB control reply.
+
+A summary is `(channelId, name, isGeneral, head)`. The head is the latest
+channel sequence, zero when empty. It advances independently of the Group
+revision. Unread counts require the application's read positions. Channel
+info returns sorted active IDs and the caller's management right. Everyone
+in the Group belongs to `general`, which nobody can manage. A hidden or
+foreign channel ID as target or cursor returns `access_denied`. If the Group
+changes between pages, the last channel cursor issued on that same connection
+returns `stale_revision` once, provided the device is still a member. Discard
+partial results and restart the list on that connection. Bot sessions
+can read visible summaries locally only. Standalone has no connected bot
+runners, posting restrictions or mutes, so `online`, `adminsOnly` and
+`muted` are false.
+
+### Creating and editing channels
+
+Use `Action::CreateChannel(selection)` or
+`Action::UpdateChannel(channel_id, selection)` with a
+`spaces_core::Selection { name, members, bots }`. Pass the Group revision
+you reviewed to `Client::prepare_command_at(op, revision, action)`. Both
+commands return `Some(channel_id)` on acknowledgement and advance the Group
+revision once. On a stale revision, review current access before preparing
+a new edit. For a lost reply, recover the original signed command as above.
+
+Each save replaces the name, People and Bots together. Include yourself
+in People. Only a retained creator or an included Group owner or admin
+can edit the channel. Removing the creator permanently clears that creator
+role. An empty Bots list removes all bot access.
+Selecting a bot gives its runner access to channel text without adding its
+owner to People. New participants can read retained history. Removing
+someone from a channel leaves Group membership and `general` unchanged.
+Use the IDs and revision from the reviewed directory and channel info.
+
+The signed `channel.create` map uses keys 1–3 for name, member IDs and bot
+IDs. `channel.update` puts the channel ID first and uses keys 2–4 for those
+same fields. Both arrays are required, with at most 256 distinct active
+Group IDs of the correct kind per array. The client sorts each by byte
+value. The server rejects unsorted or duplicate IDs. Both replies carry
+revision and channel ID at keys 1 and 2.
+
+`Action::Private(name)` retains its original bytes and receipts. A create
+with just the caller and no bots decodes as `Private`. Existing Rust callers
+that match `Action` exhaustively must handle both new variants. Older servers
+support creation for the caller alone. Never silently narrow a rejected
+selection for compatibility.
+
+The server checks channel authority before validating the name.
+An invalid label returns `invalid_name`. Reserved names and collisions
+with visible or hidden channels all return
+`name_unavailable` without identifying the channel. Inaccessible resources
+return `access_denied`.
+
+### Sending messages
+
+Save each `Draft` to a new file in a private profile outbox before calling
+`transmit`. After an uncertain result, open a fresh session, load the same
+file and retry. Remove the file only after matching the acknowledgement.
+The application owns outbox ordering and cleanup. History returns up to 12
+newest signed messages, newest first. Pass the oldest returned sequence as
+the exclusive boundary for the next page. Only plain text up to 16 KiB is
+supported. No edits, replies, mentions, subscriptions, search or retention.
+
+This listener serializes store operations and reply release across Groups.
+It allows 16 sockets, 256 incoming messages per socket, one outstanding
+request per socket, a 60-second idle timeout and a 5-second write timeout.
+It caps creation at 64 catalog entries. Standalone Groups without an
+installed policy allow 4,096 messages. A host policy replaces this count
+with its logical byte budget. Each Group allows 1,024 live invites and
+4,096 open applications. Denial or cancellation frees
+an open slot and blocks that key on the same invite. Open applications and
+retained closures together have a hard limit of 8,192 rows per Group. At that limit
+withdraw an invite or wait for expiry before accepting more applications.
+
+Approval, withdrawal and loss of issuer authority retire the invite and
+all its applications together. Issuing an invite or submitting, listing,
+checking, cancelling or deciding applications removes expired invites using
+the server clock. Once observed, expiry survives a clock rollback. Keep
+the server clock accurate. Command
+receipts are retained separately for retries, even after retirement. Replaying
+an issuance returns the original ID without reopening the invite.
+
+### Invitation retirement across versions
+
+A database trigger closes every invitation issued by a person whose role
+changes from admin to member. The writer's usual cleanup removes those
+invitations and pending requests in the same transaction. Reassigning the
+same role leaves them intact. Promotion and restart cannot reopen them.
+
+- New v2 Groups install the trigger at creation.
+- Plain v2 Groups retain their channel setting and default to member
+  invitations off. The first committed permissions edit adds the Group and
+  invitation flags, updates the live invitation view and installs the trigger
+  in one transaction. Existing invitations retain
+  moderator authority.
+- For v2 Groups that already have the flags, this build installs the trigger
+  on the first new committed permissions edit, invitation issue or admin role
+  assignment. Opening, reading, replaying a receipt or rolling back a write
+  leaves the schema unchanged. Version 1 stays local-only without migration.
+
+Before using an older writer on an extended Group, save the current flags
+with a fresh permissions operation on this build and confirm it committed.
+This advances the revision. Older writers must preserve and run SQLite
+triggers and prune closed invitations on demotion. Installation cannot
+reconstruct earlier demotions or recover lost requests. If an older writer
+may have missed a demotion, withdraw suspect invitations before approving
+requests.
+
+Storage encryption is unverified.
+The server can read message content. This is a same-machine development
+service and should never be exposed through a proxy.
+
+## Try a Group locally
+
+Provision the data root as an operator-only directory on encrypted local storage
+before opening it. The service requires an existing root and assumes its own
+directory entry is already durable. The CLI cannot verify
+volume encryption. Key files contain raw P-256 secrets. Keep them outside the
+database root, restrict access using filesystem permissions and never share them.
+Anyone with direct filesystem access can read or alter the databases. This CLI
+assumes the operator controls the directory tree and all local input.
+
+From the checkout, run this Bash example with a fresh private directory.
+`keygen` writes a new file and prints only the public key. Use a separate key
+for each device or bot. Verify public keys independently before approving them.
+
+```bash
+set -eu
+umask 077
+work=$(mktemp -d)
+mkdir "$work/data"
+spaces() { cargo run -q --locked -p mousse-spaces -- "$@"; }
+owner() { spaces "$work/data" "$work/owner.key" "$@"; }
+
+spaces keygen "$work/owner.key"
+jo=$(spaces keygen "$work/jo.key")
+notes=$(spaces keygen "$work/notes.key")
+
+create_op=$(spaces op)
+read -r group me general rev <<< "$(owner create "$create_op" Atlas Mina)"
+read -r member rev <<< "$(owner "$group" apply "$(spaces op)" "$rev" member Jo "$jo")"
+read -r bot rev <<< "$(owner "$group" apply "$(spaces op)" "$rev" bot Notes "$notes")"
+read -r channel rev <<< "$(owner "$group" apply "$(spaces op)" "$rev" channel Design "$me,$member" "$bot")"
+owner "$group" info "$channel"
+
+# Rename the channel and remove Jo and Notes in one commit.
+read -r channel rev <<< "$(owner "$group" apply "$(spaces op)" "$rev" update "$channel" Review "$me" -)"
+spaces "$work/data" "$work/jo.key" "$group" show
+spaces "$work/data" "$work/notes.key" "$group" show
+owner "$group" show
+printf 'Keep the private directory safe: %s\n' "$work"
+```
+
+Jo and Notes should see only `general`. Mina should also see Review. The owner
+can approve people and admins. A person registers bots against their own device.
+Bot access is independent of the owner's channel grants. Bots get visible channel
+summaries only. Disabling a bot, revoking its runner or removing its owner cuts
+off its access. This version supports one device per person.
+
+For a lost device, the Group owner can use the member ID from `show` to
+look up the active device ID and current revision without the lost key.
+Only the owner can run this lookup. Revocation also disables the device's bots.
+
+```bash
+read -r device rev <<< "$(owner "$group" device "$member")"
+revoke_op=$(spaces op)
+owner "$group" apply "$revoke_op" "$rev" revoke "$device"
+```
+
+## Storage and command contract
+
+- `spaces-core` validates names and selections and hashes canonical operation
+  intents. Channel names are trimmed and normalized to NFC. Names allow
+  1–120 Unicode scalar values and no controls. Channel names are unique
+  within a Group under ASCII case folding.
+- `spaces-store` locks the root, stages creation in `catalog.sqlite` and checks
+  the identity and format of `spaces/<group-id>/space.sqlite` before use. Keep
+  the root, catalog and SQLite sidecars together. Use a local filesystem with
+  locking and WAL support. A second operator process may receive `busy`.
+- `Service::session` takes a Group ID and a local software key. Every read or
+  write resolves the public key again against active device or bot bindings.
+  The CLI accepts no caller-supplied acting member ID. Only trusted local
+  operators should call this API. Never forward remote arguments or private
+  keys to the CLI.
+- `create` prints Group, member and general IDs followed by revision 1.
+  `apply` prints the affected ID and committed revision. IDs are 16 random
+  bytes in lowercase hex. Generate a fresh operation ID with `op` per mutation.
+  Save it before submitting. On an uncertain result, repeat the same operation,
+  key, revision and arguments. Changed intent returns `id_conflict` subject
+  to the receipt access checks above.
+- `show` and `info` return the current revision. After `stale_revision`, reload
+  and review the selection before submitting a fresh operation. Channel edits
+  replace the complete name, member list and bot list atomically. Include
+  yourself. Use `-` for no bots. Each Group supports up to 256 active members,
+  256 active bots and 256 channels including `general`.
+- Only an included creator or included owner/admin may change a private
+  channel. A forced removal can leave it without a manager. The owner can
+  promote an existing participant through `Command::SetAdmin` in the store API.
+  Inaccessible and unknown channels both return `access_denied`.
+
+### Managed staging for an embedding host
+
+Use a dedicated, initially empty directory on encrypted local storage. Supply
+an absolute path without parent traversal. Provision the directory durably
+with mode 0700 on Unix or an equivalent private ACL on Windows. The host
+verifies ownership, encryption, trusted ancestors and exclusive access.
+Keep the root lock, `managed.v1` marker, catalog, Space files and SQLite
+sidecars together. Standalone and managed roots have incompatible formats.
+
+The host must authenticate the assignment and verify its freshness before
+calling this synchronous Rust API. Use one store per volume and serialize
+calls on a blocking worker. Only the host chooses the root.
+
+```rust
+use spaces_store::{GroupLimits, ManagedStore, StageRequest};
+
+let mut store = ManagedStore::open(root)?;
+let receipt = store.stage(StageRequest {
+    space_id, epoch, job_id,
+    limits: GroupLimits { version, max_people, max_bytes, read_only },
+})?;
+```
+
+Space and job IDs are externally assigned 16-byte arrays. Epoch and policy
+version are positive `u64` values. All counters fit signed 64-bit SQLite
+integers. Zero capacity and read-only policies can stage an empty file.
+The first reservation binds the Space, epoch, volume-unique job and all
+policy fields. A lower epoch returns `stale_revision`. Changed intent,
+including a higher epoch, returns `id_conflict`. Staging cannot reassign
+an existing Space.
+
+On success, report state `staged` with head zero. `StageReceipt` contains
+`space_id`, `epoch`, `job_id` and an opaque 16-byte `handle`. The file initially
+has no owner or channel. The host authenticates the device and constructs a
+short-lived `ManagedGrant` from the receipt, policy, device public key and
+monotonic deadline. Call `store.initialize(grant, op, name, display)` only
+for the verified creator. This commits the owner and `general` together.
+Retry the same operation to obtain the same IDs. After the host confirms
+activation it can use `store.authorized(grant)` for enrolled devices. Each
+transaction checks the grant deadline and current device permissions.
+
+After interruption, repeat the exact request. The store resumes the reserved
+slot, checks the file binding, policy and stage or creation receipt, and repeats pending
+publication barriers before recording completion. The [filesystem durability
+limits](#publication-and-recovery) below apply. A completed retry verifies
+the file before returning the original receipt. A missing or mismatched
+completed file requires reconciliation. Never mint a replacement job,
+discard the catalog or treat a receipt as permission to serve.
+
+### Optional per-Group admission limits
+
+An embedding host can install a `spaces_store::GroupLimits` policy. The
+host authenticates the owner and verifies device possession before creation.
+Resolve limits for the Group as a whole through a trusted host source.
+Never accept policy or a claimed identity from a client.
+
+```rust
+let initial = GroupLimits { version, max_people, max_bytes, read_only: false };
+let group = service.create_with_limits(owner_public_key, op, name, display, initial)?;
+let usage = service.usage(group.group)?;
+service.set_limits(group.group, next_policy)?;
+let installed = service.limits(group.group)?;
+```
+
+Retry creation with the same original arguments, including policy. Recovery
+checks the active owner device and returns the original receipt without
+reinstalling old limits. To opt an existing v2 Group in, call `set_limits`
+before exposing it for writes. The first installation permanently upgrades
+only that file to v3. Earlier v1/v2 engines refuse it. Preserve the format
+marker, policy and receipts together on restore. Reconcile with the current
+host policy before resuming writes. Opening a file does not install limits.
+Ordinary creation stays v2. Legacy v1 stays local-only and cannot opt in.
+
+For early v3 files, the next successful policy refresh (even with identical
+limits) or admitted growth builds the missing message size index in the same
+transaction. Reads and receipt replays leave the schema unchanged. The index
+does not change the logical byte count.
+
+Send a complete new policy to the owning `Service` on each refresh. Versions
+start at 1 and increase independently of the Group revision. Identical
+updates succeed, older versions return `stale_revision`, and a different
+policy at the same version returns `id_conflict`. Numeric values must fit
+nonnegative signed 64-bit integers. Zero capacity is enforced. The last
+installed policy persists until replaced. The host owns freshness and must
+fence writes if current authority cannot be established. A v3 file missing
+its policy cannot admit writes. There is no policy-setting wire command.
+
+Limits and content writes serialize through immediate SQLite transactions.
+Current authorization and receipt checks precede admission. A new write
+must fit both inclusive limits, including its receipt and related rows,
+or the transaction rolls back with `limit`. Pending joins consume bytes,
+and approval consumes a seat. The separate invitation, application and roster caps still apply.
+Downgrading below current usage or setting `read_only` freezes ordinary writes
+without evicting people or deleting history. Reads, authorized retries,
+revocations, removals, strict permission reductions, invite withdrawals,
+denials, cancellations and expiry cleanup remain available. Required cleanup
+receipts still count and may increase usage above the limit.
+
+#### Logical accounting v1
+
+`Service::usage` returns the accounting version, active people and logical
+bytes for one snapshot. Each active member row counts once, including the
+owner, even if all its devices are revoked. Devices and bots consume no seats.
+The [accounting query](crates/spaces-store/src/usage_v1.sql) recomputes
+usage from retained rows. Sum these charges per row, adding string lengths
+in stored UTF-8 bytes. Inactive rows count until physically removed.
+
+| Row | Logical bytes |
+| --- | --- |
+| Group | 26 + name |
+| Member | 18 + display name |
+| Device | 98 |
+| Bot | 114 + name |
+| Channel | 33 + name |
+| Channel member or bot grant | 32 |
+| Command receipt | 137 |
+| Invitation | 42 |
+| Pending or denied request | 98 + stored display name |
+| Approval binding | 81 |
+| Message including its receipt | 169 + exact canonical signed envelope length |
+
+Fixed fields use 16-byte IDs, 65-byte public keys, 32-byte digests, 8-byte
+integers and single-byte flags or roles. Reserve the creator slot even
+when empty and permission flags even on older v2 files. The initial cost
+is 319 bytes plus Group and owner names. Catalog, policy, schema, indexes,
+page overhead, journals and backups are outside this measure. Budget disk
+space separately. Recalculation scans retained metadata on limited writes.
+
+### Publication and recovery
+
+Creation reserves the Group ID in the catalog before initializing its database.
+The service uses SQLite WAL with `synchronous=FULL`. It checkpoints the reservation,
+syncs the root containing the catalog and `spaces/`, then checkpoints, closes
+and flushes the Group file. It syncs the Group directory and its entry in
+`spaces/` before marking the Group ready. An unpublished Group cannot open a
+session. After an interruption, repeat `create` with the same key, operation ID
+and names. The service reuses the reservation and any committed bootstrap
+receipt and repeats pending syncs.
+
+- On Unix, directory syncs must succeed within the data root, including the
+  root itself. Its ancestors need only allow traversal. When provisioning a
+  new root, make each new entry durable by syncing its parent directory
+  before using the service.
+- On Windows, file flushes are required. Directory flushes are best effort.
+  Windows can deny directory write handles or reject directory flushes. Creation
+  continues in those cases. There is no guarantee that newly created names
+  survive sudden power loss on Windows.
+- Recovery assumes the filesystem and hardware honor completed flushes and
+  the files remain together. Keep backups. A missing database for a ready
+  Group is an error and will never be initialized as a new Group.
+
+### Opening interrupted databases
+
+Keep the service root private and exclude other writers, including external
+SQLite tools, while the service holds its lock. Clean files are checked in
+place through a read-only immutable connection. If SQLite sidecars exist, the
+service checks the file types and link counts first, then copies the database
+and rollback journal or WAL into a private `.recovery-*` directory beside the
+database. SQLite rebuilds the shared-memory index there. Leave enough free
+space for this copy and recovery. Mixed rollback and WAL files, orphan
+sidecars and multi-database super-journals are unsupported.
+
+Only after checking the recovered catalog format or Group identity and any
+required creation receipt does the service open the original for recovery.
+The service removes staging files on success and error. An abrupt process
+exit can leave private copies behind. Inspect and remove leftover
+`.recovery-*` directories with the service stopped. Never remove the original
+database's SQLite sidecars as part of that cleanup.
