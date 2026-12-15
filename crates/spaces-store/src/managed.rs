@@ -1,5 +1,7 @@
 //! Host-only staging. This type cannot open sessions or issue grants.
 mod catalog;
+#[cfg(test)]
+mod tests;
 
 use crate::{files, install_schema, limits, recovery, Error, GroupLimits, Id, Result};
 use rusqlite::{params, Connection, TransactionBehavior};
