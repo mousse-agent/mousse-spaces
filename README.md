@@ -18,6 +18,7 @@ use the AWS-LC provider in Rustls for TLS 1.3.
 git -C ../mousse-net rev-parse HEAD
 cargo test --locked --test group_isolation
 cargo test --locked --test enrollment
+cargo test --locked -p spaces-store --test limits
 cargo test --locked --test message
 cargo test --locked --test standalone_roundtrip
 cargo test --locked --test pairing_matrix
@@ -389,6 +390,80 @@ owner "$group" apply "$revoke_op" "$rev" revoke "$device"
   channel. A forced removal can leave it without a manager. The owner can
   promote an existing participant through `Command::SetAdmin` in the store API.
   Inaccessible and unknown channels both return `access_denied`.
+
+### Optional per-Group admission limits
+
+An embedding host can install a `spaces_store::GroupLimits` policy. The
+host authenticates the owner and verifies device possession before creation.
+Resolve limits for the Group as a whole through a trusted host source.
+Never accept policy or a claimed identity from a client.
+
+```rust
+let initial = GroupLimits { version, max_people, max_bytes, read_only: false };
+let group = service.create_with_limits(owner_public_key, op, name, display, initial)?;
+let usage = service.usage(group.group)?;
+service.set_limits(group.group, next_policy)?;
+let installed = service.limits(group.group)?;
+```
+
+Retry creation with the same original arguments, including policy. Recovery
+checks the active owner device and returns the original receipt without
+reinstalling old limits. To opt an existing v2 Group in, call `set_limits`
+before exposing it for writes. The first installation permanently upgrades
+only that file to v3. Earlier v1/v2 engines refuse it. Preserve the format
+marker, policy and receipts together on restore. Reconcile with the current
+host policy before resuming writes. Opening a file does not install limits.
+Ordinary creation stays v2. Legacy v1 stays local-only and cannot opt in.
+
+Send a complete new policy to the owning `Service` on each refresh. Versions
+start at 1 and increase independently of the Group revision. Identical
+updates succeed, older versions return `stale_revision`, and a different
+policy at the same version returns `id_conflict`. Numeric values must fit
+nonnegative signed 64-bit integers. Zero capacity is enforced. The last
+installed policy persists until replaced. The host owns freshness and must
+fence writes if current authority cannot be established. A v3 file missing
+its policy cannot admit writes. There is no policy-setting wire command.
+
+Limits and content writes serialize through immediate SQLite transactions.
+Current authorization and receipt checks precede admission. A new write
+must fit both inclusive limits, including its receipt and related rows,
+or the transaction rolls back with `limit`. Pending joins consume bytes,
+and approval consumes a seat. The engine's existing safety caps still apply.
+Downgrading below current usage or setting `read_only` freezes ordinary writes
+without evicting people or deleting history. Reads, authorized retries,
+revocations, removals, strict permission reductions, invite withdrawals,
+denials, cancellations and expiry cleanup remain available. Required cleanup
+receipts still count and may increase usage above the limit.
+
+#### Logical accounting v1
+
+`Service::usage` returns the accounting version, active people and logical
+bytes for one snapshot. Each active member row counts once, including the
+owner, even if all its devices are revoked. Devices and bots consume no seats.
+The [accounting query](crates/spaces-store/src/usage_v1.sql) recomputes
+usage from retained rows. Sum these charges per row, adding string lengths
+in stored UTF-8 bytes. Inactive rows count until physically removed.
+
+| Row | Logical bytes |
+| --- | --- |
+| Group | 26 + name |
+| Member | 18 + display name |
+| Device | 98 |
+| Bot | 114 + name |
+| Channel | 33 + name |
+| Channel member or bot grant | 32 |
+| Command receipt | 137 |
+| Invitation | 42 |
+| Pending or denied request | 98 + stored display name |
+| Approval binding | 81 |
+| Message including its receipt | 169 + exact canonical signed envelope length |
+
+Fixed fields use 16-byte IDs, 65-byte public keys, 32-byte digests, 8-byte
+integers and single-byte flags or roles. Reserve the creator slot even
+when empty and permission flags even on older v2 files. The initial cost
+is 319 bytes plus Group and owner names. Catalog, policy, schema, indexes,
+page overhead, journals and backups are outside this measure. Budget disk
+space separately. Recalculation scans retained metadata on limited writes.
 
 ### Publication and recovery
 
