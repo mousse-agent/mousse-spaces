@@ -1,0 +1,553 @@
+//! The only signing entry points accept typed Space records.
+use crate::{label, Id, PublicKey};
+pub use mousse_net_core::cbor::{Fields, Value};
+use mousse_net_core::{
+    cbor::{encode, FieldError},
+    identity::SoftwareKey,
+    relay_hosted::records::SignedEnvelope,
+};
+use sha2::{Digest, Sha256};
+use Value::*;
+
+pub const PROTOCOL: &str = "mousse.spaces.v1";
+pub const PATH: &str = "/spaces/v1";
+pub const FRAME: usize = 256 * 1024;
+pub const CONTROL: usize = 16 * 1024;
+pub const MESSAGE: usize = 16 * 1024;
+pub const MAX: u64 = i64::MAX as u64;
+pub type Hash = [u8; 32];
+#[derive(Debug, thiserror::Error)]
+#[error("invalid_record")]
+pub struct Invalid;
+impl From<FieldError> for Invalid {
+    fn from(_: FieldError) -> Self {
+        Self
+    }
+}
+pub type Result<T> = std::result::Result<T, Invalid>;
+pub fn ensure(ok: bool) -> Result<()> {
+    if ok {
+        Ok(())
+    } else {
+        Err(Invalid)
+    }
+}
+pub fn bytes(b: &[u8]) -> Value {
+    Bytes(b.to_vec())
+}
+pub fn text(s: &str) -> Value {
+    Text(s.into())
+}
+pub fn key(k: PublicKey) -> Value {
+    bytes(k.as_bytes())
+}
+pub fn public(f: &mut Fields, n: u64) -> Result<PublicKey> {
+    PublicKey::from_sec1(&f.bytes(n)?).map_err(|_| Invalid)
+}
+pub fn pack(mut items: Vec<(u64, Value)>) -> Vec<u8> {
+    items.sort_unstable_by_key(|p| p.0);
+    encode(&Map(items))
+}
+pub fn optional_id(f: &mut Fields, n: u64) -> Result<Option<Id>> {
+    match f.optional(n) {
+        None => Ok(None),
+        Some(Bytes(b)) => Ok(Some(b.try_into().map_err(|_| Invalid)?)),
+        _ => Err(Invalid),
+    }
+}
+pub fn count(f: &mut Fields, n: u64) -> Result<u64> {
+    let v = f.uint(n)?;
+    ensure(v <= MAX)?;
+    Ok(v)
+}
+fn name(f: &mut Fields, n: u64) -> Result<String> {
+    let s = f.text(n)?;
+    ensure(label(&s).map_err(|_| Invalid)? == s)?;
+    Ok(s)
+}
+fn sign(record: Vec<u8>, k: &SoftwareKey) -> Vec<u8> {
+    SignedEnvelope::sign(record, k).encode()
+}
+fn checked(raw: &[u8], k: PublicKey) -> Result<Vec<u8>> {
+    let env = SignedEnvelope::decode(raw).map_err(|_| Invalid)?;
+    env.verify(&k).map_err(|_| Invalid)?;
+    Ok(env.record)
+}
+pub struct Frame {
+    pub kind: String,
+    pub id: Id,
+    pub group: Option<Id>,
+    pub body: Vec<u8>,
+}
+impl Frame {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut m = vec![
+            (1, Uint(1)),
+            (2, text(&self.kind)),
+            (3, bytes(&self.id)),
+            (5, bytes(&self.body)),
+        ];
+        if let Some(g) = self.group {
+            m.push((4, bytes(&g)))
+        }
+        pack(m)
+    }
+    pub fn decode(raw: &[u8]) -> Result<Self> {
+        ensure(raw.len() <= FRAME)?;
+        let mut f = Fields::decode(raw)?;
+        ensure(f.uint(1)? == 1)?;
+        let kind = f.text(2)?;
+        ensure(
+            kind.len() <= 32
+                && (raw.len() <= CONTROL
+                    || kind == "ok"
+                    || (kind == "send" && raw.len() <= MESSAGE + 1024)),
+        )?;
+        let frame = Self {
+            kind,
+            id: f.fixed(3)?,
+            group: optional_id(&mut f, 4)?,
+            body: f.bytes(5)?,
+        };
+        f.finish()?;
+        Ok(frame)
+    }
+}
+
+pub struct Challenge {
+    pub client: Hash,
+    pub nonce: Hash,
+    pub expires: u64,
+}
+impl Challenge {
+    pub fn signed(&self, server: &SoftwareKey) -> Vec<u8> {
+        sign(
+            pack(vec![
+                (1, text("mousse-spaces-hello-v1")),
+                (2, Uint(1)),
+                (3, bytes(&self.client)),
+                (4, bytes(&self.nonce)),
+                (5, Uint(self.expires)),
+                (6, key(server.public_key())),
+            ]),
+            server,
+        )
+    }
+    pub fn verify(raw: &[u8], server: PublicKey, client: Hash, now: u64) -> Result<Self> {
+        let mut f = Fields::decode(&checked(raw, server)?)?;
+        ensure(
+            f.text(1)? == "mousse-spaces-hello-v1"
+                && f.uint(2)? == 1
+                && f.fixed::<32>(3)? == client,
+        )?;
+        let out = Self {
+            client,
+            nonce: f.fixed(4)?,
+            expires: count(&mut f, 5)?,
+        };
+        ensure(
+            public(&mut f, 6)? == server
+                && now < out.expires
+                && out.expires <= now.saturating_add(60000),
+        )?;
+        f.finish()?;
+        Ok(out)
+    }
+}
+#[derive(Clone)]
+pub enum Login {
+    Creator,
+    Open,
+    Join { invite: Id, display: String },
+}
+impl Login {
+    fn purpose(&self) -> &'static str {
+        match self {
+            Self::Creator => "creator",
+            Self::Open => "open",
+            Self::Join { .. } => "join",
+        }
+    }
+    fn record(&self, c: &Challenge, g: Option<Id>, id: Id, k: PublicKey) -> Vec<u8> {
+        let mut m = vec![
+            (1, text("mousse-spaces-auth-v1")),
+            (2, Uint(1)),
+            (3, text(self.purpose())),
+            (4, bytes(&c.nonce)),
+            (5, bytes(&c.client)),
+            (7, key(k)),
+            (8, bytes(&id)),
+        ];
+        if let Some(g) = g {
+            m.push((6, bytes(&g)))
+        }
+        if let Self::Join { invite, display } = self {
+            m.extend([(10, bytes(invite)), (11, text(display))])
+        }
+        pack(m)
+    }
+    pub fn body(&self, c: &Challenge, g: Option<Id>, id: Id, k: &SoftwareKey) -> Vec<u8> {
+        let proof = sign(self.record(c, g, id, k.public_key()), k);
+        let mut m = vec![
+            (1, text(self.purpose())),
+            (2, key(k.public_key())),
+            (3, Bytes(proof)),
+        ];
+        if let Self::Join { invite, display } = self {
+            m.extend([(6, bytes(invite)), (7, text(display))])
+        }
+        pack(m)
+    }
+}
+pub struct Proof {
+    login: Login,
+    actor: PublicKey,
+    group: Option<Id>,
+}
+impl Proof {
+    pub fn verify(frame: &Frame, c: Challenge, now: u64) -> Result<Self> {
+        ensure(frame.kind == "auth" && now < c.expires)?;
+        let mut f = Fields::decode(&frame.body)?;
+        let login = match (f.text(1)?.as_str(), frame.group) {
+            ("creator", None) => Login::Creator,
+            ("open", Some(_)) => Login::Open,
+            ("join", Some(_)) => Login::Join {
+                invite: f.fixed(6)?,
+                display: name(&mut f, 7)?,
+            },
+            _ => return Err(Invalid),
+        };
+        let actor = public(&mut f, 2)?;
+        ensure(checked(&f.bytes(3)?, actor)? == login.record(&c, frame.group, frame.id, actor))?;
+        f.finish()?;
+        Ok(Self {
+            login,
+            actor,
+            group: frame.group,
+        })
+    }
+    pub fn login(&self) -> &Login {
+        &self.login
+    }
+    pub fn group(&self) -> Option<Id> {
+        self.group
+    }
+    pub fn actor(&self) -> PublicKey {
+        self.actor
+    }
+}
+#[derive(Clone)]
+pub struct Pending {
+    pub id: Id,
+    pub applicant: PublicKey,
+    pub display: String,
+    pub expires: u64,
+}
+impl Pending {
+    pub fn comparison(&self, group: Id) -> [u8; 6] {
+        let hash = Sha256::digest(pack(vec![
+            (1, text("join")),
+            (2, bytes(&group)),
+            (3, bytes(&self.id)),
+            (4, key(self.applicant)),
+        ]));
+        let mut out = [0; 6];
+        out.copy_from_slice(&hash[..6]);
+        out
+    }
+}
+
+pub struct Owner {
+    pub name: String,
+    pub display: String,
+    pub device: PublicKey,
+    proof: Vec<u8>,
+}
+impl Owner {
+    fn record(&self, op: Id) -> Vec<u8> {
+        pack(vec![
+            (1, text("mousse-spaces-owner-v1")),
+            (2, bytes(&op)),
+            (3, key(self.device)),
+            (4, text(&self.name)),
+            (5, text(&self.display)),
+        ])
+    }
+    pub fn new(op: Id, name: String, display: String, device: &SoftwareKey) -> Self {
+        let mut owner = Self {
+            name,
+            display,
+            device: device.public_key(),
+            proof: Vec::new(),
+        };
+        owner.proof = sign(owner.record(op), device);
+        owner
+    }
+    pub fn intent(&self, op: Id) -> Hash {
+        Sha256::digest(self.record(op)).into()
+    }
+}
+pub enum Action {
+    Create(Owner),
+    Invite(u64),
+    Withdraw(Id),
+    Decide { pending: Pending, approve: bool },
+    Private(String),
+    Revoke { member: Id, device: Id },
+}
+impl Action {
+    fn parts(&self, actor: Id) -> (&'static str, Vec<u8>) {
+        match self {
+            Self::Create(o) => (
+                "create",
+                pack(vec![
+                    (1, text(&o.name)),
+                    (2, text(&o.display)),
+                    (3, key(o.device)),
+                    (4, bytes(&o.proof)),
+                ]),
+            ),
+            Self::Invite(t) => ("invite.issue", pack(vec![(1, text("join")), (2, Uint(*t))])),
+            Self::Withdraw(id) => ("invite.revoke", pack(vec![(1, bytes(id))])),
+            Self::Decide {
+                pending: p,
+                approve,
+            } => (
+                "pending.decide",
+                pack(vec![
+                    (1, bytes(&p.id)),
+                    (2, text("join")),
+                    (4, key(p.applicant)),
+                    (5, Uint(u64::from(*approve))),
+                    (6, Uint(p.expires)),
+                ]),
+            ),
+            Self::Private(n) => (
+                "channel.create",
+                pack(vec![
+                    (1, text(n)),
+                    (2, Array(vec![bytes(&actor)])),
+                    (3, Array(vec![])),
+                ]),
+            ),
+            Self::Revoke { member, device } => (
+                "device.revoke",
+                pack(vec![(1, bytes(member)), (2, bytes(device))]),
+            ),
+        }
+    }
+    fn parse(
+        verb: &str,
+        payload: &[u8],
+        op: Id,
+        actor: PublicKey,
+        member: Option<Id>,
+    ) -> Result<Self> {
+        let mut p = Fields::decode(payload)?;
+        let action = match verb {
+            "create" if member.is_none() => {
+                let o = Owner {
+                    name: name(&mut p, 1)?,
+                    display: name(&mut p, 2)?,
+                    device: public(&mut p, 3)?,
+                    proof: p.bytes(4)?,
+                };
+                ensure(o.device != actor && checked(&o.proof, o.device)? == o.record(op))?;
+                Self::Create(o)
+            }
+            _ if member.is_none() => return Err(Invalid),
+            "invite.issue" => {
+                ensure(p.text(1)? == "join")?;
+                Self::Invite(count(&mut p, 2)?)
+            }
+            "invite.revoke" => Self::Withdraw(p.fixed(1)?),
+            "pending.decide" => {
+                ensure(p.text(2)? == "join")?;
+                let pending = Pending {
+                    id: p.fixed(1)?,
+                    applicant: public(&mut p, 4)?,
+                    display: String::new(),
+                    expires: count(&mut p, 6)?,
+                };
+                let flag = p.uint(5)?;
+                ensure(flag <= 1)?;
+                Self::Decide {
+                    pending,
+                    approve: flag == 1,
+                }
+            }
+            "channel.create" => {
+                ensure(p.array(2)? == [bytes(&member.ok_or(Invalid)?)] && p.array(3)?.is_empty())?;
+                Self::Private(name(&mut p, 1)?)
+            }
+            "device.revoke" => Self::Revoke {
+                member: p.fixed(1)?,
+                device: p.fixed(2)?,
+            },
+            _ => return Err(Invalid),
+        };
+        p.finish()?;
+        Ok(action)
+    }
+}
+pub struct Mutation {
+    pub op: Id,
+    pub revision: Option<u64>,
+    pub action: Action,
+}
+impl Mutation {
+    pub fn signed(
+        &self,
+        k: &SoftwareKey,
+        g: Option<Id>,
+        member: Option<Id>,
+        expires: u64,
+    ) -> Vec<u8> {
+        let (verb, payload) = self.action.parts(member.unwrap_or_default());
+        let mut m = vec![
+            (1, text("mousse-spaces-command-v1")),
+            (2, Uint(1)),
+            (4, bytes(&self.op)),
+            (5, key(k.public_key())),
+            (6, text(verb)),
+            (7, Bytes(payload)),
+            (9, Uint(expires)),
+        ];
+        if let Some(g) = g {
+            m.push((3, bytes(&g)))
+        }
+        if let Some(r) = self.revision {
+            m.push((8, Uint(r)))
+        }
+        sign(pack(m), k)
+    }
+    pub fn verify(
+        raw: &[u8],
+        actor: PublicKey,
+        g: Option<Id>,
+        member: Option<Id>,
+        now: u64,
+    ) -> Result<Self> {
+        let mut f = Fields::decode(&checked(raw, actor)?)?;
+        ensure(
+            f.text(1)? == "mousse-spaces-command-v1"
+                && f.uint(2)? == 1
+                && optional_id(&mut f, 3)? == g
+                && public(&mut f, 5)? == actor
+                && g.is_some() == member.is_some(),
+        )?;
+        let op = f.fixed(4)?;
+        let expires = count(&mut f, 9)?;
+        ensure(now < expires && expires <= now.saturating_add(300000))?;
+        let revision = if g.is_some() {
+            Some(count(&mut f, 8)?)
+        } else {
+            None
+        };
+        let action = Action::parse(&f.text(6)?, &f.bytes(7)?, op, actor, member)?;
+        f.finish()?;
+        Ok(Self {
+            op,
+            revision,
+            action,
+        })
+    }
+}
+
+pub struct Message {
+    pub group: Id,
+    pub channel: Id,
+    pub id: Id,
+    pub member: Id,
+    pub author: PublicKey,
+    pub created: u64,
+    pub text: String,
+}
+impl Message {
+    pub fn signed(&self, k: &SoftwareKey) -> Result<Vec<u8>> {
+        ensure(
+            self.author == k.public_key()
+                && self.created <= MAX
+                && !self.text.trim().is_empty()
+                && self.text.len() <= MESSAGE,
+        )?;
+        Ok(sign(
+            pack(vec![
+                (1, text("mousse-spaces-message-v1")),
+                (2, Uint(1)),
+                (3, bytes(&self.group)),
+                (4, bytes(&self.channel)),
+                (5, bytes(&self.id)),
+                (6, bytes(&self.member)),
+                (7, key(self.author)),
+                (8, Uint(self.created)),
+                (9, text("text")),
+                (10, text(&self.text)),
+                (11, Array(vec![])),
+            ]),
+            k,
+        ))
+    }
+    pub fn verify(raw: &[u8]) -> Result<(Self, Hash)> {
+        ensure(raw.len() <= MESSAGE + 512)?;
+        let env = SignedEnvelope::decode(raw).map_err(|_| Invalid)?;
+        let mut f = Fields::decode(&env.record)?;
+        ensure(
+            f.text(1)? == "mousse-spaces-message-v1"
+                && f.uint(2)? == 1
+                && f.text(9)? == "text"
+                && f.array(11)?.is_empty(),
+        )?;
+        let m = Self {
+            group: f.fixed(3)?,
+            channel: f.fixed(4)?,
+            id: f.fixed(5)?,
+            member: f.fixed(6)?,
+            author: public(&mut f, 7)?,
+            created: count(&mut f, 8)?,
+            text: f.text(10)?,
+        };
+        f.finish()?;
+        ensure(
+            !m.text.trim().is_empty() && m.text.len() <= MESSAGE && env.verify(&m.author).is_ok(),
+        )?;
+        Ok((m, Sha256::digest(env.record).into()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn proofs_are_bound_to_socket_purpose_and_request() {
+        let k = SoftwareKey::from_secret_bytes(&[1; 32]).unwrap();
+        let challenge = |n| Challenge {
+            client: [1; 32],
+            nonce: [n; 32],
+            expires: 100,
+        };
+        let mut f = Frame {
+            kind: "auth".into(),
+            id: [2; 16],
+            group: Some([3; 16]),
+            body: Login::Open.body(&challenge(1), Some([3; 16]), [2; 16], &k),
+        };
+        assert!(Proof::verify(&f, challenge(1), 99).is_ok());
+        assert!(Proof::verify(&f, challenge(2), 99).is_err());
+        assert!(Proof::verify(&f, challenge(1), 100).is_err());
+        f.id = [4; 16];
+        assert!(Proof::verify(&f, challenge(1), 99).is_err());
+        f.id = [2; 16];
+        f.group = Some([4; 16]);
+        assert!(Proof::verify(&f, challenge(1), 99).is_err());
+        let m = Mutation {
+            op: [5; 16],
+            revision: Some(1),
+            action: Action::Invite(1000),
+        };
+        let raw = m.signed(&k, f.group, Some([6; 16]), 100);
+        assert!(Mutation::verify(&raw, k.public_key(), f.group, Some([6; 16]), 99).is_ok());
+        assert!(Mutation::verify(&raw, k.public_key(), f.group, Some([6; 16]), 100).is_err());
+        assert!(Message::verify(&raw).is_err());
+    }
+}
