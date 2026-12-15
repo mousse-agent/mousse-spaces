@@ -251,6 +251,104 @@ fn enrollment_rows(root: &Path, group: Id) -> (i64, i64) {
         .unwrap()
 }
 
+#[test]
+fn permission_receipts_bind_both_flags_and_cannot_restore_member_invites() {
+    let root = tempfile::tempdir().unwrap();
+    let mut service = Service::open(root.path()).unwrap();
+    let owner = key(1);
+    let guest = key(2);
+    let g = service.create(&owner, [1; 16], "Atlas", "Owner").unwrap();
+    let local = service.session(g.group, &owner).unwrap();
+    let member = local
+        .apply(
+            [2; 16],
+            1,
+            Command::Admit {
+                display: "Jo".into(),
+                key: guest.public_key(),
+                admin: false,
+            },
+        )
+        .unwrap()
+        .id;
+    let remote = service
+        .remote(&proof(g.group, &owner, Login::Open))
+        .unwrap();
+    let edit = |revision, channels, invites| {
+        Mutation {
+            op: [3; 16],
+            revision: Some(revision),
+            action: Action::Permissions {
+                members_can_add_channels: channels,
+                members_can_invite: invites,
+            },
+        }
+        .signed(&owner, Some(g.group), Some(g.owner), 100)
+    };
+    let enable = edit(2, true, true);
+    assert!(matches!(
+        remote.command_status(&enable),
+        Err(Policy(Denied))
+    ));
+    let saved = remote.apply_signed(&enable, 1).unwrap().0;
+    assert_eq!(saved.revision, 3);
+    for changed in [
+        edit(2, false, true),
+        edit(2, true, false),
+        edit(3, true, true),
+    ] {
+        assert!(matches!(
+            remote.apply_signed(&changed, 2),
+            Err(Policy(spaces_core::Error::Conflict))
+        ));
+    }
+
+    let issue = Mutation {
+        op: [4; 16],
+        revision: Some(3),
+        action: Action::Invite(90),
+    }
+    .signed(&guest, Some(g.group), Some(member), 100);
+    let inviter = service
+        .remote(&proof(g.group, &guest, Login::Open))
+        .unwrap();
+    let receipt = inviter.apply_signed(&issue, 3).unwrap().0;
+    let request = join(g.group, &key(3), receipt.id);
+    let pending = service.request_join(&request, 4).unwrap();
+    local.apply([5; 16], 4, permissions(false, false)).unwrap();
+    assert!(matches!(
+        inviter.apply_signed(&issue, 5),
+        Err(Policy(Denied))
+    ));
+    assert!(matches!(
+        inviter.command_status(&issue),
+        Err(Policy(Denied))
+    ));
+    assert_eq!(remote.apply_signed(&enable, 5).unwrap().0, saved);
+    assert_eq!(remote.command_status(&enable).unwrap().0, saved);
+    let roster = remote.view().unwrap().people.unwrap();
+    assert!(!roster.members_can_invite && !roster.members_can_add_channels);
+    // Do not run any intervening cleanup that might mask an incomplete edit.
+    local.apply([6; 16], 5, permissions(true, true)).unwrap();
+    drop(service);
+    assert_eq!(enrollment_rows(root.path(), g.group), (0, 0));
+    let service = Service::open(root.path()).unwrap();
+    let inviter = service
+        .remote(&proof(g.group, &guest, Login::Open))
+        .unwrap();
+    assert_eq!(inviter.apply_signed(&issue, 6).unwrap().0, receipt);
+    assert!(matches!(
+        service.request_join(&request, 6),
+        Err(Policy(Denied))
+    ));
+    let local = service.session(g.group, &owner).unwrap();
+    assert!(matches!(
+        local.apply([7; 16], 6, approve(&pending, 6)),
+        Err(Policy(Denied))
+    ));
+    assert_eq!(local.view().unwrap().revision, 6);
+}
+
 // Reach both live limits and one below the combined limit in nine statements.
 fn fill(db: &mut Connection, keep: Id) {
     let tx = db.transaction().unwrap();
