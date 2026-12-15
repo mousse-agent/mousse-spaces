@@ -89,6 +89,14 @@ pub struct Frame {
     pub body: Vec<u8>,
 }
 impl Frame {
+    /// These reads always fit in a single control reply, including the envelope.
+    pub fn reply_limit(request_kind: &str) -> usize {
+        match request_kind {
+            "channel.list" | "channel.info" | "group.roster" => CONTROL,
+            _ => FRAME,
+        }
+    }
+
     pub fn encode(&self) -> Vec<u8> {
         let mut m = vec![
             (1, Uint(1)),

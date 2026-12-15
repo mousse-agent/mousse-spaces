@@ -1,6 +1,8 @@
 //! Headless native client. Provision trust and scoped signing keys out of band.
 //! Each connection is bound to one Group and one fresh authentication proof.
+mod directory;
 mod transport;
+pub use directory::{Bot, ChannelInfo, ChannelSummary, GroupDirectory, Member, Page, PAGE_LIMIT};
 use mousse_net_core::identity::SoftwareKey;
 pub use spaces_core::locator;
 pub use spaces_core::wire::PendingState;

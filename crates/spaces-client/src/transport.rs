@@ -144,12 +144,19 @@ impl Transport {
     }
 
     pub async fn read(&mut self, id: Id, expected: &str) -> Result<Fields> {
+        self.read_bounded(id, expected, FRAME).await
+    }
+
+    async fn read_bounded(&mut self, id: Id, expected: &str, limit: usize) -> Result<Fields> {
         let Some(Ok(Message::Binary(data))) = timeout(TIMEOUT, self.socket.next())
             .await
             .map_err(|_| Error::Transport)?
         else {
             return Err(Error::Transport);
         };
+        if data.len() > limit {
+            return Err(Error::Invalid);
+        }
         let response = Frame::decode(&data)?;
         if response.id != id || response.group != self.group {
             return Err(Error::Invalid);
@@ -175,6 +182,7 @@ impl Transport {
     pub async fn exchange(&mut self, kind: &str, body: Vec<u8>, expected: &str) -> Result<Fields> {
         let id = random()?;
         self.write(kind, id, body).await?;
-        self.read(id, expected).await
+        self.read_bounded(id, expected, Frame::reply_limit(kind))
+            .await
     }
 }

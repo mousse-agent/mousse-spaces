@@ -1,7 +1,10 @@
 use spaces_core::{
     wire::{
-        self, bytes, count, ensure, key, optional_id, pack, text, Action, Challenge, Fields, Frame,
-        Login, PendingState, Proof, Value::*,
+        self, bytes, count,
+        directory::{ChannelInfo, List},
+        ensure, key, optional_id, pack, text, Action, Challenge, Fields, Frame, Login,
+        PendingState, Proof,
+        Value::*,
     },
     PublicKey,
 };
@@ -166,6 +169,17 @@ impl Engine {
                 }
                 let session = self.store.remote(proof)?;
                 let body = match kind {
+                    "channel.list" | "group.roster" => {
+                        let (list, after, limit) = List::parse(kind, &r.body)?;
+                        match list {
+                            List::Channels => session.channel_list(after, limit)?.encode(),
+                            List::Members => session.members(after, limit)?.encode(),
+                            List::Bots => session.bots(after, limit)?.encode(),
+                        }
+                    }
+                    "channel.info" => session
+                        .channel_info(ChannelInfo::target(&r.body)?)?
+                        .encode(),
                     "group.info" => {
                         Fields::decode(&r.body)?.finish()?;
                         let view = session.view()?;

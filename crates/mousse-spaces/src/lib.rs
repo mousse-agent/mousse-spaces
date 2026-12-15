@@ -3,7 +3,7 @@ mod dispatch;
 use dispatch::{Engine, State};
 use futures_util::{SinkExt, StreamExt};
 use spaces_core::{
-    wire::{Frame, FRAME, MESSAGE, PATH, PROTOCOL},
+    wire::{Frame, MESSAGE, PATH, PROTOCOL},
     PublicKey,
 };
 use spaces_store::{Service, SoftwareKey};
@@ -193,6 +193,9 @@ async fn connection(
                     | "send"
                     | "history"
                     | "group.info"
+                    | "group.roster"
+                    | "channel.list"
+                    | "channel.info"
                     | "pending.list"
                     | "pending.status"
                     | "pending.cancel"
@@ -208,6 +211,7 @@ async fn connection(
             .await;
             return;
         };
+        let reply_limit = Frame::reply_limit(&frame.kind);
         // Serialize response release with mutations. No successful revocation
         // can overtake an older authorized response queued for this socket.
         let mut guard = engine.clone().lock_owned().await;
@@ -220,7 +224,7 @@ async fn connection(
             return;
         };
         state = next;
-        if reply.len() > FRAME
+        if reply.len() > reply_limit
             || !matches!(
                 timeout(DEADLINE, socket.send(Message::Binary(reply.into()))).await,
                 Ok(Ok(()))
