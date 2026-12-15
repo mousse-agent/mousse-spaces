@@ -4,7 +4,7 @@
 mod apply;
 mod exchange;
 mod files;
-pub use exchange::{Ack, Entry, Page};
+pub use exchange::{Ack, Entry, Page, RemoteSession};
 mod recovery;
 mod view;
 

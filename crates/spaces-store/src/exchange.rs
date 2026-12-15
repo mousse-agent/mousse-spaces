@@ -53,7 +53,18 @@ impl Service {
         )
     }
 
-    pub fn remote(&self, proof: &Proof) -> Result<Session<'_>> {
+    /// A socket proof cannot authorize an unsigned local administration command.
+    ///
+    /// ```compile_fail,E0599
+    /// use spaces_core::{wire::Proof, Command, PublicKey};
+    /// use spaces_store::Service;
+    /// fn admit(service: &Service, proof: &Proof, key: PublicKey) {
+    ///     let remote = service.remote(proof).unwrap();
+    ///     let command = Command::Admit { display: "Jo".into(), key, admin: true };
+    ///     let _ = remote.apply([1; 16], 1, command);
+    /// }
+    /// ```
+    pub fn remote(&self, proof: &Proof) -> Result<RemoteSession<'_>> {
         if !matches!(proof.login(), Login::Open) {
             return Err(Denied.into());
         }
@@ -70,7 +81,7 @@ impl Service {
         if !matches!(session.principal(&db)?, Principal::Person { .. }) {
             return Err(Denied.into());
         }
-        Ok(session)
+        Ok(RemoteSession(session))
     }
 
     pub fn request_join(&self, proof: &Proof, now: u64) -> Result<Pending> {
@@ -140,6 +151,32 @@ pub struct Entry {
 pub struct Page {
     pub head: u64,
     pub rows: Vec<Entry>,
+}
+
+/// Only the operations exposed to an authenticated member socket. Keep the
+/// local session private, including when adding new administration methods.
+pub struct RemoteSession<'a>(Session<'a>);
+
+impl RemoteSession<'_> {
+    pub fn view(&self) -> Result<crate::View> {
+        self.0.view()
+    }
+
+    pub fn pending(&self, now: u64, after: Option<Id>, limit: u64) -> Result<Vec<Pending>> {
+        self.0.pending(now, after, limit)
+    }
+
+    pub fn history(&self, channel: Id, before: Option<u64>, limit: u64) -> Result<Page> {
+        self.0.history(channel, before, limit)
+    }
+
+    pub fn apply_signed(&self, signed: &[u8], now: u64) -> Result<(Receipt, Action)> {
+        self.0.apply_signed(signed, now)
+    }
+
+    pub fn send(&self, signed: &[u8], now: u64) -> Result<Ack> {
+        self.0.send(signed, now)
+    }
 }
 
 impl Session<'_> {
