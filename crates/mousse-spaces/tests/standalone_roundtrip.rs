@@ -243,6 +243,16 @@ async fn standalone_roundtrip() {
     let mut sender = e.open(&guest, a.group).await.unwrap();
     let draft = sender.prepare(a.general, "First message").unwrap();
     draft.save(&file).unwrap();
+    let record = draft.record();
+    assert_eq!(record, std::fs::read(&file).unwrap());
+    assert!(matches!(
+        sender.restore_draft(&record, a.general, "changed"),
+        Err(Error::Conflict)
+    ));
+    assert!(matches!(
+        admin.restore_draft(&record, a.general, "First message"),
+        Err(Error::Denied)
+    ));
     let id = draft.id();
     {
         // Keep the first socket alive without reading its ACK. Observe the
@@ -265,6 +275,13 @@ async fn standalone_roundtrip() {
     drop(draft);
     let saved = Draft::load(&file).unwrap();
     let mut reconnected = e.open(&guest, a.group).await.unwrap();
+    assert_eq!(
+        reconnected
+            .restore_draft(&record, a.general, "First message")
+            .unwrap()
+            .id(),
+        saved.id()
+    );
     let ack = reconnected
         .transmit(&saved)
         .await

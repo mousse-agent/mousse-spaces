@@ -227,6 +227,10 @@ impl Draft {
     pub fn id(&self) -> Id {
         self.message.id
     }
+    /// Store this private record transactionally before the first transmission.
+    pub fn record(&self) -> Vec<u8> {
+        encode_record(self.server, &self.signed)
+    }
     /// Use one new file per message in a private, profile-specific outbox.
     pub fn save(&self, path: &Path) -> Result<()> {
         save_record(path, self.server, &self.signed)
@@ -242,6 +246,10 @@ impl Draft {
     }
 }
 
+fn encode_record(server: PublicKey, signed: &[u8]) -> Vec<u8> {
+    pack(vec![(1, wire::key(server)), (2, bytes(signed))])
+}
+
 fn save_record(path: &Path, server: PublicKey, signed: &[u8]) -> Result<()> {
     let mut options = File::options();
     options.create_new(true).write(true);
@@ -251,7 +259,7 @@ fn save_record(path: &Path, server: PublicKey, signed: &[u8]) -> Result<()> {
         options.mode(0o600);
     }
     let mut file = options.open(path).map_err(|_| Error::Outbox)?;
-    file.write_all(&pack(vec![(1, wire::key(server)), (2, bytes(signed))]))
+    file.write_all(&encode_record(server, signed))
         .and_then(|_| file.sync_all())
         .map_err(|_| Error::Outbox)?;
     #[cfg(unix)]
@@ -269,10 +277,14 @@ fn load_record(path: &Path) -> Result<(PublicKey, Vec<u8>)> {
     File::open(path)
         .and_then(|file| file.take(18_000).read_to_end(&mut data))
         .map_err(|_| Error::Outbox)?;
+    decode_record(&data)
+}
+
+fn decode_record(data: &[u8]) -> Result<(PublicKey, Vec<u8>)> {
     if data.len() >= 18_000 {
         return Err(Error::Invalid);
     }
-    let mut f = Fields::decode(&data)?;
+    let mut f = Fields::decode(data)?;
     let server = public(&mut f, 1)?;
     let signed = f.bytes(2)?;
     f.finish()?;
@@ -548,9 +560,23 @@ impl Client<'_> {
         })
     }
 
-    /// If the reply is lost, discard the connection and retry this same draft
-    /// after a fresh open. Never assign a new ID on an uncertain outcome.
-    pub async fn transmit(&mut self, draft: &Draft) -> Result<InFlight<'_>> {
+    /// Recover only the original signed intent for this authenticated session.
+    pub fn restore_draft(&self, record: &[u8], channel: Id, text: &str) -> Result<Draft> {
+        let (server, signed) = decode_record(record)?;
+        let (message, _) = Message::verify(&signed)?;
+        let draft = Draft {
+            server,
+            message,
+            signed,
+        };
+        self.check_draft(&draft)?;
+        if draft.message.channel != channel || draft.message.text != text {
+            return Err(Error::Conflict);
+        }
+        Ok(draft)
+    }
+
+    fn check_draft(&self, draft: &Draft) -> Result<()> {
         let m = &draft.message;
         if draft.server != self.server
             || m.group != self.group
@@ -559,6 +585,13 @@ impl Client<'_> {
         {
             return Err(Error::Denied);
         }
+        Ok(())
+    }
+
+    /// If the reply is lost, discard the connection and retry this same draft
+    /// after a fresh open. Never assign a new ID on an uncertain outcome.
+    pub async fn transmit(&mut self, draft: &Draft) -> Result<InFlight<'_>> {
+        self.check_draft(draft)?;
         let request = random()?;
         self.transport
             .write("send", request, pack(vec![(1, bytes(&draft.signed))]))
@@ -566,7 +599,7 @@ impl Client<'_> {
         Ok(InFlight {
             transport: &mut self.transport,
             request,
-            id: m.id,
+            id: draft.id(),
         })
     }
 
