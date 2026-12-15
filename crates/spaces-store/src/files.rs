@@ -46,7 +46,12 @@ fn connect(path: &Path, create: bool) -> Result<Connection> {
     if mode != "wal" {
         return Err(Error::Invalid);
     }
-    db.execute_batch("PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA trusted_schema=OFF; PRAGMA temp_store=MEMORY;")?;
+    db.execute_batch(
+        "PRAGMA synchronous=FULL;
+        PRAGMA foreign_keys=ON;
+        PRAGMA trusted_schema=OFF;
+        PRAGMA temp_store=MEMORY;",
+    )?;
     Ok(db)
 }
 
@@ -118,14 +123,17 @@ pub(super) fn database(spaces: &Path, group: Id, create: bool) -> Result<Connect
 
 pub(super) fn verify(db: &Connection, group: Id) -> Result<()> {
     format(db, 0x4d535043)?;
-    let valid:bool=db.query_row(
+    let valid: bool = db.query_row(
         "SELECT (SELECT id FROM space WHERE singleton=1)=?
             AND (SELECT count(*) FROM members WHERE active AND role='owner')=1
             AND (SELECT count(*) FROM channels WHERE is_general AND name='general' COLLATE BINARY)=1
             AND NOT EXISTS(SELECT 1 FROM devices JOIN bots USING(pub))
             AND NOT EXISTS(SELECT 1 FROM channels c JOIN channel_members m ON c.id=m.channel_id WHERE is_general)
             AND NOT EXISTS(SELECT 1 FROM channels c JOIN channel_bots b ON c.id=b.channel_id WHERE is_general)
-            AND NOT EXISTS(SELECT 1 FROM pragma_foreign_key_check)",[group],|r|r.get(0))?;
+            AND NOT EXISTS(SELECT 1 FROM pragma_foreign_key_check)",
+        [group],
+        |r| r.get(0),
+    )?;
     if !valid || db.query_row("PRAGMA integrity_check(1)", [], |r| r.get::<_, String>(0))? != "ok" {
         return Err(Error::Invalid);
     }

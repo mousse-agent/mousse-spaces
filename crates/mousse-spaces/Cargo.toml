@@ -1,0 +1,18 @@
+[package]
+name = "mousse-spaces"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+spaces-store.workspace = true
+spaces-core.workspace = true
+getrandom.workspace = true
+hex.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

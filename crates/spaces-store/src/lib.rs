@@ -33,7 +33,9 @@ pub enum Error {
 pub type Result<T> = std::result::Result<T, Error>;
 
 pub fn random_id() -> Result<Id> {
-    getrandom::array().map_err(|_| Error::Random)
+    let mut id = [0; 16];
+    getrandom::fill(&mut id).map_err(|_| Error::Random)?;
+    Ok(id)
 }
 
 pub struct Service {
@@ -191,11 +193,23 @@ impl Service {
             tx.commit()?;
         }
         files::verify(&db, group)?;
-        let created=db.query_row(
-            "SELECT d.member_id,r.result FROM receipts r JOIN devices d ON r.actor=d.pub
+        let created = db
+            .query_row(
+                "SELECT d.member_id,r.result FROM receipts r JOIN devices d ON r.actor=d.pub
              JOIN members m ON m.id=d.member_id JOIN channels c ON c.id=r.result
-             WHERE r.actor=? AND r.op=? AND r.intent=? AND r.revision=1 AND c.is_general AND m.active AND NOT d.revoked",
-            params![actor,op,hash], |r|Ok(Created{group,owner:r.get(0)?,general:r.get(1)?})).optional()?.ok_or(Denied)?;
+             WHERE r.actor=? AND r.op=? AND r.intent=? AND r.revision=1
+               AND c.is_general AND m.active AND NOT d.revoked",
+                params![actor, op, hash],
+                |r| {
+                    Ok(Created {
+                        group,
+                        owner: r.get(0)?,
+                        general: r.get(1)?,
+                    })
+                },
+            )
+            .optional()?
+            .ok_or(Denied)?;
         if !ready {
             self.catalog
                 .execute("UPDATE groups SET ready=1 WHERE id=?", [group])?;

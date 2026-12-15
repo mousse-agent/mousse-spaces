@@ -167,17 +167,37 @@ impl Session<'_> {
     }
 
     pub fn info(&self, id: Id) -> Result<Info> {
-        self.transaction(TransactionBehavior::Deferred,|db,actor|{
-            if matches!(actor,Principal::Bot(_)){return Err(Denied.into());}
-            let channel=actor.channel(db,id)?;
-            let members=rows(db,"SELECT id FROM members WHERE active AND
-                (? OR id IN (SELECT member_id FROM channel_members WHERE channel_id=?)) ORDER BY id",
-                params![channel.general,id],|r|r.get(0))?;
-            let bots=rows(db,"SELECT id FROM active_bots WHERE
-                ? OR id IN (SELECT bot_id FROM channel_bots WHERE channel_id=?) ORDER BY id",
-                params![channel.general,id],|r|r.get(0))?;
-            Ok(Info{group:self.group,revision:revision(db)?,can_manage:channel.can_manage,
-                selection:Selection{name:channel.name,members,bots}})
+        self.transaction(TransactionBehavior::Deferred, |db, actor| {
+            if matches!(actor, Principal::Bot(_)) {
+                return Err(Denied.into());
+            }
+            let channel = actor.channel(db, id)?;
+            let members = rows(
+                db,
+                "SELECT id FROM members WHERE active AND
+                (? OR id IN (SELECT member_id FROM channel_members WHERE channel_id=?))
+                 ORDER BY id",
+                params![channel.general, id],
+                |r| r.get(0),
+            )?;
+            let bots = rows(
+                db,
+                "SELECT id FROM active_bots WHERE
+                ? OR id IN (SELECT bot_id FROM channel_bots WHERE channel_id=?)
+                 ORDER BY id",
+                params![channel.general, id],
+                |r| r.get(0),
+            )?;
+            Ok(Info {
+                group: self.group,
+                revision: revision(db)?,
+                can_manage: channel.can_manage,
+                selection: Selection {
+                    name: channel.name,
+                    members,
+                    bots,
+                },
+            })
         })
     }
 }
