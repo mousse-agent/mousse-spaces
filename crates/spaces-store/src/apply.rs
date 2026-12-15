@@ -1,5 +1,5 @@
 use crate::{
-    exchange::{moderator, prune},
+    exchange::{moderator, prune, record_approval},
     random_id,
     view::{read_revision, revision},
     Connection, Id, Principal, Result, Session,
@@ -229,6 +229,7 @@ impl Session<'_> {
                             "INSERT INTO devices(id,member_id,pub) VALUES(?,?,?)",
                             params![random_id()?, member, applicant.as_bytes().as_slice()],
                         )?;
+                        record_approval(db, id, applicant)?;
                         member
                     } else {
                         changed(db.execute("UPDATE pending SET denied=1,display='' WHERE id=?", [id])?)?;

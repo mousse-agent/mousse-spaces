@@ -159,13 +159,24 @@ pub enum Login {
     Creator,
     Open,
     Join { invite: Id, display: String },
+    PendingStatus(Id),
+    PendingCancel(Id),
 }
 impl Login {
+    pub fn request_kind(&self) -> &'static str {
+        match self {
+            Self::PendingStatus(_) | Self::PendingCancel(_) => self.purpose(),
+            _ => "auth",
+        }
+    }
+
     fn purpose(&self) -> &'static str {
         match self {
             Self::Creator => "creator",
             Self::Open => "open",
             Self::Join { .. } => "join",
+            Self::PendingStatus(_) => "pending.status",
+            Self::PendingCancel(_) => "pending.cancel",
         }
     }
     fn record(&self, c: &Challenge, g: Option<Id>, id: Id, k: PublicKey) -> Vec<u8> {
@@ -184,6 +195,9 @@ impl Login {
         if let Self::Join { invite, display } = self {
             m.extend([(10, bytes(invite)), (11, text(display))])
         }
+        if let Self::PendingStatus(pending) | Self::PendingCancel(pending) = self {
+            m.push((12, bytes(pending)))
+        }
         pack(m)
     }
     pub fn body(&self, c: &Challenge, g: Option<Id>, id: Id, k: &SoftwareKey) -> Vec<u8> {
@@ -196,6 +210,9 @@ impl Login {
         if let Self::Join { invite, display } = self {
             m.extend([(6, bytes(invite)), (7, text(display))])
         }
+        if let Self::PendingStatus(pending) | Self::PendingCancel(pending) = self {
+            m.push((8, bytes(pending)))
+        }
         pack(m)
     }
 }
@@ -206,17 +223,20 @@ pub struct Proof {
 }
 impl Proof {
     pub fn verify(frame: &Frame, c: Challenge, now: u64) -> Result<Self> {
-        ensure(frame.kind == "auth" && now < c.expires)?;
+        ensure(now < c.expires)?;
         let mut f = Fields::decode(&frame.body)?;
         let login = match (f.text(1)?.as_str(), frame.group) {
             ("creator", None) => Login::Creator,
             ("open", Some(_)) => Login::Open,
+            ("pending.status", Some(_)) => Login::PendingStatus(f.fixed(8)?),
+            ("pending.cancel", Some(_)) => Login::PendingCancel(f.fixed(8)?),
             ("join", Some(_)) => Login::Join {
                 invite: f.fixed(6)?,
                 display: name(&mut f, 7)?,
             },
             _ => return Err(Invalid),
         };
+        ensure(frame.kind == login.request_kind())?;
         let actor = public(&mut f, 2)?;
         ensure(checked(&f.bytes(3)?, actor)? == login.record(&c, frame.group, frame.id, actor))?;
         f.finish()?;
@@ -236,6 +256,13 @@ impl Proof {
         self.actor
     }
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PendingState {
+    Pending,
+    Closed,
+    Approved,
+}
+
 #[derive(Clone)]
 pub struct Pending {
     pub id: Id,
@@ -532,6 +559,38 @@ impl Message {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn applicant_proof_binds_id_and_operation_even_if_both_labels_are_rewritten() {
+        let k = SoftwareKey::from_secret_bytes(&[1; 32]).unwrap();
+        let challenge = |n| Challenge {
+            client: [1; 32],
+            nonce: [n; 32],
+            expires: 100,
+        };
+        let group = Some([2; 16]);
+        let id = [3; 16];
+        let login = Login::PendingStatus([4; 16]);
+        let mut frame = Frame {
+            kind: login.request_kind().into(),
+            group,
+            id,
+            body: login.body(&challenge(1), group, id, &k),
+        };
+        assert!(Proof::verify(&frame, challenge(1), 1).is_ok());
+        assert!(Proof::verify(&frame, challenge(2), 1).is_err());
+        let signed = Fields::decode(&frame.body).unwrap().bytes(3).unwrap();
+        for (purpose, pending) in [("pending.cancel", [4; 16]), ("pending.status", [5; 16])] {
+            frame.kind = purpose.into();
+            frame.body = pack(vec![
+                (1, text(purpose)),
+                (2, key(k.public_key())),
+                (3, bytes(&signed)),
+                (8, bytes(&pending)),
+            ]);
+            assert!(Proof::verify(&frame, challenge(1), 1).is_err());
+        }
+    }
+
     #[test]
     fn proofs_are_bound_to_socket_purpose_and_request() {
         let k = SoftwareKey::from_secret_bytes(&[1; 32]).unwrap();

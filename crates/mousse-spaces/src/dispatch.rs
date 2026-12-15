@@ -1,7 +1,7 @@
 use spaces_core::{
     wire::{
         self, bytes, count, ensure, key, optional_id, pack, text, Action, Challenge, Fields, Frame,
-        Login, Proof, Value::*,
+        Login, PendingState, Proof, Value::*,
     },
     PublicKey,
 };
@@ -90,7 +90,7 @@ impl Engine {
                 *state = State::Challenged(c);
                 Ok(("challenge", body))
             }
-            ("auth", State::Challenged(_)) => {
+            ("auth" | "pending.status" | "pending.cancel", State::Challenged(_)) => {
                 let State::Challenged(c) = std::mem::replace(state, State::Closed) else {
                     unreachable!()
                 };
@@ -108,6 +108,16 @@ impl Engine {
                             "pending",
                             pack(vec![(1, bytes(&p.id)), (2, Uint(p.expires))]),
                         ));
+                    }
+                    Login::PendingStatus(id) | Login::PendingCancel(id) => {
+                        ensure(proof.actor() != self.creator)?;
+                        let outcome = match self.store.pending_request(&proof, now)? {
+                            PendingState::Pending => "pending",
+                            PendingState::Closed => "closed",
+                            PendingState::Approved => "approved",
+                        };
+                        // Consume the challenge and close without a member session.
+                        return Ok(("ok", pack(vec![(1, bytes(id)), (2, text(outcome))])));
                     }
                     Login::Open => {
                         ensure(proof.actor() != self.creator)?;

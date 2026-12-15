@@ -9,7 +9,7 @@ use rusqlite::{
     TransactionBehavior::{Deferred, Immediate},
 };
 use spaces_core::{
-    wire::{Action, Login, Message, Mutation, Pending, Proof, MAX},
+    wire::{Action, Login, Message, Mutation, Pending, PendingState, Proof, MAX},
     Command,
     Error::*,
     PublicKey, Selection,
@@ -50,6 +50,42 @@ pub(super) fn prune(db: &Connection, now: u64) -> Result<()> {
         [cutoff],
     )?;
     Ok(())
+}
+
+// Added lazily on approval so existing v2 Groups work without reconstructing
+// historical bindings. Keep at most one proof of approval per active device.
+pub(super) fn record_approval(db: &Connection, pending: Id, applicant: PublicKey) -> Result<()> {
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS approved_joins (
+            pending BLOB PRIMARY KEY CHECK(length(pending)=16),
+            applicant BLOB NOT NULL UNIQUE REFERENCES devices(pub)
+         ) STRICT;
+         DELETE FROM approved_joins WHERE applicant NOT IN
+            (SELECT pub FROM devices WHERE NOT revoked);",
+    )?;
+    db.execute(
+        "INSERT INTO approved_joins VALUES(?,?)",
+        params![pending, applicant.as_bytes().as_slice()],
+    )?;
+    Ok(())
+}
+
+fn approved(db: &Connection, pending: Id, applicant: &[u8]) -> Result<bool> {
+    let tracked: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='approved_joins')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !tracked {
+        return Ok(false);
+    }
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM approved_joins a JOIN devices d ON d.pub=a.applicant
+         JOIN members m ON m.id=d.member_id
+         WHERE a.pending=? AND a.applicant=? AND NOT d.revoked AND m.active)",
+        params![pending, applicant],
+        |r| r.get(0),
+    )?)
 }
 
 impl Service {
@@ -110,6 +146,43 @@ impl Service {
             return Err(Denied.into());
         }
         Ok(RemoteSession(session))
+    }
+
+    pub fn pending_request(&self, proof: &Proof, now: u64) -> Result<PendingState> {
+        let (id, cancel) = match proof.login() {
+            Login::PendingStatus(id) => (*id, false),
+            Login::PendingCancel(id) => (*id, true),
+            _ => return Err(Denied.into()),
+        };
+        let mut db = self.remote_database(proof.group().ok_or(Denied)?)?;
+        let tx = db.transaction_with_behavior(Immediate)?;
+        prune(&tx, now)?;
+        let applicant = proof.actor();
+        let key = applicant.as_bytes().as_slice();
+        let closed: Option<bool> = tx
+            .query_row(
+                "SELECT denied FROM pending WHERE id=? AND applicant=?",
+                params![id, key],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let outcome = match closed {
+            Some(false) if cancel => {
+                // Share the denial marker so a delayed join cannot reopen it.
+                tx.execute(
+                    "UPDATE pending SET denied=1,display='' WHERE id=? AND applicant=?",
+                    params![id, key],
+                )?;
+                Some(PendingState::Closed)
+            }
+            Some(false) => Some(PendingState::Pending),
+            Some(true) => Some(PendingState::Closed),
+            None if approved(&tx, id, key)? => Some(PendingState::Approved),
+            None => None,
+        };
+        // Expiry must survive even a rejected status request and clock rollback.
+        tx.commit()?;
+        outcome.ok_or(Denied.into())
     }
 
     pub fn request_join(&self, proof: &Proof, now: u64) -> Result<Pending> {

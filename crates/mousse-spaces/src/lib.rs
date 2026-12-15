@@ -186,7 +186,15 @@ async fn connection(
         let Some(frame) = frame.filter(|f| {
             matches!(
                 f.kind.as_str(),
-                "hello" | "auth" | "command" | "status" | "send" | "history" | "pending.list"
+                "hello"
+                    | "auth"
+                    | "command"
+                    | "status"
+                    | "send"
+                    | "history"
+                    | "pending.list"
+                    | "pending.status"
+                    | "pending.cancel"
             )
         }) else {
             let _ = timeout(

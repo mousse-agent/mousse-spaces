@@ -1,6 +1,6 @@
 use rusqlite::{params, Connection};
 use spaces_core::{
-    wire::{Action, Challenge, Frame, Login, Mutation, Pending, Proof},
+    wire::{Action, Challenge, Frame, Login, Mutation, Pending, PendingState, Proof},
     Command,
     Error::{Denied, Limit},
     Id,
@@ -20,7 +20,7 @@ fn proof(group: Id, device: &SoftwareKey, login: Login) -> Proof {
     };
     let id = [3; 16];
     let frame = Frame {
-        kind: "auth".into(),
+        kind: login.request_kind().into(),
         id,
         group: Some(group),
         body: login.body(&challenge, Some(group), id, device),
@@ -380,6 +380,60 @@ fn receipt_lookup_checks_authority_without_executing_an_expired_command() {
     ));
     assert!(matches!(
         remote.apply_signed(&signed, 9),
+        Err(Policy(Denied))
+    ));
+}
+
+#[test]
+fn pending_status_requires_the_exact_live_binding_after_restart() {
+    let root = tempfile::tempdir().unwrap();
+    let mut service = Service::open(root.path()).unwrap();
+    let group = service
+        .create(&key(1), [1; 16], "Atlas", "Owner")
+        .unwrap()
+        .group;
+    let owner = service.session(group, &key(1)).unwrap();
+    let applicant = key(2);
+    let status = |id| proof(group, &applicant, Login::PendingStatus(id));
+    let a = owner.apply([2; 16], 1, issue(10)).unwrap();
+    let early = service
+        .request_join(&join(group, &applicant, a.id), 2)
+        .unwrap();
+    assert!(matches!(
+        service.pending_request(&status(early.id), 10),
+        Err(Policy(Denied))
+    ));
+    assert!(matches!(
+        service.pending_request(&status(early.id), 2),
+        Err(Policy(Denied))
+    ));
+    let b = owner.apply([3; 16], 2, issue(30)).unwrap();
+    let current = service
+        .request_join(&join(group, &applicant, b.id), 12)
+        .unwrap();
+    let member = owner.apply([4; 16], 3, approve(&current, 13)).unwrap().id;
+    drop(service);
+
+    let service = Service::open(root.path()).unwrap();
+    let owner = service.session(group, &key(1)).unwrap();
+    assert_eq!(
+        service.pending_request(&status(current.id), 31).unwrap(),
+        PendingState::Approved
+    );
+    assert!(matches!(
+        service.pending_request(&status(early.id), 31),
+        Err(Policy(Denied))
+    ));
+    assert!(matches!(
+        service.remote(&status(current.id)),
+        Err(Policy(Denied))
+    ));
+    let (device, revision) = owner.member_device(member).unwrap();
+    owner
+        .apply([5; 16], revision, Command::RevokeDevice(device))
+        .unwrap();
+    assert!(matches!(
+        service.pending_request(&status(current.id), 32),
         Err(Policy(Denied))
     ));
 }
