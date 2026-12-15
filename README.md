@@ -417,6 +417,11 @@ marker, policy and receipts together on restore. Reconcile with the current
 host policy before resuming writes. Opening a file does not install limits.
 Ordinary creation stays v2. Legacy v1 stays local-only and cannot opt in.
 
+For early v3 files, the next successful policy refresh (even with identical
+limits) or admitted growth builds the missing message size index in the same
+transaction. Reads and receipt replays leave the schema unchanged. The index
+does not change the logical byte count.
+
 Send a complete new policy to the owning `Service` on each refresh. Versions
 start at 1 and increase independently of the Group revision. Identical
 updates succeed, older versions return `stale_revision`, and a different

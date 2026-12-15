@@ -93,6 +93,13 @@ pub(super) fn current(db: &Connection) -> Result<Option<GroupLimits>> {
     }
 }
 
+// Early v3 files have a policy but no message size index. Backfill only
+// inside a write transaction, so a failed admission leaves the file alone.
+fn ensure_message_sizes(db: &Connection) -> Result<()> {
+    db.execute_batch("CREATE INDEX IF NOT EXISTS message_sizes ON messages(length(signed));")?;
+    Ok(())
+}
+
 impl GroupLimits {
     fn validate(self) -> Result<()> {
         if self.version == 0
@@ -122,7 +129,7 @@ impl GroupLimits {
         }
         self.validate()?;
         match current(tx)? {
-            Some(old) if old == self => return Ok(()),
+            Some(old) if old == self => return ensure_message_sizes(tx),
             Some(old) if old.version > self.version => return Err(Stale.into()),
             Some(old) if old.version == self.version => return Err(Conflict.into()),
             Some(_) => (),
@@ -135,10 +142,10 @@ impl GroupLimits {
                     max_bytes INTEGER NOT NULL CHECK(max_bytes>=0),
                     read_only INTEGER NOT NULL CHECK(read_only IN (0,1))
                  ) STRICT;
-                 CREATE INDEX message_sizes ON messages(length(signed));
                  PRAGMA user_version=3;",
             )?,
         }
+        ensure_message_sizes(tx)?;
         tx.execute(
             "INSERT OR REPLACE INTO admission VALUES(1,1,?,?,?,?)",
             params![
@@ -152,6 +159,7 @@ impl GroupLimits {
     }
 
     pub(super) fn check(self, db: &Connection) -> Result<()> {
+        ensure_message_sizes(db)?;
         let usage = measure(db)?;
         if self.read_only
             || usage.active_people > self.max_people
