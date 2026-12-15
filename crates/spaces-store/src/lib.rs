@@ -5,8 +5,10 @@ mod apply;
 mod exchange;
 mod files;
 mod limits;
+mod managed;
 pub use exchange::{Ack, Entry, Page, RemoteSession};
 pub use limits::{GroupLimits, GroupUsage};
+pub use managed::{ManagedStore, StageReceipt, StageRequest};
 mod recovery;
 mod view;
 

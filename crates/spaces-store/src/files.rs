@@ -107,7 +107,7 @@ pub(super) fn empty(db: &Connection) -> Result<bool> {
     )?)
 }
 
-fn format(db: &Connection, app: i64) -> Result<()> {
+pub(super) fn format(db: &Connection, app: i64) -> Result<()> {
     let version = db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?;
     if db.query_row("PRAGMA application_id", [], |r| r.get::<_, i64>(0))? != app
         || !(version == 1 || (app == 0x4d535043 && matches!(version, 2 | 3)))
@@ -124,7 +124,7 @@ fn verify_catalog(db: &Connection) -> Result<()> {
 }
 
 pub(super) fn lock(root: &Path) -> Result<File> {
-    if !check(root, true)? {
+    if !check(root, true)? || check(&root.join("space.sqlite"), false)? {
         return Err(Error::Invalid);
     }
     let path = root.join("service.lock");
@@ -142,6 +142,10 @@ pub(super) fn lock(root: &Path) -> Result<File> {
 pub(super) fn open(root: &Path) -> Result<(PathBuf, Connection, File)> {
     let root = std::path::absolute(root)?;
     let lock = lock(&root)?;
+    // Even a missing catalog must not turn a managed volume into a fresh service.
+    if check(&root.join(super::managed::MARKER), false)? {
+        return Err(Error::Invalid);
+    }
     let spaces = root.join("spaces");
     if !check(&spaces, true)? {
         fs::create_dir(&spaces)?;
