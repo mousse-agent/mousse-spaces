@@ -8,7 +8,7 @@ mod limits;
 mod managed;
 pub use exchange::{Ack, Entry, Page, RemoteSession};
 pub use limits::{GroupLimits, GroupUsage};
-pub use managed::{ManagedStore, StageReceipt, StageRequest};
+pub use managed::{ManagedGrant, ManagedStore, StageReceipt, StageRequest};
 mod recovery;
 mod view;
 
@@ -59,8 +59,13 @@ pub struct Created {
     pub general: Id,
 }
 
+enum Source<'a> {
+    Local(&'a Service),
+    Managed(&'a ManagedStore, ManagedGrant),
+}
+
 pub struct Session<'a> {
-    service: &'a Service,
+    source: Source<'a>,
     group: Id,
     key: PublicKey,
 }
@@ -98,6 +103,44 @@ impl Session<'_> {
     }
 }
 
+fn seed(
+    tx: &Connection,
+    group: Id,
+    actor: &[u8],
+    op: Id,
+    hash: [u8; 32],
+    name: &str,
+    display: &str,
+) -> Result<Created> {
+    let owner = random_id()?;
+    let general = random_id()?;
+    tx.execute(
+        "INSERT INTO space(singleton,id,name,revision) VALUES(1,?,?,1)",
+        params![group, name],
+    )?;
+    tx.execute(
+        "INSERT INTO members(id,display,role) VALUES(?,?,'owner')",
+        params![owner, display],
+    )?;
+    tx.execute(
+        "INSERT INTO devices(id,member_id,pub) VALUES(?,?,?)",
+        params![random_id()?, owner, actor],
+    )?;
+    tx.execute(
+        "INSERT INTO channels(id,name,is_general) VALUES(?,'general',1)",
+        [general],
+    )?;
+    tx.execute(
+        "INSERT INTO receipts VALUES(?,?,?,?,1)",
+        params![actor, op, hash, general],
+    )?;
+    Ok(Created {
+        group,
+        owner,
+        general,
+    })
+}
+
 fn install_schema(tx: &rusqlite::Transaction<'_>) -> Result<()> {
     tx.execute_batch(include_str!("schema.sql"))?;
     tx.execute_batch(include_str!("permissions.sql"))?;
@@ -132,7 +175,7 @@ impl Service {
 
     pub fn session(&self, group: Id, key: &SoftwareKey) -> Result<Session<'_>> {
         let session = Session {
-            service: self,
+            source: Source::Local(self),
             group,
             key: key.public_key(),
         };
@@ -261,28 +304,7 @@ impl Service {
             files::enable_wal(&db)?;
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
             install_schema(&tx)?;
-            let owner = random_id()?;
-            let general = random_id()?;
-            tx.execute(
-                "INSERT INTO space(singleton,id,name,revision) VALUES(1,?,?,1)",
-                params![group, name],
-            )?;
-            tx.execute(
-                "INSERT INTO members(id,display,role) VALUES(?,?,'owner')",
-                params![owner, display],
-            )?;
-            tx.execute(
-                "INSERT INTO devices(id,member_id,pub) VALUES(?,?,?)",
-                params![random_id()?, owner, actor],
-            )?;
-            tx.execute(
-                "INSERT INTO channels(id,name,is_general) VALUES(?,'general',1)",
-                [general],
-            )?;
-            tx.execute(
-                "INSERT INTO receipts VALUES(?,?,?,?,1)",
-                params![actor, op, hash, general],
-            )?;
+            seed(&tx, group, actor, op, hash, &name, &display)?;
             if let Some(policy) = limits {
                 policy.install(&tx)?;
                 policy.check(&tx)?;

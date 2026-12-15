@@ -200,6 +200,10 @@ pub(super) fn slot(spaces: &Path, group: Id, create: bool) -> Result<PathBuf> {
 
 pub(super) fn verify(db: &Connection, group: Id) -> Result<()> {
     format(db, 0x4d535043)?;
+    verify_contents(db, group)
+}
+
+pub(super) fn verify_contents(db: &Connection, group: Id) -> Result<()> {
     let valid: bool = db.query_row(
         "SELECT (SELECT id FROM space WHERE singleton=1)=?
             AND (SELECT count(*) FROM members WHERE active AND role='owner')=1

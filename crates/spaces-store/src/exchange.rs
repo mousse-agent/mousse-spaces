@@ -201,7 +201,7 @@ impl Service {
         let group = proof.group().ok_or(Denied)?;
         let db = self.remote_database(group)?;
         let session = Session {
-            service: self,
+            source: crate::Source::Local(self),
             group,
             key: proof.actor(),
         };
@@ -326,7 +326,7 @@ pub struct Page {
 
 /// Only the operations exposed to an authenticated member socket. Keep the
 /// local session private, including when adding new administration methods.
-pub struct RemoteSession<'a>(Session<'a>);
+pub struct RemoteSession<'a>(pub(crate) Session<'a>);
 
 impl RemoteSession<'_> {
     pub fn channel_list(

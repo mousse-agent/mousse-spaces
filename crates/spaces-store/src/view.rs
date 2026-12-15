@@ -109,10 +109,16 @@ impl Session<'_> {
         mode: TransactionBehavior,
         f: impl FnOnce(&Connection, Principal) -> Result<T>,
     ) -> Result<T> {
-        let mut db = self.service.database(self.group)?;
+        let mut db = match &self.source {
+            crate::Source::Local(service) => service.database(self.group)?,
+            crate::Source::Managed(store, grant) => store.assigned(*grant)?,
+        };
         let tx = db.transaction_with_behavior(mode)?;
         let principal = self.principal(&tx)?;
         let value = f(&tx, principal)?;
+        if let crate::Source::Managed(_, grant) = &self.source {
+            grant.current()?;
+        }
         tx.commit()?;
         Ok(value)
     }

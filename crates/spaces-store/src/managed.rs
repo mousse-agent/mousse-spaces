@@ -1,4 +1,6 @@
-//! Host-only staging. This type cannot open sessions or issue grants.
+//! Managed files require the embedding host to authenticate every grant.
+mod owner;
+pub use owner::ManagedGrant;
 mod catalog;
 #[cfg(test)]
 mod tests;
@@ -116,10 +118,28 @@ impl StageReceipt {
         {
             return Err(Error::Invalid);
         }
+        let bound: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM stage WHERE singleton=1 AND space_id=? AND epoch=? AND job_id=? AND handle=?)",
+            params![self.space_id,self.epoch as i64,self.job_id,self.handle],|r|r.get(0))?;
+        if !bound {
+            return Err(Error::Invalid);
+        }
+        if db.query_row("SELECT EXISTS(SELECT 1 FROM space)", [], |r| {
+            r.get::<_, bool>(0)
+        })? {
+            let created: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM receipts r JOIN channels c ON c.id=r.result
+                   WHERE r.revision=1 AND c.is_general)",
+                [],
+                |r| r.get(0),
+            )?;
+            if !created {
+                return Err(Error::Invalid);
+            }
+            return files::verify_contents(db, self.space_id);
+        }
         let valid: bool = db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM stage WHERE singleton=1 AND space_id=?
-                AND epoch=? AND job_id=? AND handle=?)
-             AND NOT EXISTS(SELECT 1 FROM space)
+            "SELECT NOT EXISTS(SELECT 1 FROM space)
              AND NOT EXISTS(SELECT 1 FROM members)
              AND NOT EXISTS(SELECT 1 FROM devices)
              AND NOT EXISTS(SELECT 1 FROM bots)
@@ -130,7 +150,7 @@ impl StageReceipt {
              AND NOT EXISTS(SELECT 1 FROM invites)
              AND NOT EXISTS(SELECT 1 FROM pending)
              AND NOT EXISTS(SELECT 1 FROM messages)",
-            params![self.space_id, self.epoch as i64, self.job_id, self.handle],
+            [],
             |r| r.get(0),
         )?;
         if !valid

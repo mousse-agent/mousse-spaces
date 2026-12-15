@@ -1,0 +1,111 @@
+use super::{ManagedStore, StageReceipt};
+use crate::{
+    files, recovery, seed, Created, Error, GroupLimits, Id, RemoteSession, Result, Session, Source,
+};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use spaces_core::{
+    label,
+    Error::{Conflict, Denied, Stale},
+    PublicKey,
+};
+use std::time::Instant;
+
+/// A verified, short-lived assignment from the trusted host. The host checks
+/// the account, device signature, target boot and operation before each call.
+#[derive(Clone, Copy)]
+pub struct ManagedGrant {
+    pub receipt: StageReceipt,
+    pub limits: GroupLimits,
+    pub device: PublicKey,
+    pub deadline: Instant,
+}
+
+impl ManagedGrant {
+    pub(crate) fn current(&self) -> Result<()> {
+        if Instant::now() >= self.deadline {
+            return Err(Stale.into());
+        }
+        Ok(())
+    }
+}
+
+impl ManagedStore {
+    pub(crate) fn assigned(&self, grant: ManagedGrant) -> Result<Connection> {
+        grant.current()?;
+        let r = grant.receipt;
+        let l = grant.limits;
+        let bound: bool=self.catalog.query_row(
+            "SELECT EXISTS(SELECT 1 FROM stages WHERE complete=1 AND space_id=? AND epoch=?
+              AND job_id=? AND handle=? AND version=? AND max_people=? AND max_bytes=? AND read_only=?)",
+            params![r.space_id,r.epoch,r.job_id,r.handle,l.version,l.max_people,l.max_bytes,l.read_only], |row|row.get(0))?;
+        if !bound {
+            return Err(Denied.into());
+        }
+        let dir = files::slot(&self.spaces, r.space_id, false)?;
+        let db = recovery::connect(&dir.join("space.sqlite"), false, |db| r.verify(db, l))?;
+        files::enable_wal(&db)?;
+        grant.current()?;
+        Ok(db)
+    }
+
+    /// Bind the original owner and general channel in the staged file. The
+    /// same operation can be retried after either process loses its reply.
+    pub fn initialize(
+        &mut self,
+        grant: ManagedGrant,
+        op: Id,
+        name: &str,
+        display: &str,
+    ) -> Result<Created> {
+        let group = grant.receipt.space_id;
+        let name = label(name)?;
+        let display = label(display)?;
+        let actor = grant.device.as_bytes().as_slice();
+        let hash = spaces_core::bootstrap_hash(&name, &display);
+        let mut db = self.assigned(grant)?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let exists: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM space)", [], |r| r.get(0))?;
+        let result = if exists {
+            tx.query_row(
+                "SELECT m.id,c.id FROM receipts r JOIN devices d ON d.pub=r.actor
+                JOIN members m ON m.id=d.member_id JOIN channels c ON c.id=r.result
+                WHERE r.actor=? AND r.op=? AND r.intent=? AND r.revision=1
+                AND c.is_general AND m.active AND m.role='owner' AND NOT d.revoked",
+                params![actor, op, hash],
+                |r| {
+                    Ok(Created {
+                        group,
+                        owner: r.get(0)?,
+                        general: r.get(1)?,
+                    })
+                },
+            )
+            .optional()?
+            .ok_or(Conflict)?
+        } else {
+            grant.limits.check_initial(&name, &display)?;
+            let created = seed(&tx, group, actor, op, hash, &name, &display)?;
+            grant.limits.check(&tx)?;
+            created
+        };
+        grant.current()?;
+        tx.commit()?;
+        let dir = files::slot(&self.spaces, group, false)?;
+        files::flush_group(db, &dir)?;
+        files::sync_directory(&dir)?;
+        grant.current()?;
+        Ok(result)
+    }
+
+    /// Open only an enrolled device. Every read and write rechecks the grant
+    /// and the current membership inside the assigned database.
+    pub fn authorized(&self, grant: ManagedGrant) -> Result<RemoteSession<'_>> {
+        let session = Session {
+            source: Source::Managed(self, grant),
+            group: grant.receipt.space_id,
+            key: grant.device,
+        };
+        session.principal(&self.assigned(grant)?)?;
+        Ok(RemoteSession(session))
+    }
+}
