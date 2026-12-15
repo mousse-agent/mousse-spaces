@@ -52,6 +52,10 @@ independently before trusting a server. Link handling stops at preview.
 See the [proposed locator format](spec/locators.md) for the typed encoder,
 address checks, expiration rules and public vectors.
 
+The [creator code exchange proposal](spec/creator-pairing.md) is available
+for offline protocol review in the core crate's unit tests. The listener
+still requires a separately provisioned creator key.
+
 ## Standalone loopback server
 
 Use an existing, durable private data directory on encrypted local storage.
