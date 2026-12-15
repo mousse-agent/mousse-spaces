@@ -32,6 +32,21 @@ fn signed_replay_requires_live_authority() {
         text: "First".into(),
     };
     let raw = m.signed(&b).unwrap();
+    let mut corrupt = raw.clone();
+    *corrupt.last_mut().unwrap() ^= 1;
+    assert!(matches!(jo.send(&corrupt, 2), Err(Policy(Denied))));
+    m.member = g.owner;
+    assert!(matches!(
+        jo.send(&m.signed(&b).unwrap(), 2),
+        Err(Policy(Denied))
+    ));
+    m.member = member;
+    m.group = [0; 16];
+    assert!(matches!(
+        jo.send(&m.signed(&b).unwrap(), 2),
+        Err(Policy(Denied))
+    ));
+    m.group = g.group;
     assert!(matches!(owner.send(&raw, 2), Err(Policy(Denied))));
     let ack = jo.send(&raw, 2).unwrap();
     assert_eq!(ack, jo.send(&raw, 3).unwrap());
@@ -48,5 +63,6 @@ fn signed_replay_requires_live_authority() {
     assert!(jo.history(g.general, None, 1).is_err());
     let page = owner.history(g.general, None, 1).unwrap();
     assert_eq!(page.head, 1);
+    assert_eq!(page.rows.len(), 1);
     assert_eq!(page.rows[0].signed, raw);
 }

@@ -2,7 +2,13 @@
 
 A local Rust service for Groups and channels. Each Group has its own SQLite file,
 owner, roster and permanent `general` channel. The CLI opens the service for one
-command at a time. There is no network listener, messaging or remote enrollment.
+command at a time. The Rust library also supports signed messages and explicit
+device approval. There is no network listener in this version.
+
+New Group files use version 2. Existing version 1 files remain available to
+the local CLI without automatic migration. The store checks current access
+before returning a message receipt or reading history. A Group's database
+contains readable text, so use encrypted local storage.
 
 ## Build and verify
 
@@ -14,6 +20,7 @@ at `8230f2da447d8bef8a006c600f2223288b6ecf57`. Cargo resolves the sibling
 ```sh
 git -C ../mousse-net rev-parse HEAD
 cargo test --locked --test group_isolation
+cargo test --locked --test message
 cargo test --workspace --locked
 cargo run --locked -p mousse-spaces -- --help
 ```

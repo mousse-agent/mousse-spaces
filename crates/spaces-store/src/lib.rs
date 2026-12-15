@@ -1,5 +1,6 @@
 //! Local, synchronous service. The caller controls a private data root.
-//! Session construction needs possession of a local key and has no remote endpoint.
+//! A local session requires a private key. Remote sessions require a verified
+//! socket proof and current membership in the selected Group.
 mod apply;
 mod exchange;
 mod files;

@@ -549,5 +549,17 @@ mod tests {
         assert!(Mutation::verify(&raw, k.public_key(), f.group, Some([6; 16]), 99).is_ok());
         assert!(Mutation::verify(&raw, k.public_key(), f.group, Some([6; 16]), 100).is_err());
         assert!(Message::verify(&raw).is_err());
+        let mut envelope = SignedEnvelope::decode(&raw).unwrap();
+        envelope.record.push(0);
+        assert!(Mutation::verify(
+            &envelope.encode(),
+            k.public_key(),
+            f.group,
+            Some([6; 16]),
+            99
+        )
+        .is_err());
+        assert!(Frame::decode(&[0xff]).is_err());
+        assert!(Frame::decode(&vec![0; FRAME + 1]).is_err());
     }
 }
