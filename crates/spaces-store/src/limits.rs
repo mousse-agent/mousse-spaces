@@ -73,7 +73,7 @@ impl Service {
     }
 }
 
-fn current(db: &Connection) -> Result<Option<GroupLimits>> {
+pub(super) fn current(db: &Connection) -> Result<Option<GroupLimits>> {
     match db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? {
         1 | 2 => Ok(None),
         3 => Ok(Some(db.query_row(
@@ -135,6 +135,7 @@ impl GroupLimits {
                     max_bytes INTEGER NOT NULL CHECK(max_bytes>=0),
                     read_only INTEGER NOT NULL CHECK(read_only IN (0,1))
                  ) STRICT;
+                 CREATE INDEX message_sizes ON messages(length(signed));
                  PRAGMA user_version=3;",
             )?,
         }

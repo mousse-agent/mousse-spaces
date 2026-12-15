@@ -518,7 +518,12 @@ impl Session<'_> {
             if m.created > now.saturating_add(120_000) {
                 return Err(Denied.into());
             }
-            capacity(db, "SELECT count(*) FROM messages", 4096)?;
+            // A host policy bounds retained messages by their signed bytes
+            // and metadata. Keep the original count guard on standalone files.
+            let policy = crate::limits::current(db)?;
+            if policy.is_none() {
+                capacity(db, "SELECT count(*) FROM messages", 4096)?;
+            }
             let seq: i64 = db.query_row(
                 "SELECT coalesce(max(seq),0)+1 FROM messages WHERE channel=?",
                 [m.channel],
@@ -538,7 +543,9 @@ impl Session<'_> {
                     integer(now)?
                 ],
             )?;
-            crate::limits::check_growth(db)?;
+            if let Some(policy) = policy {
+                policy.check(db)?;
+            }
             Ok(Ack {
                 id: m.id,
                 seq: counter(seq)?,

@@ -259,8 +259,10 @@ supported. No edits, replies, mentions, subscriptions, search or retention.
 This listener serializes store operations and reply release across Groups.
 It allows 16 sockets, 256 incoming messages per socket, one outstanding
 request per socket, a 60-second idle timeout and a 5-second write timeout.
-It caps creation at 64 catalog entries and each Group at 4,096 messages,
-1,024 live invites and 4,096 open applications. Denial or cancellation frees
+It caps creation at 64 catalog entries. Standalone Groups without an
+installed policy allow 4,096 messages. A host policy replaces this count
+with its logical byte budget. Each Group allows 1,024 live invites and
+4,096 open applications. Denial or cancellation frees
 an open slot and blocks that key on the same invite. Open applications and
 retained closures together have a hard limit of 8,192 rows per Group. At that limit
 withdraw an invite or wait for expiry before accepting more applications.
@@ -428,7 +430,7 @@ Limits and content writes serialize through immediate SQLite transactions.
 Current authorization and receipt checks precede admission. A new write
 must fit both inclusive limits, including its receipt and related rows,
 or the transaction rolls back with `limit`. Pending joins consume bytes,
-and approval consumes a seat. The engine's existing safety caps still apply.
+and approval consumes a seat. The separate invitation, application and roster caps still apply.
 Downgrading below current usage or setting `read_only` freezes ordinary writes
 without evicting people or deleting history. Reads, authorized retries,
 revocations, removals, strict permission reductions, invite withdrawals,
