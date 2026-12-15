@@ -19,6 +19,8 @@ git -C ../mousse-net rev-parse HEAD
 cargo test --locked --test group_isolation
 cargo test --locked --test enrollment
 cargo test --locked -p spaces-store --test limits
+cargo test --locked -p spaces-store --test managed_stage
+cargo test --locked -p spaces-store --lib managed::tests::interrupted_stage
 cargo test --locked --test message
 cargo test --locked --test standalone_roundtrip
 cargo test --locked --test pairing_matrix
@@ -392,6 +394,51 @@ owner "$group" apply "$revoke_op" "$rev" revoke "$device"
   channel. A forced removal can leave it without a manager. The owner can
   promote an existing participant through `Command::SetAdmin` in the store API.
   Inaccessible and unknown channels both return `access_denied`.
+
+### Managed staging for an embedding host
+
+Use a dedicated, initially empty directory on encrypted local storage. Supply
+an absolute path without parent traversal. Provision the directory durably
+with mode 0700 on Unix or an equivalent private ACL on Windows. The host
+verifies ownership, encryption, trusted ancestors and exclusive access.
+Keep the root lock, `managed.v1` marker, catalog, Space files and SQLite
+sidecars together. Standalone and managed roots have incompatible formats.
+
+The host must authenticate the assignment and verify its freshness before
+calling this synchronous Rust API. Use one store per volume and serialize
+calls on a blocking worker. Only the host chooses the root.
+
+```rust
+use spaces_store::{GroupLimits, ManagedStore, StageRequest};
+
+let mut store = ManagedStore::open(root)?;
+let receipt = store.stage(StageRequest {
+    space_id, epoch, job_id,
+    limits: GroupLimits { version, max_people, max_bytes, read_only },
+})?;
+```
+
+Space and job IDs are externally assigned 16-byte arrays. Epoch and policy
+version are positive `u64` values. All counters fit signed 64-bit SQLite
+integers. Zero capacity and read-only policies can stage an empty file.
+The first reservation binds the Space, epoch, volume-unique job and all
+policy fields. A lower epoch returns `stale_revision`. Changed intent,
+including a higher epoch, returns `id_conflict`. Staging cannot reassign
+an existing Space.
+
+On success, report state `staged` with head zero. `StageReceipt` contains
+`space_id`, `epoch`, `job_id` and an opaque 16-byte `handle`. There is no
+creator grant, roster, channel, history or serving session. Initialization,
+activation and reassignment require separate authority and are unavailable
+through this API.
+
+After interruption, repeat the exact request. The store resumes the reserved
+slot, checks the file binding, policy and empty content, and repeats pending
+publication barriers before recording completion. The [filesystem durability
+limits](#publication-and-recovery) below apply. A completed retry verifies
+the file before returning the original receipt. A missing or mismatched
+completed file requires reconciliation. Never mint a replacement job,
+discard the catalog or treat a receipt as permission to serve.
 
 ### Optional per-Group admission limits
 
