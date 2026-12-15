@@ -58,6 +58,9 @@ still requires a separately provisioned creator key.
 
 ## Standalone loopback server
 
+For a pre-enrolled desktop profile, see the
+[stdio client bootstrap and protocol](crates/mousse-spaces-client/README.md).
+
 Use an existing, durable private data directory on encrypted local storage.
 Run the server under its own unprivileged account. Protect all private files
 with owner-only permissions or an equivalent Windows ACL. Stop the listener
