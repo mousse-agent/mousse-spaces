@@ -20,9 +20,37 @@ cargo test --locked --test group_isolation
 cargo test --locked --test enrollment
 cargo test --locked --test message
 cargo test --locked --test standalone_roundtrip
+cargo test --locked --test pairing_matrix
 cargo test --workspace --locked
 cargo run --locked -p mousse-spaces -- --help
 ```
+
+## Preview a Space link offline
+
+Pass an app URI or prefixed paste directly to the headless client. This
+example takes in-memory input and returns the intended action and destination
+for review. It makes no network requests and needs no keys or command-line
+arguments.
+
+```rust
+use spaces_client::{locator::{self, Action, Context, Destination}, preview_locator};
+
+fn review(input: &str) -> locator::Result<(Action, String)> {
+    let preview = preview_locator(input, Context::Remote)?;
+    let destination = match preview.destination {
+        Destination::Managed => "Managed Group".to_owned(),
+        Destination::Standalone(server) => {
+            format!("{}:{}", server.origin.host(), server.origin.port())
+        }
+    };
+    Ok((preview.action, destination))
+}
+```
+
+The preview contains unverified claims. Compare the full connection details
+independently before trusting a server. Link handling stops at preview.
+See the [proposed locator format](spec/locators.md) for the typed encoder,
+address checks, expiration rules and public vectors.
 
 ## Standalone loopback server
 
