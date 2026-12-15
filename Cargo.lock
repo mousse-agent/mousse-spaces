@@ -1154,6 +1154,7 @@ version = "0.1.0"
 dependencies = [
  "data-encoding",
  "mousse-net-core",
+ "rand_core",
  "sha2",
  "thiserror",
  "unicode-normalization",

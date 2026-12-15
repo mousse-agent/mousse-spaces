@@ -1,4 +1,6 @@
 //! Group policy and local operation intents. No transport or persistent state.
+#[cfg(test)]
+mod creator_pairing;
 pub mod locator;
 pub mod wire;
 use mousse_net_core::cbor::{
