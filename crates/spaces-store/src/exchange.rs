@@ -1,0 +1,309 @@
+//! The listener owns challenges and creator provisioning. No remote path
+//! accepts an acting member id, a local key file, or an arbitrary store command.
+use crate::{
+    apply::{capacity, new_key},
+    files, random_id, Created, Error, Id, Principal, Receipt, Result, Service, Session,
+};
+use rusqlite::{
+    params, OptionalExtension,
+    TransactionBehavior::{Deferred, Immediate},
+};
+use spaces_core::{
+    wire::{Action, Login, Message, Mutation, Pending, Proof, MAX},
+    Command,
+    Error::*,
+    PublicKey, Selection,
+};
+
+fn integer(n: u64) -> Result<i64> {
+    i64::try_from(n).map_err(|_| Limit.into())
+}
+fn counter(n: i64) -> Result<u64> {
+    u64::try_from(n).map_err(|_| Error::Invalid)
+}
+fn moderator(actor: Principal) -> Result<()> {
+    if matches!(actor,Principal::Person{role,..} if role=="owner" || role=="admin") {
+        Ok(())
+    } else {
+        Err(Denied.into())
+    }
+}
+
+impl Service {
+    pub fn create_signed(
+        &mut self,
+        proof: &Proof,
+        creator: PublicKey,
+        signed: &[u8],
+        now: u64,
+    ) -> Result<Created> {
+        if !matches!(proof.login(), Login::Creator) || proof.actor() != creator {
+            return Err(Denied.into());
+        }
+        let mutation = Mutation::verify(signed, creator, None, None, now).map_err(|_| Denied)?;
+        let Action::Create(owner) = mutation.action else {
+            return Err(Denied.into());
+        };
+        self.bootstrap(
+            (creator, owner.device, Some(owner.intent(mutation.op))),
+            mutation.op,
+            &owner.name,
+            &owner.display,
+            files::sync_directory,
+        )
+    }
+
+    pub fn remote(&self, proof: &Proof) -> Result<Session<'_>> {
+        if !matches!(proof.login(), Login::Open) {
+            return Err(Denied.into());
+        }
+        let group = proof.group().ok_or(Denied)?;
+        let db = self.database(group)?;
+        if db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? != 2 {
+            return Err(Denied.into());
+        }
+        let session = Session {
+            service: self,
+            group,
+            key: proof.actor(),
+        };
+        if !matches!(session.principal(&db)?, Principal::Person { .. }) {
+            return Err(Denied.into());
+        }
+        Ok(session)
+    }
+
+    pub fn request_join(&self, proof: &Proof, now: u64) -> Result<Pending> {
+        let Login::Join { invite, display } = proof.login() else {
+            return Err(Denied.into());
+        };
+        let mut db = self.database(proof.group().ok_or(Denied)?)?;
+        let tx = db.transaction_with_behavior(Immediate)?;
+        let applicant = proof.actor();
+        new_key(&tx, applicant)?;
+        let expires = tx
+            .query_row(
+                "SELECT expires FROM live_invites WHERE id=? AND expires>?",
+                params![invite, integer(now)?],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()?
+            .ok_or(Denied)?;
+        let key = applicant.as_bytes().as_slice();
+        let existing = tx
+            .query_row(
+                "SELECT id,display,denied FROM pending WHERE invite=? AND applicant=?",
+                params![invite, key],
+                |r| {
+                    Ok((
+                        r.get::<_, Id>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, bool>(2)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let id = match existing {
+            Some((id, prior, false)) if prior == *display => id,
+            Some(_) => return Err(Denied.into()),
+            None => {
+                capacity(&tx, "SELECT count(*) FROM pending", 4096)?;
+                let id = random_id()?;
+                tx.execute(
+                    "INSERT INTO pending(id,invite,applicant,display) VALUES(?,?,?,?)",
+                    params![id, invite, key, display],
+                )?;
+                id
+            }
+        };
+        tx.commit()?;
+        Ok(Pending {
+            id,
+            applicant,
+            display: display.clone(),
+            expires: counter(expires)?,
+        })
+    }
+}
+
+#[derive(Debug, PartialEq)]
+pub struct Ack {
+    pub id: Id,
+    pub seq: u64,
+    pub committed: u64,
+}
+pub struct Entry {
+    pub seq: u64,
+    pub committed: u64,
+    pub signed: Vec<u8>,
+}
+pub struct Page {
+    pub head: u64,
+    pub rows: Vec<Entry>,
+}
+
+impl Session<'_> {
+    pub fn pending(&self, now: u64, after: Option<Id>, limit: u64) -> Result<Vec<Pending>> {
+        if !(1..=16).contains(&limit) {
+            return Err(Limit.into());
+        }
+        self.transaction(Deferred, |db, actor| {
+            moderator(actor)?;
+            let mut query = db.prepare(
+                "SELECT p.id,p.applicant,p.display,i.expires FROM pending p
+                JOIN live_invites i ON p.invite=i.id WHERE NOT p.denied AND i.expires>?1
+                AND (?2 IS NULL OR p.id>?2) ORDER BY p.id LIMIT ?3",
+            )?;
+            let mut rows = query.query(params![integer(now)?, after, integer(limit)?])?;
+            let mut out = Vec::new();
+            while let Some(row) = rows.next()? {
+                out.push(Pending {
+                    id: row.get(0)?,
+                    applicant: PublicKey::from_sec1(&row.get::<_, Vec<u8>>(1)?)
+                        .map_err(|_| Error::Invalid)?,
+                    display: row.get(2)?,
+                    expires: counter(row.get(3)?)?,
+                });
+            }
+            Ok(out)
+        })
+    }
+
+    pub fn apply_signed(&self, signed: &[u8], now: u64) -> Result<(Receipt, Action)> {
+        let member = self.transaction(Deferred, |_, actor| match actor {
+            Principal::Person { id, .. } => Ok(id),
+            _ => Err(Denied.into()),
+        })?;
+        let m = Mutation::verify(signed, self.key, Some(self.group), Some(member), now)
+            .map_err(|_| Denied)?;
+        let command = match &m.action {
+            Action::Create(_) => return Err(Denied.into()),
+            Action::Invite(t) => Command::Issue { expires: *t, now },
+            Action::Withdraw(id) => Command::Withdraw(*id),
+            Action::Decide {
+                pending: p,
+                approve,
+            } => Command::Decide {
+                id: p.id,
+                applicant: p.applicant,
+                approve: *approve,
+                expires: p.expires,
+                now,
+            },
+            Action::Private(name) => Command::Create(Selection {
+                name: name.clone(),
+                members: vec![member],
+                bots: vec![],
+            }),
+            Action::Revoke { member, device } => Command::RevokeBound {
+                member: *member,
+                device: *device,
+            },
+        };
+        Ok((
+            self.apply(m.op, m.revision.ok_or(Denied)?, command)?,
+            m.action,
+        ))
+    }
+
+    pub fn send(&self, signed: &[u8], now: u64) -> Result<Ack> {
+        let (m, digest) = Message::verify(signed).map_err(|_| Denied)?;
+        if m.group != self.group || m.author != self.key || m.created > now.saturating_add(120000) {
+            return Err(Denied.into());
+        }
+        self.transaction(Immediate, |db, actor| {
+            if !matches!(actor,Principal::Person{id,..} if id==m.member) {
+                return Err(Denied.into());
+            }
+            actor.channel(db, m.channel)?;
+            let prior = db
+                .query_row(
+                    "SELECT digest,seq,committed,channel,author FROM messages WHERE id=?",
+                    [m.id],
+                    |r| {
+                        Ok((
+                            r.get::<_, [u8; 32]>(0)?,
+                            r.get::<_, i64>(1)?,
+                            r.get::<_, i64>(2)?,
+                            r.get::<_, Id>(3)?,
+                            r.get::<_, Vec<u8>>(4)?,
+                        ))
+                    },
+                )
+                .optional()?;
+            if let Some((hash, seq, time, channel, author)) = prior {
+                if channel != m.channel || author != self.key.as_bytes().as_slice() {
+                    return Err(Denied.into());
+                }
+                if hash != digest {
+                    return Err(Conflict.into());
+                }
+                return Ok(Ack {
+                    id: m.id,
+                    seq: counter(seq)?,
+                    committed: counter(time)?,
+                });
+            }
+            capacity(db, "SELECT count(*) FROM messages", 4096)?;
+            let seq: i64 = db.query_row(
+                "SELECT coalesce(max(seq),0)+1 FROM messages WHERE channel=?",
+                [m.channel],
+                |r| r.get(0),
+            )?;
+            db.execute(
+                "INSERT INTO messages(id,channel,seq,member,author,signed,digest,committed)
+                        VALUES(?,?,?,?,?,?,?,?)",
+                params![
+                    m.id,
+                    m.channel,
+                    seq,
+                    m.member,
+                    m.author.as_bytes().as_slice(),
+                    signed,
+                    digest,
+                    integer(now)?
+                ],
+            )?;
+            Ok(Ack {
+                id: m.id,
+                seq: counter(seq)?,
+                committed: now,
+            })
+        })
+    }
+
+    pub fn history(&self, channel: Id, before: Option<u64>, limit: u64) -> Result<Page> {
+        if !(1..=12).contains(&limit) {
+            return Err(Limit.into());
+        }
+        self.transaction(Deferred, |db, actor| {
+            actor.channel(db, channel)?;
+            let head = db.query_row(
+                "SELECT coalesce(max(seq),0) FROM messages WHERE channel=?",
+                [channel],
+                |r| r.get(0),
+            )?;
+            let mut q = db.prepare(
+                "SELECT seq,committed,signed FROM messages
+                WHERE channel=? AND seq<? ORDER BY seq DESC LIMIT ?",
+            )?;
+            let mut rows = q.query(params![
+                channel,
+                integer(before.unwrap_or(MAX))?,
+                integer(limit)?
+            ])?;
+            let mut out = Vec::new();
+            while let Some(r) = rows.next()? {
+                out.push(Entry {
+                    seq: counter(r.get(0)?)?,
+                    committed: counter(r.get(1)?)?,
+                    signed: r.get(2)?,
+                });
+            }
+            Ok(Page {
+                head: counter(head)?,
+                rows: out,
+            })
+        })
+    }
+}

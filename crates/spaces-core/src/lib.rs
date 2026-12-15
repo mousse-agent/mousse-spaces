@@ -81,6 +81,22 @@ pub enum Command {
     RemoveMember(Id),
     RemoveBot(Id),
     RevokeDevice(Id),
+    RevokeBound {
+        member: Id,
+        device: Id,
+    },
+    Issue {
+        expires: u64,
+        now: u64,
+    },
+    Withdraw(Id),
+    Decide {
+        id: Id,
+        applicant: PublicKey,
+        approve: bool,
+        expires: u64,
+        now: u64,
+    },
     SetAdmin {
         member: Id,
         admin: bool,
@@ -138,6 +154,24 @@ impl Command {
             Self::RemoveMember(id) => vec![Text("remove".into()), bytes(id)],
             Self::RemoveBot(id) => vec![Text("disable".into()), bytes(id)],
             Self::RevokeDevice(id) => vec![Text("revoke".into()), bytes(id)],
+            Self::RevokeBound { member, device } => {
+                vec![Text("device.revoke".into()), bytes(member), bytes(device)]
+            }
+            Self::Issue { expires, .. } => vec![Text("invite.issue".into()), Uint(*expires)],
+            Self::Withdraw(id) => vec![Text("invite.revoke".into()), bytes(id)],
+            Self::Decide {
+                id,
+                applicant,
+                approve,
+                expires,
+                ..
+            } => vec![
+                Text("pending.decide".into()),
+                bytes(id),
+                bytes(applicant.as_bytes()),
+                Uint(u64::from(*approve)),
+                Uint(*expires),
+            ],
             Self::SetAdmin { member, admin } => {
                 vec![Text("admin".into()), bytes(member), Uint(*admin as u64)]
             }

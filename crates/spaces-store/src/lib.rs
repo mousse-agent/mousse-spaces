@@ -1,7 +1,9 @@
 //! Local, synchronous service. The caller controls a private data root.
 //! Session construction needs possession of a local key and has no remote endpoint.
 mod apply;
+mod exchange;
 mod files;
+pub use exchange::{Ack, Entry, Page};
 mod recovery;
 mod view;
 
@@ -145,18 +147,35 @@ impl Service {
         op: Id,
         name: &str,
         display: &str,
+        sync_directory: impl FnMut(&Path) -> Result<()>,
+    ) -> Result<Created> {
+        self.bootstrap(
+            (key.public_key(), key.public_key(), None),
+            op,
+            name,
+            display,
+            sync_directory,
+        )
+    }
+
+    fn bootstrap(
+        &mut self,
+        (creator, public, intent): (PublicKey, PublicKey, Option<[u8; 32]>),
+        op: Id,
+        name: &str,
+        display: &str,
         mut sync_directory: impl FnMut(&Path) -> Result<()>,
     ) -> Result<Created> {
         let name = label(name)?;
         let display = label(display)?;
-        let hash = bootstrap_hash(&name, &display);
-        let public = key.public_key();
+        let hash = intent.unwrap_or_else(|| bootstrap_hash(&name, &display));
+        let grant = creator.as_bytes().as_slice();
         let actor = public.as_bytes().as_slice();
         let pending = self
             .catalog
             .query_row(
                 "SELECT id,intent,ready FROM groups WHERE actor=? AND op=?",
-                params![actor, op],
+                params![grant, op],
                 |r| {
                     Ok((
                         r.get::<_, Id>(0)?,
@@ -170,10 +189,18 @@ impl Service {
             Some((group, intent, ready)) if intent == hash => (group, ready),
             Some(_) => return Err(Conflict.into()),
             None => {
+                if intent.is_some()
+                    && self
+                        .catalog
+                        .query_row("SELECT count(*) FROM groups", [], |r| r.get::<_, i64>(0))?
+                        >= 64
+                {
+                    return Err(Limit.into());
+                }
                 let id = random_id()?;
                 self.catalog.execute(
                     "INSERT INTO groups VALUES(?,?,?,?,0)",
-                    params![id, actor, op, hash],
+                    params![id, grant, op, hash],
                 )?;
                 (id, false)
             }

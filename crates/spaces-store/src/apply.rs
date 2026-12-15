@@ -43,6 +43,13 @@ impl Session<'_> {
                         )?
                 }
                 RevokeDevice(target) => owner || *target == device,
+                RevokeBound { member, device: target } => {
+                    (owner || *target == device)
+                        && db.query_row("SELECT EXISTS(SELECT 1 FROM devices WHERE id=? AND member_id=?)", params![target, member], |r| {
+                            r.get::<_, bool>(0)
+                        })?
+                }
+                Issue { .. } | Withdraw(_) | Decide { .. } => moderator,
                 Rename(_) | AllowChannelCreation(_) => moderator,
                 Create(_) => {
                     moderator
@@ -141,7 +148,61 @@ impl Session<'_> {
                     db.execute("DELETE FROM channel_bots WHERE bot_id=?", [bot])?;
                     bot
                 }
-                RevokeDevice(target) => {
+                Issue { expires, now } => {
+                    if expires <= now || expires > now.saturating_add(86_400_000) {
+                        return Err(Denied.into());
+                    }
+                    capacity(db, "SELECT count(*) FROM invites", 1024)?;
+                    let invite = random_id()?;
+                    db.execute(
+                        "INSERT INTO invites(id,issuer,expires) VALUES(?,?,?)",
+                        params![invite, device, i64::try_from(expires).map_err(|_| Limit)?],
+                    )?;
+                    invite
+                }
+                Withdraw(invite) => {
+                    changed(db.execute("UPDATE invites SET closed=1 WHERE id=? AND NOT closed", [invite])?)?;
+                    invite
+                }
+                Decide {
+                    id,
+                    applicant,
+                    approve,
+                    expires,
+                    now,
+                } => {
+                    let (invite, display): (Id, String) = db
+                        .query_row(
+                            "SELECT i.id,p.display FROM pending p JOIN live_invites i ON i.id=p.invite
+                         WHERE p.id=? AND p.applicant=? AND NOT p.denied
+                           AND i.expires=? AND i.expires>?",
+                            params![
+                                id,
+                                applicant.as_bytes().as_slice(),
+                                i64::try_from(expires).map_err(|_| Limit)?,
+                                i64::try_from(now).map_err(|_| Limit)?
+                            ],
+                            |r| Ok((r.get(0)?, r.get(1)?)),
+                        )
+                        .optional()?
+                        .ok_or(Denied)?;
+                    if approve {
+                        new_key(db, applicant)?;
+                        capacity(db, "SELECT count(*) FROM members WHERE active", MAX_PEOPLE)?;
+                        changed(db.execute("UPDATE invites SET closed=1 WHERE id=? AND NOT closed", [invite])?)?;
+                        let member = random_id()?;
+                        db.execute("INSERT INTO members(id,display,role) VALUES(?,?,'member')", params![member, display])?;
+                        db.execute(
+                            "INSERT INTO devices(id,member_id,pub) VALUES(?,?,?)",
+                            params![random_id()?, member, applicant.as_bytes().as_slice()],
+                        )?;
+                        member
+                    } else {
+                        changed(db.execute("UPDATE pending SET denied=1 WHERE id=?", [id])?)?;
+                        id
+                    }
+                }
+                RevokeDevice(target) | RevokeBound { device: target, .. } => {
                     changed(db.execute(
                         "UPDATE devices SET revoked=1 WHERE id=? AND NOT revoked
                         AND member_id NOT IN (SELECT id FROM members WHERE role='owner')",
@@ -229,7 +290,7 @@ fn disable_orphans(db: &Connection) -> Result<()> {
     Ok(())
 }
 
-fn capacity(db: &Connection, query: &str, max: usize) -> Result<()> {
+pub(super) fn capacity(db: &Connection, query: &str, max: usize) -> Result<()> {
     let count: i64 = db.query_row(query, [], |r| r.get(0))?;
     if usize::try_from(count).map_err(|_| crate::Error::Invalid)? >= max {
         return Err(Limit.into());
@@ -237,7 +298,7 @@ fn capacity(db: &Connection, query: &str, max: usize) -> Result<()> {
     Ok(())
 }
 
-fn new_key(db: &Connection, key: PublicKey) -> Result<()> {
+pub(super) fn new_key(db: &Connection, key: PublicKey) -> Result<()> {
     let used: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM devices WHERE pub=?1
             UNION ALL SELECT 1 FROM bots WHERE pub=?1)",

@@ -1,0 +1,52 @@
+use spaces_core::{wire::Message, Command, Error::*};
+use spaces_store::{Error::Policy, Service, SoftwareKey};
+
+#[test]
+fn signed_replay_requires_live_authority() {
+    let root = tempfile::tempdir().unwrap();
+    let mut store = Service::open(root.path()).unwrap();
+    let a = SoftwareKey::from_secret_bytes(&[1; 32]).unwrap();
+    let b = SoftwareKey::from_secret_bytes(&[2; 32]).unwrap();
+    let g = store.create(&a, [1; 16], "Group", "Owner").unwrap();
+    let owner = store.session(g.group, &a).unwrap();
+    let member = owner
+        .apply(
+            [2; 16],
+            1,
+            Command::Admit {
+                display: "Jo".into(),
+                key: b.public_key(),
+                admin: false,
+            },
+        )
+        .unwrap()
+        .id;
+    let jo = store.session(g.group, &b).unwrap();
+    let mut m = Message {
+        group: g.group,
+        channel: g.general,
+        id: [3; 16],
+        member,
+        author: b.public_key(),
+        created: 1,
+        text: "First".into(),
+    };
+    let raw = m.signed(&b).unwrap();
+    assert!(matches!(owner.send(&raw, 2), Err(Policy(Denied))));
+    let ack = jo.send(&raw, 2).unwrap();
+    assert_eq!(ack, jo.send(&raw, 3).unwrap());
+    m.text = "Other".into();
+    assert!(matches!(
+        jo.send(&m.signed(&b).unwrap(), 4),
+        Err(Policy(Conflict))
+    ));
+    let (device, revision) = owner.member_device(member).unwrap();
+    owner
+        .apply([4; 16], revision, Command::RevokeDevice(device))
+        .unwrap();
+    assert!(matches!(jo.send(&raw, 5), Err(Policy(Denied))));
+    assert!(jo.history(g.general, None, 1).is_err());
+    let page = owner.history(g.general, None, 1).unwrap();
+    assert_eq!(page.head, 1);
+    assert_eq!(page.rows[0].signed, raw);
+}
