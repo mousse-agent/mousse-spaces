@@ -81,11 +81,10 @@ impl Binding {
         let Destination::Standalone(connection) = preview.destination else {
             return Err(Failed);
         };
-        let fingerprint: Hash = Sha256::digest(server.as_bytes()).into();
         require(
             preview.action == Action::Setup
                 && &connection == trusted
-                && connection.fingerprint == fingerprint,
+                && connection.fingerprint == server.fingerprint(),
         )?;
         Ok(Self { connection, server })
     }

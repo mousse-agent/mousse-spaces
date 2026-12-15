@@ -45,7 +45,7 @@ fn binding(signing: &SoftwareKey) -> Binding {
     let server = signing.public_key();
     let connection = Connection {
         origin: "https://team.example:8443".parse().unwrap(),
-        fingerprint: Sha256::digest(server.as_bytes()).into(),
+        fingerprint: server.fingerprint(),
         trust: Trust::Ca,
     };
     Binding::checked(
@@ -61,6 +61,8 @@ fn binding(signing: &SoftwareKey) -> Binding {
 fn issue(signing: &SoftwareKey) -> (Server<'_>, DirectCode) {
     Server::issue(binding(signing), signing, NOW, &mut Draw(0)).unwrap()
 }
+
+mod rejection;
 
 fn start<'a>(
     server: &mut Server<'_>,
