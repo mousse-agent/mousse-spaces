@@ -1,0 +1,324 @@
+use mousse_spaces::Server;
+use rcgen::{
+    BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
+    KeyUsagePurpose,
+};
+use spaces_client::{now, pin, Draft, Endpoint, Error};
+use spaces_core::{
+    wire::{Action, Owner},
+    Id,
+};
+use spaces_store::{Service, SoftwareKey};
+use std::{path::Path, time::Duration};
+use tokio::{sync::oneshot, task::JoinHandle, time::timeout};
+
+fn key(n: u8) -> SoftwareKey {
+    SoftwareKey::from_secret_bytes(&[n; 32]).unwrap()
+}
+
+struct Keys {
+    ca: Vec<u8>,
+    cert: Vec<u8>,
+    tls: Vec<u8>,
+}
+impl Keys {
+    fn generate() -> Self {
+        let mut ca = CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca.distinguished_name
+            .push(DnType::CommonName, "Loopback test CA");
+        ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        ca.key_usages.push(KeyUsagePurpose::KeyCertSign);
+        let authority = KeyPair::generate().unwrap();
+        let root = ca.self_signed(&authority).unwrap();
+        let issuer = Issuer::new(ca, authority);
+        let tls = KeyPair::generate().unwrap();
+        let mut leaf = CertificateParams::new(vec!["127.0.0.1".to_owned()]).unwrap();
+        leaf.extended_key_usages
+            .push(ExtendedKeyUsagePurpose::ServerAuth);
+        let cert = leaf.signed_by(&tls, &issuer).unwrap();
+        Self {
+            ca: root.der().to_vec(),
+            cert: cert.der().to_vec(),
+            tls: tls.serialize_der(),
+        }
+    }
+
+    async fn start(&self, root: &Path) -> Running {
+        let signing = key(1);
+        let server = Server::bind(
+            "127.0.0.1:0".parse().unwrap(),
+            Service::open(root).unwrap(),
+            self.cert.clone(),
+            self.tls.clone(),
+            signing,
+            key(2).public_key(),
+        )
+        .await
+        .unwrap();
+        let endpoint = Endpoint {
+            address: server.address().unwrap(),
+            ca: self.ca.clone(),
+            spki: pin(&self.cert).unwrap(),
+            server: key(1).public_key(),
+        };
+        let (stop, rx) = oneshot::channel();
+        let task = tokio::spawn(server.run(async move {
+            let _ = rx.await;
+        }));
+        Running {
+            endpoint,
+            stop,
+            task,
+        }
+    }
+}
+struct Running {
+    endpoint: Endpoint,
+    stop: oneshot::Sender<()>,
+    task: JoinHandle<std::io::Result<()>>,
+}
+impl Running {
+    async fn shutdown(self) {
+        self.stop.send(()).unwrap();
+        self.task.await.unwrap().unwrap();
+    }
+}
+
+async fn denied_history(e: &Endpoint, key: &SoftwareKey, group: Id, channel: Id) {
+    let mut client = e.open(key, group).await.unwrap();
+    assert!(matches!(
+        client.history(channel, None).await,
+        Err(Error::Denied)
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn standalone_roundtrip() {
+    let root = tempfile::tempdir().unwrap();
+    let outbox = tempfile::tempdir().unwrap();
+    let file = outbox.path().join("pending");
+    let keys = Keys::generate();
+    let creator = key(2);
+    let owner = key(3);
+    let guest = key(4);
+    let stranger = key(5);
+    let other = key(6);
+    let first = keys.start(root.path()).await;
+    let e = &first.endpoint;
+    let mut wrong = e.clone();
+    wrong.spki[0] ^= 1;
+    assert!(matches!(
+        wrong.open(&owner, [1; 16]).await,
+        Err(Error::Trust)
+    ));
+    wrong = e.clone();
+    wrong.server = stranger.public_key();
+    assert!(matches!(
+        wrong.open(&owner, [1; 16]).await,
+        Err(Error::Trust)
+    ));
+
+    let create = || Owner::new([1; 16], "Alpha".into(), "Owner".into(), &owner);
+    assert!(matches!(
+        e.create(&stranger, [1; 16], create()).await,
+        Err(Error::Denied)
+    ));
+    // The outer creator signature is valid, but the owner signed another op.
+    assert!(matches!(
+        e.create(&creator, [8; 16], create()).await,
+        Err(Error::Denied)
+    ));
+    let mut malformed = create();
+    malformed.name = " ".into();
+    assert!(matches!(
+        e.create(&creator, [1; 16], malformed).await,
+        Err(Error::Denied)
+    ));
+    let a = e.create(&creator, [1; 16], create()).await.unwrap();
+    assert_eq!(
+        a.group,
+        e.create(&creator, [1; 16], create()).await.unwrap().group
+    );
+    let b = e
+        .create(
+            &creator,
+            [2; 16],
+            Owner::new([2; 16], "Beta".into(), "Owner".into(), &other),
+        )
+        .await
+        .unwrap();
+    assert_ne!(a.group, b.group);
+    assert!(matches!(
+        e.open(&creator, a.group).await,
+        Err(Error::Denied)
+    ));
+    assert!(matches!(e.open(&owner, b.group).await, Err(Error::Denied)));
+    let mut admin = e.open(&owner, a.group).await.unwrap();
+    assert_eq!(admin.member(), a.owner);
+    let mut stale = e.open(&owner, a.group).await.unwrap();
+    let private = admin
+        .command([3; 16], Action::Private("Notes".into()))
+        .await
+        .unwrap()
+        .unwrap();
+    let invite = admin
+        .command([4; 16], Action::Invite(now().unwrap() + 60_000))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        stale.command([9; 16], Action::Private("Old".into())).await,
+        Err(Error::Stale)
+    );
+    assert!(matches!(
+        e.join(&guest, b.group, invite, "Jo").await,
+        Err(Error::Denied)
+    ));
+    let claim = e.join(&guest, a.group, invite, "Jo").await.unwrap();
+    let repeated = e.join(&guest, a.group, invite, "Jo").await.unwrap();
+    assert_eq!(claim.id, repeated.id);
+    assert!(matches!(e.open(&guest, a.group).await, Err(Error::Denied)));
+    let pending = admin.pending(None).await.unwrap().pop().unwrap();
+    assert_eq!(claim.comparison(a.group), pending.comparison(a.group));
+    assert_eq!(pending.applicant, guest.public_key());
+    assert_eq!(pending.display, "Jo");
+    let mut changed = pending.clone();
+    changed.applicant = stranger.public_key();
+    let mut second_admin = e.open(&owner, a.group).await.unwrap();
+    assert!(matches!(
+        second_admin
+            .command(
+                [5; 16],
+                Action::Decide {
+                    pending: changed,
+                    approve: true
+                }
+            )
+            .await,
+        Err(Error::Denied)
+    ));
+    admin
+        .command(
+            [5; 16],
+            Action::Decide {
+                pending,
+                approve: true,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        e.join(&stranger, a.group, invite, "Sam").await,
+        Err(Error::Denied)
+    ));
+    assert!(matches!(e.open(&guest, b.group).await, Err(Error::Denied)));
+    denied_history(e, &guest, a.group, private).await;
+    denied_history(e, &guest, a.group, b.general).await;
+    let mut excluded = e.open(&guest, a.group).await.unwrap();
+    let hidden = excluded.prepare(private, "Denied").unwrap();
+    assert_eq!(
+        excluded
+            .transmit(&hidden)
+            .await
+            .unwrap()
+            .acknowledge()
+            .await,
+        Err(Error::Denied)
+    );
+    assert!(admin.history(private, None).await.unwrap().rows.is_empty());
+
+    let mut sender = e.open(&guest, a.group).await.unwrap();
+    let draft = sender.prepare(a.general, "First message").unwrap();
+    draft.save(&file).unwrap();
+    let id = draft.id();
+    {
+        // Keep the first socket alive without reading its ACK. Observe the
+        // actual commit from a different principal before losing the reply.
+        let _unread = sender.transmit(&draft).await.unwrap();
+        timeout(Duration::from_secs(10), async {
+            loop {
+                let page = admin.history(a.general, None).await.unwrap();
+                if page.head == 1 {
+                    assert_eq!(page.rows[0].message.id, id);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+    drop(sender);
+    drop(draft);
+    let saved = Draft::load(&file).unwrap();
+    let mut reconnected = e.open(&guest, a.group).await.unwrap();
+    let ack = reconnected
+        .transmit(&saved)
+        .await
+        .unwrap()
+        .acknowledge()
+        .await
+        .unwrap();
+    assert_eq!((ack.id, ack.seq), (id, 1));
+    first.shutdown().await;
+
+    let restarted = keys.start(root.path()).await;
+    let e = &restarted.endpoint;
+    let mut reader = e.open(&guest, a.group).await.unwrap();
+    let page = reader.history(a.general, None).await.unwrap();
+    assert_eq!((page.head, page.rows.len()), (1, 1));
+    let row = &page.rows[0];
+    assert_eq!((row.seq, row.committed), (1, ack.committed));
+    assert_eq!(row.message.id, id);
+    assert_eq!(row.message.author, guest.public_key());
+    assert_eq!(row.message.text, "First message");
+    assert!(e
+        .open(&other, b.group)
+        .await
+        .unwrap()
+        .history(b.general, None)
+        .await
+        .unwrap()
+        .rows
+        .is_empty());
+    let mut admin = e.open(&owner, a.group).await.unwrap();
+    let mut replay = e.open(&guest, a.group).await.unwrap();
+    let revoked_invite = admin
+        .command([7; 16], Action::Invite(now().unwrap() + 60_000))
+        .await
+        .unwrap()
+        .unwrap();
+    e.join(&stranger, a.group, revoked_invite, "Sam")
+        .await
+        .unwrap();
+    admin
+        .command([8; 16], Action::Withdraw(revoked_invite))
+        .await
+        .unwrap();
+    assert!(admin.pending(None).await.unwrap().is_empty());
+    assert!(matches!(
+        e.join(&stranger, a.group, revoked_invite, "Sam").await,
+        Err(Error::Denied)
+    ));
+    admin
+        .command(
+            [6; 16],
+            Action::Revoke {
+                member: reader.member(),
+                device: reader.device_id(),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        reader.history(a.general, None).await,
+        Err(Error::Denied)
+    ));
+    assert_eq!(
+        replay.transmit(&saved).await.unwrap().acknowledge().await,
+        Err(Error::Denied)
+    );
+    assert!(matches!(e.open(&guest, a.group).await, Err(Error::Denied)));
+    assert_eq!(admin.history(a.general, None).await.unwrap().head, 1);
+    restarted.shutdown().await;
+}

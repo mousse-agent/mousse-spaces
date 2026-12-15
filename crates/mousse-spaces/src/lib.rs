@@ -48,7 +48,10 @@ impl Callback for Upgrade {
                 && h.get(name)
                     .is_some_and(|v| v.as_bytes() == value.as_bytes())
         };
-        if r.uri().to_string() != PATH
+        if r.uri().path() != PATH
+            || r.uri().scheme().is_some()
+            || r.uri().authority().is_some()
+            || r.uri().query().is_some()
             || !exact("host", &self.0.to_string())
             || !exact("sec-websocket-protocol", PROTOCOL)
             || [
@@ -116,12 +119,12 @@ impl Server {
         tokio::pin!(stop);
         loop {
             tokio::select! {
-                _=&mut stop=>break,
-                Some(_)=tasks.join_next(),if !tasks.is_empty()=>{},
-                accepted=self.listener.accept(),if tasks.len()<CONNECTIONS=>{
-                    let (stream,peer)=accepted?;
-                    if peer.ip().is_loopback(){
-                        tasks.spawn(connection(stream,addr,self.tls.clone(),self.engine.clone()));
+                _ = &mut stop => break,
+                Some(_) = tasks.join_next(), if !tasks.is_empty() => {},
+                accepted = self.listener.accept(), if tasks.len() < CONNECTIONS => {
+                    let (stream, peer) = accepted?;
+                    if peer.ip().is_loopback() {
+                        tasks.spawn(connection(stream, addr, self.tls.clone(), self.engine.clone()));
                     }
                 }
             }
@@ -158,8 +161,20 @@ async fn connection(
     };
     let mut state = State::New;
     for _ in 0..256 {
-        let Ok(Some(Ok(msg))) = timeout(Duration::from_secs(60), socket.next()).await else {
-            return;
+        let msg = match timeout(Duration::from_secs(60), socket.next()).await {
+            Ok(Some(Ok(msg))) => msg,
+            Ok(Some(Err(tokio_tungstenite::tungstenite::Error::Capacity(_)))) => {
+                let _ = timeout(
+                    DEADLINE,
+                    socket.close(Some(CloseFrame {
+                        code: CloseCode::Size,
+                        reason: "frame too large".into(),
+                    })),
+                )
+                .await;
+                return;
+            }
+            _ => return,
         };
         if matches!(msg, Message::Ping(_) | Message::Pong(_)) {
             continue;

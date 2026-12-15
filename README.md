@@ -1,14 +1,9 @@
 # Mousse Spaces
 
 A local Rust service for Groups and channels. Each Group has its own SQLite file,
-owner, roster and permanent `general` channel. The CLI opens the service for one
-command at a time. The Rust library also supports signed messages and explicit
-device approval. There is no network listener in this version.
-
-New Group files use version 2. Existing version 1 files remain available to
-the local CLI without automatic migration. The store checks current access
-before returning a message receipt or reading history. A Group's database
-contains readable text, so use encrypted local storage.
+owner, roster and permanent `general` channel. Use the local CLI for offline
+administration or start the [standalone listener](#standalone-loopback-server)
+for signed messages and explicit invitation approval.
 
 ## Build and verify
 
@@ -20,10 +15,66 @@ at `8230f2da447d8bef8a006c600f2223288b6ecf57`. Cargo resolves the sibling
 ```sh
 git -C ../mousse-net rev-parse HEAD
 cargo test --locked --test group_isolation
-cargo test --locked --test message
+cargo test --locked --test standalone_roundtrip
 cargo test --workspace --locked
 cargo run --locked -p mousse-spaces -- --help
 ```
+
+## Standalone loopback server
+
+Use an existing, durable private data directory on encrypted local storage.
+Run the server under its own unprivileged account. Protect all private files
+with owner-only permissions or an equivalent Windows ACL. Stop the listener
+before opening this root with the local CLI.
+
+1. On the server, use `mousse-spaces keygen server.key` for a dedicated
+   signing identity. Record the printed public key.
+2. On the creator's client, generate a separate key with `keygen`. Give the
+   operator only its public hex value. This is the single authorized creator.
+   Keep this key separate from every Group device key.
+3. Supply a private CA-signed TLS leaf certificate in DER format with the
+   loopback IP in its subject alternative names and a matching unencrypted
+   PKCS#8 DER key. The leaf must chain directly to the supplied CA.
+
+```sh
+mousse-spaces serve ./data 127.0.0.1:8443 leaf.der tls.pk8 server.key "$CREATOR_PUBLIC_HEX"
+```
+
+The Rust `spaces-client` library is the headless client. Configure its
+`Endpoint` out of band with the exact loopback address, CA certificate DER,
+SHA-256 of the leaf's DER SubjectPublicKeyInfo and server signing public key.
+Derive the pin with `spaces_client::pin` on a trusted copy of the certificate.
+Verify these values independently before connecting. There is no discovery,
+password pairing, public listener, browser access or cleartext fallback.
+The client checks TLS 1.3, the IP and pin before upgrading `/spaces/v1` with
+`mousse.spaces.v1`. It checks a fresh signed challenge before authenticating.
+
+See [the runnable client flow](crates/mousse-spaces/tests/standalone_roundtrip.rs).
+Use random operation IDs in applications. `Endpoint::create` proves both the
+creator key and a distinct owner device. Use `open` for membership operations.
+An owner or admin can issue a one-use invite for at most 24 hours.
+`join` proves a new device and returns a pending request. Compare all six
+bytes of `Pending::comparison` as 12 hex digits through a known channel
+before signing `Action::Decide`. Approval requires another `open` by the new
+member. Each socket serves one role and Group. Reconnect after errors.
+
+Save each `Draft` to a new file in a private profile outbox before calling
+`transmit`. After an uncertain result, open a fresh session, load the same
+file and retry. Remove the file only after matching the acknowledgement.
+The application owns outbox ordering and cleanup. History returns up to 12
+newest signed messages, newest first. Pass the oldest returned sequence as
+the exclusive boundary for the next page. Only plain text up to 16 KiB is
+supported. No edits, replies, mentions, subscriptions, search or retention.
+
+This listener serializes store operations and reply release across Groups.
+It allows 16 sockets, 256 incoming messages per socket, one outstanding
+request per socket, a 60-second idle timeout and a 5-second write timeout.
+It caps creation at 64 catalog entries and each Group at 1,024 invites,
+4,096 pending records and 4,096 messages. Closed and consumed records count
+toward those limits. New Group files use version 2. Version 1 files remain
+local-only without automatic migration. Storage encryption is unverified.
+The server can read message content. This is a same-machine development
+service and should never be exposed through a proxy.
 
 ## Try a Group locally
 
