@@ -1,5 +1,5 @@
 use crate::{Connection, Id, Principal, Result, Session};
-use rusqlite::{params, Params, Row, TransactionBehavior};
+use rusqlite::{params, OptionalExtension, Params, Row, TransactionBehavior};
 use spaces_core::{Error::Denied, Selection};
 
 pub struct Person {
@@ -163,6 +163,25 @@ impl Session<'_> {
                 channels,
                 people,
             })
+        })
+    }
+
+    /// Owner-only lookup of the current device and revision for a revocation.
+    pub fn member_device(&self, member: Id) -> Result<(Id, u64)> {
+        self.transaction(TransactionBehavior::Deferred, |db, actor| {
+            if !matches!(actor, Principal::Person { role, .. } if role == "owner") {
+                return Err(Denied.into());
+            }
+            let device = db
+                .query_row(
+                    "SELECT d.id FROM devices d JOIN members m ON d.member_id=m.id
+                 WHERE m.id=? AND m.active AND NOT d.revoked",
+                    [member],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .ok_or(Denied)?;
+            Ok((device, revision(db)?))
         })
     }
 

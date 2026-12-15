@@ -13,6 +13,7 @@ mousse-spaces op
 mousse-spaces keygen NEW_KEY_FILE
 mousse-spaces ROOT KEY_FILE create OP GROUP_NAME DISPLAY
 mousse-spaces ROOT KEY_FILE GROUP_ID show
+mousse-spaces ROOT KEY_FILE GROUP_ID device MEMBER_ID  (owner only)
 mousse-spaces ROOT KEY_FILE GROUP_ID info CHANNEL_ID
 mousse-spaces ROOT KEY_FILE GROUP_ID apply OP REVISION ACTION...
 
@@ -158,6 +159,12 @@ fn run(args: &[&str]) -> Result<()> {
                     for c in view.channels {
                         println!("channel {} {}", hex::encode(c.id), c.name);
                     }
+                }
+                [group, "device", member] => {
+                    let (device, revision) = service
+                        .session(id(group)?, &key)?
+                        .member_device(id(member)?)?;
+                    println!("{} {}", hex::encode(device), revision);
                 }
                 [group, "info", channel] => {
                     let info = service.session(id(group)?, &key)?.info(id(channel)?)?;

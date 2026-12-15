@@ -62,6 +62,16 @@ Bot access is independent of the owner's channel grants. Bots get visible channe
 summaries only. Disabling a bot, revoking its runner or removing its owner cuts
 off its access. This version supports one device per person.
 
+For a lost device, the Group owner can use the member ID from `show` to
+look up the active device ID and current revision without the lost key.
+Only the owner can run this lookup. Revocation also disables the device's bots.
+
+```bash
+read -r device rev <<< "$(owner "$group" device "$member")"
+revoke_op=$(spaces op)
+owner "$group" apply "$revoke_op" "$rev" revoke "$device"
+```
+
 ## Storage and command contract
 
 - `spaces-core` validates names and selections and hashes canonical operation
