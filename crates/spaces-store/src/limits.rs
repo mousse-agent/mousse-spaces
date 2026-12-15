@@ -26,6 +26,26 @@ pub struct GroupUsage {
 }
 
 impl Service {
+    /// The embedding host must authenticate the owner and verify possession
+    /// of this device key before calling. Never accept limits from the device.
+    pub fn create_with_limits(
+        &mut self,
+        owner: spaces_core::PublicKey,
+        op: Id,
+        name: &str,
+        display: &str,
+        limits: GroupLimits,
+    ) -> Result<crate::Created> {
+        self.bootstrap(
+            (owner, owner, None),
+            op,
+            name,
+            display,
+            Some(limits),
+            crate::files::sync_directory,
+        )
+    }
+
     /// Install on v2 or replace a policy with a newer version, without
     /// changing the membership revision or deleting any over-limit data.
     pub fn set_limits(&self, group: Id, limits: GroupLimits) -> Result<()> {
@@ -74,13 +94,33 @@ fn current(db: &Connection) -> Result<Option<GroupLimits>> {
 }
 
 impl GroupLimits {
-    fn install(self, tx: &Transaction<'_>) -> Result<()> {
+    fn validate(self) -> Result<()> {
+        if self.version == 0
+            || [self.version, self.max_people, self.max_bytes]
+                .into_iter()
+                .any(|v| v > spaces_core::wire::MAX)
+        {
+            return Err(Limit.into());
+        }
+        Ok(())
+    }
+
+    // Avoid reserving an unpublished catalog slot for an impossible create.
+    // Check the actual rows again in the same transaction as the owner.
+    pub(super) fn check_initial(self, name: &str, display: &str) -> Result<()> {
+        self.validate()?;
+        let initial = 26 + 18 + 98 + 33 + "general".len() + 137 + name.len() + display.len();
+        if self.read_only || self.max_people < 1 || self.max_bytes < initial as u64 {
+            return Err(Limit.into());
+        }
+        Ok(())
+    }
+
+    pub(super) fn install(self, tx: &Transaction<'_>) -> Result<()> {
         if !supports_enrollment(tx)? {
             return Err(Denied.into());
         }
-        if self.version == 0 {
-            return Err(Limit.into());
-        }
+        self.validate()?;
         match current(tx)? {
             Some(old) if old == self => return Ok(()),
             Some(old) if old.version > self.version => return Err(Stale.into()),

@@ -178,6 +178,7 @@ impl Service {
             mutation.op,
             &owner.name,
             &owner.display,
+            None,
             files::sync_directory,
         )
     }

@@ -203,3 +203,50 @@ fn refresh_is_monotone_and_never_resets_existing_receipts() {
     owner.apply([6; 16], 3, RemoveMember(jo.id)).unwrap();
     assert_eq!(owner.send(&raw, 11).unwrap().seq, 1);
 }
+
+#[test]
+fn bootstrap_binds_original_policy_without_rolling_back_a_refresh() {
+    let root = tempfile::tempdir().unwrap();
+    let mut store = Service::open(root.path()).unwrap();
+    let owner = key(1).public_key();
+    let op = [1; 16];
+    let size = 319 + 5 + 4;
+    let initial = limits(1, 1, size);
+    for invalid in [
+        limits(1, 0, size),
+        limits(1, 1, size - 1),
+        limits(0, 1, size),
+        GroupLimits {
+            read_only: true,
+            ..initial
+        },
+    ] {
+        assert!(matches!(
+            store.create_with_limits(owner, op, "Atlas", "Mina", invalid),
+            Err(Policy(Limit))
+        ));
+    }
+    let g = store
+        .create_with_limits(owner, op, "Atlas", "Mina", initial)
+        .unwrap();
+    assert_eq!(store.usage(g.group).unwrap().logical_bytes, size);
+    let updated = limits(2, 0, 0);
+    store.set_limits(g.group, updated).unwrap();
+    drop(store);
+    let mut store = Service::open(root.path()).unwrap();
+    assert_eq!(
+        store
+            .create_with_limits(owner, op, "Atlas", "Mina", initial)
+            .unwrap(),
+        g
+    );
+    assert_eq!(store.limits(g.group).unwrap(), Some(updated));
+    assert!(matches!(
+        store.create(&key(1), op, "Atlas", "Mina"),
+        Err(Policy(Conflict))
+    ));
+    assert!(matches!(
+        store.create_with_limits(owner, op, "Atlas", "Mina", updated),
+        Err(Policy(Conflict))
+    ));
+}

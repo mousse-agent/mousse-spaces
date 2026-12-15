@@ -157,6 +157,7 @@ impl Service {
             op,
             name,
             display,
+            None,
             sync_directory,
         )
     }
@@ -167,11 +168,22 @@ impl Service {
         op: Id,
         name: &str,
         display: &str,
+        limits: Option<GroupLimits>,
         mut sync_directory: impl FnMut(&Path) -> Result<()>,
     ) -> Result<Created> {
         let name = label(name)?;
         let display = label(display)?;
-        let hash = intent.unwrap_or_else(|| bootstrap_hash(&name, &display));
+        let hash = match limits {
+            Some(policy) => spaces_core::limited_bootstrap_hash(
+                &name,
+                &display,
+                policy.version,
+                policy.max_people,
+                policy.max_bytes,
+                policy.read_only,
+            ),
+            None => intent.unwrap_or_else(|| bootstrap_hash(&name, &display)),
+        };
         let grant = creator.as_bytes().as_slice();
         let actor = public.as_bytes().as_slice();
         let pending = self
@@ -192,6 +204,9 @@ impl Service {
             Some((group, intent, ready)) if intent == hash => (group, ready),
             Some(_) => return Err(Conflict.into()),
             None => {
+                if let Some(policy) = limits {
+                    policy.check_initial(&name, &display)?;
+                }
                 if intent.is_some()
                     && self
                         .catalog
@@ -262,6 +277,10 @@ impl Service {
                 "INSERT INTO receipts VALUES(?,?,?,?,1)",
                 params![actor, op, hash, general],
             )?;
+            if let Some(policy) = limits {
+                policy.install(&tx)?;
+                policy.check(&tx)?;
+            }
             tx.commit()?;
         }
         files::verify(&db, group)?;

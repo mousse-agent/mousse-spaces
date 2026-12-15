@@ -136,6 +136,28 @@ pub fn bootstrap_hash(name: &str, display: &str) -> [u8; 32] {
     .into()
 }
 
+/// Separate catalog intent for a host-provisioned Group. Bind the original
+/// policy so a retry cannot substitute ordinary, unrestricted creation.
+pub fn limited_bootstrap_hash(
+    name: &str,
+    display: &str,
+    version: u64,
+    people: u64,
+    storage: u64,
+    read_only: bool,
+) -> [u8; 32] {
+    Sha256::digest(encode(&Array(vec![
+        Text("create-limited-v1".into()),
+        Text(name.into()),
+        Text(display.into()),
+        Uint(version),
+        Uint(people),
+        Uint(storage),
+        Uint(read_only.into()),
+    ])))
+    .into()
+}
+
 impl Command {
     /// Mark receipts committed under ordinary invitation rights. Once an
     /// invitation is pruned, its row cannot prove ownership on a retry.
