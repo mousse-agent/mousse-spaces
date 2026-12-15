@@ -88,11 +88,37 @@ The client checks TLS 1.3, the IP and pin before upgrading `/spaces/v1` with
 See [the runnable client flow](crates/mousse-spaces/tests/standalone_roundtrip.rs).
 Use random operation IDs in applications. `Endpoint::create` proves both the
 creator key and a distinct owner device. Use `open` for membership operations.
-An owner or admin can issue a one-use invite for at most 24 hours.
+An authorized inviter can issue a one-use invite for at most 24 hours.
 `join` proves a new device and returns a pending request. Compare all six
 bytes of `Pending::comparison` as 12 hex digits through a known channel
 before signing `Action::Decide`. Approval requires another `open` by the new
 member. Each socket serves one role and Group. Reconnect after errors.
+
+### Group permissions
+
+Active human members can call `Client::group_info()` to refresh the Group name,
+revision and settings. Members can add channels by default. Member invitations
+default to off. Only owners and admins can change these flags. Send both
+values together with `Action::Permissions { members_can_add_channels,
+members_can_invite }` at the revision you reviewed. On `stale_revision`,
+reload and confirm the change again. The local `allow-channels` command
+still changes only channel creation.
+
+Owners and admins can issue and withdraw invitations and are the only people
+who can list and decide join requests. When enabled, ordinary members can
+issue member invitations and withdraw their own. The server checks the
+issuing device, active membership and invitation authority through approval.
+Disabling member invitations permanently removes those invitations and
+their pending requests, including invitations issued before a promotion.
+Moderator invitations remain valid. Demotion retires the affected admin's
+invitations even when members can invite. An authorized retry can recover
+an old receipt, but it cannot restore an invitation or reapply a settings edit.
+
+The signed `group.permissions` payload uses keys 1 and 2 for channel creation
+and invitations, each a required unsigned 0 or 1. It uses the existing
+command revision and returns the committed revision. The empty `group.info`
+request returns keys 1–5 in order for name, revision, retention days
+(0 for no automatic cutoff), channel creation and invitations.
 
 ### Checking or cancelling a join
 
@@ -165,8 +191,12 @@ the server clock accurate. Command
 receipts are retained separately for retries, even after retirement. Replaying
 an issuance returns the original ID without reopening the invite.
 
-New Group files use version 2. Version 1 files remain
-local-only without automatic migration. Storage encryption is unverified.
+New Group files use version 2. Older v2 files retain their channel setting
+and default to member invitations off. Opening or reading them leaves the
+schema unchanged. The first committed permissions edit adds one flag on the
+Group and one on each invitation and updates the live invitation view in
+the same transaction. Existing invitations keep moderator authority.
+Version 1 files remain local-only without migration. Storage encryption is unverified.
 The server can read message content. This is a same-machine development
 service and should never be exposed through a proxy.
 
