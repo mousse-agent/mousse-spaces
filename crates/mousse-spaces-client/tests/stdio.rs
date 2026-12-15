@@ -1,16 +1,17 @@
-use mousse_spaces::Server;
-use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair, KeyUsagePurpose};
+mod common;
+
+#[cfg(unix)]
+use common::protect;
+use common::{key, serve};
 use serde_json::{json, Value};
-use spaces_client::{pin, Endpoint};
 use spaces_core::{wire::Action, Command, Selection};
-use spaces_store::{Service, SoftwareKey};
+use spaces_store::Service;
 use std::{
     fs,
     io::{Read, Write},
     path::Path,
     process::{Child, Stdio},
 };
-use tokio::sync::oneshot;
 
 struct Pipe(Child, u32);
 impl Pipe {
@@ -86,56 +87,6 @@ fn framing_and_handshake_fail_closed() {
         p.0.stdin.as_mut().unwrap().write_all(bytes).unwrap();
         p.finish();
     }
-}
-
-fn key(n: u8) -> SoftwareKey {
-    SoftwareKey::from_secret_bytes(&[n; 32]).unwrap()
-}
-
-async fn serve(
-    store: Service,
-) -> (
-    Endpoint,
-    oneshot::Sender<()>,
-    tokio::task::JoinHandle<std::io::Result<()>>,
-) {
-    let mut ca = CertificateParams::new(Vec::<String>::new()).unwrap();
-    ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-    ca.key_usages.push(KeyUsagePurpose::KeyCertSign);
-    let issuer_key = KeyPair::generate().unwrap();
-    let root = ca.self_signed(&issuer_key).unwrap();
-    let tls = KeyPair::generate().unwrap();
-    let cert = CertificateParams::new(vec!["127.0.0.1".to_owned()])
-        .unwrap()
-        .signed_by(&tls, &Issuer::new(ca, issuer_key))
-        .unwrap();
-    let server = Server::bind(
-        "127.0.0.1:0".parse().unwrap(),
-        store,
-        cert.der().to_vec(),
-        tls.serialize_der(),
-        key(1),
-        key(2).public_key(),
-    )
-    .await
-    .unwrap();
-    let endpoint = Endpoint {
-        address: server.address().unwrap(),
-        ca: root.der().to_vec(),
-        spki: pin(cert.der()).unwrap(),
-        server: key(1).public_key(),
-    };
-    let (stop, rx) = oneshot::channel();
-    let task = tokio::spawn(server.run(async move {
-        let _ = rx.await;
-    }));
-    (endpoint, stop, task)
-}
-
-#[cfg(unix)]
-fn protect(path: &Path, mode: u32) {
-    use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -214,6 +165,11 @@ async fn pinned_child_reconciles_lost_reply_and_rechecks_access() {
     provision(e.spki);
     let mut p = Pipe::start(dir);
     p.hello();
+    assert_eq!(
+        p.call("hello", &json!({"version":1}))["error"],
+        "invalid_request"
+    );
+    assert_eq!(p.call("groups.unknown", &json!({}))["error"], "unsupported");
     let first = p.call("groups.list", &json!({}));
     let second = p.call("groups.list", &json!({"cursor":first["result"]["next"]}));
     assert!(second["result"].get("next").is_none());
