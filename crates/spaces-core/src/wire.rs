@@ -1,4 +1,6 @@
 //! The only signing entry points accept typed Space records.
+pub mod directory;
+
 use crate::{label, Id, PublicKey, Selection, MAX_BOTS, MAX_PEOPLE};
 pub use mousse_net_core::cbor::{Fields, Value};
 use mousse_net_core::{
