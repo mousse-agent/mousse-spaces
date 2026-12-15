@@ -2,7 +2,7 @@
 //! accepts an acting member id, a local key file, or an arbitrary store command.
 use crate::{
     apply::{capacity, new_key},
-    files, random_id, Created, Error, Id, Principal, Receipt, Result, Service, Session,
+    files, random_id, Connection, Created, Error, Id, Principal, Receipt, Result, Service, Session,
 };
 use rusqlite::{
     params, OptionalExtension,
@@ -21,7 +21,7 @@ fn integer(n: u64) -> Result<i64> {
 fn counter(n: i64) -> Result<u64> {
     u64::try_from(n).map_err(|_| Error::Invalid)
 }
-fn moderator(actor: Principal) -> Result<()> {
+pub(super) fn moderator(actor: Principal) -> Result<()> {
     if matches!(actor,Principal::Person{role,..} if role=="owner" || role=="admin") {
         Ok(())
     } else {
@@ -29,10 +29,33 @@ fn moderator(actor: Principal) -> Result<()> {
     }
 }
 
+fn supports_enrollment(db: &Connection) -> Result<bool> {
+    Ok(db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? == 2)
+}
+
+// Call inside a write transaction. Registered keys can never apply again,
+// including after revocation. Keep all other denials until the invite dies.
+pub(super) fn prune(db: &Connection, now: u64) -> Result<()> {
+    if !supports_enrollment(db)? {
+        return Ok(()); // Local membership changes also run on v1.
+    }
+    let cutoff = integer(now)?;
+    db.execute(
+        "DELETE FROM pending WHERE invite NOT IN (SELECT id FROM live_invites WHERE expires>?)
+         OR applicant IN (SELECT pub FROM devices) OR applicant IN (SELECT pub FROM bots)",
+        [cutoff],
+    )?;
+    db.execute(
+        "DELETE FROM invites WHERE id NOT IN (SELECT id FROM live_invites WHERE expires>?)",
+        [cutoff],
+    )?;
+    Ok(())
+}
+
 impl Service {
-    fn remote_database(&self, group: Id) -> Result<crate::Connection> {
+    fn remote_database(&self, group: Id) -> Result<Connection> {
         let db = self.database(group)?;
-        if db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? != 2 {
+        if !supports_enrollment(&db)? {
             return Err(Denied.into());
         }
         Ok(db)
@@ -94,6 +117,10 @@ impl Service {
             return Err(Denied.into());
         };
         let mut db = self.remote_database(proof.group().ok_or(Denied)?)?;
+        // Persist observed expiry even if the join fails and the clock rolls back.
+        let cleanup = db.transaction_with_behavior(Immediate)?;
+        prune(&cleanup, now)?;
+        cleanup.commit()?;
         let tx = db.transaction_with_behavior(Immediate)?;
         let applicant = proof.actor();
         new_key(&tx, applicant)?;
@@ -123,7 +150,9 @@ impl Service {
             Some((id, prior, false)) if prior == *display => id,
             Some(_) => return Err(Denied.into()),
             None => {
-                capacity(&tx, "SELECT count(*) FROM pending", 4096)?;
+                capacity(&tx, "SELECT count(*) FROM pending WHERE NOT denied", 4096)?;
+                // Never evict a denial to make room for another applicant.
+                capacity(&tx, "SELECT count(*) FROM pending", 8192)?;
                 let id = random_id()?;
                 tx.execute(
                     "INSERT INTO pending(id,invite,applicant,display) VALUES(?,?,?,?)",
@@ -189,8 +218,9 @@ impl Session<'_> {
         if !(1..=16).contains(&limit) {
             return Err(Limit.into());
         }
-        self.transaction(Deferred, |db, actor| {
+        self.transaction(Immediate, |db, actor| {
             moderator(actor)?;
+            prune(db, now)?;
             let mut query = db.prepare(
                 "SELECT p.id,p.applicant,p.display,i.expires FROM pending p
                 JOIN live_invites i ON p.invite=i.id WHERE NOT p.denied AND i.expires>?1

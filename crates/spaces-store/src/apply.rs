@@ -1,4 +1,5 @@
 use crate::{
+    exchange::{moderator, prune},
     random_id,
     view::{read_revision, revision},
     Connection, Id, Principal, Result, Session,
@@ -19,6 +20,14 @@ pub struct Receipt {
 
 impl Session<'_> {
     pub fn apply(&self, op: Id, expected: u64, mut command: Command) -> Result<Receipt> {
+        // A rejected or stale decision must not undo observed expiry. The
+        // command below still rechecks authority and records its own receipt.
+        if let Issue { now, .. } | Decide { now, .. } = &command {
+            self.transaction(TransactionBehavior::Immediate, |db, actor| {
+                moderator(actor)?;
+                prune(db, *now)
+            })?;
+        }
         self.transaction(TransactionBehavior::Immediate, |db, actor| {
             let Principal::Person {
                 id,
@@ -96,6 +105,12 @@ impl Session<'_> {
             let next = expected.checked_add(1).ok_or(Limit)?;
             let stored_revision = i64::try_from(next).map_err(|_| Limit)?;
 
+            let invalidates_enrollment = matches!(
+                command,
+                Admit { .. } | RegisterBot { .. } | RemoveMember(_) | RevokeDevice(_)
+                    | RevokeBound { .. } | SetAdmin { admin: false, .. } | Withdraw(_)
+                    | Decide { approve: true, .. }
+            );
             let result = match command {
                 Admit {
                     display,
@@ -198,7 +213,7 @@ impl Session<'_> {
                         )?;
                         member
                     } else {
-                        changed(db.execute("UPDATE pending SET denied=1 WHERE id=?", [id])?)?;
+                        changed(db.execute("UPDATE pending SET denied=1,display='' WHERE id=?", [id])?)?;
                         id
                     }
                 }
@@ -212,7 +227,10 @@ impl Session<'_> {
                     target
                 }
                 SetAdmin { member, admin } => {
-                    if !admin {
+                    if admin {
+                        // Older v2 files may still contain a former admin's invites.
+                        prune(db, 0)?;
+                    } else {
                         preserve_managers(db, member, true)?;
                     }
                     changed(db.execute(
@@ -232,6 +250,9 @@ impl Session<'_> {
                 Create(spec) => save_channel(db, id, None, spec)?,
                 Update(channel, spec) => save_channel(db, id, Some(channel), spec)?,
             };
+            if invalidates_enrollment {
+                prune(db, 0)?;
+            }
             db.execute("UPDATE space SET revision=?", [stored_revision])?;
             db.execute(
                 "INSERT INTO receipts VALUES(?,?,?,?,?)",

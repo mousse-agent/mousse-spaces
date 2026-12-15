@@ -17,6 +17,7 @@ use the AWS-LC provider in Rustls for TLS 1.3.
 ```sh
 git -C ../mousse-net rev-parse HEAD
 cargo test --locked --test group_isolation
+cargo test --locked --test enrollment
 cargo test --locked --test message
 cargo test --locked --test standalone_roundtrip
 cargo test --workspace --locked
@@ -72,9 +73,20 @@ supported. No edits, replies, mentions, subscriptions, search or retention.
 This listener serializes store operations and reply release across Groups.
 It allows 16 sockets, 256 incoming messages per socket, one outstanding
 request per socket, a 60-second idle timeout and a 5-second write timeout.
-It caps creation at 64 catalog entries and each Group at 1,024 invites,
-4,096 pending records and 4,096 messages. Closed and consumed records count
-toward those limits. New Group files use version 2. Version 1 files remain
+It caps creation at 64 catalog entries and each Group at 4,096 messages,
+1,024 live invites and 4,096 open applications. A denial frees an open
+slot and blocks that key on the same invite. Open applications and retained
+denials together have a hard limit of 8,192 rows per Group. At that limit
+withdraw an invite or wait for expiry before accepting more applications.
+
+Approval, withdrawal and loss of issuer authority retire the invite and
+all its applications together. Issuing, joining, listing applications and
+deciding them remove expired invites using the server clock. Once observed,
+expiry survives a clock rollback. Keep the server clock accurate. Command
+receipts are retained separately for retries, even after retirement. Replaying
+an issuance returns the original ID without reopening the invite.
+
+New Group files use version 2. Version 1 files remain
 local-only without automatic migration. Storage encryption is unverified.
 The server can read message content. This is a same-machine development
 service and should never be exposed through a proxy.
