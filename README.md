@@ -154,15 +154,48 @@ even after expiry. Both paths check current authority. Reading an old receipt
 never lowers the client's revision. A missing or inaccessible receipt returns
 `access_denied`. Reconcile current state before deciding on any new operation.
 
-When you submit a channel command, the server checks creation permission
-before validating the name. An invalid label returns `invalid_name`. Reserved
-names and collisions with visible or hidden channels all return
-`name_unavailable` without identifying the channel. Inaccessible resources
-return `access_denied`.
-
 Before Group access is established, storage failures return `access_denied`,
 including during a fresh `open`. An established session can receive `busy`
 or `storage_unavailable` without filesystem paths or database diagnostics.
+
+### Creating and editing channels
+
+Use `Action::CreateChannel(selection)` or
+`Action::UpdateChannel(channel_id, selection)` with a
+`spaces_core::Selection { name, members, bots }`. Pass the Group revision
+you reviewed to `Client::prepare_command_at(op, revision, action)`. Both
+commands return `Some(channel_id)` on acknowledgement and advance the Group
+revision once. On a stale revision, review current access before preparing
+a new edit. For a lost reply, recover the original signed command as above.
+
+Each save replaces the name, People and Bots together. Include yourself
+in People. Only a retained creator or an included Group owner or admin
+can edit the channel. Removing the creator permanently clears that creator
+role. An empty Bots list removes all bot access.
+Selecting a bot gives its runner access to channel text without adding its
+owner to People. New participants can read retained history. Removing
+someone from a channel leaves Group membership and `general` unchanged.
+The standalone client currently needs IDs supplied by the caller. Remote
+roster, channel list and channel info reads are outside this API.
+
+The signed `channel.create` map uses keys 1–3 for name, member IDs and bot
+IDs. `channel.update` puts the channel ID first and uses keys 2–4 for those
+same fields. Both arrays are required, with at most 256 distinct active
+Group IDs of the correct kind per array. The client sorts each by byte
+value. The server rejects unsorted or duplicate IDs. Both replies carry
+revision and channel ID at keys 1 and 2.
+
+`Action::Private(name)` retains its original bytes and receipts. A create
+with just the caller and no bots decodes as `Private`. Existing Rust callers
+that match `Action` exhaustively must handle both new variants. Older servers
+support creation for the caller alone. Never silently narrow a rejected
+selection for compatibility.
+
+The server checks channel authority before validating the name.
+An invalid label returns `invalid_name`. Reserved names and collisions
+with visible or hidden channels all return
+`name_unavailable` without identifying the channel. Inaccessible resources
+return `access_denied`.
 
 ### Sending messages
 
