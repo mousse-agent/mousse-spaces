@@ -65,6 +65,56 @@ pub(super) fn enable_wal(db: &Connection) -> Result<()> {
     Ok(())
 }
 
+pub(super) fn checkpoint(db: &Connection) -> Result<()> {
+    // SQLite reports a blocked checkpoint in the result row, even on SQL success.
+    let busy: bool = db.query_row("PRAGMA main.wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
+    if busy {
+        return Err(Error::Busy);
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+pub(super) fn sync_directory(path: &Path) -> Result<()> {
+    File::open(path)?.sync_all()?;
+    Ok(())
+}
+
+#[cfg(windows)]
+pub(super) fn sync_directory(path: &Path) -> Result<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    // Directory handles require backup semantics. Windows can deny a writable
+    // directory handle or reject its flush even when regular file flushes work.
+    let result = File::options()
+        .write(true)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)
+        .and_then(|dir| dir.sync_all());
+    match result {
+        Ok(()) => Ok(()),
+        // INVALID_FUNCTION, ACCESS_DENIED, INVALID_HANDLE, NOT_SUPPORTED.
+        Err(e) if matches!(e.raw_os_error(), Some(1 | 5 | 6 | 50)) => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+pub(super) fn sync_directory(_: &Path) -> Result<()> {
+    Err(std::io::Error::from(ErrorKind::Unsupported).into())
+}
+
+pub(super) fn flush_group(db: Connection, directory: &Path) -> Result<()> {
+    checkpoint(&db)?;
+    // Close SQLite before opening another handle to the same file on Unix.
+    db.close().map_err(|(_, err)| err)?;
+    File::options()
+        .write(true)
+        .open(directory.join("space.sqlite"))?
+        .sync_all()?;
+    Ok(())
+}
+
 pub(super) fn empty(db: &Connection) -> Result<bool> {
     Ok(db.query_row(
         "SELECT NOT EXISTS(SELECT 1 FROM sqlite_schema)

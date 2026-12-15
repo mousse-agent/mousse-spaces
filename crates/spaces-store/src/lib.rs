@@ -134,6 +134,17 @@ impl Service {
         name: &str,
         display: &str,
     ) -> Result<Created> {
+        self.create_with_sync(key, op, name, display, files::sync_directory)
+    }
+
+    fn create_with_sync(
+        &mut self,
+        key: &SoftwareKey,
+        op: Id,
+        name: &str,
+        display: &str,
+        mut sync_directory: impl FnMut(&Path) -> Result<()>,
+    ) -> Result<Created> {
         let name = label(name)?;
         let display = label(display)?;
         let hash = bootstrap_hash(&name, &display);
@@ -165,6 +176,14 @@ impl Service {
                 (id, false)
             }
         };
+        if !ready {
+            // Persist the reservation and the path to it before creating Group
+            // storage. A retry cannot tell which ancestors a prior run created.
+            files::checkpoint(&self.catalog)?;
+            for parent in self.spaces.ancestors().skip(1) {
+                sync_directory(parent)?;
+            }
+        }
         let mut db = files::database(&self.spaces, group, !ready)?;
         let initialize = !ready && files::empty(&db)?;
         if initialize {
@@ -217,9 +236,99 @@ impl Service {
             files::enable_wal(&db)?;
         }
         if !ready {
+            // Repeat every barrier on retry, even if the receipt already exists.
+            let directory = self.spaces.join(hex::encode(group));
+            files::flush_group(db, &directory)?;
+            sync_directory(&directory)?;
+            sync_directory(&self.spaces)?;
             self.catalog
                 .execute("UPDATE groups SET ready=1 WHERE id=?", [group])?;
         }
         Ok(created)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pending(service: &Service) -> Id {
+        service
+            .catalog
+            .query_row(
+                "SELECT id FROM groups WHERE NOT ready AND (SELECT count(*) FROM groups)=1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn interrupted_publication_retries_the_same_reservation_and_receipt() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("new").join("data");
+        let key = SoftwareKey::from_secret_bytes(&[1; 32]).unwrap();
+        let op = [2; 16];
+        let mut service = Service::open(&root).unwrap();
+        let spaces = service.spaces.clone();
+        let parent = spaces.ancestors().nth(2).unwrap();
+        let fail_at = |target: &Path, path: &Path| {
+            if path == target {
+                return Err(Error::Io(std::io::Error::other("injected sync failure")));
+            }
+            files::sync_directory(path)
+        };
+        let first = service.create_with_sync(&key, op, "Atlas", "Mina", |p| fail_at(parent, p));
+        assert!(matches!(first, Err(Error::Io(_))));
+        let group = pending(&service);
+        let directory = spaces.join(hex::encode(group));
+        assert!(!directory.exists());
+        drop(service);
+
+        let mut service = Service::open(&root).unwrap();
+        let mut calls = Vec::new();
+        let second = service.create_with_sync(&key, op, "Atlas", "Mina", |p| {
+            calls.push(p.to_owned());
+            fail_at(&spaces, p)
+        });
+        assert!(matches!(second, Err(Error::Io(_))));
+        assert!(calls.ends_with(&[directory.clone(), spaces.clone()]));
+        assert_eq!(pending(&service), group);
+        assert!(matches!(
+            service.session(group, &key),
+            Err(Error::Policy(Denied))
+        ));
+        drop(service);
+
+        let db = Connection::open(directory.join("space.sqlite")).unwrap();
+        let saved = db
+            .query_row(
+                "SELECT member_id,result FROM devices JOIN receipts ON pub=actor WHERE op=?",
+                [op],
+                |row| {
+                    Ok(Created {
+                        group,
+                        owner: row.get(0)?,
+                        general: row.get(1)?,
+                    })
+                },
+            )
+            .unwrap();
+        drop(db);
+        let mut service = Service::open(&root).unwrap();
+        let mut retried = Vec::new();
+        let result = service
+            .create_with_sync(&key, op, "Atlas", "Mina", |p| {
+                retried.push(p.to_owned());
+                files::sync_directory(p)
+            })
+            .unwrap();
+        assert_eq!(retried, calls);
+        assert_eq!(result, saved);
+        assert_eq!(service.create(&key, op, "Atlas", "Mina").unwrap(), saved);
+        assert_eq!(std::fs::read_dir(&spaces).unwrap().count(), 1);
+        let view = service.session(group, &key).unwrap().view().unwrap();
+        assert_eq!(view.people.unwrap().me, saved.owner);
+        assert_eq!(view.channels[0].id, saved.general);
     }
 }

@@ -100,3 +100,24 @@ owner "$group" apply "$revoke_op" "$rev" revoke "$device"
   channel. A forced removal can leave it without a manager. The owner can
   promote an existing participant through `Command::SetAdmin` in the store API.
   Inaccessible and unknown channels both return `access_denied`.
+
+### Publication and recovery
+
+Creation reserves the Group ID in the catalog before initializing its database.
+The service uses SQLite WAL with `synchronous=FULL`. It checkpoints the reservation,
+syncs the path to the catalog, then checkpoints, closes and flushes the Group
+file. It syncs the Group directory and its entry in `spaces/` before marking the
+Group ready. An unpublished Group cannot open a session. After an interruption,
+repeat `create` with the same key, operation ID and names. The service reuses the
+reservation and any committed bootstrap receipt and repeats pending syncs.
+
+- On Unix, directory syncs must succeed, including for ancestors of the data
+  root. Use a filesystem that supports directory fsync and permits the operator
+  to open those directories.
+- On Windows, file flushes are required. Directory flushes are best effort.
+  Windows can deny directory write handles or reject directory flushes. Creation
+  continues in those cases. There is no guarantee that newly created names
+  survive sudden power loss on Windows.
+- Recovery assumes the filesystem and hardware honor completed flushes and
+  the files remain together. Keep backups. A missing database for a ready
+  Group is an error and will never be initialized as a new Group.
