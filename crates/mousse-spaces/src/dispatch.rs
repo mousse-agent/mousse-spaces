@@ -6,7 +6,7 @@ use spaces_core::{
         PendingState, Proof,
         Value::*,
     },
-    PublicKey,
+    Id, PublicKey,
 };
 use spaces_store::{Service, SoftwareKey};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -20,7 +20,10 @@ pub(crate) struct Engine {
 pub(crate) enum State {
     New,
     Challenged(Challenge),
-    Active(Proof),
+    Active {
+        proof: Proof,
+        channel_cursor: Option<(Id, u64)>,
+    },
     Closed,
 }
 
@@ -61,12 +64,16 @@ fn failure(error: Option<&spaces_store::Error>, established: bool) -> (&'static 
 impl Engine {
     pub fn respond(&mut self, state: &mut State, request: Frame) -> Frame {
         // Authentication consumes the challenge before consulting the Group.
-        let established = matches!(&*state, State::Active(proof) if proof.group() == request.group);
+        let established =
+            matches!(&*state, State::Active { proof, .. } if proof.group() == request.group);
         let (kind, body) = match self.dispatch(state, &request) {
             Ok(response) => response,
             Err(err) => {
                 let (code, retry) = failure(err.downcast_ref::<spaces_store::Error>(), established);
-                *state = State::Closed;
+                // A stale continuation can restart at page one on this socket.
+                if !(established && request.kind == "channel.list" && code == "stale_revision") {
+                    *state = State::Closed;
+                }
                 ("error", pack(vec![(1, text(code)), (2, Uint(retry))]))
             }
         };
@@ -80,7 +87,7 @@ impl Engine {
 
     fn dispatch(&mut self, state: &mut State, r: &Frame) -> Result<(&'static str, Vec<u8>)> {
         let now = u64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis())?;
-        match (r.kind.as_str(), &*state) {
+        match (r.kind.as_str(), &mut *state) {
             ("hello", State::New) => {
                 ensure(r.group.is_none())?;
                 let mut f = Fields::decode(&r.body)?;
@@ -147,10 +154,19 @@ impl Engine {
                         ])
                     }
                 };
-                *state = State::Active(proof);
+                *state = State::Active {
+                    proof,
+                    channel_cursor: None,
+                };
                 Ok(("ok", body))
             }
-            (kind, State::Active(proof)) if proof.group() == r.group => {
+            (
+                kind,
+                State::Active {
+                    proof,
+                    channel_cursor,
+                },
+            ) if proof.group() == r.group => {
                 if matches!(proof.login(), Login::Creator) {
                     ensure(kind == "command")?;
                     let signed = single(&r.body)?;
@@ -172,7 +188,18 @@ impl Engine {
                     "channel.list" | "group.roster" => {
                         let (list, after, limit) = List::parse(kind, &r.body)?;
                         match list {
-                            List::Channels => session.channel_list(after, limit)?.encode(),
+                            List::Channels => {
+                                // Only the last continuation issued to this authenticated socket
+                                // can be stale. Any other cursor must pass live visibility checks.
+                                let page = match channel_cursor.take() {
+                                    Some((id, revision)) if after == Some(id) => {
+                                        session.resume_channel_list(id, limit, revision)?
+                                    }
+                                    _ => session.channel_list(after, limit)?,
+                                };
+                                *channel_cursor = page.next.map(|id| (id, page.revision));
+                                page.encode()
+                            }
                             List::Members => session.members(after, limit)?.encode(),
                             List::Bots => session.bots(after, limit)?.encode(),
                         }

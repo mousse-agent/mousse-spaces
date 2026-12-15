@@ -196,7 +196,10 @@ channel sequence, zero when empty. It advances independently of the Group
 revision. Unread counts require the application's read positions. Channel
 info returns sorted active IDs and the caller's management right. Everyone
 in the Group belongs to `general`, which nobody can manage. A hidden or
-foreign channel ID as target or cursor returns `access_denied`. Bot sessions
+foreign channel ID as target or cursor returns `access_denied`. If the Group
+changes between pages, the last channel cursor issued on that same connection
+returns `stale_revision` once, provided the device is still a member. Discard
+partial results and restart the list on that connection. Bot sessions
 can read visible summaries locally only. Standalone has no connected bot
 runners, posting restrictions or mutes, so `online`, `adminsOnly` and
 `muted` are false.

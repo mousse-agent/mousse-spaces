@@ -155,3 +155,107 @@ async fn directory_pages_follow_live_grants_and_revision() {
     assert_eq!(reader.members(None, 1).await, Err(Error::Denied));
     server.shutdown().await;
 }
+
+#[tokio::test]
+async fn removing_the_channel_cursor_allows_refresh_on_the_same_connection() {
+    let root = tempfile::tempdir().unwrap();
+    let mina = key(3);
+    let jo = key(4);
+    let mut store = Service::open(root.path()).unwrap();
+    let g = store.create(&mina, [1; 16], "Atlas", "Mina").unwrap();
+    let other = store.create(&key(40), [1; 16], "Other", "Sam").unwrap();
+    let seed = store.session(g.group, &mina).unwrap();
+    let guest = seed
+        .apply(
+            [2; 16],
+            1,
+            Command::Admit {
+                display: "Jo".into(),
+                admin: false,
+                key: jo.public_key(),
+            },
+        )
+        .unwrap()
+        .id;
+    for i in 0..PAGE_LIMIT as u8 {
+        seed.apply(
+            [i + 3; 16],
+            u64::from(i) + 2,
+            Command::Create(Selection {
+                name: format!("Room {i:02}"),
+                members: vec![g.owner, guest],
+                bots: vec![],
+            }),
+        )
+        .unwrap();
+    }
+    drop(store);
+    let server = Keys::generate().start(root.path()).await;
+    let e = &server.endpoint;
+    let mut owner = e.open(&mina, g.group).await.unwrap();
+    let mut reader = e.open(&jo, g.group).await.unwrap();
+    let mut other_reader = e.open(&jo, g.group).await.unwrap();
+    let first = reader.channel_list(None, PAGE_LIMIT).await.unwrap();
+    let cursor = first.next.unwrap();
+    let tail = owner.channel_list(first.next, PAGE_LIMIT).await.unwrap();
+    assert_eq!(tail.items.len(), 1);
+    owner
+        .command(
+            [50; 16],
+            Action::UpdateChannel(
+                cursor,
+                Selection {
+                    name: first.items.last().unwrap().name.clone(),
+                    members: vec![g.owner],
+                    bots: vec![],
+                },
+            ),
+        )
+        .await
+        .unwrap();
+
+    // A cursor issued on a different connection is still just a hidden ID.
+    assert_eq!(
+        other_reader.channel_list(first.next, PAGE_LIMIT).await,
+        Err(Error::Denied)
+    );
+    let mut foreign = e.open(&jo, g.group).await.unwrap();
+    assert_eq!(
+        foreign.channel_list(Some(other.general), PAGE_LIMIT).await,
+        Err(Error::Denied)
+    );
+    assert_eq!(
+        reader.channel_list(first.next, PAGE_LIMIT).await,
+        Err(Error::Stale)
+    );
+    assert_eq!(reader.revision(), first.revision);
+    let refreshed = reader.group_directory().await.unwrap();
+    assert_eq!(refreshed.channels.len(), PAGE_LIMIT as usize);
+    assert_eq!(refreshed.channels.last(), tail.items.first());
+    assert!(refreshed.channels.iter().all(|row| row.id != cursor));
+    // Retrying a spent cursor does not keep the socket alive.
+    assert_eq!(
+        reader.channel_list(first.next, PAGE_LIMIT).await,
+        Err(Error::Denied)
+    );
+
+    // An issued cursor must never turn device revocation into a retryable read.
+    let mut revoked = e.open(&jo, g.group).await.unwrap();
+    let before_revoke = revoked.channel_list(None, 1).await.unwrap();
+    assert_eq!(before_revoke.next, Some(g.general));
+    owner
+        .command(
+            [51; 16],
+            Action::Revoke {
+                member: guest,
+                device: revoked.device_id(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        revoked.channel_list(before_revoke.next, 1).await,
+        Err(Error::Denied)
+    );
+    server.shutdown().await;
+}
