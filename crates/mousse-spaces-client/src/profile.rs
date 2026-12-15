@@ -151,11 +151,19 @@ impl Profile {
         db.execute_batch(
             "PRAGMA trusted_schema=OFF;
             PRAGMA synchronous=FULL;
+            PRAGMA max_page_count=24576;
             PRAGMA locking_mode=EXCLUSIVE;
             BEGIN EXCLUSIVE;
             CREATE TABLE IF NOT EXISTS positions (
                 scope TEXT NOT NULL, channel BLOB NOT NULL, head INTEGER NOT NULL,
                 PRIMARY KEY(scope,channel)
+            ) STRICT;
+            CREATE TABLE IF NOT EXISTS drafts (
+                scope TEXT NOT NULL, client_id TEXT NOT NULL,
+                channel BLOB NOT NULL CHECK(length(channel)=16),
+                record BLOB NOT NULL CHECK(length(record)<18000),
+                seq INTEGER CHECK(seq>0),
+                PRIMARY KEY(scope,client_id)
             ) STRICT;
             COMMIT;",
         )?;

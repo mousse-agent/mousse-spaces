@@ -72,7 +72,7 @@ fn hello(input: &str) -> Result<Value> {
         return Err(Failure("unsupported"));
     }
     Ok(json!({"version":1, "capabilities":[
-        "groups.list", "groups.info", "groups.channels.info", "groups.open"
+        "groups.list", "groups.info", "groups.channels.info", "groups.open", "groups.send"
     ]}))
 }
 

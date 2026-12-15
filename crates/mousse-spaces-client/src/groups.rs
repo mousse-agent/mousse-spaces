@@ -1,3 +1,5 @@
+mod outbox;
+
 use crate::{
     object,
     profile::{fixed, Profile},
@@ -202,6 +204,7 @@ pub async fn dispatch(profile: &Profile, op: &str, input: &str) -> Result<Value>
             Ok(result)
         }
         "groups.open" => open(profile, object(input)?).await,
+        "groups.send" => outbox::send(profile, input).await,
         _ => Err(Failure("unsupported")),
     }
 }
