@@ -4,7 +4,9 @@
 mod apply;
 mod exchange;
 mod files;
+mod limits;
 pub use exchange::{Ack, Entry, Page, RemoteSession};
+pub use limits::GroupUsage;
 mod recovery;
 mod view;
 
