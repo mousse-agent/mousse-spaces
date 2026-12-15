@@ -101,6 +101,18 @@ impl Transport {
         group: Option<Id>,
         login: Login,
     ) -> Result<(Self, Fields)> {
+        Self::authenticate_with(endpoint, group, login, |login, challenge, request| {
+            Ok(login.body(challenge, group, request, device))
+        })
+        .await
+    }
+
+    pub(super) async fn authenticate_with(
+        endpoint: &Endpoint,
+        group: Option<Id>,
+        login: Login,
+        proof: impl FnOnce(&Login, &Challenge, Id) -> Result<Vec<u8>>,
+    ) -> Result<(Self, Fields)> {
         let socket = timeout(TIMEOUT, connect(endpoint))
             .await
             .map_err(|_| Error::Transport)??;
@@ -115,7 +127,7 @@ impl Transport {
             .map_err(|_| Error::Trust)?;
         t.group = group;
         let request = random()?;
-        let body = login.body(&challenge, group, request, device);
+        let body = proof(&login, &challenge, request)?;
         t.write(login.request_kind(), request, body).await?;
         let expected = if matches!(login, Login::Join { .. }) {
             "pending"

@@ -17,7 +17,7 @@ pub struct GroupDirectory {
     pub bots: Vec<Bot>,
 }
 
-impl Client<'_> {
+impl<K: crate::SpaceSigner + ?Sized> Client<'_, K> {
     pub fn group_id(&self) -> Id {
         self.group
     }

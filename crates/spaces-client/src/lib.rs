@@ -5,7 +5,7 @@ mod transport;
 pub use directory::{Bot, ChannelInfo, ChannelSummary, GroupDirectory, Member, Page, PAGE_LIMIT};
 use mousse_net_core::identity::SoftwareKey;
 pub use spaces_core::locator;
-pub use spaces_core::wire::PendingState;
+pub use spaces_core::wire::{PendingState, SpaceSigner};
 use spaces_core::{
     wire::{
         self, bytes, count, pack, public, Action, Fields, Login, Message, Mutation, Owner, Pending,
@@ -104,9 +104,9 @@ pub struct GroupInfo {
     pub members_can_add_channels: bool,
     pub members_can_invite: bool,
 }
-pub struct Client<'a> {
+pub struct Client<'a, K: SpaceSigner + ?Sized = SoftwareKey> {
     transport: Transport,
-    device: &'a SoftwareKey,
+    device: &'a K,
     group: Id,
     member: Id,
     device_id: Id,
@@ -201,8 +201,22 @@ impl Endpoint {
     }
 
     pub async fn open<'a>(&self, device: &'a SoftwareKey, group: Id) -> Result<Client<'a>> {
-        let (transport, mut f) =
-            Transport::authenticate(self, device, Some(group), Login::Open).await?;
+        self.open_with_signer(device, group).await
+    }
+
+    /// Use a stable enrolled key for Group reads and text messages.
+    pub async fn open_with_signer<'a, K: SpaceSigner + ?Sized>(
+        &self,
+        device: &'a K,
+        group: Id,
+    ) -> Result<Client<'a, K>> {
+        let (transport, mut f) = Transport::authenticate_with(
+            self,
+            Some(group),
+            Login::Open,
+            |_, challenge, request| Ok(Login::open_body(challenge, group, request, device)?),
+        )
+        .await?;
         if f.text(7)? != "standalone" || count(&mut f, 5)? != 1 {
             return Err(Error::Invalid);
         }
@@ -372,7 +386,7 @@ impl InFlight<'_> {
     }
 }
 
-impl Client<'_> {
+impl<K: SpaceSigner + ?Sized> Client<'_, K> {
     pub fn member(&self) -> Id {
         self.member
     }
@@ -382,7 +396,9 @@ impl Client<'_> {
     pub fn revision(&self) -> u64 {
         self.revision
     }
+}
 
+impl Client<'_> {
     /// Convenience for a new command. To recover a lost reply use prepare_command
     /// once and keep the returned record until acknowledgement.
     pub async fn command(&mut self, op: Id, action: Action) -> Result<Option<Id>> {
@@ -490,7 +506,9 @@ impl Client<'_> {
             command,
         })
     }
+}
 
+impl<K: SpaceSigner + ?Sized> Client<'_, K> {
     /// Refresh the current Group settings and revision in one authorized read.
     pub async fn group_info(&mut self) -> Result<GroupInfo> {
         let mut f = self
@@ -552,7 +570,7 @@ impl Client<'_> {
             text: text.into(),
             created: now()?,
         };
-        let signed = message.signed(self.device)?;
+        let signed = message.signed_with(self.device)?;
         Ok(Draft {
             server: self.server,
             message,
