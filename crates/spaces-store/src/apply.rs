@@ -192,7 +192,9 @@ fn preserve_managers(db: &Connection, target: Id, demoting: bool) -> Result<()> 
         "SELECT EXISTS(
           SELECT 1 FROM channels c JOIN channel_members cm ON c.id=cm.channel_id
           JOIN members m ON m.id=cm.member_id
-          WHERE m.id=?1 AND (m.role='admin' OR m.id=c.creator)
+          JOIN devices current_device ON current_device.member_id=m.id
+          WHERE m.id=?1 AND m.active AND NOT current_device.revoked
+            AND (m.role='admin' OR m.id=c.creator)
             AND NOT (?2 AND c.creator IS m.id)
             AND NOT EXISTS (
                 SELECT 1 FROM channel_members others JOIN members p ON p.id=others.member_id

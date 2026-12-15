@@ -348,6 +348,22 @@ fn manager_loss_and_runner_revocation() {
     assert!(matches!(bot.view(), Err(Policy(Denied))));
     assert!(matches!(sam.view(), Err(Policy(Denied))));
     assert!(owner.info(group.general).unwrap().selection.bots.is_empty());
+    // Revocation already froze the channel. Demotion no longer costs a live manager.
+    owner
+        .apply(
+            [11; 16],
+            8,
+            SetAdmin {
+                member: p,
+                admin: false,
+            },
+        )
+        .unwrap();
+    let roster = owner.view().unwrap().people.unwrap();
+    assert!(roster
+        .members
+        .iter()
+        .any(|m| m.id == p && m.role == "member"));
 }
 
 #[test]
