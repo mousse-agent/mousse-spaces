@@ -59,6 +59,9 @@ struct Reply(Vec<u8>);
 struct Finish(Vec<u8>);
 redact!(Hello, Begin, Reply, Finish, Binding, Transcript);
 
+mod server;
+mod tests;
+
 /// The selected locator cannot supply its own independent trust decision.
 #[derive(Clone)]
 struct Binding {
