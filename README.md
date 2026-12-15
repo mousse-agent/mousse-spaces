@@ -7,14 +7,17 @@ for signed messages and explicit invitation approval.
 
 ## Build and verify
 
-Use Rust 1.96, Cargo and a C compiler for bundled SQLite. Check out
+Use Rust 1.96, Cargo, a C compiler for bundled SQLite and the build tools
+for AWS-LC (including CMake on Windows). Check out
 [mousse-net](https://github.com/mousse-agent/mousse-net) beside this repository
 at `8230f2da447d8bef8a006c600f2223288b6ecf57`. Cargo resolves the sibling
-`mousse-net-core` by path, so check the revision separately.
+`mousse-net-core` by path, so check the revision separately. Both endpoints
+use the AWS-LC provider in Rustls for TLS 1.3.
 
 ```sh
 git -C ../mousse-net rev-parse HEAD
 cargo test --locked --test group_isolation
+cargo test --locked --test message
 cargo test --locked --test standalone_roundtrip
 cargo test --workspace --locked
 cargo run --locked -p mousse-spaces -- --help
