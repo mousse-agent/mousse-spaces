@@ -1,5 +1,10 @@
-use spaces_core::{wire::Message, Command::*, Id};
-use spaces_store::{GroupUsage, Service, SoftwareKey};
+use spaces_core::{
+    wire::Message,
+    Command::*,
+    Error::{Conflict, Denied, Limit, Stale},
+    Id,
+};
+use spaces_store::{Error::Policy, GroupLimits, GroupUsage, Service, SoftwareKey};
 
 fn key(n: u8) -> SoftwareKey {
     SoftwareKey::from_secret_bytes(&[n; 32]).unwrap()
@@ -69,4 +74,132 @@ fn logical_v1_counts_retained_rows_and_utf8_once() {
         Service::open(root.path()).unwrap().usage(g.group).unwrap(),
         usage
     );
+}
+
+fn limits(version: u64, max_people: u64, max_bytes: u64) -> GroupLimits {
+    GroupLimits {
+        version,
+        max_people,
+        max_bytes,
+        read_only: false,
+    }
+}
+
+#[test]
+fn last_seat_and_last_byte_are_serialized_and_replay_safe() {
+    let root = tempfile::tempdir().unwrap();
+    let mut store = Service::open(root.path()).unwrap();
+    let g = store.create(&key(1), [1; 16], "Atlas", "Mina").unwrap();
+    let b = store.create(&key(1), [2; 16], "Other", "Mina").unwrap();
+    let owner = store.session(g.group, &key(1)).unwrap();
+    let other = store.session(b.group, &key(1)).unwrap();
+    let start = store.usage(g.group).unwrap();
+    let admitted = start.logical_bytes + 18 + 2 + 98 + 137;
+    // Include both the device and the receipt in the admission decision.
+    store
+        .set_limits(g.group, limits(1, 2, admitted - 1))
+        .unwrap();
+    assert!(matches!(
+        owner.apply([3; 16], 1, admit(2)),
+        Err(Policy(Limit))
+    ));
+    assert_eq!(store.usage(g.group).unwrap(), start);
+    assert_eq!(owner.view().unwrap().revision, 1);
+    store.set_limits(g.group, limits(2, 2, admitted)).unwrap();
+    let jo = owner.apply([3; 16], 1, admit(2)).unwrap();
+    assert_eq!(owner.apply([3; 16], 1, admit(2)).unwrap(), jo);
+    assert_eq!(store.usage(g.group).unwrap().logical_bytes, admitted);
+    let member = store.session(g.group, &key(2)).unwrap();
+    let raw = message(g.group, g.general, jo.id, 2, 4, "One");
+    let full = admitted + 169 + raw.len() as u64;
+    store.set_limits(g.group, limits(3, 2, full - 1)).unwrap();
+    assert!(matches!(member.send(&raw, 1), Err(Policy(Limit))));
+    assert_eq!(owner.history(g.general, None, 1).unwrap().head, 0);
+    store.set_limits(g.group, limits(4, 2, full)).unwrap();
+    // Enough bytes to add this person, but no available seat.
+    assert!(matches!(
+        owner.apply([5; 16], 2, admit(3)),
+        Err(Policy(Limit))
+    ));
+    let ack = member.send(&raw, 2).unwrap();
+    assert_eq!(ack.seq, 1);
+    let second = message(g.group, g.general, g.owner, 1, 5, "Two");
+    assert!(matches!(owner.send(&second, 3), Err(Policy(Limit))));
+    assert_eq!(store.limits(b.group).unwrap(), None);
+    other.apply([3; 16], 1, admit(2)).unwrap();
+    other
+        .send(&message(b.group, b.general, b.owner, 1, 4, "Other"), 1)
+        .unwrap();
+    drop(store);
+
+    let store = Service::open(root.path()).unwrap();
+    let member = store.session(g.group, &key(2)).unwrap();
+    let owner = store.session(g.group, &key(1)).unwrap();
+    assert_eq!(store.limits(g.group).unwrap(), Some(limits(4, 2, full)));
+    assert_eq!(store.usage(g.group).unwrap().logical_bytes, full);
+    assert_eq!(member.send(&raw, 4).unwrap(), ack);
+    assert!(matches!(owner.send(&second, 4), Err(Policy(Limit))));
+    store.set_limits(g.group, limits(5, 1, 0)).unwrap();
+    assert_eq!(member.send(&raw, 5).unwrap(), ack);
+    assert_eq!(owner.apply([3; 16], 1, admit(2)).unwrap(), jo);
+    assert_eq!(member.history(g.general, None, 1).unwrap().head, 1);
+    let changed = message(g.group, g.general, jo.id, 2, 4, "Changed");
+    assert!(matches!(member.send(&changed, 6), Err(Policy(Conflict))));
+    let (device, rev) = owner.member_device(jo.id).unwrap();
+    owner.apply([6; 16], rev, RevokeDevice(device)).unwrap();
+    assert!(matches!(member.send(&raw, 7), Err(Policy(Denied))));
+    assert_eq!(store.usage(g.group).unwrap().active_people, 2);
+    owner.apply([7; 16], rev + 1, RemoveMember(jo.id)).unwrap();
+    assert_eq!(store.usage(g.group).unwrap().active_people, 1);
+    store.set_limits(g.group, limits(6, 1, 100_000)).unwrap();
+    assert_eq!(owner.send(&second, 8).unwrap().seq, 2);
+}
+
+#[test]
+fn refresh_is_monotone_and_never_resets_existing_receipts() {
+    let root = tempfile::tempdir().unwrap();
+    let mut store = Service::open(root.path()).unwrap();
+    let g = store.create(&key(1), [1; 16], "Atlas", "Mina").unwrap();
+    let owner = store.session(g.group, &key(1)).unwrap();
+    let jo = owner.apply([2; 16], 1, admit(2)).unwrap();
+    assert!(matches!(
+        store.set_limits(g.group, limits(1, 2, u64::MAX)),
+        Err(Policy(Limit))
+    ));
+    assert_eq!(store.limits(g.group).unwrap(), None);
+    let frozen = GroupLimits {
+        read_only: true,
+        ..limits(2, 3, 50_000)
+    };
+    store.set_limits(g.group, frozen).unwrap();
+    store.set_limits(g.group, frozen).unwrap();
+    assert!(matches!(
+        store.set_limits(g.group, limits(2, 3, 50_000)),
+        Err(Policy(Conflict))
+    ));
+    assert!(matches!(
+        store.set_limits(g.group, limits(1, 3, 50_000)),
+        Err(Policy(Stale))
+    ));
+    assert_eq!(owner.apply([2; 16], 1, admit(2)).unwrap(), jo);
+    assert!(matches!(
+        owner.apply([3; 16], 2, admit(3)),
+        Err(Policy(Limit))
+    ));
+    owner
+        .apply([4; 16], 2, AllowChannelCreation(false))
+        .unwrap();
+    assert!(matches!(
+        owner.apply([5; 16], 3, AllowChannelCreation(false)),
+        Err(Policy(Limit))
+    ));
+    assert!(matches!(
+        owner.apply([5; 16], 3, AllowChannelCreation(true)),
+        Err(Policy(Limit))
+    ));
+    store.set_limits(g.group, limits(3, 1, 50_000)).unwrap();
+    let raw = message(g.group, g.general, g.owner, 1, 5, "Over seats");
+    assert!(matches!(owner.send(&raw, 10), Err(Policy(Limit))));
+    owner.apply([6; 16], 3, RemoveMember(jo.id)).unwrap();
+    assert_eq!(owner.send(&raw, 11).unwrap().seq, 1);
 }

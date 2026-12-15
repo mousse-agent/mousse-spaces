@@ -6,7 +6,7 @@ mod exchange;
 mod files;
 mod limits;
 pub use exchange::{Ack, Entry, Page, RemoteSession};
-pub use limits::GroupUsage;
+pub use limits::{GroupLimits, GroupUsage};
 mod recovery;
 mod view;
 

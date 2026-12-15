@@ -30,7 +30,10 @@ pub(super) fn moderator(actor: Principal) -> Result<()> {
 }
 
 pub(super) fn supports_enrollment(db: &Connection) -> Result<bool> {
-    Ok(db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? == 2)
+    Ok(matches!(
+        db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?,
+        2 | 3
+    ))
 }
 
 pub(super) fn can_invite(db: &Connection, actor: &Principal) -> Result<bool> {
@@ -290,6 +293,7 @@ impl Service {
                     "INSERT INTO pending(id,invite,applicant,display) VALUES(?,?,?,?)",
                     params![id, invite, key, display],
                 )?;
+                crate::limits::check_growth(&tx)?;
                 id
             }
         };
@@ -533,6 +537,7 @@ impl Session<'_> {
                     integer(now)?
                 ],
             )?;
+            crate::limits::check_growth(db)?;
             Ok(Ack {
                 id: m.id,
                 seq: counter(seq)?,

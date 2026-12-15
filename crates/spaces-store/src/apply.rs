@@ -152,6 +152,7 @@ impl Session<'_> {
             }
             let next = expected.checked_add(1).ok_or(Limit)?;
             let stored_revision = i64::try_from(next).map_err(|_| Limit)?;
+            let limits = crate::limits::command_limits(db, &actor, &command)?;
 
             let invalidates_enrollment = matches!(
                 command,
@@ -319,6 +320,9 @@ impl Session<'_> {
                 "INSERT INTO receipts VALUES(?,?,?,?,?)",
                 params![key, op, intent, result, stored_revision],
             )?;
+            if let Some(limits) = limits {
+                limits.check(db)?;
+            }
             Ok(Receipt {
                 group: self.group,
                 id: result,

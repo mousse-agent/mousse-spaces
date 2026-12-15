@@ -110,7 +110,7 @@ pub(super) fn empty(db: &Connection) -> Result<bool> {
 fn format(db: &Connection, app: i64) -> Result<()> {
     let version = db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?;
     if db.query_row("PRAGMA application_id", [], |r| r.get::<_, i64>(0))? != app
-        || !(version == 1 || (app == 0x4d535043 && version == 2))
+        || !(version == 1 || (app == 0x4d535043 && matches!(version, 2 | 3)))
     {
         return Err(Error::Invalid);
     }

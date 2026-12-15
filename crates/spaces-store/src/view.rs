@@ -207,7 +207,11 @@ impl Session<'_> {
     }
 }
 
-fn selection(db: &Connection, actor: &Principal, channel: &Channel) -> Result<(Vec<Id>, Vec<Id>)> {
+pub(super) fn selection(
+    db: &Connection,
+    actor: &Principal,
+    channel: &Channel,
+) -> Result<(Vec<Id>, Vec<Id>)> {
     if matches!(actor, Principal::Bot(_)) {
         return Err(Denied.into());
     }
