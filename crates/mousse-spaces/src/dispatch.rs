@@ -166,6 +166,18 @@ impl Engine {
                 }
                 let session = self.store.remote(proof)?;
                 let body = match kind {
+                    "group.info" => {
+                        Fields::decode(&r.body)?.finish()?;
+                        let view = session.view()?;
+                        let people = view.people.ok_or(wire::Invalid)?;
+                        pack(vec![
+                            (1, Text(people.name)),
+                            (2, Uint(view.revision)),
+                            (3, Uint(0)), // No automatic retention cutoff.
+                            (4, Uint(u64::from(people.members_can_add_channels))),
+                            (5, Uint(u64::from(people.members_can_invite))),
+                        ])
+                    }
                     "command" | "status" => {
                         let signed = single(&r.body)?;
                         let (receipt, action) = if kind == "status" {

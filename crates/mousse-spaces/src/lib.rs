@@ -192,6 +192,7 @@ async fn connection(
                     | "status"
                     | "send"
                     | "history"
+                    | "group.info"
                     | "pending.list"
                     | "pending.status"
                     | "pending.cancel"

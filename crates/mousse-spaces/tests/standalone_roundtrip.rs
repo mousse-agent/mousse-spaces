@@ -570,6 +570,183 @@ async fn channel_name_errors_require_creation_permission() {
     server.shutdown().await;
 }
 
+#[tokio::test]
+async fn group_permissions_bind_signed_retries_and_retire_only_member_invites() {
+    let root = tempfile::tempdir().unwrap();
+    let keys = Keys::generate();
+    let owner = key(3);
+    let guest = key(4);
+    let applicant = key(5);
+    let moderator = key(6);
+    let mut store = Service::open(root.path()).unwrap();
+    let group = store
+        .create(&owner, [1; 16], "Atlas", "Owner")
+        .unwrap()
+        .group;
+    let other = store
+        .create(&owner, [2; 16], "Beta", "Owner")
+        .unwrap()
+        .group;
+    for (n, device, admin) in [(1u8, &guest, false), (2, &moderator, true)] {
+        store
+            .session(group, &owner)
+            .unwrap()
+            .apply(
+                [n + 2; 16],
+                u64::from(n),
+                Command::Admit {
+                    display: format!("Person {n}"),
+                    key: device.public_key(),
+                    admin,
+                },
+            )
+            .unwrap();
+    }
+    drop(store);
+    let server = keys.start(root.path()).await;
+    let e = &server.endpoint;
+    let policy = |channels, invites| Action::Permissions {
+        members_can_add_channels: channels,
+        members_can_invite: invites,
+    };
+    let expires = now().unwrap() + 600_000;
+    let mut member = e.open(&guest, group).await.unwrap();
+    let initial = member.group_info().await.unwrap();
+    assert_eq!(initial.name, "Atlas");
+    assert!(initial.members_can_add_channels && !initial.members_can_invite);
+    assert_eq!(
+        member.command([5; 16], Action::Invite(expires)).await,
+        Err(Error::Denied)
+    );
+    let mut member = e.open(&guest, group).await.unwrap();
+    assert_eq!(
+        member.command([5; 16], policy(false, true)).await,
+        Err(Error::Denied)
+    );
+
+    let mut admin = e.open(&moderator, group).await.unwrap();
+    let mut stale = e.open(&owner, group).await.unwrap();
+    let edit = admin.prepare_command([5; 16], policy(false, true)).unwrap();
+    assert_eq!(
+        admin
+            .transmit_command(&edit)
+            .await
+            .unwrap()
+            .acknowledge()
+            .await,
+        Ok(None)
+    );
+    assert_eq!(admin.revision(), 4);
+    assert_eq!(
+        stale.command([6; 16], policy(true, false)).await,
+        Err(Error::Stale)
+    );
+    let other_info = e
+        .open(&owner, other)
+        .await
+        .unwrap()
+        .group_info()
+        .await
+        .unwrap();
+    assert!(other_info.members_can_add_channels && !other_info.members_can_invite);
+    let mut member = e.open(&guest, group).await.unwrap();
+    let info = member.group_info().await.unwrap();
+    assert!(!info.members_can_add_channels && info.members_can_invite);
+    assert_eq!(
+        member
+            .command([6; 16], Action::Private("Notes".into()))
+            .await,
+        Err(Error::Denied)
+    );
+    let mut member = e.open(&guest, group).await.unwrap();
+    let issue = member
+        .prepare_command([6; 16], Action::Invite(expires))
+        .unwrap();
+    let mine = member
+        .transmit_command(&issue)
+        .await
+        .unwrap()
+        .acknowledge()
+        .await
+        .unwrap()
+        .unwrap();
+    let pending = e.join(&applicant, group, mine, "Lee").await.unwrap();
+    assert!(matches!(member.pending(None).await, Err(Error::Denied)));
+    let decide = || Action::Decide {
+        pending: pending.clone(),
+        approve: true,
+    };
+    let mut member = e.open(&guest, group).await.unwrap();
+    assert_eq!(member.command([7; 16], decide()).await, Err(Error::Denied));
+    assert_eq!(admin.group_info().await.unwrap().revision, 5);
+    let keep = admin
+        .command([7; 16], Action::Invite(expires))
+        .await
+        .unwrap()
+        .unwrap();
+    let other_pending = e.join(&applicant, group, keep, "Lee").await.unwrap();
+    let mut member = e.open(&guest, group).await.unwrap();
+    assert_eq!(
+        member.command([8; 16], Action::Withdraw(keep)).await,
+        Err(Error::Denied)
+    );
+    let mut member = e.open(&guest, group).await.unwrap();
+    admin.command([8; 16], policy(true, false)).await.unwrap();
+    assert_eq!(member.command_status(&issue).await, Err(Error::Denied));
+    assert_eq!(admin.command_status(&edit).await, Ok(None));
+    assert_eq!(
+        admin
+            .transmit_command(&edit)
+            .await
+            .unwrap()
+            .acknowledge()
+            .await,
+        Ok(None)
+    );
+    assert_eq!(admin.revision(), 7);
+    assert_eq!(
+        admin.command([5; 16], policy(false, false)).await,
+        Err(Error::Conflict)
+    );
+    server.shutdown().await;
+
+    let restarted = keys.start(root.path()).await;
+    let e = &restarted.endpoint;
+    let mut admin = e.open(&owner, group).await.unwrap();
+    let info = admin.group_info().await.unwrap();
+    assert_eq!(info.revision, 7);
+    assert!(info.members_can_add_channels && !info.members_can_invite);
+    let queue = admin.pending(None).await.unwrap();
+    assert_eq!(queue.len(), 1);
+    assert_eq!(queue[0].id, other_pending.id);
+    admin.command([9; 16], policy(true, true)).await.unwrap();
+    let mut member = e.open(&guest, group).await.unwrap();
+    assert_eq!(member.command_status(&issue).await, Ok(Some(mine)));
+    assert_eq!(member.revision(), 8);
+    assert!(matches!(
+        e.join(&applicant, group, mine, "Lee").await,
+        Err(Error::Denied)
+    ));
+    assert_eq!(
+        e.pending_status(&applicant, group, pending.id).await,
+        Err(Error::Denied)
+    );
+    assert_eq!(admin.command([10; 16], decide()).await, Err(Error::Denied));
+    let mut admin = e.open(&owner, group).await.unwrap();
+    admin
+        .command(
+            [10; 16],
+            Action::Decide {
+                pending: other_pending,
+                approve: true,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(e.open(&applicant, group).await.is_ok());
+    restarted.shutdown().await;
+}
+
 async fn denied_before_access(endpoint: &Endpoint, group: Id) {
     let stranger = key(4);
     let unknown = [9; 16];

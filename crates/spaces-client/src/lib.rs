@@ -93,6 +93,15 @@ pub struct Created {
     pub owner: Id,
     pub general: Id,
 }
+#[derive(Debug, PartialEq)]
+pub struct GroupInfo {
+    pub name: String,
+    pub revision: u64,
+    /// Zero means the standalone server has no automatic cutoff.
+    pub retention_days: u64,
+    pub members_can_add_channels: bool,
+    pub members_can_invite: bool,
+}
 pub struct Client<'a> {
     transport: Transport,
     device: &'a SoftwareKey,
@@ -433,6 +442,28 @@ impl Client<'_> {
             request,
             command,
         })
+    }
+
+    /// Refresh the current Group settings and revision in one authorized read.
+    pub async fn group_info(&mut self) -> Result<GroupInfo> {
+        let mut f = self
+            .transport
+            .exchange("group.info", pack(vec![]), "ok")
+            .await?;
+        let info = GroupInfo {
+            name: f.text(1)?,
+            revision: count(&mut f, 2)?,
+            retention_days: count(&mut f, 3)?,
+            members_can_add_channels: wire::flag(&mut f, 4)?,
+            members_can_invite: wire::flag(&mut f, 5)?,
+        };
+        if info.revision < self.revision
+            || spaces_core::label(&info.name).as_ref() != Ok(&info.name)
+        {
+            return Err(Error::Invalid);
+        }
+        self.revision = info.revision;
+        Ok(info)
     }
 
     pub async fn pending(&mut self, after: Option<Id>) -> Result<Vec<Pending>> {
