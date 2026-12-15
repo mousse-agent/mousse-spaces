@@ -21,3 +21,9 @@ serde_json = { version = "1", features = ["raw_value"] }
 
 [target.'cfg(windows)'.dependencies]
 winapi-util = "0.1.11"
+
+[dev-dependencies]
+mousse-spaces = { path = "../mousse-spaces" }
+spaces-store.workspace = true
+tempfile.workspace = true
+rcgen = { version = "0.14", default-features = false, features = ["ring"] }
