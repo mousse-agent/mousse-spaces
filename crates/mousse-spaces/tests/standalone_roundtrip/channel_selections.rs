@@ -212,18 +212,42 @@ async fn signed_create_and_replace_survive_lost_replies() {
         )
         .unwrap();
     assert_eq!(retry(&mut reader, &edit).await, shared_id);
-    assert_eq!(owner.group_info().await.unwrap().revision, 10);
+    let private = reader
+        .prepare_command([11; 16], Action::Private("Mine".into()))
+        .unwrap();
+    let mine = retry(&mut reader, &private).await;
+    let change_mine = || Action::UpdateChannel(mine, select("Changed", &[guest], &[]));
+    // Both targets are still accessible. Reusing the shared edit ID conflicts.
+    let changed = reader.prepare_command([10; 16], change_mine()).unwrap();
+    assert_eq!(reader.command_status(&changed).await, Err(Error::Conflict));
+    assert_eq!(owner.group_info().await.unwrap().revision, 11);
     let remove = Action::UpdateChannel(shared_id, select("Renamed", &[g.owner], &[]));
-    assert_eq!(owner.command([11; 16], remove).await, Ok(Some(shared_id)));
-    assert_eq!(reader.command_status(&create).await, Err(Error::Denied));
+    assert_eq!(owner.command([12; 16], remove).await, Ok(Some(shared_id)));
+    for saved in [&create, &edit, &changed] {
+        let mut reader = e.open(&jo, g.group).await.unwrap();
+        assert_eq!(reader.command_status(saved).await, Err(Error::Denied));
+    }
     let mut reader = e.open(&jo, g.group).await.unwrap();
-    assert_eq!(reader.command_status(&edit).await, Err(Error::Denied));
+    let retry_changed = reader.transmit_command(&changed).await.unwrap();
+    assert_eq!(retry_changed.acknowledge().await, Err(Error::Denied));
+    let mut reader = e.open(&jo, g.group).await.unwrap();
+    assert_eq!(retry(&mut reader, &private).await, mine);
+    assert_eq!(reader.revision(), 12);
+    // Even with the current revision, this ID cannot be reused to edit Mine.
+    assert_eq!(
+        reader.command([10; 16], change_mine()).await,
+        Err(Error::Denied)
+    );
+    assert_eq!(reader.revision(), 12);
     second.shutdown().await;
 
     let store = Service::open(root.path()).unwrap();
     let owner = store.session(g.group, &mina).unwrap();
+    let mine = store.session(g.group, &jo).unwrap().info(mine).unwrap();
+    assert_eq!(mine.selection.name, "Mine");
+    assert!(mine.can_manage);
     let info = owner.info(channel).unwrap();
-    assert_eq!(info.revision, 11);
+    assert_eq!(info.revision, 12);
     assert_eq!(info.selection.name, "Review");
     assert_eq!(info.selection.members, [g.owner]);
     assert_eq!(info.selection.bots, [build]);
