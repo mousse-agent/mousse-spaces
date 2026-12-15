@@ -82,6 +82,155 @@ fn signed_channel_names_are_checked_after_scope_and_permission() {
 }
 
 #[test]
+fn signed_selections_replace_only_channel_grants_and_recheck_receipt_access() {
+    let root = tempfile::tempdir().unwrap();
+    let mut store = Service::open(root.path()).unwrap();
+    let g = store.create(&key(1), [1; 16], "Atlas", "Mina").unwrap();
+    let other = store.create(&key(6), [1; 16], "Atlas", "Sam").unwrap();
+    let owner = store.session(g.group, &key(1)).unwrap();
+    let admit = |n, admin| Admit {
+        display: format!("Person {n}"),
+        key: key(n).public_key(),
+        admin,
+    };
+    let jo = owner.apply([2; 16], 1, admit(2, false)).unwrap().id;
+    let admin = owner.apply([3; 16], 2, admit(3, true)).unwrap().id;
+    let register = |n| RegisterBot {
+        name: format!("Bot {n}"),
+        key: key(n).public_key(),
+    };
+    let notes = owner.apply([4; 16], 3, register(4)).unwrap().id;
+    let build = owner.apply([5; 16], 4, register(5)).unwrap().id;
+    let foreign = store
+        .session(other.group, &key(6))
+        .unwrap()
+        .apply([2; 16], 1, register(7))
+        .unwrap()
+        .id;
+    let before = owner.info(g.general).unwrap().selection;
+    let creator = store.session(g.group, &key(2)).unwrap();
+    let moderator = store.session(g.group, &key(3)).unwrap();
+    let allowed = store.session(g.group, &key(4)).unwrap();
+    let excluded = store.session(g.group, &key(5)).unwrap();
+    let signed = |n, actor, op, expected, action| {
+        Mutation {
+            op: [op; 16],
+            revision: Some(expected),
+            action,
+        }
+        .signed(&key(n), Some(g.group), Some(actor), 100)
+    };
+    let create = signed(
+        2,
+        jo,
+        6,
+        5,
+        Action::CreateChannel(select(" Design ", &[jo, admin], &[notes])),
+    );
+    let receipt = creator.apply_signed(&create, 1).unwrap().0;
+    let channel = receipt.id;
+    assert_eq!(receipt.revision, 6);
+    assert!(matches!(owner.info(channel), Err(Policy(Denied))));
+    assert!(allowed.history(channel, None, 1).is_ok());
+    assert!(matches!(
+        excluded.history(channel, None, 1),
+        Err(Policy(Denied))
+    ));
+    let update = |id, spec| signed(3, admin, 7, 6, Action::UpdateChannel(id, spec));
+    let review = select("Review", &[admin, jo], &[build, notes]);
+    for bad in [
+        update(g.general, review.clone()),
+        update(other.general, review.clone()),
+        update(channel, select("Review", &[admin, other.owner], &[build])),
+        update(channel, select("Review", &[admin], &[build, foreign])),
+        update(channel, select("Review", &[admin], &[jo])),
+        update(channel, select("Review", &[admin, notes], &[])),
+        update(channel, select("Review", &[jo], &[])),
+    ] {
+        assert!(matches!(
+            moderator.apply_signed(&bad, 2),
+            Err(Policy(Denied))
+        ));
+    }
+    let intrude = signed(
+        1,
+        g.owner,
+        7,
+        6,
+        Action::UpdateChannel(channel, select("Review", &[g.owner], &[])),
+    );
+    assert!(matches!(
+        owner.apply_signed(&intrude, 2),
+        Err(Policy(Denied))
+    ));
+    let unchanged = creator.info(channel).unwrap();
+    assert!(unchanged.can_manage);
+    assert_eq!(unchanged.revision, 6);
+    assert_eq!(unchanged.selection.name, "Design");
+    assert_eq!(unchanged.selection.bots, [notes]);
+    let edit = update(channel, review);
+    let edited = moderator.apply_signed(&edit, 2).unwrap().0;
+    assert_eq!((edited.id, edited.revision), (channel, 7));
+    assert_eq!(moderator.apply_signed(&edit, 3).unwrap().0, edited);
+    assert_eq!(creator.info(channel).unwrap().selection.bots.len(), 2);
+    assert!(excluded.history(channel, None, 1).is_ok());
+    let changed = update(channel, select("Review", &[admin, jo], &[build]));
+    assert!(matches!(
+        moderator.apply_signed(&changed, 3),
+        Err(Policy(Conflict))
+    ));
+    owner
+        .apply([8; 16], 7, AllowChannelCreation(false))
+        .unwrap();
+    assert!(matches!(
+        creator.apply_signed(&create, 3),
+        Err(Policy(Denied))
+    ));
+    let clear = signed(
+        2,
+        jo,
+        9,
+        8,
+        Action::UpdateChannel(channel, select("Final", &[jo], &[])),
+    );
+    creator.apply_signed(&clear, 4).unwrap();
+    assert!(matches!(
+        moderator.apply_signed(&edit, 5),
+        Err(Policy(Denied))
+    ));
+    assert!(matches!(
+        allowed.history(channel, None, 1),
+        Err(Policy(Denied))
+    ));
+    assert!(matches!(
+        excluded.history(channel, None, 1),
+        Err(Policy(Denied))
+    ));
+    let after = owner.info(g.general).unwrap().selection;
+    assert_eq!(after.name, before.name);
+    assert_eq!(after.members, before.members);
+    assert_eq!(after.bots, before.bots);
+
+    owner.apply([10; 16], 9, RemoveBot(build)).unwrap();
+    owner.apply([11; 16], 10, RemoveMember(admin)).unwrap();
+    for invalid in [
+        select("Old", &[jo], &[build]),
+        select("Old", &[jo, admin], &[]),
+    ] {
+        let edit = signed(2, jo, 12, 11, Action::UpdateChannel(channel, invalid));
+        assert!(matches!(
+            creator.apply_signed(&edit, 6),
+            Err(Policy(Denied))
+        ));
+    }
+    let current = creator.info(channel).unwrap();
+    assert_eq!(current.revision, 11);
+    assert_eq!(current.selection.name, "Final");
+    assert_eq!(current.selection.members, [jo]);
+    assert!(current.selection.bots.is_empty());
+}
+
+#[test]
 fn group_isolation() {
     let root = tempfile::tempdir().unwrap();
     let mut store = Service::open(root.path()).unwrap();
