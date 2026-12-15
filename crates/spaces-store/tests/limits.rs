@@ -311,3 +311,48 @@ fn frozen_group_allows_strict_access_reductions_but_no_grants_or_noops() {
     assert_eq!(owner.history(room, None, 1).unwrap().head, 1);
     owner.apply([6; 16], 5, RemoveBot(bot)).unwrap();
 }
+
+#[test]
+fn host_storage_budget_replaces_the_standalone_message_count_guard() {
+    let root = tempfile::tempdir().unwrap();
+    let mut store = Service::open(root.path()).unwrap();
+    let g = store.create(&key(1), [1; 16], "Atlas", "Mina").unwrap();
+    let first = message(g.group, g.general, g.owner, 1, 1, "first");
+    let next = message(g.group, g.general, g.owner, 1, 2, "next");
+    store
+        .session(g.group, &key(1))
+        .unwrap()
+        .send(&first, 1)
+        .unwrap();
+    drop(store);
+
+    // Populate the legacy row boundary without 4,095 fsyncs. Only the new
+    // message goes through receipt and signature verification below.
+    let db = rusqlite::Connection::open(
+        root.path()
+            .join("spaces")
+            .join(hex::encode(g.group))
+            .join("space.sqlite"),
+    )
+    .unwrap();
+    db.execute_batch(
+        "WITH RECURSIVE series(n) AS (VALUES(2) UNION ALL SELECT n+1 FROM series WHERE n<4096)
+         INSERT INTO messages(id,channel,seq,member,author,signed,digest,committed)
+         SELECT CAST(printf('%016d',n) AS BLOB),channel,n,member,author,signed,digest,committed
+         FROM series, messages WHERE seq=1;",
+    )
+    .unwrap();
+    drop(db);
+
+    let store = Service::open(root.path()).unwrap();
+    let owner = store.session(g.group, &key(1)).unwrap();
+    assert!(matches!(owner.send(&next, 2), Err(Policy(Limit))));
+    let before = store.usage(g.group).unwrap().logical_bytes;
+    let budget = before + 169 + next.len() as u64;
+    store.set_limits(g.group, limits(1, 1, budget)).unwrap();
+    assert_eq!(owner.send(&next, 2).unwrap().seq, 4097);
+    assert_eq!(store.usage(g.group).unwrap().logical_bytes, budget);
+    let extra = message(g.group, g.general, g.owner, 1, 3, "extra");
+    assert!(matches!(owner.send(&extra, 3), Err(Policy(Limit))));
+    assert_eq!(owner.send(&next, 4).unwrap().seq, 4097);
+}
