@@ -332,6 +332,16 @@ impl RemoteSession<'_> {
         self.0.channel_list(after, limit)
     }
 
+    /// Continue a page this connection issued at the given Group revision.
+    pub fn resume_channel_list(
+        &self,
+        after: Id,
+        limit: u64,
+        revision: u64,
+    ) -> Result<directory::Page<directory::ChannelSummary>> {
+        self.0.channel_list_at(Some(after), limit, Some(revision))
+    }
+
     pub fn channel_info(&self, id: Id) -> Result<directory::ChannelInfo> {
         self.0.channel_info(id)
     }

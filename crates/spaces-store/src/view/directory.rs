@@ -26,6 +26,7 @@ impl Session<'_> {
     fn read_page<T: Item>(
         &self,
         limit: u64,
+        expected_revision: Option<u64>,
         fetch: impl FnOnce(&Connection, Principal, usize) -> Result<Vec<T>>,
     ) -> Result<Page<T>> {
         self.transaction(Deferred, |db, actor| {
@@ -34,6 +35,12 @@ impl Session<'_> {
             }
             if !(1..=PAGE_LIMIT).contains(&limit) {
                 return Err(Limit.into());
+            }
+            // The transaction has already established current Group membership.
+            // Compare the revision before resolving a previously issued cursor.
+            let revision = revision(db)?;
+            if expected_revision.is_some_and(|expected| expected != revision) {
+                return Err(spaces_core::Error::Stale.into());
             }
             let limit = limit as usize;
             let mut items = fetch(db, actor, limit + 1)?;
@@ -46,13 +53,22 @@ impl Session<'_> {
             Ok(Page {
                 items,
                 next,
-                revision: revision(db)?,
+                revision,
             })
         })
     }
 
     pub fn channel_list(&self, after: Option<Id>, limit: u64) -> Result<Page<ChannelSummary>> {
-        self.read_page(limit, |db, actor, take| {
+        self.channel_list_at(after, limit, None)
+    }
+
+    pub(crate) fn channel_list_at(
+        &self,
+        after: Option<Id>,
+        limit: u64,
+        expected_revision: Option<u64>,
+    ) -> Result<Page<ChannelSummary>> {
+        self.read_page(limit, expected_revision, |db, actor, take| {
             // Resolve the cursor in the same bounded, visible ordering used for local reads.
             let mut visible = actor.channels(db)?.into_iter();
             if let Some(id) = after {
@@ -83,7 +99,7 @@ impl Session<'_> {
     }
 
     pub fn members(&self, after: Option<Id>, limit: u64) -> Result<Page<Member>> {
-        self.read_page(limit, |db, actor, take| {
+        self.read_page(limit, None, |db, actor, take| {
             if !matches!(actor, Principal::Person { .. }) {
                 return Err(Denied.into());
             }
@@ -104,7 +120,7 @@ impl Session<'_> {
     }
 
     pub fn bots(&self, after: Option<Id>, limit: u64) -> Result<Page<Bot>> {
-        self.read_page(limit, |db, actor, take| {
+        self.read_page(limit, None, |db, actor, take| {
             if !matches!(actor, Principal::Person { .. }) {
                 return Err(Denied.into());
             }
