@@ -114,7 +114,7 @@ impl Transport {
         t.group = group;
         let request = random()?;
         let body = login.body(&challenge, group, request, device);
-        t.write("auth", request, body).await?;
+        t.write(login.request_kind(), request, body).await?;
         let expected = if matches!(login, Login::Join { .. }) {
             "pending"
         } else {

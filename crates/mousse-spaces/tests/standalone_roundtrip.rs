@@ -3,7 +3,7 @@ use rcgen::{
     BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
     KeyUsagePurpose,
 };
-use spaces_client::{now, pin, Draft, Endpoint, Error};
+use spaces_client::{now, pin, Draft, Endpoint, Error, PendingState};
 use spaces_core::{
     wire::{Action, Owner},
     Id,
@@ -329,6 +329,98 @@ async fn standalone_roundtrip() {
     assert!(matches!(e.open(&guest, a.group).await, Err(Error::Denied)));
     assert_eq!(admin.history(a.general, None).await.unwrap().head, 1);
     restarted.shutdown().await;
+}
+
+#[tokio::test]
+async fn applicant_requests_are_scoped_and_first_decision_wins() {
+    use PendingState::{Approved, Closed, Pending};
+    let root = tempfile::tempdir().unwrap();
+    let owner = key(3);
+    let first = key(4);
+    let second = key(5);
+    let mut service = Service::open(root.path()).unwrap();
+    let group = service
+        .create(&owner, [1; 16], "Atlas", "Owner")
+        .unwrap()
+        .group;
+    let other = service
+        .create(&owner, [2; 16], "Beta", "Owner")
+        .unwrap()
+        .group;
+    drop(service);
+    let running = Keys::generate().start(root.path()).await;
+    let e = &running.endpoint;
+    let mut admin = e.open(&owner, group).await.unwrap();
+    let invite = admin
+        .command([3; 16], Action::Invite(now().unwrap() + 60_000))
+        .await
+        .unwrap()
+        .unwrap();
+    let a = e.join(&first, group, invite, "First").await.unwrap();
+    let b = e.join(&second, group, invite, "Second").await.unwrap();
+    assert_eq!(e.pending_status(&first, group, a.id).await, Ok(Pending));
+    for (device, target) in [(&second, group), (&first, other)] {
+        assert_eq!(
+            e.pending_status(device, target, a.id).await,
+            Err(Error::Denied)
+        );
+        assert_eq!(
+            e.cancel_pending(device, target, a.id).await,
+            Err(Error::Denied)
+        );
+    }
+    // The moderator has already prepared the approval when cancellation wins.
+    let late = admin
+        .prepare_command(
+            [4; 16],
+            Action::Decide {
+                pending: a.clone(),
+                approve: true,
+            },
+        )
+        .unwrap();
+    for _ in 0..2 {
+        assert_eq!(e.cancel_pending(&first, group, a.id).await, Ok(Closed));
+        assert_eq!(e.pending_status(&first, group, a.id).await, Ok(Closed));
+    }
+    assert!(matches!(
+        e.join(&first, group, invite, "First").await,
+        Err(Error::Denied)
+    ));
+    assert_eq!(
+        admin
+            .transmit_command(&late)
+            .await
+            .unwrap()
+            .acknowledge()
+            .await,
+        Err(Error::Denied)
+    );
+    assert!(matches!(e.open(&first, group).await, Err(Error::Denied)));
+    let mut admin = e.open(&owner, group).await.unwrap();
+    let waiting = admin.pending(None).await.unwrap();
+    assert_eq!(waiting.len(), 1);
+    assert_eq!(waiting[0].id, b.id);
+    admin
+        .command(
+            [5; 16],
+            Action::Decide {
+                pending: b.clone(),
+                approve: true,
+            },
+        )
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        assert_eq!(e.cancel_pending(&second, group, b.id).await, Ok(Approved));
+        assert_eq!(e.pending_status(&second, group, b.id).await, Ok(Approved));
+    }
+    assert_eq!(
+        e.pending_status(&first, group, b.id).await,
+        Err(Error::Denied)
+    );
+    assert!(e.open(&second, group).await.is_ok());
+    running.shutdown().await;
 }
 
 #[tokio::test]

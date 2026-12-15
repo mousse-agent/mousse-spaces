@@ -2,6 +2,7 @@
 //! Each connection is bound to one Group and one fresh authentication proof.
 mod transport;
 use mousse_net_core::identity::SoftwareKey;
+pub use spaces_core::wire::PendingState;
 use spaces_core::{
     wire::{
         self, bytes, count, pack, public, Action, Fields, Login, Message, Mutation, Owner, Pending,
@@ -134,6 +135,49 @@ impl Endpoint {
             expires: count(&mut f, 2)?,
         })
     }
+    pub async fn pending_status(
+        &self,
+        device: &SoftwareKey,
+        group: Id,
+        id: Id,
+    ) -> Result<PendingState> {
+        self.applicant_request(device, group, id, Login::PendingStatus(id))
+            .await
+    }
+
+    /// An approval that committed first is reported as Approved, never undone.
+    pub async fn cancel_pending(
+        &self,
+        device: &SoftwareKey,
+        group: Id,
+        id: Id,
+    ) -> Result<PendingState> {
+        self.applicant_request(device, group, id, Login::PendingCancel(id))
+            .await
+    }
+
+    async fn applicant_request(
+        &self,
+        device: &SoftwareKey,
+        group: Id,
+        id: Id,
+        login: Login,
+    ) -> Result<PendingState> {
+        let status = matches!(login, Login::PendingStatus(_));
+        let (_, mut f) = Transport::authenticate(self, device, Some(group), login).await?;
+        if f.fixed::<16>(1)? != id {
+            return Err(Error::Invalid);
+        }
+        let state = match f.text(2)?.as_str() {
+            "pending" if status => PendingState::Pending,
+            "closed" => PendingState::Closed,
+            "approved" => PendingState::Approved,
+            _ => return Err(Error::Invalid),
+        };
+        f.finish()?;
+        Ok(state)
+    }
+
     pub async fn open<'a>(&self, device: &'a SoftwareKey, group: Id) -> Result<Client<'a>> {
         let (transport, mut f) =
             Transport::authenticate(self, device, Some(group), Login::Open).await?;

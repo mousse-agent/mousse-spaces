@@ -62,6 +62,47 @@ bytes of `Pending::comparison` as 12 hex digits through a known channel
 before signing `Action::Decide`. Approval requires another `open` by the new
 member. Each socket serves one role and Group. Reconnect after errors.
 
+### Checking or cancelling a join
+
+Call `Endpoint::pending_status(device, group, pending.id)` or
+`Endpoint::cancel_pending(device, group, pending.id)` with the applicant's
+device. Each call opens a new connection and signs a single-use challenge
+for that operation, Group and pending ID. Neither call opens a member session.
+
+- `Pending` means the request is still awaiting a decision.
+- `Closed` means cancelled or denied. Repeating cancellation returns the
+  same state while the invite remains live. That key cannot reapply on the
+  same invite, and an outstanding approval can no longer succeed.
+- `Approved` means approval committed first. Cancellation leaves membership
+  intact. Use a fresh `open` to enter the Group.
+
+Once an invite expires, is withdrawn or is consumed, its unapproved requests
+are removed. Unknown, removed and unrelated requests return `access_denied`.
+Approval status requires a matching active device and an approval recorded by
+this version. Older approvals have no pending ID binding. Use `open` for them.
+
+### Recovering an administrative command
+
+For a recoverable member operation, call `Client::prepare_command(op, action)`
+once. Save the returned `PreparedCommand` to a new private outbox file before
+calling `transmit_command(&saved).await?.acknowledge().await`. The convenience
+`command` method prepares a new request at the client's current revision.
+
+If the reply is lost, open a fresh session with the same device, Group and
+trusted server. Call `load_command(path)` and reuse that signed record. Within
+its 60-second lifetime, retransmission can complete a missing write or return
+its original receipt. `command_status(&saved)` only reads a matching receipt,
+even after expiry. Both paths check current authority. Reading an old receipt
+never lowers the client's revision. A missing or inaccessible receipt returns
+`access_denied`. Reconcile current state before deciding on any new operation.
+
+The client distinguishes `name_unavailable` for reserved, visible or hidden
+name collisions from `access_denied` for inaccessible resources. Neither
+identifies a conflicting channel. `busy` and `storage_unavailable` report
+service failures without filesystem paths or database diagnostics.
+
+### Sending messages
+
 Save each `Draft` to a new file in a private profile outbox before calling
 `transmit`. After an uncertain result, open a fresh session, load the same
 file and retry. Remove the file only after matching the acknowledgement.
@@ -74,15 +115,16 @@ This listener serializes store operations and reply release across Groups.
 It allows 16 sockets, 256 incoming messages per socket, one outstanding
 request per socket, a 60-second idle timeout and a 5-second write timeout.
 It caps creation at 64 catalog entries and each Group at 4,096 messages,
-1,024 live invites and 4,096 open applications. A denial frees an open
-slot and blocks that key on the same invite. Open applications and retained
-denials together have a hard limit of 8,192 rows per Group. At that limit
+1,024 live invites and 4,096 open applications. Denial or cancellation frees
+an open slot and blocks that key on the same invite. Open applications and
+retained closures together have a hard limit of 8,192 rows per Group. At that limit
 withdraw an invite or wait for expiry before accepting more applications.
 
 Approval, withdrawal and loss of issuer authority retire the invite and
-all its applications together. Issuing, joining, listing applications and
-deciding them remove expired invites using the server clock. Once observed,
-expiry survives a clock rollback. Keep the server clock accurate. Command
+all its applications together. Issuing an invite or submitting, listing,
+checking, cancelling or deciding applications removes expired invites using
+the server clock. Once observed, expiry survives a clock rollback. Keep
+the server clock accurate. Command
 receipts are retained separately for retries, even after retirement. Replaying
 an issuance returns the original ID without reopening the invite.
 
