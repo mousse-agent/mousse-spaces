@@ -511,8 +511,29 @@ async fn lost_command_reply_preserves_signed_revision_across_reconnect() {
     running.shutdown().await;
 }
 
+async fn denied_before_access(endpoint: &Endpoint, group: Id) {
+    let stranger = key(4);
+    let unknown = [9; 16];
+    assert!(matches!(
+        endpoint.open(&stranger, group).await,
+        Err(Error::Denied)
+    ));
+    assert!(matches!(
+        endpoint.join(&stranger, group, unknown, "Jo").await,
+        Err(Error::Denied)
+    ));
+    assert_eq!(
+        endpoint.pending_status(&stranger, group, unknown).await,
+        Err(Error::Denied)
+    );
+    assert_eq!(
+        endpoint.cancel_pending(&stranger, group, unknown).await,
+        Err(Error::Denied)
+    );
+}
+
 #[tokio::test]
-async fn storage_failure_has_a_distinct_public_code() {
+async fn storage_failure_is_private_until_group_access_is_established() {
     let root = tempfile::tempdir().unwrap();
     let owner = key(3);
     let group = Service::open(root.path())
@@ -521,12 +542,21 @@ async fn storage_failure_has_a_distinct_public_code() {
         .unwrap();
     let server = Keys::generate().start(root.path()).await;
     let mut client = server.endpoint.open(&owner, group.group).await.unwrap();
+    assert_eq!(client.history(group.general, None).await.unwrap().head, 0);
+    denied_before_access(&server.endpoint, group.group).await;
     // Simulate the Group volume becoming unavailable after authentication.
     let directory = root.path().join("spaces").join(hex::encode(group.group));
     let offline = root.path().join("offline");
     std::fs::rename(&directory, &offline).unwrap();
+    denied_before_access(&server.endpoint, group.group).await;
+    // Even the owner's fresh proof cannot establish membership without storage.
+    assert!(matches!(
+        server.endpoint.open(&owner, group.group).await,
+        Err(Error::Denied)
+    ));
     let result = client.history(group.general, None).await;
     std::fs::rename(offline, directory).unwrap();
     assert!(matches!(result, Err(Error::StorageUnavailable)));
+    assert!(server.endpoint.open(&owner, group.group).await.is_ok());
     server.shutdown().await;
 }

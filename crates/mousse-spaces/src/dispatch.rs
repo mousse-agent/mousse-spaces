@@ -29,7 +29,7 @@ fn single(body: &[u8]) -> Result<Vec<u8>> {
 }
 
 // Never serialize the underlying SQLite, filesystem or parser error.
-fn failure(error: Option<&spaces_store::Error>) -> (&'static str, u64) {
+fn failure(error: Option<&spaces_store::Error>, established: bool) -> (&'static str, u64) {
     use spaces_core::Error as Policy;
     use spaces_store::Error;
     match error {
@@ -44,6 +44,9 @@ fn failure(error: Option<&spaces_store::Error>) -> (&'static str, u64) {
             },
             0,
         ),
+        // Preserve policy outcomes such as a valid invite reaching capacity.
+        // Storage conditions are private until the session is established.
+        _ if !established => ("access_denied", 0),
         Some(Error::Busy) => ("busy", 1),
         Some(Error::Storage(_) | Error::Io(_) | Error::Invalid | Error::Random) => {
             ("storage_unavailable", 1)
@@ -54,10 +57,12 @@ fn failure(error: Option<&spaces_store::Error>) -> (&'static str, u64) {
 
 impl Engine {
     pub fn respond(&mut self, state: &mut State, request: Frame) -> Frame {
+        // Authentication consumes the challenge before consulting the Group.
+        let established = matches!(&*state, State::Active(proof) if proof.group() == request.group);
         let (kind, body) = match self.dispatch(state, &request) {
             Ok(response) => response,
             Err(err) => {
-                let (code, retry) = failure(err.downcast_ref::<spaces_store::Error>());
+                let (code, retry) = failure(err.downcast_ref::<spaces_store::Error>(), established);
                 *state = State::Closed;
                 ("error", pack(vec![(1, text(code)), (2, Uint(retry))]))
             }

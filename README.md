@@ -98,8 +98,10 @@ never lowers the client's revision. A missing or inaccessible receipt returns
 
 The client distinguishes `name_unavailable` for reserved, visible or hidden
 name collisions from `access_denied` for inaccessible resources. Neither
-identifies a conflicting channel. `busy` and `storage_unavailable` report
-service failures without filesystem paths or database diagnostics.
+identifies a conflicting channel. Before Group access is established, storage
+failures return `access_denied`, including during a fresh `open`. An established
+session can receive `busy` or `storage_unavailable` without filesystem paths
+or database diagnostics.
 
 ### Sending messages
 
