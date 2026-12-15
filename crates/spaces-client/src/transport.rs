@@ -1,0 +1,174 @@
+use crate::{now, random, Endpoint, Error, Result, SoftwareKey};
+use futures_util::{SinkExt, StreamExt};
+use sha2::{Digest, Sha256};
+use spaces_core::{
+    wire::{bytes, pack, Challenge, Fields, Frame, Login, Value::*, FRAME, PATH, PROTOCOL},
+    Id,
+};
+use std::{sync::Arc, time::Duration};
+use tokio::{net::TcpStream, time::timeout};
+use tokio_rustls::{
+    client::TlsStream,
+    rustls::{
+        self,
+        pki_types::{CertificateDer, ServerName},
+    },
+    TlsConnector,
+};
+use tokio_tungstenite::{
+    client_async_with_config,
+    tungstenite::{client::IntoClientRequest, protocol::WebSocketConfig, Message},
+    WebSocketStream,
+};
+
+const TIMEOUT: Duration = Duration::from_secs(10);
+type Socket = WebSocketStream<TlsStream<TcpStream>>;
+pub(crate) struct Transport {
+    socket: Socket,
+    group: Option<Id>,
+}
+
+async fn connect(endpoint: &Endpoint) -> Result<Socket> {
+    let addr = endpoint.address;
+    if !addr.ip().is_loopback() || addr.port() == 0 {
+        return Err(Error::Trust);
+    }
+    let mut roots = rustls::RootCertStore::empty();
+    roots
+        .add(CertificateDer::from(endpoint.ca.clone()))
+        .map_err(|_| Error::Trust)?;
+    let config = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_protocol_versions(&[&rustls::version::TLS13])
+    .map_err(|_| Error::Trust)?
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    let stream = TcpStream::connect(addr)
+        .await
+        .map_err(|_| Error::Transport)?;
+    let tls = TlsConnector::from(Arc::new(config))
+        .connect(ServerName::IpAddress(addr.ip().into()), stream)
+        .await
+        .map_err(|_| Error::Trust)?;
+    let der = tls
+        .get_ref()
+        .1
+        .peer_certificates()
+        .and_then(|chain| chain.first())
+        .ok_or(Error::Trust)?;
+    if crate::pin(der.as_ref())? != endpoint.spki {
+        return Err(Error::Trust);
+    }
+    let mut request = format!("wss://{addr}{PATH}")
+        .into_client_request()
+        .map_err(|_| Error::Transport)?;
+    request.headers_mut().insert(
+        "sec-websocket-protocol",
+        PROTOCOL.parse().expect("fixed token"),
+    );
+    let config = WebSocketConfig::default()
+        .max_frame_size(Some(FRAME))
+        .max_message_size(Some(FRAME))
+        .max_write_buffer_size(1024 * 1024);
+    let (socket, response) = client_async_with_config(request, tls, Some(config))
+        .await
+        .map_err(|_| Error::Transport)?;
+    if response
+        .headers()
+        .get("sec-websocket-protocol")
+        .map(|v| v.as_bytes())
+        != Some(PROTOCOL.as_bytes())
+        || response.headers().contains_key("sec-websocket-extensions")
+    {
+        return Err(Error::Trust);
+    }
+    Ok(socket)
+}
+
+pub fn pin(certificate: &[u8]) -> Result<[u8; 32]> {
+    let der = CertificateDer::from(certificate);
+    let cert = webpki::EndEntityCert::try_from(&der).map_err(|_| Error::Trust)?;
+    Ok(Sha256::digest(cert.subject_public_key_info().as_ref()).into())
+}
+
+impl Transport {
+    pub async fn authenticate(
+        endpoint: &Endpoint,
+        device: &SoftwareKey,
+        group: Option<Id>,
+        login: Login,
+    ) -> Result<(Self, Fields)> {
+        let socket = timeout(TIMEOUT, connect(endpoint))
+            .await
+            .map_err(|_| Error::Transport)??;
+        let mut t = Self {
+            socket,
+            group: None,
+        };
+        let client = random()?;
+        let hello = pack(vec![(1, bytes(&client)), (2, Array(vec![Uint(1)]))]);
+        let mut response = t.exchange("hello", hello, "challenge").await?;
+        let challenge = Challenge::verify(&response.bytes(1)?, endpoint.server, client, now()?)
+            .map_err(|_| Error::Trust)?;
+        t.group = group;
+        let request = random()?;
+        let body = login.body(&challenge, group, request, device);
+        t.write("auth", request, body).await?;
+        let expected = if matches!(login, Login::Join { .. }) {
+            "pending"
+        } else {
+            "ok"
+        };
+        let response = t.read(request, expected).await?;
+        Ok((t, response))
+    }
+
+    pub async fn write(&mut self, kind: &str, id: Id, body: Vec<u8>) -> Result<()> {
+        let raw = Frame {
+            kind: kind.into(),
+            id,
+            group: self.group,
+            body,
+        }
+        .encode();
+        if raw.len() > FRAME {
+            return Err(Error::Invalid);
+        }
+        timeout(TIMEOUT, self.socket.send(Message::Binary(raw.into())))
+            .await
+            .map_err(|_| Error::Transport)?
+            .map_err(|_| Error::Transport)
+    }
+
+    pub async fn read(&mut self, id: Id, expected: &str) -> Result<Fields> {
+        let Some(Ok(Message::Binary(data))) = timeout(TIMEOUT, self.socket.next())
+            .await
+            .map_err(|_| Error::Transport)?
+        else {
+            return Err(Error::Transport);
+        };
+        let response = Frame::decode(&data)?;
+        if response.id != id || response.group != self.group {
+            return Err(Error::Invalid);
+        }
+        let mut fields = Fields::decode(&response.body)?;
+        match response.kind.as_str() {
+            "error" => Err(match fields.text(1)?.as_str() {
+                "access_denied" => Error::Denied,
+                "id_conflict" => Error::Conflict,
+                "stale_revision" => Error::Stale,
+                "limit" => Error::Limit,
+                _ => Error::Invalid,
+            }),
+            kind if kind == expected => Ok(fields),
+            _ => Err(Error::Invalid),
+        }
+    }
+
+    pub async fn exchange(&mut self, kind: &str, body: Vec<u8>, expected: &str) -> Result<Fields> {
+        let id = random()?;
+        self.write(kind, id, body).await?;
+        self.read(id, expected).await
+    }
+}

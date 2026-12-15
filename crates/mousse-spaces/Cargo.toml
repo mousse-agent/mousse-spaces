@@ -19,5 +19,6 @@ tokio-tungstenite.workspace = true
 futures-util.workspace = true
 
 [dev-dependencies]
+spaces-client = { path = "../spaces-client" }
 tempfile.workspace = true
 rcgen = { version = "0.14", default-features = false, features = ["ring"] }
