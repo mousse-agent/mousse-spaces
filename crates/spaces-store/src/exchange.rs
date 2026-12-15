@@ -420,6 +420,10 @@ impl Session<'_> {
                 members: vec![member],
                 bots: vec![],
             }),
+            Action::CreateChannel(selection) => Command::Create(selection.clone()),
+            Action::UpdateChannel(channel, selection) => {
+                Command::Update(*channel, selection.clone())
+            }
             Action::Revoke { member, device } => Command::RevokeBound {
                 member: *member,
                 device: *device,

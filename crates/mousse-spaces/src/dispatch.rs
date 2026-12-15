@@ -190,7 +190,11 @@ impl Engine {
                             Action::Invite(t) => {
                                 pack(vec![(1, bytes(&receipt.id)), (2, Uint(t)), (3, rev)])
                             }
-                            Action::Private(_) => pack(vec![(1, rev), (2, bytes(&receipt.id))]),
+                            Action::Private(_)
+                            | Action::CreateChannel(_)
+                            | Action::UpdateChannel(..) => {
+                                pack(vec![(1, rev), (2, bytes(&receipt.id))])
+                            }
                             _ => pack(vec![(1, rev)]),
                         }
                     }

@@ -1,5 +1,5 @@
 //! The only signing entry points accept typed Space records.
-use crate::{label, Id, PublicKey};
+use crate::{label, Id, PublicKey, Selection, MAX_BOTS, MAX_PEOPLE};
 pub use mousse_net_core::cbor::{Fields, Value};
 use mousse_net_core::{
     cbor::{encode, FieldError},
@@ -321,6 +321,27 @@ impl Owner {
         Sha256::digest(self.record(op)).into()
     }
 }
+fn sorted_ids(ids: &[Id]) -> Value {
+    let mut sorted = ids.to_vec();
+    sorted.sort_unstable();
+    crate::ids(&sorted)
+}
+
+fn read_ids(f: &mut Fields, field: u64, limit: usize) -> Result<Vec<Id>> {
+    let values = f.array(field)?;
+    ensure(values.len() <= limit)?;
+    let mut ids = Vec::with_capacity(values.len());
+    for value in values {
+        let Bytes(raw) = value else {
+            return Err(Invalid);
+        };
+        let id: Id = raw.try_into().map_err(|_| Invalid)?;
+        ensure(ids.last().is_none_or(|last| *last < id))?;
+        ids.push(id);
+    }
+    Ok(ids)
+}
+
 pub enum Action {
     Create(Owner),
     Permissions {
@@ -334,6 +355,8 @@ pub enum Action {
         approve: bool,
     },
     Private(String),
+    CreateChannel(Selection),
+    UpdateChannel(Id, Selection),
     Revoke {
         member: Id,
         device: Id,
@@ -384,6 +407,23 @@ impl Action {
                     (3, Array(vec![])),
                 ]),
             ),
+            Self::CreateChannel(s) => (
+                "channel.create",
+                pack(vec![
+                    (1, text(&s.name)),
+                    (2, sorted_ids(&s.members)),
+                    (3, sorted_ids(&s.bots)),
+                ]),
+            ),
+            Self::UpdateChannel(channel, s) => (
+                "channel.update",
+                pack(vec![
+                    (1, bytes(channel)),
+                    (2, text(&s.name)),
+                    (3, sorted_ids(&s.members)),
+                    (4, sorted_ids(&s.bots)),
+                ]),
+            ),
             Self::Revoke { member, device } => (
                 "device.revoke",
                 pack(vec![(1, bytes(member)), (2, bytes(device))]),
@@ -432,11 +472,24 @@ impl Action {
                     approve: flag(&mut p, 5)?,
                 }
             }
-            "channel.create" => {
-                ensure(p.array(2)? == [bytes(&member.ok_or(Invalid)?)] && p.array(3)?.is_empty())?;
-                // Check the record shape here. Command::intent validates and
-                // normalizes the label only after the store authorizes creation.
-                Self::Private(p.text(1)?)
+            "channel.create" | "channel.update" => {
+                let caller = member.ok_or(Invalid)?;
+                let update = verb == "channel.update";
+                let first = if update { 2 } else { 1 };
+                // The store validates the name after authorizing the mutation.
+                let selection = Selection {
+                    name: p.text(first)?,
+                    members: read_ids(&mut p, first + 1, MAX_PEOPLE)?,
+                    bots: read_ids(&mut p, first + 2, MAX_BOTS)?,
+                };
+                ensure(selection.members.contains(&caller))?;
+                if update {
+                    Self::UpdateChannel(p.fixed(1)?, selection)
+                } else if selection.members == [caller] && selection.bots.is_empty() {
+                    Self::Private(selection.name)
+                } else {
+                    Self::CreateChannel(selection)
+                }
             }
             "device.revoke" => Self::Revoke {
                 member: p.fixed(1)?,
@@ -498,6 +551,7 @@ impl Mutation {
         g: Option<Id>,
         member: Option<Id>,
     ) -> Result<(Self, u64)> {
+        ensure(raw.len() <= CONTROL)?;
         let mut f = Fields::decode(&checked(raw, actor)?)?;
         ensure(
             f.text(1)? == "mousse-spaces-command-v1"
@@ -586,6 +640,9 @@ impl Message {
         Ok((m, Sha256::digest(env.record).into()))
     }
 }
+
+#[cfg(test)]
+mod channel_tests;
 
 #[cfg(test)]
 mod tests {
