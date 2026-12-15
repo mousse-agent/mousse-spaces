@@ -1,0 +1,188 @@
+//! Group policy and local operation intents. No transport or persistent state.
+use mousse_net_core::cbor::{
+    encode,
+    Value::{self, Array, Bytes, Text, Uint},
+};
+pub use mousse_net_core::identity::PublicKey;
+use sha2::{Digest, Sha256};
+use unicode_normalization::UnicodeNormalization;
+
+pub type Id = [u8; 16];
+pub const MAX_PEOPLE: usize = 256;
+pub const MAX_BOTS: usize = 256;
+pub const MAX_CHANNELS: usize = 256;
+
+#[derive(Debug, thiserror::Error, PartialEq)]
+pub enum Error {
+    #[error("access_denied")]
+    Denied,
+    #[error("invalid_name")]
+    InvalidName,
+    #[error("name_unavailable")]
+    NameUnavailable,
+    #[error("limit")]
+    Limit,
+    #[error("stale_revision")]
+    Stale,
+    #[error("id_conflict")]
+    Conflict,
+}
+
+pub fn label(raw: &str) -> Result<String, Error> {
+    if raw.len() > 4096 || raw.chars().any(char::is_control) {
+        return Err(Error::InvalidName);
+    }
+    let name: String = raw.trim().nfc().collect();
+    if !(1..=120).contains(&name.chars().count()) {
+        return Err(Error::InvalidName);
+    }
+    Ok(name)
+}
+
+#[derive(Clone, Debug)]
+pub struct Selection {
+    pub name: String,
+    pub members: Vec<Id>,
+    pub bots: Vec<Id>,
+}
+
+impl Selection {
+    fn normalize(&mut self) -> Result<(), Error> {
+        self.name = label(&self.name)?;
+        if self.name.eq_ignore_ascii_case("general") {
+            return Err(Error::NameUnavailable);
+        }
+        if self.members.len() > MAX_PEOPLE || self.bots.len() > MAX_BOTS {
+            return Err(Error::Limit);
+        }
+        for ids in [&mut self.members, &mut self.bots] {
+            ids.sort_unstable();
+            if ids.windows(2).any(|w| w[0] == w[1]) {
+                return Err(Error::Denied);
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum Command {
+    /// Local owner approval binds a fresh device to a new member.
+    Admit {
+        display: String,
+        key: PublicKey,
+        admin: bool,
+    },
+    RegisterBot {
+        name: String,
+        key: PublicKey,
+    },
+    RemoveMember(Id),
+    RemoveBot(Id),
+    RevokeDevice(Id),
+    SetAdmin {
+        member: Id,
+        admin: bool,
+    },
+    Rename(String),
+    AllowChannelCreation(bool),
+    Create(Selection),
+    Update(Id, Selection),
+}
+
+fn bytes(data: &[u8]) -> Value {
+    Bytes(data.to_vec())
+}
+fn ids(list: &[Id]) -> Value {
+    Array(list.iter().map(|id| bytes(id)).collect())
+}
+
+pub fn bootstrap_hash(name: &str, display: &str) -> [u8; 32] {
+    Sha256::digest(encode(&Array(vec![
+        Text("create".into()),
+        Text(name.into()),
+        Text(display.into()),
+    ])))
+    .into()
+}
+
+impl Command {
+    /// Canonicalize before hashing. Receipts are already scoped by Group, key and operation ID.
+    pub fn intent(&mut self, expected: u64) -> Result<[u8; 32], Error> {
+        if expected > i64::MAX as u64 {
+            return Err(Error::Limit);
+        }
+        let payload = match self {
+            Self::Admit {
+                display,
+                key,
+                admin,
+            } => {
+                *display = label(display)?;
+                vec![
+                    Text("admit".into()),
+                    Text(display.clone()),
+                    bytes(key.as_bytes()),
+                    Uint(*admin as u64),
+                ]
+            }
+            Self::RegisterBot { name, key } => {
+                *name = label(name)?;
+                vec![
+                    Text("bot".into()),
+                    Text(name.clone()),
+                    bytes(key.as_bytes()),
+                ]
+            }
+            Self::RemoveMember(id) => vec![Text("remove".into()), bytes(id)],
+            Self::RemoveBot(id) => vec![Text("disable".into()), bytes(id)],
+            Self::RevokeDevice(id) => vec![Text("revoke".into()), bytes(id)],
+            Self::SetAdmin { member, admin } => {
+                vec![Text("admin".into()), bytes(member), Uint(*admin as u64)]
+            }
+            Self::Rename(name) => {
+                *name = label(name)?;
+                vec![Text("rename".into()), Text(name.clone())]
+            }
+            Self::AllowChannelCreation(value) => vec![Text("channels".into()), Uint(*value as u64)],
+            Self::Create(selection) | Self::Update(_, selection) => {
+                selection.normalize()?;
+                let mut values = vec![
+                    Text(selection.name.clone()),
+                    ids(&selection.members),
+                    ids(&selection.bots),
+                ];
+                if let Self::Update(id, _) = self {
+                    values.push(bytes(id));
+                }
+                values
+            }
+        };
+        Ok(Sha256::digest(encode(&Array(vec![Uint(expected), Array(payload)]))).into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_and_rosters() {
+        assert_eq!(label("  Cafe\u{301} "), Ok("Café".into()));
+        assert!(label(&"🦀".repeat(120)).is_ok());
+        for bad in [" ", "a\nb", &"a".repeat(121)] {
+            assert_eq!(label(bad), Err(Error::InvalidName));
+        }
+        let mut spec = Selection {
+            name: "GENERAL".into(),
+            members: vec![[2; 16], [1; 16]],
+            bots: vec![],
+        };
+        assert_eq!(spec.normalize(), Err(Error::NameUnavailable));
+        spec.name = "design".into();
+        spec.normalize().unwrap();
+        assert_eq!(spec.members[0], [1; 16]);
+        spec.members.push([2; 16]);
+        assert_eq!(spec.normalize(), Err(Error::Denied));
+    }
+}
