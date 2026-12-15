@@ -34,10 +34,11 @@ impl ManagedStore {
         grant.current()?;
         let r = grant.receipt;
         let l = grant.limits;
+        let signed = |v| i64::try_from(v).map_err(|_| Error::Invalid);
         let bound: bool=self.catalog.query_row(
             "SELECT EXISTS(SELECT 1 FROM stages WHERE complete=1 AND space_id=? AND epoch=?
               AND job_id=? AND handle=? AND version=? AND max_people=? AND max_bytes=? AND read_only=?)",
-            params![r.space_id,r.epoch,r.job_id,r.handle,l.version,l.max_people,l.max_bytes,l.read_only], |row|row.get(0))?;
+            params![r.space_id,signed(r.epoch)?,r.job_id,r.handle,signed(l.version)?,signed(l.max_people)?,signed(l.max_bytes)?,l.read_only], |row|row.get(0))?;
         if !bound {
             return Err(Denied.into());
         }
