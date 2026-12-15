@@ -208,6 +208,10 @@ impl RemoteSession<'_> {
         self.0.apply_signed(signed, now)
     }
 
+    pub fn command_status(&self, signed: &[u8]) -> Result<(Receipt, Action)> {
+        self.0.signed_command(signed, None)
+    }
+
     pub fn send(&self, signed: &[u8], now: u64) -> Result<Ack> {
         self.0.send(signed, now)
     }
@@ -242,12 +246,22 @@ impl Session<'_> {
     }
 
     pub fn apply_signed(&self, signed: &[u8], now: u64) -> Result<(Receipt, Action)> {
+        self.signed_command(signed, Some(now))
+    }
+
+    fn signed_command(&self, signed: &[u8], execute_at: Option<u64>) -> Result<(Receipt, Action)> {
         let member = self.transaction(Deferred, |_, actor| match actor {
             Principal::Person { id, .. } => Ok(id),
             _ => Err(Denied.into()),
         })?;
-        let m = Mutation::verify(signed, self.key, Some(self.group), Some(member), now)
-            .map_err(|_| Denied)?;
+        let m = match execute_at {
+            Some(now) => Mutation::verify(signed, self.key, Some(self.group), Some(member), now),
+            None => Mutation::verify_record(signed, self.key, Some(self.group), Some(member))
+                .map(|(m, _)| m),
+        }
+        .map_err(|_| Denied)?;
+        // The clock isn't part of the stored intent. A lookup cannot execute.
+        let now = execute_at.unwrap_or_default();
         let command = match &m.action {
             Action::Create(_) => return Err(Denied.into()),
             Action::Invite(t) => Command::Issue { expires: *t, now },
@@ -272,10 +286,12 @@ impl Session<'_> {
                 device: *device,
             },
         };
-        Ok((
-            self.apply(m.op, m.revision.ok_or(Denied)?, command)?,
-            m.action,
-        ))
+        let expected = m.revision.ok_or(Denied)?;
+        let receipt = match execute_at {
+            Some(_) => self.apply(m.op, expected, command)?,
+            None => self.resolve(m.op, expected, command, true)?,
+        };
+        Ok((receipt, m.action))
     }
 
     pub fn send(&self, signed: &[u8], now: u64) -> Result<Ack> {

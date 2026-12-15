@@ -325,6 +325,66 @@ fn issuer_authority_loss_and_withdrawal_retire_applications_permanently() {
 }
 
 #[test]
+fn receipt_lookup_checks_authority_without_executing_an_expired_command() {
+    let root = tempfile::tempdir().unwrap();
+    let mut service = Service::open(root.path()).unwrap();
+    let group = service
+        .create(&key(1), [1; 16], "Atlas", "Owner")
+        .unwrap()
+        .group;
+    let owner = service.session(group, &key(1)).unwrap();
+    let admin = key(2);
+    let member = owner
+        .apply(
+            [2; 16],
+            1,
+            Command::Admit {
+                display: "Admin".into(),
+                key: admin.public_key(),
+                admin: true,
+            },
+        )
+        .unwrap()
+        .id;
+    let remote = service.remote(&proof(group, &admin, Login::Open)).unwrap();
+    let signed = Mutation {
+        op: [3; 16],
+        revision: Some(2),
+        action: Action::Invite(100),
+    }
+    .signed(&admin, Some(group), Some(member), 10);
+    assert!(matches!(
+        remote.command_status(&signed),
+        Err(Policy(Denied))
+    ));
+    assert_eq!(remote.view().unwrap().revision, 2);
+    let receipt = remote.apply_signed(&signed, 9).unwrap().0;
+    assert!(matches!(
+        remote.apply_signed(&signed, 10),
+        Err(Policy(Denied))
+    ));
+    assert_eq!(remote.command_status(&signed).unwrap().0, receipt);
+    owner
+        .apply(
+            [4; 16],
+            3,
+            Command::SetAdmin {
+                member,
+                admin: false,
+            },
+        )
+        .unwrap();
+    assert!(matches!(
+        remote.command_status(&signed),
+        Err(Policy(Denied))
+    ));
+    assert!(matches!(
+        remote.apply_signed(&signed, 9),
+        Err(Policy(Denied))
+    ));
+}
+
+#[test]
 fn version_one_rejects_open_and_join_before_querying_enrollment_tables() {
     let root = tempfile::tempdir().unwrap();
     let mut service = Service::open(root.path()).unwrap();

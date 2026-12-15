@@ -19,7 +19,7 @@ pub struct Receipt {
 }
 
 impl Session<'_> {
-    pub fn apply(&self, op: Id, expected: u64, mut command: Command) -> Result<Receipt> {
+    pub fn apply(&self, op: Id, expected: u64, command: Command) -> Result<Receipt> {
         // A rejected or stale decision must not undo observed expiry. The
         // command below still rechecks authority and records its own receipt.
         if let Issue { now, .. } | Decide { now, .. } = &command {
@@ -28,7 +28,22 @@ impl Session<'_> {
                 prune(db, *now)
             })?;
         }
-        self.transaction(TransactionBehavior::Immediate, |db, actor| {
+        self.resolve(op, expected, command, false)
+    }
+
+    pub(super) fn resolve(
+        &self,
+        op: Id,
+        expected: u64,
+        mut command: Command,
+        receipt_only: bool,
+    ) -> Result<Receipt> {
+        let mode = if receipt_only {
+            TransactionBehavior::Deferred
+        } else {
+            TransactionBehavior::Immediate
+        };
+        self.transaction(mode, |db, actor| {
             let Principal::Person {
                 id,
                 device,
@@ -98,6 +113,9 @@ impl Session<'_> {
                     actor.channel(db, receipt.id)?;
                 }
                 return Ok(receipt);
+            }
+            if receipt_only {
+                return Err(Denied.into());
             }
             if revision(db)? != expected {
                 return Err(Stale.into());

@@ -408,6 +408,8 @@ async fn lost_command_reply_preserves_signed_revision_across_reconnect() {
         .await
         .unwrap();
     assert_eq!(later.revision(), 4);
+    assert_eq!(later.command_status(&saved).await, Ok(Some(id)));
+    assert_eq!(later.revision(), 4);
     assert_eq!(
         later
             .command([3; 16], Action::Private("Changed".into()))

@@ -331,13 +331,13 @@ impl Client<'_> {
         if saved.server != self.server {
             return Err(Error::Trust);
         }
-        Ok(Mutation::verify(
+        let (command, _) = Mutation::verify_record(
             &saved.signed,
             self.device.public_key(),
             Some(self.group),
             Some(self.member),
-            now()?,
-        )?)
+        )?;
+        Ok(command)
     }
 
     pub fn load_command(&self, path: &Path) -> Result<PreparedCommand> {
@@ -351,10 +351,26 @@ impl Client<'_> {
         &mut self,
         saved: &PreparedCommand,
     ) -> Result<CommandInFlight<'_>> {
+        self.send_command("command", saved).await
+    }
+
+    /// Read an authorized receipt even after expiry. Never executes a missing command.
+    pub async fn command_status(&mut self, saved: &PreparedCommand) -> Result<Option<Id>> {
+        self.send_command("status", saved)
+            .await?
+            .acknowledge()
+            .await
+    }
+
+    async fn send_command(
+        &mut self,
+        kind: &str,
+        saved: &PreparedCommand,
+    ) -> Result<CommandInFlight<'_>> {
         let command = self.verify_command(saved)?;
         let request = random()?;
         self.transport
-            .write("command", request, pack(vec![(1, bytes(&saved.signed))]))
+            .write(kind, request, pack(vec![(1, bytes(&saved.signed))]))
             .await?;
         Ok(CommandInFlight {
             transport: &mut self.transport,

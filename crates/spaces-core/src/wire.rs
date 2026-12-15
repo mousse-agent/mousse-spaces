@@ -428,6 +428,18 @@ impl Mutation {
         member: Option<Id>,
         now: u64,
     ) -> Result<Self> {
+        let (command, expires) = Self::verify_record(raw, actor, g, member)?;
+        ensure(now < expires && expires <= now.saturating_add(300000))?;
+        Ok(command)
+    }
+    /// Verify identity and intent for a saved record. This does not check
+    /// freshness and must never authorize a write. Use verify for execution.
+    pub fn verify_record(
+        raw: &[u8],
+        actor: PublicKey,
+        g: Option<Id>,
+        member: Option<Id>,
+    ) -> Result<(Self, u64)> {
         let mut f = Fields::decode(&checked(raw, actor)?)?;
         ensure(
             f.text(1)? == "mousse-spaces-command-v1"
@@ -438,7 +450,6 @@ impl Mutation {
         )?;
         let op = f.fixed(4)?;
         let expires = count(&mut f, 9)?;
-        ensure(now < expires && expires <= now.saturating_add(300000))?;
         let revision = if g.is_some() {
             Some(count(&mut f, 8)?)
         } else {
@@ -446,11 +457,14 @@ impl Mutation {
         };
         let action = Action::parse(&f.text(6)?, &f.bytes(7)?, op, actor, member)?;
         f.finish()?;
-        Ok(Self {
-            op,
-            revision,
-            action,
-        })
+        Ok((
+            Self {
+                op,
+                revision,
+                action,
+            },
+            expires,
+        ))
     }
 }
 

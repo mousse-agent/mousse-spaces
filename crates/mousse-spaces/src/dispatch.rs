@@ -151,8 +151,13 @@ impl Engine {
                 }
                 let session = self.store.remote(proof)?;
                 let body = match kind {
-                    "command" => {
-                        let (receipt, action) = session.apply_signed(&single(&r.body)?, now)?;
+                    "command" | "status" => {
+                        let signed = single(&r.body)?;
+                        let (receipt, action) = if kind == "status" {
+                            session.command_status(&signed)?
+                        } else {
+                            session.apply_signed(&signed, now)?
+                        };
                         let rev = Uint(receipt.revision);
                         match action {
                             Action::Invite(t) => {
