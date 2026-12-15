@@ -6,7 +6,7 @@ use rcgen::{
 use spaces_client::{now, pin, Draft, Endpoint, Error, PendingState};
 use spaces_core::{
     wire::{Action, Owner},
-    Id,
+    Command, Id,
 };
 use spaces_store::{Service, SoftwareKey};
 use std::{path::Path, time::Duration};
@@ -509,6 +509,65 @@ async fn lost_command_reply_preserves_signed_revision_across_reconnect() {
         Err(Error::Conflict)
     );
     running.shutdown().await;
+}
+
+#[tokio::test]
+async fn channel_name_errors_require_creation_permission() {
+    let root = tempfile::tempdir().unwrap();
+    let owner = key(3);
+    let guest = key(4);
+    let mut store = Service::open(root.path()).unwrap();
+    let group = store
+        .create(&owner, [1; 16], "Atlas", "Owner")
+        .unwrap()
+        .group;
+    let local = store.session(group, &owner).unwrap();
+    local
+        .apply(
+            [2; 16],
+            1,
+            Command::Admit {
+                key: guest.public_key(),
+                display: "Jo".into(),
+                admin: false,
+            },
+        )
+        .unwrap();
+    local
+        .apply([3; 16], 2, Command::AllowChannelCreation(false))
+        .unwrap();
+    drop(store);
+
+    let server = Keys::generate().start(root.path()).await;
+    let e = &server.endpoint;
+    let op = [4; 16];
+    let mut denied = e.open(&guest, group).await.unwrap();
+    assert_eq!(
+        denied.command(op, Action::Private(" ".into())).await,
+        Err(Error::Denied)
+    );
+    for name in [" ", "line\nbreak", &"x".repeat(121)] {
+        let mut client = e.open(&owner, group).await.unwrap();
+        assert_eq!(
+            client.command(op, Action::Private(name.into())).await,
+            Err(Error::InvalidName)
+        );
+    }
+    let mut client = e.open(&owner, group).await.unwrap();
+    assert_eq!(client.revision(), 3);
+    assert!(client
+        .command(op, Action::Private("  Notes  ".into()))
+        .await
+        .unwrap()
+        .is_some());
+    assert_eq!(client.revision(), 4);
+    assert_eq!(
+        client
+            .command([5; 16], Action::Private("notes".into()))
+            .await,
+        Err(Error::NameUnavailable)
+    );
+    server.shutdown().await;
 }
 
 async fn denied_before_access(endpoint: &Endpoint, group: Id) {

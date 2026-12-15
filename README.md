@@ -96,12 +96,15 @@ even after expiry. Both paths check current authority. Reading an old receipt
 never lowers the client's revision. A missing or inaccessible receipt returns
 `access_denied`. Reconcile current state before deciding on any new operation.
 
-The client distinguishes `name_unavailable` for reserved, visible or hidden
-name collisions from `access_denied` for inaccessible resources. Neither
-identifies a conflicting channel. Before Group access is established, storage
-failures return `access_denied`, including during a fresh `open`. An established
-session can receive `busy` or `storage_unavailable` without filesystem paths
-or database diagnostics.
+When you submit a channel command, the server checks creation permission
+before validating the name. An invalid label returns `invalid_name`. Reserved
+names and collisions with visible or hidden channels all return
+`name_unavailable` without identifying the channel. Inaccessible resources
+return `access_denied`.
+
+Before Group access is established, storage failures return `access_denied`,
+including during a fresh `open`. An established session can receive `busy`
+or `storage_unavailable` without filesystem paths or database diagnostics.
 
 ### Sending messages
 
@@ -195,8 +198,9 @@ owner "$group" apply "$revoke_op" "$rev" revoke "$device"
 ## Storage and command contract
 
 - `spaces-core` validates names and selections and hashes canonical operation
-  intents. Names use NFC, 1–120 Unicode scalar values and no controls. Channel
-  names are unique within a Group under ASCII case folding.
+  intents. Channel names are trimmed and normalized to NFC. Names allow
+  1–120 Unicode scalar values and no controls. Channel names are unique
+  within a Group under ASCII case folding.
 - `spaces-store` locks the root, stages creation in `catalog.sqlite` and checks
   the identity and format of `spaces/<group-id>/space.sqlite` before use. Keep
   the root, catalog and SQLite sidecars together. Use a local filesystem with

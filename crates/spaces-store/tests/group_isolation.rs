@@ -1,4 +1,9 @@
-use spaces_core::{Command::*, Error::*, Id, Selection};
+use spaces_core::{
+    wire::{Action, Mutation},
+    Command::*,
+    Error::*,
+    Id, Selection,
+};
 use spaces_store::{Error::Policy, Service, SoftwareKey};
 
 fn key(b: u8) -> SoftwareKey {
@@ -10,6 +15,70 @@ fn select(name: &str, members: &[Id], bots: &[Id]) -> Selection {
         members: members.to_vec(),
         bots: bots.to_vec(),
     }
+}
+
+#[test]
+fn signed_channel_names_are_checked_after_scope_and_permission() {
+    let root = tempfile::tempdir().unwrap();
+    let mut store = Service::open(root.path()).unwrap();
+    let owner_key = key(1);
+    let user_key = key(2);
+    let g = store.create(&owner_key, [1; 16], "Atlas", "Mina").unwrap();
+    let owner = store.session(g.group, &owner_key).unwrap();
+    let member = owner
+        .apply(
+            [2; 16],
+            1,
+            Admit {
+                key: user_key.public_key(),
+                display: "Jo".into(),
+                admin: false,
+            },
+        )
+        .unwrap()
+        .id;
+    let user = store.session(g.group, &user_key).unwrap();
+    let sign = |group, actor, name: &str| {
+        Mutation {
+            op: [3; 16],
+            revision: Some(2),
+            action: Action::Private(name.into()),
+        }
+        .signed(&user_key, Some(group), Some(actor), 100)
+    };
+    let invalid = sign(g.group, member, " ");
+    let mut corrupt = invalid.clone();
+    *corrupt.last_mut().unwrap() ^= 1;
+    for bad in [
+        corrupt,
+        sign([0; 16], member, " "),
+        sign(g.group, g.owner, " "),
+    ] {
+        assert!(matches!(user.apply_signed(&bad, 1), Err(Policy(Denied))));
+    }
+    assert!(matches!(
+        user.apply_signed(&invalid, 100),
+        Err(Policy(Denied))
+    ));
+    assert!(matches!(
+        user.apply_signed(&invalid, 1),
+        Err(Policy(InvalidName))
+    ));
+    assert_eq!(user.view().unwrap().revision, 2);
+
+    let valid = sign(g.group, member, "  Cafe\u{301} ");
+    let (receipt, _) = user.apply_signed(&valid, 1).unwrap();
+    assert_eq!(user.info(receipt.id).unwrap().selection.name, "Café");
+    let normalized = sign(g.group, member, "Café");
+    assert_eq!(user.apply_signed(&normalized, 2).unwrap().0, receipt);
+    owner
+        .apply([4; 16], 3, AllowChannelCreation(false))
+        .unwrap();
+    assert!(matches!(
+        user.apply_signed(&invalid, 3),
+        Err(Policy(Denied))
+    ));
+    assert!(matches!(user.apply_signed(&valid, 3), Err(Policy(Denied))));
 }
 
 #[test]

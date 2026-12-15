@@ -405,7 +405,9 @@ impl Action {
             }
             "channel.create" => {
                 ensure(p.array(2)? == [bytes(&member.ok_or(Invalid)?)] && p.array(3)?.is_empty())?;
-                Self::Private(name(&mut p, 1)?)
+                // Check the record shape here. Command::intent validates and
+                // normalizes the label only after the store authorizes creation.
+                Self::Private(p.text(1)?)
             }
             "device.revoke" => Self::Revoke {
                 member: p.fixed(1)?,
@@ -559,6 +561,33 @@ impl Message {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn channel_name_policy_does_not_relax_payload_shape() {
+        let actor = SoftwareKey::from_secret_bytes(&[1; 32])
+            .unwrap()
+            .public_key();
+        let member = [2; 16];
+        let parse = |fields| {
+            Action::parse(
+                "channel.create",
+                &pack(fields),
+                [3; 16],
+                actor,
+                Some(member),
+            )
+        };
+        let roster = || Array(vec![bytes(&member)]);
+        assert!(parse(vec![(1, Uint(0)), (2, roster()), (3, Array(vec![]))]).is_err());
+        assert!(parse(vec![(1, text("")), (2, roster())]).is_err());
+        assert!(parse(vec![
+            (1, text("")),
+            (2, roster()),
+            (3, Array(vec![])),
+            (4, Uint(1))
+        ])
+        .is_err());
+    }
+
     #[test]
     fn applicant_proof_binds_id_and_operation_even_if_both_labels_are_rewritten() {
         let k = SoftwareKey::from_secret_bytes(&[1; 32]).unwrap();
