@@ -16,6 +16,11 @@ fn check(path: &Path) -> Result<()> {
         if metadata.file_attributes() & 0x400 != 0 {
             return Err(Error::Invalid);
         }
+        if metadata.is_file()
+            && winapi_util::file::information(File::open(path)?)?.number_of_links() != 1
+        {
+            return Err(Error::Invalid);
+        }
     }
     #[cfg(unix)]
     {

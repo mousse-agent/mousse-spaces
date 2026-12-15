@@ -15,5 +15,8 @@ hex.workspace = true
 thiserror.workspace = true
 rusqlite = { version = "0.38", features = ["bundled"] }
 
+[target.'cfg(windows)'.dependencies]
+winapi-util = "0.1.11"
+
 [dev-dependencies]
 tempfile.workspace = true

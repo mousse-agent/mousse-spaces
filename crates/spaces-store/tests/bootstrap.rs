@@ -1,4 +1,43 @@
-use spaces_store::{Service, SoftwareKey};
+use spaces_store::{Error, Service, SoftwareKey};
+use std::fs;
+
+#[cfg(any(unix, windows))]
+#[test]
+fn reject_hard_linked_databases_and_sidecars() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("one");
+    let other = temp.path().join("two");
+    fs::create_dir(&other).unwrap();
+    let key = SoftwareKey::from_secret_bytes(&[1; 32]).unwrap();
+    let mut service = Service::open(&root).unwrap();
+    let group = service
+        .create(&key, [1; 16], "Atlas", "Mina")
+        .unwrap()
+        .group;
+    drop(service);
+
+    let alias = other.join("catalog.sqlite");
+    fs::hard_link(root.join("catalog.sqlite"), &alias).unwrap();
+    assert!(matches!(Service::open(&other), Err(Error::Invalid)));
+    assert!(matches!(Service::open(&root), Err(Error::Invalid)));
+    fs::remove_file(&alias).unwrap();
+
+    let service = Service::open(&root).unwrap();
+    let dir = root.join("spaces").join(hex::encode(group));
+    fs::hard_link(dir.join("space.sqlite"), &alias).unwrap();
+    assert!(matches!(service.session(group, &key), Err(Error::Invalid)));
+    fs::remove_file(&alias).unwrap();
+
+    fs::write(&alias, b"untouched").unwrap();
+    for suffix in ["-journal", "-wal", "-shm"] {
+        let sidecar = dir.join(format!("space.sqlite{suffix}"));
+        fs::hard_link(&alias, &sidecar).unwrap();
+        assert!(matches!(service.session(group, &key), Err(Error::Invalid)));
+        assert_eq!(fs::read(&alias).unwrap(), b"untouched");
+        fs::remove_file(sidecar).unwrap();
+    }
+    service.session(group, &key).unwrap();
+}
 
 #[test]
 fn restart_and_file_binding() {
