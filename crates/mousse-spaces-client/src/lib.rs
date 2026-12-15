@@ -1,0 +1,107 @@
+//! One ordered, enrolled profile. The host supplies its own Tokio runtime,
+//! private root and signing handles. Dropping the profile releases the database.
+mod groups;
+mod paths;
+mod profile;
+
+pub use mousse_net_core::identity::{RawSignature, SignerError};
+pub use profile::{Enrollment, Profile};
+use serde::Deserialize;
+use serde_json::Value;
+pub use spaces_client::Endpoint;
+use spaces_client::Error;
+pub use spaces_core::{
+    wire::{Purpose, SpaceRecord, SpaceSigner},
+    Id, PublicKey,
+};
+use std::time::Duration;
+
+pub const LIMIT: usize = 262_144;
+const INVALID: Failure = Failure("invalid_request");
+const DENIED: Failure = Failure("access_denied");
+const STORAGE: Failure = Failure("storage_unavailable");
+const FULL: Failure = Failure("limit");
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Failure(&'static str);
+pub type Result<T> = std::result::Result<T, Failure>;
+
+impl From<Error> for Failure {
+    fn from(error: Error) -> Self {
+        match error {
+            Error::Denied => DENIED,
+            Error::Trust => Self("trust_failed"),
+            Error::Limit => FULL,
+            Error::Stale => Self("stale_revision"),
+            Error::Busy => Self("busy"),
+            Error::Conflict => Self("id_conflict"),
+            Error::StorageUnavailable | Error::Outbox => STORAGE,
+            _ => Self("unavailable"),
+        }
+    }
+}
+impl From<rusqlite::Error> for Failure {
+    fn from(_: rusqlite::Error) -> Self {
+        STORAGE
+    }
+}
+
+impl Failure {
+    pub fn code(self) -> &'static str {
+        self.0
+    }
+}
+impl std::fmt::Display for Failure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+impl std::error::Error for Failure {}
+
+fn object<'a, T: Deserialize<'a>>(raw: &'a str) -> Result<T> {
+    if !raw.trim_start().starts_with('{') {
+        return Err(INVALID);
+    }
+    serde_json::from_str(raw).map_err(|_| INVALID)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+pub enum Operation {
+    #[serde(rename = "groups.list")]
+    List,
+    #[serde(rename = "groups.info")]
+    Info,
+    #[serde(rename = "groups.channels.info")]
+    ChannelInfo,
+    #[serde(rename = "groups.open")]
+    Open,
+    #[serde(rename = "groups.send")]
+    Send,
+}
+
+pub const CAPABILITIES: [&str; 5] = [
+    "groups.list",
+    "groups.info",
+    "groups.channels.info",
+    "groups.open",
+    "groups.send",
+];
+
+impl Profile {
+    /// Accept one JSON input object and return its result without an IPC envelope.
+    /// Run on a Tokio worker with I/O and timers enabled. Explicitly retry
+    /// uncertain sends with their original clientMessageId.
+    pub async fn request(&mut self, op: Operation, input: &str) -> Result<Value> {
+        if input.len() >= LIMIT {
+            return Err(FULL);
+        }
+        tokio::runtime::Handle::try_current().map_err(|_| Failure("unavailable"))?;
+        let value =
+            tokio::time::timeout(Duration::from_secs(30), groups::dispatch(self, op, input))
+                .await
+                .map_err(|_| Failure("unavailable"))??;
+        if serde_json::to_vec(&value).map_err(|_| FULL)?.len() >= LIMIT {
+            return Err(FULL);
+        }
+        Ok(value)
+    }
+}

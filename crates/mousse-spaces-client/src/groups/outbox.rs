@@ -15,7 +15,7 @@ struct SendText {
     mentions: Vec<IgnoredAny>,
 }
 
-pub(super) async fn send(profile: &Profile, input: &str) -> Result<Value> {
+pub(super) async fn send(profile: &mut Profile, input: &str) -> Result<Value> {
     let req: SendText = object(input)?;
     let channel: Id = fixed(&req.channel_id)?;
     let token = &req.client_message_id;
@@ -34,7 +34,7 @@ pub(super) async fn send(profile: &Profile, input: &str) -> Result<Value> {
         return Err(Failure("unsupported"));
     }
 
-    let mut client = connect(profile, &req.group_id).await?;
+    let mut client = connect(&profile.endpoint, &profile.groups, &req.group_id).await?;
     client.channel_info(channel).await?;
     // The profile holds the exclusive DB lock. Never span a network await
     // with a transaction, and never transmit before the insert has committed.

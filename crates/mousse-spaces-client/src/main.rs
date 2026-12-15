@@ -1,13 +1,12 @@
 //! One trusted working directory, one ordered pipe, one live request at a time.
-mod groups;
-mod profile;
+mod desktop;
+mod paths;
 #[cfg(test)]
 mod tests;
 
-use profile::Profile;
+use mousse_spaces_client::{Operation, Profile, CAPABILITIES, LIMIT};
 use serde::Deserialize;
 use serde_json::{json, value::RawValue, Value};
-use spaces_client::Error;
 use std::{
     collections::HashSet,
     io::{self, Read, Write},
@@ -16,34 +15,9 @@ use std::{
     time::Duration,
 };
 
-const LIMIT: usize = 262_144;
-const INVALID: Failure = Failure("invalid_request");
-const DENIED: Failure = Failure("access_denied");
-const STORAGE: Failure = Failure("storage_unavailable");
-const FULL: Failure = Failure("limit");
-#[derive(Debug, Clone, Copy)]
-struct Failure(&'static str);
-type Result<T> = std::result::Result<T, Failure>;
-
-impl From<Error> for Failure {
-    fn from(error: Error) -> Self {
-        match error {
-            Error::Denied => DENIED,
-            Error::Trust => Self("trust_failed"),
-            Error::Limit => FULL,
-            Error::Stale => Self("stale_revision"),
-            Error::Busy => Self("busy"),
-            Error::Conflict => Self("id_conflict"),
-            Error::StorageUnavailable | Error::Outbox => STORAGE,
-            _ => Self("unavailable"),
-        }
-    }
-}
-impl From<rusqlite::Error> for Failure {
-    fn from(_: rusqlite::Error) -> Self {
-        STORAGE
-    }
-}
+const INVALID: &str = "invalid_request";
+const STORAGE: &str = "storage_unavailable";
+type Result<T> = std::result::Result<T, &'static str>;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -69,11 +43,9 @@ fn object<'a, T: Deserialize<'a>>(raw: &'a str) -> Result<T> {
 
 fn hello(input: &str) -> Result<Value> {
     if object::<Hello>(input)?.version != 1 {
-        return Err(Failure("unsupported"));
+        return Err("unsupported");
     }
-    Ok(json!({"version":1, "capabilities":[
-        "groups.list", "groups.info", "groups.channels.info", "groups.open", "groups.send"
-    ]}))
+    Ok(json!({"version":1, "capabilities":CAPABILITIES}))
 }
 
 fn frame(reader: &mut impl Read, first: u8) -> io::Result<Vec<u8>> {
@@ -94,7 +66,7 @@ fn frame(reader: &mut impl Read, first: u8) -> io::Result<Vec<u8>> {
 fn reply(out: &mut impl Write, id: u32, result: Result<Value>) -> io::Result<()> {
     let mut data = match result {
         Ok(value) => serde_json::to_vec(&json!({"re": id, "result":value}))?,
-        Err(err) => serde_json::to_vec(&json!({"re": id, "error":err.0}))?,
+        Err(err) => serde_json::to_vec(&json!({"re": id, "error":err}))?,
     };
     if data.len() >= LIMIT {
         data = serde_json::to_vec(&json!({"re":id,"error":"limit"}))?;
@@ -131,7 +103,7 @@ fn run() -> io::Result<()> {
     let mut reader = io::stdin().lock();
     let mut writer = io::stdout().lock();
     let mut ids = HashSet::new();
-    let mut profile = None;
+    let mut profile: Option<Profile> = None;
     while ids.len() < 65_536 {
         let mut first = [0];
         if reader.read(&mut first)? == 0 {
@@ -145,17 +117,23 @@ fn run() -> io::Result<()> {
             return Err(io::ErrorKind::InvalidData.into());
         }
         let input = req.input.get();
-        let result = match (&profile, req.op.as_str()) {
-            (None, "hello") => hello(input).and_then(|response| {
-                profile = Some(Profile::load()?);
+        let result = if let Some(p) = profile.as_mut() {
+            if req.op == "hello" {
+                Err(INVALID)
+            } else {
+                let op = serde::de::value::StrDeserializer::<serde::de::value::Error>::new(&req.op);
+                match Operation::deserialize(op) {
+                    Ok(op) => runtime.block_on(p.request(op, input)).map_err(|e| e.code()),
+                    Err(_) => Err("unsupported"),
+                }
+            }
+        } else if req.op == "hello" {
+            hello(input).and_then(|response| {
+                profile = Some(desktop::load()?);
                 Ok(response)
-            }),
-            (None, _) | (Some(_), "hello") => Err(INVALID),
-            (Some(p), _) => runtime.block_on(async {
-                tokio::time::timeout(Duration::from_secs(30), groups::dispatch(p, &req.op, input))
-                    .await
-                    .unwrap_or(Err(Failure("unavailable")))
-            }),
+            })
+        } else {
+            Err(INVALID)
         };
         reply(&mut writer, req.id, result)?;
         if profile.is_none() {

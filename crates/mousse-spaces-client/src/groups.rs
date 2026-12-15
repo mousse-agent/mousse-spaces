@@ -2,8 +2,8 @@ mod outbox;
 
 use crate::{
     object,
-    profile::{fixed, Profile},
-    Failure, Result, DENIED, FULL, INVALID,
+    profile::{fixed, Binding, Profile},
+    Endpoint, Operation, Result, DENIED, FULL, INVALID,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Deserializer};
@@ -44,13 +44,13 @@ struct Open {
     after: Option<String>,
 }
 
-async fn connect<'a>(profile: &'a Profile, handle: &str) -> Result<Client<'a>> {
-    let entry = profile
-        .groups
-        .iter()
-        .find(|g| g.handle == handle)
-        .ok_or(DENIED)?;
-    Ok(profile.endpoint.open(&entry.key, entry.group).await?)
+async fn connect<'a>(
+    endpoint: &Endpoint,
+    groups: &'a [Binding],
+    handle: &str,
+) -> Result<Client<'a, Binding>> {
+    let entry = groups.iter().find(|g| g.handle == handle).ok_or(DENIED)?;
+    Ok(endpoint.open_with_signer(entry, entry.group).await?)
 }
 
 fn summary(db: &Connection, handle: &str, c: &ChannelSummary) -> Result<Value> {
@@ -109,13 +109,13 @@ fn directory(db: &Connection, handle: &str, d: GroupDirectory, detail: bool) -> 
     Ok(output)
 }
 
-async fn list(profile: &Profile, req: List) -> Result<Value> {
+async fn list(profile: &mut Profile, req: List) -> Result<Value> {
     let mut iter = profile.groups.iter().peekable();
     if let Some(cursor) = req.cursor {
         iter.find(|g| g.handle == cursor).ok_or(INVALID)?;
     }
     while let Some(entry) = iter.next() {
-        let mut client = match profile.endpoint.open(&entry.key, entry.group).await {
+        let mut client = match profile.endpoint.open_with_signer(entry, entry.group).await {
             Err(spaces_client::Error::Denied) => continue,
             other => other?,
         };
@@ -137,10 +137,10 @@ fn counter(s: &str) -> Result<u64> {
     Ok(n)
 }
 
-async fn open(profile: &Profile, req: Open) -> Result<Value> {
+async fn open(profile: &mut Profile, req: Open) -> Result<Value> {
     let id: Id = fixed(&req.channel_id)?;
     let after = req.after.as_deref().map(counter).transpose()?;
-    let mut client = connect(profile, &req.group_id).await?;
+    let mut client = connect(&profile.endpoint, &profile.groups, &req.group_id).await?;
     let history = client.history(id, None).await?;
     if let Some(seq) = after {
         if seq > history.head {
@@ -186,23 +186,19 @@ async fn open(profile: &Profile, req: Open) -> Result<Value> {
     Ok(result)
 }
 
-pub async fn dispatch(profile: &Profile, op: &str, input: &str) -> Result<Value> {
+pub(crate) async fn dispatch(profile: &mut Profile, op: Operation, input: &str) -> Result<Value> {
     match op {
-        "groups.list" => list(profile, object(input)?).await,
-        "groups.info" => {
+        Operation::List => list(profile, object(input)?).await,
+        Operation::Info => {
             let req: Group = object(input)?;
-            let mut client = connect(profile, &req.group_id).await?;
-            directory(
-                &profile.db,
-                &req.group_id,
-                client.group_directory().await?,
-                true,
-            )
+            let mut client = connect(&profile.endpoint, &profile.groups, &req.group_id).await?;
+            let directory_view = client.group_directory().await?;
+            directory(&profile.db, &req.group_id, directory_view, true)
         }
-        "groups.channels.info" => {
+        Operation::ChannelInfo => {
             let req: Channel = object(input)?;
             let id = fixed(&req.channel_id)?;
-            let mut client = connect(profile, &req.group_id).await?;
+            let mut client = connect(&profile.endpoint, &profile.groups, &req.group_id).await?;
             let info = client.channel_info(id).await?;
             let mut result = summary(&profile.db, &req.group_id, &info.summary)?;
             result["groupId"] = json!(req.group_id);
@@ -215,8 +211,7 @@ pub async fn dispatch(profile: &Profile, op: &str, input: &str) -> Result<Value>
             result["muted"] = json!(info.muted);
             Ok(result)
         }
-        "groups.open" => open(profile, object(input)?).await,
-        "groups.send" => outbox::send(profile, input).await,
-        _ => Err(Failure("unsupported")),
+        Operation::Open => open(profile, object(input)?).await,
+        Operation::Send => outbox::send(profile, input).await,
     }
 }
