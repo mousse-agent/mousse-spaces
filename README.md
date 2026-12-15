@@ -191,12 +191,33 @@ the server clock accurate. Command
 receipts are retained separately for retries, even after retirement. Replaying
 an issuance returns the original ID without reopening the invite.
 
-New Group files use version 2. Older v2 files retain their channel setting
-and default to member invitations off. Opening or reading them leaves the
-schema unchanged. The first committed permissions edit adds one flag on the
-Group and one on each invitation and updates the live invitation view in
-the same transaction. Existing invitations keep moderator authority.
-Version 1 files remain local-only without migration. Storage encryption is unverified.
+### Invitation retirement across versions
+
+A database trigger closes every invitation issued by a person whose role
+changes from admin to member. The writer's usual cleanup removes those
+invitations and pending requests in the same transaction. Reassigning the
+same role leaves them intact. Promotion and restart cannot reopen them.
+
+- New v2 Groups install the trigger at creation.
+- Plain v2 Groups retain their channel setting and default to member
+  invitations off. The first committed permissions edit adds the Group and
+  invitation flags, updates the live invitation view and installs the trigger
+  in one transaction. Existing invitations retain
+  moderator authority.
+- For v2 Groups that already have the flags, this build installs the trigger
+  on the first new committed permissions edit, invitation issue or admin role
+  assignment. Opening, reading, replaying a receipt or rolling back a write
+  leaves the schema unchanged. Version 1 stays local-only without migration.
+
+Before using an older writer on an extended Group, save the current flags
+with a fresh permissions operation on this build and confirm it committed.
+This advances the revision. Older writers must preserve and run SQLite
+triggers and prune closed invitations on demotion. Installation cannot
+reconstruct earlier demotions or recover lost requests. If an older writer
+may have missed a demotion, withdraw suspect invitations before approving
+requests.
+
+Storage encryption is unverified.
 The server can read message content. This is a same-machine development
 service and should never be exposed through a proxy.
 
