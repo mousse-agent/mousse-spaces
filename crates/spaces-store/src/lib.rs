@@ -2,6 +2,7 @@
 //! Session construction needs possession of a local key and has no remote endpoint.
 mod apply;
 mod files;
+mod recovery;
 mod view;
 
 pub use apply::Receipt;
@@ -110,7 +111,7 @@ impl Service {
         if !ready {
             return Err(Denied.into());
         }
-        let db = files::database(&self.spaces, group, false)?;
+        let db = files::database(&self.spaces, group, false, |_| Ok(()))?;
         files::verify(&db, group)?;
         files::enable_wal(&db)?;
         Ok(db)
@@ -183,7 +184,25 @@ impl Service {
             files::checkpoint(&self.catalog)?;
             sync_directory(self.spaces.parent().ok_or(Error::Invalid)?)?;
         }
-        let mut db = files::database(&self.spaces, group, !ready)?;
+        let receipt = |db: &Connection| -> Result<Created> {
+            db.query_row(
+                "SELECT d.member_id,r.result FROM receipts r JOIN devices d ON r.actor=d.pub
+                 JOIN members m ON m.id=d.member_id JOIN channels c ON c.id=r.result
+                 WHERE r.actor=? AND r.op=? AND r.intent=? AND r.revision=1
+                   AND c.is_general AND m.active AND NOT d.revoked",
+                params![actor, op, hash],
+                |r| {
+                    Ok(Created {
+                        group,
+                        owner: r.get(0)?,
+                        general: r.get(1)?,
+                    })
+                },
+            )
+            .optional()?
+            .ok_or(Denied.into())
+        };
+        let mut db = files::database(&self.spaces, group, !ready, |db| receipt(db).map(|_| ()))?;
         let initialize = !ready && files::empty(&db)?;
         if initialize {
             files::enable_wal(&db)?;
@@ -214,23 +233,7 @@ impl Service {
             tx.commit()?;
         }
         files::verify(&db, group)?;
-        let created = db
-            .query_row(
-                "SELECT d.member_id,r.result FROM receipts r JOIN devices d ON r.actor=d.pub
-             JOIN members m ON m.id=d.member_id JOIN channels c ON c.id=r.result
-             WHERE r.actor=? AND r.op=? AND r.intent=? AND r.revision=1
-               AND c.is_general AND m.active AND NOT d.revoked",
-                params![actor, op, hash],
-                |r| {
-                    Ok(Created {
-                        group,
-                        owner: r.get(0)?,
-                        general: r.get(1)?,
-                    })
-                },
-            )
-            .optional()?
-            .ok_or(Denied)?;
+        let created = receipt(&db)?;
         if !initialize {
             files::enable_wal(&db)?;
         }

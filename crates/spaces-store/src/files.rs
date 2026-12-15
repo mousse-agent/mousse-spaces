@@ -1,13 +1,12 @@
-use super::{Connection, Error, File, Id, Path, PathBuf, Result};
-use rusqlite::OpenFlags;
-use std::{fs, io::ErrorKind, time::Duration};
+use super::{recovery, Connection, Error, File, Id, Path, PathBuf, Result};
+use std::{fs, io::ErrorKind};
 
 // The operator provisions the root. Check every managed component,
 // including SQLite sidecars, before passing paths to SQLite.
-fn check(path: &Path) -> Result<()> {
+pub(super) fn check(path: &Path, directory: bool) -> Result<bool> {
     let metadata = match path.symlink_metadata() {
         Ok(value) => value,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
         Err(e) => return Err(e.into()),
     };
     #[cfg(windows)]
@@ -29,32 +28,15 @@ fn check(path: &Path) -> Result<()> {
             return Err(Error::Invalid);
         }
     }
-    if !metadata.is_dir() && !metadata.is_file() {
+    let expected = if directory {
+        metadata.is_dir()
+    } else {
+        metadata.is_file()
+    };
+    if !expected {
         return Err(Error::Invalid);
     }
-    Ok(())
-}
-
-fn connect(path: &Path, create: bool) -> Result<Connection> {
-    for suffix in ["", "-wal", "-shm", "-journal"] {
-        let mut file = path.as_os_str().to_owned();
-        file.push(suffix);
-        check(Path::new(&file))?;
-    }
-    let mut flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-    if create {
-        flags |= OpenFlags::SQLITE_OPEN_CREATE;
-    }
-    let db = Connection::open_with_flags(path, flags)?;
-    db.busy_timeout(Duration::from_secs(2))?;
-    // Keep connection setup local until the file's identity is known.
-    db.execute_batch(
-        "PRAGMA synchronous=FULL;
-        PRAGMA foreign_keys=ON;
-        PRAGMA trusted_schema=OFF;
-        PRAGMA temp_store=MEMORY;",
-    )?;
-    Ok(db)
+    Ok(true)
 }
 
 pub(super) fn enable_wal(db: &Connection) -> Result<()> {
@@ -134,14 +116,19 @@ fn format(db: &Connection, app: i64) -> Result<()> {
     Ok(())
 }
 
+fn verify_catalog(db: &Connection) -> Result<()> {
+    format(db, 0x4d534341)?;
+    db.prepare("SELECT id,actor,op,intent,ready FROM groups")?;
+    Ok(())
+}
+
 pub(super) fn open(root: &Path) -> Result<(PathBuf, Connection, File)> {
     let root = std::path::absolute(root)?;
-    check(&root)?;
-    if !root.metadata()?.is_dir() {
+    if !check(&root, true)? {
         return Err(Error::Invalid);
     }
     let path = root.join("service.lock");
-    check(&path)?;
+    check(&path, false)?;
     let lock = File::options()
         .create(true)
         .truncate(false)
@@ -150,11 +137,10 @@ pub(super) fn open(root: &Path) -> Result<(PathBuf, Connection, File)> {
         .open(path)?;
     lock.try_lock().map_err(|_| Error::Busy)?;
     let spaces = root.join("spaces");
-    check(&spaces)?;
-    if !spaces.try_exists()? {
+    if !check(&spaces, true)? {
         fs::create_dir(&spaces)?;
     }
-    let catalog = connect(&root.join("catalog.sqlite"), true)?;
+    let catalog = recovery::connect(&root.join("catalog.sqlite"), true, verify_catalog)?;
     if empty(&catalog)? {
         enable_wal(&catalog)?;
         catalog.execute_batch(
@@ -172,21 +158,29 @@ pub(super) fn open(root: &Path) -> Result<(PathBuf, Connection, File)> {
             COMMIT;",
         )?;
     } else {
-        format(&catalog, 0x4d534341)?;
-        catalog.prepare("SELECT id,actor,op,intent,ready FROM groups")?;
+        verify_catalog(&catalog)?;
         enable_wal(&catalog)?;
     }
     Ok((spaces, catalog, lock))
 }
 
-pub(super) fn database(spaces: &Path, group: Id, create: bool) -> Result<Connection> {
-    check(spaces)?;
+pub(super) fn database(
+    spaces: &Path,
+    group: Id,
+    create: bool,
+    binding: impl Fn(&Connection) -> Result<()>,
+) -> Result<Connection> {
+    if !check(spaces, true)? {
+        return Err(Error::Invalid);
+    }
     let dir = spaces.join(hex::encode(group));
-    check(&dir)?;
-    if create && !dir.try_exists()? {
+    if !check(&dir, true)? && create {
         fs::create_dir(&dir)?;
     }
-    connect(&dir.join("space.sqlite"), create)
+    recovery::connect(&dir.join("space.sqlite"), create, |db| {
+        verify(db, group)?;
+        binding(db)
+    })
 }
 
 pub(super) fn verify(db: &Connection, group: Id) -> Result<()> {

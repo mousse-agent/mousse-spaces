@@ -110,10 +110,10 @@ Creation reserves the Group ID in the catalog before initializing its database.
 The service uses SQLite WAL with `synchronous=FULL`. It checkpoints the reservation,
 syncs the root containing the catalog and `spaces/`, then checkpoints, closes
 and flushes the Group file. It syncs the Group directory and its entry in
-`spaces/` before marking the
-Group ready. An unpublished Group cannot open a session. After an interruption,
-repeat `create` with the same key, operation ID and names. The service reuses the
-reservation and any committed bootstrap receipt and repeats pending syncs.
+`spaces/` before marking the Group ready. An unpublished Group cannot open a
+session. After an interruption, repeat `create` with the same key, operation ID
+and names. The service reuses the reservation and any committed bootstrap
+receipt and repeats pending syncs.
 
 - On Unix, directory syncs must succeed within the data root, including the
   root itself. Its ancestors need only allow traversal. When provisioning a
@@ -126,3 +126,21 @@ reservation and any committed bootstrap receipt and repeats pending syncs.
 - Recovery assumes the filesystem and hardware honor completed flushes and
   the files remain together. Keep backups. A missing database for a ready
   Group is an error and will never be initialized as a new Group.
+
+### Opening interrupted databases
+
+Keep the service root private and exclude other writers, including external
+SQLite tools, while the service holds its lock. Clean files are checked in
+place through a read-only immutable connection. If SQLite sidecars exist, the
+service checks the file types and link counts first, then copies the database
+and rollback journal or WAL into a private `.recovery-*` directory beside the
+database. SQLite rebuilds the shared-memory index there. Leave enough free
+space for this copy and recovery. Mixed rollback and WAL files, orphan
+sidecars and multi-database super-journals are unsupported.
+
+Only after checking the recovered catalog format or Group identity and any
+required creation receipt does the service open the original for recovery.
+The service removes staging files on success and error. An abrupt process
+exit can leave private copies behind. Inspect and remove leftover
+`.recovery-*` directories with the service stopped. Never remove the original
+database's SQLite sidecars as part of that cleanup.
