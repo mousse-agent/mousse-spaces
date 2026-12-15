@@ -30,6 +30,14 @@ fn moderator(actor: Principal) -> Result<()> {
 }
 
 impl Service {
+    fn remote_database(&self, group: Id) -> Result<crate::Connection> {
+        let db = self.database(group)?;
+        if db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? != 2 {
+            return Err(Denied.into());
+        }
+        Ok(db)
+    }
+
     pub fn create_signed(
         &mut self,
         proof: &Proof,
@@ -69,10 +77,7 @@ impl Service {
             return Err(Denied.into());
         }
         let group = proof.group().ok_or(Denied)?;
-        let db = self.database(group)?;
-        if db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? != 2 {
-            return Err(Denied.into());
-        }
+        let db = self.remote_database(group)?;
         let session = Session {
             service: self,
             group,
@@ -88,7 +93,7 @@ impl Service {
         let Login::Join { invite, display } = proof.login() else {
             return Err(Denied.into());
         };
-        let mut db = self.database(proof.group().ok_or(Denied)?)?;
+        let mut db = self.remote_database(proof.group().ok_or(Denied)?)?;
         let tx = db.transaction_with_behavior(Immediate)?;
         let applicant = proof.actor();
         new_key(&tx, applicant)?;
