@@ -1,6 +1,11 @@
 //! Local, synchronous service. The caller controls a private data root.
 //! Session construction needs possession of a local key and has no remote endpoint.
+mod apply;
 mod files;
+mod view;
+
+pub use apply::Receipt;
+pub use view::{Bot, Channel, Info, Person, Roster, View};
 
 pub use mousse_net_core::identity::SoftwareKey;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};

@@ -1,0 +1,183 @@
+use crate::{Connection, Id, Principal, Result, Session};
+use rusqlite::{params, Params, Row, TransactionBehavior};
+use spaces_core::{Error::Denied, Selection};
+
+pub struct Person {
+    pub id: Id,
+    pub name: String,
+    pub role: String,
+}
+
+pub struct Bot {
+    pub id: Id,
+    pub name: String,
+    pub owner: Id,
+}
+
+pub struct Roster {
+    pub name: String,
+    pub me: Id,
+    pub device: Id,
+    pub members_can_add_channels: bool,
+    pub members: Vec<Person>,
+    pub bots: Vec<Bot>,
+}
+
+pub struct Channel {
+    pub id: Id,
+    pub name: String,
+    pub general: bool,
+    pub can_manage: bool,
+}
+
+pub struct View {
+    pub group: Id,
+    pub revision: u64,
+    pub channels: Vec<Channel>,
+    /// Bot sessions get only visible channel summaries.
+    pub people: Option<Roster>,
+}
+
+pub struct Info {
+    pub group: Id,
+    pub revision: u64,
+    pub selection: Selection,
+    pub can_manage: bool,
+}
+
+fn rows<T>(
+    db: &Connection,
+    sql: &str,
+    args: impl Params,
+    parse: impl FnMut(&Row<'_>) -> rusqlite::Result<T>,
+) -> Result<Vec<T>> {
+    Ok(db
+        .prepare(sql)?
+        .query_map(args, parse)?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+pub(super) fn read_revision(row: &Row<'_>, index: usize) -> rusqlite::Result<u64> {
+    let value: i64 = row.get(index)?;
+    u64::try_from(value).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(index, value))
+}
+
+pub(super) fn revision(db: &Connection) -> Result<u64> {
+    Ok(db.query_row("SELECT revision FROM space", [], |r| read_revision(r, 0))?)
+}
+
+impl Principal {
+    pub(super) fn channels(&self, db: &Connection) -> Result<Vec<Channel>> {
+        let (member, bot, moderator) = match self {
+            Self::Person { id, role, .. } => (Some(*id), None, role == "owner" || role == "admin"),
+            Self::Bot(id) => (None, Some(*id), false),
+        };
+        rows(
+            db,
+            "SELECT id,name,is_general,creator FROM channels
+             WHERE is_general OR id IN (SELECT channel_id FROM channel_members WHERE member_id=?)
+                              OR id IN (SELECT channel_id FROM channel_bots WHERE bot_id=?)
+             ORDER BY is_general DESC,name",
+            params![member, bot],
+            |r| {
+                let general: bool = r.get(2)?;
+                let creator: Option<Id> = r.get(3)?;
+                Ok(Channel {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    general,
+                    can_manage: !general && (moderator || (member.is_some() && member == creator)),
+                })
+            },
+        )
+    }
+
+    pub(super) fn channel(&self, db: &Connection, id: Id) -> Result<Channel> {
+        self.channels(db)?
+            .into_iter()
+            .find(|c| c.id == id)
+            .ok_or(Denied.into())
+    }
+}
+
+impl Session<'_> {
+    pub(super) fn transaction<T>(
+        &self,
+        mode: TransactionBehavior,
+        f: impl FnOnce(&Connection, Principal) -> Result<T>,
+    ) -> Result<T> {
+        let mut db = self.service.database(self.group)?;
+        let tx = db.transaction_with_behavior(mode)?;
+        let principal = self.principal(&tx)?;
+        let value = f(&tx, principal)?;
+        tx.commit()?;
+        Ok(value)
+    }
+
+    pub fn view(&self) -> Result<View> {
+        self.transaction(TransactionBehavior::Deferred, |db, actor| {
+            let channels = actor.channels(db)?;
+            let people = if let Principal::Person { id, device, .. } = actor {
+                let (name, members_can_add_channels) =
+                    db.query_row("SELECT name,members_can_add_channels FROM space", [], |r| {
+                        Ok((r.get(0)?, r.get(1)?))
+                    })?;
+                let members = rows(
+                    db,
+                    "SELECT id,display,role FROM members WHERE active ORDER BY id",
+                    [],
+                    |r| {
+                        Ok(Person {
+                            id: r.get(0)?,
+                            name: r.get(1)?,
+                            role: r.get(2)?,
+                        })
+                    },
+                )?;
+                let bots = rows(
+                    db,
+                    "SELECT id,name,owner FROM active_bots ORDER BY id",
+                    [],
+                    |r| {
+                        Ok(Bot {
+                            id: r.get(0)?,
+                            name: r.get(1)?,
+                            owner: r.get(2)?,
+                        })
+                    },
+                )?;
+                Some(Roster {
+                    name,
+                    me: id,
+                    device,
+                    members_can_add_channels,
+                    members,
+                    bots,
+                })
+            } else {
+                None
+            };
+            Ok(View {
+                group: self.group,
+                revision: revision(db)?,
+                channels,
+                people,
+            })
+        })
+    }
+
+    pub fn info(&self, id: Id) -> Result<Info> {
+        self.transaction(TransactionBehavior::Deferred,|db,actor|{
+            if matches!(actor,Principal::Bot(_)){return Err(Denied.into());}
+            let channel=actor.channel(db,id)?;
+            let members=rows(db,"SELECT id FROM members WHERE active AND
+                (? OR id IN (SELECT member_id FROM channel_members WHERE channel_id=?)) ORDER BY id",
+                params![channel.general,id],|r|r.get(0))?;
+            let bots=rows(db,"SELECT id FROM active_bots WHERE
+                ? OR id IN (SELECT bot_id FROM channel_bots WHERE channel_id=?) ORDER BY id",
+                params![channel.general,id],|r|r.get(0))?;
+            Ok(Info{group:self.group,revision:revision(db)?,can_manage:channel.can_manage,
+                selection:Selection{name:channel.name,members,bots}})
+        })
+    }
+}
