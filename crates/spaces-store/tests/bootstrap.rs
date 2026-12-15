@@ -7,6 +7,7 @@ fn reject_hard_linked_databases_and_sidecars() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("one");
     let other = temp.path().join("two");
+    fs::create_dir(&root).unwrap();
     fs::create_dir(&other).unwrap();
     let key = SoftwareKey::from_secret_bytes(&[1; 32]).unwrap();
     let mut service = Service::open(&root).unwrap();

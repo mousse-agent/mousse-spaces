@@ -20,7 +20,9 @@ cargo run --locked -p mousse-spaces -- --help
 
 ## Try a Group locally
 
-Use an operator-only directory on encrypted local storage. The CLI cannot verify
+Provision the data root as an operator-only directory on encrypted local storage
+before opening it. The service requires an existing root and assumes its own
+directory entry is already durable. The CLI cannot verify
 volume encryption. Key files contain raw P-256 secrets. Keep them outside the
 database root, restrict access using filesystem permissions and never share them.
 Anyone with direct filesystem access can read or alter the databases. This CLI
@@ -34,6 +36,7 @@ for each device or bot. Verify public keys independently before approving them.
 set -eu
 umask 077
 work=$(mktemp -d)
+mkdir "$work/data"
 spaces() { cargo run -q --locked -p mousse-spaces -- "$@"; }
 owner() { spaces "$work/data" "$work/owner.key" "$@"; }
 
@@ -105,15 +108,17 @@ owner "$group" apply "$revoke_op" "$rev" revoke "$device"
 
 Creation reserves the Group ID in the catalog before initializing its database.
 The service uses SQLite WAL with `synchronous=FULL`. It checkpoints the reservation,
-syncs the path to the catalog, then checkpoints, closes and flushes the Group
-file. It syncs the Group directory and its entry in `spaces/` before marking the
+syncs the root containing the catalog and `spaces/`, then checkpoints, closes
+and flushes the Group file. It syncs the Group directory and its entry in
+`spaces/` before marking the
 Group ready. An unpublished Group cannot open a session. After an interruption,
 repeat `create` with the same key, operation ID and names. The service reuses the
 reservation and any committed bootstrap receipt and repeats pending syncs.
 
-- On Unix, directory syncs must succeed, including for ancestors of the data
-  root. Use a filesystem that supports directory fsync and permits the operator
-  to open those directories.
+- On Unix, directory syncs must succeed within the data root, including the
+  root itself. Its ancestors need only allow traversal. When provisioning a
+  new root, make each new entry durable by syncing its parent directory
+  before using the service.
 - On Windows, file flushes are required. Directory flushes are best effort.
   Windows can deny directory write handles or reject directory flushes. Creation
   continues in those cases. There is no guarantee that newly created names

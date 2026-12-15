@@ -91,6 +91,7 @@ impl Session<'_> {
 }
 
 impl Service {
+    /// Open a private, already provisioned directory whose own entry is durable.
     pub fn open(root: impl AsRef<Path>) -> Result<Self> {
         let (spaces, catalog, lock) = files::open(root.as_ref())?;
         Ok(Self {
@@ -177,12 +178,10 @@ impl Service {
             }
         };
         if !ready {
-            // Persist the reservation and the path to it before creating Group
-            // storage. A retry cannot tell which ancestors a prior run created.
+            // The operator provisions the root. Its entries include both the
+            // catalog and spaces/, even after an interrupted first creation.
             files::checkpoint(&self.catalog)?;
-            for parent in self.spaces.ancestors().skip(1) {
-                sync_directory(parent)?;
-            }
+            sync_directory(self.spaces.parent().ok_or(Error::Invalid)?)?;
         }
         let mut db = files::database(&self.spaces, group, !ready)?;
         let initialize = !ready && files::empty(&db)?;
@@ -264,21 +263,48 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
+    fn publication_stops_at_root_under_search_only_parent() {
+        use std::fs::{self, Permissions};
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("data");
+        fs::create_dir(&root).unwrap();
+        let key = SoftwareKey::from_secret_bytes(&[1; 32]).unwrap();
+        let mut calls = Vec::new();
+        fs::set_permissions(tmp.path(), Permissions::from_mode(0o100)).unwrap();
+        let result = Service::open(&root).and_then(|mut service| {
+            service.create_with_sync(&key, [1; 16], "Atlas", "Mina", |path| {
+                calls.push(path.to_owned());
+                files::sync_directory(path)
+            })
+        });
+        fs::set_permissions(tmp.path(), Permissions::from_mode(0o700)).unwrap();
+        let group = result.unwrap().group;
+        let spaces = root.join("spaces");
+        assert_eq!(calls, [root, spaces.join(hex::encode(group)), spaces]);
+    }
+
+    #[test]
     fn interrupted_publication_retries_the_same_reservation_and_receipt() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("new").join("data");
+        assert!(Service::open(&root).is_err());
+        assert!(!root.exists());
+        std::fs::create_dir_all(&root).unwrap();
         let key = SoftwareKey::from_secret_bytes(&[1; 32]).unwrap();
         let op = [2; 16];
         let mut service = Service::open(&root).unwrap();
         let spaces = service.spaces.clone();
-        let parent = spaces.ancestors().nth(2).unwrap();
+        let boundary = spaces.parent().unwrap();
         let fail_at = |target: &Path, path: &Path| {
             if path == target {
                 return Err(Error::Io(std::io::Error::other("injected sync failure")));
             }
             files::sync_directory(path)
         };
-        let first = service.create_with_sync(&key, op, "Atlas", "Mina", |p| fail_at(parent, p));
+        let first = service.create_with_sync(&key, op, "Atlas", "Mina", |p| fail_at(boundary, p));
         assert!(matches!(first, Err(Error::Io(_))));
         let group = pending(&service);
         let directory = spaces.join(hex::encode(group));
@@ -292,7 +318,10 @@ mod tests {
             fail_at(&spaces, p)
         });
         assert!(matches!(second, Err(Error::Io(_))));
-        assert!(calls.ends_with(&[directory.clone(), spaces.clone()]));
+        assert_eq!(
+            calls,
+            [boundary.to_owned(), directory.clone(), spaces.clone()]
+        );
         assert_eq!(pending(&service), group);
         assert!(matches!(
             service.session(group, &key),

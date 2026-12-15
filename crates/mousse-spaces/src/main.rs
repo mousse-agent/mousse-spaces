@@ -8,7 +8,7 @@ use std::{
 };
 use zeroize::Zeroizing;
 
-const HELP: &str = "Local operator CLI. Use private directories on encrypted local storage.
+const HELP: &str = "Local operator CLI. Provision ROOT as a durable private directory on encrypted local storage before use.
 mousse-spaces op
 mousse-spaces keygen NEW_KEY_FILE
 mousse-spaces ROOT KEY_FILE create OP GROUP_NAME DISPLAY

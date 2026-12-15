@@ -2,7 +2,7 @@ use super::{Connection, Error, File, Id, Path, PathBuf, Result};
 use rusqlite::OpenFlags;
 use std::{fs, io::ErrorKind, time::Duration};
 
-// The operator owns the root and its ancestors. Check every managed component,
+// The operator provisions the root. Check every managed component,
 // including SQLite sidecars, before passing paths to SQLite.
 fn check(path: &Path) -> Result<()> {
     let metadata = match path.symlink_metadata() {
@@ -137,7 +137,9 @@ fn format(db: &Connection, app: i64) -> Result<()> {
 pub(super) fn open(root: &Path) -> Result<(PathBuf, Connection, File)> {
     let root = std::path::absolute(root)?;
     check(&root)?;
-    fs::create_dir_all(&root)?;
+    if !root.metadata()?.is_dir() {
+        return Err(Error::Invalid);
+    }
     let path = root.join("service.lock");
     check(&path)?;
     let lock = File::options()
@@ -149,7 +151,9 @@ pub(super) fn open(root: &Path) -> Result<(PathBuf, Connection, File)> {
     lock.try_lock().map_err(|_| Error::Busy)?;
     let spaces = root.join("spaces");
     check(&spaces)?;
-    fs::create_dir_all(&spaces)?;
+    if !spaces.try_exists()? {
+        fs::create_dir(&spaces)?;
+    }
     let catalog = connect(&root.join("catalog.sqlite"), true)?;
     if empty(&catalog)? {
         enable_wal(&catalog)?;
@@ -179,8 +183,8 @@ pub(super) fn database(spaces: &Path, group: Id, create: bool) -> Result<Connect
     check(spaces)?;
     let dir = spaces.join(hex::encode(group));
     check(&dir)?;
-    if create {
-        fs::create_dir_all(&dir)?;
+    if create && !dir.try_exists()? {
+        fs::create_dir(&dir)?;
     }
     connect(&dir.join("space.sqlite"), create)
 }

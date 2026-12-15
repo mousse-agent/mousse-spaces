@@ -23,6 +23,12 @@ fn separate_invocations_reopen_and_authorize() {
     let bot = run(&["keygen", "bot.key"]);
     assert!(!invoke(&["keygen", "owner.key"]).status.success());
     let op = run(&["op"]);
+    assert!(
+        !invoke(&["data", "owner.key", "create", &op, "Atlas", "Mina"])
+            .status
+            .success()
+    );
+    std::fs::create_dir(root.path().join("data")).unwrap();
     let created = run(&["data", "owner.key", "create", &op, "Atlas", "Mina"]);
     let mut ids = created.split_whitespace();
     let group = ids.next().unwrap();
