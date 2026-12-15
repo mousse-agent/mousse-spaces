@@ -208,7 +208,7 @@ impl Session<'_> {
 
     pub fn send(&self, signed: &[u8], now: u64) -> Result<Ack> {
         let (m, digest) = Message::verify(signed).map_err(|_| Denied)?;
-        if m.group != self.group || m.author != self.key || m.created > now.saturating_add(120000) {
+        if m.group != self.group || m.author != self.key {
             return Err(Denied.into());
         }
         self.transaction(Immediate, |db, actor| {
@@ -243,6 +243,10 @@ impl Session<'_> {
                     seq: counter(seq)?,
                     committed: counter(time)?,
                 });
+            }
+            // A backward clock adjustment cannot invalidate an authorized retry.
+            if m.created > now.saturating_add(120_000) {
+                return Err(Denied.into());
             }
             capacity(db, "SELECT count(*) FROM messages", 4096)?;
             let seq: i64 = db.query_row(
