@@ -427,13 +427,17 @@ including a higher epoch, returns `id_conflict`. Staging cannot reassign
 an existing Space.
 
 On success, report state `staged` with head zero. `StageReceipt` contains
-`space_id`, `epoch`, `job_id` and an opaque 16-byte `handle`. There is no
-creator grant, roster, channel, history or serving session. Initialization,
-activation and reassignment require separate authority and are unavailable
-through this API.
+`space_id`, `epoch`, `job_id` and an opaque 16-byte `handle`. The file initially
+has no owner or channel. The host authenticates the device and constructs a
+short-lived `ManagedGrant` from the receipt, policy, device public key and
+monotonic deadline. Call `store.initialize(grant, op, name, display)` only
+for the verified creator. This commits the owner and `general` together.
+Retry the same operation to obtain the same IDs. After the host confirms
+activation it can use `store.authorized(grant)` for enrolled devices. Each
+transaction checks the grant deadline and current device permissions.
 
 After interruption, repeat the exact request. The store resumes the reserved
-slot, checks the file binding, policy and empty content, and repeats pending
+slot, checks the file binding, policy and stage or creation receipt, and repeats pending
 publication barriers before recording completion. The [filesystem durability
 limits](#publication-and-recovery) below apply. A completed retry verifies
 the file before returning the original receipt. A missing or mismatched
