@@ -1,0 +1,207 @@
+use crate::{
+    object,
+    profile::{fixed, Profile},
+    Failure, Result, DENIED, FULL, INVALID,
+};
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::{Deserialize, Deserializer};
+use serde_json::{json, Value};
+use spaces_client::{ChannelSummary, Client, GroupDirectory};
+use spaces_core::{wire::MAX, Id};
+
+fn present<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Option<String>, D::Error> {
+    String::deserialize(d).map(Some)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct List {
+    #[serde(default, deserialize_with = "present")]
+    cursor: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct Group {
+    group_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct Channel {
+    group_id: String,
+    channel_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct Open {
+    group_id: String,
+    channel_id: String,
+    #[serde(default, deserialize_with = "present")]
+    after: Option<String>,
+}
+
+async fn connect<'a>(profile: &'a Profile, handle: &str) -> Result<Client<'a>> {
+    let entry = profile
+        .groups
+        .iter()
+        .find(|g| g.handle == handle)
+        .ok_or(DENIED)?;
+    Ok(profile.endpoint.open(&entry.key, entry.group).await?)
+}
+
+fn summary(db: &Connection, handle: &str, c: &ChannelSummary) -> Result<Value> {
+    let seen: Option<i64> = db
+        .query_row(
+            "SELECT head FROM positions WHERE scope=? AND channel=?",
+            params![handle, c.id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let unread = c
+        .head
+        .saturating_sub(seen.unwrap_or_default() as u64)
+        .min(u32::MAX as u64);
+    Ok(
+        json!({"channelId":hex::encode(c.id),"name":c.name,"isGeneral":c.is_general,"unread":unread}),
+    )
+}
+
+fn directory(db: &Connection, handle: &str, d: GroupDirectory, detail: bool) -> Result<Value> {
+    let channels = d
+        .channels
+        .iter()
+        .map(|c| summary(db, handle, c))
+        .collect::<Result<Vec<_>>>()?;
+    let mut output = json!({
+        "groupId":handle,"name":d.settings.name,"revision":d.settings.revision.to_string(),
+        "myMemberId":hex::encode(d.my_member_id),"role":d.role,
+        "membersCanAddChannels":d.settings.members_can_add_channels,
+        "membersCanInvite":d.settings.members_can_invite,"channels":channels
+    });
+    if detail {
+        output["retentionDays"] = json!(d.settings.retention_days);
+        output["members"] = Value::Array(
+            d.members
+                .into_iter()
+                .map(|m| {
+                    json!({
+                        "memberId":hex::encode(m.id),"name":m.name,"role":m.role
+                    })
+                })
+                .collect(),
+        );
+        output["bots"] = Value::Array(
+            d.bots
+                .into_iter()
+                .map(|b| {
+                    json!({
+                        "botId": hex::encode(b.id), "name": b.name,
+                        "ownerMemberId": hex::encode(b.owner_member_id), "online": b.online
+                    })
+                })
+                .collect(),
+        );
+    }
+    Ok(output)
+}
+
+async fn list(profile: &Profile, req: List) -> Result<Value> {
+    let mut iter = profile.groups.iter().peekable();
+    if let Some(cursor) = req.cursor {
+        iter.find(|g| g.handle == cursor).ok_or(INVALID)?;
+    }
+    while let Some(entry) = iter.next() {
+        let mut client = match profile.endpoint.open(&entry.key, entry.group).await {
+            Err(spaces_client::Error::Denied) => continue,
+            other => other?,
+        };
+        let d = client.group_directory().await?;
+        let mut result = json!({"groups":[directory(&profile.db,&entry.handle,d,false)?]});
+        if iter.peek().is_some() {
+            result["next"] = json!(entry.handle);
+        }
+        return Ok(result);
+    }
+    Ok(json!({"groups":[]}))
+}
+
+fn counter(s: &str) -> Result<u64> {
+    let n = s.parse::<u64>().map_err(|_| INVALID)?;
+    if n > MAX || n.to_string() != s {
+        return Err(INVALID);
+    }
+    Ok(n)
+}
+
+async fn open(profile: &Profile, req: Open) -> Result<Value> {
+    let id: Id = fixed(&req.channel_id)?;
+    let after = req.after.as_deref().map(counter).transpose()?;
+    let mut client = connect(profile, &req.group_id).await?;
+    let history = client.history(id, None).await?;
+    if let Some(seq) = after {
+        if seq > history.head {
+            return Err(INVALID);
+        }
+        if history.head - seq > history.rows.len() as u64 {
+            return Err(FULL);
+        }
+    }
+    let messages: Vec<_> = history
+        .rows
+        .into_iter()
+        .rev()
+        .filter(|r| r.seq > after.unwrap_or_default())
+        .map(|r| {
+            json!({"messageId":hex::encode(r.message.id),"sequence":r.seq.to_string(),
+            "memberId":hex::encode(r.message.member),"text":r.message.text})
+        })
+        .collect();
+    let result = json!({"groupId":req.group_id,"channelId":req.channel_id,
+        "head":history.head.to_string(),"messages":messages});
+    // Escaped text can exceed the pipe limit even when the signed page fits.
+    if serde_json::to_vec(&result).map_err(|_| FULL)?.len() + 40 > crate::LIMIT {
+        return Err(FULL);
+    }
+    profile.db.execute(
+        "INSERT INTO positions VALUES(?,?,?)
+        ON CONFLICT(scope,channel) DO UPDATE SET head=max(head,excluded.head)",
+        params![req.group_id, id, history.head as i64],
+    )?;
+    Ok(result)
+}
+
+pub async fn dispatch(profile: &Profile, op: &str, input: &str) -> Result<Value> {
+    match op {
+        "groups.list" => list(profile, object(input)?).await,
+        "groups.info" => {
+            let req: Group = object(input)?;
+            let mut client = connect(profile, &req.group_id).await?;
+            directory(
+                &profile.db,
+                &req.group_id,
+                client.group_directory().await?,
+                true,
+            )
+        }
+        "groups.channels.info" => {
+            let req: Channel = object(input)?;
+            let id = fixed(&req.channel_id)?;
+            let mut client = connect(profile, &req.group_id).await?;
+            let info = client.channel_info(id).await?;
+            let mut result = summary(&profile.db, &req.group_id, &info.summary)?;
+            result["groupId"] = json!(req.group_id);
+            result["revision"] = json!(info.revision.to_string());
+            result["memberIds"] =
+                json!(info.member_ids.iter().map(hex::encode).collect::<Vec<_>>());
+            result["botIds"] = json!(info.bot_ids.iter().map(hex::encode).collect::<Vec<_>>());
+            result["canManage"] = json!(info.can_manage);
+            result["adminsOnly"] = json!(info.admins_only);
+            result["muted"] = json!(info.muted);
+            Ok(result)
+        }
+        "groups.open" => open(profile, object(input)?).await,
+        _ => Err(Failure("unsupported")),
+    }
+}
