@@ -250,3 +250,64 @@ fn bootstrap_binds_original_policy_without_rolling_back_a_refresh() {
         Err(Policy(Conflict))
     ));
 }
+
+#[test]
+fn frozen_group_allows_strict_access_reductions_but_no_grants_or_noops() {
+    let root = tempfile::tempdir().unwrap();
+    let mut store = Service::open(root.path()).unwrap();
+    let g = store.create(&key(1), [1; 16], "Atlas", "Mina").unwrap();
+    let owner = store.session(g.group, &key(1)).unwrap();
+    let guest = owner.apply([2; 16], 1, admit(2)).unwrap().id;
+    let bot = owner
+        .apply(
+            [3; 16],
+            2,
+            RegisterBot {
+                name: "Notes".into(),
+                key: key(3).public_key(),
+            },
+        )
+        .unwrap()
+        .id;
+    let select = |name: &str, members, bots| spaces_core::Selection {
+        name: name.into(),
+        members,
+        bots,
+    };
+    let original = select("Room", vec![g.owner, guest], vec![bot]);
+    let room = owner
+        .apply([4; 16], 3, Create(original.clone()))
+        .unwrap()
+        .id;
+    let guest_session = store.session(g.group, &key(2)).unwrap();
+    let signed = message(g.group, room, guest, 2, 5, "Shared");
+    guest_session.send(&signed, 1).unwrap();
+    store.set_limits(g.group, limits(1, 0, 0)).unwrap();
+    let reduced = select("Room", vec![g.owner], vec![]);
+    let renamed = select("Renamed", vec![g.owner], vec![]);
+    assert!(matches!(
+        owner.apply([5; 16], 4, Update(room, renamed)),
+        Err(Policy(Limit))
+    ));
+    let receipt = owner
+        .apply([5; 16], 4, Update(room, reduced.clone()))
+        .unwrap();
+    assert_eq!(
+        owner
+            .apply([5; 16], 4, Update(room, reduced.clone()))
+            .unwrap(),
+        receipt
+    );
+    assert!(matches!(
+        guest_session.send(&signed, 2),
+        Err(Policy(Denied))
+    ));
+    for edit in [reduced, original] {
+        assert!(matches!(
+            owner.apply([6; 16], 5, Update(room, edit)),
+            Err(Policy(Limit))
+        ));
+    }
+    assert_eq!(owner.history(room, None, 1).unwrap().head, 1);
+    owner.apply([6; 16], 5, RemoveBot(bot)).unwrap();
+}

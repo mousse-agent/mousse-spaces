@@ -8,6 +8,8 @@ use spaces_core::{
 use spaces_store::{Error::Policy, Service, SoftwareKey};
 use std::path::Path;
 
+#[path = "enrollment/limits.rs"]
+mod limits;
 #[path = "enrollment/retirement.rs"]
 mod retirement;
 
@@ -745,6 +747,19 @@ fn version_one_rejects_open_and_join_before_querying_enrollment_tables() {
 
     let service = Service::open(root.path()).unwrap();
     let local = service.session(group, &key(1)).unwrap();
+    assert!(matches!(service.usage(group), Err(Policy(Denied))));
+    assert!(matches!(
+        service.set_limits(
+            group,
+            spaces_store::GroupLimits {
+                version: 1,
+                max_people: 2,
+                max_bytes: 1000,
+                read_only: false,
+            }
+        ),
+        Err(Policy(Denied))
+    ));
     assert!(!local.view().unwrap().people.unwrap().members_can_invite);
     assert!(matches!(
         local.apply([2; 16], 1, permissions(true, true)),
