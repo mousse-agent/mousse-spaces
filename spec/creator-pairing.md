@@ -21,7 +21,9 @@ No existing endpoint accepts these messages.
 3. The initiator uses a dedicated creator device key distinct from the server
    key. The caller supplies a fresh nonzero 16-byte claim ID before starting.
    Client and server draw independent nonzero 32-byte nonces. The server
-   rejects a nonce equal to the client's. Use a different challenge per attempt.
+   rejects a nonce equal to the client's or any challenge nonce it has
+   already issued for this code, including cancelled and timed-out attempts.
+   A rejected draw produces no signed hello and spends no attempt.
 4. One local channel handle owns the current attempt. A different handle
    cannot replace or consume it. The handle represents the transport owner's
    connection identity and never comes from the peer. Issuing a challenge

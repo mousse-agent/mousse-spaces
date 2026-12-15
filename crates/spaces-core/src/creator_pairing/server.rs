@@ -1,6 +1,8 @@
 use super::*;
 use crate::wire::{public, MAX};
 
+const MAX_ATTEMPTS: usize = 5;
+
 /// Local correlation handle supplied by the owner of the exchange. Never a wire field.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct Channel(pub Id);
@@ -36,7 +38,7 @@ pub(super) struct Server<'a> {
     binding: Binding,
     signing: &'a SoftwareKey,
     code: Option<DirectCode>,
-    remaining: u8,
+    issued_nonces: Vec<Hash>,
     expires: u64,
     last: u64,
     active: Option<Attempt>,
@@ -58,7 +60,7 @@ impl<'a> Server<'a> {
                 binding,
                 signing,
                 code: Some(code.clone()),
-                remaining: 5,
+                issued_nonces: Vec::with_capacity(MAX_ATTEMPTS),
                 expires: now + 600_000,
                 last: now,
                 active: None,
@@ -89,15 +91,17 @@ impl<'a> Server<'a> {
         rng: &mut impl CryptoRng,
     ) -> Result<Hello> {
         self.tick(now)?;
-        require(self.active.is_none() && self.remaining > 0 && self.code.is_some())?;
+        require(
+            self.active.is_none() && self.issued_nonces.len() < MAX_ATTEMPTS && self.code.is_some(),
+        )?;
         require(channel.0 != [0; 16] && client != [0; 32])?;
         let mut nonce = [0; 32];
         rng.fill_bytes(&mut nonce);
-        require(nonce != [0; 32] && nonce != client)?;
-        // Charge the attempt before signing. On the last attempt only the
-        // pending step retains the code, even if the exchange is abandoned.
-        self.remaining -= 1;
-        let code = if self.remaining == 0 {
+        require(nonce != [0; 32] && nonce != client && !self.issued_nonces.contains(&nonce))?;
+        // Charge before signing. The slot retains the history across cancellation
+        // and expiry, but only the pending step keeps the code on the last try.
+        self.issued_nonces.push(nonce);
+        let code = if self.issued_nonces.len() == MAX_ATTEMPTS {
             self.code.take()
         } else {
             self.code.clone()

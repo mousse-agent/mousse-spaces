@@ -200,6 +200,45 @@ fn finish_checks_both_confirmation_and_exact_device_proof() {
 }
 
 #[test]
+fn challenge_nonces_stay_used_for_the_lifetime_of_one_code() {
+    let signing = synthetic(1);
+    let (mut server, _) = issue(&signing);
+    let client = [9; 32];
+
+    server
+        .challenge(CHANNEL, client, NOW, &mut Draw(64))
+        .unwrap();
+    server.cancel(CHANNEL, NOW).unwrap();
+    assert_eq!(
+        server
+            .challenge(CHANNEL, client, NOW, &mut Draw(64))
+            .unwrap_err(),
+        Failed
+    );
+
+    server.challenge(OTHER, client, NOW, &mut Draw(65)).unwrap();
+    let later = NOW + 60_000;
+    server.tick(later).unwrap();
+    // Changing channel, client nonce or time cannot reset the slot's history.
+    for draw in [64, 65] {
+        assert!(server
+            .challenge(OTHER, [8; 32], later, &mut Draw(draw))
+            .is_err());
+    }
+
+    // Rejected draws produced no hello. Exactly three fresh attempts remain.
+    for draw in 66..=68 {
+        server
+            .challenge(CHANNEL, client, later, &mut Draw(draw))
+            .unwrap();
+        server.cancel(CHANNEL, later).unwrap();
+    }
+    assert!(server
+        .challenge(CHANNEL, client, later, &mut Draw(69))
+        .is_err());
+}
+
+#[test]
 fn a_fresh_challenge_rejects_an_earlier_finish_even_for_the_same_claim() {
     let signing = synthetic(1);
     let device = synthetic(2);
