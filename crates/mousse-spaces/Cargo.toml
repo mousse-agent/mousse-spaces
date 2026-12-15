@@ -13,6 +13,11 @@ spaces-core.workspace = true
 getrandom.workspace = true
 hex.workspace = true
 zeroize.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+tokio-tungstenite.workspace = true
+futures-util.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+rcgen = { version = "0.14", default-features = false, features = ["ring"] }

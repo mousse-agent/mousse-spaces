@@ -11,6 +11,7 @@ use zeroize::Zeroizing;
 const HELP: &str = "Local operator CLI. Provision ROOT as a durable private directory on encrypted local storage before use.
 mousse-spaces op
 mousse-spaces keygen NEW_KEY_FILE
+mousse-spaces serve ROOT LOOPBACK_IP:PORT CERT_DER KEY_PKCS8 SERVER_KEY CREATOR_PUBLIC_HEX
 mousse-spaces ROOT KEY_FILE create OP GROUP_NAME DISPLAY
 mousse-spaces ROOT KEY_FILE GROUP_ID show
 mousse-spaces ROOT KEY_FILE GROUP_ID device MEMBER_ID  (owner only)
@@ -115,8 +116,45 @@ fn action(args: &[&str]) -> Result<Command> {
     })
 }
 
+fn material(path: &str) -> Result<Vec<u8>> {
+    let mut data = Vec::new();
+    File::open(path)?.take(65_537).read_to_end(&mut data)?;
+    if data.is_empty() || data.len() > 65_536 {
+        return Err("invalid_tls_material".into());
+    }
+    Ok(data)
+}
+
 fn run(args: &[&str]) -> Result<()> {
     match args {
+        ["serve", root, addr, cert, tls_key, signing, creator] => {
+            let store = Service::open(*root)?;
+            let signing = load(signing)?;
+            let creator = public(creator)?;
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .max_blocking_threads(2)
+                .enable_all()
+                .build()?;
+            runtime.block_on(async {
+                let server = mousse_spaces::Server::bind(
+                    addr.parse()?,
+                    store,
+                    material(cert)?,
+                    material(tls_key)?,
+                    signing,
+                    creator,
+                )
+                .await?;
+                eprintln!(
+                    "Listening on {} (TLS loopback). Local storage encryption is unverified.",
+                    server.address()?
+                );
+                server.run(std::future::pending()).await?;
+                Ok::<(), Box<dyn std::error::Error>>(())
+            })?;
+        }
+        ["serve", ..] => return Err(HELP.into()),
         ["op"] => println!("{}", hex::encode(random_id()?)),
         ["keygen", path] => keygen(path)?,
         ["--help"] | ["-h"] => println!("{HELP}"),

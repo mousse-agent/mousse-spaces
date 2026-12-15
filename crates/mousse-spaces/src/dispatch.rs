@@ -1,0 +1,220 @@
+use spaces_core::{
+    wire::{
+        self, bytes, count, ensure, key, optional_id, pack, text, Action, Challenge, Fields, Frame,
+        Login, Proof, Value::*,
+    },
+    PublicKey,
+};
+use spaces_store::{Service, SoftwareKey};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+pub(crate) struct Engine {
+    pub store: Service,
+    pub signing: SoftwareKey,
+    pub creator: PublicKey,
+}
+pub(crate) enum State {
+    New,
+    Challenged(Challenge),
+    Active(Proof),
+    Closed,
+}
+
+fn single(body: &[u8]) -> Result<Vec<u8>> {
+    let mut f = Fields::decode(body)?;
+    let value = f.bytes(1)?;
+    f.finish()?;
+    Ok(value)
+}
+
+impl Engine {
+    pub fn respond(&mut self, state: &mut State, request: Frame) -> Frame {
+        let (kind, body) = match self.dispatch(state, &request) {
+            Ok(response) => response,
+            Err(err) => {
+                let code = match err.downcast_ref::<spaces_store::Error>() {
+                    Some(spaces_store::Error::Policy(spaces_core::Error::Conflict)) => {
+                        "id_conflict"
+                    }
+                    Some(spaces_store::Error::Policy(spaces_core::Error::Stale)) => {
+                        "stale_revision"
+                    }
+                    Some(spaces_store::Error::Policy(spaces_core::Error::Limit)) => "limit",
+                    _ => "access_denied",
+                };
+                *state = State::Closed;
+                ("error", pack(vec![(1, text(code)), (2, Uint(0))]))
+            }
+        };
+        Frame {
+            id: request.id,
+            group: request.group,
+            kind: kind.into(),
+            body,
+        }
+    }
+
+    fn dispatch(&mut self, state: &mut State, r: &Frame) -> Result<(&'static str, Vec<u8>)> {
+        let now = u64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis())?;
+        match (r.kind.as_str(), &*state) {
+            ("hello", State::New) => {
+                ensure(r.group.is_none())?;
+                let mut f = Fields::decode(&r.body)?;
+                let client = f.fixed(1)?;
+                ensure(f.array(2)? == [Uint(1)])?;
+                f.finish()?;
+                let mut nonce = [0; 32];
+                getrandom::fill(&mut nonce).map_err(|_| wire::Invalid)?;
+                let c = Challenge {
+                    client,
+                    nonce,
+                    expires: now + 60_000,
+                };
+                let body = pack(vec![(1, Bytes(c.signed(&self.signing)))]);
+                *state = State::Challenged(c);
+                Ok(("challenge", body))
+            }
+            ("auth", State::Challenged(_)) => {
+                let State::Challenged(c) = std::mem::replace(state, State::Closed) else {
+                    unreachable!()
+                };
+                let proof = Proof::verify(r, c, now)?;
+                ensure(proof.actor() != self.signing.public_key())?;
+                let body = match proof.login() {
+                    Login::Creator => {
+                        ensure(proof.actor() == self.creator)?;
+                        pack(vec![(7, text("creator"))])
+                    }
+                    Login::Join { .. } => {
+                        ensure(proof.actor() != self.creator)?;
+                        let p = self.store.request_join(&proof, now)?;
+                        return Ok((
+                            "pending",
+                            pack(vec![(1, bytes(&p.id)), (2, Uint(p.expires))]),
+                        ));
+                    }
+                    Login::Open => {
+                        ensure(proof.actor() != self.creator)?;
+                        let view = self.store.remote(&proof)?.view()?;
+                        let people = view.people.ok_or(wire::Invalid)?;
+                        let me = people
+                            .members
+                            .iter()
+                            .find(|m| m.id == people.me)
+                            .ok_or(wire::Invalid)?;
+                        pack(vec![
+                            (1, bytes(&me.id)),
+                            (2, text(&me.role)),
+                            (3, bytes(&people.device)),
+                            (4, Uint(1)),
+                            (5, Uint(1)),
+                            (6, Uint(view.revision)),
+                            (7, text("standalone")),
+                        ])
+                    }
+                };
+                *state = State::Active(proof);
+                Ok(("ok", body))
+            }
+            (kind, State::Active(proof)) if proof.group() == r.group => {
+                if matches!(proof.login(), Login::Creator) {
+                    ensure(kind == "command")?;
+                    let signed = single(&r.body)?;
+                    let created = self
+                        .store
+                        .create_signed(proof, self.creator, &signed, now)?;
+                    return Ok((
+                        "ok",
+                        pack(vec![
+                            (1, bytes(&created.group)),
+                            (2, bytes(&created.owner)),
+                            (3, bytes(&created.general)),
+                            (4, Uint(1)),
+                        ]),
+                    ));
+                }
+                let session = self.store.remote(proof)?;
+                let body = match kind {
+                    "command" => {
+                        let (receipt, action) = session.apply_signed(&single(&r.body)?, now)?;
+                        let rev = Uint(receipt.revision);
+                        match action {
+                            Action::Invite(t) => {
+                                pack(vec![(1, bytes(&receipt.id)), (2, Uint(t)), (3, rev)])
+                            }
+                            Action::Private(_) => pack(vec![(1, rev), (2, bytes(&receipt.id))]),
+                            _ => pack(vec![(1, rev)]),
+                        }
+                    }
+                    "pending.list" => {
+                        let mut f = Fields::decode(&r.body)?;
+                        let after = optional_id(&mut f, 1)?;
+                        let limit = count(&mut f, 2)?;
+                        f.finish()?;
+                        let pending = session.pending(now, after, limit)?;
+                        let mut result = Vec::new();
+                        if let Some(last) = pending.last() {
+                            result.push((2, bytes(&last.id)))
+                        }
+                        let rows = pending
+                            .into_iter()
+                            .map(|p| {
+                                Map(vec![
+                                    (1, bytes(&p.id)),
+                                    (2, text("join")),
+                                    (3, Text(p.display)),
+                                    (4, key(p.applicant)),
+                                    (6, Uint(p.expires)),
+                                ])
+                            })
+                            .collect();
+                        result.push((1, Array(rows)));
+                        pack(result)
+                    }
+                    "send" => {
+                        let ack = session.send(&single(&r.body)?, now)?;
+                        pack(vec![
+                            (1, bytes(&ack.id)),
+                            (2, Uint(ack.seq)),
+                            (3, Uint(ack.seq)),
+                            (4, Uint(ack.committed)),
+                        ])
+                    }
+                    "history" => {
+                        let mut f = Fields::decode(&r.body)?;
+                        let channel = f.fixed(1)?;
+                        let before = match f.optional(2) {
+                            None => None,
+                            Some(Uint(n)) if n <= wire::MAX => Some(n),
+                            _ => return Err(wire::Invalid.into()),
+                        };
+                        let limit = count(&mut f, 3)?;
+                        f.finish()?;
+                        let page = session.history(channel, before, limit)?;
+                        let mut result = vec![(3, Uint(page.head)), (4, Uint(1))];
+                        if let Some(row) = page.rows.last().filter(|r| r.seq > 1) {
+                            result.push((2, Uint(row.seq)))
+                        }
+                        let rows = page
+                            .rows
+                            .into_iter()
+                            .map(|r| {
+                                Map(vec![
+                                    (1, Uint(r.seq)),
+                                    (2, Uint(r.committed)),
+                                    (3, Bytes(r.signed)),
+                                ])
+                            })
+                            .collect();
+                        result.push((1, Array(rows)));
+                        pack(result)
+                    }
+                    _ => return Err(wire::Invalid.into()),
+                };
+                Ok(("ok", body))
+            }
+            _ => Err(wire::Invalid.into()),
+        }
+    }
+}
