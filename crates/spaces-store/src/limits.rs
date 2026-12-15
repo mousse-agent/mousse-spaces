@@ -101,7 +101,7 @@ fn ensure_message_sizes(db: &Connection) -> Result<()> {
 }
 
 impl GroupLimits {
-    fn validate(self) -> Result<()> {
+    pub(super) fn validate(self) -> Result<()> {
         if self.version == 0
             || [self.version, self.max_people, self.max_bytes]
                 .into_iter()

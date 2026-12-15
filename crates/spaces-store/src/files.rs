@@ -123,9 +123,8 @@ fn verify_catalog(db: &Connection) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn open(root: &Path) -> Result<(PathBuf, Connection, File)> {
-    let root = std::path::absolute(root)?;
-    if !check(&root, true)? {
+pub(super) fn lock(root: &Path) -> Result<File> {
+    if !check(root, true)? {
         return Err(Error::Invalid);
     }
     let path = root.join("service.lock");
@@ -137,6 +136,12 @@ pub(super) fn open(root: &Path) -> Result<(PathBuf, Connection, File)> {
         .write(true)
         .open(path)?;
     lock.try_lock().map_err(|_| Error::Busy)?;
+    Ok(lock)
+}
+
+pub(super) fn open(root: &Path) -> Result<(PathBuf, Connection, File)> {
+    let root = std::path::absolute(root)?;
+    let lock = lock(&root)?;
     let spaces = root.join("spaces");
     if !check(&spaces, true)? {
         fs::create_dir(&spaces)?;
@@ -171,6 +176,14 @@ pub(super) fn database(
     create: bool,
     binding: impl Fn(&Connection) -> Result<()>,
 ) -> Result<Connection> {
+    let dir = slot(spaces, group, create)?;
+    recovery::connect(&dir.join("space.sqlite"), create, |db| {
+        verify(db, group)?;
+        binding(db)
+    })
+}
+
+pub(super) fn slot(spaces: &Path, group: Id, create: bool) -> Result<PathBuf> {
     if !check(spaces, true)? {
         return Err(Error::Invalid);
     }
@@ -178,10 +191,7 @@ pub(super) fn database(
     if !check(&dir, true)? && create {
         fs::create_dir(&dir)?;
     }
-    recovery::connect(&dir.join("space.sqlite"), create, |db| {
-        verify(db, group)?;
-        binding(db)
-    })
+    Ok(dir)
 }
 
 pub(super) fn verify(db: &Connection, group: Id) -> Result<()> {

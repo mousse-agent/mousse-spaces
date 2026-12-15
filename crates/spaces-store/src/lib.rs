@@ -96,6 +96,12 @@ impl Session<'_> {
     }
 }
 
+fn install_schema(tx: &rusqlite::Transaction<'_>) -> Result<()> {
+    tx.execute_batch(include_str!("schema.sql"))?;
+    tx.execute_batch(include_str!("permissions.sql"))?;
+    exchange::ensure_retirement(tx)
+}
+
 impl Service {
     /// Open a private, already provisioned directory whose own entry is durable.
     pub fn open(root: impl AsRef<Path>) -> Result<Self> {
@@ -252,9 +258,7 @@ impl Service {
         if initialize {
             files::enable_wal(&db)?;
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            tx.execute_batch(include_str!("schema.sql"))?;
-            tx.execute_batch(include_str!("permissions.sql"))?;
-            exchange::ensure_retirement(&tx)?;
+            install_schema(&tx)?;
             let owner = random_id()?;
             let general = random_id()?;
             tx.execute(
