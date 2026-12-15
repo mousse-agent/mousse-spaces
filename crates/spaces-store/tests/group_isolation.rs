@@ -356,6 +356,58 @@ fn group_isolation() {
 }
 
 #[test]
+fn conflicting_intent_requires_access_to_the_saved_channel() {
+    let root = tempfile::tempdir().unwrap();
+    let mut store = Service::open(root.path()).unwrap();
+    let g = store.create(&key(1), [1; 16], "Atlas", "Owner").unwrap();
+    let owner = store.session(g.group, &key(1)).unwrap();
+    let admit = Admit {
+        display: "Jo".into(),
+        key: key(2).public_key(),
+        admin: true,
+    };
+    let admin = owner.apply([2; 16], 1, admit.clone()).unwrap();
+    let a = owner
+        .apply([3; 16], 2, Create(select("A", &[g.owner, admin.id], &[])))
+        .unwrap();
+    let private = Create(select("B", &[g.owner], &[]));
+    let b = owner.apply([4; 16], 3, private.clone()).unwrap();
+    let change_b = Update(b.id, select("Changed", &[g.owner], &[]));
+    assert!(matches!(
+        owner.apply([3; 16], 4, change_b.clone()),
+        Err(Policy(Conflict))
+    ));
+
+    store
+        .session(g.group, &key(2))
+        .unwrap()
+        .apply([5; 16], 4, Update(a.id, select("A", &[admin.id], &[])))
+        .unwrap();
+    drop(store);
+
+    let store = Service::open(root.path()).unwrap();
+    let owner = store.session(g.group, &key(1)).unwrap();
+    assert!(matches!(owner.info(a.id), Err(Policy(Denied))));
+    assert!(owner.info(b.id).unwrap().can_manage);
+    for changed in [change_b.clone(), private.clone(), Rename("Other".into())] {
+        assert!(matches!(
+            owner.apply([3; 16], 5, changed),
+            Err(Policy(Denied))
+        ));
+    }
+    // A non-channel result must still support both recovery and conflicts.
+    assert_eq!(owner.apply([2; 16], 1, admit).unwrap(), admin);
+    assert!(matches!(
+        owner.apply([2; 16], 5, change_b),
+        Err(Policy(Conflict))
+    ));
+    assert_eq!(owner.apply([4; 16], 3, private).unwrap(), b);
+    let unchanged = owner.info(b.id).unwrap();
+    assert_eq!(unchanged.selection.name, "B");
+    assert_eq!(unchanged.revision, 5);
+}
+
+#[test]
 fn creator_authority_requires_uninterrupted_membership() {
     let root = tempfile::tempdir().unwrap();
     let mut store = Service::open(root.path()).unwrap();

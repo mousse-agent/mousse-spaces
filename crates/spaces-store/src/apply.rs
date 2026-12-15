@@ -117,6 +117,16 @@ impl Session<'_> {
                     return Err(Denied.into());
                 }
                 if hash != intent && Some(hash) != member_intent {
+                    // v1/v2 receipts store the result ID without a kind. Channels
+                    // persist, so check the saved scope even for a different verb.
+                    let channel: bool = db.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM channels WHERE id=?)",
+                        [receipt.id],
+                        |r| r.get(0),
+                    )?;
+                    if channel {
+                        actor.channel(db, receipt.id)?;
+                    }
                     return Err(Conflict.into());
                 }
                 if matches!(command, Create(_)) {
