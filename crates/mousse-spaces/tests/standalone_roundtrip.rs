@@ -332,6 +332,92 @@ async fn standalone_roundtrip() {
 }
 
 #[tokio::test]
+async fn lost_command_reply_preserves_signed_revision_across_reconnect() {
+    let root = tempfile::tempdir().unwrap();
+    let outbox = tempfile::tempdir().unwrap();
+    let path = outbox.path().join("command");
+    let owner = key(3);
+    let mut service = Service::open(root.path()).unwrap();
+    let group = service
+        .create(&owner, [1; 16], "Atlas", "Owner")
+        .unwrap()
+        .group;
+    let other = service
+        .create(&owner, [2; 16], "Beta", "Owner")
+        .unwrap()
+        .group;
+    drop(service);
+    let running = Keys::generate().start(root.path()).await;
+    let e = &running.endpoint;
+    let mut first = e.open(&owner, group).await.unwrap();
+    assert_eq!(first.revision(), 1);
+    let draft = first
+        .prepare_command([3; 16], Action::Private("Notes".into()))
+        .unwrap();
+    draft.save(&path).unwrap();
+    {
+        let _unread = first.transmit_command(&draft).await.unwrap();
+        timeout(Duration::from_secs(10), async {
+            loop {
+                if e.open(&owner, group).await.unwrap().revision() == 2 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+    drop(first);
+    drop(draft);
+    assert!(e
+        .open(&owner, other)
+        .await
+        .unwrap()
+        .load_command(&path)
+        .is_err());
+    let mut second = e.open(&owner, group).await.unwrap();
+    let saved = second.load_command(&path).unwrap();
+    let id = second
+        .transmit_command(&saved)
+        .await
+        .unwrap()
+        .acknowledge()
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(second.revision(), 2);
+    second
+        .command([4; 16], Action::Private("Later".into()))
+        .await
+        .unwrap();
+    let mut later = e.open(&owner, group).await.unwrap();
+    assert_eq!(later.revision(), 3);
+    assert_eq!(
+        later
+            .transmit_command(&saved)
+            .await
+            .unwrap()
+            .acknowledge()
+            .await,
+        Ok(Some(id))
+    );
+    assert_eq!(later.revision(), 3);
+    later
+        .command([5; 16], Action::Private("Third".into()))
+        .await
+        .unwrap();
+    assert_eq!(later.revision(), 4);
+    assert_eq!(
+        later
+            .command([3; 16], Action::Private("Changed".into()))
+            .await,
+        Err(Error::Conflict)
+    );
+    running.shutdown().await;
+}
+
+#[tokio::test]
 async fn storage_failure_has_a_distinct_public_code() {
     let root = tempfile::tempdir().unwrap();
     let owner = key(3);

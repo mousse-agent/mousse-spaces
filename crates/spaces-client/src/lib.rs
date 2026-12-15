@@ -163,48 +163,94 @@ impl Draft {
     }
     /// Use one new file per message in a private, profile-specific outbox.
     pub fn save(&self, path: &Path) -> Result<()> {
-        let mut options = File::options();
-        options.create_new(true).write(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options.open(path).map_err(|_| Error::Outbox)?;
-        file.write_all(&pack(vec![
-            (1, wire::key(self.server)),
-            (2, bytes(&self.signed)),
-        ]))
-        .and_then(|_| file.sync_all())
-        .map_err(|_| Error::Outbox)?;
-        #[cfg(unix)]
-        File::open(
-            path.parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or(Path::new(".")),
-        )
-        .and_then(|dir| dir.sync_all())
-        .map_err(|_| Error::Outbox)?;
-        Ok(())
+        save_record(path, self.server, &self.signed)
     }
     pub fn load(path: &Path) -> Result<Self> {
-        let mut data = Vec::new();
-        File::open(path)
-            .and_then(|file| file.take(18_000).read_to_end(&mut data))
-            .map_err(|_| Error::Outbox)?;
-        if data.len() >= 18_000 {
-            return Err(Error::Invalid);
-        }
-        let mut f = Fields::decode(&data)?;
-        let server = public(&mut f, 1)?;
-        let signed = f.bytes(2)?;
-        f.finish()?;
+        let (server, signed) = load_record(path)?;
         let (message, _) = Message::verify(&signed)?;
         Ok(Self {
             server,
             message,
             signed,
         })
+    }
+}
+
+fn save_record(path: &Path, server: PublicKey, signed: &[u8]) -> Result<()> {
+    let mut options = File::options();
+    options.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path).map_err(|_| Error::Outbox)?;
+    file.write_all(&pack(vec![(1, wire::key(server)), (2, bytes(signed))]))
+        .and_then(|_| file.sync_all())
+        .map_err(|_| Error::Outbox)?;
+    #[cfg(unix)]
+    File::open(
+        path.parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new(".")),
+    )
+    .and_then(|dir| dir.sync_all())
+    .map_err(|_| Error::Outbox)?;
+    Ok(())
+}
+fn load_record(path: &Path) -> Result<(PublicKey, Vec<u8>)> {
+    let mut data = Vec::new();
+    File::open(path)
+        .and_then(|file| file.take(18_000).read_to_end(&mut data))
+        .map_err(|_| Error::Outbox)?;
+    if data.len() >= 18_000 {
+        return Err(Error::Invalid);
+    }
+    let mut f = Fields::decode(&data)?;
+    let server = public(&mut f, 1)?;
+    let signed = f.bytes(2)?;
+    f.finish()?;
+    Ok((server, signed))
+}
+
+/// A signed member command, including its original revision and expiry.
+pub struct PreparedCommand {
+    server: PublicKey,
+    signed: Vec<u8>,
+}
+
+impl PreparedCommand {
+    pub fn save(&self, path: &Path) -> Result<()> {
+        save_record(path, self.server, &self.signed)
+    }
+}
+
+pub struct CommandInFlight<'s> {
+    transport: &'s mut Transport,
+    revision: &'s mut u64,
+    request: Id,
+    command: Mutation,
+}
+
+impl CommandInFlight<'_> {
+    pub async fn acknowledge(self) -> Result<Option<Id>> {
+        let mut f = self.transport.read(self.request, "ok").await?;
+        let (revision, id) = match self.command.action {
+            Action::Invite(expires) => {
+                if count(&mut f, 2)? != expires {
+                    return Err(Error::Invalid);
+                }
+                (count(&mut f, 3)?, Some(f.fixed(1)?))
+            }
+            Action::Private(_) => (count(&mut f, 1)?, Some(f.fixed(2)?)),
+            _ => (count(&mut f, 1)?, None),
+        };
+        f.finish()?;
+        if self.command.revision.and_then(|r| r.checked_add(1)) != Some(revision) {
+            return Err(Error::Invalid);
+        }
+        *self.revision = (*self.revision).max(revision);
+        Ok(id)
     }
 }
 #[derive(Debug, PartialEq)]
@@ -253,7 +299,17 @@ impl Client<'_> {
         self.revision
     }
 
+    /// Convenience for a new command. To recover a lost reply use prepare_command
+    /// once and keep the returned record until acknowledgement.
     pub async fn command(&mut self, op: Id, action: Action) -> Result<Option<Id>> {
+        let saved = self.prepare_command(op, action)?;
+        self.transmit_command(&saved).await?.acknowledge().await
+    }
+
+    pub fn prepare_command(&self, op: Id, action: Action) -> Result<PreparedCommand> {
+        if matches!(action, Action::Create(_)) {
+            return Err(Error::Invalid);
+        }
         let command = Mutation {
             op,
             revision: Some(self.revision),
@@ -265,22 +321,47 @@ impl Client<'_> {
             Some(self.member),
             now()? + 60_000,
         );
-        let mut f = self
-            .transport
-            .exchange("command", pack(vec![(1, Bytes(signed))]), "ok")
+        Ok(PreparedCommand {
+            server: self.server,
+            signed,
+        })
+    }
+
+    fn verify_command(&self, saved: &PreparedCommand) -> Result<Mutation> {
+        if saved.server != self.server {
+            return Err(Error::Trust);
+        }
+        Ok(Mutation::verify(
+            &saved.signed,
+            self.device.public_key(),
+            Some(self.group),
+            Some(self.member),
+            now()?,
+        )?)
+    }
+
+    pub fn load_command(&self, path: &Path) -> Result<PreparedCommand> {
+        let (server, signed) = load_record(path)?;
+        let saved = PreparedCommand { server, signed };
+        self.verify_command(&saved)?;
+        Ok(saved)
+    }
+
+    pub async fn transmit_command(
+        &mut self,
+        saved: &PreparedCommand,
+    ) -> Result<CommandInFlight<'_>> {
+        let command = self.verify_command(saved)?;
+        let request = random()?;
+        self.transport
+            .write("command", request, pack(vec![(1, bytes(&saved.signed))]))
             .await?;
-        let (revision, id) = match command.action {
-            Action::Invite(expires) => {
-                if count(&mut f, 2)? != expires {
-                    return Err(Error::Invalid);
-                }
-                (count(&mut f, 3)?, Some(f.fixed(1)?))
-            }
-            Action::Private(_) => (count(&mut f, 1)?, Some(f.fixed(2)?)),
-            _ => (count(&mut f, 1)?, None),
-        };
-        self.revision = revision;
-        Ok(id)
+        Ok(CommandInFlight {
+            transport: &mut self.transport,
+            revision: &mut self.revision,
+            request,
+            command,
+        })
     }
 
     pub async fn pending(&mut self, after: Option<Id>) -> Result<Vec<Pending>> {
