@@ -118,8 +118,13 @@ fn validate_dns(host: &str) -> Result<()> {
         || !last.bytes().any(|c| c.is_ascii_lowercase())
         || last.starts_with("0x")
         || last == "localhost"
-        || host == "metadata.google.internal"
-        || host == "metadata.goog"
+        || matches!(
+            host,
+            "metadata.google.internal"
+                | "metadata.goog"
+                | "instance-data.ec2.internal"
+                | "metadata.azure.internal"
+        )
     {
         return Err(Destination);
     }

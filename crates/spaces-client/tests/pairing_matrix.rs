@@ -224,6 +224,9 @@ fn reject_ambiguous_origins_before_resolution() {
         "https://téam.example",
         "https://xn--abc.example",
         "https://metadata.google.internal",
+        "https://metadata.goog",
+        "https://instance-data.ec2.internal",
+        "https://metadata.azure.internal",
         "https://localhost",
         "https://a.localhost",
         "https://127.1",
@@ -325,4 +328,37 @@ fn reject_placeholder_fields_on_export() {
         expires: NOW + 1,
     };
     assert!(empty.encode(Paste, NOW, Remote).is_err());
+}
+
+#[test]
+fn preview_keeps_the_claimed_binding_distinct_from_local_trust() {
+    let original = connection("https://team.example", Trust::Pinned([1; 32]));
+    for changed in [
+        Connection {
+            origin: "https://team.example:8443".parse().unwrap(),
+            ..original.clone()
+        },
+        Connection {
+            fingerprint: [2; 32],
+            ..original.clone()
+        },
+        Connection {
+            trust: Trust::Pinned([3; 32]),
+            ..original.clone()
+        },
+        Connection {
+            trust: Trust::Ca,
+            ..original.clone()
+        },
+    ] {
+        let link = Locator::Setup(changed.clone())
+            .encode(Paste, NOW, Remote)
+            .unwrap();
+        let preview = preview_locator(link.as_str(), Remote).unwrap();
+        assert_ne!(
+            preview.destination,
+            Destination::Standalone(original.clone())
+        );
+        assert_eq!(preview.destination, Destination::Standalone(changed));
+    }
 }
