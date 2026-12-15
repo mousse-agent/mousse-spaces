@@ -164,6 +164,43 @@ Before Group access is established, storage failures return `access_denied`,
 including during a fresh `open`. An established session can receive `busy`
 or `storage_unavailable` without filesystem paths or database diagnostics.
 
+### Reading channels and the Group roster
+
+On an open member connection, `Client::group_directory()` joins the existing
+`group_info()` settings with the caller's member ID and role, visible channels,
+active people and registered bots. It discards partial pages and reloads once
+if the Group revision changes. Individual `channel_list`, `members`, `bots`
+and `channel_info` reads require the client's current revision. On
+`stale_revision`, discard old cursors and reload before editing. On
+`access_denied`, discard the affected view immediately.
+
+The following reads use canonical maps with keys numbered from 1 in the
+order shown. Omitted fields keep their positions. Flags use unsigned 0 or 1.
+
+| Request | Reply |
+| --- | --- |
+| `channel.list(after?, limit)` | `([summary], next?, revision)` |
+| `channel.info(channelId)` | `(summary, memberIds, botIds, revision, canManage, adminsOnly, muted)` |
+| `group.roster(after?, limit, kind)` | `([row], next?, revision)` |
+
+The standalone roster extension takes text `members` for rows
+`(memberId, name, role)` or `bots` for `(botId, name, ownerMemberId, online)`.
+Both order by ID bytes. Channels order by `general` first, then name with
+ASCII case folding. Start with no cursor. Pass the last returned ID in
+`next` as the exclusive `after` for that same list, Group and revision.
+Only pages with more visible rows include `next`. Limits are 1–24 so even
+maximum-length names fit a 16 KiB control reply.
+
+A summary is `(channelId, name, isGeneral, head)`. The head is the latest
+channel sequence, zero when empty. It advances independently of the Group
+revision. Unread counts require the application's read positions. Channel
+info returns sorted active IDs and the caller's management right. Everyone
+in the Group belongs to `general`, which nobody can manage. A hidden or
+foreign channel ID as target or cursor returns `access_denied`. Bot sessions
+can read visible summaries locally only. Standalone has no connected bot
+runners, posting restrictions or mutes, so `online`, `adminsOnly` and
+`muted` are false.
+
 ### Creating and editing channels
 
 Use `Action::CreateChannel(selection)` or
@@ -181,8 +218,7 @@ role. An empty Bots list removes all bot access.
 Selecting a bot gives its runner access to channel text without adding its
 owner to People. New participants can read retained history. Removing
 someone from a channel leaves Group membership and `general` unchanged.
-The standalone client currently needs IDs supplied by the caller. Remote
-roster, channel list and channel info reads are outside this API.
+Use the IDs and revision from the reviewed directory and channel info.
 
 The signed `channel.create` map uses keys 1–3 for name, member IDs and bot
 IDs. `channel.update` puts the channel ID first and uses keys 2–4 for those
