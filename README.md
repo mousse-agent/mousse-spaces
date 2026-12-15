@@ -1,0 +1,92 @@
+# Mousse Spaces
+
+A local Rust service for Groups and channels. Each Group has its own SQLite file,
+owner, roster and permanent `general` channel. The CLI opens the service for one
+command at a time. There is no network listener, messaging or remote enrollment.
+
+## Build and verify
+
+Use Rust 1.96, Cargo and a C compiler for bundled SQLite. Check out
+[mousse-net](https://github.com/mousse-agent/mousse-net) beside this repository
+at `8230f2da447d8bef8a006c600f2223288b6ecf57`. Cargo resolves the sibling
+`mousse-net-core` by path, so check the revision separately.
+
+```sh
+git -C ../mousse-net rev-parse HEAD
+cargo test --locked --test group_isolation
+cargo test --workspace --locked
+cargo run --locked -p mousse-spaces -- --help
+```
+
+## Try a Group locally
+
+Use an operator-only directory on encrypted local storage. The CLI cannot verify
+volume encryption. Key files contain raw P-256 secrets. Keep them outside the
+database root, restrict access using filesystem permissions and never share them.
+Anyone with direct filesystem access can read or alter the databases. This CLI
+assumes the operator controls the directory tree and all local input.
+
+From the checkout, run this Bash example with a fresh private directory.
+`keygen` writes a new file and prints only the public key. Use a separate key
+for each device or bot. Verify public keys independently before approving them.
+
+```bash
+set -eu
+umask 077
+work=$(mktemp -d)
+spaces() { cargo run -q --locked -p mousse-spaces -- "$@"; }
+owner() { spaces "$work/data" "$work/owner.key" "$@"; }
+
+spaces keygen "$work/owner.key"
+jo=$(spaces keygen "$work/jo.key")
+notes=$(spaces keygen "$work/notes.key")
+
+create_op=$(spaces op)
+read -r group me general rev <<< "$(owner create "$create_op" Atlas Mina)"
+read -r member rev <<< "$(owner "$group" apply "$(spaces op)" "$rev" member Jo "$jo")"
+read -r bot rev <<< "$(owner "$group" apply "$(spaces op)" "$rev" bot Notes "$notes")"
+read -r channel rev <<< "$(owner "$group" apply "$(spaces op)" "$rev" channel Design "$me,$member" "$bot")"
+owner "$group" info "$channel"
+
+# Rename the channel and remove Jo and Notes in one commit.
+read -r channel rev <<< "$(owner "$group" apply "$(spaces op)" "$rev" update "$channel" Review "$me" -)"
+spaces "$work/data" "$work/jo.key" "$group" show
+spaces "$work/data" "$work/notes.key" "$group" show
+owner "$group" show
+printf 'Keep the private directory safe: %s\n' "$work"
+```
+
+Jo and Notes should see only `general`. Mina should also see Review. The owner
+can approve people and admins. A person registers bots against their own device.
+Bot access is independent of the owner's channel grants. Bots get visible channel
+summaries only. Disabling a bot, revoking its runner or removing its owner cuts
+off its access. This version supports one device per person.
+
+## Storage and command contract
+
+- `spaces-core` validates names and selections and hashes canonical operation
+  intents. Names use NFC, 1–120 Unicode scalar values and no controls. Channel
+  names are unique within a Group under ASCII case folding.
+- `spaces-store` locks the root, stages creation in `catalog.sqlite` and checks
+  the identity and format of `spaces/<group-id>/space.sqlite` before use. Keep
+  the root, catalog and SQLite sidecars together. Use a local filesystem with
+  locking and WAL support. A second operator process may receive `busy`.
+- `Service::session` takes a Group ID and a local software key. Every read or
+  write resolves the public key again against active device or bot bindings.
+  The CLI accepts no caller-supplied acting member ID. Only trusted local
+  operators should call this API. Never forward remote arguments or private
+  keys to the CLI.
+- `create` prints Group, member and general IDs followed by revision 1.
+  `apply` prints the affected ID and committed revision. IDs are 16 random
+  bytes in lowercase hex. Generate a fresh operation ID with `op` per mutation.
+  Save it before submitting. On an uncertain result, repeat the same operation,
+  key, revision and arguments. Changed intent returns `id_conflict`.
+- `show` and `info` return the current revision. After `stale_revision`, reload
+  and review the selection before submitting a fresh operation. Channel edits
+  replace the complete name, member list and bot list atomically. Include
+  yourself. Use `-` for no bots. Each Group supports up to 256 active members,
+  256 active bots and 256 channels including `general`.
+- Only an included creator or included owner/admin may change a private
+  channel. A forced removal can leave it without a manager. The owner can
+  promote an existing participant through `Command::SetAdmin` in the store API.
+  Inaccessible and unknown channels both return `access_denied`.

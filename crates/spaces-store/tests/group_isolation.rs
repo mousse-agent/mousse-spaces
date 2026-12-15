@@ -349,3 +349,56 @@ fn manager_loss_and_runner_revocation() {
     assert!(matches!(sam.view(), Err(Policy(Denied))));
     assert!(owner.info(group.general).unwrap().selection.bots.is_empty());
 }
+
+#[test]
+fn identical_channel_and_operation_ids_stay_local() {
+    let root = tempfile::tempdir().unwrap();
+    let mut store = Service::open(root.path()).unwrap();
+    let owner = key(1);
+    let a = store.create(&owner, [1; 16], "Atlas", "Mina").unwrap();
+    let b = store.create(&owner, [2; 16], "Atlas", "Mina").unwrap();
+    let left = Create(select("Design", &[a.owner], &[]));
+    let right = Create(select("Review", &[b.owner], &[]));
+    let op = [3; 16];
+    let one = store
+        .session(a.group, &owner)
+        .unwrap()
+        .apply(op, 1, left.clone())
+        .unwrap();
+    let two = store
+        .session(b.group, &owner)
+        .unwrap()
+        .apply(op, 1, right.clone())
+        .unwrap();
+    drop(store);
+
+    // Force a collision offline without adding an ID override to the service.
+    let file = root
+        .path()
+        .join("spaces")
+        .join(hex::encode(b.group))
+        .join("space.sqlite");
+    let mut db = rusqlite::Connection::open(file).unwrap();
+    let tx = db.transaction().unwrap();
+    tx.execute_batch("PRAGMA defer_foreign_keys=ON").unwrap();
+    for sql in [
+        "UPDATE channels SET id=? WHERE id=?",
+        "UPDATE channel_members SET channel_id=? WHERE channel_id=?",
+        "UPDATE receipts SET result=? WHERE result=?",
+    ] {
+        tx.execute(sql, rusqlite::params![one.id, two.id]).unwrap();
+    }
+    tx.commit().unwrap();
+    drop(db);
+
+    let store = Service::open(root.path()).unwrap();
+    let first = store.session(a.group, &owner).unwrap();
+    let second = store.session(b.group, &owner).unwrap();
+    assert_eq!(first.info(one.id).unwrap().selection.name, "Design");
+    assert_eq!(second.info(one.id).unwrap().selection.name, "Review");
+    assert_eq!(first.apply(op, 1, left.clone()).unwrap(), one);
+    assert!(matches!(second.apply(op, 1, left), Err(Policy(Conflict))));
+    let replay = second.apply(op, 1, right).unwrap();
+    assert_eq!(replay.group, b.group);
+    assert_eq!(replay.id, one.id);
+}
