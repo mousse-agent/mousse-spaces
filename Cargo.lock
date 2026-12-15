@@ -1151,6 +1151,7 @@ dependencies = [
 name = "spaces-core"
 version = "0.1.0"
 dependencies = [
+ "data-encoding",
  "mousse-net-core",
  "sha2",
  "thiserror",
