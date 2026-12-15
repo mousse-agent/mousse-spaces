@@ -356,3 +356,73 @@ fn host_storage_budget_replaces_the_standalone_message_count_guard() {
     assert!(matches!(owner.send(&extra, 3), Err(Policy(Limit))));
     assert_eq!(owner.send(&next, 4).unwrap().seq, 4097);
 }
+
+#[test]
+fn existing_v3_backfills_message_sizes_on_refresh_or_admitted_growth() {
+    let root = tempfile::tempdir().unwrap();
+    let mut store = Service::open(root.path()).unwrap();
+    let owner = key(1);
+    let policy = limits(1, 3, 100_000);
+    let g = store
+        .create_with_limits(owner.public_key(), [1; 16], "Atlas", "Mina", policy)
+        .unwrap();
+    let first = message(g.group, g.general, g.owner, 1, 1, "one");
+    store
+        .session(g.group, &owner)
+        .unwrap()
+        .send(&first, 1)
+        .unwrap();
+    let used = store.usage(g.group).unwrap();
+    drop(store);
+
+    let path = root
+        .path()
+        .join("spaces")
+        .join(hex::encode(g.group))
+        .join("space.sqlite");
+    let db = || rusqlite::Connection::open(&path).unwrap();
+    let schema = || {
+        db().query_row(
+            "SELECT (SELECT schema_version FROM pragma_schema_version),
+         EXISTS(SELECT 1 FROM pragma_index_list('messages') WHERE name='message_sizes')",
+            [],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, bool>(1)?)),
+        )
+        .unwrap()
+    };
+    // The first v3 writer installed the policy without the expression index.
+    let earlier = || db().execute_batch("DROP INDEX message_sizes").unwrap();
+    earlier();
+    let store = Service::open(root.path()).unwrap();
+    assert_eq!(store.limits(g.group).unwrap(), Some(policy));
+    let session = store.session(g.group, &owner).unwrap();
+    assert_eq!(session.send(&first, 2).unwrap().seq, 1);
+    assert!(matches!(
+        store.set_limits(g.group, limits(1, 2, 100_000)),
+        Err(Policy(Conflict))
+    ));
+    assert!(!schema().1);
+    store.set_limits(g.group, policy).unwrap();
+    let indexed = schema();
+    assert!(indexed.1);
+    store.set_limits(g.group, policy).unwrap();
+    assert_eq!(schema(), indexed);
+    assert_eq!(store.usage(g.group).unwrap(), used);
+
+    earlier();
+    let frozen = limits(2, 3, used.logical_bytes);
+    store.set_limits(g.group, frozen).unwrap();
+    assert!(schema().1);
+    earlier();
+    let next = message(g.group, g.general, g.owner, 1, 2, "two");
+    assert!(matches!(session.send(&next, 3), Err(Policy(Limit))));
+    assert!(!schema().1);
+    store.set_limits(g.group, limits(3, 3, 100_000)).unwrap();
+    earlier();
+    assert_eq!(session.send(&next, 4).unwrap().seq, 2);
+    assert!(schema().1);
+    assert_eq!(
+        store.usage(g.group).unwrap().logical_bytes,
+        used.logical_bytes + 169 + next.len() as u64
+    );
+}
