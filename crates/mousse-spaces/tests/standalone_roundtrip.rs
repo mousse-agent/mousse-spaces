@@ -12,6 +12,9 @@ use spaces_store::{Service, SoftwareKey};
 use std::{path::Path, time::Duration};
 use tokio::{sync::oneshot, task::JoinHandle, time::timeout};
 
+#[path = "standalone_roundtrip/channel_selections.rs"]
+mod channel_selections;
+
 fn key(n: u8) -> SoftwareKey {
     SoftwareKey::from_secret_bytes(&[n; 32]).unwrap()
 }
