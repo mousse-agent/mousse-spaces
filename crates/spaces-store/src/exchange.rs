@@ -29,7 +29,7 @@ pub(super) fn moderator(actor: Principal) -> Result<()> {
     }
 }
 
-pub(super) fn supports_enrollment(db: &Connection) -> Result<bool> {
+fn supports_enrollment(db: &Connection) -> Result<bool> {
     Ok(db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? == 2)
 }
 
@@ -58,6 +58,23 @@ pub(super) fn members_can_invite(db: &Connection) -> Result<bool> {
     Ok(db.query_row("SELECT members_can_invite=1 FROM space", [], |r| r.get(0))?)
 }
 
+// Older writers already prune closed invitations after changing a role.
+// Persist the transition rule with the Group so those writers enforce it too.
+pub(super) fn ensure_retirement(db: &Connection) -> Result<()> {
+    if supports_enrollment(db)? && has_permissions(db)? {
+        db.execute_batch(
+            "CREATE TRIGGER IF NOT EXISTS retire_demoted_invites
+             AFTER UPDATE OF role ON members
+             WHEN OLD.role='admin' AND NEW.role='member'
+             BEGIN
+                 UPDATE invites SET closed=1
+                 WHERE issuer IN (SELECT id FROM devices WHERE member_id=OLD.id);
+             END;",
+        )?;
+    }
+    Ok(())
+}
+
 pub(super) fn set_permissions(db: &Connection, channels: bool, invites: bool) -> Result<()> {
     if !supports_enrollment(db)? {
         return Err(Denied.into());
@@ -66,6 +83,7 @@ pub(super) fn set_permissions(db: &Connection, channels: bool, invites: bool) ->
     if !has_permissions(db)? {
         db.execute_batch(include_str!("permissions.sql"))?;
     }
+    ensure_retirement(db)?;
     db.execute(
         "UPDATE space SET members_can_add_channels=?,members_can_invite=?",
         params![channels, invites],

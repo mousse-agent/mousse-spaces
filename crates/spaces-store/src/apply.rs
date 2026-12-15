@@ -1,5 +1,5 @@
 use crate::{
-    exchange::{can_invite, moderator, prune, record_approval, supports_enrollment},
+    exchange::{can_invite, ensure_retirement, moderator, prune, record_approval},
     random_id,
     view::{read_revision, revision},
     Connection, Id, Principal, Result, Session,
@@ -206,6 +206,7 @@ impl Session<'_> {
                         return Err(Denied.into());
                     }
                     capacity(db, "SELECT count(*) FROM invites", 1024)?;
+                    ensure_retirement(db)?;
                     let invite = random_id()?;
                     // The moderator form also works on unextended v2 files.
                     let insert = if moderator {
@@ -272,20 +273,12 @@ impl Session<'_> {
                     target
                 }
                 SetAdmin { member, admin } => {
+                    ensure_retirement(db)?;
                     if admin {
                         // Older v2 files may still contain a former admin's invites.
                         prune(db, 0)?;
                     } else {
                         preserve_managers(db, member, true)?;
-                        if supports_enrollment(db)? {
-                            // Also retire invitations made before promotion.
-                            db.execute(
-                                "UPDATE invites SET closed=1 WHERE issuer IN
-                                 (SELECT d.id FROM devices d JOIN members m ON m.id=d.member_id
-                                  WHERE m.id=? AND m.role='admin')",
-                                [member],
-                            )?;
-                        }
                     }
                     changed(db.execute(
                         "UPDATE members SET role=? WHERE id=? AND active AND role!='owner'",

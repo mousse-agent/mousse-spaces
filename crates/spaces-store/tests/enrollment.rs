@@ -8,6 +8,9 @@ use spaces_core::{
 use spaces_store::{Error::Policy, Service, SoftwareKey};
 use std::path::Path;
 
+#[path = "enrollment/retirement.rs"]
+mod retirement;
+
 fn key(byte: u8) -> SoftwareKey {
     SoftwareKey::from_secret_bytes(&[byte; 32]).unwrap()
 }
@@ -78,7 +81,8 @@ fn legacy_v2_extends_only_on_a_committed_settings_edit() {
     drop(service);
     let db = offline(root.path(), group);
     db.execute_batch(
-        "DROP VIEW live_invites;
+        "DROP TRIGGER retire_demoted_invites;
+         DROP VIEW live_invites;
          ALTER TABLE invites DROP COLUMN member_issued;
          ALTER TABLE space DROP COLUMN members_can_invite;
          CREATE VIEW live_invites AS
@@ -106,6 +110,7 @@ fn legacy_v2_extends_only_on_a_committed_settings_edit() {
         )
         .unwrap();
     assert_eq!(columns, 0);
+    assert!(!retirement::installed(&offline(root.path(), group)));
 
     let service = Service::open(root.path()).unwrap();
     let owner = service.session(group, &key(1)).unwrap();
@@ -114,6 +119,7 @@ fn legacy_v2_extends_only_on_a_committed_settings_edit() {
         .apply([5; 16], 4, Command::AllowChannelCreation(false))
         .unwrap();
     drop(service);
+    assert!(retirement::installed(&offline(root.path(), group)));
     let service = Service::open(root.path()).unwrap();
     let owner = service.session(group, &key(1)).unwrap();
     let roster = owner.view().unwrap().people.unwrap();
@@ -726,7 +732,8 @@ fn version_one_rejects_open_and_join_before_querying_enrollment_tables() {
     drop(service);
     let db = offline(root.path(), group);
     db.execute_batch(
-        "DROP VIEW live_invites;
+        "DROP TRIGGER retire_demoted_invites;
+         DROP VIEW live_invites;
          DROP TABLE pending;
          DROP TABLE invites;
          DROP TABLE messages;
