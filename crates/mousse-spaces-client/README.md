@@ -1,4 +1,59 @@
-# Profile stdio client
+# Profile client
+
+## Native Rust host
+
+Depend on the `mousse-spaces-client` package as a Rust library. The native
+host provisions the profile directly. The desktop executable below uses the
+same operations, persistence and result objects. See the
+[two-profile loopback example](tests/native.rs) or run
+`cargo test --locked -p mousse-spaces-client --test native`.
+
+```rust
+use mousse_spaces_client::{Endpoint, Enrollment, Id, Operation, Profile, Result, SpaceSigner};
+use std::path::Path;
+
+async fn start(
+    root: &Path, profile_id: Id, endpoint: Endpoint, group: Id,
+    signer: Box<dyn SpaceSigner>,
+) -> Result<(Profile, serde_json::Value)> {
+    let mut profile = Profile::open(root, profile_id, endpoint, vec![Enrollment { group, signer }])?;
+    let page = profile.request(Operation::List, "{}").await?;
+    Ok((profile, page))
+}
+```
+
+* Supply a stable 16-byte profile ID, 1–16 distinct enrolled Group IDs
+  and one trusted `Endpoint { address, ca, spki, server }`. Use a loopback
+  `SocketAddr` with a nonzero port, DER CA bytes (1–65536), a 32-byte TLS
+  leaf SPKI SHA-256 pin and the server signing `PublicKey`. Each request
+  checks trust and current authorization when connecting. Pairing and
+  non-loopback connections are outside this interface.
+* Implement `SpaceSigner: Send + Sync` with `public_key(&self) -> PublicKey`
+  and `sign(&self, record: &SpaceRecord) -> std::result::Result<RawSignature, SignerError>`.
+  All types are re-exported. Bind the native handle to its enrolled Group
+  and public key (`PublicKey::from_sec1` on the uncompressed point). Check
+  `record.group()` and `record.purpose()` (`Purpose::Open` or `Purpose::Message`).
+  Use ECDSA P-256 with SHA-256 on `record.as_bytes()`, hashing once.
+  Convert a platform DER result with `RawSignature::from_der`. The library
+  verifies signatures locally. Keep signing, provisioning and key handles
+  inside native code. Never log records or expose a signing bridge to scripts.
+* Give each profile its own existing absolute directory on encrypted private
+  storage with trusted parents, no links and mode 0700 on Unix or an equivalent
+  private ACL. The library opens `client.sqlite` exclusively under that root.
+  It stores readable signed messages and positions, with no application-level
+  encryption. No cwd changes, key files or desktop configuration are needed.
+  Drop the profile before replacing its bindings or reopening its root.
+* Run one ordered worker per profile on a host Tokio runtime with I/O and
+  time enabled. `request(&mut self, op: Operation, input: &str)` accepts
+  the raw JSON input object for `List`, `Info`, `ChannelInfo`, `Open` or
+  `Send` in the table below. It returns the result as `serde_json::Value`
+  or a `Failure` with `code()`. Omit framing and hello. Both input and
+  serialized result must be under 262144 bytes. The 30-second timeout is
+  cooperative. Bound synchronous signer calls and keep them and SQLite off
+  the UI thread. The host owns cancellation and shutdown. After interruption,
+  retry the identical send with its original token as described below.
+
+## Desktop executable
 
 Build with `cargo build --locked -p mousse-spaces-client`. Run the
 [process integration test](tests/stdio.rs) with
