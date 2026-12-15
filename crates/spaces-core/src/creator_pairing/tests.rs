@@ -63,6 +63,7 @@ fn issue(signing: &SoftwareKey) -> (Server<'_>, DirectCode) {
 }
 
 mod rejection;
+mod vector;
 
 fn start<'a>(
     server: &mut Server<'_>,
