@@ -1,4 +1,6 @@
 mod outbox;
+#[cfg(test)]
+mod tests;
 
 use crate::{
     object,
@@ -109,17 +111,31 @@ fn directory(db: &Connection, handle: &str, d: GroupDirectory, detail: bool) -> 
     Ok(output)
 }
 
+async fn listed_directory(
+    opened: spaces_client::Result<Client<'_, Binding>>,
+) -> Result<Option<GroupDirectory>> {
+    // Authorization can change between login and any page of the directory.
+    // Omit only this enrollment. A transport or trust error still fails the list.
+    let view = match opened {
+        Ok(mut client) => client.group_directory().await,
+        Err(error) => Err(error),
+    };
+    match view {
+        Err(spaces_client::Error::Denied) => Ok(None),
+        other => other.map(Some).map_err(Into::into),
+    }
+}
+
 async fn list(profile: &mut Profile, req: List) -> Result<Value> {
     let mut iter = profile.groups.iter().peekable();
     if let Some(cursor) = req.cursor {
         iter.find(|g| g.handle == cursor).ok_or(INVALID)?;
     }
     while let Some(entry) = iter.next() {
-        let mut client = match profile.endpoint.open_with_signer(entry, entry.group).await {
-            Err(spaces_client::Error::Denied) => continue,
-            other => other?,
+        let opened = profile.endpoint.open_with_signer(entry, entry.group).await;
+        let Some(d) = listed_directory(opened).await? else {
+            continue;
         };
-        let d = client.group_directory().await?;
         let mut result = json!({"groups":[directory(&profile.db,&entry.handle,d,false)?]});
         if iter.peek().is_some() {
             result["next"] = json!(entry.handle);

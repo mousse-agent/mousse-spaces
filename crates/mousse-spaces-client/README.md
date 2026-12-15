@@ -136,7 +136,7 @@ Terminate the process to cancel an in-flight call and treat writes as uncertain.
 
 | Operation | Input fields | Behavior |
 | --- | --- | --- |
-| `groups.list` | optional `cursor` | Returns `groups` with up to one authorized summary and optional `next`. Follow the cursor until absent. |
+| `groups.list` | optional `cursor` | Returns `groups` with up to one authorized summary and optional `next`. Follow the cursor until absent. A denied Group is omitted even if access changes during the read. Other errors fail the list. |
 | `groups.info` | `groupId` | Current summary with retention, members and bots at one revision. |
 | `groups.channels.info` | `groupId, channelId` | Current selection and caller-specific controls. |
 | `groups.open` | `groupId, channelId`, optional `after` | Returns the newest contiguous window that fits the encoded reply (up to 12 verified messages), ascending, with the head. If the entire range after an explicit cursor cannot fit, the read position stays unchanged and the call returns `limit`. |
