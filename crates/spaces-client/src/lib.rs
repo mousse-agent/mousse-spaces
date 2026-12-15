@@ -2,6 +2,7 @@
 //! Each connection is bound to one Group and one fresh authentication proof.
 mod transport;
 use mousse_net_core::identity::SoftwareKey;
+pub use spaces_core::locator;
 pub use spaces_core::wire::PendingState;
 use spaces_core::{
     wire::{
@@ -68,6 +69,16 @@ pub fn now() -> Result<u64> {
         .duration_since(UNIX_EPOCH)
         .map_err(|_| Error::Invalid)?;
     u64::try_from(ts.as_millis()).map_err(|_| Error::Invalid)
+}
+
+/// Review an untrusted app URI or paste locally, without DNS, keys or a session.
+/// Use the returned action and destination for explicit confirmation.
+pub fn preview_locator(
+    input: &str,
+    context: locator::Context,
+) -> locator::Result<locator::Preview> {
+    let time = now().map_err(|_| locator::Error::Invalid)?;
+    locator::Locator::parse(input, time, context)?.preview(time, context)
 }
 
 #[derive(Clone)]

@@ -1135,6 +1135,7 @@ dependencies = [
 name = "spaces-client"
 version = "0.1.0"
 dependencies = [
+ "data-encoding",
  "futures-util",
  "getrandom 0.4.4",
  "mousse-net-core",
