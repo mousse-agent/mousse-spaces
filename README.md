@@ -154,6 +154,12 @@ even after expiry. Both paths check current authority. Reading an old receipt
 never lowers the client's revision. A missing or inaccessible receipt returns
 `access_denied`. Reconcile current state before deciding on any new operation.
 
+For both status and retry, reusing a channel operation ID with different
+arguments returns `id_conflict` only while the original channel is accessible
+and the submitted action is authorized. Losing access returns `access_denied`
+even if the new target is editable. The ID stays reserved. This check uses
+the result ID already stored in v1 and v2 receipts and needs no migration.
+
 Before Group access is established, storage failures return `access_denied`,
 including during a fresh `open`. An established session can receive `busy`
 or `storage_unavailable` without filesystem paths or database diagnostics.
@@ -330,7 +336,8 @@ owner "$group" apply "$revoke_op" "$rev" revoke "$device"
   `apply` prints the affected ID and committed revision. IDs are 16 random
   bytes in lowercase hex. Generate a fresh operation ID with `op` per mutation.
   Save it before submitting. On an uncertain result, repeat the same operation,
-  key, revision and arguments. Changed intent returns `id_conflict`.
+  key, revision and arguments. Changed intent returns `id_conflict` subject
+  to the receipt access checks above.
 - `show` and `info` return the current revision. After `stale_revision`, reload
   and review the selection before submitting a fresh operation. Channel edits
   replace the complete name, member list and bot list atomically. Include
