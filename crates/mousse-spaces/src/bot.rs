@@ -21,7 +21,13 @@ pub(crate) fn opened(session: &BotSession<'_>) -> Result<Vec<u8>> {
 /// Answer one request on a bot socket. Kept out of line so the dispatch
 /// frame stays small in debug builds.
 #[inline(never)]
-pub(crate) fn respond(session: BotSession<'_>, kind: &str, r: &Frame, now: u64) -> Result<Vec<u8>> {
+pub(crate) fn respond(
+    session: BotSession<'_>,
+    kind: &str,
+    r: &Frame,
+    now: u64,
+    floor_ok: bool,
+) -> Result<Vec<u8>> {
     Ok(match kind {
         "channel.list" => {
             let (list, after, limit) = List::parse(kind, &r.body)?;
@@ -39,8 +45,16 @@ pub(crate) fn respond(session: BotSession<'_>, kind: &str, r: &Frame, now: u64) 
             let limit = count(&mut f, 3)?;
             f.finish()?;
             let page = session.history(channel, before, limit)?;
+            // As for people: a client that cannot read a retention gap gets
+            // a clear error, and one that can gets the floor.
+            if page.floor > 0 && !floor_ok {
+                return Err(crate::dispatch::UpdateRequired.into());
+            }
             let mut result = vec![(3, Uint(page.head)), (4, Uint(1))];
-            if let Some(row) = page.rows.last().filter(|r| r.seq > 1) {
+            if page.floor > 0 {
+                result.push((5, Uint(page.floor)));
+            }
+            if let Some(row) = page.rows.last().filter(|r| r.seq > page.floor + 1) {
                 result.push((2, Uint(row.seq)))
             }
             let rows = page.rows.into_iter().map(history_row).collect();

@@ -258,11 +258,14 @@ pub(crate) enum State {
     New,
     /// A creator code exchange bound to this socket's local channel handle.
     Pairing(Id),
-    Challenged(Challenge),
+    /// The flag records whether the client declared retention-floor support.
+    Challenged(Challenge, bool),
     Active {
         proof: Proof,
         grant: Option<Box<Live>>,
         channel_cursor: Option<(Id, u64)>,
+        /// The client accepts history pages that start after a retention floor.
+        floor: bool,
     },
     /// A device revoked by its own leave or Group deletion: status only.
     /// A hosted one keeps the pass it was admitted under.
@@ -300,6 +303,16 @@ impl State {
         }
     }
 }
+
+/// The client must update to read this Group.
+#[derive(Debug)]
+pub(crate) struct UpdateRequired;
+impl std::fmt::Display for UpdateRequired {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("update_required")
+    }
+}
+impl std::error::Error for UpdateRequired {}
 
 fn single(body: &[u8]) -> Result<Vec<u8>> {
     let mut f = Fields::decode(body)?;
@@ -374,6 +387,8 @@ impl Engine {
                 // Every creator code failure looks the same to the peer.
                 let (code, retry) = if request.kind.starts_with("pair.") {
                     ("pairing_failed", 0)
+                } else if err.is::<UpdateRequired>() {
+                    ("update_required", 0)
                 } else {
                     failure(err.downcast_ref::<spaces_store::Error>(), established, find)
                 };
@@ -431,6 +446,14 @@ impl Engine {
                 let mut f = Fields::decode(&r.body)?;
                 let client = f.fixed(1)?;
                 ensure(f.array(2)? == [Uint(1)])?;
+                // Optional feature names; unknown ones are ignored.
+                let floor = match f.optional(3) {
+                    None => false,
+                    Some(Array(names)) if names.len() <= 16 => names
+                        .iter()
+                        .any(|n| matches!(n, Text(t) if t == wire::FEATURE_RETENTION_FLOOR)),
+                    _ => return Err(wire::Invalid.into()),
+                };
                 f.finish()?;
                 let mut nonce = [0; 32];
                 getrandom::fill(&mut nonce).map_err(|_| wire::Invalid)?;
@@ -440,14 +463,14 @@ impl Engine {
                     expires: now + 60_000,
                 };
                 let body = pack(vec![(1, Bytes(c.signed(&self.signing)))]);
-                *state = State::Challenged(c);
+                *state = State::Challenged(c, floor);
                 Ok(("challenge", body))
             }
             (
                 "auth" | "pending.status" | "pending.cancel" | "pending.find",
-                State::Challenged(_),
+                State::Challenged(..),
             ) => {
-                let State::Challenged(c) = std::mem::replace(state, State::Closed) else {
+                let State::Challenged(c, floor) = std::mem::replace(state, State::Closed) else {
                     unreachable!()
                 };
                 let proof = Proof::verify(r, c, now)?;
@@ -464,6 +487,7 @@ impl Engine {
                                 proof,
                                 grant: Some(grant),
                                 channel_cursor: None,
+                                floor,
                             },
                             Admitted::Once(endpoint, seq) => State::Finished(endpoint, seq),
                             Admitted::Departed(live) => State::Departed(proof, Some(live)),
@@ -553,6 +577,7 @@ impl Engine {
                     proof,
                     grant: None,
                     channel_cursor: None,
+                    floor,
                 };
                 Ok(("ok", body))
             }
@@ -589,6 +614,7 @@ impl Engine {
                     proof,
                     grant,
                     channel_cursor,
+                    floor,
                 },
             ) if proof.group() == r.group => {
                 let session = match (&mut self.backend, grant.as_deref().copied()) {
@@ -611,7 +637,8 @@ impl Engine {
                         // historyDays) ends the session; the pass must be renewed.
                         ensure(a.limits == grant.limits && a.history_days == history_days)?;
                         if purpose == "bot" {
-                            let body = crate::bot::respond(m.store.bot(grant)?, kind, r, now)?;
+                            let body =
+                                crate::bot::respond(m.store.bot(grant)?, kind, r, now, *floor)?;
                             return Ok(("ok", body));
                         }
                         m.store.authorized(grant)?
@@ -619,7 +646,7 @@ impl Engine {
                     (Backend::Standalone { store, .. }, None)
                         if matches!(proof.login(), Login::Bot) =>
                     {
-                        let body = crate::bot::respond(store.bot(proof)?, kind, r, now)?;
+                        let body = crate::bot::respond(store.bot(proof)?, kind, r, now, *floor)?;
                         return Ok(("ok", body));
                     }
                     (Backend::Standalone { store, creator, .. }, None) => {
@@ -680,7 +707,7 @@ impl Engine {
                         pack(vec![
                             (1, Text(people.name)),
                             (2, Uint(view.revision)),
-                            (3, Uint(0)), // No automatic retention cutoff.
+                            (3, Uint(session.retention_days()?)),
                             (4, Uint(u64::from(people.members_can_add_channels))),
                             (5, Uint(u64::from(people.members_can_invite))),
                         ])
@@ -809,8 +836,16 @@ impl Engine {
                         let limit = count(&mut f, 3)?;
                         f.finish()?;
                         let page = session.history(channel, before, limit)?;
+                        // A client that cannot read a page with a retention gap
+                        // gets a clear error, never a page it rejects.
+                        if page.floor > 0 && !*floor {
+                            return Err(UpdateRequired.into());
+                        }
                         let mut result = vec![(3, Uint(page.head)), (4, Uint(1))];
-                        if let Some(row) = page.rows.last().filter(|r| r.seq > 1) {
+                        if page.floor > 0 {
+                            result.push((5, Uint(page.floor)));
+                        }
+                        if let Some(row) = page.rows.last().filter(|r| r.seq > page.floor + 1) {
                             result.push((2, Uint(row.seq)))
                         }
                         let rows = page.rows.into_iter().map(crate::bot::history_row).collect();

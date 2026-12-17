@@ -34,6 +34,7 @@ fn channel_info_binds_target_caller_and_exact_selection() {
             name: "Design".into(),
             is_general: false,
             head: 7,
+            floor: 0,
         },
         member_ids: vec![[2; 16], [3; 16]],
         bot_ids: vec![],

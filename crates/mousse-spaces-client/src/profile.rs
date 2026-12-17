@@ -319,6 +319,7 @@ impl Profile {
             server: SoftwareKey::from_secret_bytes(&[1; 32])
                 .map_err(|_| STORAGE)?
                 .public_key(),
+            declare_features: true,
         };
         Self::open_with(root, profile_id, placeholder, Vec::new(), false)
     }

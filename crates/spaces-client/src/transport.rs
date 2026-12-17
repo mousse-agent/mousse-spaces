@@ -158,12 +158,8 @@ impl Transport {
         })
     }
 
-    pub(super) async fn authenticate_with(
-        endpoint: &Endpoint,
-        group: Option<Id>,
-        login: Login,
-        proof: impl FnOnce(&Login, &Challenge, Id) -> Result<Vec<u8>>,
-    ) -> Result<(Self, Fields)> {
+    /// Connect and send `hello`, declaring optional features when asked.
+    async fn hello(endpoint: &Endpoint, client: [u8; 32], declare: bool) -> Result<(Self, Fields)> {
         let socket = timeout(TIMEOUT, connect(endpoint))
             .await
             .map_err(|_| Error::Transport)??;
@@ -171,9 +167,40 @@ impl Transport {
             socket,
             group: None,
         };
+        let mut hello = vec![(1, bytes(&client)), (2, Array(vec![Uint(1)]))];
+        if declare {
+            hello.push((
+                3,
+                Array(vec![Text(
+                    spaces_core::wire::FEATURE_RETENTION_FLOOR.into(),
+                )]),
+            ));
+        }
+        let response = t.exchange("hello", pack(hello), "challenge").await?;
+        Ok((t, response))
+    }
+
+    pub(super) async fn authenticate_with(
+        endpoint: &Endpoint,
+        group: Option<Id>,
+        login: Login,
+        proof: impl FnOnce(&Login, &Challenge, Id) -> Result<Vec<u8>>,
+    ) -> Result<(Self, Fields)> {
         let client = random()?;
-        let hello = pack(vec![(1, bytes(&client)), (2, Array(vec![Uint(1)]))]);
-        let mut response = t.exchange("hello", hello, "challenge").await?;
+        let server = legacy::Server::of(endpoint);
+        let declare = endpoint.declare_features && !legacy::is_legacy(&server);
+        // Boxed: the TLS connect future is large and debug builds on Windows
+        // have small thread stacks.
+        let mut fell_back = false;
+        let (mut t, mut response) = match Box::pin(Self::hello(endpoint, client, declare)).await {
+            // A server from before feature negotiation refuses hello field 3
+            // with access_denied. Retry once without it.
+            Err(Error::Denied) if declare => {
+                fell_back = true;
+                Box::pin(Self::hello(endpoint, client, false)).await?
+            }
+            other => other?,
+        };
         let challenge = Challenge::verify(&response.bytes(1)?, endpoint.server, client, now()?)
             .map_err(|_| Error::Trust)?;
         t.group = group;
@@ -186,6 +213,11 @@ impl Transport {
             "ok"
         };
         let response = t.read(request, expected).await?;
+        // Only a fallback whose signed challenge and login both verified
+        // marks the server as older, and only for a while.
+        if fell_back {
+            legacy::remember(server);
+        }
         Ok((t, response))
     }
 
@@ -236,6 +268,7 @@ impl Transport {
                 "stale_revision" => Error::Stale,
                 "limit" => Error::Limit,
                 "pairing_failed" => Error::Pairing,
+                "update_required" => Error::UpdateRequired,
                 _ => Error::Invalid,
             }),
             kind if kind == expected => Ok(fields),
@@ -252,6 +285,9 @@ impl Transport {
                 Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
                 Some(Ok(Message::Close(Some(close)))) => {
                     return Err(match close.code {
+                        CloseCode::Policy if close.reason == "update_required" => {
+                            Error::UpdateRequired
+                        }
                         CloseCode::Policy => Error::Denied,
                         _ => Error::Transport,
                     })
@@ -271,5 +307,57 @@ impl Transport {
         self.write(kind, id, body).await?;
         self.read_bounded(id, expected, Frame::reply_limit(kind))
             .await
+    }
+}
+
+/// Servers, by address and signing key, that refused hello feature
+/// declarations and then verified without them. Sessions skip the
+/// declaration for them until the probe interval passes, so a server
+/// upgraded in place regains features.
+pub(crate) mod legacy {
+    use crate::{Address, Endpoint};
+    use spaces_core::PublicKey;
+    use std::{
+        sync::{
+            atomic::{AtomicU64, Ordering::Relaxed},
+            Mutex,
+        },
+        time::{Duration, Instant},
+    };
+
+    #[derive(PartialEq)]
+    pub(crate) struct Server(Address, PublicKey);
+    impl Server {
+        pub(crate) fn of(endpoint: &Endpoint) -> Self {
+            Self(endpoint.address.clone(), endpoint.server)
+        }
+    }
+
+    static SERVERS: Mutex<Vec<(Server, Instant)>> = Mutex::new(Vec::new());
+    static INTERVAL_MS: AtomicU64 = AtomicU64::new(10 * 60 * 1000);
+
+    pub(crate) fn set_interval(interval: Duration) {
+        INTERVAL_MS.store(
+            u64::try_from(interval.as_millis()).unwrap_or(u64::MAX),
+            Relaxed,
+        );
+    }
+
+    fn fresh(at: Instant) -> bool {
+        at.elapsed() < Duration::from_millis(INTERVAL_MS.load(Relaxed))
+    }
+
+    pub(crate) fn is_legacy(server: &Server) -> bool {
+        let mut servers = SERVERS.lock().unwrap_or_else(|e| e.into_inner());
+        servers.retain(|(_, at)| fresh(*at));
+        servers.iter().any(|(s, _)| s == server)
+    }
+
+    pub(crate) fn remember(server: Server) {
+        let mut servers = SERVERS.lock().unwrap_or_else(|e| e.into_inner());
+        servers.retain(|(s, at)| fresh(*at) && *s != server);
+        if servers.len() < 256 {
+            servers.push((server, Instant::now()));
+        }
     }
 }

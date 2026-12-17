@@ -18,6 +18,8 @@ pub use managed::{
     Initialization, ManagedGrant, ManagedRoster, ManagedStore, StageReceipt, StageRequest,
 };
 mod recovery;
+mod retention;
+pub use retention::MAX_DAYS as MAX_RETENTION_DAYS;
 mod view;
 
 pub use apply::{PendingBot, Receipt};

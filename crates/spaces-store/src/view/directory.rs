@@ -1,6 +1,4 @@
-use super::{
-    read_revision, revision, rows, selection, Channel, Connection, Id, Principal, Result, Session,
-};
+use super::{revision, rows, selection, Channel, Connection, Id, Principal, Result, Session};
 use crate::exchange::supports_enrollment;
 use rusqlite::{params, TransactionBehavior::Deferred};
 use spaces_core::{
@@ -9,15 +7,13 @@ use spaces_core::{
 };
 
 fn summary(db: &Connection, channel: Channel) -> Result<ChannelSummary> {
-    let head = db.query_row(
-        "SELECT coalesce(max(seq),0) FROM messages WHERE channel=?",
-        [channel.id],
-        |r| read_revision(r, 0),
-    )?;
+    let head = u64::try_from(crate::retention::head(db, channel.id)?)
+        .map_err(|_| crate::Error::Invalid)?;
     Ok(ChannelSummary {
         id: channel.id,
         name: channel.name,
         is_general: channel.general,
+        floor: crate::retention::floor(db, channel.id, crate::retention::now())?,
         head,
     })
 }

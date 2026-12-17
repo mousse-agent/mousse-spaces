@@ -363,6 +363,27 @@ the server clock accurate. Command
 receipts are retained separately for retries, even after retirement. Replaying
 an issuance returns the original ID without reopening the invite.
 
+### Message retention
+
+An owner or admin sets retention with `policy.set` (days at key 1; 0 keeps
+messages; at most 36500). `group.info` reports it. Retention removes only a
+contiguous prefix of each channel by sequence, so a later message never
+expires before an earlier one even if the clock stepped back. Expired
+messages are purged on the change and on each send. A purged message keeps a
+tombstone of its ID and digest, so a retried draft returns its original
+receipt, and its sequence number is never reused. `history` field 5 and a
+channel summary's field 5 carry the floor: the last purged or hidden
+sequence. A client declares support in `hello` field 3 with the feature name
+`retention-floor`; one that does not gets `update_required` for a page that
+starts after a floor. A live subscription whose cursor is before the floor
+first gets a `floor` event `{1:"floor", 2:channelId, 3:seq}`; one that did
+not declare the feature is closed with reason `update_required`. A server
+from before this feature refuses `hello` field 3 with `access_denied`; the
+client then retries once without it. Only when that retry's signed challenge
+and login verify does it skip field 3 for that address and server key, and
+only for ten minutes (`set_feature_probe_interval`), so a server upgraded in
+place regains the feature.
+
 ### Invitation retirement across versions
 
 A database trigger closes every invitation issued by a person whose role

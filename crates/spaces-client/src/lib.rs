@@ -60,6 +60,8 @@ pub enum Error {
     Pairing,
     #[error("outbox_unavailable")]
     Outbox,
+    #[error("update_required")]
+    UpdateRequired,
 }
 impl From<wire::Invalid> for Error {
     fn from(_: wire::Invalid) -> Self {
@@ -77,6 +79,13 @@ pub fn random<const N: usize>() -> Result<[u8; N]> {
     getrandom::fill(&mut b).map_err(|_| Error::Invalid)?;
     Ok(b)
 }
+/// How long a server that refused hello feature declarations is treated as
+/// an older server before the client declares features again (default ten
+/// minutes). Applies to the whole process.
+pub fn set_feature_probe_interval(interval: std::time::Duration) {
+    transport::legacy::set_interval(interval);
+}
+
 pub fn now() -> Result<u64> {
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -153,6 +162,9 @@ pub struct Endpoint {
     pub address: Address,
     pub trust: Trust,
     pub server: PublicKey,
+    /// Declare optional protocol features in `hello`. Only compatibility
+    /// tests turn this off to act as an older client.
+    pub declare_features: bool,
 }
 impl Endpoint {
     /// A pinned endpoint: provisioned CA, SPKI pin and server signing key.
@@ -166,6 +178,7 @@ impl Endpoint {
             address: address.into(),
             trust: Trust::Pinned { ca, spki },
             server,
+            declare_features: true,
         }
     }
 }
@@ -777,6 +790,8 @@ pub struct Row {
 pub struct History {
     pub rows: Vec<Row>,
     pub head: u64,
+    /// Sequences up to this one were purged by retention.
+    pub floor: u64,
 }
 pub struct InFlight<'s> {
     transport: &'s mut Transport,
@@ -1182,12 +1197,18 @@ fn verified(signed: &[u8], meta: Option<Vec<u8>>) -> Result<(Message, Option<Met
 
 fn decode_history(mut f: Fields, group: Id, channel: Id, before: Option<u64>) -> Result<History> {
     let head = count(&mut f, 3)?;
+    // Sequences up to the floor were purged by retention.
+    let floor = match f.optional(5) {
+        None => 0,
+        Some(Uint(n)) if n <= head => n,
+        _ => return Err(Error::Invalid),
+    };
     let data = f.array(1)?;
     if data.len() > 12 || count(&mut f, 4)? != 1 {
         return Err(Error::Invalid);
     }
     let mut expected = head.min(before.unwrap_or(wire::MAX).saturating_sub(1));
-    if data.len() as u64 != expected.min(12) {
+    if data.len() as u64 != expected.saturating_sub(floor).min(12) {
         return Err(Error::Invalid);
     }
     let mut rows = Vec::new();
@@ -1212,5 +1233,5 @@ fn decode_history(mut f: Fields, group: Id, channel: Id, before: Option<u64>) ->
         });
         expected -= 1;
     }
-    Ok(History { rows, head })
+    Ok(History { rows, head, floor })
 }

@@ -103,3 +103,57 @@ async fn a_denial_after_login_only_omits_that_group() {
     stop.send(()).unwrap();
     server.await.unwrap().unwrap();
 }
+
+#[tokio::test]
+async fn unread_and_open_start_after_the_retention_floor() {
+    use spaces_core::wire::Message;
+    let root = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    common::protect(dir.path(), 0o700);
+    let mut store = Service::open(root.path()).unwrap();
+    let owner = key(3);
+    let a = store.create(&owner, [1; 16], "First", "Alice").unwrap();
+    let local = store.session(a.group, &owner).unwrap();
+    let now = spaces_client::now().unwrap();
+    let old = now - 3 * 86_400_000;
+    for id in [10, 11] {
+        let m = Message {
+            group: a.group,
+            channel: a.general,
+            id: [id; 16],
+            member: a.owner,
+            author: owner.public_key(),
+            created: old,
+            text: "Hello".into(),
+        };
+        local.send(&m.signed(&owner).unwrap(), old).unwrap();
+    }
+    local
+        .apply([2; 16], 1, Command::SetRetention { days: 1, now })
+        .unwrap();
+    let (endpoint, stop, server) = serve(store).await;
+    let mut profile = Profile::open(
+        dir.path(),
+        [9; 16],
+        endpoint.clone(),
+        vec![Enrollment {
+            group: a.group,
+            signer: Box::new(key(3)),
+        }],
+    )
+    .unwrap();
+    let handle = profile.groups[0].handle.clone();
+    let input = json!({"groupId":handle}).to_string();
+    let info = profile.request(Operation::Info, &input).await.unwrap();
+    assert_eq!(info["channels"][0]["unread"], 0);
+    let open = json!({"groupId":handle,"channelId":hex::encode(a.general),"after":"0"});
+    let page = profile
+        .request(Operation::Open, &open.to_string())
+        .await
+        .unwrap();
+    assert_eq!(page["head"], "2");
+    assert_eq!(page["messages"], json!([]));
+    stop.send(()).unwrap();
+    server.await.unwrap().unwrap();
+}

@@ -19,6 +19,9 @@ pub const FRAME: usize = 256 * 1024;
 pub const CONTROL: usize = 16 * 1024;
 pub const MESSAGE: usize = 16 * 1024;
 pub const MAX: u64 = i64::MAX as u64;
+/// Declared in `hello` field 3 by clients that accept history pages
+/// starting after a retention floor (history field 5).
+pub const FEATURE_RETENTION_FLOOR: &str = "retention-floor";
 pub type Hash = [u8; 32];
 #[derive(Debug, thiserror::Error)]
 #[error("invalid_record")]
@@ -629,6 +632,8 @@ pub enum Action {
         acceptance: Vec<u8>,
     },
     DeleteGroup,
+    /// `policy.set`: message retention in days, zero for none.
+    SetRetention(u64),
 }
 impl Action {
     fn parts(&self, actor: Id) -> (&'static str, Vec<u8>) {
@@ -731,6 +736,7 @@ impl Action {
                 pack(vec![(1, bytes(successor)), (2, bytes(acceptance))]),
             ),
             Self::DeleteGroup => ("group.delete", pack(vec![])),
+            Self::SetRetention(days) => ("policy.set", pack(vec![(1, Uint(*days))])),
         }
     }
     fn parse(
@@ -834,6 +840,7 @@ impl Action {
                 }
             }
             "group.delete" => Self::DeleteGroup,
+            "policy.set" => Self::SetRetention(count(&mut p, 1)?),
             _ => return Err(Invalid),
         };
         p.finish()?;

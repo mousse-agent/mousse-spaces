@@ -1,0 +1,194 @@
+//! A fixture that answers `hello` and `auth` exactly as a server from before
+//! the retention floor (c6900c3) does: `hello` decodes fields 1 and 2 and then
+//! requires the map to end, so field 3 is refused with `access_denied` and the
+//! socket closes. It records each `hello` it receives. Switches let it accept
+//! field 3 (a server upgraded in place) or sign its challenge with the wrong
+//! key (a downgrade attempt by something that is not the server).
+use super::*;
+use futures_util::{SinkExt, StreamExt};
+use mousse_net_core::cbor::{Fields, Value};
+use spaces_core::wire::{pack, text, Challenge, Frame, PATH, PROTOCOL};
+use std::sync::{
+    atomic::{AtomicBool, Ordering::SeqCst},
+    Arc, Mutex,
+};
+use tokio::net::TcpListener;
+use tokio_rustls::{
+    rustls::{
+        self,
+        pki_types::{CertificateDer, PrivatePkcs8KeyDer},
+    },
+    TlsAcceptor,
+};
+use tokio_tungstenite::tungstenite::{
+    handshake::server::{Request, Response},
+    Message,
+};
+
+#[derive(Default)]
+struct Fixture {
+    /// The fields each `hello` carried, in arrival order.
+    hellos: Mutex<Vec<Vec<u64>>>,
+    /// Accept hello field 3, like a server upgraded in place.
+    modern: AtomicBool,
+    /// Sign the challenge with a key other than the pinned server key.
+    forge: AtomicBool,
+}
+impl Fixture {
+    fn hellos(&self) -> Vec<Vec<u64>> {
+        self.hellos.lock().unwrap().clone()
+    }
+}
+
+async fn old_server(keys: &Keys) -> (Endpoint, Arc<Fixture>) {
+    let config = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_protocol_versions(&[&rustls::version::TLS13])
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(
+        vec![CertificateDer::from(keys.cert.clone())],
+        PrivatePkcs8KeyDer::from(keys.tls.clone()).into(),
+    )
+    .unwrap();
+    let acceptor = TlsAcceptor::from(Arc::new(config));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = Endpoint::pinned(
+        listener.local_addr().unwrap(),
+        keys.ca.clone(),
+        pin(&keys.cert).unwrap(),
+        key(1).public_key(),
+    );
+    let fixture = Arc::new(Fixture::default());
+    let state = fixture.clone();
+    tokio::spawn(async move {
+        loop {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let acceptor = acceptor.clone();
+            let state = state.clone();
+            tokio::spawn(async move {
+                let tls = acceptor.accept(tcp).await.unwrap();
+                let upgrade = |r: &Request, mut response: Response| {
+                    assert_eq!(r.uri().path(), PATH);
+                    response
+                        .headers_mut()
+                        .insert("sec-websocket-protocol", PROTOCOL.parse().unwrap());
+                    Ok(response)
+                };
+                let mut ws = tokio_tungstenite::accept_hdr_async(tls, upgrade)
+                    .await
+                    .unwrap();
+                let reply = |id, group, kind: &str, body| {
+                    Message::Binary(
+                        Frame {
+                            kind: kind.into(),
+                            id,
+                            group,
+                            body,
+                        }
+                        .encode()
+                        .into(),
+                    )
+                };
+                let Some(Ok(Message::Binary(raw))) = ws.next().await else {
+                    return;
+                };
+                let hello = Frame::decode(&raw).unwrap();
+                assert_eq!(hello.kind, "hello");
+                let Value::Map(fields) = mousse_net_core::cbor::decode(&hello.body).unwrap() else {
+                    panic!("hello body is a map");
+                };
+                state
+                    .hellos
+                    .lock()
+                    .unwrap()
+                    .push(fields.iter().map(|(k, _)| *k).collect());
+                let mut f = Fields::decode(&hello.body).unwrap();
+                let client = f.fixed(1).unwrap();
+                f.array(2).unwrap();
+                if !state.modern.load(SeqCst) && f.finish().is_err() {
+                    let error = pack(vec![(1, text("access_denied")), (2, Value::Uint(0))]);
+                    let _ = ws.send(reply(hello.id, None, "error", error)).await;
+                    let _ = ws.close(None).await;
+                    return;
+                }
+                let challenge = Challenge {
+                    client,
+                    nonce: [9; 32],
+                    expires: now().unwrap() + 60_000,
+                };
+                let signer = if state.forge.load(SeqCst) {
+                    key(0x77)
+                } else {
+                    key(1)
+                };
+                let body = pack(vec![(1, Value::Bytes(challenge.signed(&signer)))]);
+                ws.send(reply(hello.id, None, "challenge", body))
+                    .await
+                    .unwrap();
+                // Admit any open: this fixture tests only the handshake.
+                let Some(Ok(Message::Binary(raw))) = ws.next().await else {
+                    return;
+                };
+                let auth = Frame::decode(&raw).unwrap();
+                let opened = pack(vec![
+                    (1, Value::Bytes(vec![1; 16])),
+                    (2, text("member")),
+                    (3, Value::Bytes(vec![2; 16])),
+                    (4, Value::Uint(1)),
+                    (5, Value::Uint(1)),
+                    (6, Value::Uint(1)),
+                    (7, text("standalone")),
+                ]);
+                ws.send(reply(auth.id, auth.group, "ok", opened))
+                    .await
+                    .unwrap();
+                while let Some(Ok(_)) = ws.next().await {}
+            });
+        }
+    });
+    (endpoint, fixture)
+}
+
+const OLD: [u64; 2] = [1, 2];
+const NEW: [u64; 3] = [1, 2, 3];
+
+#[tokio::test]
+async fn a_new_client_opens_an_old_server_and_reprobes_after_an_upgrade() {
+    // Only this test shortens the re-probe interval.
+    spaces_client::set_feature_probe_interval(Duration::from_millis(300));
+    let keys = Keys::generate();
+    let (endpoint, server) = old_server(&keys).await;
+    let device = key(3);
+    endpoint.open(&device, [5; 16]).await.unwrap();
+    // The declared feature was refused once, then the plain hello was used.
+    assert_eq!(server.hellos(), [NEW.to_vec(), OLD.to_vec()]);
+    // A verified fallback is remembered: no second attempt right away.
+    endpoint.open(&device, [5; 16]).await.unwrap();
+    assert_eq!(server.hellos()[2], OLD);
+    // The server is upgraded in place, same address and key. After the
+    // interval the client declares the feature again and keeps it.
+    server.modern.store(true, SeqCst);
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    endpoint.open(&device, [5; 16]).await.unwrap();
+    assert_eq!(server.hellos()[3], NEW);
+    assert_eq!(server.hellos().len(), 4);
+}
+
+#[tokio::test]
+async fn an_unverified_fallback_is_not_remembered() {
+    let keys = Keys::generate();
+    let (endpoint, server) = old_server(&keys).await;
+    // Something that refuses field 3 but cannot sign as the server.
+    server.forge.store(true, SeqCst);
+    let device = key(3);
+    assert!(matches!(
+        endpoint.open(&device, [5; 16]).await,
+        Err(Error::Trust)
+    ));
+    assert_eq!(server.hellos(), [NEW.to_vec(), OLD.to_vec()]);
+    // Nothing was cached: the next session declares the feature again.
+    assert!(endpoint.open(&device, [5; 16]).await.is_err());
+    assert_eq!(server.hellos()[2], NEW);
+}

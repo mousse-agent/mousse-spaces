@@ -177,10 +177,26 @@ impl Engine {
             ));
         }
         let mut bytes_out: usize = out.iter().map(|(f, _)| f.len()).sum();
+        let floor_ok = matches!(state, State::Active { floor: true, .. });
         'channels: for (i, (channel, after)) in sub.channels.iter().enumerate() {
             let page = session.since(*channel, *after, BATCH)?;
             more |= page.rows.len() as u64 == BATCH;
             let mut last = *after;
+            // Retention purged messages after this cursor: move it past them.
+            // Only a client that declared the floor feature understands this.
+            if page.floor > last {
+                if !floor_ok {
+                    return Err(super::UpdateRequired.into());
+                }
+                let encoded = frame(pack(vec![
+                    (1, text("floor")),
+                    (2, bytes(channel)),
+                    (3, Uint(page.floor)),
+                ]));
+                bytes_out += encoded.len();
+                last = page.floor;
+                out.push((encoded, Mark::Message(i, last)));
+            }
             for row in page.rows {
                 ensure(row.seq == last + 1)?;
                 let seq = row.seq;

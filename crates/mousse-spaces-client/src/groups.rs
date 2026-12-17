@@ -100,9 +100,10 @@ fn summary(db: &Connection, handle: &str, c: &ChannelSummary) -> Result<Value> {
             |row| row.get(0),
         )
         .optional()?;
+    // Purged messages are never unread.
     let unread = c
         .head
-        .saturating_sub(seen.unwrap_or_default() as u64)
+        .saturating_sub((seen.unwrap_or_default() as u64).max(c.floor))
         .min(u32::MAX as u64);
     Ok(
         json!({"channelId":hex::encode(c.id),"name":c.name,"isGeneral":c.is_general,"unread":unread}),
@@ -195,6 +196,8 @@ async fn open(profile: &mut Profile, req: Open) -> Result<Value> {
     let after = req.after.as_deref().map(counter).transpose()?;
     let mut client = connect(&profile.endpoint, &profile.groups, &req.group_id).await?;
     let history = client.history(id, None).await?;
+    // Purged sequences cannot be delivered; start after the retention floor.
+    let after = after.map(|seq| seq.max(history.floor.min(history.head)));
     if let Some(seq) = after {
         if seq > history.head {
             return Err(INVALID);
