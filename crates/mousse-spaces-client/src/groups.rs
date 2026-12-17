@@ -1,4 +1,5 @@
 mod commands;
+mod hosted;
 mod join;
 mod outbox;
 #[cfg(test)]
@@ -6,7 +7,7 @@ mod tests;
 
 use crate::{
     object,
-    profile::{fixed, Binding, Profile},
+    profile::{fixed, Binding, Profile, PASS_REQUIRED},
     Endpoint, Operation, Result, DENIED, FULL, INVALID,
 };
 use rusqlite::{params, Connection, OptionalExtension};
@@ -48,13 +49,36 @@ struct Open {
     after: Option<String>,
 }
 
+/// Log in to one enrolled Group. A hosted Group uses the node and `open`
+/// pass its parent supplied; without a live pass this fails with
+/// `pass_required` and raises `pass.needed`. A node that refuses the pass
+/// is treated the same way, so the parent fetches a fresh one.
+async fn login<'a>(
+    endpoint: &Endpoint,
+    entry: &'a Binding,
+) -> Result<spaces_client::Result<Client<'a, Binding>>> {
+    let Some(hosted) = &entry.hosted else {
+        return Ok(endpoint.open_with_signer(entry, entry.group).await);
+    };
+    let s = hosted.usable()?;
+    let opened = s
+        .endpoint
+        .open_managed_with_signer(&hosted.key, entry, entry.group, s.pass)
+        .await;
+    if matches!(opened, Err(spaces_client::Error::Denied)) {
+        hosted.reject();
+        return Err(PASS_REQUIRED);
+    }
+    Ok(opened)
+}
+
 async fn connect<'a>(
     endpoint: &Endpoint,
     groups: &'a [Binding],
     handle: &str,
 ) -> Result<Client<'a, Binding>> {
     let entry = groups.iter().find(|g| g.handle == handle).ok_or(DENIED)?;
-    Ok(endpoint.open_with_signer(entry, entry.group).await?)
+    Ok(login(endpoint, entry).await??)
 }
 
 fn summary(db: &Connection, handle: &str, c: &ChannelSummary) -> Result<Value> {
@@ -134,7 +158,7 @@ async fn list(profile: &mut Profile, req: List) -> Result<Value> {
         iter.find(|g| g.handle == cursor).ok_or(INVALID)?;
     }
     while let Some(entry) = iter.next() {
-        let opened = profile.endpoint.open_with_signer(entry, entry.group).await;
+        let opened = login(&profile.endpoint, entry).await?;
         let Some(d) = listed_directory(opened).await? else {
             continue;
         };
@@ -286,5 +310,8 @@ pub(crate) async fn dispatch(profile: &mut Profile, op: Operation, input: &str) 
         Operation::Join => Box::pin(join::join(profile, input)).await,
         Operation::JoinStatus => Box::pin(join::status(profile, input)).await,
         Operation::JoinCancel => Box::pin(join::cancel(profile, input)).await,
+        Operation::Create => Box::pin(hosted::create(profile, input)).await,
+        Operation::CreateStatus => hosted::status(profile, input),
+        Operation::PassSupply => hosted::supply(profile, input),
     }
 }

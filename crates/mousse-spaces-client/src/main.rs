@@ -73,9 +73,19 @@ fn reply(out: &mut impl Write, id: u32, result: Result<Value>) -> io::Result<()>
     if data.len() >= LIMIT {
         data = serde_json::to_vec(&json!({"re":id,"error":"limit"}))?;
     }
+    write_frame(out, &data)
+}
+
+/// An event frame (`{"ev":...}`, no `re`). Version 2 only, always written
+/// just before the reply to the request that raised it.
+fn event(out: &mut impl Write, value: &Value) -> io::Result<()> {
+    write_frame(out, &serde_json::to_vec(value)?)
+}
+
+fn write_frame(out: &mut impl Write, data: &[u8]) -> io::Result<()> {
     out.write_all(&((data.len() + 1) as u32).to_be_bytes())?;
     out.write_all(&[1])?;
-    out.write_all(&data)?;
+    out.write_all(data)?;
     out.flush()
 }
 
@@ -106,6 +116,7 @@ fn run() -> io::Result<()> {
     let mut writer = io::stdout().lock();
     let mut ids = HashSet::new();
     let mut profile: Option<Profile> = None;
+    let mut v2 = false;
     while ids.len() < 65_536 {
         let mut first = [0];
         if reader.read(&mut first)? == 0 {
@@ -124,14 +135,30 @@ fn run() -> io::Result<()> {
                 Err(INVALID)
             } else {
                 let op = serde::de::value::StrDeserializer::<serde::de::value::Error>::new(&req.op);
-                match Operation::deserialize(op) {
-                    Ok(op) => runtime.block_on(p.request(op, input)).map_err(|e| e.code()),
-                    Err(_) => Err("unsupported"),
+                let result = match Operation::deserialize(op) {
+                    // Hosted Groups need events, so their operations are version 2 only.
+                    Ok(op)
+                        if v2
+                            || !matches!(
+                                op,
+                                Operation::Create | Operation::CreateStatus | Operation::PassSupply
+                            ) =>
+                    {
+                        runtime.block_on(p.request(op, input)).map_err(|e| e.code())
+                    }
+                    _ => Err("unsupported"),
+                };
+                for ev in p.take_events() {
+                    if v2 {
+                        event(&mut writer, &ev)?;
+                    }
                 }
+                result
             }
         } else if req.op == "hello" {
             hello(input).and_then(|response| {
                 profile = Some(desktop::load()?);
+                v2 = response["version"] == 2;
                 Ok(response)
             })
         } else {

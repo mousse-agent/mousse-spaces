@@ -15,6 +15,10 @@ struct Config {
     server_key: String,
     spki: String,
     groups: Vec<String>,
+    /// Optional DER root certificate for hosted nodes, in place of the
+    /// public WebPKI roots (a private PKI or tests).
+    #[serde(default)]
+    hosted_roots: Option<String>,
 }
 
 fn fixed<const N: usize>(s: &str) -> Result<[u8; N]> {
@@ -81,5 +85,16 @@ pub fn load() -> Result<Profile> {
             signer: Box::new(signer),
         });
     }
-    Profile::open(&root, profile, endpoint, enrolled).map_err(|e| e.code())
+    let roots = match &config.hosted_roots {
+        Some(name)
+            if !name.is_empty() && !name.contains(['/', '\\', ':']) && !name.starts_with('.') =>
+        {
+            Some(vec![read(&root.join(name))?])
+        }
+        Some(_) => return Err(STORAGE),
+        None => None,
+    };
+    let mut opened = Profile::open(&root, profile, endpoint, enrolled).map_err(|e| e.code())?;
+    opened.set_hosted_roots(roots);
+    Ok(opened)
 }
