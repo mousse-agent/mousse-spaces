@@ -791,3 +791,39 @@ async fn roster_lists_a_guest_after_a_managed_join_is_approved() {
     r.server.abort();
     r.listener.abort();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn roster_is_empty_after_the_group_is_deleted() {
+    let dir = tempfile::tempdir().unwrap();
+    let r = start(dir.path()).await;
+    initialize(&r).await;
+    let owner = key(0x33);
+    let seq = |reply: &[u8]| {
+        let mut f = Fields::decode(reply).unwrap();
+        f.text(1).unwrap();
+        f.fixed::<16>(2).unwrap();
+        f.uint(3).unwrap();
+        (f.uint(4).unwrap(), f.array(5).unwrap(), f.array(6).unwrap())
+    };
+    let before = admin_call(&r.admin, &roster_request(SPACE)).await.unwrap();
+    let (seq_before, members, _) = seq(&before);
+    assert_eq!(members.len(), 1);
+    let mut client =
+        r.e.open_managed(
+            &owner,
+            SPACE,
+            pass_by(&key(0x11), &owner, "open", [0xe0; 32]),
+        )
+        .await
+        .unwrap();
+    client.command([4; 16], Action::DeleteGroup).await.unwrap();
+    drop(client);
+    let after = admin_call(&r.admin, &roster_request(SPACE)).await.unwrap();
+    assert_eq!(outcome(&after), "roster");
+    let (seq_after, members, bots) = seq(&after);
+    assert!(members.is_empty(), "{members:?}");
+    assert!(bots.is_empty());
+    assert!(seq_after > seq_before);
+    r.server.abort();
+    r.listener.abort();
+}

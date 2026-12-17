@@ -379,7 +379,11 @@ impl Server {
             denials,
             listener,
             tls: TlsAcceptor::from(Arc::new(config)),
-            engine: Arc::new(Mutex::new(Engine { backend, signing })),
+            engine: Arc::new(Mutex::new(Engine {
+                backend,
+                signing,
+                closed: tokio::sync::broadcast::channel(64).0,
+            })),
             public,
             pin,
             changes: Arc::new(watch::channel(0).0),
@@ -538,6 +542,25 @@ async fn connection(
     }
 }
 
+async fn deleted(
+    closed: &mut tokio::sync::broadcast::Receiver<spaces_core::Id>,
+    group: Option<spaces_core::Id>,
+) {
+    use tokio::sync::broadcast::error::RecvError;
+    let Some(group) = group else {
+        return std::future::pending().await;
+    };
+    loop {
+        match closed.recv().await {
+            Ok(g) if g == group => return,
+            // A missed announcement may have been this Group; the client reconnects.
+            Err(RecvError::Lagged(_)) => return,
+            Err(RecvError::Closed) => return std::future::pending().await,
+            Ok(_) => {}
+        }
+    }
+}
+
 async fn session(
     stream: TcpStream,
     host: String,
@@ -573,6 +596,7 @@ async fn session(
         return;
     };
     let mut state = State::New;
+    let mut closed = engine.lock().await.closed.subscribe();
     for _ in 0..256 {
         let idle = tokio::time::Instant::now() + Duration::from_secs(60);
         let expiry = state.deadline().map(tokio::time::Instant::from_std);
@@ -587,6 +611,18 @@ async fn session(
             next = timeout_at(expiry.map_or(idle, |e| e.min(idle)), socket.next()) => next,
             () = revoked => {
                 denied(&mut socket).await;
+                return;
+            }
+            // The Group was deleted: end this session now, not at its next request.
+            () = deleted(&mut closed, state.member_of()) => {
+                let _ = timeout(
+                    DEADLINE,
+                    socket.close(Some(CloseFrame {
+                        code: CloseCode::Policy,
+                        reason: "group deleted".into(),
+                    })),
+                )
+                .await;
                 return;
             }
         };

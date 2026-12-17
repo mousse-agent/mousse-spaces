@@ -184,6 +184,14 @@ fn has_table(db: &Connection, name: &str) -> Result<bool> {
     )?)
 }
 
+/// Drop every bot reply receipt, for a deleted Group whose messages are gone.
+pub(crate) fn forget_receipts(db: &Connection) -> Result<()> {
+    if has_table(db, "bot_receipts")? {
+        db.execute("DELETE FROM bot_receipts", [])?;
+    }
+    Ok(())
+}
+
 /// The owner and runner device key of an active bot.
 pub(crate) fn binding(db: &Connection, bot: Id) -> Result<(Id, Vec<u8>)> {
     Ok(db

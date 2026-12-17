@@ -819,6 +819,15 @@ impl Session<'_> {
             },
             Action::ApproveBot(bot) => Command::ApproveBot(*bot),
             Action::RemoveBot(bot) => Command::RemoveBot(*bot),
+            Action::TransferOwner {
+                successor,
+                acceptance,
+            } => Command::TransferOwner {
+                successor: *successor,
+                acceptance: acceptance.clone(),
+                now,
+            },
+            Action::DeleteGroup => Command::DeleteGroup,
         };
         let expected = m.revision.ok_or(Denied)?;
         let receipt = match execute_at {

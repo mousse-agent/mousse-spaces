@@ -1568,3 +1568,42 @@ async fn a_hosted_bot_opens_only_with_its_bot_pass() {
         .is_err());
     r.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn managed_delete_reply_is_recovered_by_status() {
+    let dir = tempfile::tempdir().unwrap();
+    let r = initialized(&dir.path().join("managed")).await;
+    let (issuer, owner) = (key(0x11), key(0x33));
+    let client =
+        r.e.open_managed(&owner, SPACE, pass(&issuer, &owner, "open"))
+            .await
+            .unwrap();
+    let deleted_at = client.revision() + 1;
+    let delete = client
+        .prepare_command([0x0d; 16], spaces_core::wire::Action::DeleteGroup)
+        .unwrap();
+    let mut client = client;
+    // The reply is never read.
+    drop(client.transmit_command(&delete).await.unwrap());
+    drop(client);
+    let mut departed = None;
+    for _ in 0..500 {
+        let c =
+            r.e.open_managed(&owner, SPACE, pass(&issuer, &owner, "open"))
+                .await
+                .unwrap();
+        if c.revision() == deleted_at {
+            departed = Some(c);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let mut departed = departed.expect("delete committed");
+    assert_eq!(departed.command_status(&delete).await, Ok(None));
+    let mut departed =
+        r.e.open_managed(&owner, SPACE, pass(&issuer, &owner, "open"))
+            .await
+            .unwrap();
+    assert!(departed.group_info().await.is_err());
+    r.shutdown().await;
+}

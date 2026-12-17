@@ -6,6 +6,8 @@ mod devices;
 pub use devices::{Device, Devices};
 mod bots;
 pub use bots::{BotIdentity, BotSession, Mention, Sent};
+mod departure;
+pub use departure::Departed;
 mod exchange;
 mod files;
 mod limits;

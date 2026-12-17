@@ -20,6 +20,8 @@ mod channel_selections;
 mod devices;
 #[path = "standalone_roundtrip/directory.rs"]
 mod directory;
+#[path = "standalone_roundtrip/lifecycle.rs"]
+mod lifecycle;
 #[path = "standalone_roundtrip/live.rs"]
 mod live;
 #[path = "standalone_roundtrip/management.rs"]

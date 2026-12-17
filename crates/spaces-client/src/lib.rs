@@ -821,6 +821,19 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
         self.transmit_command(&saved).await?.acknowledge().await
     }
 
+    /// As the successor, consent to one owner transfer at the current revision.
+    /// The current owner sends it in `Action::TransferOwner` within a minute.
+    pub fn accept_ownership(&self, op: Id) -> Result<Vec<u8>> {
+        let acceptance = wire::Acceptance {
+            group: self.group,
+            op,
+            successor: self.member,
+            revision: self.revision,
+            expires: now()? + 60_000,
+        };
+        Ok(acceptance.signed_with(self.device)?)
+    }
+
     pub fn prepare_command(&self, op: Id, action: Action) -> Result<PreparedCommand> {
         self.prepare_command_at(op, self.revision, action)
     }
