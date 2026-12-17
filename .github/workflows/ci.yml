@@ -1,0 +1,55 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: mousse-spaces
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: mousse-spaces
+
+      # The README is the single source for the mousse-net revision.
+      - name: Read mousse-net revision from README
+        id: net
+        run: |
+          rev=$(grep -oE '^at `[0-9a-f]{40}`' README.md | grep -oE '[0-9a-f]{40}')
+          test -n "$rev"
+          echo "rev=$rev" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: mousse-agent/mousse-net
+          ref: ${{ steps.net.outputs.rev }}
+          path: mousse-net
+
+      - name: Install Rust 1.96
+        run: |
+          rustup toolchain install 1.96 --profile minimal --component clippy,rustfmt
+          rustup override set 1.96
+          umask; cmake --version | head -1; gcc --version | head -1
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: mousse-spaces
+
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo test --workspace --locked --no-fail-fast
