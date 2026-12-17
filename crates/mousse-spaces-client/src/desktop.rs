@@ -11,9 +11,15 @@ use zeroize::Zeroizing;
 struct Config {
     version: u32,
     profile_id: String,
-    address: SocketAddr,
-    server_key: String,
-    spki: String,
+    /// The private server, all three or none. Without one the profile holds
+    /// only hosted Groups and needs `plusIssuers`.
+    #[serde(default)]
+    address: Option<SocketAddr>,
+    #[serde(default)]
+    server_key: Option<String>,
+    #[serde(default)]
+    spki: Option<String>,
+    #[serde(default)]
     groups: Vec<String>,
     /// Test and debug builds only: a DER root certificate for hosted nodes
     /// in place of the public WebPKI roots. A release build refuses it.
@@ -63,32 +69,40 @@ pub fn load() -> Result<Profile> {
     let config: Config =
         object(std::str::from_utf8(&read(&root.join("profile.json"))?).map_err(|_| STORAGE)?)
             .map_err(|_| STORAGE)?;
-    if config.version != 1
-        || config.address.ip().is_unspecified()
-        || config.address.port() == 0
-        || !(1..=16).contains(&config.groups.len())
-    {
+    if config.version != 1 {
         return Err(STORAGE);
     }
     let profile = fixed::<16>(&config.profile_id).map_err(|_| STORAGE)?;
-    let server = PublicKey::from_sec1(&fixed::<65>(&config.server_key).map_err(|_| STORAGE)?)
-        .map_err(|_| STORAGE)?;
-    let endpoint = Endpoint::pinned(
-        config.address,
-        read(&root.join("ca.der"))?,
-        fixed(&config.spki).map_err(|_| STORAGE)?,
-        server,
-    );
-
-    let mut enrolled = Vec::new();
-    for name in config.groups {
-        let group = fixed(&name).map_err(|_| STORAGE)?;
-        let signer = key(&root.join(format!("{name}.key")))?;
-        enrolled.push(Enrollment {
-            group,
-            signer: Box::new(signer),
-        });
-    }
+    let private = match (config.address, &config.server_key, &config.spki) {
+        (Some(address), Some(server_key), Some(spki)) => {
+            if address.ip().is_unspecified()
+                || address.port() == 0
+                || !(1..=16).contains(&config.groups.len())
+            {
+                return Err(STORAGE);
+            }
+            let server = PublicKey::from_sec1(&fixed::<65>(server_key).map_err(|_| STORAGE)?)
+                .map_err(|_| STORAGE)?;
+            let endpoint = Endpoint::pinned(
+                address,
+                read(&root.join("ca.der"))?,
+                fixed(spki).map_err(|_| STORAGE)?,
+                server,
+            );
+            let mut enrolled = Vec::new();
+            for name in &config.groups {
+                let group = fixed(name).map_err(|_| STORAGE)?;
+                let signer = key(&root.join(format!("{name}.key")))?;
+                enrolled.push(Enrollment {
+                    group,
+                    signer: Box::new(signer),
+                });
+            }
+            Some((endpoint, enrolled))
+        }
+        (None, None, None) if config.groups.is_empty() => None,
+        _ => return Err(STORAGE),
+    };
     if config.plus_issuers.len() > 8 {
         return Err(STORAGE);
     }
@@ -110,8 +124,16 @@ pub fn load() -> Result<Profile> {
         Some(_) => return Err(STORAGE),
         None => None,
     };
-    let mut opened = Profile::open(&root, profile, endpoint, enrolled).map_err(|e| e.code())?;
+    let mut opened = match private {
+        Some((endpoint, enrolled)) => Profile::open(&root, profile, endpoint, enrolled),
+        None => Profile::open_hosted(&root, profile),
+    }
+    .map_err(|e| e.code())?;
     opened.set_hosted_roots(roots);
     opened.set_plus_issuers(issuers);
+    // Neither a private server nor Plus issuers: nothing could ever work.
+    if config.address.is_none() && !opened.has_plus_issuers() {
+        return Err(STORAGE);
+    }
     Ok(opened)
 }

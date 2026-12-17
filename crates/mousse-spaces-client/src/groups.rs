@@ -281,12 +281,28 @@ async fn history(profile: &mut Profile, req: Older) -> Result<Value> {
 }
 
 pub(crate) async fn dispatch(profile: &mut Profile, op: Operation, input: &str) -> Result<Value> {
+    // Joining and invitations go through the profile's own private server.
+    if !profile.private
+        && matches!(
+            op,
+            Operation::Invite
+                | Operation::JoinPreview
+                | Operation::Join
+                | Operation::JoinStatus
+                | Operation::JoinCancel
+        )
+    {
+        return Err(crate::Failure("unsupported"));
+    }
     if !profile.hosted_visible {
         // A version 1 session cannot satisfy passes: hosted Groups do not
         // exist for it, under any operation.
         if matches!(
             op,
-            Operation::Create | Operation::CreateStatus | Operation::PassSupply
+            Operation::Create
+                | Operation::CreateStatus
+                | Operation::PassSupply
+                | Operation::IssuersSet
         ) {
             return Err(crate::Failure("unsupported"));
         }
@@ -344,5 +360,6 @@ pub(crate) async fn dispatch(profile: &mut Profile, op: Operation, input: &str) 
         Operation::Create => Box::pin(hosted::create(profile, input)).await,
         Operation::CreateStatus => hosted::status(profile, input),
         Operation::PassSupply => hosted::supply(profile, input),
+        Operation::IssuersSet => hosted::issuers(profile, input),
     }
 }

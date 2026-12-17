@@ -3,7 +3,7 @@ use crate::{
     SpaceSigner, Trust, STORAGE,
 };
 use mousse_net_core::identity::SoftwareKey;
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 use sha2::{Digest, Sha256};
 use spaces_client::Address;
 use std::{
@@ -11,7 +11,7 @@ use std::{
     path::Path,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Mutex,
+        Arc, Mutex, RwLock,
     },
     time::Duration,
 };
@@ -39,6 +39,16 @@ pub(crate) struct Supplied {
     pub endpoint: Endpoint,
     pub pass: Vec<u8>,
     pub expires: u64,
+    /// The pinned key that signed the pass. Rechecked at every use.
+    pub issuer: PublicKey,
+}
+
+/// The pinned Mousse Plus issuer keys, shared with every hosted binding so a
+/// refresh takes effect at the next use of any cached pass.
+pub(crate) type Pins = Arc<RwLock<Vec<PublicKey>>>;
+
+pub(crate) fn pinned(pins: &Pins, key: &PublicKey) -> bool {
+    pins.read().is_ok_and(|p| p.contains(key))
 }
 
 /// Refuse a pass this close to expiry, and ask for a new one this early.
@@ -50,6 +60,7 @@ pub(crate) struct Hosted {
     pub key: SoftwareKey,
     supplied: Mutex<Option<Supplied>>,
     need: AtomicBool,
+    pins: Pins,
 }
 impl Hosted {
     /// A live `open` pass and its node, or `pass_required` after asking the
@@ -59,6 +70,11 @@ impl Hosted {
         let now = spaces_client::now().map_err(|_| crate::Failure("unavailable"))?;
         let current = self.supplied.lock().map_err(|_| STORAGE)?.clone();
         match current {
+            Some(s) if !pinned(&self.pins, &s.issuer) => {
+                // Its issuer is no longer pinned: never use it.
+                self.reject();
+                Err(PASS_REQUIRED)
+            }
             Some(s) if s.expires > now.saturating_add(MARGIN_MS) => {
                 if s.expires <= now.saturating_add(RENEW_MS) {
                     self.need.store(true, Ordering::Relaxed);
@@ -69,6 +85,16 @@ impl Hosted {
                 self.need.store(true, Ordering::Relaxed);
                 Err(PASS_REQUIRED)
             }
+        }
+    }
+    /// Forget a cached pass whose issuer is no longer pinned.
+    pub fn drop_unpinned(&self) {
+        let stale = self
+            .supplied
+            .lock()
+            .is_ok_and(|s| s.as_ref().is_some_and(|s| !pinned(&self.pins, &s.issuer)));
+        if stale {
+            self.reject();
         }
     }
     /// The node refused the pass: forget it and ask for another.
@@ -116,9 +142,14 @@ pub struct Profile {
     /// `initialize` may have committed asks for an `open` pass on its Space.
     pub(crate) wanted: Vec<(Id, Option<Id>)>,
     /// Pinned Mousse Plus issuer keys. Without them hosted Groups are off.
-    pub(crate) plus_issuers: Vec<PublicKey>,
+    pub(crate) plus_issuers: Pins,
     /// False for a version 1 session: hosted Groups are hidden entirely.
     pub(crate) hosted_visible: bool,
+    /// False for a profile with only hosted Groups. `endpoint` is then an
+    /// unusable placeholder and private-server operations are refused.
+    pub(crate) private: bool,
+    /// Generation of issuer keys set through `groups.issuers.set`, if any.
+    pub(crate) issuer_generation: Option<u64>,
 }
 
 /// The reviewed destination of a join: origin, server signing key
@@ -199,6 +230,7 @@ pub(crate) fn enroll_hosted(
     profile_id: Id,
     group: Id,
     secret: &[u8; 32],
+    pins: &Pins,
 ) -> Result<()> {
     let key = SoftwareKey::from_secret_bytes(secret).map_err(|_| STORAGE)?;
     let signer = SoftwareKey::from_secret_bytes(secret).map_err(|_| STORAGE)?;
@@ -212,6 +244,7 @@ pub(crate) fn enroll_hosted(
         key,
         supplied: Mutex::new(None),
         need: AtomicBool::new(false),
+        pins: pins.clone(),
     };
     push(
         groups,
@@ -252,10 +285,45 @@ impl Profile {
         endpoint: Endpoint,
         enrollments: Vec<Enrollment>,
     ) -> Result<Self> {
-        if !root.is_absolute() || !trusted(&endpoint) || !(1..=16).contains(&enrollments.len()) {
+        if !trusted(&endpoint) || !(1..=16).contains(&enrollments.len()) {
+            return Err(STORAGE);
+        }
+        Self::open_with(root, profile_id, endpoint, enrollments, true)
+    }
+
+    /// Open a profile with no private server, holding only Groups hosted by
+    /// Mousse Plus. Pin issuer keys before hosted operations can work.
+    pub fn open_hosted(root: &Path, profile_id: Id) -> Result<Self> {
+        // Never contacted: private operations are refused first, and an
+        // empty CA fails trust before any connection is made.
+        let placeholder = Endpoint {
+            address: Address::Name {
+                host: "invalid".into(),
+                port: 1,
+            },
+            trust: Trust::Pinned {
+                ca: Vec::new(),
+                spki: [0; 32],
+            },
+            server: SoftwareKey::from_secret_bytes(&[1; 32])
+                .map_err(|_| STORAGE)?
+                .public_key(),
+        };
+        Self::open_with(root, profile_id, placeholder, Vec::new(), false)
+    }
+
+    fn open_with(
+        root: &Path,
+        profile_id: Id,
+        endpoint: Endpoint,
+        enrollments: Vec<Enrollment>,
+        private: bool,
+    ) -> Result<Self> {
+        if !root.is_absolute() {
             return Err(STORAGE);
         }
         check(root, true, false, true)?;
+        let pins: Pins = Arc::default();
         let mut groups: Vec<Binding> = Vec::with_capacity(enrollments.len());
         for Enrollment { group, signer } in enrollments {
             enroll(&mut groups, profile_id, &endpoint, group, signer)?;
@@ -316,12 +384,17 @@ impl Profile {
                 attempted INTEGER NOT NULL DEFAULT 0,
                 state TEXT NOT NULL CHECK(state IN ('reserving','created'))
             ) STRICT;
+            CREATE TABLE IF NOT EXISTS issuers (
+                id INTEGER PRIMARY KEY CHECK(id=1),
+                generation INTEGER NOT NULL CHECK(generation>0),
+                keys TEXT NOT NULL
+            ) STRICT;
             COMMIT;",
         )?;
         // A Group joined through this profile signs with the key it applied with.
         // Only on the server it was reviewed for. A key joined elsewhere stays
         // in the journal, unenrolled, so its Group ID and proofs are never sent.
-        let here = destination(&endpoint).ok();
+        let here = private.then(|| destination(&endpoint).ok()).flatten();
         let joined: Vec<(Id, [u8; 32], String)> = db
             .prepare(
                 "SELECT grp,secret,destination FROM joins WHERE state='joined' ORDER BY op_id",
@@ -341,7 +414,13 @@ impl Profile {
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<rusqlite::Result<_>>()?;
         for (group, secret) in hosted {
-            enroll_hosted(&mut groups, profile_id, group, &Zeroizing::new(secret))?;
+            enroll_hosted(
+                &mut groups,
+                profile_id,
+                group,
+                &Zeroizing::new(secret),
+                &pins,
+            )?;
         }
         let mut profile = Self {
             endpoint,
@@ -351,9 +430,27 @@ impl Profile {
             hosted_roots: None,
             initializing: HashMap::new(),
             wanted: Vec::new(),
-            plus_issuers: Vec::new(),
+            plus_issuers: pins,
             hosted_visible: true,
+            private,
+            issuer_generation: None,
         };
+        // Issuer keys the parent set earlier win over provisioned ones.
+        let saved: Option<(i64, String)> = profile
+            .db
+            .query_row("SELECT generation,keys FROM issuers WHERE id=1", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .optional()?;
+        if let Some((generation, keys)) = saved {
+            let keys = keys
+                .split(',')
+                .map(|k| PublicKey::from_sec1(&fixed::<65>(k)?).map_err(|_| STORAGE))
+                .collect::<Result<_>>()
+                .map_err(|_| STORAGE)?;
+            profile.set_pins(keys)?;
+            profile.issuer_generation = Some(generation as u64);
+        }
         profile.sort();
         Ok(profile)
     }
@@ -369,8 +466,47 @@ impl Profile {
 
     /// Pin the Mousse Plus issuer keys that sign Space passes. Hosted Groups
     /// stay unavailable until at least one is set.
+    /// Keys set later through `groups.issuers.set` take precedence.
     pub fn set_plus_issuers(&mut self, keys: Vec<PublicKey>) {
-        self.plus_issuers = keys;
+        if self.issuer_generation.is_none() {
+            let _ = self.set_pins(keys);
+        }
+    }
+
+    /// Whether hosted Groups can work: at least one pinned issuer key.
+    pub fn has_plus_issuers(&self) -> bool {
+        !self.pins().is_empty()
+    }
+
+    pub(crate) fn pins(&self) -> Vec<PublicKey> {
+        self.plus_issuers
+            .read()
+            .map(|p| p.clone())
+            .unwrap_or_default()
+    }
+
+    /// Replace the pinned keys and drop every cached pass they no longer cover.
+    pub(crate) fn set_pins(&mut self, keys: Vec<PublicKey>) -> Result<()> {
+        *self.plus_issuers.write().map_err(|_| STORAGE)? = keys;
+        for b in &self.groups {
+            if let Some(h) = &b.hosted {
+                h.drop_unpinned();
+            }
+        }
+        let pins = self.plus_issuers.clone();
+        self.initializing
+            .retain(|_, (_, s, _)| pinned(&pins, &s.issuer));
+        Ok(())
+    }
+
+    /// The capabilities a version 2 `hello` advertises for this profile:
+    /// without a private server, invitations and joining are left out.
+    pub fn capabilities(&self) -> Vec<&'static str> {
+        crate::CAPABILITIES
+            .iter()
+            .copied()
+            .filter(|c| self.private || !crate::PRIVATE_ONLY.contains(c))
+            .collect()
     }
 
     /// Hide hosted Groups from every operation, as for a version 1 session.

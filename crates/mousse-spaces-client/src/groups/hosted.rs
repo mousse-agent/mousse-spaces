@@ -3,7 +3,7 @@
 //! that serves it. Device keys are generated and kept in `client.sqlite`.
 use super::object;
 use crate::{
-    profile::{enroll_hosted, fixed, Profile, Supplied, PASS_REQUIRED},
+    profile::{enroll_hosted, fixed, pinned, Profile, Supplied, PASS_REQUIRED},
     Endpoint, Failure, PublicKey, Result, Trust, FULL, INVALID, STORAGE,
 };
 use mousse_net_core::identity::SoftwareKey;
@@ -12,7 +12,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use spaces_client::{locator::Origin, Address};
 use spaces_core::{
-    pass::{IssuerKeys, SpacePass},
+    pass::{issuer_key_id, IssuerKeys, SpacePass},
     Id,
 };
 use zeroize::Zeroizing;
@@ -170,14 +170,16 @@ pub(super) async fn create(profile: &mut Profile, input: &str) -> Result<Value> 
     if saved.group.is_some() {
         return result(profile, &req.op_id, &saved);
     }
-    if profile.plus_issuers.is_empty() {
+    if profile.pins().is_empty() {
         return Err(Failure("unsupported"));
     }
     let now = spaces_client::now()?;
+    let pins = profile.plus_issuers.clone();
     let Some((space, supplied, recover)) = profile
         .initializing
         .get(&op)
-        .filter(|(_, s, _)| s.expires > now.saturating_add(5_000))
+        // A pass whose issuer is no longer pinned is never used.
+        .filter(|(_, s, _)| s.expires > now.saturating_add(5_000) && pinned(&pins, &s.issuer))
         .cloned()
     else {
         profile.initializing.remove(&op);
@@ -240,6 +242,7 @@ pub(super) async fn create(profile: &mut Profile, input: &str) -> Result<Value> 
         profile.profile_id,
         created.group,
         &saved.secret,
+        &profile.plus_issuers,
     )?;
     profile.sort();
     let done = row(profile, op)?.ok_or(STORAGE)?;
@@ -328,7 +331,8 @@ pub(super) fn supply(profile: &mut Profile, input: &str) -> Result<Value> {
     if req.expires <= now {
         return Err(EXPIRED);
     }
-    if profile.plus_issuers.is_empty() {
+    let pins = profile.pins();
+    if pins.is_empty() {
         return Err(Failure("unsupported"));
     }
     // The parent alone is not trusted with the destination: Plus signs the
@@ -345,8 +349,12 @@ pub(super) fn supply(profile: &mut Profile, input: &str) -> Result<Value> {
             None => recovering(profile, space)?.1,
         },
     };
-    let issuers = IssuerKeys::new(profile.plus_issuers.iter().copied());
+    let issuers = IssuerKeys::new(pins.iter().copied());
     let signed = SpacePass::open(&pass, &issuers).map_err(|_| INVALID_PASS)?;
+    let issuer = *pins
+        .iter()
+        .find(|k| issuer_key_id(k) == signed.issuer_key_id)
+        .ok_or(INVALID_PASS)?;
     if signed.space_id != space
         || signed.purpose != req.purpose
         || signed.expires != req.expires
@@ -371,6 +379,7 @@ pub(super) fn supply(profile: &mut Profile, input: &str) -> Result<Value> {
         },
         pass,
         expires: req.expires,
+        issuer,
     };
     match (req.purpose.as_str(), req.creation_op_id.as_deref()) {
         ("open", None) => {
@@ -394,4 +403,59 @@ pub(super) fn supply(profile: &mut Profile, input: &str) -> Result<Value> {
         _ => return Err(INVALID),
     }
     Ok(json!({}))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Issuers {
+    issuers: Vec<String>,
+    generation: u64,
+}
+
+/// `groups.issuers.set {issuers, generation}`: replace the pinned Plus issuer
+/// keys. Saved in `client.sqlite` in one statement, so a restart sees the old
+/// set or the new one, and kept over the keys in `profile.json`. An empty set
+/// is refused. An older generation returns `stale_generation`; the same
+/// generation with other keys returns `id_conflict`.
+pub(super) fn issuers(profile: &mut Profile, input: &str) -> Result<Value> {
+    let req: Issuers = object(input)?;
+    if req.issuers.is_empty()
+        || req.issuers.len() > 8
+        || req.generation == 0
+        || req.generation > i64::MAX as u64
+    {
+        return Err(INVALID);
+    }
+    // Canonical form: a sorted set, so the order given never matters.
+    let mut hexes = req.issuers.clone();
+    hexes.sort();
+    hexes.dedup();
+    let keys = hexes
+        .iter()
+        .map(|h| PublicKey::from_sec1(&fixed::<65>(h)?).map_err(|_| INVALID))
+        .collect::<Result<Vec<_>>>()?;
+    let text = hexes.join(",");
+    if let Some(current) = profile.issuer_generation {
+        if req.generation < current {
+            return Err(Failure("stale_generation"));
+        }
+        if req.generation == current {
+            let saved: Option<String> = profile
+                .db
+                .query_row("SELECT keys FROM issuers WHERE id=1", [], |r| r.get(0))
+                .optional()?;
+            return match saved {
+                Some(saved) if saved == text => Ok(json!({"generation":req.generation})),
+                _ => Err(Failure("id_conflict")),
+            };
+        }
+    }
+    profile.db.execute(
+        "INSERT INTO issuers(id,generation,keys) VALUES(1,?,?)
+        ON CONFLICT(id) DO UPDATE SET generation=excluded.generation,keys=excluded.keys",
+        params![req.generation as i64, text],
+    )?;
+    profile.set_pins(keys)?;
+    profile.issuer_generation = Some(req.generation);
+    Ok(json!({"generation":req.generation}))
 }
