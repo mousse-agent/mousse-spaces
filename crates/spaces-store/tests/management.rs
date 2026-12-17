@@ -34,7 +34,6 @@ fn fixture() -> Fixture {
     let admin = owner.apply([2; 16], 1, admit(2, true)).unwrap().id;
     let jo = owner.apply([3; 16], 2, admit(3, false)).unwrap().id;
     let sam = owner.apply([4; 16], 3, admit(4, false)).unwrap().id;
-    drop(owner);
     Fixture {
         _root: root,
         store,
@@ -100,12 +99,26 @@ fn set_admin_is_owner_only() {
 fn remove_member_allows_moderators_and_self_only() {
     let f = fixture();
     assert!(denied(f.run(3, f.jo, 9, Action::RemoveMember(f.sam))));
-    // An admin cannot remove another admin or the owner.
+    // An admin cannot remove the owner.
     let other = fixture();
     assert!(other
         .run(2, other.admin, 9, Action::RemoveMember(other.owner))
         .is_err());
     assert_eq!(other.revision(), Fixture::REV);
+    // An admin cannot remove another admin.
+    let peers = fixture();
+    let owner = peers.store.session(peers.group, &key(1)).unwrap();
+    let promote = Action::SetAdmin {
+        member: peers.sam,
+        admin: true,
+    };
+    let raw = peers.signed(1, peers.owner, 8, Fixture::REV, promote);
+    owner.apply_signed(&raw, 1).unwrap();
+    let remove = Action::RemoveMember(peers.sam);
+    let raw = peers.signed(2, peers.admin, 9, Fixture::REV + 1, remove);
+    let admin = peers.store.session(peers.group, &key(2)).unwrap();
+    assert!(admin.apply_signed(&raw, 1).is_err());
+    assert_eq!(peers.revision(), Fixture::REV + 1);
     assert_eq!(f.revision(), Fixture::REV);
     assert_eq!(
         f.run(2, f.admin, 9, Action::RemoveMember(f.sam)).unwrap(),
