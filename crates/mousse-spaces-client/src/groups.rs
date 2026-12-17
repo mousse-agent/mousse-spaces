@@ -204,6 +204,49 @@ async fn open(profile: &mut Profile, req: Open) -> Result<Value> {
     Ok(result)
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct Older {
+    group_id: String,
+    channel_id: String,
+    before: String,
+}
+
+/// Messages just before `before`, ascending. Read positions are unchanged.
+/// Page on with the lowest returned sequence until it is "1" or none remain.
+async fn history(profile: &mut Profile, req: Older) -> Result<Value> {
+    let id: Id = fixed(&req.channel_id)?;
+    let before = counter(&req.before)?;
+    if before == 0 {
+        return Err(INVALID);
+    }
+    let mut client = connect(&profile.endpoint, &profile.groups, &req.group_id).await?;
+    let page = client.history(id, Some(before)).await?;
+    let mut result = json!({"groupId":req.group_id,"channelId":req.channel_id,
+        "head":page.head.to_string(),"messages":[]});
+    let mut size = 1 + serde_json::to_vec(&json!({"re":u32::MAX,"result":&result}))
+        .map_err(|_| FULL)?
+        .len();
+    let mut messages = Vec::new();
+    // Rows arrive newest first. Keep the contiguous run that fits next to `before`.
+    for row in page.rows {
+        let message = json!({"messageId":hex::encode(row.message.id),"sequence":row.seq.to_string(),
+            "memberId":hex::encode(row.message.member),"text":row.message.text});
+        size += serde_json::to_vec(&message).map_err(|_| FULL)?.len()
+            + usize::from(!messages.is_empty());
+        if size > crate::LIMIT {
+            if messages.is_empty() {
+                return Err(FULL);
+            }
+            break;
+        }
+        messages.push(message);
+    }
+    messages.reverse();
+    result["messages"] = Value::Array(messages);
+    Ok(result)
+}
+
 pub(crate) async fn dispatch(profile: &mut Profile, op: Operation, input: &str) -> Result<Value> {
     match op {
         Operation::List => list(profile, object(input)?).await,
@@ -231,13 +274,17 @@ pub(crate) async fn dispatch(profile: &mut Profile, op: Operation, input: &str) 
         }
         Operation::Open => open(profile, object(input)?).await,
         Operation::Send => outbox::send(profile, input).await,
-        Operation::Invite => commands::invite(profile, input).await,
-        Operation::PendingList => commands::pending_list(profile, input).await,
-        Operation::PendingDecide => commands::pending_decide(profile, input).await,
-        Operation::CommandStatus => commands::status(profile, input).await,
-        Operation::JoinPreview => join::preview(profile, input).await,
-        Operation::Join => join::join(profile, input).await,
-        Operation::JoinStatus => join::status(profile, input).await,
-        Operation::JoinCancel => join::cancel(profile, input).await,
+        Operation::Invite => Box::pin(commands::invite(profile, input)).await,
+        Operation::PendingList => Box::pin(commands::pending_list(profile, input)).await,
+        Operation::PendingDecide => Box::pin(commands::pending_decide(profile, input)).await,
+        Operation::CommandStatus => Box::pin(commands::status(profile, input)).await,
+        Operation::ChannelCreate => Box::pin(commands::channel(profile, input, false)).await,
+        Operation::ChannelUpdate => Box::pin(commands::channel(profile, input, true)).await,
+        Operation::History => Box::pin(history(profile, object(input)?)).await,
+        Operation::Permissions => Box::pin(commands::permissions(profile, input)).await,
+        Operation::JoinPreview => Box::pin(join::preview(profile, input)).await,
+        Operation::Join => Box::pin(join::join(profile, input)).await,
+        Operation::JoinStatus => Box::pin(join::status(profile, input)).await,
+        Operation::JoinCancel => Box::pin(join::cancel(profile, input)).await,
     }
 }

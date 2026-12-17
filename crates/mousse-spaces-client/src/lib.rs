@@ -84,6 +84,14 @@ pub enum Operation {
     PendingDecide,
     #[serde(rename = "groups.commands.status")]
     CommandStatus,
+    #[serde(rename = "groups.channels.create")]
+    ChannelCreate,
+    #[serde(rename = "groups.channels.update")]
+    ChannelUpdate,
+    #[serde(rename = "groups.history")]
+    History,
+    #[serde(rename = "groups.permissions")]
+    Permissions,
     #[serde(rename = "groups.join.preview")]
     JoinPreview,
     #[serde(rename = "groups.join")]
@@ -104,7 +112,7 @@ pub const CAPABILITIES_V1: [&str; 5] = [
 ];
 
 /// Every operation, advertised by a version 2 `hello`.
-pub const CAPABILITIES: [&str; 13] = [
+pub const CAPABILITIES: [&str; 17] = [
     "groups.list",
     "groups.info",
     "groups.channels.info",
@@ -114,6 +122,10 @@ pub const CAPABILITIES: [&str; 13] = [
     "groups.pending.list",
     "groups.pending.decide",
     "groups.commands.status",
+    "groups.channels.create",
+    "groups.channels.update",
+    "groups.history",
+    "groups.permissions",
     "groups.join.preview",
     "groups.join",
     "groups.join.status",

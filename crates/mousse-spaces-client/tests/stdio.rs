@@ -489,6 +489,67 @@ async fn invite_join_approve_and_read_general_over_lan() {
     owner.call("groups.send", &send);
     let page = guest.call("groups.open", &general)["result"].clone();
     assert_eq!(page["messages"][0]["text"], "welcome");
+
+    // Channels and permissions use the same opId journal.
+    let info = owner.call("groups.info", &json!({"groupId":handle}))["result"].clone();
+    let me = info["myMemberId"].clone();
+    let create = json!({"groupId":handle,"opId":"channel-1","expectedRevision":info["revision"],
+        "name":"Plans","memberIds":[me, joined["memberId"]],"botIds":[]});
+    let created = owner.call("groups.channels.create", &create)["result"].clone();
+    assert_eq!(
+        owner.call("groups.channels.create", &create)["result"],
+        created
+    );
+    // The journal compares the roster in signing order, so a reordered retry matches.
+    let mut reordered = create.clone();
+    reordered["memberIds"] = json!([joined["memberId"], me]);
+    assert_eq!(
+        owner.call("groups.channels.create", &reordered)["result"],
+        created
+    );
+    let plans = json!({"groupId":joined["groupId"],"channelId":created["channelId"]});
+    let seen = guest.call("groups.channels.info", &plans)["result"].clone();
+    assert_eq!(seen["name"], "Plans");
+    let mut update = create.clone();
+    update["opId"] = json!("channel-2");
+    update["expectedRevision"] = created["revision"].clone();
+    update["channelId"] = created["channelId"].clone();
+    update["memberIds"] = json!([me]);
+    let updated = owner.call("groups.channels.update", &update)["result"].clone();
+    assert_eq!(updated["channelId"], created["channelId"]);
+    assert_eq!(
+        guest.call("groups.channels.info", &plans)["error"],
+        "access_denied"
+    );
+    let mut stale = update.clone();
+    stale["opId"] = json!("channel-3");
+    assert_eq!(
+        owner.call("groups.channels.update", &stale)["error"],
+        "stale_revision"
+    );
+    let permissions = json!({"groupId":handle,"opId":"perm-1","expectedRevision":updated["revision"],
+        "membersCanAddChannels":false,"membersCanInvite":true});
+    owner.call("groups.permissions", &permissions);
+    let listed = guest.call("groups.info", &json!({"groupId":joined["groupId"]}))["result"].clone();
+    assert_eq!(listed["membersCanAddChannels"], false);
+    assert_eq!(listed["membersCanInvite"], true);
+
+    // Older history pages backwards without moving the read position.
+    let mut more = send.clone();
+    more["clientMessageId"] = json!("hello-2");
+    more["text"] = json!("second");
+    owner.call("groups.send", &more);
+    let mut older = general.clone();
+    older["before"] = json!("2");
+    let earlier = guest.call("groups.history", &older)["result"].clone();
+    assert_eq!(earlier["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(earlier["messages"][0]["text"], "welcome");
+    let mut unread = general.clone();
+    unread.as_object_mut().unwrap();
+    assert_eq!(
+        guest.call("groups.channels.info", &unread)["result"]["unread"],
+        1
+    );
     guest.finish();
 
     // The joined Group is enrolled again after a restart.
