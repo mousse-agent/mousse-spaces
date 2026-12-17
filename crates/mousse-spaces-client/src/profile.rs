@@ -419,6 +419,13 @@ impl Profile {
                 started INTEGER NOT NULL,
                 destination TEXT NOT NULL
             ) STRICT;
+            CREATE TABLE IF NOT EXISTS bot_keys (
+                scope TEXT NOT NULL, op_id TEXT NOT NULL, name TEXT NOT NULL,
+                secret BLOB CHECK(length(secret)=32),
+                bot BLOB CHECK(length(bot)=16),
+                removed INTEGER NOT NULL DEFAULT 0 CHECK(removed IN (0,1)),
+                PRIMARY KEY(scope,op_id)
+            ) STRICT;
             CREATE TABLE IF NOT EXISTS creations (
                 op_id TEXT PRIMARY KEY, request TEXT NOT NULL,
                 secret BLOB NOT NULL CHECK(length(secret)=32),

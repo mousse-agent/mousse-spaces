@@ -307,6 +307,10 @@ async fn serve(
                                     | Operation::CreateStatus
                                     | Operation::PassSupply
                                     | Operation::IssuersSet
+                                    | Operation::BotsRegister
+                                    | Operation::BotsRemove
+                                    | Operation::BotsList
+                                    | Operation::BotsPending
                             ) =>
                     {
                         p.request(op, input).await.map_err(|e| e.code())

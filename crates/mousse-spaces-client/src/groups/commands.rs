@@ -103,6 +103,32 @@ pub(super) async fn execute(
     expected: u64,
     action: Option<Action>,
 ) -> Result<Receipt> {
+    execute_with(
+        db, endpoint, groups, scope, op, request, expected, action, None,
+    )
+    .await
+}
+
+/// A new bot's key, kept beside the journal entry of its registration and
+/// written in the same transaction, so neither exists without the other.
+pub(super) struct BotKey<'a> {
+    pub name: &'a str,
+    pub secret: &'a [u8; 32],
+}
+
+/// [`execute`], with a bot key written together with a new journal entry.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn execute_with(
+    db: &mut rusqlite::Connection,
+    endpoint: &Endpoint,
+    groups: &[Binding],
+    scope: &str,
+    op: &str,
+    request: &str,
+    expected: u64,
+    action: Option<Action>,
+    beside: Option<BotKey<'_>>,
+) -> Result<Receipt> {
     if let Some((record, expected)) = journaled(db, scope, op, request)? {
         return replay(endpoint, groups, scope, &record, expected).await;
     }
@@ -110,20 +136,35 @@ pub(super) async fn execute(
     let action = action.ok_or(STORAGE)?;
     let prepared = client.prepare_command_at(spaces_client::random()?, expected, action)?;
     let settled = spaces_client::now()? + SETTLED_MS;
-    let inserted = db.execute(
-        "INSERT INTO commands(scope,op_id,request,record,expected,settled)
-         SELECT ?,?,?,?,?,? WHERE (SELECT count(*) FROM commands)<4096",
-        params![
-            scope,
-            op,
-            request,
-            prepared.record(),
-            expected as i64,
-            settled as i64
-        ],
-    )?;
-    if inserted != 1 {
-        return Err(FULL);
+    // The transaction ends before anything is sent.
+    {
+        let tx = db.transaction()?;
+        let inserted = tx.execute(
+            "INSERT INTO commands(scope,op_id,request,record,expected,settled)
+             SELECT ?,?,?,?,?,? WHERE (SELECT count(*) FROM commands)<4096",
+            params![
+                scope,
+                op,
+                request,
+                prepared.record(),
+                expected as i64,
+                settled as i64
+            ],
+        )?;
+        if inserted != 1 {
+            return Err(FULL);
+        }
+        if let Some(key) = beside {
+            let kept = tx.execute(
+                "INSERT INTO bot_keys(scope,op_id,name,secret)
+                 SELECT ?,?,?,? WHERE (SELECT count(*) FROM bot_keys WHERE secret IS NOT NULL)<256",
+                params![scope, op, key.name, key.secret],
+            )?;
+            if kept != 1 {
+                return Err(FULL);
+            }
+        }
+        tx.commit()?;
     }
     let id = client
         .transmit_command(&prepared)
@@ -165,6 +206,8 @@ async fn resume(profile: &mut Profile, scope: &str, op: &str) -> Result<Option<V
                 revision: expected as u64 + 1,
                 id,
             };
+            // Finish what a stop after the commit left undone locally.
+            super::bots::settle(&profile.db, scope, &request, &receipt)?;
             Ok(Some(json!({"opId":op,"state":"committed",
                 "result":output(profile, scope, &request, &receipt)?})))
         }
@@ -176,7 +219,12 @@ async fn resume(profile: &mut Profile, scope: &str, op: &str) -> Result<Option<V
 }
 
 /// The reply for a committed command, rebuilt from its request and receipt.
-fn output(profile: &Profile, scope: &str, request: &Value, r: &Receipt) -> Result<Value> {
+pub(super) fn output(
+    profile: &Profile,
+    scope: &str,
+    request: &Value,
+    r: &Receipt,
+) -> Result<Value> {
     let revision = r.revision.to_string();
     let id = || r.id.map(hex::encode).ok_or(STORAGE);
     Ok(match request["kind"].as_str() {
@@ -192,6 +240,7 @@ fn output(profile: &Profile, scope: &str, request: &Value, r: &Receipt) -> Resul
             json!({"groupId":scope,"inviteId":hex::encode(invite),"purpose":"member",
                 "locator":invitation(profile, group, invite, expires)?,"expires":expires})
         }
+        Some("bots.register") => json!({"revision":revision,"botId":id()?}),
         Some("channels.create" | "channels.update") => {
             json!({"revision":revision,"channelId":id()?})
         }
