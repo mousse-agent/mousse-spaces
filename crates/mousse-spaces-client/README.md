@@ -156,6 +156,8 @@ Terminate the process to cancel an in-flight call and treat writes as uncertain.
 | `groups.retention` | `groupId, opId, expectedRevision, retentionDays` | Message retention in days, `0` for none. Returns `revision`. Version 2 only. A server too old for retention refuses it with `access_denied`. |
 | `groups.channels.posting` | `groupId, opId, expectedRevision, channelId, adminsOnly` | Version 2 only. Only owners and admins may post in that channel, or everyone again. Returns `revision`. |
 | `groups.channels.mute` | `groupId, opId, channelId, muted` | Version 2 only. Mutes or unmutes the channel for this member only, signed on the session that sends it. Changes no revision. Returns `groupId, channelId, muted`. |
+| `groups.leave` | `groupId, opId, expectedRevision` | Version 2 only. Removes your own member and revokes this device. Returns `revision`. |
+| `groups.delete` | `groupId, opId, expectedRevision` | Version 2 only. Owner only. Deletes the Group and revokes this device. Returns `revision`. |
 | `groups.commands.status` | `groupId, opId` | Reads the receipt without running the command: `{opId, state: "committed", result}`. A denied read (access may have changed since) returns `access_denied`, never absence. An unknown opId returns `unknown_operation`. |
 | `groups.join.preview` | `locator` | Parses a Join locator offline and returns `kind, host, fingerprint, expires`. A locator for any other server returns `trust_failed`. |
 | `groups.join` | `operationId, locator, displayName` | Applies with a new key. Returns `{operationId, state: "pending", comparison, expires}`. |
@@ -226,7 +228,7 @@ Deleting the database loses retry identity. Never reset it to bypass a limit.
 
 Group edits (`groups.invite`, `groups.pending.decide`, `groups.channels.create`,
 `groups.channels.update`, `groups.permissions`, `groups.retention`,
-`groups.channels.posting`, `groups.channels.mute`) take an `opId`
+`groups.channels.posting`, `groups.channels.mute`, `groups.leave`, `groups.delete`) take an `opId`
 (1–128 ASCII letters, digits or `-_:.`) unique within the Group handle.
 The child signs the command at the reviewed revision and journals it in
 `client.sqlite` before sending it. Up to 4096 commands are kept. Reusing an
@@ -336,3 +338,13 @@ link must name this profile's own server. Protected inputs and candidates
 live only in memory, at most eight each. The creator key, owner keys and
 added device keys are stored in `client.sqlite` with their reviewed
 destination, and Groups created or added here are enrolled again on start.
+
+**Leaving and deleting.** Both revoke the device that sends them. For an hour
+after the commit the server still lets that device read the one receipt, so
+an explicit retry of the same request and `groups.commands.status` answer as
+usual. A lost reply is not success or failure: read the receipt before
+deciding. After that hour the outcome can no longer be read back.
+
+**Known limit: transferring ownership.** Not offered over stdio yet. The
+successor must sign an acceptance that the owner submits within 60 seconds,
+so it needs an in-band handoff between the two clients.
