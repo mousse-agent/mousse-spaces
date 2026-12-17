@@ -639,3 +639,38 @@ async fn unix_concurrent_binders_get_one_socket() {
     r.server.abort();
     r.listener.abort();
 }
+
+#[tokio::test]
+async fn a_node_id_that_is_not_the_signing_key_hash_refuses_to_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("managed");
+    std::fs::create_dir(&root).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let leaf_key = KeyPair::generate().unwrap();
+    let leaf = CertificateParams::new(vec!["127.0.0.1".to_owned()]).unwrap();
+    let cert = leaf.self_signed(&leaf_key).unwrap().der().to_vec();
+    let managed = |node_id: [u8; 32]| Managed {
+        store: ManagedStore::open(&root).unwrap(),
+        issuers: IssuerKeys::new([key(0x11).public_key()]).into(),
+        denials: Default::default(),
+        assignments: Assignments::default(),
+        node_id,
+        boot_id: BOOT,
+    };
+    let bind = |node_id| {
+        Server::bind_managed(
+            "127.0.0.1:0".parse().unwrap(),
+            managed(node_id),
+            cert.clone(),
+            leaf_key.serialize_der(),
+            key(1),
+        )
+    };
+    let err = bind(key(2).public_key().fingerprint()).await.err().unwrap();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    assert!(bind(node_id()).await.is_ok());
+}

@@ -545,6 +545,10 @@ denial is lifted again before the session notices. At most 4096 denials are kept
 dropped first, and `deny_list_full` is returned when none can be. The list
 is held in memory: the supervisor re-sends live denials after a restart.
 
+`NODE_ID_HEX` must be SHA-256 of the 65-byte SEC1 public key in
+`SERVER_KEY` (the pass `nodeId`); `serve --managed` and
+`serve-public --managed` refuse to start otherwise.
+
 `ISSUER_KEYS` is re-read every 2 seconds, like `ASSIGNMENTS`. A file that
 fails to parse (or lists no key) keeps the last good keys and logs one line
 without its contents.

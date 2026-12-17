@@ -315,6 +315,15 @@ impl Server {
         pkcs8: Vec<u8>,
         signing: SoftwareKey,
     ) -> io::Result<Self> {
+        // A pass names the node by SHA-256 of its SEC1 signing key.
+        if let Backend::Managed(m) = &backend {
+            if m.node_id != signing.public_key().fingerprint() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "node ID must be SHA-256 of the server signing key",
+                ));
+            }
+        }
         let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(
             rustls::crypto::aws_lc_rs::default_provider(),
         ))

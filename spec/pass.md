@@ -26,7 +26,7 @@ except 15. A noncanonical encoding (such as an integer not in its shortest form)
 | 2 | issuerKeyId | bstr 8 | first 8 bytes of SHA-256 of the issuer's SEC1 public key |
 | 3 | passId | bstr 16 | random |
 | 4 | spaceId | bstr 16 | |
-| 5 | nodeId | bstr 32 | the target node's ID |
+| 5 | nodeId | bstr 32 | the target node's ID: SHA-256 of the node's 65-byte SEC1 server signing key |
 | 6 | epoch | uint | ≥ 1, the Space's assignment epoch |
 | 7 | personRef | bstr 32 | opaque per (realm, user, Space) |
 | 8 | deviceKeyHash | bstr 32 | SHA-256 of the device's 65-byte SEC1 public key |
