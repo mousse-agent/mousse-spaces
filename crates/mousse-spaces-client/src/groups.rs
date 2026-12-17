@@ -1,4 +1,6 @@
 mod commands;
+mod creation;
+mod devices;
 mod hosted;
 mod join;
 mod outbox;
@@ -280,6 +282,32 @@ async fn history(profile: &mut Profile, req: Older) -> Result<Value> {
     Ok(result)
 }
 
+/// Device and private-server creation operations.
+async fn owned(profile: &mut Profile, op: Operation, input: &str) -> Result<Value> {
+    match op {
+        Operation::Create => Box::pin(create(profile, input)).await,
+        Operation::Devices => Box::pin(devices::devices(profile, input)).await,
+        Operation::Protect => creation::protect(profile, input),
+        Operation::Connect => creation::connect(profile, input),
+        Operation::Confirm => Box::pin(creation::confirm(profile, input)).await,
+        Operation::Status => Box::pin(creation::status(profile, input)).await,
+        _ => Err(INVALID),
+    }
+}
+
+/// A string target is a hosted Group; `{serverHandle}` is a private server.
+async fn create(profile: &mut Profile, input: &str) -> Result<Value> {
+    let hosted = serde_json::from_str::<Value>(input)
+        .map_err(|_| INVALID)?
+        .get("target")
+        .is_some_and(Value::is_string);
+    if hosted {
+        Box::pin(hosted::create(profile, input)).await
+    } else {
+        Box::pin(creation::create(profile, input)).await
+    }
+}
+
 pub(crate) async fn dispatch(profile: &mut Profile, op: Operation, input: &str) -> Result<Value> {
     // Joining and invitations go through the profile's own private server.
     if !profile.private
@@ -290,6 +318,11 @@ pub(crate) async fn dispatch(profile: &mut Profile, op: Operation, input: &str) 
                 | Operation::Join
                 | Operation::JoinStatus
                 | Operation::JoinCancel
+                | Operation::Devices
+                | Operation::Protect
+                | Operation::Connect
+                | Operation::Confirm
+                | Operation::Status
         )
     {
         return Err(crate::Failure("unsupported"));
@@ -357,7 +390,13 @@ pub(crate) async fn dispatch(profile: &mut Profile, op: Operation, input: &str) 
         Operation::Join => Box::pin(join::join(profile, input)).await,
         Operation::JoinStatus => Box::pin(join::status(profile, input)).await,
         Operation::JoinCancel => Box::pin(join::cancel(profile, input)).await,
-        Operation::Create => Box::pin(hosted::create(profile, input)).await,
+        // Kept out of this frame: the main thread's stack is small in debug builds.
+        Operation::Create
+        | Operation::Devices
+        | Operation::Protect
+        | Operation::Connect
+        | Operation::Confirm
+        | Operation::Status => Box::pin(owned(profile, op, input)).await,
         Operation::CreateStatus => hosted::status(profile, input),
         Operation::PassSupply => hosted::supply(profile, input),
         Operation::IssuersSet => hosted::issuers(profile, input),

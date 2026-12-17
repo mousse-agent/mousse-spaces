@@ -1,0 +1,382 @@
+//! `groups.devices`: list, approve and revoke this member's devices, and add
+//! this profile as a new device of an existing member.
+use super::{
+    commands::{execute, token},
+    connect, counter, object, Profile,
+};
+use crate::{
+    profile::{destination, enroll, fixed},
+    Failure, Result, INVALID, STORAGE,
+};
+use mousse_net_core::identity::SoftwareKey;
+use rusqlite::{params, OptionalExtension};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use spaces_core::{
+    wire::{Action, DeviceRequest},
+    Id,
+};
+use zeroize::Zeroizing;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, tag = "action")]
+enum Request {
+    #[serde(rename = "list", rename_all = "camelCase")]
+    List {
+        group_id: String,
+        #[serde(default)]
+        cursor: Option<String>,
+        #[serde(default)]
+        revoked: bool,
+    },
+    #[serde(rename = "approve", rename_all = "camelCase")]
+    Approve {
+        group_id: String,
+        op_id: String,
+        expected_revision: String,
+        request_id: String,
+    },
+    #[serde(rename = "revoke", rename_all = "camelCase")]
+    Revoke {
+        group_id: String,
+        op_id: String,
+        expected_revision: String,
+        device_id: String,
+    },
+    /// On the new device: apply, then repeat the same call to finish.
+    #[serde(rename = "add", rename_all = "camelCase")]
+    Add {
+        operation_id: String,
+        group: String,
+        member_id: String,
+    },
+}
+
+pub(super) async fn devices(profile: &mut Profile, input: &str) -> Result<Value> {
+    match object::<Request>(input)? {
+        Request::List {
+            group_id,
+            cursor,
+            revoked,
+        } => {
+            let after = cursor.as_deref().map(fixed).transpose()?;
+            list(profile, &group_id, after, revoked).await
+        }
+        Request::Approve {
+            group_id,
+            op_id,
+            expected_revision,
+            request_id,
+        } => {
+            let request: Id = fixed(&request_id)?;
+            let text = json!({"kind":"device.approve","expectedRevision":expected_revision,
+                "requestId":request_id})
+            .to_string();
+            // A journaled approval returns its receipt even after the request
+            // was consumed. execute rejects a changed request under the same opId.
+            let journaled: bool = profile.db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM commands WHERE scope=? AND op_id=?)",
+                params![group_id, op_id],
+                |r| r.get(0),
+            )?;
+            if journaled {
+                return replayed(profile, &group_id, &op_id, &text, &expected_revision).await;
+            }
+            // Approve only a request this device just listed, with its exact key.
+            let applicant = {
+                let mut client = connect(&profile.endpoint, &profile.groups, &group_id).await?;
+                let list = client.devices(None, false).await?;
+                list.requests
+                    .into_iter()
+                    .find(|r| r.id == request)
+                    .ok_or(crate::DENIED)?
+                    .applicant
+            };
+            command(
+                profile,
+                &group_id,
+                &op_id,
+                &text,
+                &expected_revision,
+                Action::ApproveDevice { request, applicant },
+            )
+            .await
+        }
+        Request::Revoke {
+            group_id,
+            op_id,
+            expected_revision,
+            device_id,
+        } => {
+            let device: Id = fixed(&device_id)?;
+            let member = connect(&profile.endpoint, &profile.groups, &group_id)
+                .await?
+                .member();
+            let text = json!({"kind":"device.revoke","expectedRevision":expected_revision,
+                "deviceId":device_id})
+            .to_string();
+            command(
+                profile,
+                &group_id,
+                &op_id,
+                &text,
+                &expected_revision,
+                Action::Revoke { member, device },
+            )
+            .await
+        }
+        Request::Add {
+            operation_id,
+            group,
+            member_id,
+        } => add(profile, &operation_id, &group, &member_id).await,
+    }
+}
+
+async fn replayed(
+    profile: &mut Profile,
+    scope: &str,
+    op: &str,
+    text: &str,
+    expected: &str,
+) -> Result<Value> {
+    let receipt = execute(
+        &mut profile.db,
+        &profile.endpoint,
+        &profile.groups,
+        scope,
+        op,
+        text,
+        counter(expected)?,
+        None,
+    )
+    .await?;
+    Ok(output(&receipt))
+}
+
+fn output(receipt: &super::commands::Receipt) -> Value {
+    let mut out = json!({"revision": receipt.revision.to_string()});
+    if let Some(id) = receipt.id {
+        out["deviceId"] = json!(hex::encode(id));
+    }
+    out
+}
+
+async fn command(
+    profile: &mut Profile,
+    scope: &str,
+    op: &str,
+    text: &str,
+    expected: &str,
+    action: Action,
+) -> Result<Value> {
+    if !token(op) {
+        return Err(INVALID);
+    }
+    let receipt = execute(
+        &mut profile.db,
+        &profile.endpoint,
+        &profile.groups,
+        scope,
+        op,
+        text,
+        counter(expected)?,
+        Some(action),
+    )
+    .await?;
+    Ok(output(&receipt))
+}
+
+async fn list(
+    profile: &mut Profile,
+    scope: &str,
+    after: Option<Id>,
+    revoked: bool,
+) -> Result<Value> {
+    let binding = profile
+        .groups
+        .iter()
+        .find(|g| g.handle == scope)
+        .ok_or(crate::DENIED)?;
+    let group = binding.group;
+    let mut client = connect(&profile.endpoint, &profile.groups, scope).await?;
+    let member = client.member();
+    let list = client.devices(after, revoked).await?;
+    let devices: Vec<Value> = list
+        .devices
+        .iter()
+        .map(|d| json!({"deviceId":hex::encode(d.id),"current":d.current,"revoked":d.revoked}))
+        .collect();
+    let requests: Vec<Value> = list
+        .requests
+        .iter()
+        .map(|r| {
+            json!({"requestId":hex::encode(r.id),
+                "comparison":hex::encode(r.comparison(group, member)),"expires":r.expires})
+        })
+        .collect();
+    let mut out = json!({"groupId":scope,"group":hex::encode(group),
+        "memberId":hex::encode(member),"devices":devices,"requests":requests});
+    if let Some(next) = list.next {
+        out["next"] = json!(hex::encode(next));
+    }
+    Ok(out)
+}
+
+struct Row {
+    request: String,
+    group: Id,
+    member: Id,
+    secret: Zeroizing<[u8; 32]>,
+    pending: Option<DeviceRequest>,
+    state: String,
+    destination: String,
+}
+
+fn row(profile: &Profile, op: &str) -> Result<Option<Row>> {
+    Ok(profile
+        .db
+        .query_row(
+            "SELECT request,grp,member,secret,request_id,expires,state,destination
+             FROM device_adds WHERE op_id=?",
+            [op],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Id>(1)?,
+                    r.get::<_, Id>(2)?,
+                    r.get::<_, [u8; 32]>(3)?,
+                    r.get::<_, Option<Id>>(4)?,
+                    r.get::<_, Option<i64>>(5)?,
+                    r.get::<_, String>(6)?,
+                    r.get::<_, String>(7)?,
+                ))
+            },
+        )
+        .optional()?
+        .map(
+            |(request, group, member, secret, id, expires, state, destination)| {
+                let secret = Zeroizing::new(secret);
+                let pending =
+                    match (id, expires) {
+                        (Some(id), Some(expires)) => SoftwareKey::from_secret_bytes(&secret)
+                            .ok()
+                            .map(|k| DeviceRequest {
+                                id,
+                                applicant: k.public_key(),
+                                expires: expires as u64,
+                            }),
+                        _ => None,
+                    };
+                Row {
+                    request,
+                    group,
+                    member,
+                    secret,
+                    pending,
+                    state,
+                    destination,
+                }
+            },
+        ))
+}
+
+fn pending(op: &str, row: &Row) -> Result<Value> {
+    let p = row.pending.as_ref().ok_or(STORAGE)?;
+    Ok(
+        json!({"operationId":op,"state":"pending","requestId":hex::encode(p.id),
+        "comparison":hex::encode(p.comparison(row.group, row.member)),"expires":p.expires}),
+    )
+}
+
+async fn add(profile: &mut Profile, op: &str, group: &str, member: &str) -> Result<Value> {
+    if !token(op) {
+        return Err(INVALID);
+    }
+    let request = json!({"group":group,"memberId":member}).to_string();
+    let saved = row(profile, op)?;
+    let row = match saved {
+        Some(row) if row.request != request => return Err(Failure("id_conflict")),
+        Some(row) => {
+            if row.destination != destination(&profile.endpoint)? {
+                return Err(Failure("trust_failed"));
+            }
+            row
+        }
+        None => {
+            let (group, member): (Id, Id) = (fixed(group)?, fixed(member)?);
+            if profile.groups.iter().any(|g| g.group == group) {
+                return Err(Failure("existing"));
+            }
+            let key = loop {
+                let secret = Zeroizing::new(spaces_client::random::<32>()?);
+                if let Ok(key) = SoftwareKey::from_secret_bytes(&secret) {
+                    break key;
+                }
+            };
+            let inserted = profile.db.execute(
+                "INSERT INTO device_adds(op_id,request,grp,member,secret,state,destination)
+                 SELECT ?,?,?,?,?,'new',? WHERE (SELECT count(*) FROM device_adds)<256",
+                params![
+                    op,
+                    request,
+                    group,
+                    member,
+                    &*key.secret_bytes(),
+                    destination(&profile.endpoint)?
+                ],
+            )?;
+            if inserted != 1 {
+                return Err(crate::FULL);
+            }
+            row(profile, op)?.ok_or(STORAGE)?
+        }
+    };
+    let key = SoftwareKey::from_secret_bytes(&row.secret).map_err(|_| STORAGE)?;
+    // Approved already, even if an earlier reply was lost.
+    match profile.endpoint.open(&key, row.group).await {
+        Ok(_) => return added(profile, op, &row, key),
+        Err(spaces_client::Error::Denied) => {}
+        Err(other) => return Err(other.into()),
+    }
+    if row.state == "added" {
+        return Err(crate::DENIED);
+    }
+    if let Some(p) = &row.pending {
+        if p.expires > spaces_client::now()? {
+            return pending(op, &row);
+        }
+    }
+    let request = profile
+        .endpoint
+        .add_device(&key, row.group, row.member)
+        .await?;
+    profile.db.execute(
+        "UPDATE device_adds SET request_id=?,expires=?,state='pending' WHERE op_id=?",
+        params![request.id, request.expires as i64, op],
+    )?;
+    let row = Row {
+        pending: Some(request),
+        ..row
+    };
+    pending(op, &row)
+}
+
+fn added(profile: &mut Profile, op: &str, row: &Row, key: SoftwareKey) -> Result<Value> {
+    if !profile.groups.iter().any(|g| g.group == row.group) {
+        let (id, endpoint) = (profile.profile_id, profile.endpoint.clone());
+        enroll(&mut profile.groups, id, &endpoint, row.group, Box::new(key))?;
+        profile.sort();
+    }
+    profile
+        .db
+        .execute("UPDATE device_adds SET state='added' WHERE op_id=?", [op])?;
+    let handle = profile
+        .groups
+        .iter()
+        .find(|g| g.group == row.group)
+        .ok_or(STORAGE)?
+        .handle
+        .clone();
+    Ok(json!({"operationId":op,"state":"added","groupId":handle}))
+}
