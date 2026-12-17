@@ -674,3 +674,35 @@ async fn a_node_id_that_is_not_the_signing_key_hash_refuses_to_start() {
     assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
     assert!(bind(node_id()).await.is_ok());
 }
+
+fn roster_request(space: Id) -> Vec<u8> {
+    cbor::encode(&Value::Map(vec![
+        (1, Value::Text("roster".into())),
+        (2, Value::Bytes(space.to_vec())),
+    ]))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn roster_lists_person_refs_after_initialization() {
+    let dir = tempfile::tempdir().unwrap();
+    let r = start(dir.path()).await;
+    let before = admin_call(&r.admin, &roster_request(SPACE)).await.unwrap();
+    assert_eq!(outcome(&before), "none");
+    initialize(&r).await;
+    let reply = admin_call(&r.admin, &roster_request(SPACE)).await.unwrap();
+    assert_eq!(outcome(&reply), "roster");
+    let mut f = Fields::decode(&reply).unwrap();
+    f.text(1).unwrap();
+    assert_eq!(f.fixed::<16>(2).unwrap(), SPACE);
+    assert_eq!(f.uint(3).unwrap(), 1);
+    assert!(f.uint(4).unwrap() > 0);
+    let members = f.array(5).unwrap();
+    assert_eq!(members.len(), 1);
+    let mut m = Fields::from_value(members[0].clone()).unwrap();
+    assert_eq!(m.fixed::<32>(1).unwrap(), [7; 32]);
+    assert_eq!(m.text(2).unwrap(), "owner");
+    assert!(f.array(6).unwrap().is_empty());
+    f.finish().unwrap();
+    r.server.abort();
+    r.listener.abort();
+}
