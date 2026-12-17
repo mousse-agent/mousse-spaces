@@ -34,7 +34,6 @@ fn fixture() -> Fixture {
     let admin = owner.apply([2; 16], 1, admit(2, true)).unwrap().id;
     let jo = owner.apply([3; 16], 2, admit(3, false)).unwrap().id;
     let sam = owner.apply([4; 16], 3, admit(4, false)).unwrap().id;
-    drop(owner);
     Fixture {
         _root: root,
         store,
