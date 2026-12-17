@@ -111,6 +111,28 @@ impl ManagedStore {
     }
 }
 
+impl ManagedStore {
+    /// The completed stage currently assigned for `space_id`, if any.
+    pub fn assignment(&self, space_id: Id) -> Result<Option<StageReceipt>> {
+        use rusqlite::OptionalExtension;
+        Ok(self
+            .catalog
+            .query_row(
+                "SELECT epoch,job_id,handle FROM stages WHERE space_id=? AND complete=1",
+                [space_id],
+                |r| {
+                    Ok(StageReceipt {
+                        space_id,
+                        epoch: crate::view::read_revision(r, 0)?,
+                        job_id: r.get(1)?,
+                        handle: r.get(2)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+}
+
 impl StageReceipt {
     fn verify(&self, db: &Connection, policy: GroupLimits) -> Result<()> {
         if db.query_row("PRAGMA application_id", [], |r| r.get::<_, i64>(0))? != 0x4d535447
