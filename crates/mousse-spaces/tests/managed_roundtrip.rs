@@ -153,6 +153,10 @@ impl Running {
 
 /// Stage the Space as the supervisor's admin path would, then serve the root.
 async fn start(root: &Path) -> Running {
+    start_with(root, Default::default()).await
+}
+
+async fn start_with(root: &Path, live: mousse_spaces::LiveLimits) -> Running {
     private_dir(root);
     ManagedStore::open(root)
         .unwrap()
@@ -180,7 +184,8 @@ async fn start(root: &Path) -> Running {
         key(1),
     )
     .await
-    .unwrap();
+    .unwrap()
+    .with_live_limits(live);
     let e = endpoint(server.address().unwrap(), &t);
     let (stop, rx) = oneshot::channel::<()>();
     let task = tokio::spawn(server.run(async move {
@@ -634,4 +639,149 @@ fn private_dir(path: &Path) {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn subscription_delivers_and_closes_at_the_deadline() {
+    use spaces_client::Event;
+    let dir = tempfile::tempdir().unwrap();
+    let r = start(&dir.path().join("managed")).await;
+    let (issuer, owner) = (key(0x11), key(0x33));
+    let general =
+        r.e.initialize(
+            &owner,
+            SPACE,
+            pass(&issuer, &owner, "initialize"),
+            OP,
+            "Team",
+            "Ada",
+        )
+        .await
+        .unwrap()
+        .general;
+    let short = pass_with(
+        &issuer,
+        &owner,
+        "open",
+        Spec {
+            lifetime_ms: 3_000,
+            ..NORMAL
+        },
+    );
+    let (mut sub, _) =
+        r.e.open_managed(&owner, SPACE, short)
+            .await
+            .unwrap()
+            .subscribe(&[(general, 0)])
+            .await
+            .unwrap();
+    let mut writer =
+        r.e.open_managed(&owner, SPACE, pass(&issuer, &owner, "open"))
+            .await
+            .unwrap();
+    let draft = writer.prepare(general, "live").unwrap();
+    writer
+        .transmit(&draft)
+        .await
+        .unwrap()
+        .acknowledge()
+        .await
+        .unwrap();
+    let wait = Duration::from_secs(10);
+    match tokio::time::timeout(wait, sub.next())
+        .await
+        .unwrap()
+        .unwrap()
+    {
+        Event::Message { seq, message, .. } => {
+            assert_eq!((seq, message.text.as_str()), (1, "live"))
+        }
+        Event::Changed { .. } => panic!("expected the message"),
+    }
+    // Idle and subscribed: the pass deadline closes the socket.
+    let started = std::time::Instant::now();
+    let end = tokio::time::timeout(wait, sub.next()).await.unwrap();
+    assert!(matches!(end, Err(Error::Denied)), "{:?}", end.err());
+    assert!(started.elapsed() < Duration::from_secs(4));
+    drop(writer);
+    r.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_event_queued_at_the_deadline_is_dropped_not_flushed() {
+    use spaces_client::Event;
+    let dir = tempfile::tempdir().unwrap();
+    // A small buffer stalls the stalled reader quickly; the long send timeout
+    // leaves the blocked send waiting until the pass deadline.
+    let live = mousse_spaces::LiveLimits {
+        send_timeout: Duration::from_secs(30),
+        send_buffer: Some(8 * 1024),
+        ..Default::default()
+    };
+    let r = start_with(&dir.path().join("managed"), live).await;
+    let (issuer, owner) = (key(0x11), key(0x33));
+    let general =
+        r.e.initialize(
+            &owner,
+            SPACE,
+            pass(&issuer, &owner, "initialize"),
+            OP,
+            "Team",
+            "Ada",
+        )
+        .await
+        .unwrap()
+        .general;
+    let short = pass_with(
+        &issuer,
+        &owner,
+        "open",
+        Spec {
+            lifetime_ms: 8_000,
+            ..NORMAL
+        },
+    );
+    let (mut sub, _) =
+        r.e.open_managed(&owner, SPACE, short)
+            .await
+            .unwrap()
+            .subscribe(&[(general, 0)])
+            .await
+            .unwrap();
+    let started = std::time::Instant::now();
+    let mut writer =
+        r.e.open_managed(&owner, SPACE, pass(&issuer, &owner, "open"))
+            .await
+            .unwrap();
+    let text = "x".repeat(15_000);
+    for _ in 0..20 {
+        let draft = writer.prepare(general, &text).unwrap();
+        writer
+            .transmit(&draft)
+            .await
+            .unwrap()
+            .acknowledge()
+            .await
+            .unwrap();
+    }
+    assert!(
+        started.elapsed() < Duration::from_secs(8),
+        "too slow to stall before the deadline"
+    );
+    tokio::time::sleep_until((started + Duration::from_secs(9)).into()).await;
+    // Drain after the deadline. A close frame would have flushed the queued
+    // event first and arrived as Denied; the dropped socket ends instead.
+    let end = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            match sub.next().await {
+                Ok(Event::Message { .. } | Event::Changed { .. }) => {}
+                Err(e) => return e,
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(end, Error::Transport);
+    drop(writer);
+    r.shutdown().await;
 }
