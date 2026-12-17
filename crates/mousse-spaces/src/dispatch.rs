@@ -574,10 +574,17 @@ impl Engine {
                         if !matches!(proof.login(), Login::Creator) {
                             store.remote(proof)?
                         } else {
-                            ensure(kind == "command")?;
                             let signed = single(&r.body)?;
                             let creator = creator.ok_or(wire::Invalid)?;
-                            let created = store.create_signed(proof, creator, &signed, now)?;
+                            let created = match kind {
+                                "command" => store.create_signed(proof, creator, &signed, now)?,
+                                // A lookup never creates; absence is an empty reply.
+                                "status" => match store.creation_status(proof, creator, &signed)? {
+                                    Some(created) => created,
+                                    None => return Ok(("ok", pack(vec![]))),
+                                },
+                                _ => return Err(wire::Invalid.into()),
+                            };
                             return Ok((
                                 "ok",
                                 pack(vec![

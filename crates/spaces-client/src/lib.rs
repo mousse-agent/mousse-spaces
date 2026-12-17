@@ -231,6 +231,47 @@ impl Endpoint {
             general: f.fixed(3)?,
         })
     }
+    /// Look up a create sent with this creator key, operation ID and owner
+    /// record without running it. `None` means the server has no such Group.
+    pub async fn create_status(
+        &self,
+        creator: &SoftwareKey,
+        op: Id,
+        owner: Owner,
+    ) -> Result<Option<Created>> {
+        let (mut transport, mut auth) =
+            Transport::authenticate(self, creator, None, Login::Creator).await?;
+        if auth.text(7)? != "creator" {
+            return Err(Error::Invalid);
+        }
+        let command = Mutation {
+            op,
+            revision: None,
+            action: Action::Create(owner),
+        };
+        let signed = command.signed(creator, None, None, now()? + 60_000);
+        let mut f = transport
+            .exchange("status", pack(vec![(1, Bytes(signed))]), "ok")
+            .await?;
+        let group: Id = match f.optional(1) {
+            None => {
+                f.finish()?;
+                return Ok(None);
+            }
+            Some(Bytes(raw)) => raw.try_into().map_err(|_| Error::Invalid)?,
+            Some(_) => return Err(Error::Invalid),
+        };
+        let created = Created {
+            group,
+            owner: f.fixed(2)?,
+            general: f.fixed(3)?,
+        };
+        if f.uint(4)? != 1 {
+            return Err(Error::Invalid);
+        }
+        Ok(Some(created))
+    }
+
     pub async fn join(
         &self,
         device: &SoftwareKey,
