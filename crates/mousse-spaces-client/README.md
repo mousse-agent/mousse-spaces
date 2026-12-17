@@ -135,7 +135,8 @@ Use unique positive u32 IDs, at most 65536 requests per process. Malformed
 frames, envelopes or duplicate IDs close the pipe. Operation failures carry
 `re` and a bounded `error` code instead of `result`. A reply too large for one
 frame returns `limit`. Remote work has a 30-second deadline and a 45-second
-watchdog covers startup and each active frame. Close stdin for normal shutdown.
+watchdog covers startup, each active frame and every write,
+including pushed events: a parent that stops reading ends the child. Close stdin for normal shutdown.
 Terminate the process to cancel an in-flight call and treat writes as uncertain.
 
 | Operation | Input fields | Behavior |
@@ -157,6 +158,21 @@ Terminate the process to cancel an in-flight call and treat writes as uncertain.
 | `groups.join` | `operationId, locator, displayName` | Applies with a new key. Returns `{operationId, state: "pending", comparison, expires}`. |
 | `groups.join.status` | `operationId` | Returns the pending result, `{state: "joined", groupId, memberId, channelId}`, `{state: "failed", errorCode: "closed"}`, or `{state: "cancelled"}`. If a lost reply left no request ID, the child looks the request up on the server with the applicant key, saves its ID and answers as usual; `{state: "retry"}` means the server holds no request, asked only after the original could no longer land. `uncertain` means the server could not give that explicit answer (unreachable, busy or a storage fault), or less than a minute has passed since the last server challenge a join was signed for. |
 | `groups.join.cancel` | `operationId` | Withdraws the request and returns `{state: "cancelled"}`. It also works after a lost reply: the request is found first. An approval that committed first returns the joined result. |
+| `groups.watch` | `groupId, channelIds` (1 to 8) | Version 2 only. Subscribes from each channel's current head and returns `{groupId, channels: [{channelId, head}]}`. The child then pushes events between replies (see below). Up to 8 watches per process. |
+
+After `groups.watch`, the child writes unsolicited frames with the same
+framing, `{"ev":"groups.changed", ...}` with no `re`, only to a parent that
+said hello version 2:
+
+- `{groupId, channelId, reason: "message", head}` for each new message;
+  call `groups.open` with `after` to read it.
+- `{groupId, reason: "revision", revision}` when the roster, channels,
+  permissions or settings change; re-read `groups.info`.
+- `{groupId, reason: "ended", error}` once when the watch stops, for example
+  `access_denied` after a removal or `unavailable` when the connection drops.
+  Watch again to resume; `groups.open` with `after` fills any gap.
+  Once the child sees a watch end, it drops that watch's unwritten notices,
+  so `ended` is the next and last frame for it, and its slot is free at once.
 
 Use the opaque `groupId` from the list. It binds the profile, server signing
 key, Group and enrolled device. Other wire IDs use 32 lowercase hex digits.

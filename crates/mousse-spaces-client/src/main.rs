@@ -41,11 +41,12 @@ fn object<'a, T: Deserialize<'a>>(raw: &'a str) -> Result<T> {
     serde_json::from_str(raw).map_err(|_| INVALID)
 }
 
-fn hello(input: &str) -> Result<Value> {
-    // Version 1 keeps its original list. Version 2 adds the Group edit ops.
+fn hello(input: &str) -> Result<(Value, u32)> {
+    // Version 1 keeps its original list. Version 2 adds the Group edit ops
+    // and `groups.watch`.
     match object::<Hello>(input)?.version {
-        1 => Ok(json!({"version":1, "capabilities":CAPABILITIES_V1})),
-        2 => Ok(json!({"version":2, "capabilities":CAPABILITIES})),
+        1 => Ok((json!({"version":1, "capabilities":CAPABILITIES_V1}), 1)),
+        2 => Ok((json!({"version":2, "capabilities":CAPABILITIES}), 2)),
         _ => Err("unsupported"),
     }
 }
@@ -65,46 +66,132 @@ fn frame(reader: &mut impl Read, first: u8) -> io::Result<Vec<u8>> {
     Ok(data)
 }
 
-fn reply(out: &mut impl Write, id: u32, result: Result<Value>) -> io::Result<()> {
-    let mut data = match result {
-        Ok(value) => serde_json::to_vec(&json!({"re": id, "result":value}))?,
-        Err(err) => serde_json::to_vec(&json!({"re": id, "error":err}))?,
-    };
-    if data.len() >= LIMIT {
-        data = serde_json::to_vec(&json!({"re":id,"error":"limit"}))?;
-    }
-    write_frame(out, &data)
-}
-
-/// An event frame (`{"ev":...}`, no `re`). Version 2 only, always written
-/// just before the reply to the request that raised it.
-fn event(out: &mut impl Write, value: &Value) -> io::Result<()> {
-    write_frame(out, &serde_json::to_vec(value)?)
-}
-
-fn write_frame(out: &mut impl Write, data: &[u8]) -> io::Result<()> {
+fn write(out: &mut impl Write, value: &Value) -> io::Result<()> {
+    let data = serde_json::to_vec(value)?;
     out.write_all(&((data.len() + 1) as u32).to_be_bytes())?;
     out.write_all(&[1])?;
-    out.write_all(data)?;
+    out.write_all(&data)?;
     out.flush()
 }
 
-fn run() -> io::Result<()> {
-    // Include partial pipe reads, blocked output and synchronous storage in the
-    // hard deadline. Between complete calls the parent may leave us idle.
-    let (timer, rx) = mpsc::sync_channel::<bool>(1);
-    std::thread::spawn(move || {
-        let mut armed = true;
-        loop {
-            if armed {
-                match rx.recv_timeout(Duration::from_secs(45)) {
-                    Ok(next) => armed = next,
-                    Err(mpsc::RecvTimeoutError::Timeout) => std::process::exit(1),
-                    Err(_) => return,
+fn reply(out: &mut impl Write, id: u32, result: Result<Value>) -> io::Result<()> {
+    let mut value = match result {
+        Ok(value) => json!({"re": id, "result":value}),
+        Err(err) => json!({"re": id, "error":err}),
+    };
+    if serde_json::to_vec(&value)?.len() >= LIMIT {
+        value = json!({"re":id,"error":"limit"});
+    }
+    write(out, &value)
+}
+
+/// Watches a version 2 parent may hold at once.
+const WATCHES: usize = 8;
+
+/// The hard deadline for startup, a partial frame, a request and every
+/// stdout write. Tests may only shorten it.
+fn deadline() -> Duration {
+    let full = Duration::from_secs(45);
+    test_override("MOUSSE_SPACES_STDIO_DEADLINE_MS", full).unwrap_or(full)
+}
+
+/// A test-only override in milliseconds, read only in debug builds. A value
+/// that does not parse, is zero or exceeds `max` is ignored.
+fn test_override(name: &str, max: Duration) -> Option<Duration> {
+    if !cfg!(debug_assertions) {
+        return None;
+    }
+    let ms: u64 = std::env::var(name).ok()?.parse().ok()?;
+    let value = Duration::from_millis(ms);
+    (ms > 0 && value <= max).then_some(value)
+}
+
+enum Tick {
+    Arm(u64),
+    Disarm(u64),
+}
+
+/// Exits the process when any armed generation outlives the deadline. Each
+/// arm gets its own generation, so a stale disarm never cancels a newer arm.
+#[derive(Clone)]
+struct Watchdog {
+    ticks: mpsc::Sender<Tick>,
+    next: std::sync::Arc<std::sync::atomic::AtomicU64>,
+}
+impl Watchdog {
+    fn start() -> Self {
+        let limit = deadline();
+        let (ticks, rx) = mpsc::channel::<Tick>();
+        std::thread::spawn(move || {
+            let mut armed: std::collections::HashMap<u64, std::time::Instant> = Default::default();
+            loop {
+                let now = std::time::Instant::now();
+                if armed.values().any(|&until| until <= now) {
+                    std::process::exit(1);
                 }
-            } else if rx.recv().is_ok() {
-                armed = true;
-            } else {
+                let wait = armed.values().min().map(|&until| until - now);
+                let tick = match wait {
+                    Some(wait) => match rx.recv_timeout(wait) {
+                        Ok(tick) => tick,
+                        Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                        Err(_) => return,
+                    },
+                    None => match rx.recv() {
+                        Ok(tick) => tick,
+                        Err(_) => return,
+                    },
+                };
+                match tick {
+                    Tick::Arm(g) => {
+                        armed.insert(g, std::time::Instant::now() + limit);
+                    }
+                    Tick::Disarm(g) => {
+                        armed.remove(&g);
+                    }
+                }
+            }
+        });
+        Self {
+            ticks,
+            next: Default::default(),
+        }
+    }
+    fn arm(&self) -> u64 {
+        let g = self.next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let _ = self.ticks.send(Tick::Arm(g));
+        g
+    }
+    fn disarm(&self, g: u64) {
+        let _ = self.ticks.send(Tick::Disarm(g));
+    }
+}
+
+fn run() -> io::Result<()> {
+    // Include startup, partial pipe reads, synchronous storage and every
+    // stdout write in the hard deadline. Between complete calls the parent
+    // may leave us idle, but never stop draining our output.
+    let dog = Watchdog::start();
+    let startup = dog.arm();
+    // Frames are read on their own thread so pushed events can be written
+    // while the parent is idle. A partial frame arms its own generation.
+    let (frames, mut incoming) = tokio::sync::mpsc::channel::<io::Result<(u64, Vec<u8>)>>(1);
+    let reader_dog = dog.clone();
+    std::thread::spawn(move || {
+        let mut reader = io::stdin().lock();
+        loop {
+            let mut first = [0];
+            match reader.read(&mut first) {
+                Ok(0) => return,
+                Ok(_) => {}
+                Err(e) => {
+                    let _ = frames.blocking_send(Err(e));
+                    return;
+                }
+            }
+            let g = reader_dog.arm();
+            let frame = frame(&mut reader, first[0]).map(|f| (g, f));
+            let failed = frame.is_err();
+            if frames.blocking_send(frame).is_err() || failed {
                 return;
             }
         }
@@ -112,18 +199,48 @@ fn run() -> io::Result<()> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    let mut reader = io::stdin().lock();
+    runtime.block_on(serve(&mut incoming, &dog, startup))
+}
+
+/// Write one frame under its own watchdog generation.
+fn guarded(dog: &Watchdog, out: &mut impl Write, value: &Value) -> io::Result<()> {
+    let g = dog.arm();
+    let result = write(out, value);
+    dog.disarm(g);
+    result
+}
+
+async fn serve(
+    incoming: &mut tokio::sync::mpsc::Receiver<io::Result<(u64, Vec<u8>)>>,
+    dog: &Watchdog,
+    startup: u64,
+) -> io::Result<()> {
     let mut writer = io::stdout().lock();
     let mut ids = HashSet::new();
     let mut profile: Option<Profile> = None;
-    let mut v2 = false;
+    let mut version = 0;
+    let queue = Queue::default();
+    let mut watches = tokio::task::JoinSet::new();
+    let mut next_watch = 0u64;
+    let delay = test_event_delay();
     while ids.len() < 65_536 {
-        let mut first = [0];
-        if reader.read(&mut first)? == 0 {
-            break;
-        }
-        timer.send(true).map_err(io::Error::other)?;
-        let data = frame(&mut reader, first[0])?;
+        let (generation, data) = tokio::select! {
+            data = incoming.recv() => match data {
+                Some(data) => data?,
+                None => break,
+            },
+            event = queue.next() => {
+                if let Some(delay) = delay {
+                    tokio::time::sleep(delay).await;
+                }
+                // Taken again after the pause: a barrier may have dropped it.
+                if let Some(event) = queue.take_if_current(event) {
+                    guarded(dog, &mut writer, &event)?;
+                }
+                while watches.try_join_next().is_some() {}
+                continue;
+            }
+        };
         let raw = std::str::from_utf8(&data[1..]).map_err(|_| io::ErrorKind::InvalidData)?;
         let req: Request = object(raw).map_err(|_| io::ErrorKind::InvalidData)?;
         if req.id == 0 || !ids.insert(req.id) {
@@ -133,12 +250,29 @@ fn run() -> io::Result<()> {
         let result = if let Some(p) = profile.as_mut() {
             if req.op == "hello" {
                 Err(INVALID)
+            } else if req.op == "groups.watch" {
+                // Pushed events go only to a parent that said hello v2.
+                if version < 2 {
+                    Err("unsupported")
+                } else if queue.live() >= WATCHES {
+                    Err("limit")
+                } else {
+                    p.watch(input)
+                        .await
+                        .map_err(|e| e.code())
+                        .map(|(value, w)| {
+                            next_watch += 1;
+                            queue.open(next_watch);
+                            watches.spawn(forward(w, next_watch, queue.clone()));
+                            value
+                        })
+                }
             } else {
                 let op = serde::de::value::StrDeserializer::<serde::de::value::Error>::new(&req.op);
                 let result = match Operation::deserialize(op) {
                     // Hosted Groups need events, so their operations are version 2 only.
                     Ok(op)
-                        if v2
+                        if version >= 2
                             || !matches!(
                                 op,
                                 Operation::Create
@@ -147,26 +281,27 @@ fn run() -> io::Result<()> {
                                     | Operation::IssuersSet
                             ) =>
                     {
-                        runtime.block_on(p.request(op, input)).map_err(|e| e.code())
+                        p.request(op, input).await.map_err(|e| e.code())
                     }
                     _ => Err("unsupported"),
                 };
+                // Pass events go just before the reply that raised them.
                 for ev in p.take_events() {
-                    if v2 {
-                        event(&mut writer, &ev)?;
+                    if version >= 2 {
+                        guarded(dog, &mut writer, &ev)?;
                     }
                 }
                 result
             }
         } else if req.op == "hello" {
-            hello(input).and_then(|mut response| {
+            hello(input).and_then(|(mut response, v)| {
                 let loaded = desktop::load()?;
-                v2 = response["version"] == 2;
-                if v2 {
+                version = v;
+                if version >= 2 {
                     response["capabilities"] = json!(loaded.capabilities());
                 }
                 profile = Some(loaded);
-                if !v2 {
+                if version < 2 {
                     if let Some(p) = profile.as_mut() {
                         p.hide_hosted();
                     }
@@ -176,13 +311,119 @@ fn run() -> io::Result<()> {
         } else {
             Err(INVALID)
         };
+        let g = dog.arm();
         reply(&mut writer, req.id, result)?;
+        dog.disarm(g);
         if profile.is_none() {
             break;
         }
-        timer.send(false).map_err(io::Error::other)?;
+        dog.disarm(startup);
+        dog.disarm(generation);
+        while watches.try_join_next().is_some() {}
     }
     Ok(())
+}
+
+/// Notices a watch may have waiting before it is ended with `limit`.
+const QUEUED: usize = 256;
+
+#[derive(Default)]
+struct Pending {
+    /// Notices in write order, tagged with their watch.
+    items: std::collections::VecDeque<(u64, Value)>,
+    /// Watches that have not ended yet.
+    live: HashSet<u64>,
+}
+
+/// The IPC event queue. When a watch ends (for example on `access_denied`),
+/// its unwritten notices are dropped and its `ended` notice is the next and
+/// last one written for it: a revocation barrier per watch.
+#[derive(Clone, Default)]
+struct Queue(std::sync::Arc<(std::sync::Mutex<Pending>, tokio::sync::Notify)>);
+impl Queue {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Pending> {
+        self.0 .0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    fn open(&self, watch: u64) {
+        self.lock().live.insert(watch);
+    }
+    /// Watches still running; an ended watch frees its slot at once.
+    fn live(&self) -> usize {
+        self.lock().live.len()
+    }
+    /// Queue a notice. `false` once the watch has ended.
+    fn push(&self, watch: u64, event: Value) -> bool {
+        let mut p = self.lock();
+        if !p.live.contains(&watch) {
+            return false;
+        }
+        if p.items.iter().filter(|(w, _)| *w == watch).count() >= QUEUED {
+            drop(p);
+            return self.end(watch, "limit", &event["groupId"]);
+        }
+        p.items.push_back((watch, event));
+        drop(p);
+        self.0 .1.notify_one();
+        true
+    }
+    /// End a watch: drop its unwritten notices and queue its end notice.
+    fn end(&self, watch: u64, error: &str, group: &Value) -> bool {
+        let mut p = self.lock();
+        if p.live.remove(&watch) {
+            p.items.retain(|(w, _)| *w != watch);
+            p.items.push_back((
+                watch,
+                json!({"ev":"groups.changed","groupId":group,"reason":"ended","error":error}),
+            ));
+        }
+        drop(p);
+        self.0 .1.notify_one();
+        false
+    }
+    /// Wait for the oldest notice without removing it.
+    async fn next(&self) -> (u64, Value) {
+        loop {
+            let notified = self.0 .1.notified();
+            if let Some(front) = self.lock().items.front().cloned() {
+                return front;
+            }
+            notified.await;
+        }
+    }
+    /// Remove and return `event` if it is still the oldest notice.
+    fn take_if_current(&self, event: (u64, Value)) -> Option<Value> {
+        let mut p = self.lock();
+        if p.items.front() == Some(&event) {
+            p.items.pop_front().map(|(_, v)| v)
+        } else {
+            None
+        }
+    }
+}
+
+/// Test hook: pause before each pushed event is written.
+fn test_event_delay() -> Option<Duration> {
+    test_override(
+        "MOUSSE_SPACES_STDIO_TEST_EVENT_DELAY_MS",
+        Duration::from_secs(2),
+    )
+}
+
+/// Queue one watch's events until it ends.
+async fn forward(mut watch: mousse_spaces_client::Watch, id: u64, queue: Queue) {
+    loop {
+        match watch.next().await {
+            Ok(event) => {
+                if !queue.push(id, event) {
+                    return;
+                }
+            }
+            Err(e) => {
+                queue.end(id, e.code(), &json!(watch.group_id()));
+                return;
+            }
+        }
+    }
 }
 
 fn main() -> ExitCode {

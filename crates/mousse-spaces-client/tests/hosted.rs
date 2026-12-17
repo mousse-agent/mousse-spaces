@@ -509,7 +509,7 @@ async fn hosted_only_profile_and_issuer_refresh() {
     let expected: Vec<&str> = mousse_spaces_client::CAPABILITIES
         .iter()
         .copied()
-        .filter(|c| *c != "groups.invite" && !c.starts_with("groups.join"))
+        .filter(|c| !mousse_spaces_client::PRIVATE_ONLY.contains(c))
         .collect();
     assert_eq!(advertised, expected);
     assert_eq!(

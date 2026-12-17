@@ -4,6 +4,7 @@ mod groups;
 mod paths;
 mod profile;
 
+pub use groups::Watch;
 pub use mousse_net_core::identity::{RawSignature, SignerError};
 pub use profile::{Enrollment, Profile};
 use serde::Deserialize;
@@ -121,16 +122,17 @@ pub const CAPABILITIES_V1: [&str; 5] = [
 
 /// Operations that go through the profile's own private server. A profile
 /// with only hosted Groups does not advertise them.
-pub const PRIVATE_ONLY: [&str; 5] = [
+pub const PRIVATE_ONLY: [&str; 6] = [
     "groups.invite",
     "groups.join.preview",
     "groups.join",
     "groups.join.status",
     "groups.join.cancel",
+    "groups.watch",
 ];
 
 /// Every operation, advertised by a version 2 `hello`.
-pub const CAPABILITIES: [&str; 21] = [
+pub const CAPABILITIES: [&str; 22] = [
     "groups.list",
     "groups.info",
     "groups.channels.info",
@@ -152,9 +154,24 @@ pub const CAPABILITIES: [&str; 21] = [
     "groups.create.status",
     "groups.pass.supply",
     "groups.issuers.set",
+    "groups.watch",
 ];
 
 impl Profile {
+    /// Start a `groups.watch`: subscribe to channels of one Group from their
+    /// current heads. Drive the returned [`Watch`] for `groups.changed` events.
+    pub async fn watch(&mut self, input: &str) -> Result<(Value, Watch)> {
+        if input.len() >= LIMIT {
+            return Err(FULL);
+        }
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            Box::pin(groups::watch(self, input)),
+        )
+        .await
+        .map_err(|_| Failure("unavailable"))?
+    }
+
     /// Accept one JSON input object and return its result without an IPC envelope.
     /// Run on a Tokio worker with I/O and timers enabled. Explicitly retry
     /// uncertain sends with their original clientMessageId.

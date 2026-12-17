@@ -17,7 +17,22 @@ use std::{
 struct Pipe(Child, u32);
 impl Pipe {
     fn start(dir: &Path) -> Self {
-        let child = std::process::Command::new(env!("CARGO_BIN_EXE_mousse-spaces-client"))
+        Self::start_with_deadline(dir, None)
+    }
+    /// A shorter watchdog deadline, for tests that wait for it.
+    fn start_with_deadline(dir: &Path, deadline_ms: Option<u64>) -> Self {
+        let env: Vec<(&str, String)> = deadline_ms
+            .map(|ms| ("MOUSSE_SPACES_STDIO_DEADLINE_MS", ms.to_string()))
+            .into_iter()
+            .collect();
+        Self::start_with_env(dir, &env)
+    }
+    fn start_with_env(dir: &Path, env: &[(&str, String)]) -> Self {
+        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_mousse-spaces-client"));
+        for (k, v) in env {
+            command.env(k, v);
+        }
+        let child = command
             .arg("stdio")
             .current_dir(dir)
             .stdin(Stdio::piped())
@@ -36,6 +51,16 @@ impl Pipe {
         out.write_all(&[1]).unwrap();
         out.write_all(&data).unwrap();
         out.flush().unwrap();
+    }
+    /// The next frame of any kind, including a pushed event.
+    fn next_frame(&mut self) -> Value {
+        let reader = self.0.stdout.as_mut().unwrap();
+        let mut header = [0; 4];
+        reader.read_exact(&mut header).unwrap();
+        let mut data = vec![0; u32::from_be_bytes(header) as usize];
+        reader.read_exact(&mut data).unwrap();
+        assert_eq!(data[0], 1);
+        serde_json::from_slice(&data[1..]).unwrap()
     }
     fn call(&mut self, op: &str, input: &Value) -> Value {
         self.write(op, input);
@@ -1078,6 +1103,438 @@ async fn an_old_profile_gains_the_challenge_column() {
     );
     p.finish();
     assert_eq!(started(dir), 0);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn watch_pushes_changes_only_to_a_version_2_parent() {
+    let root = tempfile::tempdir().unwrap();
+    let profile = tempfile::tempdir().unwrap();
+    let dir = profile.path();
+    #[cfg(unix)]
+    protect(dir, 0o700);
+    let mut store = Service::open(root.path()).unwrap();
+    let g = store.create(&key(3), [1; 16], "Atlas", "Mina").unwrap();
+    let (e, stop, task) = serve(store).await;
+    provision(dir, &e, 9, &[(g.group, 3)]);
+    let general = hex::encode(g.general);
+
+    // Version 1 never sees the op or an event.
+    let mut v1 = Pipe::start(dir);
+    v1.call("hello", &json!({"version":1}));
+    let handle = v1.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
+    let watch = json!({"groupId":handle,"channelIds":[general]});
+    assert_eq!(v1.call("groups.watch", &watch)["error"], "unsupported");
+    v1.0.stdin.take();
+    v1.finish();
+
+    let mut p = Pipe::start(dir);
+    p.hello();
+    let started = p.call("groups.watch", &watch);
+    assert_eq!(
+        started["result"],
+        json!({"groupId":handle,"channels":[{"channelId":general,"head":"0"}]})
+    );
+    // A message from another session arrives unsolicited.
+    let owner = key(3);
+    let mut writer = e.open(&owner, g.group).await.unwrap();
+    let draft = writer.prepare(g.general, "hi").unwrap();
+    writer
+        .transmit(&draft)
+        .await
+        .unwrap()
+        .acknowledge()
+        .await
+        .unwrap();
+    let event = tokio::task::block_in_place(|| p.next_frame());
+    assert_eq!(
+        event,
+        json!({"ev":"groups.changed","groupId":handle,"channelId":general,
+            "reason":"message","head":"1"})
+    );
+    // Requests still work alongside the watch.
+    assert!(p.call("groups.info", &json!({"groupId":handle}))["result"].is_object());
+    drop(writer);
+    p.0.stdin.take();
+    let output = p.0.wait_with_output().unwrap();
+    assert!(output.stderr.is_empty());
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+/// Wait up to `limit` for the child to exit; kill it otherwise.
+fn exits_within(p: &mut Pipe, limit: std::time::Duration) -> bool {
+    let start = std::time::Instant::now();
+    while start.elapsed() < limit {
+        if p.0.try_wait().unwrap().is_some() {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    p.0.kill().unwrap();
+    false
+}
+
+async fn one_group(
+    dir: &Path,
+    channels: usize,
+) -> (
+    spaces_client::Endpoint,
+    tokio::sync::oneshot::Sender<()>,
+    tokio::task::JoinHandle<std::io::Result<()>>,
+    [u8; 16],
+    Vec<[u8; 16]>,
+) {
+    let root = Box::leak(Box::new(tempfile::tempdir().unwrap()));
+    let mut store = Service::open(root.path()).unwrap();
+    let g = store.create(&key(3), [1; 16], "Atlas", "Mina").unwrap();
+    let mut ids = vec![g.general];
+    let session = store.session(g.group, &key(3)).unwrap();
+    for n in 1..channels {
+        let selection = Selection {
+            name: format!("C{n}"),
+            members: vec![g.owner],
+            bots: vec![],
+        };
+        ids.push(
+            session
+                .apply([n as u8 + 1; 16], n as u64, Command::Create(selection))
+                .unwrap()
+                .id,
+        );
+    }
+    let (e, stop, task) = serve(store).await;
+    provision(dir, &e, 9, &[(g.group, 3)]);
+    (e, stop, task, g.group, ids)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_parent_that_stops_reading_never_blocks_the_child_forever() {
+    let profile = tempfile::tempdir().unwrap();
+    let dir = profile.path();
+    #[cfg(unix)]
+    protect(dir, 0o700);
+    let (e, stop, task, group, ids) = one_group(dir, 1).await;
+    let mut p = Pipe::start_with_deadline(dir, Some(2_000));
+    p.hello();
+    let handle = p.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
+    let watch = json!({"groupId":handle,"channelIds":[hex::encode(ids[0])]});
+    assert!(p.call("groups.watch", &watch)["result"].is_object());
+    // The parent never reads again. Events fill the pipe until the child's
+    // write deadline ends it.
+    let owner = key(3);
+    let started = std::time::Instant::now();
+    let mut exited = false;
+    'post: while started.elapsed() < std::time::Duration::from_secs(90) {
+        let mut writer = e.open(&owner, group).await.unwrap();
+        for _ in 0..100 {
+            let draft = writer.prepare(ids[0], &"x".repeat(200)).unwrap();
+            writer
+                .transmit(&draft)
+                .await
+                .unwrap()
+                .acknowledge()
+                .await
+                .unwrap();
+            if p.0.try_wait().unwrap().is_some() {
+                exited = true;
+                break 'post;
+            }
+        }
+    }
+    if !exited {
+        exited = tokio::task::block_in_place(|| {
+            exits_within(&mut p, std::time::Duration::from_secs(10))
+        });
+    }
+    assert!(exited, "the child blocked on a parent that stopped reading");
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reply_does_not_disarm_the_deadline_of_the_next_partial_frame() {
+    let profile = tempfile::tempdir().unwrap();
+    let dir = profile.path();
+    #[cfg(unix)]
+    protect(dir, 0o700);
+    let (_e, stop, task, _, _) = one_group(dir, 1).await;
+    let mut p = Pipe::start_with_deadline(dir, Some(2_000));
+    p.hello();
+    // A full request, then the start of the next frame before its reply.
+    p.write("groups.list", &json!({}));
+    p.0.stdin.as_mut().unwrap().write_all(&[0, 0]).unwrap();
+    p.0.stdin.as_mut().unwrap().flush().unwrap();
+    let reply = tokio::task::block_in_place(|| p.next_frame());
+    assert!(reply["result"].is_object());
+    // The partial frame never completes: the watchdog must still end the child.
+    let exited =
+        tokio::task::block_in_place(|| exits_within(&mut p, std::time::Duration::from_secs(15)));
+    assert!(
+        exited,
+        "the reply's disarm cancelled the partial frame's deadline"
+    );
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn watch_events_start_strictly_after_the_acknowledged_heads() {
+    let profile = tempfile::tempdir().unwrap();
+    let dir = profile.path();
+    #[cfg(unix)]
+    protect(dir, 0o700);
+    let (e, stop, task, group, ids) = one_group(dir, 8).await;
+    let mut p = Pipe::start(dir);
+    p.hello();
+    let handle = p.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
+    let busy = hex::encode(ids[0]);
+    let watch =
+        json!({"groupId":handle,"channelIds":ids.iter().map(hex::encode).collect::<Vec<_>>()});
+    // Keep posting to the first channel while the watch starts.
+    let running = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let flag = running.clone();
+    let poster = tokio::spawn(async move {
+        let owner = key(3);
+        while flag.load(std::sync::atomic::Ordering::SeqCst) {
+            let mut writer = e.open(&owner, group).await.unwrap();
+            for _ in 0..100 {
+                if !flag.load(std::sync::atomic::Ordering::SeqCst) {
+                    break;
+                }
+                let draft = writer.prepare(ids[0], "x").unwrap();
+                writer
+                    .transmit(&draft)
+                    .await
+                    .unwrap()
+                    .acknowledge()
+                    .await
+                    .unwrap();
+            }
+        }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let ack = tokio::task::block_in_place(|| p.call("groups.watch", &watch));
+    let acked: u64 = ack["result"]["channels"][0]["head"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let first = tokio::task::block_in_place(|| loop {
+        let frame = p.next_frame();
+        if frame["channelId"] == busy {
+            break frame;
+        }
+    });
+    running.store(false, std::sync::atomic::Ordering::SeqCst);
+    poster.await.unwrap();
+    let head: u64 = first["head"].as_str().unwrap().parse().unwrap();
+    assert_eq!(
+        head,
+        acked + 1,
+        "first event {head} after acknowledged head {acked}"
+    );
+    p.0.stdin.take();
+    let _ = p.0.wait();
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn queued_notices_are_dropped_once_access_loss_is_seen() {
+    let root = tempfile::tempdir().unwrap();
+    let profile = tempfile::tempdir().unwrap();
+    let dir = profile.path();
+    #[cfg(unix)]
+    protect(dir, 0o700);
+    let mut store = Service::open(root.path()).unwrap();
+    let g = store.create(&key(3), [1; 16], "Atlas", "Mina").unwrap();
+    let jo = store
+        .session(g.group, &key(3))
+        .unwrap()
+        .apply(
+            [2; 16],
+            1,
+            Command::Admit {
+                display: "Jo".into(),
+                key: key(4).public_key(),
+                admin: false,
+            },
+        )
+        .unwrap()
+        .id;
+    let (e, stop, task) = serve(store).await;
+    provision(dir, &e, 9, &[(g.group, 4)]);
+    // Each pushed event waits before it is written, so notices queue up.
+    let mut p = Pipe::start_with_env(
+        dir,
+        &[("MOUSSE_SPACES_STDIO_TEST_EVENT_DELAY_MS", "300".into())],
+    );
+    p.hello();
+    let handle = p.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
+    let watch = json!({"groupId":handle,"channelIds":[hex::encode(g.general)]});
+    assert!(p.call("groups.watch", &watch)["result"].is_object());
+    let owner = key(3);
+    let mut writer = e.open(&owner, g.group).await.unwrap();
+    const N: usize = 20;
+    for _ in 0..N {
+        let draft = writer.prepare(g.general, "x").unwrap();
+        writer
+            .transmit(&draft)
+            .await
+            .unwrap()
+            .acknowledge()
+            .await
+            .unwrap();
+    }
+    // Let every notice reach the child's queue; only a few are written yet.
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    writer
+        .command([9; 16], spaces_core::wire::Action::RemoveMember(jo))
+        .await
+        .unwrap();
+    let mut messages = 0;
+    let end = tokio::task::block_in_place(|| loop {
+        let frame = p.next_frame();
+        if frame["reason"] == "message" {
+            messages += 1;
+        } else if frame["reason"] == "ended" {
+            break frame;
+        }
+    });
+    assert_eq!(end["error"], "access_denied");
+    assert!(
+        messages < N,
+        "all {messages} queued notices went out after access was lost"
+    );
+    // Nothing follows the end, and a new watch is accepted at once.
+    drop(writer);
+    p.0.stdin.take();
+    let output = p.0.wait_with_output().unwrap();
+    assert!(output.stdout.is_empty(), "frames after the end");
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_ended_watch_frees_its_slot_without_another_reply() {
+    let root = tempfile::tempdir().unwrap();
+    let profile = tempfile::tempdir().unwrap();
+    let dir = profile.path();
+    #[cfg(unix)]
+    protect(dir, 0o700);
+    let mut store = Service::open(root.path()).unwrap();
+    let admit = |store: &mut Service, owner: u8, group, op| {
+        store
+            .session(group, &key(owner))
+            .unwrap()
+            .apply(
+                [op; 16],
+                1,
+                Command::Admit {
+                    display: "Jo".into(),
+                    key: key(4).public_key(),
+                    admin: false,
+                },
+            )
+            .unwrap()
+            .id
+    };
+    let a = store.create(&key(3), [1; 16], "Atlas", "Mina").unwrap();
+    let b = store.create(&key(5), [2; 16], "Beta", "Sam").unwrap();
+    let jo = admit(&mut store, 3, a.group, 3);
+    admit(&mut store, 5, b.group, 4);
+    let (e, stop, task) = serve(store).await;
+    provision(dir, &e, 9, &[(a.group, 4), (b.group, 4)]);
+    let mut p = Pipe::start(dir);
+    p.hello();
+    let first = p.call("groups.list", &json!({}));
+    let second = p.call("groups.list", &json!({"cursor":first["result"]["next"]}));
+    let handle = |name: &str| {
+        [&first, &second]
+            .iter()
+            .map(|r| &r["result"]["groups"][0])
+            .find(|g| g["name"] == name)
+            .unwrap()["groupId"]
+            .clone()
+    };
+    let watch_a = json!({"groupId":handle("Atlas"),"channelIds":[hex::encode(a.general)]});
+    for _ in 0..8 {
+        assert!(p.call("groups.watch", &watch_a)["result"].is_object());
+    }
+    let mina = key(3);
+    let mut owner = e.open(&mina, a.group).await.unwrap();
+    owner
+        .command([9; 16], spaces_core::wire::Action::RemoveMember(jo))
+        .await
+        .unwrap();
+    let ended = tokio::task::block_in_place(|| {
+        (0..8)
+            .filter(|_| loop {
+                let frame = p.next_frame();
+                if frame["reason"] == "ended" {
+                    break true;
+                }
+            })
+            .count()
+    });
+    assert_eq!(ended, 8);
+    // The parent was idle since the last ack: the slots are free already.
+    let watch_b = json!({"groupId":handle("Beta"),"channelIds":[hex::encode(b.general)]});
+    assert!(p.call("groups.watch", &watch_b)["result"].is_object());
+    drop(owner);
+    p.0.stdin.take();
+    let _ = p.0.wait();
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_out_of_range_test_delay_is_ignored() {
+    let profile = tempfile::tempdir().unwrap();
+    let dir = profile.path();
+    #[cfg(unix)]
+    protect(dir, 0o700);
+    let (e, stop, task, group, ids) = one_group(dir, 1).await;
+    let mut p = Pipe::start_with_env(
+        dir,
+        &[("MOUSSE_SPACES_STDIO_TEST_EVENT_DELAY_MS", "3600000".into())],
+    );
+    p.hello();
+    let handle = p.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
+    let watch = json!({"groupId":handle,"channelIds":[hex::encode(ids[0])]});
+    assert!(p.call("groups.watch", &watch)["result"].is_object());
+    let owner = key(3);
+    let mut writer = e.open(&owner, group).await.unwrap();
+    let draft = writer.prepare(ids[0], "hi").unwrap();
+    writer
+        .transmit(&draft)
+        .await
+        .unwrap()
+        .acknowledge()
+        .await
+        .unwrap();
+    // The event arrives promptly; an hour-long pause would hold it.
+    let mut out = p.0.stdout.take().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut header = [0; 4];
+        if out.read_exact(&mut header).is_ok() {
+            let mut data = vec![0; u32::from_be_bytes(header) as usize];
+            if out.read_exact(&mut data).is_ok() {
+                let _ = tx.send(data);
+            }
+        }
+    });
+    let data = rx.recv_timeout(std::time::Duration::from_secs(10));
+    // Never leave a stalled child behind, even when the check fails.
+    p.0.kill().unwrap();
+    let _ = p.0.wait();
+    let data = data.expect("the out-of-range delay was applied");
+    let event: Value = serde_json::from_slice(&data[1..]).unwrap();
+    assert_eq!(event["reason"], "message");
+    drop(writer);
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
 }
