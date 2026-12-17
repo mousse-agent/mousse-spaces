@@ -4,6 +4,7 @@ use crate::{
 };
 use rusqlite::Connection;
 use sha2::{Digest, Sha256};
+use spaces_client::Address;
 use std::{path::Path, time::Duration};
 
 /// Trusted local provisioning. The device must already belong to this Group.
@@ -48,6 +49,18 @@ pub(crate) fn fixed<const N: usize>(s: &str) -> Result<[u8; N]> {
     Ok(bytes)
 }
 
+/// A fixed port. An IP address always needs a provisioned CA and SPKI pin.
+fn trusted(endpoint: &Endpoint) -> bool {
+    let pinned = matches!(&endpoint.trust,
+        Trust::Pinned { ca, .. } if (1..=65_536).contains(&ca.len()));
+    match &endpoint.address {
+        Address::Socket(a) => a.port() != 0 && !a.ip().is_unspecified() && pinned,
+        Address::Name { port, .. } => {
+            *port != 0 && (pinned || matches!(endpoint.trust, Trust::WebPki { .. }))
+        }
+    }
+}
+
 impl Profile {
     /// Open an existing absolute, private directory. No key files are read.
     /// Keep profile_id and the signer bindings stable across restarts.
@@ -57,11 +70,7 @@ impl Profile {
         endpoint: Endpoint,
         enrollments: Vec<Enrollment>,
     ) -> Result<Self> {
-        if !root.is_absolute()
-            || endpoint.address.loopback().is_none()
-            || !matches!(&endpoint.trust, Trust::Pinned { ca, .. } if (1..=65_536).contains(&ca.len()))
-            || !(1..=16).contains(&enrollments.len())
-        {
+        if !root.is_absolute() || !trusted(&endpoint) || !(1..=16).contains(&enrollments.len()) {
             return Err(STORAGE);
         }
         check(root, true, false, true)?;
@@ -116,6 +125,13 @@ impl Profile {
                 record BLOB NOT NULL CHECK(length(record)<18000),
                 seq INTEGER CHECK(seq>0),
                 PRIMARY KEY(scope,client_id)
+            ) STRICT;
+            CREATE TABLE IF NOT EXISTS commands (
+                scope TEXT NOT NULL, op_id TEXT NOT NULL, request TEXT NOT NULL,
+                record BLOB NOT NULL CHECK(length(record)<18000),
+                expected INTEGER NOT NULL CHECK(expected>=0),
+                settled INTEGER NOT NULL,
+                PRIMARY KEY(scope,op_id)
             ) STRICT;
             COMMIT;",
         )?;
