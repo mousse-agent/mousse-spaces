@@ -1,4 +1,5 @@
 use spaces_core::{
+    pass::{Expect, IssuerKeys, Mode, SpacePass},
     wire::{
         self, bytes, count,
         directory::{ChannelInfo, List},
@@ -8,23 +9,177 @@ use spaces_core::{
     },
     Id, PublicKey,
 };
-use spaces_store::{Service, SoftwareKey};
-use std::time::{SystemTime, UNIX_EPOCH};
+use spaces_store::{GroupLimits, ManagedGrant, ManagedStore, RemoteSession, Service, SoftwareKey};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 pub(crate) struct Engine {
-    pub store: Service,
+    pub backend: Backend,
     pub signing: SoftwareKey,
-    pub creator: PublicKey,
+}
+pub(crate) enum Backend {
+    /// Self-hosted: a provisioned creator key; never accepts a Space pass.
+    Standalone { store: Service, creator: PublicKey },
+    /// Hosted by Mousse Plus: every session needs a pass from a pinned issuer.
+    Managed(Managed),
+}
+/// What the supervisor currently assigns this node for one Space.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Assignment {
+    pub epoch: u64,
+    /// Unix milliseconds. No session outlives the lease.
+    pub lease_until: u64,
+    pub limits: GroupLimits,
+    pub history_days: u64,
+}
+
+/// Live assignments, shared with the supervisor that renews or revokes them.
+#[derive(Clone, Default)]
+pub struct Assignments(Arc<Mutex<HashMap<Id, Assignment>>>);
+impl Assignments {
+    pub fn set(&self, space: Id, assignment: Assignment) {
+        self.lock().insert(space, assignment);
+    }
+    pub fn remove(&self, space: Id) {
+        self.lock().remove(&space);
+    }
+    /// Replace every assignment at once (Spaces left out are revoked).
+    pub fn replace(&self, next: HashMap<Id, Assignment>) {
+        *self.lock() = next;
+    }
+    /// Parse an assignments file, one Space per line:
+    /// `SPACE_ID EPOCH LEASE_UNTIL_MS POLICY_VERSION MEMBERS BYTES HISTORY_DAYS full|read_only`.
+    pub fn parse_file(
+        path: &std::path::Path,
+    ) -> std::result::Result<HashMap<Id, Assignment>, wire::Invalid> {
+        use std::io::Read;
+        let mut text = String::new();
+        std::fs::File::open(path)
+            .and_then(|f| f.take(1 << 20).read_to_string(&mut text))
+            .map_err(|_| wire::Invalid)?;
+        let mut out = HashMap::new();
+        for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+            let f: Vec<&str> = line.split_ascii_whitespace().collect();
+            let [space, epoch, until, version, people, bytes, days, mode] = f[..] else {
+                return Err(wire::Invalid);
+            };
+            let n = |v: &str| v.parse::<u64>().map_err(|_| wire::Invalid);
+            let mut id: Id = [0; 16];
+            if space.bytes().any(|c| c.is_ascii_uppercase()) {
+                return Err(wire::Invalid);
+            }
+            hex::decode_to_slice(space, &mut id).map_err(|_| wire::Invalid)?;
+            let read_only = match mode {
+                "full" => false,
+                "read_only" => true,
+                _ => return Err(wire::Invalid),
+            };
+            let a = Assignment {
+                epoch: n(epoch)?,
+                lease_until: n(until)?,
+                limits: GroupLimits {
+                    version: n(version)?,
+                    max_people: n(people)?,
+                    max_bytes: n(bytes)?,
+                    read_only,
+                },
+                history_days: n(days)?,
+            };
+            if out.insert(id, a).is_some() {
+                return Err(wire::Invalid);
+            }
+        }
+        Ok(out)
+    }
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<Id, Assignment>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    /// The assignment for `space` at `epoch`, if its lease is current.
+    fn current(&self, space: Id, epoch: u64, now_ms: u64) -> Result<Assignment> {
+        let a = self.lock().get(&space).copied().ok_or(wire::Invalid)?;
+        ensure(a.epoch == epoch && now_ms < a.lease_until)?;
+        Ok(a)
+    }
+}
+
+/// The node's identity as named in the passes it accepts.
+pub struct Managed {
+    pub store: ManagedStore,
+    pub issuers: IssuerKeys,
+    pub assignments: Assignments,
+    pub node_id: [u8; 32],
+    pub boot_id: Id,
+}
+impl Managed {
+    /// Turn a verified pass into a store grant bound to the proving device.
+    fn grant(
+        &self,
+        proof: &Proof,
+        raw: &[u8],
+        purpose: &str,
+        now_ms: u64,
+    ) -> Result<(SpacePass, ManagedGrant)> {
+        let group = proof.group().ok_or(wire::Invalid)?;
+        let pass = SpacePass::open(raw, &self.issuers)?;
+        ensure(pass.space_id == group)?;
+        let receipt = self.store.assignment(group)?.ok_or(wire::Invalid)?;
+        let assigned = self.assignments.current(group, receipt.epoch, now_ms)?;
+        let now = now_ms;
+        pass.check(&Expect {
+            node_id: &self.node_id,
+            boot_id: &self.boot_id,
+            epoch: receipt.epoch,
+            purpose,
+            device_key_hash: &proof.actor().fingerprint(),
+            now,
+        })?;
+        let limits = GroupLimits {
+            version: pass.policy_version,
+            max_people: pass.limits.members,
+            max_bytes: pass.limits.storage_bytes,
+            read_only: pass.mode == Mode::ReadOnly,
+        };
+        // Newer policy is not applied yet; any difference fails closed.
+        ensure(limits == assigned.limits && pass.limits.history_days == assigned.history_days)?;
+        // Access ends at the earlier of pass expiry and lease end, never rounded up.
+        let end = pass.expires.min(assigned.lease_until);
+        let grant = ManagedGrant {
+            receipt,
+            limits,
+            device: proof.actor(),
+            deadline: Instant::now() + Duration::from_millis(end.saturating_sub(now)),
+        };
+        Ok((pass, grant))
+    }
+}
+/// A managed session's grant and the policy it was admitted under.
+#[derive(Clone, Copy)]
+pub(crate) struct Live {
+    grant: ManagedGrant,
+    history_days: u64,
 }
 pub(crate) enum State {
     New,
     Challenged(Challenge),
     Active {
         proof: Proof,
+        grant: Option<Box<Live>>,
         channel_cursor: Option<(Id, u64)>,
     },
     Closed,
+}
+impl State {
+    /// When a managed session's authority ends.
+    pub fn deadline(&self) -> Option<Instant> {
+        match self {
+            State::Active { grant: Some(g), .. } => Some(g.grant.deadline),
+            _ => None,
+        }
+    }
 }
 
 fn single(body: &[u8]) -> Result<Vec<u8>> {
@@ -111,22 +266,41 @@ impl Engine {
                 };
                 let proof = Proof::verify(r, c, now)?;
                 ensure(proof.actor() != self.signing.public_key())?;
+                let (store, creator) = match &mut self.backend {
+                    Backend::Managed(m) => {
+                        let (body, grant) = managed_auth(m, &proof, now)?;
+                        *state = match grant {
+                            Some(grant) => State::Active {
+                                proof,
+                                grant: Some(Box::new(grant)),
+                                channel_cursor: None,
+                            },
+                            None => State::Closed,
+                        };
+                        return Ok(("ok", body));
+                    }
+                    Backend::Standalone { store, creator } => (store, *creator),
+                };
                 let body = match proof.login() {
+                    // A standalone server never accepts a hosted pass.
+                    Login::ManagedOpen { .. } | Login::Initialize { .. } => {
+                        return Err(wire::Invalid.into())
+                    }
                     Login::Creator => {
-                        ensure(proof.actor() == self.creator)?;
+                        ensure(proof.actor() == creator)?;
                         pack(vec![(7, text("creator"))])
                     }
                     Login::Join { .. } => {
-                        ensure(proof.actor() != self.creator)?;
-                        let p = self.store.request_join(&proof, now)?;
+                        ensure(proof.actor() != creator)?;
+                        let p = store.request_join(&proof, now)?;
                         return Ok((
                             "pending",
                             pack(vec![(1, bytes(&p.id)), (2, Uint(p.expires))]),
                         ));
                     }
                     Login::PendingStatus(id) | Login::PendingCancel(id) => {
-                        ensure(proof.actor() != self.creator)?;
-                        let outcome = match self.store.pending_request(&proof, now)? {
+                        ensure(proof.actor() != creator)?;
+                        let outcome = match store.pending_request(&proof, now)? {
                             PendingState::Pending => "pending",
                             PendingState::Closed => "closed",
                             PendingState::Approved => "approved",
@@ -135,27 +309,13 @@ impl Engine {
                         return Ok(("ok", pack(vec![(1, bytes(id)), (2, text(outcome))])));
                     }
                     Login::Open => {
-                        ensure(proof.actor() != self.creator)?;
-                        let view = self.store.remote(&proof)?.view()?;
-                        let people = view.people.ok_or(wire::Invalid)?;
-                        let me = people
-                            .members
-                            .iter()
-                            .find(|m| m.id == people.me)
-                            .ok_or(wire::Invalid)?;
-                        pack(vec![
-                            (1, bytes(&me.id)),
-                            (2, text(&me.role)),
-                            (3, bytes(&people.device)),
-                            (4, Uint(1)),
-                            (5, Uint(1)),
-                            (6, Uint(view.revision)),
-                            (7, text("standalone")),
-                        ])
+                        ensure(proof.actor() != creator)?;
+                        opened(&store.remote(&proof)?, "standalone")?
                     }
                 };
                 *state = State::Active {
                     proof,
+                    grant: None,
                     channel_cursor: None,
                 };
                 Ok(("ok", body))
@@ -164,26 +324,46 @@ impl Engine {
                 kind,
                 State::Active {
                     proof,
+                    grant,
                     channel_cursor,
                 },
             ) if proof.group() == r.group => {
-                if matches!(proof.login(), Login::Creator) {
-                    ensure(kind == "command")?;
-                    let signed = single(&r.body)?;
-                    let created = self
-                        .store
-                        .create_signed(proof, self.creator, &signed, now)?;
-                    return Ok((
-                        "ok",
-                        pack(vec![
-                            (1, bytes(&created.group)),
-                            (2, bytes(&created.owner)),
-                            (3, bytes(&created.general)),
-                            (4, Uint(1)),
-                        ]),
-                    ));
-                }
-                let session = self.store.remote(proof)?;
+                let session = match (&mut self.backend, grant.as_deref().copied()) {
+                    (
+                        Backend::Managed(m),
+                        Some(Live {
+                            grant,
+                            history_days,
+                        }),
+                    ) => {
+                        // The assignment can be revoked or moved mid-session.
+                        let space = grant.receipt.space_id;
+                        let a = m.assignments.current(space, grant.receipt.epoch, now)?;
+                        // Any change to the policy (version, limits or
+                        // historyDays) ends the session; the pass must be renewed.
+                        ensure(a.limits == grant.limits && a.history_days == history_days)?;
+                        m.store.authorized(grant)?
+                    }
+                    (Backend::Standalone { store, creator }, None) => {
+                        if !matches!(proof.login(), Login::Creator) {
+                            store.remote(proof)?
+                        } else {
+                            ensure(kind == "command")?;
+                            let signed = single(&r.body)?;
+                            let created = store.create_signed(proof, *creator, &signed, now)?;
+                            return Ok((
+                                "ok",
+                                pack(vec![
+                                    (1, bytes(&created.group)),
+                                    (2, bytes(&created.owner)),
+                                    (3, bytes(&created.general)),
+                                    (4, Uint(1)),
+                                ]),
+                            ));
+                        }
+                    }
+                    _ => return Err(wire::Invalid.into()),
+                };
                 let body = match kind {
                     "channel.list" | "group.roster" => {
                         let (list, after, limit) = List::parse(kind, &r.body)?;
@@ -308,5 +488,61 @@ impl Engine {
             }
             _ => Err(wire::Invalid.into()),
         }
+    }
+}
+
+fn opened(session: &RemoteSession<'_>, mode: &str) -> Result<Vec<u8>> {
+    let view = session.view()?;
+    let people = view.people.ok_or(wire::Invalid)?;
+    let me = people
+        .members
+        .iter()
+        .find(|m| m.id == people.me)
+        .ok_or(wire::Invalid)?;
+    Ok(pack(vec![
+        (1, bytes(&me.id)),
+        (2, text(&me.role)),
+        (3, bytes(&people.device)),
+        (4, Uint(1)),
+        (5, Uint(1)),
+        (6, Uint(view.revision)),
+        (7, text(mode)),
+    ]))
+}
+
+/// Managed `initialize` and `open`. Every other login is refused here.
+fn managed_auth(m: &mut Managed, proof: &Proof, now: u64) -> Result<(Vec<u8>, Option<Live>)> {
+    match proof.login() {
+        Login::ManagedOpen { pass } => {
+            let (verified, grant) = m.grant(proof, pass, "open", now)?;
+            let body = opened(&m.store.authorized(grant)?, "managed")?;
+            let history_days = verified.limits.history_days;
+            Ok((
+                body,
+                Some(Live {
+                    grant,
+                    history_days,
+                }),
+            ))
+        }
+        Login::Initialize {
+            pass,
+            op,
+            name,
+            display,
+        } => {
+            let (verified, grant) = m.grant(proof, pass, "initialize", now)?;
+            ensure(verified.creation_op_id == Some(*op))?;
+            let created = m.store.initialize(grant, *op, name, display)?;
+            // The initialize pass authorizes nothing further on this socket.
+            let body = pack(vec![
+                (1, bytes(&created.group)),
+                (2, bytes(&created.owner)),
+                (3, bytes(&created.general)),
+                (4, Uint(1)),
+            ]);
+            Ok((body, None))
+        }
+        _ => Err(wire::Invalid.into()),
     }
 }

@@ -200,6 +200,56 @@ impl Endpoint {
         Ok(state)
     }
 
+    /// Bind the owner in a staged hosted Space with an `initialize` pass.
+    pub async fn initialize(
+        &self,
+        device: &SoftwareKey,
+        group: Id,
+        pass: Vec<u8>,
+        op: Id,
+        name: &str,
+        display: &str,
+    ) -> Result<Created> {
+        let login = Login::Initialize {
+            pass,
+            op,
+            name: name.into(),
+            display: display.into(),
+        };
+        let (_, mut f) = Transport::authenticate(self, device, Some(group), login).await?;
+        if f.fixed::<16>(1)? != group || f.uint(4)? != 1 {
+            return Err(Error::Invalid);
+        }
+        Ok(Created {
+            group,
+            owner: f.fixed(2)?,
+            general: f.fixed(3)?,
+        })
+    }
+
+    /// Open a hosted Space with an `open` pass. Renew the pass before it expires.
+    pub async fn open_managed<'a>(
+        &self,
+        device: &'a SoftwareKey,
+        group: Id,
+        pass: Vec<u8>,
+    ) -> Result<Client<'a>> {
+        let (transport, mut f) =
+            Transport::authenticate(self, device, Some(group), Login::ManagedOpen { pass }).await?;
+        if f.text(7)? != "managed" || count(&mut f, 5)? != 1 {
+            return Err(Error::Invalid);
+        }
+        Ok(Client {
+            transport,
+            device,
+            group,
+            server: self.server,
+            member: f.fixed(1)?,
+            device_id: f.fixed(3)?,
+            revision: count(&mut f, 6)?,
+        })
+    }
+
     pub async fn open<'a>(&self, device: &'a SoftwareKey, group: Id) -> Result<Client<'a>> {
         self.open_with_signer(device, group).await
     }

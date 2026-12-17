@@ -177,9 +177,23 @@ impl Challenge {
 pub enum Login {
     Creator,
     Open,
-    Join { invite: Id, display: String },
+    Join {
+        invite: Id,
+        display: String,
+    },
     PendingStatus(Id),
     PendingCancel(Id),
+    /// Open a hosted Space with a Plus-issued pass (`spec/pass.md`).
+    ManagedOpen {
+        pass: Vec<u8>,
+    },
+    /// Bind the owner in an assigned, staged hosted Space.
+    Initialize {
+        pass: Vec<u8>,
+        op: Id,
+        name: String,
+        display: String,
+    },
 }
 impl Login {
     pub fn request_kind(&self) -> &'static str {
@@ -192,7 +206,8 @@ impl Login {
     fn purpose(&self) -> &'static str {
         match self {
             Self::Creator => "creator",
-            Self::Open => "open",
+            Self::Open | Self::ManagedOpen { .. } => "open",
+            Self::Initialize { .. } => "initialize",
             Self::Join { .. } => "join",
             Self::PendingStatus(_) => "pending.status",
             Self::PendingCancel(_) => "pending.cancel",
@@ -216,6 +231,15 @@ impl Login {
         }
         if let Self::PendingStatus(pending) | Self::PendingCancel(pending) = self {
             m.push((12, bytes(pending)))
+        }
+        if let Self::ManagedOpen { pass } | Self::Initialize { pass, .. } = self {
+            m.push((13, bytes(&Sha256::digest(pass))))
+        }
+        if let Self::Initialize {
+            op, name, display, ..
+        } = self
+        {
+            m.extend([(14, bytes(op)), (15, text(name)), (16, text(display))])
         }
         pack(m)
     }
@@ -246,6 +270,15 @@ impl Login {
         if let Self::PendingStatus(pending) | Self::PendingCancel(pending) = self {
             m.push((8, bytes(pending)))
         }
+        if let Self::ManagedOpen { pass } | Self::Initialize { pass, .. } = self {
+            m.push((9, bytes(pass)))
+        }
+        if let Self::Initialize {
+            op, name, display, ..
+        } = self
+        {
+            m.extend([(10, bytes(op)), (11, text(name)), (12, text(display))])
+        }
         pack(m)
     }
 }
@@ -260,7 +293,17 @@ impl Proof {
         let mut f = Fields::decode(&frame.body)?;
         let login = match (f.text(1)?.as_str(), frame.group) {
             ("creator", None) => Login::Creator,
-            ("open", Some(_)) => Login::Open,
+            ("open", Some(_)) => match f.optional(9) {
+                None => Login::Open,
+                Some(Bytes(pass)) => Login::ManagedOpen { pass },
+                Some(_) => return Err(Invalid),
+            },
+            ("initialize", Some(_)) => Login::Initialize {
+                pass: f.bytes(9)?,
+                op: f.fixed(10)?,
+                name: name(&mut f, 11)?,
+                display: name(&mut f, 12)?,
+            },
             ("pending.status", Some(_)) => Login::PendingStatus(f.fixed(8)?),
             ("pending.cancel", Some(_)) => Login::PendingCancel(f.fixed(8)?),
             ("join", Some(_)) => Login::Join {
