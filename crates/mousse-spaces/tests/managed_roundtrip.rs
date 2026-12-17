@@ -470,7 +470,7 @@ async fn assignments_file_renewal_extends_new_sessions() {
     // opens once the renewal is loaded: the reload becomes observable.
     let line = |until: u64, days: u64| {
         format!(
-            "{} 1 {until} {} {} {} {days} full\n",
+            "{} 1 {until} {} {} {} {days} full",
             hex::encode(SPACE),
             LIMITS.version,
             LIMITS.max_people,
@@ -479,6 +479,7 @@ async fn assignments_file_renewal_extends_new_sessions() {
     };
     // Replace the file atomically, as a supervisor must: an in-place write
     // can be read mid-truncate as an empty file, which revokes every Space.
+    let seal = |entries: &[String]| mousse_spaces::seal(mousse_spaces::ASSIGNMENTS_FORMAT, entries);
     let publish = |text: String| {
         let next = dir.path().join("assignments.next");
         std::fs::write(&next, text).unwrap();
@@ -520,7 +521,7 @@ async fn assignments_file_renewal_extends_new_sessions() {
     r.assignments.remove(SPACE);
     // The old lease leaves 3 s, far more than the 100 ms reload interval.
     let old_end = now().unwrap() + 3_000;
-    publish(line(old_end, 0));
+    publish(seal(&[line(old_end, 0)]));
     let watch = mousse_spaces::watch_assignments(
         r.assignments.clone(),
         file.clone(),
@@ -529,18 +530,32 @@ async fn assignments_file_renewal_extends_new_sessions() {
     until_open(true, 0).await;
     // Renew in the file well before the old lease ends, and wait until the
     // renewal is in effect before touching the file again.
-    publish(line(now().unwrap() + 600_000, 30));
+    let renewed = seal(&[line(now().unwrap() + 600_000, 30)]);
+    publish(renewed.clone());
     until_open(true, 30).await;
-    // A malformed file keeps the last good (renewed) state.
-    publish("not an assignment\n".into());
+    // A malformed, torn or empty (unsealed, after a sealed one) file keeps
+    // the last good (renewed) state. Wait until each was read and refused.
+    for bad in [
+        "not an assignment\n".to_string(),
+        renewed[..renewed.len() / 2].to_string(),
+        String::new(),
+    ] {
+        let seen = r.assignments.rejections();
+        publish(bad);
+        let limit = tokio::time::Instant::now() + Duration::from_secs(10);
+        while r.assignments.rejections() == seen {
+            assert!(tokio::time::Instant::now() < limit, "refusal not observed");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
     while now().unwrap() < old_end + 500 {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     // Past the old lease end, a new session still opens on the renewal.
     let info = until_open(true, 30).await.unwrap();
     assert_eq!(info.name, "Team");
-    // Revocation through the file: an empty file removes the Space.
-    publish(String::new());
+    // Revocation through the file: a sealed file without the Space.
+    publish(seal(&[]));
     until_open(false, 30).await;
     watch.abort();
     r.shutdown().await;

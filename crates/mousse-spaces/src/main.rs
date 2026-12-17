@@ -16,6 +16,7 @@ mousse-spaces serve ROOT LOOPBACK_IP:PORT CERT_DER KEY_PKCS8 SERVER_KEY CREATOR_
 mousse-spaces serve-public ROOT BIND_IP:PORT PUBLIC_HOST CERT_DER KEY_PKCS8 SERVER_KEY CREATOR_PUBLIC_HEX
 mousse-spaces serve --managed MANAGED_ROOT LOOPBACK_IP:PORT CERT_DER KEY_PKCS8 SERVER_KEY ISSUER_KEYS ASSIGNMENTS NODE_ID_HEX BOOT_ID_HEX [ADMIN_SOCKET]
 mousse-spaces serve-public --managed MANAGED_ROOT BIND_IP:PORT PUBLIC_HOST CERT_DER KEY_PKCS8 SERVER_KEY ISSUER_KEYS ASSIGNMENTS NODE_ID_HEX BOOT_ID_HEX [ADMIN_SOCKET]
+  ISSUER_KEYS and ASSIGNMENTS are sealed: a 'FORMAT v1 COUNT' header, the entries, then 'end SHA256' (see README).
   ISSUER_KEYS: one issuer public key per line (SEC1 hex). Accepts only Mousse Plus Space passes.
   ADMIN_SOCKET: owner-only local admin endpoint for staging (a Unix socket path in a private directory, or \\\\.\\pipe\\NAME on Windows).
   ASSIGNMENTS: one per line: SPACE_ID EPOCH LEASE_UNTIL_MS POLICY_VERSION MEMBERS BYTES HISTORY_DAYS full|read_only
@@ -284,15 +285,15 @@ fn serve_managed(
     let mut node_id = [0; 32];
     hex::decode_to_slice(node, &mut node_id).map_err(|_| "invalid_id")?;
     let live = mousse_spaces::Assignments::default();
-    live.replace(
-        mousse_spaces::Assignments::parse_file(assignment_file.as_ref())
-            .map_err(|_| "invalid_assignments")?,
-    );
+    live.load_file(assignment_file.as_ref())
+        .map_err(|_| "invalid_assignments")?;
+    let issuers = mousse_spaces::Issuers::default();
+    issuers
+        .load_file(issuer_file.as_ref())
+        .map_err(|_| "invalid_issuer_keys")?;
     let managed = mousse_spaces::Managed {
         store: spaces_store::ManagedStore::open(root)?,
-        issuers: mousse_spaces::Issuers::parse_file(issuer_file.as_ref())
-            .map_err(|_| "invalid_issuer_keys")?
-            .into(),
+        issuers,
         denials: Default::default(),
         assignments: live.clone(),
         node_id,

@@ -4,43 +4,170 @@ use spaces_core::{pass::IssuerKeys, wire, PublicKey};
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, RwLock},
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, Mutex, RwLock,
+    },
     time::Duration,
 };
 use tokio::sync::watch;
 
+/// Format name of an `ASSIGNMENTS` file.
+pub const ASSIGNMENTS_FORMAT: &str = "mousse-spaces-assignments";
+/// Format name of an `ISSUER_KEYS` file.
+pub const ISSUER_KEYS_FORMAT: &str = "mousse-spaces-issuer-keys";
+
+/// Write a supervisor file: a `FORMAT v1 COUNT` header, one entry per line,
+/// then `end SHA256` over every byte before that line.
+pub fn seal(format: &str, entries: &[String]) -> String {
+    use sha2::Digest;
+    let mut body = format!("{format} v1 {}\n", entries.len());
+    for e in entries {
+        body.push_str(e);
+        body.push('\n');
+    }
+    let sum = hex::encode(sha2::Sha256::digest(body.as_bytes()));
+    format!("{body}end {sum}\n")
+}
+
+/// The entries of a sealed supervisor file. A torn, padded or altered file
+/// (wrong header, count or checksum) is refused as a whole.
+pub(crate) fn unseal<'a>(text: &'a str, format: &str) -> Result<Vec<&'a str>, wire::Invalid> {
+    use sha2::Digest;
+    let t = text.strip_suffix('\n').ok_or(wire::Invalid)?;
+    let cut = t.rfind('\n').ok_or(wire::Invalid)?;
+    let (body, trailer) = (&text[..=cut], &t[cut + 1..]);
+    let sum = hex::encode(sha2::Sha256::digest(body.as_bytes()));
+    if trailer != format!("end {sum}") {
+        return Err(wire::Invalid);
+    }
+    let mut lines = body.lines();
+    let header = lines.next().ok_or(wire::Invalid)?;
+    let entries: Vec<&str> = lines.collect();
+    if header != format!("{format} v1 {}", entries.len())
+        || entries.iter().any(|l| l.trim().is_empty())
+    {
+        return Err(wire::Invalid);
+    }
+    Ok(entries)
+}
+
+/// What a reloaded supervisor file remembers for the run: once a sealed
+/// file was accepted, an unsealed one is refused (no downgrade).
+#[derive(Debug, Default)]
+pub(crate) struct FileState {
+    sealed: AtomicBool,
+    warned: AtomicBool,
+    rejected: AtomicU64,
+}
+impl FileState {
+    pub(crate) fn accepted(&self, sealed: bool) {
+        if sealed {
+            self.sealed.store(true, Ordering::SeqCst);
+        }
+    }
+    pub(crate) fn rejected(&self) {
+        self.rejected.fetch_add(1, Ordering::SeqCst);
+    }
+    pub(crate) fn rejections(&self) -> u64 {
+        self.rejected.load(Ordering::SeqCst)
+    }
+}
+
+/// The entry lines of a supervisor file of at most `cap` bytes, and whether
+/// it was sealed. A file starting with `format` is verified strictly. Any
+/// other file is read in the deprecated unsealed form (one entry per
+/// non-empty line), unless a sealed file was accepted earlier in this run.
+pub(crate) fn read_entries(
+    path: &Path,
+    cap: u64,
+    format: &str,
+    state: &FileState,
+) -> Result<(Vec<String>, bool), wire::Invalid> {
+    use std::io::Read;
+    let mut text = String::new();
+    std::fs::File::open(path)
+        .and_then(|f| f.take(cap + 1).read_to_string(&mut text))
+        .map_err(|_| wire::Invalid)?;
+    if text.len() as u64 > cap {
+        return Err(wire::Invalid);
+    }
+    if text.starts_with(format) {
+        let entries = unseal(&text, format)?;
+        return Ok((entries.into_iter().map(str::to_owned).collect(), true));
+    }
+    if state.sealed.load(Ordering::SeqCst) {
+        return Err(wire::Invalid);
+    }
+    if !state.warned.swap(true, Ordering::SeqCst) {
+        eprintln!("{format}: unsealed file accepted; this form is deprecated and will be removed");
+    }
+    let entries = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(str::to_owned)
+        .collect();
+    Ok((entries, false))
+}
+
 /// Pinned issuer keys, replaced as a whole when the file is rotated.
 #[derive(Clone, Default)]
-pub struct Issuers(Arc<RwLock<IssuerKeys>>);
+pub struct Issuers {
+    keys: Arc<RwLock<IssuerKeys>>,
+    file: Arc<FileState>,
+}
 impl From<IssuerKeys> for Issuers {
     fn from(keys: IssuerKeys) -> Self {
-        Self(Arc::new(RwLock::new(keys)))
+        Self {
+            keys: Arc::new(RwLock::new(keys)),
+            file: Arc::default(),
+        }
     }
 }
 impl Issuers {
     pub fn current(&self) -> IssuerKeys {
-        self.0.read().unwrap_or_else(|e| e.into_inner()).clone()
+        self.keys.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
     pub fn replace(&self, keys: IssuerKeys) {
-        *self.0.write().unwrap_or_else(|e| e.into_inner()) = keys;
+        *self.keys.write().unwrap_or_else(|e| e.into_inner()) = keys;
     }
     pub fn is_empty(&self) -> bool {
-        self.0.read().unwrap_or_else(|e| e.into_inner()).is_empty()
+        self.keys
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
     }
-    /// One issuer public key per line (SEC1 hex), at least one, at most 64 KiB.
-    pub fn parse_file(path: &Path) -> Result<IssuerKeys, wire::Invalid> {
-        use std::io::Read;
-        let mut text = String::new();
-        std::fs::File::open(path)
-            .and_then(|f| f.take(65_537).read_to_string(&mut text))
-            .map_err(|_| wire::Invalid)?;
-        if text.len() > 65_536 {
-            return Err(wire::Invalid);
+    /// Load the issuer key file into these keys. A refused file leaves them
+    /// unchanged and counts as a rejection.
+    pub fn load_file(&self, path: &Path) -> Result<(), wire::Invalid> {
+        let result = Self::parse_with(path, &self.file);
+        match result {
+            Ok((keys, sealed)) => {
+                self.replace(keys);
+                self.file.accepted(sealed);
+                Ok(())
+            }
+            Err(e) => {
+                self.file.rejected();
+                Err(e)
+            }
         }
-        let keys = text
-            .lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty())
+    }
+    /// How many reloads were refused so far.
+    pub fn rejections(&self) -> u64 {
+        self.file.rejections()
+    }
+    /// Parse an issuer key file (sealed, or the deprecated unsealed form):
+    /// one SEC1 hex key per line, at least one, at most 64 KiB.
+    pub fn parse_file(path: &Path) -> Result<IssuerKeys, wire::Invalid> {
+        Ok(Self::parse_with(path, &FileState::default())?.0)
+    }
+    fn parse_with(path: &Path, state: &FileState) -> Result<(IssuerKeys, bool), wire::Invalid> {
+        let (entries, sealed) = read_entries(path, 65_536, ISSUER_KEYS_FORMAT, state)?;
+        let keys = entries
+            .iter()
+            .map(|l| l.trim())
             .map(|l| {
                 let mut b = [0; 65];
                 hex::decode_to_slice(l, &mut b).map_err(|_| wire::Invalid)?;
@@ -50,7 +177,7 @@ impl Issuers {
         if keys.is_empty() {
             return Err(wire::Invalid);
         }
-        Ok(IssuerKeys::new(keys))
+        Ok((IssuerKeys::new(keys), sealed))
     }
 }
 
@@ -67,10 +194,9 @@ pub fn watch_issuers(
         let mut failing = false;
         loop {
             tick.tick().await;
-            let p = path.clone();
-            match tokio::task::spawn_blocking(move || Issuers::parse_file(&p)).await {
-                Ok(Ok(next)) => {
-                    live.replace(next);
+            let (p, l) = (path.clone(), live.clone());
+            match tokio::task::spawn_blocking(move || l.load_file(&p)).await {
+                Ok(Ok(())) => {
                     failing = false;
                 }
                 _ if !failing => {
@@ -210,6 +336,82 @@ impl Denials {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sealed_files_refuse_torn_and_altered_copies() {
+        let entries = vec!["a 1 17000000000".to_string(), "b 2 3".to_string()];
+        let whole = seal(ASSIGNMENTS_FORMAT, &entries);
+        assert_eq!(
+            unseal(&whole, ASSIGNMENTS_FORMAT).unwrap(),
+            ["a 1 17000000000", "b 2 3"]
+        );
+        // Every truncation is refused, including one inside a number.
+        for n in 0..whole.len() - 1 {
+            assert!(
+                unseal(&whole[..n], ASSIGNMENTS_FORMAT).is_err(),
+                "cut at {n}"
+            );
+        }
+        assert!(unseal(&whole.replace("17000000000", "17"), ASSIGNMENTS_FORMAT).is_err());
+        assert!(unseal(&whole, ISSUER_KEYS_FORMAT).is_err());
+        assert!(unseal("", ASSIGNMENTS_FORMAT).is_err());
+        assert!(unseal(&format!("{whole}x\n"), ASSIGNMENTS_FORMAT).is_err());
+        // Zero entries is a valid, deliberate empty set.
+        assert!(unseal(&seal(ASSIGNMENTS_FORMAT, &[]), ASSIGNMENTS_FORMAT)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn a_sealed_file_needs_its_final_newline() {
+        let whole = seal(ASSIGNMENTS_FORMAT, &["a".to_string()]);
+        assert!(unseal(&whole, ASSIGNMENTS_FORMAT).is_ok());
+        assert!(unseal(whole.trim_end(), ASSIGNMENTS_FORMAT).is_err());
+    }
+
+    #[test]
+    fn unsealed_files_are_read_until_a_sealed_one_was_accepted() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("f");
+        let state = FileState::default();
+        // Legacy: one entry per non-empty line; empty means an empty set.
+        std::fs::write(&path, "a\n\nb\n").unwrap();
+        let (entries, sealed) = read_entries(&path, 1024, ASSIGNMENTS_FORMAT, &state).unwrap();
+        assert_eq!(
+            (entries, sealed),
+            (vec!["a".to_string(), "b".to_string()], false)
+        );
+        std::fs::write(&path, "").unwrap();
+        assert!(read_entries(&path, 1024, ASSIGNMENTS_FORMAT, &state)
+            .unwrap()
+            .0
+            .is_empty());
+        // A torn sealed file is never read as legacy.
+        let whole = seal(ASSIGNMENTS_FORMAT, &["a".to_string()]);
+        std::fs::write(&path, &whole[..whole.len() - 3]).unwrap();
+        assert!(read_entries(&path, 1024, ASSIGNMENTS_FORMAT, &state).is_err());
+        // After a sealed file is accepted, no downgrade.
+        std::fs::write(&path, &whole).unwrap();
+        let (_, sealed) = read_entries(&path, 1024, ASSIGNMENTS_FORMAT, &state).unwrap();
+        assert!(sealed);
+        state.accepted(sealed);
+        std::fs::write(&path, "a\n").unwrap();
+        assert!(read_entries(&path, 1024, ASSIGNMENTS_FORMAT, &state).is_err());
+        std::fs::write(&path, "").unwrap();
+        assert!(read_entries(&path, 1024, ASSIGNMENTS_FORMAT, &state).is_err());
+    }
+
+    #[test]
+    fn a_file_over_the_cap_is_refused_even_with_a_valid_sealed_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("f");
+        let whole = seal(ASSIGNMENTS_FORMAT, &["a".to_string()]);
+        let cap = whole.len() as u64;
+        std::fs::write(&path, &whole).unwrap();
+        assert!(read_entries(&path, cap, ASSIGNMENTS_FORMAT, &FileState::default()).is_ok());
+        std::fs::write(&path, format!("{whole}trailing")).unwrap();
+        assert!(read_entries(&path, cap, ASSIGNMENTS_FORMAT, &FileState::default()).is_err());
+    }
 
     #[test]
     fn denials_expire_and_are_bounded() {

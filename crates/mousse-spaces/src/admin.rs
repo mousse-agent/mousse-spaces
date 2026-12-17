@@ -28,6 +28,8 @@ use tokio::{
 
 pub const REQUEST_MAX: usize = 4096;
 pub const REPLY_MAX: usize = 1024;
+/// Largest `roster` reply; a larger roster answers `too_large`.
+pub const ROSTER_REPLY_MAX: usize = 256 * 1024;
 /// Largest signed assignment receipt accepted, as for `plus-space-store`.
 pub const RECEIPT_MAX: usize = 2048;
 const DEADLINE: Duration = Duration::from_secs(5);
@@ -98,10 +100,8 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
         };
         // `deny` is a barrier: it waits for every managed send that passed
         // its denial check, and holds new ones until its reply is written.
-        let is_deny = Fields::decode(&body)
-            .ok()
-            .and_then(|mut f| f.text(1).ok())
-            .is_some_and(|op| op == "deny");
+        let reply_op = Fields::decode(&body).ok().and_then(|mut f| f.text(1).ok());
+        let is_deny = op_is(&reply_op, "deny");
         let barrier = match (&denials, is_deny) {
             (Some(d), true) => match timeout(BARRIER_WAIT, d.barrier()).await {
                 Ok(g) => Some(g),
@@ -138,7 +138,12 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
             Err(_) if receipt_deadline(&body).is_some() => cbor::encode(&error("stage_refused")),
             Err(_) => cbor::encode(&error("busy")),
         };
-        if reply.len() > REPLY_MAX
+        let limit = if op_is(&reply_op, "roster") {
+            ROSTER_REPLY_MAX
+        } else {
+            REPLY_MAX
+        };
+        if reply.len() > limit
             || !matches!(
                 timeout(DEADLINE, write_frame(&mut stream, &reply)).await,
                 Ok(Ok(()))
@@ -180,7 +185,7 @@ pub async fn write_frame<S: AsyncWrite + Unpin>(s: &mut S, body: &[u8]) -> io::R
 pub async fn call(path: &Path, request: &[u8]) -> io::Result<Vec<u8>> {
     let mut s = platform::connect(path).await?;
     write_frame(&mut s, request).await?;
-    read_frame(&mut s, REPLY_MAX)
+    read_frame(&mut s, ROSTER_REPLY_MAX)
         .await?
         .ok_or_else(|| io::ErrorKind::UnexpectedEof.into())
 }
@@ -269,6 +274,51 @@ fn initialized(i: &spaces_store::Initialization) -> Value {
     Value::Map(v)
 }
 
+/// An oversized roster is refused whole, never truncated.
+fn bounded(reply: Value) -> Value {
+    if cbor::encode(&reply).len() > ROSTER_REPLY_MAX {
+        error("too_large")
+    } else {
+        reply
+    }
+}
+
+fn op_is(op: &Option<String>, name: &str) -> bool {
+    op.as_deref() == Some(name)
+}
+
+/// `roster` in Plus's terms: person refs and bot key hashes.
+fn roster(space: Id, r: &spaces_store::ManagedRoster) -> Value {
+    let mut bots = Vec::with_capacity(r.bots.len());
+    for (key, owner) in &r.bots {
+        let Ok(key) = spaces_core::PublicKey::from_sec1(key) else {
+            return error("storage_unavailable");
+        };
+        bots.push(Value::Map(vec![
+            (1, Value::Bytes(key.fingerprint().to_vec())),
+            (2, Value::Bytes(owner.to_vec())),
+        ]));
+    }
+    let members = r
+        .members
+        .iter()
+        .map(|(person, role)| {
+            Value::Map(vec![
+                (1, Value::Bytes(person.to_vec())),
+                (2, Value::Text(role.clone())),
+            ])
+        })
+        .collect();
+    Value::Map(vec![
+        (1, Value::Text("roster".into())),
+        (2, Value::Bytes(space.to_vec())),
+        (3, Value::Uint(r.epoch)),
+        (4, Value::Uint(r.seq)),
+        (5, Value::Array(members)),
+        (6, Value::Array(bots)),
+    ])
+}
+
 fn respond(engine: &mut Engine, body: &[u8], clock: &dyn Fn() -> u64) -> Value {
     let Backend::Managed(m) = &mut engine.backend else {
         return error("not_managed");
@@ -314,6 +364,19 @@ fn respond(engine: &mut Engine, body: &[u8], clock: &dyn Fn() -> u64) -> Value {
         return error("invalid_request");
     };
     match op.as_str() {
+        "roster" => {
+            if f.finish().is_err() {
+                return error("invalid_request");
+            }
+            match m.store.roster(space) {
+                Ok(Some(r)) => bounded(roster(space, &r)),
+                Ok(None) => Value::Map(vec![
+                    (1, Value::Text("none".into())),
+                    (2, Value::Bytes(space.to_vec())),
+                ]),
+                Err(_) => error("storage_unavailable"),
+            }
+        }
         "status" => {
             if f.finish().is_err() {
                 return error("invalid_request");
@@ -771,6 +834,39 @@ mod tests {
         let reply = finish_stage(&mut store, request, u64::MAX, &|| 1);
         let mut f = Fields::decode(&cbor::encode(&reply)).unwrap();
         assert_ne!(f.text(1).unwrap(), "error");
+    }
+
+    #[test]
+    fn an_oversized_roster_is_refused_whole() {
+        let small = spaces_store::ManagedRoster {
+            epoch: 1,
+            seq: 1,
+            members: vec![([1; 32], "owner".into())],
+            bots: vec![],
+        };
+        let reply = bounded(roster([2; 16], &small));
+        assert_eq!(
+            Fields::decode(&cbor::encode(&reply))
+                .unwrap()
+                .text(1)
+                .unwrap(),
+            "roster"
+        );
+        let big = spaces_store::ManagedRoster {
+            members: (0..6000u32)
+                .map(|i| {
+                    let mut r = [0; 32];
+                    r[..4].copy_from_slice(&i.to_be_bytes());
+                    (r, "member".into())
+                })
+                .collect(),
+            ..small
+        };
+        assert!(cbor::encode(&roster([2; 16], &big)).len() > ROSTER_REPLY_MAX);
+        assert_eq!(
+            cbor::encode(&bounded(roster([2; 16], &big))),
+            cbor::encode(&error("too_large"))
+        );
     }
 
     #[test]

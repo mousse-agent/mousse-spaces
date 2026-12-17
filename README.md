@@ -491,7 +491,8 @@ A TCP address is refused. The admin endpoint is never served on the network.
 
 Each frame is a 4-byte big-endian length followed by one canonical CBOR map
 (integer keys, as in `mousse-net-core::cbor`). Requests are 1 to 4096 bytes,
-replies at most 1024. A connection carries up to 16 requests, each read
+replies at most 1024, except `roster` replies, which may be up to 256 KiB.
+A connection carries up to 16 requests, each read
 within 5 seconds; at most 4 connections are served at once. Unknown fields
 in a request are refused.
 
@@ -499,6 +500,7 @@ in a request are refused.
 |---|---|
 | stage | `{1: "stage", 2: spaceId (16 bytes), 3: epoch (uint), 4: receipt (bytes, at most 2048)}` |
 | status | `{1: "status", 2: spaceId (16 bytes)}` |
+| roster | `{1: "roster", 2: spaceId (16 bytes)}` |
 | deny | `{1: "deny", 2: endpointRef (32 bytes), 3: untilMs (uint)}` |
 | undeny | `{1: "undeny", 2: endpointRef (32 bytes)}` |
 
@@ -517,13 +519,14 @@ way, so an expired receipt gets `invalid_receipt`; ask Plus for a fresh one.
 | exists | `{1: "exists", 2: spaceId, 3: epoch, 4: jobId, 5: handle}`: this (spaceId, epoch, jobId) was already staged and its file was revalidated |
 | none | `{1: "none", 2: spaceId}`: `status` of an unstaged Space |
 | initialized | `{1: "initialized", 2: spaceId, 3: epoch, 4: jobId, 5: handle, 7: ownerDeviceKeyHash (32), 8: creationOpId (16), 9: intentHash (32), 10: generalChannelId (16), 11: initializedAtMs (uint)}`: `status` once the owner has initialized the Space |
+| roster | `{1: "roster", 2: spaceId, 3: epoch, 4: seq, 5: [{1: personRef (32), 2: role}], 6: [{1: botKeyHash (32), 2: ownerPersonRef (32)}]}` |
 | denied | `{1: "denied", 2: endpointRef, 3: untilMs}` |
 | undenied | `{1: "undenied", 2: endpointRef}` (also when nothing was denied) |
 | error | `{1: "error", 6: code}` |
 
 Error codes: `invalid_request`, `invalid_receipt`, `stage_refused` (the
 store refused it, for example another epoch or job for this Space), `busy`,
-`storage_unavailable`, `deny_list_full` and `not_managed`. Retry `stage` with the same receipt
+`storage_unavailable`, `deny_list_full`, `too_large` and `not_managed`. Retry `stage` with the same receipt
 after any uncertain result while it is still fresh. Rust callers can use
 `mousse_spaces::admin_call(path, request)`. Retirement is not offered yet.
 
@@ -548,13 +551,53 @@ denial is lifted again before the session notices. At most 4096 denials are kept
 dropped first, and `deny_list_full` is returned when none can be. The list
 is held in memory: the supervisor re-sends live denials after a restart.
 
+`roster` answers `none` until the Space is `initialized`. It lists active
+members by the pass `personRef` (key 7) recorded when they were admitted (the
+owner at `initialize`) with role `owner`, `admin` or `member`, and active bots
+by the SHA-256 of their SEC1 key with their owner's `personRef`. Members
+without a recorded `personRef`, and their bots, are left out. A bot drops out
+when its owner is removed, it is disabled or its runner device is revoked.
+`seq` increases with every committed change that can alter the roster (join,
+leave, removal, role change, bot registration or removal, device revocation,
+recording or removing a person reference)
+and never decreases; `epoch`, `seq` and both lists are read in one store
+transaction. A roster larger than 256 KiB answers `too_large`, never a
+truncated list. Person references are never shown to clients. Space files
+staged or initialized before this bookkeeping existed gain it the next time
+the store opens them; their earlier members have no person reference.
+
 `NODE_ID_HEX` must be SHA-256 of the 65-byte SEC1 public key in
 `SERVER_KEY` (the pass `nodeId`); `serve --managed` and
 `serve-public --managed` refuse to start otherwise.
 
-`ISSUER_KEYS` is re-read every 2 seconds, like `ASSIGNMENTS`. A file that
-fails to parse (or lists no key) keeps the last good keys and logs one line
-without its contents.
+`ISSUER_KEYS` is re-read every 2 seconds, like `ASSIGNMENTS`.
+
+Both files are sealed, so a torn or altered copy is never read as a smaller
+set (an empty `ASSIGNMENTS` would revoke every Space):
+
+```text
+mousse-spaces-assignments v1 2        (or mousse-spaces-issuer-keys v1 COUNT)
+<entry>
+<entry>
+end <SHA-256 hex, lowercase, of every byte before this line>
+```
+
+Lines end with `\n`, including the trailer. The count is the number of
+entry lines; no blank lines. Each file is read up to its cap (1 MiB for
+`ASSIGNMENTS`, 64 KiB for `ISSUER_KEYS`); a longer file is refused.
+An empty set is a header with count 0 and its trailer. A file whose header,
+count or checksum does not match (or, for `ISSUER_KEYS`, lists no key) is
+refused: at startup the server does not start, while serving it keeps the
+last good state and logs one line without the file's contents. Writers
+should still write a temporary file in the same directory and rename it into
+place. Rust writers can use `mousse_spaces::seal(FORMAT, entries)`.
+
+For the rollout, a file that does not start with the format name is still
+read in the old unsealed form (one entry per non-empty line, an empty
+`ASSIGNMENTS` revoking every Space) and logs one deprecation line. Once a
+sealed file has been accepted, later unsealed files are refused for the rest
+of the run, so a torn file can never downgrade the server. Plus's supervisor
+will switch to sealed files; unsealed support will then be removed.
 
 ### Optional per-Group admission limits
 
