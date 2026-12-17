@@ -144,7 +144,7 @@ Terminate the process to cancel an in-flight call and treat writes as uncertain.
 | `groups.list` | optional `cursor` | Returns `groups` with up to one authorized summary and optional `next`. Follow the cursor until absent. A denied Group is omitted even if access changes during the read. Other errors fail the list. |
 | `groups.info` | `groupId` | Current summary with retention, members and bots at one revision. |
 | `groups.channels.info` | `groupId, channelId` | Current selection and caller-specific controls. |
-| `groups.open` | `groupId, channelId`, optional `after` | Returns the newest contiguous window that fits the encoded reply (up to 12 verified messages), ascending, with the head, and `floor` when retention removed messages up to that sequence. If the entire range after an explicit cursor cannot fit, the read position stays unchanged and the call returns `limit`. |
+| `groups.open` | `groupId, channelId`, optional `after` | Returns the newest contiguous window that fits the encoded reply (up to 12 verified messages), ascending, with the head, and (version 2 only) `floor` when retention removed messages up to that sequence; a version 1 session gets `update_required` instead of a page with that gap. If the entire range after an explicit cursor cannot fit, the read position stays unchanged and the call returns `limit`. |
 | `groups.send` | `groupId, channelId, clientMessageId, text, mentions` | Nonblank text up to 16384 UTF-8 bytes, empty mentions array only. Returns the scoped IDs, actual message ID and sequence. |
 | `groups.invite` | `groupId, opId, action`, then `purpose: "member", expires` for `invite.issue` or `inviteId` for `invite.revoke` | Issue returns `groupId, inviteId, purpose, locator, expires` (Unix ms). Revoke returns `revision`. A loopback endpoint returns `unsupported`. |
 | `groups.pending.list` | `groupId`, optional `cursor` | Returns `requests` of `requestId, displayName, comparison, expires` (up to 16) and optional `next`. |
@@ -153,9 +153,9 @@ Terminate the process to cancel an in-flight call and treat writes as uncertain.
 | `groups.channels.create` | `groupId, opId, expectedRevision, name, memberIds, botIds` | Returns `revision, channelId`. The caller must be one of `memberIds`. |
 | `groups.channels.update` | the same plus `channelId` | Replaces the name and roster. Returns `revision, channelId`. |
 | `groups.permissions` | `groupId, opId, expectedRevision, membersCanAddChannels, membersCanInvite` | Returns `revision`. |
-| `groups.retention` | `groupId, opId, expectedRevision, retentionDays` | Message retention in days, `0` for none. Returns `revision`. A server too old for retention answers `update_required`. |
-| `groups.channels.posting` | `groupId, opId, expectedRevision, channelId, adminsOnly` | Only owners and admins may post in that channel, or everyone again. Returns `revision`. |
-| `groups.channels.mute` | `groupId, opId, channelId, muted` | Mutes or unmutes the channel for this member only. Changes no revision. Returns `groupId, channelId, muted`. |
+| `groups.retention` | `groupId, opId, expectedRevision, retentionDays` | Message retention in days, `0` for none. Returns `revision`. Version 2 only. A server too old for retention refuses it with `access_denied`. |
+| `groups.channels.posting` | `groupId, opId, expectedRevision, channelId, adminsOnly` | Version 2 only. Only owners and admins may post in that channel, or everyone again. Returns `revision`. |
+| `groups.channels.mute` | `groupId, opId, channelId, muted` | Version 2 only. Mutes or unmutes the channel for this member only, signed on the session that sends it. Changes no revision. Returns `groupId, channelId, muted`. |
 | `groups.commands.status` | `groupId, opId` | Reads the receipt without running the command: `{opId, state: "committed", result}`. A denied read (access may have changed since) returns `access_denied`, never absence. An unknown opId returns `unknown_operation`. |
 | `groups.join.preview` | `locator` | Parses a Join locator offline and returns `kind, host, fingerprint, expires`. A locator for any other server returns `trust_failed`. |
 | `groups.join` | `operationId, locator, displayName` | Applies with a new key. Returns `{operationId, state: "pending", comparison, expires}`. |
@@ -232,8 +232,11 @@ The child signs the command at the reviewed revision and journals it in
 `client.sqlite` before sending it. Up to 4096 commands are kept. Reusing an
 opId with a different request returns `id_conflict`. To recover a lost reply,
 call `groups.commands.status`, or explicitly retry the same request, which
-reads the receipt first and resends the original signed command only when the
-server has none, on a fresh connection. Nothing is replayed automatically.
+reads the receipt on a fresh connection. The server answers a missing and an
+inaccessible receipt alike (`access_denied`), so a retry that cannot read one
+returns `uncertain`: the command stays journaled and is never resent. Reload
+the current state before deciding on a new operation with a new `opId`.
+Nothing is replayed automatically.
 
 A join is journaled under its `operationId` with a new software key before the
 server is contacted. The key is stored in `client.sqlite`, and a Group approved

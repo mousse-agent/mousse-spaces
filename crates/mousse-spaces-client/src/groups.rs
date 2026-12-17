@@ -211,6 +211,9 @@ async fn open(profile: &mut Profile, req: Open) -> Result<Value> {
         "head":history.head.to_string(),"messages":[]});
     // Messages up to the floor were removed by retention; say so when there are any.
     if history.floor > 0 {
+        if profile.floorless {
+            return Err(crate::Failure("update_required"));
+        }
         result["floor"] = json!(history.floor.min(history.head).to_string());
     }
     // Budget the frame tag and widest reply ID. The signed page is bounded
@@ -268,6 +271,9 @@ async fn history(profile: &mut Profile, req: Older) -> Result<Value> {
     let mut result = json!({"groupId":req.group_id,"channelId":req.channel_id,
         "head":page.head.to_string(),"messages":[]});
     if page.floor > 0 {
+        if profile.floorless {
+            return Err(crate::Failure("update_required"));
+        }
         result["floor"] = json!(page.floor.min(page.head).to_string());
     }
     let mut size = 1 + serde_json::to_vec(&json!({"re":u32::MAX,"result":&result}))

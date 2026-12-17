@@ -70,12 +70,9 @@ async fn replay(
     let saved = restore(&client, record)?;
     let id = match client.command_status(&saved).await {
         Ok(id) => id,
-        Err(spaces_client::Error::Denied) => {
-            drop(client);
-            let mut client = connect(endpoint, groups, scope).await?;
-            let saved = restore(&client, record)?;
-            client.transmit_command(&saved).await?.acknowledge().await?
-        }
+        // A denied read is not proof of absence: access may have changed after
+        // the command committed. Never resend; it stays journaled, outcome unknown.
+        Err(spaces_client::Error::Denied) => return Err(Failure("uncertain")),
         Err(other) => return Err(other.into()),
     };
     Ok(Receipt {
@@ -104,7 +101,41 @@ pub(super) async fn execute(
     action: Option<Action>,
 ) -> Result<Receipt> {
     execute_with(
-        db, endpoint, groups, scope, op, request, expected, action, None,
+        db,
+        endpoint,
+        groups,
+        scope,
+        op,
+        request,
+        Some(expected),
+        action,
+        None,
+    )
+    .await
+}
+
+/// [`execute`] for a personal command that takes no reviewed revision (a mute):
+/// it is signed at the revision of the very session that sends it.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn execute_current(
+    db: &mut rusqlite::Connection,
+    endpoint: &Endpoint,
+    groups: &[Binding],
+    scope: &str,
+    op: &str,
+    request: &str,
+    action: Action,
+) -> Result<Receipt> {
+    execute_with(
+        db,
+        endpoint,
+        groups,
+        scope,
+        op,
+        request,
+        None,
+        Some(action),
+        None,
     )
     .await
 }
@@ -125,7 +156,7 @@ pub(super) async fn execute_with(
     scope: &str,
     op: &str,
     request: &str,
-    expected: u64,
+    expected: Option<u64>,
     action: Option<Action>,
     beside: Option<BotKey<'_>>,
 ) -> Result<Receipt> {
@@ -134,6 +165,8 @@ pub(super) async fn execute_with(
     }
     let mut client = connect(endpoint, groups, scope).await?;
     let action = action.ok_or(STORAGE)?;
+    // Without a reviewed revision, sign at this session's own.
+    let expected = expected.unwrap_or_else(|| client.revision());
     let prepared = client.prepare_command_at(spaces_client::random()?, expected, action)?;
     let settled = spaces_client::now()? + SETTLED_MS;
     // The transaction ends before anything is sent.
@@ -639,22 +672,18 @@ pub(super) async fn mute(profile: &mut Profile, input: &str) -> Result<Value> {
     let channel = fixed(&req.channel_id)?;
     let request = json!({"kind":"channels.mute","channelId":req.channel_id,"muted":req.muted});
     let text = request.to_string();
-    // The command is signed at the current revision; a mute does not change it.
-    let client = connect(&profile.endpoint, &profile.groups, &req.group_id).await?;
-    let expected = client.revision();
-    drop(client);
-    let receipt = execute(
+    // Prepared and sent on one session, at its revision: a mute does not change it.
+    let receipt = execute_current(
         &mut profile.db,
         &profile.endpoint,
         &profile.groups,
         &req.group_id,
         &req.op_id,
         &text,
-        expected,
-        Some(Action::Mute {
+        Action::Mute {
             channel,
             muted: req.muted,
-        }),
+        },
     )
     .await?;
     output(profile, &req.group_id, &request, &receipt)

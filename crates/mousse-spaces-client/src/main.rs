@@ -330,6 +330,9 @@ async fn serve(
                                     | Operation::BotsMentions
                                     | Operation::BotsReply
                                     | Operation::BotsReplyStatus
+                                    | Operation::Retention
+                                    | Operation::ChannelPosting
+                                    | Operation::ChannelMute
                             ) =>
                     {
                         p.request(op, input).await.map_err(|e| e.code())
@@ -355,6 +358,7 @@ async fn serve(
                 if version < 2 {
                     if let Some(p) = profile.as_mut() {
                         p.hide_hosted();
+                        p.without_floor();
                     }
                 }
                 Ok(response)

@@ -149,7 +149,7 @@ pub(super) async fn register(profile: &mut Profile, input: &str) -> Result<Value
             &req.group_id,
             &req.op_id,
             &text,
-            expected,
+            Some(expected),
             Some(action),
             Some(commands::BotKey {
                 name: &req.name,
