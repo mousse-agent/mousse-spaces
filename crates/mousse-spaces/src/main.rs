@@ -12,6 +12,9 @@ const HELP: &str = "Local operator CLI. Provision ROOT as a durable private dire
 mousse-spaces op
 mousse-spaces keygen NEW_KEY_FILE
 mousse-spaces serve ROOT LOOPBACK_IP:PORT CERT_DER KEY_PKCS8 SERVER_KEY CREATOR_PUBLIC_HEX
+mousse-spaces serve --managed MANAGED_ROOT LOOPBACK_IP:PORT CERT_DER KEY_PKCS8 SERVER_KEY ISSUER_KEYS ASSIGNMENTS NODE_ID_HEX BOOT_ID_HEX
+  ISSUER_KEYS: one issuer public key per line (SEC1 hex). Accepts only Mousse Plus Space passes.
+  ASSIGNMENTS: one per line: SPACE_ID EPOCH LEASE_UNTIL_MS POLICY_VERSION MEMBERS BYTES HISTORY_DAYS full|read_only
 mousse-spaces ROOT KEY_FILE create OP GROUP_NAME DISPLAY
 mousse-spaces ROOT KEY_FILE GROUP_ID show
 mousse-spaces ROOT KEY_FILE GROUP_ID device MEMBER_ID  (owner only)
@@ -125,18 +128,76 @@ fn material(path: &str) -> Result<Vec<u8>> {
     Ok(data)
 }
 
+fn issuers(path: &str) -> Result<spaces_core::pass::IssuerKeys> {
+    let mut text = String::new();
+    File::open(path)?.take(65_537).read_to_string(&mut text)?;
+    let keys = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(public)
+        .collect::<Result<Vec<_>>>()?;
+    if keys.is_empty() || text.len() > 65_536 {
+        return Err("invalid_issuer_keys".into());
+    }
+    Ok(spaces_core::pass::IssuerKeys::new(keys))
+}
+
+fn runtime() -> Result<tokio::runtime::Runtime> {
+    Ok(tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .max_blocking_threads(2)
+        .enable_all()
+        .build()?)
+}
+
 fn run(args: &[&str]) -> Result<()> {
     match args {
+        ["serve", "--managed", root, addr, cert, tls_key, signing, issuer_file, assignment_file, node, boot] =>
+        {
+            let mut node_id = [0; 32];
+            hex::decode_to_slice(node, &mut node_id).map_err(|_| "invalid_id")?;
+            let live = mousse_spaces::Assignments::default();
+            live.replace(
+                mousse_spaces::Assignments::parse_file(assignment_file.as_ref())
+                    .map_err(|_| "invalid_assignments")?,
+            );
+            let managed = mousse_spaces::Managed {
+                store: spaces_store::ManagedStore::open(*root)?,
+                issuers: issuers(issuer_file)?,
+                assignments: live.clone(),
+                node_id,
+                boot_id: id(boot)?,
+            };
+            let signing = load(signing)?;
+            runtime()?.block_on(async {
+                // Pick up renewals and revocations while serving.
+                let _watch = mousse_spaces::watch_assignments(
+                    live,
+                    assignment_file.into(),
+                    std::time::Duration::from_secs(2),
+                );
+                let server = mousse_spaces::Server::bind_managed(
+                    addr.parse()?,
+                    managed,
+                    material(cert)?,
+                    material(tls_key)?,
+                    signing,
+                )
+                .await?;
+                eprintln!(
+                    "Listening on {} (TLS loopback, managed).",
+                    server.address()?
+                );
+                server.run(std::future::pending()).await?;
+                Ok::<(), Box<dyn std::error::Error>>(())
+            })?;
+        }
         ["serve", root, addr, cert, tls_key, signing, creator] => {
             let store = Service::open(*root)?;
             let signing = load(signing)?;
             let creator = public(creator)?;
-            let runtime = tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(2)
-                .max_blocking_threads(2)
-                .enable_all()
-                .build()?;
-            runtime.block_on(async {
+            runtime()?.block_on(async {
                 let server = mousse_spaces::Server::bind(
                     addr.parse()?,
                     store,

@@ -1,6 +1,7 @@
 //! Bounded native loopback listener. No cleartext upgrade or browser endpoint.
 mod dispatch;
-use dispatch::{Engine, State};
+pub use dispatch::{Assignment, Assignments, Managed};
+use dispatch::{Backend, Engine, State};
 use futures_util::{SinkExt, StreamExt};
 use spaces_core::{
     wire::{Frame, MESSAGE, PATH, PROTOCOL},
@@ -12,7 +13,7 @@ use tokio::{
     net::{TcpListener, TcpStream},
     sync::Mutex,
     task::JoinSet,
-    time::timeout,
+    time::{timeout, timeout_at},
 };
 use tokio_rustls::{
     rustls::{
@@ -83,7 +84,42 @@ impl Server {
         signing: SoftwareKey,
         creator: PublicKey,
     ) -> io::Result<Self> {
-        if !addr.ip().is_loopback() || signing.public_key() == creator {
+        if signing.public_key() == creator {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        Self::bind_backend(
+            addr,
+            Backend::Standalone { store, creator },
+            cert,
+            pkcs8,
+            signing,
+        )
+        .await
+    }
+
+    /// Serve Spaces hosted by Mousse Plus. Only sessions with a valid Space
+    /// pass from one of `managed.issuers` are accepted.
+    pub async fn bind_managed(
+        addr: SocketAddr,
+        managed: Managed,
+        cert: Vec<u8>,
+        pkcs8: Vec<u8>,
+        signing: SoftwareKey,
+    ) -> io::Result<Self> {
+        if managed.issuers.is_empty() {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        Self::bind_backend(addr, Backend::Managed(managed), cert, pkcs8, signing).await
+    }
+
+    async fn bind_backend(
+        addr: SocketAddr,
+        backend: Backend,
+        cert: Vec<u8>,
+        pkcs8: Vec<u8>,
+        signing: SoftwareKey,
+    ) -> io::Result<Self> {
+        if !addr.ip().is_loopback() {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(
@@ -103,11 +139,7 @@ impl Server {
         Ok(Self {
             listener,
             tls: TlsAcceptor::from(Arc::new(config)),
-            engine: Arc::new(Mutex::new(Engine {
-                store,
-                signing,
-                creator,
-            })),
+            engine: Arc::new(Mutex::new(Engine { backend, signing })),
         })
     }
     pub fn address(&self) -> io::Result<SocketAddr> {
@@ -161,8 +193,15 @@ async fn connection(
     };
     let mut state = State::New;
     for _ in 0..256 {
-        let msg = match timeout(Duration::from_secs(60), socket.next()).await {
+        let idle = tokio::time::Instant::now() + Duration::from_secs(60);
+        let expiry = state.deadline().map(tokio::time::Instant::from_std);
+        let msg = match timeout_at(expiry.map_or(idle, |e| e.min(idle)), socket.next()).await {
             Ok(Some(Ok(msg))) => msg,
+            // The pass or the assignment lease ended: close an idle session.
+            Err(_) if expiry.is_some_and(|e| e <= tokio::time::Instant::now()) => {
+                expired(&mut socket).await;
+                return;
+            }
             Ok(Some(Err(tokio_tungstenite::tungstenite::Error::Capacity(_)))) => {
                 let _ = timeout(
                     DEADLINE,
@@ -224,17 +263,104 @@ async fn connection(
             return;
         };
         state = next;
-        if reply.len() > reply_limit
-            || !matches!(
-                timeout(DEADLINE, socket.send(Message::Binary(reply.into()))).await,
-                Ok(Ok(()))
-            )
-        {
+        // A reply prepared before the session deadline never leaves after it.
+        let expiry = state.deadline().map(tokio::time::Instant::from_std);
+        if reply.len() > reply_limit {
             return;
+        }
+        let Some(send_by) = release_by(expiry, tokio::time::Instant::now()) else {
+            expired(&mut socket).await;
+            return;
+        };
+        match timeout_at(send_by, socket.send(Message::Binary(reply.into()))).await {
+            Ok(Ok(())) => {}
+            Err(_) if expiry.is_some_and(|e| e <= tokio::time::Instant::now()) => {
+                expired(&mut socket).await;
+                return;
+            }
+            _ => return,
         }
         drop(guard);
         if matches!(state, State::Closed) {
             return;
         }
+    }
+}
+
+/// Close a managed session whose pass or assignment lease has ended. A
+/// queued reply is dropped, not flushed.
+async fn expired<S>(socket: &mut tokio_tungstenite::WebSocketStream<S>)
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let _ = timeout(
+        DEADLINE,
+        socket.close(Some(CloseFrame {
+            code: CloseCode::Policy,
+            reason: "pass expired".into(),
+        })),
+    )
+    .await;
+}
+
+/// Re-read an assignments file every `interval` and apply it to `live`,
+/// renewals and revocations alike. A file that fails to parse keeps the last
+/// good state and logs one line without its contents.
+pub fn watch_assignments(
+    live: Assignments,
+    path: std::path::PathBuf,
+    interval: Duration,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(interval);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut failing = false;
+        loop {
+            tick.tick().await;
+            let p = path.clone();
+            match tokio::task::spawn_blocking(move || Assignments::parse_file(&p)).await {
+                Ok(Ok(next)) => {
+                    live.replace(next);
+                    failing = false;
+                }
+                _ if !failing => {
+                    failing = true;
+                    eprintln!("assignments file unreadable; keeping the last good assignments");
+                }
+                _ => {}
+            }
+        }
+    })
+}
+
+/// The latest moment a reply may still be sent: the send timeout, cut short
+/// by the session deadline. `None` once the deadline has passed.
+fn release_by(
+    expiry: Option<tokio::time::Instant>,
+    now: tokio::time::Instant,
+) -> Option<tokio::time::Instant> {
+    match expiry {
+        Some(e) if e <= now => None,
+        Some(e) => Some(e.min(now + DEADLINE)),
+        None => Some(now + DEADLINE),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::time::Instant;
+
+    #[test]
+    fn replies_never_leave_after_the_session_deadline() {
+        let now = Instant::now();
+        assert_eq!(release_by(None, now), Some(now + DEADLINE));
+        let soon = now + Duration::from_millis(10);
+        assert_eq!(release_by(Some(soon), now), Some(soon));
+        assert_eq!(release_by(Some(now), now), None);
+        assert_eq!(
+            release_by(Some(now + DEADLINE * 2), now),
+            Some(now + DEADLINE)
+        );
     }
 }
