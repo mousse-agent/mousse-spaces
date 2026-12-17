@@ -169,7 +169,7 @@ impl Transport {
         let request = random()?;
         let body = proof(&login, &challenge, request)?;
         t.write(login.request_kind(), request, body).await?;
-        let expected = if matches!(login, Login::Join { .. }) {
+        let expected = if matches!(login, Login::Join { .. } | Login::ManagedJoin { .. }) {
             "pending"
         } else {
             "ok"

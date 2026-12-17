@@ -185,9 +185,21 @@ pub enum Login {
     PendingCancel(Id),
     /// Find this applicant key's own request for one invitation, read-only.
     PendingFind(Id),
+    /// Check (`cancel` false) or cancel a hosted join with its `join` pass.
+    ManagedPending {
+        pass: Vec<u8>,
+        id: Id,
+        cancel: bool,
+    },
     /// Open a hosted Space with a Plus-issued pass (`spec/pass.md`).
     ManagedOpen {
         pass: Vec<u8>,
+    },
+    /// Redeem an invite to a hosted Space with a `join` pass (`spec/pass.md`).
+    ManagedJoin {
+        pass: Vec<u8>,
+        invite: Id,
+        display: String,
     },
     /// Bind the owner in an assigned, staged hosted Space.
     Initialize {
@@ -200,9 +212,10 @@ pub enum Login {
 impl Login {
     pub fn request_kind(&self) -> &'static str {
         match self {
-            Self::PendingStatus(_) | Self::PendingCancel(_) | Self::PendingFind(_) => {
-                self.purpose()
-            }
+            Self::PendingStatus(_)
+            | Self::PendingCancel(_)
+            | Self::PendingFind(_)
+            | Self::ManagedPending { .. } => self.purpose(),
             _ => "auth",
         }
     }
@@ -212,10 +225,12 @@ impl Login {
             Self::Creator => "creator",
             Self::Open | Self::ManagedOpen { .. } => "open",
             Self::Initialize { .. } => "initialize",
-            Self::Join { .. } => "join",
+            Self::Join { .. } | Self::ManagedJoin { .. } => "join",
             Self::PendingStatus(_) => "pending.status",
             Self::PendingCancel(_) => "pending.cancel",
             Self::PendingFind(_) => "pending.find",
+            Self::ManagedPending { cancel: false, .. } => "pending.status",
+            Self::ManagedPending { cancel: true, .. } => "pending.cancel",
         }
     }
     fn record(&self, c: &Challenge, g: Option<Id>, id: Id, k: PublicKey) -> Vec<u8> {
@@ -231,16 +246,29 @@ impl Login {
         if let Some(g) = g {
             m.push((6, bytes(&g)))
         }
-        if let Self::Join { invite, display } = self {
+        if let Self::Join { invite, display }
+        | Self::ManagedJoin {
+            invite, display, ..
+        } = self
+        {
             m.extend([(10, bytes(invite)), (11, text(display))])
         }
-        if let Self::PendingStatus(pending) | Self::PendingCancel(pending) = self {
+        if let Self::PendingStatus(pending)
+        | Self::PendingCancel(pending)
+        | Self::ManagedPending { id: pending, .. } = self
+        {
             m.push((12, bytes(pending)))
         }
         if let Self::PendingFind(invite) = self {
             m.push((17, bytes(invite)))
         }
-        if let Self::ManagedOpen { pass } | Self::Initialize { pass, .. } = self {
+        if let Self::ManagedPending { pass, .. } = self {
+            m.push((13, bytes(&Sha256::digest(pass))))
+        }
+        if let Self::ManagedOpen { pass }
+        | Self::Initialize { pass, .. }
+        | Self::ManagedJoin { pass, .. } = self
+        {
             m.push((13, bytes(&Sha256::digest(pass))))
         }
         if let Self::Initialize {
@@ -272,16 +300,29 @@ impl Login {
             (2, key(public)),
             (3, Bytes(proof)),
         ];
-        if let Self::Join { invite, display } = self {
+        if let Self::Join { invite, display }
+        | Self::ManagedJoin {
+            invite, display, ..
+        } = self
+        {
             m.extend([(6, bytes(invite)), (7, text(display))])
         }
-        if let Self::PendingStatus(pending) | Self::PendingCancel(pending) = self {
+        if let Self::PendingStatus(pending)
+        | Self::PendingCancel(pending)
+        | Self::ManagedPending { id: pending, .. } = self
+        {
             m.push((8, bytes(pending)))
         }
         if let Self::PendingFind(invite) = self {
             m.push((13, bytes(invite)))
         }
-        if let Self::ManagedOpen { pass } | Self::Initialize { pass, .. } = self {
+        if let Self::ManagedPending { pass, .. } = self {
+            m.push((9, bytes(pass)))
+        }
+        if let Self::ManagedOpen { pass }
+        | Self::Initialize { pass, .. }
+        | Self::ManagedJoin { pass, .. } = self
+        {
             m.push((9, bytes(pass)))
         }
         if let Self::Initialize {
@@ -315,13 +356,30 @@ impl Proof {
                 name: name(&mut f, 11)?,
                 display: name(&mut f, 12)?,
             },
-            ("pending.status", Some(_)) => Login::PendingStatus(f.fixed(8)?),
-            ("pending.cancel", Some(_)) => Login::PendingCancel(f.fixed(8)?),
             ("pending.find", Some(_)) => Login::PendingFind(f.fixed(13)?),
-            ("join", Some(_)) => Login::Join {
-                invite: f.fixed(6)?,
-                display: name(&mut f, 7)?,
-            },
+            (kind @ ("pending.status" | "pending.cancel"), Some(_)) => {
+                let id = f.fixed(8)?;
+                let cancel = kind == "pending.cancel";
+                match f.optional(9) {
+                    None if cancel => Login::PendingCancel(id),
+                    None => Login::PendingStatus(id),
+                    Some(Bytes(pass)) => Login::ManagedPending { pass, id, cancel },
+                    Some(_) => return Err(Invalid),
+                }
+            }
+            ("join", Some(_)) => {
+                let invite = f.fixed(6)?;
+                let display = name(&mut f, 7)?;
+                match f.optional(9) {
+                    None => Login::Join { invite, display },
+                    Some(Bytes(pass)) => Login::ManagedJoin {
+                        pass,
+                        invite,
+                        display,
+                    },
+                    Some(_) => return Err(Invalid),
+                }
+            }
             _ => return Err(Invalid),
         };
         ensure(frame.kind == login.request_kind())?;

@@ -701,7 +701,8 @@ async fn connection(
             expired(&mut socket).await;
             return;
         };
-        if open.is_some() {
+        let once = matches!(state, State::Finished(..));
+        if open.is_some() || once {
             pause_reply(&limits, &kind).await;
         }
         let held = hold(&denials).await;
@@ -717,7 +718,7 @@ async fn connection(
         }
         drop(held);
         drop(open);
-        if matches!(state, State::Closed) {
+        if matches!(state, State::Closed | State::Finished(..)) {
             return;
         }
     }

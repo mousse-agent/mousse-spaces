@@ -253,6 +253,9 @@ pub(crate) enum State {
         channel_cursor: Option<(Id, u64)>,
     },
     Closed,
+    /// A managed one-shot reply is pending; the socket closes after it. The
+    /// endpoint and denial sequence keep the denial gate on that reply.
+    Finished([u8; 32], u64),
 }
 impl State {
     /// When a managed session's authority ends.
@@ -266,6 +269,7 @@ impl State {
     pub fn endpoint(&self) -> Option<([u8; 32], u64)> {
         match self {
             State::Active { grant: Some(g), .. } => Some((g.endpoint_ref, g.denial_seq)),
+            State::Finished(endpoint, seq) => Some((*endpoint, *seq)),
             _ => None,
         }
     }
@@ -368,23 +372,28 @@ impl Engine {
                 let (store, creator) = match &mut self.backend {
                     Backend::Managed(m) => {
                         let (body, grant) = managed_auth(m, &proof, now)?;
+                        let kind = match proof.login() {
+                            Login::ManagedJoin { .. } => "pending",
+                            _ => "ok",
+                        };
                         *state = match grant {
-                            Some(grant) => State::Active {
+                            Admitted::Session(grant) => State::Active {
                                 proof,
-                                grant: Some(Box::new(grant)),
+                                grant: Some(grant),
                                 channel_cursor: None,
                             },
-                            None => State::Closed,
+                            Admitted::Once(endpoint, seq) => State::Finished(endpoint, seq),
                         };
-                        return Ok(("ok", body));
+                        return Ok((kind, body));
                     }
                     Backend::Standalone { store, creator } => (store, *creator),
                 };
                 let body = match proof.login() {
                     // A standalone server never accepts a hosted pass.
-                    Login::ManagedOpen { .. } | Login::Initialize { .. } => {
-                        return Err(wire::Invalid.into())
-                    }
+                    Login::ManagedOpen { .. }
+                    | Login::Initialize { .. }
+                    | Login::ManagedJoin { .. }
+                    | Login::ManagedPending { .. } => return Err(wire::Invalid.into()),
                     Login::Creator => {
                         ensure(proof.actor() == creator)?;
                         pack(vec![(7, text("creator"))])
@@ -654,24 +663,61 @@ fn opened(session: &RemoteSession<'_>, mode: &str) -> Result<Vec<u8>> {
 }
 
 /// Managed `initialize` and `open`. Every other login is refused here.
-fn managed_auth(m: &mut Managed, proof: &Proof, now: u64) -> Result<(Vec<u8>, Option<Live>)> {
+/// What a managed authentication leaves on the socket.
+enum Admitted {
+    /// A member session.
+    Session(Box<Live>),
+    /// One reply, then close. The pass's endpoint and the denial sequence
+    /// read before it was checked still gate that reply.
+    Once([u8; 32], u64),
+}
+
+fn managed_auth(m: &mut Managed, proof: &Proof, now: u64) -> Result<(Vec<u8>, Admitted)> {
+    // Read before any pass is checked, so no denial slips between.
+    let denial_seq = m.denials.seq();
     match proof.login() {
         Login::ManagedOpen { pass } => {
-            // Read before the pass is checked, so no denial slips between.
-            let denial_seq = m.denials.seq();
             let (verified, grant) = m.grant(proof, pass, "open", now)?;
             let body = opened(&m.store.authorized(grant)?, "managed")?;
             let history_days = verified.limits.history_days;
             Ok((
                 body,
-                Some(Live {
+                Admitted::Session(Box::new(Live {
                     grant,
                     history_days,
                     endpoint_ref: verified.endpoint_ref,
                     denial_seq,
                     purpose: "open",
                     expires: verified.expires,
-                }),
+                })),
+            ))
+        }
+        Login::ManagedJoin {
+            pass,
+            invite,
+            display,
+        } => {
+            let (verified, grant) = m.grant(proof, pass, "join", now)?;
+            ensure(verified.invite_id == Some(*invite))?;
+            let p = m.store.request_join(grant, *invite, display, now)?;
+            // Like standalone: no member session; the approved device opens later.
+            Ok((
+                pack(vec![(1, bytes(&p.id)), (2, Uint(p.expires))]),
+                Admitted::Once(verified.endpoint_ref, denial_seq),
+            ))
+        }
+        Login::ManagedPending { pass, id, cancel } => {
+            // The applicant's join pass: same key, bound to the request's invite.
+            let (verified, grant) = m.grant(proof, pass, "join", now)?;
+            let invite = verified.invite_id.ok_or(wire::Invalid)?;
+            let outcome = match m.store.pending_request(grant, *id, *cancel, invite, now)? {
+                PendingState::Pending => "pending",
+                PendingState::Closed => "closed",
+                PendingState::Approved => "approved",
+            };
+            Ok((
+                pack(vec![(1, bytes(id)), (2, text(outcome))]),
+                Admitted::Once(verified.endpoint_ref, denial_seq),
             ))
         }
         Login::Initialize {
@@ -690,7 +736,7 @@ fn managed_auth(m: &mut Managed, proof: &Proof, now: u64) -> Result<(Vec<u8>, Op
                 (3, bytes(&created.general)),
                 (4, Uint(1)),
             ]);
-            Ok((body, None))
+            Ok((body, Admitted::Once(verified.endpoint_ref, denial_seq)))
         }
         _ => Err(wire::Invalid.into()),
     }
