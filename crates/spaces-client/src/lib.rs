@@ -252,6 +252,29 @@ impl Endpoint {
             expires: count(&mut f, 2)?,
         })
     }
+
+    /// Ask to join a hosted Space with a `join` pass bound to `invite`.
+    pub async fn join_managed(
+        &self,
+        device: &SoftwareKey,
+        group: Id,
+        invite: Id,
+        display: &str,
+        pass: Vec<u8>,
+    ) -> Result<Pending> {
+        let login = Login::ManagedJoin {
+            pass,
+            invite,
+            display: display.into(),
+        };
+        let (_, mut f) = Transport::authenticate(self, device, Some(group), login).await?;
+        Ok(Pending {
+            id: f.fixed(1)?,
+            applicant: device.public_key(),
+            display: display.into(),
+            expires: count(&mut f, 2)?,
+        })
+    }
     pub async fn pending_status(
         &self,
         device: &SoftwareKey,
@@ -260,6 +283,38 @@ impl Endpoint {
     ) -> Result<PendingState> {
         self.applicant_request(device, group, id, Login::PendingStatus(id))
             .await
+    }
+
+    /// Check a hosted join request with the `join` pass for its invite.
+    pub async fn pending_status_managed(
+        &self,
+        device: &SoftwareKey,
+        group: Id,
+        id: Id,
+        pass: Vec<u8>,
+    ) -> Result<PendingState> {
+        let login = Login::ManagedPending {
+            pass,
+            id,
+            cancel: false,
+        };
+        self.applicant_request(device, group, id, login).await
+    }
+
+    /// Cancel a hosted join request with the `join` pass for its invite.
+    pub async fn cancel_pending_managed(
+        &self,
+        device: &SoftwareKey,
+        group: Id,
+        id: Id,
+        pass: Vec<u8>,
+    ) -> Result<PendingState> {
+        let login = Login::ManagedPending {
+            pass,
+            id,
+            cancel: true,
+        };
+        self.applicant_request(device, group, id, login).await
     }
 
     /// An approval that committed first is reported as Approved, never undone.
@@ -317,7 +372,10 @@ impl Endpoint {
         id: Id,
         login: Login,
     ) -> Result<PendingState> {
-        let status = matches!(login, Login::PendingStatus(_));
+        let status = matches!(
+            login,
+            Login::PendingStatus(_) | Login::ManagedPending { cancel: false, .. }
+        );
         let (_, mut f) = Transport::authenticate(self, device, Some(group), login).await?;
         if f.fixed::<16>(1)? != id {
             return Err(Error::Invalid);
