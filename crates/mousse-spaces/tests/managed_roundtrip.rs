@@ -153,7 +153,7 @@ impl Running {
 
 /// Stage the Space as the supervisor's admin path would, then serve the root.
 async fn start(root: &Path) -> Running {
-    std::fs::create_dir(root).unwrap();
+    private_dir(root);
     ManagedStore::open(root)
         .unwrap()
         .stage(StageRequest {
@@ -515,7 +515,7 @@ fn host_name_for(ip: IpAddr) -> Option<String> {
 async fn public_managed_round_trip(bind: IpAddr, host: &str) {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("managed");
-    std::fs::create_dir(&root).unwrap();
+    private_dir(&root);
     ManagedStore::open(&root)
         .unwrap()
         .stage(StageRequest {
@@ -616,5 +616,22 @@ async fn public_managed_serves_a_non_loopback_address() {
             eprintln!("host name does not resolve to {ip}; connecting by IP");
             public_managed_round_trip(ip, &ip.to_string()).await
         }
+    }
+}
+
+/// A managed root must deny group and other access, whatever the umask.
+fn private_dir(path: &Path) {
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(path).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
 }
