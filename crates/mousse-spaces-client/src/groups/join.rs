@@ -1,0 +1,327 @@
+//! Join a Group on this profile's server with a member invitation. The
+//! applicant key and request are journaled before the server is contacted.
+use super::{commands::token, object, Profile};
+use crate::{
+    profile::{destination, enroll},
+    Failure, Result, INVALID, STORAGE,
+};
+use mousse_net_core::identity::SoftwareKey;
+use rusqlite::{params, OptionalExtension};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use spaces_client::{locator, PendingState};
+use spaces_core::{wire::Pending, Id};
+use zeroize::Zeroizing;
+
+const UNKNOWN: Failure = Failure("unknown_operation");
+/// The application may or may not have reached the server.
+const UNCERTAIN: Failure = Failure("uncertain");
+
+struct Invitation {
+    group: Id,
+    invite: Id,
+    expires: u64,
+    host: String,
+    fingerprint: [u8; 32],
+}
+
+/// Refuse to recover a join on any server but the one it was reviewed for.
+fn bound(profile: &Profile, row: &Row) -> Result<()> {
+    if row.destination != destination(&profile.endpoint)? {
+        return Err(Failure("trust_failed"));
+    }
+    Ok(())
+}
+
+/// Parse a Join locator and require that it names exactly this profile's
+/// server. A link to any other destination is refused, never followed.
+fn invitation(profile: &Profile, input: &str) -> Result<Invitation> {
+    let now = spaces_client::now()?;
+    let link =
+        locator::Locator::parse(input, now, locator::Context::Remote).map_err(|e| match e {
+            locator::Error::Expired => Failure("expired"),
+            _ => INVALID,
+        })?;
+    let locator::Locator::Join {
+        destination: locator::Destination::Standalone(c),
+        group,
+        invite,
+        expires,
+    } = link
+    else {
+        return Err(Failure("unsupported"));
+    };
+    let pin = match c.trust {
+        locator::Trust::Pinned(spki) => hex::encode(spki),
+        locator::Trust::Ca => "ca".into(),
+    };
+    let reviewed = format!("{} {} {pin}", c.origin.https(), hex::encode(c.fingerprint));
+    if reviewed != destination(&profile.endpoint)? {
+        return Err(Failure("trust_failed"));
+    }
+    let fingerprint = c.fingerprint;
+    Ok(Invitation {
+        group,
+        invite,
+        expires,
+        host: c.origin.https(),
+        fingerprint,
+    })
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Preview {
+    locator: String,
+}
+
+pub(super) async fn preview(profile: &mut Profile, input: &str) -> Result<Value> {
+    let req: Preview = object(input)?;
+    let i = invitation(profile, &req.locator)?;
+    Ok(json!({"kind":"standalone","host":i.host,
+        "fingerprint":hex::encode(i.fingerprint),"expires":i.expires}))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct Join {
+    operation_id: String,
+    locator: String,
+    display_name: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct Operation {
+    operation_id: String,
+}
+
+struct Row {
+    group: Id,
+    secret: Zeroizing<[u8; 32]>,
+    display: String,
+    invite: Id,
+    pending: Option<Id>,
+    expires: Option<u64>,
+    state: String,
+    destination: String,
+}
+
+fn row(profile: &Profile, op: &str) -> Result<Option<(String, Row)>> {
+    Ok(profile
+        .db
+        .query_row(
+            "SELECT request,grp,secret,display,invite,pending,expires,state,destination FROM joins WHERE op_id=?",
+            [op],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    Row {
+                        group: r.get(1)?,
+                        secret: Zeroizing::new(r.get(2)?),
+                        display: r.get(3)?,
+                        invite: r.get(4)?,
+                        pending: r.get(5)?,
+                        expires: r.get::<_, Option<i64>>(6)?.map(|e| e as u64),
+                        state: r.get(7)?,
+                        destination: r.get(8)?,
+                    },
+                ))
+            },
+        )
+        .optional()?)
+}
+
+fn key(row: &Row) -> Result<SoftwareKey> {
+    SoftwareKey::from_secret_bytes(&row.secret).map_err(|_| STORAGE)
+}
+
+fn pending_result(op: &str, row: &Row, key: &SoftwareKey) -> Result<Value> {
+    let pending = Pending {
+        id: row.pending.ok_or(STORAGE)?,
+        applicant: key.public_key(),
+        display: row.display.clone(),
+        expires: row.expires.ok_or(STORAGE)?,
+    };
+    Ok(json!({"operationId":op,"state":"pending",
+        "comparison":hex::encode(pending.comparison(row.group)),"expires":pending.expires}))
+}
+
+fn set_state(profile: &Profile, op: &str, state: &str) -> Result<()> {
+    profile
+        .db
+        .execute("UPDATE joins SET state=? WHERE op_id=?", params![state, op])?;
+    Ok(())
+}
+
+/// Enroll an approved Group and report its handle, member and general channel.
+async fn joined(profile: &mut Profile, op: &str, row: &Row) -> Result<Value> {
+    if !profile.groups.iter().any(|g| g.group == row.group) {
+        let (id, endpoint) = (profile.profile_id, profile.endpoint.clone());
+        enroll(
+            &mut profile.groups,
+            id,
+            &endpoint,
+            row.group,
+            Box::new(key(row)?),
+        )?;
+        profile.sort();
+    }
+    set_state(profile, op, "joined")?;
+    let binding = profile
+        .groups
+        .iter()
+        .find(|g| g.group == row.group)
+        .ok_or(STORAGE)?;
+    let handle = binding.handle.clone();
+    let mut client = profile
+        .endpoint
+        .open_with_signer(binding, binding.group)
+        .await?;
+    let member = client.member();
+    let directory = client.group_directory().await?;
+    let mut result = json!({"operationId":op,"state":"joined","groupId":handle,
+        "memberId":hex::encode(member)});
+    if let Some(general) = directory.channels.iter().find(|c| c.is_general) {
+        result["channelId"] = json!(hex::encode(general.id));
+    }
+    Ok(result)
+}
+
+pub(super) async fn join(profile: &mut Profile, input: &str) -> Result<Value> {
+    let req: Join = object(input)?;
+    let display = spaces_core::label(&req.display_name).map_err(|_| INVALID)?;
+    if !token(&req.operation_id) || display != req.display_name {
+        return Err(INVALID);
+    }
+    let request = json!({"locator":req.locator,"displayName":req.display_name}).to_string();
+    let op = req.operation_id.as_str();
+    if let Some((saved, row)) = row(profile, op)? {
+        if saved != request {
+            return Err(Failure("id_conflict"));
+        }
+        bound(profile, &row)?;
+        if row.state != "new" {
+            return status_of(profile, op, row).await;
+        }
+        // The reply may have been lost after the server recorded or even
+        // approved the application. Check membership before an explicit resend.
+        if let Some(result) = recover(profile, op, &row).await? {
+            return Ok(result);
+        }
+        return match apply(profile, op, row).await {
+            Err(e) if e.code() == "access_denied" || e.code() == "id_conflict" => Err(UNCERTAIN),
+            other => other,
+        };
+    }
+    let i = invitation(profile, &req.locator)?;
+    if profile.groups.iter().any(|g| g.group == i.group) {
+        return Err(Failure("existing"));
+    }
+    if profile.groups.len() >= 16 {
+        return Err(crate::FULL);
+    }
+    let key = loop {
+        let secret = Zeroizing::new(spaces_client::random::<32>()?);
+        if let Ok(key) = SoftwareKey::from_secret_bytes(&secret) {
+            break key;
+        }
+    };
+    let inserted = profile.db.execute(
+        "INSERT INTO joins(op_id,request,grp,invite,display,secret,state,destination)
+         SELECT ?,?,?,?,?,?,'new',? WHERE (SELECT count(*) FROM joins)<256",
+        params![
+            op,
+            request,
+            i.group,
+            i.invite,
+            req.display_name,
+            &*key.secret_bytes(),
+            destination(&profile.endpoint)?
+        ],
+    )?;
+    if inserted != 1 {
+        return Err(crate::FULL);
+    }
+    let row = row(profile, op)?.ok_or(STORAGE)?.1;
+    apply(profile, op, row).await
+}
+
+async fn apply(profile: &mut Profile, op: &str, mut row: Row) -> Result<Value> {
+    let key = key(&row)?;
+    let pending = profile
+        .endpoint
+        .join(&key, row.group, row.invite, &row.display)
+        .await?;
+    profile.db.execute(
+        "UPDATE joins SET pending=?,expires=?,state='pending' WHERE op_id=?",
+        params![pending.id, pending.expires as i64, op],
+    )?;
+    row.pending = Some(pending.id);
+    row.expires = Some(pending.expires);
+    pending_result(op, &row, &key)
+}
+
+/// A Group that already admits the applicant key was joined, whatever reply
+/// was lost. Returns None while the key is not a member.
+async fn recover(profile: &mut Profile, op: &str, row: &Row) -> Result<Option<Value>> {
+    let key = key(row)?;
+    match profile.endpoint.open(&key, row.group).await {
+        Ok(_) => joined(profile, op, row).await.map(Some),
+        Err(spaces_client::Error::Denied) => Ok(None),
+        Err(other) => Err(other.into()),
+    }
+}
+
+async fn status_of(profile: &mut Profile, op: &str, row: Row) -> Result<Value> {
+    match row.state.as_str() {
+        "joined" => return joined(profile, op, &row).await,
+        "cancelled" => return Ok(json!({"operationId":op,"state":"cancelled"})),
+        "closed" => return Ok(json!({"operationId":op,"state":"failed","errorCode":"closed"})),
+        "pending" => {}
+        _ => return recover(profile, op, &row).await?.ok_or(UNCERTAIN),
+    }
+    let key = key(&row)?;
+    let id = row.pending.ok_or(STORAGE)?;
+    match profile.endpoint.pending_status(&key, row.group, id).await? {
+        PendingState::Pending => pending_result(op, &row, &key),
+        PendingState::Approved => joined(profile, op, &row).await,
+        PendingState::Closed => {
+            set_state(profile, op, "closed")?;
+            Ok(json!({"operationId":op,"state":"failed","errorCode":"closed"}))
+        }
+    }
+}
+
+pub(super) async fn status(profile: &mut Profile, input: &str) -> Result<Value> {
+    let req: Operation = object(input)?;
+    let (_, row) = row(profile, &req.operation_id)?.ok_or(UNKNOWN)?;
+    bound(profile, &row)?;
+    status_of(profile, &req.operation_id, row).await
+}
+
+pub(super) async fn cancel(profile: &mut Profile, input: &str) -> Result<Value> {
+    let req: Operation = object(input)?;
+    let op = req.operation_id.as_str();
+    let (_, row) = row(profile, op)?.ok_or(UNKNOWN)?;
+    bound(profile, &row)?;
+    match row.state.as_str() {
+        "pending" => {}
+        "joined" => return joined(profile, op, &row).await,
+        "new" => return recover(profile, op, &row).await?.ok_or(UNCERTAIN),
+        _ => {
+            set_state(profile, op, "cancelled")?;
+            return Ok(json!({"operationId":op,"state":"cancelled"}));
+        }
+    }
+    let key = key(&row)?;
+    let id = row.pending.ok_or(STORAGE)?;
+    // An approval that committed first wins and is reported as joined.
+    match profile.endpoint.cancel_pending(&key, row.group, id).await? {
+        PendingState::Approved => joined(profile, op, &row).await,
+        _ => {
+            set_state(profile, op, "cancelled")?;
+            Ok(json!({"operationId":op,"state":"cancelled"}))
+        }
+    }
+}

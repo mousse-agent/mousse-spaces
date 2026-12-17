@@ -4,7 +4,7 @@ mod paths;
 #[cfg(test)]
 mod tests;
 
-use mousse_spaces_client::{Operation, Profile, CAPABILITIES, LIMIT};
+use mousse_spaces_client::{Operation, Profile, CAPABILITIES, CAPABILITIES_V1, LIMIT};
 use serde::Deserialize;
 use serde_json::{json, value::RawValue, Value};
 use std::{
@@ -42,10 +42,12 @@ fn object<'a, T: Deserialize<'a>>(raw: &'a str) -> Result<T> {
 }
 
 fn hello(input: &str) -> Result<Value> {
-    if object::<Hello>(input)?.version != 1 {
-        return Err("unsupported");
+    // Version 1 keeps its original list. Version 2 adds the Group edit ops.
+    match object::<Hello>(input)?.version {
+        1 => Ok(json!({"version":1, "capabilities":CAPABILITIES_V1})),
+        2 => Ok(json!({"version":2, "capabilities":CAPABILITIES})),
+        _ => Err("unsupported"),
     }
-    Ok(json!({"version":1, "capabilities":CAPABILITIES}))
 }
 
 fn frame(reader: &mut impl Read, first: u8) -> io::Result<Vec<u8>> {
