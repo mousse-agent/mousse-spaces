@@ -1,0 +1,401 @@
+//! Signed Group edits with a durable journal. A command is committed locally
+//! before it is sent. Only an explicit retry with the same opId resends it.
+use super::{connect, counter, fixed, object, Profile};
+use crate::{profile::Binding, Failure, Result, DENIED, FULL, INVALID, STORAGE};
+use rusqlite::{params, OptionalExtension};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use spaces_client::{locator, Client, Endpoint, PreparedCommand, Trust};
+use spaces_core::{
+    wire::{Action, Pending},
+    Id,
+};
+
+const UNSUPPORTED: Failure = Failure("unsupported");
+const UNKNOWN: Failure = Failure("unknown_operation");
+// The command signature expires after 60 seconds. Allow for clock skew.
+const SETTLED_MS: u64 = 61_000;
+
+pub(super) fn token(s: &str) -> bool {
+    (1..=128).contains(&s.len())
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_:.".contains(&b))
+}
+
+/// The receipt of one command: the new revision and an optional result ID.
+pub(super) struct Receipt {
+    pub revision: u64,
+    pub id: Option<Id>,
+}
+
+/// Look up a journaled command. A changed request under the same opId conflicts.
+fn journaled(
+    db: &rusqlite::Connection,
+    scope: &str,
+    op: &str,
+    request: &str,
+) -> Result<Option<(Vec<u8>, u64)>> {
+    let row = db
+        .query_row(
+            "SELECT request,record,expected FROM commands WHERE scope=? AND op_id=?",
+            params![scope, op],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Vec<u8>>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            },
+        )
+        .optional()?;
+    match row {
+        Some((saved, _, _)) if saved != request => Err(Failure("id_conflict")),
+        Some((_, record, expected)) => Ok(Some((record, expected as u64))),
+        None => Ok(None),
+    }
+}
+
+/// Resend a journaled command. The server returns the original receipt when it
+/// already committed, and never runs a command twice. A denied status read is
+/// not proof that no receipt exists, and the server closes that connection, so
+/// the resend uses a fresh one and rechecks access itself.
+async fn replay(
+    endpoint: &Endpoint,
+    groups: &[Binding],
+    scope: &str,
+    record: &[u8],
+    expected: u64,
+) -> Result<Receipt> {
+    let mut client = connect(endpoint, groups, scope).await?;
+    let saved = restore(&client, record)?;
+    let id = match client.command_status(&saved).await {
+        Ok(id) => id,
+        Err(spaces_client::Error::Denied) => {
+            drop(client);
+            let mut client = connect(endpoint, groups, scope).await?;
+            let saved = restore(&client, record)?;
+            client.transmit_command(&saved).await?.acknowledge().await?
+        }
+        Err(other) => return Err(other.into()),
+    };
+    Ok(Receipt {
+        revision: expected + 1,
+        id,
+    })
+}
+
+fn restore(client: &Client<'_, Binding>, record: &[u8]) -> Result<PreparedCommand> {
+    client.restore_command(record).map_err(|e| match e {
+        spaces_client::Error::Invalid => STORAGE,
+        other => other.into(),
+    })
+}
+
+/// Run one edit under its opId. `action` runs only for a new opId.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn execute(
+    db: &mut rusqlite::Connection,
+    endpoint: &Endpoint,
+    groups: &[Binding],
+    scope: &str,
+    op: &str,
+    request: &str,
+    expected: u64,
+    action: Option<Action>,
+) -> Result<Receipt> {
+    if let Some((record, expected)) = journaled(db, scope, op, request)? {
+        return replay(endpoint, groups, scope, &record, expected).await;
+    }
+    let mut client = connect(endpoint, groups, scope).await?;
+    let action = action.ok_or(STORAGE)?;
+    let prepared = client.prepare_command_at(spaces_client::random()?, expected, action)?;
+    let settled = spaces_client::now()? + SETTLED_MS;
+    let inserted = db.execute(
+        "INSERT INTO commands(scope,op_id,request,record,expected,settled)
+         SELECT ?,?,?,?,?,? WHERE (SELECT count(*) FROM commands)<4096",
+        params![
+            scope,
+            op,
+            request,
+            prepared.record(),
+            expected as i64,
+            settled as i64
+        ],
+    )?;
+    if inserted != 1 {
+        return Err(FULL);
+    }
+    let id = client
+        .transmit_command(&prepared)
+        .await?
+        .acknowledge()
+        .await?;
+    Ok(Receipt {
+        revision: expected + 1,
+        id,
+    })
+}
+
+/// Resolve or replay an opId: returns the journaled request and its receipt.
+async fn resume(profile: &mut Profile, scope: &str, op: &str) -> Result<Option<Value>> {
+    let row = profile
+        .db
+        .query_row(
+            "SELECT request,record,expected,settled FROM commands WHERE scope=? AND op_id=?",
+            params![scope, op],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Vec<u8>>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, i64>(3)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((request, record, expected, _settled)) = row else {
+        return Err(UNKNOWN);
+    };
+    let mut client = connect(&profile.endpoint, &profile.groups, scope).await?;
+    let saved = client.restore_command(&record).map_err(|_| STORAGE)?;
+    match client.command_status(&saved).await {
+        Ok(id) => {
+            let request: Value = serde_json::from_str(&request).map_err(|_| STORAGE)?;
+            let receipt = Receipt {
+                revision: expected as u64 + 1,
+                id,
+            };
+            Ok(Some(json!({"opId":op,"state":"committed",
+                "result":output(profile, scope, &request, &receipt)?})))
+        }
+        // Denied is not proof of absence: access may have changed after the
+        // command committed. Report the outcome as unknown.
+        Err(spaces_client::Error::Denied) => Err(DENIED),
+        Err(other) => Err(other.into()),
+    }
+}
+
+/// The reply for a committed command, rebuilt from its request and receipt.
+fn output(profile: &Profile, scope: &str, request: &Value, r: &Receipt) -> Result<Value> {
+    let revision = r.revision.to_string();
+    let id = || r.id.map(hex::encode).ok_or(STORAGE);
+    Ok(match request["kind"].as_str() {
+        Some("invite.issue") => {
+            let expires = request["expires"].as_u64().ok_or(STORAGE)?;
+            let group = profile
+                .groups
+                .iter()
+                .find(|g| g.handle == scope)
+                .ok_or(DENIED)?
+                .group;
+            let invite = r.id.ok_or(STORAGE)?;
+            json!({"groupId":scope,"inviteId":hex::encode(invite),"purpose":"member",
+                "locator":invitation(profile, group, invite, expires)?,"expires":expires})
+        }
+        Some("channels.create" | "channels.update") => {
+            json!({"revision":revision,"channelId":id()?})
+        }
+        Some(_) => json!({ "revision": revision }),
+        None => return Err(STORAGE),
+    })
+}
+
+/// A public Join locator for this profile's endpoint. Loopback endpoints and
+/// connections the locator format cannot express are unsupported.
+fn invitation(profile: &Profile, group: Id, invite: Id, expires: u64) -> Result<String> {
+    use sha2::{Digest, Sha256};
+    let endpoint = &profile.endpoint;
+    if endpoint.address.loopback().is_some() {
+        return Err(UNSUPPORTED);
+    }
+    let origin: locator::Origin = format!("https://{}", endpoint.address)
+        .parse()
+        .map_err(|_| UNSUPPORTED)?;
+    let trust = match &endpoint.trust {
+        Trust::Pinned { spki, .. }
+        | Trust::WebPki {
+            spki: Some(spki), ..
+        } => locator::Trust::Pinned(*spki),
+        Trust::WebPki { spki: None, .. } => locator::Trust::Ca,
+    };
+    let fingerprint: [u8; 32] = Sha256::digest(endpoint.server.as_bytes()).into();
+    let link = locator::Locator::Join {
+        destination: locator::Destination::Standalone(locator::Connection {
+            origin,
+            fingerprint,
+            trust,
+        }),
+        group,
+        invite,
+        expires,
+    };
+    let now = spaces_client::now()?;
+    match link.encode(locator::Format::AppUri, now, locator::Context::Remote) {
+        Ok(encoded) => Ok(encoded.as_str().to_owned()),
+        Err(locator::Error::Expired) => Err(Failure("expired")),
+        Err(_) => Err(UNSUPPORTED),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct Invite {
+    group_id: String,
+    op_id: String,
+    action: String,
+    #[serde(default)]
+    purpose: Option<String>,
+    #[serde(default)]
+    expires: Option<u64>,
+    #[serde(default)]
+    invite_id: Option<String>,
+}
+
+pub(super) async fn invite(profile: &mut Profile, input: &str) -> Result<Value> {
+    let req: Invite = object(input)?;
+    if !token(&req.op_id) {
+        return Err(INVALID);
+    }
+    let (action, request) = match (
+        req.action.as_str(),
+        req.purpose.as_deref(),
+        req.expires,
+        &req.invite_id,
+    ) {
+        ("invite.issue", Some("member"), Some(expires), None) => (
+            Action::Invite(expires),
+            json!({"kind":"invite.issue","expires":expires}),
+        ),
+        ("invite.revoke", None, None, Some(id)) => (
+            Action::Withdraw(fixed(id)?),
+            json!({"kind":"invite.revoke","inviteId":id}),
+        ),
+        _ => return Err(INVALID),
+    };
+    let client = connect(&profile.endpoint, &profile.groups, &req.group_id).await?;
+    if let Action::Invite(expires) = action {
+        // Check the locator can be issued before creating a live invitation.
+        invitation(profile, client.group(), [1; 16], expires)?;
+    }
+    let text = request.to_string();
+    let expected = client.revision();
+    drop(client);
+    let receipt = execute(
+        &mut profile.db,
+        &profile.endpoint,
+        &profile.groups,
+        &req.group_id,
+        &req.op_id,
+        &text,
+        expected,
+        Some(action),
+    )
+    .await?;
+    output(profile, &req.group_id, &request, &receipt)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct PendingList {
+    group_id: String,
+    #[serde(default, deserialize_with = "super::present")]
+    cursor: Option<String>,
+}
+
+pub(super) async fn pending_list(profile: &mut Profile, input: &str) -> Result<Value> {
+    let req: PendingList = object(input)?;
+    let after = req.cursor.as_deref().map(fixed).transpose()?;
+    let mut client = connect(&profile.endpoint, &profile.groups, &req.group_id).await?;
+    let group = client.group();
+    let rows = client.pending(after).await?;
+    let requests: Vec<Value> = rows
+        .iter()
+        .map(|p| {
+            json!({"requestId":hex::encode(p.id),"displayName":p.display,
+                "comparison":hex::encode(p.comparison(group)),"expires":p.expires})
+        })
+        .collect();
+    let mut result = json!({"groupId":req.group_id,"requests":requests});
+    if rows.len() == 16 {
+        result["next"] = json!(hex::encode(rows[15].id));
+    }
+    Ok(result)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct Decide {
+    group_id: String,
+    op_id: String,
+    expected_revision: String,
+    request_id: String,
+    approve: bool,
+}
+
+async fn find_pending(client: &mut Client<'_, Binding>, id: Id) -> Result<Pending> {
+    let mut after = None;
+    for _ in 0..256 {
+        let rows = client.pending(after).await?;
+        let last = rows.last().map(|p| p.id);
+        if let Some(found) = rows.into_iter().find(|p| p.id == id) {
+            return Ok(found);
+        }
+        match last {
+            Some(last) => after = Some(last),
+            None => break,
+        }
+    }
+    Err(Failure("not_found"))
+}
+
+pub(super) async fn pending_decide(profile: &mut Profile, input: &str) -> Result<Value> {
+    let req: Decide = object(input)?;
+    let id: Id = fixed(&req.request_id)?;
+    let expected = counter(&req.expected_revision)?;
+    if !token(&req.op_id) {
+        return Err(INVALID);
+    }
+    let request = json!({"kind":"pending.decide","requestId":req.request_id,
+        "approve":req.approve,"expectedRevision":req.expected_revision});
+    let text = request.to_string();
+    let mut client = connect(&profile.endpoint, &profile.groups, &req.group_id).await?;
+    let action = if journaled(&profile.db, &req.group_id, &req.op_id, &text)?.is_some() {
+        // The journal holds the signed decision. It is never re-signed.
+        None
+    } else {
+        Some(Action::Decide {
+            pending: find_pending(&mut client, id).await?,
+            approve: req.approve,
+        })
+    };
+    drop(client);
+    let receipt = execute(
+        &mut profile.db,
+        &profile.endpoint,
+        &profile.groups,
+        &req.group_id,
+        &req.op_id,
+        &text,
+        expected,
+        action,
+    )
+    .await?;
+    output(profile, &req.group_id, &request, &receipt)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct Status {
+    group_id: String,
+    op_id: String,
+}
+
+pub(super) async fn status(profile: &mut Profile, input: &str) -> Result<Value> {
+    let req: Status = object(input)?;
+    if !token(&req.op_id) {
+        return Err(INVALID);
+    }
+    resume(profile, &req.group_id, &req.op_id)
+        .await?
+        .ok_or(UNKNOWN)
+}

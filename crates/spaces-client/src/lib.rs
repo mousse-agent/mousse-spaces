@@ -503,6 +503,9 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
     pub fn member(&self) -> Id {
         self.member
     }
+    pub fn group(&self) -> Id {
+        self.group
+    }
     pub fn device_id(&self) -> Id {
         self.device_id
     }

@@ -1,3 +1,4 @@
+mod commands;
 mod outbox;
 #[cfg(test)]
 mod tests;
@@ -229,5 +230,9 @@ pub(crate) async fn dispatch(profile: &mut Profile, op: Operation, input: &str) 
         }
         Operation::Open => open(profile, object(input)?).await,
         Operation::Send => outbox::send(profile, input).await,
+        Operation::Invite => commands::invite(profile, input).await,
+        Operation::PendingList => commands::pending_list(profile, input).await,
+        Operation::PendingDecide => commands::pending_decide(profile, input).await,
+        Operation::CommandStatus => commands::status(profile, input).await,
     }
 }

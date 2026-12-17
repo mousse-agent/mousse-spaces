@@ -76,14 +76,26 @@ pub enum Operation {
     Open,
     #[serde(rename = "groups.send")]
     Send,
+    #[serde(rename = "groups.invite")]
+    Invite,
+    #[serde(rename = "groups.pending.list")]
+    PendingList,
+    #[serde(rename = "groups.pending.decide")]
+    PendingDecide,
+    #[serde(rename = "groups.commands.status")]
+    CommandStatus,
 }
 
-pub const CAPABILITIES: [&str; 5] = [
+pub const CAPABILITIES: [&str; 9] = [
     "groups.list",
     "groups.info",
     "groups.channels.info",
     "groups.open",
     "groups.send",
+    "groups.invite",
+    "groups.pending.list",
+    "groups.pending.decide",
+    "groups.commands.status",
 ];
 
 impl Profile {
