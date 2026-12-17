@@ -596,6 +596,11 @@ async fn invite_join_approve_and_read_general_over_lan() {
         json!({"groupId":joined["groupId"],"channelId":hex::encode(atlas.general),"muted":true})
     );
     assert_eq!(guest.call("groups.channels.mute", &mute)["result"], muted);
+    let read = json!({"groupId":joined["groupId"],"opId":"mute-1"});
+    assert_eq!(
+        guest.call("groups.commands.status", &read)["result"]["result"],
+        muted
+    );
     assert_eq!(
         guest.call("groups.channels.info", &general)["result"]["muted"],
         true
@@ -683,7 +688,8 @@ async fn command_recovery_reconnects_and_never_reports_absent_on_denial() {
     p.finish();
 
     // A command journaled before a crash that never reached the server. The
-    // status read is denied and closes the socket, so the retry reconnects.
+    // status read is denied, which is not proof of absence: the retry does not
+    // resend, keeps the command journaled and reports the outcome as unknown.
     let mut observer = e.open(&owner, g.group).await.unwrap();
     let expires = now_ms() + 3_600_000;
     let invite = observer
@@ -716,10 +722,9 @@ async fn command_recovery_reconnects_and_never_reports_absent_on_denial() {
     p.hello();
     let revoke = json!({"groupId":handle,"opId":"revoke-1","action":"invite.revoke",
         "inviteId":hex::encode(invite)});
-    assert_eq!(
-        p.call("groups.invite", &revoke)["result"],
-        json!({"revision":(expected + 1).to_string()})
-    );
+    assert_eq!(p.call("groups.invite", &revoke)["error"], "uncertain");
+    assert_eq!(p.call("groups.invite", &revoke)["error"], "uncertain");
+    assert_eq!(observer.group_info().await.unwrap().revision, expected);
 
     // The admin approves a request and is then demoted. The receipt exists,
     // but the status read is denied: that is never reported as absent.
@@ -765,6 +770,11 @@ async fn command_recovery_reconnects_and_never_reports_absent_on_denial() {
         &json!({"groupId":handle,"opId":"decide-1"}),
     );
     assert_eq!(status["error"], "access_denied");
+    // An explicit retry after the denial does not resend either.
+    assert_eq!(
+        p.call("groups.pending.decide", &decide)["error"],
+        "uncertain"
+    );
     p.finish();
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
@@ -2263,4 +2273,84 @@ async fn the_reply_journal_keeps_only_small_receipts_and_never_fills_up() {
         "id_conflict"
     );
     close(p);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn management_is_version_2_only_and_a_floor_reaches_only_version_2() {
+    let root = Box::leak(Box::new(tempfile::tempdir().unwrap()));
+    let mut store = Service::open(root.path()).unwrap();
+    let mina = key(3);
+    let g = store.create(&mina, [1; 16], "Atlas", "Mina").unwrap();
+    let local = store.session(g.group, &mina).unwrap();
+    let now = now_ms();
+    // Two messages older than a day are removed by one day of retention; one stays.
+    for (id, created) in [
+        (10, now - 3 * 86_400_000),
+        (11, now - 3 * 86_400_000),
+        (12, now),
+    ] {
+        let m = spaces_core::wire::Message {
+            group: g.group,
+            channel: g.general,
+            id: [id; 16],
+            member: g.owner,
+            author: mina.public_key(),
+            created,
+            text: "Hello".into(),
+        };
+        local.send(&m.signed(&mina).unwrap(), created).unwrap();
+    }
+    local
+        .apply([2; 16], 1, Command::SetRetention { days: 1, now })
+        .unwrap();
+    let (e, stop, task) = serve(store).await;
+    let profile = tempfile::tempdir().unwrap();
+    let dir = profile.path();
+    #[cfg(unix)]
+    protect(dir, 0o700);
+    provision(dir, &e, 9, &[(g.group, 3)]);
+
+    let mut v1 = Pipe::start(dir);
+    v1.call("hello", &json!({"version":1}));
+    let handle = v1.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
+    let general = json!({"groupId":handle,"channelId":hex::encode(g.general)});
+    // A version 1 parent validates replies exactly: a page with a gap is an error, never a page.
+    assert_eq!(v1.call("groups.open", &general)["error"], "update_required");
+    let mut older = general.clone();
+    older["before"] = json!("3");
+    assert_eq!(
+        v1.call("groups.history", &older)["error"],
+        "update_required"
+    );
+    for (op, input) in [
+        (
+            "groups.retention",
+            json!({"groupId":handle,"opId":"r","expectedRevision":"2","retentionDays":7}),
+        ),
+        (
+            "groups.channels.posting",
+            json!({"groupId":handle,"opId":"p","expectedRevision":"2",
+            "channelId":hex::encode(g.general),"adminsOnly":true}),
+        ),
+        (
+            "groups.channels.mute",
+            json!({"groupId":handle,"opId":"m","channelId":hex::encode(g.general),"muted":true}),
+        ),
+    ] {
+        assert_eq!(v1.call(op, &input)["error"], "unsupported", "{op}");
+    }
+    v1.finish();
+
+    let mut p = Pipe::start(dir);
+    p.hello();
+    let page = p.call("groups.open", &general)["result"].clone();
+    assert_eq!(page["floor"], "2");
+    assert_eq!(page["head"], "3");
+    assert_eq!(page["messages"].as_array().unwrap().len(), 1);
+    let below = p.call("groups.history", &older)["result"].clone();
+    assert_eq!(below["floor"], "2");
+    assert_eq!(below["messages"].as_array().unwrap().len(), 0);
+    p.finish();
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
 }
