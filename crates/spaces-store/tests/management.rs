@@ -86,6 +86,13 @@ fn set_admin_is_owner_only() {
     assert!(denied(f.run(2, f.admin, 9, promote())));
     assert!(denied(f.run(3, f.jo, 9, promote())));
     assert_eq!(f.revision(), Fixture::REV);
+    // The owner's own role cannot change through member.role.
+    let demote_owner = Action::SetAdmin {
+        member: f.owner,
+        admin: false,
+    };
+    assert!(f.run(1, f.owner, 8, demote_owner).is_err());
+    assert_eq!(f.revision(), Fixture::REV);
     assert_eq!(f.run(1, f.owner, 9, promote()).unwrap(), Fixture::REV + 1);
 }
 
