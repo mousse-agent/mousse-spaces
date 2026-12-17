@@ -1,3 +1,4 @@
+use mousse_spaces::Server;
 use spaces_core::{Command, Id, PublicKey, Selection, MAX_BOTS, MAX_PEOPLE};
 use spaces_store::{random_id, Service, SoftwareKey};
 use std::{
@@ -12,7 +13,9 @@ const HELP: &str = "Local operator CLI. Provision ROOT as a durable private dire
 mousse-spaces op
 mousse-spaces keygen NEW_KEY_FILE
 mousse-spaces serve ROOT LOOPBACK_IP:PORT CERT_DER KEY_PKCS8 SERVER_KEY CREATOR_PUBLIC_HEX
+mousse-spaces serve-public ROOT BIND_IP:PORT PUBLIC_HOST CERT_DER KEY_PKCS8 SERVER_KEY CREATOR_PUBLIC_HEX
 mousse-spaces serve --managed MANAGED_ROOT LOOPBACK_IP:PORT CERT_DER KEY_PKCS8 SERVER_KEY ISSUER_KEYS ASSIGNMENTS NODE_ID_HEX BOOT_ID_HEX
+mousse-spaces serve-public --managed MANAGED_ROOT BIND_IP:PORT PUBLIC_HOST CERT_DER KEY_PKCS8 SERVER_KEY ISSUER_KEYS ASSIGNMENTS NODE_ID_HEX BOOT_ID_HEX
   ISSUER_KEYS: one issuer public key per line (SEC1 hex). Accepts only Mousse Plus Space passes.
   ASSIGNMENTS: one per line: SPACE_ID EPOCH LEASE_UNTIL_MS POLICY_VERSION MEMBERS BYTES HISTORY_DAYS full|read_only
 mousse-spaces ROOT KEY_FILE create OP GROUP_NAME DISPLAY
@@ -153,76 +156,55 @@ fn runtime() -> Result<tokio::runtime::Runtime> {
 
 fn run(args: &[&str]) -> Result<()> {
     match args {
-        ["serve", "--managed", root, addr, cert, tls_key, signing, issuer_file, assignment_file, node, boot] =>
+        ["serve", "--managed", root, addr, cert, tls_key, signing, issuers, assignments, node, boot] => {
+            serve_managed(
+                root,
+                addr,
+                None,
+                cert,
+                tls_key,
+                signing,
+                issuers,
+                assignments,
+                node,
+                boot,
+            )?
+        }
+        ["serve-public", "--managed", root, addr, host, cert, tls_key, signing, issuers, assignments, node, boot] =>
         {
-            let mut node_id = [0; 32];
-            hex::decode_to_slice(node, &mut node_id).map_err(|_| "invalid_id")?;
-            let live = mousse_spaces::Assignments::default();
-            live.replace(
-                mousse_spaces::Assignments::parse_file(assignment_file.as_ref())
-                    .map_err(|_| "invalid_assignments")?,
-            );
-            let managed = mousse_spaces::Managed {
-                store: spaces_store::ManagedStore::open(*root)?,
-                issuers: issuers(issuer_file)?,
-                assignments: live.clone(),
-                node_id,
-                boot_id: id(boot)?,
-            };
-            let signing = load(signing)?;
-            runtime()?.block_on(async {
-                // Pick up renewals and revocations while serving.
-                let _watch = mousse_spaces::watch_assignments(
-                    live,
-                    assignment_file.into(),
-                    std::time::Duration::from_secs(2),
-                );
-                let server = mousse_spaces::Server::bind_managed(
-                    addr.parse()?,
-                    managed,
-                    material(cert)?,
-                    material(tls_key)?,
-                    signing,
-                )
-                .await?;
-                eprintln!(
-                    "Listening on {} (TLS loopback, managed).",
-                    server.address()?
-                );
-                server.run(std::future::pending()).await?;
-                Ok::<(), Box<dyn std::error::Error>>(())
-            })?;
+            let host = Some(*host);
+            serve_managed(
+                root,
+                addr,
+                host,
+                cert,
+                tls_key,
+                signing,
+                issuers,
+                assignments,
+                node,
+                boot,
+            )?
+        }
+        // `--managed` is reserved: a managed call with the wrong argument
+        // count is a usage error, never a standalone listener.
+        ["serve" | "serve-public", rest @ ..] if rest.contains(&"--managed") => {
+            return Err(HELP.into())
         }
         ["serve", root, addr, cert, tls_key, signing, creator] => {
-            let store = Service::open(*root)?;
-            let signing = load(signing)?;
-            let creator = public(creator)?;
-            runtime()?.block_on(async {
-                let server = mousse_spaces::Server::bind(
-                    addr.parse()?,
-                    store,
-                    material(cert)?,
-                    material(tls_key)?,
-                    signing,
-                    creator,
-                )
-                .await?;
-                eprintln!(
-                    "Listening on {} (TLS loopback). Local storage encryption is unverified.",
-                    server.address()?
-                );
-                server.run(std::future::pending()).await?;
-                Ok::<(), Box<dyn std::error::Error>>(())
-            })?;
+            serve(root, addr, None, cert, tls_key, signing, creator)?
         }
-        ["serve", ..] => return Err(HELP.into()),
+        ["serve-public", root, addr, host, cert, tls_key, signing, creator] => {
+            serve(root, addr, Some(host), cert, tls_key, signing, creator)?
+        }
+        ["serve" | "serve-public", ..] => return Err(HELP.into()),
         ["op"] => println!("{}", hex::encode(random_id()?)),
         ["keygen", path] => keygen(path)?,
         ["--help"] | ["-h"] => println!("{HELP}"),
         [root, path, rest @ ..] => {
             let key = load(path)?;
             eprintln!("Local storage encryption is unverified.");
-            let mut service = Service::open(*root)?;
+            let mut service = Service::open(root)?;
             match rest {
                 ["create", op, name, display] => {
                     let c = service.create(&key, id(op)?, name, display)?;
@@ -291,6 +273,89 @@ fn run(args: &[&str]) -> Result<()> {
         }
         _ => return Err(HELP.into()),
     }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn serve_managed(
+    root: &str,
+    addr: &str,
+    host: Option<&str>,
+    cert: &str,
+    tls_key: &str,
+    signing: &str,
+    issuer_file: &str,
+    assignment_file: &str,
+    node: &str,
+    boot: &str,
+) -> Result<()> {
+    let mut node_id = [0; 32];
+    hex::decode_to_slice(node, &mut node_id).map_err(|_| "invalid_id")?;
+    let live = mousse_spaces::Assignments::default();
+    live.replace(
+        mousse_spaces::Assignments::parse_file(assignment_file.as_ref())
+            .map_err(|_| "invalid_assignments")?,
+    );
+    let managed = mousse_spaces::Managed {
+        store: spaces_store::ManagedStore::open(root)?,
+        issuers: issuers(issuer_file)?,
+        assignments: live.clone(),
+        node_id,
+        boot_id: id(boot)?,
+    };
+    let signing = load(signing)?;
+    runtime()?.block_on(async {
+        // Pick up renewals and revocations while serving.
+        let _watch = mousse_spaces::watch_assignments(
+            live,
+            assignment_file.into(),
+            std::time::Duration::from_secs(2),
+        );
+        let (cert, tls_key) = (material(cert)?, material(tls_key)?);
+        let addr = addr.parse()?;
+        let server = match host {
+            None => Server::bind_managed(addr, managed, cert, tls_key, signing).await?,
+            Some(host) => {
+                Server::bind_public_managed(addr, host, managed, cert, tls_key, signing).await?
+            }
+        };
+        let scope = if host.is_some() { "public" } else { "loopback" };
+        eprintln!("Listening on {} (TLS {scope}, managed).", server.address()?);
+        server.run(std::future::pending()).await?;
+        Ok::<(), Box<dyn std::error::Error>>(())
+    })?;
+    Ok(())
+}
+
+fn serve(
+    root: &str,
+    addr: &str,
+    host: Option<&str>,
+    cert: &str,
+    tls_key: &str,
+    signing: &str,
+    creator: &str,
+) -> Result<()> {
+    let store = Service::open(root)?;
+    let signing = load(signing)?;
+    let creator = public(creator)?;
+    runtime()?.block_on(async {
+        let (cert, tls_key) = (material(cert)?, material(tls_key)?);
+        let server = match host {
+            None => Server::bind(addr.parse()?, store, cert, tls_key, signing, creator).await?,
+            Some(host) => {
+                Server::bind_public(addr.parse()?, host, store, cert, tls_key, signing, creator)
+                    .await?
+            }
+        };
+        let scope = if host.is_some() { "public" } else { "loopback" };
+        eprintln!(
+            "Listening on {} (TLS {scope}). Local storage encryption is unverified.",
+            server.address()?
+        );
+        server.run(std::future::pending()).await?;
+        Ok::<(), Box<dyn std::error::Error>>(())
+    })?;
     Ok(())
 }
 

@@ -1,4 +1,5 @@
-//! Bounded native loopback listener. No cleartext upgrade or browser endpoint.
+//! Bounded native TLS listener. Loopback by default; a public bind is explicit.
+//! No cleartext upgrade or browser endpoint.
 mod dispatch;
 pub use dispatch::{Assignment, Assignments, Managed};
 use dispatch::{Backend, Engine, State};
@@ -38,9 +39,11 @@ pub struct Server {
     listener: TcpListener,
     tls: TlsAcceptor,
     engine: Arc<Mutex<Engine>>,
+    /// Public host name or IP clients dial. `None` keeps the loopback-only mode.
+    public: Option<String>,
 }
 
-struct Upgrade(SocketAddr);
+struct Upgrade(String);
 impl Callback for Upgrade {
     fn on_request(self, r: &Request, mut response: Response) -> Result<Response, ErrorResponse> {
         let h = r.headers();
@@ -53,7 +56,7 @@ impl Callback for Upgrade {
             || r.uri().scheme().is_some()
             || r.uri().authority().is_some()
             || r.uri().query().is_some()
-            || !exact("host", &self.0.to_string())
+            || !exact("host", &self.0)
             || !exact("sec-websocket-protocol", PROTOCOL)
             || [
                 "origin",
@@ -75,6 +78,14 @@ impl Callback for Upgrade {
         Ok(response)
     }
 }
+fn public_host(host: &str) -> io::Result<String> {
+    let valid = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':' | '[' | ']');
+    if host.is_empty() || host.len() > 253 || !host.chars().all(valid) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    Ok(host.to_ascii_lowercase())
+}
+
 impl Server {
     pub async fn bind(
         addr: SocketAddr,
@@ -84,12 +95,33 @@ impl Server {
         signing: SoftwareKey,
         creator: PublicKey,
     ) -> io::Result<Self> {
+        if !addr.ip().is_loopback() || signing.public_key() == creator {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let backend = Backend::Standalone { store, creator };
+        Self::bind_backend(addr, None, backend, cert, pkcs8, signing).await
+    }
+
+    /// Bind any address, including a public or LAN one, and accept peers from
+    /// any network. `host` is the name or IP clients dial (bracket IPv6); the
+    /// expected WebSocket `Host` is `host:<bound port>`.
+    pub async fn bind_public(
+        addr: SocketAddr,
+        host: &str,
+        store: Service,
+        cert: Vec<u8>,
+        pkcs8: Vec<u8>,
+        signing: SoftwareKey,
+        creator: PublicKey,
+    ) -> io::Result<Self> {
         if signing.public_key() == creator {
             return Err(io::ErrorKind::InvalidInput.into());
         }
+        let backend = Backend::Standalone { store, creator };
         Self::bind_backend(
             addr,
-            Backend::Standalone { store, creator },
+            Some(public_host(host)?),
+            backend,
             cert,
             pkcs8,
             signing,
@@ -97,10 +129,26 @@ impl Server {
         .await
     }
 
-    /// Serve Spaces hosted by Mousse Plus. Only sessions with a valid Space
-    /// pass from one of `managed.issuers` are accepted.
+    /// Serve Spaces hosted by Mousse Plus on loopback. Only sessions with a
+    /// valid Space pass from one of `managed.issuers` are accepted.
     pub async fn bind_managed(
         addr: SocketAddr,
+        managed: Managed,
+        cert: Vec<u8>,
+        pkcs8: Vec<u8>,
+        signing: SoftwareKey,
+    ) -> io::Result<Self> {
+        if !addr.ip().is_loopback() || managed.issuers.is_empty() {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        Self::bind_backend(addr, None, Backend::Managed(managed), cert, pkcs8, signing).await
+    }
+
+    /// Serve Spaces hosted by Mousse Plus on a public or LAN address, as
+    /// [`Server::bind_public`] does for a standalone server.
+    pub async fn bind_public_managed(
+        addr: SocketAddr,
+        host: &str,
         managed: Managed,
         cert: Vec<u8>,
         pkcs8: Vec<u8>,
@@ -109,19 +157,26 @@ impl Server {
         if managed.issuers.is_empty() {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        Self::bind_backend(addr, Backend::Managed(managed), cert, pkcs8, signing).await
+        let backend = Backend::Managed(managed);
+        Self::bind_backend(
+            addr,
+            Some(public_host(host)?),
+            backend,
+            cert,
+            pkcs8,
+            signing,
+        )
+        .await
     }
 
     async fn bind_backend(
         addr: SocketAddr,
+        public: Option<String>,
         backend: Backend,
         cert: Vec<u8>,
         pkcs8: Vec<u8>,
         signing: SoftwareKey,
     ) -> io::Result<Self> {
-        if !addr.ip().is_loopback() {
-            return Err(io::ErrorKind::InvalidInput.into());
-        }
         let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(
             rustls::crypto::aws_lc_rs::default_provider(),
         ))
@@ -140,6 +195,7 @@ impl Server {
             listener,
             tls: TlsAcceptor::from(Arc::new(config)),
             engine: Arc::new(Mutex::new(Engine { backend, signing })),
+            public,
         })
     }
     pub fn address(&self) -> io::Result<SocketAddr> {
@@ -147,6 +203,10 @@ impl Server {
     }
     pub async fn run(self, stop: impl Future<Output = ()>) -> io::Result<()> {
         let addr = self.address()?;
+        let host = match &self.public {
+            Some(name) => format!("{name}:{}", addr.port()),
+            None => addr.to_string(),
+        };
         let mut tasks = JoinSet::new();
         tokio::pin!(stop);
         loop {
@@ -155,8 +215,8 @@ impl Server {
                 Some(_) = tasks.join_next(), if !tasks.is_empty() => {},
                 accepted = self.listener.accept(), if tasks.len() < CONNECTIONS => {
                     let (stream, peer) = accepted?;
-                    if peer.ip().is_loopback() {
-                        tasks.spawn(connection(stream, addr, self.tls.clone(), self.engine.clone()));
+                    if self.public.is_some() || peer.ip().is_loopback() {
+                        tasks.spawn(connection(stream, host.clone(), self.tls.clone(), self.engine.clone()));
                     }
                 }
             }
@@ -168,12 +228,7 @@ impl Server {
     }
 }
 
-async fn connection(
-    stream: TcpStream,
-    addr: SocketAddr,
-    tls: TlsAcceptor,
-    engine: Arc<Mutex<Engine>>,
-) {
+async fn connection(stream: TcpStream, host: String, tls: TlsAcceptor, engine: Arc<Mutex<Engine>>) {
     let config = WebSocketConfig::default()
         .read_buffer_size(8192)
         .write_buffer_size(8192)
@@ -185,7 +240,7 @@ async fn connection(
     };
     let Ok(Ok(mut socket)) = timeout(
         DEADLINE,
-        accept_hdr_async_with_config(tls, Upgrade(addr), Some(config)),
+        accept_hdr_async_with_config(tls, Upgrade(host), Some(config)),
     )
     .await
     else {
