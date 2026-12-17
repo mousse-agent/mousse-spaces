@@ -34,7 +34,8 @@ impl<K: crate::SpaceSigner + ?Sized> Client<'_, K> {
             return Err(Error::Limit);
         }
         let fields = self
-            .transport
+            .ready()
+            .await?
             .exchange(T::LIST.verb(), T::LIST.request(after, limit), "ok")
             .await?;
         let page = Page::decode(fields, after, limit)?;
@@ -61,7 +62,8 @@ impl<K: crate::SpaceSigner + ?Sized> Client<'_, K> {
 
     pub async fn channel_info(&mut self, channel: Id) -> Result<ChannelInfo> {
         let fields = self
-            .transport
+            .ready()
+            .await?
             .exchange("channel.info", pack(vec![(1, bytes(&channel))]), "ok")
             .await?;
         let info = ChannelInfo::decode(fields, channel, self.member)?;
