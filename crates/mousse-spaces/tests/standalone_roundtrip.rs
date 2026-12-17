@@ -3,7 +3,7 @@ use rcgen::{
     BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
     KeyUsagePurpose,
 };
-use spaces_client::{now, pin, Draft, Endpoint, Error, PendingState};
+use spaces_client::{now, pin, Draft, Endpoint, Error, PendingState, Trust};
 use spaces_core::{
     wire::{Action, Owner},
     Command, Id,
@@ -18,6 +18,8 @@ mod channel_selections;
 mod directory;
 #[path = "standalone_roundtrip/management.rs"]
 mod management;
+#[path = "standalone_roundtrip/public.rs"]
+mod public;
 
 fn key(n: u8) -> SoftwareKey {
     SoftwareKey::from_secret_bytes(&[n; 32]).unwrap()
@@ -30,6 +32,10 @@ struct Keys {
 }
 impl Keys {
     fn generate() -> Self {
+        Self::for_names(vec!["127.0.0.1".to_owned()])
+    }
+
+    fn for_names(names: Vec<String>) -> Self {
         let mut ca = CertificateParams::new(Vec::<String>::new()).unwrap();
         ca.distinguished_name
             .push(DnType::CommonName, "Loopback test CA");
@@ -39,7 +45,7 @@ impl Keys {
         let root = ca.self_signed(&authority).unwrap();
         let issuer = Issuer::new(ca, authority);
         let tls = KeyPair::generate().unwrap();
-        let mut leaf = CertificateParams::new(vec!["127.0.0.1".to_owned()]).unwrap();
+        let mut leaf = CertificateParams::new(names).unwrap();
         leaf.extended_key_usages
             .push(ExtendedKeyUsagePurpose::ServerAuth);
         let cert = leaf.signed_by(&tls, &issuer).unwrap();
@@ -62,12 +68,12 @@ impl Keys {
         )
         .await
         .unwrap();
-        let endpoint = Endpoint {
-            address: server.address().unwrap(),
-            ca: self.ca.clone(),
-            spki: pin(&self.cert).unwrap(),
-            server: key(1).public_key(),
-        };
+        let endpoint = Endpoint::pinned(
+            server.address().unwrap(),
+            self.ca.clone(),
+            pin(&self.cert).unwrap(),
+            key(1).public_key(),
+        );
         let (stop, rx) = oneshot::channel();
         let task = tokio::spawn(server.run(async move {
             let _ = rx.await;
@@ -113,7 +119,9 @@ async fn standalone_roundtrip() {
     let first = keys.start(root.path()).await;
     let e = &first.endpoint;
     let mut wrong = e.clone();
-    wrong.spki[0] ^= 1;
+    if let Trust::Pinned { spki, .. } = &mut wrong.trust {
+        spki[0] ^= 1;
+    }
     assert!(matches!(
         wrong.open(&owner, [1; 16]).await,
         Err(Error::Trust)

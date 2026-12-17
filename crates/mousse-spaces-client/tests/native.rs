@@ -3,7 +3,7 @@ mod common;
 use common::{key, serve};
 use mousse_spaces_client::{
     Endpoint, Enrollment, Id, Operation, Profile, PublicKey, Purpose, RawSignature, SignerError,
-    SpaceRecord, SpaceSigner, LIMIT,
+    SpaceRecord, SpaceSigner, Trust, LIMIT,
 };
 use rusqlite::Connection;
 use serde_json::json;
@@ -82,7 +82,9 @@ async fn native_profiles_isolate_positions_and_retry_without_resigning() {
     };
     assert!(open(Path::new("."), 1, &endpoint).is_err());
     let mut wrong = endpoint.clone();
-    wrong.spki[0] ^= 1;
+    if let Trust::Pinned { spki, .. } = &mut wrong.trust {
+        spki[0] ^= 1;
+    }
     let mut untrusted = open(first.path(), 1, &wrong).unwrap();
     assert_eq!(
         untrusted

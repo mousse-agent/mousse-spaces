@@ -63,7 +63,7 @@ control listener, discovery, setup or pairing commands.
 
 ## Bootstrap one disposable local profile
 
-1. Use the [standalone server instructions](../../README.md#standalone-loopback-server)
+1. Use the [standalone server instructions](../../README.md#standalone-server)
    to prepare a new server root, dedicated signing identity, separate creator
    public key and directly CA-signed loopback TLS certificate. Keep the server
    stopped during local CLI changes. Keep its private files outside the profile.

@@ -37,12 +37,12 @@ pub async fn serve(
     )
     .await
     .unwrap();
-    let endpoint = Endpoint {
-        address: server.address().unwrap(),
-        ca: root.der().to_vec(),
-        spki: pin(cert.der()).unwrap(),
-        server: key(1).public_key(),
-    };
+    let endpoint = Endpoint::pinned(
+        server.address().unwrap(),
+        root.der().to_vec(),
+        pin(cert.der()).unwrap(),
+        key(1).public_key(),
+    );
     let (stop, rx) = oneshot::channel();
     let task = tokio::spawn(server.run(async move {
         let _ = rx.await;

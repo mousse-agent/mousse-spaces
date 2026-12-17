@@ -2,7 +2,7 @@
 
 A local Rust service for Groups and channels. Each Group has its own SQLite file,
 owner, roster and permanent `general` channel. Use the local CLI for offline
-administration or start the [standalone listener](#standalone-loopback-server)
+administration or start the [standalone listener](#standalone-server)
 for signed messages and explicit invitation approval.
 
 ## Build and verify
@@ -61,7 +61,7 @@ The [creator code exchange proposal](spec/creator-pairing.md) is available
 for offline protocol review in the core crate's unit tests. The listener
 still requires a separately provisioned creator key.
 
-## Standalone loopback server
+## Standalone server
 
 For a pre-enrolled desktop profile, see the
 [stdio client bootstrap and protocol](crates/mousse-spaces-client/README.md).
@@ -77,21 +77,41 @@ before opening this root with the local CLI.
    operator only its public hex value. This is the single authorized creator.
    Keep this key separate from every Group device key.
 3. Supply a private CA-signed TLS leaf certificate in DER format with the
-   loopback IP in its subject alternative names and a matching unencrypted
+   listening IP or host name in its subject alternative names and a matching unencrypted
    PKCS#8 DER key. The leaf must chain directly to the supplied CA.
 
 ```sh
 mousse-spaces serve ./data 127.0.0.1:8443 leaf.der tls.pk8 server.key "$CREATOR_PUBLIC_HEX"
 ```
 
+`serve` binds a loopback address only and drops other peers. To listen on a
+LAN or public address, use `serve-public` and name the host clients dial. The
+certificate must cover that host, and each client must send it with the bound
+port as the WebSocket `Host`, compared without ASCII case. Put IPv6 hosts in
+brackets. The certificate file may hold the leaf DER followed by
+intermediate DER certificates; the server sends the whole chain.
+
+```sh
+mousse-spaces serve-public ./data 0.0.0.0:8443 spaces.example.com leaf.der tls.pk8 server.key "$CREATOR_PUBLIC_HEX"
+```
+
 The Rust `spaces-client` library is the headless client. Configure its
-`Endpoint` out of band with the exact loopback address, CA certificate DER,
-SHA-256 of the leaf's DER SubjectPublicKeyInfo and server signing public key.
+`Endpoint` out of band with the server address, its TLS trust and the server
+signing public key. The address is an IP and port (`Address::Socket`) or a
+host name and port (`Address::Name`). The trust is one of:
+
+- `Trust::Pinned`: the CA certificate DER and the SHA-256 of the leaf's DER
+  SubjectPublicKeyInfo. Both are required. `Endpoint::pinned` builds this.
+- `Trust::WebPki`: a host name with a CA-validated certificate. The SPKI pin
+  is optional here. Bare IP addresses are refused. `roots: None` uses the
+  public WebPKI roots; `Some` replaces them with the given DER roots.
+
 Derive the pin with `spaces_client::pin` on a trusted copy of the certificate.
 Verify these values independently before connecting. There is no discovery,
-password pairing, public listener, browser access or cleartext fallback.
-The client checks TLS 1.3, the IP and pin before upgrading `/spaces/v1` with
-`mousse.spaces.v1`. It checks a fresh signed challenge before authenticating.
+password pairing, browser access or cleartext fallback. The client checks
+TLS 1.3, the IP or host name and any pin before upgrading `/spaces/v1` with
+`mousse.spaces.v1`. In both modes it checks a fresh challenge signed by the
+server signing key before authenticating.
 
 See [the runnable client flow](crates/mousse-spaces/tests/standalone_roundtrip.rs).
 Use random operation IDs in applications. `Endpoint::create` proves both the

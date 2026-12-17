@@ -83,12 +83,71 @@ pub fn preview_locator(
     locator::Locator::parse(input, time, context)?.preview(time, context)
 }
 
+/// Where the server listens. A name is resolved at connect time and is also
+/// the TLS server name and the WebSocket `Host`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Address {
+    Socket(SocketAddr),
+    Name { host: String, port: u16 },
+}
+impl From<SocketAddr> for Address {
+    fn from(addr: SocketAddr) -> Self {
+        Self::Socket(addr)
+    }
+}
+impl Address {
+    /// The socket address when this is a loopback IP with a fixed port.
+    pub fn loopback(&self) -> Option<SocketAddr> {
+        match self {
+            Self::Socket(a) if a.ip().is_loopback() && a.port() != 0 => Some(*a),
+            _ => None,
+        }
+    }
+}
+impl std::fmt::Display for Address {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Socket(a) => a.fmt(f),
+            Self::Name { host, port } => write!(f, "{host}:{port}"),
+        }
+    }
+}
+
+/// How the TLS certificate is trusted. The server signing key in
+/// [`Endpoint::server`] is always checked in `hello` as well.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Trust {
+    /// A provisioned CA certificate and a mandatory leaf SPKI pin.
+    Pinned { ca: Vec<u8>, spki: [u8; 32] },
+    /// A CA-validated certificate for a host name, with an optional SPKI pin.
+    /// `roots: None` uses the public WebPKI roots; `Some` replaces them with
+    /// the given DER root certificates (a private PKI or tests).
+    WebPki {
+        spki: Option<[u8; 32]>,
+        roots: Option<Vec<Vec<u8>>>,
+    },
+}
+
 #[derive(Clone)]
 pub struct Endpoint {
-    pub address: SocketAddr,
-    pub ca: Vec<u8>,
-    pub spki: [u8; 32],
+    pub address: Address,
+    pub trust: Trust,
     pub server: PublicKey,
+}
+impl Endpoint {
+    /// A pinned endpoint: provisioned CA, SPKI pin and server signing key.
+    pub fn pinned(
+        address: impl Into<Address>,
+        ca: Vec<u8>,
+        spki: [u8; 32],
+        server: PublicKey,
+    ) -> Self {
+        Self {
+            address: address.into(),
+            trust: Trust::Pinned { ca, spki },
+            server,
+        }
+    }
 }
 pub struct Created {
     pub group: Id,

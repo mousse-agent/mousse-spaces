@@ -1,6 +1,6 @@
 use crate::{
     paths::check, Endpoint, Id, PublicKey, RawSignature, Result, SignerError, SpaceRecord,
-    SpaceSigner, STORAGE,
+    SpaceSigner, Trust, STORAGE,
 };
 use rusqlite::Connection;
 use sha2::{Digest, Sha256};
@@ -58,9 +58,8 @@ impl Profile {
         enrollments: Vec<Enrollment>,
     ) -> Result<Self> {
         if !root.is_absolute()
-            || !endpoint.address.ip().is_loopback()
-            || endpoint.address.port() == 0
-            || !(1..=65_536).contains(&endpoint.ca.len())
+            || endpoint.address.loopback().is_none()
+            || !matches!(&endpoint.trust, Trust::Pinned { ca, .. } if (1..=65_536).contains(&ca.len()))
             || !(1..=16).contains(&enrollments.len())
         {
             return Err(STORAGE);

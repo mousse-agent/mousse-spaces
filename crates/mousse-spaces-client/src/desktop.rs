@@ -65,12 +65,12 @@ pub fn load() -> Result<Profile> {
     let profile = fixed::<16>(&config.profile_id).map_err(|_| STORAGE)?;
     let server = PublicKey::from_sec1(&fixed::<65>(&config.server_key).map_err(|_| STORAGE)?)
         .map_err(|_| STORAGE)?;
-    let endpoint = Endpoint {
-        address: config.address,
+    let endpoint = Endpoint::pinned(
+        config.address,
+        read(&root.join("ca.der"))?,
+        fixed(&config.spki).map_err(|_| STORAGE)?,
         server,
-        ca: read(&root.join("ca.der"))?,
-        spki: fixed(&config.spki).map_err(|_| STORAGE)?,
-    };
+    );
 
     let mut enrolled = Vec::new();
     for name in config.groups {

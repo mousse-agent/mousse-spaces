@@ -117,3 +117,35 @@ fn separate_invocations_reopen_and_authorize() {
         .status
         .success());
 }
+
+/// A malformed managed call is refused with usage, even when a directory
+/// named `--managed` exists and the count fits the standalone form.
+#[test]
+fn malformed_managed_serve_is_a_usage_error() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("--managed")).unwrap();
+    for args in [
+        &["serve", "--managed", "127.0.0.1:0", "c", "k", "s", "x"][..],
+        &[
+            "serve-public",
+            "--managed",
+            "0.0.0.0:0",
+            "h",
+            "c",
+            "k",
+            "s",
+            "x",
+        ][..],
+        &["serve", "--managed"][..],
+        &["serve-public", "--managed", "r", "0.0.0.0:0", "h"][..],
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_mousse-spaces"))
+            .current_dir(dir.path())
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{args:?}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.starts_with("Local operator CLI."), "{args:?}: {err}");
+    }
+}

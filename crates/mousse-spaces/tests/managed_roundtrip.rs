@@ -4,14 +4,18 @@ use rcgen::{
     BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
     KeyUsagePurpose,
 };
-use spaces_client::{now, pin, Endpoint, Error};
+use spaces_client::{now, pin, Address, Endpoint, Error};
 use spaces_core::{
     pass::{issuer_key_id, IssuerKeys, Mode, PassLimits, SignedEnvelope, SpacePass},
     wire::Owner,
     Id,
 };
 use spaces_store::{GroupLimits, ManagedStore, Service, SoftwareKey, StageRequest};
-use std::{net::SocketAddr, path::Path, time::Duration};
+use std::{
+    net::{IpAddr, SocketAddr, ToSocketAddrs, UdpSocket},
+    path::Path,
+    time::Duration,
+};
 use tokio::{sync::oneshot, task::JoinHandle};
 
 const SPACE: Id = [0x5a; 16];
@@ -34,6 +38,9 @@ struct Tls {
     key: Vec<u8>,
 }
 fn tls() -> Tls {
+    tls_for("127.0.0.1")
+}
+fn tls_for(name: &str) -> Tls {
     let mut ca = CertificateParams::new(Vec::<String>::new()).unwrap();
     ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
     ca.key_usages.push(KeyUsagePurpose::KeyCertSign);
@@ -41,7 +48,7 @@ fn tls() -> Tls {
     let root = ca.self_signed(&authority).unwrap();
     let issuer = Issuer::new(ca, authority);
     let leaf_key = KeyPair::generate().unwrap();
-    let mut leaf = CertificateParams::new(vec!["127.0.0.1".to_owned()]).unwrap();
+    let mut leaf = CertificateParams::new(vec![name.to_owned()]).unwrap();
     leaf.extended_key_usages
         .push(ExtendedKeyUsagePurpose::ServerAuth);
     let cert = leaf.signed_by(&leaf_key, &issuer).unwrap();
@@ -123,12 +130,12 @@ fn assignment(lease_ms: u64) -> Assignment {
 }
 
 fn endpoint(address: SocketAddr, t: &Tls) -> Endpoint {
-    Endpoint {
+    Endpoint::pinned(
         address,
-        ca: t.ca.clone(),
-        spki: pin(&t.cert).unwrap(),
-        server: key(1).public_key(),
-    }
+        t.ca.clone(),
+        pin(&t.cert).unwrap(),
+        key(1).public_key(),
+    )
 }
 
 struct Running {
@@ -479,4 +486,135 @@ async fn assignments_file_renewal_extends_new_sessions() {
     ));
     watch.abort();
     r.shutdown().await;
+}
+
+/// The address of the interface used for outbound traffic. No packet is sent.
+fn lan_ip() -> Option<IpAddr> {
+    let socket = UdpSocket::bind("0.0.0.0:0").ok()?;
+    socket.connect("192.0.2.1:9").ok()?;
+    let ip = socket.local_addr().ok()?.ip();
+    (!ip.is_loopback() && !ip.is_unspecified()).then_some(ip)
+}
+
+/// This machine's host name, when it resolves to `ip`.
+fn host_name_for(ip: IpAddr) -> Option<String> {
+    let out = std::process::Command::new("hostname").output().ok()?;
+    let name = String::from_utf8(out.stdout)
+        .ok()?
+        .trim()
+        .to_ascii_lowercase();
+    let resolves = (name.as_str(), 0)
+        .to_socket_addrs()
+        .ok()?
+        .any(|a| a.ip() == ip);
+    (!name.is_empty() && resolves).then_some(name)
+}
+
+/// Serve a staged Space with `bind_public_managed` on `bind` for `host`,
+/// then initialize and open it through `host`.
+async fn public_managed_round_trip(bind: IpAddr, host: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("managed");
+    std::fs::create_dir(&root).unwrap();
+    ManagedStore::open(&root)
+        .unwrap()
+        .stage(StageRequest {
+            space_id: SPACE,
+            epoch: 1,
+            job_id: [3; 16],
+            limits: LIMITS,
+        })
+        .unwrap();
+    let assignments = Assignments::default();
+    assignments.set(SPACE, assignment(600_000));
+    let managed = || Managed {
+        store: ManagedStore::open(&root).unwrap(),
+        issuers: IssuerKeys::new([key(0x11).public_key()]),
+        assignments: assignments.clone(),
+        node_id: node_id(),
+        boot_id: BOOT,
+    };
+    let t = tls_for(host);
+    if !bind.is_loopback() {
+        // The loopback-only managed bind refuses this address.
+        let refused = Server::bind_managed(
+            SocketAddr::new(bind, 0),
+            managed(),
+            t.cert.clone(),
+            t.key.clone(),
+            key(1),
+        )
+        .await;
+        assert_eq!(
+            refused.err().map(|e| e.kind()),
+            Some(std::io::ErrorKind::InvalidInput)
+        );
+    }
+    let server = Server::bind_public_managed(
+        SocketAddr::new(bind, 0),
+        host,
+        managed(),
+        t.cert.clone(),
+        t.key.clone(),
+        key(1),
+    )
+    .await
+    .unwrap();
+    let addr = server.address().unwrap();
+    assert_eq!(addr.ip(), bind);
+    let mut e = endpoint(addr, &t);
+    if host.parse::<IpAddr>().is_err() {
+        e.address = Address::Name {
+            host: host.into(),
+            port: addr.port(),
+        };
+    }
+    let (stop, rx) = oneshot::channel::<()>();
+    let task = tokio::spawn(server.run(async move {
+        let _ = rx.await;
+    }));
+    let (issuer, owner) = (key(0x11), key(0x33));
+    e.initialize(
+        &owner,
+        SPACE,
+        pass(&issuer, &owner, "initialize"),
+        OP,
+        "Team",
+        "Ada",
+    )
+    .await
+    .unwrap();
+    e.open_managed(&owner, SPACE, pass(&issuer, &owner, "open"))
+        .await
+        .unwrap();
+    // Passes stay mandatory on the public bind.
+    assert!(e
+        .open_managed(&owner, SPACE, pass(&key(0x12), &owner, "open"))
+        .await
+        .is_err());
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+/// A Plus-hosted node serves managed Spaces on a public bind, reached by name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn public_managed_serves_a_host_name() {
+    public_managed_round_trip(IpAddr::from([127, 0, 0, 1]), "localhost").await;
+}
+
+/// The combined mode on this machine's LAN IP: by host name when it
+/// resolves there, otherwise by the IP itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn public_managed_serves_a_non_loopback_address() {
+    let Some(ip) = lan_ip() else {
+        eprintln!("skipped: no non-loopback interface");
+        return;
+    };
+    match host_name_for(ip) {
+        Some(name) => public_managed_round_trip(ip, &name).await,
+        None => {
+            eprintln!("host name does not resolve to {ip}; connecting by IP");
+            public_managed_round_trip(ip, &ip.to_string()).await
+        }
+    }
 }
