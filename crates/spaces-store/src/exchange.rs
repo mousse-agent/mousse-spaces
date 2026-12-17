@@ -675,6 +675,11 @@ impl RemoteSession<'_> {
         self.0.pending(now, after, limit)
     }
 
+    /// Moderators only: bots waiting for their owner's approval.
+    pub fn pending_bots(&self) -> Result<Vec<crate::PendingBot>> {
+        self.0.pending_bots()
+    }
+
     pub fn history(&self, channel: Id, before: Option<u64>, limit: u64) -> Result<Page> {
         self.0.history(channel, before, limit)
     }
@@ -795,6 +800,13 @@ impl Session<'_> {
             },
             Action::Rename(name) => Command::Rename(name.clone()),
             Action::AllowChannelCreation(v) => Command::AllowChannelCreation(*v),
+            Action::RegisterBot { name, key, owner } => Command::RegisterBotFor {
+                name: name.clone(),
+                key: *key,
+                owner: *owner,
+            },
+            Action::ApproveBot(bot) => Command::ApproveBot(*bot),
+            Action::RemoveBot(bot) => Command::RemoveBot(*bot),
         };
         let expected = m.revision.ok_or(Denied)?;
         let receipt = match execute_at {

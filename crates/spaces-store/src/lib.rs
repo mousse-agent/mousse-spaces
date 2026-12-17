@@ -16,7 +16,7 @@ pub use managed::{
 mod recovery;
 mod view;
 
-pub use apply::Receipt;
+pub use apply::{PendingBot, Receipt};
 pub use view::{Bot, Channel, Info, Person, Roster, View};
 
 pub use mousse_net_core::identity::SoftwareKey;

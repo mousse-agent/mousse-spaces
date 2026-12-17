@@ -648,7 +648,8 @@ impl Engine {
                             Action::ApproveDevice { .. }
                             | Action::Private(_)
                             | Action::CreateChannel(_)
-                            | Action::UpdateChannel(..) => {
+                            | Action::UpdateChannel(..)
+                            | Action::RegisterBot { .. } => {
                                 pack(vec![(1, rev), (2, bytes(&receipt.id))])
                             }
                             _ => pack(vec![(1, rev)]),
@@ -691,6 +692,21 @@ impl Engine {
                             out.push((3, bytes(&next)));
                         }
                         pack(out)
+                    }
+                    "bot.pending" => {
+                        Fields::decode(&r.body)?.finish()?;
+                        let rows = session
+                            .pending_bots()?
+                            .into_iter()
+                            .map(|b| {
+                                Map(vec![
+                                    (1, bytes(&b.id)),
+                                    (2, Text(b.name)),
+                                    (3, bytes(&b.owner)),
+                                ])
+                            })
+                            .collect();
+                        pack(vec![(1, Array(rows))])
                     }
                     "pending.list" => {
                         let mut f = Fields::decode(&r.body)?;

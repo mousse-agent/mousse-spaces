@@ -705,9 +705,10 @@ impl CommandInFlight<'_> {
                 }
                 (count(&mut f, 3)?, Some(f.fixed(1)?))
             }
-            Action::Private(_) | Action::CreateChannel(_) | Action::ApproveDevice { .. } => {
-                (count(&mut f, 1)?, Some(f.fixed(2)?))
-            }
+            Action::Private(_)
+            | Action::CreateChannel(_)
+            | Action::ApproveDevice { .. }
+            | Action::RegisterBot { .. } => (count(&mut f, 1)?, Some(f.fixed(2)?)),
             Action::UpdateChannel(channel, _) => {
                 if f.fixed::<16>(2)? != channel {
                     return Err(Error::Invalid);
@@ -958,6 +959,28 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
             requests,
             next,
         })
+    }
+
+    /// Moderators only: bots registered for members who have not approved
+    /// them yet, as `(bot ID, name, owner member ID)`. Withdraw one with
+    /// `Action::RemoveBot`.
+    pub async fn pending_bots(&mut self) -> Result<Vec<(Id, String, Id)>> {
+        let mut f = self
+            .transport
+            .exchange("bot.pending", pack(vec![]), "ok")
+            .await?;
+        let rows = f.array(1)?;
+        if rows.len() > spaces_core::MAX_BOTS {
+            return Err(Error::Invalid);
+        }
+        rows.into_iter()
+            .map(|row| {
+                let mut p = Fields::from_value(row)?;
+                let bot = (p.fixed(1)?, p.text(2)?, p.fixed(3)?);
+                p.finish()?;
+                Ok(bot)
+            })
+            .collect()
     }
 
     pub async fn pending(&mut self, after: Option<Id>) -> Result<Vec<Pending>> {
