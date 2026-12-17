@@ -45,7 +45,7 @@ fn base(issuer: &SoftwareKey, device: &SoftwareKey, purpose: &str) -> SpacePass 
         endpoint_ref: [0xe0; 32],
         boot_id: BOOT,
         invite_id: (purpose == "join").then_some([0x1e; 16]),
-        bot_key_hash: (purpose == "bot").then_some([0xb7; 32]),
+        bot_key_hash: (purpose == "bot").then(|| device.public_key().fingerprint()),
     }
 }
 
@@ -366,6 +366,10 @@ fn committed_vectors_match_and_verify() {
             Err(e) => e.code(),
         };
         assert_eq!(got, v["result"].as_str().unwrap(), "{}", v["name"]);
+        // A bot pass names the key that proves the session.
+        if v["purpose"] == "bot" && got == "ok" {
+            assert_eq!(v["fields"]["19"], doc["deviceKeyHash"], "{}", v["name"]);
+        }
     }
 }
 
