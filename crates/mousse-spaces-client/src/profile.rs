@@ -427,6 +427,23 @@ impl Profile {
                 removed INTEGER NOT NULL DEFAULT 0 CHECK(removed IN (0,1)),
                 PRIMARY KEY(scope,op_id)
             ) STRICT;
+            CREATE TABLE IF NOT EXISTS bot_starts (
+                scope TEXT NOT NULL, bot BLOB NOT NULL CHECK(length(bot)=16),
+                start INTEGER NOT NULL CHECK(start>=0),
+                PRIMARY KEY(scope,bot)
+            ) STRICT;
+            CREATE TABLE IF NOT EXISTS bot_replies (
+                scope TEXT NOT NULL, bot BLOB NOT NULL CHECK(length(bot)=16),
+                op_id TEXT NOT NULL,
+                channel BLOB NOT NULL CHECK(length(channel)=16),
+                digest BLOB NOT NULL CHECK(length(digest)=32),
+                message BLOB NOT NULL CHECK(length(message)=16),
+                draft BLOB CHECK(length(draft)<18000),
+                text TEXT,
+                seq INTEGER CHECK(seq>0),
+                purged INTEGER NOT NULL DEFAULT 0 CHECK(purged IN (0,1)),
+                PRIMARY KEY(scope,bot,op_id)
+            ) STRICT;
             CREATE TABLE IF NOT EXISTS creations (
                 op_id TEXT PRIMARY KEY, request TEXT NOT NULL,
                 secret BLOB NOT NULL CHECK(length(secret)=32),

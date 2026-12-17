@@ -528,6 +528,9 @@ async fn hosted_only_profile_and_issuer_refresh() {
         "groups.bots.remove",
         "groups.bots.list",
         "groups.bots.pending",
+        "groups.bots.mentions",
+        "groups.bots.reply",
+        "groups.bots.reply.status",
     ] {
         assert_eq!(
             p.call(op, &json!({"groupId":"x"})).1["error"],

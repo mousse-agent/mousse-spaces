@@ -4,9 +4,10 @@
 use super::{commands, commands::token, connect, counter, object, Profile};
 use crate::{profile::fixed, Result, INVALID, STORAGE};
 use mousse_net_core::identity::SoftwareKey;
-use rusqlite::params;
+use rusqlite::{params, OptionalExtension};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use spaces_client::ReplyStatus;
 use spaces_core::wire::Action;
 use zeroize::Zeroizing;
 
@@ -73,6 +74,15 @@ pub(super) fn settle(
             let bot: [u8; 16] = fixed(request["botId"].as_str().ok_or(STORAGE)?)?;
             db.execute(
                 "UPDATE bot_keys SET secret=NULL, removed=1 WHERE scope=? AND bot=?",
+                params![scope, bot],
+            )?;
+            // A removed bot never reads mentions or replies again.
+            db.execute(
+                "DELETE FROM bot_starts WHERE scope=? AND bot=?",
+                params![scope, bot],
+            )?;
+            db.execute(
+                "DELETE FROM bot_replies WHERE scope=? AND bot=?",
                 params![scope, bot],
             )?;
         }
@@ -226,4 +236,367 @@ pub(super) async fn pending(profile: &mut Profile, input: &str) -> Result<Value>
         })
         .collect();
     Ok(json!({"groupId":req.group_id,"bots":bots}))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct Feed {
+    group_id: String,
+    bot_id: String,
+    #[serde(default)]
+    after: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct Reply {
+    group_id: String,
+    bot_id: String,
+    op_id: String,
+    channel_id: String,
+    text: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct ReplyOp {
+    group_id: String,
+    bot_id: String,
+    op_id: String,
+}
+
+/// The key of a bot this profile runs in that Group.
+fn run_key(profile: &Profile, scope: &str, bot: &[u8; 16]) -> Result<SoftwareKey> {
+    let secret: Option<Zeroizing<[u8; 32]>> = profile
+        .db
+        .query_row(
+            "SELECT secret FROM bot_keys WHERE scope=? AND bot=? AND removed=0 AND secret IS NOT NULL",
+            params![scope, bot],
+            |r| Ok(Zeroizing::new(r.get(0)?)),
+        )
+        .optional()?;
+    let secret = secret.ok_or(crate::DENIED)?;
+    SoftwareKey::from_secret_bytes(&secret).map_err(|_| STORAGE)
+}
+
+/// A bot session on the profile's private server. Hosted Groups need a Plus
+/// `bot` pass, which this client does not take yet.
+async fn session<'a>(
+    endpoint: &'a spaces_client::Endpoint,
+    groups: &[crate::profile::Binding],
+    scope: &str,
+    key: &'a SoftwareKey,
+) -> Result<spaces_client::BotClient<'a>> {
+    let entry = groups
+        .iter()
+        .find(|g| g.handle == scope)
+        .ok_or(crate::DENIED)?;
+    if entry.hosted.is_some() {
+        return Err(crate::Failure("unsupported"));
+    }
+    Ok(endpoint.open_bot(key, entry.group).await?)
+}
+
+/// `groups.bots.mentions`: people's mentions of this bot, oldest first. The
+/// first read records the newest mention as the bot's start and returns none:
+/// earlier mentions are context, never invocations. Later reads never reach
+/// back past the start, whatever `after` says. A bot's message never appears.
+pub(super) async fn mentions(profile: &mut Profile, input: &str) -> Result<Value> {
+    let req: Feed = object(input)?;
+    let bot: [u8; 16] = fixed(&req.bot_id)?;
+    let after = req.after.as_deref().map(counter).transpose()?;
+    let key = run_key(profile, &req.group_id, &bot)?;
+    let (db, endpoint, groups) = (&mut profile.db, &profile.endpoint, &profile.groups);
+    let mut client = session(endpoint, groups, &req.group_id, &key).await?;
+    let start: Option<i64> = db
+        .query_row(
+            "SELECT start FROM bot_starts WHERE scope=? AND bot=?",
+            params![req.group_id, bot],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(start) = start else {
+        let head = client.mention_head().await?;
+        let inserted = db.execute(
+            "INSERT INTO bot_starts(scope,bot,start) SELECT ?,?,? WHERE (SELECT count(*) FROM bot_starts)<256",
+            params![req.group_id, bot, i64::try_from(head).map_err(|_| STORAGE)?],
+        )?;
+        if inserted != 1 {
+            return Err(crate::FULL);
+        }
+        return Ok(
+            json!({"groupId":req.group_id,"botId":req.bot_id,"start":head.to_string(),
+            "head":head.to_string(),"mentions":[]}),
+        );
+    };
+    let start = u64::try_from(start).map_err(|_| STORAGE)?;
+    let page = client
+        .mentions(Some(after.unwrap_or(start).max(start)))
+        .await?;
+    let mut rows: Vec<Value> = page
+        .rows
+        .iter()
+        .map(|m| {
+            json!({"cursor":m.cursor.to_string(),"channelId":hex::encode(m.row.message.channel),
+                "messageId":hex::encode(m.row.message.id),"memberId":hex::encode(m.row.message.member),
+                "sequence":m.row.seq.to_string(),"text":m.row.message.text})
+        })
+        .collect();
+    let page_of = |rows: &[Value]| {
+        json!({"groupId":req.group_id,"botId":req.bot_id,"start":start.to_string(),
+            "head":page.head.to_string(),"mentions":rows})
+    };
+    // One reply frame holds at most LIMIT bytes. Keep the longest oldest-first
+    // prefix that fits; the caller reads on after its last cursor.
+    while rows.len() > 1 && !fits(&page_of(&rows))? {
+        rows.pop();
+    }
+    if let Some(only) = rows.first_mut() {
+        if !fits(&page_of(std::slice::from_ref(only)))? {
+            truncate(only, |row| fits(&page_of(std::slice::from_ref(row))))?;
+        }
+    }
+    Ok(page_of(&rows))
+}
+
+/// Room for the reply envelope (`{"re":…,"result":…}`) around a result.
+const ENVELOPE: usize = 64;
+
+fn fits(result: &Value) -> Result<bool> {
+    Ok(serde_json::to_vec(result).map_err(|_| STORAGE)?.len() + ENVELOPE < crate::LIMIT)
+}
+
+/// Shorten one mention's text until its page fits, and flag it. Its IDs are
+/// kept, so the whole message can still be read with `groups.history`.
+fn truncate(row: &mut Value, fits: impl Fn(&Value) -> Result<bool>) -> Result<()> {
+    let text: Vec<char> = row["text"].as_str().ok_or(STORAGE)?.chars().collect();
+    row["truncated"] = json!(true);
+    let (mut low, mut high) = (0, text.len());
+    while low < high {
+        let mid = (low + high).div_ceil(2);
+        row["text"] = json!(text[..mid].iter().collect::<String>());
+        if fits(row)? {
+            low = mid;
+        } else {
+            high = mid - 1;
+        }
+    }
+    row["text"] = json!(text[..low].iter().collect::<String>());
+    Ok(())
+}
+
+/// Final reply receipts kept for retries and status reads; older ones are
+/// dropped. A reply still in flight is never dropped.
+const RECEIPTS: i64 = 1024;
+/// Replies in flight, each with its signed draft.
+const IN_FLIGHT: i64 = 4096;
+
+/// One reply's journal row: its signed draft and text while in flight, and
+/// only a small receipt once it has a final outcome.
+struct Saved {
+    channel: [u8; 16],
+    digest: [u8; 32],
+    message: [u8; 16],
+    draft: Option<Vec<u8>>,
+    text: Option<String>,
+    seq: Option<i64>,
+    purged: bool,
+}
+
+fn digest(text: &str) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(text.as_bytes()).into()
+}
+
+fn saved(
+    db: &rusqlite::Connection,
+    scope: &str,
+    bot: &[u8; 16],
+    op: &str,
+) -> Result<Option<Saved>> {
+    Ok(db
+        .query_row(
+            "SELECT channel,digest,message,draft,text,seq,purged FROM bot_replies
+             WHERE scope=? AND bot=? AND op_id=?",
+            params![scope, bot, op],
+            |r| {
+                Ok(Saved {
+                    channel: r.get(0)?,
+                    digest: r.get(1)?,
+                    message: r.get(2)?,
+                    draft: r.get(3)?,
+                    text: r.get(4)?,
+                    seq: r.get(5)?,
+                    purged: r.get(6)?,
+                })
+            },
+        )
+        .optional()?)
+}
+
+/// Keep only the receipt of a reply with a final outcome, and prune the
+/// oldest final receipts.
+fn finish(
+    db: &rusqlite::Connection,
+    scope: &str,
+    bot: &[u8; 16],
+    op: &str,
+    ack: &spaces_client::Ack,
+    purged: bool,
+) -> Result<()> {
+    db.execute(
+        "UPDATE bot_replies SET draft=NULL, text=NULL, seq=?, purged=?
+         WHERE scope=? AND bot=? AND op_id=?",
+        params![
+            i64::try_from(ack.seq).map_err(|_| STORAGE)?,
+            purged,
+            scope,
+            bot,
+            op
+        ],
+    )?;
+    db.execute(
+        "DELETE FROM bot_replies WHERE draft IS NULL AND rowid NOT IN
+         (SELECT rowid FROM bot_replies WHERE draft IS NULL ORDER BY rowid DESC LIMIT ?)",
+        [RECEIPTS],
+    )?;
+    Ok(())
+}
+
+fn receipt(saved: &Saved, seq: i64) -> Value {
+    json!({"messageId":hex::encode(saved.message),"sequence":seq.to_string()})
+}
+
+fn sent(ack: &spaces_client::Ack) -> Value {
+    json!({"messageId":hex::encode(ack.id),"sequence":ack.seq.to_string()})
+}
+
+fn restore_error(e: spaces_client::Error) -> crate::Failure {
+    match e {
+        spaces_client::Error::Invalid => STORAGE,
+        other => other.into(),
+    }
+}
+
+/// `groups.bots.reply`: post as this bot under an opId. The signed reply is
+/// kept before it is first sent. A retry of a reply with a final outcome
+/// answers from its receipt and sends nothing; a retry of one still in flight
+/// reads its status and sends it again only if it never committed. A reply
+/// mentions nobody, so it never invokes another bot.
+pub(super) async fn reply(profile: &mut Profile, input: &str) -> Result<Value> {
+    let req: Reply = object(input)?;
+    let bot: [u8; 16] = fixed(&req.bot_id)?;
+    let channel: [u8; 16] = fixed(&req.channel_id)?;
+    if !token(&req.op_id) || req.text.trim().is_empty() {
+        return Err(INVALID);
+    }
+    if req.text.len() > spaces_core::wire::MESSAGE {
+        return Err(crate::FULL);
+    }
+    let key = run_key(profile, &req.group_id, &bot)?;
+    let (db, endpoint, groups) = (&mut profile.db, &profile.endpoint, &profile.groups);
+    let prior = saved(db, &req.group_id, &bot, &req.op_id)?;
+    if let Some(p) = &prior {
+        if p.channel != channel || p.digest != digest(&req.text) {
+            return Err(crate::Failure("id_conflict"));
+        }
+        if let Some(seq) = p.seq {
+            return Ok(receipt(p, seq));
+        }
+    }
+    let mut client = session(endpoint, groups, &req.group_id, &key).await?;
+    let draft = match prior {
+        Some(p) => {
+            let record = p.draft.ok_or(STORAGE)?;
+            let draft = client
+                .restore_reply(&record, channel, &req.text)
+                .map_err(restore_error)?;
+            match client.reply_status(&draft).await? {
+                ReplyStatus::Committed(ack) => {
+                    finish(db, &req.group_id, &bot, &req.op_id, &ack, false)?;
+                    return Ok(sent(&ack));
+                }
+                ReplyStatus::Purged(ack) => {
+                    finish(db, &req.group_id, &bot, &req.op_id, &ack, true)?;
+                    return Ok(sent(&ack));
+                }
+                ReplyStatus::NotCommitted => draft,
+            }
+        }
+        None => {
+            let draft = client.prepare_reply(channel, &req.text, vec![])?;
+            let inserted = db.execute(
+                "INSERT INTO bot_replies(scope,bot,op_id,channel,digest,message,draft,text)
+                 SELECT ?,?,?,?,?,?,?,? WHERE (SELECT count(*) FROM bot_replies WHERE draft IS NOT NULL)<?",
+                params![
+                    req.group_id,
+                    bot,
+                    req.op_id,
+                    channel,
+                    digest(&req.text),
+                    draft.id(),
+                    draft.record(),
+                    req.text,
+                    IN_FLIGHT
+                ],
+            )?;
+            if inserted != 1 {
+                return Err(crate::FULL);
+            }
+            draft
+        }
+    };
+    let outcome = match client.transmit(&draft).await {
+        Ok(in_flight) => in_flight.acknowledge().await,
+        Err(e) => Err(e),
+    };
+    match outcome {
+        Ok(ack) => {
+            finish(db, &req.group_id, &bot, &req.op_id, &ack, false)?;
+            Ok(sent(&ack))
+        }
+        Err(e) => {
+            let failure: crate::Failure = e.into();
+            // The server refused this reply: it never committed, so nothing is kept.
+            if matches!(failure.code(), "access_denied" | "invalid_request") {
+                db.execute(
+                    "DELETE FROM bot_replies WHERE scope=? AND bot=? AND op_id=?",
+                    params![req.group_id, bot, req.op_id],
+                )?;
+            }
+            Err(failure)
+        }
+    }
+}
+
+/// `groups.bots.reply.status`: whether a reply committed, by its opId. Never
+/// sends. A reply with a final outcome is answered from its receipt.
+pub(super) async fn reply_status(profile: &mut Profile, input: &str) -> Result<Value> {
+    let req: ReplyOp = object(input)?;
+    let bot: [u8; 16] = fixed(&req.bot_id)?;
+    let key = run_key(profile, &req.group_id, &bot)?;
+    let (db, endpoint, groups) = (&mut profile.db, &profile.endpoint, &profile.groups);
+    let p =
+        saved(db, &req.group_id, &bot, &req.op_id)?.ok_or(crate::Failure("unknown_operation"))?;
+    let id = hex::encode(p.message);
+    if let Some(seq) = p.seq {
+        let state = if p.purged { "purged" } else { "committed" };
+        return Ok(json!({"state":state,"messageId":id,"sequence":seq.to_string()}));
+    }
+    let (record, text) = (p.draft.ok_or(STORAGE)?, p.text.ok_or(STORAGE)?);
+    let mut client = session(endpoint, groups, &req.group_id, &key).await?;
+    let draft = client
+        .restore_reply(&record, p.channel, &text)
+        .map_err(restore_error)?;
+    Ok(match client.reply_status(&draft).await? {
+        ReplyStatus::NotCommitted => json!({"state":"not_committed","messageId":id}),
+        ReplyStatus::Committed(ack) => {
+            finish(db, &req.group_id, &bot, &req.op_id, &ack, false)?;
+            json!({"state":"committed","messageId":id,"sequence":ack.seq.to_string()})
+        }
+        ReplyStatus::Purged(ack) => {
+            finish(db, &req.group_id, &bot, &req.op_id, &ack, true)?;
+            json!({"state":"purged","messageId":id,"sequence":ack.seq.to_string()})
+        }
+    })
 }

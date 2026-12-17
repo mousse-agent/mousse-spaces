@@ -80,7 +80,7 @@ impl Pipe {
     fn hello(&mut self) {
         assert_eq!(
             self.call("hello", &json!({"version":2}))["result"],
-            json!({"version":2,"capabilities":mousse_spaces_client::CAPABILITIES})
+            json!({"version":2,"capabilities":mousse_spaces_client::CAPABILITIES.as_slice()})
         );
     }
     fn finish(self) {
@@ -1851,4 +1851,369 @@ async fn bot_registration_recovers_through_status_and_never_revives_a_removed_bo
     );
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_bot_reads_live_mentions_from_its_start_and_replies_once_per_op() {
+    let profile = tempfile::tempdir().unwrap();
+    let dir = profile.path();
+    #[cfg(unix)]
+    protect(dir, 0o700);
+    let (e, stop, task, group, ids) = one_group(dir, 1).await;
+    let general = hex::encode(ids[0]);
+
+    let mut v1 = Pipe::start(dir);
+    v1.call("hello", &json!({"version":1}));
+    let handle = v1.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
+    for op in [
+        "groups.bots.mentions",
+        "groups.bots.reply",
+        "groups.bots.reply.status",
+    ] {
+        assert_eq!(
+            v1.call(op, &json!({"groupId":handle}))["error"],
+            "unsupported"
+        );
+    }
+    v1.0.stdin.take();
+    v1.finish();
+
+    let mut p = Pipe::start(dir);
+    p.hello();
+    let info = p.call("groups.info", &json!({"groupId":handle}))["result"].clone();
+    let register = json!({"groupId":handle,"opId":"bot-1","expectedRevision":info["revision"],
+        "name":"Helper"});
+    let bot = p.call("groups.bots.register", &register)["result"]["botId"].clone();
+    let bot_id: [u8; 16] = hex::decode(bot.as_str().unwrap())
+        .unwrap()
+        .try_into()
+        .unwrap();
+
+    // A person mentions the bot before it ever ran: context, never an invocation.
+    let owner = key(3);
+    let mut writer = e.open(&owner, group).await.unwrap();
+    let early = writer
+        .prepare_mentioning(ids[0], "early", vec![bot_id])
+        .unwrap();
+    writer
+        .transmit(&early)
+        .await
+        .unwrap()
+        .acknowledge()
+        .await
+        .unwrap();
+
+    let feed = json!({"groupId":handle,"botId":bot});
+    let first = p.call("groups.bots.mentions", &feed)["result"].clone();
+    assert_eq!(first["mentions"], json!([]));
+    assert_eq!(first["start"], first["head"]);
+    let start = first["start"].clone();
+
+    let ask = writer
+        .prepare_mentioning(ids[0], "help please", vec![bot_id])
+        .unwrap();
+    writer
+        .transmit(&ask)
+        .await
+        .unwrap()
+        .acknowledge()
+        .await
+        .unwrap();
+    let plain = writer.prepare(ids[0], "no mention").unwrap();
+    writer
+        .transmit(&plain)
+        .await
+        .unwrap()
+        .acknowledge()
+        .await
+        .unwrap();
+
+    let live = p.call("groups.bots.mentions", &feed)["result"].clone();
+    assert_eq!(live["start"], start);
+    let rows = live["mentions"].as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["text"], "help please");
+    assert_eq!(rows[0]["channelId"], json!(general));
+    assert_eq!(rows[0]["memberId"], info["myMemberId"]);
+    assert_eq!(rows[0]["messageId"], json!(hex::encode(ask.id())));
+    // An earlier cursor never reaches back past the start.
+    let mut from_zero = feed.clone();
+    from_zero["after"] = json!("0");
+    assert_eq!(
+        p.call("groups.bots.mentions", &from_zero)["result"]["mentions"],
+        live["mentions"]
+    );
+    let mut after = feed.clone();
+    after["after"] = rows[0]["cursor"].clone();
+    assert_eq!(
+        p.call("groups.bots.mentions", &after)["result"]["mentions"],
+        json!([])
+    );
+
+    // A reply is journaled under its opId: a retry reads its status and never sends twice.
+    let reply = json!({"groupId":handle,"botId":bot,"opId":"reply-1","channelId":general,
+        "text":"On it"});
+    let sent = p.call("groups.bots.reply", &reply)["result"].clone();
+    assert_eq!(sent["messageId"].as_str().unwrap().len(), 32);
+    assert_eq!(p.call("groups.bots.reply", &reply)["result"], sent);
+    let mut changed = reply.clone();
+    changed["text"] = json!("Other");
+    assert_eq!(
+        p.call("groups.bots.reply", &changed)["error"],
+        "id_conflict"
+    );
+    let status = json!({"groupId":handle,"botId":bot,"opId":"reply-1"});
+    assert_eq!(
+        p.call("groups.bots.reply.status", &status)["result"],
+        json!({"state":"committed","messageId":sent["messageId"],"sequence":sent["sequence"]})
+    );
+    let mut missing = status.clone();
+    missing["opId"] = json!("reply-9");
+    assert_eq!(
+        p.call("groups.bots.reply.status", &missing)["error"],
+        "unknown_operation"
+    );
+
+    let page = p.call(
+        "groups.open",
+        &json!({"groupId":handle,"channelId":general}),
+    )["result"]
+        .clone();
+    let texts: Vec<_> = page["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["text"].clone())
+        .collect();
+    assert_eq!(texts.iter().filter(|t| *t == "On it").count(), 1);
+    // The bot's own reply never shows up as a mention.
+    assert_eq!(
+        p.call("groups.bots.mentions", &after)["result"]["mentions"],
+        json!([])
+    );
+
+    drop(writer);
+    p.0.stdin.take();
+    let _ = p.0.wait();
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+/// A Group with a registered bot whose mention start is recorded.
+async fn bot_group(
+    dir: &Path,
+) -> (
+    spaces_client::Endpoint,
+    tokio::sync::oneshot::Sender<()>,
+    tokio::task::JoinHandle<std::io::Result<()>>,
+    [u8; 16],
+    Vec<[u8; 16]>,
+    Pipe,
+    Value,
+    Value,
+    Value,
+) {
+    let (e, stop, task, group, ids) = one_group(dir, 1).await;
+    let mut p = Pipe::start(dir);
+    p.hello();
+    let handle = p.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
+    let info = p.call("groups.info", &json!({"groupId":handle}))["result"].clone();
+    let register = json!({"groupId":handle,"opId":"bot-1","expectedRevision":info["revision"],
+        "name":"Helper"});
+    let registered = p.call("groups.bots.register", &register)["result"].clone();
+    let bot = registered["botId"].clone();
+    let feed = json!({"groupId":handle,"botId":bot});
+    assert_eq!(
+        p.call("groups.bots.mentions", &feed)["result"]["mentions"],
+        json!([])
+    );
+    (e, stop, task, group, ids, p, handle, bot, registered)
+}
+
+fn count(dir: &Path, sql: &str) -> i64 {
+    rusqlite::Connection::open(dir.join("client.sqlite"))
+        .unwrap()
+        .query_row(sql, [], |r| r.get(0))
+        .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_full_mention_page_is_cut_to_fit_one_frame() {
+    let profile = tempfile::tempdir().unwrap();
+    let dir = profile.path();
+    #[cfg(unix)]
+    protect(dir, 0o700);
+    let (e, stop, task, group, ids, mut p, handle, bot, _) = bot_group(dir).await;
+    let bot_id: [u8; 16] = hex::decode(bot.as_str().unwrap())
+        .unwrap()
+        .try_into()
+        .unwrap();
+    // Every backslash doubles in JSON: twelve of these need far more than one frame.
+    let text = "\\".repeat(spaces_core::wire::MESSAGE);
+    let owner = key(3);
+    let mut writer = e.open(&owner, group).await.unwrap();
+    for _ in 0..12 {
+        let draft = writer
+            .prepare_mentioning(ids[0], &text, vec![bot_id])
+            .unwrap();
+        writer
+            .transmit(&draft)
+            .await
+            .unwrap()
+            .acknowledge()
+            .await
+            .unwrap();
+    }
+    let mut after: Option<Value> = None;
+    let mut seen = 0;
+    for _ in 0..12 {
+        let mut feed = json!({"groupId":handle,"botId":bot});
+        if let Some(a) = &after {
+            feed["after"] = a.clone();
+        }
+        let page = p.call("groups.bots.mentions", &feed);
+        let rows = page["result"]["mentions"]
+            .as_array()
+            .expect("a page, not an error")
+            .clone();
+        if rows.is_empty() {
+            break;
+        }
+        assert!(rows.len() < 12, "cut to fit");
+        for row in &rows {
+            assert_eq!(row["text"].as_str().unwrap().len(), text.len());
+            assert!(row.get("truncated").is_none());
+        }
+        seen += rows.len();
+        after = Some(rows.last().unwrap()["cursor"].clone());
+    }
+    assert_eq!(seen, 12);
+    drop(writer);
+    close(p);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn removing_a_bot_forgets_its_start_and_replies_also_through_status() {
+    let profile = tempfile::tempdir().unwrap();
+    let dir = profile.path();
+    #[cfg(unix)]
+    protect(dir, 0o700);
+    let (_e, stop, task, _group, ids, mut p, handle, bot, registered) = bot_group(dir).await;
+    let reply = json!({"groupId":handle,"botId":bot,"opId":"reply-1",
+        "channelId":hex::encode(ids[0]),"text":"On it"});
+    assert!(p.call("groups.bots.reply", &reply)["result"].is_object());
+    let remove = json!({"groupId":handle,"opId":"bot-2","expectedRevision":registered["revision"],
+        "botId":bot});
+    assert!(p.call("groups.bots.remove", &remove)["result"].is_object());
+    close(p);
+    assert_eq!(count(dir, "SELECT count(*) FROM bot_starts"), 0);
+    assert_eq!(count(dir, "SELECT count(*) FROM bot_replies"), 0);
+
+    // A stop before that cleanup is finished by the status read.
+    let db = rusqlite::Connection::open(dir.join("client.sqlite")).unwrap();
+    let bot_bytes = hex::decode(bot.as_str().unwrap()).unwrap();
+    db.execute(
+        "INSERT INTO bot_starts(scope,bot,start) VALUES(?,?,0)",
+        rusqlite::params![handle.as_str().unwrap(), bot_bytes],
+    )
+    .unwrap();
+    drop(db);
+    let mut p = Pipe::start(dir);
+    p.hello();
+    let status = json!({"groupId":handle,"opId":"bot-2"});
+    assert_eq!(
+        p.call("groups.commands.status", &status)["result"]["state"],
+        "committed"
+    );
+    close(p);
+    assert_eq!(count(dir, "SELECT count(*) FROM bot_starts"), 0);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_reply_journal_keeps_only_small_receipts_and_never_fills_up() {
+    let profile = tempfile::tempdir().unwrap();
+    let dir = profile.path();
+    #[cfg(unix)]
+    protect(dir, 0o700);
+    let (_e, stop, task, _group, ids, mut p, handle, bot, _) = bot_group(dir).await;
+    let channel = hex::encode(ids[0]);
+    let reply = json!({"groupId":handle,"botId":bot,"opId":"reply-1","channelId":channel,
+        "text":"On it"});
+    assert!(p.call("groups.bots.reply", &reply)["result"].is_object());
+    close(p);
+    // Once committed, only a receipt is kept: no signed draft.
+    assert_eq!(
+        count(
+            dir,
+            "SELECT count(*) FROM bot_replies WHERE draft IS NOT NULL"
+        ),
+        0
+    );
+    assert_eq!(count(dir, "SELECT count(*) FROM bot_replies"), 1);
+
+    // A journal already full of final receipts, and one reply still in flight.
+    let db = rusqlite::Connection::open(dir.join("client.sqlite")).unwrap();
+    let bot_bytes = hex::decode(bot.as_str().unwrap()).unwrap();
+    for n in 0..5000 {
+        db.execute(
+            "INSERT INTO bot_replies(scope,bot,op_id,channel,digest,message,seq)
+             VALUES(?,?,?,?,?,?,1)",
+            rusqlite::params![
+                handle.as_str().unwrap(),
+                bot_bytes,
+                format!("old-{n}"),
+                ids[0].to_vec(),
+                vec![0u8; 32],
+                vec![1u8; 16]
+            ],
+        )
+        .unwrap();
+    }
+    db.execute(
+        "INSERT INTO bot_replies(scope,bot,op_id,channel,digest,message,draft)
+         VALUES(?,?,'pending-1',?,?,?,x'00')",
+        rusqlite::params![
+            handle.as_str().unwrap(),
+            bot_bytes,
+            ids[0].to_vec(),
+            vec![0u8; 32],
+            vec![2u8; 16]
+        ],
+    )
+    .unwrap();
+    drop(db);
+
+    let mut p = Pipe::start(dir);
+    p.hello();
+    let mut next = reply.clone();
+    next["opId"] = json!("reply-2");
+    let sent = p.call("groups.bots.reply", &next)["result"].clone();
+    assert!(sent.is_object());
+    close(p);
+    assert!(count(dir, "SELECT count(*) FROM bot_replies") <= 1100);
+    assert_eq!(
+        count(
+            dir,
+            "SELECT count(*) FROM bot_replies WHERE op_id='pending-1'"
+        ),
+        1
+    );
+
+    // A retry of a committed reply answers from its receipt and sends nothing: the server is gone.
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    let mut p = Pipe::start(dir);
+    p.hello();
+    assert_eq!(p.call("groups.bots.reply", &next)["result"], sent);
+    let mut changed = next.clone();
+    changed["text"] = json!("Other");
+    assert_eq!(
+        p.call("groups.bots.reply", &changed)["error"],
+        "id_conflict"
+    );
+    close(p);
 }
