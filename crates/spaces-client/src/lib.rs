@@ -421,6 +421,10 @@ pub struct PreparedCommand {
 }
 
 impl PreparedCommand {
+    /// The exact signed record, for a caller-owned durable journal.
+    pub fn record(&self) -> Vec<u8> {
+        encode_record(self.server, &self.signed)
+    }
     pub fn save(&self, path: &Path) -> Result<()> {
         save_record(path, self.server, &self.signed)
     }
@@ -507,7 +511,7 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
     }
 }
 
-impl Client<'_> {
+impl<K: SpaceSigner + ?Sized> Client<'_, K> {
     /// Convenience for a new command. To recover a lost reply use prepare_command
     /// once and keep the returned record until acknowledgement.
     pub async fn command(&mut self, op: Id, action: Action) -> Result<Option<Id>> {
@@ -551,12 +555,7 @@ impl Client<'_> {
             revision: Some(expected),
             action,
         };
-        let signed = command.signed(
-            self.device,
-            Some(self.group),
-            Some(self.member),
-            now()? + 60_000,
-        );
+        let signed = command.signed_with(self.device, self.group, self.member, now()? + 60_000)?;
         Ok(PreparedCommand {
             server: self.server,
             signed,
@@ -574,6 +573,14 @@ impl Client<'_> {
             Some(self.member),
         )?;
         Ok(command)
+    }
+
+    /// Restore a command saved with [`PreparedCommand::record`] for this session.
+    pub fn restore_command(&self, record: &[u8]) -> Result<PreparedCommand> {
+        let (server, signed) = decode_record(record)?;
+        let saved = PreparedCommand { server, signed };
+        self.verify_command(&saved)?;
+        Ok(saved)
     }
 
     pub fn load_command(&self, path: &Path) -> Result<PreparedCommand> {

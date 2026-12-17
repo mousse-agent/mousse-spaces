@@ -39,6 +39,7 @@ impl SpaceSigner for Device {
         let count = match record.purpose() {
             Purpose::Open => &self.calls.opens,
             Purpose::Message => &self.calls.messages,
+            Purpose::Command => panic!("this test sends no commands"),
         };
         count.fetch_add(1, SeqCst);
         let der = self.key.sign_raw(record.as_bytes()).to_der();

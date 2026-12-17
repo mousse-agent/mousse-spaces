@@ -32,7 +32,8 @@ async fn start(
   and `sign(&self, record: &SpaceRecord) -> std::result::Result<RawSignature, SignerError>`.
   All types are re-exported. Bind the native handle to its enrolled Group
   and public key (`PublicKey::from_sec1` on the uncompressed point). Check
-  `record.group()` and `record.purpose()` (`Purpose::Open` or `Purpose::Message`).
+  `record.group()` and `record.purpose()` (`Purpose::Open`, `Purpose::Message` or
+  `Purpose::Command` for Group edits).
   Use ECDSA P-256 with SHA-256 on `record.as_bytes()`, hashing once.
   Convert a platform DER result with `RawSignature::from_der`. The library
   verifies signatures locally. Keep signing, provisioning and key handles
