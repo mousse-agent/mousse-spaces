@@ -376,6 +376,8 @@ pub(super) fn supply(profile: &mut Profile, input: &str) -> Result<Value> {
                 roots: profile.hosted_roots.clone(),
             },
             server,
+            // This client reads pages that start after a retention floor.
+            declare_features: true,
         },
         pass,
         expires: req.expires,

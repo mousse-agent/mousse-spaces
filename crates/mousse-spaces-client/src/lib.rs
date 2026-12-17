@@ -36,6 +36,7 @@ impl From<Error> for Failure {
             Error::Busy => Self("busy"),
             Error::Conflict => Self("id_conflict"),
             Error::Pairing => Self("pairing_failed"),
+            Error::UpdateRequired => Self("update_required"),
             Error::StorageUnavailable | Error::Outbox => STORAGE,
             _ => Self("unavailable"),
         }

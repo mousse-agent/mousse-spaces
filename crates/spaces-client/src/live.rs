@@ -82,8 +82,31 @@ impl Subscription {
     /// example because this subscriber fell behind: open a new session and
     /// subscribe again with [`Subscription::cursors`].
     pub async fn next(&mut self) -> Result<Event> {
-        let mut f = self.transport.event(self.request).await?;
-        match f.text(1)?.as_str() {
+        loop {
+            let mut f = self.transport.event(self.request).await?;
+            // Retention purged messages: the next one follows this sequence.
+            let kind = f.text(1)?;
+            if kind == "floor" {
+                let channel: Id = f.fixed(2)?;
+                let floor = count(&mut f, 3)?;
+                f.finish()?;
+                let cursor = self
+                    .cursors
+                    .iter_mut()
+                    .find(|(id, _)| *id == channel)
+                    .ok_or(Error::Invalid)?;
+                if floor <= cursor.1 {
+                    return Err(Error::Invalid);
+                }
+                cursor.1 = floor;
+                continue;
+            }
+            return self.event(&kind, f);
+        }
+    }
+
+    fn event(&mut self, kind: &str, mut f: Fields) -> Result<Event> {
+        match kind {
             "message" => {
                 let channel: Id = f.fixed(2)?;
                 let seq = count(&mut f, 3)?;
