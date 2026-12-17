@@ -159,6 +159,7 @@ Terminate the process to cancel an in-flight call and treat writes as uncertain.
 | `groups.join.status` | `operationId` | Returns the pending result, `{state: "joined", groupId, memberId, channelId}`, `{state: "failed", errorCode: "closed"}`, or `{state: "cancelled"}`. If a lost reply left no request ID, the child looks the request up on the server with the applicant key, saves its ID and answers as usual; `{state: "retry"}` means the server holds no request, asked only after the original could no longer land. `uncertain` means the server could not give that explicit answer (unreachable, busy or a storage fault), or less than a minute has passed since the last server challenge a join was signed for. |
 | `groups.join.cancel` | `operationId` | Withdraws the request and returns `{state: "cancelled"}`. It also works after a lost reply: the request is found first. An approval that committed first returns the joined result. |
 | `groups.watch` | `groupId, channelIds` (1 to 8) | Version 2 only. Subscribes from each channel's current head and returns `{groupId, channels: [{channelId, head}]}`. The child then pushes events between replies (see below). Up to 8 watches per process. |
+| `groups.unwatch` | `groupId` | Version 2 only. Ends every watch of that Group and frees their slots at once. Returns `{groupId, unwatched}`, `false` when none was active. Each ended watch then writes one final `{reason: "ended", error: "unwatched"}` frame and nothing after it. To change a watch's channels, unwatch and watch again. |
 
 After `groups.watch`, the child writes unsolicited frames with the same
 framing, `{"ev":"groups.changed", ...}` with no `re`, only to a parent that
@@ -173,6 +174,13 @@ said hello version 2:
   Watch again to resume; `groups.open` with `after` fills any gap.
   Once the child sees a watch end, it drops that watch's unwritten notices,
   so `ended` is the next and last frame for it, and its slot is free at once.
+  `groups.unwatch` ends a watch the same way, with `error: "unwatched"`.
+  Its final frames are written right after its reply, before the next
+  request is handled.
+
+Every `groups.watch` reply and every `groups.changed` frame from a watch also
+carry `watchId`, a decimal string unique within the process, so a parent can
+tell an old watch's frames from a new watch on the same Group.
 
 Use the opaque `groupId` from the list. It binds the profile, server signing
 key, Group and enrolled device. Other wire IDs use 32 lowercase hex digits.

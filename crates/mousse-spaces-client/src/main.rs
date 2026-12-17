@@ -29,6 +29,12 @@ struct Request<'a> {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct Unwatch {
+    group_id: String,
+}
+
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Hello {
     version: u32,
@@ -222,6 +228,8 @@ async fn serve(
     let queue = Queue::default();
     let mut watches = tokio::task::JoinSet::new();
     let mut next_watch = 0u64;
+    let mut running = std::collections::HashMap::new();
+    let mut unwatched: Vec<u64> = Vec::new();
     let delay = test_event_delay();
     while ids.len() < 65_536 {
         let (generation, data) = tokio::select! {
@@ -260,12 +268,32 @@ async fn serve(
                     p.watch(input)
                         .await
                         .map_err(|e| e.code())
-                        .map(|(value, w)| {
+                        .map(|(mut value, w)| {
                             next_watch += 1;
-                            queue.open(next_watch);
-                            watches.spawn(forward(w, next_watch, queue.clone()));
+                            value["watchId"] = json!(next_watch.to_string());
+                            queue.open(next_watch, w.group_id());
+                            let task = watches.spawn(forward(w, next_watch, queue.clone()));
+                            running.insert(next_watch, task);
                             value
                         })
+                }
+            } else if req.op == "groups.unwatch" {
+                if version < 2 {
+                    Err("unsupported")
+                } else {
+                    object::<Unwatch>(input).map(|u| {
+                        unwatched.clear();
+                        // Same barrier as an ended watch: queued notices are
+                        // dropped and `ended` is its last frame, after this reply.
+                        let ended = queue.unwatch(&u.group_id);
+                        unwatched.extend(ended.iter().copied());
+                        for id in &ended {
+                            if let Some(task) = running.remove(id) {
+                                task.abort();
+                            }
+                        }
+                        json!({"groupId":u.group_id,"unwatched":!ended.is_empty()})
+                    })
                 }
             } else {
                 let op = serde::de::value::StrDeserializer::<serde::de::value::Error>::new(&req.op);
@@ -314,6 +342,11 @@ async fn serve(
         let g = dog.arm();
         reply(&mut writer, req.id, result)?;
         dog.disarm(g);
+        // An unwatch's final frames follow its reply before anything else,
+        // so they can never be read as the end of a later watch.
+        for event in queue.take_watches(&std::mem::take(&mut unwatched)) {
+            guarded(dog, &mut writer, &event)?;
+        }
         if profile.is_none() {
             break;
         }
@@ -331,8 +364,8 @@ const QUEUED: usize = 256;
 struct Pending {
     /// Notices in write order, tagged with their watch.
     items: std::collections::VecDeque<(u64, Value)>,
-    /// Watches that have not ended yet.
-    live: HashSet<u64>,
+    /// Watches that have not ended yet, with their Group handle.
+    live: std::collections::HashMap<u64, String>,
 }
 
 /// The IPC event queue. When a watch ends (for example on `access_denied`),
@@ -344,8 +377,26 @@ impl Queue {
     fn lock(&self) -> std::sync::MutexGuard<'_, Pending> {
         self.0 .0.lock().unwrap_or_else(|e| e.into_inner())
     }
-    fn open(&self, watch: u64) {
-        self.lock().live.insert(watch);
+    fn open(&self, watch: u64, group: &str) {
+        self.lock().live.insert(watch, group.to_owned());
+    }
+    /// End every live watch of `group` as `unwatched`; returns their IDs.
+    fn unwatch(&self, group: &str) -> Vec<u64> {
+        let ids: Vec<u64> = {
+            let p = self.lock();
+            let mut ids: Vec<u64> = p
+                .live
+                .iter()
+                .filter(|(_, g)| g.as_str() == group)
+                .map(|(id, _)| *id)
+                .collect();
+            ids.sort_unstable();
+            ids
+        };
+        for id in &ids {
+            self.end(*id, "unwatched", &json!(group));
+        }
+        ids
     }
     /// Watches still running; an ended watch frees its slot at once.
     fn live(&self) -> usize {
@@ -354,7 +405,7 @@ impl Queue {
     /// Queue a notice. `false` once the watch has ended.
     fn push(&self, watch: u64, event: Value) -> bool {
         let mut p = self.lock();
-        if !p.live.contains(&watch) {
+        if !p.live.contains_key(&watch) {
             return false;
         }
         if p.items.iter().filter(|(w, _)| *w == watch).count() >= QUEUED {
@@ -369,16 +420,33 @@ impl Queue {
     /// End a watch: drop its unwritten notices and queue its end notice.
     fn end(&self, watch: u64, error: &str, group: &Value) -> bool {
         let mut p = self.lock();
-        if p.live.remove(&watch) {
+        if p.live.remove(&watch).is_some() {
             p.items.retain(|(w, _)| *w != watch);
             p.items.push_back((
                 watch,
-                json!({"ev":"groups.changed","groupId":group,"reason":"ended","error":error}),
+                json!({"ev":"groups.changed","groupId":group,"watchId":watch.to_string(),
+                    "reason":"ended","error":error}),
             ));
         }
         drop(p);
         self.0 .1.notify_one();
         false
+    }
+    /// Remove and return every queued notice of `watches`, in order.
+    fn take_watches(&self, watches: &[u64]) -> Vec<Value> {
+        if watches.is_empty() {
+            return Vec::new();
+        }
+        let mut p = self.lock();
+        let mut taken = Vec::new();
+        p.items.retain(|(w, v)| {
+            let mine = watches.contains(w);
+            if mine {
+                taken.push(v.clone());
+            }
+            !mine
+        });
+        taken
     }
     /// Wait for the oldest notice without removing it.
     async fn next(&self) -> (u64, Value) {
@@ -413,7 +481,8 @@ fn test_event_delay() -> Option<Duration> {
 async fn forward(mut watch: mousse_spaces_client::Watch, id: u64, queue: Queue) {
     loop {
         match watch.next().await {
-            Ok(event) => {
+            Ok(mut event) => {
+                event["watchId"] = json!(id.to_string());
                 if !queue.push(id, event) {
                     return;
                 }
