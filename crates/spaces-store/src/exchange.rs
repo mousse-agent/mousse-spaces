@@ -866,7 +866,9 @@ impl Session<'_> {
                 if channel != m.channel || author != stored_author {
                     return Err(Denied.into());
                 }
-                if hash != digest {
+                // The annotation is part of the message's identity: a retry
+                // that adds, drops or changes it never commits silently.
+                if hash != digest || crate::bots::stored_meta(db, &m, digest)? != annotation {
                     return Err(Conflict.into());
                 }
                 return Ok(Ack {
@@ -874,6 +876,15 @@ impl Session<'_> {
                     seq: counter(seq)?,
                     committed: counter(time)?,
                 });
+            }
+            // A bot's purged reply keeps a receipt, so a retry never commits twice.
+            if let Principal::Bot(me) = actor {
+                if let Some((hash, ack)) = crate::bots::receipt(db, me, m.id)? {
+                    if hash != digest {
+                        return Err(Conflict.into());
+                    }
+                    return Ok(ack);
+                }
             }
             if let Some(a) = &annotation {
                 crate::bots::check_mentions(db, m.channel, &a.mentions)?;
@@ -908,7 +919,7 @@ impl Session<'_> {
                 ],
             )?;
             if let (Some(a), Some(raw)) = (&annotation, meta) {
-                crate::bots::record(db, a, raw, &actor)?;
+                crate::bots::record(db, a, raw, &actor, digest, seq, integer(now)?)?;
             }
             if let Some(policy) = policy {
                 policy.check(db)?;

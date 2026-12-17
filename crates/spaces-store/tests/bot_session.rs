@@ -94,7 +94,6 @@ fn atlas() -> Atlas {
         )
         .unwrap()
         .id;
-    drop((mina, as_jo));
     Atlas {
         root,
         store,
@@ -341,7 +340,7 @@ fn a_committed_reply_is_found_by_id_after_access_changes() {
     let id = Message::verify(&reply.0).unwrap().0.id;
     assert_eq!(build.sent(id).unwrap(), None);
     let ack = post(&build, reply.clone()).unwrap();
-    assert_eq!(build.sent(id).unwrap(), Some(ack.clone()));
+    assert_eq!(build.sent(id).unwrap().map(|s| s.ack), Some(ack.clone()));
     // People and other bots learn nothing about it.
     assert_eq!(a.person(JO).sent(id).unwrap(), None);
     // After losing Design, the status lookup still reports the commit.
@@ -360,7 +359,10 @@ fn a_committed_reply_is_found_by_id_after_access_changes() {
         ),
     )
     .unwrap();
-    assert_eq!(build.sent(id).unwrap(), Some(ack));
+    assert_eq!(
+        build.sent(id).unwrap().map(|s| (s.ack, s.purged)),
+        Some((ack, false))
+    );
     assert!(denied(post(&build, reply)));
 }
 
@@ -423,4 +425,148 @@ fn retention_can_delete_messages_with_mentions_and_replies() {
         .unwrap()
         .rows
         .is_empty());
+}
+
+#[test]
+fn a_retry_must_carry_the_same_annotation() {
+    let a = atlas();
+    let build = a
+        .store
+        .bot(&proof(a.group, &key(BUILD), Login::Bot))
+        .unwrap();
+    let jo = a.person(JO);
+    let conflict = |r: spaces_store::Result<spaces_store::Ack>| matches!(r, Err(Policy(Conflict)));
+    // Plain first, then the annotated draft with the same ID.
+    let (plain, _) = a.signed(a.message(JO, a.general, 1), JO, vec![], None);
+    let (_, meta) = a.signed(a.message(JO, a.general, 1), JO, vec![a.build], None);
+    jo.send_with(&plain, None, 1).unwrap();
+    assert!(conflict(jo.send_with(&plain, meta.as_deref(), 1)));
+    assert!(build.mentions(0, 12).unwrap().is_empty());
+    // Annotated first, then a plain or different retry.
+    let (raw, meta) = a.signed(a.message(JO, a.general, 2), JO, vec![a.build], None);
+    let ack = jo.send_with(&raw, meta.as_deref(), 1).unwrap();
+    assert!(conflict(jo.send_with(&raw, None, 1)));
+    let mut both = vec![a.build, a.notes];
+    both.sort();
+    let (_, other) = a.signed(a.message(JO, a.general, 2), JO, both, None);
+    assert!(conflict(jo.send_with(&raw, other.as_deref(), 1)));
+    assert_eq!(jo.send_with(&raw, meta.as_deref(), 1).unwrap(), ack);
+    assert_eq!(build.mentions(0, 12).unwrap().len(), 1);
+}
+
+#[test]
+fn mention_cursors_are_never_reused_after_a_purge() {
+    let a = atlas();
+    let build = a
+        .store
+        .bot(&proof(a.group, &key(BUILD), Login::Bot))
+        .unwrap();
+    a.says(JO, a.general, 1, vec![a.build]).unwrap();
+    let first = build.mentions(0, 12).unwrap()[0].cursor;
+    let file = a
+        .root
+        .path()
+        .join("spaces")
+        .join(hex::encode(a.group))
+        .join("space.sqlite");
+    rusqlite::Connection::open(&file)
+        .unwrap()
+        .execute("DELETE FROM messages", [])
+        .unwrap();
+    a.says(JO, a.general, 2, vec![a.build]).unwrap();
+    let later = build.mentions(first, 12).unwrap();
+    assert_eq!(later.len(), 1);
+    assert!(later[0].cursor > first);
+}
+
+#[test]
+fn a_purged_reply_is_still_reported_as_committed() {
+    let a = atlas();
+    let build = a
+        .store
+        .bot(&proof(a.group, &key(BUILD), Login::Bot))
+        .unwrap();
+    let reply = a.reply(BUILD, a.build, a.general, 1, vec![]);
+    let id = Message::verify(&reply.0).unwrap().0.id;
+    let ack = post(&build, reply.clone()).unwrap();
+    let file = a
+        .root
+        .path()
+        .join("spaces")
+        .join(hex::encode(a.group))
+        .join("space.sqlite");
+    rusqlite::Connection::open(&file)
+        .unwrap()
+        .execute("DELETE FROM messages", [])
+        .unwrap();
+    let sent = build.sent(id).unwrap().unwrap();
+    assert_eq!((sent.ack.clone(), sent.purged), (ack.clone(), true));
+    // A retry resolves to the original receipt instead of committing again.
+    assert_eq!(post(&build, reply).unwrap(), ack);
+    assert!(a
+        .person(MINA)
+        .history(a.general, None, 12)
+        .unwrap()
+        .rows
+        .is_empty());
+}
+
+#[test]
+fn the_mention_head_separates_catch_up_from_live_mentions() {
+    let a = atlas();
+    let build = a
+        .store
+        .bot(&proof(a.group, &key(BUILD), Login::Bot))
+        .unwrap();
+    assert_eq!(build.mention_head().unwrap(), 0);
+    a.says(JO, a.general, 1, vec![a.build]).unwrap();
+    let head = build.mention_head().unwrap();
+    assert_eq!(head, build.mentions(0, 12).unwrap()[0].cursor);
+    a.says(JO, a.general, 2, vec![a.build]).unwrap();
+    let live = build.mentions(head, 12).unwrap();
+    assert_eq!(live.len(), 1);
+    assert_eq!(Message::verify(&live[0].signed).unwrap().0.id, [2; 16]);
+}
+
+#[test]
+fn storage_admission_counts_annotations_mentions_and_receipts() {
+    use spaces_store::GroupLimits;
+    let a = atlas();
+    let build = a
+        .store
+        .bot(&proof(a.group, &key(BUILD), Login::Bot))
+        .unwrap();
+    let limits = |version, max_bytes| GroupLimits {
+        version,
+        max_people: 10,
+        max_bytes,
+        read_only: false,
+    };
+    let used = || a.store.usage(a.group).unwrap().logical_bytes;
+    let start = used();
+    let (raw, meta) = a.signed(a.message(JO, a.general, 1), JO, vec![a.build], None);
+    let meta = meta.unwrap();
+    let base = 169 + raw.len() as u64;
+    // The base message alone fits, but not with its annotation and mention.
+    a.store
+        .set_limits(a.group, limits(1, start + base))
+        .unwrap();
+    assert!(matches!(
+        a.person(JO).send_with(&raw, Some(&meta), 1),
+        Err(Policy(Limit))
+    ));
+    assert_eq!(a.person(MINA).history(a.general, None, 12).unwrap().head, 0);
+    assert_eq!(used(), start);
+
+    a.store.set_limits(a.group, limits(2, 1 << 20)).unwrap();
+    a.person(JO).send_with(&raw, Some(&meta), 1).unwrap();
+    // Message, annotation (message and bot IDs plus its bytes) and one mention.
+    let annotated = start + base + 32 + meta.len() as u64 + 40;
+    assert_eq!(used(), annotated);
+
+    // A bot reply also keeps a receipt that survives retention.
+    let (reply, reply_meta) = a.reply(BUILD, a.build, a.general, 2, vec![]);
+    let cost = 169 + reply.len() as u64 + 32 + reply_meta.len() as u64 + 80;
+    build.send(&reply, &reply_meta, 1).unwrap();
+    assert_eq!(used(), annotated + cost);
 }

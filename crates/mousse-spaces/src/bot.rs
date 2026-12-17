@@ -61,7 +61,8 @@ pub(crate) fn respond(
             let limit = count(&mut f, 2)?;
             f.finish()?;
             let rows = session.mentions(after, limit)?;
-            let mut result = Vec::new();
+            // The newest cursor lets a fresh runner skip catch-up mentions.
+            let mut result = vec![(3, Uint(session.mention_head()?))];
             if let Some(last) = rows.last() {
                 result.push((2, Uint(last.cursor)));
             }
@@ -93,7 +94,12 @@ pub(crate) fn respond(
             let id = f.fixed(1)?;
             f.finish()?;
             match session.sent(id)? {
-                Some(ack) => ack_body(&ack),
+                Some(sent) => {
+                    let mut body = ack_fields(&sent.ack);
+                    // Retention removed the reply after it committed.
+                    body.push((5, Uint(u64::from(sent.purged))));
+                    pack(body)
+                }
                 None => pack(vec![]),
             }
         }
@@ -101,13 +107,17 @@ pub(crate) fn respond(
     })
 }
 
-fn ack_body(ack: &spaces_store::Ack) -> Vec<u8> {
-    pack(vec![
+fn ack_fields(ack: &spaces_store::Ack) -> Vec<(u64, wire::Value)> {
+    vec![
         (1, bytes(&ack.id)),
         (2, Uint(ack.seq)),
         (3, Uint(ack.seq)),
         (4, Uint(ack.committed)),
-    ])
+    ]
+}
+
+fn ack_body(ack: &spaces_store::Ack) -> Vec<u8> {
+    pack(ack_fields(ack))
 }
 
 /// A `send` body: the signed message and an optional signed annotation.
