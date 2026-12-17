@@ -11,7 +11,9 @@ use spaces_core::{
     },
     Id, PublicKey,
 };
-use spaces_store::{GroupLimits, ManagedGrant, ManagedStore, RemoteSession, Service, SoftwareKey};
+use spaces_store::{
+    GroupLimits, Lookup, ManagedGrant, ManagedStore, RemoteSession, Service, SoftwareKey,
+};
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
@@ -206,7 +208,11 @@ fn single(body: &[u8]) -> Result<Vec<u8>> {
 }
 
 // Never serialize the underlying SQLite, filesystem or parser error.
-fn failure(error: Option<&spaces_store::Error>, established: bool) -> (&'static str, u64) {
+fn failure(
+    error: Option<&spaces_store::Error>,
+    established: bool,
+    find: bool,
+) -> (&'static str, u64) {
     use spaces_core::Error as Policy;
     use spaces_store::Error;
     match error {
@@ -223,7 +229,8 @@ fn failure(error: Option<&spaces_store::Error>, established: bool) -> (&'static 
         ),
         // Preserve policy outcomes such as a valid invite reaching capacity.
         // Storage conditions are private until the session is established.
-        _ if !established => ("access_denied", 0),
+        // A lookup must never read a storage fault as proof of absence.
+        _ if !established && !find => ("access_denied", 0),
         Some(Error::Busy) => ("busy", 1),
         Some(Error::Storage(_) | Error::Io(_) | Error::Invalid | Error::Random) => {
             ("storage_unavailable", 1)
@@ -240,7 +247,9 @@ impl Engine {
         let (kind, body) = match self.dispatch(state, &request) {
             Ok(response) => response,
             Err(err) => {
-                let (code, retry) = failure(err.downcast_ref::<spaces_store::Error>(), established);
+                let find = request.kind == "pending.find";
+                let (code, retry) =
+                    failure(err.downcast_ref::<spaces_store::Error>(), established, find);
                 // A stale continuation can restart at page one on this socket.
                 if !(established && request.kind == "channel.list" && code == "stale_revision") {
                     *state = State::Closed;
@@ -276,7 +285,10 @@ impl Engine {
                 *state = State::Challenged(c);
                 Ok(("challenge", body))
             }
-            ("auth" | "pending.status" | "pending.cancel", State::Challenged(_)) => {
+            (
+                "auth" | "pending.status" | "pending.cancel" | "pending.find",
+                State::Challenged(_),
+            ) => {
                 let State::Challenged(c) = std::mem::replace(state, State::Closed) else {
                     unreachable!()
                 };
@@ -323,6 +335,27 @@ impl Engine {
                         };
                         // Consume the challenge and close without a member session.
                         return Ok(("ok", pack(vec![(1, bytes(id)), (2, text(outcome))])));
+                    }
+                    Login::PendingFind(_) => {
+                        ensure(proof.actor() != creator)?;
+                        // An explicit answer: only "none" proves there is no request.
+                        let body = match store.find_pending(&proof, now)? {
+                            Lookup::None => pack(vec![(2, text("none"))]),
+                            Lookup::Unknown => pack(vec![(2, text("unknown"))]),
+                            Lookup::Request(id, state, expires) => {
+                                let outcome = match state {
+                                    PendingState::Pending => "pending",
+                                    PendingState::Closed => "closed",
+                                    PendingState::Approved => "approved",
+                                };
+                                let mut body = vec![(1, bytes(&id)), (2, text(outcome))];
+                                if let Some(expires) = expires {
+                                    body.push((3, Uint(expires)));
+                                }
+                                pack(body)
+                            }
+                        };
+                        return Ok(("ok", body));
                     }
                     Login::Open => {
                         ensure(proof.actor() != creator)?;

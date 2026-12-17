@@ -183,6 +183,8 @@ pub enum Login {
     },
     PendingStatus(Id),
     PendingCancel(Id),
+    /// Find this applicant key's own request for one invitation, read-only.
+    PendingFind(Id),
     /// Open a hosted Space with a Plus-issued pass (`spec/pass.md`).
     ManagedOpen {
         pass: Vec<u8>,
@@ -198,7 +200,9 @@ pub enum Login {
 impl Login {
     pub fn request_kind(&self) -> &'static str {
         match self {
-            Self::PendingStatus(_) | Self::PendingCancel(_) => self.purpose(),
+            Self::PendingStatus(_) | Self::PendingCancel(_) | Self::PendingFind(_) => {
+                self.purpose()
+            }
             _ => "auth",
         }
     }
@@ -211,6 +215,7 @@ impl Login {
             Self::Join { .. } => "join",
             Self::PendingStatus(_) => "pending.status",
             Self::PendingCancel(_) => "pending.cancel",
+            Self::PendingFind(_) => "pending.find",
         }
     }
     fn record(&self, c: &Challenge, g: Option<Id>, id: Id, k: PublicKey) -> Vec<u8> {
@@ -231,6 +236,9 @@ impl Login {
         }
         if let Self::PendingStatus(pending) | Self::PendingCancel(pending) = self {
             m.push((12, bytes(pending)))
+        }
+        if let Self::PendingFind(invite) = self {
+            m.push((17, bytes(invite)))
         }
         if let Self::ManagedOpen { pass } | Self::Initialize { pass, .. } = self {
             m.push((13, bytes(&Sha256::digest(pass))))
@@ -270,6 +278,9 @@ impl Login {
         if let Self::PendingStatus(pending) | Self::PendingCancel(pending) = self {
             m.push((8, bytes(pending)))
         }
+        if let Self::PendingFind(invite) = self {
+            m.push((13, bytes(invite)))
+        }
         if let Self::ManagedOpen { pass } | Self::Initialize { pass, .. } = self {
             m.push((9, bytes(pass)))
         }
@@ -306,6 +317,7 @@ impl Proof {
             },
             ("pending.status", Some(_)) => Login::PendingStatus(f.fixed(8)?),
             ("pending.cancel", Some(_)) => Login::PendingCancel(f.fixed(8)?),
+            ("pending.find", Some(_)) => Login::PendingFind(f.fixed(13)?),
             ("join", Some(_)) => Login::Join {
                 invite: f.fixed(6)?,
                 display: name(&mut f, 7)?,

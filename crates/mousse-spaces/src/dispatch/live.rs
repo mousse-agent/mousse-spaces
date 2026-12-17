@@ -95,7 +95,11 @@ impl Engine {
         let (kind, body, sub) = match self.try_subscribe(state, &r) {
             Ok((body, sub)) => ("ok", body, Some(sub)),
             Err(err) => {
-                let (code, retry) = failure(err.downcast_ref::<spaces_store::Error>(), established);
+                let (code, retry) = failure(
+                    err.downcast_ref::<spaces_store::Error>(),
+                    established,
+                    false,
+                );
                 *state = State::Closed;
                 ("error", pack(vec![(1, text(code)), (2, Uint(retry))]), None)
             }

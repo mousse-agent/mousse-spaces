@@ -747,7 +747,6 @@ async fn lost_join_reply_recovers_on_the_reviewed_server_only() {
         guest.call("groups.join", &join)["error"],
         "storage_unavailable"
     );
-    assert_eq!(guest.call("groups.join.status", &op)["error"], "uncertain");
     guest.finish();
     let db = rusqlite::Connection::open(&db_path).unwrap();
     db.execute_batch("DROP TRIGGER lose_reply").unwrap();
@@ -822,4 +821,263 @@ async fn lost_join_reply_recovers_on_the_reviewed_server_only() {
         stop.send(()).unwrap();
         task.await.unwrap().unwrap();
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_join_with_a_lost_request_id_is_found_and_can_be_withdrawn() {
+    let Some(ip) = lan_ip() else {
+        eprintln!("skipped: no non-loopback interface");
+        return;
+    };
+    let root = tempfile::tempdir().unwrap();
+    let mut store = Service::open(root.path()).unwrap();
+    let atlas = store.create(&key(3), [1; 16], "Atlas", "Mina").unwrap();
+    let other = store.create(&key(5), [2; 16], "Other", "Sam").unwrap();
+    let (e, stop, task) = serve_lan(store, ip).await;
+    let (owner_dir, guest_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    #[cfg(unix)]
+    for d in [owner_dir.path(), guest_dir.path()] {
+        protect(d, 0o700);
+    }
+    provision(owner_dir.path(), &e, 7, &[(atlas.group, 3)]);
+    provision(guest_dir.path(), &e, 8, &[(other.group, 5)]);
+    let mut owner = Pipe::start(owner_dir.path());
+    owner.hello();
+    let handle = owner.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
+    let issue = json!({"groupId":handle,"opId":"invite-1","action":"invite.issue",
+        "purpose":"member","expires":now_ms() + 3_600_000});
+    let locator = owner.call("groups.invite", &issue)["result"]["locator"].clone();
+
+    // The server records the application, but the request ID is never saved.
+    let mut guest = Pipe::start(guest_dir.path());
+    guest.hello();
+    guest.finish();
+    let db_path = guest_dir.path().join("client.sqlite");
+    let db = rusqlite::Connection::open(&db_path).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER lose_reply BEFORE UPDATE OF pending ON joins
+        BEGIN SELECT RAISE(ABORT,'interrupted'); END;",
+    )
+    .unwrap();
+    drop(db);
+    let join = json!({"operationId":"join-1","locator":locator,"displayName":"Jo"});
+    let op = json!({"operationId":"join-1"});
+    let mut guest = Pipe::start(guest_dir.path());
+    guest.hello();
+    assert_eq!(
+        guest.call("groups.join", &join)["error"],
+        "storage_unavailable"
+    );
+    guest.finish();
+    let db = rusqlite::Connection::open(&db_path).unwrap();
+    db.execute_batch("DROP TRIGGER lose_reply").unwrap();
+    let missing: Option<Vec<u8>> = db
+        .query_row("SELECT pending FROM joins", [], |r| r.get(0))
+        .unwrap();
+    assert!(missing.is_none());
+    drop(db);
+
+    // Status finds the request by the applicant key and shows its code.
+    let requests = owner.call("groups.pending.list", &json!({"groupId":handle}))["result"].clone();
+    let request = requests["requests"][0].clone();
+    let mut guest = Pipe::start(guest_dir.path());
+    guest.hello();
+    let status = guest.call("groups.join.status", &op)["result"].clone();
+    assert_eq!(status["state"], "pending");
+    assert_eq!(status["comparison"], request["comparison"]);
+    assert_eq!(status["expires"], request["expires"]);
+
+    // And it can be withdrawn.
+    assert_eq!(
+        guest.call("groups.join.cancel", &op)["result"],
+        json!({"operationId":"join-1","state":"cancelled"})
+    );
+    guest.finish();
+    let after = owner.call("groups.pending.list", &json!({"groupId":handle}))["result"].clone();
+    assert_eq!(after["requests"], json!([]));
+    owner.finish();
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+fn started(dir: &Path) -> i64 {
+    rusqlite::Connection::open(dir.join("client.sqlite"))
+        .unwrap()
+        .query_row("SELECT started FROM joins", [], |r| r.get(0))
+        .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lost_join_counts_from_the_challenge_and_a_store_fault_is_not_absence() {
+    let Some(ip) = lan_ip() else {
+        eprintln!("skipped: no non-loopback interface");
+        return;
+    };
+    let root = tempfile::tempdir().unwrap();
+    let mut store = Service::open(root.path()).unwrap();
+    let atlas = store.create(&key(3), [1; 16], "Atlas", "Mina").unwrap();
+    let other = store.create(&key(5), [2; 16], "Other", "Sam").unwrap();
+    let (e, stop, task) = serve_lan(store, ip).await;
+    let (owner_dir, guest_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    #[cfg(unix)]
+    for d in [owner_dir.path(), guest_dir.path()] {
+        protect(d, 0o700);
+    }
+    provision(owner_dir.path(), &e, 7, &[(atlas.group, 3)]);
+    provision(guest_dir.path(), &e, 8, &[(other.group, 5)]);
+    let mut owner = Pipe::start(owner_dir.path());
+    owner.hello();
+    let handle = owner.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
+    let issue = json!({"groupId":handle,"opId":"invite-1","action":"invite.issue",
+        "purpose":"member","expires":now_ms() + 3_600_000});
+    let locator = owner.call("groups.invite", &issue)["result"]["locator"].clone();
+    owner.finish();
+
+    let mut guest = Pipe::start(guest_dir.path());
+    guest.hello();
+    guest.finish();
+    let db_path = guest_dir.path().join("client.sqlite");
+    let db = rusqlite::Connection::open(&db_path).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER lose_reply BEFORE UPDATE OF pending ON joins
+        BEGIN SELECT RAISE(ABORT,'interrupted'); END;",
+    )
+    .unwrap();
+    drop(db);
+    let join = json!({"operationId":"join-1","locator":locator,"displayName":"Jo"});
+    let space = root
+        .path()
+        .join("spaces")
+        .join(hex::encode(atlas.group))
+        .join("space.sqlite");
+    let hold = |space: &Path| {
+        let lock = rusqlite::Connection::open(space).unwrap();
+        lock.execute_batch("PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE; CREATE TABLE held(x);")
+            .unwrap();
+        lock
+    };
+    // Delay the server's challenge: another login waits on a locked store
+    // while it holds the server, until the lock is released a second later.
+    let mut guest = Pipe::start(guest_dir.path());
+    guest.hello();
+    let lock = hold(&space);
+    let owner_key = key(3);
+    let blocker = {
+        let e = e.clone();
+        tokio::spawn(async move { e.open(&owner_key, atlas.group).await.is_ok() })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let before = now_ms() as i64;
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(1000));
+        lock.execute_batch("ROLLBACK").unwrap();
+        drop(lock);
+    });
+    assert_eq!(
+        guest.call("groups.join", &join)["error"],
+        "storage_unavailable"
+    );
+    guest.finish();
+    release.join().unwrap();
+    blocker.await.unwrap();
+    // The window starts when the challenge arrived, not when the join was journaled.
+    assert!(started(guest_dir.path()) >= before + 600);
+
+    // Pretend that window has passed. A lookup the store cannot answer is
+    // never read as "no request", so the outcome stays uncertain.
+    let db = rusqlite::Connection::open(&db_path).unwrap();
+    db.execute_batch("DROP TRIGGER lose_reply; UPDATE joins SET started=0")
+        .unwrap();
+    drop(db);
+    let lock = hold(&space);
+    let op = json!({"operationId":"join-1"});
+    let mut guest = Pipe::start(guest_dir.path());
+    guest.hello();
+    assert_eq!(guest.call("groups.join.status", &op)["error"], "uncertain");
+    assert_eq!(guest.call("groups.join.cancel", &op)["error"], "uncertain");
+    guest.finish();
+    lock.execute_batch("ROLLBACK").unwrap();
+    drop(lock);
+    let mut guest = Pipe::start(guest_dir.path());
+    guest.hello();
+    assert_eq!(
+        guest.call("groups.join.status", &op)["result"]["state"],
+        "pending"
+    );
+    guest.finish();
+    // A lookup sent just before the deadline but answered after it: its
+    // "none" is stale, so cancel stays uncertain instead of finalizing.
+    let db = rusqlite::Connection::open(&db_path).unwrap();
+    let deadline_soon = now_ms() as i64 - 61_000 + 600;
+    db.execute(
+        "INSERT INTO joins(op_id,request,grp,invite,display,secret,state,destination,started)
+         SELECT 'ghost','{}',grp,?,display,?,'new',destination,? FROM joins WHERE op_id='join-1'",
+        rusqlite::params![[9u8; 16].as_slice(), [7u8; 32].as_slice(), deadline_soon],
+    )
+    .unwrap();
+    drop(db);
+    let mut guest = Pipe::start(guest_dir.path());
+    guest.hello();
+    let lock = hold(&space);
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+        lock.execute_batch("ROLLBACK").unwrap();
+        drop(lock);
+    });
+    let ghost = json!({"operationId":"ghost"});
+    assert_eq!(
+        guest.call("groups.join.cancel", &ghost)["error"],
+        "uncertain"
+    );
+    release.join().unwrap();
+    // Asked after the deadline, the same answer is final.
+    assert_eq!(
+        guest.call("groups.join.cancel", &ghost)["result"],
+        json!({"operationId":"ghost","state":"cancelled"})
+    );
+    guest.finish();
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_old_profile_gains_the_challenge_column() {
+    let root = tempfile::tempdir().unwrap();
+    let mut store = Service::open(root.path()).unwrap();
+    let g = store.create(&key(3), [1; 16], "Atlas", "Mina").unwrap();
+    let (e, stop, task) = serve(store).await;
+    let profile = tempfile::tempdir().unwrap();
+    let dir = profile.path();
+    #[cfg(unix)]
+    protect(dir, 0o700);
+    provision(dir, &e, 9, &[(g.group, 3)]);
+    // The joins table as it was before `started` existed.
+    let db = rusqlite::Connection::open(dir.join("client.sqlite")).unwrap();
+    db.execute_batch(
+        "CREATE TABLE joins (
+            op_id TEXT PRIMARY KEY, request TEXT NOT NULL,
+            grp BLOB NOT NULL CHECK(length(grp)=16),
+            invite BLOB NOT NULL CHECK(length(invite)=16),
+            display TEXT NOT NULL,
+            secret BLOB NOT NULL CHECK(length(secret)=32),
+            pending BLOB CHECK(length(pending)=16),
+            expires INTEGER,
+            state TEXT NOT NULL,
+            destination TEXT NOT NULL
+        ) STRICT;
+        INSERT INTO joins VALUES('old','{}',zeroblob(16),zeroblob(16),'Jo',zeroblob(32),
+            NULL,NULL,'cancelled','x');",
+    )
+    .unwrap();
+    drop(db);
+    let mut p = Pipe::start(dir);
+    p.hello();
+    assert_eq!(
+        p.call("groups.join.status", &json!({"operationId":"missing"}))["error"],
+        "unknown_operation"
+    );
+    p.finish();
+    assert_eq!(started(dir), 0);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
 }

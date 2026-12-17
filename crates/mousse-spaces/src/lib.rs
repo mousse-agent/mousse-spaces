@@ -59,6 +59,7 @@ pub struct Server {
     subscribed: Arc<std::sync::atomic::AtomicUsize>,
     /// A managed server's deny list; a denied session closes at once.
     denials: Option<Denials>,
+    finds: Finds,
 }
 
 /// One held subscription slot, released on drop.
@@ -356,6 +357,7 @@ impl Server {
             live: LiveLimits::default(),
             fences: Fences::default(),
             subscribed: Default::default(),
+            finds: Finds::default(),
         })
     }
     /// The owner-only local admin interface of a managed server.
@@ -403,6 +405,8 @@ impl Server {
                                 fences: self.fences.clone(),
                                 subscribed: self.subscribed.clone(),
                                 denials: self.denials.clone(),
+                                finds: self.finds.clone(),
+                                peer: peer.ip(),
                             },
                         ));
                     }
@@ -417,12 +421,35 @@ impl Server {
 }
 
 /// Live-delivery state shared by every connection of a server.
+/// At most FIND_LIMIT request lookups per source address per minute. Each
+/// lookup also consumes the connection's only challenge.
+const FIND_LIMIT: u32 = 20;
+#[derive(Clone, Default)]
+struct Finds(
+    Arc<std::sync::Mutex<std::collections::HashMap<std::net::IpAddr, (std::time::Instant, u32)>>>,
+);
+impl Finds {
+    fn allow(&self, peer: std::net::IpAddr) -> bool {
+        let mut map = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let now = std::time::Instant::now();
+        map.retain(|_, (start, _)| now.duration_since(*start) < Duration::from_secs(60));
+        if map.len() >= 4096 && !map.contains_key(&peer) {
+            return false;
+        }
+        let entry = map.entry(peer).or_insert((now, 0));
+        entry.1 += 1;
+        entry.1 <= FIND_LIMIT
+    }
+}
+
 struct Shared {
     changes: Arc<watch::Sender<u64>>,
     limits: LiveLimits,
     fences: Fences,
     subscribed: Arc<std::sync::atomic::AtomicUsize>,
     denials: Option<Denials>,
+    finds: Finds,
+    peer: std::net::IpAddr,
 }
 
 async fn connection(
@@ -438,6 +465,8 @@ async fn connection(
         fences,
         subscribed,
         denials,
+        finds,
+        peer,
     } = shared;
     let config = WebSocketConfig::default()
         .read_buffer_size(8192)
@@ -518,6 +547,7 @@ async fn connection(
                     | "pending.status"
                     | "pending.cancel"
                     | "subscribe"
+                    | "pending.find"
             )
         }) else {
             let _ = timeout(
@@ -530,6 +560,18 @@ async fn connection(
             .await;
             return;
         };
+        if frame.kind == "pending.find" && !finds.allow(peer) {
+            use spaces_core::wire::{pack, text, Value::Uint};
+            let busy = Frame {
+                id: frame.id,
+                group: frame.group,
+                kind: "error".into(),
+                body: pack(vec![(1, text("busy")), (2, Uint(1))]),
+            };
+            let raw = Message::Binary(busy.encode().into());
+            let _ = timeout(DEADLINE, socket.send(raw)).await;
+            return;
+        }
         if frame.kind == "subscribe" {
             let Some(slot) = Slot::take(&subscribed) else {
                 use spaces_core::wire::{pack, text, Value::Uint};

@@ -123,13 +123,109 @@ pub(super) fn record_approval(db: &Connection, pending: Id, applicant: PublicKey
             applicant BLOB NOT NULL UNIQUE REFERENCES devices(pub)
          ) STRICT;
          DELETE FROM approved_joins WHERE applicant NOT IN
-            (SELECT pub FROM devices WHERE NOT revoked);",
+            (SELECT pub FROM devices WHERE NOT revoked);
+         CREATE TABLE IF NOT EXISTS approved_invites (
+            pending BLOB PRIMARY KEY CHECK(length(pending)=16),
+            invite BLOB NOT NULL CHECK(length(invite)=16)
+         ) STRICT;
+         DELETE FROM approved_invites WHERE pending NOT IN (SELECT pending FROM approved_joins);",
     )?;
     db.execute(
         "INSERT INTO approved_joins VALUES(?,?)",
         params![pending, applicant.as_bytes().as_slice()],
     )?;
+    // Remember which invitation was used, so a lookup is scoped to it.
+    db.execute(
+        "INSERT INTO approved_invites SELECT id,invite FROM pending WHERE id=?",
+        [pending],
+    )?;
     Ok(())
+}
+
+fn approved_by(db: &Connection, applicant: &[u8], invite: &Id) -> Result<Option<Id>> {
+    let tracked: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='approved_invites')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !tracked {
+        return Ok(None);
+    }
+    Ok(db
+        .query_row(
+            "SELECT a.pending FROM approved_joins a
+             JOIN approved_invites v ON v.pending=a.pending
+             JOIN devices d ON d.pub=a.applicant
+             JOIN members m ON m.id=d.member_id
+             WHERE a.applicant=? AND v.invite=? AND NOT d.revoked AND m.active",
+            params![applicant, invite],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
+/// This key's own request for one invitation, if any.
+/// What the server knows about one key's request for one invitation.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Lookup {
+    /// The request ID, its state and, while pending, its expiry.
+    Request(Id, PendingState, Option<u64>),
+    /// No request for this key and invitation, and none was approved.
+    None,
+    /// The key is a member, but its approval predates invitation tracking.
+    /// Not final: the join may have used this invitation.
+    Unknown,
+}
+
+fn lookup(db: &Connection, invite: &Id, key: &[u8]) -> Result<Lookup> {
+    let open: Option<(Id, bool, Option<i64>)> = db
+        .query_row(
+            "SELECT p.id,p.denied,i.expires FROM pending p
+             LEFT JOIN live_invites i ON i.id=p.invite
+             WHERE p.invite=? AND p.applicant=?",
+            params![invite, key],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    Ok(match open {
+        Some((id, false, Some(expires))) => {
+            Lookup::Request(id, PendingState::Pending, Some(expires as u64))
+        }
+        Some((id, _, _)) => Lookup::Request(id, PendingState::Closed, None),
+        // An approved request leaves the queue. A key joins only once.
+        None => match approved_by(db, key, invite)? {
+            Some(id) => Lookup::Request(id, PendingState::Approved, None),
+            None if untracked_member(db, key)? => Lookup::Unknown,
+            None => Lookup::None,
+        },
+    })
+}
+
+/// An active device approved before `approved_invites` recorded invitations.
+fn untracked_member(db: &Connection, key: &[u8]) -> Result<bool> {
+    let tracked: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='approved_invites')",
+        [],
+        |r| r.get(0),
+    )?;
+    let member: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM devices d JOIN members m ON m.id=d.member_id
+         WHERE d.pub=? AND NOT d.revoked AND m.active)",
+        [key],
+        |r| r.get(0),
+    )?;
+    if !member {
+        return Ok(false);
+    }
+    if !tracked {
+        return Ok(true);
+    }
+    Ok(!db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM approved_invites v JOIN approved_joins a ON a.pending=v.pending
+         WHERE a.applicant=?)",
+        [key],
+        |r| r.get(0),
+    )?)
 }
 
 fn approved(db: &Connection, pending: Id, applicant: &[u8]) -> Result<bool> {
@@ -246,6 +342,33 @@ impl Service {
         // Expiry must survive even a rejected status request and clock rollback.
         tx.commit()?;
         outcome.ok_or(Denied.into())
+    }
+
+    /// The proving applicant key's own request for one invitation: its ID and
+    /// state, with its expiry while it is pending. `None` means the server
+    /// holds no request for this key and invitation.
+    pub fn find_pending(&self, proof: &Proof, now: u64) -> Result<Lookup> {
+        let Login::PendingFind(invite) = proof.login() else {
+            return Err(Denied.into());
+        };
+        // A Group that does not exist, or does not take joins, answers as one
+        // where this key has no request: a lookup never reveals existence.
+        let mut db = match self.remote_database(proof.group().ok_or(Denied)?) {
+            Err(Error::Policy(Denied)) => return Ok(Lookup::None),
+            other => other?,
+        };
+        let key = proof.actor();
+        let key = key.as_bytes().as_slice();
+        // Read first: a key with no request never takes the write lock.
+        let first = lookup(&db, invite, key)?;
+        if first != Lookup::None && !matches!(first, Lookup::Unknown) {
+            let tx = db.transaction_with_behavior(Immediate)?;
+            prune(&tx, now)?;
+            let found = lookup(&tx, invite, key)?;
+            tx.commit()?;
+            return Ok(found);
+        }
+        Ok(first)
     }
 
     pub fn request_join(&self, proof: &Proof, now: u64) -> Result<Pending> {

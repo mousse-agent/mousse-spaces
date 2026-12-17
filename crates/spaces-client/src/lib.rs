@@ -130,6 +130,15 @@ pub enum Trust {
     },
 }
 
+/// The server's answer to [`Endpoint::find_pending`].
+pub enum Found {
+    Request(Pending, PendingState),
+    /// No request for this key and invitation.
+    None,
+    /// Not final: the key is a member whose approval predates invitation tracking.
+    Unknown,
+}
+
 #[derive(Clone)]
 pub struct Endpoint {
     pub address: Address,
@@ -206,11 +215,31 @@ impl Endpoint {
         invite: Id,
         display: &str,
     ) -> Result<Pending> {
+        self.join_noting(device, group, invite, display, || Ok(()))
+            .await
+    }
+
+    /// Like `join`, but calls `noted` once the server's challenge has arrived
+    /// and before the signed application is sent. An error stops the send.
+    /// The application can only land within that challenge's lifetime.
+    pub async fn join_noting(
+        &self,
+        device: &SoftwareKey,
+        group: Id,
+        invite: Id,
+        display: &str,
+        noted: impl FnOnce() -> Result<()>,
+    ) -> Result<Pending> {
         let login = Login::Join {
             invite,
             display: display.into(),
         };
-        let (_, mut f) = Transport::authenticate(self, device, Some(group), login).await?;
+        let (_, mut f) =
+            Transport::authenticate_with(self, Some(group), login, |login, challenge, request| {
+                noted()?;
+                Ok(login.body(challenge, Some(group), request, device))
+            })
+            .await?;
         Ok(Pending {
             id: f.fixed(1)?,
             applicant: device.public_key(),
@@ -237,6 +266,43 @@ impl Endpoint {
     ) -> Result<PendingState> {
         self.applicant_request(device, group, id, Login::PendingCancel(id))
             .await
+    }
+
+    /// Find this key's own request for an invitation after a lost join reply.
+    /// [`Found::None`] is the server's explicit answer that it holds none.
+    /// Read-only. `None` is the server's explicit answer that it holds no
+    /// request for this key and invitation; any error leaves that unknown.
+    pub async fn find_pending(&self, device: &SoftwareKey, group: Id, invite: Id) -> Result<Found> {
+        let (_, mut f) =
+            Transport::authenticate(self, device, Some(group), Login::PendingFind(invite)).await?;
+        let state = match f.text(2)?.as_str() {
+            "none" => {
+                f.finish()?;
+                return Ok(Found::None);
+            }
+            "unknown" => {
+                f.finish()?;
+                return Ok(Found::Unknown);
+            }
+            "pending" => PendingState::Pending,
+            "closed" => PendingState::Closed,
+            "approved" => PendingState::Approved,
+            _ => return Err(Error::Invalid),
+        };
+        let id = f.fixed(1)?;
+        // Only a pending request carries its expiry.
+        let expires = match state {
+            PendingState::Pending => count(&mut f, 3)?,
+            _ => 0,
+        };
+        f.finish()?;
+        let pending = Pending {
+            id,
+            applicant: device.public_key(),
+            display: String::new(),
+            expires,
+        };
+        Ok(Found::Request(pending, state))
     }
 
     async fn applicant_request(

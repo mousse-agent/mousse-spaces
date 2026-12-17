@@ -155,8 +155,8 @@ Terminate the process to cancel an in-flight call and treat writes as uncertain.
 | `groups.commands.status` | `groupId, opId` | Reads the receipt without running the command: `{opId, state: "committed", result}`. A denied read (access may have changed since) returns `access_denied`, never absence. An unknown opId returns `unknown_operation`. |
 | `groups.join.preview` | `locator` | Parses a Join locator offline and returns `kind, host, fingerprint, expires`. A locator for any other server returns `trust_failed`. |
 | `groups.join` | `operationId, locator, displayName` | Applies with a new key. Returns `{operationId, state: "pending", comparison, expires}`. |
-| `groups.join.status` | `operationId` | Returns the pending result, `{state: "joined", groupId, memberId, channelId}`, `{state: "failed", errorCode: "closed"}`, or `{state: "cancelled"}`. When a lost reply leaves the outcome unknown it returns `uncertain`. |
-| `groups.join.cancel` | `operationId` | Withdraws the request and returns `{state: "cancelled"}`. An approval that committed first returns the joined result. |
+| `groups.join.status` | `operationId` | Returns the pending result, `{state: "joined", groupId, memberId, channelId}`, `{state: "failed", errorCode: "closed"}`, or `{state: "cancelled"}`. If a lost reply left no request ID, the child looks the request up on the server with the applicant key, saves its ID and answers as usual; `{state: "retry"}` means the server holds no request, asked only after the original could no longer land. `uncertain` means the server could not give that explicit answer (unreachable, busy or a storage fault), or less than a minute has passed since the last server challenge a join was signed for. |
+| `groups.join.cancel` | `operationId` | Withdraws the request and returns `{state: "cancelled"}`. It also works after a lost reply: the request is found first. An approval that committed first returns the joined result. |
 
 Use the opaque `groupId` from the list. It binds the profile, server signing
 key, Group and enrolled device. Other wire IDs use 32 lowercase hex digits.

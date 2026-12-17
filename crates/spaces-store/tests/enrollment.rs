@@ -5,7 +5,7 @@ use spaces_core::{
     Error::{Denied, Limit},
     Id,
 };
-use spaces_store::{Error::Policy, Service, SoftwareKey};
+use spaces_store::{Error::Policy, Lookup, Service, SoftwareKey};
 use std::path::Path;
 
 #[path = "enrollment/limits.rs"]
@@ -782,4 +782,103 @@ fn version_one_rejects_open_and_join_before_querying_enrollment_tables() {
             .revision,
         1
     );
+}
+
+#[test]
+fn an_applicant_finds_only_its_own_request_for_one_invitation() {
+    let root = tempfile::tempdir().unwrap();
+    let mut service = Service::open(root.path()).unwrap();
+    let group = service
+        .create(&key(1), [1; 16], "Atlas", "Owner")
+        .unwrap()
+        .group;
+    let owner = service.session(group, &key(1)).unwrap();
+    let a = owner.apply([2; 16], 1, issue(30)).unwrap();
+    let b = owner.apply([3; 16], 2, issue(30)).unwrap();
+    let applicant = key(2);
+    let find = |k: &SoftwareKey, invite| proof(group, k, Login::PendingFind(invite));
+    assert_eq!(
+        service.find_pending(&find(&applicant, a.id), 2).unwrap(),
+        Lookup::None
+    );
+    let pending = service
+        .request_join(&join(group, &applicant, a.id), 2)
+        .unwrap();
+    assert_eq!(
+        service.find_pending(&find(&applicant, a.id), 3).unwrap(),
+        Lookup::Request(pending.id, PendingState::Pending, Some(pending.expires))
+    );
+    // Another key or another invitation sees nothing.
+    for wrong in [find(&key(3), a.id), find(&applicant, b.id)] {
+        assert_eq!(service.find_pending(&wrong, 3).unwrap(), Lookup::None);
+    }
+    // Other logins cannot use it.
+    assert!(service
+        .find_pending(&join(group, &applicant, a.id), 3)
+        .is_err());
+    let member = owner.apply([4; 16], 3, approve(&pending, 4)).unwrap().id;
+    assert!(member != [0; 16]);
+    assert_eq!(
+        service.find_pending(&find(&applicant, a.id), 5).unwrap(),
+        Lookup::Request(pending.id, PendingState::Approved, None)
+    );
+    // The approval is scoped to the invitation it used.
+    assert_eq!(
+        service.find_pending(&find(&applicant, b.id), 5).unwrap(),
+        Lookup::None
+    );
+
+    // A withdrawn request is found as closed.
+    let other = key(5);
+    let second = service.request_join(&join(group, &other, b.id), 6).unwrap();
+    service
+        .pending_request(&proof(group, &other, Login::PendingCancel(second.id)), 7)
+        .unwrap();
+    assert_eq!(
+        service.find_pending(&find(&other, b.id), 8).unwrap(),
+        Lookup::Request(second.id, PendingState::Closed, None)
+    );
+}
+
+#[test]
+fn a_lookup_never_reveals_whether_a_group_exists() {
+    let root = tempfile::tempdir().unwrap();
+    let mut service = Service::open(root.path()).unwrap();
+    let group = service
+        .create(&key(1), [1; 16], "Atlas", "Owner")
+        .unwrap()
+        .group;
+    let stranger = key(7);
+    for g in [group, [0x5a; 16]] {
+        let find = proof(g, &stranger, Login::PendingFind([3; 16]));
+        assert_eq!(service.find_pending(&find, 2).unwrap(), Lookup::None);
+    }
+}
+
+#[test]
+fn an_approval_from_before_invitation_tracking_is_not_final() {
+    let root = tempfile::tempdir().unwrap();
+    let mut service = Service::open(root.path()).unwrap();
+    let group = service
+        .create(&key(1), [1; 16], "Atlas", "Owner")
+        .unwrap()
+        .group;
+    let owner = service.session(group, &key(1)).unwrap();
+    let a = owner.apply([2; 16], 1, issue(30)).unwrap();
+    let applicant = key(2);
+    let pending = service
+        .request_join(&join(group, &applicant, a.id), 2)
+        .unwrap();
+    owner.apply([4; 16], 2, approve(&pending, 3)).unwrap();
+    drop(service);
+    // A store that approved this key before it recorded invitations.
+    offline(root.path(), group)
+        .execute_batch("DROP TABLE approved_invites")
+        .unwrap();
+    let service = Service::open(root.path()).unwrap();
+    let find = proof(group, &applicant, Login::PendingFind(a.id));
+    assert_eq!(service.find_pending(&find, 4).unwrap(), Lookup::Unknown);
+    // A key that never joined still gets an explicit none.
+    let stranger = proof(group, &key(7), Login::PendingFind(a.id));
+    assert_eq!(service.find_pending(&stranger, 4).unwrap(), Lookup::None);
 }
