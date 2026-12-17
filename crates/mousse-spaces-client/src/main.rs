@@ -202,11 +202,24 @@ fn run() -> io::Result<()> {
             }
         }
     });
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
-    runtime.block_on(serve(&mut incoming, &dog, startup))
+    // Serve on a thread with a fixed stack. Windows gives the main thread
+    // only 1 MiB (Linux 8 MiB), and deep operations such as a journaled
+    // command replay overflowed it there.
+    std::thread::Builder::new()
+        .name("serve".into())
+        .stack_size(STACK)
+        .spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?;
+            runtime.block_on(serve(&mut incoming, &dog, startup))
+        })?
+        .join()
+        .map_err(|_| io::Error::other("serve thread panicked"))?
 }
+
+/// The serving thread's stack: the Linux main-thread default on every platform.
+const STACK: usize = 8 << 20;
 
 /// Write one frame under its own watchdog generation.
 fn guarded(dog: &Watchdog, out: &mut impl Write, value: &Value) -> io::Result<()> {
