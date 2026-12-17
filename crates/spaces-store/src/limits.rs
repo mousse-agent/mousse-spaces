@@ -196,7 +196,9 @@ pub(super) fn command_limits(
         | RevokeDevice(_)
         | RevokeBound { .. }
         | Withdraw(_)
-        | Decide { approve: false, .. } => true,
+        | Decide { approve: false, .. }
+        | TransferOwner { .. }
+        | DeleteGroup => true,
         SetAdmin {
             member,
             admin: false,

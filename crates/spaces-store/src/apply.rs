@@ -96,6 +96,9 @@ impl Session<'_> {
                         })?
                 }
                 Update(channel, _) => actor.channel(db, *channel)?.can_manage,
+                // The former owner may still read the receipt of its own transfer.
+                TransferOwner { .. } => owner || receipt_only,
+                DeleteGroup => owner,
             };
             if !authorized {
                 return Err(Denied.into());
@@ -169,7 +172,7 @@ impl Session<'_> {
                 Admit { .. } | RegisterBot { .. } | RegisterBotFor { .. } | ApproveBot(_) | RemoveMember(_) | RevokeDevice(_)
                     | ApproveDevice { .. }
                     | RevokeBound { .. } | SetAdmin { admin: false, .. } | Withdraw(_)
-                    | Decide { approve: true, .. }
+                    | Decide { approve: true, .. } | DeleteGroup
             );
             let result = match command {
                 Admit {
@@ -381,6 +384,43 @@ impl Session<'_> {
                     crate::exchange::set_permissions(db, members_can_add_channels, members_can_invite)?;
                     self.group
                 }
+                TransferOwner { successor, acceptance, now } => {
+                    accept_owner(db, self.group, op, expected, successor, &acceptance, now)?;
+                    db.execute("UPDATE members SET role='admin' WHERE id=? AND role='owner'", [id])?;
+                    changed(db.execute(
+                        "UPDATE members SET role='owner' WHERE id=? AND active",
+                        [successor],
+                    )?)?;
+                    successor
+                }
+                DeleteGroup => {
+                    // Keep the structural owner row; with every device revoked
+                    // no session can authenticate or continue.
+                    db.execute_batch(
+                        "DELETE FROM messages;
+                         DELETE FROM channel_members;
+                         DELETE FROM channel_bots;
+                         UPDATE invites SET closed=1;
+                         UPDATE bots SET enabled=0;
+                         UPDATE devices SET revoked=1;
+                         UPDATE members SET active=0 WHERE role!='owner';",
+                    )?;
+                    pending_table(db)?;
+                    db.execute("DELETE FROM pending_bots", [])?;
+                    // Bot reply receipts count toward usage; the replies are gone.
+                    crate::bots::forget_receipts(db)?;
+                    // A hosted roster lists no one, not even the structural
+                    // owner row; its delete trigger bumps the roster sequence.
+                    let tracked: bool = db.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='person_refs')",
+                        [],
+                        |r| r.get(0),
+                    )?;
+                    if tracked {
+                        db.execute("DELETE FROM person_refs", [])?;
+                    }
+                    self.group
+                }
                 Create(spec) => save_channel(db, id, None, spec)?,
                 Update(channel, spec) => save_channel(db, id, Some(channel), spec)?,
             };
@@ -436,6 +476,42 @@ fn own_device(db: &Connection, member: Id, device: Id) -> Result<bool> {
         params![device, member],
         |r| r.get(0),
     )?)
+}
+
+/// Require a fresh acceptance signed by one of the successor's active devices.
+fn accept_owner(
+    db: &Connection,
+    group: Id,
+    op: Id,
+    expected: u64,
+    successor: Id,
+    raw: &[u8],
+    now: u64,
+) -> Result<()> {
+    let mut q = db.prepare(
+        "SELECT d.pub FROM devices d JOIN members m ON m.id=d.member_id
+         WHERE m.id=? AND m.active AND NOT d.revoked",
+    )?;
+    let keys = q
+        .query_map([successor], |r| r.get::<_, Vec<u8>>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let accepted = keys.iter().any(|k| {
+        PublicKey::from_sec1(k)
+            .ok()
+            .and_then(|k| spaces_core::wire::Acceptance::verify(raw, k).ok())
+            .is_some_and(|a| {
+                a.group == group
+                    && a.op == op
+                    && a.successor == successor
+                    && a.revision == expected
+                    && now < a.expires
+                    && a.expires <= now.saturating_add(300_000)
+            })
+    });
+    if !accepted {
+        return Err(Denied.into());
+    }
+    Ok(())
 }
 
 fn changed(count: usize) -> Result<()> {
