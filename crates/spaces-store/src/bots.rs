@@ -1,0 +1,404 @@
+//! Bot sessions and mentions. A bot reads and posts only in channels it was
+//! given, and only a person's message records a mention that invokes a bot.
+use crate::{
+    exchange::Page, view::revision, Connection, Error, Id, Principal, Result, Service, Session,
+};
+use rusqlite::{params, OptionalExtension, TransactionBehavior::Deferred};
+use spaces_core::{
+    wire::{directory, Hash, Login, Message, Meta, Proof},
+    Error::*,
+    PublicKey,
+};
+
+/// One mention of this bot by a person, in a channel the bot can still read.
+pub struct Mention {
+    /// Pass the last cursor back to read later mentions.
+    pub cursor: u64,
+    pub channel: Id,
+    pub seq: u64,
+    pub committed: u64,
+    pub signed: Vec<u8>,
+    pub meta: Vec<u8>,
+}
+
+/// A reply this bot committed, and whether retention has since removed it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Sent {
+    pub ack: crate::Ack,
+    pub purged: bool,
+}
+
+/// What a bot learns when it opens a session.
+pub struct BotIdentity {
+    pub bot: Id,
+    pub owner: Id,
+    pub revision: u64,
+}
+
+/// Only the reads and writes exposed to an authenticated bot socket.
+/// Every call re-derives the bot from its key, so removal ends access at once.
+pub struct BotSession<'a>(Session<'a>);
+
+impl Service {
+    pub fn bot(&self, proof: &Proof) -> Result<BotSession<'_>> {
+        if !matches!(proof.login(), Login::Bot) {
+            return Err(Denied.into());
+        }
+        let group = proof.group().ok_or(Denied)?;
+        let db = self.remote_database(group)?;
+        let session = Session {
+            source: crate::Source::Local(self),
+            group,
+            key: proof.actor(),
+        };
+        checked_bot(session, &db)
+    }
+}
+
+/// A bot session, only for a key registered as an active bot.
+pub(crate) fn checked_bot<'a>(session: Session<'a>, db: &Connection) -> Result<BotSession<'a>> {
+    if !matches!(session.principal(db)?, Principal::Bot(_)) {
+        return Err(Denied.into());
+    }
+    Ok(BotSession(session))
+}
+
+impl BotSession<'_> {
+    pub fn identity(&self) -> Result<BotIdentity> {
+        self.0.transaction(Deferred, |db, actor| {
+            let Principal::Bot(bot) = actor else {
+                return Err(Denied.into());
+            };
+            let (owner, _) = binding(db, bot)?;
+            Ok(BotIdentity {
+                bot,
+                owner,
+                revision: revision(db)?,
+            })
+        })
+    }
+
+    pub fn channel_list(
+        &self,
+        after: Option<Id>,
+        limit: u64,
+    ) -> Result<directory::Page<directory::ChannelSummary>> {
+        self.0.channel_list(after, limit)
+    }
+
+    pub fn history(&self, channel: Id, before: Option<u64>, limit: u64) -> Result<Page> {
+        self.0.history(channel, before, limit)
+    }
+
+    /// A bot's reply must carry an annotation naming the bot.
+    pub fn send(&self, signed: &[u8], meta: &[u8], now: u64) -> Result<crate::Ack> {
+        self.0.send_with(signed, Some(meta), now)
+    }
+
+    /// Look up a reply this bot already sent, by ID. Never sends. A reply
+    /// removed by retention is still reported, marked `purged`.
+    pub fn sent(&self, id: Id) -> Result<Option<Sent>> {
+        if let Some(ack) = self.0.sent(id)? {
+            return Ok(Some(Sent { ack, purged: false }));
+        }
+        self.0.transaction(Deferred, |db, actor| {
+            let Principal::Bot(bot) = actor else {
+                return Err(Denied.into());
+            };
+            Ok(receipt(db, bot, id)?.map(|(_, ack)| Sent { ack, purged: true }))
+        })
+    }
+
+    /// The newest mention cursor in this Group. A runner that starts fresh
+    /// reads it first and invokes only on mentions after it; earlier ones are
+    /// catch-up context.
+    pub fn mention_head(&self) -> Result<u64> {
+        self.0.transaction(Deferred, |db, actor| {
+            if !matches!(actor, Principal::Bot(_)) {
+                return Err(Denied.into());
+            }
+            if !has_table(db, "sqlite_sequence")? {
+                return Ok(0);
+            }
+            let head: i64 = db.query_row(
+                "SELECT coalesce((SELECT seq FROM sqlite_sequence WHERE name='mentions'),0)",
+                [],
+                |r| r.get(0),
+            )?;
+            counter(head)
+        })
+    }
+
+    /// Mentions of this bot by people after `after`, oldest first, only in
+    /// channels the bot can read now.
+    pub fn mentions(&self, after: u64, limit: u64) -> Result<Vec<Mention>> {
+        if !(1..=12).contains(&limit) {
+            return Err(Limit.into());
+        }
+        let after = i64::try_from(after).map_err(|_| Limit)?;
+        self.0.transaction(Deferred, |db, actor| {
+            let Principal::Bot(bot) = actor else {
+                return Err(Denied.into());
+            };
+            if !has_table(db, "mentions")? {
+                return Ok(Vec::new());
+            }
+            let visible: Vec<Id> = actor.channels(db)?.into_iter().map(|c| c.id).collect();
+            let mut q = db.prepare(
+                "SELECT x.seq,m.channel,m.seq,m.committed,m.signed,a.signed FROM mentions x
+                 JOIN messages m ON m.id=x.message JOIN message_meta a ON a.message=m.id WHERE x.bot=? AND x.seq>? ORDER BY x.seq",
+            )?;
+            let mut rows = q.query(params![bot, after])?;
+            let mut out = Vec::new();
+            while let Some(r) = rows.next()? {
+                let channel: Id = r.get(1)?;
+                if !visible.contains(&channel) {
+                    continue;
+                }
+                out.push(Mention {
+                    cursor: counter(r.get(0)?)?,
+                    channel,
+                    seq: counter(r.get(2)?)?,
+                    committed: counter(r.get(3)?)?,
+                    signed: r.get(4)?,
+                    meta: r.get(5)?,
+                });
+                if out.len() as u64 == limit {
+                    break;
+                }
+            }
+            Ok(out)
+        })
+    }
+}
+
+fn counter(n: i64) -> Result<u64> {
+    u64::try_from(n).map_err(|_| Error::Invalid)
+}
+
+fn has_table(db: &Connection, name: &str) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?)",
+        [name],
+        |r| r.get(0),
+    )?)
+}
+
+/// The owner and runner device key of an active bot.
+pub(crate) fn binding(db: &Connection, bot: Id) -> Result<(Id, Vec<u8>)> {
+    Ok(db
+        .query_row(
+            "SELECT b.owner,d.pub FROM active_bots b JOIN devices d ON d.id=b.runner WHERE b.id=?",
+            [bot],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?
+        .ok_or(Denied)?)
+}
+
+/// The device key a message is stored under. A bot's reply is stored under
+/// its owner and runner device, and must name the bot in its annotation.
+pub(crate) fn stored_author(
+    db: &Connection,
+    actor: &Principal,
+    key: PublicKey,
+    member: Id,
+    bot: Option<Id>,
+) -> Result<Vec<u8>> {
+    match actor {
+        Principal::Person { id, .. } if *id == member && bot.is_none() => {
+            Ok(key.as_bytes().to_vec())
+        }
+        Principal::Bot(me) if bot == Some(*me) => {
+            let (owner, runner) = binding(db, *me)?;
+            if owner != member {
+                return Err(Denied.into());
+            }
+            Ok(runner)
+        }
+        _ => Err(Denied.into()),
+    }
+}
+
+/// Whether this principal wrote the stored message.
+pub(crate) fn wrote(
+    db: &Connection,
+    actor: &Principal,
+    key: PublicKey,
+    message: Id,
+    member: Id,
+    author: &[u8],
+) -> Result<bool> {
+    let marked: Option<Id> = if has_table(db, "message_meta")? {
+        db.query_row(
+            "SELECT bot FROM message_meta WHERE message=?",
+            [message],
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten()
+    } else {
+        None
+    };
+    Ok(match actor {
+        Principal::Person { id, .. } => {
+            *id == member && marked.is_none() && author == key.as_bytes().as_slice()
+        }
+        Principal::Bot(me) => marked == Some(*me),
+    })
+}
+
+/// Every mention must name an active bot with access to the channel.
+pub(crate) fn check_mentions(db: &Connection, channel: Id, mentions: &[Id]) -> Result<()> {
+    for bot in mentions {
+        let allowed: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM active_bots WHERE id=?1 AND (
+                (SELECT is_general FROM channels WHERE id=?2)
+                OR EXISTS(SELECT 1 FROM channel_bots WHERE channel_id=?2 AND bot_id=?1)))",
+            params![bot, channel],
+            |r| r.get(0),
+        )?;
+        if !allowed {
+            return Err(Denied.into());
+        }
+    }
+    Ok(())
+}
+
+/// The annotation stored with a message, if any.
+pub(crate) fn stored_meta(db: &Connection, m: &Message, digest: Hash) -> Result<Option<Meta>> {
+    if !has_table(db, "message_meta")? {
+        return Ok(None);
+    }
+    let raw: Option<Vec<u8>> = db
+        .query_row(
+            "SELECT signed FROM message_meta WHERE message=?",
+            [m.id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    raw.map(|raw| Meta::verify(&raw, m, digest).map_err(|_| Error::Invalid))
+        .transpose()
+}
+
+/// The history column that returns a message's annotation, if any are stored.
+pub(crate) fn meta_column(db: &Connection) -> Result<&'static str> {
+    Ok(if has_table(db, "message_meta")? {
+        "(SELECT signed FROM message_meta WHERE message=messages.id)"
+    } else {
+        "NULL"
+    })
+}
+
+/// Keep a message's annotation and record a person's mentions. A bot's own
+/// mentions stay in its signed annotation but never invoke another bot.
+pub(crate) fn record(
+    db: &Connection,
+    meta: &Meta,
+    raw: &[u8],
+    actor: &Principal,
+    digest: Hash,
+    seq: i64,
+    committed: i64,
+) -> Result<()> {
+    // Added lazily so existing Groups work unchanged until a bot takes part.
+    // The trigger keeps retention purges working with or without enforced keys.
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS message_meta (
+            message BLOB PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+            bot BLOB REFERENCES bots(id),
+            signed BLOB NOT NULL CHECK(length(signed) BETWEEN 1 AND 1024)
+         ) STRICT;
+         CREATE TABLE IF NOT EXISTS mentions (
+            seq INTEGER PRIMARY KEY AUTOINCREMENT,
+            message BLOB NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+            bot BLOB NOT NULL REFERENCES bots(id),
+            UNIQUE(bot,message)
+         ) STRICT;
+         CREATE TABLE IF NOT EXISTS bot_receipts (
+            message BLOB PRIMARY KEY CHECK(length(message)=16),
+            bot BLOB NOT NULL REFERENCES bots(id),
+            digest BLOB NOT NULL CHECK(length(digest)=32),
+            seq INTEGER NOT NULL CHECK(seq>0),
+            committed INTEGER NOT NULL CHECK(committed>=0)
+         ) STRICT;
+         CREATE TRIGGER IF NOT EXISTS forget_message_meta AFTER DELETE ON messages
+         BEGIN
+            DELETE FROM mentions WHERE message=OLD.id;
+            DELETE FROM message_meta WHERE message=OLD.id;
+         END;",
+    )?;
+    db.execute(
+        "INSERT INTO message_meta VALUES(?,?,?)",
+        params![meta.message, meta.bot, raw],
+    )?;
+    if let Principal::Bot(bot) = actor {
+        // Kept past retention so reply_status never reports a purged reply as unsent.
+        db.execute(
+            "INSERT INTO bot_receipts VALUES(?,?,?,?,?)",
+            params![meta.message, bot, digest, seq, committed],
+        )?;
+        return Ok(());
+    }
+    for target in &meta.mentions {
+        db.execute(
+            "INSERT INTO mentions(message,bot) VALUES(?,?)",
+            params![meta.message, target],
+        )?;
+    }
+    Ok(())
+}
+
+/// A bot's own receipt for a reply, even after the message was purged.
+pub(crate) fn receipt(db: &Connection, bot: Id, message: Id) -> Result<Option<(Hash, crate::Ack)>> {
+    if !has_table(db, "bot_receipts")? {
+        return Ok(None);
+    }
+    let row = db
+        .query_row(
+            "SELECT digest,seq,committed FROM bot_receipts WHERE message=? AND bot=?",
+            params![message, bot],
+            |r| {
+                Ok((
+                    r.get::<_, Hash>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            },
+        )
+        .optional()?;
+    row.map(|(hash, seq, committed)| {
+        Ok((
+            hash,
+            crate::Ack {
+                id: message,
+                seq: counter(seq)?,
+                committed: counter(committed)?,
+            },
+        ))
+    })
+    .transpose()
+}
+
+/// Logical bytes of the bot tables a send writes: each annotation stores its
+/// message and bot IDs plus its signed bytes, each mention row 40 bytes and
+/// each reply receipt 80 bytes. Counted in storage admission and usage.
+pub(crate) fn usage_bytes(db: &Connection) -> Result<i64> {
+    let mut total = 0;
+    if has_table(db, "message_meta")? {
+        total += db.query_row(
+            "SELECT coalesce(sum(32 + length(signed)),0) FROM message_meta",
+            [],
+            |r| r.get::<_, i64>(0),
+        )?;
+    }
+    for (table, size) in [("mentions", 40), ("bot_receipts", 80)] {
+        if has_table(db, table)? {
+            total += size
+                * db.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| {
+                    r.get::<_, i64>(0)
+                })?;
+        }
+    }
+    Ok(total)
+}

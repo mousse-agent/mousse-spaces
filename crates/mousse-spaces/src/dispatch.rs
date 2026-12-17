@@ -180,6 +180,8 @@ impl Managed {
         let pass = SpacePass::open(raw, &self.issuers.current())?;
         ensure(!self.denials.denied(&pass.endpoint_ref, now_ms))?;
         ensure(pass.space_id == group)?;
+        // A bot pass names the bot key that proved this login (spec key 19).
+        ensure(purpose != "bot" || pass.bot_key_hash == Some(proof.actor().fingerprint()))?;
         let receipt = self.store.assignment(group)?.ok_or(wire::Invalid)?;
         let assigned = self.assignments.current(group, receipt.epoch, now_ms)?;
         let now = now_ms;
@@ -456,6 +458,7 @@ impl Engine {
                 let body = match proof.login() {
                     // A standalone server never accepts a hosted pass.
                     Login::ManagedOpen { .. }
+                    | Login::ManagedBot { .. }
                     | Login::Initialize { .. }
                     | Login::ManagedJoin { .. }
                     | Login::ManagedPending { .. } => return Err(wire::Invalid.into()),
@@ -515,6 +518,10 @@ impl Engine {
                         ensure(creator.is_none_or(|c| proof.actor() != c))?;
                         opened(&store.remote(&proof)?, "standalone")?
                     }
+                    Login::Bot => {
+                        ensure(creator.is_none_or(|c| proof.actor() != c))?;
+                        crate::bot::opened(&store.bot(&proof)?)?
+                    }
                 };
                 *state = State::Active {
                     proof,
@@ -539,6 +546,11 @@ impl Engine {
                 ensure(!m.denials.denied_since(&live.endpoint_ref, live.denial_seq))?;
                 let raw = single(&r.body)?;
                 let (pass, fresh, end) = m.grant_until(proof, &raw, live.purpose, now)?;
+                // A bot must still be registered and active (with a live runner
+                // device) to renew, under the same checks as its requests.
+                if live.purpose == "bot" {
+                    m.store.bot(fresh)?.identity()?;
+                }
                 let end = live.renew(&pass, fresh, end, Instant::now())?;
                 Ok(("ok", pack(vec![(1, Uint(end))])))
             }
@@ -558,6 +570,7 @@ impl Engine {
                             history_days,
                             endpoint_ref,
                             denial_seq,
+                            purpose,
                             ..
                         }),
                     ) => {
@@ -568,7 +581,17 @@ impl Engine {
                         // Any change to the policy (version, limits or
                         // historyDays) ends the session; the pass must be renewed.
                         ensure(a.limits == grant.limits && a.history_days == history_days)?;
+                        if purpose == "bot" {
+                            let body = crate::bot::respond(m.store.bot(grant)?, kind, r, now)?;
+                            return Ok(("ok", body));
+                        }
                         m.store.authorized(grant)?
+                    }
+                    (Backend::Standalone { store, .. }, None)
+                        if matches!(proof.login(), Login::Bot) =>
+                    {
+                        let body = crate::bot::respond(store.bot(proof)?, kind, r, now)?;
+                        return Ok(("ok", body));
                     }
                     (Backend::Standalone { store, creator, .. }, None) => {
                         if !matches!(proof.login(), Login::Creator) {
@@ -734,7 +757,8 @@ impl Engine {
                         pack(result)
                     }
                     "send" => {
-                        let ack = session.send(&single(&r.body)?, now)?;
+                        let (signed, meta) = crate::bot::send_body(&r.body)?;
+                        let ack = session.send_with(&signed, meta.as_deref(), now)?;
                         pack(vec![
                             (1, bytes(&ack.id)),
                             (2, Uint(ack.seq)),
@@ -757,17 +781,7 @@ impl Engine {
                         if let Some(row) = page.rows.last().filter(|r| r.seq > 1) {
                             result.push((2, Uint(row.seq)))
                         }
-                        let rows = page
-                            .rows
-                            .into_iter()
-                            .map(|r| {
-                                Map(vec![
-                                    (1, Uint(r.seq)),
-                                    (2, Uint(r.committed)),
-                                    (3, Bytes(r.signed)),
-                                ])
-                            })
-                            .collect();
+                        let rows = page.rows.into_iter().map(crate::bot::history_row).collect();
                         result.push((1, Array(rows)));
                         pack(result)
                     }
@@ -825,6 +839,21 @@ fn managed_auth(m: &mut Managed, proof: &Proof, now: u64) -> Result<(Vec<u8>, Ad
                     endpoint_ref: verified.endpoint_ref,
                     denial_seq,
                     purpose: "open",
+                    expires: verified.expires,
+                })),
+            ))
+        }
+        Login::ManagedBot { pass } => {
+            let (verified, grant) = m.grant(proof, pass, "bot", now)?;
+            let body = crate::bot::opened(&m.store.bot(grant)?)?;
+            Ok((
+                body,
+                Admitted::Session(Box::new(Live {
+                    grant,
+                    history_days: verified.limits.history_days,
+                    endpoint_ref: verified.endpoint_ref,
+                    denial_seq,
+                    purpose: "bot",
                     expires: verified.expires,
                 })),
             ))

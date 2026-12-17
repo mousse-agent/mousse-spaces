@@ -1,0 +1,143 @@
+//! Requests on an authenticated `bot` socket. A bot lists and reads its
+//! channels, reads people's mentions of it and posts replies. Nothing else.
+use spaces_core::wire::{
+    self, bytes, count, directory::List, ensure, pack, text, Fields, Frame, Value::*,
+};
+use spaces_store::BotSession;
+
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+/// The `ok` body for a bot login: bot ID, owner member, revision and mode.
+pub(crate) fn opened(session: &BotSession<'_>) -> Result<Vec<u8>> {
+    let me = session.identity()?;
+    Ok(pack(vec![
+        (1, bytes(&me.bot)),
+        (2, bytes(&me.owner)),
+        (6, Uint(me.revision)),
+        (7, text("bot")),
+    ]))
+}
+
+/// Answer one request on a bot socket. Kept out of line so the dispatch
+/// frame stays small in debug builds.
+#[inline(never)]
+pub(crate) fn respond(session: BotSession<'_>, kind: &str, r: &Frame, now: u64) -> Result<Vec<u8>> {
+    Ok(match kind {
+        "channel.list" => {
+            let (list, after, limit) = List::parse(kind, &r.body)?;
+            ensure(list == List::Channels)?;
+            session.channel_list(after, limit)?.encode()
+        }
+        "history" => {
+            let mut f = Fields::decode(&r.body)?;
+            let channel = f.fixed(1)?;
+            let before = match f.optional(2) {
+                None => None,
+                Some(Uint(n)) if n <= wire::MAX => Some(n),
+                _ => return Err(wire::Invalid.into()),
+            };
+            let limit = count(&mut f, 3)?;
+            f.finish()?;
+            let page = session.history(channel, before, limit)?;
+            let mut result = vec![(3, Uint(page.head)), (4, Uint(1))];
+            if let Some(row) = page.rows.last().filter(|r| r.seq > 1) {
+                result.push((2, Uint(row.seq)))
+            }
+            let rows = page.rows.into_iter().map(history_row).collect();
+            result.push((1, Array(rows)));
+            pack(result)
+        }
+        "mentions" => {
+            let mut f = Fields::decode(&r.body)?;
+            let after = match f.optional(1) {
+                None => 0,
+                Some(Uint(n)) if n <= wire::MAX => n,
+                _ => return Err(wire::Invalid.into()),
+            };
+            let limit = count(&mut f, 2)?;
+            f.finish()?;
+            let rows = session.mentions(after, limit)?;
+            // The newest cursor lets a fresh runner skip catch-up mentions.
+            let mut result = vec![(3, Uint(session.mention_head()?))];
+            if let Some(last) = rows.last() {
+                result.push((2, Uint(last.cursor)));
+            }
+            let rows = rows
+                .into_iter()
+                .map(|m| {
+                    Map(vec![
+                        (1, Uint(m.cursor)),
+                        (2, bytes(&m.channel)),
+                        (3, Uint(m.seq)),
+                        (4, Uint(m.committed)),
+                        (5, Bytes(m.signed)),
+                        (6, Bytes(m.meta)),
+                    ])
+                })
+                .collect();
+            result.push((1, Array(rows)));
+            pack(result)
+        }
+        "send" => {
+            let (signed, meta) = send_body(&r.body)?;
+            let ack = session.send(&signed, &meta.ok_or(wire::Invalid)?, now)?;
+            ack_body(&ack)
+        }
+        // Resolve a lost acknowledgement by message ID; never sends. An
+        // unknown ID gets an empty reply, so the same draft may be sent again.
+        "send.status" => {
+            let mut f = Fields::decode(&r.body)?;
+            let id = f.fixed(1)?;
+            f.finish()?;
+            match session.sent(id)? {
+                Some(sent) => {
+                    let mut body = ack_fields(&sent.ack);
+                    // Retention removed the reply after it committed.
+                    body.push((5, Uint(u64::from(sent.purged))));
+                    pack(body)
+                }
+                None => pack(vec![]),
+            }
+        }
+        _ => return Err(wire::Invalid.into()),
+    })
+}
+
+fn ack_fields(ack: &spaces_store::Ack) -> Vec<(u64, wire::Value)> {
+    vec![
+        (1, bytes(&ack.id)),
+        (2, Uint(ack.seq)),
+        (3, Uint(ack.seq)),
+        (4, Uint(ack.committed)),
+    ]
+}
+
+fn ack_body(ack: &spaces_store::Ack) -> Vec<u8> {
+    pack(ack_fields(ack))
+}
+
+/// A `send` body: the signed message and an optional signed annotation.
+pub(crate) fn send_body(body: &[u8]) -> Result<(Vec<u8>, Option<Vec<u8>>)> {
+    let mut f = Fields::decode(body)?;
+    let signed = f.bytes(1)?;
+    let meta = match f.optional(2) {
+        None => None,
+        Some(Bytes(raw)) => Some(raw),
+        Some(_) => return Err(wire::Invalid.into()),
+    };
+    f.finish()?;
+    Ok((signed, meta))
+}
+
+/// One history row. Older clients read fields 1-3 and ignore the annotation.
+pub(crate) fn history_row(r: spaces_store::Entry) -> wire::Value {
+    let mut row = vec![
+        (1, Uint(r.seq)),
+        (2, Uint(r.committed)),
+        (3, Bytes(r.signed)),
+    ];
+    if let Some(meta) = r.meta {
+        row.push((4, Bytes(meta)));
+    }
+    Map(row)
+}

@@ -120,7 +120,7 @@ impl Frame {
             kind.len() <= 32
                 && (raw.len() <= CONTROL
                     || kind == "ok"
-                    || (matches!(kind.as_str(), "send" | "event") && raw.len() <= MESSAGE + 1024)),
+                    || (matches!(kind.as_str(), "send" | "event") && raw.len() <= MESSAGE + 2048)),
         )?;
         let frame = Self {
             kind,
@@ -206,6 +206,12 @@ pub enum Login {
         invite: Id,
         display: String,
     },
+    /// A registered bot proves its own key. It reads and posts only where it was given access.
+    Bot,
+    /// A registered bot opens a hosted Space with a `bot` pass naming its key.
+    ManagedBot {
+        pass: Vec<u8>,
+    },
     /// Bind the owner in an assigned, staged hosted Space.
     Initialize {
         pass: Vec<u8>,
@@ -229,6 +235,7 @@ impl Login {
         match self {
             Self::Creator => "creator",
             Self::Open | Self::ManagedOpen { .. } => "open",
+            Self::Bot | Self::ManagedBot { .. } => "bot",
             Self::Initialize { .. } => "initialize",
             Self::Join { .. } | Self::ManagedJoin { .. } => "join",
             Self::AddDevice { .. } => "device.add",
@@ -275,6 +282,7 @@ impl Login {
             m.push((13, bytes(&Sha256::digest(pass))))
         }
         if let Self::ManagedOpen { pass }
+        | Self::ManagedBot { pass }
         | Self::Initialize { pass, .. }
         | Self::ManagedJoin { pass, .. } = self
         {
@@ -332,6 +340,7 @@ impl Login {
             m.push((9, bytes(pass)))
         }
         if let Self::ManagedOpen { pass }
+        | Self::ManagedBot { pass }
         | Self::Initialize { pass, .. }
         | Self::ManagedJoin { pass, .. } = self
         {
@@ -367,6 +376,11 @@ impl Proof {
                 op: f.fixed(10)?,
                 name: name(&mut f, 11)?,
                 display: name(&mut f, 12)?,
+            },
+            ("bot", Some(_)) => match f.optional(9) {
+                None => Login::Bot,
+                Some(Bytes(pass)) => Login::ManagedBot { pass },
+                Some(_) => return Err(Invalid),
             },
             ("pending.find", Some(_)) => Login::PendingFind(f.fixed(13)?),
             ("device.add", Some(_)) => Login::AddDevice {
@@ -925,6 +939,93 @@ impl Message {
     }
 }
 
+/// Most bots one message can mention.
+pub const MAX_MENTIONS: usize = 32;
+/// Largest signed annotation. A `send` frame carries one message envelope
+/// (at most `MESSAGE + 512`) and one annotation, so its cap is `MESSAGE + 2048`.
+pub const META: usize = 1024;
+
+/// Bot fields for one message, signed by the message's author as a separate
+/// record. The message itself keeps the original text layout so clients from
+/// before bots still verify it; they ignore the annotation.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Meta {
+    pub group: Id,
+    pub channel: Id,
+    pub message: Id,
+    /// SHA-256 of the message record this annotation belongs to.
+    pub digest: Hash,
+    pub author: PublicKey,
+    /// Bots mentioned, strictly increasing. Only a person's mention invokes a bot.
+    pub mentions: Vec<Id>,
+    /// Set when this registered bot wrote the message; `member` is its owner.
+    pub bot: Option<Id>,
+}
+impl Meta {
+    /// Annotate a signed message with mentions and, for a bot's reply, its bot ID.
+    pub fn for_message(signed: &[u8], mentions: Vec<Id>, bot: Option<Id>) -> Result<Self> {
+        let (m, digest) = Message::verify(signed)?;
+        Ok(Self {
+            group: m.group,
+            channel: m.channel,
+            message: m.id,
+            digest,
+            author: m.author,
+            mentions,
+            bot,
+        })
+    }
+    pub fn signed_with(&self, k: &(impl SpaceSigner + ?Sized)) -> Result<Vec<u8>> {
+        ensure(
+            self.author == k.public_key()
+                && self.mentions.len() <= MAX_MENTIONS
+                && self.mentions.windows(2).all(|w| w[0] < w[1]),
+        )?;
+        let mut fields = vec![
+            (1, text("mousse-spaces-message-meta-v1")),
+            (2, Uint(1)),
+            (3, bytes(&self.group)),
+            (4, bytes(&self.channel)),
+            (5, bytes(&self.message)),
+            (6, bytes(&self.digest)),
+            (7, key(self.author)),
+            (8, crate::ids(&self.mentions)),
+        ];
+        if let Some(bot) = self.bot {
+            fields.push((9, bytes(&bot)));
+        }
+        let signed = signer::envelope(k, self.author, self.group, Purpose::Message, pack(fields))?;
+        ensure(signed.len() <= META)?;
+        Ok(signed)
+    }
+    /// Verify an annotation against the message it claims to describe.
+    pub fn verify(raw: &[u8], message: &Message, digest: Hash) -> Result<Self> {
+        ensure(raw.len() <= META)?;
+        let env = SignedEnvelope::decode(raw).map_err(|_| Invalid)?;
+        let mut f = Fields::decode(&env.record)?;
+        ensure(f.text(1)? == "mousse-spaces-message-meta-v1" && f.uint(2)? == 1)?;
+        let meta = Self {
+            group: f.fixed(3)?,
+            channel: f.fixed(4)?,
+            message: f.fixed(5)?,
+            digest: f.fixed(6)?,
+            author: public(&mut f, 7)?,
+            mentions: read_ids(&mut f, 8, MAX_MENTIONS)?,
+            bot: optional_id(&mut f, 9)?,
+        };
+        f.finish()?;
+        ensure(
+            meta.group == message.group
+                && meta.channel == message.channel
+                && meta.message == message.id
+                && meta.digest == digest
+                && meta.author == message.author
+                && env.verify(&meta.author).is_ok(),
+        )?;
+        Ok(meta)
+    }
+}
+
 #[cfg(test)]
 mod channel_tests;
 #[cfg(test)]
@@ -933,6 +1034,48 @@ mod management_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_largest_message_and_annotation_fit_one_send_frame() {
+        let k = SoftwareKey::from_secret_bytes(&[1; 32]).unwrap();
+        let message = Message {
+            group: [2; 16],
+            channel: [3; 16],
+            id: [4; 16],
+            member: [5; 16],
+            author: k.public_key(),
+            created: MAX,
+            text: "x".repeat(MESSAGE),
+        };
+        let signed = message.signed(&k).unwrap();
+        let mentions = (0..MAX_MENTIONS as u8).map(|n| [n; 16]).collect();
+        let meta = Meta::for_message(&signed, mentions, Some([255; 16])).unwrap();
+        let annotation = meta.signed_with(&k).unwrap();
+        let (_, digest) = Message::verify(&signed).unwrap();
+        assert_eq!(Meta::verify(&annotation, &message, digest).unwrap(), meta);
+        let frame = Frame {
+            kind: "send".into(),
+            id: [6; 16],
+            group: Some([2; 16]),
+            body: pack(vec![(1, Bytes(signed)), (2, Bytes(annotation.clone()))]),
+        }
+        .encode();
+        assert!(frame.len() <= MESSAGE + 2048);
+        assert!(Frame::decode(&frame).is_ok());
+        // An annotation never transfers to another message.
+        let other = Message {
+            id: [7; 16],
+            text: "y".into(),
+            ..message
+        };
+        let (_, digest) = Message::verify(&other.signed(&k).unwrap()).unwrap();
+        assert!(Meta::verify(&annotation, &other, digest).is_err());
+        let too_many = Meta {
+            mentions: (0..=MAX_MENTIONS as u8).map(|n| [n; 16]).collect(),
+            ..meta
+        };
+        assert!(too_many.signed_with(&k).is_err());
+    }
     #[test]
     fn permissions_require_exact_flags_member_and_revision() {
         let device = SoftwareKey::from_secret_bytes(&[1; 32]).unwrap();

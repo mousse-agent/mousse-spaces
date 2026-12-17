@@ -254,13 +254,15 @@ fn measure(db: &Connection) -> Result<GroupUsage> {
     } else {
         0
     };
-    Ok(
-        db.query_row(include_str!("usage_v1.sql"), [approvals], |r| {
+    Ok(db.query_row(
+        include_str!("usage_v1.sql"),
+        [approvals, crate::bots::usage_bytes(db)?],
+        |r| {
             Ok(GroupUsage {
                 accounting_version: 1,
                 active_people: read_revision(r, 0)?,
                 logical_bytes: read_revision(r, 1)?,
             })
-        })?,
-    )
+        },
+    )?)
 }

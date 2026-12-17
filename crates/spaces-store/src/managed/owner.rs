@@ -170,7 +170,24 @@ impl ManagedStore {
             group: grant.receipt.space_id,
             key: grant.device,
         };
-        session.principal(&self.assigned(grant)?)?;
+        // A bot key never gets a member session, whatever pass it holds.
+        if !matches!(
+            session.principal(&self.assigned(grant)?)?,
+            crate::Principal::Person { .. }
+        ) {
+            return Err(spaces_core::Error::Denied.into());
+        }
         Ok(RemoteSession(session))
+    }
+
+    /// Open a registered bot's session from a verified `bot` pass. Every
+    /// call rechecks the grant and the bot's registration.
+    pub fn bot(&self, grant: ManagedGrant) -> Result<crate::BotSession<'_>> {
+        let session = Session {
+            source: Source::Managed(self, grant),
+            group: grant.receipt.space_id,
+            key: grant.device,
+        };
+        crate::bots::checked_bot(session, &self.assigned(grant)?)
     }
 }

@@ -255,6 +255,11 @@ fn roster_follows_membership_and_bots() {
         vec![(bot.public_key().as_bytes().to_vec(), [0x71; 32])]
     );
 
+    // Whatever pass it holds, a bot key gets only a bot session.
+    assert!(store.authorized(grant(&bot)).is_err());
+    assert!(store.bot(grant(&bot)).is_ok());
+    assert!(store.bot(grant(&owner)).is_err());
+
     // A bot the owner registers for Bo joins the roster only once Bo approves.
     let assigned = key(8);
     let pending = session(&owner)
