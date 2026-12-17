@@ -212,17 +212,33 @@ pub(super) fn status(profile: &mut Profile, input: &str) -> Result<Value> {
     result(profile, &req.op_id, &saved)
 }
 
+/// A hosted node is named and WebPKI-trusted, never a bare address.
+/// `https://localhost:PORT` is accepted only with private hosted roots.
+fn node(profile: &Profile, origin: &str) -> Result<(String, u16)> {
+    if let Ok(o) = origin.parse::<Origin>() {
+        if o.host().parse::<std::net::IpAddr>().is_ok() || o.host().starts_with('[') {
+            return Err(INVALID);
+        }
+        return Ok((o.host().to_owned(), o.port()));
+    }
+    let port = origin
+        .strip_prefix("https://localhost:")
+        .and_then(|p| p.parse::<u16>().ok())
+        .filter(|p| *p != 0)
+        .ok_or(INVALID)?;
+    if profile.hosted_roots.is_none() || format!("https://localhost:{port}") != origin {
+        return Err(INVALID);
+    }
+    Ok(("localhost".into(), port))
+}
+
 /// `groups.pass.supply`: a pass Plus issued for this profile's device, with
 /// the node that serves the Space (from `/v1/spaces/resolve` or `reserve`).
 /// Kept in memory only.
 pub(super) fn supply(profile: &mut Profile, input: &str) -> Result<Value> {
     let req: Supply = object(input)?;
     let space: Id = fixed(&req.space_id)?;
-    let origin: Origin = req.origin.parse().map_err(|_| INVALID)?;
-    if origin.host().parse::<std::net::IpAddr>().is_ok() || origin.host().starts_with('[') {
-        // Hosted nodes are named and WebPKI-trusted, never bare addresses.
-        return Err(INVALID);
-    }
+    let (host, port) = node(profile, &req.origin)?;
     let server = PublicKey::from_sec1(&fixed::<65>(&req.server_key)?).map_err(|_| INVALID)?;
     if req.pass.is_empty() || req.pass.len() > PASS_MAX * 2 {
         return Err(INVALID);
@@ -236,10 +252,7 @@ pub(super) fn supply(profile: &mut Profile, input: &str) -> Result<Value> {
     }
     let supplied = Supplied {
         endpoint: Endpoint {
-            address: Address::Name {
-                host: origin.host().to_owned(),
-                port: origin.port(),
-            },
+            address: Address::Name { host, port },
             trust: Trust::WebPki {
                 spki: None,
                 roots: profile.hosted_roots.clone(),

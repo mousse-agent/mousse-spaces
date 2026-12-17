@@ -1,0 +1,354 @@
+//! A fake Mousse Plus parent drives a hosted Group through the desktop child:
+//! create, open, send and pass renewal against a local managed node.
+mod common;
+
+#[cfg(unix)]
+use common::protect;
+use common::{key, serve};
+use mousse_spaces::{Assignment, Assignments, Managed, Server};
+use rcgen::{
+    BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
+    KeyUsagePurpose,
+};
+use serde_json::{json, Value};
+use spaces_client::{now, Trust};
+use spaces_core::{
+    pass::{issuer_key_id, IssuerKeys, Mode, PassLimits, SignedEnvelope, SpacePass},
+    Id, PublicKey,
+};
+use spaces_store::{GroupLimits, ManagedStore, Service, SoftwareKey, StageRequest};
+use std::{
+    fs,
+    io::{Read, Write},
+    path::Path,
+    process::{Child, Stdio},
+};
+
+const SPACE: Id = [0x5a; 16];
+const OP: &str = "0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c";
+const BOOT: Id = [0xb0; 16];
+const LIMITS: GroupLimits = GroupLimits {
+    version: 2,
+    max_people: 10,
+    max_bytes: 1 << 20,
+    read_only: false,
+};
+
+struct Pipe(Child, u32);
+impl Pipe {
+    fn start(dir: &Path) -> Self {
+        let child = std::process::Command::new(env!("CARGO_BIN_EXE_mousse-spaces-client"))
+            .arg("stdio")
+            .current_dir(dir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        Self(child, 0)
+    }
+    fn frame(&mut self) -> Value {
+        let reader = self.0.stdout.as_mut().unwrap();
+        let mut header = [0; 4];
+        reader.read_exact(&mut header).unwrap();
+        let len = u32::from_be_bytes(header) as usize;
+        let mut data = vec![0; len];
+        reader.read_exact(&mut data).unwrap();
+        assert_eq!(data[0], 1);
+        serde_json::from_slice(&data[1..]).unwrap()
+    }
+    /// The events written before the reply, then the reply.
+    fn call(&mut self, op: &str, input: &Value) -> (Vec<Value>, Value) {
+        self.1 += 1;
+        let data = serde_json::to_vec(&json!({"id":self.1,"op":op,"input":input})).unwrap();
+        let out = self.0.stdin.as_mut().unwrap();
+        out.write_all(&((data.len() + 1) as u32).to_be_bytes())
+            .unwrap();
+        out.write_all(&[1]).unwrap();
+        out.write_all(&data).unwrap();
+        out.flush().unwrap();
+        let mut events = Vec::new();
+        loop {
+            let frame = self.frame();
+            if frame.get("ev").is_some() {
+                events.push(frame);
+                continue;
+            }
+            assert_eq!(frame["re"], self.1);
+            return (events, frame);
+        }
+    }
+    fn finish(self) {
+        let output = self.0.wait_with_output().unwrap();
+        assert!(output.stderr.is_empty() && output.stdout.is_empty());
+    }
+}
+
+/// What Plus signs for a device (times in Unix milliseconds).
+fn pass(issuer: &SoftwareKey, device: &PublicKey, purpose: &str, lifetime: u64) -> (String, u64) {
+    let issued = now().unwrap();
+    let expires = issued + lifetime;
+    let raw = SignedEnvelope::sign(
+        SpacePass {
+            issuer_key_id: issuer_key_id(&issuer.public_key()),
+            pass_id: spaces_client::random().unwrap(),
+            space_id: SPACE,
+            node_id: key(1).public_key().fingerprint(),
+            epoch: 1,
+            person_ref: [7; 32],
+            device_key_hash: device.fingerprint(),
+            purpose: purpose.into(),
+            issued_at: issued,
+            expires,
+            mode: Mode::Full,
+            limits: PassLimits {
+                members: LIMITS.max_people,
+                storage_bytes: LIMITS.max_bytes,
+                history_days: 0,
+            },
+            policy_version: LIMITS.version,
+            creation_op_id: (purpose == "initialize").then_some([0x0c; 16]),
+            endpoint_ref: [0xe0; 32],
+            boot_id: BOOT,
+        }
+        .encode(),
+        issuer,
+    )
+    .encode();
+    (hex::encode(raw), expires)
+}
+
+/// A managed node named `localhost`, trusted through a private root.
+async fn node(root: &Path) -> (u16, Vec<u8>, tokio::sync::oneshot::Sender<()>) {
+    fs::create_dir(root).unwrap();
+    #[cfg(unix)]
+    protect(root, 0o700);
+    ManagedStore::open(root)
+        .unwrap()
+        .stage(StageRequest {
+            space_id: SPACE,
+            epoch: 1,
+            job_id: [3; 16],
+            limits: LIMITS,
+        })
+        .unwrap();
+    let assignments = Assignments::default();
+    assignments.set(
+        SPACE,
+        Assignment {
+            epoch: 1,
+            lease_until: now().unwrap() + 600_000,
+            limits: LIMITS,
+            history_days: 0,
+        },
+    );
+    let mut ca = CertificateParams::new(Vec::<String>::new()).unwrap();
+    ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    ca.key_usages.push(KeyUsagePurpose::KeyCertSign);
+    let authority = KeyPair::generate().unwrap();
+    let ca_cert = ca.self_signed(&authority).unwrap();
+    let leaf_key = KeyPair::generate().unwrap();
+    let mut leaf = CertificateParams::new(vec!["localhost".to_owned()]).unwrap();
+    leaf.extended_key_usages
+        .push(ExtendedKeyUsagePurpose::ServerAuth);
+    let cert = leaf
+        .signed_by(&leaf_key, &Issuer::new(ca, authority))
+        .unwrap();
+    let server = Server::bind_public_managed(
+        "127.0.0.1:0".parse().unwrap(),
+        "localhost",
+        Managed {
+            store: ManagedStore::open(root).unwrap(),
+            issuers: IssuerKeys::new([key(0x11).public_key()]),
+            assignments,
+            node_id: key(1).public_key().fingerprint(),
+            boot_id: BOOT,
+        },
+        cert.der().to_vec(),
+        leaf_key.serialize_der(),
+        key(1),
+    )
+    .await
+    .unwrap();
+    let port = server.address().unwrap().port();
+    let (stop, rx) = tokio::sync::oneshot::channel::<()>();
+    tokio::spawn(server.run(async move {
+        let _ = rx.await;
+    }));
+    (port, ca_cert.der().to_vec(), stop)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_group_create_open_send_and_renew() {
+    let data = tempfile::tempdir().unwrap();
+    let profile = tempfile::tempdir().unwrap();
+    let dir = profile.path();
+    #[cfg(unix)]
+    protect(dir, 0o700);
+    // The profile keeps one private Group too; hosted Groups sit beside it.
+    let mut store = Service::open(data.path().join("private")).unwrap_or_else(|_| {
+        fs::create_dir(data.path().join("private")).unwrap();
+        Service::open(data.path().join("private")).unwrap()
+    });
+    let private = store.create(&key(3), [1; 16], "Atlas", "Mina").unwrap();
+    let (e, stop_private, _) = serve(store).await;
+    let keyfile = dir.join(format!("{}.key", hex::encode(private.group)));
+    fs::write(&keyfile, [3; 32]).unwrap();
+    #[cfg(unix)]
+    protect(&keyfile, 0o600);
+    let Trust::Pinned { ca, spki } = &e.trust else {
+        unreachable!()
+    };
+    fs::write(dir.join("ca.der"), ca).unwrap();
+    let (port, hosted_root, stop_node) = node(&data.path().join("managed")).await;
+    fs::write(dir.join("hosted.der"), hosted_root).unwrap();
+    fs::write(
+        dir.join("profile.json"),
+        serde_json::to_vec(&json!({
+            "version":1,"profileId":hex::encode([9;16]),"address":e.address.to_string(),
+            "serverKey":hex::encode(e.server.as_bytes()),"spki":hex::encode(spki),
+            "groups":[hex::encode(private.group)],"hostedRoots":"hosted.der"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let issuer = key(0x11);
+    let origin = format!("https://localhost:{port}");
+    let server_key = hex::encode(key(1).public_key().as_bytes());
+    let supply = |purpose: &str, pass: &(String, u64)| {
+        let mut input = json!({"spaceId":hex::encode(SPACE),"purpose":purpose,
+            "origin":origin,"serverKey":server_key,"pass":pass.0,"expires":pass.1});
+        if purpose == "initialize" {
+            input["creationOpId"] = json!(OP);
+        }
+        input
+    };
+
+    // Version 1 has no events, so it cannot reach hosted Groups.
+    let mut v1 = Pipe::start(dir);
+    v1.call("hello", &json!({"version":1}));
+    let create = json!({"target":"hosted","opId":OP,"name":"Team","displayName":"Ada"});
+    let (events, reply) = v1.call("groups.create", &create);
+    assert!(events.is_empty());
+    assert_eq!(reply["error"], "unsupported");
+    drop(v1.0.stdin.take());
+    v1.finish();
+
+    let mut p = Pipe::start(dir);
+    p.call("hello", &json!({"version":2}));
+    // First call: a device key is journaled and the parent is asked for an
+    // initialize pass. Nothing about the key but its public half leaves.
+    let (events, reply) = p.call("groups.create", &create);
+    assert_eq!(
+        events,
+        [json!({"ev":"pass.needed","purpose":"initialize","creationOpId":OP})]
+    );
+    let reserving = &reply["result"];
+    assert_eq!(reserving["state"], "reserving");
+    let device_hex = reserving["devicePublicKey"].as_str().unwrap().to_owned();
+    let device = PublicKey::from_sec1(&hex::decode(&device_hex).unwrap()).unwrap();
+    assert_eq!(
+        p.call("groups.create.status", &json!({"opId":OP})).1["result"],
+        *reserving
+    );
+    // A changed request cannot reuse the operation.
+    let mut changed = create.clone();
+    changed["name"] = json!("Other");
+    assert_eq!(p.call("groups.create", &changed).1["error"], "id_conflict");
+
+    // An expired pass is refused at supply time.
+    let mut stale = supply("initialize", &pass(&issuer, &device, "initialize", 60_000));
+    stale["expires"] = json!(now().unwrap() - 1);
+    assert_eq!(
+        p.call("groups.pass.supply", &stale).1["error"],
+        "pass_expired"
+    );
+    // A pass the node refuses is dropped and requested again.
+    let forged = pass(&key(0x22), &device, "initialize", 120_000);
+    p.call("groups.pass.supply", &supply("initialize", &forged));
+    let (events, reply) = p.call("groups.create", &create);
+    assert_eq!(reply["error"], "pass_required");
+    assert_eq!(events[0]["purpose"], "initialize");
+
+    let init = pass(&issuer, &device, "initialize", 120_000);
+    let (events, reply) = p.call("groups.pass.supply", &supply("initialize", &init));
+    assert!(events.is_empty());
+    assert_eq!(reply["result"], json!({}));
+    let (events, reply) = p.call("groups.create", &create);
+    assert!(events.is_empty());
+    let created = reply["result"].clone();
+    assert_eq!(created["state"], "created");
+    assert_eq!(created["spaceId"], hex::encode(SPACE));
+    // A lost reply: retrying and reading status return the same Group.
+    assert_eq!(p.call("groups.create", &create).1["result"], created);
+    assert_eq!(
+        p.call("groups.create.status", &json!({"opId":OP})).1["result"],
+        created
+    );
+    let group = created["groupId"].as_str().unwrap().to_owned();
+    let channel = created["channelId"].as_str().unwrap().to_owned();
+    let open = json!({"groupId":group,"channelId":channel});
+
+    // No open pass yet: the child asks for one instead of guessing.
+    let (events, reply) = p.call("groups.open", &open);
+    assert_eq!(reply["error"], "pass_required");
+    let need = json!({"ev":"pass.needed","purpose":"open","groupId":group,
+        "spaceId":hex::encode(SPACE)});
+    assert_eq!(events, std::slice::from_ref(&need));
+    // A pass for an unknown Space is refused.
+    let mut elsewhere = supply("open", &pass(&issuer, &device, "open", 120_000));
+    elsewhere["spaceId"] = json!(hex::encode([0x77; 16]));
+    assert_eq!(
+        p.call("groups.pass.supply", &elsewhere).1["error"],
+        "access_denied"
+    );
+
+    // A pass close to expiry still works once, and asks for renewal.
+    let short = pass(&issuer, &device, "open", 30_000);
+    p.call("groups.pass.supply", &supply("open", &short));
+    let (events, reply) = p.call("groups.open", &open);
+    assert_eq!(reply["result"]["messages"], json!([]));
+    assert_eq!(events, std::slice::from_ref(&need));
+    let send = json!({"groupId":group,"channelId":channel,"clientMessageId":"m-1",
+        "text":"hello hosted","mentions":[]});
+    let (events, reply) = p.call("groups.send", &send);
+    assert_eq!(reply["result"]["sequence"], "1", "{reply}");
+    assert_eq!(events, std::slice::from_ref(&need));
+
+    // Renewed: no more requests.
+    let renewed = pass(&issuer, &device, "open", 120_000);
+    p.call("groups.pass.supply", &supply("open", &renewed));
+    let (events, reply) = p.call("groups.open", &json!({"groupId":group,"channelId":channel}));
+    assert!(events.is_empty());
+    assert_eq!(reply["result"]["head"], "1");
+    let (events, reply) = p.call("groups.info", &json!({"groupId":group}));
+    assert!(events.is_empty());
+    assert_eq!(reply["result"]["name"], "Team");
+
+    // A pass the node refuses is forgotten and requested again.
+    let wrong = pass(&key(0x22), &device, "open", 120_000);
+    p.call("groups.pass.supply", &supply("open", &wrong));
+    let (events, reply) = p.call("groups.info", &json!({"groupId":group}));
+    assert_eq!(reply["error"], "pass_required");
+    assert_eq!(events, std::slice::from_ref(&need));
+    drop(p.0.stdin.take());
+    p.finish();
+
+    // After a restart the Group is still enrolled; passes are memory only.
+    let mut p = Pipe::start(dir);
+    p.call("hello", &json!({"version":2}));
+    let (events, reply) = p.call("groups.open", &open);
+    assert_eq!(reply["error"], "pass_required");
+    assert_eq!(events, [need]);
+    p.call("groups.pass.supply", &supply("open", &renewed));
+    let (events, reply) = p.call(
+        "groups.history",
+        &json!({"groupId":group,"channelId":channel,"before":"2"}),
+    );
+    assert!(events.is_empty());
+    assert_eq!(reply["result"]["messages"][0]["text"], "hello hosted");
+    drop(p.0.stdin.take());
+    p.finish();
+    let _ = stop_node.send(());
+    let _ = stop_private.send(());
+}
