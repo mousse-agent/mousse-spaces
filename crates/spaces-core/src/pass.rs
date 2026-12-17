@@ -11,10 +11,10 @@ use std::fmt;
 
 /// Key 1 of every pass record.
 pub const PASS_DOMAIN: &str = "mousse-spaces-pass-v1";
-/// Longest accepted window, `expires − issuedAt`, in seconds.
-pub const MAX_LIFETIME_SECS: u64 = 600;
-/// How far `issuedAt` may lie ahead of the verifier's clock, in seconds.
-pub const MAX_SKEW_SECS: u64 = 30;
+/// Longest accepted window, `expires − issuedAt`, in milliseconds.
+pub const MAX_LIFETIME_MS: u64 = 600_000;
+/// How far `issuedAt` may lie ahead of the verifier's clock, in milliseconds.
+pub const MAX_SKEW_MS: u64 = 30_000;
 /// Longest purpose string, in bytes.
 pub const PURPOSE_MAX: usize = 32;
 /// Largest encoded envelope a node reads.
@@ -65,9 +65,9 @@ pub struct SpacePass {
     pub person_ref: Hash,
     pub device_key_hash: Hash,
     pub purpose: String,
-    /// Unix seconds.
+    /// Unix milliseconds.
     pub issued_at: u64,
-    /// Unix seconds.
+    /// Unix milliseconds.
     pub expires: u64,
     pub mode: Mode,
     pub limits: PassLimits,
@@ -139,7 +139,7 @@ pub struct Expect<'a> {
     pub purpose: &'a str,
     /// SHA-256 of the SEC1 device key that proved possession.
     pub device_key_hash: &'a Hash,
-    /// Unix seconds on the node's clock.
+    /// Unix milliseconds on the node's clock.
     pub now: u64,
 }
 
@@ -279,10 +279,10 @@ impl SpacePass {
         if &self.device_key_hash != e.device_key_hash {
             return Err(PassError::Device);
         }
-        if self.expires <= self.issued_at || self.expires - self.issued_at > MAX_LIFETIME_SECS {
+        if self.expires <= self.issued_at || self.expires - self.issued_at > MAX_LIFETIME_MS {
             return Err(PassError::Lifetime);
         }
-        if self.issued_at > e.now.saturating_add(MAX_SKEW_SECS) {
+        if self.issued_at > e.now.saturating_add(MAX_SKEW_MS) {
             return Err(PassError::NotYetValid);
         }
         if e.now >= self.expires {

@@ -17,7 +17,7 @@ signature = ECDSA P-256 / SHA-256 over the record bytes (RFC 6979 by the issuer)
 
 The record is a canonical CBOR map (deterministic encoding, unsigned integer
 keys in ascending order, shortest lengths). Every key below is required
-except 15. A key not listed, a wrong type, a wrong length or a value above
+except 15. A noncanonical encoding (such as an integer not in its shortest form), a key not listed, a wrong type, a wrong length or a value above
 2^63 − 1 rejects the pass.
 
 | Key | Name | Type | Rule |
@@ -31,8 +31,8 @@ except 15. A key not listed, a wrong type, a wrong length or a value above
 | 7 | personRef | bstr 32 | opaque per (realm, user, Space) |
 | 8 | deviceKeyHash | bstr 32 | SHA-256 of the device's 65-byte SEC1 public key |
 | 9 | purpose | text | 1–32 bytes: `open`, `initialize` (`join`, `bot` reserved) |
-| 10 | issuedAt | uint | Unix seconds |
-| 11 | expires | uint | Unix seconds |
+| 10 | issuedAt | uint | Unix milliseconds |
+| 11 | expires | uint | Unix milliseconds |
 | 12 | mode | text | `full` or `read_only` |
 | 13 | limits | map | `{1: members, 2: storageBytes, 3: historyDays}`, all uint, no other keys; historyDays 0 keeps all history |
 | 14 | policyVersion | uint | ≥ 1 |
@@ -51,7 +51,7 @@ the first failure (the error code is in brackets):
 4. nodeId [`node`], bootId [`boot`] and epoch [`epoch`] equal the node's own values for this Space.
 5. purpose equals the operation the client asked for [`purpose`], and creationOpId is present exactly for `initialize` [`operation`].
 6. deviceKeyHash equals SHA-256 of the key that signed the auth proof on this connection [`device`].
-7. `issuedAt < expires ≤ issuedAt + 600` [`lifetime`]; `issuedAt ≤ now + 30` [`not_yet_valid`]; `now < expires` [`expired`]. `now` is the node's clock in Unix seconds.
+7. `issuedAt < expires ≤ issuedAt + 600000` [`lifetime`]; `issuedAt ≤ now + 30000` [`not_yet_valid`]; `now < expires` [`expired`]. All times are Unix milliseconds; `now` is the node's clock.
 
 A valid pass does not authorize by itself. The node then requires:
 
