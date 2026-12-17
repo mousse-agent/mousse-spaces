@@ -207,6 +207,11 @@ pub(super) fn command_limits(
             [member],
             |r| r.get(0),
         )?,
+        // A shorter period only removes messages.
+        SetRetention { days, .. } => {
+            let current = crate::retention::days(db)?;
+            *days != current && *days != 0 && (current == 0 || *days < current)
+        }
         AllowChannelCreation(false) => {
             db.query_row("SELECT members_can_add_channels FROM space", [], |r| {
                 r.get(0)

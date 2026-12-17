@@ -143,7 +143,14 @@ impl BotSession<'_> {
             if !has_table(db, "mentions")? {
                 return Ok(Vec::new());
             }
-            let visible: Vec<Id> = actor.channels(db)?.into_iter().map(|c| c.id).collect();
+            // Each visible channel with its retention floor: a mention of a
+            // purged or hidden message is never delivered, as in history.
+            let now = crate::retention::now();
+            let visible = actor
+                .channels(db)?
+                .into_iter()
+                .map(|c| Ok((c.id, crate::retention::floor(db, c.id, now)?)))
+                .collect::<Result<Vec<(Id, u64)>>>()?;
             let mut q = db.prepare(
                 "SELECT x.seq,m.channel,m.seq,m.committed,m.signed,a.signed FROM mentions x
                  JOIN messages m ON m.id=x.message JOIN message_meta a ON a.message=m.id WHERE x.bot=? AND x.seq>? ORDER BY x.seq",
@@ -152,13 +159,14 @@ impl BotSession<'_> {
             let mut out = Vec::new();
             while let Some(r) = rows.next()? {
                 let channel: Id = r.get(1)?;
-                if !visible.contains(&channel) {
+                let seq = counter(r.get(2)?)?;
+                if !visible.iter().any(|(id, floor)| *id == channel && seq > *floor) {
                     continue;
                 }
                 out.push(Mention {
                     cursor: counter(r.get(0)?)?,
                     channel,
-                    seq: counter(r.get(2)?)?,
+                    seq,
                     committed: counter(r.get(3)?)?,
                     signed: r.get(4)?,
                     meta: r.get(5)?,

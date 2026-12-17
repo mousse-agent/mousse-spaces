@@ -88,7 +88,8 @@ impl Session<'_> {
                 // Only the member's own active device can add another.
                 ApproveDevice { .. } => true,
                 Issue { .. } | Withdraw(_) => can_invite(db, &actor)?,
-                Decide { .. } | Rename(_) | AllowChannelCreation(_) | Permissions { .. } => moderator,
+                Decide { .. } | Rename(_) | AllowChannelCreation(_) | Permissions { .. }
+                | SetRetention { .. } => moderator,
                 Create(_) => {
                     moderator
                         || db.query_row("SELECT members_can_add_channels FROM space", [], |r| {
@@ -421,6 +422,10 @@ impl Session<'_> {
                     if tracked {
                         db.execute("DELETE FROM person_refs", [])?;
                     }
+                    self.group
+                }
+                SetRetention { days, now } => {
+                    crate::retention::set(db, days, now)?;
                     self.group
                 }
                 Create(spec) => save_channel(db, id, None, spec)?,

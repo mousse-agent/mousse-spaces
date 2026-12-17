@@ -626,6 +626,8 @@ pub struct Entry {
     pub meta: Option<Vec<u8>>,
 }
 pub struct Page {
+    /// Sequences up to this one are purged or hidden by retention.
+    pub floor: u64,
     pub head: u64,
     pub rows: Vec<Entry>,
 }
@@ -718,6 +720,12 @@ impl RemoteSession<'_> {
     /// Look up a message this device already sent, by ID. Never sends.
     pub fn sent(&self, id: Id) -> Result<Option<Ack>> {
         self.0.sent(id)
+    }
+
+    /// The Group's message retention in days; zero keeps messages.
+    pub fn retention_days(&self) -> Result<u64> {
+        self.0
+            .transaction(Deferred, |db, _| crate::retention::days(db))
     }
 }
 
@@ -828,6 +836,7 @@ impl Session<'_> {
                 now,
             },
             Action::DeleteGroup => Command::DeleteGroup,
+            Action::SetRetention(days) => Command::SetRetention { days: *days, now },
         };
         let expected = m.revision.ok_or(Denied)?;
         let receipt = match execute_at {
@@ -856,6 +865,17 @@ impl Session<'_> {
             // A retry needs current channel access. After losing it, `sent`
             // still reports whether the original attempt committed.
             actor.channel(db, m.channel)?;
+            // A bot's reply keeps a receipt, even after retention purged the
+            // message and its annotation, so an exact retry never commits
+            // twice. Check it before the tombstone, which has no annotation.
+            if let Principal::Bot(me) = actor {
+                if let Some((hash, ack)) = crate::bots::receipt(db, me, m.id)? {
+                    if hash != digest {
+                        return Err(Conflict.into());
+                    }
+                    return Ok(ack);
+                }
+            }
             let prior = db
                 .query_row(
                     "SELECT digest,seq,committed,channel,author FROM messages WHERE id=?",
@@ -871,6 +891,12 @@ impl Session<'_> {
                     },
                 )
                 .optional()?;
+            // A purged message still answers a retry of its own draft.
+            let prior = match prior {
+                Some(row) => Some(row),
+                None => crate::retention::purged(db, m.id)?
+                    .map(|(channel, seq, author, hash, time)| (hash, seq, time, channel, author)),
+            };
             if let Some((hash, seq, time, channel, author)) = prior {
                 if channel != m.channel || author != stored_author {
                     return Err(Denied.into());
@@ -886,15 +912,6 @@ impl Session<'_> {
                     committed: counter(time)?,
                 });
             }
-            // A bot's purged reply keeps a receipt, so a retry never commits twice.
-            if let Principal::Bot(me) = actor {
-                if let Some((hash, ack)) = crate::bots::receipt(db, me, m.id)? {
-                    if hash != digest {
-                        return Err(Conflict.into());
-                    }
-                    return Ok(ack);
-                }
-            }
             if let Some(a) = &annotation {
                 crate::bots::check_mentions(db, m.channel, &a.mentions)?;
             }
@@ -904,15 +921,15 @@ impl Session<'_> {
             }
             // A host policy bounds retained messages by their signed bytes
             // and metadata. Keep the original count guard on standalone files.
+            // Expired messages free room before the count guard.
+            crate::retention::purge(db, now)?;
             let policy = crate::limits::current(db)?;
             if policy.is_none() {
                 capacity(db, "SELECT count(*) FROM messages", 4096)?;
             }
-            let seq: i64 = db.query_row(
-                "SELECT coalesce(max(seq),0)+1 FROM messages WHERE channel=?",
-                [m.channel],
-                |r| r.get(0),
-            )?;
+            let seq = crate::retention::head(db, m.channel)?
+                .checked_add(1)
+                .ok_or(Limit)?;
             db.execute(
                 "INSERT INTO messages(id,channel,seq,member,author,signed,digest,committed)
                         VALUES(?,?,?,?,?,?,?,?)",
@@ -942,24 +959,35 @@ impl Session<'_> {
     }
 
     pub fn history(&self, channel: Id, before: Option<u64>, limit: u64) -> Result<Page> {
+        self.history_at(channel, before, limit, crate::retention::now())
+    }
+
+    /// A history page with its floor and rows taken at one clock reading.
+    pub fn history_at(
+        &self,
+        channel: Id,
+        before: Option<u64>,
+        limit: u64,
+        now: u64,
+    ) -> Result<Page> {
         if !(1..=12).contains(&limit) {
             return Err(Limit.into());
         }
         self.transaction(Deferred, |db, actor| {
             actor.channel(db, channel)?;
-            let head = db.query_row(
-                "SELECT coalesce(max(seq),0) FROM messages WHERE channel=?",
-                [channel],
-                |r| r.get(0),
-            )?;
+            let head = crate::retention::head(db, channel)?;
+            // Expired messages are hidden even before the next write purges
+            // them. The floor is a prefix, shared with live delivery.
+            let floor = crate::retention::floor(db, channel, now)?;
             let mut q = db.prepare(&format!(
                 "SELECT seq,committed,signed,{} FROM messages
-                WHERE channel=? AND seq<? ORDER BY seq DESC LIMIT ?",
+                WHERE channel=? AND seq<? AND seq>? ORDER BY seq DESC LIMIT ?",
                 crate::bots::meta_column(db)?
             ))?;
             let mut rows = q.query(params![
                 channel,
                 integer(before.unwrap_or(MAX))?,
+                integer(floor)?,
                 integer(limit)?
             ])?;
             let mut out = Vec::new();
@@ -972,6 +1000,7 @@ impl Session<'_> {
                 });
             }
             Ok(Page {
+                floor,
                 head: counter(head)?,
                 rows: out,
             })
@@ -982,19 +1011,22 @@ impl Session<'_> {
         if !(1..=12).contains(&limit) {
             return Err(Limit.into());
         }
+        let now = crate::retention::now();
         self.transaction(Deferred, |db, actor| {
             actor.channel(db, channel)?;
-            let head = db.query_row(
-                "SELECT coalesce(max(seq),0) FROM messages WHERE channel=?",
-                [channel],
-                |r| r.get(0),
-            )?;
+            let head = crate::retention::head(db, channel)?;
+            // Never deliver a message that retention purged or hides.
+            let floor = crate::retention::floor(db, channel, now)?;
             let mut q = db.prepare(&format!(
                 "SELECT seq,committed,signed,{} FROM messages
                 WHERE channel=? AND seq>? ORDER BY seq ASC LIMIT ?",
                 crate::bots::meta_column(db)?
             ))?;
-            let mut rows = q.query(params![channel, integer(after)?, integer(limit)?])?;
+            let mut rows = q.query(params![
+                channel,
+                integer(after.max(floor))?,
+                integer(limit)?
+            ])?;
             let mut out = Vec::new();
             while let Some(r) = rows.next()? {
                 out.push(Entry {
@@ -1005,6 +1037,7 @@ impl Session<'_> {
                 });
             }
             Ok(Page {
+                floor,
                 head: counter(head)?,
                 rows: out,
             })
