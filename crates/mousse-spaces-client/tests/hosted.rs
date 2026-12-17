@@ -86,6 +86,18 @@ impl Pipe {
 
 /// What Plus signs for a device (times in Unix milliseconds).
 fn pass(issuer: &SoftwareKey, device: &PublicKey, purpose: &str, lifetime: u64) -> (String, u64) {
+    pass_on(issuer, &key(1).public_key(), 1, device, purpose, lifetime)
+}
+
+/// A pass naming `node` (by its signing key) at `epoch`.
+fn pass_on(
+    issuer: &SoftwareKey,
+    node: &PublicKey,
+    epoch: u64,
+    device: &PublicKey,
+    purpose: &str,
+    lifetime: u64,
+) -> (String, u64) {
     let issued = now().unwrap();
     let expires = issued + lifetime;
     let raw = SignedEnvelope::sign(
@@ -93,8 +105,8 @@ fn pass(issuer: &SoftwareKey, device: &PublicKey, purpose: &str, lifetime: u64) 
             issuer_key_id: issuer_key_id(&issuer.public_key()),
             pass_id: spaces_client::random().unwrap(),
             space_id: SPACE,
-            node_id: key(1).public_key().fingerprint(),
-            epoch: 1,
+            node_id: node.fingerprint(),
+            epoch,
             person_ref: [7; 32],
             device_key_hash: device.fingerprint(),
             purpose: purpose.into(),
@@ -207,7 +219,8 @@ async fn hosted_group_create_open_send_and_renew() {
         serde_json::to_vec(&json!({
             "version":1,"profileId":hex::encode([9;16]),"address":e.address.to_string(),
             "serverKey":hex::encode(e.server.as_bytes()),"spki":hex::encode(spki),
-            "groups":[hex::encode(private.group)],"hostedRoots":"hosted.der"
+            "groups":[hex::encode(private.group)],"hostedRoots":"hosted.der",
+            "plusIssuers":[hex::encode(key(0x11).public_key().as_bytes())]
         }))
         .unwrap(),
     )
@@ -263,12 +276,62 @@ async fn hosted_group_create_open_send_and_renew() {
         p.call("groups.pass.supply", &stale).1["error"],
         "pass_expired"
     );
-    // A pass the node refuses is dropped and requested again.
+    // The child checks the Plus signature, the device and the node itself:
+    // a parent alone cannot point it at another server.
     let forged = pass(&key(0x22), &device, "initialize", 120_000);
-    p.call("groups.pass.supply", &supply("initialize", &forged));
+    assert_eq!(
+        p.call("groups.pass.supply", &supply("initialize", &forged))
+            .1["error"],
+        "pass_invalid"
+    );
+    let stranger = pass(&issuer, &key(0x66).public_key(), "initialize", 120_000);
+    assert_eq!(
+        p.call("groups.pass.supply", &supply("initialize", &stranger))
+            .1["error"],
+        "pass_invalid"
+    );
+    let elsewhere = pass_on(
+        &issuer,
+        &key(0x55).public_key(),
+        1,
+        &device,
+        "initialize",
+        120_000,
+    );
+    assert_eq!(
+        p.call("groups.pass.supply", &supply("initialize", &elsewhere))
+            .1["error"],
+        "trust_failed"
+    );
+    let mut swapped = supply("initialize", &elsewhere);
+    swapped["serverKey"] = json!(hex::encode(key(0x55).public_key().as_bytes()));
+    p.call("groups.pass.supply", &swapped);
+    // The node proves key(1), not the key the pass names, so nothing is sent.
+    let (_, reply) = p.call("groups.create", &create);
+    assert_eq!(reply["error"], "trust_failed");
+    // The node refuses the pass (stale epoch) after it was sent. That answer
+    // is not proof the Space was never initialized (a commit can precede a
+    // failed reply), so the child recovers through an open pass and the
+    // owner check, never by asking for another initialize pass alone.
+    let refused = pass_on(
+        &issuer,
+        &key(1).public_key(),
+        2,
+        &device,
+        "initialize",
+        120_000,
+    );
+    p.call("groups.pass.supply", &supply("initialize", &refused));
     let (events, reply) = p.call("groups.create", &create);
     assert_eq!(reply["error"], "pass_required");
-    assert_eq!(events[0]["purpose"], "initialize");
+    assert_eq!(
+        events,
+        [
+            json!({"ev":"pass.needed","purpose":"open","creationOpId":OP,
+            "spaceId":hex::encode(SPACE)})
+        ]
+    );
+    // Plus still issues initialize while the Space is not active; that works.
 
     let init = pass(&issuer, &device, "initialize", 120_000);
     let (events, reply) = p.call("groups.pass.supply", &supply("initialize", &init));
@@ -326,7 +389,12 @@ async fn hosted_group_create_open_send_and_renew() {
     assert_eq!(reply["result"]["name"], "Team");
 
     // A pass the node refuses is forgotten and requested again.
-    let wrong = pass(&key(0x22), &device, "open", 120_000);
+    let forged = pass(&key(0x22), &device, "open", 120_000);
+    assert_eq!(
+        p.call("groups.pass.supply", &supply("open", &forged)).1["error"],
+        "pass_invalid"
+    );
+    let wrong = pass_on(&issuer, &key(1).public_key(), 2, &device, "open", 120_000);
     p.call("groups.pass.supply", &supply("open", &wrong));
     let (events, reply) = p.call("groups.info", &json!({"groupId":group}));
     assert_eq!(reply["error"], "pass_required");
@@ -347,6 +415,49 @@ async fn hosted_group_create_open_send_and_renew() {
     );
     assert!(events.is_empty());
     assert_eq!(reply["result"]["messages"][0]["text"], "hello hosted");
+    drop(p.0.stdin.take());
+    p.finish();
+
+    // Version 1 lists exactly the private Groups and cannot reach hosted ones.
+    let mut v1 = Pipe::start(dir);
+    v1.call("hello", &json!({"version":1}));
+    let (events, reply) = v1.call("groups.list", &json!({}));
+    assert!(events.is_empty());
+    let groups = reply["result"]["groups"].as_array().unwrap();
+    assert_eq!(groups.len(), 1, "{reply}");
+    assert_eq!(groups[0]["name"], "Atlas");
+    assert!(reply["result"].get("next").is_none());
+    let (events, reply) = v1.call("groups.info", &json!({"groupId":group}));
+    assert!(events.is_empty());
+    assert_eq!(reply["error"], "access_denied");
+    drop(v1.0.stdin.take());
+    v1.finish();
+
+    // The node committed initialize but the child stopped before recording
+    // it. Recovery opens the Space with an open pass and checks ownership.
+    {
+        let db = rusqlite::Connection::open(dir.join("client.sqlite")).unwrap();
+        db.execute(
+            "UPDATE hosted SET grp=NULL,owner=NULL,general=NULL,state='reserving'",
+            [],
+        )
+        .unwrap();
+    }
+    let mut p = Pipe::start(dir);
+    p.call("hello", &json!({"version":2}));
+    let (events, reply) = p.call("groups.create", &create);
+    assert_eq!(reply["result"]["state"], "reserving");
+    assert_eq!(
+        events,
+        [
+            json!({"ev":"pass.needed","purpose":"open","creationOpId":OP,
+            "spaceId":hex::encode(SPACE)})
+        ]
+    );
+    p.call("groups.pass.supply", &supply("open", &renewed));
+    let (events, reply) = p.call("groups.create", &create);
+    assert!(events.is_empty());
+    assert_eq!(reply["result"], created);
     drop(p.0.stdin.take());
     p.finish();
     let _ = stop_node.send(());

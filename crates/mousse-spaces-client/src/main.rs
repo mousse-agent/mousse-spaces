@@ -159,6 +159,11 @@ fn run() -> io::Result<()> {
             hello(input).and_then(|response| {
                 profile = Some(desktop::load()?);
                 v2 = response["version"] == 2;
+                if !v2 {
+                    if let Some(p) = profile.as_mut() {
+                        p.hide_hosted();
+                    }
+                }
                 Ok(response)
             })
         } else {

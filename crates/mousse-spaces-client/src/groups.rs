@@ -81,6 +81,15 @@ async fn connect<'a>(
     Ok(login(endpoint, entry).await??)
 }
 
+/// The Groups this session may see: hosted ones only from version 2.
+fn visible(profile: &Profile) -> impl Iterator<Item = &Binding> {
+    let shown = profile.hosted_visible;
+    profile
+        .groups
+        .iter()
+        .filter(move |g| shown || g.hosted.is_none())
+}
+
 fn summary(db: &Connection, handle: &str, c: &ChannelSummary) -> Result<Value> {
     let seen: Option<i64> = db
         .query_row(
@@ -153,7 +162,7 @@ async fn listed_directory(
 }
 
 async fn list(profile: &mut Profile, req: List) -> Result<Value> {
-    let mut iter = profile.groups.iter().peekable();
+    let mut iter = visible(profile).peekable();
     if let Some(cursor) = req.cursor {
         iter.find(|g| g.handle == cursor).ok_or(INVALID)?;
     }
@@ -272,6 +281,28 @@ async fn history(profile: &mut Profile, req: Older) -> Result<Value> {
 }
 
 pub(crate) async fn dispatch(profile: &mut Profile, op: Operation, input: &str) -> Result<Value> {
+    if !profile.hosted_visible {
+        // A version 1 session cannot satisfy passes: hosted Groups do not
+        // exist for it, under any operation.
+        if matches!(
+            op,
+            Operation::Create | Operation::CreateStatus | Operation::PassSupply
+        ) {
+            return Err(crate::Failure("unsupported"));
+        }
+        let named = serde_json::from_str::<Value>(input)
+            .ok()
+            .and_then(|v| v.get("groupId").and_then(Value::as_str).map(str::to_owned));
+        if let Some(handle) = named {
+            if profile
+                .groups
+                .iter()
+                .any(|g| g.handle == handle && g.hosted.is_some())
+            {
+                return Err(DENIED);
+            }
+        }
+    }
     match op {
         Operation::List => list(profile, object(input)?).await,
         Operation::Info => {

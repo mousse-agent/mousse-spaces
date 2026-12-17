@@ -109,10 +109,16 @@ pub struct Profile {
     pub(crate) profile_id: Id,
     /// DER roots for hosted nodes; `None` uses the public WebPKI roots.
     pub(crate) hosted_roots: Option<Vec<Vec<u8>>>,
-    /// `initialize` passes by creation operation, with their Space.
-    pub(crate) initializing: HashMap<Id, (Id, Supplied)>,
-    /// Creations waiting for an `initialize` pass, in request order.
-    pub(crate) wanted: Vec<Id>,
+    /// Passes for unfinished creations by operation: the Space, the pass and
+    /// whether it is an `open` pass for recovery.
+    pub(crate) initializing: HashMap<Id, (Id, Supplied, bool)>,
+    /// Creations waiting for a pass, in request order. A creation whose
+    /// `initialize` may have committed asks for an `open` pass on its Space.
+    pub(crate) wanted: Vec<(Id, Option<Id>)>,
+    /// Pinned Mousse Plus issuer keys. Without them hosted Groups are off.
+    pub(crate) plus_issuers: Vec<PublicKey>,
+    /// False for a version 1 session: hosted Groups are hidden entirely.
+    pub(crate) hosted_visible: bool,
 }
 
 /// The reviewed destination of a join: origin, server signing key
@@ -306,6 +312,8 @@ impl Profile {
                 grp BLOB CHECK(length(grp)=16),
                 owner BLOB CHECK(length(owner)=16),
                 general BLOB CHECK(length(general)=16),
+                space BLOB CHECK(length(space)=16),
+                attempted INTEGER NOT NULL DEFAULT 0,
                 state TEXT NOT NULL CHECK(state IN ('reserving','created'))
             ) STRICT;
             COMMIT;",
@@ -343,6 +351,8 @@ impl Profile {
             hosted_roots: None,
             initializing: HashMap::new(),
             wanted: Vec::new(),
+            plus_issuers: Vec::new(),
+            hosted_visible: true,
         };
         profile.sort();
         Ok(profile)
@@ -350,8 +360,22 @@ impl Profile {
 
     /// Trust hosted nodes through these DER roots instead of the public
     /// WebPKI roots (a private PKI or tests).
+    /// Test and debug builds only; a release build ignores it.
     pub fn set_hosted_roots(&mut self, roots: Option<Vec<Vec<u8>>>) {
-        self.hosted_roots = roots;
+        if cfg!(any(test, debug_assertions)) {
+            self.hosted_roots = roots;
+        }
+    }
+
+    /// Pin the Mousse Plus issuer keys that sign Space passes. Hosted Groups
+    /// stay unavailable until at least one is set.
+    pub fn set_plus_issuers(&mut self, keys: Vec<PublicKey>) {
+        self.plus_issuers = keys;
+    }
+
+    /// Hide hosted Groups from every operation, as for a version 1 session.
+    pub fn hide_hosted(&mut self) {
+        self.hosted_visible = false;
     }
 
     /// Events raised by the last request, in order: one `pass.needed` per
@@ -359,9 +383,11 @@ impl Profile {
     pub fn take_events(&mut self) -> Vec<serde_json::Value> {
         let mut events: Vec<serde_json::Value> = std::mem::take(&mut self.wanted)
             .into_iter()
-            .map(|op| {
-                serde_json::json!({"ev":"pass.needed","purpose":"initialize",
-                    "creationOpId":hex::encode(op)})
+            .map(|(op, space)| match space {
+                None => serde_json::json!({"ev":"pass.needed","purpose":"initialize",
+                    "creationOpId":hex::encode(op)}),
+                Some(space) => serde_json::json!({"ev":"pass.needed","purpose":"open",
+                    "creationOpId":hex::encode(op),"spaceId":hex::encode(space)}),
             })
             .collect();
         for b in &self.groups {

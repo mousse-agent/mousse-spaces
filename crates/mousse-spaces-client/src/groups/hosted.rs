@@ -11,11 +11,15 @@ use rusqlite::{params, OptionalExtension};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use spaces_client::{locator::Origin, Address};
-use spaces_core::Id;
+use spaces_core::{
+    pass::{IssuerKeys, SpacePass},
+    Id,
+};
 use zeroize::Zeroizing;
 
 const UNKNOWN: Failure = Failure("unknown_operation");
 const EXPIRED: Failure = Failure("pass_expired");
+const INVALID_PASS: Failure = Failure("pass_invalid");
 /// Creations journaled per profile, including finished ones.
 const JOURNAL: i64 = 64;
 /// A Space pass is a few hundred bytes; refuse anything far larger.
@@ -49,7 +53,24 @@ struct Supply {
     expires: u64,
 }
 
+/// The unfinished creation whose initialize was sent for `space`, and its
+/// device key. Anything else is a Space this profile does not hold.
+fn recovering(profile: &Profile, space: Id) -> Result<(Id, PublicKey)> {
+    let found: Option<(Id, Zeroizing<[u8; 32]>)> = profile
+        .db
+        .query_row(
+            "SELECT op_id,secret FROM hosted WHERE space=? AND attempted=1 AND state='reserving'",
+            [space],
+            |r| Ok((r.get(0)?, Zeroizing::new(r.get(1)?))),
+        )
+        .optional()?;
+    let (op, secret) = found.ok_or(crate::DENIED)?;
+    let key = SoftwareKey::from_secret_bytes(&secret).map_err(|_| STORAGE)?;
+    Ok((op, key.public_key()))
+}
+
 struct Row {
+    attempted: Option<Id>,
     request: String,
     secret: Zeroizing<[u8; 32]>,
     group: Option<Id>,
@@ -61,7 +82,8 @@ fn row(profile: &Profile, op: Id) -> Result<Option<Row>> {
     Ok(profile
         .db
         .query_row(
-            "SELECT request,secret,grp,owner,general FROM hosted WHERE op_id=?",
+            "SELECT request,secret,grp,owner,general,
+                CASE WHEN attempted=1 THEN space END FROM hosted WHERE op_id=?",
             [op],
             |r| {
                 Ok(Row {
@@ -70,6 +92,7 @@ fn row(profile: &Profile, op: Id) -> Result<Option<Row>> {
                     group: r.get(2)?,
                     owner: r.get(3)?,
                     general: r.get(4)?,
+                    attempted: r.get(5)?,
                 })
             },
         )
@@ -147,37 +170,62 @@ pub(super) async fn create(profile: &mut Profile, input: &str) -> Result<Value> 
     if saved.group.is_some() {
         return result(profile, &req.op_id, &saved);
     }
+    if profile.plus_issuers.is_empty() {
+        return Err(Failure("unsupported"));
+    }
     let now = spaces_client::now()?;
-    let Some((space, supplied)) = profile
+    let Some((space, supplied, recover)) = profile
         .initializing
         .get(&op)
-        .filter(|(_, s)| s.expires > now.saturating_add(5_000))
+        .filter(|(_, s, _)| s.expires > now.saturating_add(5_000))
         .cloned()
     else {
         profile.initializing.remove(&op);
-        want(profile, op);
+        want(profile, op, saved.attempted)?;
         return result(profile, &req.op_id, &saved);
     };
     if profile.groups.len() >= 16 {
         return Err(FULL);
     }
     let key = SoftwareKey::from_secret_bytes(&saved.secret).map_err(|_| STORAGE)?;
-    let created = match supplied
-        .endpoint
-        .initialize(
-            &key,
-            space,
-            supplied.pass.clone(),
-            op,
-            &req.name,
-            &req.display_name,
-        )
-        .await
-    {
+    let outcome = if recover {
+        // initialize may have committed before a restart: this device must
+        // already own the Space.
+        owned(&supplied, &key, space).await
+    } else {
+        // Record the attempt first: once sent, it may commit without a reply.
+        profile.db.execute(
+            "UPDATE hosted SET space=?,attempted=1 WHERE op_id=?",
+            params![space, op],
+        )?;
+        supplied
+            .endpoint
+            .initialize(
+                &key,
+                space,
+                supplied.pass.clone(),
+                op,
+                &req.name,
+                &req.display_name,
+            )
+            .await
+    };
+    // Only a trust failure is definitive: the node failed `hello`, before the
+    // pass or the initialize request was sent. Any answer after sending,
+    // even a refusal, may follow a commit (for example a failed file sync),
+    // so the attempt stays recorded and recovery goes through an `open` pass
+    // and the owner check.
+    if !recover && matches!(outcome, Err(spaces_client::Error::Trust)) {
+        profile
+            .db
+            .execute("UPDATE hosted SET attempted=0 WHERE op_id=?", [op])?;
+    }
+    let created = match outcome {
         Ok(created) => created,
         Err(spaces_client::Error::Denied) => {
             profile.initializing.remove(&op);
-            want(profile, op);
+            let attempted = row(profile, op)?.ok_or(STORAGE)?.attempted;
+            want(profile, op, attempted)?;
             return Err(PASS_REQUIRED);
         }
         Err(other) => return Err(other.into()),
@@ -198,9 +246,35 @@ pub(super) async fn create(profile: &mut Profile, input: &str) -> Result<Value> 
     result(profile, &req.op_id, &done)
 }
 
-fn want(profile: &mut Profile, op: Id) {
-    if !profile.wanted.contains(&op) {
-        profile.wanted.push(op);
+/// Ask for an `initialize` pass, or, once an initialize was sent, for an
+/// `open` pass on its Space so recovery can confirm ownership.
+fn want(profile: &mut Profile, op: Id, attempted: Option<Id>) -> Result<()> {
+    if !profile.wanted.iter().any(|(w, _)| *w == op) {
+        profile.wanted.push((op, attempted));
+    }
+    Ok(())
+}
+
+/// Open the Space with an `open` pass and confirm this device is its owner,
+/// returning what `initialize` would have.
+async fn owned(
+    supplied: &Supplied,
+    key: &SoftwareKey,
+    space: Id,
+) -> spaces_client::Result<spaces_client::Created> {
+    let mut client = supplied
+        .endpoint
+        .open_managed(key, space, supplied.pass.clone())
+        .await?;
+    let view = client.group_directory().await?;
+    let general = view.channels.iter().find(|c| c.is_general);
+    match general {
+        Some(general) if view.role == "owner" => Ok(spaces_client::Created {
+            group: space,
+            owner: view.my_member_id,
+            general: general.id,
+        }),
+        _ => Err(spaces_client::Error::Denied),
     }
 }
 
@@ -226,7 +300,10 @@ fn node(profile: &Profile, origin: &str) -> Result<(String, u16)> {
         .and_then(|p| p.parse::<u16>().ok())
         .filter(|p| *p != 0)
         .ok_or(INVALID)?;
-    if profile.hosted_roots.is_none() || format!("https://localhost:{port}") != origin {
+    if !cfg!(any(test, debug_assertions))
+        || profile.hosted_roots.is_none()
+        || format!("https://localhost:{port}") != origin
+    {
         return Err(INVALID);
     }
     Ok(("localhost".into(), port))
@@ -247,8 +324,41 @@ pub(super) fn supply(profile: &mut Profile, input: &str) -> Result<Value> {
     if req.pass.bytes().any(|b| b.is_ascii_uppercase()) {
         return Err(INVALID);
     }
-    if req.expires <= spaces_client::now()? {
+    let now = spaces_client::now()?;
+    if req.expires <= now {
         return Err(EXPIRED);
+    }
+    if profile.plus_issuers.is_empty() {
+        return Err(Failure("unsupported"));
+    }
+    // The parent alone is not trusted with the destination: Plus signs the
+    // pass, and the pass names the node by the key it proves in `hello`.
+    let device = match req.creation_op_id.as_deref() {
+        Some(op) => {
+            let saved = row(profile, fixed(op)?)?.ok_or(UNKNOWN)?;
+            SoftwareKey::from_secret_bytes(&saved.secret)
+                .map_err(|_| STORAGE)?
+                .public_key()
+        }
+        None => match profile.groups.iter().find(|b| b.group == space) {
+            Some(b) => b.hosted.as_ref().ok_or(crate::DENIED)?.key.public_key(),
+            None => recovering(profile, space)?.1,
+        },
+    };
+    let issuers = IssuerKeys::new(profile.plus_issuers.iter().copied());
+    let signed = SpacePass::open(&pass, &issuers).map_err(|_| INVALID_PASS)?;
+    if signed.space_id != space
+        || signed.purpose != req.purpose
+        || signed.expires != req.expires
+        || signed.creation_op_id.map(hex::encode) != req.creation_op_id
+    {
+        return Err(INVALID_PASS);
+    }
+    if signed.device_key_hash != device.fingerprint() {
+        return Err(INVALID_PASS);
+    }
+    if signed.node_id != server.fingerprint() {
+        return Err(Failure("trust_failed"));
     }
     let supplied = Supplied {
         endpoint: Endpoint {
@@ -264,20 +374,20 @@ pub(super) fn supply(profile: &mut Profile, input: &str) -> Result<Value> {
     };
     match (req.purpose.as_str(), req.creation_op_id.as_deref()) {
         ("open", None) => {
-            let hosted = profile
-                .groups
-                .iter()
-                .find(|b| b.group == space)
-                .and_then(|b| b.hosted.as_ref())
-                .ok_or(crate::DENIED)?;
-            hosted.supply(supplied)?;
+            if let Some(b) = profile.groups.iter().find(|b| b.group == space) {
+                b.hosted.as_ref().ok_or(crate::DENIED)?.supply(supplied)?;
+            } else {
+                let (op, _) = recovering(profile, space)?;
+                profile.wanted.retain(|(w, _)| *w != op);
+                profile.initializing.insert(op, (space, supplied, true));
+            }
         }
         ("initialize", Some(op)) => {
             let op: Id = fixed(op)?;
             let saved = row(profile, op)?.ok_or(UNKNOWN)?;
             if saved.group.is_none() {
-                profile.wanted.retain(|w| *w != op);
-                profile.initializing.insert(op, (space, supplied));
+                profile.wanted.retain(|(w, _)| *w != op);
+                profile.initializing.insert(op, (space, supplied, false));
             }
         }
         ("join", _) => return Err(Failure("unsupported")),
