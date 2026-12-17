@@ -4,10 +4,10 @@ use rcgen::{
     BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
     KeyUsagePurpose,
 };
-use spaces_client::{now, pin, Address, Endpoint, Error};
+use spaces_client::{now, pin, Address, Endpoint, Error, PendingState};
 use spaces_core::{
     pass::{issuer_key_id, IssuerKeys, Mode, PassLimits, SignedEnvelope, SpacePass},
-    wire::Owner,
+    wire::{Action, Owner},
     Id,
 };
 use spaces_store::{GroupLimits, ManagedStore, Service, SoftwareKey, StageRequest};
@@ -1082,5 +1082,375 @@ async fn reauth_refuses_a_wrong_pass() {
     assert!(end > now().unwrap() + 60_000);
     client.group_info().await.unwrap();
     drop(client);
+    r.shutdown().await;
+}
+
+/// A `join` pass for `invite`, built from what [`pass_with`] would sign.
+fn join_pass(issuer: &SoftwareKey, device: &SoftwareKey, invite: Id, s: Spec) -> Vec<u8> {
+    let env = SignedEnvelope::decode(&pass_with(issuer, device, "join", s)).unwrap();
+    let mut p = SpacePass::decode(&env.record).unwrap();
+    p.invite_id = Some(invite);
+    SignedEnvelope::sign(p.encode(), issuer).encode()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn managed_join_waits_for_approval() {
+    let dir = tempfile::tempdir().unwrap();
+    let r = initialized(&dir.path().join("managed")).await;
+    let (issuer, owner, guest) = (key(0x11), key(0x33), key(0x44));
+    let mut admin =
+        r.e.open_managed(&owner, SPACE, pass(&issuer, &owner, "open"))
+            .await
+            .unwrap();
+    let invite = admin
+        .command([4; 16], Action::Invite(now().unwrap() + 60_000))
+        .await
+        .unwrap()
+        .unwrap();
+    let other_invite = admin
+        .command([5; 16], Action::Invite(now().unwrap() + 60_000))
+        .await
+        .unwrap()
+        .unwrap();
+
+    // The pass binds one invite; presenting it for another is refused.
+    let bound = join_pass(&issuer, &guest, invite, NORMAL);
+    assert!(r
+        .e
+        .join_managed(&guest, SPACE, other_invite, "Jo", bound.clone())
+        .await
+        .is_err());
+    // An expired pass and an open pass cannot join.
+    let expired = join_pass(
+        &issuer,
+        &guest,
+        invite,
+        Spec {
+            shift_ms: -120_001,
+            ..NORMAL
+        },
+    );
+    assert!(r
+        .e
+        .join_managed(&guest, SPACE, invite, "Jo", expired)
+        .await
+        .is_err());
+    assert!(r
+        .e
+        .join_managed(&guest, SPACE, invite, "Jo", pass(&issuer, &guest, "open"))
+        .await
+        .is_err());
+    assert!(admin.pending(None).await.unwrap().is_empty());
+
+    // A valid pass creates a pending request; the node decides admission.
+    let claim =
+        r.e.join_managed(&guest, SPACE, invite, "Jo", bound.clone())
+            .await
+            .unwrap();
+    let repeated =
+        r.e.join_managed(&guest, SPACE, invite, "Jo", bound)
+            .await
+            .unwrap();
+    assert_eq!(claim.id, repeated.id);
+    let open = pass(&issuer, &guest, "open");
+    assert!(r.e.open_managed(&guest, SPACE, open.clone()).await.is_err());
+    let pending = admin.pending(None).await.unwrap().pop().unwrap();
+    assert_eq!(pending.applicant, guest.public_key());
+    admin
+        .command(
+            [6; 16],
+            Action::Decide {
+                pending,
+                approve: true,
+            },
+        )
+        .await
+        .unwrap();
+    r.e.open_managed(&guest, SPACE, open).await.unwrap();
+    drop(admin);
+    r.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn standalone_refuses_join_passes() {
+    let root = tempfile::tempdir().unwrap();
+    let t = tls();
+    let (creator, owner, guest, issuer) = (key(2), key(0x33), key(0x44), key(0x11));
+    let server = Server::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        Service::open(root.path()).unwrap(),
+        t.cert.clone(),
+        t.key.clone(),
+        key(1),
+        creator.public_key(),
+    )
+    .await
+    .unwrap();
+    let e = endpoint(server.address().unwrap(), &t);
+    let (stop, rx) = oneshot::channel::<()>();
+    let task = tokio::spawn(server.run(async move {
+        let _ = rx.await;
+    }));
+    let created = e
+        .create(
+            &creator,
+            OP,
+            Owner::new(OP, "Team".into(), "Ada".into(), &owner),
+        )
+        .await
+        .unwrap();
+    let mut admin = e.open(&owner, created.group).await.unwrap();
+    let invite = admin
+        .command([4; 16], Action::Invite(now().unwrap() + 60_000))
+        .await
+        .unwrap()
+        .unwrap();
+    // The invite is live, so only the pass causes the refusal.
+    let env =
+        SignedEnvelope::decode(&pass_for(&issuer, &guest, "join", NORMAL, created.group)).unwrap();
+    let mut p = SpacePass::decode(&env.record).unwrap();
+    p.invite_id = Some(invite);
+    let bound = SignedEnvelope::sign(p.encode(), &issuer).encode();
+    assert!(matches!(
+        e.join_managed(&guest, created.group, invite, "Jo", bound)
+            .await,
+        Err(Error::Denied)
+    ));
+    assert!(admin.pending(None).await.unwrap().is_empty());
+    drop(admin);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+/// Issue an invite as the owner with operation `op`.
+async fn issue_invite(r: &Running, op: Id, expires: u64) -> Id {
+    let owner = key(0x33);
+    let mut admin =
+        r.e.open_managed(&owner, SPACE, pass(&key(0x11), &owner, "open"))
+            .await
+            .unwrap();
+    admin
+        .command(op, Action::Invite(expires))
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn approval_answers_only_the_approved_invite() {
+    let dir = tempfile::tempdir().unwrap();
+    let r = initialized(&dir.path().join("managed")).await;
+    let (issuer, owner, guest) = (key(0x11), key(0x33), key(0x44));
+    let invite = issue_invite(&r, [4; 16], now().unwrap() + 60_000).await;
+    let other = issue_invite(&r, [5; 16], now().unwrap() + 60_000).await;
+    let bound = join_pass(&issuer, &guest, invite, NORMAL);
+    let claim =
+        r.e.join_managed(&guest, SPACE, invite, "Jo", bound.clone())
+            .await
+            .unwrap();
+    let mut admin =
+        r.e.open_managed(&owner, SPACE, pass(&issuer, &owner, "open"))
+            .await
+            .unwrap();
+    let pending = admin.pending(None).await.unwrap().pop().unwrap();
+    admin
+        .command(
+            [6; 16],
+            Action::Decide {
+                pending,
+                approve: true,
+            },
+        )
+        .await
+        .unwrap();
+    drop(admin);
+    // A pass for another invite, on the same device, learns nothing.
+    let wrong = join_pass(&issuer, &guest, other, NORMAL);
+    assert!(r
+        .e
+        .pending_status_managed(&guest, SPACE, claim.id, wrong.clone())
+        .await
+        .is_err());
+    assert!(r
+        .e
+        .cancel_pending_managed(&guest, SPACE, claim.id, wrong)
+        .await
+        .is_err());
+    assert_eq!(
+        r.e.pending_status_managed(&guest, SPACE, claim.id, bound)
+            .await
+            .unwrap(),
+        PendingState::Approved
+    );
+    r.shutdown().await;
+}
+
+/// Open a managed session as the owner and issue one live invite.
+async fn invite_for_guest(r: &Running) -> Id {
+    let owner = key(0x33);
+    let mut admin =
+        r.e.open_managed(&owner, SPACE, pass(&key(0x11), &owner, "open"))
+            .await
+            .unwrap();
+    admin
+        .command([4; 16], Action::Invite(now().unwrap() + 60_000))
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn managed_applicant_checks_and_cancels_with_its_join_pass() {
+    let dir = tempfile::tempdir().unwrap();
+    let r = initialized(&dir.path().join("managed")).await;
+    let (issuer, guest, other) = (key(0x11), key(0x44), key(0x55));
+    let invite = invite_for_guest(&r).await;
+    let bound = join_pass(&issuer, &guest, invite, NORMAL);
+    let claim =
+        r.e.join_managed(&guest, SPACE, invite, "Jo", bound.clone())
+            .await
+            .unwrap();
+    // A reconnect with the same key and join pass sees the request.
+    assert_eq!(
+        r.e.pending_status_managed(&guest, SPACE, claim.id, bound.clone())
+            .await
+            .unwrap(),
+        PendingState::Pending
+    );
+    // Another key, a pass for another invite, or an open pass is refused.
+    assert!(r
+        .e
+        .pending_status_managed(
+            &other,
+            SPACE,
+            claim.id,
+            join_pass(&issuer, &other, invite, NORMAL)
+        )
+        .await
+        .is_err());
+    assert!(r
+        .e
+        .pending_status_managed(
+            &guest,
+            SPACE,
+            claim.id,
+            join_pass(&issuer, &guest, [0xee; 16], NORMAL)
+        )
+        .await
+        .is_err());
+    assert!(r
+        .e
+        .pending_status_managed(&guest, SPACE, claim.id, pass(&issuer, &guest, "open"))
+        .await
+        .is_err());
+    assert_eq!(
+        r.e.cancel_pending_managed(&guest, SPACE, claim.id, bound.clone())
+            .await
+            .unwrap(),
+        PendingState::Closed
+    );
+    assert_eq!(
+        r.e.pending_status_managed(&guest, SPACE, claim.id, bound)
+            .await
+            .unwrap(),
+        PendingState::Closed
+    );
+    r.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn join_never_commits_after_the_lease_ends() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("managed");
+    let r = initialized(&root).await;
+    let (issuer, owner, guest) = (key(0x11), key(0x33), key(0x44));
+    let invite = invite_for_guest(&r).await;
+    // An invite that expires while the join waits: only a committed prune
+    // could delete it.
+    issue_invite(&r, [7; 16], now().unwrap() + 300).await;
+    let file = root
+        .join("spaces")
+        .join(hex::encode(SPACE))
+        .join("space.sqlite");
+    let invites = || -> i64 {
+        rusqlite::Connection::open(&file)
+            .unwrap()
+            .query_row("SELECT count(*) FROM invites", [], |r| r.get(0))
+            .unwrap()
+    };
+    assert_eq!(invites(), 2);
+    // Hold the writer lock so the join waits past the end of its lease.
+    let blocker = rusqlite::Connection::open(&file).unwrap();
+    blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
+    r.assignments.set(SPACE, assignment(700));
+    let join = {
+        let e = r.e.clone();
+        let bound = join_pass(&issuer, &guest, invite, NORMAL);
+        tokio::spawn(async move { e.join_managed(&key(0x44), SPACE, invite, "Jo", bound).await })
+    };
+    tokio::time::sleep(Duration::from_millis(1_200)).await;
+    blocker.execute_batch("ROLLBACK").unwrap();
+    drop(blocker);
+    assert!(join.await.unwrap().is_err());
+    // Nothing was written, not even the prune of the expired invite.
+    assert_eq!(invites(), 2);
+    // With the lease renewed, no request was recorded.
+    r.assignments.set(SPACE, assignment(600_000));
+    let _ = guest;
+    let mut admin =
+        r.e.open_managed(&owner, SPACE, pass(&issuer, &owner, "open"))
+            .await
+            .unwrap();
+    assert!(admin.pending(None).await.unwrap().is_empty());
+    drop(admin);
+    r.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_denied_endpoint_gets_no_queued_one_shot_reply() {
+    let dir = tempfile::tempdir().unwrap();
+    let pause = std::sync::Arc::new(mousse_spaces::Pause::default());
+    let live = mousse_spaces::LiveLimits {
+        reply_pause: Some(("pending.status".into(), pause.clone())),
+        ..Default::default()
+    };
+    let r = start_with(&dir.path().join("managed"), live).await;
+    let (issuer, owner, guest) = (key(0x11), key(0x33), key(0x44));
+    r.e.initialize(
+        &owner,
+        SPACE,
+        pass(&issuer, &owner, "initialize"),
+        OP,
+        "Team",
+        "Ada",
+    )
+    .await
+    .unwrap();
+    let invite = invite_for_guest(&r).await;
+    let bound = join_pass(&issuer, &guest, invite, NORMAL);
+    let claim =
+        r.e.join_managed(&guest, SPACE, invite, "Jo", bound.clone())
+            .await
+            .unwrap();
+    // The status reply is built and waits to be written.
+    let status = {
+        let e = r.e.clone();
+        tokio::spawn(async move {
+            e.pending_status_managed(&key(0x44), SPACE, claim.id, bound)
+                .await
+        })
+    };
+    tokio::time::timeout(Duration::from_secs(10), pause.reached.notified())
+        .await
+        .unwrap();
+    // The applicant's endpoint is denied while the reply is held.
+    let until = now().unwrap() + 60_000;
+    assert_eq!(admin_deny(&r.admin, [0xe0; 32], until).await, "denied");
+    pause.resume.notify_one();
+    let got = tokio::time::timeout(Duration::from_secs(10), status)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(got.is_err(), "a reply left after deny: {got:?}");
     r.shutdown().await;
 }

@@ -30,4 +30,5 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Securit
 [dev-dependencies]
 spaces-client = { path = "../spaces-client" }
 tempfile.workspace = true
+rusqlite = { version = "0.38", features = ["bundled"] }
 rcgen = { version = "0.14", default-features = false, features = ["ring"] }
