@@ -413,6 +413,8 @@ pub(crate) async fn dispatch(profile: &mut Profile, op: Operation, input: &str) 
         Operation::Retention => Box::pin(commands::retention(profile, input)).await,
         Operation::ChannelPosting => Box::pin(commands::posting(profile, input)).await,
         Operation::ChannelMute => Box::pin(commands::mute(profile, input)).await,
+        Operation::Leave => Box::pin(commands::depart(profile, input, false)).await,
+        Operation::Delete => Box::pin(commands::depart(profile, input, true)).await,
         Operation::JoinPreview => Box::pin(join::preview(profile, input)).await,
         Operation::Join => Box::pin(join::join(profile, input)).await,
         Operation::JoinStatus => Box::pin(join::status(profile, input)).await,

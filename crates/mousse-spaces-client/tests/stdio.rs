@@ -641,6 +641,44 @@ async fn invite_join_approve_and_read_general_over_lan() {
     names.sort_by_key(|n| n.to_string());
     assert_eq!(names, vec![json!("Atlas"), json!("Other")]);
     assert_eq!(guest.call("groups.join.status", &op)["result"], joined);
+
+    // Leaving and deleting revoke the caller's own device. The journal and the
+    // departed-device receipt still answer a retry and a status read.
+    let atlas_now = owner.call("groups.info", &json!({"groupId":handle}))["result"].clone();
+    let not_owner = json!({"groupId":joined["groupId"],"opId":"delete-0",
+        "expectedRevision":atlas_now["revision"]});
+    assert_eq!(
+        guest.call("groups.delete", &not_owner)["error"],
+        "access_denied"
+    );
+    let leave = json!({"groupId":joined["groupId"],"opId":"leave-1",
+        "expectedRevision":atlas_now["revision"]});
+    let left = guest.call("groups.leave", &leave)["result"].clone();
+    assert!(left["revision"].is_string());
+    assert_eq!(guest.call("groups.leave", &leave)["result"], left);
+    let status = json!({"groupId":joined["groupId"],"opId":"leave-1"});
+    let read = guest.call("groups.commands.status", &status)["result"].clone();
+    assert_eq!(read["state"], "committed");
+    assert_eq!(read["result"], left);
+    assert_eq!(
+        guest.call("groups.info", &json!({"groupId":joined["groupId"]}))["error"],
+        "access_denied"
+    );
+    let roster = owner.call("groups.info", &json!({"groupId":handle}))["result"].clone();
+    assert_eq!(roster["members"].as_array().unwrap().len(), 1);
+    let delete = json!({"groupId":handle,"opId":"delete-1","expectedRevision":roster["revision"]});
+    let deleted = owner.call("groups.delete", &delete)["result"].clone();
+    assert!(deleted["revision"].is_string());
+    assert_eq!(owner.call("groups.delete", &delete)["result"], deleted);
+    let gone = json!({"groupId":handle,"opId":"delete-1"});
+    assert_eq!(
+        owner.call("groups.commands.status", &gone)["result"]["result"],
+        deleted
+    );
+    assert_eq!(
+        owner.call("groups.info", &json!({"groupId":handle}))["error"],
+        "access_denied"
+    );
     guest.finish();
     owner.finish();
     stop.send(()).unwrap();
@@ -2335,6 +2373,14 @@ async fn management_is_version_2_only_and_a_floor_reaches_only_version_2() {
         (
             "groups.channels.mute",
             json!({"groupId":handle,"opId":"m","channelId":hex::encode(g.general),"muted":true}),
+        ),
+        (
+            "groups.leave",
+            json!({"groupId":handle,"opId":"l","expectedRevision":"2"}),
+        ),
+        (
+            "groups.delete",
+            json!({"groupId":handle,"opId":"d","expectedRevision":"2"}),
         ),
     ] {
         assert_eq!(v1.call(op, &input)["error"], "unsupported", "{op}");

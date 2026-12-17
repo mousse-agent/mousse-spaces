@@ -688,3 +688,53 @@ pub(super) async fn mute(profile: &mut Profile, input: &str) -> Result<Value> {
     .await?;
     output(profile, &req.group_id, &request, &receipt)
 }
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct Departure {
+    group_id: String,
+    op_id: String,
+    expected_revision: String,
+}
+
+/// Leave the Group (remove your own member) or, as its owner, delete it. Both
+/// revoke this device once they commit. The server keeps its receipt readable
+/// by this device for an hour, so a retry and `groups.commands.status` still
+/// answer; a lost reply stays unknown until one of them does.
+pub(super) async fn depart(profile: &mut Profile, input: &str, delete: bool) -> Result<Value> {
+    let req: Departure = object(input)?;
+    if !token(&req.op_id) {
+        return Err(INVALID);
+    }
+    let expected = counter(&req.expected_revision)?;
+    let kind = if delete {
+        "group.delete"
+    } else {
+        "member.leave"
+    };
+    let request = json!({"kind":kind,"expectedRevision":req.expected_revision});
+    let text = request.to_string();
+    // The journal answers a retry without a session: the device may already be revoked.
+    let action = if journaled(&profile.db, &req.group_id, &req.op_id, &text)?.is_some() {
+        None
+    } else if delete {
+        Some(Action::DeleteGroup)
+    } else {
+        let client = connect(&profile.endpoint, &profile.groups, &req.group_id).await?;
+        let me = client.member();
+        drop(client);
+        Some(Action::RemoveMember(me))
+    };
+    let receipt = execute(
+        &mut profile.db,
+        &profile.endpoint,
+        &profile.groups,
+        &req.group_id,
+        &req.op_id,
+        &text,
+        expected,
+        action,
+    )
+    .await?;
+    output(profile, &req.group_id, &request, &receipt)
+}
