@@ -147,6 +147,17 @@ impl Transport {
         .await
     }
 
+    /// A connection with no Group, for the creator code exchange.
+    pub(crate) async fn connect_only(endpoint: &Endpoint) -> Result<Self> {
+        let socket = timeout(TIMEOUT, connect(endpoint))
+            .await
+            .map_err(|_| Error::Transport)??;
+        Ok(Self {
+            socket,
+            group: None,
+        })
+    }
+
     pub(super) async fn authenticate_with(
         endpoint: &Endpoint,
         group: Option<Id>,
@@ -224,6 +235,7 @@ impl Transport {
                 "id_conflict" => Error::Conflict,
                 "stale_revision" => Error::Stale,
                 "limit" => Error::Limit,
+                "pairing_failed" => Error::Pairing,
                 _ => Error::Invalid,
             }),
             kind if kind == expected => Ok(fields),

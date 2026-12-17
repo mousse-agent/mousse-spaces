@@ -1,10 +1,32 @@
 # Creator code exchange v1 (proposal)
 
-**Experimental and pending independent protocol review.** The
-[implementation](../crates/spaces-core/src/creator_pairing/mod.rs) exists
-only under `cfg(test)`. It has no transport, persistent state or grant API.
-The only successful result is a confirmed device public key and claim ID.
-No existing endpoint accepts these messages.
+**Pending independent protocol review.** The
+[implementation](../crates/spaces-core/src/creator_pairing/mod.rs) runs on
+an unclaimed standalone server. The only successful result is a confirmed
+device public key and claim ID. The listener then persists that key as the
+single creator and retires the code.
+
+## Transport
+
+The listener carries the exchange on one socket with no Group, using the
+usual frames. Each body is a map with one byte string at key 1.
+
+| Request | Body | Reply |
+| --- | --- | --- |
+| `pair.hello` | client nonce (32 bytes) | `challenge` with the signed hello |
+| `pair.begin` | Begin | `ok` with Reply |
+| `pair.finish` | Finish | `ok` with the claim ID |
+
+The socket's random 16-byte handle is the local channel handle. Any failure
+returns the error `pairing_failed` and closes the socket. A socket that closes
+mid-attempt cancels its attempt. Once a creator is set, `pair.hello` fails.
+The operator issues the code with `Server::issue_creator_code` or
+`serve ... @CREATOR_FILE`. The setup link carries the listener origin, the
+server key fingerprint and the TLS leaf pin. The client
+(`Endpoint::claim_creator`) requires the link to match its trusted endpoint,
+then checks the TLS pin and the signed hello against that server key.
+The client saves the key and claim before sending Finish. After a lost
+reply, a creator `auth` with that key reports whether it was installed.
 
 ## Local inputs and lifetime
 

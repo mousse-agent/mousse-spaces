@@ -1,4 +1,5 @@
-//! Offline protocol review only. No listener, grant authority or persistent state.
+//! Creator code exchange v1 (`spec/creator-pairing.md`). The listener owns
+//! the transport, the volatile slot and persisting the confirmed creator key.
 use crate::{
     locator::{Action, Connection, Context, Destination, Locator},
     wire::{bytes, key, pack, text, Challenge, Fields, Hash, Invalid},
@@ -20,8 +21,8 @@ const RESPONSE: usize = SHARE + cpace::TAG_LEN;
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 #[error("pairing_failed")]
-struct Failed;
-type Result<T> = std::result::Result<T, Failed>;
+pub struct Failed;
+pub type Result<T> = std::result::Result<T, Failed>;
 
 fn require(condition: bool) -> Result<()> {
     condition.then_some(()).ok_or(Failed)
@@ -53,24 +54,47 @@ macro_rules! redact {
     )+};
 }
 
-struct Hello(Vec<u8>);
-struct Begin(Vec<u8>);
-struct Reply(Vec<u8>);
-struct Finish(Vec<u8>);
+macro_rules! message {
+    ($($ty:ident),+) => {$(
+        /// One exchange step as received or sent on the wire.
+        pub struct $ty(Vec<u8>);
+        impl $ty {
+            pub fn from_bytes(raw: Vec<u8>) -> Self {
+                Self(raw)
+            }
+            pub fn into_bytes(self) -> Vec<u8> {
+                self.0
+            }
+        }
+    )+};
+}
+message!(Hello, Begin, Reply, Finish);
 redact!(Hello, Begin, Reply, Finish, Binding, Transcript);
 
+mod rng;
 mod server;
+#[cfg(test)]
 mod tests;
+pub use rng::SystemRng;
+pub use server::{Channel, Server, Verified};
 
 /// The selected locator cannot supply its own independent trust decision.
 #[derive(Clone)]
-struct Binding {
+pub struct Binding {
     connection: Connection,
     server: PublicKey,
 }
 
 impl Binding {
-    fn checked(
+    pub fn server(&self) -> PublicKey {
+        self.server
+    }
+
+    pub fn connection(&self) -> &Connection {
+        &self.connection
+    }
+
+    pub fn checked(
         locator: &Locator,
         trusted: &Connection,
         server: PublicKey,
@@ -119,15 +143,15 @@ struct Transcript {
     b: Vec<u8>,
 }
 
-// A client owns a fresh nonce and borrows only the selected creator key.
-struct Client<'a> {
+/// A client owns a fresh nonce and borrows only the selected creator key.
+pub struct Client<'a> {
     binding: Binding,
     device: &'a SoftwareKey,
     claim: Id,
     nonce: Hash,
 }
 
-struct Waiting<'a> {
+pub struct Waiting<'a> {
     device: &'a SoftwareKey,
     claim: Id,
     started: u64,
@@ -139,7 +163,7 @@ struct Waiting<'a> {
 redact!(Client<'_>, Waiting<'_>);
 
 impl<'a> Client<'a> {
-    fn new(
+    pub fn new(
         binding: Binding,
         device: &'a SoftwareKey,
         claim: Id,
@@ -157,7 +181,12 @@ impl<'a> Client<'a> {
         })
     }
 
-    fn start(
+    /// The client nonce to send with the pairing hello.
+    pub fn nonce(&self) -> Hash {
+        self.nonce
+    }
+
+    pub fn start(
         self,
         hello: Hello,
         code: DirectCode,
@@ -196,7 +225,7 @@ impl<'a> Client<'a> {
 
 impl Waiting<'_> {
     // Consumes the initiator even on malformed replies or failed confirmation.
-    fn finish(self, reply: Reply, now: u64) -> Result<Finish> {
+    pub fn finish(self, reply: Reply, now: u64) -> Result<Finish> {
         require(self.started <= now && now < self.challenge.expires)?;
         let mut f = fields(&reply.0)?;
         let b = f.fixed::<RESPONSE>(1)?;

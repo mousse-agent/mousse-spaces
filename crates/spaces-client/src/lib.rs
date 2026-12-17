@@ -1,7 +1,9 @@
 //! Headless native client. Provision trust and scoped signing keys out of band.
 //! Each connection is bound to one Group and one fresh authentication proof.
 mod directory;
+mod pairing;
 mod renew;
+pub use pairing::{ClaimState, SetupCandidate};
 mod transport;
 pub use directory::{Bot, ChannelInfo, ChannelSummary, GroupDirectory, Member, Page, PAGE_LIMIT};
 pub use live::{Event, Subscription};
@@ -52,6 +54,8 @@ pub enum Error {
     Stale,
     #[error("limit")]
     Limit,
+    #[error("pairing_failed")]
+    Pairing,
     #[error("outbox_unavailable")]
     Outbox,
 }

@@ -58,9 +58,9 @@ independently before trusting a server. Link handling stops at preview.
 See the [proposed locator format](spec/locators.md) for the typed encoder,
 address checks, expiration rules and public vectors.
 
-The [creator code exchange proposal](spec/creator-pairing.md) is available
-for offline protocol review in the core crate's unit tests. The listener
-still requires a separately provisioned creator key.
+A standalone server can also start without a creator and pair one with a
+[creator code](spec/creator-pairing.md). See
+[Claiming creator rights with a code](#claiming-creator-rights-with-a-code).
 
 ## Standalone server
 
@@ -122,6 +122,28 @@ An authorized inviter can issue a one-use invite for at most 24 hours.
 bytes of `Pending::comparison` as 12 hex digits through a known channel
 before signing `Action::Decide`. Approval requires another `open` by the new
 member. Each socket serves one role and Group. Reconnect after errors.
+
+### Claiming creator rights with a code
+
+Instead of `CREATOR_PUBLIC_HEX`, pass `@CREATOR_FILE`. If that file holds a
+paired key, the server uses it. Otherwise the server writes a setup link and
+a 12-character code to the new private file `CREATOR_FILE.code`. Deliver the
+code privately and separately from the link. The code is single use, lasts
+ten minutes and allows five attempts. An expired, unused code can be
+replaced; a restart rewrites the code file in place. The server never logs it.
+
+On the creator's client, configure the `Endpoint` as above, then call
+`Endpoint::review_setup_link(link)` to compare the link with that endpoint
+and `Endpoint::claim_creator(link, code, creator_key, claim_id, save)`. `save` must
+durably store the key and claim; it runs before the final step is sent. If the
+reply is then lost, `Endpoint::claim_status(creator_key)` proves the key and
+reports `Installed` or `NotInstalled`. The client
+refuses a link for another origin, TLS pin or server key, and verifies the
+pin and signed hello before the exchange. On success the server saves the
+key to `CREATOR_FILE` and deletes the code file. That key is then the only
+creator and can call `Endpoint::create`. The listener accepts one pairing
+socket at a time. Library hosts use `Server::bind(..., None)` and
+`Server::issue_creator_code(save)`.
 
 ### Group permissions
 

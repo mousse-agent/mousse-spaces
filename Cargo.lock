@@ -693,6 +693,7 @@ dependencies = [
  "mousse-net-core",
  "rcgen",
  "rusqlite",
+ "rustls-webpki",
  "sha2",
  "socket2",
  "spaces-client",
@@ -1194,6 +1195,7 @@ name = "spaces-core"
 version = "0.1.0"
 dependencies = [
  "data-encoding",
+ "getrandom 0.4.4",
  "hex",
  "mousse-net-core",
  "rand_core",
