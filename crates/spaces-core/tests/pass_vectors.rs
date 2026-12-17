@@ -118,14 +118,42 @@ fn generate() -> Json {
         now,
         "ok",
     );
-    push("valid_join", base(&issuer, &device, "join"), &issuer, "join", now, "ok");
-    push("valid_bot", base(&issuer, &device, "bot"), &issuer, "bot", now, "ok");
+    push(
+        "valid_join",
+        base(&issuer, &device, "join"),
+        &issuer,
+        "join",
+        now,
+        "ok",
+    );
+    push(
+        "valid_bot",
+        base(&issuer, &device, "bot"),
+        &issuer,
+        "bot",
+        now,
+        "ok",
+    );
     let mut no_invite = base(&issuer, &device, "open");
     no_invite.purpose = "join".into();
-    push("join_without_invite", no_invite, &issuer, "join", now, "operation");
+    push(
+        "join_without_invite",
+        no_invite,
+        &issuer,
+        "join",
+        now,
+        "operation",
+    );
     let mut no_bot = base(&issuer, &device, "open");
     no_bot.purpose = "bot".into();
-    push("bot_without_bot_key", no_bot, &issuer, "bot", now, "operation");
+    push(
+        "bot_without_bot_key",
+        no_bot,
+        &issuer,
+        "bot",
+        now,
+        "operation",
+    );
     let mut stray = base(&issuer, &device, "open");
     stray.invite_id = Some([0x1e; 16]);
     push("open_with_invite", stray, &issuer, "open", now, "operation");
