@@ -200,6 +200,9 @@ pub(crate) struct Live {
     endpoint_ref: [u8; 32],
     /// The denial sequence when this session was admitted.
     denial_seq: u64,
+    /// The admitting pass's purpose and expiry (Unix milliseconds).
+    purpose: &'static str,
+    expires: u64,
 }
 pub(crate) enum State {
     New,
@@ -397,6 +400,35 @@ impl Engine {
                 };
                 Ok(("ok", body))
             }
+            // Renew a managed session in place with a fresh pass.
+            (
+                "reauth",
+                State::Active {
+                    proof,
+                    grant: Some(live),
+                    ..
+                },
+            ) if proof.group() == r.group => {
+                let Backend::Managed(m) = &self.backend else {
+                    return Err(wire::Invalid.into());
+                };
+                let raw = single(&r.body)?;
+                let (pass, fresh) = m.grant(proof, &raw, live.purpose, now)?;
+                // Same Space, device, purpose, assignment and policy; a later expiry.
+                ensure(
+                    fresh.receipt == live.grant.receipt
+                        && fresh.limits == live.grant.limits
+                        && pass.limits.history_days == live.history_days
+                        && pass.expires > live.expires,
+                )?;
+                let lease = m
+                    .assignments
+                    .current(fresh.receipt.space_id, fresh.receipt.epoch, now)?
+                    .lease_until;
+                live.grant.deadline = fresh.deadline;
+                live.expires = pass.expires;
+                Ok(("ok", pack(vec![(1, Uint(pass.expires.min(lease)))])))
+            }
             (
                 kind,
                 State::Active {
@@ -413,6 +445,7 @@ impl Engine {
                             history_days,
                             endpoint_ref,
                             denial_seq,
+                            ..
                         }),
                     ) => {
                         ensure(!m.denials.denied_since(&endpoint_ref, denial_seq))?;
@@ -606,6 +639,8 @@ fn managed_auth(m: &mut Managed, proof: &Proof, now: u64) -> Result<(Vec<u8>, Op
                     history_days,
                     endpoint_ref: verified.endpoint_ref,
                     denial_seq,
+                    purpose: "open",
+                    expires: verified.expires,
                 }),
             ))
         }
