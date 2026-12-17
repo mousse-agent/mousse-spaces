@@ -17,7 +17,7 @@ signature = ECDSA P-256 / SHA-256 over the record bytes (RFC 6979 by the issuer)
 
 The record is a canonical CBOR map (deterministic encoding, unsigned integer
 keys in ascending order, shortest lengths). Every key below is required
-except 15. A noncanonical encoding (such as an integer not in its shortest form), a key not listed, a wrong type, a wrong length or a value above
+except 15, 18 and 19, which are each present exactly for one purpose. A noncanonical encoding (such as an integer not in its shortest form), a key not listed, a wrong type, a wrong length or a value above
 2^63 − 1 rejects the pass.
 
 | Key | Name | Type | Rule |
@@ -30,7 +30,7 @@ except 15. A noncanonical encoding (such as an integer not in its shortest form)
 | 6 | epoch | uint | ≥ 1, the Space's assignment epoch |
 | 7 | personRef | bstr 32 | opaque per (realm, user, Space) |
 | 8 | deviceKeyHash | bstr 32 | SHA-256 of the device's 65-byte SEC1 public key |
-| 9 | purpose | text | 1–32 bytes: `open`, `initialize` (`join`, `bot` reserved) |
+| 9 | purpose | text | 1–32 bytes: `open`, `initialize`, `join` or `bot` |
 | 10 | issuedAt | uint | Unix milliseconds |
 | 11 | expires | uint | Unix milliseconds |
 | 12 | mode | text | `full` or `read_only` |
@@ -39,6 +39,13 @@ except 15. A noncanonical encoding (such as an integer not in its shortest form)
 | 15 | creationOpId | bstr 16 | present exactly when purpose is `initialize` |
 | 16 | endpointRef | bstr 32 | opaque per endpoint and Space |
 | 17 | bootId | bstr 16 | the target node's current boot |
+| 18 | inviteId | bstr 16 | present exactly when purpose is `join`: the invite being redeemed |
+| 19 | botKeyHash | bstr 32 | present exactly when purpose is `bot`: SHA-256 of the registered bot's 65-byte SEC1 public key |
+
+Keys 18 and 19 were added after the first `open`/`initialize` passes without
+changing the domain. Passes for `open` and `initialize` encode exactly as
+before; a verifier that predates them refuses a `join` or `bot` pass
+(unknown key), which fails closed.
 
 ## Verification
 
@@ -49,7 +56,7 @@ the first failure (the error code is in brackets):
 2. Key 1 is the domain [`domain`]; the record decodes strictly [`malformed`].
 3. A pinned key has the ID in key 2 [`unknown_issuer`] and the signature verifies under it [`signature`].
 4. nodeId [`node`], bootId [`boot`] and epoch [`epoch`] equal the node's own values for this Space.
-5. purpose equals the operation the client asked for [`purpose`], and creationOpId is present exactly for `initialize` [`operation`].
+5. purpose equals the operation the client asked for [`purpose`]; creationOpId is present exactly for `initialize`, inviteId exactly for `join` and botKeyHash exactly for `bot` [`operation`].
 6. deviceKeyHash equals SHA-256 of the key that signed the auth proof on this connection [`device`].
 7. `issuedAt < expires ≤ issuedAt + 600000` [`lifetime`]; `issuedAt ≤ now + 30000` [`not_yet_valid`]; `now < expires` [`expired`]. All times are Unix milliseconds; `now` is the node's clock.
 
@@ -58,7 +65,12 @@ A valid pass does not authorize by itself. The node then requires:
 - the auth proof's signed record to carry SHA-256 of the envelope bytes, so a pass works only with the proving device on this connection;
 - a staged assignment for spaceId at that epoch whose limits equal the pass's (policyVersion → version, members → max people, storageBytes → max bytes, mode `read_only` → read-only). A difference fails closed;
 - for `initialize`, the creationOpId to equal the operation ID in the request, and the staged file to be unclaimed or initialized by the same operation;
-- for `open`, the device to be an enrolled, active member of the Space.
+- for `open`, the device to be an enrolled, active member of the Space;
+- for `join`, inviteId to equal the invite in the request. The node then
+  decides admission from its own invite and roster state exactly as a
+  standalone server does (a live invite, pending approval);
+- for `bot`, botKeyHash to equal SHA-256 of the key that signed the auth
+  proof, and that key to be a bot registered in the Space.
 
 The session ends when the pass expires; the client renews it from Plus.
 
