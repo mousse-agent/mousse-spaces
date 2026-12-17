@@ -231,6 +231,29 @@ impl Transport {
         }
     }
 
+    /// Wait without a time limit for the next pushed event on a subscription.
+    pub async fn event(&mut self, id: Id) -> Result<Fields> {
+        use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+        loop {
+            let data = match self.socket.next().await {
+                Some(Ok(Message::Binary(data))) => data,
+                Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
+                Some(Ok(Message::Close(Some(close)))) => {
+                    return Err(match close.code {
+                        CloseCode::Policy => Error::Denied,
+                        _ => Error::Transport,
+                    })
+                }
+                _ => return Err(Error::Transport),
+            };
+            let frame = Frame::decode(&data)?;
+            if frame.id != id || frame.group != self.group || frame.kind != "event" {
+                return Err(Error::Invalid);
+            }
+            return Ok(Fields::decode(&frame.body)?);
+        }
+    }
+
     pub async fn exchange(&mut self, kind: &str, body: Vec<u8>, expected: &str) -> Result<Fields> {
         let id = random()?;
         self.write(kind, id, body).await?;
