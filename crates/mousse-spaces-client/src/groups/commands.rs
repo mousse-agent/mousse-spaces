@@ -480,9 +480,94 @@ pub(super) async fn status(profile: &mut Profile, input: &str) -> Result<Value> 
     if !token(&req.op_id) {
         return Err(INVALID);
     }
-    resume(profile, &req.group_id, &req.op_id)
-        .await?
-        .ok_or(UNKNOWN)
+    if let Some(result) = departed(&profile.db, &req.group_id, &req.op_id, None)? {
+        return Ok(json!({"opId":req.op_id,"state":"committed","result":result}));
+    }
+    let departing = profile
+        .db
+        .query_row(
+            "SELECT request FROM commands WHERE scope=? AND op_id=?",
+            params![req.group_id, req.op_id],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?
+        .and_then(|r| serde_json::from_str::<Value>(&r).ok())
+        .filter(leaving);
+    match resume(profile, &req.group_id, &req.op_id).await {
+        Ok(Some(read)) => {
+            if let Some(request) = departing {
+                retire(
+                    profile,
+                    &req.group_id,
+                    &req.op_id,
+                    &request,
+                    &read["result"],
+                )?;
+            }
+            Ok(read)
+        }
+        // After a departure the device may be refused outright once its hour ends:
+        // that is not proof either way.
+        Err(e) if departing.is_some() && e.code() == "access_denied" => Err(Failure("uncertain")),
+        other => other?.ok_or(UNKNOWN),
+    }
+}
+
+/// A journaled leave or delete.
+fn leaving(request: &Value) -> bool {
+    matches!(
+        request["kind"].as_str(),
+        Some("member.leave" | "group.delete")
+    )
+}
+
+/// The confirmed receipt of a Group this profile left or deleted. A different
+/// request under that opId conflicts; any other opId finds the Group gone.
+fn departed(
+    db: &rusqlite::Connection,
+    scope: &str,
+    op: &str,
+    request: Option<&str>,
+) -> Result<Option<Value>> {
+    let row: Option<(String, String, String)> = db
+        .query_row(
+            "SELECT op_id,request,result FROM departures WHERE scope=?",
+            [scope],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let Some((saved_op, saved_request, result)) = row else {
+        return Ok(None);
+    };
+    if saved_op != op {
+        return Err(DENIED);
+    }
+    if request.is_some_and(|r| r != saved_request) {
+        return Err(Failure("id_conflict"));
+    }
+    serde_json::from_str(&result).map(Some).map_err(|_| STORAGE)
+}
+
+/// Keep the confirmed receipt, then retire the Group here: its binding, bot
+/// keys, mention starts and reply journal. Retries keep answering from the receipt.
+fn retire(
+    profile: &mut Profile,
+    scope: &str,
+    op: &str,
+    request: &Value,
+    result: &Value,
+) -> Result<()> {
+    let tx = profile.db.transaction()?;
+    tx.execute(
+        "INSERT OR REPLACE INTO departures(scope,op_id,request,result) VALUES(?,?,?,?)",
+        params![scope, op, request.to_string(), result.to_string()],
+    )?;
+    for table in ["bot_keys", "bot_starts", "bot_replies"] {
+        tx.execute(&format!("DELETE FROM {table} WHERE scope=?"), [scope])?;
+    }
+    tx.commit()?;
+    profile.groups.retain(|g| g.handle != scope);
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -714,8 +799,12 @@ pub(super) async fn depart(profile: &mut Profile, input: &str, delete: bool) -> 
     };
     let request = json!({"kind":kind,"expectedRevision":req.expected_revision});
     let text = request.to_string();
+    if let Some(result) = departed(&profile.db, &req.group_id, &req.op_id, Some(&text))? {
+        return Ok(result);
+    }
     // The journal answers a retry without a session: the device may already be revoked.
-    let action = if journaled(&profile.db, &req.group_id, &req.op_id, &text)?.is_some() {
+    let journaled = journaled(&profile.db, &req.group_id, &req.op_id, &text)?.is_some();
+    let action = if journaled {
         None
     } else if delete {
         Some(Action::DeleteGroup)
@@ -725,7 +814,7 @@ pub(super) async fn depart(profile: &mut Profile, input: &str, delete: bool) -> 
         drop(client);
         Some(Action::RemoveMember(me))
     };
-    let receipt = execute(
+    let receipt = match execute(
         &mut profile.db,
         &profile.endpoint,
         &profile.groups,
@@ -735,6 +824,14 @@ pub(super) async fn depart(profile: &mut Profile, input: &str, delete: bool) -> 
         expected,
         action,
     )
-    .await?;
-    output(profile, &req.group_id, &request, &receipt)
+    .await
+    {
+        Ok(receipt) => receipt,
+        // Once journaled, a refusal may be the end of the departed device's hour.
+        Err(e) if journaled && e.code() == "access_denied" => return Err(Failure("uncertain")),
+        Err(e) => return Err(e),
+    };
+    let result = output(profile, &req.group_id, &request, &receipt)?;
+    retire(profile, &req.group_id, &req.op_id, &request, &result)?;
+    Ok(result)
 }

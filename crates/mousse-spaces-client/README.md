@@ -342,8 +342,12 @@ destination, and Groups created or added here are enrolled again on start.
 **Leaving and deleting.** Both revoke the device that sends them. For an hour
 after the commit the server still lets that device read the one receipt, so
 an explicit retry of the same request and `groups.commands.status` answer as
-usual. A lost reply is not success or failure: read the receipt before
-deciding. After that hour the outcome can no longer be read back.
+usual. In a hosted Group that read still needs a valid Plus `open` pass. A
+lost reply is not success or failure, and neither is a refusal after the
+hour ends: both return `uncertain`. Once the receipt is confirmed the client
+keeps it and retires the Group locally (its binding, bot keys, mention
+starts and reply journal), so later retries and status reads still return
+that receipt, and the Group is no longer listed.
 
 **Known limit: transferring ownership.** Not offered over stdio yet. The
 successor must sign an acceptance that the owner submits within 60 seconds,

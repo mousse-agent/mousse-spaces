@@ -422,6 +422,10 @@ impl Profile {
                 started INTEGER NOT NULL,
                 destination TEXT NOT NULL
             ) STRICT;
+            CREATE TABLE IF NOT EXISTS departures (
+                scope TEXT PRIMARY KEY, op_id TEXT NOT NULL,
+                request TEXT NOT NULL, result TEXT NOT NULL
+            ) STRICT;
             CREATE TABLE IF NOT EXISTS bot_keys (
                 scope TEXT NOT NULL, op_id TEXT NOT NULL, name TEXT NOT NULL,
                 secret BLOB CHECK(length(secret)=32),
@@ -500,6 +504,12 @@ impl Profile {
                 &pins,
             )?;
         }
+        // A Group this profile confirmed leaving or deleting stays retired here.
+        let retired: Vec<String> = db
+            .prepare("SELECT scope FROM departures")?
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        groups.retain(|g| !retired.contains(&g.handle));
         let mut profile = Self {
             endpoint,
             groups,
