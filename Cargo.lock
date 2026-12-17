@@ -692,6 +692,7 @@ dependencies = [
  "libc",
  "mousse-net-core",
  "rcgen",
+ "socket2",
  "spaces-client",
  "spaces-core",
  "spaces-store",
