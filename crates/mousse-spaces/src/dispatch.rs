@@ -727,6 +727,7 @@ impl Engine {
                             Action::Invite(t) => {
                                 pack(vec![(1, bytes(&receipt.id)), (2, Uint(t)), (3, rev)])
                             }
+                            Action::Mute { muted, .. } => pack(vec![(1, Uint(u64::from(muted)))]),
                             Action::ApproveDevice { .. }
                             | Action::Private(_)
                             | Action::CreateChannel(_)

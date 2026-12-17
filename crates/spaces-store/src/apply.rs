@@ -100,6 +100,10 @@ impl Session<'_> {
                 // The former owner may still read the receipt of its own transfer.
                 TransferOwner { .. } => owner || receipt_only,
                 DeleteGroup => owner,
+                // A moderator needs the channel itself, never a bypass.
+                SetPosting { channel, .. } => moderator && actor.channel(db, *channel).is_ok(),
+                // Mutes are personal and never use Group receipts.
+                Mute { .. } => false,
             };
             if !authorized {
                 return Err(Denied.into());
@@ -147,6 +151,10 @@ impl Session<'_> {
                     actor.channel(db, receipt.id)?;
                 }
                 return Ok(receipt);
+            }
+            // One operation ID per device, whatever the command kind.
+            if crate::channel_prefs::mute_op_taken(db, self.key, op)? {
+                return Err(Conflict.into());
             }
             if receipt_only {
                 return Err(Denied.into());
@@ -428,6 +436,11 @@ impl Session<'_> {
                     crate::retention::set(db, days, now)?;
                     self.group
                 }
+                SetPosting { channel, admins_only } => {
+                    crate::channel_prefs::set_admins_only(db, channel, admins_only)?;
+                    channel
+                }
+                Mute { .. } => return Err(Denied.into()),
                 Create(spec) => save_channel(db, id, None, spec)?,
                 Update(channel, spec) => save_channel(db, id, Some(channel), spec)?,
             };

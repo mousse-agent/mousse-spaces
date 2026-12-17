@@ -8,6 +8,7 @@ mod bots;
 pub use bots::{BotIdentity, BotSession, Mention, Sent};
 mod departure;
 pub use departure::Departed;
+mod channel_prefs;
 mod exchange;
 mod files;
 mod limits;

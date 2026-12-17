@@ -81,15 +81,16 @@ impl Session<'_> {
             }
             let channel = actor.channel(db, id)?;
             let (member_ids, bot_ids) = selection(db, &actor, &channel)?;
+            let admins_only = crate::channel_prefs::admins_only(db, id)?;
+            let muted = crate::channel_prefs::muted(db, &actor, id)?;
             Ok(ChannelInfo {
                 can_manage: channel.can_manage,
                 summary: summary(db, channel)?,
                 member_ids,
                 bot_ids,
                 revision: revision(db)?,
-                // Standalone currently allows all participants to post and has no mutes.
-                admins_only: false,
-                muted: false,
+                admins_only,
+                muted,
             })
         })
     }
