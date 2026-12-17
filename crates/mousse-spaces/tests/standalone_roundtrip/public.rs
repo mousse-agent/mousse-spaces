@@ -226,3 +226,49 @@ async fn web_pki_accepts_a_host_name_behind_an_intermediate() {
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
 }
+
+#[tokio::test]
+async fn host_header_ignores_ascii_case_and_is_checked_after_tls() {
+    let root = tempfile::tempdir().unwrap();
+    let group = seed(root.path());
+    let keys = Keys::for_names(vec!["localhost".to_owned()]);
+    let named = |e: &Endpoint, host: &str| {
+        let Address::Socket(addr) = e.address else {
+            unreachable!()
+        };
+        let mut e = e.clone();
+        e.address = Address::Name {
+            host: host.into(),
+            port: addr.port(),
+        };
+        e
+    };
+    let running = serve_public(
+        &keys,
+        root.path(),
+        "127.0.0.1:0".parse().unwrap(),
+        "LocalHost",
+    )
+    .await;
+    named(&running.endpoint, "LOCALHOST")
+        .open(&key(3), group)
+        .await
+        .unwrap();
+    running.shutdown().await;
+
+    // TLS accepts `localhost`, but the server expects another Host.
+    let running = serve_public(
+        &keys,
+        root.path(),
+        "127.0.0.1:0".parse().unwrap(),
+        "spaces.example",
+    )
+    .await;
+    assert!(matches!(
+        named(&running.endpoint, "localhost")
+            .open(&key(3), group)
+            .await,
+        Err(Error::Transport)
+    ));
+    running.shutdown().await;
+}

@@ -47,16 +47,22 @@ struct Upgrade(String);
 impl Callback for Upgrade {
     fn on_request(self, r: &Request, mut response: Response) -> Result<Response, ErrorResponse> {
         let h = r.headers();
-        let exact = |name: &str, value: &str| {
-            h.get_all(name).iter().count() == 1
-                && h.get(name)
-                    .is_some_and(|v| v.as_bytes() == value.as_bytes())
+        let single = |name: &str| {
+            (h.get_all(name).iter().count() == 1)
+                .then(|| h.get(name))
+                .flatten()
         };
+        let exact = |name: &str, value: &str| {
+            single(name).is_some_and(|v| v.as_bytes() == value.as_bytes())
+        };
+        // Host names are case-insensitive; `self.0` is already lowercase.
+        let host =
+            single("host").is_some_and(|v| v.as_bytes().to_ascii_lowercase() == self.0.as_bytes());
         if r.uri().path() != PATH
             || r.uri().scheme().is_some()
             || r.uri().authority().is_some()
             || r.uri().query().is_some()
-            || !exact("host", &self.0)
+            || !host
             || !exact("sec-websocket-protocol", PROTOCOL)
             || [
                 "origin",
@@ -239,7 +245,8 @@ impl Server {
         let host = match &self.public {
             Some(name) => format!("{name}:{}", addr.port()),
             None => addr.to_string(),
-        };
+        }
+        .to_ascii_lowercase();
         let mut tasks = JoinSet::new();
         tokio::pin!(stop);
         loop {
