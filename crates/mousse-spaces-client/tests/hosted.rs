@@ -464,3 +464,122 @@ async fn hosted_group_create_open_send_and_renew() {
     let _ = stop_node.send(());
     let _ = stop_private.send(());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_only_profile_and_issuer_refresh() {
+    let data = tempfile::tempdir().unwrap();
+    let profile = tempfile::tempdir().unwrap();
+    let dir = profile.path();
+    #[cfg(unix)]
+    protect(dir, 0o700);
+    #[cfg(unix)]
+    protect(data.path(), 0o700);
+    let (port, hosted_root, stop_node) = node(&data.path().join("managed")).await;
+    fs::write(dir.join("hosted.der"), hosted_root).unwrap();
+    let write = |config: Value| {
+        fs::write(
+            dir.join("profile.json"),
+            serde_json::to_vec(&config).unwrap(),
+        )
+        .unwrap()
+    };
+    // Neither a private server nor Plus issuers: invalid.
+    write(json!({"version":1,"profileId":hex::encode([9;16]),"hostedRoots":"hosted.der"}));
+    let mut p = Pipe::start(dir);
+    assert_eq!(
+        p.call("hello", &json!({"version":2})).1["error"],
+        "storage_unavailable"
+    );
+    p.finish();
+    // Only Plus issuers: valid. The pinned key is not the one signing yet.
+    write(
+        json!({"version":1,"profileId":hex::encode([9;16]),"hostedRoots":"hosted.der",
+        "plusIssuers":[hex::encode(key(0x22).public_key().as_bytes())]}),
+    );
+    let mut p = Pipe::start(dir);
+    let (_, hello) = p.call("hello", &json!({"version":2}));
+    assert_eq!(hello["result"]["version"], 2, "{hello}");
+    assert_eq!(
+        p.call("groups.list", &json!({})).1["result"],
+        json!({"groups":[]})
+    );
+    // Private-server operations are unsupported without a private server.
+    assert_eq!(
+        p.call("groups.join.preview", &json!({"locator":"x"})).1["error"],
+        "unsupported"
+    );
+    let create = json!({"target":"hosted","opId":OP,"name":"Team","displayName":"Ada"});
+    let (_, reply) = p.call("groups.create", &create);
+    let device_hex = reply["result"]["devicePublicKey"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let device = PublicKey::from_sec1(&hex::decode(device_hex).unwrap()).unwrap();
+    let issuer = key(0x11);
+    let origin = format!("https://localhost:{port}");
+    let server_key = hex::encode(key(1).public_key().as_bytes());
+    let supply = |purpose: &str, pass: &(String, u64)| {
+        let mut input = json!({"spaceId":hex::encode(SPACE),"purpose":purpose,
+            "origin":origin,"serverKey":server_key,"pass":pass.0,"expires":pass.1});
+        if purpose == "initialize" {
+            input["creationOpId"] = json!(OP);
+        }
+        input
+    };
+    let init = pass(&issuer, &device, "initialize", 120_000);
+    assert_eq!(
+        p.call("groups.pass.supply", &supply("initialize", &init)).1["error"],
+        "pass_invalid"
+    );
+    // The parent refreshes the pinned issuers; the next check uses them.
+    let set = |keys: Vec<String>, generation: u64| json!({"issuers":keys,"generation":generation});
+    let fresh = vec![hex::encode(issuer.public_key().as_bytes())];
+    assert_eq!(
+        p.call("groups.issuers.set", &set(fresh.clone(), 2)).1["result"],
+        json!({"generation":2})
+    );
+    assert_eq!(
+        p.call("groups.issuers.set", &set(vec![], 3)).1["error"],
+        "invalid_request"
+    );
+    let old = vec![hex::encode(key(0x22).public_key().as_bytes())];
+    assert_eq!(
+        p.call("groups.issuers.set", &set(old.clone(), 1)).1["error"],
+        "stale_generation"
+    );
+    assert_eq!(
+        p.call("groups.issuers.set", &set(old, 2)).1["error"],
+        "id_conflict"
+    );
+    assert_eq!(
+        p.call("groups.issuers.set", &set(fresh.clone(), 2)).1["result"],
+        json!({"generation":2})
+    );
+    assert_eq!(
+        p.call("groups.pass.supply", &supply("initialize", &init)).1["result"],
+        json!({})
+    );
+    let created = p.call("groups.create", &create).1["result"].clone();
+    assert_eq!(created["state"], "created", "{created}");
+    let group = created["groupId"].as_str().unwrap().to_owned();
+    let channel = created["channelId"].as_str().unwrap().to_owned();
+    drop(p.0.stdin.take());
+    p.finish();
+
+    // After a restart the refreshed issuers and the Group are still there.
+    let mut p = Pipe::start(dir);
+    p.call("hello", &json!({"version":2}));
+    let open = pass(&issuer, &device, "open", 120_000);
+    assert_eq!(
+        p.call("groups.pass.supply", &supply("open", &open)).1["result"],
+        json!({})
+    );
+    let send = json!({"groupId":group,"channelId":channel,"clientMessageId":"m-1",
+        "text":"hosted only","mentions":[]});
+    assert_eq!(p.call("groups.send", &send).1["result"]["sequence"], "1");
+    let (_, list) = p.call("groups.list", &json!({}));
+    assert_eq!(list["result"]["groups"][0]["groupId"], group);
+    drop(p.0.stdin.take());
+    p.finish();
+    let _ = stop_node.send(());
+}
