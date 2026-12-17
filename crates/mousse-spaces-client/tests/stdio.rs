@@ -1369,7 +1369,7 @@ async fn queued_notices_are_dropped_once_access_loss_is_seen() {
     // Each pushed event waits before it is written, so notices queue up.
     let mut p = Pipe::start_with_env(
         dir,
-        &[("MOUSSE_SPACES_STDIO_TEST_EVENT_DELAY_MS", "300".into())],
+        &[("MOUSSE_SPACES_STDIO_TEST_EVENT_DELAY_MS", "1000".into())],
     );
     p.hello();
     let handle = p.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
