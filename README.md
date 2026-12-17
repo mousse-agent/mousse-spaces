@@ -24,6 +24,7 @@ cargo test --locked -p spaces-store --lib managed::tests::interrupted_stage
 cargo test --locked --test message
 cargo test --locked --test standalone_roundtrip
 cargo test --locked --test managed_roundtrip
+cargo test --locked --test admin_socket
 cargo test --locked -p spaces-core --test pass_vectors
 cargo test --locked --test pairing_matrix
 cargo test --workspace --locked
@@ -465,6 +466,50 @@ limits](#publication-and-recovery) below apply. A completed retry verifies
 the file before returning the original receipt. A missing or mismatched
 completed file requires reconciliation. Never mint a replacement job,
 discard the catalog or treat a receipt as permission to serve.
+
+### Local admin socket for `serve --managed`
+
+`serve --managed` holds the root lock, so a supervisor stages Spaces through
+the running server instead. Pass `ADMIN_SOCKET` as the last argument:
+
+- **Linux and macOS:** a Unix domain socket path. The server sets mode 0600
+  and refuses any peer whose uid differs from its own, root included. A
+  stale socket at the path is replaced; any other file is refused.
+- **Windows:** a local named pipe `\\.\pipe\NAME` with a protected
+  owner-only DACL (`D:P(A;;GA;;;OW)`). Remote pipe clients are rejected.
+
+A TCP address is refused. The admin endpoint is never served on the network.
+
+Each frame is a 4-byte big-endian length followed by one canonical CBOR map
+(integer keys, as in `mousse-net-core::cbor`). Requests are 1 to 4096 bytes,
+replies at most 1024. A connection carries up to 16 requests, each read
+within 5 seconds; at most 4 connections are served at once. Unknown fields
+in a request are refused.
+
+| Request | Fields |
+|---|---|
+| stage | `{1: "stage", 2: spaceId (16 bytes), 3: epoch (uint), 4: receipt (bytes, at most 2048)}` |
+| status | `{1: "status", 2: spaceId (16 bytes)}` |
+
+The receipt is the signed `mousse-spaces-assignment-v1` envelope the Plus
+issuer signs for a `stage` job. It is checked exactly as `plus-space-store`
+checks it: an issuer pinned in `ISSUER_KEYS` (chosen by key ID, key 2) signed
+it, keys 3 and 4 name this node and boot, key 7 is `stage`, epoch and policy
+version are 1, both limits are positive, key 10 lies 1 to 30 000 ms ahead and
+key 11 is 1. Its Space and epoch must equal fields 2 and 3.
+
+| Reply | Fields |
+|---|---|
+| staged | `{1: "staged", 2: spaceId, 3: epoch, 4: jobId, 5: handle}` (also `status` of a staged Space) |
+| exists | `{1: "exists", 2: spaceId, 3: epoch, 4: jobId, 5: handle}`: this (spaceId, epoch) was already staged |
+| none | `{1: "none", 2: spaceId}`: `status` of an unstaged Space |
+| error | `{1: "error", 6: code}` |
+
+Error codes: `invalid_request`, `invalid_receipt`, `stage_refused` (the
+store refused it, for example another epoch or job for this Space), `busy`,
+`storage_unavailable` and `not_managed`. Retry `stage` with the same receipt
+after any uncertain result while it is still fresh. Rust callers can use
+`mousse_spaces::admin_call(path, request)`. Retirement is not offered yet.
 
 ### Optional per-Group admission limits
 
