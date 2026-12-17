@@ -473,10 +473,19 @@ discard the catalog or treat a receipt as permission to serve.
 the running server instead. Pass `ADMIN_SOCKET` as the last argument:
 
 - **Linux and macOS:** a Unix domain socket path. The server sets mode 0600
-  and refuses any peer whose uid differs from its own, root included. A
-  stale socket at the path is replaced; any other file is refused.
+  and refuses any peer whose effective uid differs from its own, root
+  included. Pass a path in a dedicated directory: the directory must be a
+  real directory owned by the server's uid and not writable by group or
+  others, and every ancestor of its resolved path must be owned by root or
+  that uid and not group or world writable (a root-owned sticky directory
+  such as `/tmp` is accepted). The server holds an exclusive `flock` on
+  `<socket>.lock` (0600, never through a symlink) while it runs, so a second
+  binder fails. Under that lock it removes a stale socket of its own uid that
+  no listener answers on; a live socket, a symlink or any other file at the
+  path is refused. The socket is bound inside a fresh 0700 directory, set to
+  0600 and renamed into place; the umask is never changed.
 - **Windows:** a local named pipe `\\.\pipe\NAME` with a protected
-  owner-only DACL (`D:P(A;;GA;;;OW)`). Remote pipe clients are rejected.
+  DACL with one entry for the server's own user SID (`D:P(A;;GA;;;<user SID>)`, no `OW`). Remote pipe clients are rejected.
 
 A TCP address is refused. The admin endpoint is never served on the network.
 
@@ -496,12 +505,14 @@ issuer signs for a `stage` job. It is checked exactly as `plus-space-store`
 checks it: an issuer pinned in `ISSUER_KEYS` (chosen by key ID, key 2) signed
 it, keys 3 and 4 name this node and boot, key 7 is `stage`, epoch and policy
 version are 1, both limits are positive, key 10 lies 1 to 30 000 ms ahead and
-key 11 is 1. Its Space and epoch must equal fields 2 and 3.
+key 11 is 1. Its Space and epoch must equal fields 2 and 3. If the receipt's key 10 passes while
+waiting for the server or while staging, the reply is `stage_refused`. A retry is verified the same
+way, so an expired receipt gets `invalid_receipt`; ask Plus for a fresh one.
 
 | Reply | Fields |
 |---|---|
 | staged | `{1: "staged", 2: spaceId, 3: epoch, 4: jobId, 5: handle}` (also `status` of a staged Space) |
-| exists | `{1: "exists", 2: spaceId, 3: epoch, 4: jobId, 5: handle}`: this (spaceId, epoch) was already staged |
+| exists | `{1: "exists", 2: spaceId, 3: epoch, 4: jobId, 5: handle}`: this (spaceId, epoch, jobId) was already staged and its file was revalidated |
 | none | `{1: "none", 2: spaceId}`: `status` of an unstaged Space |
 | error | `{1: "error", 6: code}` |
 

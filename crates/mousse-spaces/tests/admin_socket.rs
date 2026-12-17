@@ -104,6 +104,12 @@ struct Running {
 async fn start(dir: &Path) -> Running {
     let root = dir.join("managed");
     std::fs::create_dir(&root).unwrap();
+    // A managed root must be private, whatever the umask.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
     let assignments = Assignments::default();
     assignments.set(
         SPACE,
@@ -144,7 +150,7 @@ async fn start(dir: &Path) -> Running {
     let listener = server.admin().await.unwrap().bind(&admin).unwrap();
     let spare = server.admin().await;
     let mut more = Vec::new();
-    for _ in 0..8 {
+    for _ in 0..16 {
         more.push(server.admin().await.unwrap());
     }
     Running {
@@ -289,6 +295,169 @@ async fn admin_is_never_a_network_listener() {
         assert!(meta.file_type().is_socket());
         assert_eq!(meta.permissions().mode() & 0o777, 0o600);
     }
+    r.server.abort();
+    r.listener.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_retry_is_verified_and_revalidated() {
+    let dir = tempfile::tempdir().unwrap();
+    let r = start(dir.path()).await;
+    let raw = receipt(&key(0x11), SPACE);
+    let call = |body: Vec<u8>| {
+        let path = r.admin.clone();
+        async move { outcome(&admin_call(&path, &body).await.unwrap()) }
+    };
+    assert_eq!(call(stage(SPACE, raw.clone())).await, "staged");
+    // A retry with a receipt Plus did not sign is refused, not `exists`.
+    assert_eq!(
+        call(stage(SPACE, receipt(&key(0x22), SPACE))).await,
+        "error:invalid_receipt"
+    );
+    // A staged file that went missing is never acknowledged.
+    let slot = dir.path().join("managed/spaces").join(hex::encode(SPACE));
+    std::fs::remove_dir_all(&slot).unwrap();
+    let again = call(stage(SPACE, raw)).await;
+    assert!(
+        again == "error:stage_refused" || again == "error:storage_unavailable",
+        "{again}"
+    );
+    r.server.abort();
+    r.listener.abort();
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unix_bind_refuses_unsafe_paths() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    let dir = tempfile::tempdir().unwrap();
+    let r = start(dir.path()).await;
+    let spare = || r.more.lock().unwrap().pop().unwrap();
+
+    // A live listener's socket is not taken over, and it keeps answering.
+    assert!(spare().bind(&r.admin).is_err());
+    assert_eq!(
+        outcome(&admin_call(&r.admin, &status(SPACE)).await.unwrap()),
+        "none"
+    );
+
+    // A stale socket of ours is replaced.
+    let stale = dir.path().join("stale.sock");
+    drop(std::os::unix::net::UnixListener::bind(&stale).unwrap());
+    let l = spare().bind(&stale).unwrap();
+    let t = tokio::spawn(l.run(std::future::pending()));
+    assert_eq!(
+        outcome(&admin_call(&stale, &status(SPACE)).await.unwrap()),
+        "none"
+    );
+    t.abort();
+
+    // Any other file, or a symlink, at the path is refused and left alone.
+    let file = dir.path().join("file");
+    std::fs::write(&file, b"keep").unwrap();
+    assert!(spare().bind(&file).is_err());
+    assert_eq!(std::fs::read(&file).unwrap(), b"keep");
+    let link = dir.path().join("link.sock");
+    symlink(&file, &link).unwrap();
+    assert!(spare().bind(&link).is_err());
+
+    // The parent must not be a symlink or open to group or others.
+    let real = dir.path().join("real");
+    std::fs::create_dir(&real).unwrap();
+    std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let alias = dir.path().join("alias");
+    symlink(&real, &alias).unwrap();
+    assert!(spare().bind(&alias.join("a.sock")).is_err());
+    std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o770)).unwrap();
+    assert!(spare().bind(&real.join("a.sock")).is_err());
+    std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o702)).unwrap();
+    assert!(spare().bind(&real.join("a.sock")).is_err());
+    std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let ok = spare().bind(&real.join("a.sock")).unwrap();
+    // No temporary directory is left behind.
+    assert!(std::fs::read_dir(&real).unwrap().all(|e| !e
+        .unwrap()
+        .file_name()
+        .to_string_lossy()
+        .starts_with(".admin-")));
+    let mode = std::fs::metadata(real.join("a.sock"))
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o600);
+    drop(ok);
+    r.server.abort();
+    r.listener.abort();
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unix_bind_refuses_a_writable_ancestor() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let r = start(dir.path()).await;
+    let wide = dir.path().join("wide");
+    let real = wide.join("real");
+    std::fs::create_dir_all(&real).unwrap();
+    std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::set_permissions(&wide, std::fs::Permissions::from_mode(0o777)).unwrap();
+    assert!(r
+        .more
+        .lock()
+        .unwrap()
+        .pop()
+        .unwrap()
+        .bind(&real.join("a.sock"))
+        .is_err());
+    std::fs::set_permissions(&wide, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(r
+        .more
+        .lock()
+        .unwrap()
+        .pop()
+        .unwrap()
+        .bind(&real.join("a.sock"))
+        .is_ok());
+    r.server.abort();
+    r.listener.abort();
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unix_concurrent_binders_get_one_socket() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let r = start(dir.path()).await;
+    let path = dir.path().join("shared.sock");
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+    let mut tasks = Vec::new();
+    for _ in 0..2 {
+        let admin = r.more.lock().unwrap().pop().unwrap();
+        let (path, barrier) = (path.clone(), barrier.clone());
+        tasks.push(tokio::task::spawn_blocking(move || {
+            barrier.wait();
+            admin.bind(&path)
+        }));
+    }
+    let mut won = Vec::new();
+    for t in tasks {
+        if let Ok(l) = t.await.unwrap() {
+            won.push(l);
+        }
+    }
+    assert_eq!(won.len(), 1);
+    // The winner's socket was created 0600 and answers.
+    let mode = std::fs::symlink_metadata(&path)
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o600);
+    let t = tokio::spawn(won.pop().unwrap().run(std::future::pending()));
+    assert_eq!(
+        outcome(&admin_call(&path, &status(SPACE)).await.unwrap()),
+        "none"
+    );
+    t.abort();
     r.server.abort();
     r.listener.abort();
 }

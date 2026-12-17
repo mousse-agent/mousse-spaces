@@ -15,7 +15,7 @@ use spaces_store::{GroupLimits, StageReceipt, StageRequest};
 use std::{
     future::Future,
     io,
-    path::{Path, PathBuf},
+    path::Path,
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -87,14 +87,25 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(mut stream: S, engine: Arc<Mut
         else {
             return;
         };
-        let guard = engine.clone().lock_owned().await;
-        let Ok(reply) = tokio::task::spawn_blocking(move || {
-            let mut guard = guard;
-            cbor::encode(&respond(&mut guard, &body, now_ms()))
-        })
-        .await
-        else {
-            return;
+        // Never wait for the engine past the receipt's own deadline.
+        let wait = match receipt_deadline(&body) {
+            Some(until) => Duration::from_millis(until.saturating_sub(now_ms())).min(DEADLINE),
+            None => DEADLINE,
+        };
+        let reply = match timeout(wait, engine.clone().lock_owned()).await {
+            Ok(guard) => {
+                let Ok(reply) = tokio::task::spawn_blocking(move || {
+                    let mut guard = guard;
+                    cbor::encode(&respond(&mut guard, &body, &now_ms))
+                })
+                .await
+                else {
+                    return;
+                };
+                reply
+            }
+            Err(_) if receipt_deadline(&body).is_some() => cbor::encode(&error("stage_refused")),
+            Err(_) => cbor::encode(&error("busy")),
         };
         if reply.len() > REPLY_MAX
             || !matches!(
@@ -167,7 +178,47 @@ fn receipt(status: &str, r: StageReceipt) -> Value {
     ])
 }
 
-fn respond(engine: &mut Engine, body: &[u8], now: u64) -> Value {
+/// Key 10 of a stage request's receipt, read without verifying it. Used
+/// only to bound waiting; the full check happens under the lock.
+fn receipt_deadline(body: &[u8]) -> Option<u64> {
+    let mut f = Fields::decode(body).ok()?;
+    if f.text(1).ok()? != "stage" {
+        return None;
+    }
+    let env = SignedEnvelope::decode(&f.bytes(4).ok()?).ok()?;
+    Fields::decode(&env.record).ok()?.uint(10).ok()
+}
+
+/// Stage a verified request. Nothing is acknowledged once the receipt's
+/// deadline has passed, as in the Plus worker.
+fn finish_stage(
+    store: &mut spaces_store::ManagedStore,
+    request: StageRequest,
+    until: u64,
+    clock: &dyn Fn() -> u64,
+) -> Value {
+    let prior = match store.assignment(request.space_id) {
+        Ok(p) => p,
+        Err(_) => return error("storage_unavailable"),
+    };
+    if clock() >= until {
+        return error("stage_refused");
+    }
+    // `stage` reverifies a completed file for the same request and
+    // refuses a missing, altered or differently bound one.
+    match store.stage(request) {
+        Ok(_) if clock() >= until => error("stage_refused"),
+        Ok(r) if prior == Some(r) => receipt("exists", r),
+        Ok(r) => receipt("staged", r),
+        Err(spaces_store::Error::Busy) => error("busy"),
+        Err(spaces_store::Error::Io(_) | spaces_store::Error::Storage(_)) => {
+            error("storage_unavailable")
+        }
+        Err(_) => error("stage_refused"),
+    }
+}
+
+fn respond(engine: &mut Engine, body: &[u8], clock: &dyn Fn() -> u64) -> Value {
     let Backend::Managed(m) = &mut engine.backend else {
         return error("not_managed");
     };
@@ -198,22 +249,13 @@ fn respond(engine: &mut Engine, body: &[u8], now: u64) -> Value {
             if f.finish().is_err() || raw.len() > RECEIPT_MAX {
                 return error("invalid_request");
             }
-            // Idempotent per (spaceId, epoch): a completed stage answers as is.
-            match m.store.assignment(space) {
-                Ok(Some(r)) if r.epoch == epoch => return receipt("exists", r),
-                Ok(_) => {}
-                Err(_) => return error("storage_unavailable"),
-            }
-            let Some(request) = verify(&raw, &m.issuers, &m.node_id, &m.boot_id, now)
-                .filter(|r| r.space_id == space && r.epoch == epoch)
+            // A retry is checked exactly as a fresh stage.
+            let Some((request, until)) = verify(&raw, &m.issuers, &m.node_id, &m.boot_id, clock())
+                .filter(|(r, _)| r.space_id == space && r.epoch == epoch)
             else {
                 return error("invalid_receipt");
             };
-            match m.store.stage(request) {
-                Ok(r) => receipt("staged", r),
-                Err(spaces_store::Error::Busy) => error("busy"),
-                Err(_) => error("stage_refused"),
-            }
+            finish_stage(&mut m.store, request, until, clock)
         }
         _ => error("invalid_request"),
     }
@@ -228,7 +270,7 @@ pub(crate) fn verify(
     node: &[u8; 32],
     boot: &Id,
     now: u64,
-) -> Option<StageRequest> {
+) -> Option<(StageRequest, u64)> {
     let env = SignedEnvelope::decode(raw).ok()?;
     let mut f = Fields::decode(&env.record).ok()?;
     if f.text(1).ok()? != "mousse-spaces-assignment-v1" {
@@ -262,46 +304,170 @@ pub(crate) fn verify(
     }
     let job_id = f.fixed(12).ok()?;
     f.finish().ok()?;
-    Some(StageRequest {
-        space_id,
-        epoch,
-        job_id,
-        limits: GroupLimits {
-            version,
-            max_people,
-            max_bytes,
-            read_only: false,
+    Some((
+        StageRequest {
+            space_id,
+            epoch,
+            job_id,
+            limits: GroupLimits {
+                version,
+                max_people,
+                max_bytes,
+                read_only: false,
+            },
         },
-    })
+        until,
+    ))
 }
 
+// geteuid and flock need libc; the scope is this module only.
 #[cfg(unix)]
+#[allow(unsafe_code)]
 mod platform {
     use super::*;
-    use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+    use std::os::unix::{
+        fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt},
+        io::AsRawFd,
+    };
     use tokio::net::{UnixListener, UnixStream};
 
     pub struct Listener {
         listener: UnixListener,
         uid: u32,
-        _path: PathBuf,
+        // Held for the listener's lifetime: only the holder may bind here.
+        _lock: std::fs::File,
     }
+
+    fn refuse(why: &str) -> io::Error {
+        io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("admin socket: {why}"),
+        )
+    }
+
+    fn euid() -> u32 {
+        // SAFETY: geteuid has no preconditions.
+        unsafe { libc::geteuid() }
+    }
+
+    /// Safe-path walk. The parent is a real directory owned by this uid and
+    /// closed to group and others. Every ancestor of its resolved path is
+    /// owned by root or this uid and not group or world writable; a
+    /// root-owned sticky directory such as /tmp is accepted.
+    fn check_dirs(path: &Path, uid: u32) -> io::Result<()> {
+        let parent = match path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        let meta = std::fs::symlink_metadata(parent)?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(refuse("parent is not a directory"));
+        }
+        if meta.uid() != uid || meta.mode() & 0o022 != 0 {
+            return Err(refuse(
+                "parent must be owned by this user and not group or world writable",
+            ));
+        }
+        let real = std::fs::canonicalize(parent)?;
+        for dir in real.ancestors() {
+            let m = std::fs::symlink_metadata(dir)?;
+            let owner = m.uid() == uid || m.uid() == 0;
+            let closed = m.mode() & 0o022 == 0 || (m.uid() == 0 && m.mode() & 0o1000 != 0);
+            if !m.is_dir() || !owner || !closed {
+                return Err(refuse(&format!(
+                    "{} must be owned by root or this user and not group or world writable",
+                    dir.display()
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// `<socket>.lock`, created 0600 without following links, locked
+    /// exclusively. A second binder fails here.
+    fn lock(path: &Path, uid: u32) -> io::Result<std::fs::File> {
+        let mut name = path.as_os_str().to_owned();
+        name.push(".lock");
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&name)?;
+        let meta = file.metadata()?;
+        if !meta.is_file() || meta.uid() != uid {
+            return Err(refuse("lock file is not this user's"));
+        }
+        // SAFETY: a valid open descriptor.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::AddrInUse,
+                "admin socket: another listener holds this path",
+            ));
+        }
+        Ok(file)
+    }
+
+    /// Under the lock: remove a stale socket of ours. A live one, a
+    /// symlink, another user's socket or any other file is refused.
+    fn clear(path: &Path, uid: u32) -> io::Result<()> {
+        let meta = match std::fs::symlink_metadata(path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        if !meta.file_type().is_socket() || meta.uid() != uid {
+            return Err(refuse("path exists and is not a socket of this user"));
+        }
+        match std::os::unix::net::UnixStream::connect(path) {
+            Ok(_) => Err(io::Error::new(
+                io::ErrorKind::AddrInUse,
+                "admin socket: another listener answers on this path",
+            )),
+            Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => std::fs::remove_file(path),
+            Err(_) => Err(refuse("cannot tell whether the existing socket is live")),
+        }
+    }
+
+    /// Bind inside a fresh 0700 directory, set 0600, then rename into
+    /// place. The umask is never changed and no looser mode is reachable.
+    fn bind_private(path: &Path) -> io::Result<std::os::unix::net::UnixListener> {
+        let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
+        let parent = parent.unwrap_or(Path::new("."));
+        let mut tag = [0u8; 8];
+        getrandom::fill(&mut tag).map_err(|_| refuse("randomness unavailable"))?;
+        let dir = parent.join(format!(".admin-{}", hex::encode(tag)));
+        std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        let temp = dir.join("s");
+        let result = (|| {
+            let listener = std::os::unix::net::UnixListener::bind(&temp)?;
+            std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o600))?;
+            std::fs::rename(&temp, path)?;
+            Ok(listener)
+        })();
+        let _ = std::fs::remove_file(&temp);
+        let _ = std::fs::remove_dir(&dir);
+        result
+    }
+
     impl Listener {
         pub fn bind(path: &Path) -> io::Result<Self> {
-            // Replace only a stale socket; never another kind of file.
-            if let Ok(meta) = std::fs::symlink_metadata(path) {
-                if !meta.file_type().is_socket() {
-                    return Err(io::ErrorKind::AlreadyExists.into());
-                }
-                std::fs::remove_file(path)?;
+            let uid = euid();
+            check_dirs(path, uid)?;
+            let lock = lock(path, uid)?;
+            clear(path, uid)?;
+            let listener = bind_private(path)?;
+            let meta = std::fs::symlink_metadata(path)?;
+            if !meta.file_type().is_socket() || meta.uid() != uid || meta.mode() & 0o777 != 0o600 {
+                return Err(refuse("socket was replaced while binding"));
             }
-            let listener = UnixListener::bind(path)?;
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
-            let uid = std::fs::metadata(path)?.uid();
+            listener.set_nonblocking(true)?;
             Ok(Self {
-                listener,
+                listener: UnixListener::from_std(listener)?,
                 uid,
-                _path: path.into(),
+                _lock: lock,
             })
         }
         pub async fn accept(&mut self) -> io::Result<Option<UnixStream>> {
@@ -323,7 +489,7 @@ mod platform {
 #[allow(unsafe_code)]
 mod platform {
     use super::*;
-    use std::{ffi::c_void, os::windows::ffi::OsStrExt};
+    use std::{ffi::c_void, os::windows::ffi::OsStrExt, path::PathBuf};
     use tokio::net::windows::named_pipe::{
         ClientOptions, NamedPipeClient, NamedPipeServer, ServerOptions,
     };
@@ -337,8 +503,56 @@ mod platform {
         },
     };
 
-    /// Owner only: a protected DACL with one entry for the owner.
-    const SDDL: &str = "D:P(A;;GA;;;OW)";
+    /// A protected DACL with one entry: this process's user SID. Not
+    /// `OW`, which follows the object owner (possibly Administrators).
+    pub fn owner_sddl() -> io::Result<String> {
+        use windows_sys::Win32::{
+            Foundation::{CloseHandle, HANDLE},
+            Security::{
+                Authorization::ConvertSidToStringSidW, GetTokenInformation, TokenUser, TOKEN_QUERY,
+                TOKEN_USER,
+            },
+            System::Threading::{GetCurrentProcess, OpenProcessToken},
+        };
+        let mut token: HANDLE = std::ptr::null_mut();
+        // SAFETY: the pseudo-handle is always valid; token is an out pointer.
+        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut buf = vec![0u64; 64];
+        let mut len = 0u32;
+        // SAFETY: the buffer is 512 bytes, 8-aligned, and its size is passed.
+        let ok = unsafe {
+            GetTokenInformation(
+                token,
+                TokenUser,
+                buf.as_mut_ptr() as *mut c_void,
+                (buf.len() * 8) as u32,
+                &mut len,
+            )
+        };
+        let err = io::Error::last_os_error();
+        // SAFETY: token came from OpenProcessToken.
+        unsafe { CloseHandle(token) };
+        if ok == 0 {
+            return Err(err);
+        }
+        // SAFETY: on success the buffer starts with a TOKEN_USER.
+        let sid = unsafe { (*(buf.as_ptr() as *const TOKEN_USER)).User.Sid };
+        let mut text: *mut u16 = std::ptr::null_mut();
+        // SAFETY: sid points into buf, which is alive.
+        if unsafe { ConvertSidToStringSidW(sid, &mut text) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: a NUL-terminated string allocated by the call.
+        let sid = unsafe {
+            let n = (0..).take_while(|&i| *text.add(i) != 0).count();
+            let s = String::from_utf16_lossy(std::slice::from_raw_parts(text, n));
+            LocalFree(text as _);
+            s
+        };
+        Ok(format!("D:P(A;;GA;;;{sid})"))
+    }
 
     struct Descriptor(PSECURITY_DESCRIPTOR);
     unsafe impl Send for Descriptor {}
@@ -389,7 +603,8 @@ mod platform {
     impl Listener {
         pub fn bind(path: &Path) -> io::Result<Self> {
             local(path)?;
-            let wide: Vec<u16> = std::ffi::OsStr::new(SDDL)
+            let sddl = owner_sddl()?;
+            let wide: Vec<u16> = std::ffi::OsStr::new(&sddl)
                 .encode_wide()
                 .chain([0])
                 .collect();
@@ -423,5 +638,70 @@ mod platform {
     pub async fn connect(path: &Path) -> io::Result<NamedPipeClient> {
         local(path)?;
         ClientOptions::new().open(path)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn nothing_is_acknowledged_after_the_receipt_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("managed");
+        std::fs::create_dir(&root).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let mut store = spaces_store::ManagedStore::open(&root).unwrap();
+        let request = StageRequest {
+            space_id: [1; 16],
+            epoch: 1,
+            job_id: [2; 16],
+            limits: GroupLimits {
+                version: 1,
+                max_people: 5,
+                max_bytes: 1 << 20,
+                read_only: false,
+            },
+        };
+        // The deadline passes while staging runs.
+        let ticks = Cell::new(0u64);
+        let clock = || {
+            ticks.set(ticks.get() + 1);
+            999 + ticks.get()
+        };
+        let reply = cbor::encode(&finish_stage(&mut store, request, 1001, &clock));
+        assert_eq!(reply, cbor::encode(&error("stage_refused")));
+        // With time left, the same request is answered.
+        let reply = finish_stage(&mut store, request, u64::MAX, &|| 1);
+        let mut f = Fields::decode(&cbor::encode(&reply)).unwrap();
+        assert_ne!(f.text(1).unwrap(), "error");
+    }
+
+    #[test]
+    fn a_stage_request_bounds_its_wait_by_the_receipt() {
+        let record = cbor::encode(&Value::Map(vec![(10, Value::Uint(1234))]));
+        let key = spaces_store::SoftwareKey::from_secret_bytes(&[3; 32]).unwrap();
+        let env = SignedEnvelope::sign(record, &key).encode();
+        let body = cbor::encode(&Value::Map(vec![
+            (1, Value::Text("stage".into())),
+            (4, Value::Bytes(env)),
+        ]));
+        assert_eq!(receipt_deadline(&body), Some(1234));
+        let status = cbor::encode(&Value::Map(vec![(1, Value::Text("status".into()))]));
+        assert_eq!(receipt_deadline(&status), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_pipe_grants_only_this_user() {
+        let sddl = platform::owner_sddl().unwrap();
+        assert!(sddl.starts_with("D:P(A;;GA;;;S-1-5-"), "{sddl}");
+        assert!(!sddl.contains("OW"), "{sddl}");
+        assert_eq!(sddl.matches('(').count(), 1);
     }
 }

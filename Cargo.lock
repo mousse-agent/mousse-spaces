@@ -689,6 +689,7 @@ dependencies = [
  "futures-util",
  "getrandom 0.4.4",
  "hex",
+ "libc",
  "mousse-net-core",
  "rcgen",
  "spaces-client",
