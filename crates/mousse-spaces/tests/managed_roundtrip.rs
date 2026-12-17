@@ -450,45 +450,82 @@ async fn assignments_file_renewal_extends_new_sessions() {
     let r = initialized(&dir.path().join("managed")).await;
     let (issuer, owner) = (key(0x11), key(0x33));
     let file = dir.path().join("assignments");
-    let line = |until: u64| {
+    // `days` is historyDays. The renewal uses 30, so only a pass with 30
+    // opens once the renewal is loaded: the reload becomes observable.
+    let line = |until: u64, days: u64| {
         format!(
-            "{} 1 {until} {} {} {} 0 full\n",
+            "{} 1 {until} {} {} {} {days} full\n",
             hex::encode(SPACE),
             LIMITS.version,
             LIMITS.max_people,
             LIMITS.max_bytes
         )
     };
-    let old_end = now().unwrap() + 1_500;
-    std::fs::write(&file, line(old_end)).unwrap();
+    // Replace the file atomically, as a supervisor must: an in-place write
+    // can be read mid-truncate as an empty file, which revokes every Space.
+    let publish = |text: String| {
+        let next = dir.path().join("assignments.next");
+        std::fs::write(&next, text).unwrap();
+        std::fs::rename(&next, &file).unwrap();
+    };
+    // Poll fresh sessions with a pass for `days` until one opens (`ok`) or
+    // is denied (`!ok`). Every attempt is bounded by the 10 s limit.
+    let until_open = |ok: bool, days: u64| {
+        let (e, issuer, owner) = (r.e.clone(), &issuer, &owner);
+        async move {
+            let limit = tokio::time::Instant::now() + Duration::from_secs(10);
+            loop {
+                let spec = Spec {
+                    history_days: days,
+                    ..NORMAL
+                };
+                let attempt = tokio::time::timeout_at(limit, async {
+                    match e
+                        .open_managed(owner, SPACE, pass_with(issuer, owner, "open", spec))
+                        .await
+                    {
+                        Ok(mut c) => c.group_info().await.map(Some),
+                        Err(err) => Err(err),
+                    }
+                })
+                .await;
+                match attempt {
+                    Ok(Ok(Some(info))) if ok => return Some(info),
+                    Ok(Err(Error::Denied)) if !ok => return None,
+                    Ok(_) if tokio::time::Instant::now() < limit => {
+                        tokio::time::sleep(Duration::from_millis(50)).await
+                    }
+                    _ => panic!("no reload observed within 10 s (want open={ok}, days={days})"),
+                }
+            }
+        }
+    };
+    // Start from nothing, so the first load is observable.
+    r.assignments.remove(SPACE);
+    // The old lease leaves 3 s, far more than the 100 ms reload interval.
+    let old_end = now().unwrap() + 3_000;
+    publish(line(old_end, 0));
     let watch = mousse_spaces::watch_assignments(
         r.assignments.clone(),
         file.clone(),
         Duration::from_millis(100),
     );
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    // Renew in the file before the old lease ends.
-    std::fs::write(&file, line(now().unwrap() + 600_000)).unwrap();
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    // A malformed rewrite keeps the last good (renewed) state.
-    std::fs::write(&file, "not an assignment\n").unwrap();
-    while now().unwrap() < old_end + 300 {
+    until_open(true, 0).await;
+    // Renew in the file well before the old lease ends, and wait until the
+    // renewal is in effect before touching the file again.
+    publish(line(now().unwrap() + 600_000, 30));
+    until_open(true, 30).await;
+    // A malformed file keeps the last good (renewed) state.
+    publish("not an assignment\n".into());
+    while now().unwrap() < old_end + 500 {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    let mut client =
-        r.e.open_managed(&owner, SPACE, pass(&issuer, &owner, "open"))
-            .await
-            .unwrap();
-    client.group_info().await.unwrap();
-    drop(client);
+    // Past the old lease end, a new session still opens on the renewal.
+    let info = until_open(true, 30).await.unwrap();
+    assert_eq!(info.name, "Team");
     // Revocation through the file: an empty file removes the Space.
-    std::fs::write(&file, "").unwrap();
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    assert!(matches!(
-        r.e.open_managed(&owner, SPACE, pass(&issuer, &owner, "open"))
-            .await,
-        Err(Error::Denied)
-    ));
+    publish(String::new());
+    until_open(false, 30).await;
     watch.abort();
     r.shutdown().await;
 }
