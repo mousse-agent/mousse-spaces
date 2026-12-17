@@ -101,6 +101,10 @@ pub enum Operation {
     ChannelPosting,
     #[serde(rename = "groups.channels.mute")]
     ChannelMute,
+    #[serde(rename = "groups.leave")]
+    Leave,
+    #[serde(rename = "groups.delete")]
+    Delete,
     #[serde(rename = "groups.join.preview")]
     JoinPreview,
     #[serde(rename = "groups.join")]
@@ -177,7 +181,7 @@ pub const PRIVATE_ONLY: [&str; 19] = [
 ];
 
 /// Every operation, advertised by a version 2 `hello`.
-pub const CAPABILITIES: [&str; 38] = [
+pub const CAPABILITIES: [&str; 40] = [
     "groups.list",
     "groups.info",
     "groups.channels.info",
@@ -216,6 +220,8 @@ pub const CAPABILITIES: [&str; 38] = [
     "groups.retention",
     "groups.channels.posting",
     "groups.channels.mute",
+    "groups.leave",
+    "groups.delete",
 ];
 
 impl Profile {

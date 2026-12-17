@@ -333,6 +333,8 @@ async fn serve(
                                     | Operation::Retention
                                     | Operation::ChannelPosting
                                     | Operation::ChannelMute
+                                    | Operation::Leave
+                                    | Operation::Delete
                             ) =>
                     {
                         p.request(op, input).await.map_err(|e| e.code())
