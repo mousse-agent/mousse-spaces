@@ -58,7 +58,7 @@ fn binding(signing: &SoftwareKey) -> Binding {
     .unwrap()
 }
 
-fn issue(signing: &SoftwareKey) -> (Server<'_>, DirectCode) {
+fn issue(signing: &SoftwareKey) -> (Server, DirectCode) {
     Server::issue(binding(signing), signing, NOW, &mut Draw(0)).unwrap()
 }
 
@@ -66,7 +66,7 @@ mod rejection;
 mod vector;
 
 fn start<'a>(
-    server: &mut Server<'_>,
+    server: &mut Server,
     signing: &SoftwareKey,
     device: &'a SoftwareKey,
     code: DirectCode,

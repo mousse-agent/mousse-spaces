@@ -5,10 +5,10 @@ const MAX_ATTEMPTS: usize = 5;
 
 /// Local correlation handle supplied by the owner of the exchange. Never a wire field.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) struct Channel(pub Id);
+pub struct Channel(pub Id);
 
 /// Evidence of confirmation only. No grant, membership or permissions.
-pub(super) struct Verified {
+pub struct Verified {
     pub device: PublicKey,
     pub claim: Id,
 }
@@ -34,21 +34,21 @@ struct Attempt {
 }
 
 /// One volatile slot. No registry or cross-connection lookup service.
-pub(super) struct Server<'a> {
+pub struct Server {
     binding: Binding,
-    signing: &'a SoftwareKey,
+    signing: SoftwareKey,
     code: Option<DirectCode>,
     issued_nonces: Vec<Hash>,
     expires: u64,
     last: u64,
     active: Option<Attempt>,
 }
-redact!(Channel, Verified, Server<'_>);
+redact!(Channel, Verified, Server);
 
-impl<'a> Server<'a> {
+impl Server {
     pub fn issue(
         binding: Binding,
-        signing: &'a SoftwareKey,
+        signing: &SoftwareKey,
         now: u64,
         rng: &mut impl CryptoRng,
     ) -> Result<(Self, DirectCode)> {
@@ -58,7 +58,7 @@ impl<'a> Server<'a> {
         Ok((
             Self {
                 binding,
-                signing,
+                signing: signing.clone(),
                 code: Some(code.clone()),
                 issued_nonces: Vec::with_capacity(MAX_ATTEMPTS),
                 expires: now + 600_000,
@@ -113,7 +113,7 @@ impl<'a> Server<'a> {
             nonce,
             expires: deadline,
         };
-        let hello = Hello(challenge.signed(self.signing));
+        let hello = Hello(challenge.signed(&self.signing));
         self.active = Some(Attempt {
             channel,
             deadline,
@@ -128,6 +128,16 @@ impl<'a> Server<'a> {
         self.tick(now)?;
         require(self.active.as_ref().is_some_and(|a| a.channel == channel))?;
         self.active.take().ok_or(Failed)
+    }
+
+    /// The selected server binding this slot was issued for.
+    pub fn binding(&self) -> &Binding {
+        &self.binding
+    }
+
+    /// Whether the code can still be used.
+    pub fn live(&self) -> bool {
+        self.code.is_some()
     }
 
     pub fn cancel(&mut self, channel: Channel, now: u64) -> Result<()> {
