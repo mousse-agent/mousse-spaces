@@ -18,6 +18,8 @@ mod channel_selections;
 mod directory;
 #[path = "standalone_roundtrip/management.rs"]
 mod management;
+#[path = "standalone_roundtrip/public.rs"]
+mod public;
 
 fn key(n: u8) -> SoftwareKey {
     SoftwareKey::from_secret_bytes(&[n; 32]).unwrap()
@@ -30,6 +32,10 @@ struct Keys {
 }
 impl Keys {
     fn generate() -> Self {
+        Self::for_names(vec!["127.0.0.1".to_owned()])
+    }
+
+    fn for_names(names: Vec<String>) -> Self {
         let mut ca = CertificateParams::new(Vec::<String>::new()).unwrap();
         ca.distinguished_name
             .push(DnType::CommonName, "Loopback test CA");
@@ -39,7 +45,7 @@ impl Keys {
         let root = ca.self_signed(&authority).unwrap();
         let issuer = Issuer::new(ca, authority);
         let tls = KeyPair::generate().unwrap();
-        let mut leaf = CertificateParams::new(vec!["127.0.0.1".to_owned()]).unwrap();
+        let mut leaf = CertificateParams::new(names).unwrap();
         leaf.extended_key_usages
             .push(ExtendedKeyUsagePurpose::ServerAuth);
         let cert = leaf.signed_by(&tls, &issuer).unwrap();
