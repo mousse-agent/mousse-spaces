@@ -129,6 +129,12 @@ pub enum Operation {
     BotsList,
     #[serde(rename = "groups.bots.pending")]
     BotsPending,
+    #[serde(rename = "groups.bots.mentions")]
+    BotsMentions,
+    #[serde(rename = "groups.bots.reply")]
+    BotsReply,
+    #[serde(rename = "groups.bots.reply.status")]
+    BotsReplyStatus,
 }
 
 /// The operations a version 1 `hello` advertises. Never extend this list.
@@ -142,7 +148,7 @@ pub const CAPABILITIES_V1: [&str; 5] = [
 
 /// Operations that go through the profile's own private server. A profile
 /// with only hosted Groups does not advertise them.
-pub const PRIVATE_ONLY: [&str; 16] = [
+pub const PRIVATE_ONLY: [&str; 19] = [
     "groups.invite",
     "groups.join.preview",
     "groups.join",
@@ -159,10 +165,13 @@ pub const PRIVATE_ONLY: [&str; 16] = [
     "groups.bots.remove",
     "groups.bots.list",
     "groups.bots.pending",
+    "groups.bots.mentions",
+    "groups.bots.reply",
+    "groups.bots.reply.status",
 ];
 
 /// Every operation, advertised by a version 2 `hello`.
-pub const CAPABILITIES: [&str; 32] = [
+pub const CAPABILITIES: [&str; 35] = [
     "groups.list",
     "groups.info",
     "groups.channels.info",
@@ -195,6 +204,9 @@ pub const CAPABILITIES: [&str; 32] = [
     "groups.bots.remove",
     "groups.bots.list",
     "groups.bots.pending",
+    "groups.bots.mentions",
+    "groups.bots.reply",
+    "groups.bots.reply.status",
 ];
 
 impl Profile {

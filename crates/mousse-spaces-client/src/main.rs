@@ -52,7 +52,10 @@ fn hello(input: &str) -> Result<(Value, u32)> {
     // and `groups.watch`.
     match object::<Hello>(input)?.version {
         1 => Ok((json!({"version":1, "capabilities":CAPABILITIES_V1}), 1)),
-        2 => Ok((json!({"version":2, "capabilities":CAPABILITIES}), 2)),
+        2 => Ok((
+            json!({"version":2, "capabilities":CAPABILITIES.as_slice()}),
+            2,
+        )),
         _ => Err("unsupported"),
     }
 }
@@ -324,6 +327,9 @@ async fn serve(
                                     | Operation::BotsRemove
                                     | Operation::BotsList
                                     | Operation::BotsPending
+                                    | Operation::BotsMentions
+                                    | Operation::BotsReply
+                                    | Operation::BotsReplyStatus
                             ) =>
                     {
                         p.request(op, input).await.map_err(|e| e.code())

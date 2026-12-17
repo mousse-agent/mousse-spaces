@@ -331,6 +331,9 @@ pub(crate) async fn dispatch(profile: &mut Profile, op: Operation, input: &str) 
                 | Operation::BotsRemove
                 | Operation::BotsList
                 | Operation::BotsPending
+                | Operation::BotsMentions
+                | Operation::BotsReply
+                | Operation::BotsReplyStatus
         )
     {
         return Err(crate::Failure("unsupported"));
@@ -402,6 +405,9 @@ pub(crate) async fn dispatch(profile: &mut Profile, op: Operation, input: &str) 
         Operation::BotsRemove => Box::pin(bots::remove(profile, input)).await,
         Operation::BotsList => bots::list(profile, input),
         Operation::BotsPending => Box::pin(bots::pending(profile, input)).await,
+        Operation::BotsMentions => Box::pin(bots::mentions(profile, input)).await,
+        Operation::BotsReply => Box::pin(bots::reply(profile, input)).await,
+        Operation::BotsReplyStatus => Box::pin(bots::reply_status(profile, input)).await,
         // Kept out of this frame: the main thread's stack is small in debug builds.
         Operation::Create
         | Operation::Devices

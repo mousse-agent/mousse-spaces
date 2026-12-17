@@ -50,6 +50,6 @@ fn envelopes_and_handshake_are_closed_objects() {
     );
     assert_eq!(
         hello(r#"{"version":2}"#).unwrap().0,
-        json!({"version":2,"capabilities":CAPABILITIES})
+        json!({"version":2,"capabilities":CAPABILITIES.as_slice()})
     );
 }
