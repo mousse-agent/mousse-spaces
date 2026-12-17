@@ -54,7 +54,7 @@ pub struct PassLimits {
     pub history_days: u64,
 }
 
-/// The decoded pass record (keys 1–17).
+/// The decoded pass record (keys 1–19).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SpacePass {
     pub issuer_key_id: IssuerKeyId,
@@ -75,6 +75,10 @@ pub struct SpacePass {
     pub creation_op_id: Option<Id>,
     pub endpoint_ref: Hash,
     pub boot_id: Id,
+    /// Key 18: the invite a `join` pass is for; present exactly for `join`.
+    pub invite_id: Option<Id>,
+    /// Key 19: SHA-256 of the registered bot's SEC1 key; present exactly for `bot`.
+    pub bot_key_hash: Option<Hash>,
 }
 
 /// Why a pass was refused. `code` is stable and used by the vectors.
@@ -151,6 +155,16 @@ fn bounded(f: &mut Fields, key: u64) -> Result<u64, PassError> {
     Ok(v)
 }
 
+fn optional_fixed<const N: usize>(f: &mut Fields, key: u64) -> Result<Option<[u8; N]>, PassError> {
+    match f.optional(key) {
+        None => Ok(None),
+        Some(Value::Bytes(b)) => Ok(Some(
+            <[u8; N]>::try_from(b.as_slice()).map_err(|_| PassError::Malformed)?,
+        )),
+        Some(_) => Err(PassError::Malformed),
+    }
+}
+
 impl SpacePass {
     /// The canonical record bytes the issuer signs.
     pub fn encode(&self) -> Vec<u8> {
@@ -183,6 +197,12 @@ impl SpacePass {
         }
         m.push((16, Bytes(self.endpoint_ref.to_vec())));
         m.push((17, Bytes(self.boot_id.to_vec())));
+        if let Some(invite) = self.invite_id {
+            m.push((18, Bytes(invite.to_vec())));
+        }
+        if let Some(bot) = self.bot_key_hash {
+            m.push((19, Bytes(bot.to_vec())));
+        }
         encode(&Map(m))
     }
 
@@ -211,15 +231,11 @@ impl SpacePass {
         };
         l.finish()?;
         let policy_version = bounded(&mut f, 14)?;
-        let creation_op_id = match f.optional(15) {
-            None => None,
-            Some(Value::Bytes(b)) => {
-                Some(Id::try_from(b.as_slice()).map_err(|_| PassError::Malformed)?)
-            }
-            Some(_) => return Err(PassError::Malformed),
-        };
+        let creation_op_id = optional_fixed(&mut f, 15)?;
         let endpoint_ref = f.fixed(16)?;
         let boot_id = f.fixed(17)?;
+        let invite_id = optional_fixed(&mut f, 18)?;
+        let bot_key_hash = optional_fixed(&mut f, 19)?;
         f.finish()?;
         if epoch == 0 || policy_version == 0 || purpose.is_empty() || purpose.len() > PURPOSE_MAX {
             return Err(PassError::Malformed);
@@ -241,6 +257,8 @@ impl SpacePass {
             creation_op_id,
             endpoint_ref,
             boot_id,
+            invite_id,
+            bot_key_hash,
         })
     }
 
@@ -273,7 +291,11 @@ impl SpacePass {
         if self.purpose != e.purpose {
             return Err(PassError::Purpose);
         }
-        if (self.purpose == "initialize") != self.creation_op_id.is_some() {
+        // Each purpose-bound field is present exactly for its purpose.
+        if (self.purpose == "initialize") != self.creation_op_id.is_some()
+            || (self.purpose == "join") != self.invite_id.is_some()
+            || (self.purpose == "bot") != self.bot_key_hash.is_some()
+        {
             return Err(PassError::Operation);
         }
         if &self.device_key_hash != e.device_key_hash {

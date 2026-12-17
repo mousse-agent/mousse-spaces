@@ -122,6 +122,8 @@ fn pass_on(
             creation_op_id: (purpose == "initialize").then_some([0x0c; 16]),
             endpoint_ref: [0xe0; 32],
             boot_id: BOOT,
+            invite_id: None,
+            bot_key_hash: None,
         }
         .encode(),
         issuer,

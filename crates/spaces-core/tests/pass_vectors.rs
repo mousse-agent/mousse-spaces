@@ -44,6 +44,8 @@ fn base(issuer: &SoftwareKey, device: &SoftwareKey, purpose: &str) -> SpacePass 
         creation_op_id: (purpose == "initialize").then_some([0x0c; 16]),
         endpoint_ref: [0xe0; 32],
         boot_id: BOOT,
+        invite_id: (purpose == "join").then_some([0x1e; 16]),
+        bot_key_hash: (purpose == "bot").then_some([0xb7; 32]),
     }
 }
 
@@ -66,6 +68,8 @@ fn fields(p: &SpacePass) -> Json {
         "15": p.creation_op_id.map(hex::encode),
         "16": hex::encode(p.endpoint_ref),
         "17": hex::encode(p.boot_id),
+        "18": p.invite_id.map(hex::encode),
+        "19": p.bot_key_hash.map(hex::encode),
     })
 }
 
@@ -113,6 +117,25 @@ fn generate() -> Json {
         "initialize",
         now,
         "ok",
+    );
+    push("valid_join", base(&issuer, &device, "join"), &issuer, "join", now, "ok");
+    push("valid_bot", base(&issuer, &device, "bot"), &issuer, "bot", now, "ok");
+    let mut no_invite = base(&issuer, &device, "open");
+    no_invite.purpose = "join".into();
+    push("join_without_invite", no_invite, &issuer, "join", now, "operation");
+    let mut no_bot = base(&issuer, &device, "open");
+    no_bot.purpose = "bot".into();
+    push("bot_without_bot_key", no_bot, &issuer, "bot", now, "operation");
+    let mut stray = base(&issuer, &device, "open");
+    stray.invite_id = Some([0x1e; 16]);
+    push("open_with_invite", stray, &issuer, "open", now, "operation");
+    push(
+        "join_pass_for_open",
+        base(&issuer, &device, "join"),
+        &issuer,
+        "open",
+        now,
+        "purpose",
     );
     let mut ro = base(&issuer, &device, "open");
     ro.mode = Mode::ReadOnly;
@@ -325,6 +348,20 @@ fn decode_rejects_unknown_keys_and_noncanonical_maps() {
     else {
         unreachable!()
     };
-    m.push((18, Value::Uint(0)));
+    m.push((20, Value::Uint(0)));
     assert!(SpacePass::decode(&cbor::encode(&Value::Map(m))).is_err());
+}
+
+#[test]
+fn decode_rejects_wrong_length_invite_and_bot_key() {
+    let issuer = key(0x11);
+    for (purpose, k, len) in [("join", 18, 15), ("bot", 19, 31)] {
+        let Value::Map(mut m) = cbor::decode(&base(&issuer, &key(0x33), purpose).encode()).unwrap()
+        else {
+            unreachable!()
+        };
+        m.last_mut().unwrap().1 = Value::Bytes(vec![0; len]);
+        assert_eq!(m.last().unwrap().0, k);
+        assert!(SpacePass::decode(&cbor::encode(&Value::Map(m))).is_err());
+    }
 }
