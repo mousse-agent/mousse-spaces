@@ -111,6 +111,17 @@ pub(super) fn prune(db: &Connection, now: u64) -> Result<()> {
         "DELETE FROM invites WHERE id NOT IN (SELECT id FROM live_invites WHERE expires>?)",
         [cutoff],
     )?;
+    let persons: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='pending_person_refs')",
+        [],
+        |r| r.get(0),
+    )?;
+    if persons {
+        db.execute(
+            "DELETE FROM pending_person_refs WHERE pending NOT IN (SELECT id FROM pending)",
+            [],
+        )?;
+    }
     Ok(())
 }
 
@@ -228,20 +239,35 @@ fn untracked_member(db: &Connection, key: &[u8]) -> Result<bool> {
     )?)
 }
 
-fn approved(db: &Connection, pending: Id, applicant: &[u8]) -> Result<bool> {
-    let tracked: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='approved_joins')",
-        [],
-        |r| r.get(0),
-    )?;
-    if !tracked {
+/// With `invite`, the approval must have been recorded for that invite;
+/// approvals from before invitations were recorded never match one.
+fn approved(db: &Connection, pending: Id, applicant: &[u8], invite: Option<Id>) -> Result<bool> {
+    let table = |name: &str| -> Result<bool> {
+        Ok(db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?)",
+            [name],
+            |r| r.get(0),
+        )?)
+    };
+    if !table("approved_joins")? {
         return Ok(false);
     }
-    Ok(db.query_row(
+    let member: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM approved_joins a JOIN devices d ON d.pub=a.applicant
          JOIN members m ON m.id=d.member_id
          WHERE a.pending=? AND a.applicant=? AND NOT d.revoked AND m.active)",
         params![pending, applicant],
+        |r| r.get(0),
+    )?;
+    let Some(invite) = invite else {
+        return Ok(member);
+    };
+    if !member || !table("approved_invites")? {
+        return Ok(false);
+    }
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM approved_invites WHERE pending=? AND invite=?)",
+        params![pending, invite],
         |r| r.get(0),
     )?)
 }
@@ -314,34 +340,17 @@ impl Service {
             _ => return Err(Denied.into()),
         };
         let mut db = self.remote_database(proof.group().ok_or(Denied)?)?;
-        let tx = db.transaction_with_behavior(Immediate)?;
-        prune(&tx, now)?;
-        let applicant = proof.actor();
-        let key = applicant.as_bytes().as_slice();
-        let closed: Option<bool> = tx
-            .query_row(
-                "SELECT denied FROM pending WHERE id=? AND applicant=?",
-                params![id, key],
-                |r| r.get(0),
-            )
-            .optional()?;
-        let outcome = match closed {
-            Some(false) if cancel => {
-                // Share the denial marker so a delayed join cannot reopen it.
-                tx.execute(
-                    "UPDATE pending SET denied=1,display='' WHERE id=? AND applicant=?",
-                    params![id, key],
-                )?;
-                Some(PendingState::Closed)
-            }
-            Some(false) => Some(PendingState::Pending),
-            Some(true) => Some(PendingState::Closed),
-            None if approved(&tx, id, key)? => Some(PendingState::Approved),
-            None => None,
+        pending_request(&mut db, proof.actor(), id, cancel, None, now, &|| Ok(()))
+    }
+
+    pub fn request_join(&self, proof: &Proof, now: u64) -> Result<Pending> {
+        let Login::Join { invite, display } = proof.login() else {
+            return Err(Denied.into());
         };
-        // Expiry must survive even a rejected status request and clock rollback.
-        tx.commit()?;
-        outcome.ok_or(Denied.into())
+        let mut db = self.remote_database(proof.group().ok_or(Denied)?)?;
+        request_join(&mut db, proof.actor(), *invite, display, now, None, &|| {
+            Ok(())
+        })
     }
 
     /// The proving applicant key's own request for one invitation: its ID and
@@ -370,18 +379,121 @@ impl Service {
         }
         Ok(first)
     }
+}
 
-    pub fn request_join(&self, proof: &Proof, now: u64) -> Result<Pending> {
-        let Login::Join { invite, display } = proof.login() else {
+/// Status or cancel of the applicant's own request. With `invite`, an open
+/// request must be for that invite. `live` is checked right before commit.
+pub(crate) fn pending_request(
+    db: &mut Connection,
+    applicant: PublicKey,
+    id: Id,
+    cancel: bool,
+    invite: Option<Id>,
+    now: u64,
+    live: &dyn Fn() -> Result<()>,
+) -> Result<PendingState> {
+    {
+        if !supports_enrollment(db)? {
             return Err(Denied.into());
+        }
+        let tx = db.transaction_with_behavior(Immediate)?;
+        // Check the caller's authority before any write; on failure the
+        // transaction rolls back with nothing changed.
+        live()?;
+        prune(&tx, now)?;
+        let key = applicant.as_bytes().as_slice();
+        let row: Option<(bool, Id)> = tx
+            .query_row(
+                "SELECT denied,invite FROM pending WHERE id=? AND applicant=?",
+                params![id, key],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        if let (Some((_, bound)), Some(invite)) = (row, invite) {
+            if bound != invite {
+                return Err(Denied.into());
+            }
+        }
+        let closed = row.map(|(denied, _)| denied);
+        let outcome = match closed {
+            Some(false) if cancel => {
+                // Share the denial marker so a delayed join cannot reopen it.
+                tx.execute(
+                    "UPDATE pending SET denied=1,display='' WHERE id=? AND applicant=?",
+                    params![id, key],
+                )?;
+                Some(PendingState::Closed)
+            }
+            Some(false) => Some(PendingState::Pending),
+            Some(true) => Some(PendingState::Closed),
+            None if approved(&tx, id, key, invite)? => Some(PendingState::Approved),
+            None => None,
         };
-        let mut db = self.remote_database(proof.group().ok_or(Denied)?)?;
+        live()?;
+        // Expiry must survive even a rejected status request and clock rollback.
+        tx.commit()?;
+        outcome.ok_or(Denied.into())
+    }
+}
+
+/// On approval in a managed Space, move the applicant's person reference
+/// from its request onto the roster, in the approving transaction. A managed
+/// request without one is refused rather than leaving the member unlisted.
+pub(super) fn record_person(db: &Connection, pending: Id, member: Id) -> Result<()> {
+    let table = |name: &str| -> Result<bool> {
+        Ok(db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?)",
+            [name],
+            |r| r.get(0),
+        )?)
+    };
+    if !table("person_refs")? {
+        return Ok(()); // Standalone: no Plus roster.
+    }
+    if !table("pending_person_refs")? {
+        return Err(Denied.into());
+    }
+    let person: [u8; 32] = db
+        .query_row(
+            "SELECT person_ref FROM pending_person_refs WHERE pending=?",
+            [pending],
+            |r| r.get(0),
+        )
+        .optional()?
+        .ok_or(Denied)?;
+    db.execute(
+        "INSERT INTO person_refs VALUES(?,?)",
+        params![member, person],
+    )?;
+    db.execute("DELETE FROM pending_person_refs WHERE pending=?", [pending])?;
+    Ok(())
+}
+
+/// Record or return the applicant's pending request for a live invite. The
+/// same rules apply to standalone and managed Spaces.
+pub(crate) fn request_join(
+    db: &mut Connection,
+    applicant: PublicKey,
+    invite: Id,
+    display: &str,
+    now: u64,
+    person: Option<[u8; 32]>,
+    live: &dyn Fn() -> Result<()>,
+) -> Result<Pending> {
+    {
+        if !supports_enrollment(db)? {
+            return Err(Denied.into());
+        }
         // Persist observed expiry even if the join fails and the clock rolls back.
         let cleanup = db.transaction_with_behavior(Immediate)?;
+        // Not even the prune runs once the caller's authority has ended.
+        live()?;
         prune(&cleanup, now)?;
+        // The lease can end while pruning; then nothing is committed.
+        live()?;
         cleanup.commit()?;
         let tx = db.transaction_with_behavior(Immediate)?;
-        let applicant = proof.actor();
+        live()?;
         new_key(&tx, applicant)?;
         let expires = tx
             .query_row(
@@ -406,7 +518,7 @@ impl Service {
             )
             .optional()?;
         let id = match existing {
-            Some((id, prior, false)) if prior == *display => id,
+            Some((id, prior, false)) if prior == display => id,
             Some(_) => return Err(Denied.into()),
             None => {
                 capacity(&tx, "SELECT count(*) FROM pending WHERE NOT denied", 4096)?;
@@ -421,11 +533,27 @@ impl Service {
                 id
             }
         };
+        if let Some(person) = person {
+            // A managed applicant's Plus person, kept until approval puts it
+            // on the roster. Never sent to clients.
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS pending_person_refs(
+                    pending BLOB PRIMARY KEY CHECK(length(pending)=16),
+                    person_ref BLOB NOT NULL CHECK(length(person_ref)=32)
+                 ) STRICT",
+            )?;
+            tx.execute(
+                "INSERT OR REPLACE INTO pending_person_refs VALUES(?,?)",
+                params![id, person],
+            )?;
+        }
+        // The caller's authority (a managed lease) must still hold at commit.
+        live()?;
         tx.commit()?;
         Ok(Pending {
             id,
             applicant,
-            display: display.clone(),
+            display: display.to_owned(),
             expires: counter(expires)?,
         })
     }

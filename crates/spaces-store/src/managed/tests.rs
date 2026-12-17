@@ -364,3 +364,64 @@ fn a_space_initialized_before_the_roster_upgrades_on_read() {
     let without = store.roster(req.space_id).unwrap().unwrap();
     assert!(without.seq > with.seq);
 }
+
+// A lease that ends while the join prunes leaves the file untouched: the
+// cleanup rechecks the grant before it commits.
+#[test]
+fn join_cleanup_rolls_back_when_the_lease_ends_mid_prune() {
+    use std::cell::Cell;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("volume");
+    fs::create_dir(&root).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let mut store = ManagedStore::open(&root).unwrap();
+    let req = request();
+    let receipt = store.stage(req).unwrap();
+    let owner = key(5);
+    let grant = ManagedGrant {
+        receipt,
+        limits: req.limits,
+        device: owner.public_key(),
+        deadline: std::time::Instant::now() + std::time::Duration::from_secs(60),
+        person_ref: [0x70; 32],
+    };
+    store.initialize(grant, [3; 16], "Team", "Ada").unwrap();
+    let mut db = store.assigned(grant).unwrap();
+    // An invitation that has already expired: only a committed prune deletes it.
+    db.execute(
+        "INSERT INTO invites(id,issuer,expires) SELECT ?,id,1 FROM devices LIMIT 1",
+        [[9u8; 16]],
+    )
+    .unwrap();
+    let count = |db: &rusqlite::Connection| -> i64 {
+        db.query_row("SELECT count(*) FROM invites", [], |r| r.get(0))
+            .unwrap()
+    };
+    assert_eq!(count(&db), 1);
+    // The lease holds when the cleanup starts and is gone before it commits.
+    let calls = Cell::new(0);
+    let live = || {
+        calls.set(calls.get() + 1);
+        if calls.get() > 1 {
+            Err(Stale.into())
+        } else {
+            Ok(())
+        }
+    };
+    let now = 1_000;
+    assert!(crate::exchange::request_join(
+        &mut db,
+        key(6).public_key(),
+        [8; 16],
+        "Jo",
+        now,
+        Some([0x71; 32]),
+        &live,
+    )
+    .is_err());
+    assert_eq!(count(&db), 1);
+}

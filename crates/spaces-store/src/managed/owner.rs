@@ -118,6 +118,50 @@ impl ManagedStore {
         Ok(result)
     }
 
+    /// Ask to join through an invite. The pass only reaches the Space; the
+    /// invite and approval rules decide admission as on a standalone server.
+    pub fn request_join(
+        &self,
+        grant: ManagedGrant,
+        invite: Id,
+        display: &str,
+        now: u64,
+    ) -> Result<spaces_core::wire::Pending> {
+        let mut db = self.assigned(grant)?;
+        // Never commit after the grant ends, even if the writer lock held us.
+        crate::exchange::request_join(
+            &mut db,
+            grant.device,
+            invite,
+            display,
+            now,
+            Some(grant.person_ref),
+            &|| grant.current(),
+        )
+    }
+
+    /// Check or cancel the device's own join request for `invite`, under the
+    /// same deadline rule as [`Self::request_join`].
+    pub fn pending_request(
+        &self,
+        grant: ManagedGrant,
+        id: Id,
+        cancel: bool,
+        invite: Id,
+        now: u64,
+    ) -> Result<spaces_core::wire::PendingState> {
+        let mut db = self.assigned(grant)?;
+        crate::exchange::pending_request(
+            &mut db,
+            grant.device,
+            id,
+            cancel,
+            Some(invite),
+            now,
+            &|| grant.current(),
+        )
+    }
+
     /// Open only an enrolled device. Every read and write rechecks the grant
     /// and the current membership inside the assigned database.
     pub fn authorized(&self, grant: ManagedGrant) -> Result<RemoteSession<'_>> {
