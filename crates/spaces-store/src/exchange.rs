@@ -386,6 +386,18 @@ impl RemoteSession<'_> {
     pub fn send(&self, signed: &[u8], now: u64) -> Result<Ack> {
         self.0.send(signed, now)
     }
+
+    /// Messages after `after` in ascending order, for live delivery. Access
+    /// to the channel is checked on every call.
+    pub fn since(&self, channel: Id, after: u64, limit: u64) -> Result<Page> {
+        self.0.since(channel, after, limit)
+    }
+
+    /// The Group revision, checking that this session still has access.
+    pub fn revision(&self) -> Result<u64> {
+        self.0
+            .transaction(Deferred, |db, _| crate::view::revision(db))
+    }
 }
 
 impl Session<'_> {
@@ -581,6 +593,37 @@ impl Session<'_> {
                 integer(before.unwrap_or(MAX))?,
                 integer(limit)?
             ])?;
+            let mut out = Vec::new();
+            while let Some(r) = rows.next()? {
+                out.push(Entry {
+                    seq: counter(r.get(0)?)?,
+                    committed: counter(r.get(1)?)?,
+                    signed: r.get(2)?,
+                });
+            }
+            Ok(Page {
+                head: counter(head)?,
+                rows: out,
+            })
+        })
+    }
+
+    pub fn since(&self, channel: Id, after: u64, limit: u64) -> Result<Page> {
+        if !(1..=12).contains(&limit) {
+            return Err(Limit.into());
+        }
+        self.transaction(Deferred, |db, actor| {
+            actor.channel(db, channel)?;
+            let head = db.query_row(
+                "SELECT coalesce(max(seq),0) FROM messages WHERE channel=?",
+                [channel],
+                |r| r.get(0),
+            )?;
+            let mut q = db.prepare(
+                "SELECT seq,committed,signed FROM messages
+                WHERE channel=? AND seq>? ORDER BY seq ASC LIMIT ?",
+            )?;
+            let mut rows = q.query(params![channel, integer(after)?, integer(limit)?])?;
             let mut out = Vec::new();
             while let Some(r) = rows.next()? {
                 out.push(Entry {
