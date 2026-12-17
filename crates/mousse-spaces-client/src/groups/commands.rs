@@ -244,6 +244,9 @@ pub(super) fn output(
         Some("channels.create" | "channels.update") => {
             json!({"revision":revision,"channelId":id()?})
         }
+        // A mute is personal: it changes no revision and answers with the new state.
+        Some("channels.mute") => json!({"groupId":scope,"channelId":request["channelId"],
+            "muted":request["muted"].as_bool().ok_or(STORAGE)?}),
         Some(_) => json!({ "revision": revision }),
         None => return Err(STORAGE),
     })
@@ -542,6 +545,116 @@ pub(super) async fn permissions(profile: &mut Profile, input: &str) -> Result<Va
         &text,
         expected,
         Some(action),
+    )
+    .await?;
+    output(profile, &req.group_id, &request, &receipt)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct Retention {
+    group_id: String,
+    op_id: String,
+    expected_revision: String,
+    retention_days: u64,
+}
+
+/// `policy.set`: message retention in days, zero for none. An older server answers `update_required`.
+pub(super) async fn retention(profile: &mut Profile, input: &str) -> Result<Value> {
+    let req: Retention = object(input)?;
+    if !token(&req.op_id) {
+        return Err(INVALID);
+    }
+    let expected = counter(&req.expected_revision)?;
+    let request = json!({"kind":"retention","expectedRevision":req.expected_revision,
+        "retentionDays":req.retention_days});
+    let text = request.to_string();
+    let receipt = execute(
+        &mut profile.db,
+        &profile.endpoint,
+        &profile.groups,
+        &req.group_id,
+        &req.op_id,
+        &text,
+        expected,
+        Some(Action::SetRetention(req.retention_days)),
+    )
+    .await?;
+    output(profile, &req.group_id, &request, &receipt)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct Posting {
+    group_id: String,
+    op_id: String,
+    expected_revision: String,
+    channel_id: String,
+    admins_only: bool,
+}
+
+/// Only admins may post in one channel, or everyone again.
+pub(super) async fn posting(profile: &mut Profile, input: &str) -> Result<Value> {
+    let req: Posting = object(input)?;
+    if !token(&req.op_id) {
+        return Err(INVALID);
+    }
+    let expected = counter(&req.expected_revision)?;
+    let channel = fixed(&req.channel_id)?;
+    let request = json!({"kind":"channels.posting","expectedRevision":req.expected_revision,
+        "channelId":req.channel_id,"adminsOnly":req.admins_only});
+    let text = request.to_string();
+    let receipt = execute(
+        &mut profile.db,
+        &profile.endpoint,
+        &profile.groups,
+        &req.group_id,
+        &req.op_id,
+        &text,
+        expected,
+        Some(Action::SetPosting {
+            channel,
+            admins_only: req.admins_only,
+        }),
+    )
+    .await?;
+    output(profile, &req.group_id, &request, &receipt)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct Mute {
+    group_id: String,
+    op_id: String,
+    channel_id: String,
+    muted: bool,
+}
+
+/// Mute or unmute one channel for this member only. It takes no revision.
+pub(super) async fn mute(profile: &mut Profile, input: &str) -> Result<Value> {
+    let req: Mute = object(input)?;
+    if !token(&req.op_id) {
+        return Err(INVALID);
+    }
+    let channel = fixed(&req.channel_id)?;
+    let request = json!({"kind":"channels.mute","channelId":req.channel_id,"muted":req.muted});
+    let text = request.to_string();
+    // The command is signed at the current revision; a mute does not change it.
+    let client = connect(&profile.endpoint, &profile.groups, &req.group_id).await?;
+    let expected = client.revision();
+    drop(client);
+    let receipt = execute(
+        &mut profile.db,
+        &profile.endpoint,
+        &profile.groups,
+        &req.group_id,
+        &req.op_id,
+        &text,
+        expected,
+        Some(Action::Mute {
+            channel,
+            muted: req.muted,
+        }),
     )
     .await?;
     output(profile, &req.group_id, &request, &receipt)

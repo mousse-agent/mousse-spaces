@@ -209,6 +209,10 @@ async fn open(profile: &mut Profile, req: Open) -> Result<Value> {
     }
     let mut result = json!({"groupId":req.group_id,"channelId":req.channel_id,
         "head":history.head.to_string(),"messages":[]});
+    // Messages up to the floor were removed by retention; say so when there are any.
+    if history.floor > 0 {
+        result["floor"] = json!(history.floor.min(history.head).to_string());
+    }
     // Budget the frame tag and widest reply ID. The signed page is bounded
     // separately and JSON escaping can expand its text several times over.
     let mut size = 1 + serde_json::to_vec(&json!({"re":u32::MAX,"result":&result}))
@@ -263,6 +267,9 @@ async fn history(profile: &mut Profile, req: Older) -> Result<Value> {
     let page = client.history(id, Some(before)).await?;
     let mut result = json!({"groupId":req.group_id,"channelId":req.channel_id,
         "head":page.head.to_string(),"messages":[]});
+    if page.floor > 0 {
+        result["floor"] = json!(page.floor.min(page.head).to_string());
+    }
     let mut size = 1 + serde_json::to_vec(&json!({"re":u32::MAX,"result":&result}))
         .map_err(|_| FULL)?
         .len();
@@ -397,6 +404,9 @@ pub(crate) async fn dispatch(profile: &mut Profile, op: Operation, input: &str) 
         Operation::ChannelUpdate => Box::pin(commands::channel(profile, input, true)).await,
         Operation::History => Box::pin(history(profile, object(input)?)).await,
         Operation::Permissions => Box::pin(commands::permissions(profile, input)).await,
+        Operation::Retention => Box::pin(commands::retention(profile, input)).await,
+        Operation::ChannelPosting => Box::pin(commands::posting(profile, input)).await,
+        Operation::ChannelMute => Box::pin(commands::mute(profile, input)).await,
         Operation::JoinPreview => Box::pin(join::preview(profile, input)).await,
         Operation::Join => Box::pin(join::join(profile, input)).await,
         Operation::JoinStatus => Box::pin(join::status(profile, input)).await,
