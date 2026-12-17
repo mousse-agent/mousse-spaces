@@ -77,7 +77,7 @@ pub fn load() -> Result<Profile> {
         (Some(address), Some(server_key), Some(spki)) => {
             if address.ip().is_unspecified()
                 || address.port() == 0
-                || !(1..=16).contains(&config.groups.len())
+                || config.groups.len() > 16
             {
                 return Err(STORAGE);
             }
