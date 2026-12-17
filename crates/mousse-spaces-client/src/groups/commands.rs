@@ -70,12 +70,9 @@ async fn replay(
     let saved = restore(&client, record)?;
     let id = match client.command_status(&saved).await {
         Ok(id) => id,
-        Err(spaces_client::Error::Denied) => {
-            drop(client);
-            let mut client = connect(endpoint, groups, scope).await?;
-            let saved = restore(&client, record)?;
-            client.transmit_command(&saved).await?.acknowledge().await?
-        }
+        // A denied read is not proof of absence: access may have changed after
+        // the command committed. Never resend; it stays journaled, outcome unknown.
+        Err(spaces_client::Error::Denied) => return Err(Failure("uncertain")),
         Err(other) => return Err(other.into()),
     };
     Ok(Receipt {
@@ -104,7 +101,41 @@ pub(super) async fn execute(
     action: Option<Action>,
 ) -> Result<Receipt> {
     execute_with(
-        db, endpoint, groups, scope, op, request, expected, action, None,
+        db,
+        endpoint,
+        groups,
+        scope,
+        op,
+        request,
+        Some(expected),
+        action,
+        None,
+    )
+    .await
+}
+
+/// [`execute`] for a personal command that takes no reviewed revision (a mute):
+/// it is signed at the revision of the very session that sends it.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn execute_current(
+    db: &mut rusqlite::Connection,
+    endpoint: &Endpoint,
+    groups: &[Binding],
+    scope: &str,
+    op: &str,
+    request: &str,
+    action: Action,
+) -> Result<Receipt> {
+    execute_with(
+        db,
+        endpoint,
+        groups,
+        scope,
+        op,
+        request,
+        None,
+        Some(action),
+        None,
     )
     .await
 }
@@ -125,7 +156,7 @@ pub(super) async fn execute_with(
     scope: &str,
     op: &str,
     request: &str,
-    expected: u64,
+    expected: Option<u64>,
     action: Option<Action>,
     beside: Option<BotKey<'_>>,
 ) -> Result<Receipt> {
@@ -134,6 +165,8 @@ pub(super) async fn execute_with(
     }
     let mut client = connect(endpoint, groups, scope).await?;
     let action = action.ok_or(STORAGE)?;
+    // Without a reviewed revision, sign at this session's own.
+    let expected = expected.unwrap_or_else(|| client.revision());
     let prepared = client.prepare_command_at(spaces_client::random()?, expected, action)?;
     let settled = spaces_client::now()? + SETTLED_MS;
     // The transaction ends before anything is sent.
@@ -244,6 +277,9 @@ pub(super) fn output(
         Some("channels.create" | "channels.update") => {
             json!({"revision":revision,"channelId":id()?})
         }
+        // A mute is personal: it changes no revision and answers with the new state.
+        Some("channels.mute") => json!({"groupId":scope,"channelId":request["channelId"],
+            "muted":request["muted"].as_bool().ok_or(STORAGE)?}),
         Some(_) => json!({ "revision": revision }),
         None => return Err(STORAGE),
     })
@@ -542,6 +578,112 @@ pub(super) async fn permissions(profile: &mut Profile, input: &str) -> Result<Va
         &text,
         expected,
         Some(action),
+    )
+    .await?;
+    output(profile, &req.group_id, &request, &receipt)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct Retention {
+    group_id: String,
+    op_id: String,
+    expected_revision: String,
+    retention_days: u64,
+}
+
+/// `policy.set`: message retention in days, zero for none. An older server answers `update_required`.
+pub(super) async fn retention(profile: &mut Profile, input: &str) -> Result<Value> {
+    let req: Retention = object(input)?;
+    if !token(&req.op_id) {
+        return Err(INVALID);
+    }
+    let expected = counter(&req.expected_revision)?;
+    let request = json!({"kind":"retention","expectedRevision":req.expected_revision,
+        "retentionDays":req.retention_days});
+    let text = request.to_string();
+    let receipt = execute(
+        &mut profile.db,
+        &profile.endpoint,
+        &profile.groups,
+        &req.group_id,
+        &req.op_id,
+        &text,
+        expected,
+        Some(Action::SetRetention(req.retention_days)),
+    )
+    .await?;
+    output(profile, &req.group_id, &request, &receipt)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct Posting {
+    group_id: String,
+    op_id: String,
+    expected_revision: String,
+    channel_id: String,
+    admins_only: bool,
+}
+
+/// Only admins may post in one channel, or everyone again.
+pub(super) async fn posting(profile: &mut Profile, input: &str) -> Result<Value> {
+    let req: Posting = object(input)?;
+    if !token(&req.op_id) {
+        return Err(INVALID);
+    }
+    let expected = counter(&req.expected_revision)?;
+    let channel = fixed(&req.channel_id)?;
+    let request = json!({"kind":"channels.posting","expectedRevision":req.expected_revision,
+        "channelId":req.channel_id,"adminsOnly":req.admins_only});
+    let text = request.to_string();
+    let receipt = execute(
+        &mut profile.db,
+        &profile.endpoint,
+        &profile.groups,
+        &req.group_id,
+        &req.op_id,
+        &text,
+        expected,
+        Some(Action::SetPosting {
+            channel,
+            admins_only: req.admins_only,
+        }),
+    )
+    .await?;
+    output(profile, &req.group_id, &request, &receipt)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct Mute {
+    group_id: String,
+    op_id: String,
+    channel_id: String,
+    muted: bool,
+}
+
+/// Mute or unmute one channel for this member only. It takes no revision.
+pub(super) async fn mute(profile: &mut Profile, input: &str) -> Result<Value> {
+    let req: Mute = object(input)?;
+    if !token(&req.op_id) {
+        return Err(INVALID);
+    }
+    let channel = fixed(&req.channel_id)?;
+    let request = json!({"kind":"channels.mute","channelId":req.channel_id,"muted":req.muted});
+    let text = request.to_string();
+    // Prepared and sent on one session, at its revision: a mute does not change it.
+    let receipt = execute_current(
+        &mut profile.db,
+        &profile.endpoint,
+        &profile.groups,
+        &req.group_id,
+        &req.op_id,
+        &text,
+        Action::Mute {
+            channel,
+            muted: req.muted,
+        },
     )
     .await?;
     output(profile, &req.group_id, &request, &receipt)

@@ -153,6 +153,8 @@ pub struct Profile {
     pub(crate) plus_issuers: Pins,
     /// False for a version 1 session: hosted Groups are hidden entirely.
     pub(crate) hosted_visible: bool,
+    /// A version 1 parent validates pages exactly and has no retention floor.
+    pub(crate) floorless: bool,
     /// False for a profile with only hosted Groups. `endpoint` is then an
     /// unusable placeholder and private-server operations are refused.
     pub(crate) private: bool,
@@ -508,6 +510,7 @@ impl Profile {
             wanted: Vec::new(),
             plus_issuers: pins,
             hosted_visible: true,
+            floorless: false,
             private,
             issuer_generation: None,
             secrets: Vec::new(),
@@ -590,6 +593,12 @@ impl Profile {
     /// Hide hosted Groups from every operation, as for a version 1 session.
     pub fn hide_hosted(&mut self) {
         self.hosted_visible = false;
+    }
+
+    /// A version 1 session: a page with a retention gap is `update_required`,
+    /// as the server answers clients that do not declare the floor.
+    pub fn without_floor(&mut self) {
+        self.floorless = true;
     }
 
     /// Events raised by the last request, in order: one `pass.needed` per
