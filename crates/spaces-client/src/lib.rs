@@ -16,8 +16,8 @@ pub use spaces_core::locator;
 pub use spaces_core::wire::{DeviceRequest, Meta, PendingState, SpaceSigner};
 use spaces_core::{
     wire::{
-        self, bytes, count, pack, public, Action, Fields, Login, Message, Mutation, Owner, Pending,
-        Value::*,
+        self, bytes, count, flag, pack, public, Action, Fields, Login, Message, Mutation, Owner,
+        Pending, Value::*,
     },
     Id, PublicKey,
 };
@@ -747,6 +747,14 @@ pub struct CommandInFlight<'s> {
 impl CommandInFlight<'_> {
     pub async fn acknowledge(self) -> Result<Option<Id>> {
         let mut f = self.transport.read(self.request, "ok").await?;
+        // A mute is personal and leaves the Group revision unchanged.
+        if let Action::Mute { channel, muted } = self.command.action {
+            if flag(&mut f, 1)? != muted {
+                return Err(Error::Invalid);
+            }
+            f.finish()?;
+            return Ok(Some(channel));
+        }
         let (revision, id) = match self.command.action {
             Action::Invite(expires) => {
                 if count(&mut f, 2)? != expires {
