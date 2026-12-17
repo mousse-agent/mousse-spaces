@@ -693,6 +693,21 @@ impl Engine {
                         }
                         pack(out)
                     }
+                    "bot.pending" => {
+                        Fields::decode(&r.body)?.finish()?;
+                        let rows = session
+                            .pending_bots()?
+                            .into_iter()
+                            .map(|b| {
+                                Map(vec![
+                                    (1, bytes(&b.id)),
+                                    (2, Text(b.name)),
+                                    (3, bytes(&b.owner)),
+                                ])
+                            })
+                            .collect();
+                        pack(vec![(1, Array(rows))])
+                    }
                     "pending.list" => {
                         let mut f = Fields::decode(&r.body)?;
                         let after = optional_id(&mut f, 1)?;

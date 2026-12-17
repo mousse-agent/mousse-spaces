@@ -639,6 +639,7 @@ async fn session(
                     | "subscribe"
                     | "pending.find"
                     | "reauth"
+                    | "bot.pending"
             )
         }) else {
             let _ = timeout(
