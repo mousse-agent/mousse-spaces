@@ -61,6 +61,8 @@ impl Session<'_> {
             let authorized = match &command {
                 Admit { .. } | SetAdmin { .. } => owner,
                 RegisterBot { .. } => true,
+                // A moderator may register for any member; a member only for themselves.
+                RegisterBotFor { owner: target, .. } => moderator || *target == id,
                 RemoveMember(target) => *target == id || moderator,
                 RemoveBot(bot) => {
                     moderator
@@ -158,7 +160,7 @@ impl Session<'_> {
 
             let invalidates_enrollment = matches!(
                 command,
-                Admit { .. } | RegisterBot { .. } | RemoveMember(_) | RevokeDevice(_)
+                Admit { .. } | RegisterBot { .. } | RegisterBotFor { .. } | RemoveMember(_) | RevokeDevice(_)
                     | ApproveDevice { .. }
                     | RevokeBound { .. } | SetAdmin { admin: false, .. } | Withdraw(_)
                     | Decide { approve: true, .. }
@@ -190,6 +192,29 @@ impl Session<'_> {
                     db.execute(
                         "INSERT INTO bots(id,name,pub,owner,runner) VALUES(?,?,?,?,?)",
                         params![bot, name, key.as_bytes().as_slice(), id, device],
+                    )?;
+                    bot
+                }
+                RegisterBotFor { name, key, owner: target } => {
+                    new_key(db, key)?;
+                    capacity(db, "SELECT count(*) FROM active_bots", MAX_BOTS)?;
+                    // The owner's own registering device, else their first active device.
+                    let runner: Id = if target == id {
+                        device
+                    } else {
+                        db.query_row(
+                            "SELECT d.id FROM devices d JOIN members m ON m.id=d.member_id
+                             WHERE m.id=? AND m.active AND NOT d.revoked ORDER BY d.id LIMIT 1",
+                            [target],
+                            |r| r.get(0),
+                        )
+                        .optional()?
+                        .ok_or(Denied)?
+                    };
+                    let bot = random_id()?;
+                    db.execute(
+                        "INSERT INTO bots(id,name,pub,owner,runner) VALUES(?,?,?,?,?)",
+                        params![bot, name, key.as_bytes().as_slice(), target, runner],
                     )?;
                     bot
                 }

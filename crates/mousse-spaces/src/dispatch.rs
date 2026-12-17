@@ -648,7 +648,8 @@ impl Engine {
                             Action::ApproveDevice { .. }
                             | Action::Private(_)
                             | Action::CreateChannel(_)
-                            | Action::UpdateChannel(..) => {
+                            | Action::UpdateChannel(..)
+                            | Action::RegisterBot { .. } => {
                                 pack(vec![(1, rev), (2, bytes(&receipt.id))])
                             }
                             _ => pack(vec![(1, rev)]),

@@ -705,7 +705,10 @@ impl CommandInFlight<'_> {
                 }
                 (count(&mut f, 3)?, Some(f.fixed(1)?))
             }
-            Action::Private(_) | Action::CreateChannel(_) | Action::ApproveDevice { .. } => {
+            Action::Private(_)
+            | Action::CreateChannel(_)
+            | Action::ApproveDevice { .. }
+            | Action::RegisterBot { .. } => {
                 (count(&mut f, 1)?, Some(f.fixed(2)?))
             }
             Action::UpdateChannel(channel, _) => {
