@@ -197,3 +197,49 @@ unlisted, and nothing about it is sent. A retry after a lost reply first checks
 whether the key was already admitted. Invitations need
 an endpoint a Join locator can describe, so a loopback-only profile cannot
 issue them.
+
+## Groups hosted by Mousse Plus (IPC v2)
+
+The child can also hold Groups hosted by Mousse Plus beside the profile's
+private server. It never contacts Plus. The parent calls Plus
+(`/v1/spaces/reserve`, `/v1/spaces/resolve`) and hands each Space pass to the
+child with the node that serves it. Hosted operations need `hello` version 2;
+version 1 returns `unsupported` for them and never sees events.
+
+**Events.** In version 2 the child may write event frames, framed like
+replies, with `ev` and no `re`. They come only just before the reply to the
+request that raised them, at most one per Space or creation, so the pipe
+stays one request at a time and in order:
+
+* `{"ev":"pass.needed","purpose":"initialize","creationOpId"}`: fetch an
+  `initialize` pass for that creation.
+* `{"ev":"pass.needed","purpose":"open","groupId","spaceId"}`: fetch an
+  `open` pass for that Space (`spaceId` is the Plus Space ID, `groupId` the
+  opaque handle).
+
+Events never carry keys or passes. The child raises `open` when it has no
+live pass, when the node refused the one it had, and early, while the
+current pass still works, once it expires within 60 seconds. A request that
+needed a pass it did not have fails with `pass_required`; supply one and
+retry the same request (sends and Group edits are already idempotent by
+their tokens).
+
+| Operation | Input fields | Behavior |
+| --- | --- | --- |
+| `groups.create` | `target: "hosted", opId, name, displayName` | `opId` is 32 lowercase hex, the Plus `creationOpId`. The first call journals a new device key and returns `{opId, state: "reserving", devicePublicKey}` (65-byte SEC1 hex, for `reserve`) with an `initialize` event. After that pass is supplied, the same call initializes the Space and returns `{opId, state: "created", groupId, spaceId, memberId, channelId}` (`channelId` is #general). Retry with the same opId at any step; a changed name returns `id_conflict`. A refused pass returns `pass_required` with a new event. |
+| `groups.create.status` | `opId` | The journaled `reserving` or `created` result, without contacting anything. Unknown returns `unknown_operation`. |
+| `groups.pass.supply` | `spaceId, purpose, origin, serverKey, pass, expires`, plus `creationOpId` for `initialize` | `purpose` is `open` or `initialize` (`join` is `unsupported` for now). `origin` is the node's `https://host[:port]` (a host name; WebPKI trust), `serverKey` its 65-byte signing key, `pass` the pass bytes in lowercase hex, `expires` Unix ms. Returns `{}`. Expired returns `pass_expired`; an `open` pass for a Space this profile does not hold returns `access_denied`. |
+
+Once created, a hosted Group appears in `groups.list` and works with
+`groups.info`, `groups.channels.info`, `groups.open`, `groups.send`,
+`groups.history` and the Group edits, each using the current `open` pass.
+Passes and nodes are kept in memory only, so after a restart every hosted
+Group asks again. The device key lives in `client.sqlite` and is enrolled at
+every start. Up to 64 creations are journaled, and a profile holds at most
+16 Groups in total.
+
+Hosted nodes are trusted through the public WebPKI roots. For a private PKI
+or tests, add `"hostedRoots": "FILE"` to `profile.json` naming one DER root
+certificate in the profile directory; this also allows a
+`https://localhost:PORT` origin. See the [hosted test](tests/hosted.rs) or run
+`cargo test --locked -p mousse-spaces-client --test hosted`.
