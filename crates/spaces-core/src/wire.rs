@@ -206,6 +206,8 @@ pub enum Login {
         invite: Id,
         display: String,
     },
+    /// A registered bot proves its own key. It reads and posts only where it was given access.
+    Bot,
     /// Bind the owner in an assigned, staged hosted Space.
     Initialize {
         pass: Vec<u8>,
@@ -229,6 +231,7 @@ impl Login {
         match self {
             Self::Creator => "creator",
             Self::Open | Self::ManagedOpen { .. } => "open",
+            Self::Bot => "bot",
             Self::Initialize { .. } => "initialize",
             Self::Join { .. } | Self::ManagedJoin { .. } => "join",
             Self::AddDevice { .. } => "device.add",
@@ -368,6 +371,7 @@ impl Proof {
                 name: name(&mut f, 11)?,
                 display: name(&mut f, 12)?,
             },
+            ("bot", Some(_)) => Login::Bot,
             ("pending.find", Some(_)) => Login::PendingFind(f.fixed(13)?),
             ("device.add", Some(_)) => Login::AddDevice {
                 member: f.fixed(14)?,

@@ -1,6 +1,7 @@
 //! Bounded native TLS listener. Loopback by default; a public bind is explicit.
 //! No cleartext upgrade or browser endpoint.
 mod admin;
+mod bot;
 mod dispatch;
 mod pairing;
 pub use pairing::{CreatorCode, OnPaired};
@@ -557,8 +558,8 @@ async fn session(
     let config = WebSocketConfig::default()
         .read_buffer_size(8192)
         .write_buffer_size(8192)
-        .max_frame_size(Some(MESSAGE + 1024))
-        .max_message_size(Some(MESSAGE + 1024))
+        .max_frame_size(Some(MESSAGE + 2048))
+        .max_message_size(Some(MESSAGE + 2048))
         .max_write_buffer_size(1024 * 1024);
     let Ok(Ok(tls)) = timeout(DEADLINE, tls.accept(stream)).await else {
         return;
@@ -640,6 +641,8 @@ async fn session(
                     | "pending.find"
                     | "reauth"
                     | "bot.pending"
+                    | "mentions"
+                    | "send.status"
             )
         }) else {
             let _ = timeout(

@@ -515,6 +515,10 @@ impl Engine {
                         ensure(creator.is_none_or(|c| proof.actor() != c))?;
                         opened(&store.remote(&proof)?, "standalone")?
                     }
+                    Login::Bot => {
+                        ensure(creator.is_none_or(|c| proof.actor() != c))?;
+                        crate::bot::opened(&store.bot(&proof)?)?
+                    }
                 };
                 *state = State::Active {
                     proof,
@@ -569,6 +573,12 @@ impl Engine {
                         // historyDays) ends the session; the pass must be renewed.
                         ensure(a.limits == grant.limits && a.history_days == history_days)?;
                         m.store.authorized(grant)?
+                    }
+                    (Backend::Standalone { store, .. }, None)
+                        if matches!(proof.login(), Login::Bot) =>
+                    {
+                        let body = crate::bot::respond(store, proof, kind, r, now)?;
+                        return Ok(("ok", body));
                     }
                     (Backend::Standalone { store, creator, .. }, None) => {
                         if !matches!(proof.login(), Login::Creator) {
@@ -734,7 +744,8 @@ impl Engine {
                         pack(result)
                     }
                     "send" => {
-                        let ack = session.send(&single(&r.body)?, now)?;
+                        let (signed, meta) = crate::bot::send_body(&r.body)?;
+                        let ack = session.send_with(&signed, meta.as_deref(), now)?;
                         pack(vec![
                             (1, bytes(&ack.id)),
                             (2, Uint(ack.seq)),
@@ -757,17 +768,7 @@ impl Engine {
                         if let Some(row) = page.rows.last().filter(|r| r.seq > 1) {
                             result.push((2, Uint(row.seq)))
                         }
-                        let rows = page
-                            .rows
-                            .into_iter()
-                            .map(|r| {
-                                Map(vec![
-                                    (1, Uint(r.seq)),
-                                    (2, Uint(r.committed)),
-                                    (3, Bytes(r.signed)),
-                                ])
-                            })
-                            .collect();
+                        let rows = page.rows.into_iter().map(crate::bot::history_row).collect();
                         result.push((1, Array(rows)));
                         pack(result)
                     }

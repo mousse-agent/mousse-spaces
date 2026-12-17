@@ -9,7 +9,7 @@ use rusqlite::{
     TransactionBehavior::{Deferred, Immediate},
 };
 use spaces_core::{
-    wire::{directory, Action, Login, Message, Mutation, Pending, PendingState, Proof, MAX},
+    wire::{directory, Action, Login, Message, Meta, Mutation, Pending, PendingState, Proof, MAX},
     Command,
     Error::*,
     PublicKey, Selection,
@@ -612,7 +612,7 @@ pub(crate) fn request_join(
     }
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Ack {
     pub id: Id,
     pub seq: u64,
@@ -622,6 +622,8 @@ pub struct Entry {
     pub seq: u64,
     pub committed: u64,
     pub signed: Vec<u8>,
+    /// The signed mentions and bot annotation, if the author sent one.
+    pub meta: Option<Vec<u8>>,
 }
 pub struct Page {
     pub head: u64,
@@ -706,6 +708,16 @@ impl RemoteSession<'_> {
     pub fn revision(&self) -> Result<u64> {
         self.0
             .transaction(Deferred, |db, _| crate::view::revision(db))
+    }
+
+    /// Send with a signed annotation carrying bot mentions.
+    pub fn send_with(&self, signed: &[u8], meta: Option<&[u8]>, now: u64) -> Result<Ack> {
+        self.0.send_with(signed, meta, now)
+    }
+
+    /// Look up a message this device already sent, by ID. Never sends.
+    pub fn sent(&self, id: Id) -> Result<Option<Ack>> {
+        self.0.sent(id)
     }
 }
 
@@ -817,14 +829,23 @@ impl Session<'_> {
     }
 
     pub fn send(&self, signed: &[u8], now: u64) -> Result<Ack> {
+        self.send_with(signed, None, now)
+    }
+
+    pub fn send_with(&self, signed: &[u8], meta: Option<&[u8]>, now: u64) -> Result<Ack> {
         let (m, digest) = Message::verify(signed).map_err(|_| Denied)?;
         if m.group != self.group || m.author != self.key {
             return Err(Denied.into());
         }
+        let annotation = meta
+            .map(|raw| Meta::verify(raw, &m, digest))
+            .transpose()
+            .map_err(|_| Denied)?;
+        let bot = annotation.as_ref().and_then(|a| a.bot);
         self.transaction(Immediate, |db, actor| {
-            if !matches!(actor,Principal::Person{id,..} if id==m.member) {
-                return Err(Denied.into());
-            }
+            let stored_author = crate::bots::stored_author(db, &actor, self.key, m.member, bot)?;
+            // A retry needs current channel access. After losing it, `sent`
+            // still reports whether the original attempt committed.
             actor.channel(db, m.channel)?;
             let prior = db
                 .query_row(
@@ -842,7 +863,7 @@ impl Session<'_> {
                 )
                 .optional()?;
             if let Some((hash, seq, time, channel, author)) = prior {
-                if channel != m.channel || author != self.key.as_bytes().as_slice() {
+                if channel != m.channel || author != stored_author {
                     return Err(Denied.into());
                 }
                 if hash != digest {
@@ -853,6 +874,9 @@ impl Session<'_> {
                     seq: counter(seq)?,
                     committed: counter(time)?,
                 });
+            }
+            if let Some(a) = &annotation {
+                crate::bots::check_mentions(db, m.channel, &a.mentions)?;
             }
             // A backward clock adjustment cannot invalidate an authorized retry.
             if m.created > now.saturating_add(120_000) {
@@ -877,12 +901,15 @@ impl Session<'_> {
                     m.channel,
                     seq,
                     m.member,
-                    m.author.as_bytes().as_slice(),
+                    stored_author,
                     signed,
                     digest,
                     integer(now)?
                 ],
             )?;
+            if let (Some(a), Some(raw)) = (&annotation, meta) {
+                crate::bots::record(db, a, raw, &actor)?;
+            }
             if let Some(policy) = policy {
                 policy.check(db)?;
             }
@@ -905,10 +932,11 @@ impl Session<'_> {
                 [channel],
                 |r| r.get(0),
             )?;
-            let mut q = db.prepare(
-                "SELECT seq,committed,signed FROM messages
+            let mut q = db.prepare(&format!(
+                "SELECT seq,committed,signed,{} FROM messages
                 WHERE channel=? AND seq<? ORDER BY seq DESC LIMIT ?",
-            )?;
+                crate::bots::meta_column(db)?
+            ))?;
             let mut rows = q.query(params![
                 channel,
                 integer(before.unwrap_or(MAX))?,
@@ -920,6 +948,7 @@ impl Session<'_> {
                     seq: counter(r.get(0)?)?,
                     committed: counter(r.get(1)?)?,
                     signed: r.get(2)?,
+                    meta: r.get(3)?,
                 });
             }
             Ok(Page {
@@ -940,10 +969,11 @@ impl Session<'_> {
                 [channel],
                 |r| r.get(0),
             )?;
-            let mut q = db.prepare(
-                "SELECT seq,committed,signed FROM messages
+            let mut q = db.prepare(&format!(
+                "SELECT seq,committed,signed,{} FROM messages
                 WHERE channel=? AND seq>? ORDER BY seq ASC LIMIT ?",
-            )?;
+                crate::bots::meta_column(db)?
+            ))?;
             let mut rows = q.query(params![channel, integer(after)?, integer(limit)?])?;
             let mut out = Vec::new();
             while let Some(r) = rows.next()? {
@@ -951,12 +981,49 @@ impl Session<'_> {
                     seq: counter(r.get(0)?)?,
                     committed: counter(r.get(1)?)?,
                     signed: r.get(2)?,
+                    meta: r.get(3)?,
                 });
             }
             Ok(Page {
                 head: counter(head)?,
                 rows: out,
             })
+        })
+    }
+}
+
+impl Session<'_> {
+    /// The outcome of a message this principal already sent, by its ID. It
+    /// needs only the active principal, not current channel access, so a lost
+    /// acknowledgement can be resolved even after access changed.
+    pub fn sent(&self, id: Id) -> Result<Option<Ack>> {
+        self.transaction(Deferred, |db, actor| {
+            let row = db
+                .query_row(
+                    "SELECT seq,committed,member,author FROM messages WHERE id=?",
+                    [id],
+                    |r| {
+                        Ok((
+                            r.get::<_, i64>(0)?,
+                            r.get::<_, i64>(1)?,
+                            r.get::<_, Id>(2)?,
+                            r.get::<_, Vec<u8>>(3)?,
+                        ))
+                    },
+                )
+                .optional()?;
+            let Some((seq, committed, member, author)) = row else {
+                return Ok(None);
+            };
+            // Report only this principal's own messages; anything else stays unknown.
+            if !crate::bots::wrote(db, &actor, self.key, id, member, &author)? {
+                return Ok(None);
+            }
+            Ok(Some(Ack {
+                id,
+                seq: counter(seq)?,
+                committed: counter(committed)?,
+            }))
         })
     }
 }

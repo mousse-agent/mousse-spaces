@@ -4,6 +4,8 @@
 mod apply;
 mod devices;
 pub use devices::{Device, Devices};
+mod bots;
+pub use bots::{BotIdentity, BotSession, Mention};
 mod exchange;
 mod files;
 mod limits;
