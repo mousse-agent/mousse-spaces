@@ -208,6 +208,10 @@ pub enum Login {
     },
     /// A registered bot proves its own key. It reads and posts only where it was given access.
     Bot,
+    /// A registered bot opens a hosted Space with a `bot` pass naming its key.
+    ManagedBot {
+        pass: Vec<u8>,
+    },
     /// Bind the owner in an assigned, staged hosted Space.
     Initialize {
         pass: Vec<u8>,
@@ -231,7 +235,7 @@ impl Login {
         match self {
             Self::Creator => "creator",
             Self::Open | Self::ManagedOpen { .. } => "open",
-            Self::Bot => "bot",
+            Self::Bot | Self::ManagedBot { .. } => "bot",
             Self::Initialize { .. } => "initialize",
             Self::Join { .. } | Self::ManagedJoin { .. } => "join",
             Self::AddDevice { .. } => "device.add",
@@ -278,6 +282,7 @@ impl Login {
             m.push((13, bytes(&Sha256::digest(pass))))
         }
         if let Self::ManagedOpen { pass }
+        | Self::ManagedBot { pass }
         | Self::Initialize { pass, .. }
         | Self::ManagedJoin { pass, .. } = self
         {
@@ -335,6 +340,7 @@ impl Login {
             m.push((9, bytes(pass)))
         }
         if let Self::ManagedOpen { pass }
+        | Self::ManagedBot { pass }
         | Self::Initialize { pass, .. }
         | Self::ManagedJoin { pass, .. } = self
         {
@@ -371,7 +377,11 @@ impl Proof {
                 name: name(&mut f, 11)?,
                 display: name(&mut f, 12)?,
             },
-            ("bot", Some(_)) => Login::Bot,
+            ("bot", Some(_)) => match f.optional(9) {
+                None => Login::Bot,
+                Some(Bytes(pass)) => Login::ManagedBot { pass },
+                Some(_) => return Err(Invalid),
+            },
             ("pending.find", Some(_)) => Login::PendingFind(f.fixed(13)?),
             ("device.add", Some(_)) => Login::AddDevice {
                 member: f.fixed(14)?,

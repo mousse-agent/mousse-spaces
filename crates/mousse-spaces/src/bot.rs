@@ -3,7 +3,7 @@
 use spaces_core::wire::{
     self, bytes, count, directory::List, ensure, pack, text, Fields, Frame, Value::*,
 };
-use spaces_store::{BotSession, Service};
+use spaces_store::BotSession;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -18,14 +18,10 @@ pub(crate) fn opened(session: &BotSession<'_>) -> Result<Vec<u8>> {
     ]))
 }
 
-pub(crate) fn respond(
-    store: &Service,
-    proof: &wire::Proof,
-    kind: &str,
-    r: &Frame,
-    now: u64,
-) -> Result<Vec<u8>> {
-    let session = store.bot(proof)?;
+/// Answer one request on a bot socket. Kept out of line so the dispatch
+/// frame stays small in debug builds.
+#[inline(never)]
+pub(crate) fn respond(session: BotSession<'_>, kind: &str, r: &Frame, now: u64) -> Result<Vec<u8>> {
     Ok(match kind {
         "channel.list" => {
             let (list, after, limit) = List::parse(kind, &r.body)?;

@@ -51,11 +51,16 @@ impl Service {
             group,
             key: proof.actor(),
         };
-        if !matches!(session.principal(&db)?, Principal::Bot(_)) {
-            return Err(Denied.into());
-        }
-        Ok(BotSession(session))
+        checked_bot(session, &db)
     }
+}
+
+/// A bot session, only for a key registered as an active bot.
+pub(crate) fn checked_bot<'a>(session: Session<'a>, db: &Connection) -> Result<BotSession<'a>> {
+    if !matches!(session.principal(db)?, Principal::Bot(_)) {
+        return Err(Denied.into());
+    }
+    Ok(BotSession(session))
 }
 
 impl BotSession<'_> {
