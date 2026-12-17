@@ -7,7 +7,10 @@ pub use admin::{call as admin_call, Admin, AdminListener};
 pub use dispatch::{Assignment, Assignments, Managed};
 use dispatch::{Backend, Engine, State, Subscription};
 use futures_util::{SinkExt, StreamExt};
-pub use live::{watch_issuers, Denials, DenyError, Issuers, DENY_MAX, DENY_MAX_MS};
+pub use live::{
+    seal, watch_issuers, Denials, DenyError, Issuers, ASSIGNMENTS_FORMAT, DENY_MAX, DENY_MAX_MS,
+    ISSUER_KEYS_FORMAT,
+};
 use spaces_core::{
     wire::{Frame, MESSAGE, PATH, PROTOCOL},
     PublicKey,
@@ -949,10 +952,9 @@ pub fn watch_assignments(
         let mut failing = false;
         loop {
             tick.tick().await;
-            let p = path.clone();
-            match tokio::task::spawn_blocking(move || Assignments::parse_file(&p)).await {
-                Ok(Ok(next)) => {
-                    live.replace(next);
+            let (p, l) = (path.clone(), live.clone());
+            match tokio::task::spawn_blocking(move || l.load_file(&p)).await {
+                Ok(Ok(())) => {
                     failing = false;
                 }
                 _ if !failing => {

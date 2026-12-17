@@ -256,7 +256,12 @@ async fn rotated_issuer_keys_apply_while_serving() {
     let r = start(dir.path()).await;
     initialize(&r).await;
     let file = dir.path().join("issuers.txt");
-    let line = |k: u8| hex::encode(key(k).public_key().as_bytes());
+    let line = |k: u8| {
+        mousse_spaces::seal(
+            mousse_spaces::ISSUER_KEYS_FORMAT,
+            &[hex::encode(key(k).public_key().as_bytes())],
+        )
+    };
     std::fs::write(&file, line(0x11)).unwrap();
     let watch = mousse_spaces::watch_issuers(
         r.issuers.clone(),
@@ -281,6 +286,11 @@ async fn rotated_issuer_keys_apply_while_serving() {
     assert!(!open(0x11).await);
     // An unreadable file keeps the last good keys.
     std::fs::write(&file, "not hex").unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(open(0x12).await);
+    // A torn rotation to another key keeps the last good keys too.
+    let torn = line(0x13);
+    std::fs::write(&file, &torn[..torn.len() - 10]).unwrap();
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     assert!(open(0x12).await);
     watch.abort();

@@ -43,8 +43,30 @@ pub struct Assignment {
 
 /// Live assignments, shared with the supervisor that renews or revokes them.
 #[derive(Clone, Default)]
-pub struct Assignments(Arc<Mutex<HashMap<Id, Assignment>>>);
+pub struct Assignments {
+    map: Arc<Mutex<HashMap<Id, Assignment>>>,
+    file: Arc<crate::live::FileState>,
+}
 impl Assignments {
+    /// Load the assignments file into this set. A refused file leaves it
+    /// unchanged and counts as a rejection.
+    pub fn load_file(&self, path: &std::path::Path) -> std::result::Result<(), wire::Invalid> {
+        match Self::parse_with(path, &self.file) {
+            Ok((next, sealed)) => {
+                self.replace(next);
+                self.file.accepted(sealed);
+                Ok(())
+            }
+            Err(e) => {
+                self.file.rejected();
+                Err(e)
+            }
+        }
+    }
+    /// How many reloads were refused so far.
+    pub fn rejections(&self) -> u64 {
+        self.file.rejections()
+    }
     pub fn set(&self, space: Id, assignment: Assignment) {
         self.lock().insert(space, assignment);
     }
@@ -55,18 +77,23 @@ impl Assignments {
     pub fn replace(&self, next: HashMap<Id, Assignment>) {
         *self.lock() = next;
     }
-    /// Parse an assignments file, one Space per line:
+    /// Parse an assignments file (sealed, see `seal`, or the deprecated
+    /// unsealed form), at most 1 MiB, one Space per line:
     /// `SPACE_ID EPOCH LEASE_UNTIL_MS POLICY_VERSION MEMBERS BYTES HISTORY_DAYS full|read_only`.
     pub fn parse_file(
         path: &std::path::Path,
     ) -> std::result::Result<HashMap<Id, Assignment>, wire::Invalid> {
-        use std::io::Read;
-        let mut text = String::new();
-        std::fs::File::open(path)
-            .and_then(|f| f.take(1 << 20).read_to_string(&mut text))
-            .map_err(|_| wire::Invalid)?;
+        Ok(Self::parse_with(path, &Default::default())?.0)
+    }
+    #[allow(clippy::type_complexity)]
+    fn parse_with(
+        path: &std::path::Path,
+        state: &crate::live::FileState,
+    ) -> std::result::Result<(HashMap<Id, Assignment>, bool), wire::Invalid> {
+        let (entries, sealed) =
+            crate::live::read_entries(path, 1 << 20, crate::ASSIGNMENTS_FORMAT, state)?;
         let mut out = HashMap::new();
-        for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        for line in entries.iter().map(|l| l.trim()) {
             let f: Vec<&str> = line.split_ascii_whitespace().collect();
             let [space, epoch, until, version, people, bytes, days, mode] = f[..] else {
                 return Err(wire::Invalid);
@@ -97,10 +124,10 @@ impl Assignments {
                 return Err(wire::Invalid);
             }
         }
-        Ok(out)
+        Ok((out, sealed))
     }
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<Id, Assignment>> {
-        self.0.lock().unwrap_or_else(|e| e.into_inner())
+        self.map.lock().unwrap_or_else(|e| e.into_inner())
     }
     /// The assignment for `space` at `epoch`, if its lease is current.
     fn current(&self, space: Id, epoch: u64, now_ms: u64) -> Result<Assignment> {

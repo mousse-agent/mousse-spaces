@@ -12,6 +12,7 @@ spaces-store.workspace = true
 spaces-core.workspace = true
 getrandom.workspace = true
 hex.workspace = true
+sha2.workspace = true
 zeroize.workspace = true
 tokio.workspace = true
 tokio-rustls.workspace = true
