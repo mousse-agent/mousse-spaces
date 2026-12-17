@@ -32,7 +32,6 @@ fn fixture() -> Fixture {
     };
     let admin = owner.apply([2; 16], 1, admit(2, true)).unwrap().id;
     let jo = owner.apply([3; 16], 2, admit(3, false)).unwrap().id;
-    drop(owner);
     Fixture {
         _root: root,
         store,
@@ -144,4 +143,60 @@ fn a_pending_bot_can_be_withdrawn_and_then_never_approved() {
     f.run(1, f.owner, 12, Action::RemoveBot(bot)).unwrap();
     assert!(denied(f.run(3, f.jo, 13, Action::ApproveBot(bot))));
     assert!(f.bots().is_empty());
+}
+
+#[test]
+fn moderators_list_pending_bots_and_removing_a_member_withdraws_theirs() {
+    let f = fixture();
+    let jos = f.run(1, f.owner, 10, register(20, f.jo)).unwrap();
+    let admins = f.run(1, f.owner, 11, register(21, f.admin)).unwrap();
+    let owner = f.store.session(f.group, &key(1)).unwrap();
+    let mut listed: Vec<(Id, Id)> = owner
+        .pending_bots()
+        .unwrap()
+        .iter()
+        .map(|b| (b.id, b.owner))
+        .collect();
+    listed.sort();
+    let mut expected = vec![(jos, f.jo), (admins, f.admin)];
+    expected.sort();
+    assert_eq!(listed, expected);
+    let as_jo = f.store.session(f.group, &key(3)).unwrap();
+    assert!(denied(as_jo.pending_bots()));
+
+    f.run(1, f.owner, 12, Action::RemoveMember(f.jo)).unwrap();
+    let left: Vec<Id> = owner.pending_bots().unwrap().iter().map(|b| b.id).collect();
+    assert_eq!(left, [admins]);
+}
+
+#[test]
+fn approval_never_exceeds_the_active_bot_limit() {
+    let f = fixture();
+    let pending = f.run(1, f.owner, 10, register(20, f.jo)).unwrap();
+    let owner = f.store.session(f.group, &key(1)).unwrap();
+    let local = |n: usize| spaces_core::Command::RegisterBot {
+        name: format!("Local {n}"),
+        key: SoftwareKey::from_secret_bytes(&{
+            let mut s = [7u8; 32];
+            s[..8].copy_from_slice(&(n as u64 + 1).to_be_bytes());
+            s
+        })
+        .unwrap()
+        .public_key(),
+    };
+    for n in 0..spaces_core::MAX_BOTS - 1 {
+        let rev = f.revision();
+        let mut op = [0xa0; 16];
+        op[15] = n as u8;
+        owner.apply(op, rev, local(n)).unwrap();
+    }
+    assert_eq!(f.bots().len(), spaces_core::MAX_BOTS - 1);
+    // The pending bot holds the last place, so no further bot fits.
+    let rev = f.revision();
+    assert!(matches!(
+        owner.apply([0xee; 16], rev, local(999)),
+        Err(Policy(Limit))
+    ));
+    f.run(3, f.jo, 11, Action::ApproveBot(pending)).unwrap();
+    assert_eq!(f.bots().len(), spaces_core::MAX_BOTS);
 }

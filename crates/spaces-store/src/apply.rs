@@ -193,7 +193,7 @@ impl Session<'_> {
                 }
                 RegisterBot { name, key } => {
                     new_key(db, key)?;
-                    capacity(db, "SELECT count(*) FROM active_bots", MAX_BOTS)?;
+                    bot_capacity(db)?;
                     let bot = random_id()?;
                     db.execute(
                         "INSERT INTO bots(id,name,pub,owner,runner) VALUES(?,?,?,?,?)",
@@ -203,12 +203,7 @@ impl Session<'_> {
                 }
                 RegisterBotFor { name, key, owner: target } => {
                     new_key(db, key)?;
-                    pending_table(db)?;
-                    capacity(
-                        db,
-                        "SELECT (SELECT count(*) FROM active_bots)+(SELECT count(*) FROM pending_bots)",
-                        MAX_BOTS,
-                    )?;
+                    bot_capacity(db)?;
                     // The owner's own registering device, else their first active device.
                     let runner: Id = if target == id {
                         device
@@ -237,6 +232,8 @@ impl Session<'_> {
                 ApproveBot(bot) => {
                     pending_table(db)?;
                     changed(db.execute("DELETE FROM pending_bots WHERE bot=?", [bot])?)?;
+                    // Recheck at approval; older files may hold more pending bots.
+                    capacity(db, "SELECT count(*) FROM active_bots", MAX_BOTS)?;
                     // The approving device becomes the runner.
                     changed(db.execute(
                         "UPDATE bots SET enabled=1,runner=? WHERE id=? AND owner=? AND NOT enabled",
@@ -256,6 +253,12 @@ impl Session<'_> {
                     db.execute("DELETE FROM channel_members WHERE member_id=?", [target])?;
                     db.execute("UPDATE channels SET creator=NULL WHERE creator=?", [target])?;
                     db.execute("UPDATE devices SET revoked=1 WHERE member_id=?", [target])?;
+                    // Their pending bots are withdrawn and stop counting toward the limit.
+                    pending_table(db)?;
+                    db.execute(
+                        "DELETE FROM pending_bots WHERE bot IN (SELECT id FROM bots WHERE owner=?)",
+                        [target],
+                    )?;
                     disable_orphans(db)?;
                     target
                 }
@@ -537,4 +540,49 @@ fn pending_table(db: &Connection) -> Result<()> {
          ) STRICT;",
     )?;
     Ok(())
+}
+
+/// A bot registered for a member who has not yet approved it.
+pub struct PendingBot {
+    pub id: Id,
+    pub name: String,
+    pub owner: Id,
+}
+
+impl Session<'_> {
+    /// Moderators list pending bots so they can withdraw them with `RemoveBot`.
+    pub fn pending_bots(&self) -> Result<Vec<PendingBot>> {
+        self.transaction(TransactionBehavior::Deferred, |db, actor| {
+            moderator(actor)?;
+            let tracked: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='pending_bots')",
+                [],
+                |r| r.get(0),
+            )?;
+            if !tracked {
+                return Ok(Vec::new());
+            }
+            let mut q = db.prepare(
+                "SELECT b.id,b.name,b.owner FROM pending_bots p JOIN bots b ON b.id=p.bot ORDER BY b.id",
+            )?;
+            let rows = q.query_map([], |r| {
+                Ok(PendingBot {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    owner: r.get(2)?,
+                })
+            })?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
+    }
+}
+
+/// Active and pending bots together stay within the bot limit.
+fn bot_capacity(db: &Connection) -> Result<()> {
+    pending_table(db)?;
+    capacity(
+        db,
+        "SELECT (SELECT count(*) FROM active_bots)+(SELECT count(*) FROM pending_bots)",
+        MAX_BOTS,
+    )
 }

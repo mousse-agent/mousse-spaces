@@ -255,11 +255,36 @@ fn roster_follows_membership_and_bots() {
         vec![(bot.public_key().as_bytes().to_vec(), [0x71; 32])]
     );
 
-    // Removing Bo drops Bo and Bo's bot.
+    // A bot the owner registers for Bo joins the roster only once Bo approves.
+    let assigned = key(8);
+    let pending = session(&owner)
+        .apply(
+            [7; 16],
+            admitted.revision + 1,
+            Command::RegisterBotFor {
+                name: "assigned".into(),
+                key: assigned.public_key(),
+                owner: member,
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        store.roster(req.space_id).unwrap().unwrap().bots,
+        third.bots
+    );
+    let before = store.roster(req.space_id).unwrap().unwrap().seq;
+    session(&admin)
+        .apply([8; 16], pending.revision, Command::ApproveBot(pending.id))
+        .unwrap();
+    let approved = store.roster(req.space_id).unwrap().unwrap();
+    assert!(approved.seq > before);
+    assert_eq!(approved.bots.len(), 2);
+
+    // Removing Bo drops Bo and both of Bo's bots.
     session(&owner)
         .apply(
             [6; 16],
-            admitted.revision + 1,
+            admitted.revision + 3,
             Command::RemoveMember(member),
         )
         .unwrap();

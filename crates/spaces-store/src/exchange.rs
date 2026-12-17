@@ -675,6 +675,11 @@ impl RemoteSession<'_> {
         self.0.pending(now, after, limit)
     }
 
+    /// Moderators only: bots waiting for their owner's approval.
+    pub fn pending_bots(&self) -> Result<Vec<crate::PendingBot>> {
+        self.0.pending_bots()
+    }
+
     pub fn history(&self, channel: Id, before: Option<u64>, limit: u64) -> Result<Page> {
         self.0.history(channel, before, limit)
     }
