@@ -4,7 +4,7 @@ mod admin;
 mod dispatch;
 pub use admin::{call as admin_call, Admin, AdminListener};
 pub use dispatch::{Assignment, Assignments, Managed};
-use dispatch::{Backend, Engine, State};
+use dispatch::{Backend, Engine, State, Subscription};
 use futures_util::{SinkExt, StreamExt};
 use spaces_core::{
     wire::{Frame, MESSAGE, PATH, PROTOCOL},
@@ -14,7 +14,7 @@ use spaces_store::{Service, SoftwareKey};
 use std::{future::Future, io, net::SocketAddr, sync::Arc, time::Duration};
 use tokio::{
     net::{TcpListener, TcpStream},
-    sync::Mutex,
+    sync::{watch, Mutex},
     task::JoinSet,
     time::{timeout, timeout_at},
 };
@@ -37,12 +37,20 @@ use tokio_tungstenite::{
 
 const DEADLINE: Duration = Duration::from_secs(5);
 const CONNECTIONS: usize = 16;
+/// How long one event may wait for a subscriber's socket. A subscriber that
+/// falls further behind is closed with a resumable code.
+const EVENT_SEND: Duration = Duration::from_secs(2);
+/// Close code for an overflowed subscriber: reconnect and resume from the
+/// last sequence received.
+pub const RESUME: u16 = 4000;
 pub struct Server {
     listener: TcpListener,
     tls: TlsAcceptor,
     engine: Arc<Mutex<Engine>>,
     /// Public host name or IP clients dial. `None` keeps the loopback-only mode.
     public: Option<String>,
+    /// Bumped after every committed write; subscribers then poll.
+    changes: Arc<watch::Sender<u64>>,
 }
 
 struct Upgrade(String);
@@ -237,6 +245,7 @@ impl Server {
             tls: TlsAcceptor::from(Arc::new(config)),
             engine: Arc::new(Mutex::new(Engine { backend, signing })),
             public,
+            changes: Arc::new(watch::channel(0).0),
         })
     }
     /// The owner-only local admin interface of a managed server.
@@ -264,7 +273,13 @@ impl Server {
                 accepted = self.listener.accept(), if tasks.len() < CONNECTIONS => {
                     let (stream, peer) = accepted?;
                     if self.public.is_some() || peer.ip().is_loopback() {
-                        tasks.spawn(connection(stream, host.clone(), self.tls.clone(), self.engine.clone()));
+                        tasks.spawn(connection(
+                            stream,
+                            host.clone(),
+                            self.tls.clone(),
+                            self.engine.clone(),
+                            self.changes.clone(),
+                        ));
                     }
                 }
             }
@@ -276,7 +291,13 @@ impl Server {
     }
 }
 
-async fn connection(stream: TcpStream, host: String, tls: TlsAcceptor, engine: Arc<Mutex<Engine>>) {
+async fn connection(
+    stream: TcpStream,
+    host: String,
+    tls: TlsAcceptor,
+    engine: Arc<Mutex<Engine>>,
+    changes: Arc<watch::Sender<u64>>,
+) {
     let config = WebSocketConfig::default()
         .read_buffer_size(8192)
         .write_buffer_size(8192)
@@ -341,6 +362,7 @@ async fn connection(stream: TcpStream, host: String, tls: TlsAcceptor, engine: A
                     | "pending.list"
                     | "pending.status"
                     | "pending.cancel"
+                    | "subscribe"
             )
         }) else {
             let _ = timeout(
@@ -353,19 +375,54 @@ async fn connection(stream: TcpStream, host: String, tls: TlsAcceptor, engine: A
             .await;
             return;
         };
+        if frame.kind == "subscribe" {
+            // Register before the first poll so no commit is missed.
+            let wake = changes.subscribe();
+            let guard = engine.clone().lock_owned().await;
+            let Ok((next, reply, sub)) = tokio::task::spawn_blocking(move || {
+                let mut guard = guard;
+                let (reply, sub) = guard.subscribe(&mut state, frame);
+                (state, reply.encode(), sub)
+            })
+            .await
+            else {
+                return;
+            };
+            let expiry = next.deadline().map(tokio::time::Instant::from_std);
+            let Some(send_by) = release_by(expiry, tokio::time::Instant::now()) else {
+                expired(&mut socket).await;
+                return;
+            };
+            if !matches!(
+                timeout_at(send_by, socket.send(Message::Binary(reply.into()))).await,
+                Ok(Ok(()))
+            ) {
+                return;
+            }
+            if let Some(sub) = sub {
+                live(socket, next, sub, engine, wake).await;
+            }
+            return;
+        }
+        let write = matches!(frame.kind.as_str(), "send" | "command");
         let reply_limit = Frame::reply_limit(&frame.kind);
         // Serialize response release with mutations. No successful revocation
         // can overtake an older authorized response queued for this socket.
         let mut guard = engine.clone().lock_owned().await;
         let Ok((guard, next, reply)) = tokio::task::spawn_blocking(move || {
-            let reply = guard.respond(&mut state, frame).encode();
-            (guard, state, reply)
+            let reply = guard.respond(&mut state, frame);
+            let committed = reply.kind == "ok";
+            (guard, state, (reply.encode(), committed))
         })
         .await
         else {
             return;
         };
         state = next;
+        let (reply, committed) = reply;
+        if write && committed {
+            changes.send_modify(|n| *n = n.wrapping_add(1));
+        }
         // A reply prepared before the session deadline never leaves after it.
         let expiry = state.deadline().map(tokio::time::Instant::from_std);
         if reply.len() > reply_limit {
@@ -386,6 +443,98 @@ async fn connection(stream: TcpStream, host: String, tls: TlsAcceptor, engine: A
         drop(guard);
         if matches!(state, State::Closed) {
             return;
+        }
+    }
+}
+
+/// Push events to a subscribed socket until access ends, the session
+/// deadline passes, the peer leaves or it falls behind.
+async fn live<S>(
+    mut socket: tokio_tungstenite::WebSocketStream<S>,
+    mut state: State,
+    mut sub: Subscription,
+    engine: Arc<Mutex<Engine>>,
+    mut wake: watch::Receiver<u64>,
+) where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let expiry = state.deadline().map(tokio::time::Instant::from_std);
+    let close = |code: CloseCode, reason: &'static str| CloseFrame {
+        code,
+        reason: reason.into(),
+    };
+    let mut poll = true;
+    loop {
+        if poll {
+            // Authorize and read under the engine lock, then release it: a
+            // slow socket never holds up other sessions.
+            let guard = engine.clone().lock_owned().await;
+            let Ok((next, s, result)) = tokio::task::spawn_blocking(move || {
+                let mut guard = guard;
+                let result = guard.events(&state, &mut sub);
+                (state, sub, result)
+            })
+            .await
+            else {
+                return;
+            };
+            (state, sub) = (next, s);
+            let Ok((frames, more)) = result else {
+                let reason = close(CloseCode::Policy, "access_denied");
+                let _ = timeout(DEADLINE, socket.close(Some(reason))).await;
+                return;
+            };
+            for frame in frames {
+                let now = tokio::time::Instant::now();
+                let Some(send_by) = release_by(expiry, now) else {
+                    expired(&mut socket).await;
+                    return;
+                };
+                let send_by = send_by.min(now + EVENT_SEND);
+                let raw = Message::Binary(frame.encode().into());
+                match timeout_at(send_by, socket.send(raw)).await {
+                    Ok(Ok(())) => {}
+                    Err(_) if expiry.is_some_and(|e| e <= tokio::time::Instant::now()) => {
+                        expired(&mut socket).await;
+                        return;
+                    }
+                    Err(_) => {
+                        let reason = close(CloseCode::Library(RESUME), "resume");
+                        let _ = timeout(EVENT_SEND, socket.close(Some(reason))).await;
+                        return;
+                    }
+                    Ok(Err(_)) => return,
+                }
+            }
+            poll = more;
+            if poll {
+                continue;
+            }
+        }
+        let deadline = expiry.unwrap_or_else(|| tokio::time::Instant::now() + DEADLINE * 1000);
+        tokio::select! {
+            _ = tokio::time::sleep_until(deadline) => {
+                if expiry.is_some() {
+                    expired(&mut socket).await;
+                    return;
+                }
+            }
+            changed = wake.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+                poll = true;
+            }
+            msg = socket.next() => match msg {
+                Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
+                Some(Ok(Message::Close(_))) | None | Some(Err(_)) => return,
+                // A subscribed socket carries only events.
+                Some(Ok(_)) => {
+                    let reason = close(CloseCode::Protocol, "subscribed");
+                    let _ = timeout(DEADLINE, socket.close(Some(reason))).await;
+                    return;
+                }
+            },
         }
     }
 }
