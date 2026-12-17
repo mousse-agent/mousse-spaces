@@ -3,6 +3,7 @@
 mod directory;
 mod transport;
 pub use directory::{Bot, ChannelInfo, ChannelSummary, GroupDirectory, Member, Page, PAGE_LIMIT};
+pub use live::{Event, Subscription};
 use mousse_net_core::identity::SoftwareKey;
 pub use spaces_core::locator;
 pub use spaces_core::wire::{PendingState, SpaceSigner};
@@ -22,6 +23,7 @@ use std::{
 };
 pub use transport::pin;
 use transport::Transport;
+mod live;
 
 #[derive(Debug, thiserror::Error, PartialEq)]
 pub enum Error {
