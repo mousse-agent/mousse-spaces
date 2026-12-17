@@ -1,4 +1,4 @@
-use crate::{now, random, Endpoint, Error, Result, SoftwareKey};
+use crate::{now, random, Address, Endpoint, Error, Result, SoftwareKey, Trust};
 use futures_util::{SinkExt, StreamExt};
 use sha2::{Digest, Sha256};
 use spaces_core::{
@@ -31,14 +31,40 @@ pub(crate) struct Transport {
 }
 
 async fn connect(endpoint: &Endpoint) -> Result<Socket> {
-    let addr = endpoint.address;
-    if !addr.ip().is_loopback() || addr.port() == 0 {
-        return Err(Error::Trust);
-    }
+    let name = match &endpoint.address {
+        Address::Socket(addr) => {
+            if addr.port() == 0 || addr.ip().is_unspecified() || addr.ip().is_multicast() {
+                return Err(Error::Trust);
+            }
+            ServerName::IpAddress(addr.ip().into())
+        }
+        Address::Name { host, port } => {
+            let Ok(name @ ServerName::DnsName(_)) = ServerName::try_from(host.clone()) else {
+                return Err(Error::Trust);
+            };
+            if *port == 0 {
+                return Err(Error::Trust);
+            }
+            name
+        }
+    };
     let mut roots = rustls::RootCertStore::empty();
-    roots
-        .add(CertificateDer::from(endpoint.ca.clone()))
-        .map_err(|_| Error::Trust)?;
+    let pinned = match &endpoint.trust {
+        Trust::Pinned { ca, spki } => {
+            roots
+                .add(CertificateDer::from(ca.clone()))
+                .map_err(|_| Error::Trust)?;
+            Some(*spki)
+        }
+        // Public roots only vouch for host names, never bare IP addresses.
+        Trust::WebPki { spki } => {
+            if !matches!(name, ServerName::DnsName(_)) {
+                return Err(Error::Trust);
+            }
+            roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+            *spki
+        }
+    };
     let config = rustls::ClientConfig::builder_with_provider(Arc::new(
         rustls::crypto::aws_lc_rs::default_provider(),
     ))
@@ -46,11 +72,13 @@ async fn connect(endpoint: &Endpoint) -> Result<Socket> {
     .map_err(|_| Error::Trust)?
     .with_root_certificates(roots)
     .with_no_client_auth();
-    let stream = TcpStream::connect(addr)
-        .await
-        .map_err(|_| Error::Transport)?;
+    let stream = match &endpoint.address {
+        Address::Socket(addr) => TcpStream::connect(addr).await,
+        Address::Name { host, port } => TcpStream::connect((host.as_str(), *port)).await,
+    }
+    .map_err(|_| Error::Transport)?;
     let tls = TlsConnector::from(Arc::new(config))
-        .connect(ServerName::IpAddress(addr.ip().into()), stream)
+        .connect(name, stream)
         .await
         .map_err(|_| Error::Trust)?;
     let der = tls
@@ -59,10 +87,10 @@ async fn connect(endpoint: &Endpoint) -> Result<Socket> {
         .peer_certificates()
         .and_then(|chain| chain.first())
         .ok_or(Error::Trust)?;
-    if crate::pin(der.as_ref())? != endpoint.spki {
+    if pinned.is_some_and(|spki| crate::pin(der.as_ref()).ok() != Some(spki)) {
         return Err(Error::Trust);
     }
-    let mut request = format!("wss://{addr}{PATH}")
+    let mut request = format!("wss://{}{PATH}", endpoint.address)
         .into_client_request()
         .map_err(|_| Error::Transport)?;
     request.headers_mut().insert(

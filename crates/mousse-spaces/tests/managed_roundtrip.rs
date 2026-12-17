@@ -123,12 +123,12 @@ fn assignment(lease_ms: u64) -> Assignment {
 }
 
 fn endpoint(address: SocketAddr, t: &Tls) -> Endpoint {
-    Endpoint {
+    Endpoint::pinned(
         address,
-        ca: t.ca.clone(),
-        spki: pin(&t.cert).unwrap(),
-        server: key(1).public_key(),
-    }
+        t.ca.clone(),
+        pin(&t.cert).unwrap(),
+        key(1).public_key(),
+    )
 }
 
 struct Running {
@@ -480,3 +480,4 @@ async fn assignments_file_renewal_extends_new_sessions() {
     watch.abort();
     r.shutdown().await;
 }
+

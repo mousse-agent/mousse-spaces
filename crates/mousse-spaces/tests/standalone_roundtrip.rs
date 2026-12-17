@@ -3,7 +3,7 @@ use rcgen::{
     BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
     KeyUsagePurpose,
 };
-use spaces_client::{now, pin, Draft, Endpoint, Error, PendingState};
+use spaces_client::{now, pin, Draft, Endpoint, Error, PendingState, Trust};
 use spaces_core::{
     wire::{Action, Owner},
     Command, Id,
@@ -62,12 +62,12 @@ impl Keys {
         )
         .await
         .unwrap();
-        let endpoint = Endpoint {
-            address: server.address().unwrap(),
-            ca: self.ca.clone(),
-            spki: pin(&self.cert).unwrap(),
-            server: key(1).public_key(),
-        };
+        let endpoint = Endpoint::pinned(
+            server.address().unwrap(),
+            self.ca.clone(),
+            pin(&self.cert).unwrap(),
+            key(1).public_key(),
+        );
         let (stop, rx) = oneshot::channel();
         let task = tokio::spawn(server.run(async move {
             let _ = rx.await;
@@ -113,7 +113,9 @@ async fn standalone_roundtrip() {
     let first = keys.start(root.path()).await;
     let e = &first.endpoint;
     let mut wrong = e.clone();
-    wrong.spki[0] ^= 1;
+    if let Trust::Pinned { spki, .. } = &mut wrong.trust {
+        spki[0] ^= 1;
+    }
     assert!(matches!(
         wrong.open(&owner, [1; 16]).await,
         Err(Error::Trust)

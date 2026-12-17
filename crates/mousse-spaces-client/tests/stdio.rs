@@ -4,6 +4,7 @@ mod common;
 use common::protect;
 use common::{key, serve};
 use serde_json::{json, Value};
+use spaces_client::Trust;
 use spaces_core::{wire::Action, Command, Selection};
 use spaces_store::Service;
 use std::{
@@ -141,7 +142,10 @@ async fn pinned_child_reconciles_lost_reply_and_rechecks_access() {
         #[cfg(unix)]
         protect(&path, 0o600);
     }
-    fs::write(dir.join("ca.der"), &e.ca).unwrap();
+    let Trust::Pinned { ca, spki } = &e.trust else {
+        unreachable!()
+    };
+    fs::write(dir.join("ca.der"), ca).unwrap();
     let provision = |spki: [u8; 32]| {
         fs::write(
             dir.join("profile.json"),
@@ -162,7 +166,7 @@ async fn pinned_child_reconciles_lost_reply_and_rechecks_access() {
         "trust_failed"
     );
     wrong.finish();
-    provision(e.spki);
+    provision(*spki);
     let mut p = Pipe::start(dir);
     p.hello();
     assert_eq!(

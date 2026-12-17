@@ -8,8 +8,8 @@ pub use mousse_net_core::identity::{RawSignature, SignerError};
 pub use profile::{Enrollment, Profile};
 use serde::Deserialize;
 use serde_json::Value;
-pub use spaces_client::Endpoint;
 use spaces_client::Error;
+pub use spaces_client::{Address, Endpoint, Trust};
 pub use spaces_core::{
     wire::{Purpose, SpaceRecord, SpaceSigner},
     Id, PublicKey,
