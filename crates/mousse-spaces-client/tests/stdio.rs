@@ -1646,3 +1646,209 @@ async fn an_unwatch_writes_its_ended_frames_before_the_next_reply() {
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_member_registers_lists_and_removes_its_own_bot() {
+    let profile = tempfile::tempdir().unwrap();
+    let dir = profile.path();
+    #[cfg(unix)]
+    protect(dir, 0o700);
+    let (_e, stop, task, _group, _ids) = one_group(dir, 1).await;
+
+    let mut v1 = Pipe::start(dir);
+    v1.call("hello", &json!({"version":1}));
+    let handle = v1.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
+    let list = json!({"groupId":handle});
+    assert_eq!(v1.call("groups.bots.list", &list)["error"], "unsupported");
+    v1.0.stdin.take();
+    v1.finish();
+
+    let mut p = Pipe::start(dir);
+    let hello = p.call("hello", &json!({"version":2}))["result"].clone();
+    for op in [
+        "groups.bots.register",
+        "groups.bots.remove",
+        "groups.bots.list",
+        "groups.bots.pending",
+    ] {
+        assert!(
+            hello["capabilities"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(op)),
+            "{op}"
+        );
+    }
+    let info = p.call("groups.info", &list)["result"].clone();
+    let me = info["myMemberId"].clone();
+    let register = json!({"groupId":handle,"opId":"bot-1","expectedRevision":info["revision"],
+        "name":"Helper"});
+    let registered = p.call("groups.bots.register", &register)["result"].clone();
+    let bot = registered["botId"].as_str().unwrap().to_string();
+    assert_eq!(bot.len(), 32);
+    // A retry under the same opId answers the same receipt and keeps the same key.
+    assert_eq!(
+        p.call("groups.bots.register", &register)["result"],
+        registered
+    );
+    let mut changed = register.clone();
+    changed["name"] = json!("Other");
+    assert_eq!(
+        p.call("groups.bots.register", &changed)["error"],
+        "id_conflict"
+    );
+
+    // The member's own bot is active at once; nobody has to approve it.
+    let after = p.call("groups.info", &list)["result"].clone();
+    assert_eq!(after["revision"], registered["revision"]);
+    assert_eq!(after["bots"][0]["botId"], json!(bot));
+    assert_eq!(after["bots"][0]["name"], "Helper");
+    assert_eq!(after["bots"][0]["ownerMemberId"], me);
+    assert_eq!(
+        p.call("groups.bots.pending", &list)["result"],
+        json!({"groupId":handle,"bots":[]})
+    );
+    // Only bots this profile runs (it holds their keys) are listed, never a key.
+    assert_eq!(
+        p.call("groups.bots.list", &list)["result"],
+        json!({"groupId":handle,"bots":[{"botId":bot,"name":"Helper"}]})
+    );
+
+    let remove = json!({"groupId":handle,"opId":"bot-2","expectedRevision":registered["revision"],
+        "botId":bot});
+    let removed = p.call("groups.bots.remove", &remove)["result"].clone();
+    assert!(removed["revision"].is_string());
+    assert_eq!(p.call("groups.bots.remove", &remove)["result"], removed);
+    assert_eq!(p.call("groups.info", &list)["result"]["bots"], json!([]));
+    assert_eq!(
+        p.call("groups.bots.list", &list)["result"],
+        json!({"groupId":handle,"bots":[]})
+    );
+    p.0.stdin.take();
+    let _ = p.0.wait();
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+fn bot_rows(dir: &Path) -> Vec<(String, Option<Vec<u8>>, bool, bool)> {
+    let db = rusqlite::Connection::open(dir.join("client.sqlite")).unwrap();
+    let mut q = db
+        .prepare("SELECT op_id,bot,secret IS NOT NULL,removed FROM bot_keys ORDER BY op_id")
+        .unwrap();
+    q.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+fn close(mut p: Pipe) {
+    p.0.stdin.take();
+    let _ = p.0.wait();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bot_registration_recovers_through_status_and_never_revives_a_removed_bot() {
+    let profile = tempfile::tempdir().unwrap();
+    let dir = profile.path();
+    #[cfg(unix)]
+    protect(dir, 0o700);
+    let (_e, stop, task, _group, _ids) = one_group(dir, 1).await;
+
+    let mut p = Pipe::start(dir);
+    p.hello();
+    let handle = p.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
+    let list = json!({"groupId":handle});
+    let info = p.call("groups.info", &list)["result"].clone();
+
+    // Rejected requests leave no key and no journal entry behind.
+    let mut unknown = json!({"groupId":"00","opId":"bad-1","expectedRevision":info["revision"],
+        "name":"Helper"});
+    assert!(p.call("groups.bots.register", &unknown)["error"].is_string());
+    unknown["groupId"] = handle.clone();
+    unknown["name"] = json!(" ");
+    assert_eq!(
+        p.call("groups.bots.register", &unknown)["error"],
+        "invalid_request"
+    );
+    let stale = json!({"groupId":handle,"opId":"bad-2","expectedRevision":"0","name":"Helper"});
+    assert_eq!(
+        p.call("groups.bots.register", &stale)["error"],
+        "stale_revision"
+    );
+
+    let register = json!({"groupId":handle,"opId":"bot-1","expectedRevision":info["revision"],
+        "name":"Helper"});
+    let registered = p.call("groups.bots.register", &register)["result"].clone();
+    let bot = registered["botId"].clone();
+    close(p);
+    assert_eq!(
+        bot_rows(dir).len(),
+        1,
+        "only the committed registration keeps a key"
+    );
+    let bot_bytes = hex::decode(bot.as_str().unwrap()).unwrap();
+
+    // The child stopped after the server committed but before it bound the bot ID.
+    rusqlite::Connection::open(dir.join("client.sqlite"))
+        .unwrap()
+        .execute("UPDATE bot_keys SET bot=NULL", [])
+        .unwrap();
+    let mut p = Pipe::start(dir);
+    p.hello();
+    assert_eq!(
+        p.call("groups.bots.list", &list)["result"],
+        json!({"groupId":handle,"bots":[]})
+    );
+    let status = json!({"groupId":handle,"opId":"bot-1"});
+    assert_eq!(
+        p.call("groups.commands.status", &status)["result"],
+        json!({"opId":"bot-1","state":"committed","result":registered})
+    );
+    assert_eq!(
+        p.call("groups.bots.list", &list)["result"],
+        json!({"groupId":handle,"bots":[{"botId":bot,"name":"Helper"}]})
+    );
+
+    let remove = json!({"groupId":handle,"opId":"bot-2","expectedRevision":registered["revision"],
+        "botId":bot});
+    let removed = p.call("groups.bots.remove", &remove)["result"].clone();
+    close(p);
+    // The child stopped after the removal committed but before it forgot the key.
+    rusqlite::Connection::open(dir.join("client.sqlite"))
+        .unwrap()
+        .execute(
+            "UPDATE bot_keys SET removed=0, secret=?, bot=?",
+            rusqlite::params![vec![7u8; 32], bot_bytes],
+        )
+        .unwrap();
+    let mut p = Pipe::start(dir);
+    p.hello();
+    let status = json!({"groupId":handle,"opId":"bot-2"});
+    assert_eq!(
+        p.call("groups.commands.status", &status)["result"],
+        json!({"opId":"bot-2","state":"committed","result":removed})
+    );
+    assert_eq!(
+        p.call("groups.bots.list", &list)["result"],
+        json!({"groupId":handle,"bots":[]})
+    );
+
+    // An old retry of the registration answers its receipt but never brings the bot back.
+    assert_eq!(
+        p.call("groups.bots.register", &register)["result"],
+        registered
+    );
+    assert_eq!(
+        p.call("groups.bots.list", &list)["result"],
+        json!({"groupId":handle,"bots":[]})
+    );
+    assert_eq!(p.call("groups.info", &list)["result"]["bots"], json!([]));
+    close(p);
+    assert_eq!(
+        bot_rows(dir),
+        vec![("bot-1".to_string(), Some(bot_bytes), false, true)],
+        "the removed bot's key is gone for good"
+    );
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
