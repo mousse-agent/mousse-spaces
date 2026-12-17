@@ -551,6 +551,7 @@ async fn connection(
                     | "pending.cancel"
                     | "subscribe"
                     | "pending.find"
+                    | "reauth"
             )
         }) else {
             let _ = timeout(

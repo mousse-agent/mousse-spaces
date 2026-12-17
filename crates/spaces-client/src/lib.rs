@@ -1,10 +1,13 @@
 //! Headless native client. Provision trust and scoped signing keys out of band.
 //! Each connection is bound to one Group and one fresh authentication proof.
 mod directory;
+mod renew;
 mod transport;
 pub use directory::{Bot, ChannelInfo, ChannelSummary, GroupDirectory, Member, Page, PAGE_LIMIT};
 pub use live::{Event, Subscription};
 use mousse_net_core::identity::SoftwareKey;
+use renew::Renewal;
+pub use renew::{PassFuture, PassProvider};
 pub use spaces_core::locator;
 pub use spaces_core::wire::{PendingState, SpaceSigner};
 use spaces_core::{
@@ -182,6 +185,8 @@ pub struct Client<'a, K: SpaceSigner + ?Sized = SoftwareKey> {
     device_id: Id,
     revision: u64,
     server: PublicKey,
+    /// Set for a managed session that renews its pass itself.
+    renewal: Option<Renewal>,
 }
 impl Endpoint {
     pub async fn create(&self, creator: &SoftwareKey, op: Id, owner: Owner) -> Result<Created> {
@@ -354,7 +359,23 @@ impl Endpoint {
         })
     }
 
-    /// Open a hosted Space with an `open` pass. Renew the pass before it expires.
+    /// Open a hosted Space and keep it open: the first pass and each renewal
+    /// come from `provider`, asked when about 30% of a pass's lifetime remains.
+    pub async fn open_managed_renewing<'a>(
+        &self,
+        device: &'a SoftwareKey,
+        group: Id,
+        mut provider: impl PassProvider + 'static,
+    ) -> Result<Client<'a>> {
+        let pass = provider.pass().await?;
+        let renewal = Renewal::new(Box::new(provider), &pass)?;
+        let mut client = self.open_managed(device, group, pass).await?;
+        client.renewal = Some(renewal);
+        Ok(client)
+    }
+
+    /// Open a hosted Space with an `open` pass. Renew the pass before it
+    /// expires with [`Client::reauth`], or use [`Self::open_managed_renewing`].
     pub async fn open_managed<'a>(
         &self,
         device: &'a SoftwareKey,
@@ -374,6 +395,7 @@ impl Endpoint {
             member: f.fixed(1)?,
             device_id: f.fixed(3)?,
             revision: count(&mut f, 6)?,
+            renewal: None,
         })
     }
 
@@ -403,6 +425,7 @@ impl Endpoint {
             member: f.fixed(1)?,
             device_id: f.fixed(3)?,
             revision: count(&mut f, 6)?,
+            renewal: None,
         })
     }
 
@@ -434,6 +457,7 @@ impl Endpoint {
             member: f.fixed(1)?,
             device_id: f.fixed(3)?,
             revision: count(&mut f, 6)?,
+            renewal: None,
         })
     }
 }
@@ -712,7 +736,8 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
     ) -> Result<CommandInFlight<'_>> {
         let command = self.verify_command(saved)?;
         let request = random()?;
-        self.transport
+        self.ready()
+            .await?
             .write(kind, request, pack(vec![(1, bytes(&saved.signed))]))
             .await?;
         Ok(CommandInFlight {
@@ -728,7 +753,8 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
     /// Refresh the current Group settings and revision in one authorized read.
     pub async fn group_info(&mut self) -> Result<GroupInfo> {
         let mut f = self
-            .transport
+            .ready()
+            .await?
             .exchange("group.info", pack(vec![]), "ok")
             .await?;
         let info = GroupInfo {
@@ -753,7 +779,8 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
             body.push((1, bytes(&id)))
         }
         let mut f = self
-            .transport
+            .ready()
+            .await?
             .exchange("pending.list", pack(body), "ok")
             .await?;
         let rows = f.array(1)?;
@@ -827,7 +854,8 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
     pub async fn transmit(&mut self, draft: &Draft) -> Result<InFlight<'_>> {
         self.check_draft(draft)?;
         let request = random()?;
-        self.transport
+        self.ready()
+            .await?
             .write("send", request, pack(vec![(1, bytes(&draft.signed))]))
             .await?;
         Ok(InFlight {
@@ -842,7 +870,11 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
         if let Some(seq) = before {
             body.push((2, Uint(seq)))
         }
-        let mut f = self.transport.exchange("history", pack(body), "ok").await?;
+        let mut f = self
+            .ready()
+            .await?
+            .exchange("history", pack(body), "ok")
+            .await?;
         let head = count(&mut f, 3)?;
         let data = f.array(1)?;
         if data.len() > 12 || count(&mut f, 4)? != 1 {
