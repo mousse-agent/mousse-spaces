@@ -106,6 +106,8 @@ pub enum Operation {
     CreateStatus,
     #[serde(rename = "groups.pass.supply")]
     PassSupply,
+    #[serde(rename = "groups.issuers.set")]
+    IssuersSet,
 }
 
 /// The operations a version 1 `hello` advertises. Never extend this list.
@@ -118,7 +120,7 @@ pub const CAPABILITIES_V1: [&str; 5] = [
 ];
 
 /// Every operation, advertised by a version 2 `hello`.
-pub const CAPABILITIES: [&str; 20] = [
+pub const CAPABILITIES: [&str; 21] = [
     "groups.list",
     "groups.info",
     "groups.channels.info",
@@ -139,6 +141,7 @@ pub const CAPABILITIES: [&str; 20] = [
     "groups.create",
     "groups.create.status",
     "groups.pass.supply",
+    "groups.issuers.set",
 ];
 
 impl Profile {

@@ -141,7 +141,10 @@ fn run() -> io::Result<()> {
                         if v2
                             || !matches!(
                                 op,
-                                Operation::Create | Operation::CreateStatus | Operation::PassSupply
+                                Operation::Create
+                                    | Operation::CreateStatus
+                                    | Operation::PassSupply
+                                    | Operation::IssuersSet
                             ) =>
                     {
                         runtime.block_on(p.request(op, input)).map_err(|e| e.code())

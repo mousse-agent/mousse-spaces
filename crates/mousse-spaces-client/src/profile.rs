@@ -3,7 +3,7 @@ use crate::{
     SpaceSigner, Trust, STORAGE,
 };
 use mousse_net_core::identity::SoftwareKey;
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 use sha2::{Digest, Sha256};
 use spaces_client::Address;
 use std::{
@@ -119,6 +119,11 @@ pub struct Profile {
     pub(crate) plus_issuers: Vec<PublicKey>,
     /// False for a version 1 session: hosted Groups are hidden entirely.
     pub(crate) hosted_visible: bool,
+    /// False for a profile with only hosted Groups. `endpoint` is then an
+    /// unusable placeholder and private-server operations are refused.
+    pub(crate) private: bool,
+    /// Generation of issuer keys set through `groups.issuers.set`, if any.
+    pub(crate) issuer_generation: Option<u64>,
 }
 
 /// The reviewed destination of a join: origin, server signing key
@@ -252,7 +257,41 @@ impl Profile {
         endpoint: Endpoint,
         enrollments: Vec<Enrollment>,
     ) -> Result<Self> {
-        if !root.is_absolute() || !trusted(&endpoint) || !(1..=16).contains(&enrollments.len()) {
+        if !trusted(&endpoint) || !(1..=16).contains(&enrollments.len()) {
+            return Err(STORAGE);
+        }
+        Self::open_with(root, profile_id, endpoint, enrollments, true)
+    }
+
+    /// Open a profile with no private server, holding only Groups hosted by
+    /// Mousse Plus. Pin issuer keys before hosted operations can work.
+    pub fn open_hosted(root: &Path, profile_id: Id) -> Result<Self> {
+        // Never contacted: private operations are refused first, and an
+        // empty CA fails trust before any connection is made.
+        let placeholder = Endpoint {
+            address: Address::Name {
+                host: "invalid".into(),
+                port: 1,
+            },
+            trust: Trust::Pinned {
+                ca: Vec::new(),
+                spki: [0; 32],
+            },
+            server: SoftwareKey::from_secret_bytes(&[1; 32])
+                .map_err(|_| STORAGE)?
+                .public_key(),
+        };
+        Self::open_with(root, profile_id, placeholder, Vec::new(), false)
+    }
+
+    fn open_with(
+        root: &Path,
+        profile_id: Id,
+        endpoint: Endpoint,
+        enrollments: Vec<Enrollment>,
+        private: bool,
+    ) -> Result<Self> {
+        if !root.is_absolute() {
             return Err(STORAGE);
         }
         check(root, true, false, true)?;
@@ -316,12 +355,17 @@ impl Profile {
                 attempted INTEGER NOT NULL DEFAULT 0,
                 state TEXT NOT NULL CHECK(state IN ('reserving','created'))
             ) STRICT;
+            CREATE TABLE IF NOT EXISTS issuers (
+                id INTEGER PRIMARY KEY CHECK(id=1),
+                generation INTEGER NOT NULL CHECK(generation>0),
+                keys TEXT NOT NULL
+            ) STRICT;
             COMMIT;",
         )?;
         // A Group joined through this profile signs with the key it applied with.
         // Only on the server it was reviewed for. A key joined elsewhere stays
         // in the journal, unenrolled, so its Group ID and proofs are never sent.
-        let here = destination(&endpoint).ok();
+        let here = private.then(|| destination(&endpoint).ok()).flatten();
         let joined: Vec<(Id, [u8; 32], String)> = db
             .prepare(
                 "SELECT grp,secret,destination FROM joins WHERE state='joined' ORDER BY op_id",
@@ -353,7 +397,24 @@ impl Profile {
             wanted: Vec::new(),
             plus_issuers: Vec::new(),
             hosted_visible: true,
+            private,
+            issuer_generation: None,
         };
+        // Issuer keys the parent set earlier win over provisioned ones.
+        let saved: Option<(i64, String)> = profile
+            .db
+            .query_row("SELECT generation,keys FROM issuers WHERE id=1", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .optional()?;
+        if let Some((generation, keys)) = saved {
+            profile.plus_issuers = keys
+                .split(',')
+                .map(|k| PublicKey::from_sec1(&fixed::<65>(k)?).map_err(|_| STORAGE))
+                .collect::<Result<_>>()
+                .map_err(|_| STORAGE)?;
+            profile.issuer_generation = Some(generation as u64);
+        }
         profile.sort();
         Ok(profile)
     }
@@ -369,8 +430,16 @@ impl Profile {
 
     /// Pin the Mousse Plus issuer keys that sign Space passes. Hosted Groups
     /// stay unavailable until at least one is set.
+    /// Keys set later through `groups.issuers.set` take precedence.
     pub fn set_plus_issuers(&mut self, keys: Vec<PublicKey>) {
-        self.plus_issuers = keys;
+        if self.issuer_generation.is_none() {
+            self.plus_issuers = keys;
+        }
+    }
+
+    /// Whether hosted Groups can work: at least one pinned issuer key.
+    pub fn has_plus_issuers(&self) -> bool {
+        !self.plus_issuers.is_empty()
     }
 
     /// Hide hosted Groups from every operation, as for a version 1 session.

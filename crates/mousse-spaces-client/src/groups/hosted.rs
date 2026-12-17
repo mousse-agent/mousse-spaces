@@ -395,3 +395,58 @@ pub(super) fn supply(profile: &mut Profile, input: &str) -> Result<Value> {
     }
     Ok(json!({}))
 }
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Issuers {
+    issuers: Vec<String>,
+    generation: u64,
+}
+
+/// `groups.issuers.set {issuers, generation}`: replace the pinned Plus issuer
+/// keys. Saved in `client.sqlite` in one statement, so a restart sees the old
+/// set or the new one, and kept over the keys in `profile.json`. An empty set
+/// is refused. An older generation returns `stale_generation`; the same
+/// generation with other keys returns `id_conflict`.
+pub(super) fn issuers(profile: &mut Profile, input: &str) -> Result<Value> {
+    let req: Issuers = object(input)?;
+    if req.issuers.is_empty()
+        || req.issuers.len() > 8
+        || req.generation == 0
+        || req.generation > i64::MAX as u64
+    {
+        return Err(INVALID);
+    }
+    let mut keys = Vec::with_capacity(req.issuers.len());
+    for hex in &req.issuers {
+        let key = PublicKey::from_sec1(&fixed::<65>(hex)?).map_err(|_| INVALID)?;
+        if keys.contains(&key) {
+            return Err(INVALID);
+        }
+        keys.push(key);
+    }
+    let text = req.issuers.join(",");
+    if let Some(current) = profile.issuer_generation {
+        if req.generation < current {
+            return Err(Failure("stale_generation"));
+        }
+        if req.generation == current {
+            let saved: Option<String> = profile
+                .db
+                .query_row("SELECT keys FROM issuers WHERE id=1", [], |r| r.get(0))
+                .optional()?;
+            return match saved {
+                Some(saved) if saved == text => Ok(json!({"generation":req.generation})),
+                _ => Err(Failure("id_conflict")),
+            };
+        }
+    }
+    profile.db.execute(
+        "INSERT INTO issuers(id,generation,keys) VALUES(1,?,?)
+        ON CONFLICT(id) DO UPDATE SET generation=excluded.generation,keys=excluded.keys",
+        params![req.generation as i64, text],
+    )?;
+    profile.plus_issuers = keys;
+    profile.issuer_generation = Some(req.generation);
+    Ok(json!({"generation":req.generation}))
+}
