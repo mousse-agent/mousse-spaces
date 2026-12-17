@@ -943,10 +943,22 @@ async fn live<S>(
                 return;
             };
             (state, sub) = (next, s);
-            let Ok((frames, more)) = result else {
-                let reason = close(CloseCode::Policy, "access_denied");
-                let _ = timeout(DEADLINE, socket.close(Some(reason))).await;
-                return;
+            let (frames, more) = match result {
+                Ok(events) => events,
+                Err(error) => {
+                    // A client that cannot read a retention gap must update.
+                    let reason = if error.is::<dispatch::UpdateRequired>() {
+                        "update_required"
+                    } else {
+                        "access_denied"
+                    };
+                    let _ = timeout(
+                        DEADLINE,
+                        socket.close(Some(close(CloseCode::Policy, reason))),
+                    )
+                    .await;
+                    return;
+                }
             };
             if let (Some(p), false) = (&limits.pause, frames.is_empty()) {
                 p.reached.notify_one();
