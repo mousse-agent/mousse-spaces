@@ -23,6 +23,8 @@ cargo test --locked -p spaces-store --test managed_stage
 cargo test --locked -p spaces-store --lib managed::tests::interrupted_stage
 cargo test --locked --test message
 cargo test --locked --test standalone_roundtrip
+cargo test --locked --test managed_roundtrip
+cargo test --locked -p spaces-core --test pass_vectors
 cargo test --locked --test pairing_matrix
 cargo test --workspace --locked
 cargo run --locked -p mousse-spaces -- --help

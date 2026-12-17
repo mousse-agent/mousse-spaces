@@ -1,0 +1,482 @@
+//! A managed server accepts only Plus-issued Space passes; a standalone one refuses them.
+use mousse_spaces::{Assignment, Assignments, Managed, Server};
+use rcgen::{
+    BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
+    KeyUsagePurpose,
+};
+use spaces_client::{now, pin, Endpoint, Error};
+use spaces_core::{
+    pass::{issuer_key_id, IssuerKeys, Mode, PassLimits, SignedEnvelope, SpacePass},
+    wire::Owner,
+    Id,
+};
+use spaces_store::{GroupLimits, ManagedStore, Service, SoftwareKey, StageRequest};
+use std::{net::SocketAddr, path::Path, time::Duration};
+use tokio::{sync::oneshot, task::JoinHandle};
+
+const SPACE: Id = [0x5a; 16];
+const OP: Id = [0x0c; 16];
+const BOOT: Id = [0xb0; 16];
+const LIMITS: GroupLimits = GroupLimits {
+    version: 2,
+    max_people: 10,
+    max_bytes: 1 << 20,
+    read_only: false,
+};
+
+fn key(n: u8) -> SoftwareKey {
+    SoftwareKey::from_secret_bytes(&[n; 32]).unwrap()
+}
+
+struct Tls {
+    ca: Vec<u8>,
+    cert: Vec<u8>,
+    key: Vec<u8>,
+}
+fn tls() -> Tls {
+    let mut ca = CertificateParams::new(Vec::<String>::new()).unwrap();
+    ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    ca.key_usages.push(KeyUsagePurpose::KeyCertSign);
+    let authority = KeyPair::generate().unwrap();
+    let root = ca.self_signed(&authority).unwrap();
+    let issuer = Issuer::new(ca, authority);
+    let leaf_key = KeyPair::generate().unwrap();
+    let mut leaf = CertificateParams::new(vec!["127.0.0.1".to_owned()]).unwrap();
+    leaf.extended_key_usages
+        .push(ExtendedKeyUsagePurpose::ServerAuth);
+    let cert = leaf.signed_by(&leaf_key, &issuer).unwrap();
+    Tls {
+        ca: root.der().to_vec(),
+        cert: cert.der().to_vec(),
+        key: leaf_key.serialize_der(),
+    }
+}
+
+fn node_id() -> [u8; 32] {
+    key(1).public_key().fingerprint()
+}
+
+struct Spec {
+    shift_ms: i64,
+    lifetime_ms: u64,
+    history_days: u64,
+}
+const NORMAL: Spec = Spec {
+    shift_ms: 0,
+    lifetime_ms: 120_000,
+    history_days: 0,
+};
+
+/// What Plus would sign for `device` (times in Unix milliseconds).
+fn pass_with(issuer: &SoftwareKey, device: &SoftwareKey, purpose: &str, s: Spec) -> Vec<u8> {
+    pass_for(issuer, device, purpose, s, SPACE)
+}
+
+fn pass_for(
+    issuer: &SoftwareKey,
+    device: &SoftwareKey,
+    purpose: &str,
+    s: Spec,
+    space: Id,
+) -> Vec<u8> {
+    let issued = now().unwrap().saturating_add_signed(s.shift_ms);
+    SignedEnvelope::sign(
+        SpacePass {
+            issuer_key_id: issuer_key_id(&issuer.public_key()),
+            pass_id: [9; 16],
+            space_id: space,
+            node_id: node_id(),
+            epoch: 1,
+            person_ref: [7; 32],
+            device_key_hash: device.public_key().fingerprint(),
+            purpose: purpose.into(),
+            issued_at: issued,
+            expires: issued + s.lifetime_ms,
+            mode: Mode::Full,
+            limits: PassLimits {
+                members: LIMITS.max_people,
+                storage_bytes: LIMITS.max_bytes,
+                history_days: s.history_days,
+            },
+            policy_version: LIMITS.version,
+            creation_op_id: (purpose == "initialize").then_some(OP),
+            endpoint_ref: [0xe0; 32],
+            boot_id: BOOT,
+        }
+        .encode(),
+        issuer,
+    )
+    .encode()
+}
+
+fn pass(issuer: &SoftwareKey, device: &SoftwareKey, purpose: &str) -> Vec<u8> {
+    pass_with(issuer, device, purpose, NORMAL)
+}
+
+fn assignment(lease_ms: u64) -> Assignment {
+    Assignment {
+        epoch: 1,
+        lease_until: now().unwrap() + lease_ms,
+        limits: LIMITS,
+        history_days: 0,
+    }
+}
+
+fn endpoint(address: SocketAddr, t: &Tls) -> Endpoint {
+    Endpoint {
+        address,
+        ca: t.ca.clone(),
+        spki: pin(&t.cert).unwrap(),
+        server: key(1).public_key(),
+    }
+}
+
+struct Running {
+    e: Endpoint,
+    assignments: Assignments,
+    stop: oneshot::Sender<()>,
+    task: JoinHandle<std::io::Result<()>>,
+}
+impl Running {
+    async fn shutdown(self) {
+        self.stop.send(()).unwrap();
+        self.task.await.unwrap().unwrap();
+    }
+}
+
+/// Stage the Space as the supervisor's admin path would, then serve the root.
+async fn start(root: &Path) -> Running {
+    std::fs::create_dir(root).unwrap();
+    ManagedStore::open(root)
+        .unwrap()
+        .stage(StageRequest {
+            space_id: SPACE,
+            epoch: 1,
+            job_id: [3; 16],
+            limits: LIMITS,
+        })
+        .unwrap();
+    let assignments = Assignments::default();
+    assignments.set(SPACE, assignment(600_000));
+    let t = tls();
+    let server = Server::bind_managed(
+        "127.0.0.1:0".parse().unwrap(),
+        Managed {
+            store: ManagedStore::open(root).unwrap(),
+            issuers: IssuerKeys::new([key(0x11).public_key()]),
+            assignments: assignments.clone(),
+            node_id: node_id(),
+            boot_id: BOOT,
+        },
+        t.cert.clone(),
+        t.key.clone(),
+        key(1),
+    )
+    .await
+    .unwrap();
+    let e = endpoint(server.address().unwrap(), &t);
+    let (stop, rx) = oneshot::channel::<()>();
+    let task = tokio::spawn(server.run(async move {
+        let _ = rx.await;
+    }));
+    Running {
+        e,
+        assignments,
+        stop,
+        task,
+    }
+}
+
+async fn initialized(root: &Path) -> Running {
+    let r = start(root).await;
+    let owner = key(0x33);
+    r.e.initialize(
+        &owner,
+        SPACE,
+        pass(&key(0x11), &owner, "initialize"),
+        OP,
+        "Team",
+        "Ada",
+    )
+    .await
+    .unwrap();
+    r
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn managed_roundtrip() {
+    let dir = tempfile::tempdir().unwrap();
+    let r = start(&dir.path().join("managed")).await;
+    let e = &r.e;
+    let (issuer, owner, other) = (key(0x11), key(0x33), key(0x44));
+
+    // Not enrolled yet, and an open pass cannot initialize.
+    let open_pass = pass(&issuer, &owner, "open");
+    assert!(e
+        .open_managed(&owner, SPACE, open_pass.clone())
+        .await
+        .is_err());
+    assert!(e
+        .initialize(&owner, SPACE, open_pass.clone(), OP, "Team", "Ada")
+        .await
+        .is_err());
+    // A pass for another device does not work with the owner's proof.
+    assert!(e
+        .initialize(
+            &owner,
+            SPACE,
+            pass(&issuer, &other, "initialize"),
+            OP,
+            "Team",
+            "Ada"
+        )
+        .await
+        .is_err());
+
+    let init = pass(&issuer, &owner, "initialize");
+    let created = e
+        .initialize(&owner, SPACE, init.clone(), OP, "Team", "Ada")
+        .await
+        .unwrap();
+    assert_eq!(created.group, SPACE);
+    // A lost reply can be retried with the same operation.
+    let again = e
+        .initialize(&owner, SPACE, init, OP, "Team", "Ada")
+        .await
+        .unwrap();
+    assert_eq!(
+        (again.owner, again.general),
+        (created.owner, created.general)
+    );
+
+    let mut client = e.open_managed(&owner, SPACE, open_pass).await.unwrap();
+    assert_eq!(client.member(), created.owner);
+    assert_eq!(client.group_info().await.unwrap().name, "Team");
+    drop(client);
+
+    // Expired, wrong issuer, another device, and no pass at all are refused.
+    let expired = pass_with(
+        &issuer,
+        &owner,
+        "open",
+        Spec {
+            shift_ms: -120_001,
+            ..NORMAL
+        },
+    );
+    assert!(e.open_managed(&owner, SPACE, expired).await.is_err());
+    let forged = pass(&key(0x22), &owner, "open");
+    assert!(e.open_managed(&owner, SPACE, forged).await.is_err());
+    let stranger = pass(&issuer, &other, "open");
+    assert!(e.open_managed(&other, SPACE, stranger).await.is_err());
+    assert!(e.open(&owner, SPACE).await.is_err());
+    r.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn assignment_bounds_access() {
+    let dir = tempfile::tempdir().unwrap();
+    let r = initialized(&dir.path().join("managed")).await;
+    let (issuer, owner) = (key(0x11), key(0x33));
+    let e = &r.e;
+    // historyDays must match the assignment at the same policy version.
+    let days = pass_with(
+        &issuer,
+        &owner,
+        "open",
+        Spec {
+            history_days: 30,
+            ..NORMAL
+        },
+    );
+    assert!(matches!(
+        e.open_managed(&owner, SPACE, days).await,
+        Err(Error::Denied)
+    ));
+    // An ended lease refuses a valid pass.
+    r.assignments.set(
+        SPACE,
+        Assignment {
+            lease_until: now().unwrap() - 1,
+            ..assignment(0)
+        },
+    );
+    assert!(matches!(
+        e.open_managed(&owner, SPACE, pass(&issuer, &owner, "open"))
+            .await,
+        Err(Error::Denied)
+    ));
+    // Revoking the assignment refuses the next request of an open session.
+    r.assignments.set(SPACE, assignment(600_000));
+    let mut client = e
+        .open_managed(&owner, SPACE, pass(&issuer, &owner, "open"))
+        .await
+        .unwrap();
+    client.group_info().await.unwrap();
+    // Same policy version, historyDays 0 -> 30: the open session ends.
+    r.assignments.set(
+        SPACE,
+        Assignment {
+            history_days: 30,
+            ..assignment(600_000)
+        },
+    );
+    assert!(client.group_info().await.is_err());
+    drop(client);
+    r.assignments.set(SPACE, assignment(600_000));
+    let mut client = e
+        .open_managed(&owner, SPACE, pass(&issuer, &owner, "open"))
+        .await
+        .unwrap();
+    client.group_info().await.unwrap();
+    r.assignments.remove(SPACE);
+    assert!(client.group_info().await.is_err());
+    drop(client);
+    r.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_closes_at_pass_expiry() {
+    let dir = tempfile::tempdir().unwrap();
+    let r = initialized(&dir.path().join("managed")).await;
+    let (issuer, owner) = (key(0x11), key(0x33));
+    let short = pass_with(
+        &issuer,
+        &owner,
+        "open",
+        Spec {
+            lifetime_ms: 1_500,
+            ..NORMAL
+        },
+    );
+    let mut client = r.e.open_managed(&owner, SPACE, short).await.unwrap();
+    client.group_info().await.unwrap();
+    // Idle past expiry: the server has already closed the socket, so the
+    // next request finds no connection instead of an authorized reply.
+    tokio::time::sleep(Duration::from_millis(2_000)).await;
+    assert!(matches!(client.group_info().await, Err(Error::Transport)));
+    drop(client);
+    r.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_closes_at_lease_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let r = initialized(&dir.path().join("managed")).await;
+    let (issuer, owner) = (key(0x11), key(0x33));
+    r.assignments.set(SPACE, assignment(1_500));
+    let mut client =
+        r.e.open_managed(&owner, SPACE, pass(&issuer, &owner, "open"))
+            .await
+            .unwrap();
+    client.group_info().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(2_000)).await;
+    assert!(matches!(client.group_info().await, Err(Error::Transport)));
+    drop(client);
+    r.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn standalone_refuses_passes() {
+    let root = tempfile::tempdir().unwrap();
+    let t = tls();
+    let (creator, owner, issuer) = (key(2), key(0x33), key(0x11));
+    let server = Server::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        Service::open(root.path()).unwrap(),
+        t.cert.clone(),
+        t.key.clone(),
+        key(1),
+        creator.public_key(),
+    )
+    .await
+    .unwrap();
+    let e = endpoint(server.address().unwrap(), &t);
+    let (stop, rx) = oneshot::channel::<()>();
+    let task = tokio::spawn(server.run(async move {
+        let _ = rx.await;
+    }));
+    // The owner is enrolled, so only the pass purpose can cause the refusal.
+    let created = e
+        .create(
+            &creator,
+            OP,
+            Owner::new(OP, "Team".into(), "Ada".into(), &owner),
+        )
+        .await
+        .unwrap();
+    let group = created.group;
+    e.open(&owner, group).await.unwrap();
+    assert!(matches!(
+        e.open_managed(
+            &owner,
+            group,
+            pass_for(&issuer, &owner, "open", NORMAL, group)
+        )
+        .await,
+        Err(Error::Denied)
+    ));
+    assert!(matches!(
+        e.initialize(
+            &owner,
+            group,
+            pass_for(&issuer, &owner, "initialize", NORMAL, group),
+            OP,
+            "Team",
+            "Ada"
+        )
+        .await,
+        Err(Error::Denied)
+    ));
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn assignments_file_renewal_extends_new_sessions() {
+    let dir = tempfile::tempdir().unwrap();
+    let r = initialized(&dir.path().join("managed")).await;
+    let (issuer, owner) = (key(0x11), key(0x33));
+    let file = dir.path().join("assignments");
+    let line = |until: u64| {
+        format!(
+            "{} 1 {until} {} {} {} 0 full\n",
+            hex::encode(SPACE),
+            LIMITS.version,
+            LIMITS.max_people,
+            LIMITS.max_bytes
+        )
+    };
+    let old_end = now().unwrap() + 1_500;
+    std::fs::write(&file, line(old_end)).unwrap();
+    let watch = mousse_spaces::watch_assignments(
+        r.assignments.clone(),
+        file.clone(),
+        Duration::from_millis(100),
+    );
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    // Renew in the file before the old lease ends.
+    std::fs::write(&file, line(now().unwrap() + 600_000)).unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    // A malformed rewrite keeps the last good (renewed) state.
+    std::fs::write(&file, "not an assignment\n").unwrap();
+    while now().unwrap() < old_end + 300 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let mut client =
+        r.e.open_managed(&owner, SPACE, pass(&issuer, &owner, "open"))
+            .await
+            .unwrap();
+    client.group_info().await.unwrap();
+    drop(client);
+    // Revocation through the file: an empty file removes the Space.
+    std::fs::write(&file, "").unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(matches!(
+        r.e.open_managed(&owner, SPACE, pass(&issuer, &owner, "open"))
+            .await,
+        Err(Error::Denied)
+    ));
+    watch.abort();
+    r.shutdown().await;
+}
