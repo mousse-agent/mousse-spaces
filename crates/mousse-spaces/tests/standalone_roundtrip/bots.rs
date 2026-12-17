@@ -248,3 +248,117 @@ async fn deleting_a_group_clears_its_bots_and_their_accounting() {
     let usage = Service::open(root.path()).unwrap().usage(g.group).unwrap();
     assert_eq!(usage.active_people, 1);
 }
+
+/// A Group with Mina's own active bot and one day of retention, and a
+/// helper that commits a message locally at a chosen server time.
+fn retained_group(root: &Path, mina: &SoftwareKey, bot_key: &SoftwareKey) -> (Id, Id, Id, Id, u64) {
+    let now = now().unwrap();
+    let mut store = Service::open(root).unwrap();
+    let g = store.create(mina, [1; 16], "Atlas", "Mina").unwrap();
+    let local = store.session(g.group, mina).unwrap();
+    let bot = local
+        .apply(
+            [2; 16],
+            1,
+            Command::RegisterBot {
+                name: "Build".into(),
+                key: bot_key.public_key(),
+            },
+        )
+        .unwrap()
+        .id;
+    local
+        .apply([3; 16], 2, Command::SetRetention { days: 1, now })
+        .unwrap();
+    (g.group, g.general, g.owner, bot, now)
+}
+
+/// Sign a message in (group, channel, member), with an optional
+/// annotation of (mentions, bot), at `created`.
+fn signed_at(
+    k: &SoftwareKey,
+    (group, channel, member): (Id, Id, Id),
+    id: u8,
+    created: u64,
+    (mentions, bot): (Vec<Id>, Option<Id>),
+) -> (Vec<u8>, Option<Vec<u8>>) {
+    let signed = spaces_core::wire::Message {
+        group,
+        channel,
+        id: [id; 16],
+        member,
+        author: k.public_key(),
+        created,
+        text: "Hello".into(),
+    }
+    .signed(k)
+    .unwrap();
+    let meta = (!mentions.is_empty() || bot.is_some()).then(|| {
+        spaces_core::wire::Meta::for_message(&signed, mentions, bot)
+            .unwrap()
+            .signed_with(k)
+            .unwrap()
+    });
+    (signed, meta)
+}
+
+#[tokio::test]
+async fn bot_history_and_mentions_start_after_the_retention_floor() {
+    let root = tempfile::tempdir().unwrap();
+    let (mina, bot_key) = (key(3), key(20));
+    let (group, general, owner, bot, now) = retained_group(root.path(), &mina, &bot_key);
+    let old = now - 3 * 86_400_000;
+    let store = Service::open(root.path()).unwrap();
+    let local = store.session(group, &mina).unwrap();
+    // An expired mention, hidden but not yet purged, then a fresh message
+    // that purges it.
+    let (signed, meta) = signed_at(&mina, (group, general, owner), 10, old, (vec![bot], None));
+    local.send_with(&signed, meta.as_deref(), old).unwrap();
+    drop(store);
+
+    let server = Keys::generate().start(root.path()).await;
+    let e = &server.endpoint;
+    let mut b = e.open_bot(&bot_key, group).await.unwrap();
+    // The expired mention never reaches the bot, even before a purge.
+    assert!(b.mentions(None).await.unwrap().rows.is_empty());
+    let mut person = e.open(&mina, group).await.unwrap();
+    let fresh = person.prepare(general, "Fresh").unwrap();
+    person
+        .transmit(&fresh)
+        .await
+        .unwrap()
+        .acknowledge()
+        .await
+        .unwrap();
+    // Seq 1 is purged and seq 2 kept: the bot reads a page after the floor.
+    let page = b.history(general, None).await.unwrap();
+    assert_eq!(page.floor, 1);
+    assert_eq!(page.rows.iter().map(|r| r.seq).collect::<Vec<_>>(), [2]);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_purged_bot_reply_retried_exactly_returns_its_receipt() {
+    let root = tempfile::tempdir().unwrap();
+    let (mina, bot_key) = (key(3), key(20));
+    let (group, general, owner, bot, now) = retained_group(root.path(), &mina, &bot_key);
+    let old = now - 3 * 86_400_000;
+    let store = Service::open(root.path()).unwrap();
+    let as_bot = store.session(group, &bot_key).unwrap();
+    let (signed, meta) = signed_at(
+        &bot_key,
+        (group, general, owner),
+        11,
+        old,
+        (vec![], Some(bot)),
+    );
+    let first = as_bot.send_with(&signed, meta.as_deref(), old).unwrap();
+    // A later message purges the bot's reply and its annotation.
+    let local = store.session(group, &mina).unwrap();
+    let (fresh, _) = signed_at(&mina, (group, general, owner), 12, now, (vec![], None));
+    local.send_with(&fresh, None, now).unwrap();
+    assert_eq!(local.history(general, None, 12).unwrap().floor, 1);
+    // The exact retry is answered from the preserved receipt.
+    let again = as_bot.send_with(&signed, meta.as_deref(), now).unwrap();
+    assert_eq!((again.seq, again.committed), (first.seq, first.committed));
+}

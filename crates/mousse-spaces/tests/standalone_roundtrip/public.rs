@@ -203,6 +203,7 @@ async fn web_pki_accepts_a_host_name_behind_an_intermediate() {
             roots: Some(vec![keys.ca.clone()]),
         },
         server: key(1).public_key(),
+        declare_features: true,
     };
     e.open(&key(3), group).await.unwrap();
     // An optional pin is still enforced when given.
