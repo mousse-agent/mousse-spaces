@@ -157,6 +157,19 @@ impl Managed {
         purpose: &str,
         now_ms: u64,
     ) -> Result<(SpacePass, ManagedGrant)> {
+        let (pass, grant, _) = self.grant_until(proof, raw, purpose, now_ms)?;
+        Ok((pass, grant))
+    }
+
+    /// [`Self::grant`], plus the session end in Unix milliseconds that its
+    /// deadline was computed from.
+    fn grant_until(
+        &self,
+        proof: &Proof,
+        raw: &[u8],
+        purpose: &str,
+        now_ms: u64,
+    ) -> Result<(SpacePass, ManagedGrant, u64)> {
         let group = proof.group().ok_or(wire::Invalid)?;
         let pass = SpacePass::open(raw, &self.issuers.current())?;
         ensure(!self.denials.denied(&pass.endpoint_ref, now_ms))?;
@@ -189,7 +202,7 @@ impl Managed {
             deadline: Instant::now() + Duration::from_millis(end.saturating_sub(now)),
             person_ref: pass.person_ref,
         };
-        Ok((pass, grant))
+        Ok((pass, grant, end))
     }
 }
 /// A managed session's grant and the policy it was admitted under.
@@ -203,6 +216,33 @@ pub(crate) struct Live {
     /// The admitting pass's purpose and expiry (Unix milliseconds).
     purpose: &'static str,
     expires: u64,
+}
+impl Live {
+    /// Apply a verified fresh pass. `end` is the session end (Unix ms) that
+    /// `fresh.deadline` was computed from; the reply reports that same value.
+    fn renew(
+        &mut self,
+        pass: &SpacePass,
+        fresh: ManagedGrant,
+        end: u64,
+        now: Instant,
+    ) -> Result<u64> {
+        // Checked under the engine lock: a reauth that arrived in time but
+        // waited past the deadline never extends an expired session.
+        ensure(now < self.grant.deadline)?;
+        // Same Space, device, purpose, endpoint, assignment and policy; a later expiry.
+        ensure(
+            pass.endpoint_ref == self.endpoint_ref
+                && fresh.person_ref == self.grant.person_ref
+                && fresh.receipt == self.grant.receipt
+                && fresh.limits == self.grant.limits
+                && pass.limits.history_days == self.history_days
+                && pass.expires > self.expires,
+        )?;
+        self.grant.deadline = fresh.deadline;
+        self.expires = pass.expires;
+        Ok(end)
+    }
 }
 pub(crate) enum State {
     New,
@@ -412,22 +452,12 @@ impl Engine {
                 let Backend::Managed(m) = &self.backend else {
                     return Err(wire::Invalid.into());
                 };
+                // A session whose endpoint was denied since admission never renews.
+                ensure(!m.denials.denied_since(&live.endpoint_ref, live.denial_seq))?;
                 let raw = single(&r.body)?;
-                let (pass, fresh) = m.grant(proof, &raw, live.purpose, now)?;
-                // Same Space, device, purpose, assignment and policy; a later expiry.
-                ensure(
-                    fresh.receipt == live.grant.receipt
-                        && fresh.limits == live.grant.limits
-                        && pass.limits.history_days == live.history_days
-                        && pass.expires > live.expires,
-                )?;
-                let lease = m
-                    .assignments
-                    .current(fresh.receipt.space_id, fresh.receipt.epoch, now)?
-                    .lease_until;
-                live.grant.deadline = fresh.deadline;
-                live.expires = pass.expires;
-                Ok(("ok", pack(vec![(1, Uint(pass.expires.min(lease)))])))
+                let (pass, fresh, end) = m.grant_until(proof, &raw, live.purpose, now)?;
+                let end = live.renew(&pass, fresh, end, Instant::now())?;
+                Ok(("ok", pack(vec![(1, Uint(end))])))
             }
             (
                 kind,
@@ -663,5 +693,104 @@ fn managed_auth(m: &mut Managed, proof: &Proof, now: u64) -> Result<(Vec<u8>, Op
             Ok((body, None))
         }
         _ => Err(wire::Invalid.into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use spaces_store::StageReceipt;
+
+    const LIMITS: GroupLimits = GroupLimits {
+        version: 1,
+        max_people: 4,
+        max_bytes: 4096,
+        read_only: false,
+    };
+
+    fn grant(deadline: Instant) -> ManagedGrant {
+        ManagedGrant {
+            receipt: StageReceipt {
+                space_id: [1; 16],
+                epoch: 1,
+                job_id: [2; 16],
+                handle: [3; 16],
+            },
+            limits: LIMITS,
+            person_ref: [0; 32],
+            device: SoftwareKey::from_secret_bytes(&[4; 32])
+                .unwrap()
+                .public_key(),
+            deadline,
+        }
+    }
+
+    /// Decoded from a record rather than a struct literal, so the fixture
+    /// does not depend on which optional pass fields exist.
+    fn pass(expires: u64) -> SpacePass {
+        use mousse_net_core::cbor::{encode, Value::*};
+        let b = |n: usize| Bytes(vec![0; n]);
+        SpacePass::decode(&encode(&Map(vec![
+            (1, Text(spaces_core::pass::PASS_DOMAIN.into())),
+            (2, b(8)),
+            (3, b(16)),
+            (4, Bytes(vec![1; 16])),
+            (5, b(32)),
+            (6, Uint(1)),
+            (7, b(32)),
+            (8, b(32)),
+            (9, Text("open".into())),
+            (10, Uint(expires.saturating_sub(60_000))),
+            (11, Uint(expires)),
+            (12, Text("full".into())),
+            (13, Map(vec![(1, Uint(4)), (2, Uint(4096)), (3, Uint(0))])),
+            (14, Uint(1)),
+            (16, b(32)),
+            (17, b(16)),
+        ])))
+        .unwrap()
+    }
+
+    fn live(deadline: Instant) -> Live {
+        Live {
+            grant: grant(deadline),
+            history_days: 0,
+            endpoint_ref: [0; 32],
+            denial_seq: 0,
+            purpose: "open",
+            expires: 1_000,
+        }
+    }
+
+    #[test]
+    fn renewal_never_revives_an_expired_session() {
+        // The reauth arrived in time but waited on the engine lock past the deadline.
+        let t = Instant::now();
+        let mut l = live(t);
+        let fresh = grant(t + Duration::from_secs(60));
+        assert!(l
+            .renew(&pass(2_000), fresh, 2_000, t + Duration::from_millis(1))
+            .is_err());
+        assert_eq!(l.grant.deadline, t);
+    }
+
+    #[test]
+    fn renewal_reports_the_end_its_deadline_uses() {
+        let t = Instant::now();
+        let mut l = live(t + Duration::from_secs(1));
+        let fresh = grant(t + Duration::from_secs(60));
+        // The lease, not the pass, bounds this end.
+        assert_eq!(l.renew(&pass(90_000), fresh, 61_000, t).unwrap(), 61_000);
+        assert_eq!(l.grant.deadline, fresh.deadline);
+        assert_eq!(l.expires, 90_000);
+    }
+
+    #[test]
+    fn renewal_refuses_a_pass_that_does_not_extend() {
+        let t = Instant::now();
+        let mut l = live(t + Duration::from_secs(1));
+        assert!(l
+            .renew(&pass(1_000), grant(t + Duration::from_secs(60)), 1_000, t)
+            .is_err());
     }
 }
