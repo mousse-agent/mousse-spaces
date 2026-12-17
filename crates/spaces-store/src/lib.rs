@@ -8,7 +8,7 @@ mod limits;
 mod managed;
 pub use exchange::{Ack, Entry, Page, RemoteSession};
 pub use limits::{GroupLimits, GroupUsage};
-pub use managed::{ManagedGrant, ManagedStore, StageReceipt, StageRequest};
+pub use managed::{Initialization, ManagedGrant, ManagedStore, StageReceipt, StageRequest};
 mod recovery;
 mod view;
 

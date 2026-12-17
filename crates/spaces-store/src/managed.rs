@@ -133,6 +133,81 @@ impl ManagedStore {
     }
 }
 
+/// The owner's initialization of a staged Space: the first receipt.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Initialization {
+    pub receipt: StageReceipt,
+    /// The creator's device public key (65-byte SEC1).
+    pub device: Vec<u8>,
+    /// The client operation ID that initialized the Space.
+    pub op: Id,
+    /// The bootstrap intent hash of the name and display name.
+    pub intent: [u8; 32],
+    /// The permanent `general` channel.
+    pub general: Id,
+    /// Unix ms, node clock, when the first receipt was committed. Recorded
+    /// with the finalization; a retry keeps the original.
+    pub initialized_at: u64,
+}
+
+impl ManagedStore {
+    /// The initialization of `space_id`'s completed stage, once the owner
+    /// has initialized it. The file is reverified first.
+    pub fn initialization(&self, space_id: Id) -> Result<Option<Initialization>> {
+        use rusqlite::OptionalExtension;
+        let Some(receipt) = self.assignment(space_id)? else {
+            return Ok(None);
+        };
+        // Only an initialization whose finalization was recorded counts.
+        let row = self
+            .catalog
+            .query_row(
+                "SELECT s.version,s.max_people,s.max_bytes,s.read_only,i.initialized_at
+                 FROM initialized i
+                 JOIN stages s ON s.space_id=i.space_id AND s.handle=i.handle
+                 WHERE i.space_id=? AND i.handle=? AND s.complete=1",
+                params![space_id, receipt.handle],
+                |r| {
+                    Ok((
+                        GroupLimits {
+                            version: crate::view::read_revision(r, 0)?,
+                            max_people: crate::view::read_revision(r, 1)?,
+                            max_bytes: crate::view::read_revision(r, 2)?,
+                            read_only: r.get(3)?,
+                        },
+                        crate::view::read_revision(r, 4)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((policy, initialized_at)) = row else {
+            return Ok(None);
+        };
+        // The store's checked open: file, sidecars, binding and contents.
+        let dir = files::slot(&self.spaces, space_id, false)?;
+        let db = recovery::connect(&dir.join("space.sqlite"), false, |db| {
+            receipt.verify(db, policy)
+        })?;
+        db.query_row(
+            "SELECT r.actor,r.op,r.intent,r.result FROM receipts r
+             JOIN channels c ON c.id=r.result WHERE r.revision=1 AND c.is_general",
+            [],
+            |r| {
+                Ok(Initialization {
+                    receipt,
+                    device: r.get(0)?,
+                    op: r.get(1)?,
+                    intent: r.get(2)?,
+                    general: r.get(3)?,
+                    initialized_at,
+                })
+            },
+        )
+        .optional()?
+        .map_or(Err(Error::Invalid), |i| Ok(Some(i)))
+    }
+}
+
 impl StageReceipt {
     fn verify(&self, db: &Connection, policy: GroupLimits) -> Result<()> {
         if db.query_row("PRAGMA application_id", [], |r| r.get::<_, i64>(0))? != 0x4d535447
