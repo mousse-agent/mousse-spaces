@@ -2,6 +2,7 @@
 #[cfg(test)]
 mod creator_pairing;
 pub mod locator;
+pub mod pass;
 pub mod wire;
 use mousse_net_core::cbor::{
     encode,

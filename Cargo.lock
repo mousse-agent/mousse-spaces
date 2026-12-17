@@ -1187,8 +1187,10 @@ name = "spaces-core"
 version = "0.1.0"
 dependencies = [
  "data-encoding",
+ "hex",
  "mousse-net-core",
  "rand_core",
+ "serde_json",
  "sha2",
  "thiserror",
  "unicode-normalization",
