@@ -512,6 +512,44 @@ impl Owner {
         Sha256::digest(self.record(op)).into()
     }
 }
+/// The successor's consent to become owner, bound to one transfer operation.
+#[derive(Debug, PartialEq)]
+pub struct Acceptance {
+    pub group: Id,
+    pub op: Id,
+    pub successor: Id,
+    pub revision: u64,
+    pub expires: u64,
+}
+impl Acceptance {
+    fn record(&self) -> Vec<u8> {
+        pack(vec![
+            (1, text("mousse-spaces-accept-owner-v1")),
+            (2, bytes(&self.group)),
+            (3, bytes(&self.op)),
+            (4, bytes(&self.successor)),
+            (5, Uint(self.revision)),
+            (6, Uint(self.expires)),
+        ])
+    }
+    pub fn signed(&self, k: &SoftwareKey) -> Vec<u8> {
+        sign(self.record(), k)
+    }
+    /// Check the signature of one candidate device key and decode the record.
+    pub fn verify(raw: &[u8], k: PublicKey) -> Result<Self> {
+        let mut f = Fields::decode(&checked(raw, k)?)?;
+        ensure(f.text(1)? == "mousse-spaces-accept-owner-v1")?;
+        let a = Self {
+            group: f.fixed(2)?,
+            op: f.fixed(3)?,
+            successor: f.fixed(4)?,
+            revision: count(&mut f, 5)?,
+            expires: count(&mut f, 6)?,
+        };
+        f.finish()?;
+        Ok(a)
+    }
+}
 fn sorted_ids(ids: &[Id]) -> Value {
     if ids.is_sorted() {
         return crate::ids(ids);
@@ -576,6 +614,11 @@ pub enum Action {
     /// The owner's consent to a bot a moderator registered for them.
     ApproveBot(Id),
     RemoveBot(Id),
+    TransferOwner {
+        successor: Id,
+        acceptance: Vec<u8>,
+    },
+    DeleteGroup,
 }
 impl Action {
     fn parts(&self, actor: Id) -> (&'static str, Vec<u8>) {
@@ -670,6 +713,14 @@ impl Action {
             ),
             Self::ApproveBot(bot) => ("bot.approve", pack(vec![(1, bytes(bot))])),
             Self::RemoveBot(bot) => ("bot.remove", pack(vec![(1, bytes(bot))])),
+            Self::TransferOwner {
+                successor,
+                acceptance,
+            } => (
+                "owner.transfer",
+                pack(vec![(1, bytes(successor)), (2, bytes(acceptance))]),
+            ),
+            Self::DeleteGroup => ("group.delete", pack(vec![])),
         }
     }
     fn parse(
@@ -762,6 +813,17 @@ impl Action {
             },
             "bot.approve" => Self::ApproveBot(p.fixed(1)?),
             "bot.remove" => Self::RemoveBot(p.fixed(1)?),
+            // The store checks the successor's device signature at commit.
+            "owner.transfer" => {
+                let successor = p.fixed(1)?;
+                let acceptance = p.bytes(2)?;
+                ensure(successor != member.ok_or(Invalid)? && acceptance.len() <= 1024)?;
+                Self::TransferOwner {
+                    successor,
+                    acceptance,
+                }
+            }
+            "group.delete" => Self::DeleteGroup,
             _ => return Err(Invalid),
         };
         p.finish()?;

@@ -239,6 +239,23 @@ Before Group access is established, storage failures return `access_denied`,
 including during a fresh `open`. An established session can receive `busy`
 or `storage_unavailable` without filesystem paths or database diagnostics.
 
+### Leaving, transferring ownership and deleting a Group
+
+A member leaves with `member.remove` naming their own member ID. Their
+channel grants are removed, their devices revoked and the bots run on them
+disabled. The only owner cannot leave. `owner.transfer` takes the successor
+ID at key 1 and, at key 2, a `SignedEnvelope` from one of the successor's
+active devices over `{1:"mousse-spaces-accept-owner-v1", 2:spaceId, 3:opId,
+4:successorId, 5:expectedRevision, 6:expires}` (at most five minutes ahead).
+`Client::accept_ownership(op)` builds it on the successor. The former owner
+becomes an admin. Only the owner sends `group.delete` (empty payload): it
+removes messages, grants and invitations, revokes every device and closes
+the Group's other sockets at once.
+
+After a leave or delete, the revoked device may `open` for one hour, also
+with a hosted open pass. That session has role `departed`, reports only its
+own receipt revision and allows only `status` for that one operation.
+
 ### Reading channels and the Group roster
 
 On an open member connection, `Client::group_directory()` joins the existing

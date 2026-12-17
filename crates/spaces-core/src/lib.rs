@@ -133,6 +133,14 @@ pub enum Command {
     },
     Create(Selection),
     Update(Id, Selection),
+    /// The owner hands ownership to an active member who signed an acceptance.
+    TransferOwner {
+        successor: Id,
+        acceptance: Vec<u8>,
+        now: u64,
+    },
+    /// The owner closes the Group for everyone.
+    DeleteGroup,
 }
 
 fn bytes(data: &[u8]) -> Value {
@@ -265,6 +273,11 @@ impl Command {
                 Uint(u64::from(*members_can_add_channels)),
                 Uint(u64::from(*members_can_invite)),
             ],
+            // The acceptance carries its own freshness and is not part of the intent.
+            Self::TransferOwner { successor, .. } => {
+                vec![Text("owner.transfer".into()), bytes(successor)]
+            }
+            Self::DeleteGroup => vec![Text("group.delete".into())],
             Self::Create(selection) | Self::Update(_, selection) => {
                 selection.normalize()?;
                 let mut values = vec![
