@@ -17,12 +17,40 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub(crate) const CHANNELS: usize = 8;
 /// Messages per channel in one poll; a full batch polls again.
 const BATCH: u64 = 12;
+/// Encoded event bytes in one poll; the rest follows on the next poll.
+const BATCH_BYTES: usize = 1 << 20;
+
+/// What a sent event moves forward on the subscription.
+pub(crate) enum Mark {
+    Message(usize, u64),
+    Changed(u64),
+}
 
 pub(crate) struct Subscription {
     request: Id,
     group: Id,
     channels: Vec<(Id, u64)>,
     revision: u64,
+}
+
+impl State {
+    /// The Group of an established session.
+    pub fn group(&self) -> Option<Id> {
+        match self {
+            State::Active { proof, .. } => proof.group(),
+            _ => None,
+        }
+    }
+}
+
+impl Subscription {
+    /// Record an event as sent. Unsent events are read again on the next poll.
+    pub fn delivered(&mut self, mark: Mark) {
+        match mark {
+            Mark::Message(i, seq) => self.channels[i].1 = seq,
+            Mark::Changed(revision) => self.revision = revision,
+        }
+    }
 }
 
 impl Engine {
@@ -115,35 +143,54 @@ impl Engine {
 
     /// Collect pending events. `Err` means access ended: close the socket.
     /// The flag asks for another poll because a batch was full.
-    pub fn events(&mut self, state: &State, sub: &mut Subscription) -> Result<(Vec<Frame>, bool)> {
+    pub fn events(
+        &mut self,
+        state: &State,
+        sub: &Subscription,
+    ) -> Result<(Vec<(Vec<u8>, Mark)>, bool)> {
         let now = u64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis())?;
         let session = self.live_session(state, now)?;
         let mut out = Vec::new();
         let mut more = false;
-        let frame = |body| Frame {
-            kind: "event".into(),
-            id: sub.request,
-            group: Some(sub.group),
-            body,
+        // Encoded event frames: the budget counts what goes on the wire.
+        let frame = |body| {
+            Frame {
+                kind: "event".into(),
+                id: sub.request,
+                group: Some(sub.group),
+                body,
+            }
+            .encode()
         };
         let revision = session.revision()?;
         if revision != sub.revision {
-            sub.revision = revision;
-            out.push(frame(pack(vec![(1, text("changed")), (6, Uint(revision))])));
+            out.push((
+                frame(pack(vec![(1, text("changed")), (6, Uint(revision))])),
+                Mark::Changed(revision),
+            ));
         }
-        for (channel, after) in &mut sub.channels {
+        let mut bytes_out: usize = out.iter().map(|(f, _)| f.len()).sum();
+        'channels: for (i, (channel, after)) in sub.channels.iter().enumerate() {
             let page = session.since(*channel, *after, BATCH)?;
             more |= page.rows.len() as u64 == BATCH;
+            let mut last = *after;
             for row in page.rows {
-                ensure(row.seq == *after + 1)?;
-                *after = row.seq;
-                out.push(frame(pack(vec![
+                ensure(row.seq == last + 1)?;
+                let seq = row.seq;
+                let encoded = frame(pack(vec![
                     (1, text("message")),
                     (2, bytes(channel)),
                     (3, Uint(row.seq)),
                     (4, Uint(row.committed)),
                     (5, Bytes(row.signed)),
-                ])));
+                ]));
+                if bytes_out + encoded.len() > BATCH_BYTES && !out.is_empty() {
+                    more = true;
+                    break 'channels;
+                }
+                bytes_out += encoded.len();
+                last = seq;
+                out.push((encoded, Mark::Message(i, seq)));
             }
         }
         Ok((out, more))

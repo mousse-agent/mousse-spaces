@@ -37,12 +37,13 @@ use tokio_tungstenite::{
 
 const DEADLINE: Duration = Duration::from_secs(5);
 const CONNECTIONS: usize = 16;
+/// Subscriptions stay below the connection cap so idle subscribers never
+/// take every slot from request sessions.
+const SUBSCRIPTIONS: usize = CONNECTIONS / 2;
 /// How long one event may wait for a subscriber's socket. A subscriber that
-/// falls further behind is closed with a resumable code.
+/// falls further behind loses its connection and resumes from its cursors.
 const EVENT_SEND: Duration = Duration::from_secs(2);
-/// Close code for an overflowed subscriber: reconnect and resume from the
-/// last sequence received.
-pub const RESUME: u16 = 4000;
+
 pub struct Server {
     listener: TcpListener,
     tls: TlsAcceptor,
@@ -51,6 +52,89 @@ pub struct Server {
     public: Option<String>,
     /// Bumped after every committed write; subscribers then poll.
     changes: Arc<watch::Sender<u64>>,
+    live: LiveLimits,
+    fences: Fences,
+    subscribed: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+/// One held subscription slot, released on drop.
+struct Slot(Arc<std::sync::atomic::AtomicUsize>);
+impl Slot {
+    fn take(count: &Arc<std::sync::atomic::AtomicUsize>) -> Option<Self> {
+        use std::sync::atomic::Ordering::SeqCst;
+        count
+            .fetch_update(SeqCst, SeqCst, |n| (n < SUBSCRIPTIONS).then_some(n + 1))
+            .ok()
+            .map(|_| Self(count.clone()))
+    }
+}
+impl Drop for Slot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// How far a subscriber may fall behind before its connection is dropped.
+#[derive(Clone, Debug)]
+pub struct LiveLimits {
+    /// How long one event may wait for the subscriber's socket.
+    pub send_timeout: Duration,
+    /// Kernel send buffer for each accepted socket; `None` keeps the default.
+    pub send_buffer: Option<usize>,
+    /// Test hook: pause after a batch is authorized, before it is sent.
+    #[doc(hidden)]
+    pub pause: Option<Arc<Pause>>,
+    /// Test hook: pause after the reply to this request kind is built,
+    /// before it is sent.
+    #[doc(hidden)]
+    pub reply_pause: Option<(String, Arc<Pause>)>,
+}
+
+/// Test hook for [`LiveLimits::pause`].
+#[doc(hidden)]
+#[derive(Debug, Default)]
+pub struct Pause {
+    pub reached: tokio::sync::Notify,
+    pub resume: tokio::sync::Notify,
+}
+
+/// The revocation fence for one Group. Every committed command takes the gate
+/// for writing and bumps the generation before releasing it. A subscriber
+/// writes each event under the read gate, and only if the generation still
+/// matches the one its batch was authorized at.
+#[derive(Default)]
+struct Fence {
+    gate: tokio::sync::RwLock<()>,
+    generation: std::sync::atomic::AtomicU64,
+}
+#[derive(Clone, Default)]
+struct Fences(
+    Arc<std::sync::Mutex<std::collections::HashMap<spaces_core::Id, std::sync::Weak<Fence>>>>,
+);
+impl Fences {
+    /// The fence for a Group an established session is authorized for. An
+    /// entry lives only while a session holds it, so the map is bounded by
+    /// open connections.
+    fn get(&self, group: spaces_core::Id) -> Arc<Fence> {
+        let mut map = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(live) = map.get(&group).and_then(std::sync::Weak::upgrade) {
+            return live;
+        }
+        map.retain(|_, w| w.strong_count() > 0);
+        let fence = Arc::new(Fence::default());
+        map.insert(group, Arc::downgrade(&fence));
+        fence
+    }
+}
+impl Default for LiveLimits {
+    fn default() -> Self {
+        Self {
+            send_timeout: EVENT_SEND,
+            send_buffer: None,
+            pause: None,
+            reply_pause: None,
+        }
+    }
 }
 
 struct Upgrade(String);
@@ -246,6 +330,9 @@ impl Server {
             engine: Arc::new(Mutex::new(Engine { backend, signing })),
             public,
             changes: Arc::new(watch::channel(0).0),
+            live: LiveLimits::default(),
+            fences: Fences::default(),
+            subscribed: Default::default(),
         })
     }
     /// The owner-only local admin interface of a managed server.
@@ -253,6 +340,11 @@ impl Server {
         matches!(self.engine.lock().await.backend, Backend::Managed(_)).then(|| Admin {
             engine: self.engine.clone(),
         })
+    }
+    /// Tighten or relax the slow-subscriber bounds.
+    pub fn with_live_limits(mut self, live: LiveLimits) -> Self {
+        self.live = live;
+        self
     }
     pub fn address(&self) -> io::Result<SocketAddr> {
         self.listener.local_addr()
@@ -273,12 +365,18 @@ impl Server {
                 accepted = self.listener.accept(), if tasks.len() < CONNECTIONS => {
                     let (stream, peer) = accepted?;
                     if self.public.is_some() || peer.ip().is_loopback() {
+                        if let Some(size) = self.live.send_buffer {
+                            socket2::SockRef::from(&stream).set_send_buffer_size(size)?;
+                        }
                         tasks.spawn(connection(
                             stream,
                             host.clone(),
                             self.tls.clone(),
                             self.engine.clone(),
                             self.changes.clone(),
+                            self.live.clone(),
+                            self.fences.clone(),
+                            self.subscribed.clone(),
                         ));
                     }
                 }
@@ -297,6 +395,9 @@ async fn connection(
     tls: TlsAcceptor,
     engine: Arc<Mutex<Engine>>,
     changes: Arc<watch::Sender<u64>>,
+    limits: LiveLimits,
+    fences: Fences,
+    subscribed: Arc<std::sync::atomic::AtomicUsize>,
 ) {
     let config = WebSocketConfig::default()
         .read_buffer_size(8192)
@@ -376,8 +477,27 @@ async fn connection(
             return;
         };
         if frame.kind == "subscribe" {
+            let Some(slot) = Slot::take(&subscribed) else {
+                use spaces_core::wire::{pack, text, Value::Uint};
+                let busy = Frame {
+                    id: frame.id,
+                    group: frame.group,
+                    kind: "error".into(),
+                    body: pack(vec![(1, text("busy")), (2, Uint(1))]),
+                };
+                let raw = Message::Binary(busy.encode().into());
+                let _ = timeout(DEADLINE, socket.send(raw)).await;
+                return;
+            };
             // Register before the first poll so no commit is missed.
             let wake = changes.subscribe();
+            // Hold the gate until the ack is written: no revocation commits
+            // between authorizing the subscription and acknowledging it.
+            let fence = established(&state, &frame).map(|g| fences.get(g));
+            let open = match &fence {
+                Some(f) => Some(f.gate.read().await),
+                None => None,
+            };
             let guard = engine.clone().lock_owned().await;
             let Ok((next, reply, sub)) = tokio::task::spawn_blocking(move || {
                 let mut guard = guard;
@@ -393,21 +513,49 @@ async fn connection(
                 expired(&mut socket).await;
                 return;
             };
+            pause_reply(&limits, "subscribe").await;
+            // On any failure, including the deadline, drop the socket
+            // without flushing.
             if !matches!(
                 timeout_at(send_by, socket.send(Message::Binary(reply.into()))).await,
                 Ok(Ok(()))
             ) {
                 return;
             }
-            if let Some(sub) = sub {
-                live(socket, next, sub, engine, wake).await;
+            drop(open);
+            if let (Some(sub), Some(fence)) = (sub, fence) {
+                live(socket, next, sub, engine, wake, limits, fence).await;
+                drop(slot);
             }
             return;
         }
         let write = matches!(frame.kind.as_str(), "send" | "command");
+        let kind = frame.kind.clone();
         let reply_limit = Frame::reply_limit(&frame.kind);
         // Serialize response release with mutations. No successful revocation
         // can overtake an older authorized response queued for this socket.
+        // A command may narrow access: hold the Group's fence for writing
+        // until the commit and the generation bump are both done.
+        // Only an established session's own Group gets a fence entry.
+        let group = established(&state, &frame);
+        let fence = match (frame.kind.as_str(), group) {
+            ("command", Some(group)) => Some(fences.get(group)),
+            _ => None,
+        };
+        let barrier = match &fence {
+            Some(f) => Some(f.gate.write().await),
+            None => None,
+        };
+        // Any other Group request holds the gate for reading until its reply
+        // is sent, so no revocation commits while an older reply is in flight.
+        let reader = match (fence.is_none(), group) {
+            (true, Some(group)) => Some(fences.get(group)),
+            _ => None,
+        };
+        let mut open = match &reader {
+            Some(f) => Some(f.gate.read().await),
+            None => None,
+        };
         let mut guard = engine.clone().lock_owned().await;
         let Ok((guard, next, reply)) = tokio::task::spawn_blocking(move || {
             let reply = guard.respond(&mut state, frame);
@@ -420,6 +568,18 @@ async fn connection(
         };
         state = next;
         let (reply, committed) = reply;
+        if let (Some(f), true) = (&fence, committed) {
+            f.generation
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        // The command keeps its gate, downgraded to shared, until its ack
+        // is written.
+        if let Some(b) = barrier {
+            open = Some(b.downgrade());
+        }
+        // Build under the lock, send after it: a slow reader never holds up
+        // other sessions.
+        drop(guard);
         if write && committed {
             changes.send_modify(|n| *n = n.wrapping_add(1));
         }
@@ -432,15 +592,16 @@ async fn connection(
             expired(&mut socket).await;
             return;
         };
+        if open.is_some() {
+            pause_reply(&limits, &kind).await;
+        }
         match timeout_at(send_by, socket.send(Message::Binary(reply.into()))).await {
             Ok(Ok(())) => {}
-            Err(_) if expiry.is_some_and(|e| e <= tokio::time::Instant::now()) => {
-                expired(&mut socket).await;
-                return;
-            }
+            // A reply queued at the deadline is dropped with the socket,
+            // never flushed behind a close frame.
             _ => return,
         }
-        drop(guard);
+        drop(open);
         if matches!(state, State::Closed) {
             return;
         }
@@ -455,6 +616,8 @@ async fn live<S>(
     mut sub: Subscription,
     engine: Arc<Mutex<Engine>>,
     mut wake: watch::Receiver<u64>,
+    limits: LiveLimits,
+    fence: Arc<Fence>,
 ) where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
@@ -468,14 +631,31 @@ async fn live<S>(
         if poll {
             // Authorize and read under the engine lock, then release it: a
             // slow socket never holds up other sessions.
-            let guard = engine.clone().lock_owned().await;
-            let Ok((next, s, result)) = tokio::task::spawn_blocking(move || {
-                let mut guard = guard;
-                let result = guard.events(&state, &mut sub);
-                (state, sub, result)
-            })
-            .await
-            else {
+            let read = async {
+                let guard = engine.clone().lock_owned().await;
+                // Commands bump the generation while holding the engine lock,
+                // so this matches the state the batch is read from.
+                let authorized = fence.generation.load(std::sync::atomic::Ordering::SeqCst);
+                tokio::task::spawn_blocking(move || {
+                    let mut guard = guard;
+                    let result = guard.events(&state, &sub);
+                    (state, sub, result)
+                })
+                .await
+                .map(|r| (authorized, r))
+            };
+            // The deadline interrupts a poll waiting for the engine lock.
+            let polled = match expiry {
+                Some(e) => match timeout_at(e, read).await {
+                    Ok(r) => r,
+                    Err(_) => {
+                        expired(&mut socket).await;
+                        return;
+                    }
+                },
+                None => read.await,
+            };
+            let Ok((authorized, (next, s, result))) = polled else {
                 return;
             };
             (state, sub) = (next, s);
@@ -484,29 +664,45 @@ async fn live<S>(
                 let _ = timeout(DEADLINE, socket.close(Some(reason))).await;
                 return;
             };
-            for frame in frames {
+            if let (Some(p), false) = (&limits.pause, frames.is_empty()) {
+                p.reached.notify_one();
+                p.resume.notified().await;
+            }
+            let mut fenced = false;
+            for (frame, mark) in frames {
+                // No event authorized before a barrier leaves after it commits.
+                // The wait for the gate ends at the session deadline too.
+                let _open = match expiry {
+                    Some(e) => match timeout_at(e, fence.gate.read()).await {
+                        Ok(open) => open,
+                        Err(_) => {
+                            expired(&mut socket).await;
+                            return;
+                        }
+                    },
+                    None => fence.gate.read().await,
+                };
+                if fence.generation.load(std::sync::atomic::Ordering::SeqCst) != authorized {
+                    fenced = true;
+                    break;
+                }
                 let now = tokio::time::Instant::now();
                 let Some(send_by) = release_by(expiry, now) else {
                     expired(&mut socket).await;
                     return;
                 };
-                let send_by = send_by.min(now + EVENT_SEND);
-                let raw = Message::Binary(frame.encode().into());
+                let send_by = send_by.min(now + limits.send_timeout);
+                let raw = Message::Binary(frame.into());
                 match timeout_at(send_by, socket.send(raw)).await {
                     Ok(Ok(())) => {}
-                    Err(_) if expiry.is_some_and(|e| e <= tokio::time::Instant::now()) => {
-                        expired(&mut socket).await;
-                        return;
-                    }
-                    Err(_) => {
-                        let reason = close(CloseCode::Library(RESUME), "resume");
-                        let _ = timeout(EVENT_SEND, socket.close(Some(reason))).await;
-                        return;
-                    }
-                    Ok(Err(_)) => return,
+                    // Deadline or slow reader: drop the socket with the
+                    // queued event. A close frame would flush it first.
+                    Err(_) | Ok(Err(_)) => return,
                 }
+                sub.delivered(mark);
             }
-            poll = more;
+            // Re-authorize; unsent events are read again if access remains.
+            poll = more || fenced;
             if poll {
                 continue;
             }
@@ -535,6 +731,20 @@ async fn live<S>(
                     return;
                 }
             },
+        }
+    }
+}
+
+/// The Group of an established session, when `frame` is for it.
+fn established(state: &State, frame: &Frame) -> Option<spaces_core::Id> {
+    state.group().filter(|g| frame.group == Some(*g))
+}
+
+async fn pause_reply(limits: &LiveLimits, kind: &str) {
+    if let Some((k, p)) = &limits.reply_pause {
+        if k == kind {
+            p.reached.notify_one();
+            p.resume.notified().await;
         }
     }
 }
@@ -602,6 +812,22 @@ fn release_by(
 mod tests {
     use super::*;
     use tokio::time::Instant;
+
+    #[test]
+    fn fences_live_only_while_a_session_holds_them() {
+        let fences = Fences::default();
+        let held = fences.get([1; 16]);
+        assert!(Arc::ptr_eq(&held, &fences.get([1; 16])));
+        for n in 2..100 {
+            drop(fences.get([n; 16]));
+        }
+        let size = fences.0.lock().unwrap().len();
+        // Only the held fence and the last unheld entry remain.
+        assert!(size <= 2, "{size} entries");
+        drop(held);
+        drop(fences.get([200; 16]));
+        assert_eq!(fences.0.lock().unwrap().len(), 1);
+    }
 
     #[test]
     fn replies_never_leave_after_the_session_deadline() {

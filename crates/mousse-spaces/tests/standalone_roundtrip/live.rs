@@ -5,6 +5,15 @@ const WAIT: Duration = Duration::from_secs(20);
 
 /// A Group with owner Mina and member Jo, served by a fresh listener.
 async fn group(root: &Path, mina: &SoftwareKey, jo: &SoftwareKey) -> (Running, Id, Id, Id) {
+    group_with(root, mina, jo, Default::default()).await
+}
+
+async fn group_with(
+    root: &Path,
+    mina: &SoftwareKey,
+    jo: &SoftwareKey,
+    live: mousse_spaces::LiveLimits,
+) -> (Running, Id, Id, Id) {
     let mut store = Service::open(root).unwrap();
     let g = store.create(mina, [1; 16], "Atlas", "Mina").unwrap();
     let jo_id = store
@@ -22,7 +31,7 @@ async fn group(root: &Path, mina: &SoftwareKey, jo: &SoftwareKey) -> (Running, I
         .unwrap()
         .id;
     drop(store);
-    let server = Keys::generate().start(root).await;
+    let server = Keys::generate().start_with(root, live).await;
     (server, g.group, g.general, jo_id)
 }
 
@@ -163,7 +172,13 @@ async fn a_reconnect_resumes_without_gaps_or_duplicates() {
 async fn a_slow_subscriber_is_closed_without_holding_up_others() {
     let root = tempfile::tempdir().unwrap();
     let (mina, jo) = (key(3), key(4));
-    let (server, group, general, _) = group(root.path(), &mina, &jo).await;
+    // Small bounds so a stalled reader overflows after a few messages.
+    let live = mousse_spaces::LiveLimits {
+        send_timeout: Duration::from_millis(200),
+        send_buffer: Some(8 * 1024),
+        ..Default::default()
+    };
+    let (server, group, general, _) = group_with(root.path(), &mina, &jo, live).await;
     let e = &server.endpoint;
     let (mut slow, _) = e
         .open(&jo, group)
@@ -179,21 +194,21 @@ async fn a_slow_subscriber_is_closed_without_holding_up_others() {
         .subscribe(&[(general, 0)])
         .await
         .unwrap();
-    const N: u64 = 600;
+    const N: u64 = 40;
     let reader = tokio::spawn(async move {
         for n in 1..=N {
             assert_eq!(message(&mut fast).await.0, n);
         }
     });
     let text = "x".repeat(15_000);
-    for batch in 0..N / 100 {
+    for batch in 0..N / 40 {
         // A socket carries a bounded number of requests.
         let mut owner = e.open(&mina, group).await.unwrap();
-        for n in 1..=100 {
+        for n in 1..=40 {
             let seq = timeout(WAIT, post(&mut owner, general, &text))
                 .await
                 .unwrap();
-            assert_eq!(seq, batch * 100 + n);
+            assert_eq!(seq, batch * 40 + n);
         }
     }
     // The fast subscriber got everything while the slow one never read.
@@ -211,7 +226,128 @@ async fn a_slow_subscriber_is_closed_without_holding_up_others() {
     })
     .await
     .unwrap();
-    assert!(matches!(end, Error::Resume | Error::Transport), "{end:?}");
+    assert_eq!(end, Error::Transport);
     assert!(received < N, "the slow subscriber was never dropped");
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_event_authorized_before_a_removal_is_not_sent_after_it() {
+    let root = tempfile::tempdir().unwrap();
+    let (mina, jo) = (key(3), key(4));
+    let pause = std::sync::Arc::new(mousse_spaces::Pause::default());
+    let live = mousse_spaces::LiveLimits {
+        pause: Some(pause.clone()),
+        ..Default::default()
+    };
+    let (server, group, general, jo_id) = group_with(root.path(), &mina, &jo, live).await;
+    let e = &server.endpoint;
+    let (mut sub, _) = e
+        .open(&jo, group)
+        .await
+        .unwrap()
+        .subscribe(&[(general, 0)])
+        .await
+        .unwrap();
+    let mut owner = e.open(&mina, group).await.unwrap();
+    post(&mut owner, general, "before").await;
+    // Jo's batch with "before" is authorized and waits to be sent.
+    timeout(WAIT, pause.reached.notified()).await.unwrap();
+    owner
+        .command([9; 16], Action::RemoveMember(jo_id))
+        .await
+        .unwrap();
+    pause.resume.notify_one();
+    // The removal committed first, so the authorized event is dropped.
+    assert_eq!(
+        timeout(WAIT, sub.next()).await.unwrap().err(),
+        Some(Error::Denied)
+    );
+    server.shutdown().await;
+}
+
+fn leak(k: SoftwareKey) -> &'static SoftwareKey {
+    Box::leak(Box::new(k))
+}
+
+fn reply_pause(
+    kind: &str,
+) -> (
+    std::sync::Arc<mousse_spaces::Pause>,
+    mousse_spaces::LiveLimits,
+) {
+    let pause = std::sync::Arc::new(mousse_spaces::Pause::default());
+    let live = mousse_spaces::LiveLimits {
+        reply_pause: Some((kind.into(), pause.clone())),
+        ..Default::default()
+    };
+    (pause, live)
+}
+
+/// While an authorized ack is unsent, a removal cannot commit.
+async fn removal_waits(
+    e: &Endpoint,
+    mina: &'static SoftwareKey,
+    group: Id,
+    jo_id: Id,
+) -> JoinHandle<()> {
+    let mut owner = e.open(mina, group).await.unwrap();
+    let removal = tokio::spawn(async move {
+        owner
+            .command([9; 16], Action::RemoveMember(jo_id))
+            .await
+            .unwrap();
+    });
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(
+        !removal.is_finished(),
+        "a removal committed before an authorized ack was sent"
+    );
+    removal
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_subscribe_ack_is_sent_before_a_removal_commits() {
+    let root = tempfile::tempdir().unwrap();
+    let (mina, jo) = (leak(key(3)), leak(key(4)));
+    let (pause, live) = reply_pause("subscribe");
+    let (server, group, general, jo_id) = group_with(root.path(), mina, jo, live).await;
+    let e = server.endpoint.clone();
+    let subscribing = tokio::spawn(async move {
+        e.open(jo, group)
+            .await
+            .unwrap()
+            .subscribe(&[(general, 0)])
+            .await
+    });
+    timeout(WAIT, pause.reached.notified()).await.unwrap();
+    let removal = removal_waits(&server.endpoint, mina, group, jo_id).await;
+    pause.resume.notify_one();
+    let (mut sub, _) = timeout(WAIT, subscribing).await.unwrap().unwrap().unwrap();
+    timeout(WAIT, removal).await.unwrap().unwrap();
+    assert_eq!(
+        timeout(WAIT, sub.next()).await.unwrap().err(),
+        Some(Error::Denied)
+    );
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_command_ack_is_sent_before_a_later_removal_commits() {
+    let root = tempfile::tempdir().unwrap();
+    let (mina, jo) = (leak(key(3)), leak(key(4)));
+    let (pause, live) = reply_pause("command");
+    let (server, group, _, jo_id) = group_with(root.path(), mina, jo, live).await;
+    let mut first = server.endpoint.open(mina, group).await.unwrap();
+    let renaming =
+        tokio::spawn(async move { first.command([8; 16], Action::Rename("Orbit".into())).await });
+    timeout(WAIT, pause.reached.notified()).await.unwrap();
+    let removal = removal_waits(&server.endpoint, mina, group, jo_id).await;
+    pause.resume.notify_one();
+    assert_eq!(timeout(WAIT, renaming).await.unwrap().unwrap(), Ok(None));
+    // The removal's own ack pauses too.
+    timeout(WAIT, pause.reached.notified()).await.unwrap();
+    pause.resume.notify_one();
+    timeout(WAIT, removal).await.unwrap().unwrap();
     server.shutdown().await;
 }

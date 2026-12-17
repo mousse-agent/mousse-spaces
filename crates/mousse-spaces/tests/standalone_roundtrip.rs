@@ -59,6 +59,10 @@ impl Keys {
     }
 
     async fn start(&self, root: &Path) -> Running {
+        self.start_with(root, Default::default()).await
+    }
+
+    async fn start_with(&self, root: &Path, live: mousse_spaces::LiveLimits) -> Running {
         let signing = key(1);
         let server = Server::bind(
             "127.0.0.1:0".parse().unwrap(),
@@ -69,7 +73,8 @@ impl Keys {
             key(2).public_key(),
         )
         .await
-        .unwrap();
+        .unwrap()
+        .with_live_limits(live);
         let endpoint = Endpoint::pinned(
             server.address().unwrap(),
             self.ca.clone(),
