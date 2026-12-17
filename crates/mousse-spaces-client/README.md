@@ -174,6 +174,12 @@ Terminate the process to cancel an in-flight call and treat writes as uncertain.
 | `groups.bots.list` | `groupId` | Version 2 only, private server only. Read locally: `{groupId, bots: [{botId, name}]}`, the bots this profile runs in that Group. |
 | `groups.bots.pending` | `groupId` | Version 2 only, private server only. Moderators: `{groupId, bots: [{botId, name, ownerMemberId}]}`, bots registered for members who have not approved them yet. |
 
+Only a member registers a bot, and only its own: there is no path for a
+moderator to register a bot for someone else, and no `bot.approve` flow. A
+bot's owner device must hold its key, which a registration made elsewhere
+would not give it. `groups.bots.pending` still lists bots registered that way
+by other clients, so a moderator can remove them.
+
 After `groups.watch`, the child writes unsolicited frames with the same
 framing, `{"ev":"groups.changed", ...}` with no `re`, only to a parent that
 said hello version 2:
