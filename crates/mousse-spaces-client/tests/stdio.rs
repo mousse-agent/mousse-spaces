@@ -2400,3 +2400,146 @@ async fn management_is_version_2_only_and_a_floor_reaches_only_version_2() {
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_confirmed_delete_retires_the_group_locally_and_keeps_its_receipt() {
+    let profile = tempfile::tempdir().unwrap();
+    let dir = profile.path();
+    #[cfg(unix)]
+    protect(dir, 0o700);
+    let (e, stop, task, _group, _ids) = one_group(dir, 1).await;
+    let mut p = Pipe::start(dir);
+    p.hello();
+    let handle = p.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
+    let info = p.call("groups.info", &json!({"groupId":handle}))["result"].clone();
+    let register = json!({"groupId":handle,"opId":"bot-1","expectedRevision":info["revision"],
+        "name":"Notes"});
+    let bot = p.call("groups.bots.register", &register)["result"].clone();
+    let revision = bot["revision"].clone();
+    assert_eq!(
+        p.call("groups.bots.list", &json!({"groupId":handle}))["result"]["bots"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    let delete = json!({"groupId":handle,"opId":"delete-1","expectedRevision":revision});
+    let deleted = p.call("groups.delete", &delete)["result"].clone();
+    assert!(deleted["revision"].is_string());
+    // Retired locally: no binding, no bot keys, nothing listed.
+    assert_eq!(
+        p.call("groups.list", &json!({}))["result"]["groups"],
+        json!([])
+    );
+    assert_eq!(
+        p.call("groups.bots.list", &json!({"groupId":handle}))["error"],
+        "access_denied"
+    );
+    let status = json!({"groupId":handle,"opId":"delete-1"});
+    let read = json!({"opId":"delete-1","state":"committed","result":deleted});
+    assert_eq!(p.call("groups.delete", &delete)["result"], deleted);
+    assert_eq!(p.call("groups.commands.status", &status)["result"], read);
+    p.finish();
+    let db = rusqlite::Connection::open(dir.join("client.sqlite")).unwrap();
+    let keys: i64 = db
+        .query_row("SELECT count(*) FROM bot_keys", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(keys, 0);
+    drop(db);
+    // Still retired, and still answering, after a restart.
+    let mut p = Pipe::start(dir);
+    p.hello();
+    assert_eq!(
+        p.call("groups.list", &json!({}))["result"]["groups"],
+        json!([])
+    );
+    assert_eq!(p.call("groups.delete", &delete)["result"], deleted);
+    assert_eq!(p.call("groups.commands.status", &status)["result"], read);
+    p.finish();
+    drop(e);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_departure_whose_receipt_window_has_ended_is_uncertain() {
+    let root = Box::leak(Box::new(tempfile::tempdir().unwrap()));
+    let mut store = Service::open(root.path()).unwrap();
+    let owner = key(3);
+    let g = store.create(&owner, [1; 16], "Atlas", "Mina").unwrap();
+    store
+        .session(g.group, &owner)
+        .unwrap()
+        .apply(
+            [3; 16],
+            1,
+            Command::Admit {
+                display: "Ada".into(),
+                key: key(4).public_key(),
+                admin: false,
+            },
+        )
+        .unwrap();
+    let (e, stop, task) = serve(store).await;
+    let profile = tempfile::tempdir().unwrap();
+    let dir = profile.path();
+    #[cfg(unix)]
+    protect(dir, 0o700);
+    provision(dir, &e, 9, &[(g.group, 4)]);
+    let mut p = Pipe::start(dir);
+    p.hello();
+    let handle = p.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
+    p.finish();
+
+    // The leave commits, but its reply is lost: only the journal entry remains here.
+    let device = key(4);
+    let mut ada = e.open(&device, g.group).await.unwrap();
+    let expected = ada.revision();
+    let me = ada.member();
+    let prepared = ada
+        .prepare_command_at([8; 16], expected, Action::RemoveMember(me))
+        .unwrap();
+    ada.transmit_command(&prepared)
+        .await
+        .unwrap()
+        .acknowledge()
+        .await
+        .unwrap();
+    drop(ada);
+    let request = json!({"kind":"member.leave","expectedRevision":expected.to_string()});
+    let db = rusqlite::Connection::open(dir.join("client.sqlite")).unwrap();
+    db.execute(
+        "INSERT INTO commands VALUES(?,?,?,?,?,0)",
+        rusqlite::params![
+            handle.as_str().unwrap(),
+            "leave-1",
+            request.to_string(),
+            prepared.record(),
+            expected as i64
+        ],
+    )
+    .unwrap();
+    drop(db);
+    // The server's hour for the departed device has passed.
+    let space = root
+        .path()
+        .join("spaces")
+        .join(hex::encode(g.group))
+        .join("space.sqlite");
+    rusqlite::Connection::open(space)
+        .unwrap()
+        .execute("UPDATE departures SET until=0", [])
+        .unwrap();
+    let mut p = Pipe::start(dir);
+    p.hello();
+    let leave = json!({"groupId":handle,"opId":"leave-1","expectedRevision":expected.to_string()});
+    assert_eq!(p.call("groups.leave", &leave)["error"], "uncertain");
+    let status = json!({"groupId":handle,"opId":"leave-1"});
+    assert_eq!(
+        p.call("groups.commands.status", &status)["error"],
+        "uncertain"
+    );
+    p.finish();
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
