@@ -466,8 +466,11 @@ impl Action {
             ),
             Self::RemoveMember(member) => ("member.remove", pack(vec![(1, bytes(member))])),
             Self::SetAdmin { member, admin } => (
-                "member.admin",
-                pack(vec![(1, bytes(member)), (2, Uint(u64::from(*admin)))]),
+                "member.role",
+                pack(vec![
+                    (1, bytes(member)),
+                    (2, text(if *admin { "admin" } else { "member" })),
+                ]),
             ),
             Self::Rename(n) => ("group.rename", pack(vec![(1, text(n))])),
             Self::AllowChannelCreation(v) => (
@@ -542,9 +545,14 @@ impl Action {
                 device: p.fixed(2)?,
             },
             "member.remove" => Self::RemoveMember(p.fixed(1)?),
-            "member.admin" => Self::SetAdmin {
+            // Owner transfer is not a role change; only these two roles are accepted.
+            "member.role" => Self::SetAdmin {
                 member: p.fixed(1)?,
-                admin: flag(&mut p, 2)?,
+                admin: match p.text(2)?.as_str() {
+                    "admin" => true,
+                    "member" => false,
+                    _ => return Err(Invalid),
+                },
             },
             // The store validates the name after authorizing the mutation.
             "group.rename" => Self::Rename(p.text(1)?),

@@ -25,14 +25,29 @@ fn management_actions_have_canonical_payloads() {
             member: TARGET,
             admin: true,
         },
-        "member.admin",
-        vec![(1, Bytes(TARGET.to_vec())), (2, Uint(1))],
+        "member.role",
+        vec![(1, Bytes(TARGET.to_vec())), (2, Text("admin".into()))],
     );
     assert!(matches!(
         a,
         Action::SetAdmin {
             member: TARGET,
             admin: true
+        }
+    ));
+    let a = roundtrip(
+        Action::SetAdmin {
+            member: TARGET,
+            admin: false,
+        },
+        "member.role",
+        vec![(1, Bytes(TARGET.to_vec())), (2, Text("member".into()))],
+    );
+    assert!(matches!(
+        a,
+        Action::SetAdmin {
+            member: TARGET,
+            admin: false
         }
     ));
     let a = roundtrip(
@@ -59,8 +74,13 @@ fn management_actions_reject_malformed_or_unscoped_payloads() {
     assert!(parse("member.remove", vec![(1, id())], None).is_err());
     assert!(parse("member.remove", vec![(1, Bytes(vec![1; 15]))], Some(ME)).is_err());
     assert!(parse("member.remove", vec![(1, id()), (2, Uint(0))], Some(ME)).is_err());
-    assert!(parse("member.admin", vec![(1, id()), (2, Uint(2))], Some(ME)).is_err());
-    assert!(parse("member.admin", vec![(1, id())], Some(ME)).is_err());
+    for role in ["owner", "Admin", "", "bot"] {
+        let body = vec![(1, id()), (2, Text(role.into()))];
+        assert!(parse("member.role", body, Some(ME)).is_err(), "{role}");
+    }
+    assert!(parse("member.role", vec![(1, id()), (2, Uint(1))], Some(ME)).is_err());
+    assert!(parse("member.role", vec![(1, id())], Some(ME)).is_err());
+    assert!(parse("member.admin", vec![(1, id()), (2, Uint(1))], Some(ME)).is_err());
     assert!(parse("group.rename", vec![(1, Uint(1))], Some(ME)).is_err());
     assert!(parse("group.channel_creation", vec![(1, Uint(2))], Some(ME)).is_err());
 }
