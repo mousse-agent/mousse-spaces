@@ -634,6 +634,15 @@ pub enum Action {
     DeleteGroup,
     /// `policy.set`: message retention in days, zero for none.
     SetRetention(u64),
+    SetPosting {
+        channel: Id,
+        admins_only: bool,
+    },
+    /// Personal; the reply carries `(muted)` instead of a revision.
+    Mute {
+        channel: Id,
+        muted: bool,
+    },
 }
 impl Action {
     fn parts(&self, actor: Id) -> (&'static str, Vec<u8>) {
@@ -737,6 +746,20 @@ impl Action {
             ),
             Self::DeleteGroup => ("group.delete", pack(vec![])),
             Self::SetRetention(days) => ("policy.set", pack(vec![(1, Uint(*days))])),
+            Self::SetPosting {
+                channel,
+                admins_only,
+            } => (
+                "channel.posting",
+                pack(vec![
+                    (1, bytes(channel)),
+                    (2, Uint(u64::from(*admins_only))),
+                ]),
+            ),
+            Self::Mute { channel, muted } => (
+                "channel.mute",
+                pack(vec![(1, bytes(channel)), (2, Uint(u64::from(*muted)))]),
+            ),
         }
     }
     fn parse(
@@ -841,6 +864,14 @@ impl Action {
             }
             "group.delete" => Self::DeleteGroup,
             "policy.set" => Self::SetRetention(count(&mut p, 1)?),
+            "channel.posting" => Self::SetPosting {
+                channel: p.fixed(1)?,
+                admins_only: flag(&mut p, 2)?,
+            },
+            "channel.mute" => Self::Mute {
+                channel: p.fixed(1)?,
+                muted: flag(&mut p, 2)?,
+            },
             _ => return Err(Invalid),
         };
         p.finish()?;

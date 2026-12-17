@@ -146,6 +146,16 @@ pub enum Command {
         days: u64,
         now: u64,
     },
+    /// Only owners and admins may post in the channel.
+    SetPosting {
+        channel: Id,
+        admins_only: bool,
+    },
+    /// A member's personal alert preference for one channel.
+    Mute {
+        channel: Id,
+        muted: bool,
+    },
 }
 
 fn bytes(data: &[u8]) -> Value {
@@ -284,6 +294,19 @@ impl Command {
             }
             Self::DeleteGroup => vec![Text("group.delete".into())],
             Self::SetRetention { days, .. } => vec![Text("policy.set".into()), Uint(*days)],
+            Self::SetPosting {
+                channel,
+                admins_only,
+            } => vec![
+                Text("channel.posting".into()),
+                bytes(channel),
+                Uint(u64::from(*admins_only)),
+            ],
+            Self::Mute { channel, muted } => vec![
+                Text("channel.mute".into()),
+                bytes(channel),
+                Uint(u64::from(*muted)),
+            ],
             Self::Create(selection) | Self::Update(_, selection) => {
                 selection.normalize()?;
                 let mut values = vec![

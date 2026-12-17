@@ -334,6 +334,18 @@ with visible or hidden channels all return
 `name_unavailable` without identifying the channel. Inaccessible resources
 return `access_denied`.
 
+### Posting policy and mutes
+
+`channel.posting` (channel ID at key 1, adminsOnly at key 2) is set by an
+owner or admin who has access to the channel; it bumps the Group revision.
+In such a channel only owners and admins can send, checked again at commit,
+and a retry of a message that already committed still gets its receipt.
+`channel.mute` (channel ID at key 1, muted at key 2) changes only the
+caller's preference, never the Group revision, and replies `{1:muted}`.
+`channel.info` keys 6 and 7 report both. Mutes and other commands share one
+operation ID space per device; pruned mute receipts leave a permanent
+tombstone, and a device may make at most 16,384 mutes.
+
 ### Sending messages
 
 Save each `Draft` to a new file in a private profile outbox before calling
