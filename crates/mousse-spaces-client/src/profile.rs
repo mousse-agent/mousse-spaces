@@ -2,8 +2,10 @@ use crate::{
     paths::check, Endpoint, Id, PublicKey, RawSignature, Result, SignerError, SpaceRecord,
     SpaceSigner, Trust, STORAGE,
 };
+use mousse_net_core::identity::SoftwareKey;
 use rusqlite::Connection;
 use sha2::{Digest, Sha256};
+use spaces_client::Address;
 use std::{path::Path, time::Duration};
 
 /// Trusted local provisioning. The device must already belong to this Group.
@@ -37,6 +39,63 @@ pub struct Profile {
     pub(crate) endpoint: Endpoint,
     pub(crate) groups: Vec<Binding>,
     pub(crate) db: Connection,
+    pub(crate) profile_id: Id,
+}
+
+/// The reviewed destination of a join: origin, server signing key
+/// fingerprint and TLS pin. Saved with the operation and checked on
+/// recovery and at every start.
+pub(crate) fn destination(endpoint: &spaces_client::Endpoint) -> Result<String> {
+    use sha2::{Digest, Sha256};
+    let origin: spaces_client::locator::Origin = format!("https://{}", endpoint.address)
+        .parse()
+        .map_err(|_| crate::Failure("unsupported"))?;
+    let pin = match &endpoint.trust {
+        Trust::Pinned { spki, .. }
+        | Trust::WebPki {
+            spki: Some(spki), ..
+        } => hex::encode(spki),
+        Trust::WebPki { spki: None, .. } => "ca".into(),
+    };
+    let fingerprint: [u8; 32] = Sha256::digest(endpoint.server.as_bytes()).into();
+    Ok(format!(
+        "{} {} {pin}",
+        origin.https(),
+        hex::encode(fingerprint)
+    ))
+}
+
+/// Bind one enrolled Group under its stable, profile-scoped handle.
+pub(crate) fn enroll(
+    groups: &mut Vec<Binding>,
+    profile_id: Id,
+    endpoint: &Endpoint,
+    group: Id,
+    signer: Box<dyn SpaceSigner>,
+) -> Result<()> {
+    let public = signer.public_key();
+    let digest = Sha256::new()
+        .chain_update(b"spaces-profile-group-v1")
+        .chain_update(profile_id)
+        .chain_update(endpoint.server.as_bytes())
+        .chain_update(group)
+        .chain_update(public.as_bytes())
+        .finalize();
+    let handle = hex::encode(&digest[..16]);
+    if groups.len() >= 16
+        || groups
+            .iter()
+            .any(|b| b.group == group || b.handle == handle)
+    {
+        return Err(STORAGE);
+    }
+    groups.push(Binding {
+        handle,
+        group,
+        public,
+        signer,
+    });
+    Ok(())
 }
 
 pub(crate) fn fixed<const N: usize>(s: &str) -> Result<[u8; N]> {
@@ -48,6 +107,18 @@ pub(crate) fn fixed<const N: usize>(s: &str) -> Result<[u8; N]> {
     Ok(bytes)
 }
 
+/// A fixed port. An IP address always needs a provisioned CA and SPKI pin.
+fn trusted(endpoint: &Endpoint) -> bool {
+    let pinned = matches!(&endpoint.trust,
+        Trust::Pinned { ca, .. } if (1..=65_536).contains(&ca.len()));
+    match &endpoint.address {
+        Address::Socket(a) => a.port() != 0 && !a.ip().is_unspecified() && pinned,
+        Address::Name { port, .. } => {
+            *port != 0 && (pinned || matches!(endpoint.trust, Trust::WebPki { .. }))
+        }
+    }
+}
+
 impl Profile {
     /// Open an existing absolute, private directory. No key files are read.
     /// Keep profile_id and the signer bindings stable across restarts.
@@ -57,39 +128,14 @@ impl Profile {
         endpoint: Endpoint,
         enrollments: Vec<Enrollment>,
     ) -> Result<Self> {
-        if !root.is_absolute()
-            || endpoint.address.loopback().is_none()
-            || !matches!(&endpoint.trust, Trust::Pinned { ca, .. } if (1..=65_536).contains(&ca.len()))
-            || !(1..=16).contains(&enrollments.len())
-        {
+        if !root.is_absolute() || !trusted(&endpoint) || !(1..=16).contains(&enrollments.len()) {
             return Err(STORAGE);
         }
         check(root, true, false, true)?;
         let mut groups: Vec<Binding> = Vec::with_capacity(enrollments.len());
         for Enrollment { group, signer } in enrollments {
-            let public = signer.public_key();
-            let digest = Sha256::new()
-                .chain_update(b"spaces-profile-group-v1")
-                .chain_update(profile_id)
-                .chain_update(endpoint.server.as_bytes())
-                .chain_update(group)
-                .chain_update(public.as_bytes())
-                .finalize();
-            let handle = hex::encode(&digest[..16]);
-            if groups
-                .iter()
-                .any(|b| b.group == group || b.handle == handle)
-            {
-                return Err(STORAGE);
-            }
-            groups.push(Binding {
-                handle,
-                group,
-                public,
-                signer,
-            });
+            enroll(&mut groups, profile_id, &endpoint, group, signer)?;
         }
-        groups.sort_by(|a, b| a.handle.cmp(&b.handle));
         for suffix in ["", "-wal", "-shm", "-journal"] {
             check(
                 &root.join(format!("client.sqlite{suffix}")),
@@ -117,12 +163,54 @@ impl Profile {
                 seq INTEGER CHECK(seq>0),
                 PRIMARY KEY(scope,client_id)
             ) STRICT;
+            CREATE TABLE IF NOT EXISTS commands (
+                scope TEXT NOT NULL, op_id TEXT NOT NULL, request TEXT NOT NULL,
+                record BLOB NOT NULL CHECK(length(record)<18000),
+                expected INTEGER NOT NULL CHECK(expected>=0),
+                settled INTEGER NOT NULL,
+                PRIMARY KEY(scope,op_id)
+            ) STRICT;
+            CREATE TABLE IF NOT EXISTS joins (
+                op_id TEXT PRIMARY KEY, request TEXT NOT NULL,
+                grp BLOB NOT NULL CHECK(length(grp)=16),
+                invite BLOB NOT NULL CHECK(length(invite)=16),
+                display TEXT NOT NULL,
+                secret BLOB NOT NULL CHECK(length(secret)=32),
+                pending BLOB CHECK(length(pending)=16),
+                expires INTEGER,
+                state TEXT NOT NULL,
+                destination TEXT NOT NULL
+            ) STRICT;
             COMMIT;",
         )?;
-        Ok(Self {
+        // A Group joined through this profile signs with the key it applied with.
+        // Only on the server it was reviewed for. A key joined elsewhere stays
+        // in the journal, unenrolled, so its Group ID and proofs are never sent.
+        let here = destination(&endpoint).ok();
+        let joined: Vec<(Id, [u8; 32], String)> = db
+            .prepare(
+                "SELECT grp,secret,destination FROM joins WHERE state='joined' ORDER BY op_id",
+            )?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        for (group, secret, reviewed) in joined {
+            if here.as_deref() != Some(reviewed.as_str()) {
+                continue;
+            }
+            let key = SoftwareKey::from_secret_bytes(&secret).map_err(|_| STORAGE)?;
+            enroll(&mut groups, profile_id, &endpoint, group, Box::new(key))?;
+        }
+        let mut profile = Self {
             endpoint,
             groups,
             db,
-        })
+            profile_id,
+        };
+        profile.sort();
+        Ok(profile)
+    }
+
+    pub(crate) fn sort(&mut self) {
+        self.groups.sort_by(|a, b| a.handle.cmp(&b.handle));
     }
 }

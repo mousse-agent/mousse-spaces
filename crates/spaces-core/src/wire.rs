@@ -637,6 +637,31 @@ impl Mutation {
         }
         sign(pack(m), k)
     }
+    /// Sign a Group command with an enrolled signer. Same bytes as `signed`.
+    pub fn signed_with(
+        &self,
+        k: &(impl SpaceSigner + ?Sized),
+        g: Id,
+        member: Id,
+        expires: u64,
+    ) -> Result<Vec<u8>> {
+        let public = k.public_key();
+        let (verb, payload) = self.action.parts(member);
+        let mut m = vec![
+            (1, text("mousse-spaces-command-v1")),
+            (2, Uint(1)),
+            (4, bytes(&self.op)),
+            (5, key(public)),
+            (6, text(verb)),
+            (7, Bytes(payload)),
+            (9, Uint(expires)),
+            (3, bytes(&g)),
+        ];
+        if let Some(r) = self.revision {
+            m.push((8, Uint(r)))
+        }
+        signer::envelope(k, public, g, Purpose::Command, pack(m))
+    }
     pub fn verify(
         raw: &[u8],
         actor: PublicKey,

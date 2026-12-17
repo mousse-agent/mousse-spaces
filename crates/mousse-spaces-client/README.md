@@ -26,13 +26,14 @@ async fn start(
   and one trusted `Endpoint { address, ca, spki, server }`. Use a loopback
   `SocketAddr` with a nonzero port, DER CA bytes (1â€“65536), a 32-byte TLS
   leaf SPKI SHA-256 pin and the server signing `PublicKey`. Each request
-  checks trust and current authorization when connecting. Pairing and
-  non-loopback connections are outside this interface.
+  checks trust and current authorization when connecting. Pairing is
+  outside this interface. An IP endpoint always needs pinned trust.
 * Implement `SpaceSigner: Send + Sync` with `public_key(&self) -> PublicKey`
   and `sign(&self, record: &SpaceRecord) -> std::result::Result<RawSignature, SignerError>`.
   All types are re-exported. Bind the native handle to its enrolled Group
   and public key (`PublicKey::from_sec1` on the uncompressed point). Check
-  `record.group()` and `record.purpose()` (`Purpose::Open` or `Purpose::Message`).
+  `record.group()` and `record.purpose()` (`Purpose::Open`, `Purpose::Message` or
+  `Purpose::Command` for Group edits).
   Use ECDSA P-256 with SHA-256 on `record.as_bytes()`, hashing once.
   Convert a platform DER result with `RawSignature::from_der`. The library
   verifies signatures locally. Keep signing, provisioning and key handles
@@ -125,6 +126,9 @@ of value 1. Length includes the type byte, excludes the prefix and cannot
 exceed 262144. Exchange one request at a time. Start with
 `{"id":1,"op":"hello","input":{"version":1}}`. Expect
 `{"re":1,"result":{"version":1,"capabilities":["groups.list","groups.info","groups.channels.info","groups.open","groups.send"]}}`.
+Version 1 always lists exactly these five. Send `{"version":2}` instead to get
+`{"version":2,"capabilities":[...]}` listing every operation in the table below.
+Other versions are refused.
 Hello validates local provisioning. Remote access is checked on each operation.
 
 Use unique positive u32 IDs, at most 65536 requests per process. Malformed
@@ -141,6 +145,14 @@ Terminate the process to cancel an in-flight call and treat writes as uncertain.
 | `groups.channels.info` | `groupId, channelId` | Current selection and caller-specific controls. |
 | `groups.open` | `groupId, channelId`, optional `after` | Returns the newest contiguous window that fits the encoded reply (up to 12 verified messages), ascending, with the head. If the entire range after an explicit cursor cannot fit, the read position stays unchanged and the call returns `limit`. |
 | `groups.send` | `groupId, channelId, clientMessageId, text, mentions` | Nonblank text up to 16384 UTF-8 bytes, empty mentions array only. Returns the scoped IDs, actual message ID and sequence. |
+| `groups.invite` | `groupId, opId, action`, then `purpose: "member", expires` for `invite.issue` or `inviteId` for `invite.revoke` | Issue returns `groupId, inviteId, purpose, locator, expires` (Unix ms). Revoke returns `revision`. A loopback endpoint returns `unsupported`. |
+| `groups.pending.list` | `groupId`, optional `cursor` | Returns `requests` of `requestId, displayName, comparison, expires` (up to 16) and optional `next`. |
+| `groups.pending.decide` | `groupId, opId, expectedRevision, requestId, approve` | Approves or denies one join request. Returns `revision`. |
+| `groups.commands.status` | `groupId, opId` | Reads the receipt without running the command: `{opId, state: "committed", result}`. A denied read (access may have changed since) returns `access_denied`, never absence. An unknown opId returns `unknown_operation`. |
+| `groups.join.preview` | `locator` | Parses a Join locator offline and returns `kind, host, fingerprint, expires`. A locator for any other server returns `trust_failed`. |
+| `groups.join` | `operationId, locator, displayName` | Applies with a new key. Returns `{operationId, state: "pending", comparison, expires}`. |
+| `groups.join.status` | `operationId` | Returns the pending result, `{state: "joined", groupId, memberId, channelId}`, `{state: "failed", errorCode: "closed"}`, or `{state: "cancelled"}`. When a lost reply leaves the outcome unknown it returns `uncertain`. |
+| `groups.join.cancel` | `operationId` | Withdraws the request and returns `{state: "cancelled"}`. An approval that committed first returns the joined result. |
 
 Use the opaque `groupId` from the list. It binds the profile, server signing
 key, Group and enrolled device. Other wire IDs use 32 lowercase hex digits.
@@ -158,3 +170,25 @@ request with a fresh IPC request ID. The child rechecks current access and
 requires a live matching receipt even after earlier success. Changed text
 or channel cannot reuse a token. No automatic replay or eviction occurs.
 Deleting the database loses retry identity. Never reset it to bypass a limit.
+
+Group edits (`groups.invite`, `groups.pending.decide`) take an `opId`
+(1–128 ASCII letters, digits or `-_:.`) unique within the Group handle.
+The child signs the command at the reviewed revision and journals it in
+`client.sqlite` before sending it. Up to 4096 commands are kept. Reusing an
+opId with a different request returns `id_conflict`. To recover a lost reply,
+call `groups.commands.status`, or explicitly retry the same request, which
+reads the receipt first and resends the original signed command only when the
+server has none, on a fresh connection. Nothing is replayed automatically.
+
+A join is journaled under its `operationId` with a new software key before the
+server is contacted. The key is stored in `client.sqlite`, and a Group approved
+for it is enrolled at once and again on every start. Joins must target this
+profile's own server; a locator is never followed elsewhere. The reviewed
+origin, server key fingerprint and TLS pin are saved with the operation, and
+retry, status and cancel return `trust_failed` without contacting anything if
+the profile's endpoint has changed. At start, a joined Group is enrolled only if its saved
+destination matches the current endpoint; otherwise it stays in the journal,
+unlisted, and nothing about it is sent. A retry after a lost reply first checks
+whether the key was already admitted. Invitations need
+an endpoint a Join locator can describe, so a loopback-only profile cannot
+issue them.

@@ -6,6 +6,8 @@ use mousse_net_core::identity::{RawSignature, SignerError};
 pub enum Purpose {
     Open,
     Message,
+    /// A signed Group command (invite, decision, channel or permission edit).
+    Command,
 }
 
 /// Only the wire encoders can construct this canonical signing input.

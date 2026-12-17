@@ -56,7 +56,7 @@ pub fn load() -> Result<Profile> {
         object(std::str::from_utf8(&read(&root.join("profile.json"))?).map_err(|_| STORAGE)?)
             .map_err(|_| STORAGE)?;
     if config.version != 1
-        || !config.address.ip().is_loopback()
+        || config.address.ip().is_unspecified()
         || config.address.port() == 0
         || !(1..=16).contains(&config.groups.len())
     {

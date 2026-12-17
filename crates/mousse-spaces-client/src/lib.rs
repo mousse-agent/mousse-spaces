@@ -76,14 +76,48 @@ pub enum Operation {
     Open,
     #[serde(rename = "groups.send")]
     Send,
+    #[serde(rename = "groups.invite")]
+    Invite,
+    #[serde(rename = "groups.pending.list")]
+    PendingList,
+    #[serde(rename = "groups.pending.decide")]
+    PendingDecide,
+    #[serde(rename = "groups.commands.status")]
+    CommandStatus,
+    #[serde(rename = "groups.join.preview")]
+    JoinPreview,
+    #[serde(rename = "groups.join")]
+    Join,
+    #[serde(rename = "groups.join.status")]
+    JoinStatus,
+    #[serde(rename = "groups.join.cancel")]
+    JoinCancel,
 }
 
-pub const CAPABILITIES: [&str; 5] = [
+/// The operations a version 1 `hello` advertises. Never extend this list.
+pub const CAPABILITIES_V1: [&str; 5] = [
     "groups.list",
     "groups.info",
     "groups.channels.info",
     "groups.open",
     "groups.send",
+];
+
+/// Every operation, advertised by a version 2 `hello`.
+pub const CAPABILITIES: [&str; 13] = [
+    "groups.list",
+    "groups.info",
+    "groups.channels.info",
+    "groups.open",
+    "groups.send",
+    "groups.invite",
+    "groups.pending.list",
+    "groups.pending.decide",
+    "groups.commands.status",
+    "groups.join.preview",
+    "groups.join",
+    "groups.join.status",
+    "groups.join.cancel",
 ];
 
 impl Profile {
@@ -95,10 +129,13 @@ impl Profile {
             return Err(FULL);
         }
         tokio::runtime::Handle::try_current().map_err(|_| Failure("unavailable"))?;
-        let value =
-            tokio::time::timeout(Duration::from_secs(30), groups::dispatch(self, op, input))
-                .await
-                .map_err(|_| Failure("unavailable"))??;
+        let value = tokio::time::timeout(
+            Duration::from_secs(30),
+            // Keep the large operation state off the caller's stack.
+            Box::pin(groups::dispatch(self, op, input)),
+        )
+        .await
+        .map_err(|_| Failure("unavailable"))??;
         if serde_json::to_vec(&value).map_err(|_| FULL)?.len() >= LIMIT {
             return Err(FULL);
         }

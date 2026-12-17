@@ -2,7 +2,7 @@ mod common;
 
 #[cfg(unix)]
 use common::protect;
-use common::{key, serve};
+use common::{key, lan_ip, serve, serve_lan};
 use serde_json::{json, Value};
 use spaces_client::Trust;
 use spaces_core::{wire::Action, Command, Selection};
@@ -54,8 +54,8 @@ impl Pipe {
     }
     fn hello(&mut self) {
         assert_eq!(
-            self.call("hello", &json!({"version":1}))["result"],
-            json!({"version":1,"capabilities":["groups.list","groups.info","groups.channels.info","groups.open","groups.send"]})
+            self.call("hello", &json!({"version":2}))["result"],
+            json!({"version":2,"capabilities":mousse_spaces_client::CAPABILITIES})
         );
     }
     fn finish(self) {
@@ -160,7 +160,13 @@ async fn pinned_child_reconciles_lost_reply_and_rechecks_access() {
     };
     provision([0; 32]);
     let mut wrong = Pipe::start(dir);
-    wrong.hello();
+    // Version 1 keeps exactly its original five operations.
+    assert_eq!(
+        wrong.call("hello", &json!({"version":1}))["result"],
+        json!({"version":1,"capabilities":[
+            "groups.list","groups.info","groups.channels.info","groups.open","groups.send"
+        ]})
+    );
     assert_eq!(
         wrong.call("groups.list", &json!({}))["error"],
         "trust_failed"
@@ -184,6 +190,15 @@ async fn pinned_child_reconciles_lost_reply_and_rechecks_access() {
     let atlas = pair.iter().find(|g| g["name"] == "Atlas").unwrap();
     let other = pair.iter().find(|g| g["name"] == "Other").unwrap();
     let handle = &atlas["groupId"];
+    // A loopback endpoint has no public locator, so no invitation is issued.
+    let issue = json!({"groupId":handle,"opId":"loop-1","action":"invite.issue",
+        "purpose":"member","expires":now_ms() + 60_000});
+    assert_eq!(p.call("groups.invite", &issue)["error"], "unsupported");
+    let status = json!({"groupId":handle,"opId":"loop-1"});
+    assert_eq!(
+        p.call("groups.commands.status", &status)["error"],
+        "unknown_operation"
+    );
     assert_ne!(handle, &other["groupId"]);
     assert_eq!(atlas["channels"].as_array().unwrap().len(), 2);
     assert_eq!(
@@ -356,4 +371,394 @@ async fn pinned_child_reconciles_lost_reply_and_rechecks_access() {
     p.finish();
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
+}
+
+fn provision(dir: &Path, e: &spaces_client::Endpoint, profile: u8, groups: &[([u8; 16], u8)]) {
+    let Trust::Pinned { ca, spki } = &e.trust else {
+        unreachable!()
+    };
+    for (group, n) in groups {
+        let path = dir.join(format!("{}.key", hex::encode(group)));
+        fs::write(&path, [*n; 32]).unwrap();
+        #[cfg(unix)]
+        protect(&path, 0o600);
+    }
+    fs::write(dir.join("ca.der"), ca).unwrap();
+    let names: Vec<String> = groups.iter().map(|(g, _)| hex::encode(g)).collect();
+    fs::write(
+        dir.join("profile.json"),
+        serde_json::to_vec(&json!({
+            "version":1,"profileId":hex::encode([profile;16]),"address":e.address.to_string(),
+            "serverKey":hex::encode(e.server.as_bytes()),"spki":hex::encode(spki),"groups":names
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn invite_join_approve_and_read_general_over_lan() {
+    let Some(ip) = lan_ip() else {
+        eprintln!("skipped: no non-loopback interface");
+        return;
+    };
+    let root = tempfile::tempdir().unwrap();
+    let mut store = Service::open(root.path()).unwrap();
+    let atlas = store.create(&key(3), [1; 16], "Atlas", "Mina").unwrap();
+    let other = store.create(&key(5), [2; 16], "Other", "Sam").unwrap();
+    let (e, stop, task) = serve_lan(store, ip).await;
+    let (owner_dir, guest_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    #[cfg(unix)]
+    for d in [owner_dir.path(), guest_dir.path()] {
+        protect(d, 0o700);
+    }
+    provision(owner_dir.path(), &e, 7, &[(atlas.group, 3)]);
+    provision(guest_dir.path(), &e, 8, &[(other.group, 5)]);
+
+    let mut owner = Pipe::start(owner_dir.path());
+    owner.hello();
+    let handle = owner.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
+    let expires = now_ms() + 3_600_000;
+    let issue = json!({"groupId":handle,"opId":"invite-1","action":"invite.issue",
+        "purpose":"member","expires":expires});
+    let invite = owner.call("groups.invite", &issue)["result"].clone();
+    assert_eq!(invite["purpose"], "member");
+    assert_eq!(invite["expires"], expires);
+    // An explicit retry returns the same invitation, never a second one.
+    assert_eq!(owner.call("groups.invite", &issue)["result"], invite);
+    let mut changed = issue.clone();
+    changed["expires"] = json!(expires + 1);
+    assert_eq!(
+        owner.call("groups.invite", &changed)["error"],
+        "id_conflict"
+    );
+    let locator = invite["locator"].as_str().unwrap();
+
+    let mut guest = Pipe::start(guest_dir.path());
+    guest.hello();
+    let preview = guest.call("groups.join.preview", &json!({"locator":locator}))["result"].clone();
+    assert_eq!(preview["kind"], "standalone");
+    assert_eq!(preview["expires"], expires);
+    let join = json!({"operationId":"join-1","locator":locator,"displayName":"Jo"});
+    let pending = guest.call("groups.join", &join)["result"].clone();
+    assert_eq!(pending["state"], "pending");
+    assert_eq!(guest.call("groups.join", &join)["result"], pending);
+    let op = json!({"operationId":"join-1"});
+    assert_eq!(guest.call("groups.join.status", &op)["result"], pending);
+
+    let requests = owner.call("groups.pending.list", &json!({"groupId":handle}))["result"].clone();
+    let request = &requests["requests"][0];
+    assert_eq!(request["displayName"], "Jo");
+    assert_eq!(request["comparison"], pending["comparison"]);
+    let revision =
+        owner.call("groups.info", &json!({"groupId":handle}))["result"]["revision"].clone();
+    let decide = json!({"groupId":handle,"opId":"decide-1","expectedRevision":revision,
+        "requestId":request["requestId"],"approve":true});
+    let decided = owner.call("groups.pending.decide", &decide)["result"].clone();
+    let next = (revision.as_str().unwrap().parse::<u64>().unwrap() + 1).to_string();
+    assert_eq!(decided, json!({"revision":next}));
+    let status = owner.call(
+        "groups.commands.status",
+        &json!({"groupId":handle,"opId":"decide-1"}),
+    );
+    assert_eq!(
+        status["result"],
+        json!({"opId":"decide-1","state":"committed","result":decided})
+    );
+    assert_eq!(
+        owner.call(
+            "groups.commands.status",
+            &json!({"groupId":handle,"opId":"missing"})
+        )["error"],
+        "unknown_operation"
+    );
+
+    let joined = guest.call("groups.join.status", &op)["result"].clone();
+    assert_eq!(joined["state"], "joined");
+    let general = json!({"groupId":joined["groupId"],"channelId":hex::encode(atlas.general)});
+    assert_eq!(joined["channelId"], general["channelId"]);
+    let send = json!({"groupId":handle,"channelId":hex::encode(atlas.general),
+        "clientMessageId":"hello-1","text":"welcome","mentions":[]});
+    owner.call("groups.send", &send);
+    let page = guest.call("groups.open", &general)["result"].clone();
+    assert_eq!(page["messages"][0]["text"], "welcome");
+    guest.finish();
+
+    // The joined Group is enrolled again after a restart.
+    let mut guest = Pipe::start(guest_dir.path());
+    guest.hello();
+    let first = guest.call("groups.list", &json!({}))["result"].clone();
+    let mut names = vec![first["groups"][0]["name"].clone()];
+    if let Some(next) = first.get("next") {
+        let second = guest.call("groups.list", &json!({"cursor":next}));
+        names.push(second["result"]["groups"][0]["name"].clone());
+    }
+    names.sort_by_key(|n| n.to_string());
+    assert_eq!(names, vec![json!("Atlas"), json!("Other")]);
+    assert_eq!(guest.call("groups.join.status", &op)["result"], joined);
+    guest.finish();
+    owner.finish();
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn command_recovery_reconnects_and_never_reports_absent_on_denial() {
+    let hello3 = {
+        let root = tempfile::tempdir().unwrap();
+        let mut p = Pipe::start(root.path());
+        let reply = p.call("hello", &json!({"version":3}));
+        p.finish();
+        reply
+    };
+    assert!(hello3.get("result").is_none());
+
+    let root = tempfile::tempdir().unwrap();
+    let mut store = Service::open(root.path()).unwrap();
+    let owner = key(3);
+    let g = store.create(&owner, [1; 16], "Atlas", "Mina").unwrap();
+    let admin = store
+        .session(g.group, &owner)
+        .unwrap()
+        .apply(
+            [3; 16],
+            1,
+            Command::Admit {
+                display: "Ada".into(),
+                key: key(4).public_key(),
+                admin: true,
+            },
+        )
+        .unwrap()
+        .id;
+    let (e, stop, task) = serve(store).await;
+    let profile = tempfile::tempdir().unwrap();
+    let dir = profile.path();
+    #[cfg(unix)]
+    protect(dir, 0o700);
+    provision(dir, &e, 9, &[(g.group, 4)]);
+    let mut p = Pipe::start(dir);
+    p.hello();
+    let handle = p.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
+    p.finish();
+
+    // A command journaled before a crash that never reached the server. The
+    // status read is denied and closes the socket, so the retry reconnects.
+    let mut observer = e.open(&owner, g.group).await.unwrap();
+    let expires = now_ms() + 3_600_000;
+    let invite = observer
+        .command([7; 16], Action::Invite(expires))
+        .await
+        .unwrap()
+        .unwrap();
+    let device = key(4);
+    let guest = e.open(&device, g.group).await.unwrap();
+    let expected = guest.revision();
+    let prepared = guest
+        .prepare_command_at([8; 16], expected, Action::Withdraw(invite))
+        .unwrap();
+    drop(guest);
+    let request = json!({"kind":"invite.revoke","inviteId":hex::encode(invite)}).to_string();
+    let db = rusqlite::Connection::open(dir.join("client.sqlite")).unwrap();
+    db.execute(
+        "INSERT INTO commands VALUES(?,?,?,?,?,0)",
+        rusqlite::params![
+            handle.as_str().unwrap(),
+            "revoke-1",
+            request,
+            prepared.record(),
+            expected as i64
+        ],
+    )
+    .unwrap();
+    drop(db);
+    let mut p = Pipe::start(dir);
+    p.hello();
+    let revoke = json!({"groupId":handle,"opId":"revoke-1","action":"invite.revoke",
+        "inviteId":hex::encode(invite)});
+    assert_eq!(
+        p.call("groups.invite", &revoke)["result"],
+        json!({"revision":(expected + 1).to_string()})
+    );
+
+    // The admin approves a request and is then demoted. The receipt exists,
+    // but the status read is denied: that is never reported as absent.
+    observer.group_info().await.unwrap();
+    let second = observer
+        .command([9; 16], Action::Invite(expires))
+        .await
+        .unwrap()
+        .unwrap();
+    e.join(&key(6), g.group, second, "Bo").await.unwrap();
+    let pending = p.call("groups.pending.list", &json!({"groupId":handle}))["result"].clone();
+    let revision = p.call("groups.info", &json!({"groupId":handle}))["result"]["revision"].clone();
+    let decide = json!({"groupId":handle,"opId":"decide-1","expectedRevision":revision,
+        "requestId":pending["requests"][0]["requestId"],"approve":true});
+    assert!(p
+        .call("groups.pending.decide", &decide)
+        .get("result")
+        .is_some());
+    p.finish();
+    let current = observer.group_info().await.unwrap().revision;
+    drop(observer);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    let store = Service::open(root.path()).unwrap();
+    store
+        .session(g.group, &owner)
+        .unwrap()
+        .apply(
+            [10; 16],
+            current,
+            Command::SetAdmin {
+                member: admin,
+                admin: false,
+            },
+        )
+        .unwrap();
+    let (e, stop, task) = serve(store).await;
+    provision(dir, &e, 9, &[(g.group, 4)]);
+    let mut p = Pipe::start(dir);
+    p.hello();
+    let status = p.call(
+        "groups.commands.status",
+        &json!({"groupId":handle,"opId":"decide-1"}),
+    );
+    assert_eq!(status["error"], "access_denied");
+    p.finish();
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lost_join_reply_recovers_on_the_reviewed_server_only() {
+    let Some(ip) = lan_ip() else {
+        eprintln!("skipped: no non-loopback interface");
+        return;
+    };
+    let root = tempfile::tempdir().unwrap();
+    let mut store = Service::open(root.path()).unwrap();
+    let atlas = store.create(&key(3), [1; 16], "Atlas", "Mina").unwrap();
+    let other = store.create(&key(5), [2; 16], "Other", "Sam").unwrap();
+    let (e, stop, task) = serve_lan(store, ip).await;
+    let elsewhere = tempfile::tempdir().unwrap();
+    let mut decoy = Service::open(elsewhere.path()).unwrap();
+    decoy.create(&key(5), [2; 16], "Other", "Sam").unwrap();
+    let (moved, stop2, task2) = serve(decoy).await;
+    let (owner_dir, guest_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    #[cfg(unix)]
+    for d in [owner_dir.path(), guest_dir.path()] {
+        protect(d, 0o700);
+    }
+    provision(owner_dir.path(), &e, 7, &[(atlas.group, 3)]);
+    provision(guest_dir.path(), &e, 8, &[(other.group, 5)]);
+    let mut owner = Pipe::start(owner_dir.path());
+    owner.hello();
+    let handle = owner.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
+    let issue = json!({"groupId":handle,"opId":"invite-1","action":"invite.issue",
+        "purpose":"member","expires":now_ms() + 3_600_000});
+    let locator = owner.call("groups.invite", &issue)["result"]["locator"].clone();
+
+    // The application reaches the server, but the local record of its reply is lost.
+    let mut guest = Pipe::start(guest_dir.path());
+    guest.hello();
+    guest.finish();
+    let db_path = guest_dir.path().join("client.sqlite");
+    let db = rusqlite::Connection::open(&db_path).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER lose_reply BEFORE UPDATE OF pending ON joins
+        BEGIN SELECT RAISE(ABORT,'interrupted'); END;",
+    )
+    .unwrap();
+    drop(db);
+    let join = json!({"operationId":"join-1","locator":locator,"displayName":"Jo"});
+    let op = json!({"operationId":"join-1"});
+    let mut guest = Pipe::start(guest_dir.path());
+    guest.hello();
+    assert_eq!(
+        guest.call("groups.join", &join)["error"],
+        "storage_unavailable"
+    );
+    assert_eq!(guest.call("groups.join.status", &op)["error"], "uncertain");
+    guest.finish();
+    let db = rusqlite::Connection::open(&db_path).unwrap();
+    db.execute_batch("DROP TRIGGER lose_reply").unwrap();
+    drop(db);
+
+    // Pointed at another server, the saved destination refuses recovery.
+    provision(guest_dir.path(), &moved, 8, &[(other.group, 5)]);
+    let mut guest = Pipe::start(guest_dir.path());
+    guest.hello();
+    for (method, input) in [
+        ("groups.join", &join),
+        ("groups.join.status", &op),
+        ("groups.join.cancel", &op),
+    ] {
+        assert_eq!(guest.call(method, input)["error"], "trust_failed");
+    }
+    guest.finish();
+    provision(guest_dir.path(), &e, 8, &[(other.group, 5)]);
+
+    let requests = owner.call("groups.pending.list", &json!({"groupId":handle}))["result"].clone();
+    let revision =
+        owner.call("groups.info", &json!({"groupId":handle}))["result"]["revision"].clone();
+    let decide = json!({"groupId":handle,"opId":"decide-1","expectedRevision":revision,
+        "requestId":requests["requests"][0]["requestId"],"approve":true});
+    assert!(owner
+        .call("groups.pending.decide", &decide)
+        .get("result")
+        .is_some());
+    owner.finish();
+
+    let mut guest = Pipe::start(guest_dir.path());
+    guest.hello();
+    let joined = guest.call("groups.join", &join)["result"].clone();
+    assert_eq!(joined["state"], "joined");
+    assert_eq!(joined["channelId"], hex::encode(atlas.general));
+    guest.finish();
+
+    // Restarted against another server, the joined key is not enrolled: that
+    // server receives nothing for the Group. Its data is kept for the original.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let other_server = listener.local_addr().unwrap();
+    let contacts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = contacts.clone();
+    let watch = tokio::spawn(async move {
+        while let Ok((socket, _)) = listener.accept().await {
+            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            drop(socket);
+        }
+    });
+    let Trust::Pinned { ca, .. } = &e.trust else {
+        unreachable!()
+    };
+    let b = spaces_client::Endpoint::pinned(other_server, ca.clone(), [7; 32], key(1).public_key());
+    provision(guest_dir.path(), &b, 8, &[(other.group, 5)]);
+    let mut guest = Pipe::start(guest_dir.path());
+    guest.hello();
+    let atlas_on_b = json!({"groupId":joined["groupId"]});
+    assert_eq!(
+        guest.call("groups.info", &atlas_on_b)["error"],
+        "access_denied"
+    );
+    guest.finish();
+    assert_eq!(contacts.load(std::sync::atomic::Ordering::SeqCst), 0);
+    watch.abort();
+    provision(guest_dir.path(), &e, 8, &[(other.group, 5)]);
+    let mut guest = Pipe::start(guest_dir.path());
+    guest.hello();
+    let back = guest.call("groups.info", &atlas_on_b)["result"].clone();
+    assert_eq!(back["name"], "Atlas");
+    guest.finish();
+    for (stop, task) in [(stop, task), (stop2, task2)] {
+        stop.send(()).unwrap();
+        task.await.unwrap().unwrap();
+    }
 }
