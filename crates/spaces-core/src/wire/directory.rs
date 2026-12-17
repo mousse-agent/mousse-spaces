@@ -112,6 +112,8 @@ pub struct ChannelSummary {
     pub name: String,
     pub is_general: bool,
     pub head: u64,
+    /// Sequences up to this one are purged by retention; omitted when zero.
+    pub floor: u64,
 }
 
 impl Item for ChannelSummary {
@@ -120,12 +122,16 @@ impl Item for ChannelSummary {
         self.id
     }
     fn encode(self) -> Value {
-        Map(vec![
+        let mut fields = vec![
             (1, bytes(&self.id)),
             (2, Text(self.name)),
             (3, Uint(self.is_general.into())),
             (4, Uint(self.head)),
-        ])
+        ];
+        if self.floor > 0 {
+            fields.push((5, Uint(self.floor)));
+        }
+        Map(fields)
     }
     fn decode(mut f: Fields) -> Result<Self> {
         let name = name(&mut f, 2)?;
@@ -136,6 +142,11 @@ impl Item for ChannelSummary {
             name,
             is_general,
             head: count(&mut f, 4)?,
+            floor: match f.optional(5) {
+                None => 0,
+                Some(Uint(n)) if n <= crate::wire::MAX => n,
+                _ => return Err(Invalid),
+            },
         })
     }
 }

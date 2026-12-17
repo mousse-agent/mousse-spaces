@@ -141,6 +141,11 @@ pub enum Command {
     },
     /// The owner closes the Group for everyone.
     DeleteGroup,
+    /// Keep messages for this many days; zero keeps them indefinitely.
+    SetRetention {
+        days: u64,
+        now: u64,
+    },
 }
 
 fn bytes(data: &[u8]) -> Value {
@@ -278,6 +283,7 @@ impl Command {
                 vec![Text("owner.transfer".into()), bytes(successor)]
             }
             Self::DeleteGroup => vec![Text("group.delete".into())],
+            Self::SetRetention { days, .. } => vec![Text("policy.set".into()), Uint(*days)],
             Self::Create(selection) | Self::Update(_, selection) => {
                 selection.normalize()?;
                 let mut values = vec![
