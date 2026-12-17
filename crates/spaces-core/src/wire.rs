@@ -191,6 +191,11 @@ pub enum Login {
         id: Id,
         cancel: bool,
     },
+    /// A new key asks to join an existing member. Another active device of
+    /// that member must approve it before the key can open the Group.
+    AddDevice {
+        member: Id,
+    },
     /// Open a hosted Space with a Plus-issued pass (`spec/pass.md`).
     ManagedOpen {
         pass: Vec<u8>,
@@ -226,6 +231,7 @@ impl Login {
             Self::Open | Self::ManagedOpen { .. } => "open",
             Self::Initialize { .. } => "initialize",
             Self::Join { .. } | Self::ManagedJoin { .. } => "join",
+            Self::AddDevice { .. } => "device.add",
             Self::PendingStatus(_) => "pending.status",
             Self::PendingCancel(_) => "pending.cancel",
             Self::PendingFind(_) => "pending.find",
@@ -261,6 +267,9 @@ impl Login {
         }
         if let Self::PendingFind(invite) = self {
             m.push((17, bytes(invite)))
+        }
+        if let Self::AddDevice { member } = self {
+            m.push((18, bytes(member)))
         }
         if let Self::ManagedPending { pass, .. } = self {
             m.push((13, bytes(&Sha256::digest(pass))))
@@ -316,6 +325,9 @@ impl Login {
         if let Self::PendingFind(invite) = self {
             m.push((13, bytes(invite)))
         }
+        if let Self::AddDevice { member } = self {
+            m.push((14, bytes(member)))
+        }
         if let Self::ManagedPending { pass, .. } = self {
             m.push((9, bytes(pass)))
         }
@@ -357,6 +369,9 @@ impl Proof {
                 display: name(&mut f, 12)?,
             },
             ("pending.find", Some(_)) => Login::PendingFind(f.fixed(13)?),
+            ("device.add", Some(_)) => Login::AddDevice {
+                member: f.fixed(14)?,
+            },
             (kind @ ("pending.status" | "pending.cancel"), Some(_)) => {
                 let id = f.fixed(8)?;
                 let cancel = kind == "pending.cancel";
@@ -423,6 +438,29 @@ impl Pending {
             (2, bytes(&group)),
             (3, bytes(&self.id)),
             (4, key(self.applicant)),
+        ]));
+        let mut out = [0; 6];
+        out.copy_from_slice(&hash[..6]);
+        out
+    }
+}
+
+/// A new device waiting for another device of the same member.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DeviceRequest {
+    pub id: Id,
+    pub applicant: PublicKey,
+    pub expires: u64,
+}
+impl DeviceRequest {
+    /// Compare on both devices before approving.
+    pub fn comparison(&self, group: Id, member: Id) -> [u8; 6] {
+        let hash = Sha256::digest(pack(vec![
+            (1, text("device")),
+            (2, bytes(&group)),
+            (3, bytes(&member)),
+            (4, bytes(&self.id)),
+            (5, key(self.applicant)),
         ]));
         let mut out = [0; 6];
         out.copy_from_slice(&hash[..6]);
@@ -503,6 +541,11 @@ pub enum Action {
         member: Id,
         device: Id,
     },
+    /// Approve a new key for the caller's own member.
+    ApproveDevice {
+        request: Id,
+        applicant: PublicKey,
+    },
     RemoveMember(Id),
     SetAdmin {
         member: Id,
@@ -576,6 +619,10 @@ impl Action {
             Self::Revoke { member, device } => (
                 "device.revoke",
                 pack(vec![(1, bytes(member)), (2, bytes(device))]),
+            ),
+            Self::ApproveDevice { request, applicant } => (
+                "device.approve",
+                pack(vec![(1, bytes(request)), (2, key(*applicant))]),
             ),
             Self::RemoveMember(member) => ("member.remove", pack(vec![(1, bytes(member))])),
             Self::SetAdmin { member, admin } => (
@@ -656,6 +703,10 @@ impl Action {
             "device.revoke" => Self::Revoke {
                 member: p.fixed(1)?,
                 device: p.fixed(2)?,
+            },
+            "device.approve" => Self::ApproveDevice {
+                request: p.fixed(1)?,
+                applicant: public(&mut p, 2)?,
             },
             "member.remove" => Self::RemoveMember(p.fixed(1)?),
             // Owner transfer is not a role change; only these two roles are accepted.
@@ -942,6 +993,42 @@ mod tests {
             ]);
             assert!(Proof::verify(&frame, challenge(1), 1).is_err());
         }
+    }
+
+    #[test]
+    fn device_requests_bind_the_member() {
+        let k = SoftwareKey::from_secret_bytes(&[1; 32]).unwrap();
+        let c = || Challenge {
+            client: [1; 32],
+            nonce: [2; 32],
+            expires: 100,
+        };
+        let group = Some([3; 16]);
+        let login = Login::AddDevice { member: [4; 16] };
+        let mut frame = Frame {
+            kind: login.request_kind().into(),
+            id: [5; 16],
+            group,
+            body: login.body(&c(), group, [5; 16], &k),
+        };
+        let proof = Proof::verify(&frame, c(), 1).unwrap();
+        assert!(matches!(proof.login(), Login::AddDevice { member } if *member == [4; 16]));
+        let mut f = Fields::decode(&frame.body).unwrap();
+        frame.body = pack(vec![
+            (1, f.optional(1).unwrap()),
+            (2, f.optional(2).unwrap()),
+            (3, f.optional(3).unwrap()),
+            (14, bytes(&[6; 16])),
+        ]);
+        assert!(Proof::verify(&frame, c(), 1).is_err());
+        let approve = Action::ApproveDevice {
+            request: [7; 16],
+            applicant: k.public_key(),
+        };
+        let (verb, payload) = approve.parts([0; 16]);
+        let parsed = Action::parse(verb, &payload, [8; 16], k.public_key(), Some([4; 16]));
+        assert!(matches!(parsed, Ok(Action::ApproveDevice { request, .. }) if request == [7; 16]));
+        assert!(Action::parse(verb, &payload, [8; 16], k.public_key(), None).is_err());
     }
 
     #[test]
