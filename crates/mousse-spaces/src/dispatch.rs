@@ -406,6 +406,15 @@ impl Engine {
                             pack(vec![(1, bytes(&p.id)), (2, Uint(p.expires))]),
                         ));
                     }
+                    Login::AddDevice { .. } => {
+                        ensure(proof.actor() != creator)?;
+                        let request = store.request_device(&proof, now)?;
+                        // The new key gets no session until another device approves it.
+                        return Ok((
+                            "ok",
+                            pack(vec![(1, bytes(&request.id)), (2, Uint(request.expires))]),
+                        ));
+                    }
                     Login::PendingStatus(id) | Login::PendingCancel(id) => {
                         ensure(proof.actor() != creator)?;
                         let outcome = match store.pending_request(&proof, now)? {
@@ -563,13 +572,52 @@ impl Engine {
                             Action::Invite(t) => {
                                 pack(vec![(1, bytes(&receipt.id)), (2, Uint(t)), (3, rev)])
                             }
-                            Action::Private(_)
+                            Action::ApproveDevice { .. }
+                            | Action::Private(_)
                             | Action::CreateChannel(_)
                             | Action::UpdateChannel(..) => {
                                 pack(vec![(1, rev), (2, bytes(&receipt.id))])
                             }
                             _ => pack(vec![(1, rev)]),
                         }
+                    }
+                    "device.list" => {
+                        let mut f = Fields::decode(&r.body)?;
+                        let after = optional_id(&mut f, 1)?;
+                        let revoked = match f.optional(2) {
+                            None | Some(Uint(0)) => false,
+                            Some(Uint(1)) => true,
+                            _ => return Err(wire::Invalid.into()),
+                        };
+                        f.finish()?;
+                        let list = session.devices(now, after, revoked)?;
+                        let devices = list
+                            .devices
+                            .into_iter()
+                            .map(|d| {
+                                Map(vec![
+                                    (1, bytes(&d.id)),
+                                    (2, Uint(u64::from(d.revoked))),
+                                    (3, Uint(u64::from(d.current))),
+                                ])
+                            })
+                            .collect();
+                        let requests = list
+                            .requests
+                            .into_iter()
+                            .map(|q| {
+                                Map(vec![
+                                    (1, bytes(&q.id)),
+                                    (2, key(q.applicant)),
+                                    (3, Uint(q.expires)),
+                                ])
+                            })
+                            .collect();
+                        let mut out = vec![(1, Array(devices)), (2, Array(requests))];
+                        if let Some(next) = list.next {
+                            out.push((3, bytes(&next)));
+                        }
+                        pack(out)
                     }
                     "pending.list" => {
                         let mut f = Fields::decode(&r.body)?;

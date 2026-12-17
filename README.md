@@ -149,6 +149,29 @@ command revision and returns the committed revision. The empty `group.info`
 request returns keys 1–5 in order for name, revision, retention days
 (0 for no automatic cutoff), channel creation and invitations.
 
+### Adding a device to a member
+
+A member can add another device. On the new device, call
+`Endpoint::add_device(new_key, group, member)` with the member ID from an
+existing device. It returns a `DeviceRequest` that lasts ten minutes and
+opens no session. On an existing active device of the same member,
+`Client::devices(after, revoked)` lists one page of up to 64 of that member's
+active (or revoked) devices, and its open requests. Follow `next` until absent. Compare
+`DeviceRequest::comparison(group, member)` on both devices, then send
+`Action::ApproveDevice { request, applicant }`. The reply carries the new
+device ID. The new key can then `open`. Nobody else can approve, including
+the owner. A key that was ever bound, including a revoked one, cannot apply.
+Removing the member, or revoking any of its devices, drops its open requests. A member's own device can
+revoke any other device of that member with `Action::Revoke`. An owner keeps
+at least one active device.
+
+The signed `device.add` auth adds the member ID at field 18 of the proof
+record and field 14 of the body. `device.approve` carries the request ID
+and applicant key at keys 1 and 2 and returns revision and device ID.
+`device.list` takes an optional cursor at key 1 and a revoked flag at key 2.
+It returns `([device], [request], next?)`, where a device is
+`(deviceId, revoked, current)` and a request `(requestId, applicant, expires)`.
+
 ### Checking or cancelling a join
 
 Call `Endpoint::pending_status(device, group, pending.id)` or
@@ -375,7 +398,7 @@ Jo and Notes should see only `general`. Mina should also see Review. The owner
 can approve people and admins. A person registers bots against their own device.
 Bot access is independent of the owner's channel grants. Bots get visible channel
 summaries only. Disabling a bot, revoking its runner or removing its owner cuts
-off its access. This version supports one device per person.
+off its access. A person can add more devices (see [Adding a device](#adding-a-device-to-a-member)).
 
 For a lost device, the Group owner can use the member ID from `show` to
 look up the active device ID and current revision without the lost key.

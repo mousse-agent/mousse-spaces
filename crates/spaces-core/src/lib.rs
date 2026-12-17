@@ -91,6 +91,12 @@ pub enum Command {
     RemoveMember(Id),
     RemoveBot(Id),
     RevokeDevice(Id),
+    /// Another active device of the same member approves a new device key.
+    ApproveDevice {
+        id: Id,
+        applicant: PublicKey,
+        now: u64,
+    },
     RevokeBound {
         member: Id,
         device: Id,
@@ -202,6 +208,11 @@ impl Command {
             Self::RemoveMember(id) => vec![Text("remove".into()), bytes(id)],
             Self::RemoveBot(id) => vec![Text("disable".into()), bytes(id)],
             Self::RevokeDevice(id) => vec![Text("revoke".into()), bytes(id)],
+            Self::ApproveDevice { id, applicant, .. } => vec![
+                Text("device.approve".into()),
+                bytes(id),
+                bytes(applicant.as_bytes()),
+            ],
             Self::RevokeBound { member, device } => {
                 vec![Text("device.revoke".into()), bytes(member), bytes(device)]
             }

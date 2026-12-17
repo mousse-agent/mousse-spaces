@@ -9,7 +9,7 @@ use mousse_net_core::identity::SoftwareKey;
 use renew::Renewal;
 pub use renew::{PassFuture, PassProvider};
 pub use spaces_core::locator;
-pub use spaces_core::wire::{PendingState, SpaceSigner};
+pub use spaces_core::wire::{DeviceRequest, PendingState, SpaceSigner};
 use spaces_core::{
     wire::{
         self, bytes, count, pack, public, Action, Fields, Login, Message, Mutation, Owner, Pending,
@@ -163,6 +163,20 @@ impl Endpoint {
         }
     }
 }
+/// One of the caller's own devices.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Device {
+    pub id: Id,
+    pub revoked: bool,
+    pub current: bool,
+}
+#[derive(Clone, Debug, PartialEq)]
+pub struct Devices {
+    pub devices: Vec<Device>,
+    pub requests: Vec<DeviceRequest>,
+    /// Pass as `after` to list the next page of the same kind.
+    pub next: Option<Id>,
+}
 pub struct Created {
     pub group: Id,
     pub owner: Id,
@@ -275,6 +289,26 @@ impl Endpoint {
             expires: count(&mut f, 2)?,
         })
     }
+
+    /// Ask to add this new key to an existing member. Another active device
+    /// of that member approves it with `Action::ApproveDevice`; then `open`.
+    pub async fn add_device(
+        &self,
+        device: &SoftwareKey,
+        group: Id,
+        member: Id,
+    ) -> Result<DeviceRequest> {
+        let login = Login::AddDevice { member };
+        let (_, mut f) = Transport::authenticate(self, device, Some(group), login).await?;
+        let request = DeviceRequest {
+            id: f.fixed(1)?,
+            applicant: device.public_key(),
+            expires: count(&mut f, 2)?,
+        };
+        f.finish()?;
+        Ok(request)
+    }
+
     pub async fn pending_status(
         &self,
         device: &SoftwareKey,
@@ -626,7 +660,9 @@ impl CommandInFlight<'_> {
                 }
                 (count(&mut f, 3)?, Some(f.fixed(1)?))
             }
-            Action::Private(_) | Action::CreateChannel(_) => (count(&mut f, 1)?, Some(f.fixed(2)?)),
+            Action::Private(_) | Action::CreateChannel(_) | Action::ApproveDevice { .. } => {
+                (count(&mut f, 1)?, Some(f.fixed(2)?))
+            }
             Action::UpdateChannel(channel, _) => {
                 if f.fixed::<16>(2)? != channel {
                     return Err(Error::Invalid);
@@ -829,6 +865,54 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
         }
         self.revision = info.revision;
         Ok(info)
+    }
+
+    /// One page of the caller's own active (or revoked) devices after `after`,
+    /// and the new keys waiting for its approval. Follow `next` until absent.
+    pub async fn devices(&mut self, after: Option<Id>, revoked: bool) -> Result<Devices> {
+        let mut body = vec![(2, Uint(u64::from(revoked)))];
+        if let Some(id) = after {
+            body.push((1, bytes(&id)));
+        }
+        let mut f = self
+            .transport
+            .exchange("device.list", pack(body), "ok")
+            .await?;
+        let devices = f
+            .array(1)?
+            .into_iter()
+            .map(|row| {
+                let mut d = Fields::from_value(row)?;
+                let device = Device {
+                    id: d.fixed(1)?,
+                    revoked: wire::flag(&mut d, 2)?,
+                    current: wire::flag(&mut d, 3)?,
+                };
+                d.finish()?;
+                Ok(device)
+            })
+            .collect::<Result<_>>()?;
+        let requests = f
+            .array(2)?
+            .into_iter()
+            .map(|row| {
+                let mut q = Fields::from_value(row)?;
+                let request = DeviceRequest {
+                    id: q.fixed(1)?,
+                    applicant: public(&mut q, 2)?,
+                    expires: count(&mut q, 3)?,
+                };
+                q.finish()?;
+                Ok(request)
+            })
+            .collect::<Result<_>>()?;
+        let next = wire::optional_id(&mut f, 3)?;
+        f.finish()?;
+        Ok(Devices {
+            devices,
+            requests,
+            next,
+        })
     }
 
     pub async fn pending(&mut self, after: Option<Id>) -> Result<Vec<Pending>> {
