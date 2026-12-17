@@ -303,7 +303,8 @@ impl Profile {
                 pending BLOB CHECK(length(pending)=16),
                 expires INTEGER,
                 state TEXT NOT NULL,
-                destination TEXT NOT NULL
+                destination TEXT NOT NULL,
+                started INTEGER NOT NULL DEFAULT 0
             ) STRICT;
             CREATE TABLE IF NOT EXISTS hosted (
                 op_id BLOB PRIMARY KEY CHECK(length(op_id)=16),
@@ -318,6 +319,16 @@ impl Profile {
             ) STRICT;
             COMMIT;",
         )?;
+        // Profiles created before `started` existed gain it here. Their rows
+        // record no challenge time and count as long expired.
+        let has_started: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('joins') WHERE name='started')",
+            [],
+            |r| r.get(0),
+        )?;
+        if !has_started {
+            db.execute_batch("ALTER TABLE joins ADD COLUMN started INTEGER NOT NULL DEFAULT 0")?;
+        }
         // A Group joined through this profile signs with the key it applied with.
         // Only on the server it was reviewed for. A key joined elsewhere stays
         // in the journal, unenrolled, so its Group ID and proofs are never sent.

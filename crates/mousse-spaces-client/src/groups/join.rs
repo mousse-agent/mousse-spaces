@@ -9,7 +9,7 @@ use mousse_net_core::identity::SoftwareKey;
 use rusqlite::{params, OptionalExtension};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use spaces_client::{locator, PendingState};
+use spaces_client::{locator, Found, PendingState};
 use spaces_core::{wire::Pending, Id};
 use zeroize::Zeroizing;
 
@@ -105,13 +105,14 @@ struct Row {
     expires: Option<u64>,
     state: String,
     destination: String,
+    started: u64,
 }
 
 fn row(profile: &Profile, op: &str) -> Result<Option<(String, Row)>> {
     Ok(profile
         .db
         .query_row(
-            "SELECT request,grp,secret,display,invite,pending,expires,state,destination FROM joins WHERE op_id=?",
+            "SELECT request,grp,secret,display,invite,pending,expires,state,destination,started FROM joins WHERE op_id=?",
             [op],
             |r| {
                 Ok((
@@ -125,11 +126,16 @@ fn row(profile: &Profile, op: &str) -> Result<Option<(String, Row)>> {
                         expires: r.get::<_, Option<i64>>(6)?.map(|e| e as u64),
                         state: r.get(7)?,
                         destination: r.get(8)?,
+                        started: r.get::<_, i64>(9)? as u64,
                     },
                 ))
             },
         )
         .optional()?)
+}
+
+fn row_of(profile: &Profile, op: &str) -> Result<Row> {
+    Ok(row(profile, op)?.ok_or(STORAGE)?.1)
 }
 
 fn key(row: &Row) -> Result<SoftwareKey> {
@@ -205,13 +211,19 @@ pub(super) async fn join(profile: &mut Profile, input: &str) -> Result<Value> {
             return status_of(profile, op, row).await;
         }
         // The reply may have been lost after the server recorded or even
-        // approved the application. Check membership before an explicit resend.
-        if let Some(result) = recover(profile, op, &row).await? {
-            return Ok(result);
-        }
-        return match apply(profile, op, row).await {
-            Err(e) if e.code() == "access_denied" || e.code() == "id_conflict" => Err(UNCERTAIN),
-            other => other,
+        // approved the application. Look it up before an explicit resend.
+        return match locate(profile, op, row).await? {
+            Located::Pending(row) => pending_result(op, &row, &key(&row)?),
+            Located::Settled(result) => Ok(result),
+            Located::Absent => {
+                let row = row_of(profile, op)?;
+                match apply(profile, op, row).await {
+                    Err(e) if e.code() == "access_denied" || e.code() == "id_conflict" => {
+                        Err(UNCERTAIN)
+                    }
+                    other => other,
+                }
+            }
         };
     }
     let i = invitation(profile, &req.locator)?;
@@ -228,8 +240,8 @@ pub(super) async fn join(profile: &mut Profile, input: &str) -> Result<Value> {
         }
     };
     let inserted = profile.db.execute(
-        "INSERT INTO joins(op_id,request,grp,invite,display,secret,state,destination)
-         SELECT ?,?,?,?,?,?,'new',? WHERE (SELECT count(*) FROM joins)<256",
+        "INSERT INTO joins(op_id,request,grp,invite,display,secret,state,destination,started)
+         SELECT ?,?,?,?,?,?,'new',?,? WHERE (SELECT count(*) FROM joins)<256",
         params![
             op,
             request,
@@ -237,7 +249,9 @@ pub(super) async fn join(profile: &mut Profile, input: &str) -> Result<Value> {
             i.invite,
             req.display_name,
             &*key.secret_bytes(),
-            destination(&profile.endpoint)?
+            destination(&profile.endpoint)?,
+            // Set when the server's challenge arrives; zero means none did.
+            0i64
         ],
     )?;
     if inserted != 1 {
@@ -249,9 +263,21 @@ pub(super) async fn join(profile: &mut Profile, input: &str) -> Result<Value> {
 
 async fn apply(profile: &mut Profile, op: &str, mut row: Row) -> Result<Value> {
     let key = key(&row)?;
+    // Record when the server's challenge arrived, before the application is
+    // signed and sent. The application can land only while it is live.
+    let db = std::sync::Mutex::new(&mut profile.db);
     let pending = profile
         .endpoint
-        .join(&key, row.group, row.invite, &row.display)
+        .join_noting(&key, row.group, row.invite, &row.display, || {
+            let now = spaces_client::now()?;
+            let db = db.lock().map_err(|_| spaces_client::Error::Outbox)?;
+            db.execute(
+                "UPDATE joins SET started=? WHERE op_id=?",
+                params![now as i64, op],
+            )
+            .map_err(|_| spaces_client::Error::Outbox)?;
+            Ok(())
+        })
         .await?;
     profile.db.execute(
         "UPDATE joins SET pending=?,expires=?,state='pending' WHERE op_id=?",
@@ -262,24 +288,71 @@ async fn apply(profile: &mut Profile, op: &str, mut row: Row) -> Result<Value> {
     pending_result(op, &row, &key)
 }
 
-/// A Group that already admits the applicant key was joined, whatever reply
-/// was lost. Returns None while the key is not a member.
-async fn recover(profile: &mut Profile, op: &str, row: &Row) -> Result<Option<Value>> {
-    let key = key(row)?;
-    match profile.endpoint.open(&key, row.group).await {
-        Ok(_) => joined(profile, op, row).await.map(Some),
-        Err(spaces_client::Error::Denied) => Ok(None),
-        Err(other) => Err(other.into()),
+/// Where a join whose reply was lost before its request ID was saved stands.
+enum Located {
+    /// Found pending. The row now holds its request ID.
+    Pending(Row),
+    /// Joined, closed or withdrawn: the reply to give.
+    Settled(Value),
+    /// The server holds no request for this key and invitation, and was asked
+    /// only after any application could still land. Final.
+    Absent,
+}
+
+// A join proof is signed for a 60-second challenge. Allow for clock skew.
+const SETTLED_MS: u64 = 61_000;
+
+/// Look up this key's own request on the reviewed server. Only an unreachable
+/// server leaves the outcome uncertain.
+async fn locate(profile: &mut Profile, op: &str, mut row: Row) -> Result<Located> {
+    let key = key(&row)?;
+    // An answer is only as fresh as the moment the question was sent: a
+    // "none" asked before the deadline says nothing about a join landing later.
+    let asked = spaces_client::now()?;
+    let found = profile
+        .endpoint
+        .find_pending(&key, row.group, row.invite)
+        .await;
+    match found {
+        Ok(Found::Request(p, PendingState::Pending)) => {
+            profile.db.execute(
+                "UPDATE joins SET pending=?,expires=?,state='pending' WHERE op_id=?",
+                params![p.id, p.expires as i64, op],
+            )?;
+            row.pending = Some(p.id);
+            row.expires = Some(p.expires);
+            row.state = "pending".into();
+            Ok(Located::Pending(row))
+        }
+        Ok(Found::Request(_, PendingState::Approved)) => {
+            Ok(Located::Settled(joined(profile, op, &row).await?))
+        }
+        Ok(Found::Request(_, PendingState::Closed)) => {
+            set_state(profile, op, "closed")?;
+            Ok(Located::Settled(
+                json!({"operationId":op,"state":"failed","errorCode":"closed"}),
+            ))
+        }
+        // Only the server's explicit answer proves there is no request.
+        Ok(Found::None) if asked >= row.started.saturating_add(SETTLED_MS) => Ok(Located::Absent),
+        Ok(Found::None | Found::Unknown) | Err(_) => Err(UNCERTAIN),
     }
 }
 
-async fn status_of(profile: &mut Profile, op: &str, row: Row) -> Result<Value> {
+async fn status_of(profile: &mut Profile, op: &str, mut row: Row) -> Result<Value> {
+    if row.state == "new" {
+        row = match locate(profile, op, row).await? {
+            Located::Pending(row) => row,
+            Located::Settled(result) => return Ok(result),
+            Located::Absent => return Ok(json!({"operationId":op,"state":"retry"})),
+        };
+    }
     match row.state.as_str() {
         "joined" => return joined(profile, op, &row).await,
         "cancelled" => return Ok(json!({"operationId":op,"state":"cancelled"})),
         "closed" => return Ok(json!({"operationId":op,"state":"failed","errorCode":"closed"})),
         "pending" => {}
-        _ => return recover(profile, op, &row).await?.ok_or(UNCERTAIN),
+        _ => return Err(STORAGE),
     }
     let key = key(&row)?;
     let id = row.pending.ok_or(STORAGE)?;
@@ -303,12 +376,22 @@ pub(super) async fn status(profile: &mut Profile, input: &str) -> Result<Value> 
 pub(super) async fn cancel(profile: &mut Profile, input: &str) -> Result<Value> {
     let req: Operation = object(input)?;
     let op = req.operation_id.as_str();
-    let (_, row) = row(profile, op)?.ok_or(UNKNOWN)?;
+    let (_, mut row) = row(profile, op)?.ok_or(UNKNOWN)?;
     bound(profile, &row)?;
+    if row.state == "new" {
+        row = match locate(profile, op, row).await? {
+            Located::Pending(row) => row,
+            Located::Settled(result) => return Ok(result),
+            // Nothing was recorded and nothing still can be: withdraw locally.
+            Located::Absent => {
+                set_state(profile, op, "cancelled")?;
+                return Ok(json!({"operationId":op,"state":"cancelled"}));
+            }
+        };
+    }
     match row.state.as_str() {
         "pending" => {}
         "joined" => return joined(profile, op, &row).await,
-        "new" => return recover(profile, op, &row).await?.ok_or(UNCERTAIN),
         _ => {
             set_state(profile, op, "cancelled")?;
             return Ok(json!({"operationId":op,"state":"cancelled"}));
