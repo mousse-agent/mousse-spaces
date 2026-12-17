@@ -523,6 +523,18 @@ async fn hosted_only_profile_and_issuer_refresh() {
         p.call("groups.join.preview", &json!({"locator":"x"})).1["error"],
         "unsupported"
     );
+    for op in [
+        "groups.bots.register",
+        "groups.bots.remove",
+        "groups.bots.list",
+        "groups.bots.pending",
+    ] {
+        assert_eq!(
+            p.call(op, &json!({"groupId":"x"})).1["error"],
+            "unsupported",
+            "{op}"
+        );
+    }
     let create = json!({"target":"hosted","opId":OP,"name":"Team","displayName":"Ada"});
     let (_, reply) = p.call("groups.create", &create);
     let device_hex = reply["result"]["devicePublicKey"]

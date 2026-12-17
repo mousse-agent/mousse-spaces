@@ -169,6 +169,16 @@ Terminate the process to cancel an in-flight call and treat writes as uncertain.
 | `groups.status` | `operationId` (the create `opId`) | `{state: "retry"}` when nothing was journaled, so nothing was sent. Otherwise looks up the receipt on the server without sending the create: the created result, or `retry` when the server has no such Group. Only an explicit `groups.create` with the same `opId` sends it again. |
 | `groups.watch` | `groupId, channelIds` (1 to 8) | Version 2 only. Subscribes from each channel's current head and returns `{groupId, channels: [{channelId, head}]}`. The child then pushes events between replies (see below). Up to 8 watches per process. |
 | `groups.unwatch` | `groupId` | Version 2 only. Ends every watch of that Group and frees their slots at once. Returns `{groupId, unwatched}`, `false` when none was active. Each ended watch then writes one final `{reason: "ended", error: "unwatched"}` frame and nothing after it. To change a watch's channels, unwatch and watch again. |
+| `groups.bots.register` | `groupId, opId, expectedRevision, name` | Version 2 only, private server only. Registers a bot owned by this member, with a new key made and kept in `client.sqlite` (never returned). The server enables a member's own bot at once, run by this device. Returns `{revision, botId}`. A retry with the same `opId` registers the same key; read a lost reply back with `groups.commands.status`. |
+| `groups.bots.remove` | `groupId, opId, expectedRevision, botId` | Version 2 only, private server only. Removes a bot (its owner or a moderator). Returns `revision`. Once it committed, this profile forgets the key of a bot it ran. |
+| `groups.bots.list` | `groupId` | Version 2 only, private server only. Read locally: `{groupId, bots: [{botId, name}]}`, the bots this profile runs in that Group. |
+| `groups.bots.pending` | `groupId` | Version 2 only, private server only. Moderators: `{groupId, bots: [{botId, name, ownerMemberId}]}`, bots registered for members who have not approved them yet. |
+
+Only a member registers a bot, and only its own: there is no path for a
+moderator to register a bot for someone else, and no `bot.approve` flow. A
+bot's owner device must hold its key, which a registration made elsewhere
+would not give it. `groups.bots.pending` still lists bots registered that way
+by other clients, so a moderator can remove them.
 
 After `groups.watch`, the child writes unsolicited frames with the same
 framing, `{"ev":"groups.changed", ...}` with no `re`, only to a parent that
