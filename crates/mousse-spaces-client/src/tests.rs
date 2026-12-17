@@ -43,13 +43,13 @@ fn envelopes_and_handshake_are_closed_objects() {
     }
     // Version 1 keeps exactly its original five operations.
     assert_eq!(
-        hello(r#"{"version":1}"#).unwrap(),
+        hello(r#"{"version":1}"#).unwrap().0,
         json!({"version":1,"capabilities":[
             "groups.list","groups.info","groups.channels.info","groups.open","groups.send"
         ]})
     );
     assert_eq!(
-        hello(r#"{"version":2}"#).unwrap(),
+        hello(r#"{"version":2}"#).unwrap().0,
         json!({"version":2,"capabilities":CAPABILITIES})
     );
 }

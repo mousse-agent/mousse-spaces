@@ -363,3 +363,69 @@ pub(crate) async fn dispatch(profile: &mut Profile, op: Operation, input: &str) 
         Operation::IssuersSet => hosted::issuers(profile, input),
     }
 }
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct WatchRequest {
+    group_id: String,
+    channel_ids: Vec<String>,
+}
+
+/// Live change notices for one Group, from each channel's current head.
+pub struct Watch {
+    handle: String,
+    subscription: spaces_client::Subscription,
+}
+
+impl Watch {
+    /// The next `groups.changed` event. An error ends the watch.
+    pub async fn next(&mut self) -> Result<Value> {
+        Ok(match self.subscription.next().await? {
+            spaces_client::Event::Message { channel, seq, .. } => json!({
+                "ev":"groups.changed","groupId":self.handle,"channelId":hex::encode(channel),
+                "reason":"message","head":seq.to_string()
+            }),
+            spaces_client::Event::Changed { revision } => json!({
+                "ev":"groups.changed","groupId":self.handle,
+                "reason":"revision","revision":revision.to_string()
+            }),
+        })
+    }
+
+    pub fn group_id(&self) -> &str {
+        &self.handle
+    }
+}
+
+pub(crate) async fn watch(profile: &mut Profile, input: &str) -> Result<(Value, Watch)> {
+    let req: WatchRequest = object(input)?;
+    let channels = req
+        .channel_ids
+        .iter()
+        .map(|c| fixed::<16>(c))
+        .collect::<Result<Vec<Id>>>()?;
+    if !(1..=8).contains(&channels.len())
+        || (1..channels.len()).any(|i| channels[..i].contains(&channels[i]))
+    {
+        return Err(INVALID);
+    }
+    let mut client = connect(&profile.endpoint, &profile.groups, &req.group_id).await?;
+    let mut cursors = Vec::new();
+    for id in &channels {
+        cursors.push((*id, client.channel_info(*id).await?.summary.head));
+    }
+    // Events start strictly after these heads, which the ack reports: no
+    // gap, and nothing at or before an acknowledged head.
+    let (subscription, _) = client.subscribe(&cursors).await?;
+    let listed: Vec<Value> = cursors
+        .iter()
+        .map(|(id, head)| json!({"channelId":hex::encode(id),"head":head.to_string()}))
+        .collect();
+    Ok((
+        json!({"groupId":req.group_id,"channels":listed}),
+        Watch {
+            handle: req.group_id,
+            subscription,
+        },
+    ))
+}
