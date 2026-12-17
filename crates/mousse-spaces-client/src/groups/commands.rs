@@ -399,3 +399,101 @@ pub(super) async fn status(profile: &mut Profile, input: &str) -> Result<Value> 
         .await?
         .ok_or(UNKNOWN)
 }
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct ChannelEdit {
+    group_id: String,
+    op_id: String,
+    expected_revision: String,
+    #[serde(default)]
+    channel_id: Option<String>,
+    name: String,
+    member_ids: Vec<String>,
+    bot_ids: Vec<String>,
+}
+
+fn ids(raw: &[String]) -> Result<Vec<Id>> {
+    raw.iter().map(|s| fixed(s)).collect()
+}
+
+/// `groups.channels.create` (no channelId) and `groups.channels.update`.
+pub(super) async fn channel(profile: &mut Profile, input: &str, update: bool) -> Result<Value> {
+    let req: ChannelEdit = object(input)?;
+    if !token(&req.op_id) || req.channel_id.is_some() != update {
+        return Err(INVALID);
+    }
+    let expected = counter(&req.expected_revision)?;
+    let selection = spaces_core::Selection {
+        name: req.name.clone(),
+        members: ids(&req.member_ids)?,
+        bots: ids(&req.bot_ids)?,
+    };
+    let (kind, action) = match &req.channel_id {
+        Some(id) => (
+            "channels.update",
+            Action::UpdateChannel(fixed(id)?, selection),
+        ),
+        None => ("channels.create", Action::CreateChannel(selection)),
+    };
+    // Journal the roster as the signer orders it, so a reordered retry matches.
+    let sorted = |raw: &[String]| {
+        let mut ids = raw.to_vec();
+        ids.sort_unstable();
+        ids
+    };
+    let request = json!({"kind":kind,"expectedRevision":req.expected_revision,
+        "channelId":req.channel_id,"name":req.name,"memberIds":sorted(&req.member_ids),
+        "botIds":sorted(&req.bot_ids)});
+    let text = request.to_string();
+    let receipt = execute(
+        &mut profile.db,
+        &profile.endpoint,
+        &profile.groups,
+        &req.group_id,
+        &req.op_id,
+        &text,
+        expected,
+        Some(action),
+    )
+    .await?;
+    output(profile, &req.group_id, &request, &receipt)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct Permissions {
+    group_id: String,
+    op_id: String,
+    expected_revision: String,
+    members_can_add_channels: bool,
+    members_can_invite: bool,
+}
+
+pub(super) async fn permissions(profile: &mut Profile, input: &str) -> Result<Value> {
+    let req: Permissions = object(input)?;
+    if !token(&req.op_id) {
+        return Err(INVALID);
+    }
+    let expected = counter(&req.expected_revision)?;
+    let request = json!({"kind":"permissions","expectedRevision":req.expected_revision,
+        "membersCanAddChannels":req.members_can_add_channels,
+        "membersCanInvite":req.members_can_invite});
+    let text = request.to_string();
+    let action = Action::Permissions {
+        members_can_add_channels: req.members_can_add_channels,
+        members_can_invite: req.members_can_invite,
+    };
+    let receipt = execute(
+        &mut profile.db,
+        &profile.endpoint,
+        &profile.groups,
+        &req.group_id,
+        &req.op_id,
+        &text,
+        expected,
+        Some(action),
+    )
+    .await?;
+    output(profile, &req.group_id, &request, &receipt)
+}
