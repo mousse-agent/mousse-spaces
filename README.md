@@ -499,6 +499,8 @@ in a request are refused.
 |---|---|
 | stage | `{1: "stage", 2: spaceId (16 bytes), 3: epoch (uint), 4: receipt (bytes, at most 2048)}` |
 | status | `{1: "status", 2: spaceId (16 bytes)}` |
+| deny | `{1: "deny", 2: endpointRef (32 bytes), 3: untilMs (uint)}` |
+| undeny | `{1: "undeny", 2: endpointRef (32 bytes)}` |
 
 The receipt is the signed `mousse-spaces-assignment-v1` envelope the Plus
 issuer signs for a `stage` job. It is checked exactly as `plus-space-store`
@@ -514,13 +516,38 @@ way, so an expired receipt gets `invalid_receipt`; ask Plus for a fresh one.
 | staged | `{1: "staged", 2: spaceId, 3: epoch, 4: jobId, 5: handle}` (also `status` of a staged Space) |
 | exists | `{1: "exists", 2: spaceId, 3: epoch, 4: jobId, 5: handle}`: this (spaceId, epoch, jobId) was already staged and its file was revalidated |
 | none | `{1: "none", 2: spaceId}`: `status` of an unstaged Space |
+| initialized | `{1: "initialized", 2: spaceId, 3: epoch, 4: jobId, 5: handle, 7: ownerDeviceKeyHash (32), 8: creationOpId (16), 9: intentHash (32), 10: generalChannelId (16), 11: initializedAtMs (uint)}`: `status` once the owner has initialized the Space |
+| denied | `{1: "denied", 2: endpointRef, 3: untilMs}` |
+| undenied | `{1: "undenied", 2: endpointRef}` (also when nothing was denied) |
 | error | `{1: "error", 6: code}` |
 
 Error codes: `invalid_request`, `invalid_receipt`, `stage_refused` (the
 store refused it, for example another epoch or job for this Space), `busy`,
-`storage_unavailable` and `not_managed`. Retry `stage` with the same receipt
+`storage_unavailable`, `deny_list_full` and `not_managed`. Retry `stage` with the same receipt
 after any uncertain result while it is still fresh. Rust callers can use
 `mousse_spaces::admin_call(path, request)`. Retirement is not offered yet.
+
+`initialized` is reported only after the owner's initialization has been
+committed, flushed and recorded in the catalog; until then `status` says
+`staged`. It comes from the Space file's first receipt after the file is
+reverified through the store's checked open. Plus checks fields 7 and 8 against the reserved creator device
+(the SHA-256 fingerprint of its SEC1 key, as in passes) and creation
+operation; field 9 is the bootstrap hash of the name and display name.
+Field 11 is the node clock (Unix ms) when the first receipt was committed,
+recorded with the finalization and never derived later; a retry keeps it.
+
+`deny` refuses every pass whose `endpointRef` (pass key 16) matches until
+`untilMs`, and closes open sessions admitted with it at once. `untilMs` must
+lie in the future and at most 30 days ahead. A later `deny` can only extend
+a denial; `undeny` lifts it for new passes only. Every `deny` gets a
+sequence number, and a session admitted before it closes even if the
+denial is lifted again before the session notices. At most 4096 denials are kept; expired ones are
+dropped first, and `deny_list_full` is returned when none can be. The list
+is held in memory: the supervisor re-sends live denials after a restart.
+
+`ISSUER_KEYS` is re-read every 2 seconds, like `ASSIGNMENTS`. A file that
+fails to parse (or lists no key) keeps the last good keys and logs one line
+without its contents.
 
 ### Optional per-Group admission limits
 
