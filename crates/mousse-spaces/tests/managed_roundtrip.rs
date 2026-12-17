@@ -1012,3 +1012,73 @@ async fn deny_waits_for_an_authorized_event_and_nothing_follows_it() {
     drop(w);
     r.shutdown().await;
 }
+
+fn short_pass(device: u8, lifetime_ms: u64) -> Vec<u8> {
+    pass_with(
+        &key(0x11),
+        &key(device),
+        "open",
+        Spec {
+            lifetime_ms,
+            ..NORMAL
+        },
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn renewal_keeps_an_idle_session_past_the_first_expiry() {
+    let dir = tempfile::tempdir().unwrap();
+    let r = initialized(&dir.path().join("managed")).await;
+    let owner = key(0x33);
+    let provider =
+        || -> spaces_client::PassFuture { Box::pin(async { Ok(short_pass(0x33, 2_000)) }) };
+    let opened = now().unwrap();
+    let mut client =
+        r.e.open_managed_renewing(&owner, SPACE, provider)
+            .await
+            .unwrap();
+    let due = client.renew_at().unwrap();
+    assert!(due > opened && due < opened + 2_000);
+    // Idle until renewal is due, renew, then stay idle past the first expiry.
+    client.renew_when_due().await.unwrap();
+    assert!(client.renew_at().unwrap() > due);
+    tokio::time::sleep(Duration::from_millis(
+        (opened + 2_400).saturating_sub(now().unwrap()),
+    ))
+    .await;
+    client.group_info().await.unwrap();
+    drop(client);
+    r.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reauth_refuses_a_wrong_pass() {
+    let dir = tempfile::tempdir().unwrap();
+    let r = initialized(&dir.path().join("managed")).await;
+    let owner = key(0x33);
+    // A pass for another device closes the session.
+    let mut client =
+        r.e.open_managed(&owner, SPACE, short_pass(0x33, 60_000))
+            .await
+            .unwrap();
+    assert!(client.reauth(short_pass(0x44, 120_000)).await.is_err());
+    assert!(client.group_info().await.is_err());
+    drop(client);
+    // So does a pass that does not extend the session.
+    let mut client =
+        r.e.open_managed(&owner, SPACE, short_pass(0x33, 60_000))
+            .await
+            .unwrap();
+    assert!(client.reauth(short_pass(0x33, 1_000)).await.is_err());
+    drop(client);
+    // A newer pass for the same device is accepted and reports the new end.
+    let mut client =
+        r.e.open_managed(&owner, SPACE, short_pass(0x33, 60_000))
+            .await
+            .unwrap();
+    let end = client.reauth(short_pass(0x33, 120_000)).await.unwrap();
+    assert!(end > now().unwrap() + 60_000);
+    client.group_info().await.unwrap();
+    drop(client);
+    r.shutdown().await;
+}
