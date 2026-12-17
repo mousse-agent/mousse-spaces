@@ -118,12 +118,17 @@ struct Inner {
 pub struct Denials {
     inner: Arc<Mutex<Inner>>,
     changed: Arc<watch::Sender<u64>>,
+    /// Every managed send holds this for reading while it checks the
+    /// denial sequence and writes; `deny` holds it for writing until its
+    /// reply is sent, so no send authorized before a denial leaves after it.
+    gate: Arc<tokio::sync::RwLock<()>>,
 }
 impl Default for Denials {
     fn default() -> Self {
         Self {
             inner: Arc::default(),
             changed: Arc::new(watch::channel(0).0),
+            gate: Arc::default(),
         }
     }
 }
@@ -179,6 +184,14 @@ impl Denials {
     }
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+    /// Held by a send from its denial check until its bytes are written.
+    pub(crate) async fn hold(&self) -> tokio::sync::OwnedRwLockReadGuard<()> {
+        self.gate.clone().read_owned().await
+    }
+    /// Held by `deny` until its reply is sent: waits for in-flight sends.
+    pub(crate) async fn barrier(&self) -> tokio::sync::OwnedRwLockWriteGuard<()> {
+        self.gate.clone().write_owned().await
     }
     /// Resolve once `endpoint` is denied after sequence `seen`.
     pub(crate) async fn wait(&self, endpoint: [u8; 32], seen: u64) {

@@ -31,17 +31,21 @@ pub const REPLY_MAX: usize = 1024;
 /// Largest signed assignment receipt accepted, as for `plus-space-store`.
 pub const RECEIPT_MAX: usize = 2048;
 const DEADLINE: Duration = Duration::from_secs(5);
+/// Longest wait for in-flight managed sends before `deny` answers `busy`.
+const BARRIER_WAIT: Duration = Duration::from_secs(60);
 const CONNECTIONS: usize = 4;
 const REQUESTS: usize = 16;
 
 /// The managed engine, shared with the admin listener.
 pub struct Admin {
     pub(crate) engine: Arc<Mutex<Engine>>,
+    pub(crate) denials: Option<crate::Denials>,
 }
 
 /// A bound admin listener; `run` serves it until `stop`.
 pub struct AdminListener {
     engine: Arc<Mutex<Engine>>,
+    denials: Option<crate::Denials>,
     inner: platform::Listener,
 }
 
@@ -55,6 +59,7 @@ impl Admin {
         }
         Ok(AdminListener {
             engine: self.engine,
+            denials: self.denials,
             inner: platform::Listener::bind(path)?,
         })
     }
@@ -70,7 +75,7 @@ impl AdminListener {
                 Some(_) = tasks.join_next(), if !tasks.is_empty() => {},
                 accepted = self.inner.accept(), if tasks.len() < CONNECTIONS => {
                     if let Some(stream) = accepted? {
-                        tasks.spawn(serve(stream, self.engine.clone()));
+                        tasks.spawn(serve(stream, self.engine.clone(), self.denials.clone()));
                     }
                 }
             }
@@ -81,11 +86,37 @@ impl AdminListener {
     }
 }
 
-async fn serve<S: AsyncRead + AsyncWrite + Unpin>(mut stream: S, engine: Arc<Mutex<Engine>>) {
+async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
+    mut stream: S,
+    engine: Arc<Mutex<Engine>>,
+    denials: Option<crate::Denials>,
+) {
     for _ in 0..REQUESTS {
         let Ok(Ok(Some(body))) = timeout(DEADLINE, read_frame(&mut stream, REQUEST_MAX)).await
         else {
             return;
+        };
+        // `deny` is a barrier: it waits for every managed send that passed
+        // its denial check, and holds new ones until its reply is written.
+        let is_deny = Fields::decode(&body)
+            .ok()
+            .and_then(|mut f| f.text(1).ok())
+            .is_some_and(|op| op == "deny");
+        let barrier = match (&denials, is_deny) {
+            (Some(d), true) => match timeout(BARRIER_WAIT, d.barrier()).await {
+                Ok(g) => Some(g),
+                Err(_) => {
+                    let busy = cbor::encode(&error("busy"));
+                    if timeout(DEADLINE, write_frame(&mut stream, &busy))
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    continue;
+                }
+            },
+            _ => None,
         };
         // Never wait for the engine past the receipt's own deadline.
         let wait = match receipt_deadline(&body) {
@@ -115,6 +146,7 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(mut stream: S, engine: Arc<Mut
         {
             return;
         }
+        drop(barrier);
     }
 }
 

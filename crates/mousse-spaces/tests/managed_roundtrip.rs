@@ -141,6 +141,9 @@ fn endpoint(address: SocketAddr, t: &Tls) -> Endpoint {
 struct Running {
     e: Endpoint,
     assignments: Assignments,
+    denials: mousse_spaces::Denials,
+    /// The owner-only admin endpoint of this server.
+    admin: std::path::PathBuf,
     stop: oneshot::Sender<()>,
     task: JoinHandle<std::io::Result<()>>,
 }
@@ -158,6 +161,7 @@ async fn start(root: &Path) -> Running {
 
 async fn start_with(root: &Path, live: mousse_spaces::LiveLimits) -> Running {
     private_dir(root);
+    let denials = mousse_spaces::Denials::default();
     ManagedStore::open(root)
         .unwrap()
         .stage(StageRequest {
@@ -175,7 +179,7 @@ async fn start_with(root: &Path, live: mousse_spaces::LiveLimits) -> Running {
         Managed {
             store: ManagedStore::open(root).unwrap(),
             issuers: IssuerKeys::new([key(0x11).public_key()]).into(),
-            denials: Default::default(),
+            denials: denials.clone(),
             assignments: assignments.clone(),
             node_id: node_id(),
             boot_id: BOOT,
@@ -188,6 +192,15 @@ async fn start_with(root: &Path, live: mousse_spaces::LiveLimits) -> Running {
     .unwrap()
     .with_live_limits(live);
     let e = endpoint(server.address().unwrap(), &t);
+    let admin = if cfg!(windows) {
+        let mut n = [0u8; 8];
+        getrandom::fill(&mut n).unwrap();
+        format!(r"\\.\pipe\mousse-spaces-roundtrip-{}", hex::encode(n)).into()
+    } else {
+        root.parent().unwrap().join("admin.sock")
+    };
+    let listener = server.admin().await.unwrap().bind(&admin).unwrap();
+    tokio::spawn(listener.run(std::future::pending()));
     let (stop, rx) = oneshot::channel::<()>();
     let task = tokio::spawn(server.run(async move {
         let _ = rx.await;
@@ -195,6 +208,8 @@ async fn start_with(root: &Path, live: mousse_spaces::LiveLimits) -> Running {
     Running {
         e,
         assignments,
+        denials,
+        admin,
         stop,
         task,
     }
@@ -822,5 +837,163 @@ async fn an_event_queued_at_the_deadline_is_dropped_not_flushed() {
     .unwrap();
     assert_eq!(end, Error::Transport);
     drop(writer);
+    r.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_denied_subscriber_gets_no_more_events_and_is_closed() {
+    use spaces_client::Event;
+    let dir = tempfile::tempdir().unwrap();
+    let r = start(&dir.path().join("managed")).await;
+    let (issuer, owner) = (key(0x11), key(0x33));
+    let general =
+        r.e.initialize(
+            &owner,
+            SPACE,
+            pass(&issuer, &owner, "initialize"),
+            OP,
+            "Team",
+            "Ada",
+        )
+        .await
+        .unwrap()
+        .general;
+    let (mut sub, _) =
+        r.e.open_managed(&owner, SPACE, pass(&issuer, &owner, "open"))
+            .await
+            .unwrap()
+            .subscribe(&[(general, 0)])
+            .await
+            .unwrap();
+    let send = |text: &'static str| {
+        let e = r.e.clone();
+        let (issuer, owner) = (issuer.clone(), owner.clone());
+        async move {
+            let mut w = e
+                .open_managed(&owner, SPACE, pass(&issuer, &owner, "open"))
+                .await
+                .unwrap();
+            let draft = w.prepare(general, text).unwrap();
+            w.transmit(&draft)
+                .await
+                .unwrap()
+                .acknowledge()
+                .await
+                .unwrap();
+        }
+    };
+    send("before").await;
+    let wait = Duration::from_secs(10);
+    match tokio::time::timeout(wait, sub.next())
+        .await
+        .unwrap()
+        .unwrap()
+    {
+        Event::Message { message, .. } => assert_eq!(message.text, "before"),
+        Event::Changed { .. } => panic!("expected the message"),
+    }
+    // Deny and lift at once: the subscriber admitted before is still closed.
+    let now = spaces_client::now().unwrap();
+    r.denials.deny([0xe0; 32], now + 60_000, now).unwrap();
+    r.denials.undeny(&[0xe0; 32]);
+    // Woken by the denial itself: no other change is needed to close it.
+    let end = tokio::time::timeout(Duration::from_secs(3), sub.next())
+        .await
+        .expect("the denied subscriber was not woken");
+    assert!(
+        matches!(end, Err(Error::Denied)),
+        "expected access_denied, got {:?}",
+        end.err()
+    );
+    send("after").await;
+    r.shutdown().await;
+}
+
+/// `{1:"deny", 2:endpointRef, 3:untilMs}` over the admin socket.
+async fn admin_deny(path: &Path, endpoint: [u8; 32], until: u64) -> String {
+    use mousse_net_core::cbor::{self, Fields, Value};
+    let body = cbor::encode(&Value::Map(vec![
+        (1, Value::Text("deny".into())),
+        (2, Value::Bytes(endpoint.to_vec())),
+        (3, Value::Uint(until)),
+    ]));
+    let reply = mousse_spaces::admin_call(path, &body).await.unwrap();
+    Fields::decode(&reply).unwrap().text(1).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn deny_waits_for_an_authorized_event_and_nothing_follows_it() {
+    use spaces_client::Event;
+    let dir = tempfile::tempdir().unwrap();
+    let pause = std::sync::Arc::new(mousse_spaces::Pause::default());
+    let live = mousse_spaces::LiveLimits {
+        send_pause: Some(pause.clone()),
+        ..Default::default()
+    };
+    let r = start_with(&dir.path().join("managed"), live).await;
+    let (issuer, owner) = (key(0x11), key(0x33));
+    let general =
+        r.e.initialize(
+            &owner,
+            SPACE,
+            pass(&issuer, &owner, "initialize"),
+            OP,
+            "Team",
+            "Ada",
+        )
+        .await
+        .unwrap()
+        .general;
+    let (mut sub, _) =
+        r.e.open_managed(&owner, SPACE, pass(&issuer, &owner, "open"))
+            .await
+            .unwrap()
+            .subscribe(&[(general, 0)])
+            .await
+            .unwrap();
+    let mut w =
+        r.e.open_managed(&owner, SPACE, pass(&issuer, &owner, "open"))
+            .await
+            .unwrap();
+    let draft = w.prepare(general, "authorized").unwrap();
+    w.transmit(&draft)
+        .await
+        .unwrap()
+        .acknowledge()
+        .await
+        .unwrap();
+    // The event passed its checks and waits to be written.
+    tokio::time::timeout(Duration::from_secs(10), pause.reached.notified())
+        .await
+        .unwrap();
+    let path = r.admin.clone();
+    let until = now().unwrap() + 60_000;
+    let mut deny = tokio::spawn(async move { admin_deny(&path, [0xe0; 32], until).await });
+    // `deny` is a barrier: it cannot succeed while that send is in flight.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(500), &mut deny)
+            .await
+            .is_err(),
+        "deny returned while an authorized event was still unsent"
+    );
+    pause.resume.notify_one();
+    assert_eq!(deny.await.unwrap(), "denied");
+    // The event written before `deny` returned arrives; nothing after it.
+    let wait = Duration::from_secs(10);
+    match tokio::time::timeout(wait, sub.next())
+        .await
+        .unwrap()
+        .unwrap()
+    {
+        Event::Message { message, .. } => assert_eq!(message.text, "authorized"),
+        Event::Changed { .. } => panic!("expected the message"),
+    }
+    let end = tokio::time::timeout(wait, sub.next()).await.unwrap();
+    assert!(
+        matches!(end, Err(Error::Denied)),
+        "expected access_denied, got {:?}",
+        end.err()
+    );
+    drop(w);
     r.shutdown().await;
 }

@@ -88,6 +88,10 @@ pub struct LiveLimits {
     /// Test hook: pause after a batch is authorized, before it is sent.
     #[doc(hidden)]
     pub pause: Option<Arc<Pause>>,
+    /// Test hook: pause after an event passed its fence and denial checks,
+    /// before it is written.
+    #[doc(hidden)]
+    pub send_pause: Option<Arc<Pause>>,
     /// Test hook: pause after the reply to this request kind is built,
     /// before it is sent.
     #[doc(hidden)]
@@ -136,6 +140,7 @@ impl Default for LiveLimits {
             send_timeout: EVENT_SEND,
             send_buffer: None,
             pause: None,
+            send_pause: None,
             reply_pause: None,
         }
     }
@@ -357,6 +362,7 @@ impl Server {
     pub async fn admin(&self) -> Option<Admin> {
         matches!(self.engine.lock().await.backend, Backend::Managed(_)).then(|| Admin {
             engine: self.engine.clone(),
+            denials: self.denials.clone(),
         })
     }
     /// Tighten or relax the slow-subscriber bounds.
@@ -464,7 +470,7 @@ async fn connection(
         let next = tokio::select! {
             next = timeout_at(expiry.map_or(idle, |e| e.min(idle)), socket.next()) => next,
             () = revoked => {
-                expired(&mut socket).await;
+                denied(&mut socket).await;
                 return;
             }
         };
@@ -562,6 +568,13 @@ async fn connection(
                 return;
             };
             pause_reply(&limits, "subscribe").await;
+            // No ack for a session whose endpoint was denied meanwhile; a
+            // denial waits until this ack is written.
+            let held = hold(&denials).await;
+            if revoked_now(&denials, &next) {
+                denied(&mut socket).await;
+                return;
+            }
             // On any failure, including the deadline, drop the socket
             // without flushing.
             if !matches!(
@@ -570,9 +583,11 @@ async fn connection(
             ) {
                 return;
             }
+            drop(held);
             drop(open);
             if let (Some(sub), Some(fence)) = (sub, fence) {
-                live(socket, next, sub, engine, wake, limits, fence).await;
+                let revocation = Revocation { fence, denials };
+                live(socket, next, sub, engine, wake, limits, revocation).await;
                 drop(slot);
             }
             return;
@@ -643,16 +658,58 @@ async fn connection(
         if open.is_some() {
             pause_reply(&limits, &kind).await;
         }
+        let held = hold(&denials).await;
+        if revoked_now(&denials, &state) {
+            denied(&mut socket).await;
+            return;
+        }
         match timeout_at(send_by, socket.send(Message::Binary(reply.into()))).await {
             Ok(Ok(())) => {}
             // A reply queued at the deadline is dropped with the socket,
             // never flushed behind a close frame.
             _ => return,
         }
+        drop(held);
         drop(open);
         if matches!(state, State::Closed) {
             return;
         }
+    }
+}
+
+/// What ends a subscription early: the Group's revocation fence and, on a
+/// managed server, a denial of the session's endpoint.
+struct Revocation {
+    fence: Arc<Fence>,
+    denials: Option<Denials>,
+}
+
+/// The denial gate, held for reading by a managed send.
+async fn hold(denials: &Option<Denials>) -> Option<tokio::sync::OwnedRwLockReadGuard<()>> {
+    match denials {
+        Some(d) => Some(d.hold().await),
+        None => None,
+    }
+}
+
+/// Close a session whose endpoint was denied. Nothing is queued: every send
+/// checks the denial before writing.
+async fn denied<S>(socket: &mut tokio_tungstenite::WebSocketStream<S>)
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let reason = CloseFrame {
+        code: CloseCode::Policy,
+        reason: "access_denied".into(),
+    };
+    let _ = timeout(DEADLINE, socket.close(Some(reason))).await;
+}
+
+/// Whether this managed session's endpoint was denied after it was admitted.
+fn revoked_now(denials: &Option<Denials>, state: &State) -> bool {
+    match (denials, state.endpoint()) {
+        (Some(d), Some((e, seen))) => d.denied_since(&e, seen),
+        _ => false,
     }
 }
 
@@ -665,10 +722,11 @@ async fn live<S>(
     engine: Arc<Mutex<Engine>>,
     mut wake: watch::Receiver<u64>,
     limits: LiveLimits,
-    fence: Arc<Fence>,
+    revocation: Revocation,
 ) where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
+    let Revocation { fence, denials } = revocation;
     let expiry = state.deadline().map(tokio::time::Instant::from_std);
     let close = |code: CloseCode, reason: &'static str| CloseFrame {
         code,
@@ -734,6 +792,18 @@ async fn live<S>(
                     fenced = true;
                     break;
                 }
+                // Like the generation: no event leaves after a denial of
+                // this session's endpoint, even one lifted since. The denial
+                // waits for this check and write to finish.
+                let _held = hold(&denials).await;
+                if revoked_now(&denials, &state) {
+                    denied(&mut socket).await;
+                    return;
+                }
+                if let Some(p) = &limits.send_pause {
+                    p.reached.notify_one();
+                    p.resume.notified().await;
+                }
                 let now = tokio::time::Instant::now();
                 let Some(send_by) = release_by(expiry, now) else {
                     expired(&mut socket).await;
@@ -756,7 +826,17 @@ async fn live<S>(
             }
         }
         let deadline = expiry.unwrap_or_else(|| tokio::time::Instant::now() + DEADLINE * 1000);
+        let revoked = async {
+            match (&denials, state.endpoint()) {
+                (Some(d), Some((e, seen))) => d.wait(e, seen).await,
+                _ => std::future::pending().await,
+            }
+        };
         tokio::select! {
+            () = revoked => {
+                denied(&mut socket).await;
+                return;
+            }
             _ = tokio::time::sleep_until(deadline) => {
                 if expiry.is_some() {
                     expired(&mut socket).await;

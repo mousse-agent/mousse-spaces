@@ -537,7 +537,10 @@ Field 11 is the node clock (Unix ms) when the first receipt was committed,
 recorded with the finalization and never derived later; a retry keeps it.
 
 `deny` refuses every pass whose `endpointRef` (pass key 16) matches until
-`untilMs`, and closes open sessions admitted with it at once. `untilMs` must
+`untilMs`, and closes open sessions and subscriptions admitted with it at
+once (close code policy, reason `access_denied`). `deny` is a barrier: it
+answers only after every reply, ack or event that already passed its denial
+check has been written, and nothing for that endpoint is written after it. `untilMs` must
 lie in the future and at most 30 days ahead. A later `deny` can only extend
 a denial; `undeny` lifts it for new passes only. Every `deny` gets a
 sequence number, and a session admitted before it closes even if the
