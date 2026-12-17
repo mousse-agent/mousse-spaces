@@ -14,6 +14,11 @@ mousse-spaces op
 mousse-spaces keygen NEW_KEY_FILE
 mousse-spaces serve ROOT LOOPBACK_IP:PORT CERT_DER KEY_PKCS8 SERVER_KEY CREATOR_PUBLIC_HEX
 mousse-spaces serve-public ROOT BIND_IP:PORT PUBLIC_HOST CERT_DER KEY_PKCS8 SERVER_KEY CREATOR_PUBLIC_HEX
+
+For CREATOR_PUBLIC_HEX, pass @CREATOR_FILE instead to pair a creator with a code.
+If CREATOR_FILE holds a paired key, it is used. Otherwise the server writes a
+one-use setup link and code to the private file CREATOR_FILE.code and saves
+the confirmed creator key to CREATOR_FILE. Deliver the code privately.
 mousse-spaces serve --managed MANAGED_ROOT LOOPBACK_IP:PORT CERT_DER KEY_PKCS8 SERVER_KEY ISSUER_KEYS ASSIGNMENTS NODE_ID_HEX BOOT_ID_HEX [ADMIN_SOCKET]
 mousse-spaces serve-public --managed MANAGED_ROOT BIND_IP:PORT PUBLIC_HOST CERT_DER KEY_PKCS8 SERVER_KEY ISSUER_KEYS ASSIGNMENTS NODE_ID_HEX BOOT_ID_HEX [ADMIN_SOCKET]
   ISSUER_KEYS and ASSIGNMENTS are sealed: a 'FORMAT v1 COUNT' header, the entries, then 'end SHA256' (see README).
@@ -121,6 +126,29 @@ fn action(args: &[&str]) -> Result<Command> {
         ["rename", name] => Command::Rename(name.to_string()),
         ["allow-channels", value] => Command::AllowChannelCreation(value.parse()?),
         _ => return Err(HELP.into()),
+    })
+}
+
+fn private_file(path: &str, data: &[u8]) -> std::io::Result<()> {
+    let mut options = File::options();
+    options.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)?;
+    file.write_all(data)?;
+    file.sync_all()
+}
+
+/// Write a new private file and move it over any stale one.
+fn replace_private_file(path: &str, data: &[u8]) -> std::io::Result<()> {
+    let staged = format!("{path}.tmp");
+    let _ = std::fs::remove_file(&staged);
+    private_file(&staged, data)?;
+    std::fs::rename(&staged, path).inspect_err(|_| {
+        let _ = std::fs::remove_file(&staged);
     })
 }
 
@@ -353,7 +381,14 @@ fn serve(
 ) -> Result<()> {
     let store = Service::open(root)?;
     let signing = load(signing)?;
-    let creator = public(creator)?;
+    let (creator, pair) = match creator.strip_prefix('@') {
+        None => (Some(public(creator)?), None),
+        Some(path) => match std::fs::read_to_string(path) {
+            Ok(saved) => (Some(public(saved.trim())?), None),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (None, Some(path.to_owned())),
+            Err(e) => return Err(e.into()),
+        },
+    };
     runtime()?.block_on(async {
         let (cert, tls_key) = (material(cert)?, material(tls_key)?);
         let server = match host {
@@ -368,6 +403,19 @@ fn serve(
             "Listening on {} (TLS {scope}). Local storage encryption is unverified.",
             server.address()?
         );
+        if let Some(path) = pair {
+            let saved = path.clone();
+            let issued = server
+                .issue_creator_code(Box::new(move |key| {
+                    private_file(&saved, hex::encode(key.as_bytes()).as_bytes())?;
+                    let _ = std::fs::remove_file(format!("{saved}.code"));
+                    Ok(())
+                }))
+                .await?;
+            let text = Zeroizing::new(format!("{}\n{}\n", issued.link, &*issued.code));
+            replace_private_file(&format!("{path}.code"), text.as_bytes())?;
+            eprintln!("Creator code written to {path}.code. It expires in ten minutes.");
+        }
         server.run(std::future::pending()).await?;
         Ok::<(), Box<dyn std::error::Error>>(())
     })?;
@@ -382,5 +430,19 @@ fn main() -> ExitCode {
             eprintln!("{e}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_stale_code_file_is_replaced_atomically() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("creator.code");
+        let path = path.to_str().unwrap();
+        std::fs::write(path, b"stale").unwrap();
+        super::replace_private_file(path, b"fresh").unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), b"fresh");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 }

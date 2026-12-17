@@ -2,6 +2,8 @@
 //! No cleartext upgrade or browser endpoint.
 mod admin;
 mod dispatch;
+mod pairing;
+pub use pairing::{CreatorCode, OnPaired};
 mod live;
 pub use admin::{call as admin_call, Admin, AdminListener};
 pub use dispatch::{Assignment, Assignments, Managed};
@@ -55,6 +57,8 @@ pub struct Server {
     engine: Arc<Mutex<Engine>>,
     /// Public host name or IP clients dial. `None` keeps the loopback-only mode.
     public: Option<String>,
+    /// SHA-256 of the leaf's DER SubjectPublicKeyInfo, for setup links.
+    pin: [u8; 32],
     /// Bumped after every committed write; subscribers then poll.
     changes: Arc<watch::Sender<u64>>,
     live: LiveLimits,
@@ -201,6 +205,15 @@ fn public_host(host: &str) -> io::Result<String> {
 
 /// Split a certificate file of concatenated DER certificates, leaf first and
 /// then any intermediates, so the server sends the full chain.
+fn leaf_pin(raw: &[u8]) -> io::Result<[u8; 32]> {
+    use sha2::{Digest, Sha256};
+    let invalid = || io::Error::from(io::ErrorKind::InvalidInput);
+    let certs = chain(raw).map_err(|_| invalid())?;
+    let leaf = certs.first().ok_or_else(invalid)?;
+    let cert = webpki::EndEntityCert::try_from(leaf).map_err(|_| invalid())?;
+    Ok(Sha256::digest(cert.subject_public_key_info().as_ref()).into())
+}
+
 fn chain(raw: &[u8]) -> Result<Vec<CertificateDer<'static>>, rustls::Error> {
     const MAX: usize = 8;
     let bad = || rustls::Error::General("invalid certificate chain".into());
@@ -240,12 +253,17 @@ impl Server {
         cert: Vec<u8>,
         pkcs8: Vec<u8>,
         signing: SoftwareKey,
-        creator: PublicKey,
+        creator: impl Into<Option<PublicKey>>,
     ) -> io::Result<Self> {
-        if !addr.ip().is_loopback() || signing.public_key() == creator {
+        let creator = creator.into();
+        if !addr.ip().is_loopback() || Some(signing.public_key()) == creator {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        let backend = Backend::Standalone { store, creator };
+        let backend = Backend::Standalone {
+            store,
+            creator,
+            pairing: None,
+        };
         Self::bind_backend(addr, None, backend, cert, pkcs8, signing).await
     }
 
@@ -259,12 +277,17 @@ impl Server {
         cert: Vec<u8>,
         pkcs8: Vec<u8>,
         signing: SoftwareKey,
-        creator: PublicKey,
+        creator: impl Into<Option<PublicKey>>,
     ) -> io::Result<Self> {
-        if signing.public_key() == creator {
+        let creator = creator.into();
+        if Some(signing.public_key()) == creator {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        let backend = Backend::Standalone { store, creator };
+        let backend = Backend::Standalone {
+            store,
+            creator,
+            pairing: None,
+        };
         Self::bind_backend(
             addr,
             Some(public_host(host)?),
@@ -343,6 +366,7 @@ impl Server {
                 .with_single_cert(chain(&cert)?, PrivatePkcs8KeyDer::from(pkcs8).into())
         })
         .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+        let pin = leaf_pin(&cert)?;
         config.send_tls13_tickets = 0;
         config.max_early_data_size = 0;
         let listener = TcpListener::bind(addr).await?;
@@ -356,6 +380,7 @@ impl Server {
             tls: TlsAcceptor::from(Arc::new(config)),
             engine: Arc::new(Mutex::new(Engine { backend, signing })),
             public,
+            pin,
             changes: Arc::new(watch::channel(0).0),
             live: LiveLimits::default(),
             fences: Fences::default(),
@@ -375,6 +400,48 @@ impl Server {
         self.live = live;
         self
     }
+    /// Issue a single-use creator code for a standalone server started without
+    /// a creator. Deliver the code privately and separately from the link.
+    /// `on_paired` must durably save the confirmed key; it becomes the only creator.
+    pub async fn issue_creator_code(&self, on_paired: OnPaired) -> io::Result<CreatorCode> {
+        let addr = self.address()?;
+        let host = match &self.public {
+            Some(name) => name.clone(),
+            None => match addr.ip() {
+                std::net::IpAddr::V6(ip) => format!("[{ip}]"),
+                ip => ip.to_string(),
+            },
+        };
+        let origin = format!("https://{host}:{}", addr.port());
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()
+            .and_then(|t| u64::try_from(t.as_millis()).ok())
+            .ok_or(io::ErrorKind::InvalidInput)?;
+        let loopback = self.public.is_none();
+        let mut engine = self.engine.lock().await;
+        let issued =
+            pairing::Pairing::issue(&engine.signing, &origin, self.pin, loopback, now, on_paired)?;
+        let dispatch::Backend::Standalone {
+            creator: None,
+            pairing,
+            ..
+        } = &mut engine.backend
+        else {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        };
+        // An unused code that has expired can be replaced.
+        if let Some(slot) = pairing.as_mut() {
+            slot.expire(now);
+        }
+        if pairing.as_ref().is_some_and(|p| p.live()) {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
+        let (slot, code) = issued;
+        *pairing = Some(Box::new(slot));
+        Ok(code)
+    }
+
     pub fn address(&self) -> io::Result<SocketAddr> {
         self.listener.local_addr()
     }
@@ -461,6 +528,22 @@ async fn connection(
     tls: TlsAcceptor,
     engine: Arc<Mutex<Engine>>,
     shared: Shared,
+) {
+    let mut pairing = None;
+    session(stream, host, tls, engine.clone(), shared, &mut pairing).await;
+    // A socket that leaves mid-exchange frees the creator code slot.
+    if let Some(channel) = pairing {
+        engine.lock().await.abandon(channel);
+    }
+}
+
+async fn session(
+    stream: TcpStream,
+    host: String,
+    tls: TlsAcceptor,
+    engine: Arc<Mutex<Engine>>,
+    shared: Shared,
+    pairing: &mut Option<spaces_core::Id>,
 ) {
     let Shared {
         changes,
@@ -550,6 +633,9 @@ async fn connection(
                     | "device.list"
                     | "pending.status"
                     | "pending.cancel"
+                    | "pair.hello"
+                    | "pair.begin"
+                    | "pair.finish"
                     | "subscribe"
                     | "pending.find"
                     | "reauth"
@@ -677,6 +763,10 @@ async fn connection(
             return;
         };
         state = next;
+        *pairing = match &state {
+            State::Pairing(channel) => Some(*channel),
+            _ => None,
+        };
         let (reply, committed) = reply;
         if let (Some(f), true) = (&fence, committed) {
             f.generation

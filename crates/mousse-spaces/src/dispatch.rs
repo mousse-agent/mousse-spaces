@@ -1,5 +1,6 @@
 mod live;
 pub(crate) use live::Subscription;
+use spaces_core::creator_pairing::Failed;
 use spaces_core::{
     pass::{Expect, Mode, SpacePass},
     wire::{
@@ -26,8 +27,13 @@ pub(crate) struct Engine {
     pub signing: SoftwareKey,
 }
 pub(crate) enum Backend {
-    /// Self-hosted: a provisioned creator key; never accepts a Space pass.
-    Standalone { store: Service, creator: PublicKey },
+    /// Self-hosted: a provisioned or paired creator key; never accepts a
+    /// Space pass. `creator` is `None` until a creator code is confirmed.
+    Standalone {
+        store: Service,
+        creator: Option<PublicKey>,
+        pairing: Option<Box<crate::pairing::Pairing>>,
+    },
     /// Hosted by Mousse Plus: every session needs a pass from a pinned issuer.
     Managed(Managed),
 }
@@ -246,6 +252,8 @@ impl Live {
 }
 pub(crate) enum State {
     New,
+    /// A creator code exchange bound to this socket's local channel handle.
+    Pairing(Id),
     Challenged(Challenge),
     Active {
         proof: Proof,
@@ -315,6 +323,28 @@ fn failure(
 }
 
 impl Engine {
+    /// The live creator code slot of a standalone server with no creator yet.
+    fn unclaimed(&mut self) -> std::result::Result<&mut crate::pairing::Pairing, Failed> {
+        match &mut self.backend {
+            Backend::Standalone {
+                creator: None,
+                pairing: Some(slot),
+                ..
+            } => Ok(&mut **slot),
+            _ => Err(Failed),
+        }
+    }
+
+    /// Free the slot when a socket leaves mid-exchange.
+    pub fn abandon(&mut self, channel: Id) {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |t| u64::try_from(t.as_millis()).unwrap_or(u64::MAX));
+        if let Ok(slot) = self.unclaimed() {
+            slot.abandon(channel, now);
+        }
+    }
+
     pub fn respond(&mut self, state: &mut State, request: Frame) -> Frame {
         // Authentication consumes the challenge before consulting the Group.
         let established =
@@ -323,8 +353,12 @@ impl Engine {
             Ok(response) => response,
             Err(err) => {
                 let find = request.kind == "pending.find";
-                let (code, retry) =
-                    failure(err.downcast_ref::<spaces_store::Error>(), established, find);
+                // Every creator code failure looks the same to the peer.
+                let (code, retry) = if request.kind.starts_with("pair.") {
+                    ("pairing_failed", 0)
+                } else {
+                    failure(err.downcast_ref::<spaces_store::Error>(), established, find)
+                };
                 // A stale continuation can restart at page one on this socket.
                 if !(established && request.kind == "channel.list" && code == "stale_revision") {
                     *state = State::Closed;
@@ -343,6 +377,37 @@ impl Engine {
     fn dispatch(&mut self, state: &mut State, r: &Frame) -> Result<(&'static str, Vec<u8>)> {
         let now = u64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis())?;
         match (r.kind.as_str(), &mut *state) {
+            ("pair.hello", State::New) => {
+                ensure(r.group.is_none())?;
+                let slot = self.unclaimed()?;
+                let mut channel = [0; 16];
+                getrandom::fill(&mut channel).map_err(|_| Failed)?;
+                let body = slot.hello(channel, &r.body, now)?;
+                *state = State::Pairing(channel);
+                Ok(("challenge", body))
+            }
+            ("pair.begin", State::Pairing(channel)) => {
+                ensure(r.group.is_none())?;
+                let channel = *channel;
+                Ok(("ok", self.unclaimed()?.begin(channel, &r.body, now)?))
+            }
+            ("pair.finish", State::Pairing(channel)) => {
+                let channel = *channel;
+                *state = State::Closed;
+                ensure(r.group.is_none())?;
+                let server = self.signing.public_key();
+                let (key, claim) = self.unclaimed()?.finish(channel, &r.body, now)?;
+                ensure(key != server)?;
+                let Backend::Standalone {
+                    creator, pairing, ..
+                } = &mut self.backend
+                else {
+                    return Err(Failed.into());
+                };
+                *creator = Some(key);
+                *pairing = None;
+                Ok(("ok", pack(vec![(1, bytes(&claim))])))
+            }
             ("hello", State::New) => {
                 ensure(r.group.is_none())?;
                 let mut f = Fields::decode(&r.body)?;
@@ -386,7 +451,7 @@ impl Engine {
                         };
                         return Ok((kind, body));
                     }
-                    Backend::Standalone { store, creator } => (store, *creator),
+                    Backend::Standalone { store, creator, .. } => (store, *creator),
                 };
                 let body = match proof.login() {
                     // A standalone server never accepts a hosted pass.
@@ -395,11 +460,11 @@ impl Engine {
                     | Login::ManagedJoin { .. }
                     | Login::ManagedPending { .. } => return Err(wire::Invalid.into()),
                     Login::Creator => {
-                        ensure(proof.actor() == creator)?;
+                        ensure(Some(proof.actor()) == creator)?;
                         pack(vec![(7, text("creator"))])
                     }
                     Login::Join { .. } => {
-                        ensure(proof.actor() != creator)?;
+                        ensure(creator.is_none_or(|c| proof.actor() != c))?;
                         let p = store.request_join(&proof, now)?;
                         return Ok((
                             "pending",
@@ -407,7 +472,7 @@ impl Engine {
                         ));
                     }
                     Login::AddDevice { .. } => {
-                        ensure(proof.actor() != creator)?;
+                        ensure(creator.is_none_or(|c| proof.actor() != c))?;
                         let request = store.request_device(&proof, now)?;
                         // The new key gets no session until another device approves it.
                         return Ok((
@@ -416,7 +481,7 @@ impl Engine {
                         ));
                     }
                     Login::PendingStatus(id) | Login::PendingCancel(id) => {
-                        ensure(proof.actor() != creator)?;
+                        ensure(creator.is_none_or(|c| proof.actor() != c))?;
                         let outcome = match store.pending_request(&proof, now)? {
                             PendingState::Pending => "pending",
                             PendingState::Closed => "closed",
@@ -426,7 +491,7 @@ impl Engine {
                         return Ok(("ok", pack(vec![(1, bytes(id)), (2, text(outcome))])));
                     }
                     Login::PendingFind(_) => {
-                        ensure(proof.actor() != creator)?;
+                        ensure(creator.is_none_or(|c| proof.actor() != c))?;
                         // An explicit answer: only "none" proves there is no request.
                         let body = match store.find_pending(&proof, now)? {
                             Lookup::None => pack(vec![(2, text("none"))]),
@@ -447,7 +512,7 @@ impl Engine {
                         return Ok(("ok", body));
                     }
                     Login::Open => {
-                        ensure(proof.actor() != creator)?;
+                        ensure(creator.is_none_or(|c| proof.actor() != c))?;
                         opened(&store.remote(&proof)?, "standalone")?
                     }
                 };
@@ -505,13 +570,14 @@ impl Engine {
                         ensure(a.limits == grant.limits && a.history_days == history_days)?;
                         m.store.authorized(grant)?
                     }
-                    (Backend::Standalone { store, creator }, None) => {
+                    (Backend::Standalone { store, creator, .. }, None) => {
                         if !matches!(proof.login(), Login::Creator) {
                             store.remote(proof)?
                         } else {
                             ensure(kind == "command")?;
                             let signed = single(&r.body)?;
-                            let created = store.create_signed(proof, *creator, &signed, now)?;
+                            let creator = creator.ok_or(wire::Invalid)?;
+                            let created = store.create_signed(proof, creator, &signed, now)?;
                             return Ok((
                                 "ok",
                                 pack(vec![
