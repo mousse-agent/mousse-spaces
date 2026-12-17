@@ -1,4 +1,5 @@
 mod commands;
+mod hosted;
 mod join;
 mod outbox;
 #[cfg(test)]
@@ -6,7 +7,7 @@ mod tests;
 
 use crate::{
     object,
-    profile::{fixed, Binding, Profile},
+    profile::{fixed, Binding, Profile, PASS_REQUIRED},
     Endpoint, Operation, Result, DENIED, FULL, INVALID,
 };
 use rusqlite::{params, Connection, OptionalExtension};
@@ -48,13 +49,45 @@ struct Open {
     after: Option<String>,
 }
 
+/// Log in to one enrolled Group. A hosted Group uses the node and `open`
+/// pass its parent supplied; without a live pass this fails with
+/// `pass_required` and raises `pass.needed`. A node that refuses the pass
+/// is treated the same way, so the parent fetches a fresh one.
+async fn login<'a>(
+    endpoint: &Endpoint,
+    entry: &'a Binding,
+) -> Result<spaces_client::Result<Client<'a, Binding>>> {
+    let Some(hosted) = &entry.hosted else {
+        return Ok(endpoint.open_with_signer(entry, entry.group).await);
+    };
+    let s = hosted.usable()?;
+    let opened = s
+        .endpoint
+        .open_managed_with_signer(&hosted.key, entry, entry.group, s.pass)
+        .await;
+    if matches!(opened, Err(spaces_client::Error::Denied)) {
+        hosted.reject();
+        return Err(PASS_REQUIRED);
+    }
+    Ok(opened)
+}
+
 async fn connect<'a>(
     endpoint: &Endpoint,
     groups: &'a [Binding],
     handle: &str,
 ) -> Result<Client<'a, Binding>> {
     let entry = groups.iter().find(|g| g.handle == handle).ok_or(DENIED)?;
-    Ok(endpoint.open_with_signer(entry, entry.group).await?)
+    Ok(login(endpoint, entry).await??)
+}
+
+/// The Groups this session may see: hosted ones only from version 2.
+fn visible(profile: &Profile) -> impl Iterator<Item = &Binding> {
+    let shown = profile.hosted_visible;
+    profile
+        .groups
+        .iter()
+        .filter(move |g| shown || g.hosted.is_none())
 }
 
 fn summary(db: &Connection, handle: &str, c: &ChannelSummary) -> Result<Value> {
@@ -129,12 +162,12 @@ async fn listed_directory(
 }
 
 async fn list(profile: &mut Profile, req: List) -> Result<Value> {
-    let mut iter = profile.groups.iter().peekable();
+    let mut iter = visible(profile).peekable();
     if let Some(cursor) = req.cursor {
         iter.find(|g| g.handle == cursor).ok_or(INVALID)?;
     }
     while let Some(entry) = iter.next() {
-        let opened = profile.endpoint.open_with_signer(entry, entry.group).await;
+        let opened = login(&profile.endpoint, entry).await?;
         let Some(d) = listed_directory(opened).await? else {
             continue;
         };
@@ -248,6 +281,28 @@ async fn history(profile: &mut Profile, req: Older) -> Result<Value> {
 }
 
 pub(crate) async fn dispatch(profile: &mut Profile, op: Operation, input: &str) -> Result<Value> {
+    if !profile.hosted_visible {
+        // A version 1 session cannot satisfy passes: hosted Groups do not
+        // exist for it, under any operation.
+        if matches!(
+            op,
+            Operation::Create | Operation::CreateStatus | Operation::PassSupply
+        ) {
+            return Err(crate::Failure("unsupported"));
+        }
+        let named = serde_json::from_str::<Value>(input)
+            .ok()
+            .and_then(|v| v.get("groupId").and_then(Value::as_str).map(str::to_owned));
+        if let Some(handle) = named {
+            if profile
+                .groups
+                .iter()
+                .any(|g| g.handle == handle && g.hosted.is_some())
+            {
+                return Err(DENIED);
+            }
+        }
+    }
     match op {
         Operation::List => list(profile, object(input)?).await,
         Operation::Info => {
@@ -286,5 +341,8 @@ pub(crate) async fn dispatch(profile: &mut Profile, op: Operation, input: &str) 
         Operation::Join => Box::pin(join::join(profile, input)).await,
         Operation::JoinStatus => Box::pin(join::status(profile, input)).await,
         Operation::JoinCancel => Box::pin(join::cancel(profile, input)).await,
+        Operation::Create => Box::pin(hosted::create(profile, input)).await,
+        Operation::CreateStatus => hosted::status(profile, input),
+        Operation::PassSupply => hosted::supply(profile, input),
     }
 }

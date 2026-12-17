@@ -100,6 +100,12 @@ pub enum Operation {
     JoinStatus,
     #[serde(rename = "groups.join.cancel")]
     JoinCancel,
+    #[serde(rename = "groups.create")]
+    Create,
+    #[serde(rename = "groups.create.status")]
+    CreateStatus,
+    #[serde(rename = "groups.pass.supply")]
+    PassSupply,
 }
 
 /// The operations a version 1 `hello` advertises. Never extend this list.
@@ -112,7 +118,7 @@ pub const CAPABILITIES_V1: [&str; 5] = [
 ];
 
 /// Every operation, advertised by a version 2 `hello`.
-pub const CAPABILITIES: [&str; 17] = [
+pub const CAPABILITIES: [&str; 20] = [
     "groups.list",
     "groups.info",
     "groups.channels.info",
@@ -130,6 +136,9 @@ pub const CAPABILITIES: [&str; 17] = [
     "groups.join",
     "groups.join.status",
     "groups.join.cancel",
+    "groups.create",
+    "groups.create.status",
+    "groups.pass.supply",
 ];
 
 impl Profile {

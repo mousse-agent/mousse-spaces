@@ -311,6 +311,35 @@ impl Endpoint {
         })
     }
 
+    /// Open a hosted Space with an `open` pass. `auth` proves the login and
+    /// must be the key the pass names; `device` signs later records and
+    /// must report the same public key.
+    pub async fn open_managed_with_signer<'a, K: SpaceSigner + ?Sized>(
+        &self,
+        auth: &SoftwareKey,
+        device: &'a K,
+        group: Id,
+        pass: Vec<u8>,
+    ) -> Result<Client<'a, K>> {
+        if auth.public_key() != device.public_key() {
+            return Err(Error::Invalid);
+        }
+        let (transport, mut f) =
+            Transport::authenticate(self, auth, Some(group), Login::ManagedOpen { pass }).await?;
+        if f.text(7)? != "managed" || count(&mut f, 5)? != 1 {
+            return Err(Error::Invalid);
+        }
+        Ok(Client {
+            transport,
+            device,
+            group,
+            server: self.server,
+            member: f.fixed(1)?,
+            device_id: f.fixed(3)?,
+            revision: count(&mut f, 6)?,
+        })
+    }
+
     pub async fn open<'a>(&self, device: &'a SoftwareKey, group: Id) -> Result<Client<'a>> {
         self.open_with_signer(device, group).await
     }

@@ -6,7 +6,16 @@ use mousse_net_core::identity::SoftwareKey;
 use rusqlite::Connection;
 use sha2::{Digest, Sha256};
 use spaces_client::Address;
-use std::{path::Path, time::Duration};
+use std::{
+    collections::HashMap,
+    path::Path,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Mutex,
+    },
+    time::Duration,
+};
+use zeroize::Zeroizing;
 
 /// Trusted local provisioning. The device must already belong to this Group.
 pub struct Enrollment {
@@ -19,6 +28,64 @@ pub(crate) struct Binding {
     pub group: Id,
     public: PublicKey,
     signer: Box<dyn SpaceSigner>,
+    /// Set for a Group hosted by Mousse Plus. Its node and passes come from
+    /// the parent; the key never leaves `client.sqlite`.
+    pub hosted: Option<Hosted>,
+}
+
+/// What the parent supplied for one hosted Space or creation.
+#[derive(Clone)]
+pub(crate) struct Supplied {
+    pub endpoint: Endpoint,
+    pub pass: Vec<u8>,
+    pub expires: u64,
+}
+
+/// Refuse a pass this close to expiry, and ask for a new one this early.
+const MARGIN_MS: u64 = 5_000;
+const RENEW_MS: u64 = 60_000;
+pub(crate) const PASS_REQUIRED: crate::Failure = crate::Failure("pass_required");
+
+pub(crate) struct Hosted {
+    pub key: SoftwareKey,
+    supplied: Mutex<Option<Supplied>>,
+    need: AtomicBool,
+}
+impl Hosted {
+    /// A live `open` pass and its node, or `pass_required` after asking the
+    /// parent for one. A pass close to expiry is used once more while a
+    /// renewal is requested.
+    pub fn usable(&self) -> Result<Supplied> {
+        let now = spaces_client::now().map_err(|_| crate::Failure("unavailable"))?;
+        let current = self.supplied.lock().map_err(|_| STORAGE)?.clone();
+        match current {
+            Some(s) if s.expires > now.saturating_add(MARGIN_MS) => {
+                if s.expires <= now.saturating_add(RENEW_MS) {
+                    self.need.store(true, Ordering::Relaxed);
+                }
+                Ok(s)
+            }
+            _ => {
+                self.need.store(true, Ordering::Relaxed);
+                Err(PASS_REQUIRED)
+            }
+        }
+    }
+    /// The node refused the pass: forget it and ask for another.
+    pub fn reject(&self) {
+        if let Ok(mut s) = self.supplied.lock() {
+            *s = None;
+        }
+        self.need.store(true, Ordering::Relaxed);
+    }
+    pub fn supply(&self, s: Supplied) -> Result<()> {
+        *self.supplied.lock().map_err(|_| STORAGE)? = Some(s);
+        self.need.store(false, Ordering::Relaxed);
+        Ok(())
+    }
+    pub fn take_need(&self) -> bool {
+        self.need.swap(false, Ordering::Relaxed)
+    }
 }
 
 // Never silently follow a rotated keystore alias under the old handle.
@@ -40,6 +107,18 @@ pub struct Profile {
     pub(crate) groups: Vec<Binding>,
     pub(crate) db: Connection,
     pub(crate) profile_id: Id,
+    /// DER roots for hosted nodes; `None` uses the public WebPKI roots.
+    pub(crate) hosted_roots: Option<Vec<Vec<u8>>>,
+    /// Passes for unfinished creations by operation: the Space, the pass and
+    /// whether it is an `open` pass for recovery.
+    pub(crate) initializing: HashMap<Id, (Id, Supplied, bool)>,
+    /// Creations waiting for a pass, in request order. A creation whose
+    /// `initialize` may have committed asks for an `open` pass on its Space.
+    pub(crate) wanted: Vec<(Id, Option<Id>)>,
+    /// Pinned Mousse Plus issuer keys. Without them hosted Groups are off.
+    pub(crate) plus_issuers: Vec<PublicKey>,
+    /// False for a version 1 session: hosted Groups are hidden entirely.
+    pub(crate) hosted_visible: bool,
 }
 
 /// The reviewed destination of a join: origin, server signing key
@@ -74,6 +153,9 @@ pub(crate) fn enroll(
     signer: Box<dyn SpaceSigner>,
 ) -> Result<()> {
     let public = signer.public_key();
+    if groups.len() >= 16 || groups.iter().any(|b| b.group == group) {
+        return Err(STORAGE);
+    }
     let digest = Sha256::new()
         .chain_update(b"spaces-profile-group-v1")
         .chain_update(profile_id)
@@ -82,20 +164,62 @@ pub(crate) fn enroll(
         .chain_update(public.as_bytes())
         .finalize();
     let handle = hex::encode(&digest[..16]);
+    push(groups, handle, group, signer, None)
+}
+
+fn push(
+    groups: &mut Vec<Binding>,
+    handle: String,
+    group: Id,
+    signer: Box<dyn SpaceSigner>,
+    hosted: Option<Hosted>,
+) -> Result<()> {
     if groups.len() >= 16
         || groups
             .iter()
             .any(|b| b.group == group || b.handle == handle)
     {
-        return Err(STORAGE);
+        return Err(crate::FULL);
     }
+    let public = signer.public_key();
     groups.push(Binding {
         handle,
         group,
         public,
         signer,
+        hosted,
     });
     Ok(())
+}
+
+/// Bind a Group hosted by Mousse Plus. Its handle does not depend on the
+/// node serving it, so it stays stable when the Space moves.
+pub(crate) fn enroll_hosted(
+    groups: &mut Vec<Binding>,
+    profile_id: Id,
+    group: Id,
+    secret: &[u8; 32],
+) -> Result<()> {
+    let key = SoftwareKey::from_secret_bytes(secret).map_err(|_| STORAGE)?;
+    let signer = SoftwareKey::from_secret_bytes(secret).map_err(|_| STORAGE)?;
+    let digest = Sha256::new()
+        .chain_update(b"spaces-profile-hosted-v1")
+        .chain_update(profile_id)
+        .chain_update(group)
+        .chain_update(key.public_key().as_bytes())
+        .finalize();
+    let hosted = Hosted {
+        key,
+        supplied: Mutex::new(None),
+        need: AtomicBool::new(false),
+    };
+    push(
+        groups,
+        hex::encode(&digest[..16]),
+        group,
+        Box::new(signer),
+        Some(hosted),
+    )
 }
 
 pub(crate) fn fixed<const N: usize>(s: &str) -> Result<[u8; N]> {
@@ -181,6 +305,17 @@ impl Profile {
                 state TEXT NOT NULL,
                 destination TEXT NOT NULL
             ) STRICT;
+            CREATE TABLE IF NOT EXISTS hosted (
+                op_id BLOB PRIMARY KEY CHECK(length(op_id)=16),
+                request TEXT NOT NULL,
+                secret BLOB NOT NULL CHECK(length(secret)=32),
+                grp BLOB CHECK(length(grp)=16),
+                owner BLOB CHECK(length(owner)=16),
+                general BLOB CHECK(length(general)=16),
+                space BLOB CHECK(length(space)=16),
+                attempted INTEGER NOT NULL DEFAULT 0,
+                state TEXT NOT NULL CHECK(state IN ('reserving','created'))
+            ) STRICT;
             COMMIT;",
         )?;
         // A Group joined through this profile signs with the key it applied with.
@@ -200,14 +335,68 @@ impl Profile {
             let key = SoftwareKey::from_secret_bytes(&secret).map_err(|_| STORAGE)?;
             enroll(&mut groups, profile_id, &endpoint, group, Box::new(key))?;
         }
+        // Groups created on Mousse Plus by this profile, keyed here.
+        let hosted: Vec<(Id, [u8; 32])> = db
+            .prepare("SELECT grp,secret FROM hosted WHERE state='created' ORDER BY op_id")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        for (group, secret) in hosted {
+            enroll_hosted(&mut groups, profile_id, group, &Zeroizing::new(secret))?;
+        }
         let mut profile = Self {
             endpoint,
             groups,
             db,
             profile_id,
+            hosted_roots: None,
+            initializing: HashMap::new(),
+            wanted: Vec::new(),
+            plus_issuers: Vec::new(),
+            hosted_visible: true,
         };
         profile.sort();
         Ok(profile)
+    }
+
+    /// Trust hosted nodes through these DER roots instead of the public
+    /// WebPKI roots (a private PKI or tests).
+    /// Test and debug builds only; a release build ignores it.
+    pub fn set_hosted_roots(&mut self, roots: Option<Vec<Vec<u8>>>) {
+        if cfg!(any(test, debug_assertions)) {
+            self.hosted_roots = roots;
+        }
+    }
+
+    /// Pin the Mousse Plus issuer keys that sign Space passes. Hosted Groups
+    /// stay unavailable until at least one is set.
+    pub fn set_plus_issuers(&mut self, keys: Vec<PublicKey>) {
+        self.plus_issuers = keys;
+    }
+
+    /// Hide hosted Groups from every operation, as for a version 1 session.
+    pub fn hide_hosted(&mut self) {
+        self.hosted_visible = false;
+    }
+
+    /// Events raised by the last request, in order: one `pass.needed` per
+    /// Space or creation that needs a pass. Keys and passes are never included.
+    pub fn take_events(&mut self) -> Vec<serde_json::Value> {
+        let mut events: Vec<serde_json::Value> = std::mem::take(&mut self.wanted)
+            .into_iter()
+            .map(|(op, space)| match space {
+                None => serde_json::json!({"ev":"pass.needed","purpose":"initialize",
+                    "creationOpId":hex::encode(op)}),
+                Some(space) => serde_json::json!({"ev":"pass.needed","purpose":"open",
+                    "creationOpId":hex::encode(op),"spaceId":hex::encode(space)}),
+            })
+            .collect();
+        for b in &self.groups {
+            if b.hosted.as_ref().is_some_and(Hosted::take_need) {
+                events.push(serde_json::json!({"ev":"pass.needed","purpose":"open",
+                    "groupId":b.handle,"spaceId":hex::encode(b.group)}));
+            }
+        }
+        events
     }
 
     pub(crate) fn sort(&mut self) {
