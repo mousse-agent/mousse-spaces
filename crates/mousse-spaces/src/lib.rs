@@ -2,10 +2,12 @@
 //! No cleartext upgrade or browser endpoint.
 mod admin;
 mod dispatch;
+mod live;
 pub use admin::{call as admin_call, Admin, AdminListener};
 pub use dispatch::{Assignment, Assignments, Managed};
 use dispatch::{Backend, Engine, State, Subscription};
 use futures_util::{SinkExt, StreamExt};
+pub use live::{watch_issuers, Denials, DenyError, Issuers, DENY_MAX, DENY_MAX_MS};
 use spaces_core::{
     wire::{Frame, MESSAGE, PATH, PROTOCOL},
     PublicKey,
@@ -55,6 +57,8 @@ pub struct Server {
     live: LiveLimits,
     fences: Fences,
     subscribed: Arc<std::sync::atomic::AtomicUsize>,
+    /// A managed server's deny list; a denied session closes at once.
+    denials: Option<Denials>,
 }
 
 /// One held subscription slot, released on drop.
@@ -324,7 +328,12 @@ impl Server {
         config.send_tls13_tickets = 0;
         config.max_early_data_size = 0;
         let listener = TcpListener::bind(addr).await?;
+        let denials = match &backend {
+            Backend::Managed(m) => Some(m.denials.clone()),
+            Backend::Standalone { .. } => None,
+        };
         Ok(Self {
+            denials,
             listener,
             tls: TlsAcceptor::from(Arc::new(config)),
             engine: Arc::new(Mutex::new(Engine { backend, signing })),
@@ -377,6 +386,7 @@ impl Server {
                             self.live.clone(),
                             self.fences.clone(),
                             self.subscribed.clone(),
+                            self.denials.clone(),
                         ));
                     }
                 }
@@ -398,6 +408,7 @@ async fn connection(
     limits: LiveLimits,
     fences: Fences,
     subscribed: Arc<std::sync::atomic::AtomicUsize>,
+    denials: Option<Denials>,
 ) {
     let config = WebSocketConfig::default()
         .read_buffer_size(8192)
@@ -420,7 +431,21 @@ async fn connection(
     for _ in 0..256 {
         let idle = tokio::time::Instant::now() + Duration::from_secs(60);
         let expiry = state.deadline().map(tokio::time::Instant::from_std);
-        let msg = match timeout_at(expiry.map_or(idle, |e| e.min(idle)), socket.next()).await {
+        // A denied endpoint closes its session at once, idle or not.
+        let revoked = async {
+            match (&denials, state.endpoint()) {
+                (Some(d), Some((e, seen))) => d.wait(e, seen).await,
+                _ => std::future::pending().await,
+            }
+        };
+        let next = tokio::select! {
+            next = timeout_at(expiry.map_or(idle, |e| e.min(idle)), socket.next()) => next,
+            () = revoked => {
+                expired(&mut socket).await;
+                return;
+            }
+        };
+        let msg = match next {
             Ok(Some(Ok(msg))) => msg,
             // The pass or the assignment lease ended: close an idle session.
             Err(_) if expiry.is_some_and(|e| e <= tokio::time::Instant::now()) => {
@@ -514,6 +539,11 @@ async fn connection(
                 return;
             };
             pause_reply(&limits, "subscribe").await;
+            // No ack for a session whose endpoint was denied meanwhile.
+            if revoked_now(&denials, &next) {
+                expired(&mut socket).await;
+                return;
+            }
             // On any failure, including the deadline, drop the socket
             // without flushing.
             if !matches!(
@@ -524,7 +554,7 @@ async fn connection(
             }
             drop(open);
             if let (Some(sub), Some(fence)) = (sub, fence) {
-                live(socket, next, sub, engine, wake, limits, fence).await;
+                live(socket, next, sub, engine, wake, limits, fence, denials).await;
                 drop(slot);
             }
             return;
@@ -618,6 +648,7 @@ async fn live<S>(
     mut wake: watch::Receiver<u64>,
     limits: LiveLimits,
     fence: Arc<Fence>,
+    denials: Option<Denials>,
 ) where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
@@ -686,6 +717,13 @@ async fn live<S>(
                     fenced = true;
                     break;
                 }
+                // Like the generation: no event leaves after a denial of
+                // this session's endpoint, even one lifted since.
+                if revoked_now(&denials, &state) {
+                    let reason = close(CloseCode::Policy, "access_denied");
+                    let _ = timeout(DEADLINE, socket.close(Some(reason))).await;
+                    return;
+                }
                 let now = tokio::time::Instant::now();
                 let Some(send_by) = release_by(expiry, now) else {
                     expired(&mut socket).await;
@@ -708,7 +746,18 @@ async fn live<S>(
             }
         }
         let deadline = expiry.unwrap_or_else(|| tokio::time::Instant::now() + DEADLINE * 1000);
+        let revoked = async {
+            match (&denials, state.endpoint()) {
+                (Some(d), Some((e, seen))) => d.wait(e, seen).await,
+                _ => std::future::pending().await,
+            }
+        };
         tokio::select! {
+            () = revoked => {
+                let reason = close(CloseCode::Policy, "access_denied");
+                let _ = timeout(DEADLINE, socket.close(Some(reason))).await;
+                return;
+            }
             _ = tokio::time::sleep_until(deadline) => {
                 if expiry.is_some() {
                     expired(&mut socket).await;
@@ -732,6 +781,14 @@ async fn live<S>(
                 }
             },
         }
+    }
+}
+
+/// Whether this managed session's endpoint was denied after it was admitted.
+fn revoked_now(denials: &Option<Denials>, state: &State) -> bool {
+    match (denials, state.endpoint()) {
+        (Some(d), Some((e, seen))) => d.denied_since(&e, seen),
+        _ => false,
     }
 }
 

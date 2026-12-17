@@ -218,6 +218,25 @@ fn finish_stage(
     }
 }
 
+/// `status` once the owner has initialized the Space: the stage plus the
+/// first receipt, which Plus checks against its reservation.
+fn initialized(i: &spaces_store::Initialization) -> Value {
+    let Ok(device) = spaces_core::PublicKey::from_sec1(&i.device) else {
+        return error("storage_unavailable");
+    };
+    let Value::Map(mut v) = receipt("initialized", i.receipt) else {
+        unreachable!()
+    };
+    v.extend([
+        (7, Value::Bytes(device.fingerprint().to_vec())),
+        (8, Value::Bytes(i.op.to_vec())),
+        (9, Value::Bytes(i.intent.to_vec())),
+        (10, Value::Bytes(i.general.to_vec())),
+        (11, Value::Uint(i.initialized_at)),
+    ]);
+    Value::Map(v)
+}
+
 fn respond(engine: &mut Engine, body: &[u8], clock: &dyn Fn() -> u64) -> Value {
     let Backend::Managed(m) = &mut engine.backend else {
         return error("not_managed");
@@ -225,13 +244,52 @@ fn respond(engine: &mut Engine, body: &[u8], clock: &dyn Fn() -> u64) -> Value {
     let Ok(mut f) = Fields::decode(body) else {
         return error("invalid_request");
     };
-    let (Ok(op), Ok(space)) = (f.text(1), f.fixed::<16>(2)) else {
+    let Ok(op) = f.text(1) else {
+        return error("invalid_request");
+    };
+    if let "deny" | "undeny" = op.as_str() {
+        let Ok(endpoint) = f.fixed::<32>(2) else {
+            return error("invalid_request");
+        };
+        let reply = |status: &str, extra: Option<u64>| {
+            let mut v = vec![
+                (1, Value::Text(status.into())),
+                (2, Value::Bytes(endpoint.to_vec())),
+            ];
+            v.extend(extra.map(|u| (3, Value::Uint(u))));
+            Value::Map(v)
+        };
+        if op == "undeny" {
+            if f.finish().is_err() {
+                return error("invalid_request");
+            }
+            m.denials.undeny(&endpoint);
+            return reply("undenied", None);
+        }
+        let Ok(until) = f.uint(3) else {
+            return error("invalid_request");
+        };
+        if f.finish().is_err() {
+            return error("invalid_request");
+        }
+        return match m.denials.deny(endpoint, until, clock()) {
+            Ok(()) => reply("denied", Some(until)),
+            Err(crate::DenyError::Invalid) => error("invalid_request"),
+            Err(crate::DenyError::Full) => error("deny_list_full"),
+        };
+    }
+    let Ok(space) = f.fixed::<16>(2) else {
         return error("invalid_request");
     };
     match op.as_str() {
         "status" => {
             if f.finish().is_err() {
                 return error("invalid_request");
+            }
+            match m.store.initialization(space) {
+                Ok(Some(i)) => return initialized(&i),
+                Ok(None) => {}
+                Err(_) => return error("storage_unavailable"),
             }
             match m.store.assignment(space) {
                 Ok(Some(r)) => receipt("staged", r),
@@ -250,8 +308,9 @@ fn respond(engine: &mut Engine, body: &[u8], clock: &dyn Fn() -> u64) -> Value {
                 return error("invalid_request");
             }
             // A retry is checked exactly as a fresh stage.
-            let Some((request, until)) = verify(&raw, &m.issuers, &m.node_id, &m.boot_id, clock())
-                .filter(|(r, _)| r.space_id == space && r.epoch == epoch)
+            let Some((request, until)) =
+                verify(&raw, &m.issuers.current(), &m.node_id, &m.boot_id, clock())
+                    .filter(|(r, _)| r.space_id == space && r.epoch == epoch)
             else {
                 return error("invalid_receipt");
             };

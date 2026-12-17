@@ -1,7 +1,7 @@
 //! The supervisor stages Spaces over the owner-only admin socket while
 //! `serve --managed` runs.
 use mousse_net_core::cbor::{self, Fields, Value};
-use mousse_spaces::{admin_call, Assignment, Assignments, Managed, Server};
+use mousse_spaces::{admin_call, Assignment, Assignments, Denials, Issuers, Managed, Server};
 use rcgen::{CertificateParams, ExtendedKeyUsagePurpose, KeyPair};
 use spaces_client::{now, pin, Endpoint};
 use spaces_core::{
@@ -96,12 +96,16 @@ struct Running {
     spare: std::sync::Mutex<Option<mousse_spaces::Admin>>,
     more: std::sync::Mutex<Vec<mousse_spaces::Admin>>,
     admin: PathBuf,
+    issuers: Issuers,
+    denials: Denials,
     server: tokio::task::JoinHandle<std::io::Result<()>>,
     listener: tokio::task::JoinHandle<std::io::Result<()>>,
 }
 
 /// An empty managed root, served with its admin socket. Nothing is staged.
 async fn start(dir: &Path) -> Running {
+    let issuers: Issuers = IssuerKeys::new([key(0x11).public_key()]).into();
+    let denials = Denials::default();
     let root = dir.join("managed");
     std::fs::create_dir(&root).unwrap();
     // A managed root must be private, whatever the umask.
@@ -129,7 +133,8 @@ async fn start(dir: &Path) -> Running {
         "127.0.0.1:0".parse().unwrap(),
         Managed {
             store: ManagedStore::open(&root).unwrap(),
-            issuers: IssuerKeys::new([key(0x11).public_key()]),
+            issuers: issuers.clone(),
+            denials: denials.clone(),
             assignments,
             node_id: node_id(),
             boot_id: BOOT,
@@ -158,23 +163,34 @@ async fn start(dir: &Path) -> Running {
         spare: spare.into(),
         more: more.into(),
         admin,
+        issuers,
+        denials,
         listener: tokio::spawn(listener.run(std::future::pending())),
         server: tokio::spawn(server.run(std::future::pending())),
     }
 }
 
 fn pass(device: &SoftwareKey) -> Vec<u8> {
+    pass_by(&key(0x11), device, "initialize", [0xe0; 32])
+}
+
+fn pass_by(
+    issuer: &SoftwareKey,
+    device: &SoftwareKey,
+    purpose: &str,
+    endpoint: [u8; 32],
+) -> Vec<u8> {
     let issued = now().unwrap();
     SignedEnvelope::sign(
         SpacePass {
-            issuer_key_id: issuer_key_id(&key(0x11).public_key()),
+            issuer_key_id: issuer_key_id(&issuer.public_key()),
             pass_id: [9; 16],
             space_id: SPACE,
             node_id: node_id(),
             epoch: 1,
             person_ref: [7; 32],
             device_key_hash: device.public_key().fingerprint(),
-            purpose: "initialize".into(),
+            purpose: purpose.into(),
             issued_at: issued,
             expires: issued + 120_000,
             mode: Mode::Full,
@@ -184,14 +200,176 @@ fn pass(device: &SoftwareKey) -> Vec<u8> {
                 history_days: 0,
             },
             policy_version: LIMITS.version,
-            creation_op_id: Some(OP),
-            endpoint_ref: [0xe0; 32],
+            creation_op_id: (purpose == "initialize").then_some(OP),
+            endpoint_ref: endpoint,
             boot_id: BOOT,
         }
         .encode(),
-        &key(0x11),
+        issuer,
     )
     .encode()
+}
+
+/// Stage and initialize the Space; returns the created `general` channel.
+async fn initialize(r: &Running) -> Id {
+    let staged = admin_call(&r.admin, &stage(SPACE, receipt(&key(0x11), SPACE)))
+        .await
+        .unwrap();
+    assert_eq!(outcome(&staged), "staged");
+    let owner = key(0x33);
+    r.e.initialize(&owner, SPACE, pass(&owner), OP, "Team", "Ada")
+        .await
+        .unwrap()
+        .general
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn status_reports_the_owner_initialization() {
+    let dir = tempfile::tempdir().unwrap();
+    let r = start(dir.path()).await;
+    let general = initialize(&r).await;
+    let reply = admin_call(&r.admin, &status(SPACE)).await.unwrap();
+    assert_eq!(outcome(&reply), "initialized");
+    let mut f = Fields::decode(&reply).unwrap();
+    f.text(1).unwrap();
+    assert_eq!(f.fixed::<16>(2).unwrap(), SPACE);
+    assert_eq!(f.uint(3).unwrap(), 1);
+    assert_eq!(f.fixed::<16>(4).unwrap(), JOB);
+    f.fixed::<16>(5).unwrap();
+    assert_eq!(
+        f.fixed::<32>(7).unwrap(),
+        key(0x33).public_key().fingerprint()
+    );
+    assert_eq!(f.fixed::<16>(8).unwrap(), OP);
+    f.fixed::<32>(9).unwrap();
+    assert_eq!(f.fixed::<16>(10).unwrap(), general);
+    let at = f.uint(11).unwrap();
+    assert!(at > 0 && at <= now().unwrap(), "{at}");
+    f.finish().unwrap();
+    r.server.abort();
+    r.listener.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rotated_issuer_keys_apply_while_serving() {
+    let dir = tempfile::tempdir().unwrap();
+    let r = start(dir.path()).await;
+    initialize(&r).await;
+    let file = dir.path().join("issuers.txt");
+    let line = |k: u8| hex::encode(key(k).public_key().as_bytes());
+    std::fs::write(&file, line(0x11)).unwrap();
+    let watch = mousse_spaces::watch_issuers(
+        r.issuers.clone(),
+        file.clone(),
+        std::time::Duration::from_millis(20),
+    );
+    let owner = key(0x33);
+    let open = |issuer: u8| {
+        let e = r.e.clone();
+        let owner = owner.clone();
+        async move {
+            let p = pass_by(&key(issuer), &owner, "open", [0xe0; 32]);
+            e.open_managed(&owner, SPACE, p).await.is_ok()
+        }
+    };
+    assert!(open(0x11).await);
+    assert!(!open(0x12).await);
+    // Rotate to a new key: the old one stops working without a restart.
+    std::fs::write(&file, line(0x12)).unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(open(0x12).await);
+    assert!(!open(0x11).await);
+    // An unreadable file keeps the last good keys.
+    std::fs::write(&file, "not hex").unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(open(0x12).await);
+    watch.abort();
+    r.server.abort();
+    r.listener.abort();
+}
+
+fn deny(endpoint: [u8; 32], until: u64) -> Vec<u8> {
+    cbor::encode(&Value::Map(vec![
+        (1, Value::Text("deny".into())),
+        (2, Value::Bytes(endpoint.to_vec())),
+        (3, Value::Uint(until)),
+    ]))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_denied_endpoint_loses_its_sessions_and_passes() {
+    let dir = tempfile::tempdir().unwrap();
+    let r = start(dir.path()).await;
+    initialize(&r).await;
+    let owner = key(0x33);
+    let open = |endpoint: [u8; 32]| pass_by(&key(0x11), &owner, "open", endpoint);
+    let mut session =
+        r.e.open_managed(&owner, SPACE, open([0xe0; 32]))
+            .await
+            .unwrap();
+    session.group_info().await.unwrap();
+
+    let until = now().unwrap() + 60_000;
+    let reply = admin_call(&r.admin, &deny([0xe0; 32], until))
+        .await
+        .unwrap();
+    assert_eq!(outcome(&reply), "denied");
+    assert!(r.denials.denied(&[0xe0; 32], now().unwrap()));
+    // The open session is closed and a new pass for that endpoint is refused.
+    assert!(session.group_info().await.is_err());
+    assert!(r
+        .e
+        .open_managed(&owner, SPACE, open([0xe0; 32]))
+        .await
+        .is_err());
+    // Another endpoint is unaffected.
+    assert!(r
+        .e
+        .open_managed(&owner, SPACE, open([0xe1; 32]))
+        .await
+        .is_ok());
+
+    // Past, too distant or malformed denials are refused.
+    let past = admin_call(&r.admin, &deny([1; 32], 1)).await.unwrap();
+    assert_eq!(outcome(&past), "error:invalid_request");
+    let far = now().unwrap() + mousse_spaces::DENY_MAX_MS + 60_000;
+    let far = admin_call(&r.admin, &deny([1; 32], far)).await.unwrap();
+    assert_eq!(outcome(&far), "error:invalid_request");
+
+    let undeny = |e: [u8; 32]| {
+        cbor::encode(&Value::Map(vec![
+            (1, Value::Text("undeny".into())),
+            (2, Value::Bytes(e.to_vec())),
+        ]))
+    };
+    let call = |body: Vec<u8>| {
+        let path = r.admin.clone();
+        async move { outcome(&admin_call(&path, &body).await.unwrap()) }
+    };
+    assert_eq!(call(undeny([0xe0; 32])).await, "undenied");
+    assert!(r
+        .e
+        .open_managed(&owner, SPACE, open([0xe0; 32]))
+        .await
+        .is_ok());
+
+    // Deny then undeny back to back: a session admitted before stays closed.
+    let mut old =
+        r.e.open_managed(&owner, SPACE, open([0xe2; 32]))
+            .await
+            .unwrap();
+    old.group_info().await.unwrap();
+    let until = now().unwrap() + 60_000;
+    assert_eq!(call(deny([0xe2; 32], until)).await, "denied");
+    assert_eq!(call(undeny([0xe2; 32])).await, "undenied");
+    assert!(old.group_info().await.is_err());
+    let mut fresh =
+        r.e.open_managed(&owner, SPACE, open([0xe2; 32]))
+            .await
+            .unwrap();
+    fresh.group_info().await.unwrap();
+    r.server.abort();
+    r.listener.abort();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

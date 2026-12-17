@@ -174,7 +174,8 @@ async fn start_with(root: &Path, live: mousse_spaces::LiveLimits) -> Running {
         "127.0.0.1:0".parse().unwrap(),
         Managed {
             store: ManagedStore::open(root).unwrap(),
-            issuers: IssuerKeys::new([key(0x11).public_key()]),
+            issuers: IssuerKeys::new([key(0x11).public_key()]).into(),
+            denials: Default::default(),
             assignments: assignments.clone(),
             node_id: node_id(),
             boot_id: BOOT,
@@ -534,7 +535,8 @@ async fn public_managed_round_trip(bind: IpAddr, host: &str) {
     assignments.set(SPACE, assignment(600_000));
     let managed = || Managed {
         store: ManagedStore::open(&root).unwrap(),
-        issuers: IssuerKeys::new([key(0x11).public_key()]),
+        issuers: IssuerKeys::new([key(0x11).public_key()]).into(),
+        denials: Default::default(),
         assignments: assignments.clone(),
         node_id: node_id(),
         boot_id: BOOT,
