@@ -2,6 +2,8 @@
 //! A local session requires a private key. Remote sessions require a verified
 //! socket proof and current membership in the selected Group.
 mod apply;
+mod devices;
+pub use devices::{Device, Devices};
 mod exchange;
 mod files;
 mod limits;

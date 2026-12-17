@@ -1,0 +1,279 @@
+//! A member adds a device: the new key applies, and another active device
+//! of the same member approves. Requests are short-lived and never grant
+//! access on their own.
+use crate::{
+    apply::{capacity, new_key},
+    exchange::RemoteSession,
+    Connection, Error, Id, Principal, Result, Service, Session,
+};
+use rusqlite::{params, OptionalExtension, TransactionBehavior::Immediate};
+use spaces_core::{
+    wire::{DeviceRequest, Login, Proof},
+    Error::*,
+    PublicKey,
+};
+
+/// A request is open for ten minutes.
+pub const REQUEST_LIFETIME: u64 = 600_000;
+const MAX_REQUESTS: usize = 64;
+/// Devices listed for one member, including revoked ones.
+pub const MAX_LISTED: u64 = 64;
+
+/// One of the caller's own devices.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Device {
+    pub id: Id,
+    pub revoked: bool,
+    pub current: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Devices {
+    pub devices: Vec<Device>,
+    pub requests: Vec<DeviceRequest>,
+    /// Pass as `after` for the next page of the same kind.
+    pub next: Option<Id>,
+}
+
+fn integer(n: u64) -> Result<i64> {
+    i64::try_from(n).map_err(|_| Limit.into())
+}
+
+// Created lazily so existing v2 Groups need no migration.
+pub(crate) fn ensure_table(db: &Connection) -> Result<()> {
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS device_requests (
+            id BLOB PRIMARY KEY CHECK(length(id)=16),
+            member BLOB NOT NULL REFERENCES members(id),
+            applicant BLOB NOT NULL UNIQUE CHECK(length(applicant)=65),
+            expires INTEGER NOT NULL CHECK(expires>0)
+         ) STRICT;",
+    )?;
+    Ok(())
+}
+
+/// Drop expired requests, requests of inactive members and keys already bound.
+fn tracked(db: &Connection) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='device_requests')",
+        [],
+        |r| r.get(0),
+    )?)
+}
+
+pub(crate) fn prune(db: &Connection, now: u64) -> Result<()> {
+    if tracked(db)? {
+        db.execute(
+            "DELETE FROM device_requests WHERE expires<=?1
+             OR member NOT IN (SELECT id FROM members WHERE active)
+             OR applicant IN (SELECT pub FROM devices) OR applicant IN (SELECT pub FROM bots)",
+            [integer(now)?],
+        )?;
+    }
+    Ok(())
+}
+
+/// Drop open requests for the member that owns `device`.
+pub(crate) fn drop_requests_of(db: &Connection, device: Id) -> Result<()> {
+    if tracked(db)? {
+        db.execute(
+            "DELETE FROM device_requests WHERE member=(SELECT member_id FROM devices WHERE id=?)",
+            [device],
+        )?;
+    }
+    Ok(())
+}
+
+/// Bind an approved key to the approver's own member. Returns the new device ID.
+pub(crate) fn approve(
+    db: &Connection,
+    member: Id,
+    request: Id,
+    applicant: PublicKey,
+    now: u64,
+) -> Result<Id> {
+    ensure_table(db)?;
+    prune(db, now)?;
+    let key = applicant.as_bytes().as_slice();
+    let found: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM device_requests WHERE id=? AND applicant=? AND member=?)",
+        params![request, key, member],
+        |r| r.get(0),
+    )?;
+    if !found {
+        return Err(Denied.into());
+    }
+    new_key(db, applicant)?;
+    let device = crate::random_id()?;
+    db.execute(
+        "INSERT INTO devices(id,member_id,pub) VALUES(?,?,?)",
+        params![device, member, key],
+    )?;
+    db.execute("DELETE FROM device_requests WHERE id=?", [request])?;
+    Ok(device)
+}
+
+impl Service {
+    /// Record a new key's request to join an active member. Never opens a session.
+    pub fn request_device(&self, proof: &Proof, now: u64) -> Result<DeviceRequest> {
+        let Login::AddDevice { member } = proof.login() else {
+            return Err(Denied.into());
+        };
+        let mut db = self.remote_database(proof.group().ok_or(Denied)?)?;
+        let tx = db.transaction_with_behavior(Immediate)?;
+        ensure_table(&tx)?;
+        prune(&tx, now)?;
+        let applicant = proof.actor();
+        // Revoked keys stay bound to their old device, so they can never reapply.
+        new_key(&tx, applicant)?;
+        let active: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM members m JOIN devices d ON d.member_id=m.id
+             WHERE m.id=? AND m.active AND NOT d.revoked)",
+            [member],
+            |r| r.get(0),
+        )?;
+        if !active {
+            return Err(Denied.into());
+        }
+        let key = applicant.as_bytes().as_slice();
+        let existing = tx
+            .query_row(
+                "SELECT id,member,expires FROM device_requests WHERE applicant=?",
+                [key],
+                |r| Ok((r.get::<_, Id>(0)?, r.get::<_, Id>(1)?, r.get::<_, i64>(2)?)),
+            )
+            .optional()?;
+        let (id, expires) = match existing {
+            Some((id, owner, expires)) if owner == *member => (id, expires),
+            Some(_) => return Err(Denied.into()),
+            None => {
+                capacity(&tx, "SELECT count(*) FROM device_requests", MAX_REQUESTS)?;
+                let id = crate::random_id()?;
+                let expires = integer(now.checked_add(REQUEST_LIFETIME).ok_or(Limit)?)?;
+                tx.execute(
+                    "INSERT INTO device_requests VALUES(?,?,?,?)",
+                    params![id, member, key, expires],
+                )?;
+                crate::limits::check_growth(&tx)?;
+                (id, expires)
+            }
+        };
+        tx.commit()?;
+        Ok(DeviceRequest {
+            id,
+            applicant,
+            expires: u64::try_from(expires).map_err(|_| Error::Invalid)?,
+        })
+    }
+}
+
+impl Session<'_> {
+    /// One page of the caller's own active (or revoked) devices after `after`,
+    /// ordered by ID, and the open requests to join its member.
+    pub fn devices(&self, now: u64, after: Option<Id>, revoked: bool) -> Result<Devices> {
+        self.transaction(Immediate, |db, actor| {
+            let Principal::Person { id, device, .. } = actor else {
+                return Err(Denied.into());
+            };
+            // A read never adds the table to an older file.
+            prune(db, now)?;
+            let mut query = db.prepare(
+                "SELECT id,revoked FROM devices WHERE member_id=?1 AND revoked=?2
+                 AND (?3 IS NULL OR id>?3) ORDER BY id LIMIT ?4",
+            )?;
+            let mut devices: Vec<Device> = query
+                .query_map(params![id, revoked, after, integer(MAX_LISTED + 1)?], |r| {
+                    let row: Id = r.get(0)?;
+                    Ok(Device {
+                        id: row,
+                        revoked: r.get(1)?,
+                        current: row == device,
+                    })
+                })?
+                .collect::<rusqlite::Result<_>>()?;
+            let next = if devices.len() as u64 > MAX_LISTED {
+                devices.truncate(MAX_LISTED as usize);
+                devices.last().map(|d| d.id)
+            } else {
+                None
+            };
+            let mut requests = Vec::new();
+            if !tracked(db)? {
+                return Ok(Devices {
+                    devices,
+                    requests,
+                    next,
+                });
+            }
+            let mut query = db.prepare(
+                "SELECT id,applicant,expires FROM device_requests WHERE member=? ORDER BY id",
+            )?;
+            let mut rows = query.query([id])?;
+            while let Some(row) = rows.next()? {
+                requests.push(DeviceRequest {
+                    id: row.get(0)?,
+                    applicant: PublicKey::from_sec1(&row.get::<_, Vec<u8>>(1)?)
+                        .map_err(|_| Error::Invalid)?,
+                    expires: u64::try_from(row.get::<_, i64>(2)?).map_err(|_| Error::Invalid)?,
+                });
+            }
+            Ok(Devices {
+                devices,
+                requests,
+                next,
+            })
+        })
+    }
+}
+
+impl RemoteSession<'_> {
+    pub fn devices(&self, now: u64, after: Option<Id>, revoked: bool) -> Result<Devices> {
+        self.0.devices(now, after, revoked)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{random_id, Service, SoftwareKey};
+    use rusqlite::params;
+
+    #[test]
+    fn every_active_device_can_be_listed_past_one_page() {
+        let root = tempfile::tempdir().unwrap();
+        let owner = SoftwareKey::from_secret_bytes(&[1; 32]).unwrap();
+        let mut service = Service::open(root.path()).unwrap();
+        let g = service.create(&owner, [1; 16], "Atlas", "Mina").unwrap();
+        let db = service.database(g.group).unwrap();
+        for n in 0..100u8 {
+            let key = SoftwareKey::from_secret_bytes(&[n + 2; 32]).unwrap();
+            db.execute(
+                "INSERT INTO devices(id,member_id,pub,revoked) VALUES(?,?,?,?)",
+                params![
+                    random_id().unwrap(),
+                    g.owner,
+                    key.public_key().as_bytes().as_slice(),
+                    n % 2
+                ],
+            )
+            .unwrap();
+        }
+        drop(db);
+        let session = service.session(g.group, &owner).unwrap();
+        for revoked in [false, true] {
+            let mut seen = Vec::new();
+            let mut after = None;
+            loop {
+                let page = session.devices(0, after, revoked).unwrap();
+                assert!(page.devices.len() <= super::MAX_LISTED as usize);
+                assert!(page.devices.iter().all(|d| d.revoked == revoked));
+                seen.extend(page.devices.iter().map(|d| d.id));
+                match page.next {
+                    Some(next) => after = Some(next),
+                    None => break,
+                }
+            }
+            seen.dedup();
+            assert_eq!(seen.len(), if revoked { 50 } else { 51 });
+        }
+    }
+}

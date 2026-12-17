@@ -273,7 +273,7 @@ fn approved(db: &Connection, pending: Id, applicant: &[u8], invite: Option<Id>) 
 }
 
 impl Service {
-    fn remote_database(&self, group: Id) -> Result<Connection> {
+    pub(crate) fn remote_database(&self, group: Id) -> Result<Connection> {
         let db = self.database(group)?;
         if !supports_enrollment(&db)? {
             return Err(Denied.into());
@@ -729,6 +729,11 @@ impl Session<'_> {
             Action::Revoke { member, device } => Command::RevokeBound {
                 member: *member,
                 device: *device,
+            },
+            Action::ApproveDevice { request, applicant } => Command::ApproveDevice {
+                id: *request,
+                applicant: *applicant,
+                now,
             },
             Action::RemoveMember(target) => Command::RemoveMember(*target),
             Action::SetAdmin { member, admin } => Command::SetAdmin {

@@ -70,13 +70,15 @@ impl Session<'_> {
                             |r| r.get::<_, bool>(0),
                         )?
                 }
-                RevokeDevice(target) => owner || *target == device,
+                RevokeDevice(target) => owner || *target == device || own_device(db, id, *target)?,
                 RevokeBound { member, device: target } => {
-                    (owner || *target == device)
+                    (owner || *member == id)
                         && db.query_row("SELECT EXISTS(SELECT 1 FROM devices WHERE id=? AND member_id=?)", params![target, member], |r| {
                             r.get::<_, bool>(0)
                         })?
                 }
+                // Only the member's own active device can add another.
+                ApproveDevice { .. } => true,
                 Issue { .. } | Withdraw(_) => can_invite(db, &actor)?,
                 Decide { .. } | Rename(_) | AllowChannelCreation(_) | Permissions { .. } => moderator,
                 Create(_) => {
@@ -157,6 +159,7 @@ impl Session<'_> {
             let invalidates_enrollment = matches!(
                 command,
                 Admit { .. } | RegisterBot { .. } | RemoveMember(_) | RevokeDevice(_)
+                    | ApproveDevice { .. }
                     | RevokeBound { .. } | SetAdmin { admin: false, .. } | Withdraw(_)
                     | Decide { approve: true, .. }
             );
@@ -275,13 +278,22 @@ impl Session<'_> {
                         id
                     }
                 }
+                ApproveDevice { id: request, applicant, now } => {
+                    crate::devices::approve(db, id, request, applicant, now)?
+                }
                 RevokeDevice(target) | RevokeBound { device: target, .. } => {
+                    // An owner keeps at least one active device. Only the owner
+                    // can revoke one of its own devices.
                     changed(db.execute(
-                        "UPDATE devices SET revoked=1 WHERE id=? AND NOT revoked
-                        AND member_id NOT IN (SELECT id FROM members WHERE role='owner')",
-                        [target],
+                        "UPDATE devices SET revoked=1 WHERE id=?1 AND NOT revoked
+                        AND (member_id NOT IN (SELECT id FROM members WHERE role='owner')
+                          OR (member_id=?2 AND EXISTS(SELECT 1 FROM devices o
+                              WHERE o.member_id=?2 AND o.id!=?1 AND NOT o.revoked)))",
+                        params![target, id],
                     )?)?;
                     disable_orphans(db)?;
+                    // A revocation invalidates every outstanding approval for that member.
+                    crate::devices::drop_requests_of(db, target)?;
                     target
                 }
                 SetAdmin { member, admin } => {
@@ -315,6 +327,7 @@ impl Session<'_> {
             };
             if invalidates_enrollment {
                 prune(db, 0)?;
+                crate::devices::prune(db, 0)?;
             }
             db.execute("UPDATE space SET revision=?", [stored_revision])?;
             db.execute(
@@ -356,6 +369,14 @@ fn preserve_managers(db: &Connection, target: Id, demoting: bool) -> Result<()> 
         return Err(Denied.into());
     }
     Ok(())
+}
+
+fn own_device(db: &Connection, member: Id, device: Id) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM devices WHERE id=? AND member_id=?)",
+        params![device, member],
+        |r| r.get(0),
+    )?)
 }
 
 fn changed(count: usize) -> Result<()> {
