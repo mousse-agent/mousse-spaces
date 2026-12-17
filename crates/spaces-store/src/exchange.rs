@@ -837,6 +837,18 @@ impl Session<'_> {
             },
             Action::DeleteGroup => Command::DeleteGroup,
             Action::SetRetention(days) => Command::SetRetention { days: *days, now },
+            Action::SetPosting {
+                channel,
+                admins_only,
+            } => Command::SetPosting {
+                channel: *channel,
+                admins_only: *admins_only,
+            },
+            // Personal and outside the Group revision.
+            Action::Mute { channel, muted } => {
+                let receipt = self.mute(m.op, *channel, *muted, execute_at)?;
+                return Ok((receipt, m.action));
+            }
         };
         let expected = m.revision.ok_or(Denied)?;
         let receipt = match execute_at {
@@ -912,6 +924,10 @@ impl Session<'_> {
                     committed: counter(time)?,
                 });
             }
+            // Recheck the posting policy inside the committing transaction,
+            // after a retry of an already committed message has been answered.
+            // Bots never post in an admins-only channel.
+            crate::channel_prefs::check_post(db, &actor, m.channel)?;
             if let Some(a) = &annotation {
                 crate::bots::check_mentions(db, m.channel, &a.mentions)?;
             }

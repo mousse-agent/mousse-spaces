@@ -212,6 +212,10 @@ pub(super) fn command_limits(
             let current = crate::retention::days(db)?;
             *days != current && *days != 0 && (current == 0 || *days < current)
         }
+        SetPosting {
+            channel,
+            admins_only: true,
+        } => !crate::channel_prefs::admins_only(db, *channel)?,
         AllowChannelCreation(false) => {
             db.query_row("SELECT members_can_add_channels FROM space", [], |r| {
                 r.get(0)
