@@ -141,6 +141,7 @@ fn endpoint(address: SocketAddr, t: &Tls) -> Endpoint {
 struct Running {
     e: Endpoint,
     assignments: Assignments,
+    denials: mousse_spaces::Denials,
     stop: oneshot::Sender<()>,
     task: JoinHandle<std::io::Result<()>>,
 }
@@ -158,6 +159,7 @@ async fn start(root: &Path) -> Running {
 
 async fn start_with(root: &Path, live: mousse_spaces::LiveLimits) -> Running {
     private_dir(root);
+    let denials = mousse_spaces::Denials::default();
     ManagedStore::open(root)
         .unwrap()
         .stage(StageRequest {
@@ -175,7 +177,7 @@ async fn start_with(root: &Path, live: mousse_spaces::LiveLimits) -> Running {
         Managed {
             store: ManagedStore::open(root).unwrap(),
             issuers: IssuerKeys::new([key(0x11).public_key()]).into(),
-            denials: Default::default(),
+            denials: denials.clone(),
             assignments: assignments.clone(),
             node_id: node_id(),
             boot_id: BOOT,
@@ -195,6 +197,7 @@ async fn start_with(root: &Path, live: mousse_spaces::LiveLimits) -> Running {
     Running {
         e,
         assignments,
+        denials,
         stop,
         task,
     }
@@ -785,5 +788,70 @@ async fn an_event_queued_at_the_deadline_is_dropped_not_flushed() {
     .unwrap();
     assert_eq!(end, Error::Transport);
     drop(writer);
+    r.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_denied_subscriber_gets_no_more_events_and_is_closed() {
+    use spaces_client::Event;
+    let dir = tempfile::tempdir().unwrap();
+    let r = start(&dir.path().join("managed")).await;
+    let (issuer, owner) = (key(0x11), key(0x33));
+    let general =
+        r.e.initialize(
+            &owner,
+            SPACE,
+            pass(&issuer, &owner, "initialize"),
+            OP,
+            "Team",
+            "Ada",
+        )
+        .await
+        .unwrap()
+        .general;
+    let (mut sub, _) =
+        r.e.open_managed(&owner, SPACE, pass(&issuer, &owner, "open"))
+            .await
+            .unwrap()
+            .subscribe(&[(general, 0)])
+            .await
+            .unwrap();
+    let send = |text: &'static str| {
+        let e = r.e.clone();
+        let (issuer, owner) = (issuer.clone(), owner.clone());
+        async move {
+            let mut w = e
+                .open_managed(&owner, SPACE, pass(&issuer, &owner, "open"))
+                .await
+                .unwrap();
+            let draft = w.prepare(general, text).unwrap();
+            w.transmit(&draft)
+                .await
+                .unwrap()
+                .acknowledge()
+                .await
+                .unwrap();
+        }
+    };
+    send("before").await;
+    let wait = Duration::from_secs(10);
+    match tokio::time::timeout(wait, sub.next())
+        .await
+        .unwrap()
+        .unwrap()
+    {
+        Event::Message { message, .. } => assert_eq!(message.text, "before"),
+        Event::Changed { .. } => panic!("expected the message"),
+    }
+    // Deny and lift at once: the subscriber admitted before is still closed.
+    let now = spaces_client::now().unwrap();
+    r.denials.deny([0xe0; 32], now + 60_000, now).unwrap();
+    r.denials.undeny(&[0xe0; 32]);
+    // Woken by the denial itself: no other change is needed to close it.
+    let end = tokio::time::timeout(Duration::from_secs(3), sub.next())
+        .await
+        .expect("the denied subscriber was not woken");
+    assert!(end.is_err(), "a denied subscriber got another event");
+    send("after").await;
     r.shutdown().await;
 }
