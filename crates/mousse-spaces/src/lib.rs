@@ -547,6 +547,7 @@ async fn connection(
                     | "channel.list"
                     | "channel.info"
                     | "pending.list"
+                    | "device.list"
                     | "pending.status"
                     | "pending.cancel"
                     | "subscribe"
