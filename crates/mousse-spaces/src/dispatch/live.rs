@@ -68,6 +68,7 @@ impl Engine {
                 Some(Live {
                     grant,
                     history_days,
+                    ..
                 }),
             ) => {
                 let a = m

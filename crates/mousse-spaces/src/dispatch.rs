@@ -1,7 +1,7 @@
 mod live;
 pub(crate) use live::Subscription;
 use spaces_core::{
-    pass::{Expect, IssuerKeys, Mode, SpacePass},
+    pass::{Expect, Mode, SpacePass},
     wire::{
         self, bytes, count,
         directory::{ChannelInfo, List},
@@ -111,7 +111,10 @@ impl Assignments {
 /// The node's identity as named in the passes it accepts.
 pub struct Managed {
     pub store: ManagedStore,
-    pub issuers: IssuerKeys,
+    /// Pinned issuer keys; the supervisor can rotate them while serving.
+    pub issuers: crate::Issuers,
+    /// Endpoints whose passes are refused, and whose sessions close.
+    pub denials: crate::Denials,
     pub assignments: Assignments,
     pub node_id: [u8; 32],
     pub boot_id: Id,
@@ -126,7 +129,8 @@ impl Managed {
         now_ms: u64,
     ) -> Result<(SpacePass, ManagedGrant)> {
         let group = proof.group().ok_or(wire::Invalid)?;
-        let pass = SpacePass::open(raw, &self.issuers)?;
+        let pass = SpacePass::open(raw, &self.issuers.current())?;
+        ensure(!self.denials.denied(&pass.endpoint_ref, now_ms))?;
         ensure(pass.space_id == group)?;
         let receipt = self.store.assignment(group)?.ok_or(wire::Invalid)?;
         let assigned = self.assignments.current(group, receipt.epoch, now_ms)?;
@@ -163,6 +167,9 @@ impl Managed {
 pub(crate) struct Live {
     grant: ManagedGrant,
     history_days: u64,
+    endpoint_ref: [u8; 32],
+    /// The denial sequence when this session was admitted.
+    denial_seq: u64,
 }
 pub(crate) enum State {
     New,
@@ -179,6 +186,13 @@ impl State {
     pub fn deadline(&self) -> Option<Instant> {
         match self {
             State::Active { grant: Some(g), .. } => Some(g.grant.deadline),
+            _ => None,
+        }
+    }
+    /// The endpoint reference of a managed session's pass.
+    pub fn endpoint(&self) -> Option<([u8; 32], u64)> {
+        match self {
+            State::Active { grant: Some(g), .. } => Some((g.endpoint_ref, g.denial_seq)),
             _ => None,
         }
     }
@@ -336,8 +350,11 @@ impl Engine {
                         Some(Live {
                             grant,
                             history_days,
+                            endpoint_ref,
+                            denial_seq,
                         }),
                     ) => {
+                        ensure(!m.denials.denied_since(&endpoint_ref, denial_seq))?;
                         // The assignment can be revoked or moved mid-session.
                         let space = grant.receipt.space_id;
                         let a = m.assignments.current(space, grant.receipt.epoch, now)?;
@@ -516,6 +533,8 @@ fn opened(session: &RemoteSession<'_>, mode: &str) -> Result<Vec<u8>> {
 fn managed_auth(m: &mut Managed, proof: &Proof, now: u64) -> Result<(Vec<u8>, Option<Live>)> {
     match proof.login() {
         Login::ManagedOpen { pass } => {
+            // Read before the pass is checked, so no denial slips between.
+            let denial_seq = m.denials.seq();
             let (verified, grant) = m.grant(proof, pass, "open", now)?;
             let body = opened(&m.store.authorized(grant)?, "managed")?;
             let history_days = verified.limits.history_days;
@@ -524,6 +543,8 @@ fn managed_auth(m: &mut Managed, proof: &Proof, now: u64) -> Result<(Vec<u8>, Op
                 Some(Live {
                     grant,
                     history_days,
+                    endpoint_ref: verified.endpoint_ref,
+                    denial_seq,
                 }),
             ))
         }

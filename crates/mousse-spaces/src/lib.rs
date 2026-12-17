@@ -2,10 +2,12 @@
 //! No cleartext upgrade or browser endpoint.
 mod admin;
 mod dispatch;
+mod live;
 pub use admin::{call as admin_call, Admin, AdminListener};
 pub use dispatch::{Assignment, Assignments, Managed};
 use dispatch::{Backend, Engine, State, Subscription};
 use futures_util::{SinkExt, StreamExt};
+pub use live::{watch_issuers, Denials, DenyError, Issuers, DENY_MAX, DENY_MAX_MS};
 use spaces_core::{
     wire::{Frame, MESSAGE, PATH, PROTOCOL},
     PublicKey,
@@ -55,6 +57,8 @@ pub struct Server {
     live: LiveLimits,
     fences: Fences,
     subscribed: Arc<std::sync::atomic::AtomicUsize>,
+    /// A managed server's deny list; a denied session closes at once.
+    denials: Option<Denials>,
 }
 
 /// One held subscription slot, released on drop.
@@ -324,7 +328,12 @@ impl Server {
         config.send_tls13_tickets = 0;
         config.max_early_data_size = 0;
         let listener = TcpListener::bind(addr).await?;
+        let denials = match &backend {
+            Backend::Managed(m) => Some(m.denials.clone()),
+            Backend::Standalone { .. } => None,
+        };
         Ok(Self {
+            denials,
             listener,
             tls: TlsAcceptor::from(Arc::new(config)),
             engine: Arc::new(Mutex::new(Engine { backend, signing })),
@@ -378,6 +387,7 @@ impl Server {
                                 limits: self.live.clone(),
                                 fences: self.fences.clone(),
                                 subscribed: self.subscribed.clone(),
+                                denials: self.denials.clone(),
                             },
                         ));
                     }
@@ -397,6 +407,7 @@ struct Shared {
     limits: LiveLimits,
     fences: Fences,
     subscribed: Arc<std::sync::atomic::AtomicUsize>,
+    denials: Option<Denials>,
 }
 
 async fn connection(
@@ -411,6 +422,7 @@ async fn connection(
         limits,
         fences,
         subscribed,
+        denials,
     } = shared;
     let config = WebSocketConfig::default()
         .read_buffer_size(8192)
@@ -433,7 +445,21 @@ async fn connection(
     for _ in 0..256 {
         let idle = tokio::time::Instant::now() + Duration::from_secs(60);
         let expiry = state.deadline().map(tokio::time::Instant::from_std);
-        let msg = match timeout_at(expiry.map_or(idle, |e| e.min(idle)), socket.next()).await {
+        // A denied endpoint closes its session at once, idle or not.
+        let revoked = async {
+            match (&denials, state.endpoint()) {
+                (Some(d), Some((e, seen))) => d.wait(e, seen).await,
+                _ => std::future::pending().await,
+            }
+        };
+        let next = tokio::select! {
+            next = timeout_at(expiry.map_or(idle, |e| e.min(idle)), socket.next()) => next,
+            () = revoked => {
+                expired(&mut socket).await;
+                return;
+            }
+        };
+        let msg = match next {
             Ok(Some(Ok(msg))) => msg,
             // The pass or the assignment lease ended: close an idle session.
             Err(_) if expiry.is_some_and(|e| e <= tokio::time::Instant::now()) => {
