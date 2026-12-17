@@ -175,6 +175,12 @@ said hello version 2:
   Once the child sees a watch end, it drops that watch's unwritten notices,
   so `ended` is the next and last frame for it, and its slot is free at once.
   `groups.unwatch` ends a watch the same way, with `error: "unwatched"`.
+  Its final frames are written right after its reply, before the next
+  request is handled.
+
+Every `groups.watch` reply and every `groups.changed` frame from a watch also
+carry `watchId`, a decimal string unique within the process, so a parent can
+tell an old watch's frames from a new watch on the same Group.
 
 Use the opaque `groupId` from the list. It binds the profile, server signing
 key, Group and enrolled device. Other wire IDs use 32 lowercase hex digits.

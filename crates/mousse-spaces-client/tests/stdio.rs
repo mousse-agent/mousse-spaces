@@ -1134,7 +1134,7 @@ async fn watch_pushes_changes_only_to_a_version_2_parent() {
     let started = p.call("groups.watch", &watch);
     assert_eq!(
         started["result"],
-        json!({"groupId":handle,"channels":[{"channelId":general,"head":"0"}]})
+        json!({"groupId":handle,"channels":[{"channelId":general,"head":"0"}],"watchId":"1"})
     );
     // A message from another session arrives unsolicited.
     let owner = key(3);
@@ -1151,7 +1151,7 @@ async fn watch_pushes_changes_only_to_a_version_2_parent() {
     assert_eq!(
         event,
         json!({"ev":"groups.changed","groupId":handle,"channelId":general,
-            "reason":"message","head":"1"})
+            "reason":"message","head":"1","watchId":"1"})
     );
     // Requests still work alongside the watch.
     assert!(p.call("groups.info", &json!({"groupId":handle}))["result"].is_object());
@@ -1366,7 +1366,9 @@ async fn queued_notices_are_dropped_once_access_loss_is_seen() {
         .id;
     let (e, stop, task) = serve(store).await;
     provision(dir, &e, 9, &[(g.group, 4)]);
-    // Each pushed event waits before it is written, so notices queue up.
+    // Each pushed event waits 1 s before it is written, so notices queue up.
+    // This relies on timing: the removal must be seen within the ~20 s it
+    // would take to write every queued notice, which holds with a wide margin.
     let mut p = Pipe::start_with_env(
         dir,
         &[("MOUSSE_SPACES_STDIO_TEST_EVENT_DELAY_MS", "1000".into())],
@@ -1572,10 +1574,11 @@ async fn unwatch_ends_the_watch_and_frees_its_slot() {
         json!({"groupId":handle,"unwatched":true})
     );
     // One final frame per ended watch, after the reply.
-    for _ in 0..8 {
+    for n in 1..=8 {
         assert_eq!(
             tokio::task::block_in_place(|| p.next_frame()),
-            json!({"ev":"groups.changed","groupId":handle,"reason":"ended","error":"unwatched"})
+            json!({"ev":"groups.changed","groupId":handle,"watchId":n.to_string(),
+                "reason":"ended","error":"unwatched"})
         );
     }
     // Nothing follows: a new message raises no event, and the next frame is
@@ -1595,6 +1598,49 @@ async fn unwatch_ends_the_watch_and_frees_its_slot() {
     // The slots are free at once.
     assert!(p.call("groups.watch", &watch)["result"].is_object());
     drop(writer);
+    p.0.stdin.take();
+    let _ = p.0.wait();
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unwatch_writes_its_ended_frames_before_the_next_reply() {
+    let profile = tempfile::tempdir().unwrap();
+    let dir = profile.path();
+    #[cfg(unix)]
+    protect(dir, 0o700);
+    let (_e, stop, task, _, ids) = one_group(dir, 1).await;
+    let mut p = Pipe::start(dir);
+    p.hello();
+    let handle = p.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
+    let watch = json!({"groupId":handle,"channelIds":[hex::encode(ids[0])]});
+    let mut old = Vec::new();
+    for _ in 0..4 {
+        old.push(p.call("groups.watch", &watch)["result"]["watchId"].clone());
+    }
+    for _ in 0..20 {
+        // Unwatch and rewatch without draining in between.
+        p.write("groups.unwatch", &json!({"groupId":handle}));
+        let unwatch_id = p.1;
+        p.write("groups.watch", &watch);
+        let frames: Vec<Value> =
+            tokio::task::block_in_place(|| (0..old.len() + 2).map(|_| p.next_frame()).collect());
+        assert_eq!(frames[0]["re"], unwatch_id);
+        assert_eq!(frames[0]["result"]["unwatched"], true);
+        let ended: Vec<Value> = frames[1..=old.len()]
+            .iter()
+            .map(|f| {
+                assert_eq!(f["reason"], "ended", "{frames:?}");
+                f["watchId"].clone()
+            })
+            .collect();
+        assert_eq!(ended, old);
+        let reply = &frames[old.len() + 1];
+        assert_eq!(reply["re"], unwatch_id + 1);
+        old = vec![reply["result"]["watchId"].clone()];
+        assert!(old[0].is_string());
+    }
     p.0.stdin.take();
     let _ = p.0.wait();
     stop.send(()).unwrap();

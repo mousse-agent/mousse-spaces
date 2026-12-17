@@ -229,6 +229,7 @@ async fn serve(
     let mut watches = tokio::task::JoinSet::new();
     let mut next_watch = 0u64;
     let mut running = std::collections::HashMap::new();
+    let mut unwatched: Vec<u64> = Vec::new();
     let delay = test_event_delay();
     while ids.len() < 65_536 {
         let (generation, data) = tokio::select! {
@@ -267,8 +268,9 @@ async fn serve(
                     p.watch(input)
                         .await
                         .map_err(|e| e.code())
-                        .map(|(value, w)| {
+                        .map(|(mut value, w)| {
                             next_watch += 1;
+                            value["watchId"] = json!(next_watch.to_string());
                             queue.open(next_watch, w.group_id());
                             let task = watches.spawn(forward(w, next_watch, queue.clone()));
                             running.insert(next_watch, task);
@@ -280,9 +282,11 @@ async fn serve(
                     Err("unsupported")
                 } else {
                     object::<Unwatch>(input).map(|u| {
+                        unwatched.clear();
                         // Same barrier as an ended watch: queued notices are
                         // dropped and `ended` is its last frame, after this reply.
                         let ended = queue.unwatch(&u.group_id);
+                        unwatched.extend(ended.iter().copied());
                         for id in &ended {
                             if let Some(task) = running.remove(id) {
                                 task.abort();
@@ -338,6 +342,11 @@ async fn serve(
         let g = dog.arm();
         reply(&mut writer, req.id, result)?;
         dog.disarm(g);
+        // An unwatch's final frames follow its reply before anything else,
+        // so they can never be read as the end of a later watch.
+        for event in queue.take_watches(&std::mem::take(&mut unwatched)) {
+            guarded(dog, &mut writer, &event)?;
+        }
         if profile.is_none() {
             break;
         }
@@ -415,12 +424,29 @@ impl Queue {
             p.items.retain(|(w, _)| *w != watch);
             p.items.push_back((
                 watch,
-                json!({"ev":"groups.changed","groupId":group,"reason":"ended","error":error}),
+                json!({"ev":"groups.changed","groupId":group,"watchId":watch.to_string(),
+                    "reason":"ended","error":error}),
             ));
         }
         drop(p);
         self.0 .1.notify_one();
         false
+    }
+    /// Remove and return every queued notice of `watches`, in order.
+    fn take_watches(&self, watches: &[u64]) -> Vec<Value> {
+        if watches.is_empty() {
+            return Vec::new();
+        }
+        let mut p = self.lock();
+        let mut taken = Vec::new();
+        p.items.retain(|(w, v)| {
+            let mine = watches.contains(w);
+            if mine {
+                taken.push(v.clone());
+            }
+            !mine
+        });
+        taken
     }
     /// Wait for the oldest notice without removing it.
     async fn next(&self) -> (u64, Value) {
@@ -455,7 +481,8 @@ fn test_event_delay() -> Option<Duration> {
 async fn forward(mut watch: mousse_spaces_client::Watch, id: u64, queue: Queue) {
     loop {
         match watch.next().await {
-            Ok(event) => {
+            Ok(mut event) => {
+                event["watchId"] = json!(id.to_string());
                 if !queue.push(id, event) {
                     return;
                 }
