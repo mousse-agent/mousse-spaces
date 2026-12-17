@@ -63,6 +63,12 @@ impl Session<'_> {
                 RegisterBot { .. } => true,
                 // A moderator may register for any member; a member only for themselves.
                 RegisterBotFor { owner: target, .. } => moderator || *target == id,
+                // Only the owner consents, from one of their own devices.
+                ApproveBot(bot) => db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM bots WHERE id=? AND owner=?)",
+                    params![bot, id],
+                    |r| r.get::<_, bool>(0),
+                )?,
                 RemoveMember(target) => *target == id || moderator,
                 RemoveBot(bot) => {
                     moderator
@@ -160,7 +166,7 @@ impl Session<'_> {
 
             let invalidates_enrollment = matches!(
                 command,
-                Admit { .. } | RegisterBot { .. } | RegisterBotFor { .. } | RemoveMember(_) | RevokeDevice(_)
+                Admit { .. } | RegisterBot { .. } | RegisterBotFor { .. } | ApproveBot(_) | RemoveMember(_) | RevokeDevice(_)
                     | ApproveDevice { .. }
                     | RevokeBound { .. } | SetAdmin { admin: false, .. } | Withdraw(_)
                     | Decide { approve: true, .. }
@@ -197,7 +203,12 @@ impl Session<'_> {
                 }
                 RegisterBotFor { name, key, owner: target } => {
                     new_key(db, key)?;
-                    capacity(db, "SELECT count(*) FROM active_bots", MAX_BOTS)?;
+                    pending_table(db)?;
+                    capacity(
+                        db,
+                        "SELECT (SELECT count(*) FROM active_bots)+(SELECT count(*) FROM pending_bots)",
+                        MAX_BOTS,
+                    )?;
                     // The owner's own registering device, else their first active device.
                     let runner: Id = if target == id {
                         device
@@ -212,10 +223,25 @@ impl Session<'_> {
                         .ok_or(Denied)?
                     };
                     let bot = random_id()?;
+                    // Someone else's bot stays disabled until its owner approves it.
+                    let consented = target == id;
                     db.execute(
-                        "INSERT INTO bots(id,name,pub,owner,runner) VALUES(?,?,?,?,?)",
-                        params![bot, name, key.as_bytes().as_slice(), target, runner],
+                        "INSERT INTO bots(id,name,pub,owner,runner,enabled) VALUES(?,?,?,?,?,?)",
+                        params![bot, name, key.as_bytes().as_slice(), target, runner, consented],
                     )?;
+                    if !consented {
+                        db.execute("INSERT INTO pending_bots VALUES(?)", [bot])?;
+                    }
+                    bot
+                }
+                ApproveBot(bot) => {
+                    pending_table(db)?;
+                    changed(db.execute("DELETE FROM pending_bots WHERE bot=?", [bot])?)?;
+                    // The approving device becomes the runner.
+                    changed(db.execute(
+                        "UPDATE bots SET enabled=1,runner=? WHERE id=? AND owner=? AND NOT enabled",
+                        params![device, bot, id],
+                    )?)?;
                     bot
                 }
                 RemoveMember(target) => {
@@ -234,10 +260,15 @@ impl Session<'_> {
                     target
                 }
                 RemoveBot(bot) => {
-                    changed(
-                        db.execute("UPDATE bots SET enabled=0 WHERE id=? AND enabled", [bot])?,
-                    )?;
-                    db.execute("DELETE FROM channel_bots WHERE bot_id=?", [bot])?;
+                    pending_table(db)?;
+                    // Withdrawing a pending registration leaves it disabled for good.
+                    if db.execute("DELETE FROM pending_bots WHERE bot=?", [bot])? != 1 {
+                        changed(db.execute(
+                            "UPDATE bots SET enabled=0 WHERE id=? AND enabled",
+                            [bot],
+                        )?)?;
+                        db.execute("DELETE FROM channel_bots WHERE bot_id=?", [bot])?;
+                    }
                     bot
                 }
                 Issue { expires, now } => {
@@ -496,4 +527,14 @@ fn save_channel(db: &Connection, actor: Id, current: Option<Id>, spec: Selection
         )?)?;
     }
     Ok(channel)
+}
+
+/// Bots registered for a member who has not yet consented. Added lazily.
+fn pending_table(db: &Connection) -> Result<()> {
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS pending_bots (
+            bot BLOB PRIMARY KEY REFERENCES bots(id)
+         ) STRICT;",
+    )?;
+    Ok(())
 }

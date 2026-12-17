@@ -87,6 +87,13 @@ fn moderators_register_bots_for_members_and_members_only_for_themselves() {
     let owned = f.run(1, f.owner, 11, register(21, f.jo)).unwrap();
     let admins = f.run(2, f.admin, 12, register(22, f.jo)).unwrap();
     let own = f.run(3, f.jo, 13, register(23, f.jo)).unwrap();
+    // A bot registered for someone else waits for that member's consent.
+    assert_eq!(f.bots(), [(own, f.jo)]);
+    assert!(denied(f.run(2, f.admin, 30, Action::ApproveBot(admins))));
+    assert!(denied(f.run(1, f.owner, 31, Action::ApproveBot(owned))));
+    assert!(denied(f.run(3, f.jo, 32, Action::ApproveBot(own))));
+    f.run(3, f.jo, 33, Action::ApproveBot(owned)).unwrap();
+    f.run(3, f.jo, 34, Action::ApproveBot(admins)).unwrap();
     let mut expected = vec![(owned, f.jo), (admins, f.jo), (own, f.jo)];
     expected.sort();
     assert_eq!(f.bots(), expected);
@@ -120,5 +127,21 @@ fn only_the_bot_owner_or_a_moderator_removes_a_bot() {
 
     let own = f.run(3, f.jo, 14, register(21, f.jo)).unwrap();
     f.run(3, f.jo, 15, Action::RemoveBot(own)).unwrap();
+    assert!(f.bots().is_empty());
+}
+
+#[test]
+fn a_pending_bot_can_be_withdrawn_and_then_never_approved() {
+    let f = fixture();
+    let bot = f.run(1, f.owner, 10, register(20, f.jo)).unwrap();
+    // A pending bot cannot be granted a channel.
+    let design = Action::CreateChannel(spaces_core::Selection {
+        name: "Design".into(),
+        members: vec![f.owner],
+        bots: vec![bot],
+    });
+    assert!(denied(f.run(1, f.owner, 11, design)));
+    f.run(1, f.owner, 12, Action::RemoveBot(bot)).unwrap();
+    assert!(denied(f.run(3, f.jo, 13, Action::ApproveBot(bot))));
     assert!(f.bots().is_empty());
 }

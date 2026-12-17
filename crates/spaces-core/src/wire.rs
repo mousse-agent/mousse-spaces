@@ -559,6 +559,8 @@ pub enum Action {
         key: PublicKey,
         owner: Id,
     },
+    /// The owner's consent to a bot a moderator registered for them.
+    ApproveBot(Id),
     RemoveBot(Id),
 }
 impl Action {
@@ -652,6 +654,7 @@ impl Action {
                 "bot.register",
                 pack(vec![(1, text(name)), (2, key(*k)), (3, bytes(owner))]),
             ),
+            Self::ApproveBot(bot) => ("bot.approve", pack(vec![(1, bytes(bot))])),
             Self::RemoveBot(bot) => ("bot.remove", pack(vec![(1, bytes(bot))])),
         }
     }
@@ -743,6 +746,7 @@ impl Action {
                 key: public(&mut p, 2)?,
                 owner: p.fixed(3)?,
             },
+            "bot.approve" => Self::ApproveBot(p.fixed(1)?),
             "bot.remove" => Self::RemoveBot(p.fixed(1)?),
             _ => return Err(Invalid),
         };

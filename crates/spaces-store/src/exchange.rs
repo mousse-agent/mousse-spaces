@@ -800,6 +800,7 @@ impl Session<'_> {
                 key: *key,
                 owner: *owner,
             },
+            Action::ApproveBot(bot) => Command::ApproveBot(*bot),
             Action::RemoveBot(bot) => Command::RemoveBot(*bot),
         };
         let expected = m.revision.ok_or(Denied)?;
