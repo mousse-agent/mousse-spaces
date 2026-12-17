@@ -1538,3 +1538,65 @@ async fn an_out_of_range_test_delay_is_ignored() {
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unwatch_ends_the_watch_and_frees_its_slot() {
+    let profile = tempfile::tempdir().unwrap();
+    let dir = profile.path();
+    #[cfg(unix)]
+    protect(dir, 0o700);
+    let (e, stop, task, group, ids) = one_group(dir, 1).await;
+
+    let mut v1 = Pipe::start(dir);
+    v1.call("hello", &json!({"version":1}));
+    let handle = v1.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
+    let unwatch = json!({"groupId":handle});
+    assert_eq!(v1.call("groups.unwatch", &unwatch)["error"], "unsupported");
+    v1.0.stdin.take();
+    v1.finish();
+
+    let mut p = Pipe::start(dir);
+    p.hello();
+    // Nothing to end yet.
+    assert_eq!(
+        p.call("groups.unwatch", &unwatch)["result"],
+        json!({"groupId":handle,"unwatched":false})
+    );
+    let watch = json!({"groupId":handle,"channelIds":[hex::encode(ids[0])]});
+    for _ in 0..8 {
+        assert!(p.call("groups.watch", &watch)["result"].is_object());
+    }
+    assert_eq!(p.call("groups.watch", &watch)["error"], "limit");
+    assert_eq!(
+        p.call("groups.unwatch", &unwatch)["result"],
+        json!({"groupId":handle,"unwatched":true})
+    );
+    // One final frame per ended watch, after the reply.
+    for _ in 0..8 {
+        assert_eq!(
+            tokio::task::block_in_place(|| p.next_frame()),
+            json!({"ev":"groups.changed","groupId":handle,"reason":"ended","error":"unwatched"})
+        );
+    }
+    // Nothing follows: a new message raises no event, and the next frame is
+    // this reply.
+    let owner = key(3);
+    let mut writer = e.open(&owner, group).await.unwrap();
+    let draft = writer.prepare(ids[0], "after").unwrap();
+    writer
+        .transmit(&draft)
+        .await
+        .unwrap()
+        .acknowledge()
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert!(p.call("groups.info", &unwatch)["result"].is_object());
+    // The slots are free at once.
+    assert!(p.call("groups.watch", &watch)["result"].is_object());
+    drop(writer);
+    p.0.stdin.take();
+    let _ = p.0.wait();
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}

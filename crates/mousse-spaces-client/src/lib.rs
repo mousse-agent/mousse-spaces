@@ -122,17 +122,18 @@ pub const CAPABILITIES_V1: [&str; 5] = [
 
 /// Operations that go through the profile's own private server. A profile
 /// with only hosted Groups does not advertise them.
-pub const PRIVATE_ONLY: [&str; 6] = [
+pub const PRIVATE_ONLY: [&str; 7] = [
     "groups.invite",
     "groups.join.preview",
     "groups.join",
     "groups.join.status",
     "groups.join.cancel",
     "groups.watch",
+    "groups.unwatch",
 ];
 
 /// Every operation, advertised by a version 2 `hello`.
-pub const CAPABILITIES: [&str; 22] = [
+pub const CAPABILITIES: [&str; 23] = [
     "groups.list",
     "groups.info",
     "groups.channels.info",
@@ -155,6 +156,7 @@ pub const CAPABILITIES: [&str; 22] = [
     "groups.pass.supply",
     "groups.issuers.set",
     "groups.watch",
+    "groups.unwatch",
 ];
 
 impl Profile {
