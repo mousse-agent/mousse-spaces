@@ -68,8 +68,11 @@ impl Engine {
                 Some(Live {
                     grant,
                     history_days,
+                    endpoint_ref,
+                    denial_seq,
                 }),
             ) => {
+                ensure(!m.denials.denied_since(&endpoint_ref, denial_seq))?;
                 let a = m
                     .assignments
                     .current(grant.receipt.space_id, grant.receipt.epoch, now)?;

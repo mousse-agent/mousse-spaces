@@ -171,7 +171,8 @@ async fn node(root: &Path) -> (u16, Vec<u8>, tokio::sync::oneshot::Sender<()>) {
         "localhost",
         Managed {
             store: ManagedStore::open(root).unwrap(),
-            issuers: IssuerKeys::new([key(0x11).public_key()]),
+            issuers: IssuerKeys::new([key(0x11).public_key()]).into(),
+            denials: Default::default(),
             assignments,
             node_id: key(1).public_key().fingerprint(),
             boot_id: BOOT,

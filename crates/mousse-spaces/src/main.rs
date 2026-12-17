@@ -132,21 +132,6 @@ fn material(path: &str) -> Result<Vec<u8>> {
     Ok(data)
 }
 
-fn issuers(path: &str) -> Result<spaces_core::pass::IssuerKeys> {
-    let mut text = String::new();
-    File::open(path)?.take(65_537).read_to_string(&mut text)?;
-    let keys = text
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .map(public)
-        .collect::<Result<Vec<_>>>()?;
-    if keys.is_empty() || text.len() > 65_536 {
-        return Err("invalid_issuer_keys".into());
-    }
-    Ok(spaces_core::pass::IssuerKeys::new(keys))
-}
-
 fn runtime() -> Result<tokio::runtime::Runtime> {
     Ok(tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -305,13 +290,23 @@ fn serve_managed(
     );
     let managed = mousse_spaces::Managed {
         store: spaces_store::ManagedStore::open(root)?,
-        issuers: issuers(issuer_file)?,
+        issuers: mousse_spaces::Issuers::parse_file(issuer_file.as_ref())
+            .map_err(|_| "invalid_issuer_keys")?
+            .into(),
+        denials: Default::default(),
         assignments: live.clone(),
         node_id,
         boot_id: id(boot)?,
     };
     let signing = load(signing)?;
+    let live_issuers = managed.issuers.clone();
     runtime()?.block_on(async {
+        // Pick up rotated issuer keys while serving.
+        let _issuers = mousse_spaces::watch_issuers(
+            live_issuers,
+            issuer_file.into(),
+            std::time::Duration::from_secs(2),
+        );
         // Pick up renewals and revocations while serving.
         let _watch = mousse_spaces::watch_assignments(
             live,

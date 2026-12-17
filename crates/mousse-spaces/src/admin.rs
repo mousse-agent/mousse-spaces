@@ -31,17 +31,21 @@ pub const REPLY_MAX: usize = 1024;
 /// Largest signed assignment receipt accepted, as for `plus-space-store`.
 pub const RECEIPT_MAX: usize = 2048;
 const DEADLINE: Duration = Duration::from_secs(5);
+/// Longest wait for in-flight managed sends before `deny` answers `busy`.
+const BARRIER_WAIT: Duration = Duration::from_secs(60);
 const CONNECTIONS: usize = 4;
 const REQUESTS: usize = 16;
 
 /// The managed engine, shared with the admin listener.
 pub struct Admin {
     pub(crate) engine: Arc<Mutex<Engine>>,
+    pub(crate) denials: Option<crate::Denials>,
 }
 
 /// A bound admin listener; `run` serves it until `stop`.
 pub struct AdminListener {
     engine: Arc<Mutex<Engine>>,
+    denials: Option<crate::Denials>,
     inner: platform::Listener,
 }
 
@@ -55,6 +59,7 @@ impl Admin {
         }
         Ok(AdminListener {
             engine: self.engine,
+            denials: self.denials,
             inner: platform::Listener::bind(path)?,
         })
     }
@@ -70,7 +75,7 @@ impl AdminListener {
                 Some(_) = tasks.join_next(), if !tasks.is_empty() => {},
                 accepted = self.inner.accept(), if tasks.len() < CONNECTIONS => {
                     if let Some(stream) = accepted? {
-                        tasks.spawn(serve(stream, self.engine.clone()));
+                        tasks.spawn(serve(stream, self.engine.clone(), self.denials.clone()));
                     }
                 }
             }
@@ -81,11 +86,37 @@ impl AdminListener {
     }
 }
 
-async fn serve<S: AsyncRead + AsyncWrite + Unpin>(mut stream: S, engine: Arc<Mutex<Engine>>) {
+async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
+    mut stream: S,
+    engine: Arc<Mutex<Engine>>,
+    denials: Option<crate::Denials>,
+) {
     for _ in 0..REQUESTS {
         let Ok(Ok(Some(body))) = timeout(DEADLINE, read_frame(&mut stream, REQUEST_MAX)).await
         else {
             return;
+        };
+        // `deny` is a barrier: it waits for every managed send that passed
+        // its denial check, and holds new ones until its reply is written.
+        let is_deny = Fields::decode(&body)
+            .ok()
+            .and_then(|mut f| f.text(1).ok())
+            .is_some_and(|op| op == "deny");
+        let barrier = match (&denials, is_deny) {
+            (Some(d), true) => match timeout(BARRIER_WAIT, d.barrier()).await {
+                Ok(g) => Some(g),
+                Err(_) => {
+                    let busy = cbor::encode(&error("busy"));
+                    if timeout(DEADLINE, write_frame(&mut stream, &busy))
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    continue;
+                }
+            },
+            _ => None,
         };
         // Never wait for the engine past the receipt's own deadline.
         let wait = match receipt_deadline(&body) {
@@ -115,6 +146,7 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(mut stream: S, engine: Arc<Mut
         {
             return;
         }
+        drop(barrier);
     }
 }
 
@@ -218,6 +250,25 @@ fn finish_stage(
     }
 }
 
+/// `status` once the owner has initialized the Space: the stage plus the
+/// first receipt, which Plus checks against its reservation.
+fn initialized(i: &spaces_store::Initialization) -> Value {
+    let Ok(device) = spaces_core::PublicKey::from_sec1(&i.device) else {
+        return error("storage_unavailable");
+    };
+    let Value::Map(mut v) = receipt("initialized", i.receipt) else {
+        unreachable!()
+    };
+    v.extend([
+        (7, Value::Bytes(device.fingerprint().to_vec())),
+        (8, Value::Bytes(i.op.to_vec())),
+        (9, Value::Bytes(i.intent.to_vec())),
+        (10, Value::Bytes(i.general.to_vec())),
+        (11, Value::Uint(i.initialized_at)),
+    ]);
+    Value::Map(v)
+}
+
 fn respond(engine: &mut Engine, body: &[u8], clock: &dyn Fn() -> u64) -> Value {
     let Backend::Managed(m) = &mut engine.backend else {
         return error("not_managed");
@@ -225,13 +276,52 @@ fn respond(engine: &mut Engine, body: &[u8], clock: &dyn Fn() -> u64) -> Value {
     let Ok(mut f) = Fields::decode(body) else {
         return error("invalid_request");
     };
-    let (Ok(op), Ok(space)) = (f.text(1), f.fixed::<16>(2)) else {
+    let Ok(op) = f.text(1) else {
+        return error("invalid_request");
+    };
+    if let "deny" | "undeny" = op.as_str() {
+        let Ok(endpoint) = f.fixed::<32>(2) else {
+            return error("invalid_request");
+        };
+        let reply = |status: &str, extra: Option<u64>| {
+            let mut v = vec![
+                (1, Value::Text(status.into())),
+                (2, Value::Bytes(endpoint.to_vec())),
+            ];
+            v.extend(extra.map(|u| (3, Value::Uint(u))));
+            Value::Map(v)
+        };
+        if op == "undeny" {
+            if f.finish().is_err() {
+                return error("invalid_request");
+            }
+            m.denials.undeny(&endpoint);
+            return reply("undenied", None);
+        }
+        let Ok(until) = f.uint(3) else {
+            return error("invalid_request");
+        };
+        if f.finish().is_err() {
+            return error("invalid_request");
+        }
+        return match m.denials.deny(endpoint, until, clock()) {
+            Ok(()) => reply("denied", Some(until)),
+            Err(crate::DenyError::Invalid) => error("invalid_request"),
+            Err(crate::DenyError::Full) => error("deny_list_full"),
+        };
+    }
+    let Ok(space) = f.fixed::<16>(2) else {
         return error("invalid_request");
     };
     match op.as_str() {
         "status" => {
             if f.finish().is_err() {
                 return error("invalid_request");
+            }
+            match m.store.initialization(space) {
+                Ok(Some(i)) => return initialized(&i),
+                Ok(None) => {}
+                Err(_) => return error("storage_unavailable"),
             }
             match m.store.assignment(space) {
                 Ok(Some(r)) => receipt("staged", r),
@@ -250,8 +340,9 @@ fn respond(engine: &mut Engine, body: &[u8], clock: &dyn Fn() -> u64) -> Value {
                 return error("invalid_request");
             }
             // A retry is checked exactly as a fresh stage.
-            let Some((request, until)) = verify(&raw, &m.issuers, &m.node_id, &m.boot_id, clock())
-                .filter(|(r, _)| r.space_id == space && r.epoch == epoch)
+            let Some((request, until)) =
+                verify(&raw, &m.issuers.current(), &m.node_id, &m.boot_id, clock())
+                    .filter(|(r, _)| r.space_id == space && r.epoch == epoch)
             else {
                 return error("invalid_receipt");
             };

@@ -105,3 +105,54 @@ fn interrupted_stage() {
         );
     }
 }
+
+// `initialization` reports only what finished: commit, flush and the record.
+#[test]
+fn initialization_waits_for_recorded_finalization() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("volume");
+    fs::create_dir(&root).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let mut store = ManagedStore::open(&root).unwrap();
+    let req = request();
+    let receipt = store.stage(req).unwrap();
+    assert_eq!(store.initialization(req.space_id).unwrap(), None);
+    let device = crate::SoftwareKey::from_secret_bytes(&[5; 32]).unwrap();
+    let grant = ManagedGrant {
+        receipt,
+        limits: req.limits,
+        device: device.public_key(),
+        deadline: std::time::Instant::now() + std::time::Duration::from_secs(60),
+    };
+    let before = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let created = store.initialize(grant, [3; 16], "Team", "Ada").unwrap();
+    let init = store.initialization(req.space_id).unwrap().unwrap();
+    let after = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    assert!((before..=after).contains(&init.initialized_at));
+    // A retry keeps the original time.
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    store.initialize(grant, [3; 16], "Team", "Ada").unwrap();
+    let again = store.initialization(req.space_id).unwrap().unwrap();
+    assert_eq!(again.initialized_at, init.initialized_at);
+    assert_eq!((init.op, init.general), ([3; 16], created.general));
+    assert_eq!(init.device, device.public_key().as_bytes().to_vec());
+    // Committed but finalization not recorded: still only staged.
+    store
+        .catalog
+        .execute("DELETE FROM initialized", [])
+        .unwrap();
+    assert_eq!(store.initialization(req.space_id).unwrap(), None);
+    // A retry finishes finalization and records it.
+    store.initialize(grant, [3; 16], "Team", "Ada").unwrap();
+    assert!(store.initialization(req.space_id).unwrap().is_some());
+}

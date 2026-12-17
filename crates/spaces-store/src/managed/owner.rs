@@ -91,9 +91,21 @@ impl ManagedStore {
         };
         grant.current()?;
         tx.commit()?;
+        // Node clock at the commit, kept with the first finalization record.
+        let committed_at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()
+            .and_then(|d| i64::try_from(d.as_millis()).ok())
+            .filter(|ms| *ms > 0)
+            .ok_or(Error::Invalid)?;
         let dir = files::slot(&self.spaces, group, false)?;
         files::flush_group(db, &dir)?;
         files::sync_directory(&dir)?;
+        // Record only after the file is flushed and its directory synced.
+        self.catalog.execute(
+            "INSERT OR IGNORE INTO initialized VALUES(?,?,?)",
+            params![group, grant.receipt.handle, committed_at],
+        )?;
         grant.current()?;
         Ok(result)
     }
