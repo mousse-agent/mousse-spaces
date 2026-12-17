@@ -14,9 +14,10 @@ mousse-spaces op
 mousse-spaces keygen NEW_KEY_FILE
 mousse-spaces serve ROOT LOOPBACK_IP:PORT CERT_DER KEY_PKCS8 SERVER_KEY CREATOR_PUBLIC_HEX
 mousse-spaces serve-public ROOT BIND_IP:PORT PUBLIC_HOST CERT_DER KEY_PKCS8 SERVER_KEY CREATOR_PUBLIC_HEX
-mousse-spaces serve --managed MANAGED_ROOT LOOPBACK_IP:PORT CERT_DER KEY_PKCS8 SERVER_KEY ISSUER_KEYS ASSIGNMENTS NODE_ID_HEX BOOT_ID_HEX
-mousse-spaces serve-public --managed MANAGED_ROOT BIND_IP:PORT PUBLIC_HOST CERT_DER KEY_PKCS8 SERVER_KEY ISSUER_KEYS ASSIGNMENTS NODE_ID_HEX BOOT_ID_HEX
+mousse-spaces serve --managed MANAGED_ROOT LOOPBACK_IP:PORT CERT_DER KEY_PKCS8 SERVER_KEY ISSUER_KEYS ASSIGNMENTS NODE_ID_HEX BOOT_ID_HEX [ADMIN_SOCKET]
+mousse-spaces serve-public --managed MANAGED_ROOT BIND_IP:PORT PUBLIC_HOST CERT_DER KEY_PKCS8 SERVER_KEY ISSUER_KEYS ASSIGNMENTS NODE_ID_HEX BOOT_ID_HEX [ADMIN_SOCKET]
   ISSUER_KEYS: one issuer public key per line (SEC1 hex). Accepts only Mousse Plus Space passes.
+  ADMIN_SOCKET: owner-only local admin endpoint for staging (a Unix socket path in a private directory, or \\\\.\\pipe\\NAME on Windows).
   ASSIGNMENTS: one per line: SPACE_ID EPOCH LEASE_UNTIL_MS POLICY_VERSION MEMBERS BYTES HISTORY_DAYS full|read_only
 mousse-spaces ROOT KEY_FILE create OP GROUP_NAME DISPLAY
 mousse-spaces ROOT KEY_FILE GROUP_ID show
@@ -156,7 +157,9 @@ fn runtime() -> Result<tokio::runtime::Runtime> {
 
 fn run(args: &[&str]) -> Result<()> {
     match args {
-        ["serve", "--managed", root, addr, cert, tls_key, signing, issuers, assignments, node, boot] => {
+        ["serve", "--managed", root, addr, cert, tls_key, signing, issuers, assignments, node, boot, admin @ ..]
+            if admin.len() <= 1 =>
+        {
             serve_managed(
                 root,
                 addr,
@@ -168,9 +171,11 @@ fn run(args: &[&str]) -> Result<()> {
                 assignments,
                 node,
                 boot,
+                admin.first().copied(),
             )?
         }
-        ["serve-public", "--managed", root, addr, host, cert, tls_key, signing, issuers, assignments, node, boot] =>
+        ["serve-public", "--managed", root, addr, host, cert, tls_key, signing, issuers, assignments, node, boot, admin @ ..]
+            if admin.len() <= 1 =>
         {
             let host = Some(*host);
             serve_managed(
@@ -184,6 +189,7 @@ fn run(args: &[&str]) -> Result<()> {
                 assignments,
                 node,
                 boot,
+                admin.first().copied(),
             )?
         }
         // `--managed` is reserved: a managed call with the wrong argument
@@ -288,6 +294,7 @@ fn serve_managed(
     assignment_file: &str,
     node: &str,
     boot: &str,
+    admin: Option<&str>,
 ) -> Result<()> {
     let mut node_id = [0; 32];
     hex::decode_to_slice(node, &mut node_id).map_err(|_| "invalid_id")?;
@@ -321,6 +328,18 @@ fn serve_managed(
         };
         let scope = if host.is_some() { "public" } else { "loopback" };
         eprintln!("Listening on {} (TLS {scope}, managed).", server.address()?);
+        let _admin = match admin {
+            Some(path) => {
+                let listener = server
+                    .admin()
+                    .await
+                    .ok_or("not_managed")?
+                    .bind(path.as_ref())?;
+                eprintln!("Admin socket at {path}.");
+                Some(tokio::spawn(listener.run(std::future::pending())))
+            }
+            None => None,
+        };
         server.run(std::future::pending()).await?;
         Ok::<(), Box<dyn std::error::Error>>(())
     })?;

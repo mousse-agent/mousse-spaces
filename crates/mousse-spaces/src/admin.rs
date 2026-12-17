@@ -1,0 +1,707 @@
+//! Owner-only local admin socket for `serve --managed`. The colocated Plus
+//! supervisor stages Spaces through it while the server holds the managed
+//! root. A Unix domain socket (mode 0600, same-uid peers only) or, on
+//! Windows, a local named pipe with an owner-only DACL. Never TCP.
+//!
+//! Frames: 4-byte big-endian length, then one canonical CBOR map. Requests
+//! are 1..=4096 bytes, replies at most 1024. See the README for the fields.
+use crate::dispatch::{Backend, Engine};
+use mousse_net_core::cbor::{self, Fields, Value};
+use spaces_core::{
+    pass::{IssuerKeys, SignedEnvelope},
+    Id,
+};
+use spaces_store::{GroupLimits, StageReceipt, StageRequest};
+use std::{
+    future::Future,
+    io,
+    path::Path,
+    sync::Arc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    sync::Mutex,
+    task::JoinSet,
+    time::timeout,
+};
+
+pub const REQUEST_MAX: usize = 4096;
+pub const REPLY_MAX: usize = 1024;
+/// Largest signed assignment receipt accepted, as for `plus-space-store`.
+pub const RECEIPT_MAX: usize = 2048;
+const DEADLINE: Duration = Duration::from_secs(5);
+const CONNECTIONS: usize = 4;
+const REQUESTS: usize = 16;
+
+/// The managed engine, shared with the admin listener.
+pub struct Admin {
+    pub(crate) engine: Arc<Mutex<Engine>>,
+}
+
+/// A bound admin listener; `run` serves it until `stop`.
+pub struct AdminListener {
+    engine: Arc<Mutex<Engine>>,
+    inner: platform::Listener,
+}
+
+impl Admin {
+    /// Bind the admin endpoint at `path`: a filesystem path on Unix, a
+    /// `\\.\pipe\NAME` on Windows. A network address is refused.
+    pub fn bind(self, path: &Path) -> io::Result<AdminListener> {
+        let text = path.to_str().ok_or(io::ErrorKind::InvalidInput)?;
+        if text.parse::<std::net::SocketAddr>().is_ok() || text.is_empty() {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        Ok(AdminListener {
+            engine: self.engine,
+            inner: platform::Listener::bind(path)?,
+        })
+    }
+}
+
+impl AdminListener {
+    pub async fn run(mut self, stop: impl Future<Output = ()>) -> io::Result<()> {
+        let mut tasks = JoinSet::new();
+        tokio::pin!(stop);
+        loop {
+            tokio::select! {
+                _ = &mut stop => break,
+                Some(_) = tasks.join_next(), if !tasks.is_empty() => {},
+                accepted = self.inner.accept(), if tasks.len() < CONNECTIONS => {
+                    if let Some(stream) = accepted? {
+                        tasks.spawn(serve(stream, self.engine.clone()));
+                    }
+                }
+            }
+        }
+        tasks.shutdown().await;
+        drop(self.engine.lock().await);
+        Ok(())
+    }
+}
+
+async fn serve<S: AsyncRead + AsyncWrite + Unpin>(mut stream: S, engine: Arc<Mutex<Engine>>) {
+    for _ in 0..REQUESTS {
+        let Ok(Ok(Some(body))) = timeout(DEADLINE, read_frame(&mut stream, REQUEST_MAX)).await
+        else {
+            return;
+        };
+        // Never wait for the engine past the receipt's own deadline.
+        let wait = match receipt_deadline(&body) {
+            Some(until) => Duration::from_millis(until.saturating_sub(now_ms())).min(DEADLINE),
+            None => DEADLINE,
+        };
+        let reply = match timeout(wait, engine.clone().lock_owned()).await {
+            Ok(guard) => {
+                let Ok(reply) = tokio::task::spawn_blocking(move || {
+                    let mut guard = guard;
+                    cbor::encode(&respond(&mut guard, &body, &now_ms))
+                })
+                .await
+                else {
+                    return;
+                };
+                reply
+            }
+            Err(_) if receipt_deadline(&body).is_some() => cbor::encode(&error("stage_refused")),
+            Err(_) => cbor::encode(&error("busy")),
+        };
+        if reply.len() > REPLY_MAX
+            || !matches!(
+                timeout(DEADLINE, write_frame(&mut stream, &reply)).await,
+                Ok(Ok(()))
+            )
+        {
+            return;
+        }
+    }
+}
+
+/// Read one frame; `None` on a clean end of stream.
+pub async fn read_frame<S: AsyncRead + Unpin>(
+    s: &mut S,
+    max: usize,
+) -> io::Result<Option<Vec<u8>>> {
+    let mut header = [0; 4];
+    match s.read_exact(&mut header).await {
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(e) => return Err(e),
+    }
+    let n = u32::from_be_bytes(header) as usize;
+    if !(1..=max).contains(&n) {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let mut body = vec![0; n];
+    s.read_exact(&mut body).await?;
+    Ok(Some(body))
+}
+
+pub async fn write_frame<S: AsyncWrite + Unpin>(s: &mut S, body: &[u8]) -> io::Result<()> {
+    s.write_all(&(body.len() as u32).to_be_bytes()).await?;
+    s.write_all(body).await?;
+    s.flush().await
+}
+
+/// Send one request to the admin endpoint at `path` and return the reply.
+pub async fn call(path: &Path, request: &[u8]) -> io::Result<Vec<u8>> {
+    let mut s = platform::connect(path).await?;
+    write_frame(&mut s, request).await?;
+    read_frame(&mut s, REPLY_MAX)
+        .await?
+        .ok_or_else(|| io::ErrorKind::UnexpectedEof.into())
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|d| d.as_millis().try_into().ok())
+        .unwrap_or(0)
+}
+
+fn error(code: &str) -> Value {
+    Value::Map(vec![
+        (1, Value::Text("error".into())),
+        (6, Value::Text(code.into())),
+    ])
+}
+
+fn receipt(status: &str, r: StageReceipt) -> Value {
+    Value::Map(vec![
+        (1, Value::Text(status.into())),
+        (2, Value::Bytes(r.space_id.to_vec())),
+        (3, Value::Uint(r.epoch)),
+        (4, Value::Bytes(r.job_id.to_vec())),
+        (5, Value::Bytes(r.handle.to_vec())),
+    ])
+}
+
+/// Key 10 of a stage request's receipt, read without verifying it. Used
+/// only to bound waiting; the full check happens under the lock.
+fn receipt_deadline(body: &[u8]) -> Option<u64> {
+    let mut f = Fields::decode(body).ok()?;
+    if f.text(1).ok()? != "stage" {
+        return None;
+    }
+    let env = SignedEnvelope::decode(&f.bytes(4).ok()?).ok()?;
+    Fields::decode(&env.record).ok()?.uint(10).ok()
+}
+
+/// Stage a verified request. Nothing is acknowledged once the receipt's
+/// deadline has passed, as in the Plus worker.
+fn finish_stage(
+    store: &mut spaces_store::ManagedStore,
+    request: StageRequest,
+    until: u64,
+    clock: &dyn Fn() -> u64,
+) -> Value {
+    let prior = match store.assignment(request.space_id) {
+        Ok(p) => p,
+        Err(_) => return error("storage_unavailable"),
+    };
+    if clock() >= until {
+        return error("stage_refused");
+    }
+    // `stage` reverifies a completed file for the same request and
+    // refuses a missing, altered or differently bound one.
+    match store.stage(request) {
+        Ok(_) if clock() >= until => error("stage_refused"),
+        Ok(r) if prior == Some(r) => receipt("exists", r),
+        Ok(r) => receipt("staged", r),
+        Err(spaces_store::Error::Busy) => error("busy"),
+        Err(spaces_store::Error::Io(_) | spaces_store::Error::Storage(_)) => {
+            error("storage_unavailable")
+        }
+        Err(_) => error("stage_refused"),
+    }
+}
+
+fn respond(engine: &mut Engine, body: &[u8], clock: &dyn Fn() -> u64) -> Value {
+    let Backend::Managed(m) = &mut engine.backend else {
+        return error("not_managed");
+    };
+    let Ok(mut f) = Fields::decode(body) else {
+        return error("invalid_request");
+    };
+    let (Ok(op), Ok(space)) = (f.text(1), f.fixed::<16>(2)) else {
+        return error("invalid_request");
+    };
+    match op.as_str() {
+        "status" => {
+            if f.finish().is_err() {
+                return error("invalid_request");
+            }
+            match m.store.assignment(space) {
+                Ok(Some(r)) => receipt("staged", r),
+                Ok(None) => Value::Map(vec![
+                    (1, Value::Text("none".into())),
+                    (2, Value::Bytes(space.to_vec())),
+                ]),
+                Err(_) => error("storage_unavailable"),
+            }
+        }
+        "stage" => {
+            let (Ok(epoch), Ok(raw)) = (f.uint(3), f.bytes(4)) else {
+                return error("invalid_request");
+            };
+            if f.finish().is_err() || raw.len() > RECEIPT_MAX {
+                return error("invalid_request");
+            }
+            // A retry is checked exactly as a fresh stage.
+            let Some((request, until)) = verify(&raw, &m.issuers, &m.node_id, &m.boot_id, clock())
+                .filter(|(r, _)| r.space_id == space && r.epoch == epoch)
+            else {
+                return error("invalid_receipt");
+            };
+            finish_stage(&mut m.store, request, until, clock)
+        }
+        _ => error("invalid_request"),
+    }
+}
+
+/// Verify a `mousse-spaces-assignment-v1` stage record exactly as
+/// `plus-space-store` does, with the issuer chosen by key ID among the
+/// pinned keys.
+pub(crate) fn verify(
+    raw: &[u8],
+    issuers: &IssuerKeys,
+    node: &[u8; 32],
+    boot: &Id,
+    now: u64,
+) -> Option<(StageRequest, u64)> {
+    let env = SignedEnvelope::decode(raw).ok()?;
+    let mut f = Fields::decode(&env.record).ok()?;
+    if f.text(1).ok()? != "mousse-spaces-assignment-v1" {
+        return None;
+    }
+    let issuer = issuers.find(&f.fixed::<8>(2).ok()?)?;
+    env.verify(issuer).ok()?;
+    if f.fixed::<32>(3).ok()? != *node || f.fixed::<16>(4).ok()? != *boot {
+        return None;
+    }
+    let space_id = f.fixed(5).ok()?;
+    let epoch = f.uint(6).ok()?;
+    if f.text(7).ok()? != "stage" {
+        return None;
+    }
+    let mut limits = Fields::decode(&cbor::encode(&f.optional(8)?)).ok()?;
+    let max_people = limits.uint(1).ok()?;
+    let max_bytes = limits.uint(2).ok()?;
+    limits.finish().ok()?;
+    let version = f.uint(9).ok()?;
+    let until = f.uint(10).ok()?;
+    if epoch != 1
+        || version != 1
+        || max_people == 0
+        || max_bytes == 0
+        || now == 0
+        || !(1..=30_000).contains(&until.checked_sub(now)?)
+        || f.uint(11).ok()? != 1
+    {
+        return None;
+    }
+    let job_id = f.fixed(12).ok()?;
+    f.finish().ok()?;
+    Some((
+        StageRequest {
+            space_id,
+            epoch,
+            job_id,
+            limits: GroupLimits {
+                version,
+                max_people,
+                max_bytes,
+                read_only: false,
+            },
+        },
+        until,
+    ))
+}
+
+// geteuid and flock need libc; the scope is this module only.
+#[cfg(unix)]
+#[allow(unsafe_code)]
+mod platform {
+    use super::*;
+    use std::os::unix::{
+        fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt},
+        io::AsRawFd,
+    };
+    use tokio::net::{UnixListener, UnixStream};
+
+    pub struct Listener {
+        listener: UnixListener,
+        uid: u32,
+        // Held for the listener's lifetime: only the holder may bind here.
+        _lock: std::fs::File,
+    }
+
+    fn refuse(why: &str) -> io::Error {
+        io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("admin socket: {why}"),
+        )
+    }
+
+    fn euid() -> u32 {
+        // SAFETY: geteuid has no preconditions.
+        unsafe { libc::geteuid() }
+    }
+
+    /// Safe-path walk. The parent is a real directory owned by this uid and
+    /// closed to group and others. Every ancestor of its resolved path is
+    /// owned by root or this uid and not group or world writable; a
+    /// root-owned sticky directory such as /tmp is accepted.
+    fn check_dirs(path: &Path, uid: u32) -> io::Result<()> {
+        let parent = match path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        let meta = std::fs::symlink_metadata(parent)?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(refuse("parent is not a directory"));
+        }
+        if meta.uid() != uid || meta.mode() & 0o022 != 0 {
+            return Err(refuse(
+                "parent must be owned by this user and not group or world writable",
+            ));
+        }
+        let real = std::fs::canonicalize(parent)?;
+        for dir in real.ancestors() {
+            let m = std::fs::symlink_metadata(dir)?;
+            let owner = m.uid() == uid || m.uid() == 0;
+            let closed = m.mode() & 0o022 == 0 || (m.uid() == 0 && m.mode() & 0o1000 != 0);
+            if !m.is_dir() || !owner || !closed {
+                return Err(refuse(&format!(
+                    "{} must be owned by root or this user and not group or world writable",
+                    dir.display()
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// `<socket>.lock`, created 0600 without following links, locked
+    /// exclusively. A second binder fails here.
+    fn lock(path: &Path, uid: u32) -> io::Result<std::fs::File> {
+        let mut name = path.as_os_str().to_owned();
+        name.push(".lock");
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&name)?;
+        let meta = file.metadata()?;
+        if !meta.is_file() || meta.uid() != uid {
+            return Err(refuse("lock file is not this user's"));
+        }
+        // SAFETY: a valid open descriptor.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::AddrInUse,
+                "admin socket: another listener holds this path",
+            ));
+        }
+        Ok(file)
+    }
+
+    /// Under the lock: remove a stale socket of ours. A live one, a
+    /// symlink, another user's socket or any other file is refused.
+    fn clear(path: &Path, uid: u32) -> io::Result<()> {
+        let meta = match std::fs::symlink_metadata(path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        if !meta.file_type().is_socket() || meta.uid() != uid {
+            return Err(refuse("path exists and is not a socket of this user"));
+        }
+        match std::os::unix::net::UnixStream::connect(path) {
+            Ok(_) => Err(io::Error::new(
+                io::ErrorKind::AddrInUse,
+                "admin socket: another listener answers on this path",
+            )),
+            Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => std::fs::remove_file(path),
+            Err(_) => Err(refuse("cannot tell whether the existing socket is live")),
+        }
+    }
+
+    /// Bind inside a fresh 0700 directory, set 0600, then rename into
+    /// place. The umask is never changed and no looser mode is reachable.
+    fn bind_private(path: &Path) -> io::Result<std::os::unix::net::UnixListener> {
+        let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
+        let parent = parent.unwrap_or(Path::new("."));
+        let mut tag = [0u8; 8];
+        getrandom::fill(&mut tag).map_err(|_| refuse("randomness unavailable"))?;
+        let dir = parent.join(format!(".admin-{}", hex::encode(tag)));
+        std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        let temp = dir.join("s");
+        let result = (|| {
+            let listener = std::os::unix::net::UnixListener::bind(&temp)?;
+            std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o600))?;
+            std::fs::rename(&temp, path)?;
+            Ok(listener)
+        })();
+        let _ = std::fs::remove_file(&temp);
+        let _ = std::fs::remove_dir(&dir);
+        result
+    }
+
+    impl Listener {
+        pub fn bind(path: &Path) -> io::Result<Self> {
+            let uid = euid();
+            check_dirs(path, uid)?;
+            let lock = lock(path, uid)?;
+            clear(path, uid)?;
+            let listener = bind_private(path)?;
+            let meta = std::fs::symlink_metadata(path)?;
+            if !meta.file_type().is_socket() || meta.uid() != uid || meta.mode() & 0o777 != 0o600 {
+                return Err(refuse("socket was replaced while binding"));
+            }
+            listener.set_nonblocking(true)?;
+            Ok(Self {
+                listener: UnixListener::from_std(listener)?,
+                uid,
+                _lock: lock,
+            })
+        }
+        pub async fn accept(&mut self) -> io::Result<Option<UnixStream>> {
+            let (stream, _) = self.listener.accept().await?;
+            // Refuse every other user, root included.
+            Ok(stream
+                .peer_cred()
+                .is_ok_and(|c| c.uid() == self.uid)
+                .then_some(stream))
+        }
+    }
+    pub async fn connect(path: &Path) -> io::Result<UnixStream> {
+        UnixStream::connect(path).await
+    }
+}
+
+// The owner-only pipe DACL needs Win32 FFI; the scope is this module only.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+mod platform {
+    use super::*;
+    use std::{ffi::c_void, os::windows::ffi::OsStrExt, path::PathBuf};
+    use tokio::net::windows::named_pipe::{
+        ClientOptions, NamedPipeClient, NamedPipeServer, ServerOptions,
+    };
+    use windows_sys::Win32::{
+        Foundation::LocalFree,
+        Security::{
+            Authorization::{
+                ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+            },
+            PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES,
+        },
+    };
+
+    /// A protected DACL with one entry: this process's user SID. Not
+    /// `OW`, which follows the object owner (possibly Administrators).
+    pub fn owner_sddl() -> io::Result<String> {
+        use windows_sys::Win32::{
+            Foundation::{CloseHandle, HANDLE},
+            Security::{
+                Authorization::ConvertSidToStringSidW, GetTokenInformation, TokenUser, TOKEN_QUERY,
+                TOKEN_USER,
+            },
+            System::Threading::{GetCurrentProcess, OpenProcessToken},
+        };
+        let mut token: HANDLE = std::ptr::null_mut();
+        // SAFETY: the pseudo-handle is always valid; token is an out pointer.
+        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut buf = vec![0u64; 64];
+        let mut len = 0u32;
+        // SAFETY: the buffer is 512 bytes, 8-aligned, and its size is passed.
+        let ok = unsafe {
+            GetTokenInformation(
+                token,
+                TokenUser,
+                buf.as_mut_ptr() as *mut c_void,
+                (buf.len() * 8) as u32,
+                &mut len,
+            )
+        };
+        let err = io::Error::last_os_error();
+        // SAFETY: token came from OpenProcessToken.
+        unsafe { CloseHandle(token) };
+        if ok == 0 {
+            return Err(err);
+        }
+        // SAFETY: on success the buffer starts with a TOKEN_USER.
+        let sid = unsafe { (*(buf.as_ptr() as *const TOKEN_USER)).User.Sid };
+        let mut text: *mut u16 = std::ptr::null_mut();
+        // SAFETY: sid points into buf, which is alive.
+        if unsafe { ConvertSidToStringSidW(sid, &mut text) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: a NUL-terminated string allocated by the call.
+        let sid = unsafe {
+            let n = (0..).take_while(|&i| *text.add(i) != 0).count();
+            let s = String::from_utf16_lossy(std::slice::from_raw_parts(text, n));
+            LocalFree(text as _);
+            s
+        };
+        Ok(format!("D:P(A;;GA;;;{sid})"))
+    }
+
+    struct Descriptor(PSECURITY_DESCRIPTOR);
+    unsafe impl Send for Descriptor {}
+    unsafe impl Sync for Descriptor {}
+    impl Drop for Descriptor {
+        fn drop(&mut self) {
+            unsafe { LocalFree(self.0 as _) };
+        }
+    }
+
+    pub struct Listener {
+        name: PathBuf,
+        next: NamedPipeServer,
+        sd: Descriptor,
+    }
+
+    fn local(path: &Path) -> io::Result<()> {
+        let text = path.to_str().ok_or(io::ErrorKind::InvalidInput)?;
+        let name = text
+            .strip_prefix(r"\\.\pipe\")
+            .ok_or(io::ErrorKind::InvalidInput)?;
+        if name.is_empty() || name.contains('\\') {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        Ok(())
+    }
+
+    fn create(name: &Path, sd: &Descriptor, first: bool) -> io::Result<NamedPipeServer> {
+        let mut attrs = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: sd.0,
+            bInheritHandle: 0,
+        };
+        let mut options = ServerOptions::new();
+        options
+            .first_pipe_instance(first)
+            .reject_remote_clients(true)
+            .max_instances(super::CONNECTIONS + 1);
+        // SAFETY: attrs and the descriptor outlive the call.
+        unsafe {
+            options.create_with_security_attributes_raw(
+                name,
+                &mut attrs as *mut SECURITY_ATTRIBUTES as *mut c_void,
+            )
+        }
+    }
+
+    impl Listener {
+        pub fn bind(path: &Path) -> io::Result<Self> {
+            local(path)?;
+            let sddl = owner_sddl()?;
+            let wide: Vec<u16> = std::ffi::OsStr::new(&sddl)
+                .encode_wide()
+                .chain([0])
+                .collect();
+            let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+            // SAFETY: a valid NUL-terminated string and an out pointer.
+            let ok = unsafe {
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    wide.as_ptr(),
+                    SDDL_REVISION_1,
+                    &mut sd,
+                    std::ptr::null_mut(),
+                )
+            };
+            if ok == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let sd = Descriptor(sd);
+            let next = create(path, &sd, true)?;
+            Ok(Self {
+                name: path.into(),
+                next,
+                sd,
+            })
+        }
+        pub async fn accept(&mut self) -> io::Result<Option<NamedPipeServer>> {
+            self.next.connect().await?;
+            let fresh = create(&self.name, &self.sd, false)?;
+            Ok(Some(std::mem::replace(&mut self.next, fresh)))
+        }
+    }
+    pub async fn connect(path: &Path) -> io::Result<NamedPipeClient> {
+        local(path)?;
+        ClientOptions::new().open(path)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn nothing_is_acknowledged_after_the_receipt_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("managed");
+        std::fs::create_dir(&root).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let mut store = spaces_store::ManagedStore::open(&root).unwrap();
+        let request = StageRequest {
+            space_id: [1; 16],
+            epoch: 1,
+            job_id: [2; 16],
+            limits: GroupLimits {
+                version: 1,
+                max_people: 5,
+                max_bytes: 1 << 20,
+                read_only: false,
+            },
+        };
+        // The deadline passes while staging runs.
+        let ticks = Cell::new(0u64);
+        let clock = || {
+            ticks.set(ticks.get() + 1);
+            999 + ticks.get()
+        };
+        let reply = cbor::encode(&finish_stage(&mut store, request, 1001, &clock));
+        assert_eq!(reply, cbor::encode(&error("stage_refused")));
+        // With time left, the same request is answered.
+        let reply = finish_stage(&mut store, request, u64::MAX, &|| 1);
+        let mut f = Fields::decode(&cbor::encode(&reply)).unwrap();
+        assert_ne!(f.text(1).unwrap(), "error");
+    }
+
+    #[test]
+    fn a_stage_request_bounds_its_wait_by_the_receipt() {
+        let record = cbor::encode(&Value::Map(vec![(10, Value::Uint(1234))]));
+        let key = spaces_store::SoftwareKey::from_secret_bytes(&[3; 32]).unwrap();
+        let env = SignedEnvelope::sign(record, &key).encode();
+        let body = cbor::encode(&Value::Map(vec![
+            (1, Value::Text("stage".into())),
+            (4, Value::Bytes(env)),
+        ]));
+        assert_eq!(receipt_deadline(&body), Some(1234));
+        let status = cbor::encode(&Value::Map(vec![(1, Value::Text("status".into()))]));
+        assert_eq!(receipt_deadline(&status), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_pipe_grants_only_this_user() {
+        let sddl = platform::owner_sddl().unwrap();
+        assert!(sddl.starts_with("D:P(A;;GA;;;S-1-5-"), "{sddl}");
+        assert!(!sddl.contains("OW"), "{sddl}");
+        assert_eq!(sddl.matches('(').count(), 1);
+    }
+}

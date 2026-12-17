@@ -689,6 +689,8 @@ dependencies = [
  "futures-util",
  "getrandom 0.4.4",
  "hex",
+ "libc",
+ "mousse-net-core",
  "rcgen",
  "spaces-client",
  "spaces-core",
@@ -697,6 +699,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tokio-tungstenite",
+ "windows-sys 0.61.2",
  "zeroize",
 ]
 

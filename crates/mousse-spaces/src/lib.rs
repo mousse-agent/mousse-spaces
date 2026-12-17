@@ -1,6 +1,8 @@
 //! Bounded native TLS listener. Loopback by default; a public bind is explicit.
 //! No cleartext upgrade or browser endpoint.
+mod admin;
 mod dispatch;
+pub use admin::{call as admin_call, Admin, AdminListener};
 pub use dispatch::{Assignment, Assignments, Managed};
 use dispatch::{Backend, Engine, State};
 use futures_util::{SinkExt, StreamExt};
@@ -235,6 +237,12 @@ impl Server {
             tls: TlsAcceptor::from(Arc::new(config)),
             engine: Arc::new(Mutex::new(Engine { backend, signing })),
             public,
+        })
+    }
+    /// The owner-only local admin interface of a managed server.
+    pub async fn admin(&self) -> Option<Admin> {
+        matches!(self.engine.lock().await.backend, Backend::Managed(_)).then(|| Admin {
+            engine: self.engine.clone(),
         })
     }
     pub fn address(&self) -> io::Result<SocketAddr> {
