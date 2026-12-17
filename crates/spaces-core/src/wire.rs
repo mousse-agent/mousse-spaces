@@ -390,6 +390,13 @@ pub enum Action {
         member: Id,
         device: Id,
     },
+    RemoveMember(Id),
+    SetAdmin {
+        member: Id,
+        admin: bool,
+    },
+    Rename(String),
+    AllowChannelCreation(bool),
 }
 impl Action {
     fn parts(&self, actor: Id) -> (&'static str, Vec<u8>) {
@@ -456,6 +463,19 @@ impl Action {
             Self::Revoke { member, device } => (
                 "device.revoke",
                 pack(vec![(1, bytes(member)), (2, bytes(device))]),
+            ),
+            Self::RemoveMember(member) => ("member.remove", pack(vec![(1, bytes(member))])),
+            Self::SetAdmin { member, admin } => (
+                "member.role",
+                pack(vec![
+                    (1, bytes(member)),
+                    (2, text(if *admin { "admin" } else { "member" })),
+                ]),
+            ),
+            Self::Rename(n) => ("group.rename", pack(vec![(1, text(n))])),
+            Self::AllowChannelCreation(v) => (
+                "group.channel_creation",
+                pack(vec![(1, Uint(u64::from(*v)))]),
             ),
         }
     }
@@ -524,6 +544,19 @@ impl Action {
                 member: p.fixed(1)?,
                 device: p.fixed(2)?,
             },
+            "member.remove" => Self::RemoveMember(p.fixed(1)?),
+            // Owner transfer is not a role change; only these two roles are accepted.
+            "member.role" => Self::SetAdmin {
+                member: p.fixed(1)?,
+                admin: match p.text(2)?.as_str() {
+                    "admin" => true,
+                    "member" => false,
+                    _ => return Err(Invalid),
+                },
+            },
+            // The store validates the name after authorizing the mutation.
+            "group.rename" => Self::Rename(p.text(1)?),
+            "group.channel_creation" => Self::AllowChannelCreation(flag(&mut p, 1)?),
             _ => return Err(Invalid),
         };
         p.finish()?;
@@ -678,6 +711,8 @@ impl Message {
 
 #[cfg(test)]
 mod channel_tests;
+#[cfg(test)]
+mod management_tests;
 
 #[cfg(test)]
 mod tests {

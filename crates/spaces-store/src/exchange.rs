@@ -467,6 +467,13 @@ impl Session<'_> {
                 member: *member,
                 device: *device,
             },
+            Action::RemoveMember(target) => Command::RemoveMember(*target),
+            Action::SetAdmin { member, admin } => Command::SetAdmin {
+                member: *member,
+                admin: *admin,
+            },
+            Action::Rename(name) => Command::Rename(name.clone()),
+            Action::AllowChannelCreation(v) => Command::AllowChannelCreation(*v),
         };
         let expected = m.revision.ok_or(Denied)?;
         let receipt = match execute_at {

@@ -16,6 +16,8 @@ use tokio::{sync::oneshot, task::JoinHandle, time::timeout};
 mod channel_selections;
 #[path = "standalone_roundtrip/directory.rs"]
 mod directory;
+#[path = "standalone_roundtrip/management.rs"]
+mod management;
 
 fn key(n: u8) -> SoftwareKey {
     SoftwareKey::from_secret_bytes(&[n; 32]).unwrap()
