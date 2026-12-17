@@ -236,6 +236,19 @@ impl BotClient<'_> {
         Ok(())
     }
 
+    /// Recover a reply this bot prepared, from its private record
+    /// ([`Draft::record`]), to read its status or send it again. The record
+    /// must be this bot's, for the same channel and text.
+    pub fn restore_reply(&self, record: &[u8], channel: Id, text: &str) -> Result<Draft> {
+        let (server, signed, meta) = crate::decode_record(record)?;
+        let draft = Draft::open(server, signed, meta)?;
+        self.check(&draft)?;
+        if draft.message.channel != channel || draft.message.text != text {
+            return Err(Error::Conflict);
+        }
+        Ok(draft)
+    }
+
     /// Send a reply. If the acknowledgement is lost, reconnect with `open_bot`
     /// and call `reply_status` before sending the same draft again.
     pub async fn transmit(&mut self, draft: &Draft) -> Result<InFlight<'_>> {
