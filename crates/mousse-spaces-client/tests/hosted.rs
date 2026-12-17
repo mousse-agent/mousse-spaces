@@ -499,6 +499,19 @@ async fn hosted_only_profile_and_issuer_refresh() {
     let mut p = Pipe::start(dir);
     let (_, hello) = p.call("hello", &json!({"version":2}));
     assert_eq!(hello["result"]["version"], 2, "{hello}");
+    // Only what this profile can do is advertised: no private-server ops.
+    let advertised: Vec<&str> = hello["result"]["capabilities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c.as_str().unwrap())
+        .collect();
+    let expected: Vec<&str> = mousse_spaces_client::CAPABILITIES
+        .iter()
+        .copied()
+        .filter(|c| *c != "groups.invite" && !c.starts_with("groups.join"))
+        .collect();
+    assert_eq!(advertised, expected);
     assert_eq!(
         p.call("groups.list", &json!({})).1["result"],
         json!({"groups":[]})
@@ -559,6 +572,17 @@ async fn hosted_only_profile_and_issuer_refresh() {
         p.call("groups.pass.supply", &supply("initialize", &init)).1["result"],
         json!({})
     );
+    // Rotating away from that issuer drops its cached pass: create asks again.
+    let other = vec![hex::encode(key(0x22).public_key().as_bytes())];
+    p.call("groups.issuers.set", &set(other.clone(), 3));
+    let (events, reply) = p.call("groups.create", &create);
+    assert_eq!(reply["result"]["state"], "reserving", "{reply}");
+    assert_eq!(events[0]["purpose"], "initialize");
+    p.call("groups.issuers.set", &set(fresh.clone(), 4));
+    assert_eq!(
+        p.call("groups.pass.supply", &supply("initialize", &init)).1["result"],
+        json!({})
+    );
     let created = p.call("groups.create", &create).1["result"].clone();
     assert_eq!(created["state"], "created", "{created}");
     let group = created["groupId"].as_str().unwrap().to_owned();
@@ -579,6 +603,22 @@ async fn hosted_only_profile_and_issuer_refresh() {
     assert_eq!(p.call("groups.send", &send).1["result"]["sequence"], "1");
     let (_, list) = p.call("groups.list", &json!({}));
     assert_eq!(list["result"]["groups"][0]["groupId"], group);
+    // A cached open pass from an issuer no longer pinned is never used.
+    p.call("groups.issuers.set", &set(other.clone(), 5));
+    let (events, reply) = p.call("groups.send", &send);
+    assert_eq!(reply["error"], "pass_required", "{reply}");
+    assert_eq!(events[0]["purpose"], "open");
+    // The same generation is the same set in any order.
+    let both = vec![fresh[0].clone(), other[0].clone()];
+    let swapped = vec![other[0].clone(), fresh[0].clone()];
+    assert_eq!(
+        p.call("groups.issuers.set", &set(both, 6)).1["result"],
+        json!({"generation":6})
+    );
+    assert_eq!(
+        p.call("groups.issuers.set", &set(swapped, 6)).1["result"],
+        json!({"generation":6})
+    );
     drop(p.0.stdin.take());
     p.finish();
     let _ = stop_node.send(());

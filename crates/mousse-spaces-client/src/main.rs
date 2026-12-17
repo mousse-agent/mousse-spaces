@@ -159,9 +159,13 @@ fn run() -> io::Result<()> {
                 result
             }
         } else if req.op == "hello" {
-            hello(input).and_then(|response| {
-                profile = Some(desktop::load()?);
+            hello(input).and_then(|mut response| {
+                let loaded = desktop::load()?;
                 v2 = response["version"] == 2;
+                if v2 {
+                    response["capabilities"] = json!(loaded.capabilities());
+                }
+                profile = Some(loaded);
                 if !v2 {
                     if let Some(p) = profile.as_mut() {
                         p.hide_hosted();

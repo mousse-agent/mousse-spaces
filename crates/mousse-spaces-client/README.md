@@ -224,8 +224,9 @@ out `address`, `serverKey`, `spki`, `groups` and `ca.der`, and give
 Give all three of `address`, `serverKey` and `spki` (with 1-16 `groups`) or
 none of them. A profile with neither a private server nor issuer keys is
 refused at `hello` with `storage_unavailable`. Without a private server,
-`groups.invite` and the `groups.join*` operations return `unsupported`, and a
-version 1 session lists no Groups. Existing private profiles work as before. The child checks every supplied pass itself before
+`groups.invite` and the `groups.join*` operations are left out of the
+version 2 `hello` capabilities and return `unsupported`, and a version 1
+session lists no Groups (its capability list is unchanged). Existing private profiles work as before. The child checks every supplied pass itself before
 using it: the Plus signature, the Space, purpose, expiry, creation operation
 and this device. The pass must also name the node (`nodeId`, the SHA-256 of
 `serverKey`), and the node must prove that key in `hello` before the pass is
@@ -261,7 +262,7 @@ their tokens).
 | `groups.create.status` | `opId` | The journaled `reserving` or `created` result, without contacting anything. Unknown returns `unknown_operation`. |
 | `groups.pass.supply` | `spaceId, purpose, origin, serverKey, pass, expires`, plus `creationOpId` for `initialize` | `purpose` is `open` or `initialize` (`join` is `unsupported` for now). `origin` is the node's `https://host[:port]` (a host name; WebPKI trust), `serverKey` its 65-byte signing key, `pass` the pass bytes in lowercase hex, `expires` Unix ms. Returns `{}`. A pass that fails the checks above returns `pass_invalid`, or `trust_failed` when it names another node. Expired returns `pass_expired`; an `open` pass for a Space this profile does not hold returns `access_denied`. |
 
-| `groups.issuers.set` | `issuers, generation` | Replaces the pinned Plus issuer keys (1-8 distinct 65-byte SEC1 hex keys) and returns `{generation}`. `generation` is a positive integer that never goes back: an older one returns `stale_generation`, the same one with other keys returns `id_conflict`, and the same one with the same keys is accepted again. An empty set returns `invalid_request`. The set is saved in `client.sqlite` in one statement, takes precedence over `plusIssuers` from then on (also after restarts), and the next pass check uses it. |
+| `groups.issuers.set` | `issuers, generation` | Replaces the pinned Plus issuer keys (1-8 distinct 65-byte SEC1 hex keys) and returns `{generation}`. `generation` is a positive integer that never goes back: an older one returns `stale_generation`, the same one with a different set returns `id_conflict`, and the same one with the same set, in any order and with duplicates removed, is accepted again. An empty set returns `invalid_request`. The set is saved in `client.sqlite` in one statement, takes precedence over `plusIssuers` from then on (also after restarts), and the next pass check uses it. Every cached pass from an issuer no longer pinned is dropped at once, and each use rechecks its issuer, so the next operation needing it raises `pass.needed` and returns `pass_required` (or `reserving` for `groups.create`). |
 
 Once created, a hosted Group appears in `groups.list` and works with
 `groups.info`, `groups.channels.info`, `groups.open`, `groups.send`,

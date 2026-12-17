@@ -119,6 +119,16 @@ pub const CAPABILITIES_V1: [&str; 5] = [
     "groups.send",
 ];
 
+/// Operations that go through the profile's own private server. A profile
+/// with only hosted Groups does not advertise them.
+pub const PRIVATE_ONLY: [&str; 5] = [
+    "groups.invite",
+    "groups.join.preview",
+    "groups.join",
+    "groups.join.status",
+    "groups.join.cancel",
+];
+
 /// Every operation, advertised by a version 2 `hello`.
 pub const CAPABILITIES: [&str; 21] = [
     "groups.list",
