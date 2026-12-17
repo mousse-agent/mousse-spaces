@@ -42,10 +42,19 @@ except 15, 18 and 19, which are each present exactly for one purpose. A noncanon
 | 18 | inviteId | bstr 16 | present exactly when purpose is `join`: the invite being redeemed |
 | 19 | botKeyHash | bstr 32 | present exactly when purpose is `bot`: SHA-256 of the registered bot's 65-byte SEC1 public key |
 
-Keys 18 and 19 were added after the first `open`/`initialize` passes without
-changing the domain. Passes for `open` and `initialize` encode exactly as
-before; a verifier that predates them refuses a `join` or `bot` pass
-(unknown key), which fails closed.
+Keys 18 and 19 were added after the first `open`/`initialize` passes, and
+the domain stays `mousse-spaces-pass-v1` on purpose:
+
+- Decoders are strict and reject any key they do not know, so a verifier
+  that predates keys 18 and 19 refuses every `join` or `bot` pass as
+  `malformed`. It fails closed; it never reads such a pass as an `open` pass.
+- Each purpose has its own layout: 15 only for `initialize`, 18 only for
+  `join`, 19 only for `bot`. No purpose's encoding changed, so `open` and
+  `initialize` passes are byte-for-byte what they were, and an existing pass
+  never verifies for a new purpose.
+
+A new domain would only be needed if an existing purpose's meaning or layout
+changed.
 
 ## Verification
 
