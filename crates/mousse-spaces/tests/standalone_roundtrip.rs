@@ -16,6 +16,8 @@ use tokio::{sync::oneshot, task::JoinHandle, time::timeout};
 mod channel_selections;
 #[path = "standalone_roundtrip/directory.rs"]
 mod directory;
+#[path = "standalone_roundtrip/live.rs"]
+mod live;
 #[path = "standalone_roundtrip/management.rs"]
 mod management;
 #[path = "standalone_roundtrip/public.rs"]

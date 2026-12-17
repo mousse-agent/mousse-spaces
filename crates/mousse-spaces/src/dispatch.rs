@@ -1,3 +1,5 @@
+mod live;
+pub(crate) use live::Subscription;
 use spaces_core::{
     pass::{Expect, IssuerKeys, Mode, SpacePass},
     wire::{
