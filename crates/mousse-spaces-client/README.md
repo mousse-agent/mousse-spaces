@@ -144,15 +144,18 @@ Terminate the process to cancel an in-flight call and treat writes as uncertain.
 | `groups.list` | optional `cursor` | Returns `groups` with up to one authorized summary and optional `next`. Follow the cursor until absent. A denied Group is omitted even if access changes during the read. Other errors fail the list. |
 | `groups.info` | `groupId` | Current summary with retention, members and bots at one revision. |
 | `groups.channels.info` | `groupId, channelId` | Current selection and caller-specific controls. |
-| `groups.open` | `groupId, channelId`, optional `after` | Returns the newest contiguous window that fits the encoded reply (up to 12 verified messages), ascending, with the head. If the entire range after an explicit cursor cannot fit, the read position stays unchanged and the call returns `limit`. |
+| `groups.open` | `groupId, channelId`, optional `after` | Returns the newest contiguous window that fits the encoded reply (up to 12 verified messages), ascending, with the head, and `floor` when retention removed messages up to that sequence. If the entire range after an explicit cursor cannot fit, the read position stays unchanged and the call returns `limit`. |
 | `groups.send` | `groupId, channelId, clientMessageId, text, mentions` | Nonblank text up to 16384 UTF-8 bytes, empty mentions array only. Returns the scoped IDs, actual message ID and sequence. |
 | `groups.invite` | `groupId, opId, action`, then `purpose: "member", expires` for `invite.issue` or `inviteId` for `invite.revoke` | Issue returns `groupId, inviteId, purpose, locator, expires` (Unix ms). Revoke returns `revision`. A loopback endpoint returns `unsupported`. |
 | `groups.pending.list` | `groupId`, optional `cursor` | Returns `requests` of `requestId, displayName, comparison, expires` (up to 16) and optional `next`. |
 | `groups.pending.decide` | `groupId, opId, expectedRevision, requestId, approve` | Approves or denies one join request. Returns `revision`. |
-| `groups.history` | `groupId, channelId, before` | Up to 12 messages just before `before`, ascending, within one frame, with the head. Does not change the read position. Page on from the lowest returned sequence. |
+| `groups.history` | `groupId, channelId, before` | Up to 12 messages just before `before`, ascending, within one frame, with the head and any retention `floor`. Does not change the read position. Page on from the lowest returned sequence. |
 | `groups.channels.create` | `groupId, opId, expectedRevision, name, memberIds, botIds` | Returns `revision, channelId`. The caller must be one of `memberIds`. |
 | `groups.channels.update` | the same plus `channelId` | Replaces the name and roster. Returns `revision, channelId`. |
 | `groups.permissions` | `groupId, opId, expectedRevision, membersCanAddChannels, membersCanInvite` | Returns `revision`. |
+| `groups.retention` | `groupId, opId, expectedRevision, retentionDays` | Message retention in days, `0` for none. Returns `revision`. A server too old for retention answers `update_required`. |
+| `groups.channels.posting` | `groupId, opId, expectedRevision, channelId, adminsOnly` | Only owners and admins may post in that channel, or everyone again. Returns `revision`. |
+| `groups.channels.mute` | `groupId, opId, channelId, muted` | Mutes or unmutes the channel for this member only. Changes no revision. Returns `groupId, channelId, muted`. |
 | `groups.commands.status` | `groupId, opId` | Reads the receipt without running the command: `{opId, state: "committed", result}`. A denied read (access may have changed since) returns `access_denied`, never absence. An unknown opId returns `unknown_operation`. |
 | `groups.join.preview` | `locator` | Parses a Join locator offline and returns `kind, host, fingerprint, expires`. A locator for any other server returns `trust_failed`. |
 | `groups.join` | `operationId, locator, displayName` | Applies with a new key. Returns `{operationId, state: "pending", comparison, expires}`. |
@@ -222,7 +225,8 @@ or channel cannot reuse a token. No automatic replay or eviction occurs.
 Deleting the database loses retry identity. Never reset it to bypass a limit.
 
 Group edits (`groups.invite`, `groups.pending.decide`, `groups.channels.create`,
-`groups.channels.update`, `groups.permissions`) take an `opId`
+`groups.channels.update`, `groups.permissions`, `groups.retention`,
+`groups.channels.posting`, `groups.channels.mute`) take an `opId`
 (1–128 ASCII letters, digits or `-_:.`) unique within the Group handle.
 The child signs the command at the reviewed revision and journals it in
 `client.sqlite` before sending it. Up to 4096 commands are kept. Reusing an

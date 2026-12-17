@@ -559,6 +559,53 @@ async fn invite_join_approve_and_read_general_over_lan() {
     assert_eq!(listed["membersCanAddChannels"], false);
     assert_eq!(listed["membersCanInvite"], true);
 
+    // Retention, admins-only posting and a personal mute use the same journal.
+    let retention = json!({"groupId":handle,"opId":"policy-1","expectedRevision":listed["revision"],
+        "retentionDays":30});
+    let kept = owner.call("groups.retention", &retention)["result"].clone();
+    assert_eq!(owner.call("groups.retention", &retention)["result"], kept);
+    let seen = guest.call("groups.info", &json!({"groupId":joined["groupId"]}))["result"].clone();
+    assert_eq!(seen["retentionDays"], 30);
+    assert_eq!(seen["revision"], kept["revision"]);
+    let posting = json!({"groupId":handle,"opId":"posting-1","expectedRevision":kept["revision"],
+        "channelId":hex::encode(atlas.general),"adminsOnly":true});
+    let posted = owner.call("groups.channels.posting", &posting)["result"].clone();
+    assert_eq!(
+        guest.call("groups.channels.info", &general)["result"]["adminsOnly"],
+        true
+    );
+    let status = json!({"groupId":handle,"opId":"posting-1"});
+    assert_eq!(
+        owner.call("groups.commands.status", &status)["result"]["result"],
+        posted
+    );
+    let mut stale = posting.clone();
+    stale["opId"] = json!("posting-2");
+    assert_eq!(
+        owner.call("groups.channels.posting", &stale)["error"],
+        "stale_revision"
+    );
+    let unpost = json!({"groupId":handle,"opId":"posting-3","expectedRevision":posted["revision"],
+        "channelId":hex::encode(atlas.general),"adminsOnly":false});
+    owner.call("groups.channels.posting", &unpost);
+    let mute = json!({"groupId":joined["groupId"],"opId":"mute-1",
+        "channelId":hex::encode(atlas.general),"muted":true});
+    let muted = guest.call("groups.channels.mute", &mute)["result"].clone();
+    assert_eq!(
+        muted,
+        json!({"groupId":joined["groupId"],"channelId":hex::encode(atlas.general),"muted":true})
+    );
+    assert_eq!(guest.call("groups.channels.mute", &mute)["result"], muted);
+    assert_eq!(
+        guest.call("groups.channels.info", &general)["result"]["muted"],
+        true
+    );
+    let mine = json!({"groupId":handle,"channelId":hex::encode(atlas.general)});
+    assert_eq!(
+        owner.call("groups.channels.info", &mine)["result"]["muted"],
+        false
+    );
+
     // Older history pages backwards without moving the read position.
     let mut more = send.clone();
     more["clientMessageId"] = json!("hello-2");
