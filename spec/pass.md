@@ -60,7 +60,28 @@ A valid pass does not authorize by itself. The node then requires:
 - for `initialize`, the creationOpId to equal the operation ID in the request, and the staged file to be unclaimed or initialized by the same operation;
 - for `open`, the device to be an enrolled, active member of the Space.
 
-The session ends when the pass expires; the client renews it from Plus.
+The session ends when the pass expires unless the client renews it in place.
+
+## Renewal in session
+
+On an open managed session the client may send `reauth` with body
+`{1: pass envelope bytes}`. The node runs the verification above for the
+session's purpose and device, and requires the same Space, assignment and
+policy as the admitting pass and an expiry later than the current pass's.
+On success the session deadline becomes the earlier of the new expiry and the
+assignment lease, the close timer re-arms, and the reply is `ok` with
+`{1: new session end, Unix milliseconds}`. Any failure closes the session,
+as for other errors. Without a renewal the session closes at expiry.
+
+The node checks the deadline again once it holds the session: a `reauth`
+that arrived before expiry but is handled after it is refused and the
+session closes. The reported end is the same value the deadline uses.
+
+`spaces-client` renews by itself when about 30% of the current pass's
+lifetime remains, asking a pass provider the host supplies. The node also
+closes a socket that is quiet for 60 seconds, so an idle client sends a
+small read within 45 seconds of its last request when renewal is not due
+sooner.
 
 ## Auth frame
 
