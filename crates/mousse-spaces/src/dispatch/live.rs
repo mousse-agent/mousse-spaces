@@ -70,6 +70,7 @@ impl Engine {
                     history_days,
                     endpoint_ref,
                     denial_seq,
+                    ..
                 }),
             ) => {
                 ensure(!m.denials.denied_since(&endpoint_ref, denial_seq))?;
