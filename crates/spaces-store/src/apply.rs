@@ -247,6 +247,7 @@ impl Session<'_> {
                 RemoveMember(target) => {
                     if target == id {
                         preserve_managers(db, target, false)?;
+                        crate::departure::record(db, self.key, op)?;
                     }
                     changed(db.execute(
                         "UPDATE members SET active=0 WHERE id=? AND active AND role!='owner'
@@ -394,6 +395,7 @@ impl Session<'_> {
                     successor
                 }
                 DeleteGroup => {
+                    crate::departure::record(db, self.key, op)?;
                     // Keep the structural owner row; with every device revoked
                     // no session can authenticate or continue.
                     db.execute_batch(

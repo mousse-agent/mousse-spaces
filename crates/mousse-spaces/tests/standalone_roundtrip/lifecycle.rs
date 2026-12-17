@@ -62,12 +62,27 @@ async fn leave_transfer_and_delete_follow_group_roles() {
     );
 
     // Leaving removes the member's grants, devices and the bots they own.
-    let mut leaver = e.open(&jo, g.group).await.unwrap();
-    assert_eq!(
-        leaver.command([7; 16], Action::RemoveMember(jo_id)).await,
-        Ok(None)
-    );
-    assert!(matches!(e.open(&jo, g.group).await, Err(Error::Denied)));
+    // A lost reply to the leave is still recovered by status, and nothing else.
+    let leaver = e.open(&jo, g.group).await.unwrap();
+    let leave = leaver
+        .prepare_command([7; 16], Action::RemoveMember(jo_id))
+        .unwrap();
+    let left_at = leaver.revision() + 1;
+    lose_reply(leaver, &leave, e, &mina, g.group).await;
+    // Later Group changes stay invisible to the departed device.
+    let mut owner = e.open(&mina, g.group).await.unwrap();
+    owner
+        .command([30; 16], Action::Rename("Later".into()))
+        .await
+        .unwrap();
+    let mut departed = e.open(&jo, g.group).await.unwrap();
+    assert_eq!(departed.revision(), left_at);
+    assert_eq!(departed.command_status(&leave).await, Ok(None));
+    let mut departed = e.open(&jo, g.group).await.unwrap();
+    assert!(matches!(
+        departed.history(g.general, None).await,
+        Err(Error::Denied)
+    ));
     assert!(matches!(e.open(&build, g.group).await, Err(Error::Denied)));
     let mut owner = e.open(&mina, g.group).await.unwrap();
     let info = owner.channel_info(design).await.unwrap();
@@ -140,17 +155,44 @@ async fn leave_transfer_and_delete_follow_group_roles() {
     );
 
     // Deleting the Group ends every session, including open ones.
+    // The idle socket is closed by the server, not refused on its next request.
     let mut watcher = e.open(&mina, g.group).await.unwrap();
-    let mut new_owner = e.open(&sam, g.group).await.unwrap();
-    assert_eq!(
-        new_owner.command([14; 16], Action::DeleteGroup).await,
-        Ok(None)
-    );
+    let new_owner = e.open(&sam, g.group).await.unwrap();
+    let delete = new_owner
+        .prepare_command([14; 16], Action::DeleteGroup)
+        .unwrap();
+    lose_reply(new_owner, &delete, e, &mina, g.group).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(matches!(
         watcher.history(g.general, None).await,
-        Err(Error::Denied)
+        Err(Error::Transport)
     ));
-    assert!(matches!(e.open(&sam, g.group).await, Err(Error::Denied)));
+    let mut departed = e.open(&sam, g.group).await.unwrap();
+    assert_eq!(departed.command_status(&delete).await, Ok(None));
     assert!(matches!(e.open(&mina, g.group).await, Err(Error::Denied)));
     server.shutdown().await;
+}
+
+/// Send without reading the reply, then wait until the command has committed.
+async fn lose_reply(
+    mut sender: spaces_client::Client<'_>,
+    saved: &spaces_client::PreparedCommand,
+    e: &Endpoint,
+    observer: &SoftwareKey,
+    group: Id,
+) {
+    let expected = sender.revision() + 1;
+    let _unread = sender.transmit_command(saved).await.unwrap();
+    timeout(Duration::from_secs(10), async {
+        loop {
+            match e.open(observer, group).await {
+                Ok(c) if c.revision() >= expected => return,
+                // After deletion the observer can no longer open.
+                Err(_) => return,
+                _ => tokio::time::sleep(Duration::from_millis(20)).await,
+            }
+        }
+    })
+    .await
+    .unwrap();
 }

@@ -831,7 +831,7 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
             revision: self.revision,
             expires: now()? + 60_000,
         };
-        Ok(acceptance.signed(self.device))
+        Ok(acceptance.signed_with(self.device)?)
     }
 
     pub fn prepare_command(&self, op: Id, action: Action) -> Result<PreparedCommand> {

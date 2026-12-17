@@ -535,6 +535,16 @@ impl Acceptance {
     pub fn signed(&self, k: &SoftwareKey) -> Vec<u8> {
         sign(self.record(), k)
     }
+    /// Sign with any enrolled device signer, such as a platform key.
+    pub fn signed_with(&self, k: &(impl SpaceSigner + ?Sized)) -> Result<Vec<u8>> {
+        signer::envelope(
+            k,
+            k.public_key(),
+            self.group,
+            Purpose::Command,
+            self.record(),
+        )
+    }
     /// Check the signature of one candidate device key and decode the record.
     pub fn verify(raw: &[u8], k: PublicKey) -> Result<Self> {
         let mut f = Fields::decode(&checked(raw, k)?)?;

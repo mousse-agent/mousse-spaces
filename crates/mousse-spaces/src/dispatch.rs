@@ -25,6 +25,8 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>
 pub(crate) struct Engine {
     pub backend: Backend,
     pub signing: SoftwareKey,
+    /// Announces a deleted Group so its idle sockets close at once.
+    pub closed: tokio::sync::broadcast::Sender<Id>,
 }
 pub(crate) enum Backend {
     /// Self-hosted: a provisioned or paired creator key; never accepts a
@@ -262,6 +264,9 @@ pub(crate) enum State {
         grant: Option<Box<Live>>,
         channel_cursor: Option<(Id, u64)>,
     },
+    /// A device revoked by its own leave or Group deletion: status only.
+    /// A hosted one keeps the pass it was admitted under.
+    Departed(Proof, Option<Box<Live>>),
     Closed,
     /// A managed one-shot reply is pending; the socket closes after it. The
     /// endpoint and denial sequence keep the denial gate on that reply.
@@ -271,15 +276,26 @@ impl State {
     /// When a managed session's authority ends.
     pub fn deadline(&self) -> Option<Instant> {
         match self {
-            State::Active { grant: Some(g), .. } => Some(g.grant.deadline),
+            State::Active { grant: Some(g), .. } | State::Departed(_, Some(g)) => {
+                Some(g.grant.deadline)
+            }
             _ => None,
         }
     }
     /// The endpoint reference of a managed session's pass.
     pub fn endpoint(&self) -> Option<([u8; 32], u64)> {
         match self {
-            State::Active { grant: Some(g), .. } => Some((g.endpoint_ref, g.denial_seq)),
+            State::Active { grant: Some(g), .. } | State::Departed(_, Some(g)) => {
+                Some((g.endpoint_ref, g.denial_seq))
+            }
             State::Finished(endpoint, seq) => Some((*endpoint, *seq)),
+            _ => None,
+        }
+    }
+    /// The Group whose deletion closes this socket, including a departed one.
+    pub fn member_of(&self) -> Option<Id> {
+        match self {
+            State::Active { proof, .. } | State::Departed(proof, _) => proof.group(),
             _ => None,
         }
     }
@@ -450,6 +466,7 @@ impl Engine {
                                 channel_cursor: None,
                             },
                             Admitted::Once(endpoint, seq) => State::Finished(endpoint, seq),
+                            Admitted::Departed(live) => State::Departed(proof, Some(live)),
                         };
                         return Ok((kind, body));
                     }
@@ -516,7 +533,16 @@ impl Engine {
                     }
                     Login::Open => {
                         ensure(creator.is_none_or(|c| proof.actor() != c))?;
-                        opened(&store.remote(&proof)?, "standalone")?
+                        match store.remote(&proof) {
+                            Ok(session) => opened(&session, "standalone")?,
+                            Err(denied) => {
+                                let Ok(d) = store.departed(&proof) else {
+                                    return Err(denied.into());
+                                };
+                                *state = State::Departed(proof, None);
+                                return Ok(("ok", departed_body(&d, "standalone")));
+                            }
+                        }
                     }
                     Login::Bot => {
                         ensure(creator.is_none_or(|c| proof.actor() != c))?;
@@ -529,6 +555,9 @@ impl Engine {
                     channel_cursor: None,
                 };
                 Ok(("ok", body))
+            }
+            ("status", State::Departed(proof, live)) if proof.group() == r.group => {
+                self.departed_status(proof, live.as_deref(), &r.body, now)
             }
             // Renew a managed session in place with a fresh pass.
             (
@@ -663,6 +692,9 @@ impl Engine {
                         } else {
                             session.apply_signed(&signed, now)?
                         };
+                        if matches!(action, Action::DeleteGroup) {
+                            let _ = self.closed.send(receipt.group);
+                        }
                         let rev = Uint(receipt.revision);
                         match action {
                             Action::Invite(t) => {
@@ -815,9 +847,52 @@ fn opened(session: &RemoteSession<'_>, mode: &str) -> Result<Vec<u8>> {
 
 /// Managed `initialize` and `open`. Every other login is refused here.
 /// What a managed authentication leaves on the socket.
+/// Only the departed device's own identity and receipt revision.
+fn departed_body(d: &spaces_store::Departed, mode: &str) -> Vec<u8> {
+    pack(vec![
+        (1, bytes(&d.member)),
+        (2, text("departed")),
+        (3, bytes(&d.device)),
+        (4, Uint(1)),
+        (5, Uint(1)),
+        (6, Uint(d.revision)),
+        (7, text(mode)),
+    ])
+}
+
+impl Engine {
+    /// Kept out of `dispatch` so its frame stays small in debug builds.
+    #[inline(never)]
+    fn departed_status(
+        &self,
+        proof: &Proof,
+        live: Option<&Live>,
+        body: &[u8],
+        now: u64,
+    ) -> Result<(&'static str, Vec<u8>)> {
+        let signed = single(body)?;
+        let (receipt, _) = match (&self.backend, live) {
+            (Backend::Standalone { store, .. }, None) => store.departed_status(proof, &signed)?,
+            (Backend::Managed(m), Some(live)) => {
+                ensure(!m.denials.denied_since(&live.endpoint_ref, live.denial_seq))?;
+                let grant = live.grant;
+                let a = m
+                    .assignments
+                    .current(grant.receipt.space_id, grant.receipt.epoch, now)?;
+                ensure(a.limits == grant.limits && a.history_days == live.history_days)?;
+                m.store.departed_status(grant, &signed)?
+            }
+            _ => return Err(wire::Invalid.into()),
+        };
+        Ok(("ok", pack(vec![(1, Uint(receipt.revision))])))
+    }
+}
+
 enum Admitted {
     /// A member session.
     Session(Box<Live>),
+    /// A device revoked by its own leave or delete: status for that only.
+    Departed(Box<Live>),
     /// One reply, then close. The pass's endpoint and the denial sequence
     /// read before it was checked still gate that reply.
     Once([u8; 32], u64),
@@ -829,19 +904,21 @@ fn managed_auth(m: &mut Managed, proof: &Proof, now: u64) -> Result<(Vec<u8>, Ad
     match proof.login() {
         Login::ManagedOpen { pass } => {
             let (verified, grant) = m.grant(proof, pass, "open", now)?;
-            let body = opened(&m.store.authorized(grant)?, "managed")?;
-            let history_days = verified.limits.history_days;
-            Ok((
-                body,
-                Admitted::Session(Box::new(Live {
-                    grant,
-                    history_days,
-                    endpoint_ref: verified.endpoint_ref,
-                    denial_seq,
-                    purpose: "open",
-                    expires: verified.expires,
-                })),
-            ))
+            let live = Box::new(Live {
+                grant,
+                history_days: verified.limits.history_days,
+                endpoint_ref: verified.endpoint_ref,
+                denial_seq,
+                purpose: "open",
+                expires: verified.expires,
+            });
+            match m.store.authorized(grant) {
+                Ok(session) => Ok((opened(&session, "managed")?, Admitted::Session(live))),
+                Err(denied) => match m.store.departed(grant) {
+                    Ok(d) => Ok((departed_body(&d, "managed"), Admitted::Departed(live))),
+                    Err(_) => Err(denied.into()),
+                },
+            }
         }
         Login::ManagedBot { pass } => {
             let (verified, grant) = m.grant(proof, pass, "bot", now)?;
