@@ -6,7 +6,7 @@ mod exchange;
 mod files;
 mod limits;
 mod managed;
-pub use exchange::{Ack, Entry, Page, RemoteSession};
+pub use exchange::{Ack, Entry, Lookup, Page, RemoteSession};
 pub use limits::{GroupLimits, GroupUsage};
 pub use managed::{Initialization, ManagedGrant, ManagedStore, StageReceipt, StageRequest};
 mod recovery;
