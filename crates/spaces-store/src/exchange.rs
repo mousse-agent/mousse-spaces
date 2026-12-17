@@ -305,6 +305,59 @@ impl Service {
         )
     }
 
+    /// Look up the receipt of a signed create without running it. Returns
+    /// `None` when this creator never started that operation or it is not
+    /// published yet. A changed intent under the same operation conflicts.
+    pub fn creation_status(
+        &self,
+        proof: &Proof,
+        creator: PublicKey,
+        signed: &[u8],
+    ) -> Result<Option<Created>> {
+        if !matches!(proof.login(), Login::Creator) || proof.actor() != creator {
+            return Err(Denied.into());
+        }
+        let (mutation, _) =
+            Mutation::verify_record(signed, creator, None, None).map_err(|_| Denied)?;
+        let Action::Create(owner) = mutation.action else {
+            return Err(Denied.into());
+        };
+        let intent = owner.intent(mutation.op);
+        let row = self
+            .catalog
+            .query_row(
+                "SELECT id,intent,ready FROM groups WHERE actor=? AND op=?",
+                params![creator.as_bytes().as_slice(), mutation.op],
+                |r| {
+                    Ok((
+                        r.get::<_, Id>(0)?,
+                        r.get::<_, [u8; 32]>(1)?,
+                        r.get::<_, bool>(2)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let group = match row {
+            None | Some((_, _, false)) => return Ok(None),
+            Some((_, saved, _)) if saved != intent => return Err(Conflict.into()),
+            Some((group, _, true)) => group,
+        };
+        let db = self.database(group)?;
+        Ok(Some(db.query_row(
+            "SELECT d.member_id,r.result FROM receipts r JOIN devices d ON r.actor=d.pub
+             JOIN channels c ON c.id=r.result
+             WHERE r.actor=? AND r.op=? AND r.intent=? AND r.revision=1 AND c.is_general",
+            params![owner.device.as_bytes().as_slice(), mutation.op, intent],
+            |r| {
+                Ok(Created {
+                    group,
+                    owner: r.get(0)?,
+                    general: r.get(1)?,
+                })
+            },
+        )?))
+    }
+
     /// A socket proof cannot authorize an unsigned local administration command.
     ///
     /// ```compile_fail,E0599

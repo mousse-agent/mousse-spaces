@@ -75,10 +75,7 @@ pub fn load() -> Result<Profile> {
     let profile = fixed::<16>(&config.profile_id).map_err(|_| STORAGE)?;
     let private = match (config.address, &config.server_key, &config.spki) {
         (Some(address), Some(server_key), Some(spki)) => {
-            if address.ip().is_unspecified()
-                || address.port() == 0
-                || !(1..=16).contains(&config.groups.len())
-            {
+            if address.ip().is_unspecified() || address.port() == 0 || config.groups.len() > 16 {
                 return Err(STORAGE);
             }
             let server = PublicKey::from_sec1(&fixed::<65>(server_key).map_err(|_| STORAGE)?)

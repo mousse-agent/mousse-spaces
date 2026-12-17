@@ -1,0 +1,431 @@
+//! Create a Group on a standalone server after claiming creator rights with
+//! an operator-issued setup link and code. Matches the desktop
+//! `GroupCreationAdapter`: protect, connect, confirm, then create.
+use super::{commands::token, object, Profile};
+use crate::{
+    profile::{destination, enroll, Candidate},
+    Failure, Result, INVALID, STORAGE,
+};
+use mousse_net_core::identity::SoftwareKey;
+use rusqlite::{params, OptionalExtension};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use spaces_client::ClaimState;
+use spaces_core::{wire::Owner, Id};
+use zeroize::Zeroizing;
+
+/// In-memory handles and candidates kept per process.
+const MAX_HELD: usize = 8;
+
+fn fresh_key() -> Result<SoftwareKey> {
+    loop {
+        let secret = Zeroizing::new(spaces_client::random::<32>()?);
+        if let Ok(key) = SoftwareKey::from_secret_bytes(&secret) {
+            return Ok(key);
+        }
+    }
+}
+
+fn opaque() -> Result<String> {
+    Ok(hex::encode(spaces_client::random::<16>()?))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Protect {
+    value: String,
+}
+
+/// Consume the private input once. Only the one-use handle enters a request.
+pub(super) fn protect(profile: &mut Profile, input: &str) -> Result<Value> {
+    let req: Protect = object(input)?;
+    let value = Zeroizing::new(req.value);
+    if value.len() > 4096 {
+        return Err(INVALID);
+    }
+    if profile.secrets.len() >= MAX_HELD {
+        profile.secrets.remove(0);
+    }
+    let handle = opaque()?;
+    profile.secrets.push((handle.clone(), value));
+    Ok(json!({ "codeHandle": handle }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct Connect {
+    intent: String,
+    locator: String,
+    code_handle: String,
+}
+
+/// Parse a protected `<setup link> <code>` locally. Nothing is contacted.
+pub(super) fn connect(profile: &mut Profile, input: &str) -> Result<Value> {
+    let req: Connect = object(input)?;
+    if req.intent != "create" || req.locator != "server_link" {
+        return Err(Failure("unsupported"));
+    }
+    let at = profile
+        .secrets
+        .iter()
+        .position(|(h, _)| *h == req.code_handle)
+        .ok_or(INVALID)?;
+    let (_, value) = profile.secrets.remove(at);
+    let mut parts = value.split_whitespace();
+    let (Some(link), Some(code), None) = (parts.next(), parts.next(), parts.next()) else {
+        return Err(INVALID);
+    };
+    let review = profile
+        .endpoint
+        .review_setup_link(link)
+        .map_err(|_| INVALID)?;
+    let candidate_id = opaque()?;
+    let trust = if review.matches {
+        "verified"
+    } else {
+        "mismatch"
+    };
+    if profile.candidates.len() >= MAX_HELD {
+        profile.candidates.remove(0);
+    }
+    profile.candidates.push(Candidate {
+        id: candidate_id.clone(),
+        link: link.to_owned(),
+        code: Zeroizing::new(code.to_owned()),
+        matches: review.matches,
+    });
+    Ok(
+        json!({"candidateId":candidate_id,"host":format!("{}:{}", review.host, review.port),
+        "fingerprint":review.fingerprint,"trust":trust,"capabilities":["create"]}),
+    )
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct Confirm {
+    operation_id: String,
+    decision: String,
+    #[serde(default)]
+    candidate_id: Option<String>,
+}
+
+/// How long a delayed finish may still commit on the server: the code
+/// lifetime plus the attempt window. Until then a saved claim is never dropped.
+const CLAIM_WINDOW_MS: u64 = 600_000 + 60_000;
+
+/// The saved claim for this profile's server, whatever confirmation started it.
+/// A saved claim: handle, state, creator secret and start time (Unix ms).
+type SavedClaim = (String, String, [u8; 32], u64);
+
+fn saved_claim(profile: &Profile) -> Result<Option<SavedClaim>> {
+    Ok(profile
+        .db
+        .query_row(
+            "SELECT handle,state,creator,started FROM servers WHERE destination=?
+             ORDER BY state='ready' DESC LIMIT 1",
+            [destination(&profile.endpoint)?],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get::<_, i64>(3)? as u64)),
+        )
+        .optional()?)
+}
+
+/// Claim creator rights with the reviewed candidate. Returns a server handle.
+/// The creator key and claim are journaled per server before it is contacted.
+/// Any later confirmation for the same server, even under a new operation ID,
+/// resumes that claim through claim status.
+pub(super) async fn confirm(profile: &mut Profile, input: &str) -> Result<Value> {
+    let req: Confirm = object(input)?;
+    if !token(&req.operation_id) {
+        return Err(INVALID);
+    }
+    if req.decision != "connect" {
+        return Ok(json!({"state":"failed","errorCode":"unsupported"}));
+    }
+    let op = req.operation_id.as_str();
+    if let Some((handle, state, secret, started)) = saved_claim(profile)? {
+        if state == "ready" {
+            return Ok(json!({"state":"ready","serverHandle":handle}));
+        }
+        let creator =
+            SoftwareKey::from_secret_bytes(&Zeroizing::new(secret)).map_err(|_| STORAGE)?;
+        match profile.endpoint.claim_status(&creator).await? {
+            ClaimState::Installed => return ready(profile, &handle),
+            // A delayed finish may still commit. Keep the key until it cannot.
+            ClaimState::NotInstalled
+                if state == "finishing"
+                    && spaces_client::now()? < started.saturating_add(CLAIM_WINDOW_MS) =>
+            {
+                return Ok(json!({"state":"failed","errorCode":"pairing_pending"}));
+            }
+            ClaimState::NotInstalled => {
+                profile
+                    .db
+                    .execute("DELETE FROM servers WHERE handle=?", [&handle])?;
+                if req.candidate_id.is_none() {
+                    return Ok(json!({"state":"failed","errorCode":"pairing_failed"}));
+                }
+            }
+        }
+    }
+    let id = req.candidate_id.ok_or(INVALID)?;
+    let at = profile
+        .candidates
+        .iter()
+        .position(|c| c.id == id)
+        .ok_or(INVALID)?;
+    // A candidate is single use, whatever the outcome.
+    let candidate = profile.candidates.remove(at);
+    if !candidate.matches {
+        return Ok(json!({"state":"failed","errorCode":"trust_failed"}));
+    }
+    let creator = fresh_key()?;
+    let claim = spaces_client::random::<16>()?;
+    let handle = opaque()?;
+    profile.db.execute(
+        "INSERT INTO servers(handle,op_id,creator,claim,state,started,destination)
+         VALUES(?,?,?,?,'finishing',?,?)",
+        params![
+            handle,
+            op,
+            &*creator.secret_bytes(),
+            claim,
+            spaces_client::now()? as i64,
+            destination(&profile.endpoint)?
+        ],
+    )?;
+    // The row is saved as "may commit" before contact, so a stop at any
+    // point keeps the key. The flag records whether the finish was sent.
+    let sent = std::sync::atomic::AtomicBool::new(false);
+    let outcome = profile
+        .endpoint
+        .claim_creator(&candidate.link, &candidate.code, &creator, claim, || {
+            sent.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        })
+        .await;
+    let finishing = sent.load(std::sync::atomic::Ordering::SeqCst);
+    let code = match outcome {
+        Ok(()) => return ready(profile, &handle),
+        // After a sent finish the outcome is unknown: keep the saved claim so
+        // the next confirmation resolves it through claim status.
+        Err(spaces_client::Error::Pairing) if finishing => {
+            return Ok(json!({"state":"failed","errorCode":"pairing_failed"}))
+        }
+        Err(other) if finishing => return Err(other.into()),
+        // Refused before the finish was sent: nothing can commit later.
+        Err(spaces_client::Error::Pairing) => "pairing_failed",
+        Err(spaces_client::Error::Trust) => "trust_failed",
+        Err(other) => {
+            profile
+                .db
+                .execute("DELETE FROM servers WHERE handle=?", [&handle])?;
+            return Err(other.into());
+        }
+    };
+    profile
+        .db
+        .execute("DELETE FROM servers WHERE handle=?", [&handle])?;
+    Ok(json!({"state":"failed","errorCode":code}))
+}
+
+fn ready(profile: &Profile, handle: &str) -> Result<Value> {
+    profile
+        .db
+        .execute("UPDATE servers SET state='ready' WHERE handle=?", [handle])?;
+    Ok(json!({"state":"ready","serverHandle":handle}))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct Target {
+    server_handle: String,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Destination {
+    Hosted(String),
+    Server(Target),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct Create {
+    op_id: String,
+    target: Destination,
+    name: String,
+    display_name: String,
+    // Project and agent IDs stay with the desktop.
+    #[serde(default)]
+    #[allow(dead_code)]
+    project_id: Option<String>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    agent_ids: Option<Vec<String>>,
+}
+
+/// Create a Group as the claimed creator. The owner key is journaled first.
+pub(super) async fn create(profile: &mut Profile, input: &str) -> Result<Value> {
+    let req: Create = object(input)?;
+    if !token(&req.op_id) {
+        return Err(INVALID);
+    }
+    let server = match req.target {
+        Destination::Server(t) => t.server_handle,
+        Destination::Hosted(h) if h == "hosted" => {
+            return Ok(json!({"state":"failed","errorCode":"unsupported"}))
+        }
+        Destination::Hosted(_) => return Err(INVALID),
+    };
+    let name = spaces_core::label(&req.name).map_err(|_| Failure("invalid_name"))?;
+    let display = spaces_core::label(&req.display_name).map_err(|_| Failure("invalid_name"))?;
+    let here = destination(&profile.endpoint)?;
+    let known: bool = profile.db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM servers WHERE handle=? AND destination=? AND state='ready')",
+        params![server, here],
+        |r| r.get(0),
+    )?;
+    if !known {
+        return Err(crate::DENIED);
+    }
+    let request = json!({"server":server,"name":name,"displayName":display}).to_string();
+    let saved: Option<String> = profile
+        .db
+        .query_row(
+            "SELECT request FROM creations WHERE op_id=?",
+            [&req.op_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    match saved {
+        Some(saved) if saved != request => return Err(Failure("id_conflict")),
+        Some(_) => {}
+        None => {
+            let owner = fresh_key()?;
+            let inserted = profile.db.execute(
+                "INSERT INTO creations(op_id,request,secret,state,destination)
+                 SELECT ?,?,?,'new',? WHERE (SELECT count(*) FROM creations)<256",
+                params![req.op_id, request, &*owner.secret_bytes(), here],
+            )?;
+            if inserted != 1 {
+                return Err(crate::FULL);
+            }
+        }
+    }
+    submit(profile, &req.op_id).await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct Status {
+    operation_id: String,
+}
+
+/// Resolve a create whose reply was lost. This only looks up the receipt:
+/// it never sends the create. `retry` means the server has no such Group;
+/// only an explicit `groups.create` with the same opId sends it again.
+pub(super) async fn status(profile: &mut Profile, input: &str) -> Result<Value> {
+    let req: Status = object(input)?;
+    let known: bool = profile.db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM creations WHERE op_id=?)",
+        [&req.operation_id],
+        |r| r.get(0),
+    )?;
+    if !known {
+        return Ok(json!({"state":"retry"}));
+    }
+    let (creator, op, record, owner) = journaled(profile, &req.operation_id)?;
+    let created = match profile.endpoint.create_status(&creator, op, record).await {
+        Ok(Some(created)) => created,
+        Ok(None) => return Ok(json!({"state":"retry"})),
+        Err(spaces_client::Error::Transport) => return Ok(json!({"state":"pending"})),
+        Err(e) => return Ok(json!({"state":"failed","errorCode":crate::Failure::from(e).code()})),
+    };
+    finish(profile, &req.operation_id, created, owner)
+}
+
+/// The creator, server operation ID, owner record and owner key of a journaled create.
+fn journaled(profile: &Profile, op_id: &str) -> Result<(SoftwareKey, Id, Owner, SoftwareKey)> {
+    let (request, secret, reviewed): (String, [u8; 32], String) = profile.db.query_row(
+        "SELECT request,secret,destination FROM creations WHERE op_id=?",
+        [op_id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    if reviewed != destination(&profile.endpoint)? {
+        return Err(Failure("trust_failed"));
+    }
+    let request: Value = serde_json::from_str(&request).map_err(|_| STORAGE)?;
+    let (Some(server), Some(name), Some(display)) = (
+        request["server"].as_str(),
+        request["name"].as_str(),
+        request["displayName"].as_str(),
+    ) else {
+        return Err(STORAGE);
+    };
+    let creator: [u8; 32] = profile
+        .db
+        .query_row(
+            "SELECT creator FROM servers WHERE handle=? AND state='ready'",
+            [server],
+            |r| r.get(0),
+        )
+        .optional()?
+        .ok_or(crate::DENIED)?;
+    let creator = SoftwareKey::from_secret_bytes(&Zeroizing::new(creator)).map_err(|_| STORAGE)?;
+    let owner = SoftwareKey::from_secret_bytes(&Zeroizing::new(secret)).map_err(|_| STORAGE)?;
+    // The same opId always maps to the same server operation ID.
+    let digest = Sha256::new()
+        .chain_update(b"spaces-profile-create-v1")
+        .chain_update(profile.profile_id)
+        .chain_update(op_id.as_bytes())
+        .finalize();
+    let mut op: Id = [0; 16];
+    op.copy_from_slice(&digest[..16]);
+    let record = Owner::new(op, name.to_owned(), display.to_owned(), &owner);
+    Ok((creator, op, record, owner))
+}
+
+/// Send (or explicitly resend) the journaled create for `op_id`.
+async fn submit(profile: &mut Profile, op_id: &str) -> Result<Value> {
+    let (creator, op, record, owner) = journaled(profile, op_id)?;
+    let created = match profile.endpoint.create(&creator, op, record).await {
+        Ok(created) => created,
+        // The create may have committed. Check status to resolve it.
+        Err(spaces_client::Error::Transport) => return Ok(json!({"state":"pending"})),
+        Err(e) => return Ok(json!({"state":"failed","errorCode":crate::Failure::from(e).code()})),
+    };
+    finish(profile, op_id, created, owner)
+}
+
+/// Record and enroll a created Group, and report it.
+fn finish(
+    profile: &mut Profile,
+    op_id: &str,
+    created: spaces_client::Created,
+    owner: SoftwareKey,
+) -> Result<Value> {
+    profile.db.execute(
+        "UPDATE creations SET grp=?,state='created' WHERE op_id=?",
+        params![created.group, op_id],
+    )?;
+    if !profile.groups.iter().any(|g| g.group == created.group) {
+        let (id, endpoint) = (profile.profile_id, profile.endpoint.clone());
+        enroll(
+            &mut profile.groups,
+            id,
+            &endpoint,
+            created.group,
+            Box::new(owner),
+        )?;
+        profile.sort();
+    }
+    let handle = profile
+        .groups
+        .iter()
+        .find(|g| g.group == created.group)
+        .ok_or(STORAGE)?
+        .handle
+        .clone();
+    Ok(json!({"state":"created","groupId":handle,"channelId":hex::encode(created.general)}))
+}

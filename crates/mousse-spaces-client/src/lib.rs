@@ -35,6 +35,7 @@ impl From<Error> for Failure {
             Error::Stale => Self("stale_revision"),
             Error::Busy => Self("busy"),
             Error::Conflict => Self("id_conflict"),
+            Error::Pairing => Self("pairing_failed"),
             Error::StorageUnavailable | Error::Outbox => STORAGE,
             _ => Self("unavailable"),
         }
@@ -109,6 +110,16 @@ pub enum Operation {
     PassSupply,
     #[serde(rename = "groups.issuers.set")]
     IssuersSet,
+    #[serde(rename = "groups.devices")]
+    Devices,
+    #[serde(rename = "groups.protect")]
+    Protect,
+    #[serde(rename = "groups.connect")]
+    Connect,
+    #[serde(rename = "groups.confirm")]
+    Confirm,
+    #[serde(rename = "groups.status")]
+    Status,
 }
 
 /// The operations a version 1 `hello` advertises. Never extend this list.
@@ -122,7 +133,7 @@ pub const CAPABILITIES_V1: [&str; 5] = [
 
 /// Operations that go through the profile's own private server. A profile
 /// with only hosted Groups does not advertise them.
-pub const PRIVATE_ONLY: [&str; 7] = [
+pub const PRIVATE_ONLY: [&str; 12] = [
     "groups.invite",
     "groups.join.preview",
     "groups.join",
@@ -130,10 +141,15 @@ pub const PRIVATE_ONLY: [&str; 7] = [
     "groups.join.cancel",
     "groups.watch",
     "groups.unwatch",
+    "groups.devices",
+    "groups.protect",
+    "groups.connect",
+    "groups.confirm",
+    "groups.status",
 ];
 
 /// Every operation, advertised by a version 2 `hello`.
-pub const CAPABILITIES: [&str; 23] = [
+pub const CAPABILITIES: [&str; 28] = [
     "groups.list",
     "groups.info",
     "groups.channels.info",
@@ -157,6 +173,11 @@ pub const CAPABILITIES: [&str; 23] = [
     "groups.issuers.set",
     "groups.watch",
     "groups.unwatch",
+    "groups.devices",
+    "groups.protect",
+    "groups.connect",
+    "groups.confirm",
+    "groups.status",
 ];
 
 impl Profile {

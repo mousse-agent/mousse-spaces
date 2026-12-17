@@ -127,6 +127,14 @@ impl SpaceSigner for Binding {
     }
 }
 
+/// A reviewed setup link and its code, held in memory until confirmed.
+pub(crate) struct Candidate {
+    pub id: String,
+    pub link: String,
+    pub code: zeroize::Zeroizing<String>,
+    pub matches: bool,
+}
+
 /// One exclusively opened database and its trusted Group bindings.
 pub struct Profile {
     pub(crate) endpoint: Endpoint,
@@ -150,6 +158,9 @@ pub struct Profile {
     pub(crate) private: bool,
     /// Generation of issuer keys set through `groups.issuers.set`, if any.
     pub(crate) issuer_generation: Option<u64>,
+    /// One-use protected inputs. Never written to disk or logged.
+    pub(crate) secrets: Vec<(String, zeroize::Zeroizing<String>)>,
+    pub(crate) candidates: Vec<Candidate>,
 }
 
 /// The reviewed destination of a join: origin, server signing key
@@ -285,7 +296,7 @@ impl Profile {
         endpoint: Endpoint,
         enrollments: Vec<Enrollment>,
     ) -> Result<Self> {
-        if !trusted(&endpoint) || !(1..=16).contains(&enrollments.len()) {
+        if !trusted(&endpoint) || enrollments.len() > 16 {
             return Err(STORAGE);
         }
         Self::open_with(root, profile_id, endpoint, enrollments, true)
@@ -390,6 +401,31 @@ impl Profile {
                 generation INTEGER NOT NULL CHECK(generation>0),
                 keys TEXT NOT NULL
             ) STRICT;
+            CREATE TABLE IF NOT EXISTS device_adds (
+                op_id TEXT PRIMARY KEY, request TEXT NOT NULL,
+                grp BLOB NOT NULL CHECK(length(grp)=16),
+                member BLOB NOT NULL CHECK(length(member)=16),
+                secret BLOB NOT NULL CHECK(length(secret)=32),
+                request_id BLOB CHECK(length(request_id)=16),
+                expires INTEGER,
+                state TEXT NOT NULL,
+                destination TEXT NOT NULL
+            ) STRICT;
+            CREATE TABLE IF NOT EXISTS servers (
+                handle TEXT PRIMARY KEY, op_id TEXT NOT NULL,
+                creator BLOB NOT NULL CHECK(length(creator)=32),
+                claim BLOB NOT NULL CHECK(length(claim)=16),
+                state TEXT NOT NULL,
+                started INTEGER NOT NULL,
+                destination TEXT NOT NULL
+            ) STRICT;
+            CREATE TABLE IF NOT EXISTS creations (
+                op_id TEXT PRIMARY KEY, request TEXT NOT NULL,
+                secret BLOB NOT NULL CHECK(length(secret)=32),
+                grp BLOB CHECK(length(grp)=16),
+                state TEXT NOT NULL,
+                destination TEXT NOT NULL
+            ) STRICT;
             COMMIT;",
         )?;
         // Profiles created before `started` existed gain it here. Their rows
@@ -408,12 +444,16 @@ impl Profile {
         let here = private.then(|| destination(&endpoint).ok()).flatten();
         let joined: Vec<(Id, [u8; 32], String)> = db
             .prepare(
-                "SELECT grp,secret,destination FROM joins WHERE state='joined' ORDER BY op_id",
+                "SELECT grp,secret,destination FROM joins WHERE state='joined'
+                 UNION ALL SELECT grp,secret,destination FROM device_adds WHERE state='added'
+                 UNION ALL SELECT grp,secret,destination FROM creations WHERE state='created'
+                 ORDER BY 1",
             )?
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
             .collect::<rusqlite::Result<_>>()?;
         for (group, secret, reviewed) in joined {
-            if here.as_deref() != Some(reviewed.as_str()) {
+            if here.as_deref() != Some(reviewed.as_str()) || groups.iter().any(|g| g.group == group)
+            {
                 continue;
             }
             let key = SoftwareKey::from_secret_bytes(&secret).map_err(|_| STORAGE)?;
@@ -445,6 +485,8 @@ impl Profile {
             hosted_visible: true,
             private,
             issuer_generation: None,
+            secrets: Vec::new(),
+            candidates: Vec::new(),
         };
         // Issuer keys the parent set earlier win over provisioned ones.
         let saved: Option<(i64, String)> = profile

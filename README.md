@@ -141,7 +141,8 @@ reports `Installed` or `NotInstalled`. The client
 refuses a link for another origin, TLS pin or server key, and verifies the
 pin and signed hello before the exchange. On success the server saves the
 key to `CREATOR_FILE` and deletes the code file. That key is then the only
-creator and can call `Endpoint::create`. The listener accepts one pairing
+creator and can call `Endpoint::create`. `Endpoint::create_status(creator_key, op, owner)` looks up
+a create's receipt without running it and returns `None` when there is none. The listener accepts one pairing
 socket at a time. Library hosts use `Server::bind(..., None)` and
 `Server::issue_creator_code(save)`.
 
