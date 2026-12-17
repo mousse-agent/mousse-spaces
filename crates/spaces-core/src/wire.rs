@@ -120,7 +120,7 @@ impl Frame {
             kind.len() <= 32
                 && (raw.len() <= CONTROL
                     || kind == "ok"
-                    || (kind == "send" && raw.len() <= MESSAGE + 1024)),
+                    || (matches!(kind.as_str(), "send" | "event") && raw.len() <= MESSAGE + 1024)),
         )?;
         let frame = Self {
             kind,
