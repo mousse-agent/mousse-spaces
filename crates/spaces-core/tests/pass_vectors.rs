@@ -10,7 +10,7 @@ use spaces_core::pass::{
 };
 use std::path::PathBuf;
 
-const ISSUED: u64 = 1_800_000_000;
+const ISSUED: u64 = 1_800_000_000_000;
 const NODE: [u8; 32] = [0x4e; 32];
 const BOOT: [u8; 16] = [0xb0; 16];
 
@@ -33,7 +33,7 @@ fn base(issuer: &SoftwareKey, device: &SoftwareKey, purpose: &str) -> SpacePass 
         device_key_hash: device.public_key().fingerprint(),
         purpose: purpose.into(),
         issued_at: ISSUED,
-        expires: ISSUED + 120,
+        expires: ISSUED + 120_000,
         mode: Mode::Full,
         limits: PassLimits {
             members: 50,
@@ -83,7 +83,7 @@ fn generate() -> Json {
     let issuer = key(0x11);
     let other = key(0x22);
     let device = key(0x33);
-    let now = ISSUED + 60;
+    let now = ISSUED + 60_000;
     let mut cases = Vec::new();
     let mut push = |name, p: SpacePass, signer: &SoftwareKey, purpose, now, result| {
         let record = p.encode();
@@ -123,7 +123,7 @@ fn generate() -> Json {
         base(&issuer, &device, "open"),
         &issuer,
         "open",
-        ISSUED + 120,
+        ISSUED + 120_000,
         "expired",
     );
     push(
@@ -131,11 +131,11 @@ fn generate() -> Json {
         base(&issuer, &device, "open"),
         &issuer,
         "open",
-        ISSUED - 31,
+        ISSUED - 30_001,
         "not_yet_valid",
     );
     let mut long = base(&issuer, &device, "open");
-    long.expires = ISSUED + 601;
+    long.expires = ISSUED + 600_001;
     push("lifetime_too_long", long, &issuer, "open", now, "lifetime");
     let mut node = base(&issuer, &device, "open");
     node.node_id = [0x4f; 32];
@@ -207,6 +207,24 @@ fn generate() -> Json {
         result: "domain",
     });
 
+    // Epoch 1 encoded in two bytes (0x18 0x01) instead of one, validly signed.
+    let mut record = base(&issuer, &device, "open").encode();
+    let at = record
+        .windows(3)
+        .position(|w| w == [0x4e, 0x06, 0x01])
+        .unwrap();
+    record.splice(at + 2..at + 3, [0x18, 0x01]);
+    let envelope = SignedEnvelope::sign(record.clone(), &issuer).encode();
+    cases.push(Case {
+        name: "noncanonical_epoch",
+        record,
+        envelope,
+        fields: None,
+        expect_purpose: "open",
+        now,
+        result: "malformed",
+    });
+
     // Valid signature over the original, then key 6 (epoch) changed from 1 to 2.
     let good = base(&issuer, &device, "open");
     let mut env = SignedEnvelope::sign(good.encode(), &issuer);
@@ -224,7 +242,7 @@ fn generate() -> Json {
     });
 
     json!({
-        "description": "Space pass v1 vectors. Each envelope is checked with only issuerPublicKey pinned, against node, bootId, epoch and deviceKeyHash below, with the vector's purpose and now (Unix seconds). result is \"ok\" or the verifier's error code. Secret keys are test-only.",
+        "description": "Space pass v1 vectors. Each envelope is checked with only issuerPublicKey pinned, against node, bootId, epoch and deviceKeyHash below, with the vector's purpose and now (Unix milliseconds). result is \"ok\" or the verifier's error code. Secret keys are test-only.",
         "issuerSecretKey": hex::encode(*issuer.secret_bytes()),
         "issuerPublicKey": hex::encode(issuer.public_key().as_bytes()),
         "issuerKeyId": hex::encode(issuer_key_id(&issuer.public_key())),
