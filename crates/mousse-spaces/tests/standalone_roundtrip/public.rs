@@ -91,7 +91,10 @@ async fn public_bind_serves_a_non_loopback_address() {
     ));
     // Public roots never vouch for a bare IP address or this private CA.
     wrong = e.clone();
-    wrong.trust = Trust::WebPki { spki: None };
+    wrong.trust = Trust::WebPki {
+        spki: None,
+        roots: None,
+    };
     assert!(matches!(
         wrong.open(&key(3), group).await,
         Err(Error::Trust)
@@ -130,7 +133,96 @@ async fn public_bind_serves_a_host_name() {
     // A private CA is not a WebPKI root, even with the right pin.
     e.trust = Trust::WebPki {
         spki: Some(pin(&keys.cert).unwrap()),
+        roots: None,
     };
     assert!(matches!(e.open(&key(3), group).await, Err(Error::Trust)));
     running.shutdown().await;
+}
+
+/// A root CA, an intermediate and a leaf for `names`. `cert` is the chain
+/// file the server loads: the leaf DER followed by the intermediate DER.
+fn chained(names: Vec<String>) -> (Keys, Vec<u8>) {
+    let mut ca = CertificateParams::new(Vec::<String>::new()).unwrap();
+    ca.distinguished_name.push(DnType::CommonName, "Test root");
+    ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    ca.key_usages.push(KeyUsagePurpose::KeyCertSign);
+    let root_key = KeyPair::generate().unwrap();
+    let root = ca.self_signed(&root_key).unwrap();
+    let root_issuer = Issuer::new(ca, root_key);
+    let mut mid = CertificateParams::new(Vec::<String>::new()).unwrap();
+    mid.distinguished_name
+        .push(DnType::CommonName, "Test intermediate");
+    mid.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
+    mid.key_usages.push(KeyUsagePurpose::KeyCertSign);
+    let mid_key = KeyPair::generate().unwrap();
+    let mid_cert = mid.signed_by(&mid_key, &root_issuer).unwrap();
+    let mid_issuer = Issuer::new(mid, mid_key);
+    let tls = KeyPair::generate().unwrap();
+    let mut leaf = CertificateParams::new(names).unwrap();
+    leaf.extended_key_usages
+        .push(ExtendedKeyUsagePurpose::ServerAuth);
+    let leaf = leaf.signed_by(&tls, &mid_issuer).unwrap();
+    let mut chain = leaf.der().to_vec();
+    chain.extend_from_slice(mid_cert.der());
+    let keys = Keys {
+        ca: root.der().to_vec(),
+        cert: chain,
+        tls: tls.serialize_der(),
+    };
+    (keys, leaf.der().to_vec())
+}
+
+#[tokio::test]
+async fn web_pki_accepts_a_host_name_behind_an_intermediate() {
+    let root = tempfile::tempdir().unwrap();
+    let group = seed(root.path());
+    let (keys, leaf) = chained(vec!["localhost".to_owned()]);
+    let server = Server::bind_public(
+        "127.0.0.1:0".parse().unwrap(),
+        "localhost",
+        Service::open(root.path()).unwrap(),
+        keys.cert.clone(),
+        keys.tls.clone(),
+        key(1),
+        key(2).public_key(),
+    )
+    .await
+    .unwrap();
+    let port = server.address().unwrap().port();
+    let (stop, rx) = oneshot::channel();
+    let task = tokio::spawn(server.run(async move {
+        let _ = rx.await;
+    }));
+    let mut e = Endpoint {
+        address: Address::Name {
+            host: "localhost".into(),
+            port,
+        },
+        trust: Trust::WebPki {
+            spki: None,
+            roots: Some(vec![keys.ca.clone()]),
+        },
+        server: key(1).public_key(),
+    };
+    e.open(&key(3), group).await.unwrap();
+    // An optional pin is still enforced when given.
+    e.trust = Trust::WebPki {
+        spki: Some(pin(&leaf).unwrap()),
+        roots: Some(vec![keys.ca.clone()]),
+    };
+    e.open(&key(3), group).await.unwrap();
+    e.trust = Trust::WebPki {
+        spki: Some([0; 32]),
+        roots: Some(vec![keys.ca.clone()]),
+    };
+    assert!(matches!(e.open(&key(3), group).await, Err(Error::Trust)));
+    // The server signing key is checked under WebPKI as well.
+    e.trust = Trust::WebPki {
+        spki: None,
+        roots: Some(vec![keys.ca.clone()]),
+    };
+    e.server = key(9).public_key();
+    assert!(matches!(e.open(&key(3), group).await, Err(Error::Trust)));
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
 }

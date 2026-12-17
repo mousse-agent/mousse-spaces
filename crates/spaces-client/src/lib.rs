@@ -119,8 +119,13 @@ impl std::fmt::Display for Address {
 pub enum Trust {
     /// A provisioned CA certificate and a mandatory leaf SPKI pin.
     Pinned { ca: Vec<u8>, spki: [u8; 32] },
-    /// Public WebPKI roots for a host name, with an optional SPKI pin.
-    WebPki { spki: Option<[u8; 32]> },
+    /// A CA-validated certificate for a host name, with an optional SPKI pin.
+    /// `roots: None` uses the public WebPKI roots; `Some` replaces them with
+    /// the given DER root certificates (a private PKI or tests).
+    WebPki {
+        spki: Option<[u8; 32]>,
+        roots: Option<Vec<Vec<u8>>>,
+    },
 }
 
 #[derive(Clone)]

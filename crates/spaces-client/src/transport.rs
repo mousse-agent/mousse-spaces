@@ -57,11 +57,23 @@ async fn connect(endpoint: &Endpoint) -> Result<Socket> {
             Some(*spki)
         }
         // Public roots only vouch for host names, never bare IP addresses.
-        Trust::WebPki { spki } => {
+        Trust::WebPki {
+            spki,
+            roots: custom,
+        } => {
             if !matches!(name, ServerName::DnsName(_)) {
                 return Err(Error::Trust);
             }
-            roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+            match custom {
+                None => roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned()),
+                Some(custom) => {
+                    for der in custom {
+                        roots
+                            .add(CertificateDer::from(der.clone()))
+                            .map_err(|_| Error::Trust)?;
+                    }
+                }
+            }
             *spki
         }
     };

@@ -86,6 +86,40 @@ fn public_host(host: &str) -> io::Result<String> {
     Ok(host.to_ascii_lowercase())
 }
 
+/// Split a certificate file of concatenated DER certificates, leaf first and
+/// then any intermediates, so the server sends the full chain.
+fn chain(raw: &[u8]) -> Result<Vec<CertificateDer<'static>>, rustls::Error> {
+    const MAX: usize = 8;
+    let bad = || rustls::Error::General("invalid certificate chain".into());
+    let mut rest = raw;
+    let mut certs = Vec::new();
+    while !rest.is_empty() {
+        let (&tag, tail) = rest.split_first().ok_or_else(bad)?;
+        let (&first, tail) = tail.split_first().ok_or_else(bad)?;
+        let (len, tail) = match first {
+            n if n < 0x80 => (usize::from(n), tail),
+            0x81..=0x83 => {
+                let n = usize::from(first & 0x7f);
+                let bytes = tail.get(..n).ok_or_else(bad)?;
+                let len = bytes.iter().fold(0, |acc, b| acc << 8 | usize::from(*b));
+                (len, &tail[n..])
+            }
+            _ => return Err(bad()),
+        };
+        if tag != 0x30 || len > tail.len() || certs.len() == MAX {
+            return Err(bad());
+        }
+        let end = raw.len() - tail.len() + len;
+        let start = raw.len() - rest.len();
+        certs.push(CertificateDer::from(raw[start..end].to_vec()));
+        rest = &tail[len..];
+    }
+    if certs.is_empty() {
+        return Err(bad());
+    }
+    Ok(certs)
+}
+
 impl Server {
     pub async fn bind(
         addr: SocketAddr,
@@ -182,10 +216,9 @@ impl Server {
         ))
         .with_protocol_versions(&[&rustls::version::TLS13])
         .and_then(|builder| {
-            builder.with_no_client_auth().with_single_cert(
-                vec![CertificateDer::from(cert)],
-                PrivatePkcs8KeyDer::from(pkcs8).into(),
-            )
+            builder
+                .with_no_client_auth()
+                .with_single_cert(chain(&cert)?, PrivatePkcs8KeyDer::from(pkcs8).into())
         })
         .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
         config.send_tls13_tickets = 0;

@@ -87,7 +87,9 @@ mousse-spaces serve ./data 127.0.0.1:8443 leaf.der tls.pk8 server.key "$CREATOR_
 `serve` binds a loopback address only and drops other peers. To listen on a
 LAN or public address, use `serve-public` and name the host clients dial. The
 certificate must cover that host, and each client must send it with the bound
-port as the WebSocket `Host`. Put IPv6 hosts in brackets.
+port as the WebSocket `Host`, compared without ASCII case. Put IPv6 hosts in
+brackets. The certificate file may hold the leaf DER followed by
+intermediate DER certificates; the server sends the whole chain.
 
 ```sh
 mousse-spaces serve-public ./data 0.0.0.0:8443 spaces.example.com leaf.der tls.pk8 server.key "$CREATOR_PUBLIC_HEX"
@@ -100,8 +102,9 @@ host name and port (`Address::Name`). The trust is one of:
 
 - `Trust::Pinned`: the CA certificate DER and the SHA-256 of the leaf's DER
   SubjectPublicKeyInfo. Both are required. `Endpoint::pinned` builds this.
-- `Trust::WebPki`: a host name with a certificate from a public CA. The SPKI
-  pin is optional here. Bare IP addresses are refused.
+- `Trust::WebPki`: a host name with a CA-validated certificate. The SPKI pin
+  is optional here. Bare IP addresses are refused. `roots: None` uses the
+  public WebPKI roots; `Some` replaces them with the given DER roots.
 
 Derive the pin with `spaces_client::pin` on a trusted copy of the certificate.
 Verify these values independently before connecting. There is no discovery,
