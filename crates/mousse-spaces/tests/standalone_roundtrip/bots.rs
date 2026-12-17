@@ -148,3 +148,103 @@ async fn a_bot_logs_in_reads_mentions_and_replies() {
     assert!(e.open_bot(&build_key, g.group).await.is_err());
     server.shutdown().await;
 }
+
+#[tokio::test]
+async fn deleting_a_group_clears_its_bots_and_their_accounting() {
+    let root = tempfile::tempdir().unwrap();
+    let (mina, jo, build_key, notes_key) = (key(3), key(4), key(20), key(21));
+    let mut store = Service::open(root.path()).unwrap();
+    let g = store.create(&mina, [1; 16], "Atlas", "Mina").unwrap();
+    let jo_id = store
+        .session(g.group, &mina)
+        .unwrap()
+        .apply(
+            [2; 16],
+            1,
+            Command::Admit {
+                display: "Jo".into(),
+                admin: false,
+                key: jo.public_key(),
+            },
+        )
+        .unwrap()
+        .id;
+    drop(store);
+
+    let server = Keys::generate().start(root.path()).await;
+    let e = &server.endpoint;
+    let mut owner = e.open(&mina, g.group).await.unwrap();
+    // Mina's own bot is active at once; one registered for Jo waits.
+    let build = owner
+        .command(
+            [3; 16],
+            Action::RegisterBot {
+                name: "Build".into(),
+                key: build_key.public_key(),
+                owner: g.owner,
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    owner
+        .command(
+            [4; 16],
+            Action::RegisterBot {
+                name: "Notes".into(),
+                key: notes_key.public_key(),
+                owner: jo_id,
+            },
+        )
+        .await
+        .unwrap();
+    let ask = owner
+        .prepare_mentioning(g.general, "Build, please run", vec![build])
+        .unwrap();
+    owner
+        .transmit(&ask)
+        .await
+        .unwrap()
+        .acknowledge()
+        .await
+        .unwrap();
+    let mut bot = e.open_bot(&build_key, g.group).await.unwrap();
+    let reply = bot.prepare_reply(g.general, "Done", vec![]).unwrap();
+    bot.transmit(&reply)
+        .await
+        .unwrap()
+        .acknowledge()
+        .await
+        .unwrap();
+    drop(bot);
+    let mut owner = e.open(&mina, g.group).await.unwrap();
+    owner.command([5; 16], Action::DeleteGroup).await.unwrap();
+    assert!(e.open_bot(&build_key, g.group).await.is_err());
+    server.shutdown().await;
+
+    let file = root
+        .path()
+        .join("spaces")
+        .join(hex::encode(g.group))
+        .join("space.sqlite");
+    let db = rusqlite::Connection::open(file).unwrap();
+    let count = |table: &str| -> i64 {
+        db.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
+            .unwrap_or(0)
+    };
+    for table in [
+        "active_bots",
+        "pending_bots",
+        "channel_bots",
+        "bot_receipts",
+        "mentions",
+        "message_meta",
+        "messages",
+    ] {
+        assert_eq!(count(table), 0, "{table}");
+    }
+    drop(db);
+    // Only the structural owner row remains counted as a person.
+    let usage = Service::open(root.path()).unwrap().usage(g.group).unwrap();
+    assert_eq!(usage.active_people, 1);
+}
