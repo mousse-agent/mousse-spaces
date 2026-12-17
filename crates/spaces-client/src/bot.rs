@@ -1,0 +1,290 @@
+//! A registered bot's connection: its channels, people's mentions of it and replies.
+use crate::{
+    decode_history, history_request, random, transport::Transport, verified, Ack, Draft, Endpoint,
+    Error, History, InFlight, Result, Row,
+};
+use mousse_net_core::identity::SoftwareKey;
+use spaces_core::{
+    wire::{
+        bytes, count,
+        directory::{ChannelSummary, Item, Page, PAGE_LIMIT},
+        pack, Fields, Login, Message, Meta,
+        Value::*,
+    },
+    Id, PublicKey,
+};
+
+pub struct BotClient<'a> {
+    transport: Transport,
+    key: &'a SoftwareKey,
+    group: Id,
+    bot: Id,
+    owner: Id,
+    server: PublicKey,
+}
+
+/// A person's mention of this bot. Pass `cursor` back to read later ones.
+pub struct Mention {
+    pub cursor: u64,
+    pub row: Row,
+}
+
+/// One page of mentions and the newest mention cursor in the Group.
+pub struct Mentions {
+    pub rows: Vec<Mention>,
+    pub head: u64,
+}
+
+/// What happened to a reply whose acknowledgement was lost.
+#[derive(Debug, PartialEq)]
+pub enum ReplyStatus {
+    /// It never committed; the same draft may be sent again.
+    NotCommitted,
+    Committed(Ack),
+    /// It committed and retention has since removed it. Do not send again.
+    Purged(Ack),
+}
+
+impl Endpoint {
+    /// Open a bot session with the bot's own registered key.
+    pub async fn open_bot<'a>(&self, key: &'a SoftwareKey, group: Id) -> Result<BotClient<'a>> {
+        self.bot_login(key, group, Login::Bot).await
+    }
+
+    /// Open a hosted bot session with a Plus `bot` pass naming this key.
+    /// The session ends at the pass deadline; open a new one with a fresh pass.
+    pub async fn open_managed_bot<'a>(
+        &self,
+        key: &'a SoftwareKey,
+        group: Id,
+        pass: Vec<u8>,
+    ) -> Result<BotClient<'a>> {
+        self.bot_login(key, group, Login::ManagedBot { pass }).await
+    }
+
+    async fn bot_login<'a>(
+        &self,
+        key: &'a SoftwareKey,
+        group: Id,
+        login: Login,
+    ) -> Result<BotClient<'a>> {
+        let (transport, mut f) = Transport::authenticate(self, key, Some(group), login).await?;
+        if f.text(7)? != "bot" {
+            return Err(Error::Invalid);
+        }
+        let client = BotClient {
+            transport,
+            key,
+            group,
+            bot: f.fixed(1)?,
+            owner: f.fixed(2)?,
+            server: self.server,
+        };
+        count(&mut f, 6)?;
+        f.finish()?;
+        Ok(client)
+    }
+}
+
+impl BotClient<'_> {
+    pub fn bot(&self) -> Id {
+        self.bot
+    }
+    pub fn owner(&self) -> Id {
+        self.owner
+    }
+
+    /// Renew a hosted bot session in place with a fresh `bot` pass. Returns
+    /// the new session end (Unix milliseconds). The server refuses and closes
+    /// the socket if the bot is no longer registered and active.
+    pub async fn reauth(&mut self, pass: Vec<u8>) -> Result<u64> {
+        let mut f = self
+            .transport
+            .exchange("reauth", pack(vec![(1, Bytes(pass))]), "ok")
+            .await?;
+        let end = count(&mut f, 1)?;
+        f.finish()?;
+        Ok(end)
+    }
+
+    /// The channels this bot was given, including general.
+    pub async fn channel_list(
+        &mut self,
+        after: Option<Id>,
+        limit: u64,
+    ) -> Result<Page<ChannelSummary>> {
+        if !(1..=PAGE_LIMIT).contains(&limit) {
+            return Err(Error::Limit);
+        }
+        let list = ChannelSummary::LIST;
+        let f = self
+            .transport
+            .exchange(list.verb(), list.request(after, limit), "ok")
+            .await?;
+        Ok(Page::decode(f, after, limit)?)
+    }
+
+    pub async fn history(&mut self, channel: Id, before: Option<u64>) -> Result<History> {
+        let f = self
+            .transport
+            .exchange("history", history_request(channel, before), "ok")
+            .await?;
+        decode_history(f, self.group, channel, before)
+    }
+
+    /// The newest mention cursor. A runner starting for the first time reads
+    /// it before anything else, persists it, and invokes only on mentions
+    /// after it. Earlier mentions are catch-up context, never invocations.
+    pub async fn mention_head(&mut self) -> Result<u64> {
+        Ok(self.mentions(Some(spaces_core::wire::MAX)).await?.head)
+    }
+
+    /// People's mentions of this bot after `after`, oldest first. A bot's
+    /// mention never appears here.
+    ///
+    /// Runners invoke only on live mentions: after the head they recorded at
+    /// first start, and from senders they have authorized locally. The feed
+    /// is replayable: the same mention comes back for any earlier cursor,
+    /// including after a reconnect. Persist the last handled cursor and
+    /// dedupe by cursor and message ID before invoking, so one mention never
+    /// runs twice.
+    pub async fn mentions(&mut self, after: Option<u64>) -> Result<Mentions> {
+        let mut body = vec![(2, Uint(12))];
+        if let Some(cursor) = after {
+            body.push((1, Uint(cursor)))
+        }
+        let mut f = self
+            .transport
+            .exchange("mentions", pack(body), "ok")
+            .await?;
+        let data = f.array(1)?;
+        let head = count(&mut f, 3)?;
+        if data.len() > 12 {
+            return Err(Error::Invalid);
+        }
+        let mut last = after.unwrap_or(0);
+        let mut out = Vec::with_capacity(data.len());
+        for item in data {
+            let mut row = Fields::from_value(item)?;
+            let cursor = count(&mut row, 1)?;
+            let channel: Id = row.fixed(2)?;
+            let seq = count(&mut row, 3)?;
+            let committed = count(&mut row, 4)?;
+            let (message, meta) = verified(&row.bytes(5)?, Some(row.bytes(6)?))?;
+            row.finish()?;
+            let invokes = meta
+                .as_ref()
+                .is_some_and(|m| m.bot.is_none() && m.mentions.contains(&self.bot));
+            if cursor <= last
+                || seq == 0
+                || message.group != self.group
+                || message.channel != channel
+                || !invokes
+            {
+                return Err(Error::Invalid);
+            }
+            if cursor > head {
+                return Err(Error::Invalid);
+            }
+            last = cursor;
+            out.push(Mention {
+                cursor,
+                row: Row {
+                    message,
+                    meta,
+                    seq,
+                    committed,
+                },
+            });
+        }
+        Ok(Mentions { rows: out, head })
+    }
+
+    /// Sign a reply as this bot. Its mentions are kept but never invoke another bot.
+    pub fn prepare_reply(&self, channel: Id, text: &str, mut mentions: Vec<Id>) -> Result<Draft> {
+        mentions.sort_unstable();
+        mentions.dedup();
+        let message = Message {
+            group: self.group,
+            channel,
+            id: random()?,
+            member: self.owner,
+            author: self.key.public_key(),
+            created: crate::now()?,
+            text: text.into(),
+        };
+        let signed = message.signed(self.key)?;
+        let meta = Meta::for_message(&signed, mentions, Some(self.bot))?;
+        let raw = meta.signed_with(self.key)?;
+        Ok(Draft {
+            server: self.server,
+            message,
+            signed,
+            meta: Some((meta, raw)),
+        })
+    }
+
+    fn check(&self, draft: &Draft) -> Result<()> {
+        let m = &draft.message;
+        if draft.server != self.server
+            || m.group != self.group
+            || m.author != self.key.public_key()
+            || draft.meta.as_ref().map(|(meta, _)| meta.bot) != Some(Some(self.bot))
+        {
+            return Err(Error::Denied);
+        }
+        Ok(())
+    }
+
+    /// Send a reply. If the acknowledgement is lost, reconnect with `open_bot`
+    /// and call `reply_status` before sending the same draft again.
+    pub async fn transmit(&mut self, draft: &Draft) -> Result<InFlight<'_>> {
+        self.check(draft)?;
+        let request = random()?;
+        self.transport
+            .write("send", request, draft.send_body())
+            .await?;
+        Ok(InFlight {
+            transport: &mut self.transport,
+            request,
+            id: draft.id(),
+        })
+    }
+
+    /// Whether a reply committed, by its message ID. Never sends it. Only
+    /// `NotCommitted` allows transmitting the same draft again.
+    pub async fn reply_status(&mut self, draft: &Draft) -> Result<ReplyStatus> {
+        self.check(draft)?;
+        let id = draft.id();
+        let mut f = self
+            .transport
+            .exchange("send.status", pack(vec![(1, bytes(&id))]), "ok")
+            .await?;
+        let found = match f.optional(1) {
+            None => ReplyStatus::NotCommitted,
+            Some(Bytes(raw)) if raw.as_slice() == id.as_slice() => {
+                let seq = count(&mut f, 2)?;
+                if seq == 0 || count(&mut f, 3)? != seq {
+                    return Err(Error::Invalid);
+                }
+                let ack = Ack {
+                    id,
+                    seq,
+                    committed: count(&mut f, 4)?,
+                };
+                if wire_flag(&mut f)? {
+                    ReplyStatus::Purged(ack)
+                } else {
+                    ReplyStatus::Committed(ack)
+                }
+            }
+            Some(_) => return Err(Error::Invalid),
+        };
+        f.finish()?;
+        Ok(found)
+    }
+}
+
+fn wire_flag(f: &mut Fields) -> Result<bool> {
+    Ok(spaces_core::wire::flag(f, 5)?)
+}
