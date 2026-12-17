@@ -160,6 +160,7 @@ impl Managed {
             limits,
             device: proof.actor(),
             deadline: Instant::now() + Duration::from_millis(end.saturating_sub(now)),
+            person_ref: pass.person_ref,
         };
         Ok((pass, grant))
     }

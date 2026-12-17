@@ -83,6 +83,7 @@ impl ManagedStore {
                      handle BLOB NOT NULL CHECK(length(handle)=16)
                  ) STRICT;",
             )?;
+            tx.execute_batch(ROSTER_SCHEMA)?;
             tx.execute(
                 "INSERT INTO stage VALUES(1,?,?,?,?)",
                 params![
@@ -108,6 +109,138 @@ impl ManagedStore {
             }
         }
         Ok(receipt)
+    }
+}
+
+/// Managed-only roster bookkeeping, created with the staged file. Plus's
+/// person references never leave through the client protocol. Every change
+/// that can alter the active roster bumps `roster_seq` in the same
+/// transaction.
+const ROSTER_SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS roster_seq(
+    singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+    seq INTEGER NOT NULL CHECK(seq>=0)
+) STRICT;
+INSERT OR IGNORE INTO roster_seq VALUES(1,0);
+CREATE TABLE IF NOT EXISTS person_refs(
+    member_id BLOB PRIMARY KEY REFERENCES members(id),
+    person_ref BLOB NOT NULL CHECK(length(person_ref)=32)
+) STRICT;
+CREATE TRIGGER IF NOT EXISTS roster_member_insert AFTER INSERT ON members
+    BEGIN UPDATE roster_seq SET seq=seq+1; END;
+CREATE TRIGGER IF NOT EXISTS roster_member_update AFTER UPDATE OF role,active ON members
+    BEGIN UPDATE roster_seq SET seq=seq+1; END;
+CREATE TRIGGER IF NOT EXISTS roster_member_delete AFTER DELETE ON members
+    BEGIN UPDATE roster_seq SET seq=seq+1; END;
+CREATE TRIGGER IF NOT EXISTS roster_bot_insert AFTER INSERT ON bots
+    BEGIN UPDATE roster_seq SET seq=seq+1; END;
+CREATE TRIGGER IF NOT EXISTS roster_bot_update AFTER UPDATE OF enabled,owner,runner,pub ON bots
+    BEGIN UPDATE roster_seq SET seq=seq+1; END;
+CREATE TRIGGER IF NOT EXISTS roster_bot_delete AFTER DELETE ON bots
+    BEGIN UPDATE roster_seq SET seq=seq+1; END;
+CREATE TRIGGER IF NOT EXISTS roster_device_revoke AFTER UPDATE OF revoked ON devices
+    BEGIN UPDATE roster_seq SET seq=seq+1; END;
+CREATE TRIGGER IF NOT EXISTS roster_person_insert AFTER INSERT ON person_refs
+    BEGIN UPDATE roster_seq SET seq=seq+1; END;
+CREATE TRIGGER IF NOT EXISTS roster_person_update AFTER UPDATE ON person_refs
+    BEGIN UPDATE roster_seq SET seq=seq+1; END;
+CREATE TRIGGER IF NOT EXISTS roster_person_delete AFTER DELETE ON person_refs
+    BEGIN UPDATE roster_seq SET seq=seq+1; END;
+";
+
+/// Every object `ROSTER_SCHEMA` creates.
+const ROSTER_OBJECTS: usize = 12;
+
+/// Add the roster tables and triggers to a Space file staged or initialized
+/// before they existed. Idempotent; one transaction; a no-op once present.
+pub(crate) fn migrate_roster(db: &mut Connection) -> Result<()> {
+    let have: i64 = db.query_row(
+        "SELECT count(*) FROM sqlite_schema WHERE name IN ('roster_seq','person_refs','roster_member_insert','roster_member_update','roster_member_delete','roster_bot_insert','roster_bot_update','roster_bot_delete','roster_device_revoke','roster_person_insert','roster_person_update','roster_person_delete')",
+        [],
+        |r| r.get(0),
+    )?;
+    if have as usize == ROSTER_OBJECTS {
+        return Ok(());
+    }
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    tx.execute_batch(ROSTER_SCHEMA)?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// A managed Space's roster in Plus's terms. Members without a recorded
+/// person reference, and bots whose owner has none, are left out.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ManagedRoster {
+    pub epoch: u64,
+    pub seq: u64,
+    /// `(personRef, role)` of each active member.
+    pub members: Vec<([u8; 32], String)>,
+    /// `(bot public key SEC1, owner personRef)` of each active bot.
+    pub bots: Vec<(Vec<u8>, [u8; 32])>,
+}
+
+impl ManagedStore {
+    /// The roster of an initialized Space, read in one transaction so the
+    /// epoch, sequence and entries form one snapshot.
+    pub fn roster(&self, space_id: Id) -> Result<Option<ManagedRoster>> {
+        if self.initialization(space_id)?.is_none() {
+            return Ok(None);
+        }
+        let receipt = self.assignment(space_id)?.ok_or(Error::Invalid)?;
+        let policy = self.policy(space_id)?;
+        let dir = files::slot(&self.spaces, space_id, false)?;
+        let mut db = recovery::connect(&dir.join("space.sqlite"), false, |db| {
+            receipt.verify(db, policy)
+        })?;
+        migrate_roster(&mut db)?;
+        let tx = db.transaction()?;
+        let (epoch, seq) = tx.query_row(
+            "SELECT s.epoch,r.seq FROM stage s, roster_seq r WHERE s.singleton=1 AND r.singleton=1",
+            [],
+            |r| {
+                Ok((
+                    crate::view::read_revision(r, 0)?,
+                    crate::view::read_revision(r, 1)?,
+                ))
+            },
+        )?;
+        let members = tx
+            .prepare(
+                "SELECT p.person_ref,m.role FROM members m JOIN person_refs p ON p.member_id=m.id
+                 WHERE m.active ORDER BY p.person_ref",
+            )?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let bots = tx
+            .prepare(
+                "SELECT b.pub,p.person_ref FROM active_bots b JOIN person_refs p ON p.member_id=b.owner
+                 ORDER BY b.pub",
+            )?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        tx.finish()?;
+        Ok(Some(ManagedRoster {
+            epoch,
+            seq,
+            members,
+            bots,
+        }))
+    }
+
+    fn policy(&self, space_id: Id) -> Result<GroupLimits> {
+        Ok(self.catalog.query_row(
+            "SELECT version,max_people,max_bytes,read_only FROM stages WHERE space_id=? AND complete=1",
+            [space_id],
+            |r| {
+                Ok(GroupLimits {
+                    version: crate::view::read_revision(r, 0)?,
+                    max_people: crate::view::read_revision(r, 1)?,
+                    max_bytes: crate::view::read_revision(r, 2)?,
+                    read_only: r.get(3)?,
+                })
+            },
+        )?)
     }
 }
 

@@ -18,6 +18,9 @@ pub struct ManagedGrant {
     pub limits: GroupLimits,
     pub device: PublicKey,
     pub deadline: Instant,
+    /// The pass's personRef (key 7). Recorded for the owner at
+    /// `initialize`; never shown to clients.
+    pub person_ref: [u8; 32],
 }
 
 impl ManagedGrant {
@@ -43,8 +46,9 @@ impl ManagedStore {
             return Err(Denied.into());
         }
         let dir = files::slot(&self.spaces, r.space_id, false)?;
-        let db = recovery::connect(&dir.join("space.sqlite"), false, |db| r.verify(db, l))?;
+        let mut db = recovery::connect(&dir.join("space.sqlite"), false, |db| r.verify(db, l))?;
         files::enable_wal(&db)?;
+        super::migrate_roster(&mut db)?;
         grant.current()?;
         Ok(db)
     }
@@ -86,6 +90,10 @@ impl ManagedStore {
         } else {
             grant.limits.check_initial(&name, &display)?;
             let created = seed(&tx, group, actor, op, hash, &name, &display)?;
+            tx.execute(
+                "INSERT INTO person_refs VALUES(?,?)",
+                params![created.owner, grant.person_ref],
+            )?;
             grant.limits.check(&tx)?;
             created
         };

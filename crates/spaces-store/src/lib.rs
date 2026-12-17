@@ -8,7 +8,9 @@ mod limits;
 mod managed;
 pub use exchange::{Ack, Entry, Lookup, Page, RemoteSession};
 pub use limits::{GroupLimits, GroupUsage};
-pub use managed::{Initialization, ManagedGrant, ManagedStore, StageReceipt, StageRequest};
+pub use managed::{
+    Initialization, ManagedGrant, ManagedRoster, ManagedStore, StageReceipt, StageRequest,
+};
 mod recovery;
 mod view;
 
@@ -59,6 +61,9 @@ pub struct Created {
     pub general: Id,
 }
 
+// A short-lived, stack-only session source; boxing the grant would only add
+// an allocation per request.
+#[allow(clippy::large_enum_variant)]
 enum Source<'a> {
     Local(&'a Service),
     Managed(&'a ManagedStore, ManagedGrant),

@@ -127,6 +127,7 @@ fn initialization_waits_for_recorded_finalization() {
         limits: req.limits,
         device: device.public_key(),
         deadline: std::time::Instant::now() + std::time::Duration::from_secs(60),
+        person_ref: [0x70; 32],
     };
     let before = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -155,4 +156,211 @@ fn initialization_waits_for_recorded_finalization() {
     // A retry finishes finalization and records it.
     store.initialize(grant, [3; 16], "Team", "Ada").unwrap();
     assert!(store.initialization(req.space_id).unwrap().is_some());
+}
+
+fn key(n: u8) -> crate::SoftwareKey {
+    crate::SoftwareKey::from_secret_bytes(&[n; 32]).unwrap()
+}
+
+// The roster reports person refs, bumps seq on every roster change, drops
+// removed members and the bots they own.
+#[test]
+fn roster_follows_membership_and_bots() {
+    use spaces_core::Command;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("volume");
+    fs::create_dir(&root).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let mut store = ManagedStore::open(&root).unwrap();
+    let req = request();
+    let receipt = store.stage(req).unwrap();
+    assert_eq!(store.roster(req.space_id).unwrap(), None);
+    let grant = |k: &crate::SoftwareKey| ManagedGrant {
+        receipt,
+        limits: req.limits,
+        device: k.public_key(),
+        deadline: std::time::Instant::now() + std::time::Duration::from_secs(60),
+        person_ref: [0x70; 32],
+    };
+    let owner = key(5);
+    store
+        .initialize(grant(&owner), [3; 16], "Team", "Ada")
+        .unwrap();
+    let first = store.roster(req.space_id).unwrap().unwrap();
+    assert_eq!(first.epoch, req.epoch);
+    assert_eq!(first.members, vec![([0x70; 32], "owner".to_string())]);
+    assert!(first.bots.is_empty());
+
+    let session = |k: &crate::SoftwareKey| crate::Session {
+        source: crate::Source::Managed(&store, grant(k)),
+        group: req.space_id,
+        key: k.public_key(),
+    };
+    let admin = key(6);
+    let admitted = session(&owner)
+        .apply(
+            [4; 16],
+            1,
+            Command::Admit {
+                display: "Bo".into(),
+                key: admin.public_key(),
+                admin: true,
+            },
+        )
+        .unwrap();
+    // Without a recorded person ref the member is not listed, but seq moved.
+    let second = store.roster(req.space_id).unwrap().unwrap();
+    assert!(second.seq > first.seq);
+    assert_eq!(second.members.len(), 1);
+    // Record Bo's person ref as join approval would.
+    let path = root
+        .join("spaces")
+        .join(hex::encode(req.space_id))
+        .join("space.sqlite");
+    let db = Connection::open(&path).unwrap();
+    let member: Id = db
+        .query_row(
+            "SELECT member_id FROM devices WHERE pub=?",
+            [admin.public_key().as_bytes().as_slice()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    db.execute(
+        "INSERT INTO person_refs VALUES(?,?)",
+        params![member, [0x71u8; 32]],
+    )
+    .unwrap();
+    drop(db);
+    let bot = key(7);
+    session(&admin)
+        .apply(
+            [5; 16],
+            admitted.revision,
+            Command::RegisterBot {
+                name: "helper".into(),
+                key: bot.public_key(),
+            },
+        )
+        .unwrap();
+    let third = store.roster(req.space_id).unwrap().unwrap();
+    assert!(third.seq > second.seq);
+    assert_eq!(third.members.len(), 2);
+    assert!(third.members.contains(&([0x71; 32], "admin".to_string())));
+    assert_eq!(
+        third.bots,
+        vec![(bot.public_key().as_bytes().to_vec(), [0x71; 32])]
+    );
+
+    // Removing Bo drops Bo and Bo's bot.
+    session(&owner)
+        .apply(
+            [6; 16],
+            admitted.revision + 1,
+            Command::RemoveMember(member),
+        )
+        .unwrap();
+    let fourth = store.roster(req.space_id).unwrap().unwrap();
+    assert!(fourth.seq > third.seq);
+    assert_eq!(fourth.members, vec![([0x70; 32], "owner".to_string())]);
+    assert!(fourth.bots.is_empty());
+}
+
+/// Turn a Space file back into its pre-roster schema.
+fn strip_roster(root: &Path, space: Id) {
+    let path = root
+        .join("spaces")
+        .join(hex::encode(space))
+        .join("space.sqlite");
+    let db = Connection::open(path).unwrap();
+    let names: Vec<(String, String)> = db
+        .prepare(
+            "SELECT type,name FROM sqlite_schema WHERE name LIKE 'roster%' OR name='person_refs'",
+        )
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    for (kind, name) in names.iter().filter(|(k, _)| k == "trigger") {
+        db.execute_batch(&format!("DROP {kind} {name}")).unwrap();
+    }
+    db.execute_batch("DROP TABLE person_refs; DROP TABLE roster_seq;")
+        .unwrap();
+}
+
+fn upgrade_store(dir: &Path) -> (ManagedStore, std::path::PathBuf) {
+    let root = dir.join("volume");
+    fs::create_dir(&root).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    (ManagedStore::open(&root).unwrap(), root)
+}
+
+// A Space staged before the roster tables existed can still be initialized.
+#[test]
+fn a_space_staged_before_the_roster_upgrades_on_initialize() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut store, root) = upgrade_store(dir.path());
+    let req = request();
+    let receipt = store.stage(req).unwrap();
+    strip_roster(&root, req.space_id);
+    let owner = key(5);
+    let grant = ManagedGrant {
+        receipt,
+        limits: req.limits,
+        device: owner.public_key(),
+        deadline: std::time::Instant::now() + std::time::Duration::from_secs(60),
+        person_ref: [0x70; 32],
+    };
+    store.initialize(grant, [3; 16], "Team", "Ada").unwrap();
+    let roster = store.roster(req.space_id).unwrap().unwrap();
+    assert_eq!(roster.members, vec![([0x70; 32], "owner".to_string())]);
+}
+
+// A Space initialized before the roster existed answers, without refs.
+#[test]
+fn a_space_initialized_before_the_roster_upgrades_on_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut store, root) = upgrade_store(dir.path());
+    let req = request();
+    let receipt = store.stage(req).unwrap();
+    let owner = key(5);
+    let grant = ManagedGrant {
+        receipt,
+        limits: req.limits,
+        device: owner.public_key(),
+        deadline: std::time::Instant::now() + std::time::Duration::from_secs(60),
+        person_ref: [0x70; 32],
+    };
+    store.initialize(grant, [3; 16], "Team", "Ada").unwrap();
+    strip_roster(&root, req.space_id);
+    let roster = store.roster(req.space_id).unwrap().unwrap();
+    assert!(roster.members.is_empty());
+    // Twice is a no-op.
+    assert_eq!(store.roster(req.space_id).unwrap().unwrap(), roster);
+    // A later removal of a recorded ref bumps seq.
+    let path = root
+        .join("spaces")
+        .join(hex::encode(req.space_id))
+        .join("space.sqlite");
+    let db = Connection::open(path).unwrap();
+    let owner_id: Id = db
+        .query_row("SELECT id FROM members", [], |r| r.get(0))
+        .unwrap();
+    db.execute(
+        "INSERT INTO person_refs VALUES(?,?)",
+        params![owner_id, [0x70u8; 32]],
+    )
+    .unwrap();
+    let with = store.roster(req.space_id).unwrap().unwrap();
+    db.execute("DELETE FROM person_refs", []).unwrap();
+    let without = store.roster(req.space_id).unwrap().unwrap();
+    assert!(without.seq > with.seq);
 }
