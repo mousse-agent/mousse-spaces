@@ -87,6 +87,13 @@ pub enum Command {
         name: String,
         key: PublicKey,
     },
+    /// A remote registration naming the bot's owner member (`bot.register`).
+    /// The owner's active device becomes the runner.
+    RegisterBotFor {
+        name: String,
+        key: PublicKey,
+        owner: Id,
+    },
     RemoveMember(Id),
     RemoveBot(Id),
     RevokeDevice(Id),
@@ -202,6 +209,15 @@ impl Command {
                     Text("bot".into()),
                     Text(name.clone()),
                     bytes(key.as_bytes()),
+                ]
+            }
+            Self::RegisterBotFor { name, key, owner } => {
+                *name = label(name)?;
+                vec![
+                    Text("bot.register".into()),
+                    Text(name.clone()),
+                    bytes(key.as_bytes()),
+                    bytes(owner),
                 ]
             }
             Self::RemoveMember(id) => vec![Text("remove".into()), bytes(id)],

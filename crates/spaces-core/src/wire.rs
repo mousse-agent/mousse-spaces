@@ -553,6 +553,13 @@ pub enum Action {
     },
     Rename(String),
     AllowChannelCreation(bool),
+    /// Bind a distinct bot key, owned by an active member, to that member's device.
+    RegisterBot {
+        name: String,
+        key: PublicKey,
+        owner: Id,
+    },
+    RemoveBot(Id),
 }
 impl Action {
     fn parts(&self, actor: Id) -> (&'static str, Vec<u8>) {
@@ -637,6 +644,15 @@ impl Action {
                 "group.channel_creation",
                 pack(vec![(1, Uint(u64::from(*v)))]),
             ),
+            Self::RegisterBot {
+                name,
+                key: k,
+                owner,
+            } => (
+                "bot.register",
+                pack(vec![(1, text(name)), (2, key(*k)), (3, bytes(owner))]),
+            ),
+            Self::RemoveBot(bot) => ("bot.remove", pack(vec![(1, bytes(bot))])),
         }
     }
     fn parse(
@@ -721,6 +737,13 @@ impl Action {
             // The store validates the name after authorizing the mutation.
             "group.rename" => Self::Rename(p.text(1)?),
             "group.channel_creation" => Self::AllowChannelCreation(flag(&mut p, 1)?),
+            // The store validates the name after authorizing the mutation.
+            "bot.register" => Self::RegisterBot {
+                name: p.text(1)?,
+                key: public(&mut p, 2)?,
+                owner: p.fixed(3)?,
+            },
+            "bot.remove" => Self::RemoveBot(p.fixed(1)?),
             _ => return Err(Invalid),
         };
         p.finish()?;
