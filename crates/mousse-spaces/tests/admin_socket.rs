@@ -6,6 +6,7 @@ use rcgen::{CertificateParams, ExtendedKeyUsagePurpose, KeyPair};
 use spaces_client::{now, pin, Endpoint};
 use spaces_core::{
     pass::{issuer_key_id, IssuerKeys, Mode, PassLimits, SignedEnvelope, SpacePass},
+    wire::Action,
     Id,
 };
 use spaces_store::{GroupLimits, ManagedStore, SoftwareKey};
@@ -715,6 +716,78 @@ async fn roster_lists_person_refs_after_initialization() {
     assert_eq!(m.text(2).unwrap(), "owner");
     assert!(f.array(6).unwrap().is_empty());
     f.finish().unwrap();
+    r.server.abort();
+    r.listener.abort();
+}
+
+/// `pass_by` for `purpose`, re-signed with another person and, for `join`, an invite.
+fn pass_as(device: &SoftwareKey, purpose: &str, person: [u8; 32], invite: Option<Id>) -> Vec<u8> {
+    let issuer = key(0x11);
+    let env = SignedEnvelope::decode(&pass_by(&issuer, device, purpose, [0xe0; 32])).unwrap();
+    let mut p = SpacePass::decode(&env.record).unwrap();
+    p.person_ref = person;
+    p.invite_id = invite;
+    SignedEnvelope::sign(p.encode(), &issuer).encode()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn roster_lists_a_guest_after_a_managed_join_is_approved() {
+    let dir = tempfile::tempdir().unwrap();
+    let r = start(dir.path()).await;
+    initialize(&r).await;
+    let (owner, guest) = (key(0x33), key(0x44));
+    let mut admin =
+        r.e.open_managed(
+            &owner,
+            SPACE,
+            pass_by(&key(0x11), &owner, "open", [0xe0; 32]),
+        )
+        .await
+        .unwrap();
+    let invite = admin
+        .command([4; 16], Action::Invite(now().unwrap() + 60_000))
+        .await
+        .unwrap()
+        .unwrap();
+    r.e.join_managed(
+        &guest,
+        SPACE,
+        invite,
+        "Jo",
+        pass_as(&guest, "join", [8; 32], Some(invite)),
+    )
+    .await
+    .unwrap();
+    let pending = admin.pending(None).await.unwrap().pop().unwrap();
+    admin
+        .command(
+            [5; 16],
+            Action::Decide {
+                pending,
+                approve: true,
+            },
+        )
+        .await
+        .unwrap();
+    drop(admin);
+    let reply = admin_call(&r.admin, &roster_request(SPACE)).await.unwrap();
+    assert_eq!(outcome(&reply), "roster");
+    let mut f = Fields::decode(&reply).unwrap();
+    let members: Vec<([u8; 32], String)> = f
+        .array(5)
+        .unwrap()
+        .into_iter()
+        .map(|m| {
+            let mut m = Fields::from_value(m).unwrap();
+            (m.fixed(1).unwrap(), m.text(2).unwrap())
+        })
+        .collect();
+    assert!(members.contains(&([7; 32], "owner".into())), "{members:?}");
+    assert!(members.contains(&([8; 32], "member".into())), "{members:?}");
+    // The guest opens with its own person on the pass.
+    r.e.open_managed(&guest, SPACE, pass_as(&guest, "open", [8; 32], None))
+        .await
+        .unwrap();
     r.server.abort();
     r.listener.abort();
 }
