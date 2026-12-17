@@ -1454,3 +1454,117 @@ async fn a_denied_endpoint_gets_no_queued_one_shot_reply() {
     assert!(got.is_err(), "a reply left after deny: {got:?}");
     r.shutdown().await;
 }
+
+/// A `bot` pass for `device` that names `bot_key` in key 19.
+fn bot_pass(issuer: &SoftwareKey, device: &SoftwareKey, bot_key: &SoftwareKey) -> Vec<u8> {
+    let env = SignedEnvelope::decode(&pass(issuer, device, "bot")).unwrap();
+    let mut record = SpacePass::decode(&env.record).unwrap();
+    record.bot_key_hash = Some(bot_key.public_key().fingerprint());
+    SignedEnvelope::sign(record.encode(), issuer).encode()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hosted_bot_opens_only_with_its_bot_pass() {
+    let dir = tempfile::tempdir().unwrap();
+    let r = initialized(&dir.path().join("managed")).await;
+    let (issuer, owner, bot, other) = (key(0x11), key(0x33), key(0x55), key(0x66));
+    let mut client =
+        r.e.open_managed(&owner, SPACE, pass(&issuer, &owner, "open"))
+            .await
+            .unwrap();
+    let member = client.member();
+    client
+        .command(
+            [0x21; 16],
+            Action::RegisterBot {
+                name: "Build".into(),
+                key: bot.public_key(),
+                owner: member,
+            },
+        )
+        .await
+        .unwrap();
+
+    // A bot key never gets a member session, and a bot pass must name the key.
+    assert!(r
+        .e
+        .open_managed(&bot, SPACE, pass(&issuer, &bot, "open"))
+        .await
+        .is_err());
+    assert!(r
+        .e
+        .open_managed_bot(&bot, SPACE, bot_pass(&issuer, &bot, &other))
+        .await
+        .is_err());
+    // An unregistered key is refused even with a matching bot pass.
+    assert!(r
+        .e
+        .open_managed_bot(&other, SPACE, bot_pass(&issuer, &other, &other))
+        .await
+        .is_err());
+    // A member's device cannot use a bot pass either.
+    assert!(r
+        .e
+        .open_managed_bot(&owner, SPACE, bot_pass(&issuer, &owner, &owner))
+        .await
+        .is_err());
+
+    let mut session =
+        r.e.open_managed_bot(&bot, SPACE, bot_pass(&issuer, &bot, &bot))
+            .await
+            .unwrap();
+    assert_eq!(session.owner(), member);
+    assert_eq!(session.channel_list(None, 24).await.unwrap().items.len(), 1);
+
+    // A bot removed after its fresh pass was issued cannot renew its socket.
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let fresh = bot_pass(&issuer, &bot, &bot);
+    assert!(session.reauth(fresh).await.is_ok());
+    let build = session.bot();
+    client
+        .command([0x22; 16], Action::RemoveBot(build))
+        .await
+        .unwrap();
+    // A newer pass, so only the removal can cause the refusal.
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let newer = bot_pass(&issuer, &bot, &bot);
+    assert!(session.reauth(newer).await.is_err());
+    assert!(matches!(
+        session.channel_list(None, 24).await,
+        Err(Error::Transport)
+    ));
+    // Register a second bot to check the denial barrier below.
+    let bot = key(0x57);
+    client
+        .command(
+            [0x23; 16],
+            Action::RegisterBot {
+                name: "Notes".into(),
+                key: bot.public_key(),
+                owner: member,
+            },
+        )
+        .await
+        .unwrap();
+    let mut session =
+        r.e.open_managed_bot(&bot, SPACE, bot_pass(&issuer, &bot, &bot))
+            .await
+            .unwrap();
+    assert!(session.channel_list(None, 24).await.is_ok());
+
+    // A denied endpoint gets nothing more: the server refuses or closes the socket.
+    let now = now().unwrap();
+    r.denials.deny([0xe0; 32], now + 60_000, now).unwrap();
+    let denied = session.channel_list(None, 24).await;
+    assert!(
+        matches!(denied, Err(Error::Denied | Error::Transport)),
+        "{:?}",
+        denied.map(|p| p.items.len())
+    );
+    assert!(r
+        .e
+        .open_managed_bot(&bot, SPACE, bot_pass(&issuer, &bot, &bot))
+        .await
+        .is_err());
+    r.shutdown().await;
+}

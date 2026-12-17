@@ -12,6 +12,8 @@ use spaces_store::{Service, SoftwareKey};
 use std::{path::Path, time::Duration};
 use tokio::{sync::oneshot, task::JoinHandle, time::timeout};
 
+#[path = "standalone_roundtrip/bots.rs"]
+mod bots;
 #[path = "standalone_roundtrip/channel_selections.rs"]
 mod channel_selections;
 #[path = "standalone_roundtrip/devices.rs"]

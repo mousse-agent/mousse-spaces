@@ -1,8 +1,10 @@
 //! Headless native client. Provision trust and scoped signing keys out of band.
 //! Each connection is bound to one Group and one fresh authentication proof.
+mod bot;
 mod directory;
 mod pairing;
 mod renew;
+pub use bot::{BotClient, Mention, Mentions, ReplyStatus};
 pub use pairing::{ClaimState, SetupCandidate};
 mod transport;
 pub use directory::{Bot, ChannelInfo, ChannelSummary, GroupDirectory, Member, Page, PAGE_LIMIT};
@@ -11,7 +13,7 @@ use mousse_net_core::identity::SoftwareKey;
 use renew::Renewal;
 pub use renew::{PassFuture, PassProvider};
 pub use spaces_core::locator;
-pub use spaces_core::wire::{DeviceRequest, PendingState, SpaceSigner};
+pub use spaces_core::wire::{DeviceRequest, Meta, PendingState, SpaceSigner};
 use spaces_core::{
     wire::{
         self, bytes, count, pack, public, Action, Fields, Login, Message, Mutation, Owner, Pending,
@@ -603,35 +605,62 @@ pub struct Draft {
     server: PublicKey,
     message: Message,
     signed: Vec<u8>,
+    /// Signed mentions or bot annotation, sent with the message.
+    meta: Option<(Meta, Vec<u8>)>,
 }
 impl Draft {
     pub fn id(&self) -> Id {
         self.message.id
     }
+    fn annotation(&self) -> Option<&[u8]> {
+        self.meta.as_ref().map(|(_, raw)| raw.as_slice())
+    }
     /// Store this private record transactionally before the first transmission.
     pub fn record(&self) -> Vec<u8> {
-        encode_record(self.server, &self.signed)
+        encode_record(self.server, &self.signed, self.annotation())
     }
     /// Use one new file per message in a private, profile-specific outbox.
     pub fn save(&self, path: &Path) -> Result<()> {
-        save_record(path, self.server, &self.signed)
+        save_record(path, self.server, &self.signed, self.annotation())
     }
     pub fn load(path: &Path) -> Result<Self> {
-        let (server, signed) = load_record(path)?;
-        let (message, _) = Message::verify(&signed)?;
+        let (server, signed, meta) = load_record(path)?;
+        Self::open(server, signed, meta)
+    }
+    fn open(server: PublicKey, signed: Vec<u8>, meta: Option<Vec<u8>>) -> Result<Self> {
+        let (message, digest) = Message::verify(&signed)?;
+        let meta = match meta {
+            Some(raw) => Some((Meta::verify(&raw, &message, digest)?, raw)),
+            None => None,
+        };
         Ok(Self {
             server,
             message,
             signed,
+            meta,
         })
+    }
+    fn send_body(&self) -> Vec<u8> {
+        let mut body = vec![(1, bytes(&self.signed))];
+        if let Some(raw) = self.annotation() {
+            body.push((2, bytes(raw)));
+        }
+        pack(body)
     }
 }
 
-fn encode_record(server: PublicKey, signed: &[u8]) -> Vec<u8> {
-    pack(vec![(1, wire::key(server)), (2, bytes(signed))])
+/// The largest outbox record: one message, one annotation and the server key.
+const RECORD: usize = 19_000;
+
+fn encode_record(server: PublicKey, signed: &[u8], meta: Option<&[u8]>) -> Vec<u8> {
+    let mut fields = vec![(1, wire::key(server)), (2, bytes(signed))];
+    if let Some(raw) = meta {
+        fields.push((3, bytes(raw)));
+    }
+    pack(fields)
 }
 
-fn save_record(path: &Path, server: PublicKey, signed: &[u8]) -> Result<()> {
+fn save_record(path: &Path, server: PublicKey, signed: &[u8], meta: Option<&[u8]>) -> Result<()> {
     let mut options = File::options();
     options.create_new(true).write(true);
     #[cfg(unix)]
@@ -640,7 +669,7 @@ fn save_record(path: &Path, server: PublicKey, signed: &[u8]) -> Result<()> {
         options.mode(0o600);
     }
     let mut file = options.open(path).map_err(|_| Error::Outbox)?;
-    file.write_all(&encode_record(server, signed))
+    file.write_all(&encode_record(server, signed, meta))
         .and_then(|_| file.sync_all())
         .map_err(|_| Error::Outbox)?;
     #[cfg(unix)]
@@ -653,23 +682,30 @@ fn save_record(path: &Path, server: PublicKey, signed: &[u8]) -> Result<()> {
     .map_err(|_| Error::Outbox)?;
     Ok(())
 }
-fn load_record(path: &Path) -> Result<(PublicKey, Vec<u8>)> {
+type Record = (PublicKey, Vec<u8>, Option<Vec<u8>>);
+
+fn load_record(path: &Path) -> Result<Record> {
     let mut data = Vec::new();
     File::open(path)
-        .and_then(|file| file.take(18_000).read_to_end(&mut data))
+        .and_then(|file| file.take(RECORD as u64).read_to_end(&mut data))
         .map_err(|_| Error::Outbox)?;
     decode_record(&data)
 }
 
-fn decode_record(data: &[u8]) -> Result<(PublicKey, Vec<u8>)> {
-    if data.len() >= 18_000 {
+fn decode_record(data: &[u8]) -> Result<Record> {
+    if data.len() >= RECORD {
         return Err(Error::Invalid);
     }
     let mut f = Fields::decode(data)?;
     let server = public(&mut f, 1)?;
     let signed = f.bytes(2)?;
+    let meta = match f.optional(3) {
+        None => None,
+        Some(Bytes(raw)) => Some(raw),
+        Some(_) => return Err(Error::Invalid),
+    };
     f.finish()?;
-    Ok((server, signed))
+    Ok((server, signed, meta))
 }
 
 /// A signed member command, including its original revision and expiry.
@@ -681,10 +717,10 @@ pub struct PreparedCommand {
 impl PreparedCommand {
     /// The exact signed record, for a caller-owned durable journal.
     pub fn record(&self) -> Vec<u8> {
-        encode_record(self.server, &self.signed)
+        encode_record(self.server, &self.signed, None)
     }
     pub fn save(&self, path: &Path) -> Result<()> {
-        save_record(path, self.server, &self.signed)
+        save_record(path, self.server, &self.signed, None)
     }
 }
 
@@ -733,6 +769,8 @@ pub struct Ack {
 }
 pub struct Row {
     pub message: Message,
+    /// Mentions, and the bot ID when a bot wrote this message.
+    pub meta: Option<Meta>,
     pub seq: u64,
     pub committed: u64,
 }
@@ -841,14 +879,20 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
 
     /// Restore a command saved with [`PreparedCommand::record`] for this session.
     pub fn restore_command(&self, record: &[u8]) -> Result<PreparedCommand> {
-        let (server, signed) = decode_record(record)?;
+        let (server, signed, meta) = decode_record(record)?;
+        if meta.is_some() {
+            return Err(Error::Invalid);
+        }
         let saved = PreparedCommand { server, signed };
         self.verify_command(&saved)?;
         Ok(saved)
     }
 
     pub fn load_command(&self, path: &Path) -> Result<PreparedCommand> {
-        let (server, signed) = load_record(path)?;
+        let (server, signed, meta) = load_record(path)?;
+        if meta.is_some() {
+            return Err(Error::Invalid);
+        }
         let saved = PreparedCommand { server, signed };
         self.verify_command(&saved)?;
         Ok(saved)
@@ -1014,6 +1058,19 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
     }
 
     pub fn prepare(&self, channel: Id, text: &str) -> Result<Draft> {
+        self.prepare_mentioning(channel, text, Vec::new())
+    }
+
+    /// Sign a message that mentions these bots; each needs access to the
+    /// channel. Clients from before bots see the text without the mentions.
+    pub fn prepare_mentioning(
+        &self,
+        channel: Id,
+        text: &str,
+        mut mentions: Vec<Id>,
+    ) -> Result<Draft> {
+        mentions.sort_unstable();
+        mentions.dedup();
         let message = Message {
             group: self.group,
             member: self.member,
@@ -1024,22 +1081,25 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
             created: now()?,
         };
         let signed = message.signed_with(self.device)?;
+        let meta = if mentions.is_empty() {
+            None
+        } else {
+            let meta = Meta::for_message(&signed, mentions, None)?;
+            let raw = meta.signed_with(self.device)?;
+            Some((meta, raw))
+        };
         Ok(Draft {
             server: self.server,
             message,
             signed,
+            meta,
         })
     }
 
     /// Recover only the original signed intent for this authenticated session.
     pub fn restore_draft(&self, record: &[u8], channel: Id, text: &str) -> Result<Draft> {
-        let (server, signed) = decode_record(record)?;
-        let (message, _) = Message::verify(&signed)?;
-        let draft = Draft {
-            server,
-            message,
-            signed,
-        };
+        let (server, signed, meta) = decode_record(record)?;
+        let draft = Draft::open(server, signed, meta)?;
         self.check_draft(&draft)?;
         if draft.message.channel != channel || draft.message.text != text {
             return Err(Error::Conflict);
@@ -1053,6 +1113,10 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
             || m.group != self.group
             || m.author != self.device.public_key()
             || m.member != self.member
+            || draft
+                .meta
+                .as_ref()
+                .is_some_and(|(meta, _)| meta.bot.is_some())
         {
             return Err(Error::Denied);
         }
@@ -1066,7 +1130,7 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
         let request = random()?;
         self.ready()
             .await?
-            .write("send", request, pack(vec![(1, bytes(&draft.signed))]))
+            .write("send", request, draft.send_body())
             .await?;
         Ok(InFlight {
             transport: &mut self.transport,
@@ -1076,43 +1140,64 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
     }
 
     pub async fn history(&mut self, channel: Id, before: Option<u64>) -> Result<History> {
-        let mut body = vec![(1, bytes(&channel)), (3, Uint(12))];
-        if let Some(seq) = before {
-            body.push((2, Uint(seq)))
-        }
-        let mut f = self
+        let f = self
             .ready()
             .await?
-            .exchange("history", pack(body), "ok")
+            .exchange("history", history_request(channel, before), "ok")
             .await?;
-        let head = count(&mut f, 3)?;
-        let data = f.array(1)?;
-        if data.len() > 12 || count(&mut f, 4)? != 1 {
-            return Err(Error::Invalid);
-        }
-        let mut expected = head.min(before.unwrap_or(wire::MAX).saturating_sub(1));
-        if data.len() as u64 != expected.min(12) {
-            return Err(Error::Invalid);
-        }
-        let mut rows = Vec::new();
-        for item in data {
-            let mut row = Fields::from_value(item)?;
-            let seq = count(&mut row, 1)?;
-            let (message, _) = Message::verify(&row.bytes(3)?)?;
-            if seq == 0
-                || seq != expected
-                || message.group != self.group
-                || message.channel != channel
-            {
-                return Err(Error::Invalid);
-            }
-            rows.push(Row {
-                message,
-                seq,
-                committed: count(&mut row, 2)?,
-            });
-            expected -= 1;
-        }
-        Ok(History { rows, head })
+        decode_history(f, self.group, channel, before)
     }
+}
+
+fn history_request(channel: Id, before: Option<u64>) -> Vec<u8> {
+    let mut body = vec![(1, bytes(&channel)), (3, Uint(12))];
+    if let Some(seq) = before {
+        body.push((2, Uint(seq)))
+    }
+    pack(body)
+}
+
+/// One message and its annotation, checked against each other.
+fn verified(signed: &[u8], meta: Option<Vec<u8>>) -> Result<(Message, Option<Meta>)> {
+    let (message, digest) = Message::verify(signed)?;
+    let meta = match meta {
+        Some(raw) => Some(Meta::verify(&raw, &message, digest)?),
+        None => None,
+    };
+    Ok((message, meta))
+}
+
+fn decode_history(mut f: Fields, group: Id, channel: Id, before: Option<u64>) -> Result<History> {
+    let head = count(&mut f, 3)?;
+    let data = f.array(1)?;
+    if data.len() > 12 || count(&mut f, 4)? != 1 {
+        return Err(Error::Invalid);
+    }
+    let mut expected = head.min(before.unwrap_or(wire::MAX).saturating_sub(1));
+    if data.len() as u64 != expected.min(12) {
+        return Err(Error::Invalid);
+    }
+    let mut rows = Vec::new();
+    for item in data {
+        let mut row = Fields::from_value(item)?;
+        let seq = count(&mut row, 1)?;
+        let committed = count(&mut row, 2)?;
+        let meta = match row.optional(4) {
+            None => None,
+            Some(Bytes(raw)) => Some(raw),
+            Some(_) => return Err(Error::Invalid),
+        };
+        let (message, meta) = verified(&row.bytes(3)?, meta)?;
+        if seq == 0 || seq != expected || message.group != group || message.channel != channel {
+            return Err(Error::Invalid);
+        }
+        rows.push(Row {
+            message,
+            meta,
+            seq,
+            committed,
+        });
+        expected -= 1;
+    }
+    Ok(History { rows, head })
 }
