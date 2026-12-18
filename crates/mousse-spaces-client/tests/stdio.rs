@@ -2386,10 +2386,7 @@ async fn management_is_version_2_only_and_a_floor_reaches_only_version_2() {
             "groups.transfer.offer",
             json!({"groupId":handle,"opId":"t","expectedRevision":"2","successorMemberId":hex::encode([9u8; 16])}),
         ),
-        (
-            "groups.transfer.pending",
-            json!({"groupId":handle}),
-        ),
+        ("groups.transfer.pending", json!({"groupId":handle})),
         (
             "groups.transfer.accept",
             json!({"groupId":handle,"opId":"a","transferId":hex::encode([9u8; 16]),"expectedRevision":"2"}),
@@ -2666,8 +2663,8 @@ async fn ownership_transfer_handoff_commits_and_is_idempotent() {
     );
 
     // Successor sees pending offer and accepts it.
-    let pending = succ.call("groups.transfer.pending", &json!({"groupId": succ_group}))["result"]
-        .clone();
+    let pending =
+        succ.call("groups.transfer.pending", &json!({"groupId": succ_group}))["result"].clone();
     let offers = pending["offers"].as_array().unwrap();
     assert_eq!(offers.len(), 1);
     assert_eq!(offers[0]["transferId"], transfer_id);
@@ -2888,8 +2885,8 @@ async fn lost_transfer_reply_recovers_and_denied_lookup_is_uncertain() {
     });
     let db = rusqlite::Connection::open(owner_dir.path().join("client.sqlite")).unwrap();
     db.execute(
-        "INSERT INTO transfers(scope,op_id,request,transfer_op,successor,expected,expires,channel,offer_draft,offer_seq,submit_record)
-         VALUES(?,?,?,?,?,?,?,?,?,1,?)",
+        "INSERT INTO transfers(scope,op_id,request,transfer_op,successor,expected,expires,channel,offer_text,offer_draft,offer_seq,submit_record)
+         VALUES(?,?,?,?,?,?,?,?,?,?,1,?)",
         rusqlite::params![
             owner_group.as_str(),
             "xfer-lost",
@@ -2899,6 +2896,7 @@ async fn lost_transfer_reply_recovers_and_denied_lookup_is_uncertain() {
             expected as i64,
             i64::MAX / 2,
             g.general.as_slice(),
+            "placeholder",
             offer_draft.record(),
             prepared.record()
         ],
