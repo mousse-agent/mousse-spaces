@@ -183,9 +183,11 @@ pub(super) fn settle(
                         if let Some(pub_hex) = req["publicKey"].as_str() {
                             if let Ok(pub_bytes) = fixed::<65>(pub_hex) {
                                 if let Some((key_op, _)) = find_key_op(db, scope, &pub_bytes)? {
+                                    // Never touch a key already bound to another bot: a stale,
+                                    // rejected approval may name this bot with another bot's key.
                                     db.execute(
-                                        "UPDATE bot_keys SET secret=NULL, removed=1 WHERE scope=? AND op_id=?",
-                                        params![scope, key_op],
+                                        "UPDATE bot_keys SET secret=NULL, removed=1 WHERE scope=? AND op_id=? AND (bot IS NULL OR bot=?)",
+                                        params![scope, key_op, bot],
                                     )?;
                                 }
                             }
