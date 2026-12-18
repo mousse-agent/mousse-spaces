@@ -139,8 +139,12 @@ pub enum Operation {
     Confirm,
     #[serde(rename = "groups.status")]
     Status,
+    #[serde(rename = "groups.bots.prepare")]
+    BotsPrepare,
     #[serde(rename = "groups.bots.register")]
     BotsRegister,
+    #[serde(rename = "groups.bots.approve")]
+    BotsApprove,
     #[serde(rename = "groups.bots.remove")]
     BotsRemove,
     #[serde(rename = "groups.bots.list")]
@@ -166,7 +170,7 @@ pub const CAPABILITIES_V1: [&str; 5] = [
 
 /// Operations that go through the profile's own private server. A profile
 /// with only hosted Groups does not advertise them.
-pub const PRIVATE_ONLY: [&str; 12] = [
+pub const PRIVATE_ONLY: [&str; 14] = [
     "groups.invite",
     "groups.join.preview",
     "groups.join",
@@ -179,10 +183,12 @@ pub const PRIVATE_ONLY: [&str; 12] = [
     "groups.connect",
     "groups.confirm",
     "groups.status",
+    "groups.bots.prepare",
+    "groups.bots.approve",
 ];
 
 /// Every operation, advertised by a version 2 `hello`.
-pub const CAPABILITIES: [&str; 45] = [
+pub const CAPABILITIES: [&str; 47] = [
     "groups.list",
     "groups.info",
     "groups.channels.info",
@@ -212,7 +218,9 @@ pub const CAPABILITIES: [&str; 45] = [
     "groups.connect",
     "groups.confirm",
     "groups.status",
+    "groups.bots.prepare",
     "groups.bots.register",
+    "groups.bots.approve",
     "groups.bots.remove",
     "groups.bots.list",
     "groups.bots.pending",

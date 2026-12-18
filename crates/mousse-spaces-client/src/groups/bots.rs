@@ -11,8 +11,16 @@ use rusqlite::{params, OptionalExtension};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use spaces_client::ReplyStatus;
-use spaces_core::wire::Action;
+use spaces_core::{wire::Action, PublicKey};
 use zeroize::Zeroizing;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct Prepare {
+    group_id: String,
+    op_id: String,
+    name: String,
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
@@ -21,6 +29,20 @@ struct Register {
     op_id: String,
     expected_revision: String,
     name: String,
+    #[serde(default)]
+    owner_member_id: Option<String>,
+    #[serde(default)]
+    public_key: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct Approve {
+    group_id: String,
+    op_id: String,
+    expected_revision: String,
+    bot_id: String,
+    public_key: String,
 }
 
 #[derive(Deserialize)]
@@ -54,10 +76,45 @@ fn new_key() -> Result<SoftwareKey> {
     }
 }
 
-/// The local side of a committed bot command: a registration binds its bot ID
-/// to the key of its journal entry (unless that bot was since removed); a
-/// removal forgets the key for good. Also run by `groups.commands.status`, so
-/// a stop between the commit and this step is finished later.
+/// Find the local key row matching an uncompressed SEC1 public key.
+fn find_key_op(
+    db: &rusqlite::Connection,
+    scope: &str,
+    public_key: &[u8; 65],
+) -> Result<Option<(String, Option<[u8; 16]>)>> {
+    let mut query = db.prepare(
+        "SELECT op_id,secret,bot FROM bot_keys WHERE scope=? AND removed=0 AND secret IS NOT NULL",
+    )?;
+    let mut rows = query.query([scope])?;
+    while let Some(row) = rows.next()? {
+        let op: String = row.get(0)?;
+        let secret = Zeroizing::new(row.get::<_, [u8; 32]>(1)?);
+        let bot: Option<[u8; 16]> = row.get(2)?;
+        let key = SoftwareKey::from_secret_bytes(&secret).map_err(|_| STORAGE)?;
+        if key.public_key().as_bytes() == public_key.as_slice() {
+            return Ok(Some((op, bot)));
+        }
+    }
+    Ok(None)
+}
+
+fn check_private_group(profile: &Profile, group_id: &str) -> Result<()> {
+    let entry = profile
+        .groups
+        .iter()
+        .find(|g| g.handle == group_id)
+        .ok_or(crate::DENIED)?;
+    if entry.hosted.is_some() {
+        return Err(crate::Failure("unsupported"));
+    }
+    Ok(())
+}
+
+/// The local side of a committed bot command: a registration or approval binds
+/// its bot ID to the key of its journal entry (unless that bot was since
+/// removed); a removal forgets the key for good. Also run by
+/// `groups.commands.status`, so a stop between the commit and this step is
+/// finished later.
 pub(super) fn settle(
     db: &rusqlite::Connection,
     groups: &[Binding],
@@ -73,6 +130,16 @@ pub(super) fn settle(
                 "UPDATE bot_keys SET bot=? WHERE scope=? AND op_id=? AND removed=0",
                 params![bot, scope, op],
             )?;
+        }
+        Some("bots.approve") => {
+            let bot: [u8; 16] = fixed(request["botId"].as_str().ok_or(STORAGE)?)?;
+            let pub_bytes: [u8; 65] = fixed(request["publicKey"].as_str().ok_or(STORAGE)?)?;
+            if let Some((key_op, _)) = find_key_op(db, scope, &pub_bytes)? {
+                db.execute(
+                    "UPDATE bot_keys SET bot=? WHERE scope=? AND op_id=? AND removed=0 AND (bot IS NULL OR bot=?)",
+                    params![bot, scope, key_op, bot],
+                )?;
+            }
         }
         Some("bots.remove") => {
             let bot: [u8; 16] = fixed(request["botId"].as_str().ok_or(STORAGE)?)?;
@@ -135,21 +202,121 @@ fn refused(failure: &crate::Failure) -> bool {
     matches!(failure.code(), "stale_revision" | "invalid_request")
 }
 
-/// `groups.bots.register`: register a bot owned by this member. The server
-/// enables a member's own bot at once, run by this device. The key is made
-/// once per opId and kept with its journal entry, so a retry registers the
-/// same key, and a retry after the bot was removed never brings it back.
-pub(super) async fn register(profile: &mut Profile, input: &str) -> Result<Value> {
-    let req: Register = object(input)?;
+/// `groups.bots.prepare`: generate and store a fresh bot key locally under an
+/// opId, returning only its public key so a moderator can register the bot for
+/// this member. Retrying with the same opId and name returns the same public
+/// key; a changed name conflicts.
+pub(super) fn prepare(profile: &mut Profile, input: &str) -> Result<Value> {
+    let req: Prepare = object(input)?;
     if !token(&req.op_id) || !bot_name(&req.name) {
         return Err(INVALID);
     }
-    let expected = counter(&req.expected_revision)?;
-    if !profile.groups.iter().any(|g| g.handle == req.group_id) {
-        return Err(crate::DENIED);
+    check_private_group(profile, &req.group_id)?;
+    struct PreparedKey {
+        name: String,
+        secret: Option<Zeroizing<[u8; 32]>>,
+        removed: i64,
     }
-    let request = json!({"kind":"bots.register","opId":req.op_id,
-        "expectedRevision":req.expected_revision,"name":req.name});
+    let prior = profile
+        .db
+        .query_row(
+            "SELECT name,secret,removed FROM bot_keys WHERE scope=? AND op_id=?",
+            params![req.group_id, req.op_id],
+            |r| {
+                let secret: Option<[u8; 32]> = r.get(1)?;
+                Ok(PreparedKey {
+                    name: r.get(0)?,
+                    secret: secret.map(Zeroizing::new),
+                    removed: r.get(2)?,
+                })
+            },
+        )
+        .optional()?;
+    if let Some(PreparedKey {
+        name: saved_name,
+        secret,
+        removed,
+    }) = prior
+    {
+        if saved_name != req.name || removed != 0 {
+            return Err(crate::Failure("id_conflict"));
+        }
+        let secret = secret.ok_or(crate::Failure("id_conflict"))?;
+        let key = SoftwareKey::from_secret_bytes(&secret).map_err(|_| STORAGE)?;
+        return Ok(json!({
+            "groupId": req.group_id,
+            "name": req.name,
+            "publicKey": hex::encode(key.public_key().as_bytes())
+        }));
+    }
+    let command_exists: bool = profile.db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM commands WHERE scope=? AND op_id=?)",
+        params![req.group_id, req.op_id],
+        |r| r.get(0),
+    )?;
+    if command_exists {
+        return Err(crate::Failure("id_conflict"));
+    }
+    let key = new_key()?;
+    let secret = Zeroizing::new(*key.secret_bytes());
+    let inserted = profile.db.execute(
+        "INSERT INTO bot_keys(scope,op_id,name,secret)
+         SELECT ?,?,?,? WHERE (SELECT count(*) FROM bot_keys WHERE secret IS NOT NULL)<256",
+        params![req.group_id, req.op_id, req.name, secret.as_slice()],
+    )?;
+    if inserted != 1 {
+        return Err(crate::FULL);
+    }
+    Ok(json!({
+        "groupId": req.group_id,
+        "name": req.name,
+        "publicKey": hex::encode(key.public_key().as_bytes())
+    }))
+}
+
+/// `groups.bots.register`: register a bot owned by this member (omitting
+/// `ownerMemberId` and `publicKey`), or as a moderator register a bot for
+/// another member with the public key that member prepared. The server enables
+/// a member's own bot at once; another member's bot stays pending until they
+/// approve it with `groups.bots.approve`.
+pub(super) async fn register(profile: &mut Profile, input: &str) -> Result<Value> {
+    let req: Register = object(input)?;
+    if !token(&req.op_id)
+        || !bot_name(&req.name)
+        || req.owner_member_id.is_some() != req.public_key.is_some()
+    {
+        return Err(INVALID);
+    }
+    let expected = counter(&req.expected_revision)?;
+    if req.owner_member_id.is_some() {
+        check_private_group(profile, &req.group_id)?;
+    }
+    let external = match (&req.owner_member_id, &req.public_key) {
+        (Some(owner_hex), Some(pub_hex)) => {
+            let owner: [u8; 16] = fixed(owner_hex)?;
+            let pub_bytes: [u8; 65] = fixed(pub_hex)?;
+            let key = PublicKey::from_sec1(&pub_bytes).map_err(|_| INVALID)?;
+            Some((owner, key, owner_hex.as_str(), pub_hex.as_str()))
+        }
+        (None, None) => None,
+        _ => return Err(INVALID),
+    };
+    let request = match external {
+        Some((_, _, owner_hex, pub_hex)) => json!({
+            "kind": "bots.register",
+            "opId": req.op_id,
+            "expectedRevision": req.expected_revision,
+            "name": req.name,
+            "ownerMemberId": owner_hex,
+            "publicKey": pub_hex
+        }),
+        None => json!({
+            "kind": "bots.register",
+            "opId": req.op_id,
+            "expectedRevision": req.expected_revision,
+            "name": req.name
+        }),
+    };
     let text = request.to_string();
     let journaled: bool = profile.db.query_row(
         "SELECT EXISTS(SELECT 1 FROM commands WHERE scope=? AND op_id=?)",
@@ -169,6 +336,43 @@ pub(super) async fn register(profile: &mut Profile, input: &str) -> Result<Value
             None,
         )
         .await?
+    } else if let Some((owner, key, _, _)) = external {
+        let me = {
+            let mut client = connect(&profile.endpoint, &profile.groups, &req.group_id).await?;
+            client.group_directory().await?.my_member_id
+        };
+        if owner == me {
+            return Err(INVALID);
+        }
+        let action = Action::RegisterBot {
+            name: req.name.clone(),
+            key,
+            owner,
+        };
+        let sent = commands::execute_with(
+            &mut profile.db,
+            &profile.endpoint,
+            &profile.groups,
+            &req.group_id,
+            &req.op_id,
+            &text,
+            Some(expected),
+            Some(action),
+            None,
+        )
+        .await;
+        match sent {
+            Ok(receipt) => receipt,
+            Err(failure) => {
+                if refused(&failure) {
+                    profile.db.execute(
+                        "DELETE FROM commands WHERE scope=? AND op_id=?",
+                        params![req.group_id, req.op_id],
+                    )?;
+                }
+                return Err(failure);
+            }
+        }
     } else {
         let owner = {
             let mut client = connect(&profile.endpoint, &profile.groups, &req.group_id).await?;
@@ -212,6 +416,74 @@ pub(super) async fn register(profile: &mut Profile, input: &str) -> Result<Value
                 }
                 return Err(failure);
             }
+        }
+    };
+    settle(
+        &profile.db,
+        &profile.groups,
+        &req.group_id,
+        &request,
+        &receipt,
+    )?;
+    commands::output(profile, &req.group_id, &request, &receipt)
+}
+
+/// `groups.bots.approve`: approve a pending bot registered for this member by a
+/// moderator. Requires that this device holds the private key matching
+/// `publicKey` (prepared with `groups.bots.prepare`), so approval binds this
+/// device as the runner on the server and binds `botId` to the local key.
+pub(super) async fn approve(profile: &mut Profile, input: &str) -> Result<Value> {
+    let req: Approve = object(input)?;
+    if !token(&req.op_id) {
+        return Err(INVALID);
+    }
+    let bot: [u8; 16] = fixed(&req.bot_id)?;
+    let expected = counter(&req.expected_revision)?;
+    let pub_bytes: [u8; 65] = fixed(&req.public_key)?;
+    let _ = PublicKey::from_sec1(&pub_bytes).map_err(|_| INVALID)?;
+    check_private_group(profile, &req.group_id)?;
+    let request = json!({
+        "kind": "bots.approve",
+        "expectedRevision": req.expected_revision,
+        "botId": req.bot_id,
+        "publicKey": req.public_key
+    });
+    let text = request.to_string();
+    let journaled: bool = profile.db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM commands WHERE scope=? AND op_id=?)",
+        params![req.group_id, req.op_id],
+        |r| r.get(0),
+    )?;
+    if !journaled {
+        match find_key_op(&profile.db, &req.group_id, &pub_bytes)? {
+            None => return Err(crate::Failure("not_found")),
+            Some((_, Some(existing))) if existing != bot => {
+                return Err(crate::Failure("id_conflict"))
+            }
+            Some(_) => {}
+        }
+    }
+    let sent = commands::execute(
+        &mut profile.db,
+        &profile.endpoint,
+        &profile.groups,
+        &req.group_id,
+        &req.op_id,
+        &text,
+        expected,
+        (!journaled).then_some(Action::ApproveBot(bot)),
+    )
+    .await;
+    let receipt = match sent {
+        Ok(receipt) => receipt,
+        Err(failure) => {
+            if !journaled && refused(&failure) {
+                profile.db.execute(
+                    "DELETE FROM commands WHERE scope=? AND op_id=?",
+                    params![req.group_id, req.op_id],
+                )?;
+            }
+            return Err(failure);
         }
     };
     settle(
