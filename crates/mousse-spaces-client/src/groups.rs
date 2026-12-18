@@ -458,7 +458,11 @@ impl Watch {
     pub async fn next(&mut self) -> Result<Value> {
         Ok(match self.subscription.next().await? {
             spaces_client::Event::Message {
-                channel, seq, meta, ..
+                channel,
+                seq,
+                message,
+                meta,
+                ..
             } => {
                 let mut event = json!({
                     "ev":"groups.changed","groupId":self.handle,"channelId":hex::encode(channel),
@@ -468,6 +472,9 @@ impl Watch {
                     if let Some(meta) = meta.filter(|m| !m.mentions.is_empty()) {
                         event["mentions"] =
                             json!(meta.mentions.iter().map(hex::encode).collect::<Vec<_>>());
+                        // The annotation was verified against this message; the parent
+                        // matches highlights by ID, not by sequence alone.
+                        event["messageId"] = json!(hex::encode(message.id));
                     }
                 }
                 event

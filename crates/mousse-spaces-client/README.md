@@ -199,7 +199,8 @@ said hello version 2:
 - `{groupId, channelId, reason: "message", head}` (plus optional `mentions`,
   an array of mentioned 32-hex bot IDs when the watch opted in with
   `mentions: true`, advertised as `groups.watch.mentions`, and the message
-  carries verified mentions) for each new message; call `groups.open` with
+  carries verified mentions, together with `messageId`, the ID of the
+  message those mentions were verified against) for each new message; call `groups.open` with
   `after` to read it.
 - `{groupId, reason: "revision", revision}` when the roster, channels,
   permissions or settings change; re-read `groups.info`.
