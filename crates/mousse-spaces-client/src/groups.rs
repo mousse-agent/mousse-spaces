@@ -442,12 +442,15 @@ pub(crate) async fn dispatch(profile: &mut Profile, op: Operation, input: &str) 
 struct WatchRequest {
     group_id: String,
     channel_ids: Vec<String>,
+    #[serde(default)]
+    mentions: bool,
 }
 
 /// Live change notices for one Group, from each channel's current head.
 pub struct Watch {
     handle: String,
     subscription: spaces_client::Subscription,
+    mentions: bool,
 }
 
 impl Watch {
@@ -461,9 +464,11 @@ impl Watch {
                     "ev":"groups.changed","groupId":self.handle,"channelId":hex::encode(channel),
                     "reason":"message","head":seq.to_string()
                 });
-                if let Some(meta) = meta.filter(|m| !m.mentions.is_empty()) {
-                    event["mentions"] =
-                        json!(meta.mentions.iter().map(hex::encode).collect::<Vec<_>>());
+                if self.mentions {
+                    if let Some(meta) = meta.filter(|m| !m.mentions.is_empty()) {
+                        event["mentions"] =
+                            json!(meta.mentions.iter().map(hex::encode).collect::<Vec<_>>());
+                    }
                 }
                 event
             }
@@ -508,6 +513,7 @@ pub(crate) async fn watch(profile: &mut Profile, input: &str) -> Result<(Value, 
         Watch {
             handle: req.group_id,
             subscription,
+            mentions: req.mentions,
         },
     ))
 }

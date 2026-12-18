@@ -2987,7 +2987,30 @@ async fn watch_passes_live_mentions_only_when_present() {
     let mut p = Pipe::start(dir);
     p.hello();
     let handle = p.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
-    let watch = json!({"groupId":handle,"channelIds":[general]});
+    // Without `mentions: true`, existing v2 parents keep receiving the unchanged frame.
+    let plain_watch = json!({"groupId":handle,"channelIds":[general]});
+    assert!(p.call("groups.watch", &plain_watch)["result"].is_object());
+    let early = writer
+        .prepare_mentioning(g.general, "Build early", vec![bot])
+        .unwrap();
+    writer
+        .transmit(&early)
+        .await
+        .unwrap()
+        .acknowledge()
+        .await
+        .unwrap();
+    let ev0 = tokio::task::block_in_place(|| p.next_frame());
+    assert_eq!(
+        ev0,
+        json!({"ev":"groups.changed","groupId":handle,"channelId":general,
+            "reason":"message","head":"1","watchId":"1"})
+    );
+    assert!(p.call("groups.unwatch", &json!({"groupId":handle}))["result"]["unwatched"] == true);
+    let _ended = tokio::task::block_in_place(|| p.next_frame());
+
+    // Opting in with `mentions: true` passes verified mentions through.
+    let watch = json!({"groupId":handle,"channelIds":[general],"mentions":true});
     assert!(p.call("groups.watch", &watch)["result"].is_object());
 
     // 1. Plain message: no mentions field on groups.changed.
@@ -3003,7 +3026,7 @@ async fn watch_passes_live_mentions_only_when_present() {
     assert_eq!(
         ev1,
         json!({"ev":"groups.changed","groupId":handle,"channelId":general,
-            "reason":"message","head":"1","watchId":"1"})
+            "reason":"message","head":"2","watchId":"2"})
     );
 
     // 2. Message mentioning a bot: mentions array is passed through on groups.changed.
@@ -3021,7 +3044,7 @@ async fn watch_passes_live_mentions_only_when_present() {
     assert_eq!(
         ev2,
         json!({"ev":"groups.changed","groupId":handle,"channelId":general,
-            "reason":"message","head":"2","mentions":[bot_hex],"watchId":"1"})
+            "reason":"message","head":"3","mentions":[bot_hex],"watchId":"2"})
     );
 
     // 3. Bot reply with no mentions: mentions field is omitted.
@@ -3038,7 +3061,7 @@ async fn watch_passes_live_mentions_only_when_present() {
     assert_eq!(
         ev3,
         json!({"ev":"groups.changed","groupId":handle,"channelId":general,
-            "reason":"message","head":"3","watchId":"1"})
+            "reason":"message","head":"4","watchId":"2"})
     );
 
     drop(runner);
