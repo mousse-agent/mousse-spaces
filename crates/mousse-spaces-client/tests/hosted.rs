@@ -838,6 +838,16 @@ async fn hosted_bot_lifecycle_and_reauth() {
             .1["result"],
         json!({})
     );
+    // R3: a delayed pass with an earlier expiry must not overwrite the newer one.
+    let delayed_bot = pass(&issuer, &bot_pub, "bot", 80_000);
+    assert_eq!(
+        p.call(
+            "groups.pass.supply",
+            &supply_bot(&delayed_bot, &bot_hash_hex)
+        )
+        .1["result"],
+        json!({})
+    );
 
     // Read mentions again (triggers reauth on the live session, no renewal event needed).
     let (events, reply) = p.call(
@@ -871,6 +881,48 @@ async fn hosted_bot_lifecycle_and_reauth() {
     assert_eq!(
         opened["result"]["messages"][0]["text"],
         "hi from hosted bot"
+    );
+
+    // R2: posting in an admins-only channel returns access_denied (not pass_required),
+    // leaves the valid bot pass intact, and cleans up the refused draft.
+    let (_, ch_info) = p.call(
+        "groups.channels.info",
+        &json!({"groupId": group, "channelId": channel}),
+    );
+    let ch_rev = ch_info["result"]["revision"].as_str().unwrap().to_owned();
+    let (_, set_posting) = p.call(
+        "groups.channels.posting",
+        &json!({
+            "groupId": group,
+            "channelId": channel,
+            "opId": "post-admins-only",
+            "expectedRevision": ch_rev,
+            "adminsOnly": true
+        }),
+    );
+    assert!(set_posting["result"].is_object(), "{set_posting}");
+    let (events, denied_reply) = p.call(
+        "groups.bots.reply",
+        &json!({
+            "groupId": group,
+            "botId": bot_id,
+            "opId": "rep-denied",
+            "channelId": channel,
+            "text": "should be denied"
+        }),
+    );
+    assert_eq!(denied_reply["error"], "access_denied", "{denied_reply}");
+    assert!(
+        events.is_empty(),
+        "valid pass must not be dropped: {events:?}"
+    );
+    assert_eq!(
+        p.call(
+            "groups.bots.reply.status",
+            &json!({"groupId": group, "botId": bot_id, "opId": "rep-denied"})
+        )
+        .1["error"],
+        "unknown_operation"
     );
 
     // Rotating away from the issuer drops the cached bot pass and session.

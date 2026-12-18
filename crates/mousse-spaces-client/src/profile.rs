@@ -56,12 +56,18 @@ const MARGIN_MS: u64 = 5_000;
 const RENEW_MS: u64 = 60_000;
 pub(crate) const PASS_REQUIRED: crate::Failure = crate::Failure("pass_required");
 
+/// Maximum cached live bot sessions per hosted Group (well below the server's
+/// 16-connection limit so member logins and admin commands are never starved).
+pub(crate) const MAX_BOT_SESSIONS: usize = 4;
+
 /// One live hosted bot session, kept across requests so it can `reauth` in place.
 pub(crate) struct BotSession {
     pub client: spaces_client::BotClient<'static>,
     pub address: Address,
     pub server: PublicKey,
     pub pass: Vec<u8>,
+    pub expires: u64,
+    pub used: u64,
 }
 
 pub(crate) struct Hosted {
@@ -195,10 +201,17 @@ impl Hosted {
         Ok(())
     }
     pub fn bot_supply(&self, hash: [u8; 32], s: Supplied) -> Result<()> {
-        self.bot_supplied
-            .lock()
-            .map_err(|_| STORAGE)?
-            .insert(hash, s);
+        let mut bots = self.bot_supplied.lock().map_err(|_| STORAGE)?;
+        let keep_existing = bots.get(&hash).is_some_and(|existing| {
+            pinned(&self.pins, &existing.issuer)
+                && existing.endpoint.address == s.endpoint.address
+                && existing.endpoint.server == s.endpoint.server
+                && existing.expires >= s.expires
+        });
+        if !keep_existing {
+            bots.insert(hash, s);
+        }
+        drop(bots);
         if let Ok(mut needs) = self.bot_needs.lock() {
             needs.retain(|(h, _)| *h != hash);
         }

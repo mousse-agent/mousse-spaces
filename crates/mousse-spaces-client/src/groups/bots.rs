@@ -3,8 +3,8 @@
 //! the same opId journal as the other Group edits.
 use super::{commands, commands::token, connect, counter, object, Profile};
 use crate::{
-    profile::{fixed, Binding, BotSession, Hosted, PASS_REQUIRED},
-    PublicKey, Result, INVALID, STORAGE,
+    profile::{fixed, Binding, BotSession, Hosted, MAX_BOT_SESSIONS, PASS_REQUIRED},
+    Result, INVALID, STORAGE,
 };
 use mousse_net_core::identity::SoftwareKey;
 use rusqlite::{params, OptionalExtension};
@@ -338,7 +338,6 @@ enum BotConn<'a> {
     Hosted {
         hosted: &'a Hosted,
         hash: [u8; 32],
-        public: PublicKey,
         session: Option<Box<BotSession>>,
         reused: bool,
     },
@@ -370,14 +369,14 @@ impl<'a> BotConn<'a> {
             if session.address == supplied.endpoint.address
                 && session.server == supplied.endpoint.server
             {
-                if session.pass != supplied.pass {
+                if supplied.expires > session.expires {
                     match session.client.reauth(supplied.pass.clone()).await {
                         Ok(_) => {
                             session.pass = supplied.pass;
+                            session.expires = supplied.expires;
                             return Ok(Self::Hosted {
                                 hosted,
                                 hash,
-                                public,
                                 session: Some(Box::new(session)),
                                 reused: true,
                             });
@@ -394,7 +393,6 @@ impl<'a> BotConn<'a> {
                     return Ok(Self::Hosted {
                         hosted,
                         hash,
-                        public,
                         session: Some(Box::new(session)),
                         reused: true,
                     });
@@ -418,12 +416,13 @@ impl<'a> BotConn<'a> {
         Ok(Self::Hosted {
             hosted,
             hash,
-            public,
             session: Some(Box::new(BotSession {
                 client,
                 address: supplied.endpoint.address,
                 server: supplied.endpoint.server,
                 pass: supplied.pass,
+                expires: supplied.expires,
+                used: 0,
             })),
             reused: false,
         })
@@ -440,19 +439,9 @@ impl<'a> BotConn<'a> {
         matches!(self, Self::Hosted { reused: true, .. })
     }
 
+    /// Errors after authentication (for example posting in an admins-only
+    /// channel) are returned as-is without dropping a valid pass.
     fn fail(self, error: spaces_client::Error) -> crate::Failure {
-        if let Self::Hosted {
-            hosted,
-            hash,
-            public,
-            ..
-        } = self
-        {
-            if matches!(error, spaces_client::Error::Denied) {
-                hosted.bot_reject(hash, public);
-                return PASS_REQUIRED;
-            }
-        }
         error.into()
     }
 
@@ -460,11 +449,26 @@ impl<'a> BotConn<'a> {
         if let Self::Hosted {
             hosted,
             hash,
-            session: Some(session),
+            session: Some(mut session),
             ..
         } = self
         {
-            hosted.bot_sessions().lock().await.insert(hash, *session);
+            let mut sessions = hosted.bot_sessions().lock().await;
+            let next_used = sessions
+                .values()
+                .map(|s| s.used)
+                .max()
+                .unwrap_or(0)
+                .saturating_add(1);
+            session.used = next_used;
+            while sessions.len() >= MAX_BOT_SESSIONS {
+                if let Some((&oldest, _)) = sessions.iter().min_by_key(|(_, s)| s.used) {
+                    sessions.remove(&oldest);
+                } else {
+                    break;
+                }
+            }
+            sessions.insert(hash, *session);
         }
     }
 }
