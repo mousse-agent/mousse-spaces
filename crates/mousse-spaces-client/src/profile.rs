@@ -457,6 +457,30 @@ impl Profile {
                 state TEXT NOT NULL,
                 destination TEXT NOT NULL
             ) STRICT;
+            CREATE TABLE IF NOT EXISTS transfers (
+                scope TEXT NOT NULL, op_id TEXT NOT NULL, request TEXT NOT NULL,
+                transfer_op BLOB NOT NULL CHECK(length(transfer_op)=16),
+                successor BLOB NOT NULL CHECK(length(successor)=16),
+                expected INTEGER NOT NULL CHECK(expected>=0),
+                expires INTEGER NOT NULL,
+                channel BLOB NOT NULL CHECK(length(channel)=16),
+                offer_text TEXT NOT NULL,
+                offer_draft BLOB NOT NULL CHECK(length(offer_draft)<18000),
+                offer_seq INTEGER CHECK(offer_seq>0),
+                submit_record BLOB CHECK(length(submit_record)<18000),
+                PRIMARY KEY(scope,op_id)
+            ) STRICT;
+            CREATE TABLE IF NOT EXISTS transfer_accepts (
+                scope TEXT NOT NULL, op_id TEXT NOT NULL, request TEXT NOT NULL,
+                transfer_op BLOB NOT NULL CHECK(length(transfer_op)=16),
+                expected INTEGER NOT NULL CHECK(expected>=0),
+                expires INTEGER NOT NULL,
+                channel BLOB NOT NULL CHECK(length(channel)=16),
+                reply_text TEXT NOT NULL,
+                reply_draft BLOB NOT NULL CHECK(length(reply_draft)<18000),
+                reply_seq INTEGER CHECK(reply_seq>0),
+                PRIMARY KEY(scope,op_id)
+            ) STRICT;
             COMMIT;",
         )?;
         // Profiles created before `started` existed gain it here. Their rows

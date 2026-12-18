@@ -280,6 +280,8 @@ pub(super) fn output(
         // A mute is personal: it changes no revision and answers with the new state.
         Some("channels.mute") => json!({"groupId":scope,"channelId":request["channelId"],
             "muted":request["muted"].as_bool().ok_or(STORAGE)?}),
+        Some("transfer.offer") => json!({"revision":revision,
+            "successorMemberId":request["successorMemberId"]}),
         Some(_) => json!({ "revision": revision }),
         None => return Err(STORAGE),
     })
@@ -562,7 +564,13 @@ fn retire(
         "INSERT OR REPLACE INTO departures(scope,op_id,request,result) VALUES(?,?,?,?)",
         params![scope, op, request.to_string(), result.to_string()],
     )?;
-    for table in ["bot_keys", "bot_starts", "bot_replies"] {
+    for table in [
+        "bot_keys",
+        "bot_starts",
+        "bot_replies",
+        "transfers",
+        "transfer_accepts",
+    ] {
         tx.execute(&format!("DELETE FROM {table} WHERE scope=?"), [scope])?;
     }
     tx.commit()?;

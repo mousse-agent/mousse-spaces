@@ -105,6 +105,14 @@ pub enum Operation {
     Leave,
     #[serde(rename = "groups.delete")]
     Delete,
+    #[serde(rename = "groups.transfer.offer")]
+    TransferOffer,
+    #[serde(rename = "groups.transfer.pending")]
+    TransferPending,
+    #[serde(rename = "groups.transfer.accept")]
+    TransferAccept,
+    #[serde(rename = "groups.transfer.status")]
+    TransferStatus,
     #[serde(rename = "groups.join.preview")]
     JoinPreview,
     #[serde(rename = "groups.join")]
@@ -181,7 +189,7 @@ pub const PRIVATE_ONLY: [&str; 19] = [
 ];
 
 /// Every operation, advertised by a version 2 `hello`.
-pub const CAPABILITIES: [&str; 40] = [
+pub const CAPABILITIES: [&str; 44] = [
     "groups.list",
     "groups.info",
     "groups.channels.info",
@@ -222,6 +230,10 @@ pub const CAPABILITIES: [&str; 40] = [
     "groups.channels.mute",
     "groups.leave",
     "groups.delete",
+    "groups.transfer.offer",
+    "groups.transfer.pending",
+    "groups.transfer.accept",
+    "groups.transfer.status",
 ];
 
 impl Profile {
