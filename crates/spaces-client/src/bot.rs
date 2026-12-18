@@ -14,9 +14,23 @@ use spaces_core::{
     Id, PublicKey,
 };
 
+enum BotKey<'a> {
+    Borrowed(&'a SoftwareKey),
+    Owned(SoftwareKey),
+}
+
+impl BotKey<'_> {
+    fn as_ref(&self) -> &SoftwareKey {
+        match self {
+            BotKey::Borrowed(key) => key,
+            BotKey::Owned(key) => key,
+        }
+    }
+}
+
 pub struct BotClient<'a> {
     transport: Transport,
-    key: &'a SoftwareKey,
+    key: BotKey<'a>,
     group: Id,
     bot: Id,
     owner: Id,
@@ -48,7 +62,13 @@ pub enum ReplyStatus {
 impl Endpoint {
     /// Open a bot session with the bot's own registered key.
     pub async fn open_bot<'a>(&self, key: &'a SoftwareKey, group: Id) -> Result<BotClient<'a>> {
-        self.bot_login(key, group, Login::Bot).await
+        self.bot_login(BotKey::Borrowed(key), group, Login::Bot)
+            .await
+    }
+
+    /// Open a bot session owning the bot's key.
+    pub async fn open_bot_owned(&self, key: SoftwareKey, group: Id) -> Result<BotClient<'static>> {
+        self.bot_login(BotKey::Owned(key), group, Login::Bot).await
     }
 
     /// Open a hosted bot session with a Plus `bot` pass naming this key.
@@ -59,16 +79,30 @@ impl Endpoint {
         group: Id,
         pass: Vec<u8>,
     ) -> Result<BotClient<'a>> {
-        self.bot_login(key, group, Login::ManagedBot { pass }).await
+        self.bot_login(BotKey::Borrowed(key), group, Login::ManagedBot { pass })
+            .await
+    }
+
+    /// Open a hosted bot session owning the bot's key, so the session can be
+    /// kept across requests and renewed in place with [`BotClient::reauth`].
+    pub async fn open_managed_bot_owned(
+        &self,
+        key: SoftwareKey,
+        group: Id,
+        pass: Vec<u8>,
+    ) -> Result<BotClient<'static>> {
+        self.bot_login(BotKey::Owned(key), group, Login::ManagedBot { pass })
+            .await
     }
 
     async fn bot_login<'a>(
         &self,
-        key: &'a SoftwareKey,
+        key: BotKey<'a>,
         group: Id,
         login: Login,
     ) -> Result<BotClient<'a>> {
-        let (transport, mut f) = Transport::authenticate(self, key, Some(group), login).await?;
+        let (transport, mut f) =
+            Transport::authenticate(self, key.as_ref(), Some(group), login).await?;
         if f.text(7)? != "bot" {
             return Err(Error::Invalid);
         }
@@ -204,18 +238,19 @@ impl BotClient<'_> {
     pub fn prepare_reply(&self, channel: Id, text: &str, mut mentions: Vec<Id>) -> Result<Draft> {
         mentions.sort_unstable();
         mentions.dedup();
+        let key = self.key.as_ref();
         let message = Message {
             group: self.group,
             channel,
             id: random()?,
             member: self.owner,
-            author: self.key.public_key(),
+            author: key.public_key(),
             created: crate::now()?,
             text: text.into(),
         };
-        let signed = message.signed(self.key)?;
+        let signed = message.signed(key)?;
         let meta = Meta::for_message(&signed, mentions, Some(self.bot))?;
-        let raw = meta.signed_with(self.key)?;
+        let raw = meta.signed_with(key)?;
         Ok(Draft {
             server: self.server,
             message,
@@ -228,7 +263,7 @@ impl BotClient<'_> {
         let m = &draft.message;
         if draft.server != self.server
             || m.group != self.group
-            || m.author != self.key.public_key()
+            || m.author != self.key.as_ref().public_key()
             || draft.meta.as_ref().map(|(meta, _)| meta.bot) != Some(Some(self.bot))
         {
             return Err(Error::Denied);
