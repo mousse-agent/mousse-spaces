@@ -441,7 +441,7 @@ async fn hosted_group_create_open_send_and_renew() {
     {
         let db = rusqlite::Connection::open(dir.join("client.sqlite")).unwrap();
         db.execute(
-            "UPDATE hosted SET grp=NULL,owner=NULL,general=NULL,state='reserving'",
+            "UPDATE hosted SET owner=NULL,general=NULL,state='initializing'",
             [],
         )
         .unwrap();

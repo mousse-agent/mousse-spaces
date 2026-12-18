@@ -60,7 +60,7 @@ fn recovering(profile: &Profile, space: Id) -> Result<(Id, PublicKey)> {
     let found: Option<(Id, Zeroizing<[u8; 32]>)> = profile
         .db
         .query_row(
-            "SELECT op_id,secret FROM hosted WHERE space=? AND attempted=1 AND state='reserving'",
+            "SELECT op_id,secret FROM hosted WHERE space=? AND state='initializing'",
             [space],
             |r| Ok((r.get(0)?, Zeroizing::new(r.get(1)?))),
         )
@@ -70,30 +70,38 @@ fn recovering(profile: &Profile, space: Id) -> Result<(Id, PublicKey)> {
     Ok((op, key.public_key()))
 }
 
+#[derive(Clone, Copy)]
+enum Phase {
+    Reserving,
+    Initializing(Id),
+    Created { group: Id, owner: Id, general: Id },
+}
 struct Row {
-    attempted: Option<Id>,
     request: String,
     secret: Zeroizing<[u8; 32]>,
-    group: Option<Id>,
-    owner: Option<Id>,
-    general: Option<Id>,
+    phase: Phase,
 }
-
 fn row(profile: &Profile, op: Id) -> Result<Option<Row>> {
     Ok(profile
         .db
         .query_row(
-            "SELECT request,secret,grp,owner,general,
-                CASE WHEN attempted=1 THEN space END FROM hosted WHERE op_id=?",
+            "SELECT request,secret,state,space,owner,general FROM hosted WHERE op_id=?",
             [op],
             |r| {
+                let phase = match r.get::<_, String>(2)?.as_str() {
+                    "reserving" => Phase::Reserving,
+                    "initializing" => Phase::Initializing(r.get(3)?),
+                    "created" => Phase::Created {
+                        group: r.get(3)?,
+                        owner: r.get(4)?,
+                        general: r.get(5)?,
+                    },
+                    _ => return Err(rusqlite::Error::InvalidQuery),
+                };
                 Ok(Row {
                     request: r.get(0)?,
                     secret: Zeroizing::new(r.get(1)?),
-                    group: r.get(2)?,
-                    owner: r.get(3)?,
-                    general: r.get(4)?,
-                    attempted: r.get(5)?,
+                    phase,
                 })
             },
         )
@@ -106,8 +114,12 @@ fn public_hex(secret: &[u8; 32]) -> Result<String> {
 }
 
 fn result(profile: &Profile, op: &str, row: &Row) -> Result<Value> {
-    match (row.group, row.owner, row.general) {
-        (Some(group), Some(owner), Some(general)) => {
+    match row.phase {
+        Phase::Created {
+            group,
+            owner,
+            general,
+        } => {
             let handle = profile
                 .groups
                 .iter()
@@ -162,7 +174,7 @@ pub(super) async fn create(profile: &mut Profile, input: &str) -> Result<Value> 
     if saved.request != request {
         return Err(Failure("id_conflict"));
     }
-    if saved.group.is_some() {
+    if matches!(saved.phase, Phase::Created { .. }) {
         return result(profile, &req.op_id, &saved);
     }
     if profile.pins().is_empty() {
@@ -178,7 +190,7 @@ pub(super) async fn create(profile: &mut Profile, input: &str) -> Result<Value> 
         .cloned()
     else {
         profile.initializing.remove(&op);
-        want(profile, op, saved.attempted)?;
+        want(profile, op, saved.phase);
         return result(profile, &req.op_id, &saved);
     };
     let key = SoftwareKey::from_secret_bytes(&saved.secret).map_err(|_| STORAGE)?;
@@ -189,7 +201,7 @@ pub(super) async fn create(profile: &mut Profile, input: &str) -> Result<Value> 
     } else {
         // Record the attempt first: once sent, it may commit without a reply.
         profile.db.execute(
-            "UPDATE hosted SET space=?,attempted=1 WHERE op_id=?",
+            "UPDATE hosted SET space=?,state='initializing' WHERE op_id=?",
             params![space, op],
         )?;
         supplied
@@ -210,22 +222,22 @@ pub(super) async fn create(profile: &mut Profile, input: &str) -> Result<Value> 
     // so the attempt stays recorded and recovery goes through an `open` pass
     // and the owner check.
     if !recover && matches!(outcome, Err(spaces_client::Error::Trust)) {
-        profile
-            .db
-            .execute("UPDATE hosted SET attempted=0 WHERE op_id=?", [op])?;
+        profile.db.execute(
+            "UPDATE hosted SET space=NULL,state='reserving' WHERE op_id=?",
+            [op],
+        )?;
     }
     let created = match outcome {
         Ok(created) => created,
         Err(spaces_client::Error::Denied) => {
             profile.initializing.remove(&op);
-            let attempted = row(profile, op)?.ok_or(STORAGE)?.attempted;
-            want(profile, op, attempted)?;
+            want(profile, op, Phase::Initializing(space));
             return Err(PASS_REQUIRED);
         }
         Err(other) => return Err(other.into()),
     };
     profile.db.execute(
-        "UPDATE hosted SET grp=?,owner=?,general=?,state='created' WHERE op_id=?",
+        "UPDATE hosted SET space=?,owner=?,general=?,state='created' WHERE op_id=?",
         params![created.group, created.owner, created.general, op],
     )?;
     profile.initializing.remove(&op);
@@ -243,11 +255,15 @@ pub(super) async fn create(profile: &mut Profile, input: &str) -> Result<Value> 
 
 /// Ask for an `initialize` pass, or, once an initialize was sent, for an
 /// `open` pass on its Space so recovery can confirm ownership.
-fn want(profile: &mut Profile, op: Id, attempted: Option<Id>) -> Result<()> {
+fn want(profile: &mut Profile, op: Id, phase: Phase) {
+    let attempted = match phase {
+        Phase::Initializing(space) => Some(space),
+        Phase::Reserving => None,
+        Phase::Created { .. } => return,
+    };
     if !profile.wanted.iter().any(|(w, _)| *w == op) {
         profile.wanted.push((op, attempted));
     }
-    Ok(())
 }
 
 /// Open the Space with an `open` pass and confirm this device is its owner,
@@ -412,7 +428,7 @@ pub(super) fn supply(profile: &mut Profile, input: &str) -> Result<Value> {
         ("initialize", Some(op)) => {
             let op: Id = fixed(op)?;
             let saved = row(profile, op)?.ok_or(UNKNOWN)?;
-            if saved.group.is_none() {
+            if !matches!(saved.phase, Phase::Created { .. }) {
                 profile.wanted.retain(|(w, _)| *w != op);
                 profile.initializing.insert(op, (space, supplied, false));
             }

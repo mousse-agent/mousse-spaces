@@ -95,6 +95,13 @@ where
         if !p.has_plus_issuers() {
             self.pins(p).await?;
         }
+        if let Some(pending) = p.pending_hosted()? {
+            if pending["opId"] != req.op_id {
+                return Err(Failure("busy"));
+            }
+        } else if cancel && row(p, op)?.is_none() {
+            return Ok(json!({"state":"failed","errorCode":"cancelled"}));
+        }
         let local = if cancel {
             status(p, &json!({"opId":req.op_id}).to_string())?
         } else {
@@ -134,7 +141,7 @@ where
             Err(e) => return Err(e),
         };
         p.db.execute(
-            "DELETE FROM hosted WHERE op_id=? AND state='reserving'",
+            "DELETE FROM hosted WHERE op_id=? AND state!='created'",
             [op],
         )?;
         p.initializing.remove(&op);
@@ -147,7 +154,7 @@ impl Profile {
         let row: Option<(Id, String)> = self
             .db
             .query_row(
-                "SELECT op_id,request FROM hosted WHERE state='reserving' ORDER BY rowid LIMIT 1",
+                "SELECT op_id,request FROM hosted WHERE state!='created' ORDER BY rowid LIMIT 1",
                 [],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )

@@ -511,12 +511,13 @@ impl Profile {
                 op_id BLOB PRIMARY KEY CHECK(length(op_id)=16),
                 request TEXT NOT NULL,
                 secret BLOB NOT NULL CHECK(length(secret)=32),
-                grp BLOB CHECK(length(grp)=16),
+                space BLOB UNIQUE CHECK(length(space)=16),
                 owner BLOB CHECK(length(owner)=16),
                 general BLOB CHECK(length(general)=16),
-                space BLOB CHECK(length(space)=16),
-                attempted INTEGER NOT NULL DEFAULT 0,
-                state TEXT NOT NULL CHECK(state IN ('reserving','created'))
+                state TEXT NOT NULL,
+                CHECK((state='reserving' AND space IS NULL AND owner IS NULL AND general IS NULL)
+                   OR (state='initializing' AND space IS NOT NULL AND owner IS NULL AND general IS NULL)
+                   OR (state='created' AND space IS NOT NULL AND owner IS NOT NULL AND general IS NOT NULL))
             ) STRICT;
             CREATE TABLE IF NOT EXISTS issuers (
                 id INTEGER PRIMARY KEY CHECK(id=1),
@@ -635,7 +636,7 @@ impl Profile {
         }
         // Groups created on Mousse Plus by this profile, keyed here.
         let hosted: Vec<(Id, [u8; 32])> = db
-            .prepare("SELECT grp,secret FROM hosted WHERE state='created' ORDER BY op_id")?
+            .prepare("SELECT space,secret FROM hosted WHERE state='created' ORDER BY op_id")?
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<rusqlite::Result<_>>()?;
         for (group, secret) in hosted {
