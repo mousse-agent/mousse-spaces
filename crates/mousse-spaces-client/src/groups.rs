@@ -454,10 +454,19 @@ impl Watch {
     /// The next `groups.changed` event. An error ends the watch.
     pub async fn next(&mut self) -> Result<Value> {
         Ok(match self.subscription.next().await? {
-            spaces_client::Event::Message { channel, seq, .. } => json!({
-                "ev":"groups.changed","groupId":self.handle,"channelId":hex::encode(channel),
-                "reason":"message","head":seq.to_string()
-            }),
+            spaces_client::Event::Message {
+                channel, seq, meta, ..
+            } => {
+                let mut event = json!({
+                    "ev":"groups.changed","groupId":self.handle,"channelId":hex::encode(channel),
+                    "reason":"message","head":seq.to_string()
+                });
+                if let Some(meta) = meta.filter(|m| !m.mentions.is_empty()) {
+                    event["mentions"] =
+                        json!(meta.mentions.iter().map(hex::encode).collect::<Vec<_>>());
+                }
+                event
+            }
             spaces_client::Event::Changed { revision } => json!({
                 "ev":"groups.changed","groupId":self.handle,
                 "reason":"revision","revision":revision.to_string()
