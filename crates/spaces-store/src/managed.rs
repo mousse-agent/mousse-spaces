@@ -58,6 +58,13 @@ impl ManagedStore {
         if !files::check(&self.spaces, true)? {
             return Err(Error::Invalid);
         }
+        if self.catalog.query_row(
+            "SELECT EXISTS(SELECT 1 FROM retired WHERE space_id=?)",
+            [request.space_id],
+            |r| r.get::<_, bool>(0),
+        )? {
+            return Err(spaces_core::Error::Stale.into());
+        }
         let (receipt, complete) = self.reserve(request)?;
         if !complete {
             files::checkpoint(&self.catalog)?;
@@ -80,12 +87,14 @@ impl ManagedStore {
                      space_id BLOB NOT NULL CHECK(length(space_id)=16),
                      epoch INTEGER NOT NULL CHECK(epoch>0),
                      job_id BLOB NOT NULL CHECK(length(job_id)=16),
-                     handle BLOB NOT NULL CHECK(length(handle)=16)
+                     handle BLOB NOT NULL CHECK(length(handle)=16),
+                     state TEXT NOT NULL DEFAULT 'staged' CHECK(state IN ('staged','active','deleted')),
+                     initialized_ms INTEGER NOT NULL DEFAULT 0, purge_ms INTEGER NOT NULL DEFAULT 0
                  ) STRICT;",
             )?;
             tx.execute_batch(ROSTER_SCHEMA)?;
             tx.execute(
-                "INSERT INTO stage VALUES(1,?,?,?,?)",
+                "INSERT INTO stage(singleton,space_id,epoch,job_id,handle) VALUES(1,?,?,?,?)",
                 params![
                     receipt.space_id,
                     receipt.epoch as i64,
@@ -117,56 +126,36 @@ impl ManagedStore {
 /// that can alter the active roster bumps `roster_seq` in the same
 /// transaction.
 const ROSTER_SCHEMA: &str = "
-CREATE TABLE IF NOT EXISTS roster_seq(
+CREATE TABLE roster_seq(
     singleton INTEGER PRIMARY KEY CHECK(singleton=1),
     seq INTEGER NOT NULL CHECK(seq>=0)
 ) STRICT;
-INSERT OR IGNORE INTO roster_seq VALUES(1,0);
-CREATE TABLE IF NOT EXISTS person_refs(
+INSERT INTO roster_seq VALUES(1,0);
+CREATE TABLE person_refs(
     member_id BLOB PRIMARY KEY REFERENCES members(id),
     person_ref BLOB NOT NULL CHECK(length(person_ref)=32)
 ) STRICT;
-CREATE TRIGGER IF NOT EXISTS roster_member_insert AFTER INSERT ON members
+CREATE TRIGGER roster_member_insert AFTER INSERT ON members
     BEGIN UPDATE roster_seq SET seq=seq+1; END;
-CREATE TRIGGER IF NOT EXISTS roster_member_update AFTER UPDATE OF role,active ON members
+CREATE TRIGGER roster_member_update AFTER UPDATE OF role,active ON members
     BEGIN UPDATE roster_seq SET seq=seq+1; END;
-CREATE TRIGGER IF NOT EXISTS roster_member_delete AFTER DELETE ON members
+CREATE TRIGGER roster_member_delete AFTER DELETE ON members
     BEGIN UPDATE roster_seq SET seq=seq+1; END;
-CREATE TRIGGER IF NOT EXISTS roster_bot_insert AFTER INSERT ON bots
+CREATE TRIGGER roster_bot_insert AFTER INSERT ON bots
     BEGIN UPDATE roster_seq SET seq=seq+1; END;
-CREATE TRIGGER IF NOT EXISTS roster_bot_update AFTER UPDATE OF enabled,owner,runner,pub ON bots
+CREATE TRIGGER roster_bot_update AFTER UPDATE OF enabled,owner,runner,pub ON bots
     BEGIN UPDATE roster_seq SET seq=seq+1; END;
-CREATE TRIGGER IF NOT EXISTS roster_bot_delete AFTER DELETE ON bots
+CREATE TRIGGER roster_bot_delete AFTER DELETE ON bots
     BEGIN UPDATE roster_seq SET seq=seq+1; END;
-CREATE TRIGGER IF NOT EXISTS roster_device_revoke AFTER UPDATE OF revoked ON devices
+CREATE TRIGGER roster_device_revoke AFTER UPDATE OF revoked ON devices
     BEGIN UPDATE roster_seq SET seq=seq+1; END;
-CREATE TRIGGER IF NOT EXISTS roster_person_insert AFTER INSERT ON person_refs
+CREATE TRIGGER roster_person_insert AFTER INSERT ON person_refs
     BEGIN UPDATE roster_seq SET seq=seq+1; END;
-CREATE TRIGGER IF NOT EXISTS roster_person_update AFTER UPDATE ON person_refs
+CREATE TRIGGER roster_person_update AFTER UPDATE ON person_refs
     BEGIN UPDATE roster_seq SET seq=seq+1; END;
-CREATE TRIGGER IF NOT EXISTS roster_person_delete AFTER DELETE ON person_refs
+CREATE TRIGGER roster_person_delete AFTER DELETE ON person_refs
     BEGIN UPDATE roster_seq SET seq=seq+1; END;
 ";
-
-/// Every object `ROSTER_SCHEMA` creates.
-const ROSTER_OBJECTS: usize = 12;
-
-/// Add the roster tables and triggers to a Space file staged or initialized
-/// before they existed. Idempotent; one transaction; a no-op once present.
-pub(crate) fn migrate_roster(db: &mut Connection) -> Result<()> {
-    let have: i64 = db.query_row(
-        "SELECT count(*) FROM sqlite_schema WHERE name IN ('roster_seq','person_refs','roster_member_insert','roster_member_update','roster_member_delete','roster_bot_insert','roster_bot_update','roster_bot_delete','roster_device_revoke','roster_person_insert','roster_person_update','roster_person_delete')",
-        [],
-        |r| r.get(0),
-    )?;
-    if have as usize == ROSTER_OBJECTS {
-        return Ok(());
-    }
-    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    tx.execute_batch(ROSTER_SCHEMA)?;
-    tx.commit()?;
-    Ok(())
-}
 
 /// A managed Space's roster in Plus's terms. Members without a recorded
 /// person reference, and bots whose owner has none, are left out.
@@ -193,7 +182,6 @@ impl ManagedStore {
         let mut db = recovery::connect(&dir.join("space.sqlite"), false, |db| {
             receipt.verify(db, policy)
         })?;
-        migrate_roster(&mut db)?;
         let tx = db.transaction()?;
         let (epoch, seq) = tx.query_row(
             "SELECT s.epoch,r.seq FROM stage s, roster_seq r WHERE s.singleton=1 AND r.singleton=1",
@@ -278,8 +266,7 @@ pub struct Initialization {
     pub intent: [u8; 32],
     /// The permanent `general` channel.
     pub general: Id,
-    /// Unix ms, node clock, when the first receipt was committed. Recorded
-    /// with the finalization; a retry keeps the original.
+    /// Node clock at the initialization transaction.
     pub initialized_at: u64,
 }
 
@@ -291,38 +278,14 @@ impl ManagedStore {
         let Some(receipt) = self.assignment(space_id)? else {
             return Ok(None);
         };
-        // Only an initialization whose finalization was recorded counts.
-        let row = self
-            .catalog
-            .query_row(
-                "SELECT s.version,s.max_people,s.max_bytes,s.read_only,i.initialized_at
-                 FROM initialized i
-                 JOIN stages s ON s.space_id=i.space_id AND s.handle=i.handle
-                 WHERE i.space_id=? AND i.handle=? AND s.complete=1",
-                params![space_id, receipt.handle],
-                |r| {
-                    Ok((
-                        GroupLimits {
-                            version: crate::view::read_revision(r, 0)?,
-                            max_people: crate::view::read_revision(r, 1)?,
-                            max_bytes: crate::view::read_revision(r, 2)?,
-                            read_only: r.get(3)?,
-                        },
-                        crate::view::read_revision(r, 4)?,
-                    ))
-                },
-            )
-            .optional()?;
-        let Some((policy, initialized_at)) = row else {
-            return Ok(None);
-        };
+        let policy = self.policy(space_id)?;
         // The store's checked open: file, sidecars, binding and contents.
         let dir = files::slot(&self.spaces, space_id, false)?;
         let db = recovery::connect(&dir.join("space.sqlite"), false, |db| {
             receipt.verify(db, policy)
         })?;
         db.query_row(
-            "SELECT r.actor,r.op,r.intent,r.result FROM receipts r
+            "SELECT r.actor,r.op,r.intent,r.result,s.initialized_ms FROM stage s, receipts r
              JOIN channels c ON c.id=r.result WHERE r.revision=1 AND c.is_general",
             [],
             |r| {
@@ -332,12 +295,12 @@ impl ManagedStore {
                     op: r.get(1)?,
                     intent: r.get(2)?,
                     general: r.get(3)?,
-                    initialized_at,
+                    initialized_at: crate::view::read_revision(r, 4)?,
                 })
             },
         )
-        .optional()?
-        .map_or(Err(Error::Invalid), |i| Ok(Some(i)))
+        .optional()
+        .map_err(Into::into)
     }
 }
 
@@ -349,7 +312,8 @@ impl StageReceipt {
             return Err(Error::Invalid);
         }
         let bound: bool = db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM stage WHERE singleton=1 AND space_id=? AND epoch=? AND job_id=? AND handle=?)",
+            "SELECT EXISTS(SELECT 1 FROM stage WHERE singleton=1 AND space_id=? AND epoch=? AND job_id=? AND handle=?
+              AND ((state='staged') = NOT EXISTS(SELECT 1 FROM space)))",
             params![self.space_id,self.epoch as i64,self.job_id,self.handle],|r|r.get(0))?;
         if !bound {
             return Err(Error::Invalid);
@@ -389,5 +353,101 @@ impl StageReceipt {
             return Err(Error::Invalid);
         }
         Ok(())
+    }
+}
+
+/// Result of a supervisor poll, serialized with staging and initialization.
+pub enum Settlement {
+    Pending,
+    Active(Initialization),
+    Roster(ManagedRoster),
+    Deleted,
+    Purged(String),
+}
+
+impl ManagedStore {
+    pub fn settle(&mut self, id: Id, epoch: u64, intent: &str, now: u64) -> Result<Settlement> {
+        use rusqlite::OptionalExtension;
+        if epoch == 0 {
+            return Err(Error::Invalid);
+        }
+        let retired = self
+            .catalog
+            .query_row(
+                "SELECT epoch,reason FROM retired WHERE space_id=?",
+                [id],
+                |r| Ok((crate::view::read_revision(r, 0)?, r.get::<_, String>(1)?)),
+            )
+            .optional()?;
+        let reason = if let Some((old, reason)) = retired {
+            if old != epoch {
+                return Err(Error::Invalid);
+            }
+            reason
+        } else {
+            let stage = self
+                .catalog
+                .query_row("SELECT epoch FROM stages WHERE space_id=?", [id], |r| {
+                    crate::view::read_revision(r, 0)
+                })
+                .optional()?;
+            if stage.is_some_and(|e| e != epoch) {
+                return Err(Error::Invalid);
+            }
+            let mut reason = match intent {
+                "expire" => "expired",
+                "cancel" => "cancelled",
+                "inspect" | "roster" => "",
+                _ => return Err(Error::Invalid),
+            };
+            if let Some(receipt) = self.assignment(id)? {
+                let dir = files::slot(&self.spaces, id, false)?;
+                let policy = self.policy(id)?;
+                let db = recovery::connect(&dir.join("space.sqlite"), false, |db| {
+                    receipt.verify(db, policy)
+                })?;
+                let (state, until) = db.query_row("SELECT state,purge_ms FROM stage", [], |r| {
+                    Ok((r.get::<_, String>(0)?, crate::view::read_revision(r, 1)?))
+                })?;
+                drop(db);
+                match state.as_str() {
+                    "active" if intent == "roster" => {
+                        return Ok(Settlement::Roster(self.roster(id)?.ok_or(Error::Invalid)?))
+                    }
+                    "active" => {
+                        return Ok(Settlement::Active(
+                            self.initialization(id)?.ok_or(Error::Invalid)?,
+                        ))
+                    }
+                    "deleted" if now < until => return Ok(Settlement::Deleted),
+                    "deleted" => reason = "deleted",
+                    "staged" => {}
+                    _ => return Err(Error::Invalid),
+                }
+            }
+            if reason.is_empty() {
+                return Ok(Settlement::Pending);
+            }
+            // Fence delayed stage requests before unlinking. A crash after
+            // commit resumes removal on the next poll, even with no file.
+            let tx = self.catalog.transaction()?;
+            tx.execute("DELETE FROM stages WHERE space_id=?", [id])?;
+            tx.execute(
+                "INSERT INTO retired VALUES(?,?,?)",
+                params![
+                    id,
+                    i64::try_from(epoch).map_err(|_| Error::Invalid)?,
+                    reason
+                ],
+            )?;
+            tx.commit()?;
+            reason.to_owned()
+        };
+        let dir = files::slot(&self.spaces, id, false)?;
+        if dir.try_exists()? {
+            std::fs::remove_dir_all(dir)?;
+        }
+        files::sync_directory(&self.spaces)?;
+        Ok(Settlement::Purged(reason))
     }
 }

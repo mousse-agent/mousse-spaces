@@ -26,7 +26,7 @@ pub struct Enrollment {
 pub(crate) struct Binding {
     pub handle: String,
     pub group: Id,
-    public: PublicKey,
+    pub(crate) public: PublicKey,
     signer: Box<dyn SpaceSigner>,
     /// Set for a Group hosted by Mousse Plus. Its node and passes come from
     /// the parent; the key never leaves `client.sqlite`.
@@ -314,7 +314,7 @@ pub(crate) fn enroll(
     signer: Box<dyn SpaceSigner>,
 ) -> Result<()> {
     let public = signer.public_key();
-    if groups.len() >= 16 || groups.iter().any(|b| b.group == group) {
+    if groups.iter().filter(|g| g.hosted.is_none()).count() >= 16 {
         return Err(STORAGE);
     }
     let digest = Sha256::new()
@@ -335,10 +335,9 @@ fn push(
     signer: Box<dyn SpaceSigner>,
     hosted: Option<Hosted>,
 ) -> Result<()> {
-    if groups.len() >= 16
-        || groups
-            .iter()
-            .any(|b| b.group == group || b.handle == handle)
+    if groups
+        .iter()
+        .any(|b| b.group == group || b.handle == handle)
     {
         return Err(crate::FULL);
     }
@@ -512,12 +511,14 @@ impl Profile {
                 op_id BLOB PRIMARY KEY CHECK(length(op_id)=16),
                 request TEXT NOT NULL,
                 secret BLOB NOT NULL CHECK(length(secret)=32),
-                grp BLOB CHECK(length(grp)=16),
+                space BLOB UNIQUE CHECK(length(space)=16),
                 owner BLOB CHECK(length(owner)=16),
                 general BLOB CHECK(length(general)=16),
-                space BLOB CHECK(length(space)=16),
-                attempted INTEGER NOT NULL DEFAULT 0,
-                state TEXT NOT NULL CHECK(state IN ('reserving','created'))
+                state TEXT NOT NULL,
+                CHECK((state='cancelling' AND owner IS NULL AND general IS NULL)
+                   OR (state='reserving' AND space IS NULL AND owner IS NULL AND general IS NULL)
+                   OR (state='initializing' AND space IS NOT NULL AND owner IS NULL AND general IS NULL)
+                   OR (state='created' AND space IS NOT NULL AND owner IS NOT NULL AND general IS NOT NULL))
             ) STRICT;
             CREATE TABLE IF NOT EXISTS issuers (
                 id INTEGER PRIMARY KEY CHECK(id=1),
@@ -636,7 +637,7 @@ impl Profile {
         }
         // Groups created on Mousse Plus by this profile, keyed here.
         let hosted: Vec<(Id, [u8; 32])> = db
-            .prepare("SELECT grp,secret FROM hosted WHERE state='created' ORDER BY op_id")?
+            .prepare("SELECT space,secret FROM hosted WHERE state='created' ORDER BY op_id")?
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<rusqlite::Result<_>>()?;
         for (group, secret) in hosted {

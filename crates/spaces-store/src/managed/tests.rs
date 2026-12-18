@@ -106,9 +106,8 @@ fn interrupted_stage() {
     }
 }
 
-// `initialization` reports only what finished: commit, flush and the record.
 #[test]
-fn initialization_waits_for_recorded_finalization() {
+fn initialization_wins_against_late_cancellation() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("volume");
     fs::create_dir(&root).unwrap();
@@ -147,15 +146,12 @@ fn initialization_waits_for_recorded_finalization() {
     assert_eq!(again.initialized_at, init.initialized_at);
     assert_eq!((init.op, init.general), ([3; 16], created.general));
     assert_eq!(init.device, device.public_key().as_bytes().to_vec());
-    // Committed but finalization not recorded: still only staged.
-    store
-        .catalog
-        .execute("DELETE FROM initialized", [])
-        .unwrap();
-    assert_eq!(store.initialization(req.space_id).unwrap(), None);
-    // A retry finishes finalization and records it.
-    store.initialize(grant, [3; 16], "Team", "Ada").unwrap();
-    assert!(store.initialization(req.space_id).unwrap().is_some());
+    assert!(matches!(
+        store
+            .settle(req.space_id, req.epoch, "cancel", after)
+            .unwrap(),
+        super::Settlement::Active(_)
+    ));
 }
 
 fn key(n: u8) -> crate::SoftwareKey {
@@ -297,102 +293,45 @@ fn roster_follows_membership_and_bots() {
     assert!(fourth.seq > third.seq);
     assert_eq!(fourth.members, vec![([0x70; 32], "owner".to_string())]);
     assert!(fourth.bots.is_empty());
+    let rev = admitted.revision + 4;
+    session(&owner)
+        .apply([9; 16], rev, Command::DeleteGroup)
+        .unwrap();
+    assert!(matches!(
+        store.settle(req.space_id, req.epoch, "roster", 1).unwrap(),
+        Settlement::Deleted
+    ));
+    assert!(
+        matches!(store.settle(req.space_id,req.epoch,"inspect",u64::MAX).unwrap(),Settlement::Purged(reason) if reason=="deleted")
+    );
+    assert!(store.assignment(req.space_id).unwrap().is_none());
 }
 
-/// Turn a Space file back into its pre-roster schema.
-fn strip_roster(root: &Path, space: Id) {
-    let path = root
-        .join("spaces")
-        .join(hex::encode(space))
-        .join("space.sqlite");
-    let db = Connection::open(path).unwrap();
-    let names: Vec<(String, String)> = db
-        .prepare(
-            "SELECT type,name FROM sqlite_schema WHERE name LIKE 'roster%' OR name='person_refs'",
-        )
-        .unwrap()
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
-        .unwrap()
-        .collect::<rusqlite::Result<_>>()
-        .unwrap();
-    for (kind, name) in names.iter().filter(|(k, _)| k == "trigger") {
-        db.execute_batch(&format!("DROP {kind} {name}")).unwrap();
-    }
-    db.execute_batch("DROP TABLE person_refs; DROP TABLE roster_seq;")
-        .unwrap();
-}
-
-fn upgrade_store(dir: &Path) -> (ManagedStore, std::path::PathBuf) {
-    let root = dir.join("volume");
+#[test]
+fn retirement_survives_restart_and_fences_delayed_stage() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("volume");
     fs::create_dir(&root).unwrap();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
     }
-    (ManagedStore::open(&root).unwrap(), root)
-}
-
-// A Space staged before the roster tables existed can still be initialized.
-#[test]
-fn a_space_staged_before_the_roster_upgrades_on_initialize() {
-    let dir = tempfile::tempdir().unwrap();
-    let (mut store, root) = upgrade_store(dir.path());
+    let mut store = ManagedStore::open(&root).unwrap();
     let req = request();
-    let receipt = store.stage(req).unwrap();
-    strip_roster(&root, req.space_id);
-    let owner = key(5);
-    let grant = ManagedGrant {
-        receipt,
-        limits: req.limits,
-        device: owner.public_key(),
-        deadline: std::time::Instant::now() + std::time::Duration::from_secs(60),
-        person_ref: [0x70; 32],
-    };
-    store.initialize(grant, [3; 16], "Team", "Ada").unwrap();
-    let roster = store.roster(req.space_id).unwrap().unwrap();
-    assert_eq!(roster.members, vec![([0x70; 32], "owner".to_string())]);
-}
-
-// A Space initialized before the roster existed answers, without refs.
-#[test]
-fn a_space_initialized_before_the_roster_upgrades_on_read() {
-    let dir = tempfile::tempdir().unwrap();
-    let (mut store, root) = upgrade_store(dir.path());
-    let req = request();
-    let receipt = store.stage(req).unwrap();
-    let owner = key(5);
-    let grant = ManagedGrant {
-        receipt,
-        limits: req.limits,
-        device: owner.public_key(),
-        deadline: std::time::Instant::now() + std::time::Duration::from_secs(60),
-        person_ref: [0x70; 32],
-    };
-    store.initialize(grant, [3; 16], "Team", "Ada").unwrap();
-    strip_roster(&root, req.space_id);
-    let roster = store.roster(req.space_id).unwrap().unwrap();
-    assert!(roster.members.is_empty());
-    // Twice is a no-op.
-    assert_eq!(store.roster(req.space_id).unwrap().unwrap(), roster);
-    // A later removal of a recorded ref bumps seq.
-    let path = root
-        .join("spaces")
-        .join(hex::encode(req.space_id))
-        .join("space.sqlite");
-    let db = Connection::open(path).unwrap();
-    let owner_id: Id = db
-        .query_row("SELECT id FROM members", [], |r| r.get(0))
-        .unwrap();
-    db.execute(
-        "INSERT INTO person_refs VALUES(?,?)",
-        params![owner_id, [0x70u8; 32]],
-    )
-    .unwrap();
-    let with = store.roster(req.space_id).unwrap().unwrap();
-    db.execute("DELETE FROM person_refs", []).unwrap();
-    let without = store.roster(req.space_id).unwrap().unwrap();
-    assert!(without.seq > with.seq);
+    store.stage(req).unwrap();
+    let id = req.space_id;
+    assert!(store.settle(id, req.epoch + 1, "expire", 1).is_err());
+    assert!(store.assignment(id).unwrap().is_some());
+    assert!(
+        matches!(store.settle(id,req.epoch,"expire",1).unwrap(), Settlement::Purged(s) if s=="expired")
+    );
+    drop(store);
+    let mut store = ManagedStore::open(root).unwrap();
+    assert!(store.stage(req).is_err());
+    assert!(
+        matches!(store.settle(id,req.epoch,"inspect",1).unwrap(), Settlement::Purged(s) if s=="expired")
+    );
 }
 
 // A lease that ends while the join prunes leaves the file untouched: the

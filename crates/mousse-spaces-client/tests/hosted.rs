@@ -441,7 +441,7 @@ async fn hosted_group_create_open_send_and_renew() {
     {
         let db = rusqlite::Connection::open(dir.join("client.sqlite")).unwrap();
         db.execute(
-            "UPDATE hosted SET grp=NULL,owner=NULL,general=NULL,state='reserving'",
+            "UPDATE hosted SET owner=NULL,general=NULL,state='initializing'",
             [],
         )
         .unwrap();
@@ -990,4 +990,113 @@ async fn hosted_bot_lifecycle_and_reauth() {
     drop(p.0.stdin.take());
     p.finish();
     let _ = stop_node.send(());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn embedded_plus_recovers_and_opens_after_restart() {
+    use mousse_net_core::cbor::{
+        self, Fields,
+        Value::{Array, Bytes, Map, Text, Uint},
+    };
+    use mousse_spaces_client::Profile;
+    let data = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    protect(data.path(), 0o700);
+    let (port, ca, _stop) = node(&data.path().join("node")).await;
+    let open = || {
+        let mut p = Profile::open_hosted(data.path(), [9; 16]).unwrap();
+        p.set_hosted_roots(Some(vec![ca.clone()]));
+        p
+    };
+    let post = |route: &'static str, body: Vec<u8>| async move {
+        let mut f = Fields::decode(&body).unwrap();
+        let issuer = key(0x11);
+        let fields = match route {
+            "/v1/spaces/issuers" => vec![
+                (1, Uint(1)),
+                (
+                    2,
+                    Array(vec![Map(vec![(
+                        2,
+                        Bytes(issuer.public_key().as_bytes().to_vec()),
+                    )])]),
+                ),
+            ],
+            "/v1/spaces/list" => vec![(1, Uint(0)), (2, Uint(60))],
+            "/v1/spaces/reserve" => {
+                let state = match f.required(2).unwrap() {
+                    Text(t) if t == "cancel" => "cancelled",
+                    Bytes(_) => "reserved",
+                    _ => panic!(),
+                };
+                vec![(1, Bytes(SPACE.to_vec())), (2, Text(state.into()))]
+            }
+            "/v1/spaces/resolve" => {
+                let device = PublicKey::from_sec1(&f.bytes(3).unwrap()).unwrap();
+                let (signed, expires) = pass(&issuer, &device, &f.text(4).unwrap(), 120000);
+                vec![
+                    (1, Text(format!("wss://localhost:{port}"))),
+                    (2, Bytes(key(1).public_key().as_bytes().to_vec())),
+                    (4, Bytes(hex::decode(signed).unwrap())),
+                    (5, Uint(expires)),
+                ]
+            }
+            _ => panic!(),
+        };
+        Some((200, cbor::encode(&Map(fields))))
+    };
+    let mut p = open();
+    assert_eq!(
+        p.plus_request("groups.usage", "{}", post).await.unwrap()["limit"],
+        60
+    );
+    let input = json!({"opId":OP,"target":"hosted","name":"Team","displayName":"Kai"});
+    let lost = |path, body| async move {
+        if path == "/v1/spaces/reserve" {
+            None
+        } else {
+            post(path, body).await
+        }
+    };
+    assert!(p
+        .plus_request("groups.create", &input.to_string(), lost)
+        .await
+        .is_err());
+    drop(p);
+    let mut p = open();
+    assert_eq!(p.pending_hosted().unwrap(), Some(input.clone()));
+    let created = p
+        .plus_request("groups.create", &input.to_string(), post)
+        .await
+        .unwrap();
+    assert_eq!(created["state"], "created");
+    drop(p);
+    let mut p = open();
+    let list = p.plus_request("groups.list", "{}", post).await.unwrap();
+    assert_eq!(list["groups"][0]["groupId"], created["groupId"]);
+    drop(p);
+    let mut p = open();
+    let gone =
+        |_, _| async { Some((404, cbor::encode(&Map(vec![(1, Text("not_found".into()))])))) };
+    let page = p.plus_request("groups.list", "{}", gone).await.unwrap();
+    assert_eq!(page, json!({"groups":[],"next":created["groupId"]}));
+    let mut second = input;
+    second["opId"] = json!(hex::encode([5; 16]));
+    assert!(p
+        .plus_request("groups.create", &second.to_string(), lost)
+        .await
+        .is_err());
+    assert!(p
+        .plus_request("groups.cancel", &second.to_string(), lost)
+        .await
+        .is_err());
+    drop(p);
+    let mut p = open();
+    assert_eq!(
+        p.plus_request("groups.create", &second.to_string(), post)
+            .await
+            .unwrap()["errorCode"],
+        "cancelled"
+    );
+    assert!(p.pending_hosted().unwrap().is_none());
 }

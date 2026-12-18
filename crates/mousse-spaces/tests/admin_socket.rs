@@ -69,8 +69,10 @@ fn stage(space: Id, raw: Vec<u8>) -> Vec<u8> {
 
 fn status(space: Id) -> Vec<u8> {
     cbor::encode(&Value::Map(vec![
-        (1, Value::Text("status".into())),
+        (1, Value::Text("settle".into())),
         (2, Value::Bytes(space.to_vec())),
+        (3, Value::Uint(1)),
+        (4, Value::Text("inspect".into())),
     ]))
 }
 
@@ -398,7 +400,7 @@ async fn stage_while_serving_then_initialize() {
         .is_err());
     assert_eq!(
         outcome(&admin_call(&r.admin, &status(SPACE)).await.unwrap()),
-        "none"
+        "pending"
     );
 
     let raw = receipt(&key(0x11), SPACE);
@@ -424,7 +426,7 @@ async fn stage_while_serving_then_initialize() {
     assert_eq!(f.fixed::<16>(5).unwrap(), handle);
     assert_eq!(
         outcome(&admin_call(&r.admin, &status(SPACE)).await.unwrap()),
-        "staged"
+        "pending"
     );
 
     let created =
@@ -457,7 +459,7 @@ async fn bad_receipts_are_refused() {
     let last = tampered.len() - 1;
     tampered[last] ^= 1;
     assert_eq!(call(stage(SPACE, tampered)).await, "error:invalid_receipt");
-    assert_eq!(call(status(SPACE)).await, "none");
+    assert_eq!(call(status(SPACE)).await, "pending");
     r.server.abort();
     r.listener.abort();
 }
@@ -529,7 +531,7 @@ async fn unix_bind_refuses_unsafe_paths() {
     assert!(spare().bind(&r.admin).is_err());
     assert_eq!(
         outcome(&admin_call(&r.admin, &status(SPACE)).await.unwrap()),
-        "none"
+        "pending"
     );
 
     // A stale socket of ours is replaced.
@@ -539,7 +541,7 @@ async fn unix_bind_refuses_unsafe_paths() {
     let t = tokio::spawn(l.run(std::future::pending()));
     assert_eq!(
         outcome(&admin_call(&stale, &status(SPACE)).await.unwrap()),
-        "none"
+        "pending"
     );
     t.abort();
 
@@ -646,7 +648,7 @@ async fn unix_concurrent_binders_get_one_socket() {
     let t = tokio::spawn(won.pop().unwrap().run(std::future::pending()));
     assert_eq!(
         outcome(&admin_call(&path, &status(SPACE)).await.unwrap()),
-        "none"
+        "pending"
     );
     t.abort();
     r.server.abort();
@@ -690,8 +692,10 @@ async fn a_node_id_that_is_not_the_signing_key_hash_refuses_to_start() {
 
 fn roster_request(space: Id) -> Vec<u8> {
     cbor::encode(&Value::Map(vec![
-        (1, Value::Text("roster".into())),
+        (1, Value::Text("settle".into())),
         (2, Value::Bytes(space.to_vec())),
+        (3, Value::Uint(1)),
+        (4, Value::Text("roster".into())),
     ]))
 }
 
@@ -700,7 +704,7 @@ async fn roster_lists_person_refs_after_initialization() {
     let dir = tempfile::tempdir().unwrap();
     let r = start(dir.path()).await;
     let before = admin_call(&r.admin, &roster_request(SPACE)).await.unwrap();
-    assert_eq!(outcome(&before), "none");
+    assert_eq!(outcome(&before), "pending");
     initialize(&r).await;
     let reply = admin_call(&r.admin, &roster_request(SPACE)).await.unwrap();
     assert_eq!(outcome(&reply), "roster");
@@ -793,7 +797,7 @@ async fn roster_lists_a_guest_after_a_managed_join_is_approved() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn roster_is_empty_after_the_group_is_deleted() {
+async fn deletion_is_explicit_in_the_supervisor_reply() {
     let dir = tempfile::tempdir().unwrap();
     let r = start(dir.path()).await;
     initialize(&r).await;
@@ -806,7 +810,7 @@ async fn roster_is_empty_after_the_group_is_deleted() {
         (f.uint(4).unwrap(), f.array(5).unwrap(), f.array(6).unwrap())
     };
     let before = admin_call(&r.admin, &roster_request(SPACE)).await.unwrap();
-    let (seq_before, members, _) = seq(&before);
+    let (_, members, _) = seq(&before);
     assert_eq!(members.len(), 1);
     let mut client =
         r.e.open_managed(
@@ -819,11 +823,7 @@ async fn roster_is_empty_after_the_group_is_deleted() {
     client.command([4; 16], Action::DeleteGroup).await.unwrap();
     drop(client);
     let after = admin_call(&r.admin, &roster_request(SPACE)).await.unwrap();
-    assert_eq!(outcome(&after), "roster");
-    let (seq_after, members, bots) = seq(&after);
-    assert!(members.is_empty(), "{members:?}");
-    assert!(bots.is_empty());
-    assert!(seq_after > seq_before);
+    assert_eq!(outcome(&after), "deleted");
     r.server.abort();
     r.listener.abort();
 }
