@@ -72,6 +72,7 @@ fn recovering(profile: &Profile, space: Id) -> Result<(Id, PublicKey)> {
 
 #[derive(Clone, Copy)]
 enum Phase {
+    Cancelling,
     Reserving,
     Initializing(Id),
     Created { group: Id, owner: Id, general: Id },
@@ -89,6 +90,7 @@ fn row(profile: &Profile, op: Id) -> Result<Option<Row>> {
             [op],
             |r| {
                 let phase = match r.get::<_, String>(2)?.as_str() {
+                    "cancelling" => Phase::Cancelling,
                     "reserving" => Phase::Reserving,
                     "initializing" => Phase::Initializing(r.get(3)?),
                     "created" => Phase::Created {
@@ -259,7 +261,7 @@ fn want(profile: &mut Profile, op: Id, phase: Phase) {
     let attempted = match phase {
         Phase::Initializing(space) => Some(space),
         Phase::Reserving => None,
-        Phase::Created { .. } => return,
+        Phase::Cancelling | Phase::Created { .. } => return,
     };
     if !profile.wanted.iter().any(|(w, _)| *w == op) {
         profile.wanted.push((op, attempted));

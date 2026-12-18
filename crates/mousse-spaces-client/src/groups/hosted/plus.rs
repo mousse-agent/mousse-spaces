@@ -8,6 +8,7 @@ use mousse_net_core::cbor::{
 };
 use std::future::Future;
 
+const STAGING: Failure = Failure("staging");
 const UNAVAILABLE: Failure = Failure("unavailable");
 impl From<cbor::FieldError> for Failure {
     fn from(_: cbor::FieldError) -> Self {
@@ -31,6 +32,7 @@ where
         }
         Err(match (status, f.text(1)?.as_str()) {
             (404, "not_found") => UNKNOWN,
+            (409, "conflict") => STAGING,
             (409, "quota") => Failure("group_limit"),
             (402, "not_plus") => Failure("not_plus"),
             _ => UNAVAILABLE,
@@ -92,15 +94,23 @@ where
     async fn creation(&self, p: &mut Profile, input: &str, cancel: bool) -> Result<Value> {
         let req: Create = object(input)?;
         let op: Id = fixed(&req.op_id)?;
-        if !p.has_plus_issuers() {
-            self.pins(p).await?;
-        }
         if let Some(pending) = p.pending_hosted()? {
             if pending["opId"] != req.op_id {
                 return Err(Failure("busy"));
             }
         } else if cancel && row(p, op)?.is_none() {
             return Ok(json!({"state":"failed","errorCode":"cancelled"}));
+        }
+        if cancel {
+            p.db.execute(
+                "UPDATE hosted SET state='cancelling' WHERE op_id=? AND state!='created'",
+                [op],
+            )?;
+            p.initializing.remove(&op);
+        }
+        let cancel = matches!(row(p, op)?.map(|r| r.phase), Some(Phase::Cancelling));
+        if !cancel && !p.has_plus_issuers() {
+            self.pins(p).await?;
         }
         let local = if cancel {
             status(p, &json!({"opId":req.op_id}).to_string())?
@@ -127,9 +137,32 @@ where
                 let state = r.text(2)?;
                 match state.as_str() {
                     "active" | "reserved" => {
-                        self.resolve(p, r.fixed(1)?, key, (state == "reserved").then_some(op))
-                            .await?;
-                        return create(p, input).await;
+                        let space: Id = r.fixed(1)?;
+                        if cancel {
+                            if state != "active" {
+                                return Err(UNAVAILABLE);
+                            }
+                            p.db.execute(
+                                "UPDATE hosted SET state='initializing',space=? WHERE op_id=?",
+                                params![space, op],
+                            )?;
+                        }
+                        // Staging and the node's assignment refresh are asynchronous.
+                        let init = (state == "reserved").then_some(op);
+                        for delay in [0, 250, 750, 1500, 2000] {
+                            if delay > 0 {
+                                tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+                            }
+                            let result = match self.resolve(p, space, key.clone(), init).await {
+                                Ok(()) => create(p, input).await,
+                                Err(e) => Err(e),
+                            };
+                            if init.is_none() || !matches!(result, Err(STAGING | PASS_REQUIRED)) {
+                                return result;
+                            }
+                            p.take_events();
+                        }
+                        return Err(UNAVAILABLE);
                     }
                     "cancelling" => return Ok(json!({"state":"cancelling"})),
                     "deleted" | "expired" | "cancelled" => state,
@@ -218,7 +251,12 @@ impl Profile {
             .find(|b| b.hosted.is_some() && event["groupId"] == b.handle)
             .ok_or(INVALID)?;
         let (space, key) = (binding.group, binding.public.as_bytes().to_vec());
-        plus.resolve(self, space, key, None).await?;
+        match plus.resolve(self, space, key, None).await {
+            Err(UNKNOWN) if op == Operation::List => {
+                return Ok(json!({"groups":[],"next":event["groupId"]}));
+            }
+            other => other?,
+        }
         self.request(op, input).await
     }
 }

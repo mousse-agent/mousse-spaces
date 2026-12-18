@@ -88,7 +88,9 @@ impl ManagedStore {
         }
         catalog.execute_batch(
             "CREATE TABLE IF NOT EXISTS retired(
-            space_id BLOB PRIMARY KEY, epoch INTEGER NOT NULL, reason TEXT NOT NULL
+            space_id BLOB PRIMARY KEY CHECK(length(space_id)=16),
+            epoch INTEGER NOT NULL CHECK(epoch>0),
+            reason TEXT NOT NULL CHECK(reason IN ('deleted','cancelled','expired'))
         ) STRICT;",
         )?;
         Ok(Self {

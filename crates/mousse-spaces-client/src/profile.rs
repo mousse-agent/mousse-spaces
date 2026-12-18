@@ -515,7 +515,8 @@ impl Profile {
                 owner BLOB CHECK(length(owner)=16),
                 general BLOB CHECK(length(general)=16),
                 state TEXT NOT NULL,
-                CHECK((state='reserving' AND space IS NULL AND owner IS NULL AND general IS NULL)
+                CHECK((state='cancelling' AND owner IS NULL AND general IS NULL)
+                   OR (state='reserving' AND space IS NULL AND owner IS NULL AND general IS NULL)
                    OR (state='initializing' AND space IS NOT NULL AND owner IS NULL AND general IS NULL)
                    OR (state='created' AND space IS NOT NULL AND owner IS NOT NULL AND general IS NOT NULL))
             ) STRICT;

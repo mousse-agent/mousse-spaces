@@ -1074,14 +1074,26 @@ async fn embedded_plus_recovers_and_opens_after_restart() {
     let mut p = open();
     let list = p.plus_request("groups.list", "{}", post).await.unwrap();
     assert_eq!(list["groups"][0]["groupId"], created["groupId"]);
+    drop(p);
+    let mut p = open();
+    let gone =
+        |_, _| async { Some((404, cbor::encode(&Map(vec![(1, Text("not_found".into()))])))) };
+    let page = p.plus_request("groups.list", "{}", gone).await.unwrap();
+    assert_eq!(page, json!({"groups":[],"next":created["groupId"]}));
     let mut second = input;
     second["opId"] = json!(hex::encode([5; 16]));
     assert!(p
         .plus_request("groups.create", &second.to_string(), lost)
         .await
         .is_err());
+    assert!(p
+        .plus_request("groups.cancel", &second.to_string(), lost)
+        .await
+        .is_err());
+    drop(p);
+    let mut p = open();
     assert_eq!(
-        p.plus_request("groups.cancel", &second.to_string(), post)
+        p.plus_request("groups.create", &second.to_string(), post)
             .await
             .unwrap()["errorCode"],
         "cancelled"

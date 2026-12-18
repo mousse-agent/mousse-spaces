@@ -368,6 +368,9 @@ pub enum Settlement {
 impl ManagedStore {
     pub fn settle(&mut self, id: Id, epoch: u64, intent: &str, now: u64) -> Result<Settlement> {
         use rusqlite::OptionalExtension;
+        if epoch == 0 {
+            return Err(Error::Invalid);
+        }
         let retired = self
             .catalog
             .query_row(
