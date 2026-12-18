@@ -7,6 +7,7 @@ mod join;
 mod outbox;
 #[cfg(test)]
 mod tests;
+mod transfer;
 
 use crate::{
     object,
@@ -408,6 +409,10 @@ pub(crate) async fn dispatch(profile: &mut Profile, op: Operation, input: &str) 
         Operation::ChannelMute => Box::pin(commands::mute(profile, input)).await,
         Operation::Leave => Box::pin(commands::depart(profile, input, false)).await,
         Operation::Delete => Box::pin(commands::depart(profile, input, true)).await,
+        Operation::TransferOffer => Box::pin(transfer::offer(profile, input)).await,
+        Operation::TransferPending => Box::pin(transfer::pending(profile, input)).await,
+        Operation::TransferAccept => Box::pin(transfer::accept(profile, input)).await,
+        Operation::TransferStatus => Box::pin(transfer::status(profile, input)).await,
         Operation::JoinPreview => Box::pin(join::preview(profile, input)).await,
         Operation::Join => Box::pin(join::join(profile, input)).await,
         Operation::JoinStatus => Box::pin(join::status(profile, input)).await,

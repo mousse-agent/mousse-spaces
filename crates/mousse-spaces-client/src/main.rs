@@ -335,6 +335,10 @@ async fn serve(
                                     | Operation::ChannelMute
                                     | Operation::Leave
                                     | Operation::Delete
+                                    | Operation::TransferOffer
+                                    | Operation::TransferPending
+                                    | Operation::TransferAccept
+                                    | Operation::TransferStatus
                             ) =>
                     {
                         p.request(op, input).await.map_err(|e| e.code())

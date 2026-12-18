@@ -158,6 +158,10 @@ Terminate the process to cancel an in-flight call and treat writes as uncertain.
 | `groups.channels.mute` | `groupId, opId, channelId, muted` | Version 2 only. Mutes or unmutes the channel for this member only, signed on the session that sends it. Changes no revision. Returns `groupId, channelId, muted`. |
 | `groups.leave` | `groupId, opId, expectedRevision` | Version 2 only. Removes your own member and revokes this device. Returns `revision`. |
 | `groups.delete` | `groupId, opId, expectedRevision` | Version 2 only. Owner only. Deletes the Group and revokes this device. Returns `revision`. |
+| `groups.transfer.offer` | `groupId, opId, expectedRevision, successorMemberId` | Version 2 only. Owner only. Journals a new transfer ID and posts an in-band offer to `#general` for `successorMemberId`. Returns `{opId, groupId, transferId, successorMemberId, expectedRevision, expires, state}` (`offered`, `expired`, or `committed` on retry after commit). |
+| `groups.transfer.pending` | `groupId` | Version 2 only. Lists live ownership transfer offers from the current owner at the current revision addressed to this member: `{groupId, offers: [{transferId, fromMemberId, expectedRevision, expires, state, acceptanceExpires?}]}`. |
+| `groups.transfer.accept` | `groupId, opId, transferId, expectedRevision` | Version 2 only. Successor verifies the live offer, signs an `Acceptance` with its device key (60-second window), journals the reply and posts it to `#general`. Returns `{opId, groupId, transferId, expectedRevision, expires, state}` (`accepted` or `expired`). |
+| `groups.transfer.status` | `groupId, opId` | Version 2 only. Owner polls or completes a journaled transfer. Once the successor's acceptance appears within its 60-second window, journals and submits `Action::TransferOwner` and returns `{..., state: "committed", revision}`. After a prepared submission, reads the receipt via `command_status` and returns `uncertain` on a denied lookup, never resending. Also readable via `groups.commands.status`. |
 | `groups.commands.status` | `groupId, opId` | Reads the receipt without running the command: `{opId, state: "committed", result}`. A denied read (access may have changed since) returns `access_denied`, never absence. An unknown opId returns `unknown_operation`. |
 | `groups.join.preview` | `locator` | Parses a Join locator offline and returns `kind, host, fingerprint, expires`. A locator for any other server returns `trust_failed`. |
 | `groups.join` | `operationId, locator, displayName` | Applies with a new key. Returns `{operationId, state: "pending", comparison, expires}`. |
@@ -352,6 +356,11 @@ keeps it and retires the Group locally (its binding, bot keys, mention
 starts and reply journal), so later retries and status reads still return
 that receipt, and the Group is no longer listed.
 
-**Known limit: transferring ownership.** Not offered over stdio yet. The
-successor must sign an acceptance that the owner submits within 60 seconds,
-so it needs an in-band handoff between the two clients.
+**Transferring ownership.** Uses an automatic in-band handoff over `#general`:
+the owner calls `groups.transfer.offer`, the successor sees the offer via
+`groups.transfer.pending` and signs its 60-second acceptance via
+`groups.transfer.accept`, and the owner completes the transfer via
+`groups.transfer.status`. Both sides journal drafts and commands before
+transmitting; a lost reply is recovered via `groups.transfer.status` or
+`groups.commands.status`, and a denied receipt lookup returns `uncertain`
+without resending.

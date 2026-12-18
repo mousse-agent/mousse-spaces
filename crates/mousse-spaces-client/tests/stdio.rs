@@ -2382,6 +2382,19 @@ async fn management_is_version_2_only_and_a_floor_reaches_only_version_2() {
             "groups.delete",
             json!({"groupId":handle,"opId":"d","expectedRevision":"2"}),
         ),
+        (
+            "groups.transfer.offer",
+            json!({"groupId":handle,"opId":"t","expectedRevision":"2","successorMemberId":hex::encode([9u8; 16])}),
+        ),
+        ("groups.transfer.pending", json!({"groupId":handle})),
+        (
+            "groups.transfer.accept",
+            json!({"groupId":handle,"opId":"a","transferId":hex::encode([9u8; 16]),"expectedRevision":"2"}),
+        ),
+        (
+            "groups.transfer.status",
+            json!({"groupId":handle,"opId":"t"}),
+        ),
     ] {
         assert_eq!(v1.call(op, &input)["error"], "unsupported", "{op}");
     }
@@ -2540,6 +2553,404 @@ async fn a_departure_whose_receipt_window_has_ended_is_uncertain() {
         "uncertain"
     );
     p.finish();
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ownership_transfer_handoff_commits_and_is_idempotent() {
+    let root = Box::leak(Box::new(tempfile::tempdir().unwrap()));
+    let mut store = Service::open(root.path()).unwrap();
+    let owner_key = key(3);
+    let g = store.create(&owner_key, [1; 16], "Atlas", "Mina").unwrap();
+    store
+        .session(g.group, &owner_key)
+        .unwrap()
+        .apply(
+            [2; 16],
+            1,
+            Command::Admit {
+                display: "Sam".into(),
+                key: key(4).public_key(),
+                admin: false,
+            },
+        )
+        .unwrap();
+    let (e, stop, task) = serve(store).await;
+
+    let owner_dir = tempfile::tempdir().unwrap();
+    let succ_dir = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    {
+        protect(owner_dir.path(), 0o700);
+        protect(succ_dir.path(), 0o700);
+    }
+    provision(owner_dir.path(), &e, 11, &[(g.group, 3)]);
+    provision(succ_dir.path(), &e, 12, &[(g.group, 4)]);
+
+    let mut owner = Pipe::start(owner_dir.path());
+    let hello = owner.call("hello", &json!({"version": 2}));
+    let caps = hello["result"]["capabilities"].as_array().unwrap();
+    for cap in [
+        "groups.transfer.offer",
+        "groups.transfer.pending",
+        "groups.transfer.accept",
+        "groups.transfer.status",
+    ] {
+        assert!(caps.iter().any(|c| c == cap), "missing capability {cap}");
+    }
+
+    let mut succ = Pipe::start(succ_dir.path());
+    succ.hello();
+
+    let owner_group = owner.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let succ_group = succ.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let info = owner.call("groups.info", &json!({"groupId":owner_group}))["result"].clone();
+    let revision = info["revision"].as_str().unwrap().to_owned();
+    let succ_info = succ.call("groups.info", &json!({"groupId":succ_group}))["result"].clone();
+    let succ_member_id = succ_info["myMemberId"].as_str().unwrap().to_owned();
+
+    // Non-owner cannot offer.
+    assert_eq!(
+        succ.call(
+            "groups.transfer.offer",
+            &json!({"groupId":succ_group,"opId":"nope","expectedRevision":revision,"successorMemberId":info["myMemberId"]})
+        )["error"],
+        "access_denied"
+    );
+
+    // Owner offers transfer to Sam.
+    let offer_req = json!({
+        "groupId": owner_group,
+        "opId": "xfer-1",
+        "expectedRevision": revision,
+        "successorMemberId": succ_member_id
+    });
+    let offered = owner.call("groups.transfer.offer", &offer_req)["result"].clone();
+    assert_eq!(offered["state"], "offered");
+    assert_eq!(offered["opId"], "xfer-1");
+    let transfer_id = offered["transferId"].as_str().unwrap().to_owned();
+
+    // Another command cannot steal a transfer's reserved opId (R2).
+    assert_eq!(
+        owner.call(
+            "groups.channels.mute",
+            &json!({
+                "groupId": owner_group,
+                "opId": "xfer-1",
+                "channelId": hex::encode(g.general),
+                "muted": true
+            })
+        )["error"],
+        "id_conflict"
+    );
+
+    // Retry with same opId is idempotent; changed request conflicts.
+    let retry = owner.call("groups.transfer.offer", &offer_req)["result"].clone();
+    assert_eq!(retry["transferId"], transfer_id);
+    assert_eq!(retry["state"], "offered");
+    assert_eq!(
+        owner.call(
+            "groups.transfer.offer",
+            &json!({
+                "groupId": owner_group,
+                "opId": "xfer-1",
+                "expectedRevision": "999",
+                "successorMemberId": succ_member_id
+            })
+        )["error"],
+        "id_conflict"
+    );
+
+    // Before acceptance, status stays offered.
+    let status_req = json!({"groupId": owner_group, "opId": "xfer-1"});
+    assert_eq!(
+        owner.call("groups.transfer.status", &status_req)["result"]["state"],
+        "offered"
+    );
+
+    // Successor sees pending offer and accepts it.
+    let pending =
+        succ.call("groups.transfer.pending", &json!({"groupId": succ_group}))["result"].clone();
+    let offers = pending["offers"].as_array().unwrap();
+    assert_eq!(offers.len(), 1);
+    assert_eq!(offers[0]["transferId"], transfer_id);
+    assert_eq!(offers[0]["state"], "pending");
+
+    let accept_req = json!({
+        "groupId": succ_group,
+        "opId": "accept-1",
+        "transferId": transfer_id,
+        "expectedRevision": revision
+    });
+    let accepted = succ.call("groups.transfer.accept", &accept_req)["result"].clone();
+    assert_eq!(accepted["state"], "accepted");
+    assert_eq!(accepted["transferId"], transfer_id);
+
+    // Retry accept with same opId is idempotent; changed request conflicts.
+    assert_eq!(
+        succ.call("groups.transfer.accept", &accept_req)["result"],
+        accepted
+    );
+    assert_eq!(
+        succ.call(
+            "groups.transfer.accept",
+            &json!({
+                "groupId": succ_group,
+                "opId": "accept-1",
+                "transferId": hex::encode([7u8; 16]),
+                "expectedRevision": revision
+            })
+        )["error"],
+        "id_conflict"
+    );
+
+    // Owner checks status -> automatically submits TransferOwner and commits!
+    let committed = owner.call("groups.transfer.status", &status_req)["result"].clone();
+    assert_eq!(committed["state"], "committed");
+    let next_rev = (revision.parse::<u64>().unwrap() + 1).to_string();
+    assert_eq!(committed["revision"], next_rev);
+
+    // Roles swapped: Mina is now admin, Sam is now owner.
+    let after_owner = owner.call("groups.info", &json!({"groupId": owner_group}))["result"].clone();
+    let after_succ = succ.call("groups.info", &json!({"groupId": succ_group}))["result"].clone();
+    assert_eq!(after_owner["role"], "admin");
+    assert_eq!(after_succ["role"], "owner");
+
+    // Subsequent status, offer retry, and commands.status all read the committed receipt.
+    assert_eq!(
+        owner.call("groups.transfer.status", &status_req)["result"]["state"],
+        "committed"
+    );
+    assert_eq!(
+        owner.call("groups.transfer.offer", &offer_req)["result"]["state"],
+        "committed"
+    );
+    let cmd_status = owner.call("groups.commands.status", &status_req)["result"].clone();
+    assert_eq!(cmd_status["state"], "committed");
+    assert_eq!(cmd_status["result"]["revision"], next_rev);
+
+    owner.finish();
+    succ.finish();
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn expired_ownership_transfer_reports_expired() {
+    let root = Box::leak(Box::new(tempfile::tempdir().unwrap()));
+    let mut store = Service::open(root.path()).unwrap();
+    let owner_key = key(3);
+    let g = store.create(&owner_key, [1; 16], "Atlas", "Mina").unwrap();
+    store
+        .session(g.group, &owner_key)
+        .unwrap()
+        .apply(
+            [2; 16],
+            1,
+            Command::Admit {
+                display: "Sam".into(),
+                key: key(4).public_key(),
+                admin: false,
+            },
+        )
+        .unwrap();
+    let (e, stop, task) = serve(store).await;
+
+    let owner_dir = tempfile::tempdir().unwrap();
+    let succ_dir = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    {
+        protect(owner_dir.path(), 0o700);
+        protect(succ_dir.path(), 0o700);
+    }
+    provision(owner_dir.path(), &e, 13, &[(g.group, 3)]);
+    provision(succ_dir.path(), &e, 14, &[(g.group, 4)]);
+
+    let mut owner = Pipe::start(owner_dir.path());
+    owner.hello();
+    let mut succ = Pipe::start(succ_dir.path());
+    succ.hello();
+
+    let owner_group = owner.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let succ_group = succ.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let info = owner.call("groups.info", &json!({"groupId": owner_group}))["result"].clone();
+    let revision = info["revision"].as_str().unwrap().to_owned();
+    let succ_member_id = succ.call("groups.info", &json!({"groupId": succ_group}))["result"]
+        ["myMemberId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let offered = owner.call(
+        "groups.transfer.offer",
+        &json!({
+            "groupId": owner_group,
+            "opId": "xfer-exp",
+            "expectedRevision": revision,
+            "successorMemberId": succ_member_id
+        }),
+    )["result"]
+        .clone();
+    assert_eq!(offered["state"], "offered");
+    owner.finish();
+    succ.finish();
+
+    // Expire the local offer timestamp in sqlite.
+    let db = rusqlite::Connection::open(owner_dir.path().join("client.sqlite")).unwrap();
+    db.execute("UPDATE transfers SET expires=1 WHERE op_id='xfer-exp'", [])
+        .unwrap();
+    drop(db);
+
+    let mut owner = Pipe::start(owner_dir.path());
+    owner.hello();
+    let status = owner.call(
+        "groups.transfer.status",
+        &json!({"groupId": owner_group, "opId": "xfer-exp"}),
+    )["result"]
+        .clone();
+    assert_eq!(status["state"], "expired");
+    owner.finish();
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lost_transfer_reply_recovers_and_denied_lookup_is_uncertain() {
+    let root = Box::leak(Box::new(tempfile::tempdir().unwrap()));
+    let mut store = Service::open(root.path()).unwrap();
+    let owner_key = key(3);
+    let g = store.create(&owner_key, [1; 16], "Atlas", "Mina").unwrap();
+    store
+        .session(g.group, &owner_key)
+        .unwrap()
+        .apply(
+            [2; 16],
+            1,
+            Command::Admit {
+                display: "Sam".into(),
+                key: key(4).public_key(),
+                admin: false,
+            },
+        )
+        .unwrap();
+    let (e, stop, task) = serve(store).await;
+
+    let owner_dir = tempfile::tempdir().unwrap();
+    let succ_dir = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    {
+        protect(owner_dir.path(), 0o700);
+        protect(succ_dir.path(), 0o700);
+    }
+    provision(owner_dir.path(), &e, 15, &[(g.group, 3)]);
+    provision(succ_dir.path(), &e, 16, &[(g.group, 4)]);
+
+    let mut owner = Pipe::start(owner_dir.path());
+    owner.hello();
+    let owner_group = owner.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let info = owner.call("groups.info", &json!({"groupId": owner_group}))["result"].clone();
+    let revision = info["revision"].as_str().unwrap().to_owned();
+    owner.finish();
+
+    // Prepare a TransferOwner command that was journaled locally but never committed on server.
+    let device = key(3);
+    let mina = e.open(&device, g.group).await.unwrap();
+    let sam_key = key(4);
+    let sam = e.open(&sam_key, g.group).await.unwrap();
+    let sam_id = sam.member();
+    let transfer_op = [42u8; 16];
+    let acceptance = sam.accept_ownership(transfer_op).unwrap();
+    let expected = mina.revision();
+    let prepared = mina
+        .prepare_command_at(
+            transfer_op,
+            expected,
+            Action::TransferOwner {
+                successor: sam_id,
+                acceptance,
+            },
+        )
+        .unwrap();
+    let offer_draft = mina.prepare(g.general, "placeholder").unwrap();
+    drop(sam);
+    drop(mina);
+
+    let request = json!({
+        "kind": "transfer.offer",
+        "expectedRevision": revision,
+        "successorMemberId": hex::encode(sam_id)
+    });
+    let db = rusqlite::Connection::open(owner_dir.path().join("client.sqlite")).unwrap();
+    db.execute(
+        "INSERT INTO transfers(scope,op_id,request,transfer_op,successor,expected,expires,channel,offer_text,offer_draft,offer_seq,submit_record)
+         VALUES(?,?,?,?,?,?,?,?,?,?,1,?)",
+        rusqlite::params![
+            owner_group.as_str(),
+            "xfer-lost",
+            request.to_string(),
+            transfer_op.as_slice(),
+            sam_id.as_slice(),
+            expected as i64,
+            i64::MAX / 2,
+            g.general.as_slice(),
+            "placeholder",
+            offer_draft.record(),
+            prepared.record()
+        ],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO commands(scope,op_id,request,record,expected,settled) VALUES(?,?,?,?,?,0)",
+        rusqlite::params![
+            owner_group.as_str(),
+            "xfer-lost",
+            request.to_string(),
+            prepared.record(),
+            expected as i64
+        ],
+    )
+    .unwrap();
+    drop(db);
+
+    // Denied lookup on an uncommitted prepared transfer must return uncertain and NEVER resend.
+    let mut owner = Pipe::start(owner_dir.path());
+    owner.hello();
+    assert_eq!(
+        owner.call(
+            "groups.transfer.status",
+            &json!({"groupId": owner_group, "opId": "xfer-lost"})
+        )["error"],
+        "uncertain"
+    );
+    assert_eq!(
+        owner.call(
+            "groups.commands.status",
+            &json!({"groupId": owner_group, "opId": "xfer-lost"})
+        )["error"],
+        "uncertain"
+    );
+    // Ownership did not change!
+    let check = owner.call("groups.info", &json!({"groupId": owner_group}))["result"].clone();
+    assert_eq!(check["role"], "owner");
+    owner.finish();
+
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
 }
