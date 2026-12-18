@@ -1,5 +1,6 @@
 //! In-band ownership transfer handoff with Rule 4 journaling.
-//! The owner posts an offer in `#general`, the successor signs an `Acceptance`
+//! The owner posts an offer in `#general` (or a shared open channel if `#general`
+//! is admins-only for a regular member), the successor signs an `Acceptance`
 //! with its own device key and posts it back, and the owner submits
 //! `Action::TransferOwner` within the 60-second acceptance window.
 use super::{commands::token, connect, counter, fixed, object, Profile};
@@ -69,7 +70,8 @@ struct OfferPayload {
 struct AcceptPayload {
     transfer_id: String,
     revision: String,
-    expires: u64,
+    #[serde(rename = "expires")]
+    _expires: u64,
     acceptance: String,
 }
 
@@ -95,12 +97,61 @@ struct AcceptRow {
     reply_seq: Option<u64>,
 }
 
+fn is_bot_message(row: &Row) -> bool {
+    row.meta.as_ref().is_some_and(|m| m.bot.is_some())
+}
+
 fn general_channel(d: &GroupDirectory) -> Result<Id> {
     d.channels
         .iter()
         .find(|c| c.is_general)
         .map(|c| c.id)
         .ok_or(STORAGE)
+}
+
+/// Pick a channel both the owner and successor can post to. Prefers `#general`,
+/// falling back to a shared non-admins-only channel if `#general` is admins-only
+/// and the successor is a regular member.
+async fn pick_channel(
+    client: &mut Client<'_, Binding>,
+    d: &GroupDirectory,
+    successor: Id,
+) -> Result<Id> {
+    let general = general_channel(d)?;
+    let successor_is_member = d
+        .members
+        .iter()
+        .find(|m| m.id == successor)
+        .is_some_and(|m| m.role == "member");
+    let info = client.channel_info(general).await?;
+    if !info.admins_only || !successor_is_member {
+        return Ok(general);
+    }
+    for ch in &d.channels {
+        if ch.id == general {
+            continue;
+        }
+        let info = client.channel_info(ch.id).await?;
+        if !info.admins_only && info.member_ids.contains(&successor) {
+            return Ok(ch.id);
+        }
+    }
+    Err(DENIED)
+}
+
+/// Channels where an offer for this member could live. Always checks `#general`,
+/// plus any non-admins-only channels when `#general` is admins-only for a member.
+async fn offer_channels(client: &mut Client<'_, Binding>, d: &GroupDirectory) -> Result<Vec<Id>> {
+    let general = general_channel(d)?;
+    let mut channels = vec![general];
+    if d.role == "member" && client.channel_info(general).await?.admins_only {
+        for ch in &d.channels {
+            if ch.id != general && !client.channel_info(ch.id).await?.admins_only {
+                channels.push(ch.id);
+            }
+        }
+    }
+    Ok(channels)
 }
 
 async fn scan_channel(client: &mut Client<'_, Binding>, channel: Id) -> Result<Vec<Row>> {
@@ -119,6 +170,20 @@ async fn scan_channel(client: &mut Client<'_, Binding>, channel: Id) -> Result<V
         }
     }
     Ok(rows)
+}
+
+/// Look up whether a journaled draft already committed in channel history before
+/// retransmitting it (Rule 4).
+async fn find_sent_seq(
+    client: &mut Client<'_, Binding>,
+    channel: Id,
+    message_id: Id,
+) -> Result<Option<u64>> {
+    let rows = scan_channel(client, channel).await?;
+    Ok(rows
+        .into_iter()
+        .find(|r| r.message.id == message_id)
+        .map(|r| r.seq))
 }
 
 fn load_transfer(
@@ -189,7 +254,12 @@ async fn resolve_submitted(
     row: &TransferRow,
 ) -> Result<Value> {
     let record = row.submit_record.as_deref().ok_or(STORAGE)?;
-    let mut client = connect(endpoint, groups, scope).await?;
+    let mut client = match connect(endpoint, groups, scope).await {
+        Ok(client) => client,
+        // A revoked device after a lost transfer reply is not proof either way.
+        Err(e) if e.code() == "access_denied" => return Err(UNCERTAIN),
+        Err(e) => return Err(e),
+    };
     let saved = client.restore_command(record).map_err(|e| match e {
         spaces_client::Error::Invalid => STORAGE,
         other => other.into(),
@@ -226,8 +296,12 @@ async fn ensure_offer_sent(
             spaces_client::Error::Invalid => STORAGE,
             other => other.into(),
         })?;
-    let ack = client.transmit(&draft).await?.acknowledge().await?;
-    let seq = i64::try_from(ack.seq).map_err(|_| STORAGE)?;
+    let seq = if let Some(found) = find_sent_seq(&mut client, row.channel, draft.id()).await? {
+        found
+    } else {
+        client.transmit(&draft).await?.acknowledge().await?.seq
+    };
+    let seq = i64::try_from(seq).map_err(|_| STORAGE)?;
     profile.db.execute(
         "UPDATE transfers SET offer_seq=?1 WHERE scope=?2 AND op_id=?3 AND (offer_seq IS NULL OR offer_seq=?1)",
         params![seq, scope, op_id],
@@ -304,7 +378,7 @@ pub(super) async fn offer(profile: &mut Profile, input: &str) -> Result<Value> {
     if successor == d.my_member_id || !d.members.iter().any(|m| m.id == successor) {
         return Err(INVALID);
     }
-    let channel = general_channel(&d)?;
+    let channel = pick_channel(&mut client, &d, successor).await?;
     let transfer_op: Id = spaces_client::random()?;
     let now = spaces_client::now()?;
     let expires = now.saturating_add(OFFER_TTL_MS);
@@ -365,66 +439,68 @@ pub(super) async fn pending(profile: &mut Profile, input: &str) -> Result<Value>
     let Some(owner) = d.members.iter().find(|m| m.role == "owner") else {
         return Ok(json!({"groupId": req.group_id, "offers": []}));
     };
-    let channel = general_channel(&d)?;
-    let rows = scan_channel(&mut client, channel).await?;
+    let channels = offer_channels(&mut client, &d).await?;
     let now = spaces_client::now()?;
     let mut seen = HashSet::new();
     let mut offers = Vec::new();
-    for row in rows {
-        if row.message.member != owner.id {
-            continue;
-        }
-        let Some(raw) = row.message.text.strip_prefix(OFFER_PREFIX) else {
-            continue;
-        };
-        let Ok(payload) = serde_json::from_str::<OfferPayload>(raw) else {
-            continue;
-        };
-        let Ok(transfer_op) = fixed::<16>(&payload.transfer_id) else {
-            continue;
-        };
-        let Ok(successor) = fixed::<16>(&payload.successor_id) else {
-            continue;
-        };
-        let Ok(rev) = counter(&payload.revision) else {
-            continue;
-        };
-        if successor != d.my_member_id || rev != d.settings.revision || payload.expires <= now {
-            continue;
-        }
-        if !seen.insert(transfer_op) {
-            continue;
-        }
-        let accepted_expires: Option<i64> = profile
-            .db
-            .query_row(
-                "SELECT max(expires) FROM transfer_accepts WHERE scope=? AND transfer_op=? AND expected=?",
-                params![req.group_id, transfer_op, rev as i64],
-                |r| r.get(0),
-            )
-            .optional()?
-            .flatten();
-        if let Some(exp) = accepted_expires {
-            let exp = exp as u64;
-            if now >= exp {
+    for channel in channels {
+        let rows = scan_channel(&mut client, channel).await?;
+        for row in rows {
+            if is_bot_message(&row) || row.message.member != owner.id {
                 continue;
             }
-            offers.push(json!({
-                "transferId": payload.transfer_id,
-                "fromMemberId": hex::encode(owner.id),
-                "expectedRevision": payload.revision,
-                "expires": payload.expires,
-                "state": "accepted",
-                "acceptanceExpires": exp
-            }));
-        } else {
-            offers.push(json!({
-                "transferId": payload.transfer_id,
-                "fromMemberId": hex::encode(owner.id),
-                "expectedRevision": payload.revision,
-                "expires": payload.expires,
-                "state": "pending"
-            }));
+            let Some(raw) = row.message.text.strip_prefix(OFFER_PREFIX) else {
+                continue;
+            };
+            let Ok(payload) = serde_json::from_str::<OfferPayload>(raw) else {
+                continue;
+            };
+            let Ok(transfer_op) = fixed::<16>(&payload.transfer_id) else {
+                continue;
+            };
+            let Ok(successor) = fixed::<16>(&payload.successor_id) else {
+                continue;
+            };
+            let Ok(rev) = counter(&payload.revision) else {
+                continue;
+            };
+            if successor != d.my_member_id || rev != d.settings.revision || payload.expires <= now {
+                continue;
+            }
+            if !seen.insert(transfer_op) {
+                continue;
+            }
+            let accepted_expires: Option<i64> = profile
+                .db
+                .query_row(
+                    "SELECT max(expires) FROM transfer_accepts WHERE scope=? AND transfer_op=? AND expected=?",
+                    params![req.group_id, transfer_op, rev as i64],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .flatten();
+            if let Some(exp) = accepted_expires {
+                let exp = exp as u64;
+                if now >= exp {
+                    continue;
+                }
+                offers.push(json!({
+                    "transferId": payload.transfer_id,
+                    "fromMemberId": hex::encode(owner.id),
+                    "expectedRevision": payload.revision,
+                    "expires": payload.expires,
+                    "state": "accepted",
+                    "acceptanceExpires": exp
+                }));
+            } else {
+                offers.push(json!({
+                    "transferId": payload.transfer_id,
+                    "fromMemberId": hex::encode(owner.id),
+                    "expectedRevision": payload.revision,
+                    "expires": payload.expires,
+                    "state": "pending"
+                }));
+            }
         }
     }
     Ok(json!({"groupId": req.group_id, "offers": offers}))
@@ -468,8 +544,13 @@ pub(super) async fn accept(profile: &mut Profile, input: &str) -> Result<Value> 
                     spaces_client::Error::Invalid => STORAGE,
                     other => other.into(),
                 })?;
-            let ack = client.transmit(&draft).await?.acknowledge().await?;
-            let seq = i64::try_from(ack.seq).map_err(|_| STORAGE)?;
+            let seq =
+                if let Some(found) = find_sent_seq(&mut client, row.channel, draft.id()).await? {
+                    found
+                } else {
+                    client.transmit(&draft).await?.acknowledge().await?.seq
+                };
+            let seq = i64::try_from(seq).map_err(|_| STORAGE)?;
             profile.db.execute(
                 "UPDATE transfer_accepts SET reply_seq=?1 WHERE scope=?2 AND op_id=?3 AND (reply_seq IS NULL OR reply_seq=?1)",
                 params![seq, req.group_id, req.op_id],
@@ -500,25 +581,31 @@ pub(super) async fn accept(profile: &mut Profile, input: &str) -> Result<Value> 
         return Err(Failure("stale_revision"));
     }
     let owner = d.members.iter().find(|m| m.role == "owner").ok_or(DENIED)?;
-    let channel = general_channel(&d)?;
-    let rows = scan_channel(&mut client, channel).await?;
+    let channels = offer_channels(&mut client, &d).await?;
     let now = spaces_client::now()?;
-    let matching = rows.iter().find_map(|row| {
-        if row.message.member != owner.id {
-            return None;
+    let mut matching = None;
+    for ch in channels {
+        let rows = scan_channel(&mut client, ch).await?;
+        if let Some(payload) = rows.iter().find_map(|row| {
+            if is_bot_message(row) || row.message.member != owner.id {
+                return None;
+            }
+            let raw = row.message.text.strip_prefix(OFFER_PREFIX)?;
+            let payload = serde_json::from_str::<OfferPayload>(raw).ok()?;
+            if fixed::<16>(&payload.transfer_id).ok()? == transfer_op
+                && fixed::<16>(&payload.successor_id).ok()? == d.my_member_id
+                && counter(&payload.revision).ok()? == expected
+            {
+                Some(payload)
+            } else {
+                None
+            }
+        }) {
+            matching = Some((ch, payload));
+            break;
         }
-        let raw = row.message.text.strip_prefix(OFFER_PREFIX)?;
-        let payload = serde_json::from_str::<OfferPayload>(raw).ok()?;
-        if fixed::<16>(&payload.transfer_id).ok()? == transfer_op
-            && fixed::<16>(&payload.successor_id).ok()? == d.my_member_id
-            && counter(&payload.revision).ok()? == expected
-        {
-            Some(payload)
-        } else {
-            None
-        }
-    });
-    let Some(offer_payload) = matching else {
+    }
+    let Some((channel, offer_payload)) = matching else {
         return Err(Failure("not_found"));
     };
     if now >= offer_payload.expires {
@@ -593,10 +680,6 @@ pub(super) async fn status(profile: &mut Profile, input: &str) -> Result<Value> 
     }
 
     let now = spaces_client::now()?;
-    if row.offer_seq.is_none() && now < row.expires {
-        ensure_offer_sent(profile, &req.group_id, &req.op_id, &row).await?;
-    }
-
     let mut client = connect(&profile.endpoint, &profile.groups, &req.group_id).await?;
     let d = client.group_directory().await?;
     if d.settings.revision != row.expected {
@@ -612,23 +695,35 @@ pub(super) async fn status(profile: &mut Profile, input: &str) -> Result<Value> 
         return Err(DENIED);
     }
 
+    let group_id = client.group();
     let rows = scan_channel(&mut client, row.channel).await?;
+    // Verify the signed Acceptance against the message author key before journaling.
     let accepted = rows.iter().find_map(|msg| {
-        if msg.message.member != row.successor {
+        if is_bot_message(msg) || msg.message.member != row.successor {
             return None;
         }
         let raw = msg.message.text.strip_prefix(ACCEPT_PREFIX)?;
         let payload = serde_json::from_str::<AcceptPayload>(raw).ok()?;
-        if fixed::<16>(&payload.transfer_id).ok()? == row.transfer_op
-            && counter(&payload.revision).ok()? == row.expected
+        if fixed::<16>(&payload.transfer_id).ok()? != row.transfer_op
+            || counter(&payload.revision).ok()? != row.expected
+            || payload.acceptance.bytes().any(|b| b.is_ascii_uppercase())
         {
-            Some(payload)
-        } else {
-            None
+            return None;
         }
+        let acceptance = hex::decode(&payload.acceptance).ok()?;
+        let verified = Acceptance::verify(&acceptance, msg.message.author).ok()?;
+        if verified.group != group_id
+            || verified.op != row.transfer_op
+            || verified.successor != row.successor
+            || verified.revision != row.expected
+            || verified.expires > now.saturating_add(300_000)
+        {
+            return None;
+        }
+        Some((acceptance, verified.expires))
     });
 
-    let Some(payload) = accepted else {
+    let Some((acceptance, signed_expires)) = accepted else {
         let state = if now >= row.expires {
             "expired"
         } else {
@@ -643,19 +738,16 @@ pub(super) async fn status(profile: &mut Profile, input: &str) -> Result<Value> 
         ));
     };
 
-    if now >= payload.expires {
+    if now >= signed_expires {
         return Ok(transfer_reply(
             &req.group_id,
             &req.op_id,
             &row,
             "expired",
-            payload.expires,
+            signed_expires,
         ));
     }
-    if payload.acceptance.bytes().any(|b| b.is_ascii_uppercase()) {
-        return Err(INVALID);
-    }
-    let acceptance = hex::decode(&payload.acceptance).map_err(|_| INVALID)?;
+
     let prepared = client.prepare_command_at(
         row.transfer_op,
         row.expected,
@@ -708,14 +800,14 @@ pub(super) async fn status(profile: &mut Profile, input: &str) -> Result<Value> 
             "revision": (row.expected + 1).to_string()
         })),
         Err(spaces_client::Error::Denied)
-            if spaces_client::now().unwrap_or(u64::MAX) >= payload.expires =>
+            if spaces_client::now().unwrap_or(u64::MAX) >= signed_expires =>
         {
             Ok(transfer_reply(
                 &req.group_id,
                 &req.op_id,
                 &row,
                 "expired",
-                payload.expires,
+                signed_expires,
             ))
         }
         Err(other) => Err(other.into()),

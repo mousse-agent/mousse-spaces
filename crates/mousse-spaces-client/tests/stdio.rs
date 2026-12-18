@@ -2638,6 +2638,20 @@ async fn ownership_transfer_handoff_commits_and_is_idempotent() {
     assert_eq!(offered["opId"], "xfer-1");
     let transfer_id = offered["transferId"].as_str().unwrap().to_owned();
 
+    // Another command cannot steal a transfer's reserved opId (R2).
+    assert_eq!(
+        owner.call(
+            "groups.channels.mute",
+            &json!({
+                "groupId": owner_group,
+                "opId": "xfer-1",
+                "channelId": hex::encode(g.general),
+                "muted": true
+            })
+        )["error"],
+        "id_conflict"
+    );
+
     // Retry with same opId is idempotent; changed request conflicts.
     let retry = owner.call("groups.transfer.offer", &offer_req)["result"].clone();
     assert_eq!(retry["transferId"], transfer_id);
@@ -2902,6 +2916,17 @@ async fn lost_transfer_reply_recovers_and_denied_lookup_is_uncertain() {
         ],
     )
     .unwrap();
+    db.execute(
+        "INSERT INTO commands(scope,op_id,request,record,expected,settled) VALUES(?,?,?,?,?,0)",
+        rusqlite::params![
+            owner_group.as_str(),
+            "xfer-lost",
+            request.to_string(),
+            prepared.record(),
+            expected as i64
+        ],
+    )
+    .unwrap();
     drop(db);
 
     // Denied lookup on an uncommitted prepared transfer must return uncertain and NEVER resend.
@@ -2910,6 +2935,13 @@ async fn lost_transfer_reply_recovers_and_denied_lookup_is_uncertain() {
     assert_eq!(
         owner.call(
             "groups.transfer.status",
+            &json!({"groupId": owner_group, "opId": "xfer-lost"})
+        )["error"],
+        "uncertain"
+    );
+    assert_eq!(
+        owner.call(
+            "groups.commands.status",
             &json!({"groupId": owner_group, "opId": "xfer-lost"})
         )["error"],
         "uncertain"

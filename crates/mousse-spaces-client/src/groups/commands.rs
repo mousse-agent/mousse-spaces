@@ -51,7 +51,18 @@ fn journaled(
     match row {
         Some((saved, _, _)) if saved != request => Err(Failure("id_conflict")),
         Some((_, record, expected)) => Ok(Some((record, expected as u64))),
-        None => Ok(None),
+        None => {
+            // An ownership transfer reserves its opId before finalizing into `commands`.
+            let reserved: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM transfers WHERE scope=? AND op_id=?)",
+                params![scope, op],
+                |r| r.get(0),
+            )?;
+            if reserved {
+                return Err(Failure("id_conflict"));
+            }
+            Ok(None)
+        }
     }
 }
 
@@ -485,7 +496,7 @@ pub(super) async fn status(profile: &mut Profile, input: &str) -> Result<Value> 
     if let Some(result) = departed(&profile.db, &req.group_id, &req.op_id, None)? {
         return Ok(json!({"opId":req.op_id,"state":"committed","result":result}));
     }
-    let departing = profile
+    let stored = profile
         .db
         .query_row(
             "SELECT request FROM commands WHERE scope=? AND op_id=?",
@@ -493,8 +504,11 @@ pub(super) async fn status(profile: &mut Profile, input: &str) -> Result<Value> 
             |r| r.get::<_, String>(0),
         )
         .optional()?
-        .and_then(|r| serde_json::from_str::<Value>(&r).ok())
-        .filter(leaving);
+        .and_then(|r| serde_json::from_str::<Value>(&r).ok());
+    let departing = stored.clone().filter(leaving);
+    let transfer = stored
+        .as_ref()
+        .is_some_and(|r| r["kind"].as_str() == Some("transfer.offer"));
     match resume(profile, &req.group_id, &req.op_id).await {
         Ok(Some(read)) => {
             if let Some(request) = departing {
@@ -508,9 +522,10 @@ pub(super) async fn status(profile: &mut Profile, input: &str) -> Result<Value> 
             }
             Ok(read)
         }
-        // After a departure the device may be refused outright once its hour ends:
-        // that is not proof either way.
-        Err(e) if departing.is_some() && e.code() == "access_denied" => Err(Failure("uncertain")),
+        // After a departure or transfer, a denied lookup is not proof either way.
+        Err(e) if (departing.is_some() || transfer) && e.code() == "access_denied" => {
+            Err(Failure("uncertain"))
+        }
         other => other?.ok_or(UNKNOWN),
     }
 }
