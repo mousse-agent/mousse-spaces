@@ -26,7 +26,7 @@ pub struct Enrollment {
 pub(crate) struct Binding {
     pub handle: String,
     pub group: Id,
-    public: PublicKey,
+    pub(crate) public: PublicKey,
     signer: Box<dyn SpaceSigner>,
     /// Set for a Group hosted by Mousse Plus. Its node and passes come from
     /// the parent; the key never leaves `client.sqlite`.
@@ -314,7 +314,7 @@ pub(crate) fn enroll(
     signer: Box<dyn SpaceSigner>,
 ) -> Result<()> {
     let public = signer.public_key();
-    if groups.len() >= 16 || groups.iter().any(|b| b.group == group) {
+    if groups.iter().filter(|g| g.hosted.is_none()).count() >= 16 {
         return Err(STORAGE);
     }
     let digest = Sha256::new()
@@ -335,10 +335,9 @@ fn push(
     signer: Box<dyn SpaceSigner>,
     hosted: Option<Hosted>,
 ) -> Result<()> {
-    if groups.len() >= 16
-        || groups
-            .iter()
-            .any(|b| b.group == group || b.handle == handle)
+    if groups
+        .iter()
+        .any(|b| b.group == group || b.handle == handle)
     {
         return Err(crate::FULL);
     }

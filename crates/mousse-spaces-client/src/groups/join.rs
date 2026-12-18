@@ -230,7 +230,7 @@ pub(super) async fn join(profile: &mut Profile, input: &str) -> Result<Value> {
     if profile.groups.iter().any(|g| g.group == i.group) {
         return Err(Failure("existing"));
     }
-    if profile.groups.len() >= 16 {
+    if profile.groups.iter().filter(|g| g.hosted.is_none()).count() >= 16 {
         return Err(crate::FULL);
     }
     let key = loop {

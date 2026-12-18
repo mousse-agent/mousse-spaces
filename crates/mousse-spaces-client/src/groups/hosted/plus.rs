@@ -1,0 +1,217 @@
+//! Embedded clients supply authenticated HTTP transport only. The profile owns
+//! the operation, device key and pass, including recovery after a process exit.
+use super::*;
+use crate::Operation;
+use mousse_net_core::cbor::{
+    self, Fields,
+    Value::{self as Wire, Bytes, Map, Text},
+};
+use std::future::Future;
+
+const UNAVAILABLE: Failure = Failure("unavailable");
+impl From<cbor::FieldError> for Failure {
+    fn from(_: cbor::FieldError) -> Self {
+        UNAVAILABLE
+    }
+}
+
+struct Plus<F>(F);
+impl<F, T> Plus<F>
+where
+    F: Fn(&'static str, Vec<u8>) -> T,
+    T: Future<Output = Option<(u16, Vec<u8>)>>,
+{
+    async fn post(&self, path: &'static str, fields: Vec<(u64, Wire)>) -> Result<Fields> {
+        let (status, body) = (self.0)(path, cbor::encode(&Map(fields)))
+            .await
+            .ok_or(UNAVAILABLE)?;
+        let mut f = Fields::decode(&body)?;
+        if status == 200 {
+            return Ok(f);
+        }
+        Err(match (status, f.text(1)?.as_str()) {
+            (404, "not_found") => UNKNOWN,
+            (409, "quota") => Failure("group_limit"),
+            (402, "not_plus") => Failure("not_plus"),
+            _ => UNAVAILABLE,
+        })
+    }
+    async fn pins(&self, p: &mut Profile) -> Result<()> {
+        let mut reply = self.post("/v1/spaces/issuers", vec![]).await?;
+        let generation = reply.uint(1)?;
+        let mut keys = vec![];
+        for entry in reply.array(2)? {
+            let mut fields = Fields::from_value(entry)?;
+            keys.push(hex::encode(fields.fixed::<65>(2)?));
+        }
+        issuers(
+            p,
+            &json!({"issuers":keys,"generation":generation}).to_string(),
+        )?;
+        Ok(())
+    }
+    async fn resolve(
+        &self,
+        p: &mut Profile,
+        space: Id,
+        key: Vec<u8>,
+        initialize: Option<Id>,
+    ) -> Result<()> {
+        let purpose = if initialize.is_some() {
+            "initialize"
+        } else {
+            "open"
+        };
+        let mut fields = vec![
+            (1, Bytes(spaces_client::random::<16>()?.to_vec())),
+            (2, Bytes(space.to_vec())),
+            (3, Bytes(key)),
+            (4, Text(purpose.into())),
+        ];
+        if let Some(id) = initialize {
+            fields.push((5, Bytes(id.to_vec())))
+        }
+        let mut r = self.post("/v1/spaces/resolve", fields).await?;
+        let url = r.text(1)?;
+        let host = url.strip_prefix("wss://").ok_or(INVALID)?;
+        let host = host.strip_suffix('/').unwrap_or(host);
+        let input=json!({"spaceId":hex::encode(space),"purpose":purpose,"creationOpId":initialize.map(hex::encode),
+            "origin":format!("https://{host}"),"serverKey":hex::encode(r.fixed::<65>(2)?),
+            "pass":hex::encode(r.bytes(4)?),"expires":r.uint(5)?}).to_string();
+        match supply(p, &input) {
+            Err(INVALID_PASS) => {
+                self.pins(p).await?;
+                supply(p, &input)?;
+            }
+            result => {
+                result?;
+            }
+        }
+        Ok(())
+    }
+    async fn creation(&self, p: &mut Profile, input: &str, cancel: bool) -> Result<Value> {
+        let req: Create = object(input)?;
+        let op: Id = fixed(&req.op_id)?;
+        if !p.has_plus_issuers() {
+            self.pins(p).await?;
+        }
+        let local = if cancel {
+            status(p, &json!({"opId":req.op_id}).to_string())?
+        } else {
+            create(p, input).await?
+        };
+        p.take_events();
+        if local["state"] == "created" {
+            return Ok(local);
+        }
+        let key =
+            hex::decode(local["devicePublicKey"].as_str().ok_or(STORAGE)?).map_err(|_| STORAGE)?;
+        let id = Bytes(op.to_vec());
+        let action = if cancel {
+            Text("cancel".into())
+        } else {
+            Bytes(key.clone())
+        };
+        let reply = self
+            .post("/v1/spaces/reserve", vec![(1, id), (2, action)])
+            .await;
+        let reason = match reply {
+            Ok(mut r) => {
+                let state = r.text(2)?;
+                match state.as_str() {
+                    "active" | "reserved" => {
+                        self.resolve(p, r.fixed(1)?, key, (state == "reserved").then_some(op))
+                            .await?;
+                        return create(p, input).await;
+                    }
+                    "cancelling" => return Ok(json!({"state":"cancelling"})),
+                    "deleted" | "expired" | "cancelled" => state,
+                    _ => return Err(UNAVAILABLE),
+                }
+            }
+            Err(UNKNOWN) if cancel => "cancelled".into(),
+            Err(e) if matches!(e.code(), "group_limit" | "not_plus") => e.code().into(),
+            Err(e) => return Err(e),
+        };
+        p.db.execute(
+            "DELETE FROM hosted WHERE op_id=? AND state='reserving'",
+            [op],
+        )?;
+        p.initializing.remove(&op);
+        Ok(json!({"state":"failed","errorCode":reason}))
+    }
+}
+impl Profile {
+    /// Recover the original immutable submission without exposing its key.
+    pub fn pending_hosted(&self) -> Result<Option<Value>> {
+        let row: Option<(Id, String)> = self
+            .db
+            .query_row(
+                "SELECT op_id,request FROM hosted WHERE state='reserving' ORDER BY rowid LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        row.map(|(id, request)| {
+            let mut value: Value = serde_json::from_str(&request).map_err(|_| STORAGE)?;
+            value["opId"] = json!(hex::encode(id));
+            value["target"] = json!("hosted");
+            Ok(value)
+        })
+        .transpose()
+    }
+
+    /// The callback is bound to one linked account for the whole request.
+    pub async fn plus_request<F, T>(&mut self, method: &str, input: &str, post: F) -> Result<Value>
+    where
+        F: Fn(&'static str, Vec<u8>) -> T,
+        T: Future<Output = Option<(u16, Vec<u8>)>>,
+    {
+        let plus = Plus(post);
+        match method {
+            "groups.usage" => {
+                let mut r = plus
+                    .post("/v1/spaces/list", vec![(2, Text("usage".into()))])
+                    .await?;
+                return Ok(json!({"used":r.uint(1)?,"limit":r.uint(2)?}));
+            }
+            "groups.create" | "groups.cancel" => {
+                return plus.creation(self, input, method == "groups.cancel").await
+            }
+            _ => {}
+        }
+        let op: Operation = serde_json::from_value(json!(method)).map_err(|_| INVALID)?;
+        if !matches!(
+            op,
+            Operation::List
+                | Operation::Info
+                | Operation::ChannelInfo
+                | Operation::Open
+                | Operation::Send
+                | Operation::PendingList
+                | Operation::PendingDecide
+                | Operation::Leave
+                | Operation::Delete
+                | Operation::CommandStatus
+        ) {
+            return Err(INVALID);
+        }
+        let result = self.request(op, input).await;
+        if !matches!(result, Err(PASS_REQUIRED)) {
+            return result;
+        }
+        let event = self
+            .take_events()
+            .into_iter()
+            .find(|e| e["purpose"] == "open")
+            .ok_or(PASS_REQUIRED)?;
+        let binding = self
+            .groups
+            .iter()
+            .find(|b| b.hosted.is_some() && event["groupId"] == b.handle)
+            .ok_or(INVALID)?;
+        let (space, key) = (binding.group, binding.public.as_bytes().to_vec());
+        plus.resolve(self, space, key, None).await?;
+        self.request(op, input).await
+    }
+}

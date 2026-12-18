@@ -331,8 +331,8 @@ Once created, a hosted Group appears in `groups.list` and works with
 `groups.history` and the Group edits, each using the current `open` pass.
 Passes and nodes are kept in memory only, so after a restart every hosted
 Group asks again. The device key lives in `client.sqlite` and is enrolled at
-every start. Up to 64 creations are journaled, and a profile holds at most
-16 Groups in total.
+every start. Plus admits hosted Groups against the current plan. The private
+server enrollment limit applies only to private Groups.
 
 Hosted nodes are trusted through the public WebPKI roots. In test and debug
 builds only (a release build refuses it), add `"hostedRoots": "FILE"` to `profile.json` naming one DER root

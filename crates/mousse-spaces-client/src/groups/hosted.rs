@@ -2,9 +2,10 @@
 //! reserves Spaces and fetches passes, and supplies each pass with the node
 //! that serves it. Device keys are generated and kept in `client.sqlite`.
 use super::object;
+mod plus;
 use crate::{
     profile::{enroll_hosted, fixed, pinned, Profile, Supplied, PASS_REQUIRED},
-    Endpoint, Failure, PublicKey, Result, Trust, FULL, INVALID, STORAGE,
+    Endpoint, Failure, PublicKey, Result, Trust, INVALID, STORAGE,
 };
 use mousse_net_core::identity::SoftwareKey;
 use rusqlite::{params, OptionalExtension};
@@ -20,8 +21,6 @@ use zeroize::Zeroizing;
 const UNKNOWN: Failure = Failure("unknown_operation");
 const EXPIRED: Failure = Failure("pass_expired");
 const INVALID_PASS: Failure = Failure("pass_invalid");
-/// Creations journaled per profile, including finished ones.
-const JOURNAL: i64 = 64;
 /// A Space pass is a few hundred bytes; refuse anything far larger.
 const PASS_MAX: usize = 4096;
 
@@ -147,12 +146,6 @@ pub(super) async fn create(profile: &mut Profile, input: &str) -> Result<Value> 
     let saved = match row(profile, op)? {
         Some(row) => row,
         None => {
-            let count: i64 = profile
-                .db
-                .query_row("SELECT count(*) FROM hosted", [], |r| r.get(0))?;
-            if count >= JOURNAL || profile.groups.len() >= 16 {
-                return Err(FULL);
-            }
             let secret = loop {
                 let secret = Zeroizing::new(spaces_client::random::<32>()?);
                 if SoftwareKey::from_secret_bytes(&secret).is_ok() {
@@ -188,9 +181,6 @@ pub(super) async fn create(profile: &mut Profile, input: &str) -> Result<Value> 
         want(profile, op, saved.attempted)?;
         return result(profile, &req.op_id, &saved);
     };
-    if profile.groups.len() >= 16 {
-        return Err(FULL);
-    }
     let key = SoftwareKey::from_secret_bytes(&saved.secret).map_err(|_| STORAGE)?;
     let outcome = if recover {
         // initialize may have committed before a restart: this device must
