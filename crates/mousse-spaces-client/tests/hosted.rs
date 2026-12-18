@@ -123,7 +123,7 @@ fn pass_on(
             endpoint_ref: [0xe0; 32],
             boot_id: BOOT,
             invite_id: None,
-            bot_key_hash: None,
+            bot_key_hash: (purpose == "bot").then_some(device.fingerprint()),
         }
         .encode(),
         issuer,
@@ -523,21 +523,6 @@ async fn hosted_only_profile_and_issuer_refresh() {
         p.call("groups.join.preview", &json!({"locator":"x"})).1["error"],
         "unsupported"
     );
-    for op in [
-        "groups.bots.register",
-        "groups.bots.remove",
-        "groups.bots.list",
-        "groups.bots.pending",
-        "groups.bots.mentions",
-        "groups.bots.reply",
-        "groups.bots.reply.status",
-    ] {
-        assert_eq!(
-            p.call(op, &json!({"groupId":"x"})).1["error"],
-            "unsupported",
-            "{op}"
-        );
-    }
     let create = json!({"target":"hosted","opId":OP,"name":"Team","displayName":"Ada"});
     let (_, reply) = p.call("groups.create", &create);
     let device_hex = reply["result"]["devicePublicKey"]
@@ -636,6 +621,313 @@ async fn hosted_only_profile_and_issuer_refresh() {
         p.call("groups.issuers.set", &set(swapped, 6)).1["result"],
         json!({"generation":6})
     );
+    drop(p.0.stdin.take());
+    p.finish();
+    let _ = stop_node.send(());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_bot_lifecycle_and_reauth() {
+    let data = tempfile::tempdir().unwrap();
+    let profile = tempfile::tempdir().unwrap();
+    let dir = profile.path();
+    #[cfg(unix)]
+    protect(dir, 0o700);
+    #[cfg(unix)]
+    protect(data.path(), 0o700);
+    let (port, hosted_root, stop_node) = node(&data.path().join("managed")).await;
+    fs::write(dir.join("hosted.der"), hosted_root).unwrap();
+    let issuer = key(0x11);
+    let other_issuer = key(0x22);
+    let server_key = hex::encode(key(1).public_key().as_bytes());
+    let origin = format!("https://localhost:{port}");
+    fs::write(
+        dir.join("profile.json"),
+        serde_json::to_vec(&json!({
+            "version": 1,
+            "profileId": hex::encode([0x44; 16]),
+            "hostedRoots": "hosted.der",
+            "plusIssuers": [hex::encode(issuer.public_key().as_bytes())]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let mut p = Pipe::start(dir);
+    let (_, hello) = p.call("hello", &json!({"version": 2}));
+    let caps: Vec<&str> = hello["result"]["capabilities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c.as_str().unwrap())
+        .collect();
+    for op in [
+        "groups.bots.register",
+        "groups.bots.remove",
+        "groups.bots.list",
+        "groups.bots.pending",
+        "groups.bots.mentions",
+        "groups.bots.reply",
+        "groups.bots.reply.status",
+    ] {
+        assert!(caps.contains(&op), "missing capability {op}");
+    }
+
+    // Create a hosted Group.
+    let create = json!({"target": "hosted", "opId": OP, "name": "Team", "displayName": "Ada"});
+    let (_, reply) = p.call("groups.create", &create);
+    let device = PublicKey::from_sec1(
+        &hex::decode(reply["result"]["devicePublicKey"].as_str().unwrap()).unwrap(),
+    )
+    .unwrap();
+    let supply_open = |purpose: &str, pass: &(String, u64)| {
+        let mut input = json!({
+            "spaceId": hex::encode(SPACE),
+            "purpose": purpose,
+            "origin": origin,
+            "serverKey": server_key,
+            "pass": pass.0,
+            "expires": pass.1
+        });
+        if purpose == "initialize" {
+            input["creationOpId"] = json!(OP);
+        }
+        input
+    };
+    let init = pass(&issuer, &device, "initialize", 120_000);
+    assert_eq!(
+        p.call("groups.pass.supply", &supply_open("initialize", &init))
+            .1["result"],
+        json!({})
+    );
+    let created = p.call("groups.create", &create).1["result"].clone();
+    assert_eq!(created["state"], "created", "{created}");
+    let group = created["groupId"].as_str().unwrap().to_owned();
+    let channel = created["channelId"].as_str().unwrap().to_owned();
+
+    // Supply an open pass so member ops work.
+    let open = pass(&issuer, &device, "open", 120_000);
+    assert_eq!(
+        p.call("groups.pass.supply", &supply_open("open", &open)).1["result"],
+        json!({})
+    );
+
+    // Register a bot in the hosted Group.
+    let (_, info) = p.call("groups.info", &json!({"groupId": group}));
+    let rev = info["result"]["revision"].as_str().unwrap().to_owned();
+    let (_, reg) = p.call(
+        "groups.bots.register",
+        &json!({
+            "groupId": group,
+            "opId": "reg-1",
+            "expectedRevision": rev,
+            "name": "Helper"
+        }),
+    );
+    let bot_id = reg["result"]["botId"].as_str().unwrap().to_owned();
+    let (_, listed) = p.call("groups.bots.list", &json!({"groupId": group}));
+    assert_eq!(
+        listed["result"]["bots"],
+        json!([{"botId": bot_id, "name": "Helper"}])
+    );
+    let (_, pending) = p.call("groups.bots.pending", &json!({"groupId": group}));
+    assert_eq!(pending["result"]["bots"], json!([]));
+
+    // Asking for mentions without a bot pass fails with pass_required and emits pass.needed.
+    let (events, reply) = p.call(
+        "groups.bots.mentions",
+        &json!({"groupId": group, "botId": bot_id}),
+    );
+    assert_eq!(reply["error"], "pass_required", "{reply}");
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0]["ev"], "pass.needed");
+    assert_eq!(events[0]["purpose"], "bot");
+    assert_eq!(events[0]["groupId"], group);
+    assert_eq!(events[0]["spaceId"], hex::encode(SPACE));
+    let bot_hash_hex = events[0]["botKeyHash"].as_str().unwrap().to_owned();
+    let bot_pub_hex = events[0]["botPublicKey"].as_str().unwrap().to_owned();
+    let bot_pub = PublicKey::from_sec1(&hex::decode(&bot_pub_hex).unwrap()).unwrap();
+    assert_eq!(hex::encode(bot_pub.fingerprint()), bot_hash_hex);
+
+    let supply_bot = |pass: &(String, u64), bot_hash: &str| {
+        json!({
+            "spaceId": hex::encode(SPACE),
+            "purpose": "bot",
+            "botKeyHash": bot_hash,
+            "origin": origin,
+            "serverKey": server_key,
+            "pass": pass.0,
+            "expires": pass.1
+        })
+    };
+
+    // Pass supply validation for purpose "bot".
+    let short_bot = pass(&issuer, &bot_pub, "bot", 20_000);
+    // Missing botKeyHash is invalid_request.
+    assert_eq!(
+        p.call(
+            "groups.pass.supply",
+            &json!({
+                "spaceId": hex::encode(SPACE),
+                "purpose": "bot",
+                "origin": origin,
+                "serverKey": server_key,
+                "pass": short_bot.0,
+                "expires": short_bot.1
+            })
+        )
+        .1["error"],
+        "invalid_request"
+    );
+    // botKeyHash with purpose "open" is invalid_request.
+    assert_eq!(
+        p.call(
+            "groups.pass.supply",
+            &json!({
+                "spaceId": hex::encode(SPACE),
+                "purpose": "open",
+                "botKeyHash": bot_hash_hex,
+                "origin": origin,
+                "serverKey": server_key,
+                "pass": open.0,
+                "expires": open.1
+            })
+        )
+        .1["error"],
+        "invalid_request"
+    );
+    // Forged issuer is pass_invalid.
+    let forged = pass(&other_issuer, &bot_pub, "bot", 120_000);
+    assert_eq!(
+        p.call("groups.pass.supply", &supply_bot(&forged, &bot_hash_hex))
+            .1["error"],
+        "pass_invalid"
+    );
+    // Unknown botKeyHash is access_denied.
+    let stranger = key(0x77).public_key();
+    let stranger_hash = hex::encode(stranger.fingerprint());
+    let stranger_pass = pass(&issuer, &stranger, "bot", 120_000);
+    assert_eq!(
+        p.call(
+            "groups.pass.supply",
+            &supply_bot(&stranger_pass, &stranger_hash)
+        )
+        .1["error"],
+        "access_denied"
+    );
+
+    // Supply a short-lived bot pass (<= RENEW_MS) so first mentions succeeds and asks for renewal.
+    assert_eq!(
+        p.call("groups.pass.supply", &supply_bot(&short_bot, &bot_hash_hex))
+            .1["result"],
+        json!({})
+    );
+    let (events, reply) = p.call(
+        "groups.bots.mentions",
+        &json!({"groupId": group, "botId": bot_id}),
+    );
+    assert_eq!(reply["result"]["mentions"], json!([]), "{reply}");
+    assert_eq!(events.len(), 1, "expected early renewal event: {events:?}");
+    assert_eq!(events[0]["purpose"], "bot");
+    assert_eq!(events[0]["botKeyHash"], bot_hash_hex);
+
+    // Supply a fresh 120s bot pass; the next bot op reauths the live BotClient session.
+    let fresh_bot = pass(&issuer, &bot_pub, "bot", 120_000);
+    assert_eq!(
+        p.call("groups.pass.supply", &supply_bot(&fresh_bot, &bot_hash_hex))
+            .1["result"],
+        json!({})
+    );
+
+    // Read mentions again (triggers reauth on the live session, no renewal event needed).
+    let (events, reply) = p.call(
+        "groups.bots.mentions",
+        &json!({"groupId": group, "botId": bot_id}),
+    );
+    assert!(events.is_empty(), "unexpected events: {events:?}");
+    assert_eq!(reply["result"]["mentions"], json!([]), "{reply}");
+
+    // Post a bot reply and check its status.
+    let (_, replied) = p.call(
+        "groups.bots.reply",
+        &json!({
+            "groupId": group,
+            "botId": bot_id,
+            "opId": "rep-1",
+            "channelId": channel,
+            "text": "hi from hosted bot"
+        }),
+    );
+    assert_eq!(replied["result"]["sequence"], "1", "{replied}");
+    let (_, status) = p.call(
+        "groups.bots.reply.status",
+        &json!({"groupId": group, "botId": bot_id, "opId": "rep-1"}),
+    );
+    assert_eq!(status["result"]["state"], "committed", "{status}");
+    let (_, opened) = p.call(
+        "groups.open",
+        &json!({"groupId": group, "channelId": channel}),
+    );
+    assert_eq!(
+        opened["result"]["messages"][0]["text"],
+        "hi from hosted bot"
+    );
+
+    // Rotating away from the issuer drops the cached bot pass and session.
+    assert_eq!(
+        p.call(
+            "groups.issuers.set",
+            &json!({
+                "issuers": [hex::encode(other_issuer.public_key().as_bytes())],
+                "generation": 2
+            })
+        )
+        .1["result"],
+        json!({"generation": 2})
+    );
+    let (events, reply) = p.call(
+        "groups.bots.mentions",
+        &json!({"groupId": group, "botId": bot_id}),
+    );
+    assert_eq!(reply["error"], "pass_required", "{reply}");
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["purpose"], "bot");
+
+    // Restore issuer, supply open pass, remove the bot -> bot ops return access_denied.
+    assert_eq!(
+        p.call(
+            "groups.issuers.set",
+            &json!({
+                "issuers": [hex::encode(issuer.public_key().as_bytes())],
+                "generation": 3
+            })
+        )
+        .1["result"],
+        json!({"generation": 3})
+    );
+    let open2 = pass(&issuer, &device, "open", 120_000);
+    assert_eq!(
+        p.call("groups.pass.supply", &supply_open("open", &open2)).1["result"],
+        json!({})
+    );
+    let (_, info2) = p.call("groups.info", &json!({"groupId": group}));
+    let rev2 = info2["result"]["revision"].as_str().unwrap().to_owned();
+    let (_, removed) = p.call(
+        "groups.bots.remove",
+        &json!({
+            "groupId": group,
+            "opId": "rem-1",
+            "expectedRevision": rev2,
+            "botId": bot_id
+        }),
+    );
+    assert!(removed["result"].is_object(), "{removed}");
+    let (_, denied) = p.call(
+        "groups.bots.mentions",
+        &json!({"groupId": group, "botId": bot_id}),
+    );
+    assert_eq!(denied["error"], "access_denied", "{denied}");
+
     drop(p.0.stdin.take());
     p.finish();
     let _ = stop_node.send(());

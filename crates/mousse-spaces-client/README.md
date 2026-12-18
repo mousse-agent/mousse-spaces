@@ -22,9 +22,9 @@ async fn start(
 }
 ```
 
-* Supply a stable 16-byte profile ID, 1–16 distinct enrolled Group IDs
+* Supply a stable 16-byte profile ID, 1â€“16 distinct enrolled Group IDs
   and one trusted `Endpoint { address, ca, spki, server }`. Use a loopback
-  `SocketAddr` with a nonzero port, DER CA bytes (1–65536), a 32-byte TLS
+  `SocketAddr` with a nonzero port, DER CA bytes (1â€“65536), a 32-byte TLS
   leaf SPKI SHA-256 pin and the server signing `PublicKey`. Each request
   checks trust and current authorization when connecting. Pairing is
   outside this interface. An IP endpoint always needs pinned trust.
@@ -109,7 +109,7 @@ control listener, discovery, setup or pairing commands.
    }
    ```
 
-   Use 1–16 distinct Group IDs on one server, each with its own
+   Use 1â€“16 distinct Group IDs on one server, each with its own
    `<group-id>.key` containing exactly 32 raw bytes. All hex is lowercase.
    The JSON and CA files are limited to 64 KiB each.
 5. Start the isolated listener as described above. Launch the trusted
@@ -216,7 +216,7 @@ head minus the last locally opened head, floored at zero. It is local to this
 profile and counts own messages too. An initial open shows the latest window
 and marks through its head. It does not establish a complete archive.
 
-Use a durable client message ID (1–128 ASCII letters, digits or `-_:.`)
+Use a durable client message ID (1â€“128 ASCII letters, digits or `-_:.`)
 unique within the Group handle. Preserve `client.sqlite` with the profile.
 It holds read positions and up to 4096 signed drafts including acknowledged
 messages. Its page cap is 24576. A send commits the exact signed record
@@ -229,7 +229,7 @@ Deleting the database loses retry identity. Never reset it to bypass a limit.
 Group edits (`groups.invite`, `groups.pending.decide`, `groups.channels.create`,
 `groups.channels.update`, `groups.permissions`, `groups.retention`,
 `groups.channels.posting`, `groups.channels.mute`, `groups.leave`, `groups.delete`) take an `opId`
-(1�128 ASCII letters, digits or `-_:.`) unique within the Group handle.
+(1–128 ASCII letters, digits or `-_:.`) unique within the Group handle.
 The child signs the command at the reviewed revision and journals it in
 `client.sqlite` before sending it. Up to 4096 commands are kept. Reusing an
 opId with a different request returns `id_conflict`. To recover a lost reply,
@@ -303,8 +303,11 @@ stays one request at a time and in order:
 * `{"ev":"pass.needed","purpose":"open","groupId","spaceId"}`: fetch an
   `open` pass for that Space (`spaceId` is the Plus Space ID, `groupId` the
   opaque handle).
+* `{"ev":"pass.needed","purpose":"bot","groupId","spaceId","botKeyHash","botPublicKey"}`:
+  fetch a `bot` pass for that bot (`botPublicKey` is its 65-byte SEC1 hex
+  public key for Plus `resolve`, `botKeyHash` its SHA-256 hex).
 
-Events never carry keys or passes. The child raises `open` when it has no
+Events never carry private keys or passes. The child raises `open` or `bot` when it has no
 live pass, when the node refused the one it had, and early, while the
 current pass still works, once it expires within 60 seconds. A request that
 needed a pass it did not have fails with `pass_required`; supply one and
@@ -315,7 +318,7 @@ their tokens).
 | --- | --- | --- |
 | `groups.create` | `target: "hosted", opId, name, displayName` | `opId` is 32 lowercase hex, the Plus `creationOpId`. The first call journals a new device key and returns `{opId, state: "reserving", devicePublicKey}` (65-byte SEC1 hex, for `reserve`) with an `initialize` event. After that pass is supplied, the same call initializes the Space and returns `{opId, state: "created", groupId, spaceId, memberId, channelId}` (`channelId` is #general). Retry with the same opId at any step; a changed name returns `id_conflict`. A refused pass returns `pass_required` with a new event. |
 | `groups.create.status` | `opId` | The journaled `reserving` or `created` result, without contacting anything. Unknown returns `unknown_operation`. |
-| `groups.pass.supply` | `spaceId, purpose, origin, serverKey, pass, expires`, plus `creationOpId` for `initialize` | `purpose` is `open` or `initialize` (`join` is `unsupported` for now). `origin` is the node's `https://host[:port]` (a host name; WebPKI trust), `serverKey` its 65-byte signing key, `pass` the pass bytes in lowercase hex, `expires` Unix ms. Returns `{}`. A pass that fails the checks above returns `pass_invalid`, or `trust_failed` when it names another node. Expired returns `pass_expired`; an `open` pass for a Space this profile does not hold returns `access_denied`. |
+| `groups.pass.supply` | `spaceId, purpose, origin, serverKey, pass, expires`, plus `creationOpId` for `initialize` or `botKeyHash` for `bot` | `purpose` is `open`, `initialize` or `bot` (`join` is `unsupported` for now). `origin` is the node's `https://host[:port]` (a host name; WebPKI trust), `serverKey` its 65-byte signing key, `pass` the pass bytes in lowercase hex, `expires` Unix ms. Returns `{}`. A pass that fails the checks above returns `pass_invalid`, or `trust_failed` when it names another node. Expired returns `pass_expired`; an `open` or `bot` pass for a Space or bot this profile does not hold returns `access_denied`. |
 
 | `groups.issuers.set` | `issuers, generation` | Replaces the pinned Plus issuer keys (1-8 distinct 65-byte SEC1 hex keys) and returns `{generation}`. `generation` is a positive integer that never goes back: an older one returns `stale_generation`, the same one with a different set returns `id_conflict`, and the same one with the same set, in any order and with duplicates removed, is accepted again. An empty set returns `invalid_request`. The set is saved in `client.sqlite` in one statement, takes precedence over `plusIssuers` from then on (also after restarts), and the next pass check uses it. Every cached pass from an issuer no longer pinned is dropped at once, and each use rechecks its issuer, so the next operation needing it raises `pass.needed` and returns `pass_required` (or `reserving` for `groups.create`). |
 
