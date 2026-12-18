@@ -2950,7 +2950,100 @@ async fn lost_transfer_reply_recovers_and_denied_lookup_is_uncertain() {
     let check = owner.call("groups.info", &json!({"groupId": owner_group}))["result"].clone();
     assert_eq!(check["role"], "owner");
     owner.finish();
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn watch_passes_live_mentions_only_when_present() {
+    let root = tempfile::tempdir().unwrap();
+    let profile = tempfile::tempdir().unwrap();
+    let dir = profile.path();
+    #[cfg(unix)]
+    protect(dir, 0o700);
+    let mut store = Service::open(root.path()).unwrap();
+    let owner = key(3);
+    let g = store.create(&owner, [1; 16], "Atlas", "Mina").unwrap();
+    let (e, stop, task) = serve(store).await;
+    provision(dir, &e, 9, &[(g.group, 3)]);
+    let general = hex::encode(g.general);
+
+    let mut writer = e.open(&owner, g.group).await.unwrap();
+    let bot_key = key(20);
+    let bot = writer
+        .command(
+            [11; 16],
+            spaces_core::wire::Action::RegisterBot {
+                name: "Build".into(),
+                key: bot_key.public_key(),
+                owner: g.owner,
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let bot_hex = hex::encode(bot);
+
+    let mut p = Pipe::start(dir);
+    p.hello();
+    let handle = p.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
+    let watch = json!({"groupId":handle,"channelIds":[general]});
+    assert!(p.call("groups.watch", &watch)["result"].is_object());
+
+    // 1. Plain message: no mentions field on groups.changed.
+    let plain = writer.prepare(g.general, "hello").unwrap();
+    writer
+        .transmit(&plain)
+        .await
+        .unwrap()
+        .acknowledge()
+        .await
+        .unwrap();
+    let ev1 = tokio::task::block_in_place(|| p.next_frame());
+    assert_eq!(
+        ev1,
+        json!({"ev":"groups.changed","groupId":handle,"channelId":general,
+            "reason":"message","head":"1","watchId":"1"})
+    );
+
+    // 2. Message mentioning a bot: mentions array is passed through on groups.changed.
+    let mentioned = writer
+        .prepare_mentioning(g.general, "Build check this", vec![bot])
+        .unwrap();
+    writer
+        .transmit(&mentioned)
+        .await
+        .unwrap()
+        .acknowledge()
+        .await
+        .unwrap();
+    let ev2 = tokio::task::block_in_place(|| p.next_frame());
+    assert_eq!(
+        ev2,
+        json!({"ev":"groups.changed","groupId":handle,"channelId":general,
+            "reason":"message","head":"2","mentions":[bot_hex],"watchId":"1"})
+    );
+
+    // 3. Bot reply with no mentions: mentions field is omitted.
+    let mut runner = e.open_bot(&bot_key, g.group).await.unwrap();
+    let reply = runner.prepare_reply(g.general, "All good", vec![]).unwrap();
+    runner
+        .transmit(&reply)
+        .await
+        .unwrap()
+        .acknowledge()
+        .await
+        .unwrap();
+    let ev3 = tokio::task::block_in_place(|| p.next_frame());
+    assert_eq!(
+        ev3,
+        json!({"ev":"groups.changed","groupId":handle,"channelId":general,
+            "reason":"message","head":"3","watchId":"1"})
+    );
+
+    drop(runner);
+    drop(writer);
+    p.finish();
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
 }
