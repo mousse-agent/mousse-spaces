@@ -826,6 +826,10 @@ impl Session<'_> {
                 owner: *owner,
             },
             Action::ApproveBot(bot) => Command::ApproveBot(*bot),
+            Action::ApproveBotWithKey { bot, key } => Command::ApproveBotWithKey {
+                bot: *bot,
+                key: *key,
+            },
             Action::RemoveBot(bot) => Command::RemoveBot(*bot),
             Action::TransferOwner {
                 successor,

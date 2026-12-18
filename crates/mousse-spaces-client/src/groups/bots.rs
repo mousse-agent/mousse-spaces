@@ -124,6 +124,9 @@ pub(super) fn settle(
 ) -> Result<()> {
     match request["kind"].as_str() {
         Some("bots.register") => {
+            if request.get("ownerMemberId").is_some() {
+                return Ok(());
+            }
             let bot = receipt.id.ok_or(STORAGE)?;
             let op = request["opId"].as_str().ok_or(STORAGE)?;
             db.execute(
@@ -142,7 +145,8 @@ pub(super) fn settle(
             }
         }
         Some("bots.remove") => {
-            let bot: [u8; 16] = fixed(request["botId"].as_str().ok_or(STORAGE)?)?;
+            let bot_hex = request["botId"].as_str().ok_or(STORAGE)?;
+            let bot: [u8; 16] = fixed(bot_hex)?;
             if let Some(hosted) = groups
                 .iter()
                 .find(|g| g.handle == scope)
@@ -165,6 +169,30 @@ pub(super) fn settle(
                 "UPDATE bot_keys SET secret=NULL, removed=1 WHERE scope=? AND bot=?",
                 params![scope, bot],
             )?;
+            // If an approval reply was lost before settling, also retire its prepared key
+            // so a later `groups.commands.status` for that approval never revives the bot.
+            let mut q = db.prepare("SELECT request FROM commands WHERE scope=?")?;
+            let saved: Vec<String> = q
+                .query_map([scope], |r| r.get(0))?
+                .collect::<std::result::Result<_, _>>()?;
+            for raw in saved {
+                if let Ok(req) = serde_json::from_str::<Value>(&raw) {
+                    if req["kind"].as_str() == Some("bots.approve")
+                        && req["botId"].as_str() == Some(bot_hex)
+                    {
+                        if let Some(pub_hex) = req["publicKey"].as_str() {
+                            if let Ok(pub_bytes) = fixed::<65>(pub_hex) {
+                                if let Some((key_op, _)) = find_key_op(db, scope, &pub_bytes)? {
+                                    db.execute(
+                                        "UPDATE bot_keys SET secret=NULL, removed=1 WHERE scope=? AND op_id=?",
+                                        params![scope, key_op],
+                                    )?;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             // A removed bot never reads mentions or replies again.
             db.execute(
                 "DELETE FROM bot_starts WHERE scope=? AND bot=?",
@@ -337,6 +365,14 @@ pub(super) async fn register(profile: &mut Profile, input: &str) -> Result<Value
         )
         .await?
     } else if let Some((owner, key, _, _)) = external {
+        let key_exists: bool = profile.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM bot_keys WHERE scope=? AND op_id=?)",
+            params![req.group_id, req.op_id],
+            |r| r.get(0),
+        )?;
+        if key_exists {
+            return Err(crate::Failure("id_conflict"));
+        }
         let me = {
             let mut client = connect(&profile.endpoint, &profile.groups, &req.group_id).await?;
             client.group_directory().await?.my_member_id
@@ -440,7 +476,7 @@ pub(super) async fn approve(profile: &mut Profile, input: &str) -> Result<Value>
     let bot: [u8; 16] = fixed(&req.bot_id)?;
     let expected = counter(&req.expected_revision)?;
     let pub_bytes: [u8; 65] = fixed(&req.public_key)?;
-    let _ = PublicKey::from_sec1(&pub_bytes).map_err(|_| INVALID)?;
+    let key = PublicKey::from_sec1(&pub_bytes).map_err(|_| INVALID)?;
     check_private_group(profile, &req.group_id)?;
     let request = json!({
         "kind": "bots.approve",
@@ -471,13 +507,13 @@ pub(super) async fn approve(profile: &mut Profile, input: &str) -> Result<Value>
         &req.op_id,
         &text,
         expected,
-        (!journaled).then_some(Action::ApproveBot(bot)),
+        (!journaled).then_some(Action::ApproveBotWithKey { bot, key }),
     )
     .await;
     let receipt = match sent {
         Ok(receipt) => receipt,
         Err(failure) => {
-            if !journaled && refused(&failure) {
+            if !journaled && (refused(&failure) || failure.code() == "access_denied") {
                 profile.db.execute(
                     "DELETE FROM commands WHERE scope=? AND op_id=?",
                     params![req.group_id, req.op_id],

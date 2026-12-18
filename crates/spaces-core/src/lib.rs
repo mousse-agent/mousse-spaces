@@ -96,6 +96,10 @@ pub enum Command {
     },
     /// The bot's owner consents to a bot registered for them by a moderator.
     ApproveBot(Id),
+    ApproveBotWithKey {
+        bot: Id,
+        key: PublicKey,
+    },
     RemoveMember(Id),
     RemoveBot(Id),
     RevokeDevice(Id),
@@ -246,6 +250,11 @@ impl Command {
                 ]
             }
             Self::ApproveBot(id) => vec![Text("bot.approve".into()), bytes(id)],
+            Self::ApproveBotWithKey { bot, key } => vec![
+                Text("bot.approve".into()),
+                bytes(bot),
+                bytes(key.as_bytes()),
+            ],
             Self::RemoveMember(id) => vec![Text("remove".into()), bytes(id)],
             Self::RemoveBot(id) => vec![Text("disable".into()), bytes(id)],
             Self::RevokeDevice(id) => vec![Text("revoke".into()), bytes(id)],

@@ -3219,7 +3219,8 @@ async fn moderator_registers_a_members_bot_and_the_owner_approves_and_runs_it() 
         json!({"groupId":mina_handle,"bots":[{"botId":bot_id,"name":"AdaBot","ownerMemberId":ada_member_hex}]})
     );
 
-    // 3. Owner (Ada) cannot approve with a key she does not hold.
+    // 3. Owner (Ada) cannot approve with a key she does not hold, nor with a different
+    // prepared key than the one registered on the server (R1).
     let unknown_pub = hex::encode(key(99).public_key().as_bytes());
     assert_eq!(
         ada.call(
@@ -3227,6 +3228,42 @@ async fn moderator_registers_a_members_bot_and_the_owner_approves_and_runs_it() 
             &json!({"groupId":ada_handle,"opId":"app-bad","expectedRevision":registered["revision"],"botId":bot_id,"publicKey":unknown_pub})
         )["error"],
         "not_found"
+    );
+    let other_pub = ada.call(
+        "groups.bots.prepare",
+        &json!({"groupId":ada_handle,"opId":"prep-2","name":"OtherBot"}),
+    )["result"]["publicKey"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        ada.call(
+            "groups.bots.approve",
+            &json!({"groupId":ada_handle,"opId":"app-wrong-key","expectedRevision":registered["revision"],"botId":bot_id,"publicKey":other_pub})
+        )["error"],
+        "access_denied"
+    );
+    // The bot is still pending after the mismatched-key refusal.
+    assert_eq!(
+        mina.call("groups.bots.pending", &json!({"groupId":mina_handle}))["result"]["bots"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // Moderator reusing a prepare opId for cross-member registration conflicts (R2).
+    assert!(mina.call(
+        "groups.bots.prepare",
+        &json!({"groupId":mina_handle,"opId":"mina-prep","name":"MinaOwn"})
+    )["result"]["publicKey"]
+        .is_string());
+    assert_eq!(
+        mina.call(
+            "groups.bots.register",
+            &json!({"groupId":mina_handle,"opId":"mina-prep","expectedRevision":registered["revision"],"name":"Reuse","ownerMemberId":ada_member_hex,"publicKey":other_pub})
+        )["error"],
+        "id_conflict"
     );
 
     // 4. Owner (Ada) approves with her prepared public key.
@@ -3312,10 +3349,42 @@ async fn moderator_registers_a_members_bot_and_the_owner_approves_and_runs_it() 
         json!({"groupId":ada_handle,"bots":[{"botId":bot_id,"name":"AdaBot"}]})
     );
 
+    // 7. Removing a bot after a lost approval reply retires its prepared key so a later
+    // `groups.commands.status` for the approval never revives it (R3).
     ada2.finish();
+    rusqlite::Connection::open(ada_dir.join("client.sqlite"))
+        .unwrap()
+        .execute("UPDATE bot_keys SET bot=NULL", [])
+        .unwrap();
+    let mut ada3 = Pipe::start(ada_dir);
+    ada3.hello();
+    let rev_now = ada3.call("groups.info", &json!({"groupId":ada_handle}))["result"]["revision"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(ada3.call(
+        "groups.bots.remove",
+        &json!({"groupId":ada_handle,"opId":"rem-1","expectedRevision":rev_now,"botId":bot_id})
+    )["result"]["revision"]
+        .is_string());
+    assert_eq!(
+        ada3.call(
+            "groups.commands.status",
+            &json!({"groupId":ada_handle,"opId":"app-1"})
+        )["result"]["state"],
+        "committed"
+    );
+    assert_eq!(
+        ada3.call("groups.bots.list", &json!({"groupId":ada_handle}))["result"],
+        json!({"groupId":ada_handle,"bots":[]})
+    );
+
+    ada3.finish();
     mina.finish();
-    // Moderator holds no bot private keys.
-    assert!(bot_rows(mina_dir).is_empty());
+    // Moderator holds no bot bound to Ada's bot (only its own unused prepared key from R2).
+    assert!(bot_rows(mina_dir)
+        .iter()
+        .all(|(_, bot, _, _)| bot.is_none()));
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
 }

@@ -54,6 +54,13 @@ pub fn key(k: PublicKey) -> Value {
 pub fn public(f: &mut Fields, n: u64) -> Result<PublicKey> {
     PublicKey::from_sec1(&f.bytes(n)?).map_err(|_| Invalid)
 }
+pub fn optional_public(f: &mut Fields, n: u64) -> Result<Option<PublicKey>> {
+    match f.optional(n) {
+        None => Ok(None),
+        Some(Bytes(b)) => Ok(Some(PublicKey::from_sec1(&b).map_err(|_| Invalid)?)),
+        _ => Err(Invalid),
+    }
+}
 pub fn pack(mut items: Vec<(u64, Value)>) -> Vec<u8> {
     items.sort_unstable_by_key(|p| p.0);
     encode(&Map(items))
@@ -629,6 +636,10 @@ pub enum Action {
     },
     /// The owner's consent to a bot a moderator registered for them.
     ApproveBot(Id),
+    ApproveBotWithKey {
+        bot: Id,
+        key: PublicKey,
+    },
     RemoveBot(Id),
     TransferOwner {
         successor: Id,
@@ -739,6 +750,9 @@ impl Action {
                 pack(vec![(1, text(name)), (2, key(*k)), (3, bytes(owner))]),
             ),
             Self::ApproveBot(bot) => ("bot.approve", pack(vec![(1, bytes(bot))])),
+            Self::ApproveBotWithKey { bot, key: k } => {
+                ("bot.approve", pack(vec![(1, bytes(bot)), (2, key(*k))]))
+            }
             Self::RemoveBot(bot) => ("bot.remove", pack(vec![(1, bytes(bot))])),
             Self::TransferOwner {
                 successor,
@@ -853,7 +867,13 @@ impl Action {
                 key: public(&mut p, 2)?,
                 owner: p.fixed(3)?,
             },
-            "bot.approve" => Self::ApproveBot(p.fixed(1)?),
+            "bot.approve" => {
+                let bot = p.fixed(1)?;
+                match optional_public(&mut p, 2)? {
+                    Some(key) => Self::ApproveBotWithKey { bot, key },
+                    None => Self::ApproveBot(bot),
+                }
+            }
             "bot.remove" => Self::RemoveBot(p.fixed(1)?),
             // The store checks the successor's device signature at commit.
             "owner.transfer" => {
