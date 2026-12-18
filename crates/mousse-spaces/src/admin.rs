@@ -138,7 +138,7 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
             Err(_) if receipt_deadline(&body).is_some() => cbor::encode(&error("stage_refused")),
             Err(_) => cbor::encode(&error("busy")),
         };
-        let limit = if op_is(&reply_op, "roster") {
+        let limit = if op_is(&reply_op, "settle") {
             ROSTER_REPLY_MAX
         } else {
             REPLY_MAX
@@ -255,7 +255,7 @@ fn finish_stage(
     }
 }
 
-/// `status` once the owner has initialized the Space: the stage plus the
+/// Settlement once the owner has initialized the Space: the stage plus the
 /// first receipt, which Plus checks against its reservation.
 fn initialized(i: &spaces_store::Initialization) -> Value {
     let Ok(device) = spaces_core::PublicKey::from_sec1(&i.device) else {
@@ -364,36 +364,27 @@ fn respond(engine: &mut Engine, body: &[u8], clock: &dyn Fn() -> u64) -> Value {
         return error("invalid_request");
     };
     match op.as_str() {
-        "roster" => {
+        "settle" => {
+            use spaces_store::Settlement;
+            let (Ok(epoch), Ok(intent)) = (f.uint(3), f.text(4)) else {
+                return error("invalid_request");
+            };
             if f.finish().is_err() {
                 return error("invalid_request");
             }
-            match m.store.roster(space) {
-                Ok(Some(r)) => bounded(roster(space, &r)),
-                Ok(None) => Value::Map(vec![
-                    (1, Value::Text("none".into())),
-                    (2, Value::Bytes(space.to_vec())),
-                ]),
-                Err(_) => error("storage_unavailable"),
-            }
-        }
-        "status" => {
-            if f.finish().is_err() {
-                return error("invalid_request");
-            }
-            match m.store.initialization(space) {
-                Ok(Some(i)) => return initialized(&i),
-                Ok(None) => {}
+            let state = match m.store.settle(space, epoch, &intent, clock()) {
+                Ok(Settlement::Roster(r)) => return bounded(roster(space, &r)),
+                Ok(Settlement::Active(i)) => return initialized(&i),
+                Ok(Settlement::Pending) => "pending".to_owned(),
+                Ok(Settlement::Deleted) => "deleted".to_owned(),
+                Ok(Settlement::Purged(reason)) => format!("purged_{reason}"),
                 Err(_) => return error("storage_unavailable"),
-            }
-            match m.store.assignment(space) {
-                Ok(Some(r)) => receipt("staged", r),
-                Ok(None) => Value::Map(vec![
-                    (1, Value::Text("none".into())),
-                    (2, Value::Bytes(space.to_vec())),
-                ]),
-                Err(_) => error("storage_unavailable"),
-            }
+            };
+            Value::Map(vec![
+                (1, Value::Text(state)),
+                (2, Value::Bytes(space.to_vec())),
+                (3, Value::Uint(epoch)),
+            ])
         }
         "stage" => {
             let (Ok(epoch), Ok(raw)) = (f.uint(3), f.bytes(4)) else {

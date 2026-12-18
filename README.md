@@ -601,14 +601,12 @@ in a request are refused.
 | Request | Fields |
 |---|---|
 | stage | `{1: "stage", 2: spaceId (16 bytes), 3: epoch (uint), 4: receipt (bytes, at most 2048)}` |
-| status | `{1: "status", 2: spaceId (16 bytes)}` |
-| roster | `{1: "roster", 2: spaceId (16 bytes)}` |
+| settle | `{1: "settle", 2: spaceId, 3: epoch, 4: "inspect" or "roster" or "cancel" or "expire"}` |
 | deny | `{1: "deny", 2: endpointRef (32 bytes), 3: untilMs (uint)}` |
 | undeny | `{1: "undeny", 2: endpointRef (32 bytes)}` |
 
 The receipt is the signed `mousse-spaces-assignment-v1` envelope the Plus
-issuer signs for a `stage` job. It is checked exactly as `plus-space-store`
-checks it: an issuer pinned in `ISSUER_KEYS` (chosen by key ID, key 2) signed
+issuer signs for a `stage` job. An issuer pinned in `ISSUER_KEYS` (chosen by key ID, key 2) signed
 it, keys 3 and 4 name this node and boot, key 7 is `stage`, epoch and policy
 version are 1, both limits are positive, key 10 lies 1 to 30 000 ms ahead and
 key 11 is 1. Its Space and epoch must equal fields 2 and 3. If the receipt's key 10 passes while
@@ -617,10 +615,10 @@ way, so an expired receipt gets `invalid_receipt`; ask Plus for a fresh one.
 
 | Reply | Fields |
 |---|---|
-| staged | `{1: "staged", 2: spaceId, 3: epoch, 4: jobId, 5: handle}` (also `status` of a staged Space) |
+| staged | `{1: "staged", 2: spaceId, 3: epoch, 4: jobId, 5: handle}` |
 | exists | `{1: "exists", 2: spaceId, 3: epoch, 4: jobId, 5: handle}`: this (spaceId, epoch, jobId) was already staged and its file was revalidated |
-| none | `{1: "none", 2: spaceId}`: `status` of an unstaged Space |
-| initialized | `{1: "initialized", 2: spaceId, 3: epoch, 4: jobId, 5: handle, 7: ownerDeviceKeyHash (32), 8: creationOpId (16), 9: intentHash (32), 10: generalChannelId (16), 11: initializedAtMs (uint)}`: `status` once the owner has initialized the Space |
+| settlement | `{1: state, 2: spaceId, 3: epoch}` |
+| initialized | `{1: "initialized", 2: spaceId, 3: epoch, 4: jobId, 5: handle, 7: ownerDeviceKeyHash (32), 8: creationOpId (16), 9: intentHash (32), 10: generalChannelId (16), 11: initializedAtMs (uint)}` |
 | roster | `{1: "roster", 2: spaceId, 3: epoch, 4: seq, 5: [{1: personRef (32), 2: role}], 6: [{1: botKeyHash (32), 2: ownerPersonRef (32)}]}` |
 | denied | `{1: "denied", 2: endpointRef, 3: untilMs}` |
 | undenied | `{1: "undenied", 2: endpointRef}` (also when nothing was denied) |
@@ -630,16 +628,23 @@ Error codes: `invalid_request`, `invalid_receipt`, `stage_refused` (the
 store refused it, for example another epoch or job for this Space), `busy`,
 `storage_unavailable`, `deny_list_full`, `too_large` and `not_managed`. Retry `stage` with the same receipt
 after any uncertain result while it is still fresh. Rust callers can use
-`mousse_spaces::admin_call(path, request)`. Retirement is not offered yet.
+`mousse_spaces::admin_call(path, request)`.
 
-`initialized` is reported only after the owner's initialization has been
-committed, flushed and recorded in the catalog; until then `status` says
-`staged`. It comes from the Space file's first receipt after the file is
-reverified through the store's checked open. Plus checks fields 7 and 8 against the reserved creator device
+The store serializes settlement with staging and initialization. A pending
+Space answers `pending` until the supervisor requests cancellation or expiry.
+Once initialized it returns the first receipt, even when cancellation races
+with initialization. An active Space answers a roster request with its members
+and bots. Only a committed owner deletion yields `deleted`. The host retains
+the departing device's receipt for an hour and then removes the files.
+`purged_deleted`, `purged_cancelled` and `purged_expired` confirm removal.
+The catalog records the terminal outcome before unlinking files so a retry
+can complete interrupted removal and delayed jobs cannot restage the ID.
+
+Plus checks fields 7 and 8 against the reserved creator device
 (the SHA-256 fingerprint of its SEC1 key, as in passes) and creation
 operation; field 9 is the bootstrap hash of the name and display name.
 Field 11 is the node clock (Unix ms) when the first receipt was committed,
-recorded with the finalization and never derived later; a retry keeps it.
+recorded in the same transaction as the owner and general channel.
 
 `deny` refuses every pass whose `endpointRef` (pass key 16) matches until
 `untilMs`, and closes open sessions and subscriptions admitted with it at
@@ -653,7 +658,7 @@ denial is lifted again before the session notices. At most 4096 denials are kept
 dropped first, and `deny_list_full` is returned when none can be. The list
 is held in memory: the supervisor re-sends live denials after a restart.
 
-`roster` answers `none` until the Space is `initialized`. It lists active
+The roster lists active
 members by the pass `personRef` (key 7) recorded when they were admitted (the
 owner at `initialize`) with role `owner`, `admin` or `member`, and active bots
 by the SHA-256 of their SEC1 key with their owner's `personRef`. Members

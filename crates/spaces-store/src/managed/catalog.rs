@@ -86,13 +86,10 @@ impl ManagedStore {
             fs::create_dir(&spaces)?;
             files::sync_directory(root)?;
         }
-        // Owner initializations whose post-commit finalization completed.
         catalog.execute_batch(
-            "CREATE TABLE IF NOT EXISTS initialized(
-                space_id BLOB PRIMARY KEY CHECK(length(space_id)=16),
-                handle BLOB NOT NULL CHECK(length(handle)=16),
-                initialized_at INTEGER NOT NULL CHECK(initialized_at>0)
-            ) STRICT;",
+            "CREATE TABLE IF NOT EXISTS retired(
+            space_id BLOB PRIMARY KEY, epoch INTEGER NOT NULL, reason TEXT NOT NULL
+        ) STRICT;",
         )?;
         Ok(Self {
             spaces,

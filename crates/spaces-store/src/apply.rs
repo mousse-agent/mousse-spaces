@@ -439,6 +439,7 @@ impl Session<'_> {
                     )?;
                     if tracked {
                         db.execute("DELETE FROM person_refs", [])?;
+                        db.execute("UPDATE stage SET state='deleted',purge_ms=(SELECT until FROM departures WHERE actor=?)", [self.key.as_bytes().as_slice()])?;
                     }
                     self.group
                 }
