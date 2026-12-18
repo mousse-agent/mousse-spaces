@@ -64,7 +64,7 @@ impl Session<'_> {
                 // A moderator may register for any member; a member only for themselves.
                 RegisterBotFor { owner: target, .. } => moderator || *target == id,
                 // Only the owner consents, from one of their own devices.
-                ApproveBot(bot) => db.query_row(
+                ApproveBot(bot) | ApproveBotWithKey { bot, .. } => db.query_row(
                     "SELECT EXISTS(SELECT 1 FROM bots WHERE id=? AND owner=?)",
                     params![bot, id],
                     |r| r.get::<_, bool>(0),
@@ -178,7 +178,7 @@ impl Session<'_> {
 
             let invalidates_enrollment = matches!(
                 command,
-                Admit { .. } | RegisterBot { .. } | RegisterBotFor { .. } | ApproveBot(_) | RemoveMember(_) | RevokeDevice(_)
+                Admit { .. } | RegisterBot { .. } | RegisterBotFor { .. } | ApproveBot(_) | ApproveBotWithKey { .. } | RemoveMember(_) | RevokeDevice(_)
                     | ApproveDevice { .. }
                     | RevokeBound { .. } | SetAdmin { admin: false, .. } | Withdraw(_)
                     | Decide { approve: true, .. } | DeleteGroup
@@ -250,6 +250,16 @@ impl Session<'_> {
                     changed(db.execute(
                         "UPDATE bots SET enabled=1,runner=? WHERE id=? AND owner=? AND NOT enabled",
                         params![device, bot, id],
+                    )?)?;
+                    bot
+                }
+                ApproveBotWithKey { bot, key } => {
+                    pending_table(db)?;
+                    changed(db.execute("DELETE FROM pending_bots WHERE bot=?", [bot])?)?;
+                    capacity(db, "SELECT count(*) FROM active_bots", MAX_BOTS)?;
+                    changed(db.execute(
+                        "UPDATE bots SET enabled=1,runner=? WHERE id=? AND owner=? AND NOT enabled AND pub=?",
+                        params![device, bot, id, key.as_bytes().as_slice()],
                     )?)?;
                     bot
                 }

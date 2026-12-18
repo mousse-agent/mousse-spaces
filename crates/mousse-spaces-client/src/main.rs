@@ -323,7 +323,9 @@ async fn serve(
                                     | Operation::CreateStatus
                                     | Operation::PassSupply
                                     | Operation::IssuersSet
+                                    | Operation::BotsPrepare
                                     | Operation::BotsRegister
+                                    | Operation::BotsApprove
                                     | Operation::BotsRemove
                                     | Operation::BotsList
                                     | Operation::BotsPending

@@ -341,6 +341,8 @@ pub(crate) async fn dispatch(profile: &mut Profile, op: Operation, input: &str) 
                 | Operation::Connect
                 | Operation::Confirm
                 | Operation::Status
+                | Operation::BotsPrepare
+                | Operation::BotsApprove
         )
     {
         return Err(crate::Failure("unsupported"));
@@ -417,7 +419,9 @@ pub(crate) async fn dispatch(profile: &mut Profile, op: Operation, input: &str) 
         Operation::Join => Box::pin(join::join(profile, input)).await,
         Operation::JoinStatus => Box::pin(join::status(profile, input)).await,
         Operation::JoinCancel => Box::pin(join::cancel(profile, input)).await,
+        Operation::BotsPrepare => bots::prepare(profile, input),
         Operation::BotsRegister => Box::pin(bots::register(profile, input)).await,
+        Operation::BotsApprove => Box::pin(bots::approve(profile, input)).await,
         Operation::BotsRemove => Box::pin(bots::remove(profile, input)).await,
         Operation::BotsList => bots::list(profile, input),
         Operation::BotsPending => Box::pin(bots::pending(profile, input)).await,
