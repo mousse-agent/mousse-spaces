@@ -3070,3 +3070,252 @@ async fn watch_passes_live_mentions_only_when_present() {
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn moderator_registers_a_members_bot_and_the_owner_approves_and_runs_it() {
+    let root = Box::leak(Box::new(tempfile::tempdir().unwrap()));
+    let mut store = Service::open(root.path()).unwrap();
+    let owner_key = key(3);
+    let g = store.create(&owner_key, [1; 16], "Atlas", "Mina").unwrap();
+    let ada_member = store
+        .session(g.group, &owner_key)
+        .unwrap()
+        .apply(
+            [3; 16],
+            1,
+            Command::Admit {
+                display: "Ada".into(),
+                key: key(4).public_key(),
+                admin: false,
+            },
+        )
+        .unwrap();
+    let (e, stop, task) = serve(store).await;
+
+    let mina_profile = tempfile::tempdir().unwrap();
+    let mina_dir = mina_profile.path();
+    let ada_profile = tempfile::tempdir().unwrap();
+    let ada_dir = ada_profile.path();
+    #[cfg(unix)]
+    {
+        protect(mina_dir, 0o700);
+        protect(ada_dir, 0o700);
+    }
+    provision(mina_dir, &e, 1, &[(g.group, 3)]);
+    provision(ada_dir, &e, 2, &[(g.group, 4)]);
+
+    // Version 1 refuses the new ops.
+    let mut v1 = Pipe::start(ada_dir);
+    v1.call("hello", &json!({"version":1}));
+    let ada_handle = v1.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
+    assert_eq!(
+        v1.call(
+            "groups.bots.prepare",
+            &json!({"groupId":ada_handle,"opId":"prep-v1","name":"AdaBot"})
+        )["error"],
+        "unsupported"
+    );
+    assert_eq!(
+        v1.call(
+            "groups.bots.approve",
+            &json!({"groupId":ada_handle,"opId":"app-v1","expectedRevision":"2","botId":hex::encode([1; 16]),"publicKey":hex::encode(key(9).public_key().as_bytes())})
+        )["error"],
+        "unsupported"
+    );
+    v1.finish();
+
+    // Version 2 advertises both new ops.
+    let mut ada = Pipe::start(ada_dir);
+    let hello = ada.call("hello", &json!({"version":2}))["result"].clone();
+    for op in ["groups.bots.prepare", "groups.bots.approve"] {
+        assert!(
+            hello["capabilities"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(op)),
+            "{op}"
+        );
+    }
+
+    // 1. Owner (Ada) prepares a bot key locally; only the public key is returned.
+    let prep = json!({"groupId":ada_handle,"opId":"prep-1","name":"AdaBot"});
+    let prepared = ada.call("groups.bots.prepare", &prep)["result"].clone();
+    assert_eq!(prepared["groupId"], ada_handle);
+    assert_eq!(prepared["name"], "AdaBot");
+    let pub_hex = prepared["publicKey"].as_str().unwrap().to_string();
+    assert_eq!(pub_hex.len(), 130);
+    // Retrying with the same opId returns the same public key; changing the name conflicts.
+    assert_eq!(ada.call("groups.bots.prepare", &prep)["result"], prepared);
+    assert_eq!(
+        ada.call(
+            "groups.bots.prepare",
+            &json!({"groupId":ada_handle,"opId":"prep-1","name":"Other"})
+        )["error"],
+        "id_conflict"
+    );
+    // Not approved yet, so Ada does not run it yet.
+    assert_eq!(
+        ada.call("groups.bots.list", &json!({"groupId":ada_handle}))["result"],
+        json!({"groupId":ada_handle,"bots":[]})
+    );
+
+    // 2. Moderator (Mina) registers the bot for Ada using Ada's public key.
+    let mut mina = Pipe::start(mina_dir);
+    mina.hello();
+    let mina_handle =
+        mina.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
+    let info = mina.call("groups.info", &json!({"groupId":mina_handle}))["result"].clone();
+    let mina_member = info["myMemberId"].as_str().unwrap().to_string();
+    let ada_member_hex = hex::encode(ada_member.id);
+
+    // Passing only one of ownerMemberId/publicKey is invalid.
+    assert_eq!(
+        mina.call(
+            "groups.bots.register",
+            &json!({"groupId":mina_handle,"opId":"bad-1","expectedRevision":info["revision"],"name":"AdaBot","ownerMemberId":ada_member_hex})
+        )["error"],
+        "invalid_request"
+    );
+    // Passing own memberId with an external publicKey is invalid.
+    assert_eq!(
+        mina.call(
+            "groups.bots.register",
+            &json!({"groupId":mina_handle,"opId":"bad-2","expectedRevision":info["revision"],"name":"AdaBot","ownerMemberId":mina_member,"publicKey":pub_hex})
+        )["error"],
+        "invalid_request"
+    );
+    // A regular member cannot register a bot for someone else.
+    assert_eq!(
+        ada.call(
+            "groups.bots.register",
+            &json!({"groupId":ada_handle,"opId":"bad-3","expectedRevision":info["revision"],"name":"MinaBot","ownerMemberId":mina_member,"publicKey":pub_hex})
+        )["error"],
+        "access_denied"
+    );
+
+    let reg = json!({
+        "groupId": mina_handle,
+        "opId": "reg-1",
+        "expectedRevision": info["revision"],
+        "name": "AdaBot",
+        "ownerMemberId": ada_member_hex,
+        "publicKey": pub_hex
+    });
+    let registered = mina.call("groups.bots.register", &reg)["result"].clone();
+    let bot_id = registered["botId"].as_str().unwrap().to_string();
+    assert_eq!(bot_id.len(), 32);
+    // Retry under the same opId returns the same receipt.
+    assert_eq!(
+        mina.call("groups.bots.register", &reg)["result"],
+        registered
+    );
+    // Bot is pending and not on the active roster yet.
+    assert_eq!(
+        mina.call("groups.info", &json!({"groupId":mina_handle}))["result"]["bots"],
+        json!([])
+    );
+    assert_eq!(
+        mina.call("groups.bots.pending", &json!({"groupId":mina_handle}))["result"],
+        json!({"groupId":mina_handle,"bots":[{"botId":bot_id,"name":"AdaBot","ownerMemberId":ada_member_hex}]})
+    );
+
+    // 3. Owner (Ada) cannot approve with a key she does not hold.
+    let unknown_pub = hex::encode(key(99).public_key().as_bytes());
+    assert_eq!(
+        ada.call(
+            "groups.bots.approve",
+            &json!({"groupId":ada_handle,"opId":"app-bad","expectedRevision":registered["revision"],"botId":bot_id,"publicKey":unknown_pub})
+        )["error"],
+        "not_found"
+    );
+
+    // 4. Owner (Ada) approves with her prepared public key.
+    let approve = json!({
+        "groupId": ada_handle,
+        "opId": "app-1",
+        "expectedRevision": registered["revision"],
+        "botId": bot_id,
+        "publicKey": pub_hex
+    });
+    let approved = ada.call("groups.bots.approve", &approve)["result"].clone();
+    assert!(approved["revision"].is_string());
+    // Retry under the same opId returns the same receipt.
+    assert_eq!(
+        ada.call("groups.bots.approve", &approve)["result"],
+        approved
+    );
+
+    // Active roster now includes AdaBot owned by Ada; pending is empty.
+    let after = mina.call("groups.info", &json!({"groupId":mina_handle}))["result"].clone();
+    assert_eq!(after["bots"].as_array().unwrap().len(), 1);
+    assert_eq!(after["bots"][0]["botId"], bot_id);
+    assert_eq!(after["bots"][0]["name"], "AdaBot");
+    assert_eq!(after["bots"][0]["ownerMemberId"], ada_member_hex);
+    assert_eq!(
+        mina.call("groups.bots.pending", &json!({"groupId":mina_handle}))["result"],
+        json!({"groupId":mina_handle,"bots":[]})
+    );
+
+    // 5. Ada runs the bot; Mina cannot.
+    assert_eq!(
+        ada.call("groups.bots.list", &json!({"groupId":ada_handle}))["result"],
+        json!({"groupId":ada_handle,"bots":[{"botId":bot_id,"name":"AdaBot"}]})
+    );
+    assert_eq!(
+        mina.call("groups.bots.list", &json!({"groupId":mina_handle}))["result"],
+        json!({"groupId":mina_handle,"bots":[]})
+    );
+    let general = after["channels"][0]["channelId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(ada.call(
+        "groups.bots.mentions",
+        &json!({"groupId":ada_handle,"botId":bot_id})
+    )["result"]["start"]
+        .is_string());
+    assert!(ada
+        .call(
+            "groups.bots.reply",
+            &json!({"groupId":ada_handle,"botId":bot_id,"opId":"rep-1","channelId":general,"text":"Hello from AdaBot"})
+        )["result"]["messageId"]
+        .is_string());
+    assert_eq!(
+        mina.call(
+            "groups.bots.mentions",
+            &json!({"groupId":mina_handle,"botId":bot_id})
+        )["error"],
+        "access_denied"
+    );
+
+    // 6. Crash recovery: if settle did not finish, groups.commands.status re-binds bot_keys.
+    ada.finish();
+    rusqlite::Connection::open(ada_dir.join("client.sqlite"))
+        .unwrap()
+        .execute("UPDATE bot_keys SET bot=NULL", [])
+        .unwrap();
+    let mut ada2 = Pipe::start(ada_dir);
+    ada2.hello();
+    assert_eq!(
+        ada2.call("groups.bots.list", &json!({"groupId":ada_handle}))["result"],
+        json!({"groupId":ada_handle,"bots":[]})
+    );
+    let recovered = ada2.call(
+        "groups.commands.status",
+        &json!({"groupId":ada_handle,"opId":"app-1"}),
+    )["result"]
+        .clone();
+    assert_eq!(recovered["state"], "committed");
+    assert_eq!(recovered["result"], approved);
+    assert_eq!(
+        ada2.call("groups.bots.list", &json!({"groupId":ada_handle}))["result"],
+        json!({"groupId":ada_handle,"bots":[{"botId":bot_id,"name":"AdaBot"}]})
+    );
+
+    ada2.finish();
+    mina.finish();
+    // Moderator holds no bot private keys.
+    assert!(bot_rows(mina_dir).is_empty());
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
