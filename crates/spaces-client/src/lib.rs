@@ -1194,7 +1194,7 @@ fn history_request(channel: Id, before: Option<u64>) -> Vec<u8> {
 }
 
 /// One message and its annotation, checked against each other.
-fn verified(signed: &[u8], meta: Option<Vec<u8>>) -> Result<(Message, Option<Meta>)> {
+pub(crate) fn verified(signed: &[u8], meta: Option<Vec<u8>>) -> Result<(Message, Option<Meta>)> {
     let (message, digest) = Message::verify(signed)?;
     let meta = match meta {
         Some(raw) => Some(Meta::verify(&raw, &message, digest)?),

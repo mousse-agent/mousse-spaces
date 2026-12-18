@@ -1,7 +1,7 @@
 //! Live delivery for an open Group session.
 use crate::{count, random, Client, Error, Result, Transport};
 use spaces_core::{
-    wire::{bytes, pack, Fields, Message, SpaceSigner, Value::*},
+    wire::{bytes, pack, Fields, Message, Meta, SpaceSigner, Value::*},
     Id,
 };
 
@@ -16,6 +16,7 @@ pub enum Event {
         seq: u64,
         committed: u64,
         message: Message,
+        meta: Option<Box<Meta>>,
     },
     /// The roster, channels, permissions or Group settings changed. Re-read
     /// what you show.
@@ -108,11 +109,7 @@ impl Subscription {
     fn event(&mut self, kind: &str, mut f: Fields) -> Result<Event> {
         match kind {
             "message" => {
-                let channel: Id = f.fixed(2)?;
-                let seq = count(&mut f, 3)?;
-                let committed = count(&mut f, 4)?;
-                let (message, _) = Message::verify(&f.bytes(5)?)?;
-                f.finish()?;
+                let (channel, seq, committed, message, meta) = decode_message(f)?;
                 let cursor = self
                     .cursors
                     .iter_mut()
@@ -128,6 +125,7 @@ impl Subscription {
                     seq,
                     committed,
                     message,
+                    meta: meta.map(Box::new),
                 })
             }
             "changed" => {
@@ -146,5 +144,103 @@ impl Subscription {
     /// The last sequence received per channel, to resume after a reconnect.
     pub fn cursors(&self) -> &[(Id, u64)] {
         &self.cursors
+    }
+}
+
+fn decode_message(mut f: Fields) -> Result<(Id, u64, u64, Message, Option<Meta>)> {
+    let channel: Id = f.fixed(2)?;
+    let seq = count(&mut f, 3)?;
+    let committed = count(&mut f, 4)?;
+    let raw_meta = match f.optional(6) {
+        None => None,
+        Some(Bytes(raw)) => Some(raw),
+        Some(_) => return Err(Error::Invalid),
+    };
+    let (message, meta) = crate::verified(&f.bytes(5)?, raw_meta)?;
+    f.finish()?;
+    Ok((channel, seq, committed, message, meta))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mousse_net_core::identity::SoftwareKey;
+    use spaces_core::wire::text;
+
+    #[test]
+    fn live_message_verifies_optional_annotation_and_rejects_tampered_ones() {
+        let key = SoftwareKey::from_secret_bytes(&[7; 32]).unwrap();
+        let other = SoftwareKey::from_secret_bytes(&[8; 32]).unwrap();
+        let group = [1; 16];
+        let channel = [2; 16];
+        let bot = [3; 16];
+        let msg = Message {
+            group,
+            channel,
+            id: [4; 16],
+            member: [5; 16],
+            author: key.public_key(),
+            created: 1_700_000_000_000,
+            text: "Build, check this".into(),
+        };
+        let signed = msg.signed(&key).unwrap();
+        let meta = Meta::for_message(&signed, vec![bot], None).unwrap();
+        let annotation = meta.signed_with(&key).unwrap();
+
+        let encode = |extra: Option<spaces_core::wire::Value>| {
+            let mut fields = vec![
+                (1, text("message")),
+                (2, bytes(&channel)),
+                (3, Uint(1)),
+                (4, Uint(1_700_000_000_100)),
+                (5, Bytes(signed.clone())),
+            ];
+            if let Some(v) = extra {
+                fields.push((6, v));
+            }
+            let mut f = Fields::decode(&pack(fields)).unwrap();
+            assert_eq!(f.text(1).unwrap(), "message");
+            f
+        };
+
+        // Absent annotation is accepted.
+        let (_, seq, _, decoded, got_meta) = decode_message(encode(None)).unwrap();
+        assert_eq!((seq, decoded.text.as_str()), (1, "Build, check this"));
+        assert!(got_meta.is_none());
+
+        // Valid signed annotation is accepted and verified.
+        let (_, _, _, _, got_meta) =
+            decode_message(encode(Some(Bytes(annotation.clone())))).unwrap();
+        assert_eq!(got_meta, Some(meta));
+
+        // Corrupted annotation bytes are rejected.
+        let mut tampered = annotation.clone();
+        *tampered.last_mut().unwrap() ^= 0xff;
+        assert_eq!(
+            decode_message(encode(Some(Bytes(tampered)))).err(),
+            Some(Error::Invalid)
+        );
+
+        // Annotation signed for another message / by another key is rejected.
+        let other_msg = Message {
+            id: [9; 16],
+            author: other.public_key(),
+            ..msg
+        };
+        let other_signed = other_msg.signed(&other).unwrap();
+        let other_meta = Meta::for_message(&other_signed, vec![bot], None)
+            .unwrap()
+            .signed_with(&other)
+            .unwrap();
+        assert_eq!(
+            decode_message(encode(Some(Bytes(other_meta)))).err(),
+            Some(Error::Invalid)
+        );
+
+        // Wrong CBOR type for field 6 is rejected.
+        assert_eq!(
+            decode_message(encode(Some(Uint(1)))).err(),
+            Some(Error::Invalid)
+        );
     }
 }
