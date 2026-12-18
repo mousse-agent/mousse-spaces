@@ -3044,7 +3044,8 @@ async fn watch_passes_live_mentions_only_when_present() {
     assert_eq!(
         ev2,
         json!({"ev":"groups.changed","groupId":handle,"channelId":general,
-            "reason":"message","head":"3","mentions":[bot_hex],"watchId":"2"})
+            "reason":"message","head":"3","mentions":[bot_hex],
+            "messageId":hex::encode(mentioned.id()),"watchId":"2"})
     );
 
     // 3. Bot reply with no mentions: mentions field is omitted.
