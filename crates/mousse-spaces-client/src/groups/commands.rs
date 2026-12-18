@@ -240,7 +240,7 @@ async fn resume(profile: &mut Profile, scope: &str, op: &str) -> Result<Option<V
                 id,
             };
             // Finish what a stop after the commit left undone locally.
-            super::bots::settle(&profile.db, scope, &request, &receipt)?;
+            super::bots::settle(&profile.db, &profile.groups, scope, &request, &receipt)?;
             Ok(Some(json!({"opId":op,"state":"committed",
                 "result":output(profile, scope, &request, &receipt)?})))
         }

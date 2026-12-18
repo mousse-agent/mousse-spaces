@@ -47,6 +47,8 @@ struct Supply {
     purpose: String,
     #[serde(default)]
     creation_op_id: Option<String>,
+    #[serde(default)]
+    bot_key_hash: Option<String>,
     origin: String,
     server_key: String,
     pass: String,
@@ -337,17 +339,40 @@ pub(super) fn supply(profile: &mut Profile, input: &str) -> Result<Value> {
     }
     // The parent alone is not trusted with the destination: Plus signs the
     // pass, and the pass names the node by the key it proves in `hello`.
-    let device = match req.creation_op_id.as_deref() {
-        Some(op) => {
-            let saved = row(profile, fixed(op)?)?.ok_or(UNKNOWN)?;
-            SoftwareKey::from_secret_bytes(&saved.secret)
-                .map_err(|_| STORAGE)?
-                .public_key()
+    let (expected_device_hash, expected_bot_hash) = match (
+        req.purpose.as_str(),
+        req.creation_op_id.as_deref(),
+        req.bot_key_hash.as_deref(),
+    ) {
+        ("bot", None, Some(bot_hash_hex)) => {
+            let bot_hash: [u8; 32] = fixed(bot_hash_hex)?;
+            let b = profile
+                .groups
+                .iter()
+                .find(|b| b.group == space && b.hosted.is_some())
+                .ok_or(crate::DENIED)?;
+            if !super::bots::has_bot_key(&profile.db, &b.handle, &bot_hash)? {
+                return Err(crate::DENIED);
+            }
+            (bot_hash, Some(bot_hash))
         }
-        None => match profile.groups.iter().find(|b| b.group == space) {
-            Some(b) => b.hosted.as_ref().ok_or(crate::DENIED)?.key.public_key(),
-            None => recovering(profile, space)?.1,
-        },
+        ("bot", _, _) => return Err(INVALID),
+        ("join", _, _) => return Err(Failure("unsupported")),
+        (_, _, Some(_)) => return Err(INVALID),
+        (_, Some(op), None) => {
+            let saved = row(profile, fixed(op)?)?.ok_or(UNKNOWN)?;
+            let pubkey = SoftwareKey::from_secret_bytes(&saved.secret)
+                .map_err(|_| STORAGE)?
+                .public_key();
+            (pubkey.fingerprint(), None)
+        }
+        (_, None, None) => {
+            let pubkey = match profile.groups.iter().find(|b| b.group == space) {
+                Some(b) => b.hosted.as_ref().ok_or(crate::DENIED)?.key.public_key(),
+                None => recovering(profile, space)?.1,
+            };
+            (pubkey.fingerprint(), None)
+        }
     };
     let issuers = IssuerKeys::new(pins.iter().copied());
     let signed = SpacePass::open(&pass, &issuers).map_err(|_| INVALID_PASS)?;
@@ -359,10 +384,11 @@ pub(super) fn supply(profile: &mut Profile, input: &str) -> Result<Value> {
         || signed.purpose != req.purpose
         || signed.expires != req.expires
         || signed.creation_op_id.map(hex::encode) != req.creation_op_id
+        || signed.bot_key_hash != expected_bot_hash
     {
         return Err(INVALID_PASS);
     }
-    if signed.device_key_hash != device.fingerprint() {
+    if signed.device_key_hash != expected_device_hash {
         return Err(INVALID_PASS);
     }
     if signed.node_id != server.fingerprint() {
@@ -401,7 +427,18 @@ pub(super) fn supply(profile: &mut Profile, input: &str) -> Result<Value> {
                 profile.initializing.insert(op, (space, supplied, false));
             }
         }
-        ("join", _) => return Err(Failure("unsupported")),
+        ("bot", None) => {
+            let bot_hash = expected_bot_hash.ok_or(INVALID)?;
+            let b = profile
+                .groups
+                .iter()
+                .find(|b| b.group == space)
+                .ok_or(crate::DENIED)?;
+            b.hosted
+                .as_ref()
+                .ok_or(crate::DENIED)?
+                .bot_supply(bot_hash, supplied)?;
+        }
         _ => return Err(INVALID),
     }
     Ok(json!({}))

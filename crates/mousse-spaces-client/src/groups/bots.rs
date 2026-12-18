@@ -2,7 +2,10 @@
 //! the parent sees only bot IDs and names. Registering and removing go through
 //! the same opId journal as the other Group edits.
 use super::{commands, commands::token, connect, counter, object, Profile};
-use crate::{profile::fixed, Result, INVALID, STORAGE};
+use crate::{
+    profile::{fixed, Binding, BotSession, Hosted, PASS_REQUIRED},
+    PublicKey, Result, INVALID, STORAGE,
+};
 use mousse_net_core::identity::SoftwareKey;
 use rusqlite::{params, OptionalExtension};
 use serde::Deserialize;
@@ -57,6 +60,7 @@ fn new_key() -> Result<SoftwareKey> {
 /// a stop between the commit and this step is finished later.
 pub(super) fn settle(
     db: &rusqlite::Connection,
+    groups: &[Binding],
     scope: &str,
     request: &Value,
     receipt: &commands::Receipt,
@@ -72,6 +76,24 @@ pub(super) fn settle(
         }
         Some("bots.remove") => {
             let bot: [u8; 16] = fixed(request["botId"].as_str().ok_or(STORAGE)?)?;
+            if let Some(hosted) = groups
+                .iter()
+                .find(|g| g.handle == scope)
+                .and_then(|g| g.hosted.as_ref())
+            {
+                let secret: Option<Zeroizing<[u8; 32]>> = db
+                    .query_row(
+                        "SELECT secret FROM bot_keys WHERE scope=? AND bot=? AND secret IS NOT NULL",
+                        params![scope, bot],
+                        |r| Ok(Zeroizing::new(r.get(0)?)),
+                    )
+                    .optional()?;
+                if let Some(secret) = secret {
+                    if let Ok(key) = SoftwareKey::from_secret_bytes(&secret) {
+                        hosted.bot_forget(key.public_key().fingerprint());
+                    }
+                }
+            }
             db.execute(
                 "UPDATE bot_keys SET secret=NULL, removed=1 WHERE scope=? AND bot=?",
                 params![scope, bot],
@@ -89,6 +111,23 @@ pub(super) fn settle(
         _ => {}
     }
     Ok(())
+}
+
+/// Whether this profile runs an active bot with key fingerprint `hash` in `scope`.
+pub(super) fn has_bot_key(db: &rusqlite::Connection, scope: &str, hash: &[u8; 32]) -> Result<bool> {
+    let mut query = db.prepare(
+        "SELECT secret FROM bot_keys WHERE scope=? AND bot IS NOT NULL AND removed=0 AND secret IS NOT NULL",
+    )?;
+    let rows = query.query_map([scope], |r| Ok(Zeroizing::new(r.get::<_, [u8; 32]>(0)?)))?;
+    for row in rows {
+        let secret = row?;
+        if let Ok(key) = SoftwareKey::from_secret_bytes(&secret) {
+            if key.public_key().fingerprint() == *hash {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 /// Proof that the server refused a new command, so it never committed.
@@ -175,7 +214,13 @@ pub(super) async fn register(profile: &mut Profile, input: &str) -> Result<Value
             }
         }
     };
-    settle(&profile.db, &req.group_id, &request, &receipt)?;
+    settle(
+        &profile.db,
+        &profile.groups,
+        &req.group_id,
+        &request,
+        &receipt,
+    )?;
     commands::output(profile, &req.group_id, &request, &receipt)
 }
 
@@ -201,7 +246,13 @@ pub(super) async fn remove(profile: &mut Profile, input: &str) -> Result<Value> 
         Some(Action::RemoveBot(bot)),
     )
     .await?;
-    settle(&profile.db, &req.group_id, &request, &receipt)?;
+    settle(
+        &profile.db,
+        &profile.groups,
+        &req.group_id,
+        &request,
+        &receipt,
+    )?;
     commands::output(profile, &req.group_id, &request, &receipt)
 }
 
@@ -279,22 +330,143 @@ fn run_key(profile: &Profile, scope: &str, bot: &[u8; 16]) -> Result<SoftwareKey
     SoftwareKey::from_secret_bytes(&secret).map_err(|_| STORAGE)
 }
 
-/// A bot session on the profile's private server. Hosted Groups need a Plus
-/// `bot` pass, which this client does not take yet.
-async fn session<'a>(
-    endpoint: &'a spaces_client::Endpoint,
-    groups: &[crate::profile::Binding],
-    scope: &str,
-    key: &'a SoftwareKey,
-) -> Result<spaces_client::BotClient<'a>> {
-    let entry = groups
-        .iter()
-        .find(|g| g.handle == scope)
-        .ok_or(crate::DENIED)?;
-    if entry.hosted.is_some() {
-        return Err(crate::Failure("unsupported"));
+/// A bot session on either a private server or a Plus-hosted node.
+/// Hosted sessions are kept across requests and renewed in place with `reauth`
+/// when a fresh `bot` pass is supplied.
+enum BotConn<'a> {
+    Private(Box<spaces_client::BotClient<'static>>),
+    Hosted {
+        hosted: &'a Hosted,
+        hash: [u8; 32],
+        public: PublicKey,
+        session: Option<Box<BotSession>>,
+        reused: bool,
+    },
+}
+
+impl<'a> BotConn<'a> {
+    async fn open(
+        endpoint: &'a spaces_client::Endpoint,
+        groups: &'a [Binding],
+        scope: &str,
+        key: &'a SoftwareKey,
+    ) -> Result<Self> {
+        let entry = groups
+            .iter()
+            .find(|g| g.handle == scope)
+            .ok_or(crate::DENIED)?;
+        let Some(hosted) = &entry.hosted else {
+            let owned = SoftwareKey::from_secret_bytes(&Zeroizing::new(*key.secret_bytes()))
+                .map_err(|_| STORAGE)?;
+            return Ok(Self::Private(Box::new(
+                endpoint.open_bot_owned(owned, entry.group).await?,
+            )));
+        };
+        let public = key.public_key();
+        let hash = public.fingerprint();
+        let supplied = hosted.bot_usable(hash, public)?;
+        let cached = hosted.bot_sessions().lock().await.remove(&hash);
+        if let Some(mut session) = cached {
+            if session.address == supplied.endpoint.address
+                && session.server == supplied.endpoint.server
+            {
+                if session.pass != supplied.pass {
+                    match session.client.reauth(supplied.pass.clone()).await {
+                        Ok(_) => {
+                            session.pass = supplied.pass;
+                            return Ok(Self::Hosted {
+                                hosted,
+                                hash,
+                                public,
+                                session: Some(Box::new(session)),
+                                reused: true,
+                            });
+                        }
+                        Err(spaces_client::Error::Denied) => {
+                            hosted.bot_reject(hash, public);
+                            return Err(PASS_REQUIRED);
+                        }
+                        Err(_) => {
+                            // Idle or dropped socket: open a fresh session with the new pass.
+                        }
+                    }
+                } else {
+                    return Ok(Self::Hosted {
+                        hosted,
+                        hash,
+                        public,
+                        session: Some(Box::new(session)),
+                        reused: true,
+                    });
+                }
+            }
+        }
+        let owned = SoftwareKey::from_secret_bytes(&Zeroizing::new(*key.secret_bytes()))
+            .map_err(|_| STORAGE)?;
+        let client = match supplied
+            .endpoint
+            .open_managed_bot_owned(owned, entry.group, supplied.pass.clone())
+            .await
+        {
+            Ok(client) => client,
+            Err(spaces_client::Error::Denied) => {
+                hosted.bot_reject(hash, public);
+                return Err(PASS_REQUIRED);
+            }
+            Err(e) => return Err(e.into()),
+        };
+        Ok(Self::Hosted {
+            hosted,
+            hash,
+            public,
+            session: Some(Box::new(BotSession {
+                client,
+                address: supplied.endpoint.address,
+                server: supplied.endpoint.server,
+                pass: supplied.pass,
+            })),
+            reused: false,
+        })
     }
-    Ok(endpoint.open_bot(key, entry.group).await?)
+
+    fn client(&mut self) -> &mut spaces_client::BotClient<'static> {
+        match self {
+            Self::Private(c) => c,
+            Self::Hosted { session, .. } => &mut session.as_mut().expect("session present").client,
+        }
+    }
+
+    fn is_reused(&self) -> bool {
+        matches!(self, Self::Hosted { reused: true, .. })
+    }
+
+    fn fail(self, error: spaces_client::Error) -> crate::Failure {
+        if let Self::Hosted {
+            hosted,
+            hash,
+            public,
+            ..
+        } = self
+        {
+            if matches!(error, spaces_client::Error::Denied) {
+                hosted.bot_reject(hash, public);
+                return PASS_REQUIRED;
+            }
+        }
+        error.into()
+    }
+
+    async fn finish(self) {
+        if let Self::Hosted {
+            hosted,
+            hash,
+            session: Some(session),
+            ..
+        } = self
+        {
+            hosted.bot_sessions().lock().await.insert(hash, *session);
+        }
+    }
 }
 
 /// `groups.bots.mentions`: people's mentions of this bot, oldest first. The
@@ -307,7 +479,6 @@ pub(super) async fn mentions(profile: &mut Profile, input: &str) -> Result<Value
     let after = req.after.as_deref().map(counter).transpose()?;
     let key = run_key(profile, &req.group_id, &bot)?;
     let (db, endpoint, groups) = (&mut profile.db, &profile.endpoint, &profile.groups);
-    let mut client = session(endpoint, groups, &req.group_id, &key).await?;
     let start: Option<i64> = db
         .query_row(
             "SELECT start FROM bot_starts WHERE scope=? AND bot=?",
@@ -315,8 +486,21 @@ pub(super) async fn mentions(profile: &mut Profile, input: &str) -> Result<Value
             |r| r.get(0),
         )
         .optional()?;
+    let mut conn = BotConn::open(endpoint, groups, &req.group_id, &key).await?;
     let Some(start) = start else {
-        let head = client.mention_head().await?;
+        let head = match conn.client().mention_head().await {
+            Ok(head) => head,
+            Err(e) if conn.is_reused() && !matches!(e, spaces_client::Error::Denied) => {
+                drop(conn);
+                conn = BotConn::open(endpoint, groups, &req.group_id, &key).await?;
+                match conn.client().mention_head().await {
+                    Ok(head) => head,
+                    Err(e) => return Err(conn.fail(e)),
+                }
+            }
+            Err(e) => return Err(conn.fail(e)),
+        };
+        conn.finish().await;
         let inserted = db.execute(
             "INSERT INTO bot_starts(scope,bot,start) SELECT ?,?,? WHERE (SELECT count(*) FROM bot_starts)<256",
             params![req.group_id, bot, i64::try_from(head).map_err(|_| STORAGE)?],
@@ -330,9 +514,20 @@ pub(super) async fn mentions(profile: &mut Profile, input: &str) -> Result<Value
         );
     };
     let start = u64::try_from(start).map_err(|_| STORAGE)?;
-    let page = client
-        .mentions(Some(after.unwrap_or(start).max(start)))
-        .await?;
+    let cursor = Some(after.unwrap_or(start).max(start));
+    let page = match conn.client().mentions(cursor).await {
+        Ok(page) => page,
+        Err(e) if conn.is_reused() && !matches!(e, spaces_client::Error::Denied) => {
+            drop(conn);
+            conn = BotConn::open(endpoint, groups, &req.group_id, &key).await?;
+            match conn.client().mentions(cursor).await {
+                Ok(page) => page,
+                Err(e) => return Err(conn.fail(e)),
+            }
+        }
+        Err(e) => return Err(conn.fail(e)),
+    };
+    conn.finish().await;
     let mut rows: Vec<Value> = page
         .rows
         .iter()
@@ -504,19 +699,34 @@ pub(super) async fn reply(profile: &mut Profile, input: &str) -> Result<Value> {
             return Ok(receipt(p, seq));
         }
     }
-    let mut client = session(endpoint, groups, &req.group_id, &key).await?;
+    let mut conn = BotConn::open(endpoint, groups, &req.group_id, &key).await?;
     let draft = match prior {
         Some(p) => {
             let record = p.draft.ok_or(STORAGE)?;
-            let draft = client
+            let draft = conn
+                .client()
                 .restore_reply(&record, channel, &req.text)
                 .map_err(restore_error)?;
-            match client.reply_status(&draft).await? {
+            let status = match conn.client().reply_status(&draft).await {
+                Ok(status) => status,
+                Err(e) if conn.is_reused() && !matches!(e, spaces_client::Error::Denied) => {
+                    drop(conn);
+                    conn = BotConn::open(endpoint, groups, &req.group_id, &key).await?;
+                    match conn.client().reply_status(&draft).await {
+                        Ok(status) => status,
+                        Err(e) => return Err(conn.fail(e)),
+                    }
+                }
+                Err(e) => return Err(conn.fail(e)),
+            };
+            match status {
                 ReplyStatus::Committed(ack) => {
+                    conn.finish().await;
                     finish(db, &req.group_id, &bot, &req.op_id, &ack, false)?;
                     return Ok(sent(&ack));
                 }
                 ReplyStatus::Purged(ack) => {
+                    conn.finish().await;
                     finish(db, &req.group_id, &bot, &req.op_id, &ack, true)?;
                     return Ok(sent(&ack));
                 }
@@ -524,7 +734,7 @@ pub(super) async fn reply(profile: &mut Profile, input: &str) -> Result<Value> {
             }
         }
         None => {
-            let draft = client.prepare_reply(channel, &req.text, vec![])?;
+            let draft = conn.client().prepare_reply(channel, &req.text, vec![])?;
             let inserted = db.execute(
                 "INSERT INTO bot_replies(scope,bot,op_id,channel,digest,message,draft,text)
                  SELECT ?,?,?,?,?,?,?,? WHERE (SELECT count(*) FROM bot_replies WHERE draft IS NOT NULL)<?",
@@ -546,17 +756,18 @@ pub(super) async fn reply(profile: &mut Profile, input: &str) -> Result<Value> {
             draft
         }
     };
-    let outcome = match client.transmit(&draft).await {
+    let outcome = match conn.client().transmit(&draft).await {
         Ok(in_flight) => in_flight.acknowledge().await,
         Err(e) => Err(e),
     };
     match outcome {
         Ok(ack) => {
+            conn.finish().await;
             finish(db, &req.group_id, &bot, &req.op_id, &ack, false)?;
             Ok(sent(&ack))
         }
         Err(e) => {
-            let failure: crate::Failure = e.into();
+            let failure = conn.fail(e);
             // The server refused this reply: it never committed, so nothing is kept.
             if matches!(failure.code(), "access_denied" | "invalid_request") {
                 db.execute(
@@ -584,11 +795,25 @@ pub(super) async fn reply_status(profile: &mut Profile, input: &str) -> Result<V
         return Ok(json!({"state":state,"messageId":id,"sequence":seq.to_string()}));
     }
     let (record, text) = (p.draft.ok_or(STORAGE)?, p.text.ok_or(STORAGE)?);
-    let mut client = session(endpoint, groups, &req.group_id, &key).await?;
-    let draft = client
+    let mut conn = BotConn::open(endpoint, groups, &req.group_id, &key).await?;
+    let draft = conn
+        .client()
         .restore_reply(&record, p.channel, &text)
         .map_err(restore_error)?;
-    Ok(match client.reply_status(&draft).await? {
+    let status = match conn.client().reply_status(&draft).await {
+        Ok(status) => status,
+        Err(e) if conn.is_reused() && !matches!(e, spaces_client::Error::Denied) => {
+            drop(conn);
+            conn = BotConn::open(endpoint, groups, &req.group_id, &key).await?;
+            match conn.client().reply_status(&draft).await {
+                Ok(status) => status,
+                Err(e) => return Err(conn.fail(e)),
+            }
+        }
+        Err(e) => return Err(conn.fail(e)),
+    };
+    conn.finish().await;
+    Ok(match status {
         ReplyStatus::NotCommitted => json!({"state":"not_committed","messageId":id}),
         ReplyStatus::Committed(ack) => {
             finish(db, &req.group_id, &bot, &req.op_id, &ack, false)?;

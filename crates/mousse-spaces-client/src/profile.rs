@@ -56,10 +56,21 @@ const MARGIN_MS: u64 = 5_000;
 const RENEW_MS: u64 = 60_000;
 pub(crate) const PASS_REQUIRED: crate::Failure = crate::Failure("pass_required");
 
+/// One live hosted bot session, kept across requests so it can `reauth` in place.
+pub(crate) struct BotSession {
+    pub client: spaces_client::BotClient<'static>,
+    pub address: Address,
+    pub server: PublicKey,
+    pub pass: Vec<u8>,
+}
+
 pub(crate) struct Hosted {
     pub key: SoftwareKey,
     supplied: Mutex<Option<Supplied>>,
     need: AtomicBool,
+    bot_supplied: Mutex<HashMap<[u8; 32], Supplied>>,
+    bot_needs: Mutex<Vec<([u8; 32], PublicKey)>>,
+    bot_sessions: tokio::sync::Mutex<HashMap<[u8; 32], BotSession>>,
     pins: Pins,
 }
 impl Hosted {
@@ -87,7 +98,42 @@ impl Hosted {
             }
         }
     }
-    /// Forget a cached pass whose issuer is no longer pinned.
+    /// A live `bot` pass for the bot with key hash `hash`, or `pass_required`
+    /// after asking the parent for one. A pass close to expiry is used once
+    /// more while a renewal is requested.
+    pub fn bot_usable(&self, hash: [u8; 32], public: PublicKey) -> Result<Supplied> {
+        let now = spaces_client::now().map_err(|_| crate::Failure("unavailable"))?;
+        let current = self
+            .bot_supplied
+            .lock()
+            .map_err(|_| STORAGE)?
+            .get(&hash)
+            .cloned();
+        match current {
+            Some(s) if !pinned(&self.pins, &s.issuer) => {
+                self.bot_reject(hash, public);
+                Err(PASS_REQUIRED)
+            }
+            Some(s) if s.expires > now.saturating_add(MARGIN_MS) => {
+                if s.expires <= now.saturating_add(RENEW_MS) {
+                    self.need_bot(hash, public);
+                }
+                Ok(s)
+            }
+            _ => {
+                self.need_bot(hash, public);
+                Err(PASS_REQUIRED)
+            }
+        }
+    }
+    fn need_bot(&self, hash: [u8; 32], public: PublicKey) {
+        if let Ok(mut needs) = self.bot_needs.lock() {
+            if !needs.iter().any(|(h, _)| *h == hash) {
+                needs.push((hash, public));
+            }
+        }
+    }
+    /// Forget any cached passes (member or bot) whose issuer is no longer pinned.
     pub fn drop_unpinned(&self) {
         let stale = self
             .supplied
@@ -95,6 +141,23 @@ impl Hosted {
             .is_ok_and(|s| s.as_ref().is_some_and(|s| !pinned(&self.pins, &s.issuer)));
         if stale {
             self.reject();
+        }
+        let mut stale_bots = Vec::new();
+        if let Ok(mut bots) = self.bot_supplied.lock() {
+            bots.retain(|hash, s| {
+                let keep = pinned(&self.pins, &s.issuer);
+                if !keep {
+                    stale_bots.push(*hash);
+                }
+                keep
+            });
+        }
+        if !stale_bots.is_empty() {
+            if let Ok(mut sessions) = self.bot_sessions.try_lock() {
+                for hash in stale_bots {
+                    sessions.remove(&hash);
+                }
+            }
         }
     }
     /// The node refused the pass: forget it and ask for another.
@@ -104,13 +167,54 @@ impl Hosted {
         }
         self.need.store(true, Ordering::Relaxed);
     }
+    /// The node refused a bot pass: forget it, drop its live session, and ask for another.
+    pub fn bot_reject(&self, hash: [u8; 32], public: PublicKey) {
+        if let Ok(mut bots) = self.bot_supplied.lock() {
+            bots.remove(&hash);
+        }
+        if let Ok(mut sessions) = self.bot_sessions.try_lock() {
+            sessions.remove(&hash);
+        }
+        self.need_bot(hash, public);
+    }
+    /// Forget a removed bot's pass, pending need and live session.
+    pub fn bot_forget(&self, hash: [u8; 32]) {
+        if let Ok(mut bots) = self.bot_supplied.lock() {
+            bots.remove(&hash);
+        }
+        if let Ok(mut needs) = self.bot_needs.lock() {
+            needs.retain(|(h, _)| *h != hash);
+        }
+        if let Ok(mut sessions) = self.bot_sessions.try_lock() {
+            sessions.remove(&hash);
+        }
+    }
     pub fn supply(&self, s: Supplied) -> Result<()> {
         *self.supplied.lock().map_err(|_| STORAGE)? = Some(s);
         self.need.store(false, Ordering::Relaxed);
         Ok(())
     }
+    pub fn bot_supply(&self, hash: [u8; 32], s: Supplied) -> Result<()> {
+        self.bot_supplied
+            .lock()
+            .map_err(|_| STORAGE)?
+            .insert(hash, s);
+        if let Ok(mut needs) = self.bot_needs.lock() {
+            needs.retain(|(h, _)| *h != hash);
+        }
+        Ok(())
+    }
     pub fn take_need(&self) -> bool {
         self.need.swap(false, Ordering::Relaxed)
+    }
+    pub fn take_bot_needs(&self) -> Vec<([u8; 32], PublicKey)> {
+        self.bot_needs
+            .lock()
+            .map(|mut n| std::mem::take(&mut *n))
+            .unwrap_or_default()
+    }
+    pub fn bot_sessions(&self) -> &tokio::sync::Mutex<HashMap<[u8; 32], BotSession>> {
+        &self.bot_sessions
     }
 }
 
@@ -257,6 +361,9 @@ pub(crate) fn enroll_hosted(
         key,
         supplied: Mutex::new(None),
         need: AtomicBool::new(false),
+        bot_supplied: Mutex::new(HashMap::new()),
+        bot_needs: Mutex::new(Vec::new()),
+        bot_sessions: tokio::sync::Mutex::new(HashMap::new()),
         pins: pins.clone(),
     };
     push(
@@ -624,9 +731,17 @@ impl Profile {
             })
             .collect();
         for b in &self.groups {
-            if b.hosted.as_ref().is_some_and(Hosted::take_need) {
-                events.push(serde_json::json!({"ev":"pass.needed","purpose":"open",
-                    "groupId":b.handle,"spaceId":hex::encode(b.group)}));
+            if let Some(h) = &b.hosted {
+                if h.take_need() {
+                    events.push(serde_json::json!({"ev":"pass.needed","purpose":"open",
+                        "groupId":b.handle,"spaceId":hex::encode(b.group)}));
+                }
+                for (hash, pubkey) in h.take_bot_needs() {
+                    events.push(serde_json::json!({"ev":"pass.needed","purpose":"bot",
+                        "groupId":b.handle,"spaceId":hex::encode(b.group),
+                        "botKeyHash":hex::encode(hash),
+                        "botPublicKey":hex::encode(pubkey.as_bytes())}));
+                }
             }
         }
         events

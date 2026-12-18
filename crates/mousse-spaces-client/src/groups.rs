@@ -340,13 +340,6 @@ pub(crate) async fn dispatch(profile: &mut Profile, op: Operation, input: &str) 
                 | Operation::Connect
                 | Operation::Confirm
                 | Operation::Status
-                | Operation::BotsRegister
-                | Operation::BotsRemove
-                | Operation::BotsList
-                | Operation::BotsPending
-                | Operation::BotsMentions
-                | Operation::BotsReply
-                | Operation::BotsReplyStatus
         )
     {
         return Err(crate::Failure("unsupported"));
