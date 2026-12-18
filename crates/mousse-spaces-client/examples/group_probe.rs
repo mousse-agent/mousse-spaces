@@ -9,7 +9,7 @@ use std::{
 };
 
 async fn post(path: &'static str, body: Vec<u8>) -> Option<(u16, Vec<u8>)> {
-    writeln!(io::stdout(), "{path} {}", hex::encode(body)).unwrap();
+    println!("{path} {}", hex::encode(body));
     io::stdout().flush().unwrap();
     let mut header = [0; 6];
     io::stdin().read_exact(&mut header).unwrap();
