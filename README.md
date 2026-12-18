@@ -396,6 +396,12 @@ and login verify does it skip field 3 for that address and server key, and
 only for ten minutes (`set_feature_probe_interval`), so a server upgraded in
 place regains the feature.
 
+A client that also declares `live-annotations` in `hello` field 3 receives
+optional signed message annotations in field 6 of live `message` events (the
+same signed annotation record carried in `history` row field 4). Clients that
+do not declare `live-annotations` receive the five-field `message` event
+unchanged.
+
 ### Invitation retirement across versions
 
 A database trigger closes every invitation issued by a person whose role

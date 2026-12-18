@@ -254,18 +254,27 @@ impl Live {
         Ok(end)
     }
 }
+/// Optional features declared by a client in `hello` field 3.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Features {
+    /// The client accepts history pages and live streams after a retention floor.
+    pub(crate) floor: bool,
+    /// The client accepts optional signed message annotations on live `message` events.
+    pub(crate) live_annotations: bool,
+}
+
 pub(crate) enum State {
     New,
     /// A creator code exchange bound to this socket's local channel handle.
     Pairing(Id),
-    /// The flag records whether the client declared retention-floor support.
-    Challenged(Challenge, bool),
+    /// Records the optional features declared by the client in `hello`.
+    Challenged(Challenge, Features),
     Active {
         proof: Proof,
         grant: Option<Box<Live>>,
         channel_cursor: Option<(Id, u64)>,
-        /// The client accepts history pages that start after a retention floor.
-        floor: bool,
+        /// Optional features declared by the client in `hello`.
+        features: Features,
     },
     /// A device revoked by its own leave or Group deletion: status only.
     /// A hosted one keeps the pass it was admitted under.
@@ -447,11 +456,16 @@ impl Engine {
                 let client = f.fixed(1)?;
                 ensure(f.array(2)? == [Uint(1)])?;
                 // Optional feature names; unknown ones are ignored.
-                let floor = match f.optional(3) {
-                    None => false,
-                    Some(Array(names)) if names.len() <= 16 => names
-                        .iter()
-                        .any(|n| matches!(n, Text(t) if t == wire::FEATURE_RETENTION_FLOOR)),
+                let features = match f.optional(3) {
+                    None => Features::default(),
+                    Some(Array(names)) if names.len() <= 16 => Features {
+                        floor: names
+                            .iter()
+                            .any(|n| matches!(n, Text(t) if t == wire::FEATURE_RETENTION_FLOOR)),
+                        live_annotations: names
+                            .iter()
+                            .any(|n| matches!(n, Text(t) if t == wire::FEATURE_LIVE_ANNOTATIONS)),
+                    },
                     _ => return Err(wire::Invalid.into()),
                 };
                 f.finish()?;
@@ -463,14 +477,14 @@ impl Engine {
                     expires: now + 60_000,
                 };
                 let body = pack(vec![(1, Bytes(c.signed(&self.signing)))]);
-                *state = State::Challenged(c, floor);
+                *state = State::Challenged(c, features);
                 Ok(("challenge", body))
             }
             (
                 "auth" | "pending.status" | "pending.cancel" | "pending.find",
                 State::Challenged(..),
             ) => {
-                let State::Challenged(c, floor) = std::mem::replace(state, State::Closed) else {
+                let State::Challenged(c, features) = std::mem::replace(state, State::Closed) else {
                     unreachable!()
                 };
                 let proof = Proof::verify(r, c, now)?;
@@ -487,7 +501,7 @@ impl Engine {
                                 proof,
                                 grant: Some(grant),
                                 channel_cursor: None,
-                                floor,
+                                features,
                             },
                             Admitted::Once(endpoint, seq) => State::Finished(endpoint, seq),
                             Admitted::Departed(live) => State::Departed(proof, Some(live)),
@@ -577,7 +591,7 @@ impl Engine {
                     proof,
                     grant: None,
                     channel_cursor: None,
-                    floor,
+                    features,
                 };
                 Ok(("ok", body))
             }
@@ -614,7 +628,7 @@ impl Engine {
                     proof,
                     grant,
                     channel_cursor,
-                    floor,
+                    features,
                 },
             ) if proof.group() == r.group => {
                 let session = match (&mut self.backend, grant.as_deref().copied()) {
@@ -637,8 +651,13 @@ impl Engine {
                         // historyDays) ends the session; the pass must be renewed.
                         ensure(a.limits == grant.limits && a.history_days == history_days)?;
                         if purpose == "bot" {
-                            let body =
-                                crate::bot::respond(m.store.bot(grant)?, kind, r, now, *floor)?;
+                            let body = crate::bot::respond(
+                                m.store.bot(grant)?,
+                                kind,
+                                r,
+                                now,
+                                features.floor,
+                            )?;
                             return Ok(("ok", body));
                         }
                         m.store.authorized(grant)?
@@ -646,7 +665,8 @@ impl Engine {
                     (Backend::Standalone { store, .. }, None)
                         if matches!(proof.login(), Login::Bot) =>
                     {
-                        let body = crate::bot::respond(store.bot(proof)?, kind, r, now, *floor)?;
+                        let body =
+                            crate::bot::respond(store.bot(proof)?, kind, r, now, features.floor)?;
                         return Ok(("ok", body));
                     }
                     (Backend::Standalone { store, creator, .. }, None) => {
@@ -839,7 +859,7 @@ impl Engine {
                         let page = session.history(channel, before, limit)?;
                         // A client that cannot read a page with a retention gap
                         // gets a clear error, never a page it rejects.
-                        if page.floor > 0 && !*floor {
+                        if page.floor > 0 && !features.floor {
                             return Err(UpdateRequired.into());
                         }
                         let mut result = vec![(3, Uint(page.head)), (4, Uint(1))];

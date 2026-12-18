@@ -351,3 +351,106 @@ async fn a_command_ack_is_sent_before_a_later_removal_commits() {
     timeout(WAIT, removal).await.unwrap().unwrap();
     server.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_annotations_reach_declared_clients_and_leave_older_clients_unchanged() {
+    let root = tempfile::tempdir().unwrap();
+    let (mina, jo, bot_key) = (key(3), key(4), key(20));
+    let (server, group, general, jo_id) = group(root.path(), &mina, &jo).await;
+    let e = &server.endpoint;
+    let mut owner = e.open(&mina, group).await.unwrap();
+    let bot = owner
+        .command(
+            [30; 16],
+            Action::RegisterBot {
+                name: "Build".into(),
+                key: bot_key.public_key(),
+                owner: jo_id,
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let mut person = e.open(&jo, group).await.unwrap();
+    person
+        .command([31; 16], Action::ApproveBot(bot))
+        .await
+        .unwrap();
+
+    // New client declares live-annotations; older client declares no features.
+    let (mut current, _) = e
+        .open(&jo, group)
+        .await
+        .unwrap()
+        .subscribe(&[(general, 0)])
+        .await
+        .unwrap();
+    let mut older_endpoint = e.clone();
+    older_endpoint.declare_features = false;
+    let (mut older, _) = older_endpoint
+        .open(&jo, group)
+        .await
+        .unwrap()
+        .subscribe(&[(general, 0)])
+        .await
+        .unwrap();
+
+    // 1. Plain message: no annotation for either client.
+    post(&mut owner, general, "plain").await;
+    // 2. Mention message: annotation with mentions reaches only the declaring client.
+    let ask = person
+        .prepare_mentioning(general, "Build, please check", vec![bot])
+        .unwrap();
+    person
+        .transmit(&ask)
+        .await
+        .unwrap()
+        .acknowledge()
+        .await
+        .unwrap();
+    // 3. Bot reply: annotation with bot ID reaches only the declaring client.
+    let mut runner = e.open_bot(&bot_key, group).await.unwrap();
+    let reply = runner.prepare_reply(general, "Checked", vec![]).unwrap();
+    runner
+        .transmit(&reply)
+        .await
+        .unwrap()
+        .acknowledge()
+        .await
+        .unwrap();
+
+    async fn next_msg(sub: &mut Subscription) -> (u64, String, Option<Box<spaces_client::Meta>>) {
+        loop {
+            match timeout(WAIT, sub.next()).await.unwrap().unwrap() {
+                Event::Message {
+                    seq, message, meta, ..
+                } => return (seq, message.text, meta),
+                Event::Changed { .. } => {}
+            }
+        }
+    }
+
+    let (seq1, text1, meta1) = next_msg(&mut current).await;
+    assert_eq!((seq1, text1.as_str()), (1, "plain"));
+    assert!(meta1.is_none());
+    let (seq2, text2, meta2) = next_msg(&mut current).await;
+    assert_eq!((seq2, text2.as_str()), (2, "Build, please check"));
+    let meta2 = meta2.expect("declaring client must receive mention annotation");
+    assert_eq!(meta2.mentions, vec![bot]);
+    assert_eq!(meta2.bot, None);
+    let (seq3, text3, meta3) = next_msg(&mut current).await;
+    assert_eq!((seq3, text3.as_str()), (3, "Checked"));
+    let meta3 = meta3.expect("declaring client must receive bot-reply annotation");
+    assert!(meta3.mentions.is_empty());
+    assert_eq!(meta3.bot, Some(bot));
+
+    // Older client receives all three messages with no annotations (unchanged frames).
+    for (expected_seq, expected_text) in [(1, "plain"), (2, "Build, please check"), (3, "Checked")]
+    {
+        let (seq, text, meta) = next_msg(&mut older).await;
+        assert_eq!((seq, text.as_str()), (expected_seq, expected_text));
+        assert!(meta.is_none(), "older client must not receive annotations");
+    }
+
+    server.shutdown().await;
+}

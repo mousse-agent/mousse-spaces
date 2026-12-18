@@ -177,7 +177,10 @@ impl Engine {
             ));
         }
         let mut bytes_out: usize = out.iter().map(|(f, _)| f.len()).sum();
-        let floor_ok = matches!(state, State::Active { floor: true, .. });
+        let (floor_ok, annotations_ok) = match state {
+            State::Active { features, .. } => (features.floor, features.live_annotations),
+            _ => (false, false),
+        };
         'channels: for (i, (channel, after)) in sub.channels.iter().enumerate() {
             let page = session.since(*channel, *after, BATCH)?;
             more |= page.rows.len() as u64 == BATCH;
@@ -200,13 +203,19 @@ impl Engine {
             for row in page.rows {
                 ensure(row.seq == last + 1)?;
                 let seq = row.seq;
-                let encoded = frame(pack(vec![
+                let mut fields = vec![
                     (1, text("message")),
                     (2, bytes(channel)),
                     (3, Uint(row.seq)),
                     (4, Uint(row.committed)),
                     (5, Bytes(row.signed)),
-                ]));
+                ];
+                if annotations_ok {
+                    if let Some(meta) = row.meta {
+                        fields.push((6, Bytes(meta)));
+                    }
+                }
+                let encoded = frame(pack(fields));
                 if bytes_out + encoded.len() > BATCH_BYTES && !out.is_empty() {
                     more = true;
                     break 'channels;

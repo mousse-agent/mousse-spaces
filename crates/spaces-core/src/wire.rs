@@ -22,6 +22,9 @@ pub const MAX: u64 = i64::MAX as u64;
 /// Declared in `hello` field 3 by clients that accept history pages
 /// starting after a retention floor (history field 5).
 pub const FEATURE_RETENTION_FLOOR: &str = "retention-floor";
+/// Declared in `hello` field 3 by clients that accept optional signed
+/// message annotations on live `message` events (event field 6).
+pub const FEATURE_LIVE_ANNOTATIONS: &str = "live-annotations";
 pub type Hash = [u8; 32];
 #[derive(Debug, thiserror::Error)]
 #[error("invalid_record")]

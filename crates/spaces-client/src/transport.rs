@@ -171,9 +171,10 @@ impl Transport {
         if declare {
             hello.push((
                 3,
-                Array(vec![Text(
-                    spaces_core::wire::FEATURE_RETENTION_FLOOR.into(),
-                )]),
+                Array(vec![
+                    Text(spaces_core::wire::FEATURE_RETENTION_FLOOR.into()),
+                    Text(spaces_core::wire::FEATURE_LIVE_ANNOTATIONS.into()),
+                ]),
             ));
         }
         let response = t.exchange("hello", pack(hello), "challenge").await?;
