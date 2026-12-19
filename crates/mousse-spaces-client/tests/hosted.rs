@@ -674,7 +674,8 @@ async fn hosted_only_profile_and_issuer_refresh() {
         json!({"kind":"managed","expires":expires})
     );
     assert_eq!(fs::read_dir(empty_dir.path()).unwrap().count(), 0);
-    hosted_guest(&mut p, dir, &group, invite, port);
+    hosted_guest(&mut p, dir, &group, invite, port, true);
+    hosted_guest(&mut p, dir, &group, invite, port, false);
     // A cached open pass from an issuer no longer pinned is never used.
     p.call("groups.issuers.set", &set(other.clone(), 5));
     let (events, reply) = p.call("groups.send", &send);
@@ -1166,7 +1167,14 @@ async fn embedded_plus_recovers_and_opens_after_restart() {
 
 // The guest has its own profile, Plus person and endpoint. Only the parent
 // knows how to sign a pass, and only the child has the applicant key.
-fn hosted_guest(owner: &mut Pipe, root: &Path, group: &str, invite: &Value, port: u16) {
+fn hosted_guest(
+    owner: &mut Pipe,
+    root: &Path,
+    group: &str,
+    invite: &Value,
+    port: u16,
+    withdraw: bool,
+) {
     let dir = tempfile::tempdir().unwrap();
     #[cfg(unix)]
     protect(dir.path(), 0o700);
@@ -1225,9 +1233,56 @@ fn hosted_guest(owner: &mut Pipe, root: &Path, group: &str, invite: &Value, port
         let (_, r) = g.call("groups.pass.supply", &supply("join", Some(id)));
         assert_eq!(r["result"], json!({}), "{r}");
     };
+    // Status before a submission never sends the application.
+    assert_eq!(
+        g.call("groups.join.status", &op).1["result"]["state"],
+        "retry"
+    );
+    assert_eq!(
+        g.call("groups.pass.supply", &supply("open", None)).1["error"],
+        "access_denied"
+    );
     supply_join(&mut g);
     let (_, applied) = g.call("groups.join", &join);
     assert_eq!(applied["result"]["state"], "pending", "{applied}");
+    supply_join(&mut g);
+    assert_eq!(
+        g.call("groups.join.status", &op).1["result"],
+        applied["result"]
+    );
+    if withdraw {
+        supply_join(&mut g);
+        assert_eq!(
+            g.call("groups.join.cancel", &op).1["result"]["state"],
+            "cancelled"
+        );
+        assert_eq!(
+            g.call("groups.join.status", &op).1["result"]["state"],
+            "cancelled"
+        );
+        assert_eq!(
+            owner
+                .call("groups.pending.list", &json!({"groupId":group}))
+                .1["result"]["requests"],
+            json!([])
+        );
+        drop(g.0.stdin.take());
+        g.finish();
+        return;
+    }
+    // A signed open pass alone cannot admit an unapproved applicant.
+    assert_eq!(
+        g.call("groups.pass.supply", &supply("open", None)).1["result"],
+        json!({})
+    );
+    assert_eq!(
+        g.call("groups.join.status", &op).1["error"],
+        "access_denied"
+    );
+    assert_eq!(
+        g.call("groups.list", &json!({})).1["result"]["groups"],
+        json!([])
+    );
     drop(g.0.stdin.take());
     g.finish();
     // Simulate a crash after delivery but before persisting the reply.
@@ -1243,6 +1298,14 @@ fn hosted_guest(owner: &mut Pipe, root: &Path, group: &str, invite: &Value, port
         );
     }
     let mut g = start();
+    assert_eq!(g.call("groups.join.status", &op).0, events);
+    supply_join(&mut g);
+    assert_eq!(
+        g.call("groups.join.status", &op).1["result"]["state"],
+        "retry"
+    );
+    supply_join(&mut g);
+    assert_eq!(g.call("groups.join.cancel", &op).1["error"], "uncertain");
     assert_eq!(g.call("groups.join", &join).0, events);
     supply_join(&mut g);
     assert_eq!(g.call("groups.join", &join).1["result"], applied["result"]);
@@ -1264,9 +1327,23 @@ fn hosted_guest(owner: &mut Pipe, root: &Path, group: &str, invite: &Value, port
     assert_eq!(events[0]["purpose"], "open");
     assert_eq!(events[0]["devicePublicKey"], need["devicePublicKey"]);
     assert_eq!(g.call("groups.join.status", &op).0, events);
+    // Lose the local status receipt too. Once Plus has the roster it may
+    // return conflict for join. The broker can then supply open instead.
+    drop(g.0.stdin.take());
+    g.finish();
+    {
+        let db = rusqlite::Connection::open(dir.path().join("client.sqlite")).unwrap();
+        db.execute(
+            "UPDATE joins SET state='new',pending=NULL,expires=NULL WHERE op_id='guest-1'",
+            [],
+        )
+        .unwrap();
+    }
+    let mut g = start();
+    assert_eq!(g.call("groups.join.cancel", &op).0[0], *need);
     let (_, r) = g.call("groups.pass.supply", &supply("open", None));
     assert_eq!(r["result"], json!({}), "{r}");
-    let (_, r) = g.call("groups.join.status", &op);
+    let (_, r) = g.call("groups.join.cancel", &op);
     let joined = &r["result"];
     assert_eq!(joined["state"], "joined", "{r}");
     drop(g.0.stdin.take());
@@ -1286,6 +1363,16 @@ fn hosted_guest(owner: &mut Pipe, root: &Path, group: &str, invite: &Value, port
         &json!({"groupId":group,"channelId":joined["channelId"],"after":"1"}),
     );
     assert_eq!(r["result"]["messages"][0]["text"], "Hello Ada", "{r}");
+    assert_eq!(g.call("groups.join.status", &op).1["result"], *joined);
+    let revision = owner.call("groups.info", &scope).1["result"]["revision"].clone();
+    let leave =
+        json!({"groupId":joined["groupId"],"opId":"leave-guest","expectedRevision":revision});
+    let (_, r) = g.call("groups.leave", &leave);
+    assert!(r["result"]["revision"].is_string(), "{r}");
+    assert_eq!(
+        g.call("groups.join.status", &op).1["result"]["errorCode"],
+        "closed"
+    );
     drop(g.0.stdin.take());
     g.finish();
 }
