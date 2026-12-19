@@ -518,10 +518,10 @@ async fn hosted_only_profile_and_issuer_refresh() {
         p.call("groups.list", &json!({})).1["result"],
         json!({"groups":[]})
     );
-    // Private-server operations are unsupported without a private server.
+    // Preview parses input even without a private server.
     assert_eq!(
         p.call("groups.join.preview", &json!({"locator":"x"})).1["error"],
-        "unsupported"
+        "invalid_request"
     );
     for op in ["groups.bots.prepare", "groups.bots.approve"] {
         assert_eq!(
@@ -626,6 +626,29 @@ async fn hosted_only_profile_and_issuer_refresh() {
         p.call("groups.join.preview", &preview).1["result"],
         json!({"kind":"managed","expires":expires})
     );
+    // Before any profile is provisioned the same preview is available
+    // through a single bounded stdin request. No invitation goes in argv.
+    let empty_dir = tempfile::tempdir().unwrap();
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_mousse-spaces-client"))
+        .arg("preview-hosted-join")
+        .current_dir(empty_dir.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(invite["locator"].as_str().unwrap().as_bytes())
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+        json!({"kind":"managed","expires":expires})
+    );
+    assert_eq!(fs::read_dir(empty_dir.path()).unwrap().count(), 0);
     // A cached open pass from an issuer no longer pinned is never used.
     p.call("groups.issuers.set", &set(other.clone(), 5));
     let (events, reply) = p.call("groups.send", &send);
