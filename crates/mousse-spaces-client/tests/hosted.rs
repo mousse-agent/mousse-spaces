@@ -98,38 +98,51 @@ fn pass_on(
     purpose: &str,
     lifetime: u64,
 ) -> (String, u64) {
+    sign(
+        issuer,
+        claims(issuer, node, epoch, device, purpose, lifetime),
+    )
+}
+
+fn sign(issuer: &SoftwareKey, pass: SpacePass) -> (String, u64) {
+    let raw = SignedEnvelope::sign(pass.encode(), issuer).encode();
+    (hex::encode(raw), pass.expires)
+}
+
+fn claims(
+    issuer: &SoftwareKey,
+    node: &PublicKey,
+    epoch: u64,
+    device: &PublicKey,
+    purpose: &str,
+    lifetime: u64,
+) -> SpacePass {
     let issued = now().unwrap();
     let expires = issued + lifetime;
-    let raw = SignedEnvelope::sign(
-        SpacePass {
-            issuer_key_id: issuer_key_id(&issuer.public_key()),
-            pass_id: spaces_client::random().unwrap(),
-            space_id: SPACE,
-            node_id: node.fingerprint(),
-            epoch,
-            person_ref: [7; 32],
-            device_key_hash: device.fingerprint(),
-            purpose: purpose.into(),
-            issued_at: issued,
-            expires,
-            mode: Mode::Full,
-            limits: PassLimits {
-                members: LIMITS.max_people,
-                storage_bytes: LIMITS.max_bytes,
-                history_days: 0,
-            },
-            policy_version: LIMITS.version,
-            creation_op_id: (purpose == "initialize").then_some([0x0c; 16]),
-            endpoint_ref: [0xe0; 32],
-            boot_id: BOOT,
-            invite_id: None,
-            bot_key_hash: (purpose == "bot").then_some(device.fingerprint()),
-        }
-        .encode(),
-        issuer,
-    )
-    .encode();
-    (hex::encode(raw), expires)
+    SpacePass {
+        issuer_key_id: issuer_key_id(&issuer.public_key()),
+        pass_id: spaces_client::random().unwrap(),
+        space_id: SPACE,
+        node_id: node.fingerprint(),
+        epoch,
+        person_ref: [7; 32],
+        device_key_hash: device.fingerprint(),
+        purpose: purpose.into(),
+        issued_at: issued,
+        expires,
+        mode: Mode::Full,
+        limits: PassLimits {
+            members: LIMITS.max_people,
+            storage_bytes: LIMITS.max_bytes,
+            history_days: 0,
+        },
+        policy_version: LIMITS.version,
+        creation_op_id: (purpose == "initialize").then_some([0x0c; 16]),
+        endpoint_ref: [0xe0; 32],
+        boot_id: BOOT,
+        invite_id: None,
+        bot_key_hash: (purpose == "bot").then_some(device.fingerprint()),
+    }
 }
 
 /// A managed node named `localhost`, trusted through a private root.
@@ -661,6 +674,8 @@ async fn hosted_only_profile_and_issuer_refresh() {
         json!({"kind":"managed","expires":expires})
     );
     assert_eq!(fs::read_dir(empty_dir.path()).unwrap().count(), 0);
+    hosted_guest(&mut p, dir, &group, invite, port, true);
+    hosted_guest(&mut p, dir, &group, invite, port, false);
     // A cached open pass from an issuer no longer pinned is never used.
     p.call("groups.issuers.set", &set(other.clone(), 5));
     let (events, reply) = p.call("groups.send", &send);
@@ -1148,4 +1163,312 @@ async fn embedded_plus_recovers_and_opens_after_restart() {
         "cancelled"
     );
     assert!(p.pending_hosted().unwrap().is_none());
+}
+
+// The guest has its own profile, Plus person and endpoint. Only the parent
+// knows how to sign a pass, and only the child has the applicant key.
+fn hosted_guest(
+    owner: &mut Pipe,
+    root: &Path,
+    group: &str,
+    invite: &Value,
+    port: u16,
+    withdraw: bool,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    protect(dir.path(), 0o700);
+    let issuer = key(0x11);
+    fs::copy(root.join("hosted.der"), dir.path().join("hosted.der")).unwrap();
+    fs::write(
+        dir.path().join("profile.json"),
+        serde_json::to_vec(&json!({
+            "version":1,"profileId":hex::encode([8;16]),"hostedRoots":"hosted.der",
+            "plusIssuers":[hex::encode(issuer.public_key().as_bytes())]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let start = || {
+        let mut g = Pipe::start(dir.path());
+        let (_, hello) = g.call("hello", &json!({"version":2}));
+        assert!(hello["result"]["capabilities"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("groups.join")));
+        g
+    };
+    let mut g = start();
+    let join = json!({"locator":invite["locator"],"operationId":"guest-1","displayName":"Jo"});
+    let op = json!({"operationId":"guest-1"});
+    let resume = json!({"operationId":"guest-1","resume":true});
+    assert_eq!(
+        g.call("groups.join", &resume).1["error"],
+        "unknown_operation"
+    );
+    let (events, reply) = g.call("groups.join", &join);
+    assert_eq!(reply["error"], "pass_required", "{reply}");
+    let need = &events[0];
+    assert_eq!(need["joinOpId"], "guest-1");
+    assert_eq!(need["inviteId"], invite["inviteId"]);
+    assert_eq!(need["spaceId"], hex::encode(SPACE));
+    let device =
+        PublicKey::from_sec1(&hex::decode(need["devicePublicKey"].as_str().unwrap()).unwrap())
+            .unwrap();
+    let id: Id = hex::decode(invite["inviteId"].as_str().unwrap())
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let guest_pass = |op: &str, device: &PublicKey, purpose: &str, invitation: Option<Id>| {
+        let mut pass = claims(&issuer, &key(1).public_key(), 1, device, purpose, 120_000);
+        pass.invite_id = invitation;
+        pass.person_ref = [8; 32];
+        pass.endpoint_ref = [0xe1; 32];
+        let (bytes, expires) = sign(&issuer, pass);
+        json!({"spaceId":hex::encode(SPACE),"purpose":purpose,"joinOpId":op,
+            "serverKey":hex::encode(key(1).public_key().as_bytes()),"origin":format!("https://localhost:{port}"),
+            "pass":bytes,"expires":expires})
+    };
+    let supply = |purpose: &str, invitation| guest_pass("guest-1", &device, purpose, invitation);
+    assert_eq!(
+        g.call("groups.pass.supply", &supply("join", Some([9; 16])))
+            .1["error"],
+        "pass_invalid"
+    );
+    let supply_join = |g: &mut Pipe| {
+        let (_, r) = g.call("groups.pass.supply", &supply("join", Some(id)));
+        assert_eq!(r["result"], json!({}), "{r}");
+    };
+    // Status before a submission never sends the application.
+    assert_eq!(
+        g.call("groups.join.status", &op).1["result"]["state"],
+        "retry"
+    );
+    assert_eq!(
+        g.call("groups.pass.supply", &supply("open", None)).1["error"],
+        "access_denied"
+    );
+    supply_join(&mut g);
+    let (_, applied) = g.call("groups.join", &join);
+    assert_eq!(applied["result"]["state"], "pending", "{applied}");
+    supply_join(&mut g);
+    assert_eq!(
+        g.call("groups.join.status", &op).1["result"],
+        applied["result"]
+    );
+    if withdraw {
+        supply_join(&mut g);
+        assert_eq!(
+            g.call("groups.join.cancel", &op).1["result"]["state"],
+            "cancelled"
+        );
+        assert_eq!(
+            g.call("groups.join.status", &op).1["result"]["state"],
+            "cancelled"
+        );
+        assert_eq!(
+            owner
+                .call("groups.pending.list", &json!({"groupId":group}))
+                .1["result"]["requests"],
+            json!([])
+        );
+        drop(g.0.stdin.take());
+        g.finish();
+        return;
+    }
+    // A signed open pass alone cannot admit an unapproved applicant.
+    assert_eq!(
+        g.call("groups.pass.supply", &supply("open", None)).1["result"],
+        json!({})
+    );
+    assert_eq!(
+        g.call("groups.join.status", &op).1["error"],
+        "access_denied"
+    );
+    assert_eq!(
+        g.call("groups.list", &json!({})).1["result"]["groups"],
+        json!([])
+    );
+    drop(g.0.stdin.take());
+    g.finish();
+    // Simulate a crash after delivery but before persisting the reply.
+    {
+        let db = rusqlite::Connection::open(dir.path().join("client.sqlite")).unwrap();
+        assert_eq!(
+            db.execute(
+                "UPDATE joins SET state='new',pending=NULL,expires=NULL WHERE op_id='guest-1'",
+                []
+            )
+            .unwrap(),
+            1
+        );
+    }
+    let mut g = start();
+    assert_eq!(g.call("groups.join.status", &op).0, events);
+    supply_join(&mut g);
+    assert_eq!(
+        g.call("groups.join.status", &op).1["result"]["state"],
+        "replay"
+    );
+    supply_join(&mut g);
+    assert_eq!(g.call("groups.join.cancel", &op).1["error"], "uncertain");
+    assert_eq!(g.call("groups.join", &resume).0, events);
+    supply_join(&mut g);
+    assert_eq!(
+        g.call("groups.join", &resume).1["result"],
+        applied["result"]
+    );
+    let scope = json!({"groupId":group});
+    let requests = owner.call("groups.pending.list", &scope).1;
+    let pending = requests["result"]["requests"].as_array().unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0]["comparison"], applied["result"]["comparison"]);
+    let revision = owner.call("groups.info", &scope).1["result"]["revision"].clone();
+    let decide = json!({"groupId":group,"opId":"approve","expectedRevision":revision,
+        "requestId":pending[0]["requestId"],"approve":true});
+    let (_, approved) = owner.call("groups.pending.decide", &decide);
+    assert!(approved["result"]["revision"].is_string(), "{approved}");
+    // The node approved before Plus received the roster. A later cancel
+    // cannot undo that decision, even across an issuer lookup delay.
+    supply_join(&mut g);
+    let (events, r) = g.call("groups.join.cancel", &op);
+    assert_eq!(r["error"], "pass_required", "{r}");
+    assert_eq!(events[0]["purpose"], "open");
+    assert_eq!(events[0]["devicePublicKey"], need["devicePublicKey"]);
+    assert_eq!(g.call("groups.join.status", &op).0, events);
+    // Lose the local status receipt too. Once Plus has the roster it may
+    // return conflict for join. The broker can then supply open instead.
+    drop(g.0.stdin.take());
+    g.finish();
+    {
+        let db = rusqlite::Connection::open(dir.path().join("client.sqlite")).unwrap();
+        db.execute(
+            "UPDATE joins SET state='new',pending=NULL,expires=NULL WHERE op_id='guest-1'",
+            [],
+        )
+        .unwrap();
+    }
+    let mut g = start();
+    assert_eq!(g.call("groups.join.cancel", &op).0[0], *need);
+    let (_, r) = g.call("groups.pass.supply", &supply("open", None));
+    assert_eq!(r["result"], json!({}), "{r}");
+    let (_, r) = g.call("groups.join.cancel", &op);
+    let joined = &r["result"];
+    assert_eq!(joined["state"], "joined", "{r}");
+    drop(g.0.stdin.take());
+    g.finish();
+    let mut g = start();
+    let (events, r) = g.call("groups.list", &json!({}));
+    assert_eq!(r["error"], "pass_required", "{r}");
+    assert_eq!(events[0]["devicePublicKey"], need["devicePublicKey"]);
+    let mut open = supply("open", None);
+    open.as_object_mut().unwrap().remove("joinOpId");
+    assert_eq!(g.call("groups.pass.supply", &open).1["result"], json!({}));
+    let send = json!({"groupId":joined["groupId"],"channelId":joined["channelId"],"clientMessageId":"guest-message","text":"Hello Ada","mentions":[]});
+    let (_, r) = g.call("groups.send", &send);
+    assert_eq!(r["result"]["sequence"], "2", "{r}");
+    let (_, r) = owner.call(
+        "groups.open",
+        &json!({"groupId":group,"channelId":joined["channelId"],"after":"1"}),
+    );
+    assert_eq!(r["result"]["messages"][0]["text"], "Hello Ada", "{r}");
+    assert_eq!(g.call("groups.join.status", &op).1["result"], *joined);
+    let revision = owner.call("groups.info", &scope).1["result"]["revision"].clone();
+    let leave =
+        json!({"groupId":joined["groupId"],"opId":"leave-guest","expectedRevision":revision});
+    let (_, r) = g.call("groups.leave", &leave);
+    assert!(r["result"]["revision"].is_string(), "{r}");
+    assert_eq!(
+        g.call("groups.join.status", &op).1["result"]["errorCode"],
+        "closed"
+    );
+    drop(g.0.stdin.take());
+    g.finish();
+    // Recreate the journal before the local departure was recorded. The
+    // old key can still open a receipt-only session, never a membership.
+    let db_path = dir.path().join("client.sqlite");
+    {
+        let db = rusqlite::Connection::open(&db_path).unwrap();
+        db.execute("UPDATE departures SET scope='other'", [])
+            .unwrap();
+        db.execute(
+            "UPDATE joins SET state='approved' WHERE op_id='guest-1'",
+            [],
+        )
+        .unwrap();
+    }
+    let mut g = start();
+    assert_eq!(
+        g.call("groups.pass.supply", &supply("open", None)).1["result"],
+        json!({})
+    );
+    assert!(g.call("groups.join.status", &op).1.get("error").is_some());
+    drop(g.0.stdin.take());
+    g.finish();
+    let gstate = {
+        let db = rusqlite::Connection::open(&db_path).unwrap();
+        let saved: String = db
+            .query_row("SELECT state FROM joins WHERE op_id='guest-1'", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        // As after removal by a moderator, the local profile still
+        // believes the prior key belongs to the Group.
+        db.execute("UPDATE joins SET state='joined' WHERE op_id='guest-1'", [])
+            .unwrap();
+        saved
+    };
+    let mut g = start();
+    let issue = json!({"groupId":group,"opId":"reinvite","action":"invite.issue",
+        "purpose":"member","expires":now().unwrap()+60_000});
+    let invitation = owner.call("groups.invite", &issue).1["result"].clone();
+    let reapply =
+        json!({"locator":invitation["locator"],"operationId":"guest-2","displayName":"Jo"});
+    let (events, r) = g.call("groups.join", &reapply);
+    assert_eq!(gstate, "approved");
+    assert_eq!(r["error"], "pass_required", "{r}");
+    let next = &events[0];
+    assert_ne!(next["devicePublicKey"], need["devicePublicKey"]);
+    let applicant =
+        PublicKey::from_sec1(&hex::decode(next["devicePublicKey"].as_str().unwrap()).unwrap())
+            .unwrap();
+    let invite_id = hex::decode(invitation["inviteId"].as_str().unwrap())
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let pass = guest_pass("guest-2", &applicant, "join", Some(invite_id));
+    assert_eq!(g.call("groups.pass.supply", &pass).1["result"], json!({}));
+    assert_eq!(
+        g.call("groups.join", &reapply).1["result"]["state"],
+        "pending"
+    );
+    // A new application alone must never displace an existing binding.
+    assert_eq!(
+        g.call("groups.list", &json!({})).0[0]["devicePublicKey"],
+        need["devicePublicKey"]
+    );
+    let requests = owner.call("groups.pending.list", &scope).1;
+    let revision = owner.call("groups.info", &scope).1["result"]["revision"].clone();
+    let decide = json!({"groupId":group,"opId":"readmit","expectedRevision":revision,
+        "requestId":requests["result"]["requests"][0]["requestId"],"approve":true});
+    assert!(owner.call("groups.pending.decide", &decide).1["result"]["revision"].is_string());
+    let pass = guest_pass("guest-2", &applicant, "open", None);
+    assert_eq!(g.call("groups.pass.supply", &pass).1["result"], json!({}));
+    let op2 = json!({"operationId":"guest-2"});
+    let (_, accepted) = g.call("groups.join.status", &op2);
+    assert_eq!(accepted["result"]["state"], "joined", "{accepted}");
+    assert_ne!(accepted["result"]["groupId"], joined["groupId"]);
+    drop(g.0.stdin.take());
+    g.finish();
+    let mut g = start();
+    assert_eq!(
+        g.call("groups.join.status", &op).1["result"]["errorCode"],
+        "closed"
+    );
+    assert_eq!(
+        g.call("groups.list", &json!({})).0[0]["devicePublicKey"],
+        next["devicePublicKey"]
+    );
+    drop(g.0.stdin.take());
+    g.finish();
 }

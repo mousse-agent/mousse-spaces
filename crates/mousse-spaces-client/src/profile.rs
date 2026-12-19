@@ -52,7 +52,7 @@ pub(crate) fn pinned(pins: &Pins, key: &PublicKey) -> bool {
 }
 
 /// Refuse a pass this close to expiry, and ask for a new one this early.
-const MARGIN_MS: u64 = 5_000;
+pub(crate) const MARGIN_MS: u64 = 5_000;
 const RENEW_MS: u64 = 60_000;
 pub(crate) const PASS_REQUIRED: crate::Failure = crate::Failure("pass_required");
 
@@ -72,6 +72,8 @@ pub(crate) struct BotSession {
 
 pub(crate) struct Hosted {
     pub key: SoftwareKey,
+    /// Joined members have no creation journal in the parent.
+    pub(crate) joined: bool,
     supplied: Mutex<Option<Supplied>>,
     need: AtomicBool,
     bot_supplied: Mutex<HashMap<[u8; 32], Supplied>>,
@@ -266,6 +268,9 @@ pub struct Profile {
     /// Creations waiting for a pass, in request order. A creation whose
     /// `initialize` may have committed asks for an `open` pass on its Space.
     pub(crate) wanted: Vec<(Id, Option<Id>)>,
+    /// One-use applicant passes by operation. True for an open after approval.
+    pub(crate) joining: HashMap<String, (Supplied, bool)>,
+    pub(crate) join_need: Option<serde_json::Value>,
     /// Pinned Mousse Plus issuer keys. Without them hosted Groups are off.
     pub(crate) plus_issuers: Pins,
     /// False for a version 1 session: hosted Groups are hidden entirely.
@@ -325,30 +330,26 @@ pub(crate) fn enroll(
         .chain_update(public.as_bytes())
         .finalize();
     let handle = hex::encode(&digest[..16]);
-    push(groups, handle, group, signer, None)
+    push(
+        groups,
+        Binding {
+            handle,
+            group,
+            public,
+            signer,
+            hosted: None,
+        },
+    )
 }
 
-fn push(
-    groups: &mut Vec<Binding>,
-    handle: String,
-    group: Id,
-    signer: Box<dyn SpaceSigner>,
-    hosted: Option<Hosted>,
-) -> Result<()> {
+fn push(groups: &mut Vec<Binding>, binding: Binding) -> Result<()> {
     if groups
         .iter()
-        .any(|b| b.group == group || b.handle == handle)
+        .any(|b| b.group == binding.group || b.handle == binding.handle)
     {
         return Err(crate::FULL);
     }
-    let public = signer.public_key();
-    groups.push(Binding {
-        handle,
-        group,
-        public,
-        signer,
-        hosted,
-    });
+    groups.push(binding);
     Ok(())
 }
 
@@ -360,7 +361,21 @@ pub(crate) fn enroll_hosted(
     group: Id,
     secret: &[u8; 32],
     pins: &Pins,
+    joined: bool,
 ) -> Result<()> {
+    push(
+        groups,
+        hosted_binding(profile_id, group, secret, pins, joined)?,
+    )
+}
+
+pub(crate) fn hosted_binding(
+    profile_id: Id,
+    group: Id,
+    secret: &[u8; 32],
+    pins: &Pins,
+    joined: bool,
+) -> Result<Binding> {
     let key = SoftwareKey::from_secret_bytes(secret).map_err(|_| STORAGE)?;
     let signer = SoftwareKey::from_secret_bytes(secret).map_err(|_| STORAGE)?;
     let digest = Sha256::new()
@@ -371,6 +386,7 @@ pub(crate) fn enroll_hosted(
         .finalize();
     let hosted = Hosted {
         key,
+        joined,
         supplied: Mutex::new(None),
         need: AtomicBool::new(false),
         bot_supplied: Mutex::new(HashMap::new()),
@@ -378,13 +394,13 @@ pub(crate) fn enroll_hosted(
         bot_sessions: tokio::sync::Mutex::new(HashMap::new()),
         pins: pins.clone(),
     };
-    push(
-        groups,
-        hex::encode(&digest[..16]),
+    Ok(Binding {
+        handle: hex::encode(&digest[..16]),
         group,
-        Box::new(signer),
-        Some(hosted),
-    )
+        public: signer.public_key(),
+        signer: Box::new(signer),
+        hosted: Some(hosted),
+    })
 }
 
 pub(crate) fn fixed<const N: usize>(s: &str) -> Result<[u8; N]> {
@@ -620,7 +636,7 @@ impl Profile {
         let here = private.then(|| destination(&endpoint).ok()).flatten();
         let joined: Vec<(Id, [u8; 32], String)> = db
             .prepare(
-                "SELECT grp,secret,destination FROM joins WHERE state='joined'
+                "SELECT grp,secret,destination FROM joins WHERE state='joined' AND destination!='managed'
                  UNION ALL SELECT grp,secret,destination FROM device_adds WHERE state='added'
                  UNION ALL SELECT grp,secret,destination FROM creations WHERE state='created'
                  ORDER BY 1",
@@ -635,18 +651,23 @@ impl Profile {
             let key = SoftwareKey::from_secret_bytes(&secret).map_err(|_| STORAGE)?;
             enroll(&mut groups, profile_id, &endpoint, group, Box::new(key))?;
         }
-        // Groups created on Mousse Plus by this profile, keyed here.
-        let hosted: Vec<(Id, [u8; 32])> = db
-            .prepare("SELECT space,secret FROM hosted WHERE state='created' ORDER BY op_id")?
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        // Hosted creations and approved applicants use the original device key.
+        let hosted: Vec<(Id, [u8; 32], bool)> = db
+            .prepare(
+                "SELECT space,secret,0 FROM hosted WHERE state='created'
+                      UNION ALL SELECT grp,secret,1 FROM joins
+                      WHERE state='joined' AND destination='managed' ORDER BY 1",
+            )?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
             .collect::<rusqlite::Result<_>>()?;
-        for (group, secret) in hosted {
+        for (group, secret, joined) in hosted {
             enroll_hosted(
                 &mut groups,
                 profile_id,
                 group,
                 &Zeroizing::new(secret),
                 &pins,
+                joined,
             )?;
         }
         // A Group this profile confirmed leaving or deleting stays retired here.
@@ -662,6 +683,8 @@ impl Profile {
             profile_id,
             hosted_roots: None,
             initializing: HashMap::new(),
+            joining: HashMap::new(),
+            join_need: None,
             wanted: Vec::new(),
             plus_issuers: pins,
             hosted_visible: true,
@@ -730,6 +753,7 @@ impl Profile {
             }
         }
         let pins = self.plus_issuers.clone();
+        self.joining.retain(|_, (s, _)| pinned(&pins, &s.issuer));
         self.initializing
             .retain(|_, (_, s, _)| pinned(&pins, &s.issuer));
         Ok(())
@@ -757,7 +781,7 @@ impl Profile {
     }
 
     /// Events raised by the last request, in order: one `pass.needed` per
-    /// Space or creation that needs a pass. Keys and passes are never included.
+    /// Space, join or creation. Private keys and passes are never included.
     pub fn take_events(&mut self) -> Vec<serde_json::Value> {
         let mut events: Vec<serde_json::Value> = std::mem::take(&mut self.wanted)
             .into_iter()
@@ -768,11 +792,17 @@ impl Profile {
                     "creationOpId":hex::encode(op),"spaceId":hex::encode(space)}),
             })
             .collect();
+        events.extend(self.join_need.take());
         for b in &self.groups {
             if let Some(h) = &b.hosted {
                 if h.take_need() {
-                    events.push(serde_json::json!({"ev":"pass.needed","purpose":"open",
-                        "groupId":b.handle,"spaceId":hex::encode(b.group)}));
+                    let mut event = serde_json::json!({"ev":"pass.needed","purpose":"open",
+                        "groupId":b.handle,"spaceId":hex::encode(b.group)});
+                    if h.joined {
+                        event["devicePublicKey"] =
+                            serde_json::json!(hex::encode(b.public.as_bytes()));
+                    }
+                    events.push(event);
                 }
                 for (hash, pubkey) in h.take_bot_needs() {
                     events.push(serde_json::json!({"ev":"pass.needed","purpose":"bot",

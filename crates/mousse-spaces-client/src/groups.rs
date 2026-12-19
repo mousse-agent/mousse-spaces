@@ -328,14 +328,11 @@ async fn create(profile: &mut Profile, input: &str) -> Result<Value> {
 }
 
 pub(crate) async fn dispatch(profile: &mut Profile, op: Operation, input: &str) -> Result<Value> {
-    // Invitation issue and offline preview also work on hosted-only profiles.
+    // Hosted profiles support invitations and joining without a private endpoint.
     if !profile.private
         && matches!(
             op,
-            Operation::Join
-                | Operation::JoinStatus
-                | Operation::JoinCancel
-                | Operation::Devices
+            Operation::Devices
                 | Operation::Protect
                 | Operation::Connect
                 | Operation::Confirm
