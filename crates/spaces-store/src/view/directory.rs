@@ -121,10 +121,17 @@ impl Session<'_> {
             if !matches!(actor, Principal::Person { .. }) {
                 return Err(Denied.into());
             }
+            let sql = if crate::bots::has_table(db, "bot_looks")? {
+                "SELECT b.id,b.name,b.owner,l.look FROM active_bots b
+                LEFT JOIN bot_looks l ON l.bot=b.id
+                WHERE ?1 IS NULL OR b.id>?1 ORDER BY b.id LIMIT ?2"
+            } else {
+                "SELECT id,name,owner,NULL FROM active_bots
+                WHERE ?1 IS NULL OR id>?1 ORDER BY id LIMIT ?2"
+            };
             rows(
                 db,
-                "SELECT id,name,owner FROM active_bots
-                WHERE ?1 IS NULL OR id>?1 ORDER BY id LIMIT ?2",
+                sql,
                 params![after, take as i64],
                 |r| {
                     Ok(Bot {
@@ -132,6 +139,7 @@ impl Session<'_> {
                         name: r.get(1)?,
                         owner_member_id: r.get(2)?,
                         online: false, // No standalone runner connections yet.
+                        look: r.get(3)?,
                     })
                 },
             )

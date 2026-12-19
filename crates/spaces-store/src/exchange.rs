@@ -831,6 +831,10 @@ impl Session<'_> {
                 key: *key,
             },
             Action::RemoveBot(bot) => Command::RemoveBot(*bot),
+            Action::SetBotLook { bot, look } => Command::SetBotLook {
+                bot: *bot,
+                look: look.clone(),
+            },
             Action::TransferOwner {
                 successor,
                 acceptance,
