@@ -186,6 +186,8 @@ pub struct Bot {
     pub name: String,
     pub owner_member_id: Id,
     pub online: bool,
+    /// Shared appearance token (`v1|...`), omitted when unset.
+    pub look: Option<String>,
 }
 impl Item for Bot {
     const LIST: List = List::Bots;
@@ -193,19 +195,29 @@ impl Item for Bot {
         self.id
     }
     fn encode(self) -> Value {
-        Map(vec![
+        let mut fields = vec![
             (1, bytes(&self.id)),
             (2, Text(self.name)),
             (3, bytes(&self.owner_member_id)),
             (4, Uint(self.online.into())),
-        ])
+        ];
+        if let Some(look) = self.look {
+            fields.push((5, Text(look)));
+        }
+        Map(fields)
     }
     fn decode(mut f: Fields) -> Result<Self> {
+        let look = match f.optional(5) {
+            None => None,
+            Some(Text(value)) if crate::valid_bot_look(&value) => Some(value),
+            Some(_) => return Err(Invalid),
+        };
         Ok(Self {
             id: f.fixed(1)?,
             name: name(&mut f, 2)?,
             owner_member_id: f.fixed(3)?,
             online: flag(&mut f, 4)?,
+            look,
         })
     }
 }

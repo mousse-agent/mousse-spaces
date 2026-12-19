@@ -80,6 +80,12 @@ fn page_bounds_progress_and_response_extensions() {
     assert!(decode(vec![row(1), row(1)], 1).is_err());
     assert!(decode(vec![row(1), row(2), row(3)], 3).is_err());
     assert!(decode(vec![], 1).is_err());
+    let max_look = format!("v1|{}|{}|{}|{}|{}", "a".repeat(12), "b".repeat(12), "c".repeat(12), "d".repeat(12), "e".repeat(9));
+    assert_eq!(max_look.len(), crate::BOT_LOOK_MAX);
+    assert!(crate::valid_bot_look(&max_look));
+    assert!(!crate::valid_bot_look("v1|coral|none|mouse|pill|black|extra"));
+    assert!(!crate::valid_bot_look("v2|coral|none|mouse|pill|black"));
+    assert!(!crate::valid_bot_look("v1|Coral|none|mouse|pill|black"));
     let page = Page {
         items: (0..PAGE_LIMIT)
             .map(|i| Bot {
@@ -87,6 +93,7 @@ fn page_bounds_progress_and_response_extensions() {
                 name: "🦀".repeat(120),
                 owner_member_id: [5; 16],
                 online: false,
+                look: Some(max_look.clone()),
             })
             .collect(),
         next: None,
@@ -94,11 +101,16 @@ fn page_bounds_progress_and_response_extensions() {
     };
     let raw = page.encode();
     assert!(raw.len() + 128 < super::super::CONTROL);
-    assert_eq!(
-        Page::<Bot>::decode(fields(&raw), None, PAGE_LIMIT)
-            .unwrap()
-            .items
-            .len(),
-        PAGE_LIMIT as usize
-    );
+    let decoded = Page::<Bot>::decode(fields(&raw), None, PAGE_LIMIT).unwrap();
+    assert_eq!(decoded.items.len(), PAGE_LIMIT as usize);
+    assert_eq!(decoded.items[0].look.as_deref(), Some(max_look.as_str()));
+    // Invalid look on the wire is rejected.
+    let bad_bot = pack(vec![
+        (1, bytes(&[1; 16])),
+        (2, Text("Bot".into())),
+        (3, bytes(&[5; 16])),
+        (4, Uint(0)),
+        (5, Text("not-a-look".into())),
+    ]);
+    assert!(Bot::decode(fields(&bad_bot)).is_err());
 }
