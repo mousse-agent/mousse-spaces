@@ -479,5 +479,14 @@ fn pre_lifecycle_foreign_binding_is_untouched() {
     drop(db);
     let before = fs::read(&path).unwrap();
     assert!(store.settle(req.space_id, req.epoch, "expire", 1).is_err());
+    // The worker crashed after the file commit, before marking the catalog complete.
+    store
+        .catalog
+        .execute("UPDATE stages SET complete=0", [])
+        .unwrap();
+    assert!(store.settle(req.space_id, req.epoch, "expire", 1).is_err());
+    assert_eq!(fs::read(&path).unwrap(), before);
+    store.catalog.execute("DELETE FROM stages", []).unwrap();
+    assert!(store.settle(req.space_id, req.epoch, "cancel", 1).is_err());
     assert_eq!(fs::read(&path).unwrap(), before);
 }

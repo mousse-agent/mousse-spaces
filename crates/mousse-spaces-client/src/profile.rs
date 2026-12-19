@@ -437,7 +437,7 @@ fn prepare_hosted(db: &Connection) -> Result<()> {
         general BLOB CHECK(length(general)=16),
         state TEXT NOT NULL,
         CHECK((state='cancelling' AND owner IS NULL AND general IS NULL)
-           OR (state='reserving' AND space IS NULL AND owner IS NULL AND general IS NULL)
+           OR (state IN ('reserving','unconfirmed') AND space IS NULL AND owner IS NULL AND general IS NULL)
            OR (state='initializing' AND space IS NOT NULL AND owner IS NULL AND general IS NULL)
            OR (state='created' AND space IS NOT NULL AND owner IS NOT NULL AND general IS NOT NULL))
     ) STRICT;";
@@ -461,7 +461,11 @@ fn prepare_hosted(db: &Connection) -> Result<()> {
     )?;
     let copy = match columns.as_str() {
         "op_id,request,secret,grp,owner,general,state" => {
-            "SELECT op_id,request,secret,grp,owner,general,state FROM hosted_previous"
+            // The first journal had no attempt marker. An open pass may
+            // be the only way to recover a committed creation after a crash.
+            "SELECT op_id,request,secret,grp,owner,general,
+                    CASE WHEN state='reserving' THEN 'unconfirmed' ELSE state END
+             FROM hosted_previous"
         }
         // Only an attempted initialization needs an open pass for recovery.
         // A trust failure could leave a space behind with attempted=0.

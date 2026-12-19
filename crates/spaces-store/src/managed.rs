@@ -215,7 +215,7 @@ impl ManagedStore {
 
     fn policy(&self, space_id: Id) -> Result<GroupLimits> {
         Ok(self.catalog.query_row(
-            "SELECT version,max_people,max_bytes,read_only FROM stages WHERE space_id=? AND complete=1",
+            "SELECT version,max_people,max_bytes,read_only FROM stages WHERE space_id=?",
             [space_id],
             |r| {
                 Ok(GroupLimits {
@@ -425,11 +425,19 @@ impl ManagedStore {
         } else {
             let stage = self
                 .catalog
-                .query_row("SELECT epoch FROM stages WHERE space_id=?", [id], |r| {
-                    crate::view::read_revision(r, 0)
-                })
+                .query_row(
+                    "SELECT epoch,job_id,complete FROM stages WHERE space_id=?",
+                    [id],
+                    |r| {
+                        Ok((
+                            crate::view::read_revision(r, 0)?,
+                            r.get::<_, Id>(1)?,
+                            r.get::<_, bool>(2)?,
+                        ))
+                    },
+                )
                 .optional()?;
-            if stage.is_some_and(|e| e != epoch) {
+            if stage.is_some_and(|(e, ..)| e != epoch) {
                 return Err(Error::Invalid);
             }
             let mut reason = match intent {
@@ -438,6 +446,20 @@ impl ManagedStore {
                 "inspect" | "roster" => "",
                 _ => return Err(Error::Invalid),
             };
+            // A crash can leave the file committed before the catalog
+            // marks it complete. Replay the same stage to verify its binding
+            // before retirement. Never adopt a directory with no reservation.
+            if !reason.is_empty() && files::slot(&self.spaces, id, false)?.try_exists()? {
+                let (_, job_id, complete) = stage.ok_or(Error::Invalid)?;
+                if !complete {
+                    self.stage(StageRequest {
+                        space_id: id,
+                        epoch,
+                        job_id,
+                        limits: self.policy(id)?,
+                    })?;
+                }
+            }
             if let Some(receipt) = self.assignment(id)? {
                 let dir = files::slot(&self.spaces, id, false)?;
                 let policy = self.policy(id)?;

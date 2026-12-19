@@ -488,8 +488,39 @@ async fn hosted_group_create_open_send_and_renew() {
     assert_eq!(reply["result"], created);
     drop(p.0.stdin.take());
     p.finish();
+    lose_original_reply(dir);
+    let mut p = Pipe::start(dir);
+    p.call("hello", &json!({"version":2}));
+    let wrong = pass(&issuer, &key(0x66).public_key(), "open", 120_000);
+    assert!(p
+        .call("groups.pass.supply", &supply("open", &wrong))
+        .1
+        .get("error")
+        .is_some());
+    let reply = p.call("groups.pass.supply", &supply("open", &renewed)).1;
+    assert_eq!(reply["result"], json!({}), "{reply}");
+    assert_eq!(p.call("groups.create", &create).1["result"], created);
+    drop(p.0.stdin.take());
+    p.finish();
     let _ = stop_node.send(());
     let _ = stop_private.send(());
+}
+
+// The first desktop journal recorded grp only after receiving the reply.
+fn lose_original_reply(dir: &Path) {
+    let db = rusqlite::Connection::open(dir.join("client.sqlite")).unwrap();
+    db.execute_batch(
+        "ALTER TABLE hosted RENAME TO current_hosted;
+         CREATE TABLE hosted (
+            op_id BLOB PRIMARY KEY CHECK(length(op_id)=16),
+            request TEXT NOT NULL, secret BLOB NOT NULL CHECK(length(secret)=32),
+            grp BLOB CHECK(length(grp)=16), owner BLOB CHECK(length(owner)=16),
+            general BLOB CHECK(length(general)=16),
+            state TEXT NOT NULL CHECK(state IN ('reserving','created'))
+         ) STRICT;
+         INSERT INTO hosted SELECT op_id,request,secret,NULL,NULL,NULL,'reserving' FROM current_hosted;
+         DROP TABLE current_hosted;",
+    ).unwrap();
 }
 
 fn old_journal(dir: &Path) -> rusqlite::Connection {
@@ -1227,6 +1258,28 @@ async fn embedded_plus_recovers_and_opens_after_restart() {
         .await
         .unwrap();
     assert_eq!(created["state"], "created");
+    drop(p);
+    lose_original_reply(data.path());
+    let active = |path, body| async move {
+        if path == "/v1/spaces/reserve" {
+            Some((
+                200,
+                cbor::encode(&Map(vec![
+                    (1, Bytes(SPACE.to_vec())),
+                    (2, Text("active".into())),
+                ])),
+            ))
+        } else {
+            post(path, body).await
+        }
+    };
+    let mut p = open();
+    assert_eq!(
+        p.plus_request("groups.create", &input.to_string(), active)
+            .await
+            .unwrap(),
+        created
+    );
     drop(p);
     let mut p = open();
     let list = p.plus_request("groups.list", "{}", post).await.unwrap();
