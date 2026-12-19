@@ -2,7 +2,7 @@
 //! can supply a Plus pass but only the node can confirm admission of the key.
 use super::{key, pending_result, row, save_pending, set_state, Profile, Row, UNCERTAIN, UNKNOWN};
 use crate::{
-    profile::{enroll_hosted, pinned, Supplied, MARGIN_MS, PASS_REQUIRED},
+    profile::{hosted_binding, pinned, Supplied, MARGIN_MS, PASS_REQUIRED},
     Failure, Id, PublicKey, Result, DENIED, STORAGE,
 };
 use rusqlite::params;
@@ -18,6 +18,24 @@ pub(super) enum Action {
 pub(super) fn available(profile: &Profile) -> Result<()> {
     if !profile.hosted_visible || !profile.has_plus_issuers() {
         return Err(Failure("unsupported"));
+    }
+    Ok(())
+}
+
+/// A moderator can remove a guest while the profile is offline. A new
+/// invitation may replace that enrollment, never a creation or private key.
+pub(super) fn check_destination(profile: &Profile, group: Id, invite: Id) -> Result<()> {
+    if let Some(b) = profile.groups.iter().find(|b| b.group == group) {
+        if !b.hosted.as_ref().is_some_and(|h| h.joined)
+            || profile.db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM joins WHERE destination='managed'
+             AND grp=? AND invite=? AND state='joined')",
+                params![group, invite],
+                |r| r.get::<_, bool>(0),
+            )?
+        {
+            return Err(Failure("existing"));
+        }
     }
     Ok(())
 }
@@ -142,43 +160,49 @@ async fn open(
     supplied: Option<Supplied>,
 ) -> Result<Value> {
     let device = key(r)?;
-    if let Some(s) = supplied {
-        if profile.groups.iter().any(|g| g.group == r.group) {
-            return Err(Failure("existing"));
-        }
-        // The issuer may know about a different device. Require the node
-        // to accept this exact key before recording a durable binding.
-        s.endpoint
+    let (handle, directory) = if let Some(s) = supplied {
+        check_destination(profile, r.group, r.invite)?;
+        // Departed devices can authenticate to read a receipt, but only
+        // an active member can read the directory on that same session.
+        let mut client = s
+            .endpoint
             .open_managed(&device, r.group, s.pass.clone())
             .await?;
-        enroll_hosted(
-            &mut profile.groups,
+        let directory = client.group_directory().await?;
+        let binding = hosted_binding(
             profile.profile_id,
             r.group,
             &r.secret,
             &profile.plus_issuers,
             true,
         )?;
-        if let Err(e) = set_state(profile, op, "joined") {
-            profile.groups.retain(|g| g.group != r.group);
-            return Err(e);
+        if profile.groups.iter().any(|g| g.handle == binding.handle) {
+            return Err(Failure("existing"));
         }
+        let handle = binding.handle.clone();
+        binding.hosted.as_ref().ok_or(STORAGE)?.supply(s)?;
+        // Keep the prior guest key until the new enrollment is durable.
+        let tx = profile.db.transaction()?;
+        tx.execute(
+            "UPDATE joins SET state='closed' WHERE destination='managed' AND grp=? AND state='joined'",
+            [r.group],
+        )?;
+        tx.execute("UPDATE joins SET state='joined' WHERE op_id=?", [op])?;
+        tx.commit()?;
+        profile.groups.retain(|g| g.group != r.group);
+        profile.groups.push(binding);
         profile.sort();
+        (handle, directory)
+    } else {
         let b = profile
             .groups
             .iter()
-            .find(|b| b.group == r.group)
-            .ok_or(STORAGE)?;
-        b.hosted.as_ref().ok_or(STORAGE)?.supply(s)?;
-    }
-    let b = profile
-        .groups
-        .iter()
-        .find(|b| b.group == r.group && b.hosted.is_some() && b.public == device.public_key())
-        .ok_or(DENIED)?;
-    let mut client = crate::groups::login(&profile.endpoint, b).await??;
-    let directory = client.group_directory().await?;
-    let mut result = json!({"operationId":op,"state":"joined","groupId":b.handle,"memberId":hex::encode(client.member())});
+            .find(|b| b.group == r.group && b.hosted.is_some() && b.public == device.public_key())
+            .ok_or(DENIED)?;
+        let mut client = crate::groups::login(&profile.endpoint, b).await??;
+        (b.handle.clone(), client.group_directory().await?)
+    };
+    let mut result = json!({"operationId":op,"state":"joined","groupId":handle,"memberId":hex::encode(directory.my_member_id)});
     if let Some(general) = directory.channels.iter().find(|c| c.is_general) {
         result["channelId"] = json!(hex::encode(general.id));
     }

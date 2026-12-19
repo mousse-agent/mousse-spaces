@@ -1219,16 +1219,17 @@ fn hosted_guest(
         .unwrap()
         .try_into()
         .unwrap();
-    let supply = |purpose: &str, invitation: Option<Id>| {
-        let mut pass = claims(&issuer, &key(1).public_key(), 1, &device, purpose, 120_000);
+    let guest_pass = |op: &str, device: &PublicKey, purpose: &str, invitation: Option<Id>| {
+        let mut pass = claims(&issuer, &key(1).public_key(), 1, device, purpose, 120_000);
         pass.invite_id = invitation;
         pass.person_ref = [8; 32];
         pass.endpoint_ref = [0xe1; 32];
         let (bytes, expires) = sign(&issuer, pass);
-        json!({"spaceId":hex::encode(SPACE),"purpose":purpose,"joinOpId":"guest-1",
+        json!({"spaceId":hex::encode(SPACE),"purpose":purpose,"joinOpId":op,
             "serverKey":hex::encode(key(1).public_key().as_bytes()),"origin":format!("https://localhost:{port}"),
             "pass":bytes,"expires":expires})
     };
+    let supply = |purpose: &str, invitation| guest_pass("guest-1", &device, purpose, invitation);
     assert_eq!(
         g.call("groups.pass.supply", &supply("join", Some([9; 16])))
             .1["error"],
@@ -1380,6 +1381,93 @@ fn hosted_guest(
     assert_eq!(
         g.call("groups.join.status", &op).1["result"]["errorCode"],
         "closed"
+    );
+    drop(g.0.stdin.take());
+    g.finish();
+    // Recreate the journal before the local departure was recorded. The
+    // old key can still open a receipt-only session, never a membership.
+    let db_path = dir.path().join("client.sqlite");
+    {
+        let db = rusqlite::Connection::open(&db_path).unwrap();
+        db.execute("UPDATE departures SET scope='other'", [])
+            .unwrap();
+        db.execute(
+            "UPDATE joins SET state='approved' WHERE op_id='guest-1'",
+            [],
+        )
+        .unwrap();
+    }
+    let mut g = start();
+    assert_eq!(
+        g.call("groups.pass.supply", &supply("open", None)).1["result"],
+        json!({})
+    );
+    assert!(g.call("groups.join.status", &op).1.get("error").is_some());
+    drop(g.0.stdin.take());
+    g.finish();
+    let gstate = {
+        let db = rusqlite::Connection::open(&db_path).unwrap();
+        let saved: String = db
+            .query_row("SELECT state FROM joins WHERE op_id='guest-1'", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        // As after removal by a moderator, the local profile still
+        // believes the prior key belongs to the Group.
+        db.execute("UPDATE joins SET state='joined' WHERE op_id='guest-1'", [])
+            .unwrap();
+        saved
+    };
+    let mut g = start();
+    let issue = json!({"groupId":group,"opId":"reinvite","action":"invite.issue",
+        "purpose":"member","expires":now().unwrap()+60_000});
+    let invitation = owner.call("groups.invite", &issue).1["result"].clone();
+    let reapply =
+        json!({"locator":invitation["locator"],"operationId":"guest-2","displayName":"Jo"});
+    let (events, r) = g.call("groups.join", &reapply);
+    assert_eq!(gstate, "approved");
+    assert_eq!(r["error"], "pass_required", "{r}");
+    let next = &events[0];
+    assert_ne!(next["devicePublicKey"], need["devicePublicKey"]);
+    let applicant =
+        PublicKey::from_sec1(&hex::decode(next["devicePublicKey"].as_str().unwrap()).unwrap())
+            .unwrap();
+    let invite_id = hex::decode(invitation["inviteId"].as_str().unwrap())
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let pass = guest_pass("guest-2", &applicant, "join", Some(invite_id));
+    assert_eq!(g.call("groups.pass.supply", &pass).1["result"], json!({}));
+    assert_eq!(
+        g.call("groups.join", &reapply).1["result"]["state"],
+        "pending"
+    );
+    // A new application alone must never displace an existing binding.
+    assert_eq!(
+        g.call("groups.list", &json!({})).0[0]["devicePublicKey"],
+        need["devicePublicKey"]
+    );
+    let requests = owner.call("groups.pending.list", &scope).1;
+    let revision = owner.call("groups.info", &scope).1["result"]["revision"].clone();
+    let decide = json!({"groupId":group,"opId":"readmit","expectedRevision":revision,
+        "requestId":requests["result"]["requests"][0]["requestId"],"approve":true});
+    assert!(owner.call("groups.pending.decide", &decide).1["result"]["revision"].is_string());
+    let pass = guest_pass("guest-2", &applicant, "open", None);
+    assert_eq!(g.call("groups.pass.supply", &pass).1["result"], json!({}));
+    let op2 = json!({"operationId":"guest-2"});
+    let (_, accepted) = g.call("groups.join.status", &op2);
+    assert_eq!(accepted["result"]["state"], "joined", "{accepted}");
+    assert_ne!(accepted["result"]["groupId"], joined["groupId"]);
+    drop(g.0.stdin.take());
+    g.finish();
+    let mut g = start();
+    assert_eq!(
+        g.call("groups.join.status", &op).1["result"]["errorCode"],
+        "closed"
+    );
+    assert_eq!(
+        g.call("groups.list", &json!({})).0[0]["devicePublicKey"],
+        next["devicePublicKey"]
     );
     drop(g.0.stdin.take());
     g.finish();

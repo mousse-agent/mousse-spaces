@@ -73,7 +73,7 @@ pub(crate) struct BotSession {
 pub(crate) struct Hosted {
     pub key: SoftwareKey,
     /// Joined members have no creation journal in the parent.
-    joined: bool,
+    pub(crate) joined: bool,
     supplied: Mutex<Option<Supplied>>,
     need: AtomicBool,
     bot_supplied: Mutex<HashMap<[u8; 32], Supplied>>,
@@ -330,30 +330,26 @@ pub(crate) fn enroll(
         .chain_update(public.as_bytes())
         .finalize();
     let handle = hex::encode(&digest[..16]);
-    push(groups, handle, group, signer, None)
+    push(
+        groups,
+        Binding {
+            handle,
+            group,
+            public,
+            signer,
+            hosted: None,
+        },
+    )
 }
 
-fn push(
-    groups: &mut Vec<Binding>,
-    handle: String,
-    group: Id,
-    signer: Box<dyn SpaceSigner>,
-    hosted: Option<Hosted>,
-) -> Result<()> {
+fn push(groups: &mut Vec<Binding>, binding: Binding) -> Result<()> {
     if groups
         .iter()
-        .any(|b| b.group == group || b.handle == handle)
+        .any(|b| b.group == binding.group || b.handle == binding.handle)
     {
         return Err(crate::FULL);
     }
-    let public = signer.public_key();
-    groups.push(Binding {
-        handle,
-        group,
-        public,
-        signer,
-        hosted,
-    });
+    groups.push(binding);
     Ok(())
 }
 
@@ -367,6 +363,19 @@ pub(crate) fn enroll_hosted(
     pins: &Pins,
     joined: bool,
 ) -> Result<()> {
+    push(
+        groups,
+        hosted_binding(profile_id, group, secret, pins, joined)?,
+    )
+}
+
+pub(crate) fn hosted_binding(
+    profile_id: Id,
+    group: Id,
+    secret: &[u8; 32],
+    pins: &Pins,
+    joined: bool,
+) -> Result<Binding> {
     let key = SoftwareKey::from_secret_bytes(secret).map_err(|_| STORAGE)?;
     let signer = SoftwareKey::from_secret_bytes(secret).map_err(|_| STORAGE)?;
     let digest = Sha256::new()
@@ -385,13 +394,13 @@ pub(crate) fn enroll_hosted(
         bot_sessions: tokio::sync::Mutex::new(HashMap::new()),
         pins: pins.clone(),
     };
-    push(
-        groups,
-        hex::encode(&digest[..16]),
+    Ok(Binding {
+        handle: hex::encode(&digest[..16]),
         group,
-        Box::new(signer),
-        Some(hosted),
-    )
+        public: signer.public_key(),
+        signer: Box::new(signer),
+        hosted: Some(hosted),
+    })
 }
 
 pub(crate) fn fixed<const N: usize>(s: &str) -> Result<[u8; N]> {

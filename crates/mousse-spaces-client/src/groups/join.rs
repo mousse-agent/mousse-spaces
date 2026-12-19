@@ -295,7 +295,9 @@ pub(super) async fn join(profile: &mut Profile, input: &str) -> Result<Value> {
             (i.group, i.invite, destination(&profile.endpoint)?)
         }
     };
-    if profile.groups.iter().any(|g| g.group == group) {
+    if reviewed == "managed" {
+        managed::check_destination(profile, group, invite)?;
+    } else if profile.groups.iter().any(|g| g.group == group) {
         return Err(Failure("existing"));
     }
     if reviewed != "managed" && profile.groups.iter().filter(|g| g.hosted.is_none()).count() >= 16 {
