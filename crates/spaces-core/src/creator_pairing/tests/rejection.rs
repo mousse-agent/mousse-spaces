@@ -58,7 +58,8 @@ fn check_signed_hello_before_starting() {
     let (_, code) = issue(&signing);
     for (raw, time) in [
         (challenge.signed(&synthetic(3)), NOW),
-        (hello.clone(), NOW - 1),
+        // A client clock more than 30 seconds behind the server's.
+        (hello.clone(), NOW - 30_001),
         (hello, NOW + 60_000),
         (
             Challenge {
