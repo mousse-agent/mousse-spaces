@@ -225,6 +225,27 @@ async fn joined(profile: &mut Profile, op: &str, row: &Row) -> Result<Value> {
 }
 
 pub(super) async fn join(profile: &mut Profile, input: &str) -> Result<Value> {
+    // Only the original, explicitly confirmed operation can be replayed.
+    // This lets a restarted desktop keep just its operation ID, never a
+    // second copy of the invitation. Private joins still require the locator.
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields, rename_all = "camelCase")]
+    struct Resume {
+        operation_id: String,
+        resume: bool,
+    }
+    if let Ok(req) = object::<Resume>(input) {
+        let op = &req.operation_id;
+        if !req.resume || !token(op) {
+            return Err(INVALID);
+        }
+        let (_, saved) = row(profile, op)?.ok_or(UNKNOWN)?;
+        if saved.destination != "managed" {
+            return Err(INVALID);
+        }
+        managed::available(profile)?;
+        return managed::resume(profile, op, saved, managed::Action::Apply).await;
+    }
     let req: Join = object(input)?;
     let display = spaces_core::label(&req.display_name).map_err(|_| INVALID)?;
     if !token(&req.operation_id) || display != req.display_name {

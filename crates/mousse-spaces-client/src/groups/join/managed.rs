@@ -93,7 +93,7 @@ pub(super) async fn resume(
         // never create a request or pretend a lost one was withdrawn.
         match action {
             Action::Cancel => return Err(UNCERTAIN),
-            Action::Status => return Ok(json!({"operationId":op,"state":"retry"})),
+            Action::Status => return Ok(json!({"operationId":op,"state":"replay"})),
             Action::Apply => {}
         }
         profile.db.execute(

@@ -1201,6 +1201,11 @@ fn hosted_guest(
     let mut g = start();
     let join = json!({"locator":invite["locator"],"operationId":"guest-1","displayName":"Jo"});
     let op = json!({"operationId":"guest-1"});
+    let resume = json!({"operationId":"guest-1","resume":true});
+    assert_eq!(
+        g.call("groups.join", &resume).1["error"],
+        "unknown_operation"
+    );
     let (events, reply) = g.call("groups.join", &join);
     assert_eq!(reply["error"], "pass_required", "{reply}");
     let need = &events[0];
@@ -1302,13 +1307,16 @@ fn hosted_guest(
     supply_join(&mut g);
     assert_eq!(
         g.call("groups.join.status", &op).1["result"]["state"],
-        "retry"
+        "replay"
     );
     supply_join(&mut g);
     assert_eq!(g.call("groups.join.cancel", &op).1["error"], "uncertain");
-    assert_eq!(g.call("groups.join", &join).0, events);
+    assert_eq!(g.call("groups.join", &resume).0, events);
     supply_join(&mut g);
-    assert_eq!(g.call("groups.join", &join).1["result"], applied["result"]);
+    assert_eq!(
+        g.call("groups.join", &resume).1["result"],
+        applied["result"]
+    );
     let scope = json!({"groupId":group});
     let requests = owner.call("groups.pending.list", &scope).1;
     let pending = requests["result"]["requests"].as_array().unwrap();

@@ -165,8 +165,8 @@ Terminate the process to cancel an in-flight call and treat writes as uncertain.
 | `groups.commands.status` | `groupId, opId` | Reads the receipt without running the command: `{opId, state: "committed", result}`. A denied read (access may have changed since) returns `access_denied`, never absence. An unknown opId returns `unknown_operation`. |
 | `groups.join.preview` | `locator` | Parses a Join locator offline. Returns `{kind: "managed", expires}` for Plus or `{kind: "standalone", host, fingerprint, expires}` for the configured private server. A different private server returns `trust_failed`. |
 | `groups.join` | `operationId, locator, displayName` | Applies with a new key. Returns `{operationId, state: "pending", comparison, expires}`. |
-| `groups.join.status` | `operationId` | Returns the pending result, `{state: "joined", groupId, memberId, channelId}`, `{state: "failed", errorCode: "closed"}`, or `{state: "cancelled"}`. If a lost reply left no request ID, the child looks the request up on the server with the applicant key, saves its ID and answers as usual; `{state: "retry"}` means the server holds no request, asked only after the original could no longer land. `uncertain` means the server could not give that explicit answer (unreachable, busy or a storage fault), or less than a minute has passed since the last server challenge a join was signed for. |
-| `groups.join.cancel` | `operationId` | Withdraws the request and returns `{state: "cancelled"}`. It also works after a lost reply: the request is found first. An approval that committed first returns the joined result. |
+| `groups.join.status` | `operationId` | Returns the pending result, `{state: "joined", groupId, memberId, channelId}`, `{state: "failed", errorCode: "closed"}`, or `{state: "cancelled"}`. For a private join, if a lost reply left no request ID, the child looks the request up on the server with the applicant key, saves its ID and answers as usual; `{state: "retry"}` means the server holds no request, asked only after the original could no longer land. `uncertain` means the server could not give that explicit answer (unreachable, busy or a storage fault), or less than a minute has passed since the last server challenge a join was signed for. |
+| `groups.join.cancel` | `operationId` | Withdraws the request and returns `{state: "cancelled"}`. Private requests can be looked up after a lost reply. For hosted recovery see below. An approval that committed first returns the joined result. |
 | `groups.devices` | `action: "list", groupId`, optional `cursor`, `revoked` | Returns `groupId, group, memberId`, up to 64 active (or, with `revoked: true`, revoked) `devices` of `deviceId, current, revoked`, optional `next`, and open `requests` of `requestId, comparison, expires` for this member. |
 | `groups.devices` | `action: "approve", groupId, opId, expectedRevision, requestId` | Approves a listed request for this member. Returns `revision, deviceId`. Journaled like other edits; repeating the opId returns the same receipt. |
 | `groups.devices` | `action: "revoke", groupId, opId, expectedRevision, deviceId` | Revokes one of this member's devices. Returns `revision`. |
@@ -246,7 +246,7 @@ Nothing is replayed automatically.
 
 A join is journaled under its `operationId` with a new software key before the
 server is contacted. The key is stored in `client.sqlite`, and a Group approved
-for it is enrolled at once and again on every start. Joins must target this
+for it is enrolled at once and again on every start. Private joins must target this
 profile's own server; a locator is never followed elsewhere. The reviewed
 origin, server key fingerprint and TLS pin are saved with the operation, and
 retry, status and cancel return `trust_failed` without contacting anything if
@@ -288,14 +288,31 @@ out `address`, `serverKey`, `spki`, `groups` and `ca.der`, and give
 
 Give all three of `address`, `serverKey` and `spki` (with 1-16 `groups`) or
 none of them. A profile with neither a private server nor issuer keys is
-refused at `hello` with `storage_unavailable`. Without a private server,
-`groups.join`, `groups.join.status` and `groups.join.cancel` are left out of the
-version 2 `hello` capabilities and return `unsupported`, and a version 1
-session lists no Groups (its capability list is unchanged). Existing private profiles work as before. The child checks every supplied pass itself before
+refused at `hello` with `storage_unavailable`. A profile with only issuer keys supports
+hosted invitations and joins in version 2. A version 1 session lists no
+hosted Groups. Existing private profiles work as before. The child checks every supplied pass itself before
 using it: the Plus signature, the Space, purpose, expiry, creation operation
 and this device. The pass must also name the node (`nodeId`, the SHA-256 of
 `serverKey`), and the node must prove that key in `hello` before the pass is
 sent. So a parent alone cannot point the child at another server.
+
+**Hosted joins.** A confirmed `groups.join` saves the exact request and
+applicant key before it asks for a pass. Keep the operation ID under the
+same desktop profile and Plus account. To repeat an explicit application
+after a restart, use `groups.join {operationId, resume: true}` without
+copying the locator into a second journal. This form cannot start a new
+operation or resume a private join.
+
+Status and cancellation never submit an application. Before the first
+send, status returns `retry` and cancellation is local. If the node may
+have received the request but its reply was lost, status can return
+`replay`. This means the pending ID is missing and the person can
+explicitly repeat the same application. The node returns the same pending
+request for the same applicant key. Without that ID, cancellation returns
+`uncertain` until the pending request is recovered or admission is proved.
+With the ID, status and cancellation use the node's applicant operations.
+An approval that wins a race with cancellation still requires a successful
+open. Keep checking if Plus has yet to receive the new roster.
 
 **Events.** In version 2 the child may write event frames, framed like
 replies, with `ev` and no `re`. They come only just before the reply to the
@@ -312,7 +329,14 @@ stays one request at a time and in order:
   Space never became active, supply an `initialize` pass instead.
 * `{"ev":"pass.needed","purpose":"open","groupId","spaceId"}`: fetch an
   `open` pass for that Space (`spaceId` is the Plus Space ID, `groupId` the
-  opaque handle).
+  opaque handle). A joined member also supplies `devicePublicKey` here.
+* `{"ev":"pass.needed","purpose":"join","joinOpId","spaceId","inviteId","devicePublicKey"}`:
+  resolve a join pass for that invitation and applicant. If Plus reports
+  existing membership after a lost reply, try an open pass for the same key
+  and operation. A conflict by itself never grants membership.
+* `{"ev":"pass.needed","purpose":"open","joinOpId","spaceId","devicePublicKey"}`:
+  resolve an open pass for the applicant after approval. The node must
+  admit this key before enrollment. The public key is SEC1 hex.
 * `{"ev":"pass.needed","purpose":"bot","groupId","spaceId","botKeyHash","botPublicKey"}`:
   fetch a `bot` pass for that bot (`botPublicKey` is its 65-byte SEC1 hex
   public key for Plus `resolve`, `botKeyHash` its SHA-256 hex).
@@ -328,11 +352,11 @@ their tokens).
 | --- | --- | --- |
 | `groups.create` | `target: "hosted", opId, name, displayName` | `opId` is 32 lowercase hex, the Plus `creationOpId`. The first call journals a new device key and returns `{opId, state: "reserving", devicePublicKey}` (65-byte SEC1 hex, for `reserve`) with an `initialize` event. After that pass is supplied, the same call initializes the Space and returns `{opId, state: "created", groupId, spaceId, memberId, channelId}` (`channelId` is #general). Retry with the same opId at any step; a changed name returns `id_conflict`. A refused pass returns `pass_required` with a new event. |
 | `groups.create.status` | `opId` | The journaled `reserving` or `created` result, without contacting anything. Unknown returns `unknown_operation`. |
-| `groups.pass.supply` | `spaceId, purpose, origin, serverKey, pass, expires`, plus `creationOpId` for `initialize` or `botKeyHash` for `bot` | `purpose` is `open`, `initialize` or `bot` (`join` is `unsupported` for now). `origin` is the node's `https://host[:port]` (a host name; WebPKI trust), `serverKey` its 65-byte signing key, `pass` the pass bytes in lowercase hex, `expires` Unix ms. Returns `{}`. A pass that fails the checks above returns `pass_invalid`, or `trust_failed` when it names another node. Expired returns `pass_expired`; an `open` or `bot` pass for a Space or bot this profile does not hold returns `access_denied`. |
+| `groups.pass.supply` | `spaceId, purpose, origin, serverKey, pass, expires`, plus `creationOpId` for `initialize` or `botKeyHash` for `bot`, or `joinOpId` for an applicant | `purpose` is `open`, `initialize`, `join` or `bot`. Applicant passes are consumed once and must match the journaled key, Space and, for a join, invitation. `origin` is the node's `https://host[:port]` (a host name; WebPKI trust), `serverKey` its 65-byte signing key, `pass` the pass bytes in lowercase hex, `expires` Unix ms. Returns `{}`. A pass that fails the checks above returns `pass_invalid`, or `trust_failed` when it names another node. Expired returns `pass_expired`; an `open` or `bot` pass for a Space or bot this profile does not hold returns `access_denied`. |
 
 | `groups.issuers.set` | `issuers, generation` | Replaces the pinned Plus issuer keys (1-8 distinct 65-byte SEC1 hex keys) and returns `{generation}`. `generation` is a positive integer that never goes back: an older one returns `stale_generation`, the same one with a different set returns `id_conflict`, and the same one with the same set, in any order and with duplicates removed, is accepted again. An empty set returns `invalid_request`. The set is saved in `client.sqlite` in one statement, takes precedence over `plusIssuers` from then on (also after restarts), and the next pass check uses it. Every cached pass from an issuer no longer pinned is dropped at once, and each use rechecks its issuer, so the next operation needing it raises `pass.needed` and returns `pass_required` (or `reserving` for `groups.create`). |
 
-Once created, a hosted Group appears in `groups.list` and works with
+Once created or joined, a hosted Group appears in `groups.list` and works with
 `groups.info`, `groups.channels.info`, `groups.open`, `groups.send`,
 `groups.history` and the Group edits, each using the current `open` pass.
 Passes and nodes are kept in memory only, so after a restart every hosted
