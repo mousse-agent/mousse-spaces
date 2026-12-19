@@ -56,6 +56,16 @@ struct Remove {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct SetLook {
+    group_id: String,
+    op_id: String,
+    expected_revision: String,
+    bot_id: String,
+    look: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct Group {
     group_id: String,
 }
@@ -563,6 +573,38 @@ pub(super) async fn remove(profile: &mut Profile, input: &str) -> Result<Value> 
         &request,
         &receipt,
     )?;
+    commands::output(profile, &req.group_id, &request, &receipt)
+}
+
+/// `groups.bots.look`: update a bot's shared appearance token (`v1|...`).
+/// Only the bot's owner is authorized by the server.
+pub(super) async fn set_look(profile: &mut Profile, input: &str) -> Result<Value> {
+    let req: SetLook = object(input)?;
+    if !token(&req.op_id) || !spaces_core::valid_bot_look(&req.look) {
+        return Err(INVALID);
+    }
+    let bot: [u8; 16] = fixed(&req.bot_id)?;
+    let expected = counter(&req.expected_revision)?;
+    let request = json!({
+        "kind": "bots.look",
+        "expectedRevision": req.expected_revision,
+        "botId": req.bot_id,
+        "look": req.look
+    });
+    let receipt = commands::execute(
+        &mut profile.db,
+        &profile.endpoint,
+        &profile.groups,
+        &req.group_id,
+        &req.op_id,
+        &request.to_string(),
+        expected,
+        Some(Action::SetBotLook {
+            bot,
+            look: req.look,
+        }),
+    )
+    .await?;
     commands::output(profile, &req.group_id, &request, &receipt)
 }
 
