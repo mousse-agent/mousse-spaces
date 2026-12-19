@@ -56,20 +56,24 @@ struct Supply {
     expires: u64,
 }
 
-/// The unfinished creation whose initialize was sent for `space`, and its
-/// device key. Anything else is a Space this profile does not hold.
-fn recovering(profile: &Profile, space: Id) -> Result<(Id, PublicKey)> {
-    let found: Option<(Id, Zeroizing<[u8; 32]>)> = profile
-        .db
-        .query_row(
-            "SELECT op_id,secret FROM hosted WHERE space=? AND state='initializing'",
-            [space],
-            |r| Ok((r.get(0)?, Zeroizing::new(r.get(1)?))),
-        )
-        .optional()?;
-    let (op, secret) = found.ok_or(crate::DENIED)?;
-    let key = SoftwareKey::from_secret_bytes(&secret).map_err(|_| STORAGE)?;
-    Ok((op, key.public_key()))
+/// Only the original journal can lack a Space ID after a lost reply.
+/// Match that operation by the device in the signed pass. An already
+/// bound operation can only be recovered for its recorded Space.
+fn recovering(profile: &Profile, space: Id, device: [u8; 32]) -> Result<(Id, PublicKey)> {
+    let mut query = profile.db.prepare(
+        "SELECT op_id,secret FROM hosted
+         WHERE (space=? AND state='initializing') OR state='unconfirmed'",
+    )?;
+    let mut rows = query.query([space])?;
+    while let Some(row) = rows.next()? {
+        let secret = Zeroizing::new(row.get::<_, [u8; 32]>(1)?);
+        let key = SoftwareKey::from_secret_bytes(&secret).map_err(|_| STORAGE)?;
+        let public = key.public_key();
+        if public.fingerprint() == device {
+            return Ok((row.get(0)?, public));
+        }
+    }
+    Err(crate::DENIED)
 }
 
 #[derive(Clone, Copy)]
@@ -93,7 +97,7 @@ fn row(profile: &Profile, op: Id) -> Result<Option<Row>> {
             |r| {
                 let phase = match r.get::<_, String>(2)?.as_str() {
                     "cancelling" => Phase::Cancelling,
-                    "reserving" => Phase::Reserving,
+                    "reserving" | "unconfirmed" => Phase::Reserving,
                     "initializing" => Phase::Initializing(r.get(3)?),
                     "created" => Phase::Created {
                         group: r.get(3)?,
@@ -358,6 +362,9 @@ pub(super) fn supply(profile: &mut Profile, input: &str) -> Result<Value> {
     } else {
         None
     };
+    let issuers = IssuerKeys::new(pins.iter().copied());
+    let signed = SpacePass::open(&pass, &issuers).map_err(|_| INVALID_PASS)?;
+    let mut recovery_op = None;
     let (expected_device_hash, expected_bot_hash) = if let Some((device, _)) = applicant {
         (device.fingerprint(), None)
     } else {
@@ -391,14 +398,16 @@ pub(super) fn supply(profile: &mut Profile, input: &str) -> Result<Value> {
             (_, None, None) => {
                 let pubkey = match profile.groups.iter().find(|b| b.group == space) {
                     Some(b) => b.hosted.as_ref().ok_or(crate::DENIED)?.key.public_key(),
-                    None => recovering(profile, space)?.1,
+                    None => {
+                        let (op, public) = recovering(profile, space, signed.device_key_hash)?;
+                        recovery_op = Some(op);
+                        public
+                    }
                 };
                 (pubkey.fingerprint(), None)
             }
         }
     };
-    let issuers = IssuerKeys::new(pins.iter().copied());
-    let signed = SpacePass::open(&pass, &issuers).map_err(|_| INVALID_PASS)?;
     let issuer = *pins
         .iter()
         .find(|k| issuer_key_id(k) == signed.issuer_key_id)
@@ -444,7 +453,13 @@ pub(super) fn supply(profile: &mut Profile, input: &str) -> Result<Value> {
             if let Some(b) = profile.groups.iter().find(|b| b.group == space) {
                 b.hosted.as_ref().ok_or(crate::DENIED)?.supply(supplied)?;
             } else {
-                let (op, _) = recovering(profile, space)?;
+                let op = recovery_op.ok_or(crate::DENIED)?;
+                // Only persist the signed destination after all pass checks.
+                // create() still requires an owner session before enrollment.
+                profile.db.execute(
+                    "UPDATE hosted SET space=?,state='initializing' WHERE op_id=? AND state='unconfirmed'",
+                    params![space, op],
+                )?;
                 profile.wanted.retain(|(w, _)| *w != op);
                 profile.initializing.insert(op, (space, supplied, true));
             }
