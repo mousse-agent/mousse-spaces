@@ -1,7 +1,5 @@
 use super::{ManagedStore, StageReceipt};
-use crate::{
-    files, recovery, seed, Created, Error, GroupLimits, Id, RemoteSession, Result, Session, Source,
-};
+use crate::{files, seed, Created, Error, GroupLimits, Id, RemoteSession, Result, Session, Source};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use spaces_core::{
     label,
@@ -46,7 +44,7 @@ impl ManagedStore {
             return Err(Denied.into());
         }
         let dir = files::slot(&self.spaces, r.space_id, false)?;
-        let db = recovery::connect(&dir.join("space.sqlite"), false, |db| r.verify(db, l))?;
+        let db = r.connect(&dir, false, l)?;
         files::enable_wal(&db)?;
         grant.current()?;
         Ok(db)

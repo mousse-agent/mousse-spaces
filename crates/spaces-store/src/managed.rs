@@ -72,8 +72,7 @@ impl ManagedStore {
         }
 
         let dir = files::slot(&self.spaces, request.space_id, !complete)?;
-        let verify = |db: &Connection| receipt.verify(db, request.limits);
-        let mut db = recovery::connect(&dir.join("space.sqlite"), !complete, verify)?;
+        let mut db = receipt.connect(&dir, !complete, request.limits)?;
         if !complete && files::empty(&db)? {
             files::enable_wal(&db)?;
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -104,7 +103,7 @@ impl ManagedStore {
             )?;
             tx.commit()?;
         }
-        verify(&db)?;
+        receipt.verify(&db, request.limits)?;
         if !complete {
             files::flush_group(db, &dir)?;
             sync(&dir)?;
@@ -179,9 +178,7 @@ impl ManagedStore {
         let receipt = self.assignment(space_id)?.ok_or(Error::Invalid)?;
         let policy = self.policy(space_id)?;
         let dir = files::slot(&self.spaces, space_id, false)?;
-        let mut db = recovery::connect(&dir.join("space.sqlite"), false, |db| {
-            receipt.verify(db, policy)
-        })?;
+        let mut db = receipt.connect(&dir, false, policy)?;
         let tx = db.transaction()?;
         let (epoch, seq) = tx.query_row(
             "SELECT s.epoch,r.seq FROM stage s, roster_seq r WHERE s.singleton=1 AND r.singleton=1",
@@ -281,9 +278,7 @@ impl ManagedStore {
         let policy = self.policy(space_id)?;
         // The store's checked open: file, sidecars, binding and contents.
         let dir = files::slot(&self.spaces, space_id, false)?;
-        let db = recovery::connect(&dir.join("space.sqlite"), false, |db| {
-            receipt.verify(db, policy)
-        })?;
+        let db = receipt.connect(&dir, false, policy)?;
         db.query_row(
             "SELECT r.actor,r.op,r.intent,r.result,s.initialized_ms FROM stage s, receipts r
              JOIN channels c ON c.id=r.result WHERE r.revision=1 AND c.is_general",
@@ -305,6 +300,39 @@ impl ManagedStore {
 }
 
 impl StageReceipt {
+    // The original storage worker could leave an empty, bound stage with
+    // no lifecycle columns. Never infer an initialization time for a live
+    // Group or repair a partial schema.
+    fn legacy_stage(db: &Connection) -> Result<bool> {
+        Ok(db.query_row(
+            "SELECT group_concat(name, ',') IS 'singleton,space_id,epoch,job_id,handle'
+             FROM (SELECT name FROM pragma_table_xinfo('stage') ORDER BY cid)",
+            [],
+            |r| r.get(0),
+        )?)
+    }
+
+    fn connect(&self, dir: &Path, create: bool, policy: GroupLimits) -> Result<Connection> {
+        // Recovery checks the committed image before opening it for writes.
+        // Upgrade only the actual database, never the recovery probe.
+        let mut db = recovery::connect(&dir.join("space.sqlite"), create, |db| {
+            self.verify(db, policy)
+        })?;
+        if Self::legacy_stage(&db)? {
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            self.verify(&tx, policy)?;
+            tx.execute_batch(
+                "ALTER TABLE stage ADD COLUMN state TEXT NOT NULL DEFAULT 'staged'
+                    CHECK(state IN ('staged','active','deleted'));
+                 ALTER TABLE stage ADD COLUMN initialized_ms INTEGER NOT NULL DEFAULT 0;
+                 ALTER TABLE stage ADD COLUMN purge_ms INTEGER NOT NULL DEFAULT 0;",
+            )?;
+            self.verify(&tx, policy)?;
+            tx.commit()?;
+        }
+        Ok(db)
+    }
+
     fn verify(&self, db: &Connection, policy: GroupLimits) -> Result<()> {
         if db.query_row("PRAGMA application_id", [], |r| r.get::<_, i64>(0))? != 0x4d535447
             || limits::current(db)? != Some(policy)
@@ -312,15 +340,25 @@ impl StageReceipt {
             return Err(Error::Invalid);
         }
         let bound: bool = db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM stage WHERE singleton=1 AND space_id=? AND epoch=? AND job_id=? AND handle=?
-              AND ((state='staged') = NOT EXISTS(SELECT 1 FROM space)))",
-            params![self.space_id,self.epoch as i64,self.job_id,self.handle],|r|r.get(0))?;
+            "SELECT EXISTS(SELECT 1 FROM stage WHERE singleton=1 AND space_id=? AND epoch=? AND job_id=? AND handle=?)",
+            params![self.space_id, self.epoch as i64, self.job_id, self.handle],
+            |r| r.get(0),
+        )?;
         if !bound {
             return Err(Error::Invalid);
         }
-        if db.query_row("SELECT EXISTS(SELECT 1 FROM space)", [], |r| {
-            r.get::<_, bool>(0)
-        })? {
+        let initialized: bool =
+            db.query_row("SELECT EXISTS(SELECT 1 FROM space)", [], |r| r.get(0))?;
+        let staged = Self::legacy_stage(db)?
+            || db.query_row(
+                "SELECT state='staged' FROM stage WHERE singleton=1",
+                [],
+                |r| r.get::<_, bool>(0),
+            )?;
+        if staged == initialized {
+            return Err(Error::Invalid);
+        }
+        if initialized {
             let created: bool = db.query_row(
                 "SELECT EXISTS(SELECT 1 FROM receipts r JOIN channels c ON c.id=r.result
                    WHERE r.revision=1 AND c.is_general)",
@@ -403,9 +441,7 @@ impl ManagedStore {
             if let Some(receipt) = self.assignment(id)? {
                 let dir = files::slot(&self.spaces, id, false)?;
                 let policy = self.policy(id)?;
-                let db = recovery::connect(&dir.join("space.sqlite"), false, |db| {
-                    receipt.verify(db, policy)
-                })?;
+                let db = receipt.connect(&dir, false, policy)?;
                 let (state, until) = db.query_row("SELECT state,purge_ms FROM stage", [], |r| {
                     Ok((r.get::<_, String>(0)?, crate::view::read_revision(r, 1)?))
                 })?;
