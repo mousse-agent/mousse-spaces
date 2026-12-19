@@ -4,6 +4,7 @@ mod creation;
 mod devices;
 mod hosted;
 mod join;
+pub use join::preview_hosted_join;
 mod outbox;
 #[cfg(test)]
 mod tests;
@@ -327,13 +328,11 @@ async fn create(profile: &mut Profile, input: &str) -> Result<Value> {
 }
 
 pub(crate) async fn dispatch(profile: &mut Profile, op: Operation, input: &str) -> Result<Value> {
-    // Joining and invitations go through the profile's own private server.
+    // Invitation issue and offline preview also work on hosted-only profiles.
     if !profile.private
         && matches!(
             op,
-            Operation::Invite
-                | Operation::JoinPreview
-                | Operation::Join
+            Operation::Join
                 | Operation::JoinStatus
                 | Operation::JoinCancel
                 | Operation::Devices

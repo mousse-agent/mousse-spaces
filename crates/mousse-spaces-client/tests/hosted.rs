@@ -391,6 +391,18 @@ async fn hosted_group_create_open_send_and_renew() {
     assert!(events.is_empty());
     assert_eq!(reply["result"]["name"], "Team");
 
+    // The profile's private loopback endpoint cannot replace the hosted
+    // destination, even on a profile with both kinds of Group.
+    let expires = now().unwrap() + 60_000;
+    let issue = json!({"groupId":group,"opId":"mixed-invite","action":"invite.issue",
+        "purpose":"member","expires":expires});
+    let (_, reply) = p.call("groups.invite", &issue);
+    let locator = reply["result"]["locator"].as_str().unwrap();
+    assert_eq!(
+        mousse_spaces_client::preview_hosted_join(locator).unwrap(),
+        json!({"kind":"managed","expires":expires})
+    );
+
     // A pass the node refuses is forgotten and requested again.
     let forged = pass(&key(0x22), &device, "open", 120_000);
     assert_eq!(

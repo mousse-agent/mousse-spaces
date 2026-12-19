@@ -736,7 +736,7 @@ impl Profile {
     }
 
     /// The capabilities a version 2 `hello` advertises for this profile:
-    /// without a private server, invitations and joining are left out.
+    /// a hosted-only profile omits private-server operations.
     pub fn capabilities(&self) -> Vec<&'static str> {
         crate::CAPABILITIES
             .iter()
