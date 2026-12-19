@@ -3080,6 +3080,114 @@ async fn watch_passes_live_mentions_only_when_present() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bot_looks_and_message_meta_are_opt_in() {
+    let root = tempfile::tempdir().unwrap();
+    let profile = tempfile::tempdir().unwrap();
+    let dir = profile.path();
+    #[cfg(unix)]
+    protect(dir, 0o700);
+    let mut store = Service::open(root.path()).unwrap();
+    let owner = key(3);
+    let g = store.create(&owner, [1; 16], "Atlas", "Mina").unwrap();
+    let (e, stop, task) = serve(store).await;
+    provision(dir, &e, 9, &[(g.group, 3)]);
+    let general = hex::encode(g.general);
+
+    let mut writer = e.open(&owner, g.group).await.unwrap();
+    let bot_key = key(21);
+    let bot = writer
+        .command(
+            [12; 16],
+            spaces_core::wire::Action::RegisterBot {
+                name: "Helper".into(),
+                key: bot_key.public_key(),
+                owner: g.owner,
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let bot_hex = hex::encode(bot);
+    let mentioned = writer
+        .prepare_mentioning(g.general, "Helper ping", vec![bot])
+        .unwrap();
+    writer
+        .transmit(&mentioned)
+        .await
+        .unwrap()
+        .acknowledge()
+        .await
+        .unwrap();
+    let mut runner = e.open_bot(&bot_key, g.group).await.unwrap();
+    let reply = runner.prepare_reply(g.general, "Ready", vec![]).unwrap();
+    runner
+        .transmit(&reply)
+        .await
+        .unwrap()
+        .acknowledge()
+        .await
+        .unwrap();
+
+    let mut p = Pipe::start(dir);
+    p.hello();
+    let handle = p.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
+    // Invalid look is rejected before hitting the server.
+    let bad = p.call(
+        "groups.bots.look",
+        &json!({
+            "groupId": handle,
+            "opId": "look-bad",
+            "expectedRevision": "2",
+            "botId": bot_hex,
+            "look": "not-a-look"
+        }),
+    );
+    assert_eq!(bad["error"], "invalid_request");
+    // Owner sets the bot's look.
+    let look = "v1|teal|glasses|mousse|round|white";
+    let set = p.call(
+        "groups.bots.look",
+        &json!({
+            "groupId": handle,
+            "opId": "look-1",
+            "expectedRevision": "2",
+            "botId": bot_hex,
+            "look": look
+        }),
+    );
+    assert_eq!(set["result"]["revision"], "3");
+    // Without includeLook, groups.info keeps the original shape.
+    let plain_info = p.call("groups.info", &json!({"groupId": handle}));
+    assert!(plain_info["result"]["bots"][0].get("look").is_none());
+    let look_info = p.call("groups.info", &json!({"groupId": handle, "includeLook": true}));
+    assert_eq!(look_info["result"]["bots"][0]["look"], look);
+    // Without includeMeta, groups.open and groups.history omit botId and mentions.
+    let plain_open = p.call("groups.open", &json!({"groupId": handle, "channelId": general}));
+    assert!(plain_open["result"]["messages"][0].get("mentions").is_none());
+    assert!(plain_open["result"]["messages"][1].get("botId").is_none());
+    let meta_open = p.call(
+        "groups.open",
+        &json!({"groupId": handle, "channelId": general, "includeMeta": true}),
+    );
+    assert_eq!(meta_open["result"]["messages"][0]["mentions"], json!([bot_hex]));
+    assert!(meta_open["result"]["messages"][0].get("botId").is_none());
+    assert_eq!(meta_open["result"]["messages"][1]["botId"], bot_hex);
+    assert!(meta_open["result"]["messages"][1].get("mentions").is_none());
+    let meta_hist = p.call(
+        "groups.history",
+        &json!({"groupId": handle, "channelId": general, "before": "3", "includeMeta": true}),
+    );
+    assert_eq!(meta_hist["result"]["messages"][0]["mentions"], json!([bot_hex]));
+    assert_eq!(meta_hist["result"]["messages"][1]["botId"], bot_hex);
+
+    drop(runner);
+    drop(writer);
+    p.finish();
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn moderator_registers_a_members_bot_and_the_owner_approves_and_runs_it() {
     let root = Box::leak(Box::new(tempfile::tempdir().unwrap()));
     let mut store = Service::open(root.path()).unwrap();
