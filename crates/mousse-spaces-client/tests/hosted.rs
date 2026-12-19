@@ -391,6 +391,18 @@ async fn hosted_group_create_open_send_and_renew() {
     assert!(events.is_empty());
     assert_eq!(reply["result"]["name"], "Team");
 
+    // The profile's private loopback endpoint cannot replace the hosted
+    // destination, even on a profile with both kinds of Group.
+    let expires = now().unwrap() + 60_000;
+    let issue = json!({"groupId":group,"opId":"mixed-invite","action":"invite.issue",
+        "purpose":"member","expires":expires});
+    let (_, reply) = p.call("groups.invite", &issue);
+    let locator = reply["result"]["locator"].as_str().unwrap();
+    assert_eq!(
+        mousse_spaces_client::preview_hosted_join(locator).unwrap(),
+        json!({"kind":"managed","expires":expires})
+    );
+
     // A pass the node refuses is forgotten and requested again.
     let forged = pass(&key(0x22), &device, "open", 120_000);
     assert_eq!(
@@ -518,10 +530,10 @@ async fn hosted_only_profile_and_issuer_refresh() {
         p.call("groups.list", &json!({})).1["result"],
         json!({"groups":[]})
     );
-    // Private-server operations are unsupported without a private server.
+    // Preview parses input even without a private server.
     assert_eq!(
         p.call("groups.join.preview", &json!({"locator":"x"})).1["error"],
-        "unsupported"
+        "invalid_request"
     );
     for op in ["groups.bots.prepare", "groups.bots.approve"] {
         assert_eq!(
@@ -612,6 +624,43 @@ async fn hosted_only_profile_and_issuer_refresh() {
     assert_eq!(p.call("groups.send", &send).1["result"]["sequence"], "1");
     let (_, list) = p.call("groups.list", &json!({}));
     assert_eq!(list["result"]["groups"][0]["groupId"], group);
+    // A hosted invitation must work without a private server. Its preview
+    // identifies Plus and contains no private endpoint or invitation ID.
+    let expires = now().unwrap() + 3_600_000;
+    let issue = json!({"groupId":group,"opId":"invite-1","action":"invite.issue",
+        "purpose":"member","expires":expires});
+    let (_, issued) = p.call("groups.invite", &issue);
+    let invite = &issued["result"];
+    assert_eq!(invite["purpose"], "member", "{issued}");
+    assert_eq!(p.call("groups.invite", &issue).1["result"], *invite);
+    let preview = json!({"locator":invite["locator"]});
+    assert_eq!(
+        p.call("groups.join.preview", &preview).1["result"],
+        json!({"kind":"managed","expires":expires})
+    );
+    // Before any profile is provisioned the same preview is available
+    // through a single bounded stdin request. No invitation goes in argv.
+    let empty_dir = tempfile::tempdir().unwrap();
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_mousse-spaces-client"))
+        .arg("preview-hosted-join")
+        .current_dir(empty_dir.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(invite["locator"].as_str().unwrap().as_bytes())
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+        json!({"kind":"managed","expires":expires})
+    );
+    assert_eq!(fs::read_dir(empty_dir.path()).unwrap().count(), 0);
     // A cached open pass from an issuer no longer pinned is never used.
     p.call("groups.issuers.set", &set(other.clone(), 5));
     let (events, reply) = p.call("groups.send", &send);

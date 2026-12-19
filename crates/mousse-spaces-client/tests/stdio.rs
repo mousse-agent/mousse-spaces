@@ -468,6 +468,13 @@ async fn invite_join_approve_and_read_general_over_lan() {
 
     let mut guest = Pipe::start(guest_dir.path());
     guest.hello();
+    // With no profile, private trust cannot be checked.
+    assert_eq!(
+        mousse_spaces_client::preview_hosted_join(locator)
+            .unwrap_err()
+            .code(),
+        "unsupported"
+    );
     let preview = guest.call("groups.join.preview", &json!({"locator":locator}))["result"].clone();
     assert_eq!(preview["kind"], "standalone");
     assert_eq!(preview["expires"], expires);

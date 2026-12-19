@@ -4,7 +4,7 @@ mod groups;
 mod paths;
 mod profile;
 
-pub use groups::Watch;
+pub use groups::{preview_hosted_join, Watch};
 pub use mousse_net_core::identity::{RawSignature, SignerError};
 pub use profile::{Enrollment, Profile};
 use serde::Deserialize;
@@ -170,9 +170,7 @@ pub const CAPABILITIES_V1: [&str; 5] = [
 
 /// Operations that go through the profile's own private server. A profile
 /// with only hosted Groups does not advertise them.
-pub const PRIVATE_ONLY: [&str; 14] = [
-    "groups.invite",
-    "groups.join.preview",
+pub const PRIVATE_ONLY: [&str; 12] = [
     "groups.join",
     "groups.join.status",
     "groups.join.cancel",

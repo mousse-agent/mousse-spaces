@@ -298,9 +298,8 @@ pub(super) fn output(
     })
 }
 
-/// A public Join locator for this profile's endpoint. Loopback endpoints and
-/// connections the locator format cannot express are unsupported.
-fn invitation(profile: &Profile, group: Id, invite: Id, expires: u64) -> Result<String> {
+/// A private invitation must name a publicly reachable server.
+fn private_destination(profile: &Profile) -> Result<locator::Destination> {
     use sha2::{Digest, Sha256};
     let endpoint = &profile.endpoint;
     if endpoint.address.loopback().is_some() {
@@ -317,12 +316,26 @@ fn invitation(profile: &Profile, group: Id, invite: Id, expires: u64) -> Result<
         Trust::WebPki { spki: None, .. } => locator::Trust::Ca,
     };
     let fingerprint: [u8; 32] = Sha256::digest(endpoint.server.as_bytes()).into();
+    Ok(locator::Destination::Standalone(locator::Connection {
+        origin,
+        fingerprint,
+        trust,
+    }))
+}
+
+fn invitation(profile: &Profile, group: Id, invite: Id, expires: u64) -> Result<String> {
+    let binding = profile
+        .groups
+        .iter()
+        .find(|b| b.group == group)
+        .ok_or(DENIED)?;
+    let destination = if binding.hosted.is_some() {
+        locator::Destination::Managed
+    } else {
+        private_destination(profile)?
+    };
     let link = locator::Locator::Join {
-        destination: locator::Destination::Standalone(locator::Connection {
-            origin,
-            fingerprint,
-            trust,
-        }),
+        destination,
         group,
         invite,
         expires,

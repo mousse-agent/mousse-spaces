@@ -530,15 +530,28 @@ async fn forward(mut watch: mousse_spaces_client::Watch, id: u64, queue: Queue) 
     }
 }
 
+/// A bounded, one-shot offline preview before desktop provisions a profile.
+fn preview_hosted_join() -> io::Result<()> {
+    let mut locator = String::new();
+    io::stdin()
+        .take(spaces_client::locator::MAX_INPUT as u64 + 1)
+        .read_to_string(&mut locator)?;
+    let value = mousse_spaces_client::preview_hosted_join(&locator)
+        .unwrap_or_else(|e| json!({"error":e.code()}));
+    serde_json::to_writer(io::stdout(), &value)?;
+    Ok(())
+}
+
 fn main() -> ExitCode {
     std::panic::set_hook(Box::new(|_| {}));
     let mut args = std::env::args_os().skip(1);
-    if args.next().as_deref() == Some(std::ffi::OsStr::new("stdio"))
-        && args.next().is_none()
-        && run().is_ok()
-    {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::FAILURE
+    let command = args.next();
+    if args.next().is_some() {
+        return ExitCode::FAILURE;
+    }
+    match command.as_deref().and_then(|arg| arg.to_str()) {
+        Some("stdio") if run().is_ok() => ExitCode::SUCCESS,
+        Some("preview-hosted-join") if preview_hosted_join().is_ok() => ExitCode::SUCCESS,
+        _ => ExitCode::FAILURE,
     }
 }

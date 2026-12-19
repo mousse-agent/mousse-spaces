@@ -146,7 +146,7 @@ Terminate the process to cancel an in-flight call and treat writes as uncertain.
 | `groups.channels.info` | `groupId, channelId` | Current selection and caller-specific controls. |
 | `groups.open` | `groupId, channelId`, optional `after` | Returns the newest contiguous window that fits the encoded reply (up to 12 verified messages), ascending, with the head, and (version 2 only) `floor` when retention removed messages up to that sequence; a version 1 session gets `update_required` instead of a page with that gap. If the entire range after an explicit cursor cannot fit, the read position stays unchanged and the call returns `limit`. |
 | `groups.send` | `groupId, channelId, clientMessageId, text, mentions` | Nonblank text up to 16384 UTF-8 bytes, empty mentions array only. Returns the scoped IDs, actual message ID and sequence. |
-| `groups.invite` | `groupId, opId, action`, then `purpose: "member", expires` for `invite.issue` or `inviteId` for `invite.revoke` | Issue returns `groupId, inviteId, purpose, locator, expires` (Unix ms). Revoke returns `revision`. A loopback endpoint returns `unsupported`. |
+| `groups.invite` | `groupId, opId, action`, then `purpose: "member", expires` for `invite.issue` or `inviteId` for `invite.revoke` | Issue returns `groupId, inviteId, purpose, locator, expires` (Unix ms). Revoke returns `revision`. A private loopback endpoint cannot issue an invitation. Hosted Groups issue managed invitations even on profiles with a private loopback server. |
 | `groups.pending.list` | `groupId`, optional `cursor` | Returns `requests` of `requestId, displayName, comparison, expires` (up to 16) and optional `next`. |
 | `groups.pending.decide` | `groupId, opId, expectedRevision, requestId, approve` | Approves or denies one join request. Returns `revision`. |
 | `groups.history` | `groupId, channelId, before` | Up to 12 messages just before `before`, ascending, within one frame, with the head and any retention `floor`. Does not change the read position. Page on from the lowest returned sequence. |
@@ -163,7 +163,7 @@ Terminate the process to cancel an in-flight call and treat writes as uncertain.
 | `groups.transfer.accept` | `groupId, opId, transferId, expectedRevision` | Version 2 only. Successor verifies the live offer, signs an `Acceptance` with its device key (60-second window), journals the reply and posts it to `#general`. Returns `{opId, groupId, transferId, expectedRevision, expires, state}` (`accepted` or `expired`). |
 | `groups.transfer.status` | `groupId, opId` | Version 2 only. Owner polls or completes a journaled transfer. Once the successor's acceptance appears within its 60-second window, journals and submits `Action::TransferOwner` and returns `{..., state: "committed", revision}`. After a prepared submission, reads the receipt via `command_status` and returns `uncertain` on a denied lookup, never resending. Also readable via `groups.commands.status`. |
 | `groups.commands.status` | `groupId, opId` | Reads the receipt without running the command: `{opId, state: "committed", result}`. A denied read (access may have changed since) returns `access_denied`, never absence. An unknown opId returns `unknown_operation`. |
-| `groups.join.preview` | `locator` | Parses a Join locator offline and returns `kind, host, fingerprint, expires`. A locator for any other server returns `trust_failed`. |
+| `groups.join.preview` | `locator` | Parses a Join locator offline. Returns `{kind: "managed", expires}` for Plus or `{kind: "standalone", host, fingerprint, expires}` for the configured private server. A different private server returns `trust_failed`. |
 | `groups.join` | `operationId, locator, displayName` | Applies with a new key. Returns `{operationId, state: "pending", comparison, expires}`. |
 | `groups.join.status` | `operationId` | Returns the pending result, `{state: "joined", groupId, memberId, channelId}`, `{state: "failed", errorCode: "closed"}`, or `{state: "cancelled"}`. If a lost reply left no request ID, the child looks the request up on the server with the applicant key, saves its ID and answers as usual; `{state: "retry"}` means the server holds no request, asked only after the original could no longer land. `uncertain` means the server could not give that explicit answer (unreachable, busy or a storage fault), or less than a minute has passed since the last server challenge a join was signed for. |
 | `groups.join.cancel` | `operationId` | Withdraws the request and returns `{state: "cancelled"}`. It also works after a lost reply: the request is found first. An approval that committed first returns the joined result. |
@@ -253,9 +253,15 @@ retry, status and cancel return `trust_failed` without contacting anything if
 the profile's endpoint has changed. At start, a joined Group is enrolled only if its saved
 destination matches the current endpoint; otherwise it stays in the journal,
 unlisted, and nothing about it is sent. A retry after a lost reply first checks
-whether the key was already admitted. Invitations need
-an endpoint a Join locator can describe, so a loopback-only profile cannot
-issue them.
+whether the key was already admitted. Private invitations require a publicly
+reachable endpoint. A hosted invitation carries no private endpoint.
+
+Before creating a profile, run `mousse-spaces-client preview-hosted-join`
+with the raw locator on stdin (up to 4096 bytes, no trailing newline).
+It reads no profile, makes no network request and writes a single JSON
+object to stdout. A valid hosted invitation returns the same managed
+preview as `groups.join.preview`. Other inputs return `{error: code}`.
+Preview alone never submits a membership request.
 
 ## Groups hosted by Mousse Plus (IPC v2)
 
@@ -283,7 +289,7 @@ out `address`, `serverKey`, `spki`, `groups` and `ca.der`, and give
 Give all three of `address`, `serverKey` and `spki` (with 1-16 `groups`) or
 none of them. A profile with neither a private server nor issuer keys is
 refused at `hello` with `storage_unavailable`. Without a private server,
-`groups.invite` and the `groups.join*` operations are left out of the
+`groups.join`, `groups.join.status` and `groups.join.cancel` are left out of the
 version 2 `hello` capabilities and return `unsupported`, and a version 1
 session lists no Groups (its capability list is unchanged). Existing private profiles work as before. The child checks every supplied pass itself before
 using it: the Plus signature, the Space, purpose, expiry, creation operation

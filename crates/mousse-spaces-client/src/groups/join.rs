@@ -33,15 +33,24 @@ fn bound(profile: &Profile, row: &Row) -> Result<()> {
     Ok(())
 }
 
-/// Parse a Join locator and require that it names exactly this profile's
-/// server. A link to any other destination is refused, never followed.
-fn invitation(profile: &Profile, input: &str) -> Result<Invitation> {
+fn parse(input: &str) -> Result<locator::Locator> {
     let now = spaces_client::now()?;
-    let link =
-        locator::Locator::parse(input, now, locator::Context::Remote).map_err(|e| match e {
-            locator::Error::Expired => Failure("expired"),
-            _ => INVALID,
-        })?;
+    locator::Locator::parse(input, now, locator::Context::Remote).map_err(|e| match e {
+        locator::Error::Expired => Failure("expired"),
+        _ => INVALID,
+    })
+}
+
+/// A first-time guest has no endpoint, profile or issuer pins. Only a
+/// managed invitation can be previewed without matching private trust.
+pub fn preview_hosted_join(input: &str) -> Result<Value> {
+    preview_for(None, input)
+}
+
+fn invitation(profile: &Profile, link: locator::Locator) -> Result<Invitation> {
+    if !profile.private {
+        return Err(Failure("unsupported"));
+    }
     let locator::Locator::Join {
         destination: locator::Destination::Standalone(c),
         group,
@@ -77,7 +86,23 @@ struct Preview {
 
 pub(super) async fn preview(profile: &mut Profile, input: &str) -> Result<Value> {
     let req: Preview = object(input)?;
-    let i = invitation(profile, &req.locator)?;
+    preview_for(Some(profile), &req.locator)
+}
+
+fn preview_for(profile: Option<&Profile>, input: &str) -> Result<Value> {
+    let link = parse(input)?;
+    if let locator::Locator::Join {
+        destination: locator::Destination::Managed,
+        expires,
+        ..
+    } = link
+    {
+        if profile.is_some_and(|p| !p.hosted_visible) {
+            return Err(Failure("unsupported"));
+        }
+        return Ok(json!({"kind":"managed","expires":expires}));
+    }
+    let i = invitation(profile.ok_or(Failure("unsupported"))?, link)?;
     Ok(json!({"kind":"standalone","host":i.host,
         "fingerprint":hex::encode(i.fingerprint),"expires":i.expires}))
 }
@@ -226,7 +251,7 @@ pub(super) async fn join(profile: &mut Profile, input: &str) -> Result<Value> {
             }
         };
     }
-    let i = invitation(profile, &req.locator)?;
+    let i = invitation(profile, parse(&req.locator)?)?;
     if profile.groups.iter().any(|g| g.group == i.group) {
         return Err(Failure("existing"));
     }
