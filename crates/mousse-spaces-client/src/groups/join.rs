@@ -1,10 +1,12 @@
 //! Join a Group on this profile's server with a member invitation. The
 //! applicant key and request are journaled before the server is contacted.
+mod managed;
 use super::{commands::token, object, Profile};
 use crate::{
     profile::{destination, enroll},
     Failure, Result, INVALID, STORAGE,
 };
+pub(super) use managed::applicant;
 use mousse_net_core::identity::SoftwareKey;
 use rusqlite::{params, OptionalExtension};
 use serde::Deserialize;
@@ -27,7 +29,10 @@ struct Invitation {
 
 /// Refuse to recover a join on any server but the one it was reviewed for.
 fn bound(profile: &Profile, row: &Row) -> Result<()> {
-    if row.destination != destination(&profile.endpoint)? {
+    if row.destination == "managed" {
+        return managed::available(profile);
+    }
+    if !profile.private || row.destination != destination(&profile.endpoint)? {
         return Err(Failure("trust_failed"));
     }
     Ok(())
@@ -232,6 +237,9 @@ pub(super) async fn join(profile: &mut Profile, input: &str) -> Result<Value> {
             return Err(Failure("id_conflict"));
         }
         bound(profile, &row)?;
+        if row.destination == "managed" {
+            return managed::resume(profile, op, row, managed::Action::Apply).await;
+        }
         if row.state != "new" {
             return status_of(profile, op, row).await;
         }
@@ -251,11 +259,25 @@ pub(super) async fn join(profile: &mut Profile, input: &str) -> Result<Value> {
             }
         };
     }
-    let i = invitation(profile, parse(&req.locator)?)?;
-    if profile.groups.iter().any(|g| g.group == i.group) {
+    let (group, invite, reviewed) = match parse(&req.locator)? {
+        locator::Locator::Join {
+            destination: locator::Destination::Managed,
+            group,
+            invite,
+            ..
+        } => {
+            managed::available(profile)?;
+            (group, invite, "managed".to_owned())
+        }
+        link => {
+            let i = invitation(profile, link)?;
+            (i.group, i.invite, destination(&profile.endpoint)?)
+        }
+    };
+    if profile.groups.iter().any(|g| g.group == group) {
         return Err(Failure("existing"));
     }
-    if profile.groups.iter().filter(|g| g.hosted.is_none()).count() >= 16 {
+    if reviewed != "managed" && profile.groups.iter().filter(|g| g.hosted.is_none()).count() >= 16 {
         return Err(crate::FULL);
     }
     let key = loop {
@@ -270,19 +292,22 @@ pub(super) async fn join(profile: &mut Profile, input: &str) -> Result<Value> {
         params![
             op,
             request,
-            i.group,
-            i.invite,
+            group,
+            invite,
             req.display_name,
             &*key.secret_bytes(),
-            destination(&profile.endpoint)?,
-            // Set when the server's challenge arrives; zero means none did.
+            reviewed,
+            // Private joins note the challenge, managed joins note the first send.
             0i64
         ],
     )?;
     if inserted != 1 {
         return Err(crate::FULL);
     }
-    let row = row(profile, op)?.ok_or(STORAGE)?.1;
+    let row = row_of(profile, op)?;
+    if row.destination == "managed" {
+        return managed::resume(profile, op, row, managed::Action::Apply).await;
+    }
     apply(profile, op, row).await
 }
 
@@ -304,13 +329,23 @@ async fn apply(profile: &mut Profile, op: &str, mut row: Row) -> Result<Value> {
             Ok(())
         })
         .await?;
+    save_pending(profile, op, &mut row, &key, pending)
+}
+
+fn save_pending(
+    profile: &Profile,
+    op: &str,
+    row: &mut Row,
+    key: &SoftwareKey,
+    pending: Pending,
+) -> Result<Value> {
     profile.db.execute(
         "UPDATE joins SET pending=?,expires=?,state='pending' WHERE op_id=?",
         params![pending.id, pending.expires as i64, op],
     )?;
     row.pending = Some(pending.id);
     row.expires = Some(pending.expires);
-    pending_result(op, &row, &key)
+    pending_result(op, row, key)
 }
 
 /// Where a join whose reply was lost before its request ID was saved stands.
@@ -395,6 +430,9 @@ pub(super) async fn status(profile: &mut Profile, input: &str) -> Result<Value> 
     let req: Operation = object(input)?;
     let (_, row) = row(profile, &req.operation_id)?.ok_or(UNKNOWN)?;
     bound(profile, &row)?;
+    if row.destination == "managed" {
+        return managed::resume(profile, &req.operation_id, row, managed::Action::Status).await;
+    }
     status_of(profile, &req.operation_id, row).await
 }
 
@@ -403,6 +441,9 @@ pub(super) async fn cancel(profile: &mut Profile, input: &str) -> Result<Value> 
     let op = req.operation_id.as_str();
     let (_, mut row) = row(profile, op)?.ok_or(UNKNOWN)?;
     bound(profile, &row)?;
+    if row.destination == "managed" {
+        return managed::resume(profile, op, row, managed::Action::Cancel).await;
+    }
     if row.state == "new" {
         row = match locate(profile, op, row).await? {
             Located::Pending(row) => row,

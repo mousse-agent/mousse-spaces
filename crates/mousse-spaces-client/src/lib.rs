@@ -170,10 +170,7 @@ pub const CAPABILITIES_V1: [&str; 5] = [
 
 /// Operations that go through the profile's own private server. A profile
 /// with only hosted Groups does not advertise them.
-pub const PRIVATE_ONLY: [&str; 12] = [
-    "groups.join",
-    "groups.join.status",
-    "groups.join.cancel",
+pub const PRIVATE_ONLY: [&str; 9] = [
     "groups.watch",
     "groups.unwatch",
     "groups.devices",

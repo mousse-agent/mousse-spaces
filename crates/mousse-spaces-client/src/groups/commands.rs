@@ -592,6 +592,18 @@ fn retire(
         "INSERT OR REPLACE INTO departures(scope,op_id,request,result) VALUES(?,?,?,?)",
         params![scope, op, request.to_string(), result.to_string()],
     )?;
+    // Retire a hosted guest's enrollment in the same transaction. Otherwise
+    // a later invitation to this Space could reload two different keys.
+    if let Some(binding) = profile
+        .groups
+        .iter()
+        .find(|g| g.handle == scope && g.hosted.is_some())
+    {
+        tx.execute(
+            "UPDATE joins SET state='closed' WHERE destination='managed' AND grp=? AND state='joined'",
+            [binding.group],
+        )?;
+    }
     for table in [
         "bot_keys",
         "bot_starts",
