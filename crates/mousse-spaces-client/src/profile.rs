@@ -424,6 +424,70 @@ fn trusted(endpoint: &Endpoint) -> bool {
     }
 }
 
+// Runs inside the profile's exclusive setup transaction. CREATE IF NOT
+// EXISTS alone leaves old CHECK constraints that reject initializing and
+// cancelling. A failed copy rolls back with the rest of setup.
+fn prepare_hosted(db: &Connection) -> Result<()> {
+    const CREATE: &str = "CREATE TABLE hosted (
+        op_id BLOB PRIMARY KEY CHECK(length(op_id)=16),
+        request TEXT NOT NULL,
+        secret BLOB NOT NULL CHECK(length(secret)=32),
+        space BLOB UNIQUE CHECK(length(space)=16),
+        owner BLOB CHECK(length(owner)=16),
+        general BLOB CHECK(length(general)=16),
+        state TEXT NOT NULL,
+        CHECK((state='cancelling' AND owner IS NULL AND general IS NULL)
+           OR (state='reserving' AND space IS NULL AND owner IS NULL AND general IS NULL)
+           OR (state='initializing' AND space IS NOT NULL AND owner IS NULL AND general IS NULL)
+           OR (state='created' AND space IS NOT NULL AND owner IS NOT NULL AND general IS NOT NULL))
+    ) STRICT;";
+    let Some(sql) = db
+        .query_row(
+            "SELECT sql FROM sqlite_schema WHERE type='table' AND name='hosted'",
+            [],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?
+    else {
+        db.execute_batch(CREATE)?;
+        return Ok(());
+    };
+    if sql.contains("'cancelling'") {
+        return Ok(());
+    }
+    let columns: String = db.query_row(
+        "SELECT group_concat(name, ',') FROM (SELECT name FROM pragma_table_info('hosted') ORDER BY cid)",
+        [], |r| r.get(0),
+    )?;
+    let copy = match columns.as_str() {
+        "op_id,request,secret,grp,owner,general,state" => {
+            "SELECT op_id,request,secret,grp,owner,general,state FROM hosted_previous"
+        }
+        // Only an attempted initialization needs an open pass for recovery.
+        // A trust failure could leave a space behind with attempted=0.
+        "op_id,request,secret,grp,owner,general,space,attempted,state" => {
+            "SELECT op_id,request,secret,
+                    CASE WHEN state='created' THEN grp WHEN attempted=1 THEN space END,
+                    owner,general,
+                    CASE WHEN state='reserving' AND attempted=1 THEN 'initializing' ELSE state END
+             FROM hosted_previous"
+        }
+        "op_id,request,secret,space,owner,general,state" => {
+            "SELECT op_id,request,secret,space,owner,general,state FROM hosted_previous"
+        }
+        _ => return Err(STORAGE),
+    };
+    db.execute_batch("ALTER TABLE hosted RENAME TO hosted_previous")?;
+    db.execute_batch(CREATE)?;
+    let insert = format!(
+        "INSERT INTO hosted(op_id,request,secret,space,owner,general,state)
+         {copy} ORDER BY rowid"
+    );
+    db.execute(&insert, [])?;
+    db.execute_batch("DROP TABLE hosted_previous")?;
+    Ok(())
+}
+
 impl Profile {
     /// Open an existing absolute, private directory. No key files are read.
     /// Keep profile_id and the signer bindings stable across restarts.
@@ -523,19 +587,6 @@ impl Profile {
                 destination TEXT NOT NULL,
                 started INTEGER NOT NULL DEFAULT 0
             ) STRICT;
-            CREATE TABLE IF NOT EXISTS hosted (
-                op_id BLOB PRIMARY KEY CHECK(length(op_id)=16),
-                request TEXT NOT NULL,
-                secret BLOB NOT NULL CHECK(length(secret)=32),
-                space BLOB UNIQUE CHECK(length(space)=16),
-                owner BLOB CHECK(length(owner)=16),
-                general BLOB CHECK(length(general)=16),
-                state TEXT NOT NULL,
-                CHECK((state='cancelling' AND owner IS NULL AND general IS NULL)
-                   OR (state='reserving' AND space IS NULL AND owner IS NULL AND general IS NULL)
-                   OR (state='initializing' AND space IS NOT NULL AND owner IS NULL AND general IS NULL)
-                   OR (state='created' AND space IS NOT NULL AND owner IS NOT NULL AND general IS NOT NULL))
-            ) STRICT;
             CREATE TABLE IF NOT EXISTS issuers (
                 id INTEGER PRIMARY KEY CHECK(id=1),
                 generation INTEGER NOT NULL CHECK(generation>0),
@@ -617,9 +668,10 @@ impl Profile {
                 reply_draft BLOB NOT NULL CHECK(length(reply_draft)<18000),
                 reply_seq INTEGER CHECK(reply_seq>0),
                 PRIMARY KEY(scope,op_id)
-            ) STRICT;
-            COMMIT;",
+            ) STRICT;",
         )?;
+        prepare_hosted(&db)?;
+        db.execute_batch("COMMIT;")?;
         // Profiles created before `started` existed gain it here. Their rows
         // record no challenge time and count as long expired.
         let has_started: bool = db.query_row(

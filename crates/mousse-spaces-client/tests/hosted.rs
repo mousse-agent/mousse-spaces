@@ -515,6 +515,31 @@ fn old_journal(dir: &Path) -> rusqlite::Connection {
 }
 
 #[test]
+fn conflicting_hosted_upgrade_keeps_the_original_journal() {
+    let profile = tempfile::tempdir().unwrap();
+    let dir = profile.path();
+    #[cfg(unix)]
+    protect(dir, 0o700);
+    let db = old_journal(dir);
+    db.execute(
+        "INSERT INTO hosted VALUES
+        (?1,'first',?2,NULL,NULL,NULL,?3,1,'reserving'),
+        (?4,'second',?2,NULL,NULL,NULL,?3,1,'reserving')",
+        rusqlite::params![[1u8; 16], [2u8; 32], [3u8; 16], [4u8; 16]],
+    )
+    .unwrap();
+    drop(db);
+    assert!(mousse_spaces_client::Profile::open_hosted(dir, [9; 16]).is_err());
+    let db = rusqlite::Connection::open(dir.join("client.sqlite")).unwrap();
+    let count: i64 = db
+        .query_row("SELECT count(*) FROM hosted WHERE attempted=1", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(count, 2);
+}
+
+#[test]
 fn hosted_upgrade_preserves_attempts_and_completed_groups() {
     let profile = tempfile::tempdir().unwrap();
     let dir = profile.path();
