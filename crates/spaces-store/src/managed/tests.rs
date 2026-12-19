@@ -394,3 +394,90 @@ fn join_cleanup_rolls_back_when_the_lease_ends_mid_prune() {
     .is_err());
     assert_eq!(count(&db), 1);
 }
+
+// A deployed plus-space-store staged the assignment before the managed
+// node owned the lifecycle. Its receipt has no state or time columns.
+#[test]
+fn pre_lifecycle_stages_can_initialize_or_expire_after_restart() {
+    for expire in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("volume");
+        fs::create_dir(&root).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let req = request();
+        let mut store = ManagedStore::open(&root).unwrap();
+        let receipt = store.stage(req).unwrap();
+        drop(store);
+        let path = root
+            .join("spaces")
+            .join(hex::encode(req.space_id))
+            .join("space.sqlite");
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch(
+            "ALTER TABLE stage DROP COLUMN purge_ms;
+             ALTER TABLE stage DROP COLUMN initialized_ms;
+             ALTER TABLE stage DROP COLUMN state;",
+        )
+        .unwrap();
+        drop(db);
+        let mut store = ManagedStore::open(&root).unwrap();
+        if expire {
+            assert!(matches!(
+                store.settle(req.space_id, req.epoch, "expire", 1).unwrap(),
+                Settlement::Purged(reason) if reason == "expired"
+            ));
+            assert!(store.assignment(req.space_id).unwrap().is_none());
+        } else {
+            let grant = ManagedGrant {
+                receipt,
+                limits: req.limits,
+                device: key(5).public_key(),
+                deadline: std::time::Instant::now() + std::time::Duration::from_secs(60),
+                person_ref: [0x70; 32],
+            };
+            let created = store.initialize(grant, [3; 16], "Team", "Ada").unwrap();
+            drop(store);
+            let store = ManagedStore::open(&root).unwrap();
+            let init = store.initialization(req.space_id).unwrap().unwrap();
+            assert_eq!(init.receipt, receipt);
+            assert_eq!(init.general, created.general);
+            assert!(init.initialized_at > 0);
+        }
+    }
+}
+
+// A five-column receipt alone is insufficient to authorize a migration.
+#[test]
+fn pre_lifecycle_foreign_binding_is_untouched() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("volume");
+    fs::create_dir(&root).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let req = request();
+    let mut store = ManagedStore::open(&root).unwrap();
+    store.stage(req).unwrap();
+    let path = root
+        .join("spaces")
+        .join(hex::encode(req.space_id))
+        .join("space.sqlite");
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch(
+        "ALTER TABLE stage DROP COLUMN purge_ms;
+         ALTER TABLE stage DROP COLUMN initialized_ms;
+         ALTER TABLE stage DROP COLUMN state;
+         UPDATE stage SET handle=zeroblob(16);",
+    )
+    .unwrap();
+    drop(db);
+    let before = fs::read(&path).unwrap();
+    assert!(store.settle(req.space_id, req.epoch, "expire", 1).is_err());
+    assert_eq!(fs::read(&path).unwrap(), before);
+}
