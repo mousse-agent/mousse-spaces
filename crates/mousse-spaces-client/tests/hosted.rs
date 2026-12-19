@@ -492,6 +492,61 @@ async fn hosted_group_create_open_send_and_renew() {
     let _ = stop_private.send(());
 }
 
+fn old_journal(dir: &Path) -> rusqlite::Connection {
+    let path = dir.join("client.sqlite");
+    let db = rusqlite::Connection::open(&path).unwrap();
+    #[cfg(unix)]
+    protect(&path, 0o600);
+    db.execute_batch(
+        "CREATE TABLE hosted (
+            op_id BLOB PRIMARY KEY CHECK(length(op_id)=16),
+            request TEXT NOT NULL,
+            secret BLOB NOT NULL CHECK(length(secret)=32),
+            grp BLOB CHECK(length(grp)=16),
+            owner BLOB CHECK(length(owner)=16),
+            general BLOB CHECK(length(general)=16),
+            space BLOB CHECK(length(space)=16),
+            attempted INTEGER NOT NULL DEFAULT 0,
+            state TEXT NOT NULL CHECK(state IN ('reserving','created'))
+        ) STRICT;",
+    )
+    .unwrap();
+    db
+}
+
+#[test]
+fn hosted_upgrade_preserves_attempts_and_completed_groups() {
+    let profile = tempfile::tempdir().unwrap();
+    let dir = profile.path();
+    #[cfg(unix)]
+    protect(dir, 0o700);
+    let db = old_journal(dir);
+    db.execute(
+        "INSERT INTO hosted VALUES
+        (?1,'created',?2,?3,?4,?5,?3,1,'created'),
+        (?4,'lost',?2,NULL,NULL,NULL,?5,1,'reserving'),
+        (?5,'unsent',?2,NULL,NULL,NULL,?5,0,'reserving')",
+        rusqlite::params![[1u8; 16], [2u8; 32], [3u8; 16], [4u8; 16], [5u8; 16]],
+    )
+    .unwrap();
+    drop(db);
+    for _ in 0..2 {
+        drop(mousse_spaces_client::Profile::open_hosted(dir, [9; 16]).unwrap());
+    }
+    let db = rusqlite::Connection::open(dir.join("client.sqlite")).unwrap();
+    let count: i64 = db
+        .query_row(
+            "SELECT count(*) FROM hosted WHERE secret=?2 AND (
+         (op_id=?1 AND state='created' AND space=?3 AND owner=?4 AND general=?5) OR
+         (op_id=?4 AND state='initializing' AND space=?5) OR
+         (op_id=?5 AND state='reserving' AND space IS NULL))",
+            rusqlite::params![[1u8; 16], [2u8; 32], [3u8; 16], [4u8; 16], [5u8; 16]],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(count, 3);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hosted_only_profile_and_issuer_refresh() {
     let data = tempfile::tempdir().unwrap();
@@ -510,6 +565,17 @@ async fn hosted_only_profile_and_issuer_refresh() {
         )
         .unwrap()
     };
+    // Resume the operation and device recorded before initializing was a state.
+    old_journal(dir)
+        .execute(
+            "INSERT INTO hosted(op_id, request, secret, state) VALUES(?,?,?,'reserving')",
+            rusqlite::params![
+                hex::decode(OP).unwrap(),
+                json!({"name":"Team","displayName":"Ada"}).to_string(),
+                [7u8; 32]
+            ],
+        )
+        .unwrap();
     // Neither a private server nor Plus issuers: invalid.
     write(json!({"version":1,"profileId":hex::encode([9;16]),"hostedRoots":"hosted.der"}));
     let mut p = Pipe::start(dir);
@@ -562,6 +628,7 @@ async fn hosted_only_profile_and_issuer_refresh() {
         .unwrap()
         .to_owned();
     let device = PublicKey::from_sec1(&hex::decode(device_hex).unwrap()).unwrap();
+    assert_eq!(device, key(7).public_key());
     let issuer = key(0x11);
     let origin = format!("https://localhost:{port}");
     let server_key = hex::encode(key(1).public_key().as_bytes());
@@ -617,8 +684,9 @@ async fn hosted_only_profile_and_issuer_refresh() {
         p.call("groups.pass.supply", &supply("initialize", &init)).1["result"],
         json!({})
     );
-    let created = p.call("groups.create", &create).1["result"].clone();
-    assert_eq!(created["state"], "created", "{created}");
+    let reply = p.call("groups.create", &create).1;
+    let created = reply["result"].clone();
+    assert_eq!(created["state"], "created", "{reply}");
     let group = created["groupId"].as_str().unwrap().to_owned();
     let channel = created["channelId"].as_str().unwrap().to_owned();
     drop(p.0.stdin.take());
