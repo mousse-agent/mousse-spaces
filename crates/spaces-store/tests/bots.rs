@@ -206,8 +206,16 @@ fn only_a_bots_owner_can_set_or_update_its_look() {
     let f = fixture();
     let bot = f.run(3, f.jo, 10, register(20, f.jo)).unwrap();
     // Before any look is set (and before bot_looks table exists), look is None.
-    let before = f.store.session(f.group, &key(1)).unwrap().bots(None, 24).unwrap();
-    assert_eq!(before.items.iter().find(|b| b.id == bot).unwrap().look, None);
+    let before = f
+        .store
+        .session(f.group, &key(1))
+        .unwrap()
+        .bots(None, 24)
+        .unwrap();
+    assert_eq!(
+        before.items.iter().find(|b| b.id == bot).unwrap().look,
+        None
+    );
     // Owner and admin cannot change someone else's bot look.
     assert!(denied(f.run(
         1,
@@ -238,9 +246,20 @@ fn only_a_bots_owner_can_set_or_update_its_look() {
         },
     )
     .unwrap();
-    let after = f.store.session(f.group, &key(1)).unwrap().bots(None, 24).unwrap();
+    let after = f
+        .store
+        .session(f.group, &key(1))
+        .unwrap()
+        .bots(None, 24)
+        .unwrap();
     assert_eq!(
-        after.items.iter().find(|b| b.id == bot).unwrap().look.as_deref(),
+        after
+            .items
+            .iter()
+            .find(|b| b.id == bot)
+            .unwrap()
+            .look
+            .as_deref(),
         Some("v1|coral|headphones|mousse|pill|white")
     );
     f.run(
@@ -253,9 +272,20 @@ fn only_a_bots_owner_can_set_or_update_its_look() {
         },
     )
     .unwrap();
-    let updated = f.store.session(f.group, &key(1)).unwrap().bots(None, 24).unwrap();
+    let updated = f
+        .store
+        .session(f.group, &key(1))
+        .unwrap()
+        .bots(None, 24)
+        .unwrap();
     assert_eq!(
-        updated.items.iter().find(|b| b.id == bot).unwrap().look.as_deref(),
+        updated
+            .items
+            .iter()
+            .find(|b| b.id == bot)
+            .unwrap()
+            .look
+            .as_deref(),
         Some("v1|blue|none|mouse|star|black")
     );
     // After removal, the owner cannot change its look.

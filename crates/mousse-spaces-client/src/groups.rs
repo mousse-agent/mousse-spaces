@@ -411,7 +411,13 @@ pub(crate) async fn dispatch(profile: &mut Profile, op: Operation, input: &str) 
             let req: Info = object(input)?;
             let mut client = connect(&profile.endpoint, &profile.groups, &req.group_id).await?;
             let directory_view = client.group_directory().await?;
-            directory(&profile.db, &req.group_id, directory_view, true, req.include_look)
+            directory(
+                &profile.db,
+                &req.group_id,
+                directory_view,
+                true,
+                req.include_look,
+            )
         }
         Operation::ChannelInfo => {
             let req: Channel = object(input)?;

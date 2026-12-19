@@ -129,20 +129,15 @@ impl Session<'_> {
                 "SELECT id,name,owner,NULL FROM active_bots
                 WHERE ?1 IS NULL OR id>?1 ORDER BY id LIMIT ?2"
             };
-            rows(
-                db,
-                sql,
-                params![after, take as i64],
-                |r| {
-                    Ok(Bot {
-                        id: r.get(0)?,
-                        name: r.get(1)?,
-                        owner_member_id: r.get(2)?,
-                        online: false, // No standalone runner connections yet.
-                        look: r.get(3)?,
-                    })
-                },
-            )
+            rows(db, sql, params![after, take as i64], |r| {
+                Ok(Bot {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    owner_member_id: r.get(2)?,
+                    online: false, // No standalone runner connections yet.
+                    look: r.get(3)?,
+                })
+            })
         })
     }
 }

@@ -80,10 +80,19 @@ fn page_bounds_progress_and_response_extensions() {
     assert!(decode(vec![row(1), row(1)], 1).is_err());
     assert!(decode(vec![row(1), row(2), row(3)], 3).is_err());
     assert!(decode(vec![], 1).is_err());
-    let max_look = format!("v1|{}|{}|{}|{}|{}", "a".repeat(12), "b".repeat(12), "c".repeat(12), "d".repeat(12), "e".repeat(9));
+    let max_look = format!(
+        "v1|{}|{}|{}|{}|{}",
+        "a".repeat(12),
+        "b".repeat(12),
+        "c".repeat(12),
+        "d".repeat(12),
+        "e".repeat(9)
+    );
     assert_eq!(max_look.len(), crate::BOT_LOOK_MAX);
     assert!(crate::valid_bot_look(&max_look));
-    assert!(!crate::valid_bot_look("v1|coral|none|mouse|pill|black|extra"));
+    assert!(!crate::valid_bot_look(
+        "v1|coral|none|mouse|pill|black|extra"
+    ));
     assert!(!crate::valid_bot_look("v2|coral|none|mouse|pill|black"));
     assert!(!crate::valid_bot_look("v1|Coral|none|mouse|pill|black"));
     let page = Page {

@@ -3159,17 +3159,28 @@ async fn bot_looks_and_message_meta_are_opt_in() {
     // Without includeLook, groups.info keeps the original shape.
     let plain_info = p.call("groups.info", &json!({"groupId": handle}));
     assert!(plain_info["result"]["bots"][0].get("look").is_none());
-    let look_info = p.call("groups.info", &json!({"groupId": handle, "includeLook": true}));
+    let look_info = p.call(
+        "groups.info",
+        &json!({"groupId": handle, "includeLook": true}),
+    );
     assert_eq!(look_info["result"]["bots"][0]["look"], look);
     // Without includeMeta, groups.open and groups.history omit botId and mentions.
-    let plain_open = p.call("groups.open", &json!({"groupId": handle, "channelId": general}));
-    assert!(plain_open["result"]["messages"][0].get("mentions").is_none());
+    let plain_open = p.call(
+        "groups.open",
+        &json!({"groupId": handle, "channelId": general}),
+    );
+    assert!(plain_open["result"]["messages"][0]
+        .get("mentions")
+        .is_none());
     assert!(plain_open["result"]["messages"][1].get("botId").is_none());
     let meta_open = p.call(
         "groups.open",
         &json!({"groupId": handle, "channelId": general, "includeMeta": true}),
     );
-    assert_eq!(meta_open["result"]["messages"][0]["mentions"], json!([bot_hex]));
+    assert_eq!(
+        meta_open["result"]["messages"][0]["mentions"],
+        json!([bot_hex])
+    );
     assert!(meta_open["result"]["messages"][0].get("botId").is_none());
     assert_eq!(meta_open["result"]["messages"][1]["botId"], bot_hex);
     assert!(meta_open["result"]["messages"][1].get("mentions").is_none());
@@ -3177,7 +3188,10 @@ async fn bot_looks_and_message_meta_are_opt_in() {
         "groups.history",
         &json!({"groupId": handle, "channelId": general, "before": "3", "includeMeta": true}),
     );
-    assert_eq!(meta_hist["result"]["messages"][0]["mentions"], json!([bot_hex]));
+    assert_eq!(
+        meta_hist["result"]["messages"][0]["mentions"],
+        json!([bot_hex])
+    );
     assert_eq!(meta_hist["result"]["messages"][1]["botId"], bot_hex);
 
     drop(runner);

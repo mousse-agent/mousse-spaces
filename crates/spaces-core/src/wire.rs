@@ -769,10 +769,9 @@ impl Action {
                 ("bot.approve", pack(vec![(1, bytes(bot)), (2, key(*k))]))
             }
             Self::RemoveBot(bot) => ("bot.remove", pack(vec![(1, bytes(bot))])),
-            Self::SetBotLook { bot, look } => (
-                "bot.look",
-                pack(vec![(1, bytes(bot)), (2, text(look))]),
-            ),
+            Self::SetBotLook { bot, look } => {
+                ("bot.look", pack(vec![(1, bytes(bot)), (2, text(look))]))
+            }
             Self::TransferOwner {
                 successor,
                 acceptance,
