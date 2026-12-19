@@ -74,7 +74,9 @@ An envelope is `{1: recordBytes, 2: signature}` encoded by Net
 over exactly the encoded record, raw 32-byte r followed by 32-byte s.
 The hello is the existing server-signed Space challenge. Before CPace,
 verify the selected server key, echoed client nonce, exact domain and
-version, signature and a remaining lifetime in (0, 60,000] ms.
+version, signature and a remaining lifetime in (0, 90,000] ms: the
+60,000 ms challenge lifetime plus 30,000 ms of clock skew, as in
+`spec/pass.md`.
 
 | Value | Canonical map or bytes |
 | --- | --- |

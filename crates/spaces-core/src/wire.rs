@@ -146,6 +146,11 @@ impl Frame {
     }
 }
 
+/// The furthest ahead a server challenge's expiry may lie by the client's
+/// clock: its one-minute lifetime plus 30 seconds for the server's clock to
+/// run ahead of the client's (as `spec/pass.md` allows for `issuedAt`).
+pub const CHALLENGE_MAX_MS: u64 = 90_000;
+
 pub struct Challenge {
     pub client: Hash,
     pub nonce: Hash,
@@ -177,10 +182,15 @@ impl Challenge {
             nonce: f.fixed(4)?,
             expires: count(&mut f, 5)?,
         };
+        // The server sets `expires` from its own clock, one minute ahead. A
+        // client clock that runs a little behind the server's must still
+        // accept it: the client's own nonce already makes the challenge
+        // fresh, so this bound only refuses challenges that claim far too
+        // long. It allows the same 30 seconds of skew as a Space pass.
         ensure(
             public(&mut f, 6)? == server
                 && now < out.expires
-                && out.expires <= now.saturating_add(60000),
+                && out.expires <= now.saturating_add(CHALLENGE_MAX_MS),
         )?;
         f.finish()?;
         Ok(out)
@@ -1167,6 +1177,44 @@ mod management_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_challenge_is_accepted_from_a_server_whose_clock_runs_ahead() {
+        let server = SoftwareKey::from_secret_bytes(&[1; 32]).unwrap();
+        let now = 1_800_000_000_000;
+        let signed = |expires| {
+            Challenge {
+                client: [2; 32],
+                nonce: [3; 32],
+                expires,
+            }
+            .signed(&server)
+        };
+        // A server 91 ms ahead of the client: its one-minute expiry lies a
+        // little past the client's own `now + 60 s`.
+        assert!(
+            Challenge::verify(&signed(now + 60_091), server.public_key(), [2; 32], now).is_ok()
+        );
+        assert!(Challenge::verify(
+            &signed(now + CHALLENGE_MAX_MS),
+            server.public_key(),
+            [2; 32],
+            now
+        )
+        .is_ok());
+        // Far too long, already expired, or for another client: refused.
+        assert!(Challenge::verify(
+            &signed(now + CHALLENGE_MAX_MS + 1),
+            server.public_key(),
+            [2; 32],
+            now
+        )
+        .is_err());
+        assert!(Challenge::verify(&signed(now), server.public_key(), [2; 32], now).is_err());
+        assert!(
+            Challenge::verify(&signed(now + 60_000), server.public_key(), [9; 32], now).is_err()
+        );
+    }
 
     #[test]
     fn the_largest_message_and_annotation_fit_one_send_frame() {
