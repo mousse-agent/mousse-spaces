@@ -200,3 +200,103 @@ fn approval_never_exceeds_the_active_bot_limit() {
     f.run(3, f.jo, 11, Action::ApproveBot(pending)).unwrap();
     assert_eq!(f.bots().len(), spaces_core::MAX_BOTS);
 }
+
+#[test]
+fn only_a_bots_owner_can_set_or_update_its_look() {
+    let f = fixture();
+    let bot = f.run(3, f.jo, 10, register(20, f.jo)).unwrap();
+    // Before any look is set (and before bot_looks table exists), look is None.
+    let before = f
+        .store
+        .session(f.group, &key(1))
+        .unwrap()
+        .bots(None, 24)
+        .unwrap();
+    assert_eq!(
+        before.items.iter().find(|b| b.id == bot).unwrap().look,
+        None
+    );
+    // Owner and admin cannot change someone else's bot look.
+    assert!(denied(f.run(
+        1,
+        f.owner,
+        11,
+        Action::SetBotLook {
+            bot,
+            look: "v1|teal|glasses|mouse|round|black".into(),
+        }
+    )));
+    assert!(denied(f.run(
+        2,
+        f.admin,
+        12,
+        Action::SetBotLook {
+            bot,
+            look: "v1|teal|glasses|mouse|round|black".into(),
+        }
+    )));
+    // The bot's owner sets and updates its look; everyone sees it in the directory.
+    f.run(
+        3,
+        f.jo,
+        13,
+        Action::SetBotLook {
+            bot,
+            look: "v1|coral|headphones|mousse|pill|white".into(),
+        },
+    )
+    .unwrap();
+    let after = f
+        .store
+        .session(f.group, &key(1))
+        .unwrap()
+        .bots(None, 24)
+        .unwrap();
+    assert_eq!(
+        after
+            .items
+            .iter()
+            .find(|b| b.id == bot)
+            .unwrap()
+            .look
+            .as_deref(),
+        Some("v1|coral|headphones|mousse|pill|white")
+    );
+    f.run(
+        3,
+        f.jo,
+        14,
+        Action::SetBotLook {
+            bot,
+            look: "v1|blue|none|mouse|star|black".into(),
+        },
+    )
+    .unwrap();
+    let updated = f
+        .store
+        .session(f.group, &key(1))
+        .unwrap()
+        .bots(None, 24)
+        .unwrap();
+    assert_eq!(
+        updated
+            .items
+            .iter()
+            .find(|b| b.id == bot)
+            .unwrap()
+            .look
+            .as_deref(),
+        Some("v1|blue|none|mouse|star|black")
+    );
+    // After removal, the owner cannot change its look.
+    f.run(3, f.jo, 15, Action::RemoveBot(bot)).unwrap();
+    assert!(denied(f.run(
+        3,
+        f.jo,
+        16,
+        Action::SetBotLook {
+            bot,
+            look: "v1|pink|none|mouse|pill|black".into(),
+        }
+    )));
+}

@@ -78,6 +78,11 @@ impl Session<'_> {
                             |r| r.get::<_, bool>(0),
                         )?
                 }
+                SetBotLook { bot, .. } => db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM bots WHERE id=? AND owner=?)",
+                    params![bot, id],
+                    |r| r.get::<_, bool>(0),
+                )?,
                 RevokeDevice(target) => owner || *target == device || own_device(db, id, *target)?,
                 RevokeBound { member, device: target } => {
                     (owner || *member == id)
@@ -295,6 +300,17 @@ impl Session<'_> {
                         )?)?;
                         db.execute("DELETE FROM channel_bots WHERE bot_id=?", [bot])?;
                     }
+                    bot
+                }
+                SetBotLook { bot, look } => {
+                    bot_looks_table(db)?;
+                    let updated = db.execute(
+                        "INSERT INTO bot_looks(bot,look)
+                         SELECT id,? FROM active_bots WHERE id=? AND owner=?
+                         ON CONFLICT(bot) DO UPDATE SET look=excluded.look",
+                        params![look, bot, id],
+                    )?;
+                    changed(updated)?;
                     bot
                 }
                 Issue { expires, now } => {
@@ -644,6 +660,17 @@ fn pending_table(db: &Connection) -> Result<()> {
     db.execute_batch(
         "CREATE TABLE IF NOT EXISTS pending_bots (
             bot BLOB PRIMARY KEY REFERENCES bots(id)
+         ) STRICT;",
+    )?;
+    Ok(())
+}
+
+/// Shared bot appearance tokens (`v1|...`). Added lazily so existing Groups need no migration.
+fn bot_looks_table(db: &Connection) -> Result<()> {
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS bot_looks (
+            bot BLOB PRIMARY KEY REFERENCES bots(id),
+            look TEXT NOT NULL CHECK(length(look) BETWEEN 1 AND 64)
          ) STRICT;",
     )?;
     Ok(())

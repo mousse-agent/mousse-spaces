@@ -184,7 +184,7 @@ fn counter(n: i64) -> Result<u64> {
     u64::try_from(n).map_err(|_| Error::Invalid)
 }
 
-fn has_table(db: &Connection, name: &str) -> Result<bool> {
+pub(crate) fn has_table(db: &Connection, name: &str) -> Result<bool> {
     Ok(db.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?)",
         [name],

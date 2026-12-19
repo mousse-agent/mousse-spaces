@@ -16,6 +16,31 @@ pub const MAX_PEOPLE: usize = 256;
 pub const MAX_BOTS: usize = 256;
 pub const MAX_CHANNELS: usize = 256;
 pub const MAX_LABEL_BYTES: usize = 4096;
+pub const BOT_LOOK_MAX: usize = 64;
+
+/// A bot's shared appearance token (`v1|<colour>|<accessory>|<kind>|<eyes>|<eyeColour>`).
+/// Bounded to 64 ASCII bytes so 24 worst-case bot rows still fit one 16 KiB control frame.
+pub fn valid_bot_look(raw: &str) -> bool {
+    if raw.is_empty() || raw.len() > BOT_LOOK_MAX {
+        return false;
+    }
+    let mut parts = raw.split('|');
+    if parts.next() != Some("v1") {
+        return false;
+    }
+    let mut count = 0;
+    for part in parts {
+        count += 1;
+        if !(1..=16).contains(&part.len())
+            || !part
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+        {
+            return false;
+        }
+    }
+    count == 5
+}
 
 #[derive(Debug, thiserror::Error, PartialEq)]
 pub enum Error {
@@ -102,6 +127,11 @@ pub enum Command {
     },
     RemoveMember(Id),
     RemoveBot(Id),
+    /// The bot's owner updates its shared appearance token (`bot.look`).
+    SetBotLook {
+        bot: Id,
+        look: String,
+    },
     RevokeDevice(Id),
     /// Another active device of the same member approves a new device key.
     ApproveDevice {
@@ -257,6 +287,12 @@ impl Command {
             ],
             Self::RemoveMember(id) => vec![Text("remove".into()), bytes(id)],
             Self::RemoveBot(id) => vec![Text("disable".into()), bytes(id)],
+            Self::SetBotLook { bot, look } => {
+                if !valid_bot_look(look) {
+                    return Err(Error::InvalidName);
+                }
+                vec![Text("bot.look".into()), bytes(bot), Text(look.clone())]
+            }
             Self::RevokeDevice(id) => vec![Text("revoke".into()), bytes(id)],
             Self::ApproveDevice { id, applicant, .. } => vec![
                 Text("device.approve".into()),

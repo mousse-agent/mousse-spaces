@@ -34,15 +34,17 @@ struct List {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
-struct Group {
+struct Channel {
     group_id: String,
+    channel_id: String,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
-struct Channel {
+struct Info {
     group_id: String,
-    channel_id: String,
+    #[serde(default)]
+    include_look: bool,
 }
 
 #[derive(Deserialize)]
@@ -52,6 +54,8 @@ struct Open {
     channel_id: String,
     #[serde(default, deserialize_with = "present")]
     after: Option<String>,
+    #[serde(default)]
+    include_meta: bool,
 }
 
 /// Log in to one enrolled Group. A hosted Group uses the node and `open`
@@ -113,7 +117,13 @@ fn summary(db: &Connection, handle: &str, c: &ChannelSummary) -> Result<Value> {
     )
 }
 
-fn directory(db: &Connection, handle: &str, d: GroupDirectory, detail: bool) -> Result<Value> {
+fn directory(
+    db: &Connection,
+    handle: &str,
+    d: GroupDirectory,
+    detail: bool,
+    include_look: bool,
+) -> Result<Value> {
     let channels = d
         .channels
         .iter()
@@ -141,10 +151,16 @@ fn directory(db: &Connection, handle: &str, d: GroupDirectory, detail: bool) -> 
             d.bots
                 .into_iter()
                 .map(|b| {
-                    json!({
+                    let mut entry = json!({
                         "botId": hex::encode(b.id), "name": b.name,
                         "ownerMemberId": hex::encode(b.owner_member_id), "online": b.online
-                    })
+                    });
+                    if include_look {
+                        if let Some(look) = b.look {
+                            entry["look"] = json!(look);
+                        }
+                    }
+                    entry
                 })
                 .collect(),
         );
@@ -177,7 +193,7 @@ async fn list(profile: &mut Profile, req: List) -> Result<Value> {
         let Some(d) = listed_directory(opened).await? else {
             continue;
         };
-        let mut result = json!({"groups":[directory(&profile.db,&entry.handle,d,false)?]});
+        let mut result = json!({"groups":[directory(&profile.db,&entry.handle,d,false,false)?]});
         if iter.peek().is_some() {
             result["next"] = json!(entry.handle);
         }
@@ -192,6 +208,27 @@ fn counter(s: &str) -> Result<u64> {
         return Err(INVALID);
     }
     Ok(n)
+}
+
+fn message_json(row: &spaces_client::Row, include_meta: bool) -> Value {
+    let mut message = json!({
+        "messageId": hex::encode(row.message.id),
+        "sequence": row.seq.to_string(),
+        "memberId": hex::encode(row.message.member),
+        "text": row.message.text
+    });
+    if include_meta {
+        if let Some(meta) = &row.meta {
+            if let Some(bot) = meta.bot {
+                message["botId"] = json!(hex::encode(bot));
+            }
+            if !meta.mentions.is_empty() {
+                message["mentions"] =
+                    json!(meta.mentions.iter().map(hex::encode).collect::<Vec<_>>());
+            }
+        }
+    }
+    message
 }
 
 async fn open(profile: &mut Profile, req: Open) -> Result<Value> {
@@ -228,8 +265,7 @@ async fn open(profile: &mut Profile, req: Open) -> Result<Value> {
         if row.seq <= after.unwrap_or_default() {
             break;
         }
-        let message = json!({"messageId":hex::encode(row.message.id),"sequence":row.seq.to_string(),
-            "memberId":hex::encode(row.message.member),"text":row.message.text});
+        let message = message_json(&row, req.include_meta);
         size += serde_json::to_vec(&message).map_err(|_| FULL)?.len()
             + usize::from(!messages.is_empty());
         if size > crate::LIMIT {
@@ -258,6 +294,8 @@ struct Older {
     group_id: String,
     channel_id: String,
     before: String,
+    #[serde(default)]
+    include_meta: bool,
 }
 
 /// Messages just before `before`, ascending. Read positions are unchanged.
@@ -284,8 +322,7 @@ async fn history(profile: &mut Profile, req: Older) -> Result<Value> {
     let mut messages = Vec::new();
     // Rows arrive newest first. Keep the contiguous run that fits next to `before`.
     for row in page.rows {
-        let message = json!({"messageId":hex::encode(row.message.id),"sequence":row.seq.to_string(),
-            "memberId":hex::encode(row.message.member),"text":row.message.text});
+        let message = message_json(&row, req.include_meta);
         size += serde_json::to_vec(&message).map_err(|_| FULL)?.len()
             + usize::from(!messages.is_empty());
         if size > crate::LIMIT {
@@ -371,10 +408,16 @@ pub(crate) async fn dispatch(profile: &mut Profile, op: Operation, input: &str) 
     match op {
         Operation::List => list(profile, object(input)?).await,
         Operation::Info => {
-            let req: Group = object(input)?;
+            let req: Info = object(input)?;
             let mut client = connect(&profile.endpoint, &profile.groups, &req.group_id).await?;
             let directory_view = client.group_directory().await?;
-            directory(&profile.db, &req.group_id, directory_view, true)
+            directory(
+                &profile.db,
+                &req.group_id,
+                directory_view,
+                true,
+                req.include_look,
+            )
         }
         Operation::ChannelInfo => {
             let req: Channel = object(input)?;
@@ -419,6 +462,7 @@ pub(crate) async fn dispatch(profile: &mut Profile, op: Operation, input: &str) 
         Operation::BotsRegister => Box::pin(bots::register(profile, input)).await,
         Operation::BotsApprove => Box::pin(bots::approve(profile, input)).await,
         Operation::BotsRemove => Box::pin(bots::remove(profile, input)).await,
+        Operation::BotsLook => Box::pin(bots::set_look(profile, input)).await,
         Operation::BotsList => bots::list(profile, input),
         Operation::BotsPending => Box::pin(bots::pending(profile, input)).await,
         Operation::BotsMentions => Box::pin(bots::mentions(profile, input)).await,

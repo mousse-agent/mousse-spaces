@@ -651,6 +651,11 @@ pub enum Action {
         key: PublicKey,
     },
     RemoveBot(Id),
+    /// `bot.look`: update a bot's shared appearance token (owner only).
+    SetBotLook {
+        bot: Id,
+        look: String,
+    },
     TransferOwner {
         successor: Id,
         acceptance: Vec<u8>,
@@ -764,6 +769,9 @@ impl Action {
                 ("bot.approve", pack(vec![(1, bytes(bot)), (2, key(*k))]))
             }
             Self::RemoveBot(bot) => ("bot.remove", pack(vec![(1, bytes(bot))])),
+            Self::SetBotLook { bot, look } => {
+                ("bot.look", pack(vec![(1, bytes(bot)), (2, text(look))]))
+            }
             Self::TransferOwner {
                 successor,
                 acceptance,
@@ -885,6 +893,12 @@ impl Action {
                 }
             }
             "bot.remove" => Self::RemoveBot(p.fixed(1)?),
+            "bot.look" => {
+                let bot = p.fixed(1)?;
+                let look = p.text(2)?;
+                ensure(crate::valid_bot_look(&look))?;
+                Self::SetBotLook { bot, look }
+            }
             // The store checks the successor's device signature at commit.
             "owner.transfer" => {
                 let successor = p.fixed(1)?;
