@@ -612,6 +612,20 @@ async fn hosted_only_profile_and_issuer_refresh() {
     assert_eq!(p.call("groups.send", &send).1["result"]["sequence"], "1");
     let (_, list) = p.call("groups.list", &json!({}));
     assert_eq!(list["result"]["groups"][0]["groupId"], group);
+    // A hosted invitation must work without a private server. Its preview
+    // identifies Plus and contains no private endpoint or invitation ID.
+    let expires = now().unwrap() + 3_600_000;
+    let issue = json!({"groupId":group,"opId":"invite-1","action":"invite.issue",
+        "purpose":"member","expires":expires});
+    let (_, issued) = p.call("groups.invite", &issue);
+    let invite = &issued["result"];
+    assert_eq!(invite["purpose"], "member", "{issued}");
+    assert_eq!(p.call("groups.invite", &issue).1["result"], *invite);
+    let preview = json!({"locator":invite["locator"]});
+    assert_eq!(
+        p.call("groups.join.preview", &preview).1["result"],
+        json!({"kind":"managed","expires":expires})
+    );
     // A cached open pass from an issuer no longer pinned is never used.
     p.call("groups.issuers.set", &set(other.clone(), 5));
     let (events, reply) = p.call("groups.send", &send);
