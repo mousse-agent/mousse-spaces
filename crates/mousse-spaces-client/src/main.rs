@@ -281,7 +281,8 @@ async fn serve(
                 } else if queue.live() >= WATCHES {
                     Err("limit")
                 } else {
-                    p.watch(input)
+                    let result = p
+                        .watch(input)
                         .await
                         .map_err(|e| e.code())
                         .map(|(mut value, w)| {
@@ -291,7 +292,14 @@ async fn serve(
                             let task = watches.spawn(forward(w, next_watch, queue.clone()));
                             running.insert(next_watch, task);
                             value
-                        })
+                        });
+                    // Hosted Groups raise pass events before the reply to `groups.watch`.
+                    for ev in p.take_events() {
+                        if version >= 2 {
+                            guarded(dog, &mut writer, &ev)?;
+                        }
+                    }
+                    result
                 }
             } else if req.op == "groups.unwatch" {
                 if version < 2 {
