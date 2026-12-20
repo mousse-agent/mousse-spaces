@@ -750,8 +750,28 @@ async fn hosted_only_profile_and_issuer_refresh() {
 
     // After a restart the refreshed issuers and the Group are still there.
     let mut p = Pipe::start(dir);
-    p.call("hello", &json!({"version":2}));
+    let (_, watcher_hello) = p.call("hello", &json!({"version":2}));
+    let watcher_caps: Vec<&str> = watcher_hello["result"]["capabilities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c.as_str().unwrap())
+        .collect();
+    assert!(watcher_caps.contains(&"groups.watch"), "{watcher_caps:?}");
+    assert!(watcher_caps.contains(&"groups.unwatch"), "{watcher_caps:?}");
+    assert!(
+        watcher_caps.contains(&"groups.watch.mentions"),
+        "{watcher_caps:?}"
+    );
     let open = pass(&issuer, &device, "open", 120_000);
+    // Watching before a pass is supplied emits pass.needed before pass_required.
+    let watch_req = json!({"groupId":group,"channelIds":[channel]});
+    let (events, reply) = p.call("groups.watch", &watch_req);
+    assert_eq!(reply["error"], "pass_required", "{reply}");
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0]["ev"], "pass.needed");
+    assert_eq!(events[0]["purpose"], "open");
+    assert_eq!(events[0]["groupId"], group);
     assert_eq!(
         p.call("groups.pass.supply", &supply("open", &open)).1["result"],
         json!({})
@@ -761,6 +781,27 @@ async fn hosted_only_profile_and_issuer_refresh() {
     assert_eq!(p.call("groups.send", &send).1["result"]["sequence"], "1");
     let (_, list) = p.call("groups.list", &json!({}));
     assert_eq!(list["result"]["groups"][0]["groupId"], group);
+    let (events, watched) = p.call("groups.watch", &watch_req);
+    assert!(events.is_empty(), "{events:?}");
+    assert_eq!(watched["result"]["channels"][0]["head"], "1", "{watched}");
+    let send2 = json!({"groupId":group,"channelId":channel,"clientMessageId":"m-2",
+        "text":"live hosted","mentions":[]});
+    let (events, sent2) = p.call("groups.send", &send2);
+    assert_eq!(sent2["result"]["sequence"], "2");
+    let live = events
+        .into_iter()
+        .find(|e| e["ev"] == "groups.changed")
+        .unwrap_or_else(|| p.frame());
+    assert_eq!(live["ev"], "groups.changed", "{live}");
+    assert_eq!(live["groupId"], group);
+    assert_eq!(live["channelId"], channel);
+    assert_eq!(live["reason"], "message");
+    assert_eq!(live["head"], "2");
+    let (_, unwatched) = p.call("groups.unwatch", &json!({"groupId":group}));
+    assert_eq!(unwatched["result"]["unwatched"], true, "{unwatched}");
+    let ended = p.frame();
+    assert_eq!(ended["reason"], "ended");
+    assert_eq!(ended["error"], "unwatched");
     // A hosted invitation must work without a private server. Its preview
     // identifies Plus and contains no private endpoint or invitation ID.
     let expires = now().unwrap() + 3_600_000;
@@ -1512,10 +1553,10 @@ fn hosted_guest(
     assert_eq!(g.call("groups.pass.supply", &open).1["result"], json!({}));
     let send = json!({"groupId":joined["groupId"],"channelId":joined["channelId"],"clientMessageId":"guest-message","text":"Hello Ada","mentions":[]});
     let (_, r) = g.call("groups.send", &send);
-    assert_eq!(r["result"]["sequence"], "2", "{r}");
+    assert_eq!(r["result"]["sequence"], "3", "{r}");
     let (_, r) = owner.call(
         "groups.open",
-        &json!({"groupId":group,"channelId":joined["channelId"],"after":"1"}),
+        &json!({"groupId":group,"channelId":joined["channelId"],"after":"2"}),
     );
     assert_eq!(r["result"]["messages"][0]["text"], "Hello Ada", "{r}");
     assert_eq!(g.call("groups.join.status", &op).1["result"], *joined);
