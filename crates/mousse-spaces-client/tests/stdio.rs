@@ -3518,3 +3518,243 @@ async fn moderator_registers_a_members_bot_and_the_owner_approves_and_runs_it() 
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn send_mentions_delivers_to_bots_across_members() {
+    let root = Box::leak(Box::new(tempfile::tempdir().unwrap()));
+    let mut store = Service::open(root.path()).unwrap();
+    let owner_key = key(3);
+    let g = store.create(&owner_key, [1; 16], "Testing", "Aen").unwrap();
+    let ada_member = store
+        .session(g.group, &owner_key)
+        .unwrap()
+        .apply(
+            [2; 16],
+            1,
+            Command::Admit {
+                display: "Ada".into(),
+                key: key(4).public_key(),
+                admin: false,
+            },
+        )
+        .unwrap();
+    let (e, stop, task) = serve(store).await;
+
+    let mina_profile = tempfile::tempdir().unwrap();
+    let ada_profile = tempfile::tempdir().unwrap();
+    let mina_dir = mina_profile.path();
+    let ada_dir = ada_profile.path();
+    #[cfg(unix)]
+    {
+        protect(mina_dir, 0o700);
+        protect(ada_dir, 0o700);
+    }
+    provision(mina_dir, &e, 1, &[(g.group, 3)]);
+    provision(ada_dir, &e, 2, &[(g.group, 4)]);
+
+    let mut mina = Pipe::start(mina_dir);
+    let hello = mina.call("hello", &json!({"version":2}))["result"].clone();
+    assert!(
+        hello["capabilities"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("groups.send.mentions")),
+        "missing groups.send.mentions in {hello}"
+    );
+    let mina_handle = mina.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let general = hex::encode(g.general);
+
+    let mut ada = Pipe::start(ada_dir);
+    ada.hello();
+    let ada_handle = ada.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Register Mina's bot ("Mouskey") and Ada's cross-member bot ("Loki").
+    let mina_bot = mina.call(
+        "groups.bots.register",
+        &json!({"groupId":mina_handle,"opId":"m-bot-1","expectedRevision":"2","name":"Mouskey"}),
+    )["result"]["botId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let ada_pub = ada.call(
+        "groups.bots.prepare",
+        &json!({"groupId":ada_handle,"opId":"a-prep-1","name":"Loki"}),
+    )["result"]["publicKey"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let ada_reg = mina.call(
+        "groups.bots.register",
+        &json!({
+            "groupId":mina_handle,
+            "opId":"a-reg-1",
+            "expectedRevision":"3",
+            "name":"Loki",
+            "ownerMemberId":hex::encode(ada_member.id),
+            "publicKey":ada_pub
+        }),
+    )["result"]
+        .clone();
+    let ada_bot = ada_reg["botId"].as_str().unwrap().to_string();
+    assert!(ada.call(
+        "groups.bots.approve",
+        &json!({
+            "groupId":ada_handle,
+            "opId":"a-app-1",
+            "expectedRevision":ada_reg["revision"],
+            "botId":ada_bot,
+            "publicKey":ada_pub
+        }),
+    )["result"]["revision"]
+        .is_string());
+
+    // Initialize bot mention starts before the message is sent.
+    assert_eq!(
+        mina.call(
+            "groups.bots.mentions",
+            &json!({"groupId":mina_handle,"botId":mina_bot})
+        )["result"]["mentions"],
+        json!([])
+    );
+    assert_eq!(
+        ada.call(
+            "groups.bots.mentions",
+            &json!({"groupId":ada_handle,"botId":ada_bot})
+        )["result"]["mentions"],
+        json!([])
+    );
+
+    // Invalid mention lists are rejected before hitting the server.
+    let too_many: Vec<String> = (0..33).map(|n| format!("{n:032x}")).collect();
+    for bad in [
+        json!(["not-hex"]),
+        json!([mina_bot, mina_bot]),
+        json!(too_many),
+    ] {
+        assert_eq!(
+            mina.call(
+                "groups.send",
+                &json!({
+                    "groupId":mina_handle,
+                    "channelId":general,
+                    "clientMessageId":"bad-mention",
+                    "text":"@Mouskey bad",
+                    "mentions":bad
+                }),
+            )["error"],
+            "invalid_request"
+        );
+    }
+
+    // Mina mentions both her own bot and Ada's bot (unsorted input order).
+    let send = json!({
+        "groupId":mina_handle,
+        "channelId":general,
+        "clientMessageId":"mention-both-1",
+        "text":"@Mouskey @Loki hi",
+        "mentions":[ada_bot, mina_bot]
+    });
+    let receipt = mina.call("groups.send", &send);
+    assert!(receipt.get("result").is_some(), "{receipt}");
+
+    // Same clientMessageId with the same mentions (even reordered) replays idempotently.
+    let replay = mina.call(
+        "groups.send",
+        &json!({
+            "groupId":mina_handle,
+            "channelId":general,
+            "clientMessageId":"mention-both-1",
+            "text":"@Mouskey @Loki hi",
+            "mentions":[mina_bot, ada_bot]
+        }),
+    );
+    assert_eq!(replay["result"], receipt["result"]);
+
+    // Same clientMessageId with different mentions conflicts.
+    assert_eq!(
+        mina.call(
+            "groups.send",
+            &json!({
+                "groupId":mina_handle,
+                "channelId":general,
+                "clientMessageId":"mention-both-1",
+                "text":"@Mouskey @Loki hi",
+                "mentions":[mina_bot]
+            }),
+        )["error"],
+        "id_conflict"
+    );
+
+    // History with includeMeta returns sorted unique bot IDs.
+    let mut expected_mentions = vec![mina_bot.clone(), ada_bot.clone()];
+    expected_mentions.sort();
+    let opened = mina.call(
+        "groups.open",
+        &json!({"groupId":mina_handle,"channelId":general,"includeMeta":true}),
+    );
+    assert_eq!(
+        opened["result"]["messages"][0]["mentions"],
+        json!(expected_mentions)
+    );
+
+    // Both bots receive the mention (including Ada's bot mentioned by Mina).
+    let mina_feed = mina.call(
+        "groups.bots.mentions",
+        &json!({"groupId":mina_handle,"botId":mina_bot}),
+    )["result"]["mentions"]
+        .clone();
+    assert_eq!(mina_feed.as_array().unwrap().len(), 1);
+    assert_eq!(mina_feed[0]["text"], "@Mouskey @Loki hi");
+
+    let ada_feed = ada.call(
+        "groups.bots.mentions",
+        &json!({"groupId":ada_handle,"botId":ada_bot}),
+    )["result"]["mentions"]
+        .clone();
+    assert_eq!(ada_feed.as_array().unwrap().len(), 1);
+    assert_eq!(ada_feed[0]["text"], "@Mouskey @Loki hi");
+
+    // Mentioning a bot in a channel it does not have access to is denied.
+    let rev = mina.call("groups.info", &json!({"groupId":mina_handle}))["result"]["revision"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let priv_ch = mina.call(
+        "groups.channels.create",
+        &json!({
+            "groupId":mina_handle,
+            "opId":"ch-priv-1",
+            "expectedRevision":rev,
+            "name":"private",
+            "memberIds":[hex::encode(g.owner), hex::encode(ada_member.id)],
+            "botIds":[]
+        }),
+    )["result"]["channelId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        mina.call(
+            "groups.send",
+            &json!({
+                "groupId":mina_handle,
+                "channelId":priv_ch,
+                "clientMessageId":"priv-mention-1",
+                "text":"@Loki secret",
+                "mentions":[ada_bot]
+            }),
+        )["error"],
+        "access_denied"
+    );
+
+    mina.finish();
+    ada.finish();
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
