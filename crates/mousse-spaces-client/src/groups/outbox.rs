@@ -1,9 +1,12 @@
 use super::{connect, fixed, object, Profile};
 use crate::{Failure, Result, FULL, INVALID, STORAGE};
 use rusqlite::{params, OptionalExtension};
-use serde::{de::IgnoredAny, Deserialize};
+use serde::Deserialize;
 use serde_json::{json, Value};
-use spaces_core::{wire::MESSAGE, Id};
+use spaces_core::{
+    wire::{MAX_MENTIONS, MESSAGE},
+    Id,
+};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
@@ -12,7 +15,22 @@ struct SendText {
     channel_id: String,
     client_message_id: String,
     text: String,
-    mentions: Vec<IgnoredAny>,
+    mentions: Vec<String>,
+}
+
+fn parse_mentions(raw: &[String]) -> Result<Vec<Id>> {
+    if raw.len() > MAX_MENTIONS {
+        return Err(INVALID);
+    }
+    let mut ids = Vec::with_capacity(raw.len());
+    for entry in raw {
+        ids.push(fixed::<16>(entry)?);
+    }
+    ids.sort_unstable();
+    if ids.windows(2).any(|pair| pair[0] == pair[1]) {
+        return Err(INVALID);
+    }
+    Ok(ids)
 }
 
 pub(super) async fn send(profile: &mut Profile, input: &str) -> Result<Value> {
@@ -30,9 +48,7 @@ pub(super) async fn send(profile: &mut Profile, input: &str) -> Result<Value> {
     if req.text.len() > MESSAGE {
         return Err(FULL);
     }
-    if !req.mentions.is_empty() {
-        return Err(Failure("unsupported"));
-    }
+    let mentions = parse_mentions(&req.mentions)?;
 
     let mut client = connect(&profile.endpoint, &profile.groups, &req.group_id).await?;
     client.channel_info(channel).await?;
@@ -51,14 +67,18 @@ pub(super) async fn send(profile: &mut Profile, input: &str) -> Result<Value> {
             client.channel_info(original).await?;
             return Err(Failure("id_conflict"));
         }
-        client
+        let draft = client
             .restore_draft(&record, channel, &req.text)
             .map_err(|e| match e {
                 spaces_client::Error::Invalid => STORAGE,
                 other => other.into(),
-            })?
+            })?;
+        if draft.mentions() != mentions.as_slice() {
+            return Err(Failure("id_conflict"));
+        }
+        draft
     } else {
-        let draft = client.prepare(channel, &req.text)?;
+        let draft = client.prepare_mentioning(channel, &req.text, mentions)?;
         let inserted = profile.db.execute(
             "INSERT INTO drafts(scope,client_id,channel,record)
              SELECT ?,?,?,? WHERE (SELECT count(*) FROM drafts)<4096",

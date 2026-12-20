@@ -625,6 +625,11 @@ impl Draft {
     pub fn id(&self) -> Id {
         self.message.id
     }
+    pub fn mentions(&self) -> &[Id] {
+        self.meta
+            .as_ref()
+            .map_or(&[], |(meta, _)| meta.mentions.as_slice())
+    }
     fn annotation(&self) -> Option<&[u8]> {
         self.meta.as_ref().map(|(_, raw)| raw.as_slice())
     }
