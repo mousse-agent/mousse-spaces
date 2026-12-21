@@ -388,12 +388,25 @@ impl Endpoint {
         id: Id,
         pass: Vec<u8>,
     ) -> Result<PendingState> {
+        self.pending_status_managed_with_signer(device, group, id, pass)
+            .await
+    }
+
+    /// Check a hosted join request with a [`SpaceSigner`] and the `join` pass for its invite.
+    pub async fn pending_status_managed_with_signer<K: SpaceSigner + ?Sized>(
+        &self,
+        device: &K,
+        group: Id,
+        id: Id,
+        pass: Vec<u8>,
+    ) -> Result<PendingState> {
         let login = Login::ManagedPending {
             pass,
             id,
             cancel: false,
         };
-        self.applicant_request(device, group, id, login).await
+        self.applicant_request_with_signer(device, group, id, login)
+            .await
     }
 
     /// Cancel a hosted join request with the `join` pass for its invite.
@@ -404,12 +417,25 @@ impl Endpoint {
         id: Id,
         pass: Vec<u8>,
     ) -> Result<PendingState> {
+        self.cancel_pending_managed_with_signer(device, group, id, pass)
+            .await
+    }
+
+    /// Cancel a hosted join request with a [`SpaceSigner`] and the `join` pass for its invite.
+    pub async fn cancel_pending_managed_with_signer<K: SpaceSigner + ?Sized>(
+        &self,
+        device: &K,
+        group: Id,
+        id: Id,
+        pass: Vec<u8>,
+    ) -> Result<PendingState> {
         let login = Login::ManagedPending {
             pass,
             id,
             cancel: true,
         };
-        self.applicant_request(device, group, id, login).await
+        self.applicant_request_with_signer(device, group, id, login)
+            .await
     }
 
     /// An approval that committed first is reported as Approved, never undone.
@@ -467,11 +493,26 @@ impl Endpoint {
         id: Id,
         login: Login,
     ) -> Result<PendingState> {
+        self.applicant_request_with_signer(device, group, id, login)
+            .await
+    }
+
+    async fn applicant_request_with_signer<K: SpaceSigner + ?Sized>(
+        &self,
+        device: &K,
+        group: Id,
+        id: Id,
+        login: Login,
+    ) -> Result<PendingState> {
         let status = matches!(
             login,
             Login::PendingStatus(_) | Login::ManagedPending { cancel: false, .. }
         );
-        let (_, mut f) = Transport::authenticate(self, device, Some(group), login).await?;
+        let (_, mut f) =
+            Transport::authenticate_with(self, Some(group), login, |login, challenge, request| {
+                Ok(login.body_with_signer(challenge, Some(group), request, device)?)
+            })
+            .await?;
         if f.fixed::<16>(1)? != id {
             return Err(Error::Invalid);
         }
@@ -600,15 +641,11 @@ impl Endpoint {
             name: name.into(),
             display: display.into(),
         };
-        let (_, mut f) = Transport::authenticate_with(
-            self,
-            Some(group),
-            login,
-            |login, challenge, request| {
+        let (_, mut f) =
+            Transport::authenticate_with(self, Some(group), login, |login, challenge, request| {
                 Ok(login.body_with_signer(challenge, Some(group), request, device)?)
-            },
-        )
-        .await?;
+            })
+            .await?;
         if f.fixed::<16>(1)? != group || f.uint(4)? != 1 {
             return Err(Error::Invalid);
         }
@@ -633,15 +670,11 @@ impl Endpoint {
             invite,
             display: display.into(),
         };
-        let (_, mut f) = Transport::authenticate_with(
-            self,
-            Some(group),
-            login,
-            |login, challenge, request| {
+        let (_, mut f) =
+            Transport::authenticate_with(self, Some(group), login, |login, challenge, request| {
                 Ok(login.body_with_signer(challenge, Some(group), request, device)?)
-            },
-        )
-        .await?;
+            })
+            .await?;
         let pending = Pending {
             id: f.fixed(1)?,
             applicant: device.public_key(),
