@@ -852,10 +852,14 @@ async fn revoke_endpoint_admin_op_revokes_durably_and_reports_outcomes() {
     assert_eq!(f.uint(4).unwrap(), 1); // revoked_devices
     assert_eq!(f.uint(5).unwrap(), 0); // already_revoked
     assert_eq!(f.uint(8).unwrap(), 0); // unmapped_legacy_devices
-    // Owner's old key can no longer open a session.
+                                       // Owner's old key can no longer open a session.
     assert!(r
         .e
-        .open_managed(&owner, SPACE, pass_by(&key(0x11), &owner, "open", [0xe0; 32]))
+        .open_managed(
+            &owner,
+            SPACE,
+            pass_by(&key(0x11), &owner, "open", [0xe0; 32])
+        )
         .await
         .is_err());
     // Retry is idempotent and reports already_revoked = 1.

@@ -35,6 +35,7 @@ fn channel_info_binds_target_caller_and_exact_selection() {
             is_general: false,
             head: 7,
             floor: 0,
+            max_read: None,
         },
         member_ids: vec![[2; 16], [3; 16]],
         bot_ids: vec![],

@@ -97,6 +97,7 @@ impl HostedKeyStore for MockKeyStore {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn sign_pass(
     issuer: &SoftwareKey,
     server_key: &PublicKey,
@@ -156,7 +157,11 @@ fn admin_pipe_path(dir: &Path) -> PathBuf {
     }
 }
 
-async fn admin_revoke_endpoint(admin: &Path, space: Id, endpoint_ref: [u8; 32]) -> (String, u64, u64) {
+async fn admin_revoke_endpoint(
+    admin: &Path,
+    space: Id,
+    endpoint_ref: [u8; 32],
+) -> (String, u64, u64) {
     let req = cbor::encode(&CborValue::Map(vec![
         (1, CborValue::Text("revoke_endpoint".into())),
         (2, CborValue::Bytes(space.to_vec())),
@@ -253,7 +258,7 @@ async fn start_managed_node(
 
 fn open_desktop(dir: &Path, account: Id, issuer: &PublicKey, ca: &[u8]) -> Profile {
     let mut p = Profile::open_hosted(dir, account).unwrap();
-    p.set_plus_issuers(vec![issuer.clone()]);
+    p.set_plus_issuers(vec![*issuer]);
     p.set_hosted_roots(Some(vec![ca.to_vec()]));
     p
 }
@@ -266,7 +271,7 @@ fn open_phone(
     ks: Arc<MockKeyStore>,
 ) -> Profile {
     let mut p = Profile::open_hosted(dir, account).unwrap();
-    p.set_plus_issuers(vec![issuer.clone()]);
+    p.set_plus_issuers(vec![*issuer]);
     p.set_hosted_roots(Some(vec![ca.to_vec()]));
     p.set_hosted_key_store(Some(ks)).unwrap();
     p
@@ -284,6 +289,7 @@ fn discovered_handle(list: &Value, name: &str) -> String {
         .to_owned()
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn enroll_discovered(
     profile: &mut Profile,
     disc_handle: &str,
@@ -430,9 +436,19 @@ async fn two_desktops_and_phone_multi_device_e2e() {
     let ks = Arc::new(MockKeyStore::default());
     {
         let mut d2 = open_desktop(d2_dir.path(), [1; 16], &issuer.public_key(), &ca);
-        let mut ph = open_phone(ph_dir.path(), [1; 16], &issuer.public_key(), &ca, ks.clone());
-        d2.request(Operation::HostedSync, &sync_payload).await.unwrap();
-        ph.request(Operation::HostedSync, &sync_payload).await.unwrap();
+        let mut ph = open_phone(
+            ph_dir.path(),
+            [1; 16],
+            &issuer.public_key(),
+            &ca,
+            ks.clone(),
+        );
+        d2.request(Operation::HostedSync, &sync_payload)
+            .await
+            .unwrap();
+        ph.request(Operation::HostedSync, &sync_payload)
+            .await
+            .unwrap();
     }
 
     for dir in [d2_dir.path(), ph_dir.path()] {
@@ -448,7 +464,13 @@ async fn two_desktops_and_phone_multi_device_e2e() {
     }
 
     let mut d2 = open_desktop(d2_dir.path(), [1; 16], &issuer.public_key(), &ca);
-    let mut ph = open_phone(ph_dir.path(), [1; 16], &issuer.public_key(), &ca, ks.clone());
+    let mut ph = open_phone(
+        ph_dir.path(),
+        [1; 16],
+        &issuer.public_key(),
+        &ca,
+        ks.clone(),
+    );
 
     let d2_list = d2.request(Operation::List, "{}").await.unwrap();
     let ph_list = ph.request(Operation::List, "{}").await.unwrap();
@@ -509,7 +531,13 @@ async fn two_desktops_and_phone_multi_device_e2e() {
             .unwrap();
     let ph_alias = ph_alias.expect("phone key_alias persisted");
     assert!(secret_null);
-    let mut ph = open_phone(ph_dir.path(), [1; 16], &issuer.public_key(), &ca, ks.clone());
+    let mut ph = open_phone(
+        ph_dir.path(),
+        [1; 16],
+        &issuer.public_key(),
+        &ca,
+        ks.clone(),
+    );
     // Passes live only in memory, so supply a fresh open pass for SPACE_A using the persisted keystore key.
     let ph_pub_a = ks.open(&ph_alias).unwrap().public_key();
     ph.request(
