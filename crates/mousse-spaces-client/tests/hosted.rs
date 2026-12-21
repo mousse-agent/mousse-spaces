@@ -3564,3 +3564,124 @@ async fn set_hosted_key_store_skips_unopenable_alias_and_keeps_discovered() {
     );
     let _ = stop.send(());
 }
+
+/// A device enrolled from discovery starts with the history it never saw
+/// marked read on this device only; later messages count as unread, and the
+/// member's shared read position does not move.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn new_device_starts_with_history_read() {
+    use mousse_spaces_client::{Operation, Profile};
+    let data = tempfile::tempdir().unwrap();
+    let p1_dir = tempfile::tempdir().unwrap();
+    let p2_dir = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    {
+        protect(p1_dir.path(), 0o700);
+        protect(p2_dir.path(), 0o700);
+    }
+    let (port, ca, stop) = node_with(&data.path().join("node"), true).await;
+    let issuer = key(0x11);
+    let server_key = key(1).public_key();
+    let origin = format!("https://localhost:{port}");
+    let open_profile = |dir: &Path, pid: Id| {
+        let mut p = Profile::open_hosted(dir, pid).unwrap();
+        p.set_plus_issuers(vec![issuer.public_key()]);
+        p.set_hosted_roots(Some(vec![ca.clone()]));
+        p
+    };
+    let make_pass = |device: &PublicKey, purpose: &str, ep: [u8; 32]| {
+        let mut pass = claims(&issuer, &server_key, 1, device, purpose, 120_000);
+        pass.endpoint_ref = ep;
+        let (bytes, expires) = sign(&issuer, pass);
+        json!({
+            "spaceId": hex::encode(SPACE),
+            "purpose": purpose,
+            "creationOpId": (purpose == "initialize").then_some("0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c"),
+            "origin": origin,
+            "serverKey": hex::encode(server_key.as_bytes()),
+            "pass": bytes,
+            "expires": expires,
+        })
+        .to_string()
+    };
+    let mut p1 = open_profile(p1_dir.path(), [1; 16]);
+    let create_req = json!({"target": "hosted", "opId": "0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c",
+        "name": "Atlas", "displayName": "Ada"})
+    .to_string();
+    let init = p1.request(Operation::Create, &create_req).await.unwrap();
+    let dev1 =
+        PublicKey::from_sec1(&hex::decode(init["devicePublicKey"].as_str().unwrap()).unwrap())
+            .unwrap();
+    p1.request(
+        Operation::PassSupply,
+        &make_pass(&dev1, "initialize", [0xe1; 32]),
+    )
+    .await
+    .unwrap();
+    let created = p1.request(Operation::Create, &create_req).await.unwrap();
+    let g1 = created["groupId"].as_str().unwrap().to_owned();
+    let general = created["channelId"].as_str().unwrap().to_owned();
+    p1.request(Operation::PassSupply, &make_pass(&dev1, "open", [0xe1; 32]))
+        .await
+        .unwrap();
+    for (n, text) in ["one", "two"].iter().enumerate() {
+        p1.request(
+            Operation::Send,
+            &json!({"groupId": g1, "channelId": general, "clientMessageId": format!("m{n}"),
+                "text": text, "mentions": []})
+            .to_string(),
+        )
+        .await
+        .unwrap();
+    }
+
+    // Device 2 discovers Atlas and enrolls by looking at it (no channel opened).
+    let mut p2 = open_profile(p2_dir.path(), [2; 16]);
+    p2.request(
+        Operation::HostedSync,
+        &json!({"spaces": [{"spaceId": hex::encode(SPACE), "state": "active", "epoch": 1,
+            "owned": true, "name": "Atlas"}], "complete": true})
+        .to_string(),
+    )
+    .await
+    .unwrap();
+    let listed = p2.request(Operation::List, "{}").await.unwrap();
+    let atlas = listed["groups"][0]["groupId"].as_str().unwrap().to_owned();
+    let info = json!({"groupId": atlas}).to_string();
+    assert_eq!(
+        p2.request(Operation::Info, &info).await.unwrap_err().code(),
+        "pass_required"
+    );
+    let event = p2.take_events().into_iter().next().unwrap();
+    let dev2 =
+        PublicKey::from_sec1(&hex::decode(event["devicePublicKey"].as_str().unwrap()).unwrap())
+            .unwrap();
+    p2.request(Operation::PassSupply, &make_pass(&dev2, "open", [0xe2; 32]))
+        .await
+        .unwrap();
+    let seen = p2.request(Operation::Info, &info).await.unwrap();
+    assert_eq!(
+        seen["channels"][0]["unread"], 0,
+        "history starts read: {seen}"
+    );
+
+    // A genuinely new message is unread on device 2.
+    p1.request(
+        Operation::Send,
+        &json!({"groupId": g1, "channelId": general, "clientMessageId": "m3",
+            "text": "three", "mentions": []})
+        .to_string(),
+    )
+    .await
+    .unwrap();
+    let listed = p2.request(Operation::List, "{}").await.unwrap();
+    assert_eq!(listed["groups"][0]["channels"][0]["unread"], 1);
+
+    // Device 1's shared read position never moved.
+    let mine = p1
+        .request(Operation::Info, &json!({"groupId": g1}).to_string())
+        .await
+        .unwrap();
+    assert!(mine["channels"][0].get("maxRead").is_none(), "{mine}");
+    let _ = stop.send(());
+}

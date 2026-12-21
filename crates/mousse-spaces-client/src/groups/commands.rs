@@ -629,6 +629,7 @@ fn retire(
         "bot_replies",
         "transfers",
         "transfer_accepts",
+        "baselines",
     ] {
         tx.execute(&format!("DELETE FROM {table} WHERE scope=?"), [scope])?;
     }

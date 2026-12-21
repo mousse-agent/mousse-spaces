@@ -124,14 +124,33 @@ fn visible(profile: &Profile) -> impl Iterator<Item = &Binding> {
         .filter(move |g| shown || g.hosted.is_none())
 }
 
+/// True until a newly enrolled device has seen this Group's channels once.
+fn awaiting_baseline(db: &Connection, handle: &str) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM baselines WHERE scope=?)",
+        [handle],
+        |r| r.get(0),
+    )?)
+}
+
 fn summary(db: &Connection, handle: &str, c: &ChannelSummary) -> Result<Value> {
-    let seen: Option<i64> = db
+    let mut seen: Option<i64> = db
         .query_row(
             "SELECT head FROM positions WHERE scope=? AND channel=?",
             params![handle, c.id],
             |row| row.get(0),
         )
         .optional()?;
+    // A newly enrolled device starts each channel read at its first observed
+    // head. Only this device's position moves; the shared one is untouched.
+    if seen.is_none() && awaiting_baseline(db, handle)? {
+        let head = i64::try_from(c.head).map_err(|_| INVALID)?;
+        db.execute(
+            "INSERT OR IGNORE INTO positions VALUES(?,?,?)",
+            params![handle, c.id, head],
+        )?;
+        seen = Some(head);
+    }
     let read = (seen.unwrap_or_default() as u64).max(c.max_read.unwrap_or(0));
     // Purged messages are never unread.
     let unread = c
@@ -152,11 +171,16 @@ fn directory(
     detail: bool,
     include_look: bool,
 ) -> Result<Value> {
+    let baseline = awaiting_baseline(db, handle)?;
     let channels = d
         .channels
         .iter()
         .map(|c| summary(db, handle, c))
         .collect::<Result<Vec<_>>>()?;
+    if baseline {
+        // Every channel now has a position: the baseline is complete.
+        db.execute("DELETE FROM baselines WHERE scope=?", [handle])?;
+    }
     let mut output = json!({
         "groupId":handle,"name":d.settings.name,"revision":d.settings.revision.to_string(),
         "myMemberId":hex::encode(d.my_member_id),"role":d.role,
@@ -296,6 +320,20 @@ async fn open(profile: &mut Profile, req: Open) -> Result<Value> {
     let id: Id = fixed(&req.channel_id)?;
     let after = req.after.as_deref().map(counter).transpose()?;
     let mut client = connect(&profile.endpoint, &profile.groups, &group_id).await?;
+    // Whether this device had read this channel before this open; checked
+    // before a new device's baseline is set.
+    let had_local: Option<i64> = profile
+        .db
+        .query_row(
+            "SELECT head FROM positions WHERE scope=? AND channel=?",
+            params![group_id, id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if awaiting_baseline(&profile.db, &group_id)? {
+        let view = client.group_directory().await?;
+        directory(&profile.db, &group_id, view, false, false)?;
+    }
     let history = client.history(id, None).await?;
     // Purged sequences cannot be delivered; start after the retention floor.
     let after = after.map(|seq| seq.max(history.floor.min(history.head)));
@@ -341,14 +379,6 @@ async fn open(profile: &mut Profile, req: Open) -> Result<Value> {
     }
     messages.reverse();
     result["messages"] = Value::Array(messages);
-    let had_local: Option<i64> = profile
-        .db
-        .query_row(
-            "SELECT head FROM positions WHERE scope=? AND channel=?",
-            params![group_id, id],
-            |row| row.get(0),
-        )
-        .optional()?;
     profile.db.execute(
         "INSERT INTO positions VALUES(?,?,?)
         ON CONFLICT(scope,channel) DO UPDATE SET head=max(head,excluded.head)",

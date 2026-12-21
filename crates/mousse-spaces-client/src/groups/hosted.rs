@@ -4,7 +4,10 @@
 use super::object;
 mod plus;
 use crate::{
-    profile::{enroll_hosted_signer, fixed, pinned, Profile, StoredKey, Supplied, PASS_REQUIRED},
+    profile::{
+        enroll_hosted_signer, fixed, hosted_handle, pinned, Profile, StoredKey, Supplied,
+        PASS_REQUIRED,
+    },
     Endpoint, Failure, PublicKey, Result, SpaceSigner, Trust, INVALID, STORAGE,
 };
 use mousse_net_core::identity::SoftwareKey;
@@ -687,6 +690,7 @@ pub(super) fn clear(profile: &mut Profile, input: &str) -> Result<Value> {
             "bot_replies",
             "transfers",
             "transfer_accepts",
+            "baselines",
         ] {
             tx.execute(&format!("DELETE FROM {table} WHERE scope=?"), [scope])?;
         }
@@ -781,6 +785,14 @@ pub(super) fn refused_entry(profile: &Profile, space: Id) -> Result<Option<Value
         .map(|(epoch, owned, name)| discovered_json(profile.profile_id, space, epoch, owned, name)))
 }
 
+/// A device enrolling in a discovered Group starts with its history read:
+/// each channel's first observed head becomes its local read position, and
+/// the member's shared read position is left alone (see `summary`).
+fn new_device_baseline(db: &rusqlite::Connection, scope: &str) -> Result<()> {
+    db.execute("INSERT OR IGNORE INTO baselines(scope) VALUES(?)", [scope])?;
+    Ok(())
+}
+
 /// If `handle` names a discovered-only hosted Space, generate and durably
 /// persist its local device key in `discovered_hosted` (reusing the same key
 /// on retry) and return the enrolled handle. Otherwise return `handle`.
@@ -824,14 +836,19 @@ pub(super) fn resolve_or_enroll_discovered(profile: &mut Profile, handle: &str) 
     if existing_secret.is_none() {
         if let Some(store) = profile.hosted_key_store.clone() {
             let (alias, signer) = store.create(space).map_err(|_| crate::STORAGE)?;
-            let updated = profile.db.execute(
+            let scope = hosted_handle(profile.profile_id, space, &signer.public_key());
+            let tx = profile.db.transaction()?;
+            let updated = tx.execute(
                 "UPDATE discovered_hosted SET key_alias=? WHERE space=? AND secret IS NULL AND key_alias IS NULL",
                 params![alias, space],
             )?;
             if updated != 1 {
+                drop(tx);
                 store.delete(&alias);
                 return Err(STORAGE);
             }
+            new_device_baseline(&tx, &scope)?;
+            tx.commit()?;
             if !profile.groups.iter().any(|g| g.group == space) {
                 enroll_hosted_signer(
                     &mut profile.groups,
@@ -861,10 +878,18 @@ pub(super) fn resolve_or_enroll_discovered(profile: &mut Profile, handle: &str) 
                     break bytes;
                 }
             };
-            profile.db.execute(
+            let public = SoftwareKey::from_secret_bytes(&key)
+                .map_err(|_| STORAGE)?
+                .public_key();
+            let tx = profile.db.transaction()?;
+            if tx.execute(
                 "UPDATE discovered_hosted SET secret=? WHERE space=? AND secret IS NULL",
                 params![&*key, space],
-            )?;
+            )? == 1
+            {
+                new_device_baseline(&tx, &hosted_handle(profile.profile_id, space, &public))?;
+            }
+            tx.commit()?;
             // Re-read in case of concurrent enrollment; keep the persisted key.
             let saved: [u8; 32] = profile.db.query_row(
                 "SELECT secret FROM discovered_hosted WHERE space=?",
