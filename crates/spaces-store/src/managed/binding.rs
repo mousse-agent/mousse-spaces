@@ -108,6 +108,28 @@ pub(crate) fn log_enrollment(
     Ok(())
 }
 
+/// Append a `revoke_device` audit entry when the managed `enrollment_log`
+/// table exists. Leaves standalone (private) databases untouched.
+pub(crate) fn record_device_revoked(db: &Connection, device_id: Id) -> Result<()> {
+    if !table_exists(db, "enrollment_log")? {
+        return Ok(());
+    }
+    let (member_id, endpoint_ref): (Id, Option<[u8; 32]>) = db.query_row(
+        "SELECT member_id, endpoint_ref FROM devices WHERE id=?",
+        [device_id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    log_enrollment(
+        db,
+        "revoke_device",
+        Some(device_id),
+        Some(member_id),
+        endpoint_ref,
+        None,
+        super::owner::now_ms(),
+    )
+}
+
 pub(crate) fn record_init_endpoint(
     db: &Connection,
     member_id: Id,
