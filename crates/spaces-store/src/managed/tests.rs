@@ -612,6 +612,22 @@ fn auto_bind_flag_reinstall_ambiguous_duplicates_backfill_and_cap() {
     owner_session
         .apply([2; 16], 1, Command::RevokeDevice(dev2_id))
         .unwrap();
+    let db = Connection::open(&path).unwrap();
+    type RevokeRow = (Option<Id>, Option<Id>, Option<[u8; 32]>, Option<String>);
+    let revoke_rows: Vec<RevokeRow> = db
+        .prepare(
+            "SELECT device_id, member_id, endpoint_ref, source FROM enrollment_log WHERE event='revoke_device'",
+        )
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(
+        revoke_rows,
+        vec![(Some(dev2_id), Some(created.owner), Some([0xe2; 32]), None)]
+    );
+    drop(db);
     assert!(matches!(
         store.open_or_bind(make_grant(&dev2, [0x70; 32], [0xe2; 32]), true, 1_002),
         Err(Error::Policy(spaces_core::Error::Denied))
@@ -819,19 +835,27 @@ fn revoke_endpoint_cancels_pending_disables_bots_reports_legacy_and_recovers_own
     .unwrap();
     db.execute(
         "INSERT INTO devices(id,member_id,pub,revoked,endpoint_ref) VALUES(?,?,?,0,NULL)",
-        params![[0xc2u8; 16], legacy_member, legacy_dev.public_key().as_bytes().as_slice()],
+        params![
+            [0xc2u8; 16],
+            legacy_member,
+            legacy_dev.public_key().as_bytes().as_slice()
+        ],
     )
     .unwrap();
     drop(db);
 
     // Revoking pending applicant ep2 cancels its request AND blocks subsequent Decide approval.
-    let out = store.revoke_endpoint(req.space_id, [0xe2; 32], 3_000).unwrap();
+    let out = store
+        .revoke_endpoint(req.space_id, [0xe2; 32], 3_000)
+        .unwrap();
     assert_eq!(out.revoked_devices, 0);
     assert_eq!(out.canceled_requests, 1);
     assert_eq!(out.unmapped_legacy_devices, 1);
     assert!(!out.purged);
     // Lost-ACK retry is idempotent.
-    let retry = store.revoke_endpoint(req.space_id, [0xe2; 32], 3_001).unwrap();
+    let retry = store
+        .revoke_endpoint(req.space_id, [0xe2; 32], 3_001)
+        .unwrap();
     assert_eq!(retry.canceled_requests, 0);
     assert_eq!(retry.unmapped_legacy_devices, 1);
     assert!(matches!(
@@ -851,7 +875,9 @@ fn revoke_endpoint_cancels_pending_disables_bots_reports_legacy_and_recovers_own
 
     // Revoking owner's only device ep1 succeeds (hosted last-device rule), disables runner bot,
     // and keeps owner's member row active so a new linked endpoint recovers ownership!
-    let out_owner = store.revoke_endpoint(req.space_id, [0xe1; 32], 4_000).unwrap();
+    let out_owner = store
+        .revoke_endpoint(req.space_id, [0xe1; 32], 4_000)
+        .unwrap();
     assert_eq!(out_owner.revoked_devices, 1);
     assert_eq!(out_owner.disabled_bots, 1);
     assert_eq!(out_owner.unmapped_legacy_devices, 1);
@@ -861,11 +887,7 @@ fn revoke_endpoint_cancels_pending_disables_bots_reports_legacy_and_recovers_own
     ));
     let recovered = key(24);
     let rec_session = store
-        .open_or_bind(
-            make_grant(&recovered, [0x70; 32], [0xe9; 32]),
-            true,
-            4_002,
-        )
+        .open_or_bind(make_grant(&recovered, [0x70; 32], [0xe9; 32]), true, 4_002)
         .unwrap();
     let me = rec_session.view().unwrap().people.unwrap();
     assert_eq!(me.me, created.owner);
@@ -960,7 +982,9 @@ fn person_refs_cleanup_rejoin_and_active_duplicate_migration() {
     drop(db);
     // Upgrade/migration via revoke_endpoint cleans inactive row, preserves active duplicates,
     // and does NOT create unique index. Auto-bind on ambiguous ref returns Denied.
-    store.revoke_endpoint(req.space_id, [0xee; 32], 999).unwrap();
+    store
+        .revoke_endpoint(req.space_id, [0xee; 32], 999)
+        .unwrap();
     assert!(matches!(
         store.open_or_bind(make_grant(&key(31), [0x77; 32], [0xe2; 32]), true, 1_000),
         Err(Error::Policy(spaces_core::Error::Denied))

@@ -600,15 +600,11 @@ impl Endpoint {
             name: name.into(),
             display: display.into(),
         };
-        let (_, mut f) = Transport::authenticate_with(
-            self,
-            Some(group),
-            login,
-            |login, challenge, request| {
+        let (_, mut f) =
+            Transport::authenticate_with(self, Some(group), login, |login, challenge, request| {
                 Ok(login.body_with_signer(challenge, Some(group), request, device)?)
-            },
-        )
-        .await?;
+            })
+            .await?;
         if f.fixed::<16>(1)? != group || f.uint(4)? != 1 {
             return Err(Error::Invalid);
         }
@@ -633,15 +629,11 @@ impl Endpoint {
             invite,
             display: display.into(),
         };
-        let (_, mut f) = Transport::authenticate_with(
-            self,
-            Some(group),
-            login,
-            |login, challenge, request| {
+        let (_, mut f) =
+            Transport::authenticate_with(self, Some(group), login, |login, challenge, request| {
                 Ok(login.body_with_signer(challenge, Some(group), request, device)?)
-            },
-        )
-        .await?;
+            })
+            .await?;
         let pending = Pending {
             id: f.fixed(1)?,
             applicant: device.public_key(),

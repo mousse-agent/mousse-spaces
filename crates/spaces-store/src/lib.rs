@@ -19,8 +19,8 @@ pub use managed::{
     Initialization, ManagedGrant, ManagedRoster, ManagedStore, RevokeEndpointOutcome, Settlement,
     StageReceipt, StageRequest, MAX_MEMBER_DEVICES,
 };
-mod recovery;
 mod read_state;
+mod recovery;
 mod retention;
 pub use retention::MAX_DAYS as MAX_RETENTION_DAYS;
 mod view;

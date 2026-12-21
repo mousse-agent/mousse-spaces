@@ -548,6 +548,7 @@ pub(super) fn record_person(db: &Connection, pending: Id, member: Id) -> Result<
 
 /// Record or return the applicant's pending request for a live invite. The
 /// same rules apply to standalone and managed Spaces.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn request_join(
     db: &mut Connection,
     applicant: PublicKey,

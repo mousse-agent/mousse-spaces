@@ -58,24 +58,49 @@ struct Open {
     include_meta: bool,
 }
 
+/// How logging in to one enrolled Group ended. Short-lived, so the size
+/// of the open client does not matter.
+#[allow(clippy::large_enum_variant)]
+enum Login<'a> {
+    Open(spaces_client::Result<Client<'a, Binding>>),
+    /// The node refused a fresh pass once; another one was asked for.
+    Refused,
+}
+
 /// Log in to one enrolled Group. A hosted Group uses the node and `open`
 /// pass its parent supplied; without a live pass this fails with
-/// `pass_required` and raises `pass.needed`. A node that refuses the pass
-/// is treated the same way, so the parent fetches a fresh one.
-async fn login<'a>(
-    endpoint: &Endpoint,
-    entry: &'a Binding,
-) -> Result<spaces_client::Result<Client<'a, Binding>>> {
+/// `pass_required` and raises `pass.needed`. A node that refuses a pass it
+/// may have accepted before is treated the same way, so the parent fetches
+/// a fresh one. A node that refuses a fresh pass twice in a row does not
+/// admit this device (revoked, reinstalled, or enrollment off): that is
+/// `access_denied`, and no further pass is asked for.
+async fn login<'a>(endpoint: &Endpoint, entry: &'a Binding) -> Result<Login<'a>> {
     let Some(hosted) = &entry.hosted else {
-        return Ok(endpoint.open_with_signer(entry, entry.group).await);
+        return Ok(Login::Open(
+            endpoint.open_with_signer(entry, entry.group).await,
+        ));
     };
     let s = hosted.usable()?;
-    let opened = s.endpoint.open_managed_signer(entry, entry.group, s.pass).await;
-    if matches!(opened, Err(spaces_client::Error::Denied)) {
-        hosted.reject();
-        return Err(PASS_REQUIRED);
+    let fresh = hosted.is_fresh();
+    let opened = s
+        .endpoint
+        .open_managed_signer(entry, entry.group, s.pass)
+        .await;
+    match &opened {
+        Ok(_) => hosted.accepted(),
+        Err(spaces_client::Error::Denied) if fresh => {
+            if hosted.refuse(spaces_client::now().unwrap_or(1)) {
+                return Err(DENIED);
+            }
+            return Ok(Login::Refused);
+        }
+        Err(spaces_client::Error::Denied) => {
+            hosted.reject();
+            return Err(PASS_REQUIRED);
+        }
+        Err(_) => {}
     }
-    Ok(opened)
+    Ok(Login::Open(opened))
 }
 
 async fn connect<'a>(
@@ -84,7 +109,10 @@ async fn connect<'a>(
     handle: &str,
 ) -> Result<Client<'a, Binding>> {
     let entry = groups.iter().find(|g| g.handle == handle).ok_or(DENIED)?;
-    Ok(login(endpoint, entry).await??)
+    match login(endpoint, entry).await? {
+        Login::Open(opened) => Ok(opened?),
+        Login::Refused => Err(PASS_REQUIRED),
+    }
 }
 
 /// The Groups this session may see: hosted ones only from version 2.
@@ -110,8 +138,7 @@ fn summary(db: &Connection, handle: &str, c: &ChannelSummary) -> Result<Value> {
         .head
         .saturating_sub(read.max(c.floor))
         .min(u32::MAX as u64);
-    let mut out =
-        json!({"channelId":hex::encode(c.id),"name":c.name,"isGeneral":c.is_general,"unread":unread});
+    let mut out = json!({"channelId":hex::encode(c.id),"name":c.name,"isGeneral":c.is_general,"unread":unread});
     if let Some(max_read) = c.max_read {
         out["maxRead"] = json!(max_read.to_string());
     }
@@ -189,23 +216,49 @@ async fn listed_directory(
 }
 
 async fn list(profile: &mut Profile, req: List) -> Result<Value> {
+    // Discovered-only hosted Spaces come after every enrolled Group, on the
+    // last page. Enrolled pages must point onward while any remain.
+    let discovered = hosted::discovered_entries(profile)?;
     let mut iter = visible(profile).peekable();
     if let Some(cursor) = req.cursor {
         iter.find(|g| g.handle == cursor).ok_or(INVALID)?;
     }
+    let now = spaces_client::now().map_err(|_| crate::Failure("unavailable"))?;
     while let Some(entry) = iter.next() {
-        let opened = login(&profile.endpoint, entry).await?;
-        let Some(d) = listed_directory(opened).await? else {
-            continue;
+        // A device the node just refused is not logged in again while listing,
+        // so one refused Group never fails or stalls the whole directory.
+        let refused = entry
+            .hosted
+            .as_ref()
+            .is_some_and(|h| h.refused_recently(now));
+        let listed = if refused {
+            None
+        } else {
+            match login(&profile.endpoint, entry).await {
+                Err(DENIED) | Ok(Login::Refused) => None,
+                Ok(Login::Open(opened)) => match listed_directory(opened).await? {
+                    Some(d) => Some(directory(&profile.db, &entry.handle, d, false, false)?),
+                    None => continue,
+                },
+                Err(other) => return Err(other),
+            }
         };
-        let mut result = json!({"groups":[directory(&profile.db,&entry.handle,d,false,false)?]});
-        if iter.peek().is_some() {
+        // Plus still lists the Space for this person: show it as discovered,
+        // so opening it reports why. Otherwise leave it out.
+        let group = match listed {
+            Some(group) => group,
+            None => match hosted::refused_entry(profile, entry.group)? {
+                Some(group) => group,
+                None => continue,
+            },
+        };
+        let mut result = json!({"groups":[group]});
+        if iter.peek().is_some() || !discovered.is_empty() {
             result["next"] = json!(entry.handle);
         }
         return Ok(result);
     }
-    // Append read-only discovered-only hosted rows without logging in or generating keys.
-    let discovered = hosted::discovered_entries(profile)?;
+    // Read-only discovered-only hosted rows, listed without logging in or generating keys.
     Ok(json!({"groups": discovered}))
 }
 

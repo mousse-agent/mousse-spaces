@@ -108,6 +108,28 @@ pub(crate) fn log_enrollment(
     Ok(())
 }
 
+/// Append a `revoke_device` audit entry when the managed `enrollment_log`
+/// table exists. Leaves standalone (private) databases untouched.
+pub(crate) fn record_device_revoked(db: &Connection, device_id: Id) -> Result<()> {
+    if !table_exists(db, "enrollment_log")? {
+        return Ok(());
+    }
+    let (member_id, endpoint_ref): (Id, Option<[u8; 32]>) = db.query_row(
+        "SELECT member_id, endpoint_ref FROM devices WHERE id=?",
+        [device_id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    log_enrollment(
+        db,
+        "revoke_device",
+        Some(device_id),
+        Some(member_id),
+        endpoint_ref,
+        None,
+        super::owner::now_ms(),
+    )
+}
+
 pub(crate) fn record_init_endpoint(
     db: &Connection,
     member_id: Id,
@@ -309,11 +331,13 @@ pub(crate) fn revoke_endpoint_in(
         )?;
     }
 
-    let bots_before: i64 =
-        tx.query_row("SELECT count(*) FROM bots WHERE enabled=1", [], |r| r.get(0))?;
+    let bots_before: i64 = tx.query_row("SELECT count(*) FROM bots WHERE enabled=1", [], |r| {
+        r.get(0)
+    })?;
     crate::apply::disable_orphans(&tx)?;
-    let bots_after: i64 =
-        tx.query_row("SELECT count(*) FROM bots WHERE enabled=1", [], |r| r.get(0))?;
+    let bots_after: i64 = tx.query_row("SELECT count(*) FROM bots WHERE enabled=1", [], |r| {
+        r.get(0)
+    })?;
     let disabled_bots = bots_before.saturating_sub(bots_after) as u64;
 
     // Cancel any pending join requests tied to this endpoint in the same tx.
@@ -366,6 +390,10 @@ pub(crate) fn revoke_endpoint_in(
     })
 }
 
+/// A device row found by key: member, device, role, member active, device
+/// revoked, and its endpoint reference.
+type KnownDevice = (Id, Id, String, bool, bool, Option<[u8; 32]>);
+
 /// Authorize a managed `open` session, atomically backfilling legacy `NULL`
 /// `endpoint_ref` rows and (only when `auto_bind` is true) binding a fresh
 /// device key to the single active member owning `grant.person_ref`.
@@ -387,7 +415,7 @@ pub(crate) fn open_or_bind_tx(
     }
 
     // Look up existing device row (active or revoked).
-    let existing: Option<(Id, Id, String, bool, bool, Option<[u8; 32]>)> = if has_col {
+    let existing: Option<KnownDevice> = if has_col {
         db.query_row(
             "SELECT m.id, d.id, m.role, m.active, d.revoked, d.endpoint_ref
              FROM devices d JOIN members m ON m.id=d.member_id
