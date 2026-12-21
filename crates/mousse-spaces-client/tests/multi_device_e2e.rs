@@ -334,6 +334,98 @@ async fn enroll_discovered(
     (group_id, opened)
 }
 
+/// Page through `groups.list` the way the desktop and phone do: answer a
+/// `pass_required` with fresh `open` passes and retry that page once. The
+/// retry must succeed: one refused Group never fails the whole directory.
+async fn list_all(
+    profile: &mut Profile,
+    issuer: &SoftwareKey,
+    server_key: &PublicKey,
+    endpoint_ref: [u8; 32],
+    origin: &str,
+) -> Vec<Value> {
+    let mut groups = Vec::new();
+    let mut cursor: Option<String> = None;
+    loop {
+        let input = cursor
+            .as_ref()
+            .map_or("{}".to_owned(), |c| json!({"cursor": c}).to_string());
+        let page = match profile.request(Operation::List, &input).await {
+            Ok(page) => page,
+            Err(error) => {
+                assert_eq!(error.code(), "pass_required");
+                for ev in profile.take_events() {
+                    if ev["purpose"] != "open" {
+                        continue;
+                    }
+                    let space: Id = hex::decode(ev["spaceId"].as_str().unwrap())
+                        .unwrap()
+                        .try_into()
+                        .unwrap();
+                    let device = PublicKey::from_sec1(
+                        &hex::decode(ev["devicePublicKey"].as_str().unwrap()).unwrap(),
+                    )
+                    .unwrap();
+                    let pass = sign_pass(
+                        issuer,
+                        server_key,
+                        space,
+                        &device,
+                        "open",
+                        None,
+                        endpoint_ref,
+                        origin,
+                    );
+                    profile.request(Operation::PassSupply, &pass).await.unwrap();
+                }
+                profile.request(Operation::List, &input).await.unwrap()
+            }
+        };
+        groups.extend(page["groups"].as_array().unwrap().iter().cloned());
+        match page["next"].as_str() {
+            Some(next) => cursor = Some(next.to_owned()),
+            None => break,
+        }
+    }
+    groups
+}
+
+fn named<'a>(groups: &'a [Value], name: &str) -> &'a Value {
+    groups.iter().find(|g| g["name"] == name).unwrap()
+}
+
+/// Enroll a discovered Group by looking at it (`groups.info`), as a phone or
+/// desktop does when its Group page opens, without opening a channel.
+async fn enroll_by_info(
+    profile: &mut Profile,
+    disc_handle: &str,
+    issuer: &SoftwareKey,
+    server_key: &PublicKey,
+    space: Id,
+    endpoint_ref: [u8; 32],
+    origin: &str,
+) -> Value {
+    let info = json!({"groupId": disc_handle}).to_string();
+    let err = profile.request(Operation::Info, &info).await.unwrap_err();
+    assert_eq!(err.code(), "pass_required");
+    let ev = profile.take_events().into_iter().next().unwrap();
+    let device =
+        PublicKey::from_sec1(&hex::decode(ev["devicePublicKey"].as_str().unwrap()).unwrap())
+            .unwrap();
+    let pass = sign_pass(
+        issuer,
+        server_key,
+        space,
+        &device,
+        "open",
+        None,
+        endpoint_ref,
+        origin,
+    );
+    profile.request(Operation::PassSupply, &pass).await.unwrap();
+    profile.request(Operation::Info, &info).await.unwrap()
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn two_desktops_and_phone_multi_device_e2e() {
     let data = tempfile::tempdir().unwrap();
@@ -501,6 +593,31 @@ async fn two_desktops_and_phone_multi_device_e2e() {
         .unwrap();
     assert_eq!(d2_info["myMemberId"], member_a);
 
+    // R1: Beacon stays listed (discovered) after Atlas was enrolled here.
+    let d2_groups = list_all(&mut d2, &issuer, &server_key, EP_DESKTOP_2, &origin).await;
+    assert_eq!(d2_groups.len(), 2, "{d2_groups:?}");
+    assert_eq!(named(&d2_groups, "Atlas")["groupId"], g2_a);
+    assert_eq!(named(&d2_groups, "Beacon")["discovered"], true);
+
+    // R7: enrolling Beacon by viewing it starts with its history read here.
+    let d2_disc_b = named(&d2_groups, "Beacon")["groupId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let d2_info_b = enroll_by_info(
+        &mut d2,
+        &d2_disc_b,
+        &issuer,
+        &server_key,
+        SPACE_B,
+        EP_DESKTOP_2,
+        &origin,
+    )
+    .await;
+    assert_eq!(d2_info_b["myMemberId"], member_b);
+    assert_eq!(d2_info_b["channels"][0]["unread"], 0, "{d2_info_b}");
+    let g2_b = d2_info_b["groupId"].as_str().unwrap().to_owned();
+
     let (gp_a, ph_open_a) = enroll_discovered(
         &mut ph,
         &ph_disc_a,
@@ -556,6 +673,12 @@ async fn two_desktops_and_phone_multi_device_e2e() {
     .await
     .unwrap();
 
+    // R1 after a restart: the enrolled Atlas and the discovered Beacon both list.
+    let ph_groups = list_all(&mut ph, &issuer, &server_key, EP_PHONE, &origin).await;
+    assert_eq!(ph_groups.len(), 2, "{ph_groups:?}");
+    assert_eq!(named(&ph_groups, "Atlas")["groupId"], gp_a);
+    assert_eq!(named(&ph_groups, "Beacon")["discovered"], true);
+
     let (gp_b, ph_open_b) = enroll_discovered(
         &mut ph,
         &ph_disc_b,
@@ -610,6 +733,28 @@ async fn two_desktops_and_phone_multi_device_e2e() {
     assert_eq!(ph_reopen["messages"][1]["text"], "hello from d2");
     assert_eq!(ph_reopen["maxRead"], "2");
 
+    // R7: a new message in Beacon is unread on Desktop 2, and Desktop 2's
+    // baseline never moved the member's shared read position.
+    d1.request(
+        Operation::Send,
+        &json!({"groupId": g1_b, "channelId": ch_b, "clientMessageId": "m-b2", "text": "beacon news", "mentions": []})
+            .to_string(),
+    )
+    .await
+    .unwrap();
+    let d2_groups = list_all(&mut d2, &issuer, &server_key, EP_DESKTOP_2, &origin).await;
+    let beacon = named(&d2_groups, "Beacon");
+    assert_eq!(beacon["groupId"], g2_b);
+    assert_eq!(beacon["channels"][0]["unread"], 1, "{beacon}");
+    let d1_info_b = d1
+        .request(Operation::Info, &json!({"groupId": g1_b}).to_string())
+        .await
+        .unwrap();
+    assert!(
+        d1_info_b["channels"][0].get("maxRead").is_none(),
+        "{d1_info_b}"
+    );
+
     // 5. Revoking Desktop 2 via the admin pipe cuts only Desktop 2 off; Desktop 1 and Phone keep working.
     let (outcome_d2, revoked_d2, unmapped_d2) =
         admin_revoke_endpoint(&admin, SPACE_A, EP_DESKTOP_2).await;
@@ -642,6 +787,13 @@ async fn two_desktops_and_phone_multi_device_e2e() {
     )
     .await
     .unwrap();
+
+    // R4: Desktop 2's directory still loads. Atlas, which refuses it, shows
+    // as discovered; Beacon keeps working.
+    let d2_groups = list_all(&mut d2, &issuer, &server_key, EP_DESKTOP_2, &origin).await;
+    assert_eq!(d2_groups.len(), 2, "{d2_groups:?}");
+    assert_eq!(named(&d2_groups, "Atlas")["discovered"], true);
+    assert_eq!(named(&d2_groups, "Beacon")["groupId"], g2_b);
 
     // 6. Unlinking Phone via the admin pipe cuts it off across BOTH Groups; Desktop 1 keeps working in both.
     let (_, rev_ph_a, _) = admin_revoke_endpoint(&admin, SPACE_A, EP_PHONE).await;
@@ -700,16 +852,38 @@ async fn two_desktops_and_phone_multi_device_e2e() {
             )
             .await
             .unwrap();
-        assert!(
-            reinstall
-                .request(
-                    Operation::Open,
-                    &json!({"groupId": disc_a, "channelId": ch_a}).to_string(),
-                )
-                .await
-                .is_err(),
-            "reinstall reusing already-bound or revoked endpoint_ref must be refused"
+        // Refused: one more pass is asked for, then the refusal is final.
+        let open_a = json!({"groupId": disc_a, "channelId": ch_a}).to_string();
+        let first = reinstall
+            .request(Operation::Open, &open_a)
+            .await
+            .unwrap_err();
+        assert_eq!(first.code(), "pass_required");
+        assert_eq!(reinstall.take_events().len(), 1);
+        let pass = sign_pass(
+            &issuer,
+            &server_key,
+            SPACE_A,
+            &fresh_pub,
+            "open",
+            None,
+            ep,
+            &origin,
         );
+        reinstall
+            .request(Operation::PassSupply, &pass)
+            .await
+            .unwrap();
+        let last = reinstall
+            .request(Operation::Open, &open_a)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            last.code(),
+            "access_denied",
+            "reinstall reusing an already-bound or revoked endpoint_ref is refused"
+        );
+        assert!(reinstall.take_events().is_empty());
     }
 
     let _ = stop.send(());
