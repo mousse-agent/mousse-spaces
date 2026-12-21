@@ -51,6 +51,8 @@ const SUBSCRIPTIONS: usize = CONNECTIONS / 2;
 /// How long one event may wait for a subscriber's socket. A subscriber that
 /// falls further behind loses its connection and resumes from its cursors.
 const EVENT_SEND: Duration = Duration::from_secs(2);
+/// Keep idle subscribed sockets alive across proxies (e.g. Cloudflare's ~100 s idle timeout).
+const KEEPALIVE: Duration = Duration::from_secs(25);
 
 pub struct Server {
     listener: TcpListener,
@@ -128,10 +130,21 @@ struct Fence {
 }
 #[derive(Clone, Default)]
 pub(crate) struct ReadWakes(
-    Arc<std::sync::Mutex<std::collections::HashMap<(spaces_core::Id, spaces_core::Id), std::sync::Weak<watch::Sender<u64>>>>>,
+    Arc<
+        std::sync::Mutex<
+            std::collections::HashMap<
+                (spaces_core::Id, spaces_core::Id),
+                std::sync::Weak<watch::Sender<u64>>,
+            >,
+        >,
+    >,
 );
 impl ReadWakes {
-    fn subscribe(&self, group: spaces_core::Id, member: spaces_core::Id) -> (Arc<watch::Sender<u64>>, watch::Receiver<u64>) {
+    fn subscribe(
+        &self,
+        group: spaces_core::Id,
+        member: spaces_core::Id,
+    ) -> (Arc<watch::Sender<u64>>, watch::Receiver<u64>) {
         let mut map = self.0.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(tx) = map.get(&(group, member)).and_then(std::sync::Weak::upgrade) {
             let rx = tx.subscribe();
@@ -798,9 +811,14 @@ async fn session(
             drop(held);
             drop(open);
             if let (Some(sub), Some(fence)) = (sub, fence) {
-                let read_wake = sub.member_id().map(|m| read_wakes.subscribe(sub.group(), m));
+                let read_wake = sub
+                    .member_id()
+                    .map(|m| read_wakes.subscribe(sub.group(), m));
                 let revocation = Revocation { fence, denials };
-                live(socket, next, sub, engine, wake, read_wake, limits, revocation).await;
+                live(
+                    socket, next, sub, engine, wake, read_wake, limits, revocation,
+                )
+                .await;
                 drop(slot);
             }
             return;
@@ -939,6 +957,25 @@ fn revoked_now(denials: &Option<Denials>, state: &State) -> bool {
 /// Push events to a subscribed socket until access ends, the session
 /// deadline passes, the peer leaves or it falls behind.
 async fn live<S>(
+    socket: tokio_tungstenite::WebSocketStream<S>,
+    state: State,
+    sub: Subscription,
+    engine: Arc<Mutex<Engine>>,
+    wake: watch::Receiver<u64>,
+    read_wake: Option<(Arc<watch::Sender<u64>>, watch::Receiver<u64>)>,
+    limits: LiveLimits,
+    revocation: Revocation,
+) where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    live_with_keepalive(
+        socket, state, sub, engine, wake, read_wake, limits, revocation, KEEPALIVE,
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn live_with_keepalive<S>(
     mut socket: tokio_tungstenite::WebSocketStream<S>,
     mut state: State,
     mut sub: Subscription,
@@ -947,6 +984,7 @@ async fn live<S>(
     mut read_wake: Option<(Arc<watch::Sender<u64>>, watch::Receiver<u64>)>,
     limits: LiveLimits,
     revocation: Revocation,
+    keepalive: Duration,
 ) where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
@@ -957,6 +995,7 @@ async fn live<S>(
         reason: reason.into(),
     };
     let mut poll = true;
+    let mut ping = tokio::time::Instant::now() + keepalive;
     loop {
         if poll {
             // Authorize and read under the engine lock, then release it: a
@@ -1010,6 +1049,7 @@ async fn live<S>(
                 p.reached.notify_one();
                 p.resume.notified().await;
             }
+            let sent = !frames.is_empty();
             let mut fenced = false;
             for (frame, mark) in frames {
                 // No event authorized before a barrier leaves after it commits.
@@ -1060,6 +1100,9 @@ async fn live<S>(
             if poll {
                 continue;
             }
+            if sent {
+                ping = tokio::time::Instant::now() + keepalive;
+            }
         }
         let deadline = expiry.unwrap_or_else(|| tokio::time::Instant::now() + DEADLINE * 1000);
         let revoked = async {
@@ -1077,6 +1120,18 @@ async fn live<S>(
                 if expiry.is_some() {
                     expired(&mut socket).await;
                     return;
+                }
+            }
+            _ = tokio::time::sleep_until(ping) => {
+                let now = tokio::time::Instant::now();
+                let Some(send_by) = release_by(expiry, now) else {
+                    expired(&mut socket).await;
+                    return;
+                };
+                let send_by = send_by.min(now + limits.send_timeout);
+                match timeout_at(send_by, socket.send(Message::Ping(Default::default()))).await {
+                    Ok(Ok(())) => ping = tokio::time::Instant::now() + keepalive,
+                    Err(_) | Ok(Err(_)) => return,
                 }
             }
             changed = wake.changed() => {
@@ -1097,7 +1152,9 @@ async fn live<S>(
                 poll = true;
             }
             msg = socket.next() => match msg {
-                Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
+                Some(Ok(Message::Ping(_) | Message::Pong(_))) => {
+                    ping = tokio::time::Instant::now() + keepalive;
+                }
                 Some(Ok(Message::Close(_))) | None | Some(Err(_)) => return,
                 // A subscribed socket carries only events.
                 Some(Ok(_)) => {
@@ -1214,5 +1271,118 @@ mod tests {
             release_by(Some(now + DEADLINE * 2), now),
             Some(now + DEADLINE)
         );
+    }
+
+    #[tokio::test]
+    async fn idle_live_socket_sends_ping() {
+        use tokio_tungstenite::{accept_async, client_async};
+
+        let dir = tempfile::tempdir().unwrap();
+        let owner = SoftwareKey::from_secret_bytes(&[2; 32]).unwrap();
+        let signing = SoftwareKey::from_secret_bytes(&[1; 32]).unwrap();
+        let mut store = Service::open(dir.path()).unwrap();
+        let created = store.create(&owner, [1; 16], "Atlas", "Mina").unwrap();
+        drop(store);
+
+        let mut engine = Engine {
+            backend: Backend::Standalone {
+                store: Service::open(dir.path()).unwrap(),
+                creator: None,
+                pairing: None,
+            },
+            signing,
+            closed: tokio::sync::broadcast::channel(4).0,
+        };
+        let mut state = State::New;
+        let client_id = [9u8; 32];
+        let hello = Frame {
+            id: [1; 16],
+            group: None,
+            kind: "hello".into(),
+            body: spaces_core::wire::pack(vec![
+                (1, spaces_core::wire::bytes(&client_id)),
+                (
+                    2,
+                    spaces_core::wire::Value::Array(vec![spaces_core::wire::Value::Uint(1)]),
+                ),
+            ]),
+        };
+        let ch_reply = engine.respond(&mut state, hello);
+        assert_eq!(ch_reply.kind, "challenge");
+        let mut ch_fields = spaces_core::wire::Fields::decode(&ch_reply.body).unwrap();
+        let signed = ch_fields.bytes(1).unwrap();
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let ch = spaces_core::wire::Challenge::verify(
+            &signed,
+            engine.signing.public_key(),
+            client_id,
+            now_ms,
+        )
+        .unwrap();
+        let auth = Frame {
+            id: [2; 16],
+            group: Some(created.group),
+            kind: "auth".into(),
+            body: spaces_core::wire::Login::open_body(&ch, created.group, [2; 16], &owner).unwrap(),
+        };
+        let auth_reply = engine.respond(&mut state, auth);
+        assert_eq!(auth_reply.kind, "ok");
+        let sub_req = Frame {
+            id: [3; 16],
+            group: Some(created.group),
+            kind: "subscribe".into(),
+            body: spaces_core::wire::pack(vec![(
+                1,
+                spaces_core::wire::Value::Array(vec![spaces_core::wire::Value::Map(vec![
+                    (1, spaces_core::wire::bytes(&created.general)),
+                    (2, spaces_core::wire::Value::Uint(0)),
+                ])]),
+            )]),
+        };
+        let (reply, sub) = engine.subscribe(&mut state, sub_req);
+        assert_eq!(reply.kind, "ok");
+        let sub = sub.unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (stop_tx, stop_rx) = watch::channel(0u64);
+        let engine = Arc::new(Mutex::new(engine));
+        let server_task = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let ws = accept_async(stream).await.unwrap();
+            live_with_keepalive(
+                ws,
+                state,
+                sub,
+                engine,
+                stop_rx,
+                None,
+                LiveLimits::default(),
+                Revocation {
+                    fence: Arc::new(Fence::default()),
+                    denials: None,
+                },
+                Duration::from_millis(50),
+            )
+            .await;
+        });
+
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let (mut client, _) = client_async(format!("ws://{addr}/"), tcp).await.unwrap();
+        let msg = timeout(Duration::from_millis(500), client.next())
+            .await
+            .expect("server must send a WebSocket ping while idle")
+            .expect("stream open")
+            .expect("valid frame");
+        assert!(
+            matches!(msg, Message::Ping(_)),
+            "expected Ping frame, got {msg:?}"
+        );
+        drop(client);
+        drop(stop_tx);
+        server_task.await.unwrap();
     }
 }
