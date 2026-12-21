@@ -1,4 +1,4 @@
-use super::{ManagedStore, StageReceipt};
+use super::{binding, ManagedStore, StageReceipt};
 use crate::{files, seed, Created, Error, GroupLimits, Id, RemoteSession, Result, Session, Source};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use spaces_core::{
@@ -6,7 +6,15 @@ use spaces_core::{
     Error::{Conflict, Denied, Stale},
     PublicKey,
 };
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|d| d.as_millis().try_into().ok())
+        .unwrap_or(0)
+}
 
 /// A verified, short-lived assignment from the trusted host. The host checks
 /// the account, device signature, target boot and operation before each call.
@@ -19,6 +27,9 @@ pub struct ManagedGrant {
     /// The pass's personRef (key 7). Recorded for the owner at
     /// `initialize`; never shown to clients.
     pub person_ref: [u8; 32],
+    /// The pass's endpointRef (key 8). Bound to the device row and checked
+    /// against `revoked_endpoints`; never shown to clients.
+    pub endpoint_ref: [u8; 32],
 }
 
 impl ManagedGrant {
@@ -91,6 +102,7 @@ impl ManagedStore {
                 "INSERT INTO person_refs VALUES(?,?)",
                 params![created.owner, grant.person_ref],
             )?;
+            binding::record_init_endpoint(&tx, created.owner, actor, grant.endpoint_ref, now_ms())?;
             tx.execute("UPDATE stage SET state='active',initialized_ms=round(unixepoch('subsec')*1000) WHERE state='staged'", [])?;
             grant.limits.check(&tx)?;
             created
@@ -122,6 +134,7 @@ impl ManagedStore {
             display,
             now,
             Some(grant.person_ref),
+            Some(grant.endpoint_ref),
             &|| grant.current(),
         )
     }
@@ -151,18 +164,29 @@ impl ManagedStore {
     /// Open only an enrolled device. Every read and write rechecks the grant
     /// and the current membership inside the assigned database.
     pub fn authorized(&self, grant: ManagedGrant) -> Result<RemoteSession<'_>> {
+        self.open_or_bind(grant, false, now_ms())
+    }
+
+    /// Open an enrolled device, backfilling legacy `NULL` `endpoint_ref` rows
+    /// and (only when `auto_bind` is true) binding a fresh device key to the
+    /// single active member owning `grant.person_ref`.
+    pub fn open_or_bind(
+        &self,
+        grant: ManagedGrant,
+        auto_bind: bool,
+        now_ms: u64,
+    ) -> Result<RemoteSession<'_>> {
+        let mut db = self.assigned(grant)?;
+        // A bot key never gets a member session, whatever pass it holds.
+        let principal = binding::open_or_bind_tx(&mut db, grant, auto_bind, now_ms)?;
+        if !matches!(principal, crate::Principal::Person { .. }) {
+            return Err(spaces_core::Error::Denied.into());
+        }
         let session = Session {
             source: Source::Managed(self, grant),
             group: grant.receipt.space_id,
             key: grant.device,
         };
-        // A bot key never gets a member session, whatever pass it holds.
-        if !matches!(
-            session.principal(&self.assigned(grant)?)?,
-            crate::Principal::Person { .. }
-        ) {
-            return Err(spaces_core::Error::Denied.into());
-        }
         Ok(RemoteSession(session))
     }
 

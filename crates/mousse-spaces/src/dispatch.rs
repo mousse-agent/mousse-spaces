@@ -155,6 +155,9 @@ pub struct Managed {
     pub assignments: Assignments,
     pub node_id: [u8; 32],
     pub boot_id: Id,
+    /// Server-side feature flag gating automatic device binding on managed
+    /// `open`. Defaults to `false` until migration and revocation are ready.
+    pub auto_bind_devices: bool,
 }
 impl Managed {
     /// Turn a verified pass into a store grant bound to the proving device.
@@ -211,6 +214,7 @@ impl Managed {
             device: proof.actor(),
             deadline: Instant::now() + Duration::from_millis(end.saturating_sub(now)),
             person_ref: pass.person_ref,
+            endpoint_ref: pass.endpoint_ref,
         };
         Ok((pass, grant, end))
     }
@@ -968,7 +972,7 @@ fn managed_auth(m: &mut Managed, proof: &Proof, now: u64) -> Result<(Vec<u8>, Ad
                 purpose: "open",
                 expires: verified.expires,
             });
-            match m.store.authorized(grant) {
+            match m.store.open_or_bind(grant, m.auto_bind_devices, now) {
                 Ok(session) => Ok((opened(&session, "managed")?, Admitted::Session(live))),
                 Err(denied) => match m.store.departed(grant) {
                     Ok(d) => Ok((departed_body(&d, "managed"), Admitted::Departed(live))),
@@ -1063,6 +1067,7 @@ mod tests {
             },
             limits: LIMITS,
             person_ref: [0; 32],
+            endpoint_ref: [0; 32],
             device: SoftwareKey::from_secret_bytes(&[4; 32])
                 .unwrap()
                 .public_key(),

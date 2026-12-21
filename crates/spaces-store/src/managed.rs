@@ -1,4 +1,9 @@
 //! Managed files require the embedding host to authenticate every grant.
+mod binding;
+pub use binding::MAX_MEMBER_DEVICES;
+pub(crate) use binding::{
+    is_endpoint_revoked, prune_pending_endpoints, record_invite_endpoint, record_pending_endpoint,
+};
 mod owner;
 pub use owner::ManagedGrant;
 mod catalog;

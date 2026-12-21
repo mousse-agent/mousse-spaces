@@ -122,6 +122,7 @@ pub(super) fn prune(db: &Connection, now: u64) -> Result<()> {
             [],
         )?;
     }
+    crate::managed::prune_pending_endpoints(db)?;
     Ok(())
 }
 
@@ -401,9 +402,16 @@ impl Service {
             return Err(Denied.into());
         };
         let mut db = self.remote_database(proof.group().ok_or(Denied)?)?;
-        request_join(&mut db, proof.actor(), *invite, display, now, None, &|| {
-            Ok(())
-        })
+        request_join(
+            &mut db,
+            proof.actor(),
+            *invite,
+            display,
+            now,
+            None,
+            None,
+            &|| Ok(()),
+        )
     }
 
     /// The proving applicant key's own request for one invitation: its ID and
@@ -531,6 +539,7 @@ pub(crate) fn request_join(
     display: &str,
     now: u64,
     person: Option<[u8; 32]>,
+    endpoint_ref: Option<[u8; 32]>,
     live: &dyn Fn() -> Result<()>,
 ) -> Result<Pending> {
     {
@@ -547,6 +556,11 @@ pub(crate) fn request_join(
         cleanup.commit()?;
         let tx = db.transaction_with_behavior(Immediate)?;
         live()?;
+        if let Some(ep) = endpoint_ref {
+            if crate::managed::is_endpoint_revoked(&tx, &ep)? {
+                return Err(Denied.into());
+            }
+        }
         new_key(&tx, applicant)?;
         let expires = tx
             .query_row(
@@ -599,6 +613,9 @@ pub(crate) fn request_join(
                 "INSERT OR REPLACE INTO pending_person_refs VALUES(?,?)",
                 params![id, person],
             )?;
+        }
+        if let Some(ep) = endpoint_ref {
+            crate::managed::record_pending_endpoint(&tx, id, ep)?;
         }
         // The caller's authority (a managed lease) must still hold at commit.
         live()?;
