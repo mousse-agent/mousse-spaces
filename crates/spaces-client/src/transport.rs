@@ -26,6 +26,8 @@ use tokio_tungstenite::{
     WebSocketStream,
 };
 
+/// Keep idle subscribed sockets alive across proxies (e.g. Cloudflare's ~100 s idle timeout).
+const KEEPALIVE: Duration = Duration::from_secs(25);
 const TIMEOUT: Duration = Duration::from_secs(10);
 type Socket = WebSocketStream<TlsStream<TcpStream>>;
 pub(crate) struct Transport {
@@ -488,30 +490,10 @@ impl Transport {
         }
     }
 
-    /// Wait without a time limit for the next pushed event on a subscription.
+    /// Wait without a time limit for the next pushed event on a subscription,
+    /// sending WebSocket pings while quiet so proxies do not drop idle watches.
     pub async fn event(&mut self, id: Id) -> Result<Fields> {
-        use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
-        loop {
-            let data = match self.socket.next().await {
-                Some(Ok(Message::Binary(data))) => data,
-                Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
-                Some(Ok(Message::Close(Some(close)))) => {
-                    return Err(match close.code {
-                        CloseCode::Policy if close.reason == "update_required" => {
-                            Error::UpdateRequired
-                        }
-                        CloseCode::Policy => Error::Denied,
-                        _ => Error::Transport,
-                    })
-                }
-                _ => return Err(Error::Transport),
-            };
-            let frame = Frame::decode(&data)?;
-            if frame.id != id || frame.group != self.group || frame.kind != "event" {
-                return Err(Error::Invalid);
-            }
-            return Ok(Fields::decode(&frame.body)?);
-        }
+        recv_event(&mut self.socket, self.group, id, KEEPALIVE).await
     }
 
     pub async fn exchange(&mut self, kind: &str, body: Vec<u8>, expected: &str) -> Result<Fields> {
@@ -519,6 +501,52 @@ impl Transport {
         self.write(kind, id, body).await?;
         self.read_bounded(id, expected, Frame::reply_limit(kind))
             .await
+    }
+}
+
+async fn recv_event<S>(
+    socket: &mut WebSocketStream<S>,
+    group: Option<Id>,
+    id: Id,
+    keepalive: Duration,
+) -> Result<Fields>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+    let ping = tokio::time::sleep(keepalive);
+    tokio::pin!(ping);
+    loop {
+        let data = tokio::select! {
+            () = &mut ping => {
+                timeout(TIMEOUT, socket.send(Message::Ping(Default::default())))
+                    .await
+                    .map_err(|_| Error::Transport)?
+                    .map_err(|_| Error::Transport)?;
+                ping.as_mut().reset(tokio::time::Instant::now() + keepalive);
+                continue;
+            }
+            msg = socket.next() => match msg {
+                Some(Ok(Message::Binary(data))) => data,
+                Some(Ok(Message::Ping(_) | Message::Pong(_))) => {
+                    ping.as_mut().reset(tokio::time::Instant::now() + keepalive);
+                    continue;
+                }
+                Some(Ok(Message::Close(Some(close)))) => {
+                    return Err(match close.code {
+                        CloseCode::Policy if close.reason == "update_required" => Error::UpdateRequired,
+                        CloseCode::Policy => Error::Denied,
+                        _ => Error::Transport,
+                    })
+                }
+                _ => return Err(Error::Transport),
+            },
+        };
+        let frame = Frame::decode(&data)?;
+        if frame.id != id || frame.group != group || frame.kind != "event" {
+            return Err(Error::Invalid);
+        }
+        return Ok(Fields::decode(&frame.body)?);
     }
 }
 
@@ -571,5 +599,53 @@ pub(crate) mod legacy {
         if servers.len() < 256 {
             servers.push((server, Instant::now()));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::TcpListener;
+    use tokio_tungstenite::{accept_async, client_async};
+
+    #[tokio::test]
+    async fn idle_event_socket_sends_ping_and_delivers_event() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let group = Some([1u8; 16]);
+        let id = [2u8; 16];
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(stream).await.unwrap();
+            let msg = timeout(Duration::from_millis(500), ws.next())
+                .await
+                .expect("client must send a WebSocket ping while idle")
+                .expect("stream open")
+                .expect("valid frame");
+            assert!(
+                matches!(msg, Message::Ping(_)),
+                "expected Ping frame, got {msg:?}"
+            );
+            let event = Frame {
+                id,
+                group,
+                kind: "event".into(),
+                body: pack(vec![(1, Text("ok".into()))]),
+            }
+            .encode();
+            ws.send(Message::Binary(event.into())).await.unwrap();
+            // Keep socket open briefly so client finishes reading the event.
+            let _ = ws.next().await;
+        });
+
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let (mut ws, _) = client_async(format!("ws://{addr}/"), tcp).await.unwrap();
+        let mut fields = recv_event(&mut ws, group, id, Duration::from_millis(50))
+            .await
+            .unwrap();
+        assert_eq!(fields.text(1).unwrap(), "ok");
+        drop(ws);
+        server.await.unwrap();
     }
 }
