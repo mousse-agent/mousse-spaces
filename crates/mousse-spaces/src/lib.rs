@@ -128,17 +128,14 @@ struct Fence {
     gate: tokio::sync::RwLock<()>,
     generation: std::sync::atomic::AtomicU64,
 }
+/// Read-position wakes by (Group, member).
+type ReadWakeMap = std::collections::HashMap<
+    (spaces_core::Id, spaces_core::Id),
+    std::sync::Weak<watch::Sender<u64>>,
+>;
+
 #[derive(Clone, Default)]
-pub(crate) struct ReadWakes(
-    Arc<
-        std::sync::Mutex<
-            std::collections::HashMap<
-                (spaces_core::Id, spaces_core::Id),
-                std::sync::Weak<watch::Sender<u64>>,
-            >,
-        >,
-    >,
-);
+pub(crate) struct ReadWakes(Arc<std::sync::Mutex<ReadWakeMap>>);
 impl ReadWakes {
     fn subscribe(
         &self,
@@ -956,6 +953,7 @@ fn revoked_now(denials: &Option<Denials>, state: &State) -> bool {
 
 /// Push events to a subscribed socket until access ends, the session
 /// deadline passes, the peer leaves or it falls behind.
+#[allow(clippy::too_many_arguments)]
 async fn live<S>(
     socket: tokio_tungstenite::WebSocketStream<S>,
     state: State,
