@@ -187,6 +187,9 @@ async fn listed_directory(
 }
 
 async fn list(profile: &mut Profile, req: List) -> Result<Value> {
+    // Discovered-only hosted Spaces come after every enrolled Group, on the
+    // last page. Enrolled pages must point onward while any remain.
+    let discovered = hosted::discovered_entries(profile)?;
     let mut iter = visible(profile).peekable();
     if let Some(cursor) = req.cursor {
         iter.find(|g| g.handle == cursor).ok_or(INVALID)?;
@@ -197,13 +200,12 @@ async fn list(profile: &mut Profile, req: List) -> Result<Value> {
             continue;
         };
         let mut result = json!({"groups":[directory(&profile.db,&entry.handle,d,false,false)?]});
-        if iter.peek().is_some() {
+        if iter.peek().is_some() || !discovered.is_empty() {
             result["next"] = json!(entry.handle);
         }
         return Ok(result);
     }
-    // Append read-only discovered-only hosted rows without logging in or generating keys.
-    let discovered = hosted::discovered_entries(profile)?;
+    // Read-only discovered-only hosted rows, listed without logging in or generating keys.
     Ok(json!({"groups": discovered}))
 }
 

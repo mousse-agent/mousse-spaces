@@ -1842,6 +1842,43 @@ async fn hosted_discovery_lists_without_login_binds_on_open_and_manages_devices(
     assert_eq!(opened["groupId"], g2);
     assert_eq!(opened["messages"][0]["text"], "hello from d1");
 
+    // Another Space discovered after this one was enrolled stays listed: the
+    // enrolled page points on to the discovered entries.
+    const BEACON: [u8; 16] = [0x77; 16];
+    p2.request(
+        mousse_spaces_client::Operation::HostedSync,
+        &json!({
+            "spaces": [
+                {"spaceId": hex::encode(SPACE), "state": "active", "epoch": 1, "owned": true, "name": "Atlas"},
+                {"spaceId": hex::encode(BEACON), "state": "active", "epoch": 1, "owned": false, "name": "Beacon"}
+            ],
+            "complete": true
+        })
+        .to_string(),
+    )
+    .await
+    .unwrap();
+    let first = p2
+        .request(mousse_spaces_client::Operation::List, "{}")
+        .await
+        .unwrap();
+    assert_eq!(first["groups"][0]["groupId"], g2);
+    let next = first["next"]
+        .as_str()
+        .expect("a page after the enrolled Group");
+    let rest = p2
+        .request(
+            mousse_spaces_client::Operation::List,
+            &json!({"cursor": next}).to_string(),
+        )
+        .await
+        .unwrap();
+    let rest = rest["groups"].as_array().unwrap();
+    assert_eq!(rest.len(), 1);
+    assert_eq!(rest[0]["discovered"], true);
+    assert_eq!(rest[0]["name"], "Beacon");
+    assert!(rest[0].get("next").is_none());
+
     // Device 2 is bound to the exact same member_id as Device 1.
     let info2 = p2
         .request(
