@@ -199,7 +199,9 @@ async fn list(profile: &mut Profile, req: List) -> Result<Value> {
         }
         return Ok(result);
     }
-    Ok(json!({"groups":[]}))
+    // Append read-only discovered-only hosted rows without logging in or generating keys.
+    let discovered = hosted::discovered_entries(profile)?;
+    Ok(json!({"groups": discovered}))
 }
 
 fn counter(s: &str) -> Result<u64> {
@@ -232,9 +234,10 @@ fn message_json(row: &spaces_client::Row, include_meta: bool) -> Value {
 }
 
 async fn open(profile: &mut Profile, req: Open) -> Result<Value> {
+    let group_id = hosted::resolve_or_enroll_discovered(profile, &req.group_id)?;
     let id: Id = fixed(&req.channel_id)?;
     let after = req.after.as_deref().map(counter).transpose()?;
-    let mut client = connect(&profile.endpoint, &profile.groups, &req.group_id).await?;
+    let mut client = connect(&profile.endpoint, &profile.groups, &group_id).await?;
     let history = client.history(id, None).await?;
     // Purged sequences cannot be delivered; start after the retention floor.
     let after = after.map(|seq| seq.max(history.floor.min(history.head)));
@@ -246,7 +249,7 @@ async fn open(profile: &mut Profile, req: Open) -> Result<Value> {
             return Err(FULL);
         }
     }
-    let mut result = json!({"groupId":req.group_id,"channelId":req.channel_id,
+    let mut result = json!({"groupId":group_id,"channelId":req.channel_id,
         "head":history.head.to_string(),"messages":[]});
     // Messages up to the floor were removed by retention; say so when there are any.
     if history.floor > 0 {
@@ -283,7 +286,7 @@ async fn open(profile: &mut Profile, req: Open) -> Result<Value> {
     profile.db.execute(
         "INSERT INTO positions VALUES(?,?,?)
         ON CONFLICT(scope,channel) DO UPDATE SET head=max(head,excluded.head)",
-        params![req.group_id, id, history.head as i64],
+        params![group_id, id, history.head as i64],
     )?;
     Ok(result)
 }
@@ -365,12 +368,11 @@ async fn create(profile: &mut Profile, input: &str) -> Result<Value> {
 }
 
 pub(crate) async fn dispatch(profile: &mut Profile, op: Operation, input: &str) -> Result<Value> {
-    // Hosted profiles support invitations and joining without a private endpoint.
+    // Hosted profiles support invitations, joining, and own-device management without a private endpoint.
     if !profile.private
         && matches!(
             op,
-            Operation::Devices
-                | Operation::Protect
+            Operation::Protect
                 | Operation::Connect
                 | Operation::Confirm
                 | Operation::Status
@@ -409,11 +411,12 @@ pub(crate) async fn dispatch(profile: &mut Profile, op: Operation, input: &str) 
         Operation::List => list(profile, object(input)?).await,
         Operation::Info => {
             let req: Info = object(input)?;
-            let mut client = connect(&profile.endpoint, &profile.groups, &req.group_id).await?;
+            let group_id = hosted::resolve_or_enroll_discovered(profile, &req.group_id)?;
+            let mut client = connect(&profile.endpoint, &profile.groups, &group_id).await?;
             let directory_view = client.group_directory().await?;
             directory(
                 &profile.db,
-                &req.group_id,
+                &group_id,
                 directory_view,
                 true,
                 req.include_look,
@@ -478,6 +481,8 @@ pub(crate) async fn dispatch(profile: &mut Profile, op: Operation, input: &str) 
         Operation::CreateStatus => hosted::status(profile, input),
         Operation::PassSupply => hosted::supply(profile, input),
         Operation::IssuersSet => hosted::issuers(profile, input),
+        Operation::HostedSync => hosted::sync(profile, input),
+        Operation::HostedClear => hosted::clear(profile, input),
     }
 }
 

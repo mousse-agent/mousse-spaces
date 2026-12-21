@@ -672,6 +672,15 @@ impl Profile {
                 reply_draft BLOB NOT NULL CHECK(length(reply_draft)<18000),
                 reply_seq INTEGER CHECK(reply_seq>0),
                 PRIMARY KEY(scope,op_id)
+            ) STRICT;
+            CREATE TABLE IF NOT EXISTS discovered_hosted (
+                space BLOB PRIMARY KEY CHECK(length(space)=16),
+                state TEXT NOT NULL,
+                epoch INTEGER NOT NULL CHECK(epoch>=0),
+                owned INTEGER NOT NULL CHECK(owned IN (0,1)),
+                name TEXT,
+                secret BLOB CHECK(secret IS NULL OR length(secret)=32),
+                updated_at INTEGER NOT NULL CHECK(updated_at>=0)
             ) STRICT;",
         )?;
         prepare_hosted(&db)?;
@@ -712,11 +721,16 @@ impl Profile {
             .prepare(
                 "SELECT space,secret,0 FROM hosted WHERE state='created'
                       UNION ALL SELECT grp,secret,1 FROM joins
-                      WHERE state='joined' AND destination='managed' ORDER BY 1",
+                      WHERE state='joined' AND destination='managed'
+                      UNION ALL SELECT space,secret,1 FROM discovered_hosted
+                      WHERE secret IS NOT NULL ORDER BY 1",
             )?
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
             .collect::<rusqlite::Result<_>>()?;
         for (group, secret, joined) in hosted {
+            if groups.iter().any(|g| g.group == group) {
+                continue;
+            }
             enroll_hosted(
                 &mut groups,
                 profile_id,

@@ -230,6 +230,7 @@ impl Profile {
                 | Operation::Send
                 | Operation::PendingList
                 | Operation::PendingDecide
+                | Operation::Devices
                 | Operation::Leave
                 | Operation::Delete
                 | Operation::CommandStatus
@@ -257,6 +258,11 @@ impl Profile {
             }
             other => other?,
         }
-        self.request(op, input).await
+        match self.request(op, input).await {
+            // A fresh pass refused immediately by the node is a terminal denial
+            // (revoked, reinstall refused, or ambiguous duplicate), not a transient pass miss.
+            Err(PASS_REQUIRED) => Err(Failure("access_denied")),
+            other => other,
+        }
     }
 }

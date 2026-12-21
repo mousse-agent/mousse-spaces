@@ -68,6 +68,14 @@ pub(super) async fn devices(profile: &mut Profile, input: &str) -> Result<Value>
             expected_revision,
             request_id,
         } => {
+            // Hosted Groups bind devices via Mousse ID; never approve pairing requests.
+            if profile
+                .groups
+                .iter()
+                .any(|g| g.handle == group_id && g.hosted.is_some())
+            {
+                return Err(Failure("unsupported"));
+            }
             let request: Id = fixed(&request_id)?;
             let text = json!({"kind":"device.approve","expectedRevision":expected_revision,
                 "requestId":request_id})
@@ -129,7 +137,21 @@ pub(super) async fn devices(profile: &mut Profile, input: &str) -> Result<Value>
             operation_id,
             group,
             member_id,
-        } => add(profile, &operation_id, &group, &member_id).await,
+        } => {
+            if !profile.private {
+                return Err(Failure("unsupported"));
+            }
+            if let Ok(group_id) = fixed::<16>(&group) {
+                if profile
+                    .groups
+                    .iter()
+                    .any(|g| g.group == group_id && g.hosted.is_some())
+                {
+                    return Err(Failure("unsupported"));
+                }
+            }
+            add(profile, &operation_id, &group, &member_id).await
+        }
     }
 }
 
@@ -205,7 +227,13 @@ async fn list(
     let devices: Vec<Value> = list
         .devices
         .iter()
-        .map(|d| json!({"deviceId":hex::encode(d.id),"current":d.current,"revoked":d.revoked}))
+        .map(|d| {
+            let mut row = json!({"deviceId":hex::encode(d.id),"current":d.current,"revoked":d.revoked});
+            if let Some(added_at) = d.added_at {
+                row["addedAt"] = json!(added_at);
+            }
+            row
+        })
         .collect();
     let requests: Vec<Value> = list
         .requests

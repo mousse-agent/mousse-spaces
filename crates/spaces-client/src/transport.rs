@@ -372,6 +372,7 @@ impl Transport {
                 Array(vec![
                     Text(spaces_core::wire::FEATURE_RETENTION_FLOOR.into()),
                     Text(spaces_core::wire::FEATURE_LIVE_ANNOTATIONS.into()),
+                    Text(spaces_core::wire::FEATURE_DEVICE_ADDED_AT.into()),
                 ]),
             ));
         }

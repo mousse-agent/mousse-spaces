@@ -159,6 +159,10 @@ pub enum Operation {
     BotsReply,
     #[serde(rename = "groups.bots.reply.status")]
     BotsReplyStatus,
+    #[serde(rename = "groups.hosted.sync")]
+    HostedSync,
+    #[serde(rename = "groups.hosted.clear")]
+    HostedClear,
 }
 
 /// The operations a version 1 `hello` advertises. Never extend this list.
@@ -172,8 +176,7 @@ pub const CAPABILITIES_V1: [&str; 5] = [
 
 /// Operations that go through the profile's own private server. A profile
 /// with only hosted Groups does not advertise them.
-pub const PRIVATE_ONLY: [&str; 7] = [
-    "groups.devices",
+pub const PRIVATE_ONLY: [&str; 6] = [
     "groups.protect",
     "groups.connect",
     "groups.confirm",
@@ -183,7 +186,7 @@ pub const PRIVATE_ONLY: [&str; 7] = [
 ];
 
 /// Every operation, advertised by a version 2 `hello`.
-pub const CAPABILITIES: [&str; 50] = [
+pub const CAPABILITIES: [&str; 52] = [
     "groups.list",
     "groups.info",
     "groups.channels.info",
@@ -234,6 +237,8 @@ pub const CAPABILITIES: [&str; 50] = [
     "groups.transfer.pending",
     "groups.transfer.accept",
     "groups.transfer.status",
+    "groups.hosted.sync",
+    "groups.hosted.clear",
 ];
 
 impl Profile {
