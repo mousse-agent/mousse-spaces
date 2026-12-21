@@ -16,8 +16,8 @@ mod managed;
 pub use exchange::{Ack, Entry, Lookup, Page, RemoteSession};
 pub use limits::{GroupLimits, GroupUsage};
 pub use managed::{
-    Initialization, ManagedGrant, ManagedRoster, ManagedStore, Settlement, StageReceipt,
-    StageRequest, MAX_MEMBER_DEVICES,
+    Initialization, ManagedGrant, ManagedRoster, ManagedStore, RevokeEndpointOutcome, Settlement,
+    StageReceipt, StageRequest, MAX_MEMBER_DEVICES,
 };
 mod recovery;
 mod retention;

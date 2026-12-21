@@ -570,7 +570,7 @@ fn changed(count: usize) -> Result<()> {
     Ok(())
 }
 
-fn disable_orphans(db: &Connection) -> Result<()> {
+pub(crate) fn disable_orphans(db: &Connection) -> Result<()> {
     db.execute(
         "UPDATE bots SET enabled=0 WHERE runner IN (SELECT id FROM devices WHERE revoked)",
         [],

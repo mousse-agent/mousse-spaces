@@ -42,12 +42,16 @@ const REQUESTS: usize = 16;
 pub struct Admin {
     pub(crate) engine: Arc<Mutex<Engine>>,
     pub(crate) denials: Option<crate::Denials>,
+    pub(crate) fences: crate::Fences,
+    pub(crate) changes: Arc<tokio::sync::watch::Sender<u64>>,
 }
 
 /// A bound admin listener; `run` serves it until `stop`.
 pub struct AdminListener {
     engine: Arc<Mutex<Engine>>,
     denials: Option<crate::Denials>,
+    fences: crate::Fences,
+    changes: Arc<tokio::sync::watch::Sender<u64>>,
     inner: platform::Listener,
 }
 
@@ -62,6 +66,8 @@ impl Admin {
         Ok(AdminListener {
             engine: self.engine,
             denials: self.denials,
+            fences: self.fences,
+            changes: self.changes,
             inner: platform::Listener::bind(path)?,
         })
     }
@@ -77,7 +83,13 @@ impl AdminListener {
                 Some(_) = tasks.join_next(), if !tasks.is_empty() => {},
                 accepted = self.inner.accept(), if tasks.len() < CONNECTIONS => {
                     if let Some(stream) = accepted? {
-                        tasks.spawn(serve(stream, self.engine.clone(), self.denials.clone()));
+                        tasks.spawn(serve(
+                            stream,
+                            self.engine.clone(),
+                            self.denials.clone(),
+                            self.fences.clone(),
+                            self.changes.clone(),
+                        ));
                     }
                 }
             }
@@ -92,6 +104,8 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
     mut stream: S,
     engine: Arc<Mutex<Engine>>,
     denials: Option<crate::Denials>,
+    fences: crate::Fences,
+    changes: Arc<tokio::sync::watch::Sender<u64>>,
 ) {
     for _ in 0..REQUESTS {
         let Ok(Ok(Some(body))) = timeout(DEADLINE, read_frame(&mut stream, REQUEST_MAX)).await
@@ -102,6 +116,19 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
         // its denial check, and holds new ones until its reply is written.
         let reply_op = Fields::decode(&body).ok().and_then(|mut f| f.text(1).ok());
         let is_deny = op_is(&reply_op, "deny");
+        let is_revoke_ep = op_is(&reply_op, "revoke_endpoint");
+        let revoke_fence = if is_revoke_ep {
+            Fields::decode(&body)
+                .ok()
+                .and_then(|mut f| f.fixed::<16>(2).ok())
+                .map(|space| fences.get(space))
+        } else {
+            None
+        };
+        let fence_guard = match &revoke_fence {
+            Some(f) => Some(f.gate.write().await),
+            None => None,
+        };
         let barrier = match (&denials, is_deny) {
             (Some(d), true) => match timeout(BARRIER_WAIT, d.barrier()).await {
                 Ok(g) => Some(g),
@@ -125,14 +152,27 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
         };
         let reply = match timeout(wait, engine.clone().lock_owned()).await {
             Ok(guard) => {
-                let Ok(reply) = tokio::task::spawn_blocking(move || {
+                let Ok((reply, changed)) = tokio::task::spawn_blocking(move || {
                     let mut guard = guard;
-                    cbor::encode(&respond(&mut guard, &body, &now_ms))
+                    let value = respond(&mut guard, &body, &now_ms);
+                    let changed = is_revoke_ep
+                        && Fields::decode(&cbor::encode(&value))
+                            .ok()
+                            .and_then(|mut f| f.text(1).ok())
+                            .is_some_and(|s| s == "revoked" || s == "purged");
+                    (cbor::encode(&value), changed)
                 })
                 .await
                 else {
                     return;
                 };
+                if changed {
+                    if let Some(f) = &revoke_fence {
+                        f.generation
+                            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    changes.send_modify(|n| *n = n.wrapping_add(1));
+                }
                 reply
             }
             Err(_) if receipt_deadline(&body).is_some() => cbor::encode(&error("stage_refused")),
@@ -152,6 +192,7 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
             return;
         }
         drop(barrier);
+        drop(fence_guard);
     }
 }
 
@@ -385,6 +426,31 @@ fn respond(engine: &mut Engine, body: &[u8], clock: &dyn Fn() -> u64) -> Value {
                 (2, Value::Bytes(space.to_vec())),
                 (3, Value::Uint(epoch)),
             ])
+        }
+        "revoke_endpoint" => {
+            let Ok(endpoint_ref) = f.fixed::<32>(3) else {
+                return error("invalid_request");
+            };
+            if f.finish().is_err() {
+                return error("invalid_request");
+            }
+            match m.store.revoke_endpoint(space, endpoint_ref, clock()) {
+                Ok(out) => Value::Map(vec![
+                    (
+                        1,
+                        Value::Text(if out.purged { "purged" } else { "revoked" }.into()),
+                    ),
+                    (2, Value::Bytes(space.to_vec())),
+                    (3, Value::Bytes(endpoint_ref.to_vec())),
+                    (4, Value::Uint(out.revoked_devices)),
+                    (5, Value::Uint(out.already_revoked)),
+                    (6, Value::Uint(out.canceled_requests)),
+                    (7, Value::Uint(out.disabled_bots)),
+                    (8, Value::Uint(out.unmapped_legacy_devices)),
+                ]),
+                Err(spaces_store::Error::Busy) => error("busy"),
+                Err(_) => error("storage_unavailable"),
+            }
         }
         "stage" => {
             let (Ok(epoch), Ok(raw)) = (f.uint(3), f.bytes(4)) else {

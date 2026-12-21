@@ -730,3 +730,173 @@ fn auto_bind_flag_reinstall_ambiguous_duplicates_backfill_and_cap() {
         Err(Error::Policy(spaces_core::Error::Limit))
     ));
 }
+
+#[test]
+fn revoke_endpoint_cancels_pending_disables_bots_reports_legacy_and_recovers_owner() {
+    use spaces_core::Command;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("volume");
+    fs::create_dir(&root).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let mut store = ManagedStore::open(&root).unwrap();
+    let req = request();
+    let receipt = store.stage(req).unwrap();
+    let make_grant = |k: &crate::SoftwareKey, person: [u8; 32], ep: [u8; 32]| ManagedGrant {
+        receipt,
+        limits: req.limits,
+        device: k.public_key(),
+        deadline: std::time::Instant::now() + std::time::Duration::from_secs(60),
+        person_ref: person,
+        endpoint_ref: ep,
+    };
+
+    // Owner initializes Space with ep1, creates bot on ep1, and issues an invite.
+    let owner = key(20);
+    let created = store
+        .initialize(
+            make_grant(&owner, [0x70; 32], [0xe1; 32]),
+            [1; 16],
+            "Atlas",
+            "Ada",
+        )
+        .unwrap();
+    let owner_session = crate::Session {
+        source: crate::Source::Managed(&store, make_grant(&owner, [0x70; 32], [0xe1; 32])),
+        group: req.space_id,
+        key: owner.public_key(),
+    };
+    let bot_key = key(21);
+    owner_session
+        .apply(
+            [2; 16],
+            1,
+            Command::RegisterBot {
+                name: "helper".into(),
+                key: bot_key.public_key(),
+            },
+        )
+        .unwrap();
+    let invite = owner_session
+        .apply(
+            [3; 16],
+            2,
+            Command::Issue {
+                expires: 100_000,
+                now: 1_000,
+            },
+        )
+        .unwrap();
+
+    // Applicant requests join with ep2 before unlink.
+    let applicant = key(22);
+    let pending = store
+        .request_join(
+            make_grant(&applicant, [0x72; 32], [0xe2; 32]),
+            invite.id,
+            "Cam",
+            2_000,
+        )
+        .unwrap();
+
+    // Upgrade fixture: add an offline legacy member device with endpoint_ref = NULL.
+    let path = root
+        .join("spaces")
+        .join(hex::encode(req.space_id))
+        .join("space.sqlite");
+    let db = Connection::open(&path).unwrap();
+    let legacy_member: Id = [0xc1; 16];
+    let legacy_dev = key(23);
+    db.execute(
+        "INSERT INTO members(id,display,role,active) VALUES(?,'Legacy','member',1)",
+        [legacy_member],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO devices(id,member_id,pub,revoked,endpoint_ref) VALUES(?,?,?,0,NULL)",
+        params![[0xc2u8; 16], legacy_member, legacy_dev.public_key().as_bytes().as_slice()],
+    )
+    .unwrap();
+    drop(db);
+
+    // Revoking pending applicant ep2 cancels its request AND blocks subsequent Decide approval.
+    let out = store.revoke_endpoint(req.space_id, [0xe2; 32], 3_000).unwrap();
+    assert_eq!(out.revoked_devices, 0);
+    assert_eq!(out.canceled_requests, 1);
+    assert_eq!(out.unmapped_legacy_devices, 1);
+    assert!(!out.purged);
+    // Lost-ACK retry is idempotent.
+    let retry = store.revoke_endpoint(req.space_id, [0xe2; 32], 3_001).unwrap();
+    assert_eq!(retry.canceled_requests, 0);
+    assert_eq!(retry.unmapped_legacy_devices, 1);
+    assert!(matches!(
+        owner_session.apply(
+            [4; 16],
+            3,
+            Command::Decide {
+                id: pending.id,
+                applicant: applicant.public_key(),
+                approve: true,
+                expires: 100_000,
+                now: 3_500,
+            },
+        ),
+        Err(Error::Policy(spaces_core::Error::Denied))
+    ));
+
+    // Revoking owner's only device ep1 succeeds (hosted last-device rule), disables runner bot,
+    // and keeps owner's member row active so a new linked endpoint recovers ownership!
+    let out_owner = store.revoke_endpoint(req.space_id, [0xe1; 32], 4_000).unwrap();
+    assert_eq!(out_owner.revoked_devices, 1);
+    assert_eq!(out_owner.disabled_bots, 1);
+    assert_eq!(out_owner.unmapped_legacy_devices, 1);
+    assert!(matches!(
+        store.open_or_bind(make_grant(&owner, [0x70; 32], [0xe1; 32]), true, 4_001),
+        Err(Error::Policy(spaces_core::Error::Denied))
+    ));
+    let recovered = key(24);
+    let rec_session = store
+        .open_or_bind(
+            make_grant(&recovered, [0x70; 32], [0xe9; 32]),
+            true,
+            4_002,
+        )
+        .unwrap();
+    let me = rec_session.view().unwrap().people.unwrap();
+    assert_eq!(me.me, created.owner);
+    assert_eq!(
+        me.members
+            .iter()
+            .find(|m| m.id == created.owner)
+            .unwrap()
+            .role,
+        "owner"
+    );
+
+    // Retired/purged Space returns purged=true; missing/non-retired Space returns Err.
+    assert!(store
+        .revoke_endpoint([0x99; 16], [0xe1; 32], 5_000)
+        .is_err());
+    store
+        .settle(req.space_id, req.epoch, "cancel", 5_000)
+        .unwrap();
+    // Since it was already active, test purged path via a staged space.
+    let req2 = StageRequest {
+        space_id: [0x88; 16],
+        epoch: 1,
+        job_id: [0x89; 16],
+        limits: req.limits,
+    };
+    store.stage(req2).unwrap();
+    assert!(matches!(
+        store.settle(req2.space_id, 1, "cancel", 6_000).unwrap(),
+        Settlement::Purged(_)
+    ));
+    let purged = store
+        .revoke_endpoint(req2.space_id, [0xe1; 32], 6_001)
+        .unwrap();
+    assert!(purged.purged);
+}

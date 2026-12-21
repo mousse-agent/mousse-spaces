@@ -1,8 +1,9 @@
 //! Managed files require the embedding host to authenticate every grant.
 mod binding;
-pub use binding::MAX_MEMBER_DEVICES;
+pub use binding::{RevokeEndpointOutcome, MAX_MEMBER_DEVICES};
 pub(crate) use binding::{
     is_endpoint_revoked, prune_pending_endpoints, record_invite_endpoint, record_pending_endpoint,
+    revoke_endpoint_in,
 };
 mod owner;
 pub use owner::ManagedGrant;
@@ -273,6 +274,17 @@ pub struct Initialization {
 }
 
 impl ManagedStore {
+    /// Durably revoke an endpoint inside one managed Space, disabling runner
+    /// bots and cancelling pending join requests in the same transaction.
+    pub fn revoke_endpoint(
+        &self,
+        space_id: Id,
+        endpoint_ref: [u8; 32],
+        now_ms: u64,
+    ) -> Result<RevokeEndpointOutcome> {
+        revoke_endpoint_in(self, space_id, endpoint_ref, now_ms)
+    }
+
     /// The initialization of `space_id`'s completed stage, once the owner
     /// has initialized it. The file is reverified first.
     pub fn initialization(&self, space_id: Id) -> Result<Option<Initialization>> {
