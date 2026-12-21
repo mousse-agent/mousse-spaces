@@ -612,6 +612,22 @@ fn auto_bind_flag_reinstall_ambiguous_duplicates_backfill_and_cap() {
     owner_session
         .apply([2; 16], 1, Command::RevokeDevice(dev2_id))
         .unwrap();
+    let db = Connection::open(&path).unwrap();
+    type RevokeRow = (Option<Id>, Option<Id>, Option<[u8; 32]>, Option<String>);
+    let revoke_rows: Vec<RevokeRow> = db
+        .prepare(
+            "SELECT device_id, member_id, endpoint_ref, source FROM enrollment_log WHERE event='revoke_device'",
+        )
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(
+        revoke_rows,
+        vec![(Some(dev2_id), Some(created.owner), Some([0xe2; 32]), None)]
+    );
+    drop(db);
     assert!(matches!(
         store.open_or_bind(make_grant(&dev2, [0x70; 32], [0xe2; 32]), true, 1_002),
         Err(Error::Policy(spaces_core::Error::Denied))
