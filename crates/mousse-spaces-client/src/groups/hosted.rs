@@ -4,7 +4,7 @@
 use super::object;
 mod plus;
 use crate::{
-    profile::{enroll_hosted, fixed, pinned, Profile, Supplied, PASS_REQUIRED},
+    profile::{enroll_hosted, enroll_hosted_signer, fixed, pinned, Profile, Supplied, PASS_REQUIRED},
     Endpoint, Failure, PublicKey, Result, Trust, INVALID, STORAGE,
 };
 use mousse_net_core::identity::SoftwareKey;
@@ -397,7 +397,12 @@ pub(super) fn supply(profile: &mut Profile, input: &str) -> Result<Value> {
             }
             (_, None, None) => {
                 let pubkey = match profile.groups.iter().find(|b| b.group == space) {
-                    Some(b) => b.hosted.as_ref().ok_or(crate::DENIED)?.key.public_key(),
+                    Some(b) => {
+                        if b.hosted.is_none() {
+                            return Err(crate::DENIED);
+                        }
+                        b.public
+                    }
                     None => {
                         let (op, public) = recovering(profile, space, signed.device_key_hash)?;
                         recovery_op = Some(op);
@@ -614,13 +619,13 @@ pub(super) fn sync(profile: &mut Profile, input: &str) -> Result<Value> {
     let mut pruned = 0usize;
     if req.complete {
         let existing: Vec<Id> = tx
-            .prepare("SELECT space FROM discovered_hosted WHERE secret IS NULL")?
+            .prepare("SELECT space FROM discovered_hosted WHERE secret IS NULL AND key_alias IS NULL")?
             .query_map([], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?;
         for space in existing {
             if !active_ids.contains(&space) {
                 tx.execute(
-                    "DELETE FROM discovered_hosted WHERE space=? AND secret IS NULL",
+                    "DELETE FROM discovered_hosted WHERE space=? AND secret IS NULL AND key_alias IS NULL",
                     [space],
                 )?;
                 pruned += 1;
@@ -642,6 +647,11 @@ pub(super) fn clear(profile: &mut Profile, input: &str) -> Result<Value> {
         .filter(|g| g.hosted.is_some())
         .map(|g| g.handle.clone())
         .collect();
+    let aliases: Vec<String> = profile
+        .db
+        .prepare("SELECT key_alias FROM discovered_hosted WHERE key_alias IS NOT NULL")?
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
     let tx = profile.db.transaction()?;
     for scope in &scopes {
         for table in [
@@ -662,6 +672,11 @@ pub(super) fn clear(profile: &mut Profile, input: &str) -> Result<Value> {
     tx.execute("DELETE FROM hosted", [])?;
     tx.execute("DELETE FROM joins WHERE destination='managed'", [])?;
     tx.commit()?;
+    if let Some(store) = &profile.hosted_key_store {
+        for alias in aliases {
+            store.delete(&alias);
+        }
+    }
     profile.groups.retain(|g| g.hosted.is_none());
     profile.initializing.clear();
     profile.joining.clear();
@@ -677,7 +692,7 @@ pub(super) fn discovered_entries(profile: &Profile) -> Result<Vec<Value>> {
         return Ok(Vec::new());
     }
     let mut stmt = profile.db.prepare(
-        "SELECT space,epoch,owned,name FROM discovered_hosted WHERE secret IS NULL ORDER BY space",
+        "SELECT space,epoch,owned,name FROM discovered_hosted WHERE secret IS NULL AND key_alias IS NULL ORDER BY space",
     )?;
     let rows = stmt
         .query_map([], |r| {
@@ -716,17 +731,70 @@ pub(super) fn resolve_or_enroll_discovered(profile: &mut Profile, handle: &str) 
     if profile.groups.iter().any(|g| g.handle == handle) {
         return Ok(handle.to_owned());
     }
-    let rows: Vec<(Id, Option<[u8; 32]>)> = profile
+    let rows: Vec<(Id, Option<[u8; 32]>, Option<String>)> = profile
         .db
-        .prepare("SELECT space, secret FROM discovered_hosted")?
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .prepare("SELECT space, secret, key_alias FROM discovered_hosted")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
         .collect::<rusqlite::Result<_>>()?;
-    let Some((space, existing_secret)) = rows
+    let Some((space, existing_secret, existing_alias)) = rows
         .into_iter()
-        .find(|(space, _)| discovered_handle(profile.profile_id, *space) == handle)
+        .find(|(space, _, _)| discovered_handle(profile.profile_id, *space) == handle)
     else {
         return Ok(handle.to_owned());
     };
+    if let Some(alias) = existing_alias {
+        if !profile.groups.iter().any(|g| g.group == space) {
+            let store = profile.hosted_key_store.as_ref().ok_or(STORAGE)?;
+            let signer = store.open(&alias).map_err(|_| crate::STORAGE)?;
+            enroll_hosted_signer(
+                &mut profile.groups,
+                profile.profile_id,
+                space,
+                signer,
+                &profile.plus_issuers,
+                true,
+            )?;
+            profile.sort();
+        }
+        return Ok(profile
+            .groups
+            .iter()
+            .find(|g| g.group == space)
+            .ok_or(STORAGE)?
+            .handle
+            .clone());
+    }
+    if existing_secret.is_none() {
+        if let Some(store) = profile.hosted_key_store.clone() {
+            let (alias, signer) = store.create(space).map_err(|_| crate::STORAGE)?;
+            let updated = profile.db.execute(
+                "UPDATE discovered_hosted SET key_alias=? WHERE space=? AND secret IS NULL AND key_alias IS NULL",
+                params![alias, space],
+            )?;
+            if updated != 1 {
+                store.delete(&alias);
+                return Err(STORAGE);
+            }
+            if !profile.groups.iter().any(|g| g.group == space) {
+                enroll_hosted_signer(
+                    &mut profile.groups,
+                    profile.profile_id,
+                    space,
+                    signer,
+                    &profile.plus_issuers,
+                    true,
+                )?;
+                profile.sort();
+            }
+            return Ok(profile
+                .groups
+                .iter()
+                .find(|g| g.group == space)
+                .ok_or(STORAGE)?
+                .handle
+                .clone());
+        }
+    }
     let secret = match existing_secret {
         Some(bytes) => Zeroizing::new(bytes),
         None => {

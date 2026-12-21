@@ -70,8 +70,22 @@ pub(crate) struct BotSession {
     pub used: u64,
 }
 
+/// Optional platform keystore backing newly enrolled hosted Group device keys
+/// (iOS Secure Enclave / Android Keystore). Grandfathered software keys stored
+/// as 32-byte secrets in `client.sqlite` keep working untouched.
+pub trait HostedKeyStore: Send + Sync {
+    /// Create and durably persist a new key for `space`, returning `(alias, signer)`.
+    fn create(
+        &self,
+        space: Id,
+    ) -> std::result::Result<(String, Box<dyn SpaceSigner>), SignerError>;
+    /// Reopen an existing key previously created under `alias`.
+    fn open(&self, alias: &str) -> std::result::Result<Box<dyn SpaceSigner>, SignerError>;
+    /// Delete a key created under `alias` (called on unlink/sign-out).
+    fn delete(&self, alias: &str);
+}
+
 pub(crate) struct Hosted {
-    pub key: SoftwareKey,
     /// Joined members have no creation journal in the parent.
     pub(crate) joined: bool,
     supplied: Mutex<Option<Supplied>>,
@@ -282,6 +296,8 @@ pub struct Profile {
     pub(crate) private: bool,
     /// Generation of issuer keys set through `groups.issuers.set`, if any.
     pub(crate) issuer_generation: Option<u64>,
+    /// Optional platform keystore used only for *new* hosted enrollments.
+    pub(crate) hosted_key_store: Option<Arc<dyn HostedKeyStore>>,
     /// One-use protected inputs. Never written to disk or logged.
     pub(crate) secrets: Vec<(String, zeroize::Zeroizing<String>)>,
     pub(crate) candidates: Vec<Candidate>,
@@ -369,6 +385,44 @@ pub(crate) fn enroll_hosted(
     )
 }
 
+/// Bind a Group hosted by Mousse Plus backed by a [`SpaceSigner`] handle
+/// (such as a platform keystore key) instead of a raw 32-byte secret.
+pub(crate) fn enroll_hosted_signer(
+    groups: &mut Vec<Binding>,
+    profile_id: Id,
+    group: Id,
+    signer: Box<dyn SpaceSigner>,
+    pins: &Pins,
+    joined: bool,
+) -> Result<()> {
+    let public = signer.public_key();
+    let digest = Sha256::new()
+        .chain_update(b"spaces-profile-hosted-v1")
+        .chain_update(profile_id)
+        .chain_update(group)
+        .chain_update(public.as_bytes())
+        .finalize();
+    let hosted = Hosted {
+        joined,
+        supplied: Mutex::new(None),
+        need: AtomicBool::new(false),
+        bot_supplied: Mutex::new(HashMap::new()),
+        bot_needs: Mutex::new(Vec::new()),
+        bot_sessions: tokio::sync::Mutex::new(HashMap::new()),
+        pins: pins.clone(),
+    };
+    push(
+        groups,
+        Binding {
+            handle: hex::encode(&digest[..16]),
+            group,
+            public,
+            signer,
+            hosted: Some(hosted),
+        },
+    )
+}
+
 pub(crate) fn hosted_binding(
     profile_id: Id,
     group: Id,
@@ -385,7 +439,6 @@ pub(crate) fn hosted_binding(
         .chain_update(key.public_key().as_bytes())
         .finalize();
     let hosted = Hosted {
-        key,
         joined,
         supplied: Mutex::new(None),
         need: AtomicBool::new(false),
@@ -680,11 +733,22 @@ impl Profile {
                 owned INTEGER NOT NULL CHECK(owned IN (0,1)),
                 name TEXT,
                 secret BLOB CHECK(secret IS NULL OR length(secret)=32),
+                key_alias TEXT CHECK(key_alias IS NULL OR (length(key_alias) BETWEEN 1 AND 256 AND secret IS NULL)),
                 updated_at INTEGER NOT NULL CHECK(updated_at>=0)
             ) STRICT;",
         )?;
         prepare_hosted(&db)?;
         db.execute_batch("COMMIT;")?;
+        let has_alias: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('discovered_hosted') WHERE name='key_alias')",
+            [],
+            |r| r.get(0),
+        )?;
+        if !has_alias {
+            db.execute_batch(
+                "ALTER TABLE discovered_hosted ADD COLUMN key_alias TEXT CHECK(key_alias IS NULL OR (length(key_alias) BETWEEN 1 AND 256 AND secret IS NULL));",
+            )?;
+        }
         // Profiles created before `started` existed gain it here. Their rows
         // record no challenge time and count as long expired.
         let has_started: bool = db.query_row(
@@ -761,6 +825,7 @@ impl Profile {
             floorless: false,
             private,
             issuer_generation: None,
+            hosted_key_store: None,
             secrets: Vec::new(),
             candidates: Vec::new(),
         };
@@ -782,6 +847,37 @@ impl Profile {
         }
         profile.sort();
         Ok(profile)
+    }
+
+    /// Configure a platform keystore for newly enrolled hosted Group device
+    /// keys. Existing software-key rows keep working untouched; keystore-backed
+    /// rows persisted with `key_alias` are reopened automatically.
+    pub fn set_hosted_key_store(&mut self, store: Option<Arc<dyn HostedKeyStore>>) -> Result<()> {
+        self.hosted_key_store = store.clone();
+        let Some(store) = store else {
+            return Ok(());
+        };
+        let rows: Vec<(Id, String)> = self
+            .db
+            .prepare("SELECT space, key_alias FROM discovered_hosted WHERE key_alias IS NOT NULL ORDER BY space")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        for (group, alias) in rows {
+            if self.groups.iter().any(|g| g.group == group) {
+                continue;
+            }
+            let signer = store.open(&alias).map_err(|_| STORAGE)?;
+            enroll_hosted_signer(
+                &mut self.groups,
+                self.profile_id,
+                group,
+                signer,
+                &self.plus_issuers,
+                true,
+            )?;
+        }
+        self.sort();
+        Ok(())
     }
 
     /// Trust hosted nodes through these DER roots instead of the public
