@@ -199,7 +199,8 @@ async fn open(
             .iter()
             .find(|b| b.group == r.group && b.hosted.is_some() && b.public == device.public_key())
             .ok_or(DENIED)?;
-        let mut client = crate::groups::login(&profile.endpoint, b).await??;
+        let mut client =
+            crate::groups::connect(&profile.endpoint, &profile.groups, &b.handle).await?;
         (b.handle.clone(), client.group_directory().await?)
     };
     let mut result = json!({"operationId":op,"state":"joined","groupId":handle,"memberId":hex::encode(directory.my_member_id)});

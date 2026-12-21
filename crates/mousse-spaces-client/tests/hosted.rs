@@ -2158,3 +2158,151 @@ async fn hosted_new_enrollment_uses_keystore_signer_and_clears_alias() {
     assert_eq!(*ks.deleted.lock().unwrap(), vec![alias]);
     let _ = stop.send(());
 }
+
+/// A device the node refuses (here: enrollment is off) never fails or stalls
+/// the directory. Its Group shows as discovered, the rest stays listed, and
+/// no further pass is asked for while listing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn refused_hosted_device_keeps_the_rest_of_the_directory() {
+    use mousse_spaces_client::{Operation, Profile};
+    let data = tempfile::tempdir().unwrap();
+    let p1_dir = tempfile::tempdir().unwrap();
+    let p2_dir = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    {
+        protect(p1_dir.path(), 0o700);
+        protect(p2_dir.path(), 0o700);
+    }
+    let (port, ca, stop) = node_with(&data.path().join("node"), false).await;
+    let issuer = key(0x11);
+    let server_key = key(1).public_key();
+    let origin = format!("https://localhost:{port}");
+    let open_profile = |dir: &Path, pid: Id| {
+        let mut p = Profile::open_hosted(dir, pid).unwrap();
+        p.set_plus_issuers(vec![issuer.public_key()]);
+        p.set_hosted_roots(Some(vec![ca.clone()]));
+        p
+    };
+    let make_pass = |device: &PublicKey, purpose: &str, ep: [u8; 32]| {
+        let mut pass = claims(&issuer, &server_key, 1, device, purpose, 120_000);
+        pass.endpoint_ref = ep;
+        let (bytes, expires) = sign(&issuer, pass);
+        json!({
+            "spaceId": hex::encode(SPACE),
+            "purpose": purpose,
+            "creationOpId": (purpose == "initialize").then_some("0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c"),
+            "origin": origin,
+            "serverKey": hex::encode(server_key.as_bytes()),
+            "pass": bytes,
+            "expires": expires,
+        })
+        .to_string()
+    };
+    let mut p1 = open_profile(p1_dir.path(), [1; 16]);
+    let create_req = json!({"target": "hosted", "opId": "0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c",
+        "name": "Atlas", "displayName": "Ada"})
+    .to_string();
+    let init = p1.request(Operation::Create, &create_req).await.unwrap();
+    let dev1 =
+        PublicKey::from_sec1(&hex::decode(init["devicePublicKey"].as_str().unwrap()).unwrap())
+            .unwrap();
+    p1.request(
+        Operation::PassSupply,
+        &make_pass(&dev1, "initialize", [0xe1; 32]),
+    )
+    .await
+    .unwrap();
+    let created = p1.request(Operation::Create, &create_req).await.unwrap();
+    assert_eq!(created["state"], "created");
+    let general = created["channelId"].as_str().unwrap().to_owned();
+
+    // Device 2 discovers Atlas and Beacon, then opens Atlas: the node refuses it.
+    const BEACON: [u8; 16] = [0x77; 16];
+    let mut p2 = open_profile(p2_dir.path(), [2; 16]);
+    p2.request(
+        Operation::HostedSync,
+        &json!({"spaces": [
+            {"spaceId": hex::encode(SPACE), "state": "active", "epoch": 1, "owned": true, "name": "Atlas"},
+            {"spaceId": hex::encode(BEACON), "state": "active", "epoch": 1, "owned": false, "name": "Beacon"}
+        ], "complete": true})
+        .to_string(),
+    )
+    .await
+    .unwrap();
+    let listed = p2.request(Operation::List, "{}").await.unwrap();
+    let atlas = listed["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["name"] == "Atlas")
+        .unwrap()["groupId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let open = json!({"groupId": atlas, "channelId": general}).to_string();
+    assert_eq!(
+        p2.request(Operation::Open, &open).await.unwrap_err().code(),
+        "pass_required"
+    );
+    let event = p2.take_events().into_iter().next().unwrap();
+    let dev2 =
+        PublicKey::from_sec1(&hex::decode(event["devicePublicKey"].as_str().unwrap()).unwrap())
+            .unwrap();
+    // The first refused fresh pass is asked for again (the Space may have
+    // just moved); a second one in a row is final.
+    p2.request(Operation::PassSupply, &make_pass(&dev2, "open", [0xe2; 32]))
+        .await
+        .unwrap();
+    assert_eq!(
+        p2.request(Operation::Open, &open).await.unwrap_err().code(),
+        "pass_required"
+    );
+    assert_eq!(p2.take_events().len(), 1);
+    p2.request(Operation::PassSupply, &make_pass(&dev2, "open", [0xe2; 32]))
+        .await
+        .unwrap();
+    assert_eq!(
+        p2.request(Operation::Open, &open).await.unwrap_err().code(),
+        "access_denied"
+    );
+    assert!(
+        p2.take_events().is_empty(),
+        "a refused device asks for no pass"
+    );
+
+    // The directory still loads: Atlas as discovered, then Beacon.
+    let mut names = Vec::new();
+    let mut cursor: Option<String> = None;
+    loop {
+        let input = match &cursor {
+            Some(c) => json!({"cursor": c}).to_string(),
+            None => "{}".to_owned(),
+        };
+        let page = p2.request(Operation::List, &input).await.unwrap();
+        for g in page["groups"].as_array().unwrap() {
+            assert_eq!(g["discovered"], true);
+            names.push(g["name"].as_str().unwrap().to_owned());
+        }
+        match page["next"].as_str() {
+            Some(next) => cursor = Some(next.to_owned()),
+            None => break,
+        }
+    }
+    assert_eq!(names, ["Atlas", "Beacon"]);
+    assert!(p2.take_events().is_empty(), "listing asks for no pass");
+
+    // Opening it again asks for a new pass and reports the refusal again.
+    assert_eq!(
+        p2.request(Operation::Open, &open).await.unwrap_err().code(),
+        "pass_required"
+    );
+    p2.take_events();
+    p2.request(Operation::PassSupply, &make_pass(&dev2, "open", [0xe2; 32]))
+        .await
+        .unwrap();
+    assert_eq!(
+        p2.request(Operation::Open, &open).await.unwrap_err().code(),
+        "access_denied"
+    );
+    let _ = stop.send(());
+}
