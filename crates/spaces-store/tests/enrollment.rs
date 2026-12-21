@@ -237,6 +237,14 @@ fn member_authority_never_inherits_moderator_receipts_or_queue_access() {
     owner
         .apply([14; 16], revision, Command::RevokeDevice(device))
         .unwrap();
+    let has_log: bool = offline(root.path(), group)
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='enrollment_log')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(!has_log);
     assert!(matches!(
         service.request_join(&lost, 6),
         Err(Policy(Denied))

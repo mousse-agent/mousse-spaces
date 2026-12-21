@@ -14,6 +14,7 @@ pub struct Bot {
     pub id: Id,
     pub name: String,
     pub owner: Id,
+    pub inactive: bool,
 }
 
 pub struct Roster {
@@ -143,18 +144,31 @@ impl Session<'_> {
                         })
                     },
                 )?;
-                let bots = rows(
-                    db,
-                    "SELECT id,name,owner FROM active_bots ORDER BY id",
-                    [],
-                    |r| {
-                        Ok(Bot {
-                            id: r.get(0)?,
-                            name: r.get(1)?,
-                            owner: r.get(2)?,
-                        })
-                    },
-                )?;
+                let has_pending = crate::bots::has_table(db, "pending_bots")?;
+                let bots_sql = if has_pending {
+                    "SELECT b.id,b.name,b.owner,(NOT b.enabled OR d.revoked)
+                     FROM bots b
+                     JOIN devices d ON d.id=b.runner
+                     JOIN members m ON m.id=b.owner
+                     WHERE m.active AND (b.enabled OR d.revoked)
+                       AND b.id NOT IN (SELECT bot FROM pending_bots)
+                     ORDER BY b.id"
+                } else {
+                    "SELECT b.id,b.name,b.owner,(NOT b.enabled OR d.revoked)
+                     FROM bots b
+                     JOIN devices d ON d.id=b.runner
+                     JOIN members m ON m.id=b.owner
+                     WHERE m.active AND (b.enabled OR d.revoked)
+                     ORDER BY b.id"
+                };
+                let bots = rows(db, bots_sql, [], |r| {
+                    Ok(Bot {
+                        id: r.get(0)?,
+                        name: r.get(1)?,
+                        owner: r.get(2)?,
+                        inactive: r.get(3)?,
+                    })
+                })?;
                 Some(Roster {
                     name,
                     me: id,

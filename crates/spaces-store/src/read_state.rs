@@ -68,8 +68,8 @@ impl Session<'_> {
             };
             actor.channel(db, channel)?;
             ensure_table(db)?;
-            let head = u64::try_from(retention::head(db, channel)?)
-                .map_err(|_| crate::Error::Invalid)?;
+            let head =
+                u64::try_from(retention::head(db, channel)?).map_err(|_| crate::Error::Invalid)?;
             let clamped = seq.min(head);
             db.execute(
                 "INSERT INTO member_reads(member_id, channel_id, seq) VALUES(?,?,?)

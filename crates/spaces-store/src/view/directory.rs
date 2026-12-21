@@ -122,17 +122,71 @@ impl Session<'_> {
     }
 
     pub fn bots(&self, after: Option<Id>, limit: u64) -> Result<Page<Bot>> {
+        self.bots_with_inactive(after, limit, false)
+    }
+
+    /// List bots visible in the Group directory. When `include_inactive` is
+    /// true, bots that are disabled or whose runner device is revoked (while
+    /// the owner member remains active) are included with `inactive: true` and
+    /// `online: false`. Removed-owner bots stay hidden.
+    pub fn bots_with_inactive(
+        &self,
+        after: Option<Id>,
+        limit: u64,
+        include_inactive: bool,
+    ) -> Result<Page<Bot>> {
         self.read_page(limit, None, |db, actor, take| {
             if !matches!(actor, Principal::Person { .. }) {
                 return Err(Denied.into());
             }
-            let sql = if crate::bots::has_table(db, "bot_looks")? {
-                "SELECT b.id,b.name,b.owner,l.look FROM active_bots b
-                LEFT JOIN bot_looks l ON l.bot=b.id
-                WHERE ?1 IS NULL OR b.id>?1 ORDER BY b.id LIMIT ?2"
-            } else {
-                "SELECT id,name,owner,NULL FROM active_bots
-                WHERE ?1 IS NULL OR id>?1 ORDER BY id LIMIT ?2"
+            let has_looks = crate::bots::has_table(db, "bot_looks")?;
+            let has_pending = include_inactive && crate::bots::has_table(db, "pending_bots")?;
+            let sql = match (include_inactive, has_looks, has_pending) {
+                (false, true, _) => {
+                    "SELECT b.id,b.name,b.owner,l.look,0 FROM active_bots b
+                    LEFT JOIN bot_looks l ON l.bot=b.id
+                    WHERE ?1 IS NULL OR b.id>?1 ORDER BY b.id LIMIT ?2"
+                }
+                (false, false, _) => {
+                    "SELECT id,name,owner,NULL,0 FROM active_bots
+                    WHERE ?1 IS NULL OR id>?1 ORDER BY id LIMIT ?2"
+                }
+                (true, true, true) => {
+                    "SELECT b.id,b.name,b.owner,l.look,(NOT b.enabled OR d.revoked)
+                    FROM bots b
+                    JOIN devices d ON d.id=b.runner
+                    JOIN members m ON m.id=b.owner
+                    LEFT JOIN bot_looks l ON l.bot=b.id
+                    WHERE m.active AND (b.enabled OR d.revoked)
+                      AND b.id NOT IN (SELECT bot FROM pending_bots)
+                      AND (?1 IS NULL OR b.id>?1) ORDER BY b.id LIMIT ?2"
+                }
+                (true, true, false) => {
+                    "SELECT b.id,b.name,b.owner,l.look,(NOT b.enabled OR d.revoked)
+                    FROM bots b
+                    JOIN devices d ON d.id=b.runner
+                    JOIN members m ON m.id=b.owner
+                    LEFT JOIN bot_looks l ON l.bot=b.id
+                    WHERE m.active AND (b.enabled OR d.revoked)
+                      AND (?1 IS NULL OR b.id>?1) ORDER BY b.id LIMIT ?2"
+                }
+                (true, false, true) => {
+                    "SELECT b.id,b.name,b.owner,NULL,(NOT b.enabled OR d.revoked)
+                    FROM bots b
+                    JOIN devices d ON d.id=b.runner
+                    JOIN members m ON m.id=b.owner
+                    WHERE m.active AND (b.enabled OR d.revoked)
+                      AND b.id NOT IN (SELECT bot FROM pending_bots)
+                      AND (?1 IS NULL OR b.id>?1) ORDER BY b.id LIMIT ?2"
+                }
+                (true, false, false) => {
+                    "SELECT b.id,b.name,b.owner,NULL,(NOT b.enabled OR d.revoked)
+                    FROM bots b
+                    JOIN devices d ON d.id=b.runner
+                    JOIN members m ON m.id=b.owner
+                    WHERE m.active AND (b.enabled OR d.revoked)
+                      AND (?1 IS NULL OR b.id>?1) ORDER BY b.id LIMIT ?2"
+                }
             };
             rows(db, sql, params![after, take as i64], |r| {
                 Ok(Bot {
@@ -141,6 +195,7 @@ impl Session<'_> {
                     owner_member_id: r.get(2)?,
                     online: false, // No standalone runner connections yet.
                     look: r.get(3)?,
+                    inactive: r.get(4)?,
                 })
             })
         })

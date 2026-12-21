@@ -281,18 +281,18 @@ async fn serve(
                 } else if queue.live() >= WATCHES {
                     Err("limit")
                 } else {
-                    let result = p
-                        .watch(input)
-                        .await
-                        .map_err(|e| e.code())
-                        .map(|(mut value, w)| {
-                            next_watch += 1;
-                            value["watchId"] = json!(next_watch.to_string());
-                            queue.open(next_watch, w.group_id());
-                            let task = watches.spawn(forward(w, next_watch, queue.clone()));
-                            running.insert(next_watch, task);
-                            value
-                        });
+                    let result =
+                        p.watch(input)
+                            .await
+                            .map_err(|e| e.code())
+                            .map(|(mut value, w)| {
+                                next_watch += 1;
+                                value["watchId"] = json!(next_watch.to_string());
+                                queue.open(next_watch, w.group_id());
+                                let task = watches.spawn(forward(w, next_watch, queue.clone()));
+                                running.insert(next_watch, task);
+                                value
+                            });
                     // Hosted Groups raise pass events before the reply to `groups.watch`.
                     for ev in p.take_events() {
                         if version >= 2 {

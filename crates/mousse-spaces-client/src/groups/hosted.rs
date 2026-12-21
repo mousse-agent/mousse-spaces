@@ -636,7 +636,9 @@ pub(super) fn sync(profile: &mut Profile, input: &str) -> Result<Value> {
     let mut pruned = 0usize;
     if req.complete {
         let existing: Vec<Id> = tx
-            .prepare("SELECT space FROM discovered_hosted WHERE secret IS NULL AND key_alias IS NULL")?
+            .prepare(
+                "SELECT space FROM discovered_hosted WHERE secret IS NULL AND key_alias IS NULL",
+            )?
             .query_map([], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?;
         for space in existing {
@@ -731,19 +733,52 @@ pub(super) fn discovered_entries(profile: &Profile) -> Result<Vec<Value>> {
         if profile.groups.iter().any(|g| g.group == space) {
             continue;
         }
-        let handle = discovered_handle(profile.profile_id, space);
-        let label = name.unwrap_or_else(|| format!("Group {}", &hex::encode(space)[..6]));
-        out.push(json!({
-            "groupId": handle,
-            "spaceId": hex::encode(space),
-            "name": label,
-            "discovered": true,
-            "owned": owned,
-            "epoch": epoch,
-            "channels": []
-        }));
+        out.push(discovered_json(
+            profile.profile_id,
+            space,
+            epoch,
+            owned,
+            name,
+        ));
     }
     Ok(out)
+}
+
+fn discovered_json(
+    profile_id: Id,
+    space: Id,
+    epoch: i64,
+    owned: bool,
+    name: Option<String>,
+) -> Value {
+    let label = name.unwrap_or_else(|| format!("Group {}", &hex::encode(space)[..6]));
+    json!({
+        "groupId": discovered_handle(profile_id, space),
+        "spaceId": hex::encode(space),
+        "name": label,
+        "discovered": true,
+        "owned": owned,
+        "epoch": epoch,
+        "channels": []
+    })
+}
+
+/// The discovered entry of a hosted Space whose node refused this device,
+/// when Plus listed it for this person. Opening it tries again.
+pub(super) fn refused_entry(profile: &Profile, space: Id) -> Result<Option<Value>> {
+    if !profile.hosted_visible {
+        return Ok(None);
+    }
+    let row: Option<(i64, bool, Option<String>)> = profile
+        .db
+        .query_row(
+            "SELECT epoch,owned,name FROM discovered_hosted WHERE space=?",
+            [space],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    Ok(row
+        .map(|(epoch, owned, name)| discovered_json(profile.profile_id, space, epoch, owned, name)))
 }
 
 /// If `handle` names a discovered-only hosted Space, generate and durably
