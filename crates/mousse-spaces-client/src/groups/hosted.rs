@@ -706,14 +706,15 @@ pub(super) fn clear(profile: &mut Profile, input: &str) -> Result<Value> {
     Ok(json!({"cleared": scopes.len()}))
 }
 
-/// Read-only list entries for discovered hosted Spaces that do not yet have a
-/// generated/persisted device key. Never triggers login or key generation.
+/// Read-only list entries for discovered hosted Spaces that are not currently
+/// enrolled (including rows whose keystore alias failed to open). Never
+/// triggers login or key generation.
 pub(super) fn discovered_entries(profile: &Profile) -> Result<Vec<Value>> {
     if !profile.hosted_visible {
         return Ok(Vec::new());
     }
     let mut stmt = profile.db.prepare(
-        "SELECT space,epoch,owned,name FROM discovered_hosted WHERE secret IS NULL AND key_alias IS NULL ORDER BY space",
+        "SELECT space,epoch,owned,name FROM discovered_hosted WHERE secret IS NULL ORDER BY space",
     )?;
     let rows = stmt
         .query_map([], |r| {

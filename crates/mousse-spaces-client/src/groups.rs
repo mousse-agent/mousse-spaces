@@ -195,7 +195,7 @@ async fn list(profile: &mut Profile, req: List) -> Result<Value> {
             continue;
         };
         let mut result = json!({"groups":[directory(&profile.db,&entry.handle,d,false,false)?]});
-        if iter.peek().is_some() {
+        if iter.peek().is_some() || !hosted::discovered_entries(profile)?.is_empty() {
             result["next"] = json!(entry.handle);
         }
         return Ok(result);

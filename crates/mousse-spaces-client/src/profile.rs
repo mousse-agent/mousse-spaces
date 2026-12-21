@@ -960,7 +960,11 @@ impl Profile {
             if self.groups.iter().any(|g| g.group == group) {
                 continue;
             }
-            let signer = store.open(&alias).map_err(|_| STORAGE)?;
+            // Skip aliases the keystore cannot open (e.g. invalidated key) so
+            // one broken Group never blocks loading the rest.
+            let Ok(signer) = store.open(&alias) else {
+                continue;
+            };
             let handle = hosted_handle(self.profile_id, group, &signer.public_key());
             if retired.contains(&handle) {
                 continue;
