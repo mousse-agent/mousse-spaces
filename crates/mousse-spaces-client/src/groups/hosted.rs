@@ -4,7 +4,9 @@
 use super::object;
 mod plus;
 use crate::{
-    profile::{enroll_hosted, enroll_hosted_signer, fixed, pinned, Profile, Supplied, PASS_REQUIRED},
+    profile::{
+        enroll_hosted, enroll_hosted_signer, fixed, pinned, Profile, Supplied, PASS_REQUIRED,
+    },
     Endpoint, Failure, PublicKey, Result, Trust, INVALID, STORAGE,
 };
 use mousse_net_core::identity::SoftwareKey;
@@ -619,7 +621,9 @@ pub(super) fn sync(profile: &mut Profile, input: &str) -> Result<Value> {
     let mut pruned = 0usize;
     if req.complete {
         let existing: Vec<Id> = tx
-            .prepare("SELECT space FROM discovered_hosted WHERE secret IS NULL AND key_alias IS NULL")?
+            .prepare(
+                "SELECT space FROM discovered_hosted WHERE secret IS NULL AND key_alias IS NULL",
+            )?
             .query_map([], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?;
         for space in existing {

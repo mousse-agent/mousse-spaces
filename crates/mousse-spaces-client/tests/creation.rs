@@ -395,8 +395,9 @@ async fn a_hosted_only_profile_leaves_out_private_server_operations() {
     common::protect(root.path(), 0o700);
     let mut p = Profile::open_hosted(root.path(), [9; 16]).unwrap();
     let advertised = p.capabilities();
+    // Hosted Groups list and revoke their devices; pairing stays private-only.
+    assert!(advertised.contains(&"groups.devices"));
     for op in [
-        "groups.devices",
         "groups.protect",
         "groups.connect",
         "groups.confirm",
@@ -406,7 +407,6 @@ async fn a_hosted_only_profile_leaves_out_private_server_operations() {
     }
     assert!(advertised.contains(&"groups.create"));
     for (op, input) in [
-        (Operation::Devices, json!({"action":"list","groupId":"00"})),
         (Operation::Protect, json!({"value":"x"})),
         (
             Operation::Connect,

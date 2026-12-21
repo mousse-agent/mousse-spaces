@@ -75,10 +75,8 @@ pub(crate) struct BotSession {
 /// as 32-byte secrets in `client.sqlite` keep working untouched.
 pub trait HostedKeyStore: Send + Sync {
     /// Create and durably persist a new key for `space`, returning `(alias, signer)`.
-    fn create(
-        &self,
-        space: Id,
-    ) -> std::result::Result<(String, Box<dyn SpaceSigner>), SignerError>;
+    fn create(&self, space: Id)
+        -> std::result::Result<(String, Box<dyn SpaceSigner>), SignerError>;
     /// Reopen an existing key previously created under `alias`.
     fn open(&self, alias: &str) -> std::result::Result<Box<dyn SpaceSigner>, SignerError>;
     /// Delete a key created under `alias` (called on unlink/sign-out).
