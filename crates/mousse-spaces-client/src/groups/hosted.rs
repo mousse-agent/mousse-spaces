@@ -4,8 +4,8 @@
 use super::object;
 mod plus;
 use crate::{
-    profile::{enroll_hosted, enroll_hosted_signer, fixed, pinned, Profile, Supplied, PASS_REQUIRED},
-    Endpoint, Failure, PublicKey, Result, Trust, INVALID, STORAGE,
+    profile::{enroll_hosted_signer, fixed, pinned, Profile, StoredKey, Supplied, PASS_REQUIRED},
+    Endpoint, Failure, PublicKey, Result, SpaceSigner, Trust, INVALID, STORAGE,
 };
 use mousse_net_core::identity::SoftwareKey;
 use rusqlite::{params, OptionalExtension};
@@ -61,14 +61,13 @@ struct Supply {
 /// bound operation can only be recovered for its recorded Space.
 fn recovering(profile: &Profile, space: Id, device: [u8; 32]) -> Result<(Id, PublicKey)> {
     let mut query = profile.db.prepare(
-        "SELECT op_id,secret FROM hosted
+        "SELECT op_id,secret,key_alias FROM hosted
          WHERE (space=? AND state='initializing') OR state='unconfirmed'",
     )?;
     let mut rows = query.query([space])?;
     while let Some(row) = rows.next()? {
-        let secret = Zeroizing::new(row.get::<_, [u8; 32]>(1)?);
-        let key = SoftwareKey::from_secret_bytes(&secret).map_err(|_| STORAGE)?;
-        let public = key.public_key();
+        let key = StoredKey::from_row(row.get(1)?, row.get(2)?)?;
+        let public = key.public_key(profile)?;
         if public.fingerprint() == device {
             return Ok((row.get(0)?, public));
         }
@@ -85,40 +84,49 @@ enum Phase {
 }
 struct Row {
     request: String,
-    secret: Zeroizing<[u8; 32]>,
+    key: StoredKey,
     phase: Phase,
 }
 fn row(profile: &Profile, op: Id) -> Result<Option<Row>> {
-    Ok(profile
+    let found = profile
         .db
         .query_row(
-            "SELECT request,secret,state,space,owner,general FROM hosted WHERE op_id=?",
+            "SELECT request,secret,key_alias,state,space,owner,general FROM hosted WHERE op_id=?",
             [op],
             |r| {
-                let phase = match r.get::<_, String>(2)?.as_str() {
+                let phase = match r.get::<_, String>(3)?.as_str() {
                     "cancelling" => Phase::Cancelling,
                     "reserving" | "unconfirmed" => Phase::Reserving,
-                    "initializing" => Phase::Initializing(r.get(3)?),
+                    "initializing" => Phase::Initializing(r.get(4)?),
                     "created" => Phase::Created {
-                        group: r.get(3)?,
-                        owner: r.get(4)?,
-                        general: r.get(5)?,
+                        group: r.get(4)?,
+                        owner: r.get(5)?,
+                        general: r.get(6)?,
                     },
                     _ => return Err(rusqlite::Error::InvalidQuery),
                 };
-                Ok(Row {
-                    request: r.get(0)?,
-                    secret: Zeroizing::new(r.get(1)?),
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Option<[u8; 32]>>(1)?,
+                    r.get::<_, Option<String>>(2)?,
                     phase,
-                })
+                ))
             },
         )
-        .optional()?)
+        .optional()?;
+    found
+        .map(|(request, secret, alias, phase)| {
+            Ok(Row {
+                request,
+                key: StoredKey::from_row(secret, alias)?,
+                phase,
+            })
+        })
+        .transpose()
 }
 
-fn public_hex(secret: &[u8; 32]) -> Result<String> {
-    let key = SoftwareKey::from_secret_bytes(secret).map_err(|_| STORAGE)?;
-    Ok(hex::encode(key.public_key().as_bytes()))
+fn public_hex(profile: &Profile, key: &StoredKey) -> Result<String> {
+    Ok(hex::encode(key.public_key(profile)?.as_bytes()))
 }
 
 fn result(profile: &Profile, op: &str, row: &Row) -> Result<Value> {
@@ -140,7 +148,7 @@ fn result(profile: &Profile, op: &str, row: &Row) -> Result<Value> {
                 "channelId":hex::encode(general)}))
         }
         _ => Ok(json!({"opId":op,"state":"reserving",
-            "devicePublicKey":public_hex(&row.secret)?})),
+            "devicePublicKey":public_hex(profile, &row.key)?})),
     }
 }
 
@@ -166,16 +174,27 @@ pub(super) async fn create(profile: &mut Profile, input: &str) -> Result<Value> 
     let saved = match row(profile, op)? {
         Some(row) => row,
         None => {
-            let secret = loop {
-                let secret = Zeroizing::new(spaces_client::random::<32>()?);
-                if SoftwareKey::from_secret_bytes(&secret).is_ok() {
-                    break secret;
+            if let Some(store) = profile.hosted_key_store.clone() {
+                let (alias, _signer) = store.create(op).map_err(|_| STORAGE)?;
+                if let Err(err) = profile.db.execute(
+                    "INSERT INTO hosted(op_id,request,secret,key_alias,state) VALUES(?,?,NULL,?,'reserving')",
+                    params![op, request, alias],
+                ) {
+                    store.delete(&alias);
+                    return Err(err.into());
                 }
-            };
-            profile.db.execute(
-                "INSERT INTO hosted(op_id,request,secret,state) VALUES(?,?,?,'reserving')",
-                params![op, request, &secret[..]],
-            )?;
+            } else {
+                let secret = loop {
+                    let secret = Zeroizing::new(spaces_client::random::<32>()?);
+                    if SoftwareKey::from_secret_bytes(&secret).is_ok() {
+                        break secret;
+                    }
+                };
+                profile.db.execute(
+                    "INSERT INTO hosted(op_id,request,secret,key_alias,state) VALUES(?,?,?,NULL,'reserving')",
+                    params![op, request, &secret[..]],
+                )?;
+            }
             row(profile, op)?.ok_or(STORAGE)?
         }
     };
@@ -201,11 +220,11 @@ pub(super) async fn create(profile: &mut Profile, input: &str) -> Result<Value> 
         want(profile, op, saved.phase);
         return result(profile, &req.op_id, &saved);
     };
-    let key = SoftwareKey::from_secret_bytes(&saved.secret).map_err(|_| STORAGE)?;
+    let key = saved.key.open_signer(profile)?;
     let outcome = if recover {
         // initialize may have committed before a restart: this device must
         // already own the Space.
-        owned(&supplied, &key, space).await
+        owned(&supplied, &*key, space).await
     } else {
         // Record the attempt first: once sent, it may commit without a reply.
         profile.db.execute(
@@ -214,8 +233,8 @@ pub(super) async fn create(profile: &mut Profile, input: &str) -> Result<Value> 
         )?;
         supplied
             .endpoint
-            .initialize(
-                &key,
+            .initialize_with_signer(
+                &*key,
                 space,
                 supplied.pass.clone(),
                 op,
@@ -249,11 +268,11 @@ pub(super) async fn create(profile: &mut Profile, input: &str) -> Result<Value> 
         params![created.group, created.owner, created.general, op],
     )?;
     profile.initializing.remove(&op);
-    enroll_hosted(
+    enroll_hosted_signer(
         &mut profile.groups,
         profile.profile_id,
         created.group,
-        &saved.secret,
+        key,
         &profile.plus_issuers,
         false,
     )?;
@@ -279,12 +298,12 @@ fn want(profile: &mut Profile, op: Id, phase: Phase) {
 /// returning what `initialize` would have.
 async fn owned(
     supplied: &Supplied,
-    key: &SoftwareKey,
+    key: &dyn SpaceSigner,
     space: Id,
 ) -> spaces_client::Result<spaces_client::Created> {
     let mut client = supplied
         .endpoint
-        .open_managed(key, space, supplied.pass.clone())
+        .open_managed_signer(key, space, supplied.pass.clone())
         .await?;
     let view = client.group_directory().await?;
     let general = view.channels.iter().find(|c| c.is_general);
@@ -390,9 +409,7 @@ pub(super) fn supply(profile: &mut Profile, input: &str) -> Result<Value> {
             (_, _, Some(_)) => return Err(INVALID),
             (_, Some(op), None) => {
                 let saved = row(profile, fixed(op)?)?.ok_or(UNKNOWN)?;
-                let pubkey = SoftwareKey::from_secret_bytes(&saved.secret)
-                    .map_err(|_| STORAGE)?
-                    .public_key();
+                let pubkey = saved.key.public_key(profile)?;
                 (pubkey.fingerprint(), None)
             }
             (_, None, None) => {
@@ -649,7 +666,11 @@ pub(super) fn clear(profile: &mut Profile, input: &str) -> Result<Value> {
         .collect();
     let aliases: Vec<String> = profile
         .db
-        .prepare("SELECT key_alias FROM discovered_hosted WHERE key_alias IS NOT NULL")?
+        .prepare(
+            "SELECT key_alias FROM discovered_hosted WHERE key_alias IS NOT NULL
+             UNION SELECT key_alias FROM hosted WHERE key_alias IS NOT NULL
+             UNION SELECT key_alias FROM joins WHERE destination='managed' AND key_alias IS NOT NULL",
+        )?
         .query_map([], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?;
     let tx = profile.db.transaction()?;
@@ -818,11 +839,12 @@ pub(super) fn resolve_or_enroll_discovered(profile: &mut Profile, handle: &str) 
         }
     };
     if !profile.groups.iter().any(|g| g.group == space) {
-        enroll_hosted(
+        let signer = SoftwareKey::from_secret_bytes(&secret).map_err(|_| STORAGE)?;
+        enroll_hosted_signer(
             &mut profile.groups,
             profile.profile_id,
             space,
-            &secret,
+            Box::new(signer),
             &profile.plus_issuers,
             true,
         )?;

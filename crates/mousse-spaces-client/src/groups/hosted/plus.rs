@@ -173,10 +173,20 @@ where
             Err(e) if matches!(e.code(), "group_limit" | "not_plus") => e.code().into(),
             Err(e) => return Err(e),
         };
+        let deleted_aliases: Vec<String> = p
+            .db
+            .prepare("SELECT key_alias FROM hosted WHERE op_id=? AND state!='created' AND key_alias IS NOT NULL")?
+            .query_map([op], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
         p.db.execute(
             "DELETE FROM hosted WHERE op_id=? AND state!='created'",
             [op],
         )?;
+        if let Some(store) = &p.hosted_key_store {
+            for alias in deleted_aliases {
+                store.delete(&alias);
+            }
+        }
         p.initializing.remove(&op);
         Ok(json!({"state":"failed","errorCode":reason}))
     }
