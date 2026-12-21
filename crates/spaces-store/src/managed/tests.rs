@@ -662,6 +662,8 @@ fn auto_bind_flag_reinstall_ambiguous_duplicates_backfill_and_cap() {
     // Ambiguous duplicate active person_ref pauses auto-bind.
     let bob_dup: Id = [0xbd; 16];
     let db = Connection::open(&path).unwrap();
+    db.execute_batch("DROP INDEX IF EXISTS person_refs_unique;")
+        .unwrap();
     db.execute(
         "INSERT INTO members(id,display,role,active) VALUES(?,'Bob2','member',1)",
         [bob_dup],
@@ -899,4 +901,216 @@ fn revoke_endpoint_cancels_pending_disables_bots_reports_legacy_and_recovers_own
         .revoke_endpoint(req2.space_id, [0xe1; 32], 6_001)
         .unwrap();
     assert!(purged.purged);
+}
+
+#[test]
+fn person_refs_cleanup_rejoin_and_active_duplicate_migration() {
+    use spaces_core::Command;
+    // Case A: Active duplicate fixture does not crash migration; inactive row is purged;
+    // unique index is withheld; duplicate admission returns Denied.
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("volume");
+    fs::create_dir(&root).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let mut store = ManagedStore::open(&root).unwrap();
+    let req = request();
+    let receipt = store.stage(req).unwrap();
+    let make_grant = |k: &crate::SoftwareKey, person: [u8; 32], ep: [u8; 32]| ManagedGrant {
+        receipt,
+        limits: req.limits,
+        device: k.public_key(),
+        deadline: std::time::Instant::now() + std::time::Duration::from_secs(60),
+        person_ref: person,
+        endpoint_ref: ep,
+    };
+    let owner = key(30);
+    store
+        .initialize(
+            make_grant(&owner, [0x70; 32], [0xe1; 32]),
+            [1; 16],
+            "Atlas",
+            "Ada",
+        )
+        .unwrap();
+    let path = root
+        .join("spaces")
+        .join(hex::encode(req.space_id))
+        .join("space.sqlite");
+    let db = Connection::open(&path).unwrap();
+    // Drop the index created at init so we can simulate legacy active + inactive duplicates.
+    db.execute_batch("DROP INDEX IF EXISTS person_refs_unique;")
+        .unwrap();
+    let (m1, m2, m_old): (Id, Id, Id) = ([0xa1; 16], [0xa2; 16], [0xa3; 16]);
+    for (id, name, active) in [(m1, "Bob1", 1), (m2, "Bob2", 1), (m_old, "BobOld", 0)] {
+        db.execute(
+            "INSERT INTO members(id,display,role,active) VALUES(?,?,'member',?)",
+            params![id, name, active],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO person_refs VALUES(?,?)",
+            params![id, [0x77u8; 32]],
+        )
+        .unwrap();
+    }
+    drop(db);
+    // Upgrade/migration via revoke_endpoint cleans inactive row, preserves active duplicates,
+    // and does NOT create unique index. Auto-bind on ambiguous ref returns Denied.
+    store.revoke_endpoint(req.space_id, [0xee; 32], 999).unwrap();
+    assert!(matches!(
+        store.open_or_bind(make_grant(&key(31), [0x77; 32], [0xe2; 32]), true, 1_000),
+        Err(Error::Policy(spaces_core::Error::Denied))
+    ));
+    let db = Connection::open(&path).unwrap();
+    let remaining: i64 = db
+        .query_row(
+            "SELECT count(*) FROM person_refs WHERE person_ref=?",
+            [[0x77u8; 32]],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(remaining, 2);
+    let idx_exists: bool = db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='index' AND name='person_refs_unique')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(!idx_exists);
+    drop(db);
+
+    // Case B: Clean Space creates unique index, RemoveMember cleans person_refs, rejoin works,
+    // and duplicate active Decide returns Denied (not storage_unavailable).
+    let req2 = StageRequest {
+        space_id: [0x91; 16],
+        epoch: 1,
+        job_id: [0x92; 16],
+        limits: req.limits,
+    };
+    let receipt2 = store.stage(req2).unwrap();
+    let g2 = |k: &crate::SoftwareKey, person: [u8; 32], ep: [u8; 32]| ManagedGrant {
+        receipt: receipt2,
+        limits: req2.limits,
+        device: k.public_key(),
+        deadline: std::time::Instant::now() + std::time::Duration::from_secs(60),
+        person_ref: person,
+        endpoint_ref: ep,
+    };
+    let o2 = key(32);
+    store
+        .initialize(g2(&o2, [0x70; 32], [0xf1; 32]), [1; 16], "Clean", "Ada")
+        .unwrap();
+    let path2 = root
+        .join("spaces")
+        .join(hex::encode(req2.space_id))
+        .join("space.sqlite");
+    let idx_exists2: bool = Connection::open(&path2)
+        .unwrap()
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='index' AND name='person_refs_unique')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(idx_exists2);
+
+    let o2s = crate::Session {
+        source: crate::Source::Managed(&store, g2(&o2, [0x70; 32], [0xf1; 32])),
+        group: req2.space_id,
+        key: o2.public_key(),
+    };
+    // Admit and approve Bob ([0x78; 32]).
+    let inv1 = o2s
+        .apply(
+            [2; 16],
+            1,
+            Command::Issue {
+                expires: 100_000,
+                now: 1_000,
+            },
+        )
+        .unwrap();
+    let bob1 = key(33);
+    let p1 = store
+        .request_join(g2(&bob1, [0x78; 32], [0xf2; 32]), inv1.id, "Bob", 1_000)
+        .unwrap();
+    let bob1_m = o2s
+        .apply(
+            [3; 16],
+            2,
+            Command::Decide {
+                id: p1.id,
+                applicant: bob1.public_key(),
+                approve: true,
+                expires: 100_000,
+                now: 1_100,
+            },
+        )
+        .unwrap()
+        .id;
+
+    // Attempting to approve a duplicate active request for the same person_ref returns Denied.
+    let inv2 = o2s
+        .apply(
+            [4; 16],
+            3,
+            Command::Issue {
+                expires: 100_000,
+                now: 1_200,
+            },
+        )
+        .unwrap();
+    let bob_dup = key(34);
+    let p_dup = store
+        .request_join(g2(&bob_dup, [0x78; 32], [0xf3; 32]), inv2.id, "Bob", 1_200)
+        .unwrap();
+    assert!(matches!(
+        o2s.apply(
+            [5; 16],
+            4,
+            Command::Decide {
+                id: p_dup.id,
+                applicant: bob_dup.public_key(),
+                approve: true,
+                expires: 100_000,
+                now: 1_300,
+            },
+        ),
+        Err(Error::Policy(spaces_core::Error::Denied))
+    ));
+
+    // RemoveMember deletes person_refs so Bob can cleanly rejoin via a new invite.
+    o2s.apply([6; 16], 4, Command::RemoveMember(bob1_m))
+        .unwrap();
+    let ref_count: i64 = Connection::open(&path2)
+        .unwrap()
+        .query_row(
+            "SELECT count(*) FROM person_refs WHERE member_id=?",
+            [bob1_m],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(ref_count, 0);
+    let bob2 = key(35);
+    let p2 = store
+        .request_join(g2(&bob2, [0x78; 32], [0xf2; 32]), inv2.id, "Bob", 1_400)
+        .unwrap();
+    assert!(o2s
+        .apply(
+            [7; 16],
+            5,
+            Command::Decide {
+                id: p2.id,
+                applicant: bob2.public_key(),
+                approve: true,
+                expires: 100_000,
+                now: 1_500,
+            },
+        )
+        .is_ok());
 }

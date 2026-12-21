@@ -522,6 +522,22 @@ pub(super) fn record_person(db: &Connection, pending: Id, member: Id) -> Result<
         )
         .optional()?
         .ok_or(Denied)?;
+    // Explicitly refuse duplicate active person_refs with Denied rather than
+    // letting a SQLite UNIQUE violation surface as storage_unavailable.
+    let active_exists: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM person_refs p JOIN members m ON m.id=p.member_id
+         WHERE p.person_ref=? AND m.active)",
+        [person],
+        |r| r.get(0),
+    )?;
+    if active_exists {
+        return Err(Denied.into());
+    }
+    // Drop any leftover inactive row from before RemoveMember cleanup.
+    db.execute(
+        "DELETE FROM person_refs WHERE person_ref=? AND member_id IN (SELECT id FROM members WHERE NOT active)",
+        [person],
+    )?;
     db.execute(
         "INSERT INTO person_refs VALUES(?,?)",
         params![member, person],

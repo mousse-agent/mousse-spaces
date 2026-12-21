@@ -60,6 +60,23 @@ pub(crate) fn ensure_managed_binding(db: &Connection) -> Result<()> {
              created_at INTEGER NOT NULL CHECK(created_at>=0)
          ) STRICT;",
     )?;
+    if table_exists(db, "person_refs")? {
+        db.execute(
+            "DELETE FROM person_refs WHERE member_id IN (SELECT id FROM members WHERE NOT active)",
+            [],
+        )?;
+        let has_dups: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM person_refs p JOIN members m ON m.id=p.member_id
+             WHERE m.active GROUP BY p.person_ref HAVING count(*) > 1)",
+            [],
+            |r| r.get(0),
+        )?;
+        if !has_dups {
+            db.execute_batch(
+                "CREATE UNIQUE INDEX IF NOT EXISTS person_refs_unique ON person_refs(person_ref);",
+            )?;
+        }
+    }
     Ok(())
 }
 
