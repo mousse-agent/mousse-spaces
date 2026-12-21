@@ -186,6 +186,8 @@ async fn start_managed_node(
     root: &Path,
 ) -> (u16, Vec<u8>, PathBuf, tokio::sync::oneshot::Sender<()>) {
     fs::create_dir(root).unwrap();
+    #[cfg(unix)]
+    common::protect(root, 0o700);
     {
         let mut store = ManagedStore::open(root).unwrap();
         for (space_id, job_id) in [(SPACE_A, [3; 16]), (SPACE_B, [4; 16])] {
@@ -435,6 +437,11 @@ async fn two_desktops_and_phone_multi_device_e2e() {
     let ph_dir = tempfile::tempdir().unwrap();
     let r1_dir = tempfile::tempdir().unwrap();
     let r2_dir = tempfile::tempdir().unwrap();
+    // Profiles and the node keep private keys: owner-only, as in production.
+    #[cfg(unix)]
+    for dir in [&d1_dir, &d2_dir, &ph_dir, &r1_dir, &r2_dir] {
+        common::protect(dir.path(), 0o700);
+    }
 
     let (port, ca, admin, stop) = start_managed_node(&node_root).await;
     let issuer = key(0x11);
