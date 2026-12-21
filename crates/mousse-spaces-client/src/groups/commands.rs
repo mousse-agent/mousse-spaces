@@ -587,21 +587,40 @@ fn retire(
     request: &Value,
     result: &Value,
 ) -> Result<()> {
+    let mut deleted_aliases: Vec<String> = Vec::new();
     let tx = profile.db.transaction()?;
     tx.execute(
         "INSERT OR REPLACE INTO departures(scope,op_id,request,result) VALUES(?,?,?,?)",
         params![scope, op, request.to_string(), result.to_string()],
     )?;
-    // Retire a hosted guest's enrollment in the same transaction. Otherwise
-    // a later invitation to this Space could reload two different keys.
+    // Retire a hosted binding's persisted enrollment rows in the same
+    // transaction so a restart or later re-invite cannot reload a departed key.
     if let Some(binding) = profile
         .groups
         .iter()
         .find(|g| g.handle == scope && g.hosted.is_some())
     {
+        let group = binding.group;
+        deleted_aliases = tx
+            .prepare(
+                "SELECT key_alias FROM discovered_hosted WHERE space=? AND key_alias IS NOT NULL
+                 UNION SELECT key_alias FROM hosted WHERE space=? AND state='created' AND key_alias IS NOT NULL
+                 UNION SELECT key_alias FROM joins WHERE destination='managed' AND grp=? AND state='joined' AND key_alias IS NOT NULL",
+            )?
+            .query_map(params![group, group, group], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        tx.execute("DELETE FROM discovered_hosted WHERE space=?", [group])?;
+        tx.execute(
+            "DELETE FROM hosted WHERE space=? AND state='created' AND key_alias IS NOT NULL",
+            [group],
+        )?;
+        tx.execute(
+            "DELETE FROM joins WHERE destination='managed' AND grp=? AND state='joined' AND key_alias IS NOT NULL",
+            [group],
+        )?;
         tx.execute(
             "UPDATE joins SET state='closed' WHERE destination='managed' AND grp=? AND state='joined'",
-            [binding.group],
+            [group],
         )?;
     }
     for table in [
@@ -614,6 +633,11 @@ fn retire(
         tx.execute(&format!("DELETE FROM {table} WHERE scope=?"), [scope])?;
     }
     tx.commit()?;
+    if let Some(store) = &profile.hosted_key_store {
+        for alias in deleted_aliases {
+            store.delete(&alias);
+        }
+    }
     profile.groups.retain(|g| g.handle != scope);
     Ok(())
 }
