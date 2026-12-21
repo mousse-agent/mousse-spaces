@@ -861,6 +861,7 @@ impl Profile {
                 reply_seq INTEGER CHECK(reply_seq>0),
                 PRIMARY KEY(scope,op_id)
             ) STRICT;
+            CREATE TABLE IF NOT EXISTS baselines (scope TEXT PRIMARY KEY) STRICT;
             CREATE TABLE IF NOT EXISTS discovered_hosted (
                 space BLOB PRIMARY KEY CHECK(length(space)=16),
                 state TEXT NOT NULL,

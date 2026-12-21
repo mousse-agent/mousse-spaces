@@ -164,8 +164,11 @@ fn directory_json_omits_inactive_key_for_active_bots() {
     use spaces_client::{Bot, ChannelSummary, GroupDirectory, GroupInfo, Member};
 
     let db = rusqlite::Connection::open_in_memory().unwrap();
-    db.execute_batch("CREATE TABLE positions (scope TEXT, channel BLOB, head INTEGER);")
-        .unwrap();
+    db.execute_batch(
+        "CREATE TABLE positions (scope TEXT, channel BLOB, head INTEGER);
+         CREATE TABLE baselines (scope TEXT PRIMARY KEY);",
+    )
+    .unwrap();
     let d = GroupDirectory {
         group_id: [1; 16],
         my_member_id: [2; 16],
