@@ -379,6 +379,7 @@ impl Transport {
                     Text(spaces_core::wire::FEATURE_LIVE_ANNOTATIONS.into()),
                     Text(spaces_core::wire::FEATURE_DEVICE_ADDED_AT.into()),
                     Text(spaces_core::wire::FEATURE_READ_SYNC.into()),
+                    Text(spaces_core::wire::FEATURE_INACTIVE_BOTS.into()),
                 ]),
             ));
         }

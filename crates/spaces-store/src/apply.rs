@@ -403,6 +403,7 @@ impl Session<'_> {
                     disable_orphans(db)?;
                     // A revocation invalidates every outstanding approval for that member.
                     crate::devices::drop_requests_of(db, target)?;
+                    crate::managed::record_device_revoked(db, target)?;
                     target
                 }
                 SetAdmin { member, admin } => {

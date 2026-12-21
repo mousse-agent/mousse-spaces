@@ -269,6 +269,8 @@ pub(crate) struct Features {
     pub(crate) device_added_at: bool,
     /// Mutual read-sync negotiation (`read.advance`, `maxRead`, `"read"` event).
     pub(crate) read_sync: bool,
+    /// The client accepts inactive bot entries (`inactive` field 6) in `group.roster`.
+    pub(crate) inactive_bots: bool,
 }
 
 pub(crate) enum State {
@@ -488,6 +490,9 @@ impl Engine {
                         read_sync: names
                             .iter()
                             .any(|n| matches!(n, Text(t) if t == wire::FEATURE_READ_SYNC)),
+                        inactive_bots: names
+                            .iter()
+                            .any(|n| matches!(n, Text(t) if t == wire::FEATURE_INACTIVE_BOTS)),
                     },
                     _ => return Err(wire::Invalid.into()),
                 };
@@ -748,7 +753,9 @@ impl Engine {
                                 page.encode()
                             }
                             List::Members => session.members(after, limit)?.encode(),
-                            List::Bots => session.bots(after, limit)?.encode(),
+                            List::Bots => session
+                                .bots_with_inactive(after, limit, features.inactive_bots)?
+                                .encode(),
                         }
                     }
                     "channel.info" => {

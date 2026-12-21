@@ -52,7 +52,7 @@ async fn message(sub: &mut Subscription) -> (u64, String) {
     loop {
         match timeout(WAIT, sub.next()).await.unwrap().unwrap() {
             Event::Message { seq, message, .. } => return (seq, message.text),
-            Event::Changed { .. } => {}
+            Event::Changed { .. } | Event::Read { .. } => {}
         }
     }
 }
@@ -219,7 +219,7 @@ async fn a_slow_subscriber_is_closed_without_holding_up_others() {
         loop {
             match slow.next().await {
                 Ok(Event::Message { .. }) => received += 1,
-                Ok(Event::Changed { .. }) => {}
+                Ok(Event::Changed { .. } | Event::Read { .. }) => {}
                 Err(e) => return e,
             }
         }
@@ -425,7 +425,7 @@ async fn live_annotations_reach_declared_clients_and_leave_older_clients_unchang
                 Event::Message {
                     seq, message, meta, ..
                 } => return (seq, message.text, meta),
-                Event::Changed { .. } => {}
+                Event::Changed { .. } | Event::Read { .. } => {}
             }
         }
     }

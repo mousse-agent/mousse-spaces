@@ -8,7 +8,7 @@ use spaces_core::{
 };
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-fn now_ms() -> u64 {
+pub(super) fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .ok()

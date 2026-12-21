@@ -199,6 +199,9 @@ pub struct Bot {
     pub online: bool,
     /// Shared appearance token (`v1|...`), omitted when unset.
     pub look: Option<String>,
+    /// True when the bot is disabled or its runner device is revoked while the
+    /// owner member remains active. Omitted on the wire when false.
+    pub inactive: bool,
 }
 impl Item for Bot {
     const LIST: List = List::Bots;
@@ -215,20 +218,31 @@ impl Item for Bot {
         if let Some(look) = self.look {
             fields.push((5, Text(look)));
         }
+        if self.inactive {
+            fields.push((6, Uint(1)));
+        }
         Map(fields)
     }
     fn decode(mut f: Fields) -> Result<Self> {
+        let online = flag(&mut f, 4)?;
         let look = match f.optional(5) {
             None => None,
             Some(Text(value)) if crate::valid_bot_look(&value) => Some(value),
             Some(_) => return Err(Invalid),
         };
+        let inactive = match f.optional(6) {
+            None | Some(Uint(0)) => false,
+            Some(Uint(1)) => true,
+            Some(_) => return Err(Invalid),
+        };
+        ensure(!inactive || !online)?;
         Ok(Self {
             id: f.fixed(1)?,
             name: name(&mut f, 2)?,
             owner_member_id: f.fixed(3)?,
-            online: flag(&mut f, 4)?,
+            online,
             look,
+            inactive,
         })
     }
 }

@@ -548,6 +548,7 @@ pub(super) fn record_person(db: &Connection, pending: Id, member: Id) -> Result<
 
 /// Record or return the applicant's pending request for a live invite. The
 /// same rules apply to standalone and managed Spaces.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn request_join(
     db: &mut Connection,
     applicant: PublicKey,
@@ -702,6 +703,15 @@ impl RemoteSession<'_> {
 
     pub fn bots(&self, after: Option<Id>, limit: u64) -> Result<directory::Page<directory::Bot>> {
         self.0.bots(after, limit)
+    }
+
+    pub fn bots_with_inactive(
+        &self,
+        after: Option<Id>,
+        limit: u64,
+        include_inactive: bool,
+    ) -> Result<directory::Page<directory::Bot>> {
+        self.0.bots_with_inactive(after, limit, include_inactive)
     }
 
     pub fn view(&self) -> Result<crate::View> {

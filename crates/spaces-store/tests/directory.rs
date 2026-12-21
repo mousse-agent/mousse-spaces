@@ -117,3 +117,139 @@ fn visible_cursors_and_selections_follow_current_grants() {
     assert_eq!(current.member_ids.len(), 2);
     assert!(current.bot_ids.is_empty());
 }
+
+#[test]
+fn inactive_bots_visible_only_when_requested_and_stay_unauthorized() {
+    use spaces_core::wire::{Message, Meta};
+
+    let root = tempfile::tempdir().unwrap();
+    let mut store = Service::open(root.path()).unwrap();
+    let g = store.create(&key(1), [1; 16], "Atlas", "Mina").unwrap();
+    let owner = store.session(g.group, &key(1)).unwrap();
+    let jo = owner
+        .apply(
+            [2; 16],
+            1,
+            Admit {
+                key: key(2).public_key(),
+                display: "Jo".into(),
+                admin: false,
+            },
+        )
+        .unwrap()
+        .id;
+    let jo_runner = store.session(g.group, &key(2)).unwrap();
+    let helper = jo_runner
+        .apply(
+            [3; 16],
+            2,
+            RegisterBot {
+                key: key(4).public_key(),
+                name: "Helper".into(),
+            },
+        )
+        .unwrap()
+        .id;
+    // Add a second non-runner device for Jo via direct proof/approval.
+    let challenge = spaces_core::wire::Challenge {
+        client: [1; 32],
+        nonce: [2; 32],
+        expires: 60_000,
+    };
+    let login = spaces_core::wire::Login::AddDevice { member: jo };
+    let frame = spaces_core::wire::Frame {
+        kind: login.request_kind().into(),
+        id: [9; 16],
+        group: Some(g.group),
+        body: login.body(&challenge, Some(g.group), [9; 16], &key(3)),
+    };
+    let proof = spaces_core::wire::Proof::verify(&frame, challenge, 10).unwrap();
+    let req = store.request_device(&proof, 10).unwrap();
+    let extra_device = jo_runner
+        .apply(
+            [4; 16],
+            3,
+            ApproveDevice {
+                id: req.id,
+                applicant: key(3).public_key(),
+                now: 10,
+            },
+        )
+        .unwrap()
+        .id;
+    let runner_device = jo_runner.view().unwrap().people.unwrap().device;
+
+    // Revoking the non-runner device leaves the bot active.
+    owner.apply([5; 16], 4, RevokeDevice(extra_device)).unwrap();
+    let active_only = owner.bots(None, PAGE_LIMIT).unwrap().items;
+    assert_eq!(active_only.len(), 1);
+    assert_eq!(active_only[0].id, helper);
+    assert!(!active_only[0].inactive);
+    assert!(!active_only[0].online);
+    assert!(!owner.view().unwrap().people.unwrap().bots[0].inactive);
+
+    // Revoking the runner device marks the bot inactive while keeping Jo active.
+    owner
+        .apply([6; 16], 5, RevokeDevice(runner_device))
+        .unwrap();
+    assert!(owner.bots(None, PAGE_LIMIT).unwrap().items.is_empty());
+    assert!(owner
+        .bots_with_inactive(None, PAGE_LIMIT, false)
+        .unwrap()
+        .items
+        .is_empty());
+    let with_inactive = owner
+        .bots_with_inactive(None, PAGE_LIMIT, true)
+        .unwrap()
+        .items;
+    assert_eq!(with_inactive.len(), 1);
+    assert_eq!(with_inactive[0].id, helper);
+    assert!(with_inactive[0].inactive);
+    assert!(!with_inactive[0].online);
+    let view_bots = owner.view().unwrap().people.unwrap().bots;
+    assert_eq!(view_bots.len(), 1);
+    assert_eq!(view_bots[0].id, helper);
+    assert!(view_bots[0].inactive);
+
+    // Inactive bot remains unavailable for channel membership and mentions.
+    assert!(matches!(
+        owner.apply(
+            [7; 16],
+            6,
+            Create(Selection {
+                name: "Ops".into(),
+                members: vec![g.owner],
+                bots: vec![helper],
+            }),
+        ),
+        Err(Policy(Denied))
+    ));
+    let msg = Message {
+        group: g.group,
+        channel: g.general,
+        id: [0x21; 16],
+        member: g.owner,
+        author: key(1).public_key(),
+        created: 100,
+        text: "Hey @Helper".into(),
+    }
+    .signed(&key(1))
+    .unwrap();
+    let meta = Meta::for_message(&msg, vec![helper], None)
+        .unwrap()
+        .signed_with(&key(1))
+        .unwrap();
+    assert!(matches!(
+        owner.send_with(&msg, Some(&meta), 100),
+        Err(Policy(Denied))
+    ));
+
+    // Removing the owner member hides the bot from both reads.
+    owner.apply([8; 16], 6, RemoveMember(jo)).unwrap();
+    assert!(owner
+        .bots_with_inactive(None, PAGE_LIMIT, true)
+        .unwrap()
+        .items
+        .is_empty());
+    assert!(owner.view().unwrap().people.unwrap().bots.is_empty());
+}
