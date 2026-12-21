@@ -1,8 +1,8 @@
 //! An application belongs to one journaled device and invitation. The parent
 //! can supply a Plus pass but only the node can confirm admission of the key.
-use super::{key, pending_result, row, save_pending, set_state, Profile, Row, UNCERTAIN, UNKNOWN};
+use super::{pending_result, row, save_pending, set_state, Profile, Row, UNCERTAIN, UNKNOWN};
 use crate::{
-    profile::{hosted_binding, pinned, Supplied, MARGIN_MS, PASS_REQUIRED},
+    profile::{hosted_binding_signer, pinned, Supplied, MARGIN_MS, PASS_REQUIRED},
     Failure, Id, PublicKey, Result, DENIED, STORAGE,
 };
 use rusqlite::params;
@@ -57,13 +57,13 @@ pub(in crate::groups) fn applicant(
         ("open", "new" | "pending" | "approved") if r.started != 0 => None,
         _ => return Err(DENIED),
     };
-    Ok((key(&r)?.public_key(), invite))
+    Ok((r.key.public_key(profile)?, invite))
 }
 
 fn need(profile: &mut Profile, op: &str, r: &Row) -> Result<Value> {
     let open = r.state == "approved";
     let mut event = json!({"ev":"pass.needed","joinOpId":op,"spaceId":hex::encode(r.group),
-        "devicePublicKey":hex::encode(key(r)?.public_key().as_bytes()),
+        "devicePublicKey":hex::encode(r.key.public_key(profile)?.as_bytes()),
         "purpose":if open {"open"} else {"join"}});
     if !open {
         event["inviteId"] = json!(hex::encode(r.invite));
@@ -104,7 +104,6 @@ pub(super) async fn resume(
     if opening {
         return open(profile, op, &r, Some(s)).await;
     }
-    let device = key(&r)?;
     let Some(id) = r.pending else {
         // With no receipt there is no pending ID to query. Only explicit
         // application can replay the identical request. Status and cancel
@@ -118,24 +117,26 @@ pub(super) async fn resume(
             "UPDATE joins SET started=? WHERE op_id=?",
             params![now as i64, op],
         )?;
+        let device = r.key.open_signer(profile)?;
         let result = s
             .endpoint
-            .join_managed(&device, r.group, r.invite, &r.display, s.pass)
+            .join_managed_with_signer(&*device, r.group, r.invite, &r.display, s.pass)
             .await;
         let pending = match result {
             Err(spaces_client::Error::Denied) if r.started != 0 => return Err(UNCERTAIN),
             other => other?,
         };
-        return save_pending(profile, op, &mut r, &device, pending);
+        return save_pending(profile, op, &mut r, device.public_key(), pending);
     };
+    let device = r.key.open_signer(profile)?;
     let cancelling = matches!(action, Action::Cancel);
     let outcome = if cancelling {
         s.endpoint
-            .cancel_pending_managed(&device, r.group, id, s.pass)
+            .cancel_pending_managed_with_signer(&*device, r.group, id, s.pass)
             .await?
     } else {
         s.endpoint
-            .pending_status_managed(&device, r.group, id, s.pass)
+            .pending_status_managed_with_signer(&*device, r.group, id, s.pass)
             .await?
     };
     match outcome {
@@ -144,7 +145,7 @@ pub(super) async fn resume(
             r.state = "approved".into();
             need(profile, op, &r)
         }
-        PendingState::Pending => pending_result(op, &r, &device),
+        PendingState::Pending => pending_result(op, &r, device.public_key()),
         PendingState::Closed if cancelling => cancel(profile, op),
         PendingState::Closed => {
             set_state(profile, op, "closed")?;
@@ -159,23 +160,24 @@ async fn open(
     r: &Row,
     supplied: Option<Supplied>,
 ) -> Result<Value> {
-    let device = key(r)?;
+    let device = r.key.open_signer(profile)?;
+    let public = device.public_key();
     let (handle, directory) = if let Some(s) = supplied {
         check_destination(profile, r.group, r.invite)?;
         // Departed devices can authenticate to read a receipt, but only
         // an active member can read the directory on that same session.
         let mut client = s
             .endpoint
-            .open_managed(&device, r.group, s.pass.clone())
+            .open_managed_signer(&*device, r.group, s.pass.clone())
             .await?;
         let directory = client.group_directory().await?;
-        let binding = hosted_binding(
+        let binding = hosted_binding_signer(
             profile.profile_id,
             r.group,
-            &r.secret,
+            device,
             &profile.plus_issuers,
             true,
-        )?;
+        );
         if profile.groups.iter().any(|g| g.handle == binding.handle) {
             return Err(Failure("existing"));
         }
@@ -197,7 +199,7 @@ async fn open(
         let b = profile
             .groups
             .iter()
-            .find(|b| b.group == r.group && b.hosted.is_some() && b.public == device.public_key())
+            .find(|b| b.group == r.group && b.hosted.is_some() && b.public == public)
             .ok_or(DENIED)?;
         let mut client = crate::groups::login(&profile.endpoint, b).await??;
         (b.handle.clone(), client.group_directory().await?)

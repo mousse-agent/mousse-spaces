@@ -3,14 +3,15 @@
 mod managed;
 use super::{commands::token, object, Profile};
 use crate::{
-    profile::{destination, enroll},
-    Failure, Result, INVALID, STORAGE,
+    profile::{destination, enroll, StoredKey},
+    Failure, PublicKey, Result, INVALID, STORAGE,
 };
 pub(super) use managed::applicant;
 use mousse_net_core::identity::SoftwareKey;
 use rusqlite::{params, OptionalExtension};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use spaces_client::{locator, Found, PendingState};
 use spaces_core::{wire::Pending, Id};
 use zeroize::Zeroizing;
@@ -128,7 +129,7 @@ struct Operation {
 
 struct Row {
     group: Id,
-    secret: Zeroizing<[u8; 32]>,
+    key: StoredKey,
     display: String,
     invite: Id,
     pending: Option<Id>,
@@ -139,29 +140,60 @@ struct Row {
 }
 
 fn row(profile: &Profile, op: &str) -> Result<Option<(String, Row)>> {
-    Ok(profile
+    let found = profile
         .db
         .query_row(
-            "SELECT request,grp,secret,display,invite,pending,expires,state,destination,started FROM joins WHERE op_id=?",
+            "SELECT request,grp,secret,key_alias,display,invite,pending,expires,state,destination,started FROM joins WHERE op_id=?",
             [op],
             |r| {
                 Ok((
                     r.get::<_, String>(0)?,
+                    r.get::<_, Id>(1)?,
+                    r.get::<_, Option<[u8; 32]>>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, Id>(5)?,
+                    r.get::<_, Option<Id>>(6)?,
+                    r.get::<_, Option<i64>>(7)?.map(|e| e as u64),
+                    r.get::<_, String>(8)?,
+                    r.get::<_, String>(9)?,
+                    r.get::<_, i64>(10)? as u64,
+                ))
+            },
+        )
+        .optional()?;
+    found
+        .map(
+            |(
+                request,
+                group,
+                secret,
+                alias,
+                display,
+                invite,
+                pending,
+                expires,
+                state,
+                destination,
+                started,
+            )| {
+                Ok((
+                    request,
                     Row {
-                        group: r.get(1)?,
-                        secret: Zeroizing::new(r.get(2)?),
-                        display: r.get(3)?,
-                        invite: r.get(4)?,
-                        pending: r.get(5)?,
-                        expires: r.get::<_, Option<i64>>(6)?.map(|e| e as u64),
-                        state: r.get(7)?,
-                        destination: r.get(8)?,
-                        started: r.get::<_, i64>(9)? as u64,
+                        group,
+                        key: StoredKey::from_row(secret, alias)?,
+                        display,
+                        invite,
+                        pending,
+                        expires,
+                        state,
+                        destination,
+                        started,
                     },
                 ))
             },
         )
-        .optional()?)
+        .transpose()
 }
 
 fn row_of(profile: &Profile, op: &str) -> Result<Row> {
@@ -169,13 +201,16 @@ fn row_of(profile: &Profile, op: &str) -> Result<Row> {
 }
 
 fn key(row: &Row) -> Result<SoftwareKey> {
-    SoftwareKey::from_secret_bytes(&row.secret).map_err(|_| STORAGE)
+    match &row.key {
+        StoredKey::Secret(secret) => SoftwareKey::from_secret_bytes(secret).map_err(|_| STORAGE),
+        StoredKey::Alias(_) => Err(STORAGE),
+    }
 }
 
-fn pending_result(op: &str, row: &Row, key: &SoftwareKey) -> Result<Value> {
+fn pending_result(op: &str, row: &Row, applicant: PublicKey) -> Result<Value> {
     let pending = Pending {
         id: row.pending.ok_or(STORAGE)?,
-        applicant: key.public_key(),
+        applicant,
         display: row.display.clone(),
         expires: row.expires.ok_or(STORAGE)?,
     };
@@ -267,7 +302,7 @@ pub(super) async fn join(profile: &mut Profile, input: &str) -> Result<Value> {
         // The reply may have been lost after the server recorded or even
         // approved the application. Look it up before an explicit resend.
         return match locate(profile, op, row).await? {
-            Located::Pending(row) => pending_result(op, &row, &key(&row)?),
+            Located::Pending(row) => pending_result(op, &row, key(&row)?.public_key()),
             Located::Settled(result) => Ok(result),
             Located::Absent => {
                 let row = row_of(profile, op)?;
@@ -303,27 +338,86 @@ pub(super) async fn join(profile: &mut Profile, input: &str) -> Result<Value> {
     if reviewed != "managed" && profile.groups.iter().filter(|g| g.hosted.is_none()).count() >= 16 {
         return Err(crate::FULL);
     }
-    let key = loop {
-        let secret = Zeroizing::new(spaces_client::random::<32>()?);
-        if let Ok(key) = SoftwareKey::from_secret_bytes(&secret) {
-            break key;
+    let inserted = if reviewed == "managed" {
+        if let Some(store) = profile.hosted_key_store.clone() {
+            let digest = Sha256::new()
+                .chain_update(b"spaces-join-key-v1")
+                .chain_update(group)
+                .chain_update(op.as_bytes())
+                .finalize();
+            let mut key_id = [0u8; 16];
+            key_id.copy_from_slice(&digest[..16]);
+            let (alias, _signer) = store.create(key_id).map_err(|_| STORAGE)?;
+            let res = profile.db.execute(
+                "INSERT INTO joins(op_id,request,grp,invite,display,secret,key_alias,state,destination,started)
+                 SELECT ?,?,?,?,?,NULL,?,'new',?,? WHERE (SELECT count(*) FROM joins)<256",
+                params![
+                    op,
+                    request,
+                    group,
+                    invite,
+                    req.display_name,
+                    alias,
+                    reviewed,
+                    0i64
+                ],
+            );
+            match res {
+                Ok(1) => 1,
+                Ok(other) => {
+                    store.delete(&alias);
+                    other
+                }
+                Err(err) => {
+                    store.delete(&alias);
+                    return Err(err.into());
+                }
+            }
+        } else {
+            let key = loop {
+                let secret = Zeroizing::new(spaces_client::random::<32>()?);
+                if let Ok(key) = SoftwareKey::from_secret_bytes(&secret) {
+                    break key;
+                }
+            };
+            profile.db.execute(
+                "INSERT INTO joins(op_id,request,grp,invite,display,secret,key_alias,state,destination,started)
+                 SELECT ?,?,?,?,?,?,NULL,'new',?,? WHERE (SELECT count(*) FROM joins)<256",
+                params![
+                    op,
+                    request,
+                    group,
+                    invite,
+                    req.display_name,
+                    &*key.secret_bytes(),
+                    reviewed,
+                    0i64
+                ],
+            )?
         }
+    } else {
+        let key = loop {
+            let secret = Zeroizing::new(spaces_client::random::<32>()?);
+            if let Ok(key) = SoftwareKey::from_secret_bytes(&secret) {
+                break key;
+            }
+        };
+        profile.db.execute(
+            "INSERT INTO joins(op_id,request,grp,invite,display,secret,key_alias,state,destination,started)
+             SELECT ?,?,?,?,?,?,NULL,'new',?,? WHERE (SELECT count(*) FROM joins)<256",
+            params![
+                op,
+                request,
+                group,
+                invite,
+                req.display_name,
+                &*key.secret_bytes(),
+                reviewed,
+                // Private joins note the challenge, managed joins note the first send.
+                0i64
+            ],
+        )?
     };
-    let inserted = profile.db.execute(
-        "INSERT INTO joins(op_id,request,grp,invite,display,secret,state,destination,started)
-         SELECT ?,?,?,?,?,?,'new',?,? WHERE (SELECT count(*) FROM joins)<256",
-        params![
-            op,
-            request,
-            group,
-            invite,
-            req.display_name,
-            &*key.secret_bytes(),
-            reviewed,
-            // Private joins note the challenge, managed joins note the first send.
-            0i64
-        ],
-    )?;
     if inserted != 1 {
         return Err(crate::FULL);
     }
@@ -352,14 +446,14 @@ async fn apply(profile: &mut Profile, op: &str, mut row: Row) -> Result<Value> {
             Ok(())
         })
         .await?;
-    save_pending(profile, op, &mut row, &key, pending)
+    save_pending(profile, op, &mut row, key.public_key(), pending)
 }
 
 fn save_pending(
     profile: &Profile,
     op: &str,
     row: &mut Row,
-    key: &SoftwareKey,
+    applicant: PublicKey,
     pending: Pending,
 ) -> Result<Value> {
     profile.db.execute(
@@ -368,7 +462,7 @@ fn save_pending(
     )?;
     row.pending = Some(pending.id);
     row.expires = Some(pending.expires);
-    pending_result(op, row, key)
+    pending_result(op, row, applicant)
 }
 
 /// Where a join whose reply was lost before its request ID was saved stands.
@@ -440,7 +534,7 @@ async fn status_of(profile: &mut Profile, op: &str, mut row: Row) -> Result<Valu
     let key = key(&row)?;
     let id = row.pending.ok_or(STORAGE)?;
     match profile.endpoint.pending_status(&key, row.group, id).await? {
-        PendingState::Pending => pending_result(op, &row, &key),
+        PendingState::Pending => pending_result(op, &row, key.public_key()),
         PendingState::Approved => joined(profile, op, &row).await,
         PendingState::Closed => {
             set_state(profile, op, "closed")?;
