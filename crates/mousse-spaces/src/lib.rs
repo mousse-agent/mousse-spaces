@@ -125,14 +125,14 @@ struct Fence {
     generation: std::sync::atomic::AtomicU64,
 }
 #[derive(Clone, Default)]
-struct Fences(
+pub(crate) struct Fences(
     Arc<std::sync::Mutex<std::collections::HashMap<spaces_core::Id, std::sync::Weak<Fence>>>>,
 );
 impl Fences {
     /// The fence for a Group an established session is authorized for. An
     /// entry lives only while a session holds it, so the map is bounded by
     /// open connections.
-    fn get(&self, group: spaces_core::Id) -> Arc<Fence> {
+    pub(crate) fn get(&self, group: spaces_core::Id) -> Arc<Fence> {
         let mut map = self.0.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(live) = map.get(&group).and_then(std::sync::Weak::upgrade) {
             return live;
@@ -398,6 +398,8 @@ impl Server {
         matches!(self.engine.lock().await.backend, Backend::Managed(_)).then(|| Admin {
             engine: self.engine.clone(),
             denials: self.denials.clone(),
+            fences: self.fences.clone(),
+            changes: self.changes.clone(),
         })
     }
     /// Tighten or relax the slow-subscriber bounds.

@@ -830,3 +830,42 @@ async fn deletion_is_explicit_in_the_supervisor_reply() {
     r.server.abort();
     r.listener.abort();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn revoke_endpoint_admin_op_revokes_durably_and_reports_outcomes() {
+    let dir = tempfile::tempdir().unwrap();
+    let r = start(dir.path()).await;
+    initialize(&r).await;
+    let owner = key(0x33);
+    let revoke = |space: Id, ep: [u8; 32]| {
+        cbor::encode(&Value::Map(vec![
+            (1, Value::Text("revoke_endpoint".into())),
+            (2, Value::Bytes(space.to_vec())),
+            (3, Value::Bytes(ep.to_vec())),
+        ]))
+    };
+    let reply = admin_call(&r.admin, &revoke(SPACE, [0xe0; 32]))
+        .await
+        .unwrap();
+    assert_eq!(outcome(&reply), "revoked");
+    let mut f = Fields::decode(&reply).unwrap();
+    assert_eq!(f.uint(4).unwrap(), 1); // revoked_devices
+    assert_eq!(f.uint(5).unwrap(), 0); // already_revoked
+    assert_eq!(f.uint(8).unwrap(), 0); // unmapped_legacy_devices
+    // Owner's old key can no longer open a session.
+    assert!(r
+        .e
+        .open_managed(&owner, SPACE, pass_by(&key(0x11), &owner, "open", [0xe0; 32]))
+        .await
+        .is_err());
+    // Retry is idempotent and reports already_revoked = 1.
+    let retry = admin_call(&r.admin, &revoke(SPACE, [0xe0; 32]))
+        .await
+        .unwrap();
+    assert_eq!(outcome(&retry), "revoked");
+    let mut rf = Fields::decode(&retry).unwrap();
+    assert_eq!(rf.uint(4).unwrap(), 0);
+    assert_eq!(rf.uint(5).unwrap(), 1);
+    r.server.abort();
+    r.listener.abort();
+}
