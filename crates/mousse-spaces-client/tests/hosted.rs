@@ -2990,3 +2990,392 @@ async fn upgrade_keeps_existing_software_hosted_and_join_rows_working_with_keyst
     );
     let _ = stop.send(());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn leaving_discovered_keystore_group_deletes_row_and_alias_across_restart() {
+    use mousse_spaces_client::{Operation, Profile};
+    use std::sync::Arc;
+
+    let data = tempfile::tempdir().unwrap();
+    let owner_dir = tempfile::tempdir().unwrap();
+    let phone_dir = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    {
+        protect(owner_dir.path(), 0o700);
+        protect(phone_dir.path(), 0o700);
+    }
+    let (port, ca, stop) = node_with(&data.path().join("node"), true).await;
+    let issuer = key(0x11);
+    let server_key = key(1).public_key();
+    let origin = format!("https://localhost:{port}");
+    let op_hex = "4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c";
+    let make_pass = |device: &PublicKey, purpose: &str, creation: Option<&str>, ep: [u8; 32]| {
+        let mut pass = claims(&issuer, &server_key, 1, device, purpose, 120_000);
+        pass.endpoint_ref = ep;
+        pass.creation_op_id = creation.map(|_| [0x4c; 16]);
+        let (bytes, expires) = sign(&issuer, pass);
+        let mut v = json!({
+            "spaceId": hex::encode(SPACE),
+            "purpose": purpose,
+            "origin": origin,
+            "serverKey": hex::encode(server_key.as_bytes()),
+            "pass": bytes,
+            "expires": expires,
+        });
+        if let Some(c) = creation {
+            v["creationOpId"] = json!(c);
+        }
+        v.to_string()
+    };
+
+    // Device 1 creates the Space.
+    let mut owner = Profile::open_hosted(owner_dir.path(), [1; 16]).unwrap();
+    owner.set_plus_issuers(vec![issuer.public_key()]);
+    owner.set_hosted_roots(Some(vec![ca.clone()]));
+    let create_req = json!({
+        "target": "hosted",
+        "opId": op_hex,
+        "name": "LeaveDisc",
+        "displayName": "Ada"
+    })
+    .to_string();
+    let init = owner.request(Operation::Create, &create_req).await.unwrap();
+    let owner_pub =
+        PublicKey::from_sec1(&hex::decode(init["devicePublicKey"].as_str().unwrap()).unwrap())
+            .unwrap();
+    owner
+        .request(
+            Operation::PassSupply,
+            &make_pass(&owner_pub, "initialize", Some(op_hex), [0xe1; 32]),
+        )
+        .await
+        .unwrap();
+    let created = owner.request(Operation::Create, &create_req).await.unwrap();
+    let general = created["channelId"].as_str().unwrap().to_owned();
+
+    // Add a second owner device? No — a Space owner can't leave if sole owner, so use Delete!
+    // Device 2 enrolls from discovery with a keystore.
+    let ks = Arc::new(TestMockKeyStore::default());
+    let mut phone = Profile::open_hosted(phone_dir.path(), [2; 16]).unwrap();
+    phone.set_plus_issuers(vec![issuer.public_key()]);
+    phone.set_hosted_roots(Some(vec![ca.clone()]));
+    phone.set_hosted_key_store(Some(ks.clone())).unwrap();
+    phone
+        .request(
+            Operation::HostedSync,
+            &json!({
+                "spaces": [{"spaceId": hex::encode(SPACE), "state": "active", "epoch": 1, "owned": true, "name": "LeaveDisc"}],
+                "complete": true
+            })
+            .to_string(),
+        )
+        .await
+        .unwrap();
+    let disc = phone.request(Operation::List, "{}").await.unwrap()["groups"][0]["groupId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        phone
+            .request(
+                Operation::Open,
+                &json!({"groupId": disc, "channelId": general}).to_string(),
+            )
+            .await
+            .unwrap_err()
+            .code(),
+        "pass_required"
+    );
+    let ev = phone.take_events().into_iter().next().unwrap();
+    let phone_pub =
+        PublicKey::from_sec1(&hex::decode(ev["devicePublicKey"].as_str().unwrap()).unwrap())
+            .unwrap();
+    let phone_group = ev["groupId"].as_str().unwrap().to_owned();
+    phone
+        .request(
+            Operation::PassSupply,
+            &make_pass(&phone_pub, "open", None, [0xe2; 32]),
+        )
+        .await
+        .unwrap();
+    let info = phone
+        .request(
+            Operation::Info,
+            &json!({"groupId": phone_group}).to_string(),
+        )
+        .await
+        .unwrap();
+    let rev = info["revision"].as_str().unwrap().to_owned();
+    let alias = ks.created.lock().unwrap()[0].clone();
+
+    // Retire via Leave (Device 1 is the other active device on the same owner member).
+    phone
+        .request(
+            Operation::Delete,
+            &json!({"groupId": phone_group, "opId": "del-disc", "expectedRevision": rev})
+                .to_string(),
+        )
+        .await
+        .unwrap();
+    drop(phone);
+
+    let row_count: i64 = rusqlite::Connection::open(phone_dir.path().join("client.sqlite"))
+        .unwrap()
+        .query_row(
+            "SELECT count(*) FROM discovered_hosted WHERE space=?",
+            [SPACE],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(row_count, 0, "retire must delete discovered_hosted row");
+    assert!(
+        ks.deleted.lock().unwrap().contains(&alias),
+        "retire must delete keystore alias"
+    );
+    assert!(!ks.keys.lock().unwrap().contains_key(&alias));
+
+    // Restart with the same keystore: retired Group must not reappear.
+    let mut phone = Profile::open_hosted(phone_dir.path(), [2; 16]).unwrap();
+    phone.set_plus_issuers(vec![issuer.public_key()]);
+    phone.set_hosted_roots(Some(vec![ca]));
+    phone.set_hosted_key_store(Some(ks)).unwrap();
+    assert_eq!(
+        phone.request(Operation::List, "{}").await.unwrap()["groups"],
+        json!([])
+    );
+    let _ = stop.send(());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn set_hosted_key_store_skips_unopenable_alias_and_keeps_discovered() {
+    use mousse_spaces_client::{HostedKeyStore, Operation, Profile, SpaceSigner};
+    use std::sync::Arc;
+
+    struct FailingAliasStore {
+        inner: Arc<TestMockKeyStore>,
+        broken_alias: String,
+    }
+    impl HostedKeyStore for FailingAliasStore {
+        fn create(
+            &self,
+            id: Id,
+        ) -> std::result::Result<
+            (String, Box<dyn SpaceSigner>),
+            mousse_net_core::identity::SignerError,
+        > {
+            self.inner.create(id)
+        }
+        fn open(
+            &self,
+            alias: &str,
+        ) -> std::result::Result<Box<dyn SpaceSigner>, mousse_net_core::identity::SignerError>
+        {
+            if alias == self.broken_alias {
+                return Err(mousse_net_core::identity::SignerError(
+                    "key invalidated".into(),
+                ));
+            }
+            self.inner.open(alias)
+        }
+        fn delete(&self, alias: &str) {
+            self.inner.delete(alias);
+        }
+    }
+
+    let data = tempfile::tempdir().unwrap();
+    let owner_dir = tempfile::tempdir().unwrap();
+    let phone_dir = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    {
+        protect(owner_dir.path(), 0o700);
+        protect(phone_dir.path(), 0o700);
+    }
+    let (port, ca, stop) = node_with(&data.path().join("node"), true).await;
+    let issuer = key(0x11);
+    let server_key = key(1).public_key();
+    let origin = format!("https://localhost:{port}");
+    let op_hex = "5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c";
+    let make_pass = |device: &PublicKey, purpose: &str, creation: Option<&str>, ep: [u8; 32]| {
+        let mut pass = claims(&issuer, &server_key, 1, device, purpose, 120_000);
+        pass.endpoint_ref = ep;
+        pass.creation_op_id = creation.map(|_| [0x5c; 16]);
+        let (bytes, expires) = sign(&issuer, pass);
+        let mut v = json!({
+            "spaceId": hex::encode(SPACE),
+            "purpose": purpose,
+            "origin": origin,
+            "serverKey": hex::encode(server_key.as_bytes()),
+            "pass": bytes,
+            "expires": expires,
+        });
+        if let Some(c) = creation {
+            v["creationOpId"] = json!(c);
+        }
+        v.to_string()
+    };
+
+    let mut owner = Profile::open_hosted(owner_dir.path(), [1; 16]).unwrap();
+    owner.set_plus_issuers(vec![issuer.public_key()]);
+    owner.set_hosted_roots(Some(vec![ca.clone()]));
+    let create_req = json!({
+        "target": "hosted",
+        "opId": op_hex,
+        "name": "Healthy",
+        "displayName": "Ada"
+    })
+    .to_string();
+    let init = owner.request(Operation::Create, &create_req).await.unwrap();
+    let owner_pub =
+        PublicKey::from_sec1(&hex::decode(init["devicePublicKey"].as_str().unwrap()).unwrap())
+            .unwrap();
+    owner
+        .request(
+            Operation::PassSupply,
+            &make_pass(&owner_pub, "initialize", Some(op_hex), [0xe1; 32]),
+        )
+        .await
+        .unwrap();
+    let created = owner.request(Operation::Create, &create_req).await.unwrap();
+    let general = created["channelId"].as_str().unwrap().to_owned();
+
+    // Enroll both SPACE (healthy) and SPACE_B (will fail open on restart).
+    let space_b: Id = [0xbb; 16];
+    let ks = Arc::new(TestMockKeyStore::default());
+    let mut phone = Profile::open_hosted(phone_dir.path(), [2; 16]).unwrap();
+    phone.set_plus_issuers(vec![issuer.public_key()]);
+    phone.set_hosted_roots(Some(vec![ca.clone()]));
+    phone.set_hosted_key_store(Some(ks.clone())).unwrap();
+    phone
+        .request(
+            Operation::HostedSync,
+            &json!({
+                "spaces": [
+                    {"spaceId": hex::encode(SPACE), "state": "active", "epoch": 1, "owned": true, "name": "Healthy"},
+                    {"spaceId": hex::encode(space_b), "state": "active", "epoch": 1, "owned": true, "name": "BrokenKey"}
+                ],
+                "complete": true
+            })
+            .to_string(),
+        )
+        .await
+        .unwrap();
+    let listed = phone.request(Operation::List, "{}").await.unwrap();
+    let groups = listed["groups"].as_array().unwrap();
+    let disc_a = groups
+        .iter()
+        .find(|g| g["spaceId"] == hex::encode(SPACE))
+        .unwrap()["groupId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let disc_b = groups
+        .iter()
+        .find(|g| g["spaceId"] == hex::encode(space_b))
+        .unwrap()["groupId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        phone
+            .request(
+                Operation::Open,
+                &json!({"groupId": disc_a, "channelId": general}).to_string(),
+            )
+            .await
+            .unwrap_err()
+            .code(),
+        "pass_required"
+    );
+    let ev_a = phone.take_events().into_iter().next().unwrap();
+    let pub_a =
+        PublicKey::from_sec1(&hex::decode(ev_a["devicePublicKey"].as_str().unwrap()).unwrap())
+            .unwrap();
+    let handle_a = ev_a["groupId"].as_str().unwrap().to_owned();
+    assert_eq!(
+        phone
+            .request(
+                Operation::Open,
+                &json!({"groupId": disc_b, "channelId": general}).to_string(),
+            )
+            .await
+            .unwrap_err()
+            .code(),
+        "pass_required"
+    );
+    phone.take_events();
+    drop(phone);
+
+    let broken_alias: String = rusqlite::Connection::open(phone_dir.path().join("client.sqlite"))
+        .unwrap()
+        .query_row(
+            "SELECT key_alias FROM discovered_hosted WHERE space=?",
+            [space_b],
+            |r| r.get(0),
+        )
+        .unwrap();
+
+    // Reopen with FailingAliasStore: must NOT fail set_hosted_key_store.
+    let failing = Arc::new(FailingAliasStore {
+        inner: ks,
+        broken_alias,
+    });
+    let mut phone = Profile::open_hosted(phone_dir.path(), [2; 16]).unwrap();
+    phone.set_plus_issuers(vec![issuer.public_key()]);
+    phone.set_hosted_roots(Some(vec![ca]));
+    phone.set_hosted_key_store(Some(failing)).unwrap();
+
+    phone
+        .request(
+            Operation::PassSupply,
+            &make_pass(&pub_a, "open", None, [0xe2; 32]),
+        )
+        .await
+        .unwrap();
+    let mut all_groups = Vec::new();
+    let mut cursor: Option<String> = None;
+    loop {
+        let req = match &cursor {
+            Some(c) => json!({"cursor": c}).to_string(),
+            None => "{}".to_owned(),
+        };
+        let page = phone.request(Operation::List, &req).await.unwrap();
+        all_groups.extend(page["groups"].as_array().unwrap().iter().cloned());
+        cursor = page["next"].as_str().map(str::to_owned);
+        if cursor.is_none() {
+            break;
+        }
+    }
+    assert_eq!(
+        all_groups.len(),
+        2,
+        "both spaces must remain listed: {all_groups:?}"
+    );
+    let entry_a = all_groups
+        .iter()
+        .find(|g| g["groupId"] == handle_a)
+        .unwrap();
+    assert!(entry_a.get("discovered").is_none());
+    let entry_b = all_groups
+        .iter()
+        .find(|g| g["spaceId"] == hex::encode(space_b))
+        .unwrap();
+    assert_eq!(entry_b["discovered"], true);
+    let handle_b = entry_b["groupId"].as_str().unwrap().to_owned();
+
+    // Opening the broken Group fails for that Group only; healthy Group still opens.
+    assert!(phone
+        .request(
+            Operation::Open,
+            &json!({"groupId": handle_b, "channelId": general}).to_string(),
+        )
+        .await
+        .is_err());
+    assert_eq!(
+        phone
+            .request(Operation::Info, &json!({"groupId": handle_a}).to_string())
+            .await
+            .unwrap()["name"],
+        "Healthy"
+    );
+    let _ = stop.send(());
+}
