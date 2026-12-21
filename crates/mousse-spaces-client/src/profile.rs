@@ -385,6 +385,84 @@ pub(crate) fn enroll_hosted(
     )
 }
 
+/// Device key material persisted in `client.sqlite`: either a grandfathered
+/// raw 32-byte software secret or a platform keystore alias.
+pub(crate) enum StoredKey {
+    Secret(Zeroizing<[u8; 32]>),
+    Alias(String),
+}
+
+impl StoredKey {
+    pub(crate) fn from_row(secret: Option<[u8; 32]>, alias: Option<String>) -> Result<Self> {
+        match (secret, alias) {
+            (Some(bytes), None) => Ok(Self::Secret(Zeroizing::new(bytes))),
+            (None, Some(alias)) => {
+                let len = alias.chars().count();
+                if (1..=256).contains(&len) {
+                    Ok(Self::Alias(alias))
+                } else {
+                    Err(STORAGE)
+                }
+            }
+            _ => Err(STORAGE),
+        }
+    }
+
+    pub(crate) fn open_signer(&self, profile: &Profile) -> Result<Box<dyn SpaceSigner>> {
+        match self {
+            Self::Secret(bytes) => Ok(Box::new(
+                SoftwareKey::from_secret_bytes(bytes).map_err(|_| STORAGE)?,
+            )),
+            Self::Alias(alias) => profile
+                .hosted_key_store
+                .as_ref()
+                .ok_or(STORAGE)?
+                .open(alias)
+                .map_err(|_| STORAGE),
+        }
+    }
+
+    pub(crate) fn public_key(&self, profile: &Profile) -> Result<PublicKey> {
+        Ok(self.open_signer(profile)?.public_key())
+    }
+}
+
+pub(crate) fn hosted_handle(profile_id: Id, group: Id, public: &PublicKey) -> String {
+    let digest = Sha256::new()
+        .chain_update(b"spaces-profile-hosted-v1")
+        .chain_update(profile_id)
+        .chain_update(group)
+        .chain_update(public.as_bytes())
+        .finalize();
+    hex::encode(&digest[..16])
+}
+
+pub(crate) fn hosted_binding_signer(
+    profile_id: Id,
+    group: Id,
+    signer: Box<dyn SpaceSigner>,
+    pins: &Pins,
+    joined: bool,
+) -> Binding {
+    let public = signer.public_key();
+    let hosted = Hosted {
+        joined,
+        supplied: Mutex::new(None),
+        need: AtomicBool::new(false),
+        bot_supplied: Mutex::new(HashMap::new()),
+        bot_needs: Mutex::new(Vec::new()),
+        bot_sessions: tokio::sync::Mutex::new(HashMap::new()),
+        pins: pins.clone(),
+    };
+    Binding {
+        handle: hosted_handle(profile_id, group, &public),
+        group,
+        public,
+        signer,
+        hosted: Some(hosted),
+    }
+}
+
 /// Bind a Group hosted by Mousse Plus backed by a [`SpaceSigner`] handle
 /// (such as a platform keystore key) instead of a raw 32-byte secret.
 pub(crate) fn enroll_hosted_signer(
@@ -395,31 +473,9 @@ pub(crate) fn enroll_hosted_signer(
     pins: &Pins,
     joined: bool,
 ) -> Result<()> {
-    let public = signer.public_key();
-    let digest = Sha256::new()
-        .chain_update(b"spaces-profile-hosted-v1")
-        .chain_update(profile_id)
-        .chain_update(group)
-        .chain_update(public.as_bytes())
-        .finalize();
-    let hosted = Hosted {
-        joined,
-        supplied: Mutex::new(None),
-        need: AtomicBool::new(false),
-        bot_supplied: Mutex::new(HashMap::new()),
-        bot_needs: Mutex::new(Vec::new()),
-        bot_sessions: tokio::sync::Mutex::new(HashMap::new()),
-        pins: pins.clone(),
-    };
     push(
         groups,
-        Binding {
-            handle: hex::encode(&digest[..16]),
-            group,
-            public,
-            signer,
-            hosted: Some(hosted),
-        },
+        hosted_binding_signer(profile_id, group, signer, pins, joined),
     )
 }
 
@@ -430,30 +486,14 @@ pub(crate) fn hosted_binding(
     pins: &Pins,
     joined: bool,
 ) -> Result<Binding> {
-    let key = SoftwareKey::from_secret_bytes(secret).map_err(|_| STORAGE)?;
     let signer = SoftwareKey::from_secret_bytes(secret).map_err(|_| STORAGE)?;
-    let digest = Sha256::new()
-        .chain_update(b"spaces-profile-hosted-v1")
-        .chain_update(profile_id)
-        .chain_update(group)
-        .chain_update(key.public_key().as_bytes())
-        .finalize();
-    let hosted = Hosted {
-        joined,
-        supplied: Mutex::new(None),
-        need: AtomicBool::new(false),
-        bot_supplied: Mutex::new(HashMap::new()),
-        bot_needs: Mutex::new(Vec::new()),
-        bot_sessions: tokio::sync::Mutex::new(HashMap::new()),
-        pins: pins.clone(),
-    };
-    Ok(Binding {
-        handle: hex::encode(&digest[..16]),
+    Ok(hosted_binding_signer(
+        profile_id,
         group,
-        public: signer.public_key(),
-        signer: Box::new(signer),
-        hosted: Some(hosted),
-    })
+        Box::new(signer),
+        pins,
+        joined,
+    ))
 }
 
 pub(crate) fn fixed<const N: usize>(s: &str) -> Result<[u8; N]> {
@@ -484,11 +524,13 @@ fn prepare_hosted(db: &Connection) -> Result<()> {
     const CREATE: &str = "CREATE TABLE hosted (
         op_id BLOB PRIMARY KEY CHECK(length(op_id)=16),
         request TEXT NOT NULL,
-        secret BLOB NOT NULL CHECK(length(secret)=32),
+        secret BLOB CHECK(secret IS NULL OR length(secret)=32),
+        key_alias TEXT CHECK(key_alias IS NULL OR (length(key_alias) BETWEEN 1 AND 256 AND secret IS NULL)),
         space BLOB UNIQUE CHECK(length(space)=16),
         owner BLOB CHECK(length(owner)=16),
         general BLOB CHECK(length(general)=16),
         state TEXT NOT NULL,
+        CHECK((secret IS NULL) != (key_alias IS NULL)),
         CHECK((state='cancelling' AND owner IS NULL AND general IS NULL)
            OR (state IN ('reserving','unconfirmed') AND space IS NULL AND owner IS NULL AND general IS NULL)
            OR (state='initializing' AND space IS NOT NULL AND owner IS NULL AND general IS NULL)
@@ -505,7 +547,7 @@ fn prepare_hosted(db: &Connection) -> Result<()> {
         db.execute_batch(CREATE)?;
         return Ok(());
     };
-    if sql.contains("'cancelling'") {
+    if sql.contains("'cancelling'") && sql.contains("key_alias") {
         return Ok(());
     }
     let columns: String = db.query_row(
@@ -516,32 +558,92 @@ fn prepare_hosted(db: &Connection) -> Result<()> {
         "op_id,request,secret,grp,owner,general,state" => {
             // The first journal had no attempt marker. An open pass may
             // be the only way to recover a committed creation after a crash.
-            "SELECT op_id,request,secret,grp,owner,general,
+            "SELECT op_id,request,secret,NULL,grp,owner,general,
                     CASE WHEN state='reserving' THEN 'unconfirmed' ELSE state END
              FROM hosted_previous"
         }
         // Only an attempted initialization needs an open pass for recovery.
         // A trust failure could leave a space behind with attempted=0.
         "op_id,request,secret,grp,owner,general,space,attempted,state" => {
-            "SELECT op_id,request,secret,
+            "SELECT op_id,request,secret,NULL,
                     CASE WHEN state='created' THEN grp WHEN attempted=1 THEN space END,
                     owner,general,
                     CASE WHEN state='reserving' AND attempted=1 THEN 'initializing' ELSE state END
              FROM hosted_previous"
         }
         "op_id,request,secret,space,owner,general,state" => {
-            "SELECT op_id,request,secret,space,owner,general,state FROM hosted_previous"
+            "SELECT op_id,request,secret,NULL,space,owner,general,state FROM hosted_previous"
         }
         _ => return Err(STORAGE),
     };
     db.execute_batch("ALTER TABLE hosted RENAME TO hosted_previous")?;
     db.execute_batch(CREATE)?;
     let insert = format!(
-        "INSERT INTO hosted(op_id,request,secret,space,owner,general,state)
+        "INSERT INTO hosted(op_id,request,secret,key_alias,space,owner,general,state)
          {copy} ORDER BY rowid"
     );
     db.execute(&insert, [])?;
     db.execute_batch("DROP TABLE hosted_previous")?;
+    Ok(())
+}
+
+// Runs inside the profile's exclusive setup transaction so existing software
+// rows stay intact while managed joins gain nullable secret + key_alias.
+fn prepare_joins(db: &Connection) -> Result<()> {
+    const CREATE: &str = "CREATE TABLE joins (
+        op_id TEXT PRIMARY KEY, request TEXT NOT NULL,
+        grp BLOB NOT NULL CHECK(length(grp)=16),
+        invite BLOB NOT NULL CHECK(length(invite)=16),
+        display TEXT NOT NULL,
+        secret BLOB CHECK(secret IS NULL OR length(secret)=32),
+        key_alias TEXT CHECK(key_alias IS NULL OR (length(key_alias) BETWEEN 1 AND 256 AND secret IS NULL)),
+        pending BLOB CHECK(length(pending)=16),
+        expires INTEGER,
+        state TEXT NOT NULL,
+        destination TEXT NOT NULL,
+        started INTEGER NOT NULL DEFAULT 0,
+        CHECK((secret IS NULL) != (key_alias IS NULL)),
+        CHECK(destination='managed' OR secret IS NOT NULL)
+    ) STRICT;";
+    let Some(sql) = db
+        .query_row(
+            "SELECT sql FROM sqlite_schema WHERE type='table' AND name='joins'",
+            [],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?
+    else {
+        db.execute_batch(CREATE)?;
+        return Ok(());
+    };
+    if sql.contains("key_alias") {
+        return Ok(());
+    }
+    let columns: String = db.query_row(
+        "SELECT group_concat(name, ',') FROM (SELECT name FROM pragma_table_info('joins') ORDER BY cid)",
+        [], |r| r.get(0),
+    )?;
+    let copy = match columns.as_str() {
+        // Profiles created before `started` existed record no challenge time
+        // and count as long expired.
+        "op_id,request,grp,invite,display,secret,pending,expires,state,destination" => {
+            "SELECT op_id,request,grp,invite,display,secret,NULL,pending,expires,state,destination,0
+             FROM joins_previous"
+        }
+        "op_id,request,grp,invite,display,secret,pending,expires,state,destination,started" => {
+            "SELECT op_id,request,grp,invite,display,secret,NULL,pending,expires,state,destination,started
+             FROM joins_previous"
+        }
+        _ => return Err(STORAGE),
+    };
+    db.execute_batch("ALTER TABLE joins RENAME TO joins_previous")?;
+    db.execute_batch(CREATE)?;
+    let insert = format!(
+        "INSERT INTO joins(op_id,request,grp,invite,display,secret,key_alias,pending,expires,state,destination,started)
+         {copy} ORDER BY rowid"
+    );
+    db.execute(&insert, [])?;
+    db.execute_batch("DROP TABLE joins_previous")?;
     Ok(())
 }
 
@@ -631,18 +733,6 @@ impl Profile {
                 expected INTEGER NOT NULL CHECK(expected>=0),
                 settled INTEGER NOT NULL,
                 PRIMARY KEY(scope,op_id)
-            ) STRICT;
-            CREATE TABLE IF NOT EXISTS joins (
-                op_id TEXT PRIMARY KEY, request TEXT NOT NULL,
-                grp BLOB NOT NULL CHECK(length(grp)=16),
-                invite BLOB NOT NULL CHECK(length(invite)=16),
-                display TEXT NOT NULL,
-                secret BLOB NOT NULL CHECK(length(secret)=32),
-                pending BLOB CHECK(length(pending)=16),
-                expires INTEGER,
-                state TEXT NOT NULL,
-                destination TEXT NOT NULL,
-                started INTEGER NOT NULL DEFAULT 0
             ) STRICT;
             CREATE TABLE IF NOT EXISTS issuers (
                 id INTEGER PRIMARY KEY CHECK(id=1),
@@ -738,6 +828,7 @@ impl Profile {
             ) STRICT;",
         )?;
         prepare_hosted(&db)?;
+        prepare_joins(&db)?;
         db.execute_batch("COMMIT;")?;
         let has_alias: bool = db.query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('discovered_hosted') WHERE name='key_alias')",
@@ -748,16 +839,6 @@ impl Profile {
             db.execute_batch(
                 "ALTER TABLE discovered_hosted ADD COLUMN key_alias TEXT CHECK(key_alias IS NULL OR (length(key_alias) BETWEEN 1 AND 256 AND secret IS NULL));",
             )?;
-        }
-        // Profiles created before `started` existed gain it here. Their rows
-        // record no challenge time and count as long expired.
-        let has_started: bool = db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('joins') WHERE name='started')",
-            [],
-            |r| r.get(0),
-        )?;
-        if !has_started {
-            db.execute_batch("ALTER TABLE joins ADD COLUMN started INTEGER NOT NULL DEFAULT 0")?;
         }
         // A Group joined through this profile signs with the key it applied with.
         // Only on the server it was reviewed for. A key joined elsewhere stays
@@ -783,11 +864,11 @@ impl Profile {
         // Hosted creations and approved applicants use the original device key.
         let hosted: Vec<(Id, [u8; 32], bool)> = db
             .prepare(
-                "SELECT space,secret,0 FROM hosted WHERE state='created'
+                "SELECT space,secret,0 FROM hosted WHERE state='created' AND secret IS NOT NULL
                       UNION ALL SELECT grp,secret,1 FROM joins
-                      WHERE state='joined' AND destination='managed'
+                      WHERE state='joined' AND destination='managed' AND secret IS NOT NULL
                       UNION ALL SELECT space,secret,1 FROM discovered_hosted
-                      WHERE secret IS NOT NULL ORDER BY 1",
+                      WHERE secret IS NOT NULL ORDER BY 1, 3",
             )?
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
             .collect::<rusqlite::Result<_>>()?;
@@ -857,23 +938,40 @@ impl Profile {
         let Some(store) = store else {
             return Ok(());
         };
-        let rows: Vec<(Id, String)> = self
+        let retired: Vec<String> = self
             .db
-            .prepare("SELECT space, key_alias FROM discovered_hosted WHERE key_alias IS NOT NULL ORDER BY space")?
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .prepare("SELECT scope FROM departures")?
+            .query_map([], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?;
-        for (group, alias) in rows {
+        let rows: Vec<(Id, String, bool)> = self
+            .db
+            .prepare(
+                "SELECT space, key_alias, 0 FROM hosted
+                 WHERE state='created' AND key_alias IS NOT NULL
+                 UNION ALL SELECT grp, key_alias, 1 FROM joins
+                 WHERE state='joined' AND destination='managed' AND key_alias IS NOT NULL
+                 UNION ALL SELECT space, key_alias, 1 FROM discovered_hosted
+                 WHERE key_alias IS NOT NULL
+                 ORDER BY 1, 3",
+            )?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        for (group, alias, joined) in rows {
             if self.groups.iter().any(|g| g.group == group) {
                 continue;
             }
             let signer = store.open(&alias).map_err(|_| STORAGE)?;
+            let handle = hosted_handle(self.profile_id, group, &signer.public_key());
+            if retired.contains(&handle) {
+                continue;
+            }
             enroll_hosted_signer(
                 &mut self.groups,
                 self.profile_id,
                 group,
                 signer,
                 &self.plus_issuers,
-                true,
+                joined,
             )?;
         }
         self.sort();
