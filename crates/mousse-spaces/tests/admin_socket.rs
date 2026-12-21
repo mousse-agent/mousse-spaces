@@ -141,6 +141,7 @@ async fn start(dir: &Path) -> Running {
             assignments,
             node_id: node_id(),
             boot_id: BOOT,
+            auto_bind_devices: false,
         },
         cert.clone(),
         leaf_key.serialize_der(),
@@ -337,12 +338,12 @@ async fn a_denied_endpoint_loses_its_sessions_and_passes() {
         .open_managed(&owner, SPACE, open([0xe0; 32]))
         .await
         .is_err());
-    // Another endpoint is unaffected.
+    // Same owner key cannot switch endpoint_ref.
     assert!(r
         .e
         .open_managed(&owner, SPACE, open([0xe1; 32]))
         .await
-        .is_ok());
+        .is_err());
 
     // Past, too distant or malformed denials are refused.
     let past = admin_call(&r.admin, &deny([1; 32], 1)).await.unwrap();
@@ -370,16 +371,16 @@ async fn a_denied_endpoint_loses_its_sessions_and_passes() {
 
     // Deny then undeny back to back: a session admitted before stays closed.
     let mut old =
-        r.e.open_managed(&owner, SPACE, open([0xe2; 32]))
+        r.e.open_managed(&owner, SPACE, open([0xe0; 32]))
             .await
             .unwrap();
     old.group_info().await.unwrap();
     let until = now().unwrap() + 60_000;
-    assert_eq!(call(deny([0xe2; 32], until)).await, "denied");
-    assert_eq!(call(undeny([0xe2; 32])).await, "undenied");
+    assert_eq!(call(deny([0xe0; 32], until)).await, "denied");
+    assert_eq!(call(undeny([0xe0; 32])).await, "undenied");
     assert!(old.group_info().await.is_err());
     let mut fresh =
-        r.e.open_managed(&owner, SPACE, open([0xe2; 32]))
+        r.e.open_managed(&owner, SPACE, open([0xe0; 32]))
             .await
             .unwrap();
     fresh.group_info().await.unwrap();
@@ -675,6 +676,7 @@ async fn a_node_id_that_is_not_the_signing_key_hash_refuses_to_start() {
         assignments: Assignments::default(),
         node_id,
         boot_id: BOOT,
+        auto_bind_devices: false,
     };
     let bind = |node_id| {
         Server::bind_managed(
@@ -727,7 +729,8 @@ async fn roster_lists_person_refs_after_initialization() {
 /// `pass_by` for `purpose`, re-signed with another person and, for `join`, an invite.
 fn pass_as(device: &SoftwareKey, purpose: &str, person: [u8; 32], invite: Option<Id>) -> Vec<u8> {
     let issuer = key(0x11);
-    let env = SignedEnvelope::decode(&pass_by(&issuer, device, purpose, [0xe0; 32])).unwrap();
+    let ep = [device.public_key().as_bytes()[1]; 32];
+    let env = SignedEnvelope::decode(&pass_by(&issuer, device, purpose, ep)).unwrap();
     let mut p = SpacePass::decode(&env.record).unwrap();
     p.person_ref = person;
     p.invite_id = invite;

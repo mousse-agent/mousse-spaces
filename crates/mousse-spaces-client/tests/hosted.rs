@@ -191,6 +191,7 @@ async fn node(root: &Path) -> (u16, Vec<u8>, tokio::sync::oneshot::Sender<()>) {
             assignments,
             node_id: key(1).public_key().fingerprint(),
             boot_id: BOOT,
+            auto_bind_devices: false,
         },
         cert.der().to_vec(),
         leaf_key.serialize_der(),

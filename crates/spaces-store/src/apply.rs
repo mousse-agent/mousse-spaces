@@ -363,13 +363,15 @@ impl Session<'_> {
                         capacity(db, "SELECT count(*) FROM members WHERE active", MAX_PEOPLE)?;
                         changed(db.execute("UPDATE invites SET closed=1 WHERE id=? AND NOT closed", [invite])?)?;
                         let member = random_id()?;
+                        let dev_id = random_id()?;
                         db.execute("INSERT INTO members(id,display,role) VALUES(?,?,'member')", params![member, display])?;
                         db.execute(
                             "INSERT INTO devices(id,member_id,pub) VALUES(?,?,?)",
-                            params![random_id()?, member, applicant.as_bytes().as_slice()],
+                            params![dev_id, member, applicant.as_bytes().as_slice()],
                         )?;
                         record_approval(db, id, applicant)?;
                         record_person(db, id, member)?;
+                        crate::managed::record_invite_endpoint(db, id, member, dev_id, now)?;
                         member
                     } else {
                         changed(db.execute("UPDATE pending SET denied=1,display='' WHERE id=?", [id])?)?;

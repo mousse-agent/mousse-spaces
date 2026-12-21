@@ -319,6 +319,14 @@ fn serve_managed(
     issuers
         .load_file(issuer_file.as_ref())
         .map_err(|_| "invalid_issuer_keys")?;
+    let auto_bind_devices = matches!(
+        env::var("MOUSSE_SPACES_AUTO_BIND_DEVICES")
+            .ok()
+            .as_deref()
+            .map(str::to_ascii_lowercase)
+            .as_deref(),
+        Some("1" | "true")
+    );
     let managed = mousse_spaces::Managed {
         store: spaces_store::ManagedStore::open(root)?,
         issuers,
@@ -326,6 +334,7 @@ fn serve_managed(
         assignments: live.clone(),
         node_id,
         boot_id: id(boot)?,
+        auto_bind_devices,
     };
     let signing = load(signing)?;
     let live_issuers = managed.issuers.clone();

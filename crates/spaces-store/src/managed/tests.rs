@@ -127,6 +127,7 @@ fn initialization_wins_against_late_cancellation() {
         device: device.public_key(),
         deadline: std::time::Instant::now() + std::time::Duration::from_secs(60),
         person_ref: [0x70; 32],
+        endpoint_ref: [0x80; 32],
     };
     let before = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -181,6 +182,7 @@ fn roster_follows_membership_and_bots() {
         device: k.public_key(),
         deadline: std::time::Instant::now() + std::time::Duration::from_secs(60),
         person_ref: [0x70; 32],
+        endpoint_ref: [k.public_key().as_bytes()[1]; 32],
     };
     let owner = key(5);
     store
@@ -357,6 +359,7 @@ fn join_cleanup_rolls_back_when_the_lease_ends_mid_prune() {
         device: owner.public_key(),
         deadline: std::time::Instant::now() + std::time::Duration::from_secs(60),
         person_ref: [0x70; 32],
+        endpoint_ref: [0x80; 32],
     };
     store.initialize(grant, [3; 16], "Team", "Ada").unwrap();
     let mut db = store.assigned(grant).unwrap();
@@ -389,6 +392,7 @@ fn join_cleanup_rolls_back_when_the_lease_ends_mid_prune() {
         "Jo",
         now,
         Some([0x71; 32]),
+        Some([0x81; 32]),
         &live,
     )
     .is_err());
@@ -438,6 +442,7 @@ fn pre_lifecycle_stages_can_initialize_or_expire_after_restart() {
                 device: key(5).public_key(),
                 deadline: std::time::Instant::now() + std::time::Duration::from_secs(60),
                 person_ref: [0x70; 32],
+                endpoint_ref: [0x80; 32],
             };
             let created = store.initialize(grant, [3; 16], "Team", "Ada").unwrap();
             drop(store);
@@ -489,4 +494,239 @@ fn pre_lifecycle_foreign_binding_is_untouched() {
     store.catalog.execute("DELETE FROM stages", []).unwrap();
     assert!(store.settle(req.space_id, req.epoch, "cancel", 1).is_err());
     assert_eq!(fs::read(&path).unwrap(), before);
+}
+
+#[test]
+fn auto_bind_flag_reinstall_ambiguous_duplicates_backfill_and_cap() {
+    use spaces_core::Command;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("volume");
+    fs::create_dir(&root).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let mut store = ManagedStore::open(&root).unwrap();
+    let req = request();
+    let receipt = store.stage(req).unwrap();
+    let make_grant = |k: &crate::SoftwareKey, person: [u8; 32], ep: [u8; 32]| ManagedGrant {
+        receipt,
+        limits: req.limits,
+        device: k.public_key(),
+        deadline: std::time::Instant::now() + std::time::Duration::from_secs(60),
+        person_ref: person,
+        endpoint_ref: ep,
+    };
+    let owner = key(10);
+    let created = store
+        .initialize(
+            make_grant(&owner, [0x70; 32], [0xe1; 32]),
+            [1; 16],
+            "Atlas",
+            "Ada",
+        )
+        .unwrap();
+    let path = root
+        .join("spaces")
+        .join(hex::encode(req.space_id))
+        .join("space.sqlite");
+
+    // Creator device records endpoint_ref, source='init', and an enrollment_log entry.
+    let db = Connection::open(&path).unwrap();
+    let (ep, src): (Option<[u8; 32]>, Option<String>) = db
+        .query_row(
+            "SELECT endpoint_ref, source FROM devices WHERE pub=?",
+            [owner.public_key().as_bytes().as_slice()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(ep, Some([0xe1; 32]));
+    assert_eq!(src.as_deref(), Some("init"));
+    let rev_before: i64 = db
+        .query_row("SELECT revision FROM space", [], |r| r.get(0))
+        .unwrap();
+    drop(db);
+
+    // Flag OFF refuses unknown key even with valid person_ref.
+    let dev2 = key(11);
+    assert!(matches!(
+        store.open_or_bind(make_grant(&dev2, [0x70; 32], [0xe2; 32]), false, 1_000),
+        Err(Error::Policy(spaces_core::Error::Denied))
+    ));
+
+    // Flag ON binds dev2 to the same member without bumping space.revision.
+    let s2 = store
+        .open_or_bind(make_grant(&dev2, [0x70; 32], [0xe2; 32]), true, 1_000)
+        .unwrap();
+    assert_eq!(s2.view().unwrap().people.unwrap().me, created.owner);
+    let db = Connection::open(&path).unwrap();
+    let rev_after: i64 = db
+        .query_row("SELECT revision FROM space", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(rev_after, rev_before);
+    let (src, added): (String, i64) = db
+        .query_row(
+            "SELECT source, added_at FROM devices WHERE pub=?",
+            [dev2.public_key().as_bytes().as_slice()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(src, "account");
+    assert_eq!(added, 1_000);
+    let log_count: i64 = db
+        .query_row(
+            "SELECT count(*) FROM enrollment_log WHERE event='bind' AND source='account'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(log_count, 1);
+    drop(db);
+
+    // Reinstall on the same active endpoint_ref with a new key is refused.
+    let dev2_reinstall = key(12);
+    assert!(matches!(
+        store.open_or_bind(
+            make_grant(&dev2_reinstall, [0x70; 32], [0xe2; 32]),
+            true,
+            1_001
+        ),
+        Err(Error::Policy(spaces_core::Error::Denied))
+    ));
+
+    // Revoking dev2 keeps endpoint_ref on the revoked row; reinstall stays refused.
+    let dev2_id: Id = Connection::open(&path)
+        .unwrap()
+        .query_row(
+            "SELECT id FROM devices WHERE pub=?",
+            [dev2.public_key().as_bytes().as_slice()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let owner_session = crate::Session {
+        source: crate::Source::Managed(&store, make_grant(&owner, [0x70; 32], [0xe1; 32])),
+        group: req.space_id,
+        key: owner.public_key(),
+    };
+    owner_session
+        .apply([2; 16], 1, Command::RevokeDevice(dev2_id))
+        .unwrap();
+    assert!(matches!(
+        store.open_or_bind(make_grant(&dev2, [0x70; 32], [0xe2; 32]), true, 1_002),
+        Err(Error::Policy(spaces_core::Error::Denied))
+    ));
+    assert!(matches!(
+        store.open_or_bind(
+            make_grant(&dev2_reinstall, [0x70; 32], [0xe2; 32]),
+            true,
+            1_002
+        ),
+        Err(Error::Policy(spaces_core::Error::Denied))
+    ));
+
+    // Legacy NULL endpoint_ref row backfills atomically on open.
+    let legacy = key(13);
+    let bob_member: Id = [0xbb; 16];
+    let db = Connection::open(&path).unwrap();
+    db.execute(
+        "INSERT INTO members(id,display,role,active) VALUES(?,'Bob','member',1)",
+        [bob_member],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO devices(id,member_id,pub,revoked) VALUES(?,?,?,0)",
+        params![
+            [0xbcu8; 16],
+            bob_member,
+            legacy.public_key().as_bytes().as_slice()
+        ],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO person_refs VALUES(?,?)",
+        params![bob_member, [0x71u8; 32]],
+    )
+    .unwrap();
+    drop(db);
+    // Backfill refuses endpoint_ref already bound to another row (dev2).
+    assert!(matches!(
+        store.open_or_bind(make_grant(&legacy, [0x71; 32], [0xe2; 32]), false, 1_003),
+        Err(Error::Policy(spaces_core::Error::Denied))
+    ));
+    // Backfill succeeds with fresh endpoint_ref even with auto_bind OFF.
+    assert!(store
+        .open_or_bind(make_grant(&legacy, [0x71; 32], [0xe3; 32]), false, 1_004)
+        .is_ok());
+
+    // Ambiguous duplicate active person_ref pauses auto-bind.
+    let bob_dup: Id = [0xbd; 16];
+    let db = Connection::open(&path).unwrap();
+    db.execute(
+        "INSERT INTO members(id,display,role,active) VALUES(?,'Bob2','member',1)",
+        [bob_dup],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO person_refs VALUES(?,?)",
+        params![bob_dup, [0x71u8; 32]],
+    )
+    .unwrap();
+    drop(db);
+    assert!(matches!(
+        store.open_or_bind(make_grant(&key(14), [0x71; 32], [0xe4; 32]), true, 1_005),
+        Err(Error::Policy(spaces_core::Error::Denied))
+    ));
+
+    // Per-member cap enforced, and auto-bind succeeds while read_only / over max_bytes.
+    let db = Connection::open(&path).unwrap();
+    db.execute("UPDATE admission SET read_only=1, max_bytes=1", [])
+        .unwrap();
+    for i in 0..(super::MAX_MEMBER_DEVICES - 2) {
+        let mut secret = [0u8; 32];
+        secret[0] = 100;
+        secret[1] = i as u8;
+        let k = crate::SoftwareKey::from_secret_bytes(&secret).unwrap();
+        let mut ep = [0u8; 32];
+        ep[0] = 0x50;
+        ep[1] = i as u8;
+        db.execute(
+            "INSERT INTO devices(id,member_id,pub,revoked,endpoint_ref,source,added_at) VALUES(?,?,?,0,?,'account',100)",
+            params![crate::random_id().unwrap(), created.owner, k.public_key().as_bytes().as_slice(), ep],
+        )
+        .unwrap();
+    }
+    drop(db);
+    store
+        .catalog
+        .execute("UPDATE stages SET read_only=1, max_bytes=1", [])
+        .unwrap();
+    let ro_limits = GroupLimits {
+        read_only: true,
+        max_bytes: 1,
+        ..req.limits
+    };
+    // Owner has 1 + (MAX - 2) = MAX - 1 active devices -> bind succeeds even read_only/over max_bytes.
+    assert!(store
+        .open_or_bind(
+            ManagedGrant {
+                limits: ro_limits,
+                ..make_grant(&key(15), [0x70; 32], [0xe5; 32])
+            },
+            true,
+            1_006
+        )
+        .is_ok());
+    // Now owner has MAX active devices -> next bind fails with Limit.
+    assert!(matches!(
+        store.open_or_bind(
+            ManagedGrant {
+                limits: ro_limits,
+                ..make_grant(&key(16), [0x70; 32], [0xe6; 32])
+            },
+            true,
+            1_007
+        ),
+        Err(Error::Policy(spaces_core::Error::Limit))
+    ));
 }

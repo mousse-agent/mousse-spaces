@@ -107,7 +107,11 @@ fn pass_for(
             },
             policy_version: LIMITS.version,
             creation_op_id: (purpose == "initialize").then_some(OP),
-            endpoint_ref: [0xe0; 32],
+            endpoint_ref: if purpose == "bot" || device.public_key() == key(0x33).public_key() {
+                [0xe0; 32]
+            } else {
+                device.public_key().fingerprint()
+            },
             boot_id: BOOT,
             invite_id: None,
             bot_key_hash: None,
@@ -185,6 +189,7 @@ async fn start_with(root: &Path, live: mousse_spaces::LiveLimits) -> Running {
             assignments: assignments.clone(),
             node_id: node_id(),
             boot_id: BOOT,
+            auto_bind_devices: false,
         },
         t.cert.clone(),
         t.key.clone(),
@@ -609,6 +614,7 @@ async fn public_managed_round_trip(bind: IpAddr, host: &str) {
         assignments: assignments.clone(),
         node_id: node_id(),
         boot_id: BOOT,
+        auto_bind_devices: false,
     };
     let t = tls_for(host);
     if !bind.is_loopback() {
@@ -1445,7 +1451,10 @@ async fn a_denied_endpoint_gets_no_queued_one_shot_reply() {
         .unwrap();
     // The applicant's endpoint is denied while the reply is held.
     let until = now().unwrap() + 60_000;
-    assert_eq!(admin_deny(&r.admin, [0xe0; 32], until).await, "denied");
+    assert_eq!(
+        admin_deny(&r.admin, key(0x44).public_key().fingerprint(), until).await,
+        "denied"
+    );
     pause.resume.notify_one();
     let got = tokio::time::timeout(Duration::from_secs(10), status)
         .await
