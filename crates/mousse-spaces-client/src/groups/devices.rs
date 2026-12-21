@@ -228,7 +228,8 @@ async fn list(
         .devices
         .iter()
         .map(|d| {
-            let mut row = json!({"deviceId":hex::encode(d.id),"current":d.current,"revoked":d.revoked});
+            let mut row =
+                json!({"deviceId":hex::encode(d.id),"current":d.current,"revoked":d.revoked});
             if let Some(added_at) = d.added_at {
                 row["addedAt"] = json!(added_at);
             }

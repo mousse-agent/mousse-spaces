@@ -70,7 +70,10 @@ async fn login<'a>(
         return Ok(endpoint.open_with_signer(entry, entry.group).await);
     };
     let s = hosted.usable()?;
-    let opened = s.endpoint.open_managed_signer(entry, entry.group, s.pass).await;
+    let opened = s
+        .endpoint
+        .open_managed_signer(entry, entry.group, s.pass)
+        .await;
     if matches!(opened, Err(spaces_client::Error::Denied)) {
         hosted.reject();
         return Err(PASS_REQUIRED);
@@ -110,8 +113,7 @@ fn summary(db: &Connection, handle: &str, c: &ChannelSummary) -> Result<Value> {
         .head
         .saturating_sub(read.max(c.floor))
         .min(u32::MAX as u64);
-    let mut out =
-        json!({"channelId":hex::encode(c.id),"name":c.name,"isGeneral":c.is_general,"unread":unread});
+    let mut out = json!({"channelId":hex::encode(c.id),"name":c.name,"isGeneral":c.is_general,"unread":unread});
     if let Some(max_read) = c.max_read {
         out["maxRead"] = json!(max_read.to_string());
     }

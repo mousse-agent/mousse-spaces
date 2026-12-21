@@ -1719,10 +1719,9 @@ async fn hosted_discovery_lists_without_login_binds_on_open_and_manages_devices(
         .request(mousse_spaces_client::Operation::Create, &create_req)
         .await
         .unwrap();
-    let dev1_pub = PublicKey::from_sec1(
-        &hex::decode(init["devicePublicKey"].as_str().unwrap()).unwrap(),
-    )
-    .unwrap();
+    let dev1_pub =
+        PublicKey::from_sec1(&hex::decode(init["devicePublicKey"].as_str().unwrap()).unwrap())
+            .unwrap();
     p1.request(
         mousse_spaces_client::Operation::PassSupply,
         &make_pass(&dev1_pub, "initialize", [0xe1; 32]),
@@ -1864,10 +1863,7 @@ async fn hosted_discovery_lists_without_login_binds_on_open_and_manages_devices(
     let rows = devs["devices"].as_array().unwrap();
     assert_eq!(rows.len(), 2);
     assert!(rows.iter().all(|d| d["addedAt"].is_u64()));
-    let dev1_id = rows
-        .iter()
-        .find(|d| d["current"] == false)
-        .unwrap()["deviceId"]
+    let dev1_id = rows.iter().find(|d| d["current"] == false).unwrap()["deviceId"]
         .as_str()
         .unwrap()
         .to_owned();
@@ -1971,10 +1967,14 @@ async fn hosted_new_enrollment_uses_keystore_signer_and_clears_alias() {
         fn open(
             &self,
             alias: &str,
-        ) -> std::result::Result<Box<dyn SpaceSigner>, mousse_net_core::identity::SignerError> {
-            let secret = *self.keys.lock().unwrap().get(alias).ok_or_else(|| {
-                mousse_net_core::identity::SignerError("missing key".into())
-            })?;
+        ) -> std::result::Result<Box<dyn SpaceSigner>, mousse_net_core::identity::SignerError>
+        {
+            let secret = *self
+                .keys
+                .lock()
+                .unwrap()
+                .get(alias)
+                .ok_or_else(|| mousse_net_core::identity::SignerError("missing key".into()))?;
             Ok(Box::new(MockSigner(
                 SoftwareKey::from_secret_bytes(&secret).unwrap(),
             )))
@@ -2028,10 +2028,9 @@ async fn hosted_new_enrollment_uses_keystore_signer_and_clears_alias() {
         .request(mousse_spaces_client::Operation::Create, &create_req)
         .await
         .unwrap();
-    let dev1_pub = PublicKey::from_sec1(
-        &hex::decode(init["devicePublicKey"].as_str().unwrap()).unwrap(),
-    )
-    .unwrap();
+    let dev1_pub =
+        PublicKey::from_sec1(&hex::decode(init["devicePublicKey"].as_str().unwrap()).unwrap())
+            .unwrap();
     p1.request(
         mousse_spaces_client::Operation::PassSupply,
         &make_pass(&dev1_pub, "initialize", [0xe1; 32]),
@@ -2076,10 +2075,9 @@ async fn hosted_new_enrollment_uses_keystore_signer_and_clears_alias() {
         .unwrap_err();
     assert_eq!(err.code(), "pass_required");
     let ev = p2.take_events().into_iter().next().unwrap();
-    let dev2_pub = PublicKey::from_sec1(
-        &hex::decode(ev["devicePublicKey"].as_str().unwrap()).unwrap(),
-    )
-    .unwrap();
+    let dev2_pub =
+        PublicKey::from_sec1(&hex::decode(ev["devicePublicKey"].as_str().unwrap()).unwrap())
+            .unwrap();
     let g2 = ev["groupId"].as_str().unwrap().to_owned();
     drop(p2);
 
