@@ -188,6 +188,7 @@ pub struct Device {
     pub id: Id,
     pub revoked: bool,
     pub current: bool,
+    pub added_at: Option<u64>,
 }
 #[derive(Clone, Debug, PartialEq)]
 pub struct Devices {
@@ -1006,7 +1007,8 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
             body.push((1, bytes(&id)));
         }
         let mut f = self
-            .transport
+            .ready()
+            .await?
             .exchange("device.list", pack(body), "ok")
             .await?;
         let devices = f
@@ -1018,6 +1020,11 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
                     id: d.fixed(1)?,
                     revoked: wire::flag(&mut d, 2)?,
                     current: wire::flag(&mut d, 3)?,
+                    added_at: match d.optional(4) {
+                        None => None,
+                        Some(Uint(n)) if n <= wire::MAX => Some(n),
+                        _ => return Err(Error::Invalid),
+                    },
                 };
                 d.finish()?;
                 Ok(device)

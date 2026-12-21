@@ -25,6 +25,9 @@ pub const FEATURE_RETENTION_FLOOR: &str = "retention-floor";
 /// Declared in `hello` field 3 by clients that accept optional signed
 /// message annotations on live `message` events (event field 6).
 pub const FEATURE_LIVE_ANNOTATIONS: &str = "live-annotations";
+/// Declared in `hello` field 3 by clients that accept optional `addedAt`
+/// timestamps on `device.list` items (field 4).
+pub const FEATURE_DEVICE_ADDED_AT: &str = "device-added-at";
 pub type Hash = [u8; 32];
 #[derive(Debug, thiserror::Error)]
 #[error("invalid_record")]

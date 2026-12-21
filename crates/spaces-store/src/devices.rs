@@ -25,6 +25,7 @@ pub struct Device {
     pub id: Id,
     pub revoked: bool,
     pub current: bool,
+    pub added_at: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -177,17 +178,28 @@ impl Session<'_> {
             };
             // A read never adds the table to an older file.
             prune(db, now)?;
-            let mut query = db.prepare(
-                "SELECT id,revoked FROM devices WHERE member_id=?1 AND revoked=?2
-                 AND (?3 IS NULL OR id>?3) ORDER BY id LIMIT ?4",
+            let has_added: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('devices') WHERE name='added_at')",
+                [],
+                |r| r.get(0),
             )?;
+            let sql = if has_added {
+                "SELECT id,revoked,added_at FROM devices WHERE member_id=?1 AND revoked=?2
+                 AND (?3 IS NULL OR id>?3) ORDER BY id LIMIT ?4"
+            } else {
+                "SELECT id,revoked,NULL FROM devices WHERE member_id=?1 AND revoked=?2
+                 AND (?3 IS NULL OR id>?3) ORDER BY id LIMIT ?4"
+            };
+            let mut query = db.prepare(sql)?;
             let mut devices: Vec<Device> = query
                 .query_map(params![id, revoked, after, integer(MAX_LISTED + 1)?], |r| {
                     let row: Id = r.get(0)?;
+                    let added_at: Option<i64> = r.get(2)?;
                     Ok(Device {
                         id: row,
                         revoked: r.get(1)?,
                         current: row == device,
+                        added_at: added_at.and_then(|v| u64::try_from(v).ok()),
                     })
                 })?
                 .collect::<rusqlite::Result<_>>()?;

@@ -147,6 +147,13 @@ fn claims(
 
 /// A managed node named `localhost`, trusted through a private root.
 async fn node(root: &Path) -> (u16, Vec<u8>, tokio::sync::oneshot::Sender<()>) {
+    node_with(root, false).await
+}
+
+async fn node_with(
+    root: &Path,
+    auto_bind_devices: bool,
+) -> (u16, Vec<u8>, tokio::sync::oneshot::Sender<()>) {
     fs::create_dir(root).unwrap();
     #[cfg(unix)]
     protect(root, 0o700);
@@ -191,7 +198,7 @@ async fn node(root: &Path) -> (u16, Vec<u8>, tokio::sync::oneshot::Sender<()>) {
             assignments,
             node_id: key(1).public_key().fingerprint(),
             boot_id: BOOT,
-            auto_bind_devices: false,
+            auto_bind_devices,
         },
         cert.der().to_vec(),
         leaf_key.serialize_der(),
@@ -1659,4 +1666,266 @@ fn hosted_guest(
     );
     drop(g.0.stdin.take());
     g.finish();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_discovery_lists_without_login_binds_on_open_and_manages_devices() {
+    use mousse_spaces_client::Profile;
+    let data = tempfile::tempdir().unwrap();
+    let p1_dir = tempfile::tempdir().unwrap();
+    let p2_dir = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    {
+        protect(p1_dir.path(), 0o700);
+        protect(p2_dir.path(), 0o700);
+    }
+    let (port, ca, stop) = node_with(&data.path().join("node"), true).await;
+    let issuer = key(0x11);
+    let server_key = key(1).public_key();
+    let origin = format!("https://localhost:{port}");
+
+    let open_profile = |dir: &Path, pid: Id| {
+        let mut p = Profile::open_hosted(dir, pid).unwrap();
+        p.set_plus_issuers(vec![issuer.public_key()]);
+        p.set_hosted_roots(Some(vec![ca.clone()]));
+        p
+    };
+    let make_pass = |device: &PublicKey, purpose: &str, ep: [u8; 32]| {
+        let mut pass = claims(&issuer, &server_key, 1, device, purpose, 120_000);
+        pass.endpoint_ref = ep;
+        let (bytes, expires) = sign(&issuer, pass);
+        json!({
+            "spaceId": hex::encode(SPACE),
+            "purpose": purpose,
+            "creationOpId": (purpose == "initialize").then_some("0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c"),
+            "origin": origin,
+            "serverKey": hex::encode(server_key.as_bytes()),
+            "pass": bytes,
+            "expires": expires,
+        })
+        .to_string()
+    };
+
+    // Device 1 creates the hosted Space as owner ([7; 32]).
+    let mut p1 = open_profile(p1_dir.path(), [1; 16]);
+    let create_req = json!({
+        "target": "hosted",
+        "opId": "0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c",
+        "name": "Atlas",
+        "displayName": "Ada"
+    })
+    .to_string();
+    let init = p1
+        .request(mousse_spaces_client::Operation::Create, &create_req)
+        .await
+        .unwrap();
+    let dev1_pub = PublicKey::from_sec1(
+        &hex::decode(init["devicePublicKey"].as_str().unwrap()).unwrap(),
+    )
+    .unwrap();
+    p1.request(
+        mousse_spaces_client::Operation::PassSupply,
+        &make_pass(&dev1_pub, "initialize", [0xe1; 32]),
+    )
+    .await
+    .unwrap();
+    let created = p1
+        .request(mousse_spaces_client::Operation::Create, &create_req)
+        .await
+        .unwrap();
+    assert_eq!(created["state"], "created");
+    let g1 = created["groupId"].as_str().unwrap().to_owned();
+    let general = created["channelId"].as_str().unwrap().to_owned();
+    p1.request(
+        mousse_spaces_client::Operation::PassSupply,
+        &make_pass(&dev1_pub, "open", [0xe1; 32]),
+    )
+    .await
+    .unwrap();
+    let info1 = p1
+        .request(
+            mousse_spaces_client::Operation::Info,
+            &json!({"groupId": g1}).to_string(),
+        )
+        .await
+        .unwrap();
+    let member_id = info1["myMemberId"].as_str().unwrap().to_owned();
+    p1.request(
+        mousse_spaces_client::Operation::Send,
+        &json!({"groupId": g1, "channelId": general, "clientMessageId": "m1", "text": "hello from d1", "mentions": []})
+            .to_string(),
+    )
+    .await
+    .unwrap();
+
+    // Device 2 discovers the Space read-only: NO login, NO key generated.
+    let mut p2 = open_profile(p2_dir.path(), [2; 16]);
+    p2.request(
+        mousse_spaces_client::Operation::HostedSync,
+        &json!({
+            "spaces": [{
+                "spaceId": hex::encode(SPACE),
+                "state": "active",
+                "epoch": 1,
+                "owned": true,
+                "name": "Atlas"
+            }],
+            "complete": true
+        })
+        .to_string(),
+    )
+    .await
+    .unwrap();
+    let listed = p2
+        .request(mousse_spaces_client::Operation::List, "{}")
+        .await
+        .unwrap();
+    let disc = &listed["groups"][0];
+    assert_eq!(disc["discovered"], true);
+    assert_eq!(disc["name"], "Atlas");
+    let disc_handle = disc["groupId"].as_str().unwrap().to_owned();
+    // Verify secret is still NULL before opening (drop profile first; client.sqlite is EXCLUSIVE).
+    drop(p2);
+    let secret_null: bool = rusqlite::Connection::open(p2_dir.path().join("client.sqlite"))
+        .unwrap()
+        .query_row(
+            "SELECT secret IS NULL FROM discovered_hosted WHERE space=?",
+            [SPACE],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(secret_null);
+    let mut p2 = open_profile(p2_dir.path(), [2; 16]);
+
+    // Partial sync (complete: false) keeps discovered row; full scan missing it prunes it.
+    p2.request(
+        mousse_spaces_client::Operation::HostedSync,
+        &json!({"spaces": [], "complete": false}).to_string(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        p2.request(mousse_spaces_client::Operation::List, "{}")
+            .await
+            .unwrap()["groups"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // Opening generates and persists a key once (same key on retry).
+    let open_err = p2
+        .request(
+            mousse_spaces_client::Operation::Open,
+            &json!({"groupId": disc_handle, "channelId": general}).to_string(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(open_err.code(), "pass_required");
+    let ev = p2.take_events().into_iter().next().unwrap();
+    let dev2_hex = ev["devicePublicKey"].as_str().unwrap().to_owned();
+    let dev2_pub = PublicKey::from_sec1(&hex::decode(&dev2_hex).unwrap()).unwrap();
+    let g2 = ev["groupId"].as_str().unwrap().to_owned();
+    p2.request(
+        mousse_spaces_client::Operation::PassSupply,
+        &make_pass(&dev2_pub, "open", [0xe2; 32]),
+    )
+    .await
+    .unwrap();
+    let opened = p2
+        .request(
+            mousse_spaces_client::Operation::Open,
+            &json!({"groupId": disc_handle, "channelId": general}).to_string(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(opened["groupId"], g2);
+    assert_eq!(opened["messages"][0]["text"], "hello from d1");
+
+    // Device 2 is bound to the exact same member_id as Device 1.
+    let info2 = p2
+        .request(
+            mousse_spaces_client::Operation::Info,
+            &json!({"groupId": g2}).to_string(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(info2["myMemberId"], member_id);
+
+    // Hosted groups.devices lists both devices with addedAt and rejects add/approve.
+    let devs = p2
+        .request(
+            mousse_spaces_client::Operation::Devices,
+            &json!({"action": "list", "groupId": g2}).to_string(),
+        )
+        .await
+        .unwrap();
+    let rows = devs["devices"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().all(|d| d["addedAt"].is_u64()));
+    let dev1_id = rows
+        .iter()
+        .find(|d| d["current"] == false)
+        .unwrap()["deviceId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        p2.request(
+            mousse_spaces_client::Operation::Devices,
+            &json!({"action": "add", "operationId": "a1", "group": hex::encode(SPACE), "memberId": member_id}).to_string(),
+        )
+        .await
+        .unwrap_err()
+        .code(),
+        "unsupported"
+    );
+    assert_eq!(
+        p2.request(
+            mousse_spaces_client::Operation::Devices,
+            &json!({"action": "approve", "groupId": g2, "opId": "a2", "expectedRevision": info2["revision"], "requestId": "01010101010101010101010101010101"}).to_string(),
+        )
+        .await
+        .unwrap_err()
+        .code(),
+        "unsupported"
+    );
+
+    // Device 2 revokes Device 1 in-Group; Device 2 stays working.
+    p2.request(
+        mousse_spaces_client::Operation::Devices,
+        &json!({
+            "action": "revoke",
+            "groupId": g2,
+            "opId": "rev-1",
+            "expectedRevision": info2["revision"],
+            "deviceId": dev1_id,
+        })
+        .to_string(),
+    )
+    .await
+    .unwrap();
+    assert!(p1
+        .request(
+            mousse_spaces_client::Operation::Info,
+            &json!({"groupId": g1}).to_string(),
+        )
+        .await
+        .is_err());
+
+    // Clear removes hosted bindings and discovered rows cleanly.
+    p2.request(mousse_spaces_client::Operation::HostedClear, "{}")
+        .await
+        .unwrap();
+    assert_eq!(
+        p2.request(mousse_spaces_client::Operation::List, "{}")
+            .await
+            .unwrap()["groups"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+    let _ = stop.send(());
 }

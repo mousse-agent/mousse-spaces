@@ -543,3 +543,228 @@ pub(super) fn issuers(profile: &mut Profile, input: &str) -> Result<Value> {
     profile.issuer_generation = Some(req.generation);
     Ok(json!({"generation":req.generation}))
 }
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct DiscoveredSpace {
+    space_id: String,
+    state: String,
+    epoch: u64,
+    #[serde(default)]
+    owned: bool,
+    #[serde(default)]
+    name: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SyncRequest {
+    spaces: Vec<DiscoveredSpace>,
+    #[serde(default)]
+    complete: bool,
+}
+
+pub(super) fn discovered_handle(profile_id: Id, space: Id) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::new()
+        .chain_update(b"spaces-profile-discovered-v1")
+        .chain_update(profile_id)
+        .chain_update(space)
+        .finalize();
+    hex::encode(&digest[..16])
+}
+
+/// `groups.hosted.sync {spaces, complete}`: persist read-only discovery from
+/// paged `POST /v1/spaces/list`. Never logs in and never generates a device key.
+/// Prunes absent discovered-only rows only when `complete` is true.
+pub(super) fn sync(profile: &mut Profile, input: &str) -> Result<Value> {
+    // Check if the node can still be contacted? No — sync is purely local.
+    if !profile.hosted_visible {
+        return Err(Failure("unsupported"));
+    }
+    let req: SyncRequest = object(input)?;
+    let now = spaces_client::now()? as i64;
+    let mut active_ids = std::collections::HashSet::new();
+    let tx = profile.db.transaction()?;
+    for entry in req.spaces {
+        if entry.state != "active" {
+            continue;
+        }
+        let space: Id = fixed(&entry.space_id)?;
+        active_ids.insert(space);
+        tx.execute(
+            "INSERT INTO discovered_hosted(space,state,epoch,owned,name,secret,updated_at)
+             VALUES(?,?,?,?,?,NULL,?)
+             ON CONFLICT(space) DO UPDATE SET
+               state=excluded.state,
+               epoch=excluded.epoch,
+               owned=excluded.owned,
+               name=COALESCE(excluded.name, discovered_hosted.name),
+               updated_at=excluded.updated_at",
+            params![
+                space,
+                entry.state,
+                i64::try_from(entry.epoch).map_err(|_| INVALID)?,
+                entry.owned,
+                entry.name,
+                now
+            ],
+        )?;
+    }
+    let mut pruned = 0usize;
+    if req.complete {
+        let existing: Vec<Id> = tx
+            .prepare("SELECT space FROM discovered_hosted WHERE secret IS NULL")?
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        for space in existing {
+            if !active_ids.contains(&space) {
+                tx.execute(
+                    "DELETE FROM discovered_hosted WHERE space=? AND secret IS NULL",
+                    [space],
+                )?;
+                pruned += 1;
+            }
+        }
+    }
+    tx.commit()?;
+    Ok(json!({"active": active_ids.len(), "pruned": pruned}))
+}
+
+/// `groups.hosted.clear {}`: drop all hosted bindings, discovered Spaces, and
+/// hosted-scoped local rows on unlink/sign-out while leaving standalone Groups
+/// untouched.
+pub(super) fn clear(profile: &mut Profile, input: &str) -> Result<Value> {
+    let _: serde_json::Map<String, Value> = object(input)?;
+    let scopes: Vec<String> = profile
+        .groups
+        .iter()
+        .filter(|g| g.hosted.is_some())
+        .map(|g| g.handle.clone())
+        .collect();
+    let tx = profile.db.transaction()?;
+    for scope in &scopes {
+        for table in [
+            "positions",
+            "drafts",
+            "commands",
+            "departures",
+            "bot_keys",
+            "bot_starts",
+            "bot_replies",
+            "transfers",
+            "transfer_accepts",
+        ] {
+            tx.execute(&format!("DELETE FROM {table} WHERE scope=?"), [scope])?;
+        }
+    }
+    tx.execute("DELETE FROM discovered_hosted", [])?;
+    tx.execute("DELETE FROM hosted", [])?;
+    tx.execute("DELETE FROM joins WHERE destination='managed'", [])?;
+    tx.commit()?;
+    profile.groups.retain(|g| g.hosted.is_none());
+    profile.initializing.clear();
+    profile.joining.clear();
+    profile.join_need = None;
+    profile.wanted.clear();
+    Ok(json!({"cleared": scopes.len()}))
+}
+
+/// Read-only list entries for discovered hosted Spaces that do not yet have a
+/// generated/persisted device key. Never triggers login or key generation.
+pub(super) fn discovered_entries(profile: &Profile) -> Result<Vec<Value>> {
+    if !profile.hosted_visible {
+        return Ok(Vec::new());
+    }
+    let mut stmt = profile.db.prepare(
+        "SELECT space,epoch,owned,name FROM discovered_hosted WHERE secret IS NULL ORDER BY space",
+    )?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, Id>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, bool>(2)?,
+                r.get::<_, Option<String>>(3)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut out = Vec::new();
+    for (space, epoch, owned, name) in rows {
+        if profile.groups.iter().any(|g| g.group == space) {
+            continue;
+        }
+        let handle = discovered_handle(profile.profile_id, space);
+        let label = name.unwrap_or_else(|| format!("Group {}", &hex::encode(space)[..6]));
+        out.push(json!({
+            "groupId": handle,
+            "spaceId": hex::encode(space),
+            "name": label,
+            "discovered": true,
+            "owned": owned,
+            "epoch": epoch,
+            "channels": []
+        }));
+    }
+    Ok(out)
+}
+
+/// If `handle` names a discovered-only hosted Space, generate and durably
+/// persist its local device key in `discovered_hosted` (reusing the same key
+/// on retry) and return the enrolled handle. Otherwise return `handle`.
+pub(super) fn resolve_or_enroll_discovered(profile: &mut Profile, handle: &str) -> Result<String> {
+    if profile.groups.iter().any(|g| g.handle == handle) {
+        return Ok(handle.to_owned());
+    }
+    let rows: Vec<(Id, Option<[u8; 32]>)> = profile
+        .db
+        .prepare("SELECT space, secret FROM discovered_hosted")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let Some((space, existing_secret)) = rows
+        .into_iter()
+        .find(|(space, _)| discovered_handle(profile.profile_id, *space) == handle)
+    else {
+        return Ok(handle.to_owned());
+    };
+    let secret = match existing_secret {
+        Some(bytes) => Zeroizing::new(bytes),
+        None => {
+            let key = loop {
+                let bytes = Zeroizing::new(spaces_client::random::<32>()?);
+                if SoftwareKey::from_secret_bytes(&bytes).is_ok() {
+                    break bytes;
+                }
+            };
+            profile.db.execute(
+                "UPDATE discovered_hosted SET secret=? WHERE space=? AND secret IS NULL",
+                params![&*key, space],
+            )?;
+            // Re-read in case of concurrent enrollment; keep the persisted key.
+            let saved: [u8; 32] = profile.db.query_row(
+                "SELECT secret FROM discovered_hosted WHERE space=?",
+                [space],
+                |r| r.get(0),
+            )?;
+            Zeroizing::new(saved)
+        }
+    };
+    if !profile.groups.iter().any(|g| g.group == space) {
+        enroll_hosted(
+            &mut profile.groups,
+            profile.profile_id,
+            space,
+            &secret,
+            &profile.plus_issuers,
+            true,
+        )?;
+        profile.sort();
+    }
+    Ok(profile
+        .groups
+        .iter()
+        .find(|g| g.group == space)
+        .ok_or(STORAGE)?
+        .handle
+        .clone())
+}

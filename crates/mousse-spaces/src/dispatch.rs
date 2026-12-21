@@ -265,6 +265,8 @@ pub(crate) struct Features {
     pub(crate) floor: bool,
     /// The client accepts optional signed message annotations on live `message` events.
     pub(crate) live_annotations: bool,
+    /// The client accepts optional `addedAt` timestamps on `device.list` items.
+    pub(crate) device_added_at: bool,
 }
 
 pub(crate) enum State {
@@ -469,6 +471,9 @@ impl Engine {
                         live_annotations: names
                             .iter()
                             .any(|n| matches!(n, Text(t) if t == wire::FEATURE_LIVE_ANNOTATIONS)),
+                        device_added_at: names
+                            .iter()
+                            .any(|n| matches!(n, Text(t) if t == wire::FEATURE_DEVICE_ADDED_AT)),
                     },
                     _ => return Err(wire::Invalid.into()),
                 };
@@ -776,11 +781,17 @@ impl Engine {
                             .devices
                             .into_iter()
                             .map(|d| {
-                                Map(vec![
+                                let mut row = vec![
                                     (1, bytes(&d.id)),
                                     (2, Uint(u64::from(d.revoked))),
                                     (3, Uint(u64::from(d.current))),
-                                ])
+                                ];
+                                if features.device_added_at {
+                                    if let Some(added_at) = d.added_at {
+                                        row.push((4, Uint(added_at)));
+                                    }
+                                }
+                                Map(row)
                             })
                             .collect();
                         let requests = list
