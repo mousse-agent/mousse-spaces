@@ -28,6 +28,11 @@ pub const FEATURE_LIVE_ANNOTATIONS: &str = "live-annotations";
 /// Declared in `hello` field 3 by clients that accept optional `addedAt`
 /// timestamps on `device.list` items (field 4).
 pub const FEATURE_DEVICE_ADDED_AT: &str = "device-added-at";
+/// Declared in `hello` field 3 (and echoed in `challenge` field 2 by capable
+/// servers) to negotiate member-scoped read-position sync (`read.advance`,
+/// optional `maxRead` field 6 on `ChannelSummary`, and private `"read"` live
+/// events).
+pub const FEATURE_READ_SYNC: &str = "read-sync";
 pub type Hash = [u8; 32];
 #[derive(Debug, thiserror::Error)]
 #[error("invalid_record")]

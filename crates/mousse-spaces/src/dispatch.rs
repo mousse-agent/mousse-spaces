@@ -267,6 +267,8 @@ pub(crate) struct Features {
     pub(crate) live_annotations: bool,
     /// The client accepts optional `addedAt` timestamps on `device.list` items.
     pub(crate) device_added_at: bool,
+    /// Mutual read-sync negotiation (`read.advance`, `maxRead`, `"read"` event).
+    pub(crate) read_sync: bool,
 }
 
 pub(crate) enum State {
@@ -281,6 +283,8 @@ pub(crate) enum State {
         channel_cursor: Option<(Id, u64)>,
         /// Optional features declared by the client in `hello`.
         features: Features,
+        /// Member ID recorded after a `read.advance` for targeted wakeup.
+        read_member: Option<Id>,
     },
     /// A device revoked by its own leave or Group deletion: status only.
     /// A hosted one keeps the pass it was admitted under.
@@ -291,6 +295,13 @@ pub(crate) enum State {
     Finished([u8; 32], u64),
 }
 impl State {
+    /// The member ID of the last `read.advance` on this socket, for targeted wakeup.
+    pub fn read_member(&self) -> Option<Id> {
+        match self {
+            State::Active { read_member, .. } => *read_member,
+            _ => None,
+        }
+    }
     /// When a managed session's authority ends.
     pub fn deadline(&self) -> Option<Instant> {
         match self {
@@ -474,6 +485,9 @@ impl Engine {
                         device_added_at: names
                             .iter()
                             .any(|n| matches!(n, Text(t) if t == wire::FEATURE_DEVICE_ADDED_AT)),
+                        read_sync: names
+                            .iter()
+                            .any(|n| matches!(n, Text(t) if t == wire::FEATURE_READ_SYNC)),
                     },
                     _ => return Err(wire::Invalid.into()),
                 };
@@ -485,7 +499,10 @@ impl Engine {
                     nonce,
                     expires: now + 60_000,
                 };
-                let body = pack(vec![(1, Bytes(c.signed(&self.signing)))]);
+                let body = pack(vec![
+                    (1, Bytes(c.signed(&self.signing))),
+                    (2, Array(vec![Text(wire::FEATURE_READ_SYNC.into())])),
+                ]);
                 *state = State::Challenged(c, features);
                 Ok(("challenge", body))
             }
@@ -511,6 +528,7 @@ impl Engine {
                                 grant: Some(grant),
                                 channel_cursor: None,
                                 features,
+                                read_member: None,
                             },
                             Admitted::Once(endpoint, seq) => State::Finished(endpoint, seq),
                             Admitted::Departed(live) => State::Departed(proof, Some(live)),
@@ -601,6 +619,7 @@ impl Engine {
                     grant: None,
                     channel_cursor: None,
                     features,
+                    read_member: None,
                 };
                 Ok(("ok", body))
             }
@@ -638,6 +657,7 @@ impl Engine {
                     grant,
                     channel_cursor,
                     features,
+                    read_member,
                 },
             ) if proof.group() == r.group => {
                 let session = match (&mut self.backend, grant.as_deref().copied()) {
@@ -713,12 +733,17 @@ impl Engine {
                             List::Channels => {
                                 // Only the last continuation issued to this authenticated socket
                                 // can be stale. Any other cursor must pass live visibility checks.
-                                let page = match channel_cursor.take() {
+                                let mut page = match channel_cursor.take() {
                                     Some((id, revision)) if after == Some(id) => {
                                         session.resume_channel_list(id, limit, revision)?
                                     }
                                     _ => session.channel_list(after, limit)?,
                                 };
+                                if !features.read_sync {
+                                    for item in &mut page.items {
+                                        item.max_read = None;
+                                    }
+                                }
                                 *channel_cursor = page.next.map(|id| (id, page.revision));
                                 page.encode()
                             }
@@ -726,9 +751,22 @@ impl Engine {
                             List::Bots => session.bots(after, limit)?.encode(),
                         }
                     }
-                    "channel.info" => session
-                        .channel_info(ChannelInfo::target(&r.body)?)?
-                        .encode(),
+                    "channel.info" => {
+                        let mut info = session.channel_info(ChannelInfo::target(&r.body)?)?;
+                        if !features.read_sync {
+                            info.summary.max_read = None;
+                        }
+                        info.encode()
+                    }
+                    "read.advance" => {
+                        let mut f = Fields::decode(&r.body)?;
+                        let channel = f.fixed(1)?;
+                        let seq = count(&mut f, 2)?;
+                        f.finish()?;
+                        let (member_id, max_read) = session.advance_read(channel, seq)?;
+                        *read_member = Some(member_id);
+                        pack(vec![(1, Uint(max_read))])
+                    }
                     "group.info" => {
                         Fields::decode(&r.body)?.finish()?;
                         let view = session.view()?;

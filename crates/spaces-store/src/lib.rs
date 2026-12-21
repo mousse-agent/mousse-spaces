@@ -20,6 +20,7 @@ pub use managed::{
     StageReceipt, StageRequest, MAX_MEMBER_DEVICES,
 };
 mod recovery;
+mod read_state;
 mod retention;
 pub use retention::MAX_DAYS as MAX_RETENTION_DAYS;
 mod view;

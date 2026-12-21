@@ -24,6 +24,7 @@ const BATCH_BYTES: usize = 1 << 20;
 pub(crate) enum Mark {
     Message(usize, u64),
     Changed(u64),
+    Read(usize, u64),
 }
 
 /// Encoded event frames with what each moves forward once sent.
@@ -34,6 +35,9 @@ pub(crate) struct Subscription {
     group: Id,
     channels: Vec<(Id, u64)>,
     revision: u64,
+    member_id: Option<Id>,
+    last_reads: Vec<u64>,
+    read_sync: bool,
 }
 
 impl State {
@@ -47,11 +51,18 @@ impl State {
 }
 
 impl Subscription {
+    pub fn group(&self) -> Id {
+        self.group
+    }
+    pub fn member_id(&self) -> Option<Id> {
+        self.read_sync.then_some(self.member_id).flatten()
+    }
     /// Record an event as sent. Unsent events are read again on the next poll.
     pub fn delivered(&mut self, mark: Mark) {
         match mark {
             Mark::Message(i, seq) => self.channels[i].1 = seq,
             Mark::Changed(revision) => self.revision = revision,
+            Mark::Read(i, seq) => self.last_reads[i] = self.last_reads[i].max(seq),
         }
     }
 }
@@ -140,6 +151,13 @@ impl Engine {
             heads.push(Map(vec![(1, bytes(id)), (2, Uint(head))]));
         }
         let revision = session.revision()?;
+        let channel_ids: Vec<Id> = channels.iter().map(|(id, _)| *id).collect();
+        let read_sync = matches!(state, State::Active { features, .. } if features.read_sync);
+        let (member_id, last_reads) = if read_sync {
+            session.read_positions(&channel_ids)?
+        } else {
+            (None, vec![0; channels.len()])
+        };
         let body = pack(vec![(1, Uint(revision)), (2, Array(heads))]);
         Ok((
             body,
@@ -148,6 +166,9 @@ impl Engine {
                 group,
                 channels,
                 revision,
+                member_id,
+                last_reads,
+                read_sync,
             },
         ))
     }
@@ -223,6 +244,29 @@ impl Engine {
                 bytes_out += encoded.len();
                 last = seq;
                 out.push((encoded, Mark::Message(i, seq)));
+            }
+        }
+        if sub.read_sync && sub.member_id.is_some() {
+            let ids: Vec<Id> = sub.channels.iter().map(|(id, _)| *id).collect();
+            if let Ok((_, reads)) = session.read_positions(&ids) {
+                for (i, ((channel, _), (&prev, &curr))) in sub
+                    .channels
+                    .iter()
+                    .zip(sub.last_reads.iter().zip(reads.iter()))
+                    .enumerate()
+                {
+                    if curr > prev {
+                        let encoded = frame(pack(vec![
+                            (1, text("read")),
+                            (2, bytes(channel)),
+                            (3, Uint(curr)),
+                        ]));
+                        if bytes_out + encoded.len() <= BATCH_BYTES {
+                            bytes_out += encoded.len();
+                            out.push((encoded, Mark::Read(i, curr)));
+                        }
+                    }
+                }
             }
         }
         Ok((out, more))

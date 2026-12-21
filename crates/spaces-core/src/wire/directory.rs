@@ -114,6 +114,9 @@ pub struct ChannelSummary {
     pub head: u64,
     /// Sequences up to this one are purged by retention; omitted when zero.
     pub floor: u64,
+    /// Highest sequence read by this member across devices; omitted when unset
+    /// or when read sync was not negotiated.
+    pub max_read: Option<u64>,
 }
 
 impl Item for ChannelSummary {
@@ -131,6 +134,9 @@ impl Item for ChannelSummary {
         if self.floor > 0 {
             fields.push((5, Uint(self.floor)));
         }
+        if let Some(read) = self.max_read {
+            fields.push((6, Uint(read)));
+        }
         Map(fields)
     }
     fn decode(mut f: Fields) -> Result<Self> {
@@ -145,6 +151,11 @@ impl Item for ChannelSummary {
             floor: match f.optional(5) {
                 None => 0,
                 Some(Uint(n)) if n <= crate::wire::MAX => n,
+                _ => return Err(Invalid),
+            },
+            max_read: match f.optional(6) {
+                None => None,
+                Some(Uint(n)) if n <= crate::wire::MAX => Some(n),
                 _ => return Err(Invalid),
             },
         })
