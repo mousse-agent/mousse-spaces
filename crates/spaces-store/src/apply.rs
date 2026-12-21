@@ -288,6 +288,14 @@ impl Session<'_> {
                         [target],
                     )?;
                     disable_orphans(db)?;
+                    let tracked: bool = db.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='person_refs')",
+                        [],
+                        |r| r.get(0),
+                    )?;
+                    if tracked {
+                        db.execute("DELETE FROM person_refs WHERE member_id=?", [target])?;
+                    }
                     target
                 }
                 RemoveBot(bot) => {
