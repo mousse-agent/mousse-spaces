@@ -62,6 +62,8 @@ pub struct Server {
     pin: [u8; 32],
     /// Bumped after every committed write; subscribers then poll.
     changes: Arc<watch::Sender<u64>>,
+    /// Per-(group, member) wakeups for synced read positions.
+    read_wakes: ReadWakes,
     live: LiveLimits,
     fences: Fences,
     subscribed: Arc<std::sync::atomic::AtomicUsize>,
@@ -124,6 +126,36 @@ struct Fence {
     gate: tokio::sync::RwLock<()>,
     generation: std::sync::atomic::AtomicU64,
 }
+#[derive(Clone, Default)]
+pub(crate) struct ReadWakes(
+    Arc<std::sync::Mutex<std::collections::HashMap<(spaces_core::Id, spaces_core::Id), std::sync::Weak<watch::Sender<u64>>>>>,
+);
+impl ReadWakes {
+    fn subscribe(&self, group: spaces_core::Id, member: spaces_core::Id) -> (Arc<watch::Sender<u64>>, watch::Receiver<u64>) {
+        let mut map = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(tx) = map.get(&(group, member)).and_then(std::sync::Weak::upgrade) {
+            let rx = tx.subscribe();
+            return (tx, rx);
+        }
+        map.retain(|_, w| w.strong_count() > 0);
+        let (tx, rx) = watch::channel(0);
+        let tx = Arc::new(tx);
+        map.insert((group, member), Arc::downgrade(&tx));
+        (tx, rx)
+    }
+    fn notify(&self, group: spaces_core::Id, member: spaces_core::Id) {
+        let tx = self
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&(group, member))
+            .and_then(std::sync::Weak::upgrade);
+        if let Some(tx) = tx {
+            tx.send_modify(|n| *n = n.wrapping_add(1));
+        }
+    }
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct Fences(
     Arc<std::sync::Mutex<std::collections::HashMap<spaces_core::Id, std::sync::Weak<Fence>>>>,
@@ -387,6 +419,7 @@ impl Server {
             public,
             pin,
             changes: Arc::new(watch::channel(0).0),
+            read_wakes: ReadWakes::default(),
             live: LiveLimits::default(),
             fences: Fences::default(),
             subscribed: Default::default(),
@@ -478,6 +511,7 @@ impl Server {
                             self.engine.clone(),
                             Shared {
                                 changes: self.changes.clone(),
+                                read_wakes: self.read_wakes.clone(),
                                 limits: self.live.clone(),
                                 fences: self.fences.clone(),
                                 subscribed: self.subscribed.clone(),
@@ -521,6 +555,7 @@ impl Finds {
 
 struct Shared {
     changes: Arc<watch::Sender<u64>>,
+    read_wakes: ReadWakes,
     limits: LiveLimits,
     fences: Fences,
     subscribed: Arc<std::sync::atomic::AtomicUsize>,
@@ -573,6 +608,7 @@ async fn session(
 ) {
     let Shared {
         changes,
+        read_wakes,
         limits,
         fences,
         subscribed,
@@ -681,6 +717,7 @@ async fn session(
                     | "bot.pending"
                     | "mentions"
                     | "send.status"
+                    | "read.advance"
             )
         }) else {
             let _ = timeout(
@@ -761,8 +798,9 @@ async fn session(
             drop(held);
             drop(open);
             if let (Some(sub), Some(fence)) = (sub, fence) {
+                let read_wake = sub.member_id().map(|m| read_wakes.subscribe(sub.group(), m));
                 let revocation = Revocation { fence, denials };
-                live(socket, next, sub, engine, wake, limits, revocation).await;
+                live(socket, next, sub, engine, wake, read_wake, limits, revocation).await;
                 drop(slot);
             }
             return;
@@ -824,6 +862,11 @@ async fn session(
         drop(guard);
         if write && committed {
             changes.send_modify(|n| *n = n.wrapping_add(1));
+        }
+        if kind == "read.advance" && committed {
+            if let (Some(group), Some(member)) = (group, state.read_member()) {
+                read_wakes.notify(group, member);
+            }
         }
         // A reply prepared before the session deadline never leaves after it.
         let expiry = state.deadline().map(tokio::time::Instant::from_std);
@@ -901,6 +944,7 @@ async fn live<S>(
     mut sub: Subscription,
     engine: Arc<Mutex<Engine>>,
     mut wake: watch::Receiver<u64>,
+    mut read_wake: Option<(Arc<watch::Sender<u64>>, watch::Receiver<u64>)>,
     limits: LiveLimits,
     revocation: Revocation,
 ) where
@@ -1037,6 +1081,17 @@ async fn live<S>(
             }
             changed = wake.changed() => {
                 if changed.is_err() {
+                    return;
+                }
+                poll = true;
+            }
+            read_changed = async {
+                match read_wake.as_mut() {
+                    Some((_, rx)) => rx.changed().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                if read_changed.is_err() {
                     return;
                 }
                 poll = true;

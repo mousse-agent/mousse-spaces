@@ -21,6 +21,8 @@ pub enum Event {
     /// The roster, channels, permissions or Group settings changed. Re-read
     /// what you show.
     Changed { revision: u64 },
+    /// Another device of the same member advanced its synced read position.
+    Read { channel: Id, max_read: u64 },
 }
 
 /// A socket dedicated to events. Send and read on another session.
@@ -136,6 +138,12 @@ impl Subscription {
                 }
                 self.revision = revision;
                 Ok(Event::Changed { revision })
+            }
+            "read" => {
+                let channel: Id = f.fixed(2)?;
+                let max_read = count(&mut f, 3)?;
+                f.finish()?;
+                Ok(Event::Read { channel, max_read })
             }
             _ => Err(Error::Invalid),
         }

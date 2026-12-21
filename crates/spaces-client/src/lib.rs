@@ -1099,6 +1099,32 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
         Ok(info)
     }
 
+    /// Whether both client and server negotiated `read-sync`.
+    pub fn supports_read_sync(&self) -> bool {
+        self.transport.server_read_sync
+    }
+
+    /// Monotonically advance the member's synced read position in `channel`.
+    /// Returns `Ok(None)` without sending a frame when the server did not
+    /// advertise `read-sync` (falling back safely to local positions).
+    pub async fn advance_read(&mut self, channel: Id, seq: u64) -> Result<Option<u64>> {
+        if !self.supports_read_sync() {
+            return Ok(None);
+        }
+        let mut f = self
+            .ready()
+            .await?
+            .exchange(
+                "read.advance",
+                pack(vec![(1, bytes(&channel)), (2, Uint(seq))]),
+                "ok",
+            )
+            .await?;
+        let max_read = count(&mut f, 1)?;
+        f.finish()?;
+        Ok(Some(max_read))
+    }
+
     /// One page of the caller's own active (or revoked) devices after `after`,
     /// and the new keys waiting for its approval. Follow `next` until absent.
     pub async fn devices(&mut self, after: Option<Id>, revoked: bool) -> Result<Devices> {

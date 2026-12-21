@@ -6,15 +6,20 @@ use spaces_core::{
     Error::{Denied, Limit},
 };
 
-fn summary(db: &Connection, channel: Channel) -> Result<ChannelSummary> {
+fn summary(db: &Connection, actor: &Principal, channel: Channel) -> Result<ChannelSummary> {
     let head = u64::try_from(crate::retention::head(db, channel.id)?)
         .map_err(|_| crate::Error::Invalid)?;
+    let max_read = match actor {
+        Principal::Person { id, .. } => crate::read_state::read_seq(db, *id, channel.id)?,
+        Principal::Bot(_) => None,
+    };
     Ok(ChannelSummary {
         id: channel.id,
         name: channel.name,
         is_general: channel.general,
         floor: crate::retention::floor(db, channel.id, crate::retention::now())?,
         head,
+        max_read,
     })
 }
 
@@ -70,7 +75,7 @@ impl Session<'_> {
             if let Some(id) = after {
                 visible.find(|c| c.id == id).ok_or(Denied)?;
             }
-            visible.take(take).map(|c| summary(db, c)).collect()
+            visible.take(take).map(|c| summary(db, &actor, c)).collect()
         })
     }
 
@@ -85,7 +90,7 @@ impl Session<'_> {
             let muted = crate::channel_prefs::muted(db, &actor, id)?;
             Ok(ChannelInfo {
                 can_manage: channel.can_manage,
-                summary: summary(db, channel)?,
+                summary: summary(db, &actor, channel)?,
                 member_ids,
                 bot_ids,
                 revision: revision(db)?,

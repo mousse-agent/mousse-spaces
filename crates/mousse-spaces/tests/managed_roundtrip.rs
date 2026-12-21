@@ -94,7 +94,11 @@ fn pass_for(
             space_id: space,
             node_id: node_id(),
             epoch: 1,
-            person_ref: [7; 32],
+            person_ref: if purpose == "bot" || device.public_key() == key(0x33).public_key() {
+                [7; 32]
+            } else {
+                device.public_key().fingerprint()
+            },
             device_key_hash: device.public_key().fingerprint(),
             purpose: purpose.into(),
             issued_at: issued,
@@ -773,7 +777,7 @@ async fn subscription_delivers_and_closes_at_the_deadline() {
         Event::Message { seq, message, .. } => {
             assert_eq!((seq, message.text.as_str()), (1, "live"))
         }
-        Event::Changed { .. } => panic!("expected the message"),
+        Event::Changed { .. } | Event::Read { .. } => panic!("expected the message"),
     }
     // Idle and subscribed: the pass deadline closes the socket.
     let started = std::time::Instant::now();
@@ -851,7 +855,7 @@ async fn an_event_queued_at_the_deadline_is_dropped_not_flushed() {
     let end = tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             match sub.next().await {
-                Ok(Event::Message { .. } | Event::Changed { .. }) => {}
+                Ok(Event::Message { .. } | Event::Changed { .. } | Event::Read { .. }) => {}
                 Err(e) => return e,
             }
         }
@@ -913,7 +917,7 @@ async fn a_denied_subscriber_gets_no_more_events_and_is_closed() {
         .unwrap()
     {
         Event::Message { message, .. } => assert_eq!(message.text, "before"),
-        Event::Changed { .. } => panic!("expected the message"),
+        Event::Changed { .. } | Event::Read { .. } => panic!("expected the message"),
     }
     // Deny and lift at once: the subscriber admitted before is still closed.
     let now = spaces_client::now().unwrap();
@@ -1009,7 +1013,7 @@ async fn deny_waits_for_an_authorized_event_and_nothing_follows_it() {
         .unwrap()
     {
         Event::Message { message, .. } => assert_eq!(message.text, "authorized"),
-        Event::Changed { .. } => panic!("expected the message"),
+        Event::Changed { .. } | Event::Read { .. } => panic!("expected the message"),
     }
     let end = tokio::time::timeout(wait, sub.next()).await.unwrap();
     assert!(

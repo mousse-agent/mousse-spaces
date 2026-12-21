@@ -296,6 +296,7 @@ impl Session<'_> {
                     if tracked {
                         db.execute("DELETE FROM person_refs WHERE member_id=?", [target])?;
                     }
+                    crate::read_state::clear(db, Some(target))?;
                     target
                 }
                 RemoveBot(bot) => {
@@ -467,6 +468,7 @@ impl Session<'_> {
                         db.execute("DELETE FROM person_refs", [])?;
                         db.execute("UPDATE stage SET state='deleted',purge_ms=(SELECT until FROM departures WHERE actor=?)", [self.key.as_bytes().as_slice()])?;
                     }
+                    crate::read_state::clear(db, None)?;
                     self.group
                 }
                 SetRetention { days, now } => {

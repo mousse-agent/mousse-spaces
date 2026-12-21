@@ -104,14 +104,18 @@ fn summary(db: &Connection, handle: &str, c: &ChannelSummary) -> Result<Value> {
             |row| row.get(0),
         )
         .optional()?;
+    let read = (seen.unwrap_or_default() as u64).max(c.max_read.unwrap_or(0));
     // Purged messages are never unread.
     let unread = c
         .head
-        .saturating_sub((seen.unwrap_or_default() as u64).max(c.floor))
+        .saturating_sub(read.max(c.floor))
         .min(u32::MAX as u64);
-    Ok(
-        json!({"channelId":hex::encode(c.id),"name":c.name,"isGeneral":c.is_general,"unread":unread}),
-    )
+    let mut out =
+        json!({"channelId":hex::encode(c.id),"name":c.name,"isGeneral":c.is_general,"unread":unread});
+    if let Some(max_read) = c.max_read {
+        out["maxRead"] = json!(max_read.to_string());
+    }
+    Ok(out)
 }
 
 fn directory(
@@ -280,11 +284,27 @@ async fn open(profile: &mut Profile, req: Open) -> Result<Value> {
     }
     messages.reverse();
     result["messages"] = Value::Array(messages);
+    let had_local: Option<i64> = profile
+        .db
+        .query_row(
+            "SELECT head FROM positions WHERE scope=? AND channel=?",
+            params![group_id, id],
+            |row| row.get(0),
+        )
+        .optional()?;
     profile.db.execute(
         "INSERT INTO positions VALUES(?,?,?)
         ON CONFLICT(scope,channel) DO UPDATE SET head=max(head,excluded.head)",
         params![group_id, id, history.head as i64],
     )?;
+    // Owner decision #3: first open on a new device seeds local positions at
+    // the observed head WITHOUT advancing the shared read position. Subsequent
+    // reads advance synced read state when the server negotiated read-sync.
+    if had_local.is_some() && client.supports_read_sync() {
+        if let Ok(Some(max_read)) = client.advance_read(id, history.head).await {
+            result["maxRead"] = json!(max_read.to_string());
+        }
+    }
     Ok(result)
 }
 
@@ -490,6 +510,8 @@ struct WatchRequest {
     channel_ids: Vec<String>,
     #[serde(default)]
     mentions: bool,
+    #[serde(default)]
+    read_sync: bool,
 }
 
 /// Live change notices for one Group, from each channel's current head.
@@ -497,39 +519,53 @@ pub struct Watch {
     handle: String,
     subscription: spaces_client::Subscription,
     mentions: bool,
+    read_sync: bool,
 }
 
 impl Watch {
     /// The next `groups.changed` event. An error ends the watch.
     pub async fn next(&mut self) -> Result<Value> {
-        Ok(match self.subscription.next().await? {
-            spaces_client::Event::Message {
-                channel,
-                seq,
-                message,
-                meta,
-                ..
-            } => {
-                let mut event = json!({
-                    "ev":"groups.changed","groupId":self.handle,"channelId":hex::encode(channel),
-                    "reason":"message","head":seq.to_string()
-                });
-                if self.mentions {
-                    if let Some(meta) = meta.filter(|m| !m.mentions.is_empty()) {
-                        event["mentions"] =
-                            json!(meta.mentions.iter().map(hex::encode).collect::<Vec<_>>());
-                        // The annotation was verified against this message; the parent
-                        // matches highlights by ID, not by sequence alone.
-                        event["messageId"] = json!(hex::encode(message.id));
+        loop {
+            match self.subscription.next().await? {
+                spaces_client::Event::Message {
+                    channel,
+                    seq,
+                    message,
+                    meta,
+                    ..
+                } => {
+                    let mut event = json!({
+                        "ev":"groups.changed","groupId":self.handle,"channelId":hex::encode(channel),
+                        "reason":"message","head":seq.to_string()
+                    });
+                    if self.mentions {
+                        if let Some(meta) = meta.filter(|m| !m.mentions.is_empty()) {
+                            event["mentions"] =
+                                json!(meta.mentions.iter().map(hex::encode).collect::<Vec<_>>());
+                            // The annotation was verified against this message; the parent
+                            // matches highlights by ID, not by sequence alone.
+                            event["messageId"] = json!(hex::encode(message.id));
+                        }
+                    }
+                    return Ok(event);
+                }
+                spaces_client::Event::Changed { revision } => {
+                    return Ok(json!({
+                        "ev":"groups.changed","groupId":self.handle,
+                        "reason":"revision","revision":revision.to_string()
+                    }));
+                }
+                spaces_client::Event::Read { channel, max_read } => {
+                    if self.read_sync {
+                        return Ok(json!({
+                            "ev":"groups.changed","groupId":self.handle,
+                            "channelId":hex::encode(channel),
+                            "reason":"read","maxRead":max_read.to_string()
+                        }));
                     }
                 }
-                event
             }
-            spaces_client::Event::Changed { revision } => json!({
-                "ev":"groups.changed","groupId":self.handle,
-                "reason":"revision","revision":revision.to_string()
-            }),
-        })
+        }
     }
 
     pub fn group_id(&self) -> &str {
@@ -567,6 +603,7 @@ pub(crate) async fn watch(profile: &mut Profile, input: &str) -> Result<(Value, 
             handle: req.group_id,
             subscription,
             mentions: req.mentions,
+            read_sync: req.read_sync,
         },
     ))
 }

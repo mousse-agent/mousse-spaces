@@ -760,6 +760,17 @@ impl RemoteSession<'_> {
         self.0
             .transaction(Deferred, |db, _| crate::retention::days(db))
     }
+
+    /// Monotonically advance the caller member's synced read position in
+    /// `channel`. Returns `(member_id, max_read)`.
+    pub fn advance_read(&self, channel: Id, seq: u64) -> Result<(Id, u64)> {
+        self.0.advance_read(channel, seq)
+    }
+
+    /// Read the caller member's synced read positions for `channels`.
+    pub fn read_positions(&self, channels: &[Id]) -> Result<(Option<Id>, Vec<u64>)> {
+        self.0.read_positions(channels)
+    }
 }
 
 impl Session<'_> {
