@@ -1719,10 +1719,9 @@ async fn hosted_discovery_lists_without_login_binds_on_open_and_manages_devices(
         .request(mousse_spaces_client::Operation::Create, &create_req)
         .await
         .unwrap();
-    let dev1_pub = PublicKey::from_sec1(
-        &hex::decode(init["devicePublicKey"].as_str().unwrap()).unwrap(),
-    )
-    .unwrap();
+    let dev1_pub =
+        PublicKey::from_sec1(&hex::decode(init["devicePublicKey"].as_str().unwrap()).unwrap())
+            .unwrap();
     p1.request(
         mousse_spaces_client::Operation::PassSupply,
         &make_pass(&dev1_pub, "initialize", [0xe1; 32]),
@@ -1864,10 +1863,7 @@ async fn hosted_discovery_lists_without_login_binds_on_open_and_manages_devices(
     let rows = devs["devices"].as_array().unwrap();
     assert_eq!(rows.len(), 2);
     assert!(rows.iter().all(|d| d["addedAt"].is_u64()));
-    let dev1_id = rows
-        .iter()
-        .find(|d| d["current"] == false)
-        .unwrap()["deviceId"]
+    let dev1_id = rows.iter().find(|d| d["current"] == false).unwrap()["deviceId"]
         .as_str()
         .unwrap()
         .to_owned();
@@ -1930,60 +1926,72 @@ async fn hosted_discovery_lists_without_login_binds_on_open_and_manages_devices(
     let _ = stop.send(());
 }
 
+struct TestMockSigner(SoftwareKey);
+impl mousse_spaces_client::SpaceSigner for TestMockSigner {
+    fn public_key(&self) -> PublicKey {
+        self.0.public_key()
+    }
+    fn sign(
+        &self,
+        record: &mousse_spaces_client::SpaceRecord,
+    ) -> std::result::Result<
+        mousse_net_core::identity::RawSignature,
+        mousse_net_core::identity::SignerError,
+    > {
+        Ok(self.0.sign_raw(record.as_bytes()))
+    }
+}
+
+#[derive(Default)]
+struct TestMockKeyStore {
+    keys: std::sync::Mutex<std::collections::HashMap<String, [u8; 32]>>,
+    deleted: std::sync::Mutex<Vec<String>>,
+    created: std::sync::Mutex<Vec<String>>,
+}
+impl mousse_spaces_client::HostedKeyStore for TestMockKeyStore {
+    fn create(
+        &self,
+        id: Id,
+    ) -> std::result::Result<
+        (String, Box<dyn mousse_spaces_client::SpaceSigner>),
+        mousse_net_core::identity::SignerError,
+    > {
+        let alias = format!("hosted-{}", hex::encode(id));
+        let secret = spaces_client::random::<32>().unwrap();
+        let key = SoftwareKey::from_secret_bytes(&secret).unwrap();
+        self.keys.lock().unwrap().insert(alias.clone(), secret);
+        self.created.lock().unwrap().push(alias.clone());
+        Ok((alias, Box::new(TestMockSigner(key))))
+    }
+    fn open(
+        &self,
+        alias: &str,
+    ) -> std::result::Result<
+        Box<dyn mousse_spaces_client::SpaceSigner>,
+        mousse_net_core::identity::SignerError,
+    > {
+        let secret = *self
+            .keys
+            .lock()
+            .unwrap()
+            .get(alias)
+            .ok_or_else(|| mousse_net_core::identity::SignerError("missing key".into()))?;
+        Ok(Box::new(TestMockSigner(
+            SoftwareKey::from_secret_bytes(&secret).unwrap(),
+        )))
+    }
+    fn delete(&self, alias: &str) {
+        self.keys.lock().unwrap().remove(alias);
+        self.deleted.lock().unwrap().push(alias.to_owned());
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hosted_new_enrollment_uses_keystore_signer_and_clears_alias() {
-    use mousse_spaces_client::{HostedKeyStore, Profile, SpaceRecord, SpaceSigner};
-    use std::collections::HashMap;
-    use std::sync::{Arc, Mutex};
+    use mousse_spaces_client::Profile;
+    use std::sync::Arc;
 
-    struct MockSigner(SoftwareKey);
-    impl SpaceSigner for MockSigner {
-        fn public_key(&self) -> PublicKey {
-            self.0.public_key()
-        }
-        fn sign(
-            &self,
-            record: &SpaceRecord,
-        ) -> Result<mousse_net_core::identity::RawSignature, mousse_net_core::identity::SignerError>
-        {
-            Ok(self.0.sign_raw(record.as_bytes()))
-        }
-    }
-    #[derive(Default)]
-    struct MockKeyStore {
-        keys: Mutex<HashMap<String, [u8; 32]>>,
-        deleted: Mutex<Vec<String>>,
-    }
-    impl HostedKeyStore for MockKeyStore {
-        fn create(
-            &self,
-            space: Id,
-        ) -> std::result::Result<
-            (String, Box<dyn SpaceSigner>),
-            mousse_net_core::identity::SignerError,
-        > {
-            let alias = format!("hosted-{}", hex::encode(space));
-            let secret = spaces_client::random::<32>().unwrap();
-            let key = SoftwareKey::from_secret_bytes(&secret).unwrap();
-            self.keys.lock().unwrap().insert(alias.clone(), secret);
-            Ok((alias, Box::new(MockSigner(key))))
-        }
-        fn open(
-            &self,
-            alias: &str,
-        ) -> std::result::Result<Box<dyn SpaceSigner>, mousse_net_core::identity::SignerError> {
-            let secret = *self.keys.lock().unwrap().get(alias).ok_or_else(|| {
-                mousse_net_core::identity::SignerError("missing key".into())
-            })?;
-            Ok(Box::new(MockSigner(
-                SoftwareKey::from_secret_bytes(&secret).unwrap(),
-            )))
-        }
-        fn delete(&self, alias: &str) {
-            self.keys.lock().unwrap().remove(alias);
-            self.deleted.lock().unwrap().push(alias.to_owned());
-        }
-    }
+    type MockKeyStore = TestMockKeyStore;
 
     let data = tempfile::tempdir().unwrap();
     let p1_dir = tempfile::tempdir().unwrap();
@@ -2028,10 +2036,9 @@ async fn hosted_new_enrollment_uses_keystore_signer_and_clears_alias() {
         .request(mousse_spaces_client::Operation::Create, &create_req)
         .await
         .unwrap();
-    let dev1_pub = PublicKey::from_sec1(
-        &hex::decode(init["devicePublicKey"].as_str().unwrap()).unwrap(),
-    )
-    .unwrap();
+    let dev1_pub =
+        PublicKey::from_sec1(&hex::decode(init["devicePublicKey"].as_str().unwrap()).unwrap())
+            .unwrap();
     p1.request(
         mousse_spaces_client::Operation::PassSupply,
         &make_pass(&dev1_pub, "initialize", [0xe1; 32]),
@@ -2076,10 +2083,9 @@ async fn hosted_new_enrollment_uses_keystore_signer_and_clears_alias() {
         .unwrap_err();
     assert_eq!(err.code(), "pass_required");
     let ev = p2.take_events().into_iter().next().unwrap();
-    let dev2_pub = PublicKey::from_sec1(
-        &hex::decode(ev["devicePublicKey"].as_str().unwrap()).unwrap(),
-    )
-    .unwrap();
+    let dev2_pub =
+        PublicKey::from_sec1(&hex::decode(ev["devicePublicKey"].as_str().unwrap()).unwrap())
+            .unwrap();
     let g2 = ev["groupId"].as_str().unwrap().to_owned();
     drop(p2);
 
@@ -2121,5 +2127,866 @@ async fn hosted_new_enrollment_uses_keystore_signer_and_clears_alias() {
         .await
         .unwrap();
     assert_eq!(*ks.deleted.lock().unwrap(), vec![alias]);
+    let _ = stop.send(());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_create_uses_keystore_survives_restart_and_clears_alias() {
+    use mousse_spaces_client::{Operation, Profile};
+    use std::sync::Arc;
+
+    let data = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    protect(dir.path(), 0o700);
+    let (port, ca, stop) = node_with(&data.path().join("node"), true).await;
+    let issuer = key(0x11);
+    let server_key = key(1).public_key();
+    let origin = format!("https://localhost:{port}");
+    let op_hex = "1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c";
+    let op_id: Id = [0x1c; 16];
+    let make_pass = |device: &PublicKey, purpose: &str, creation: Option<&str>, ep: [u8; 32]| {
+        let mut pass = claims(&issuer, &server_key, 1, device, purpose, 120_000);
+        pass.endpoint_ref = ep;
+        pass.creation_op_id = creation.map(|_| op_id);
+        let (bytes, expires) = sign(&issuer, pass);
+        let mut v = json!({
+            "spaceId": hex::encode(SPACE),
+            "purpose": purpose,
+            "origin": origin,
+            "serverKey": hex::encode(server_key.as_bytes()),
+            "pass": bytes,
+            "expires": expires,
+        });
+        if let Some(c) = creation {
+            v["creationOpId"] = json!(c);
+        }
+        v.to_string()
+    };
+    let create_req = json!({
+        "target": "hosted",
+        "opId": op_hex,
+        "name": "Keystore Group",
+        "displayName": "Ada"
+    })
+    .to_string();
+
+    let ks = Arc::new(TestMockKeyStore::default());
+    let mut p = Profile::open_hosted(dir.path(), [1; 16]).unwrap();
+    p.set_plus_issuers(vec![issuer.public_key()]);
+    p.set_hosted_roots(Some(vec![ca.clone()]));
+    p.set_hosted_key_store(Some(ks.clone())).unwrap();
+    let init = p.request(Operation::Create, &create_req).await.unwrap();
+    assert_eq!(init["state"], "reserving");
+    let dev_pub_hex = init["devicePublicKey"].as_str().unwrap().to_owned();
+    let dev_pub = PublicKey::from_sec1(&hex::decode(&dev_pub_hex).unwrap()).unwrap();
+    drop(p);
+
+    // Must persist key_alias with secret IS NULL before any network use.
+    let (secret_null, alias): (bool, Option<String>) =
+        rusqlite::Connection::open(dir.path().join("client.sqlite"))
+            .unwrap()
+            .query_row(
+                "SELECT secret IS NULL, key_alias FROM hosted WHERE op_id=?",
+                [op_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+    assert!(secret_null, "hosted create must not persist raw secret");
+    let alias = alias.expect("hosted create must persist key_alias");
+
+    // Restart before pass supply and retry with the same opId.
+    let mut p = Profile::open_hosted(dir.path(), [1; 16]).unwrap();
+    p.set_plus_issuers(vec![issuer.public_key()]);
+    p.set_hosted_roots(Some(vec![ca.clone()]));
+    p.set_hosted_key_store(Some(ks.clone())).unwrap();
+    let retry = p.request(Operation::Create, &create_req).await.unwrap();
+    assert_eq!(retry["state"], "reserving");
+    assert_eq!(retry["devicePublicKey"], dev_pub_hex);
+    assert_eq!(ks.created.lock().unwrap().len(), 1);
+
+    p.request(
+        Operation::PassSupply,
+        &make_pass(&dev_pub, "initialize", Some(op_hex), [0xe1; 32]),
+    )
+    .await
+    .unwrap();
+    let created = p.request(Operation::Create, &create_req).await.unwrap();
+    assert_eq!(created["state"], "created");
+    let group_id = created["groupId"].as_str().unwrap().to_owned();
+    drop(p);
+
+    // Restart after creation; alias row reopens and retry returns created.
+    let mut p = Profile::open_hosted(dir.path(), [1; 16]).unwrap();
+    p.set_plus_issuers(vec![issuer.public_key()]);
+    p.set_hosted_roots(Some(vec![ca]));
+    p.set_hosted_key_store(Some(ks.clone())).unwrap();
+    let again = p.request(Operation::Create, &create_req).await.unwrap();
+    assert_eq!(again, created);
+
+    p.request(
+        Operation::PassSupply,
+        &make_pass(&dev_pub, "open", None, [0xe1; 32]),
+    )
+    .await
+    .unwrap();
+    let info = p
+        .request(Operation::Info, &json!({"groupId": group_id}).to_string())
+        .await
+        .unwrap();
+    assert_eq!(info["name"], "Keystore Group");
+
+    // Departure must prevent alias re-enrollment on reload.
+    let rev = info["revision"].as_str().unwrap().to_owned();
+    p.request(
+        Operation::Delete,
+        &json!({"groupId": group_id, "opId": "del-ks", "expectedRevision": rev}).to_string(),
+    )
+    .await
+    .unwrap();
+    drop(p);
+
+    let mut p = Profile::open_hosted(dir.path(), [1; 16]).unwrap();
+    p.set_plus_issuers(vec![issuer.public_key()]);
+    p.set_hosted_key_store(Some(ks.clone())).unwrap();
+    let list = p.request(Operation::List, "{}").await.unwrap();
+    assert_eq!(list["groups"], json!([]));
+
+    // Clear must delete the hosted create alias from the keystore.
+    p.request(Operation::HostedClear, "{}").await.unwrap();
+    assert!(ks.deleted.lock().unwrap().contains(&alias));
+    assert!(!ks.keys.lock().unwrap().contains_key(&alias));
+    let _ = stop.send(());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn managed_join_uses_keystore_survives_restart_while_pending_and_clears_alias() {
+    use mousse_spaces_client::{Operation, Profile};
+    use std::sync::Arc;
+
+    let data = tempfile::tempdir().unwrap();
+    let owner_dir = tempfile::tempdir().unwrap();
+    let guest_dir = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    {
+        protect(owner_dir.path(), 0o700);
+        protect(guest_dir.path(), 0o700);
+    }
+    let (port, ca, stop) = node_with(&data.path().join("node"), true).await;
+    let issuer = key(0x11);
+    let server_key = key(1).public_key();
+    let origin = format!("https://localhost:{port}");
+
+    let open_owner = || {
+        let mut p = Profile::open_hosted(owner_dir.path(), [1; 16]).unwrap();
+        p.set_plus_issuers(vec![issuer.public_key()]);
+        p.set_hosted_roots(Some(vec![ca.clone()]));
+        p
+    };
+    let mut owner = open_owner();
+    let op_hex = "2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c";
+    let create_req = json!({
+        "target": "hosted",
+        "opId": op_hex,
+        "name": "JoinKS",
+        "displayName": "Ada"
+    })
+    .to_string();
+    let init = owner.request(Operation::Create, &create_req).await.unwrap();
+    let owner_pub =
+        PublicKey::from_sec1(&hex::decode(init["devicePublicKey"].as_str().unwrap()).unwrap())
+            .unwrap();
+    let mut pass = claims(&issuer, &server_key, 1, &owner_pub, "initialize", 120_000);
+    pass.creation_op_id = Some([0x2c; 16]);
+    pass.endpoint_ref = [0xe1; 32];
+    let (bytes, expires) = sign(&issuer, pass);
+    owner
+        .request(
+            Operation::PassSupply,
+            &json!({
+                "spaceId": hex::encode(SPACE),
+                "purpose": "initialize",
+                "creationOpId": op_hex,
+                "origin": origin,
+                "serverKey": hex::encode(server_key.as_bytes()),
+                "pass": bytes,
+                "expires": expires,
+            })
+            .to_string(),
+        )
+        .await
+        .unwrap();
+    let created = owner.request(Operation::Create, &create_req).await.unwrap();
+    let owner_group = created["groupId"].as_str().unwrap().to_owned();
+    let mut pass = claims(&issuer, &server_key, 1, &owner_pub, "open", 120_000);
+    pass.endpoint_ref = [0xe1; 32];
+    let (bytes, expires) = sign(&issuer, pass);
+    owner
+        .request(
+            Operation::PassSupply,
+            &json!({
+                "spaceId": hex::encode(SPACE),
+                "purpose": "open",
+                "origin": origin,
+                "serverKey": hex::encode(server_key.as_bytes()),
+                "pass": bytes,
+                "expires": expires,
+            })
+            .to_string(),
+        )
+        .await
+        .unwrap();
+    let invitation = owner
+        .request(
+            Operation::Invite,
+            &json!({
+                "groupId": owner_group,
+                "opId": "inv-ks",
+                "action": "invite.issue",
+                "purpose": "member",
+                "expires": now().unwrap() + 60_000
+            })
+            .to_string(),
+        )
+        .await
+        .unwrap();
+    let invite_id: Id = hex::decode(invitation["inviteId"].as_str().unwrap())
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let locator = invitation["locator"].as_str().unwrap().to_owned();
+
+    let guest_ks = Arc::new(TestMockKeyStore::default());
+    let open_guest = || {
+        let mut p = Profile::open_hosted(guest_dir.path(), [2; 16]).unwrap();
+        p.set_plus_issuers(vec![issuer.public_key()]);
+        p.set_hosted_roots(Some(vec![ca.clone()]));
+        p.set_hosted_key_store(Some(guest_ks.clone())).unwrap();
+        p
+    };
+    let make_guest_pass =
+        |device: &PublicKey, purpose: &str, join_op: Option<&str>, invite: Option<Id>| {
+            let mut pass = claims(&issuer, &server_key, 1, device, purpose, 120_000);
+            pass.invite_id = invite;
+            pass.person_ref = [8; 32];
+            pass.endpoint_ref = [0xe2; 32];
+            let (bytes, expires) = sign(&issuer, pass);
+            let mut v = json!({
+                "spaceId": hex::encode(SPACE),
+                "purpose": purpose,
+                "origin": origin,
+                "serverKey": hex::encode(server_key.as_bytes()),
+                "pass": bytes,
+                "expires": expires,
+            });
+            if let Some(op) = join_op {
+                v["joinOpId"] = json!(op);
+            }
+            v.to_string()
+        };
+
+    let join_op = "guest-ks-1";
+    let join_req = json!({
+        "operationId": join_op,
+        "locator": locator,
+        "displayName": "Jo"
+    })
+    .to_string();
+    let mut guest = open_guest();
+    let err = guest.request(Operation::Join, &join_req).await.unwrap_err();
+    assert_eq!(err.code(), "pass_required");
+    let ev = guest.take_events().into_iter().next().unwrap();
+    assert_eq!(ev["purpose"], "join");
+    let guest_pub_hex = ev["devicePublicKey"].as_str().unwrap().to_owned();
+    let guest_pub = PublicKey::from_sec1(&hex::decode(&guest_pub_hex).unwrap()).unwrap();
+    drop(guest);
+
+    // Alias must be stored with secret IS NULL before sending join.
+    let (secret_null, alias): (bool, Option<String>) =
+        rusqlite::Connection::open(guest_dir.path().join("client.sqlite"))
+            .unwrap()
+            .query_row(
+                "SELECT secret IS NULL, key_alias FROM joins WHERE op_id=?",
+                [join_op],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+    assert!(secret_null, "managed join must not persist raw secret");
+    let alias = alias.expect("managed join must persist key_alias");
+
+    let mut guest = open_guest();
+    guest
+        .request(
+            Operation::PassSupply,
+            &make_guest_pass(&guest_pub, "join", Some(join_op), Some(invite_id)),
+        )
+        .await
+        .unwrap();
+    let applied = guest.request(Operation::Join, &join_req).await.unwrap();
+    assert_eq!(applied["state"], "pending");
+    drop(guest);
+
+    // Restart while pending.
+    let mut guest = open_guest();
+    let err = guest
+        .request(
+            Operation::JoinStatus,
+            &json!({"operationId": join_op}).to_string(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), "pass_required");
+    let ev = guest.take_events().into_iter().next().unwrap();
+    assert_eq!(ev["devicePublicKey"], guest_pub_hex);
+    guest
+        .request(
+            Operation::PassSupply,
+            &make_guest_pass(&guest_pub, "join", Some(join_op), Some(invite_id)),
+        )
+        .await
+        .unwrap();
+    let pending = guest
+        .request(
+            Operation::JoinStatus,
+            &json!({"operationId": join_op}).to_string(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(pending, applied);
+
+    // Owner approves the request.
+    let reqs = owner
+        .request(
+            Operation::PendingList,
+            &json!({"groupId": owner_group}).to_string(),
+        )
+        .await
+        .unwrap();
+    let request_id = reqs["requests"][0]["requestId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let rev = owner
+        .request(
+            Operation::Info,
+            &json!({"groupId": owner_group}).to_string(),
+        )
+        .await
+        .unwrap()["revision"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    owner
+        .request(
+            Operation::PendingDecide,
+            &json!({
+                "groupId": owner_group,
+                "opId": "approve-ks",
+                "expectedRevision": rev,
+                "requestId": request_id,
+                "approve": true
+            })
+            .to_string(),
+        )
+        .await
+        .unwrap();
+
+    // Guest checks status -> approved -> asks for open pass -> opens.
+    guest
+        .request(
+            Operation::PassSupply,
+            &make_guest_pass(&guest_pub, "join", Some(join_op), Some(invite_id)),
+        )
+        .await
+        .unwrap();
+    let err = guest
+        .request(
+            Operation::JoinStatus,
+            &json!({"operationId": join_op}).to_string(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), "pass_required");
+    let ev = guest.take_events().into_iter().next().unwrap();
+    assert_eq!(ev["purpose"], "open");
+    guest
+        .request(
+            Operation::PassSupply,
+            &make_guest_pass(&guest_pub, "open", Some(join_op), None),
+        )
+        .await
+        .unwrap();
+    let joined = guest
+        .request(
+            Operation::JoinStatus,
+            &json!({"operationId": join_op}).to_string(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(joined["state"], "joined");
+    let guest_group = joined["groupId"].as_str().unwrap().to_owned();
+    let general = joined["channelId"].as_str().unwrap().to_owned();
+    drop(guest);
+
+    // Restart while joined; alias row reopens and sends message.
+    let mut guest = open_guest();
+    guest
+        .request(
+            Operation::PassSupply,
+            &make_guest_pass(&guest_pub, "open", None, None),
+        )
+        .await
+        .unwrap();
+    let info = guest
+        .request(
+            Operation::Info,
+            &json!({"groupId": guest_group}).to_string(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(info["name"], "JoinKS");
+    let sent = guest
+        .request(
+            Operation::Send,
+            &json!({
+                "groupId": guest_group,
+                "channelId": general,
+                "clientMessageId": "ks-msg-1",
+                "text": "hi from keystore guest",
+                "mentions": []
+            })
+            .to_string(),
+        )
+        .await
+        .unwrap();
+    assert!(sent["sequence"].is_string());
+
+    // Clear must delete the managed join alias from the keystore.
+    guest.request(Operation::HostedClear, "{}").await.unwrap();
+    assert!(guest_ks.deleted.lock().unwrap().contains(&alias));
+    assert!(!guest_ks.keys.lock().unwrap().contains_key(&alias));
+    let _ = stop.send(());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn upgrade_keeps_existing_software_hosted_and_join_rows_working_with_keystore() {
+    use mousse_spaces_client::{Operation, Profile};
+    use std::sync::Arc;
+
+    let data = tempfile::tempdir().unwrap();
+    let owner_dir = tempfile::tempdir().unwrap();
+    let guest_dir = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    {
+        protect(owner_dir.path(), 0o700);
+        protect(guest_dir.path(), 0o700);
+    }
+    let (port, ca, stop) = node_with(&data.path().join("node"), true).await;
+    let issuer = key(0x11);
+    let server_key = key(1).public_key();
+    let origin = format!("https://localhost:{port}");
+
+    // 1. Software-key hosted create in owner_dir.
+    let mut owner = Profile::open_hosted(owner_dir.path(), [1; 16]).unwrap();
+    owner.set_plus_issuers(vec![issuer.public_key()]);
+    owner.set_hosted_roots(Some(vec![ca.clone()]));
+    let op_hex = "3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c";
+    let create_req = json!({
+        "target": "hosted",
+        "opId": op_hex,
+        "name": "Legacy",
+        "displayName": "Ada"
+    })
+    .to_string();
+    let init = owner.request(Operation::Create, &create_req).await.unwrap();
+    let owner_pub =
+        PublicKey::from_sec1(&hex::decode(init["devicePublicKey"].as_str().unwrap()).unwrap())
+            .unwrap();
+    let mut pass = claims(&issuer, &server_key, 1, &owner_pub, "initialize", 120_000);
+    pass.creation_op_id = Some([0x3c; 16]);
+    pass.endpoint_ref = [0xe1; 32];
+    let (bytes, expires) = sign(&issuer, pass);
+    owner
+        .request(
+            Operation::PassSupply,
+            &json!({
+                "spaceId": hex::encode(SPACE),
+                "purpose": "initialize",
+                "creationOpId": op_hex,
+                "origin": origin,
+                "serverKey": hex::encode(server_key.as_bytes()),
+                "pass": bytes,
+                "expires": expires,
+            })
+            .to_string(),
+        )
+        .await
+        .unwrap();
+    let created = owner.request(Operation::Create, &create_req).await.unwrap();
+    let owner_group = created["groupId"].as_str().unwrap().to_owned();
+    let mut pass = claims(&issuer, &server_key, 1, &owner_pub, "open", 120_000);
+    pass.endpoint_ref = [0xe1; 32];
+    let (bytes, expires) = sign(&issuer, pass);
+    owner
+        .request(
+            Operation::PassSupply,
+            &json!({
+                "spaceId": hex::encode(SPACE),
+                "purpose": "open",
+                "origin": origin,
+                "serverKey": hex::encode(server_key.as_bytes()),
+                "pass": bytes,
+                "expires": expires,
+            })
+            .to_string(),
+        )
+        .await
+        .unwrap();
+    let inv1 = owner
+        .request(
+            Operation::Invite,
+            &json!({
+                "groupId": owner_group,
+                "opId": "inv-sw-1",
+                "action": "invite.issue",
+                "purpose": "member",
+                "expires": now().unwrap() + 60_000
+            })
+            .to_string(),
+        )
+        .await
+        .unwrap();
+    let inv1_id: Id = hex::decode(inv1["inviteId"].as_str().unwrap())
+        .unwrap()
+        .try_into()
+        .unwrap();
+    drop(owner);
+
+    // 2. Software-key joined + software-key pending rows in guest_dir.
+    let mut guest = Profile::open_hosted(guest_dir.path(), [2; 16]).unwrap();
+    guest.set_plus_issuers(vec![issuer.public_key()]);
+    guest.set_hosted_roots(Some(vec![ca.clone()]));
+    let guest_pass = |device: &PublicKey, purpose: &str, op: Option<&str>, inv: Option<Id>| {
+        let mut p = claims(&issuer, &server_key, 1, device, purpose, 120_000);
+        p.invite_id = inv;
+        p.person_ref = [8; 32];
+        p.endpoint_ref = [0xe2; 32];
+        let (bytes, expires) = sign(&issuer, p);
+        let mut v = json!({
+            "spaceId": hex::encode(SPACE),
+            "purpose": purpose,
+            "origin": origin,
+            "serverKey": hex::encode(server_key.as_bytes()),
+            "pass": bytes,
+            "expires": expires,
+        });
+        if let Some(op) = op {
+            v["joinOpId"] = json!(op);
+        }
+        v.to_string()
+    };
+    let join1_req = json!({
+        "operationId": "sw-joined",
+        "locator": inv1["locator"],
+        "displayName": "Jo"
+    })
+    .to_string();
+    assert_eq!(
+        guest
+            .request(Operation::Join, &join1_req)
+            .await
+            .unwrap_err()
+            .code(),
+        "pass_required"
+    );
+    let ev1 = guest.take_events().into_iter().next().unwrap();
+    let g1_pub =
+        PublicKey::from_sec1(&hex::decode(ev1["devicePublicKey"].as_str().unwrap()).unwrap())
+            .unwrap();
+    guest
+        .request(
+            Operation::PassSupply,
+            &guest_pass(&g1_pub, "join", Some("sw-joined"), Some(inv1_id)),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        guest.request(Operation::Join, &join1_req).await.unwrap()["state"],
+        "pending"
+    );
+
+    // Approve sw-joined via owner.
+    let mut owner = Profile::open_hosted(owner_dir.path(), [1; 16]).unwrap();
+    owner.set_plus_issuers(vec![issuer.public_key()]);
+    owner.set_hosted_roots(Some(vec![ca.clone()]));
+    let mut pass = claims(&issuer, &server_key, 1, &owner_pub, "open", 120_000);
+    pass.endpoint_ref = [0xe1; 32];
+    let (bytes, expires) = sign(&issuer, pass);
+    owner
+        .request(
+            Operation::PassSupply,
+            &json!({
+                "spaceId": hex::encode(SPACE),
+                "purpose": "open",
+                "origin": origin,
+                "serverKey": hex::encode(server_key.as_bytes()),
+                "pass": bytes,
+                "expires": expires,
+            })
+            .to_string(),
+        )
+        .await
+        .unwrap();
+    let reqs = owner
+        .request(
+            Operation::PendingList,
+            &json!({"groupId": owner_group}).to_string(),
+        )
+        .await
+        .unwrap();
+    let req_id = reqs["requests"][0]["requestId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let rev = owner
+        .request(
+            Operation::Info,
+            &json!({"groupId": owner_group}).to_string(),
+        )
+        .await
+        .unwrap()["revision"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    owner
+        .request(
+            Operation::PendingDecide,
+            &json!({"groupId": owner_group, "opId": "appr-sw", "expectedRevision": rev, "requestId": req_id, "approve": true}).to_string(),
+        )
+        .await
+        .unwrap();
+    // Issue second invite for a pending row in a second legacy profile.
+    let inv2 = owner
+        .request(
+            Operation::Invite,
+            &json!({"groupId": owner_group, "opId": "inv-sw-2", "action": "invite.issue", "purpose": "member", "expires": now().unwrap() + 60_000}).to_string(),
+        )
+        .await
+        .unwrap();
+    let inv2_id: Id = hex::decode(inv2["inviteId"].as_str().unwrap())
+        .unwrap()
+        .try_into()
+        .unwrap();
+    drop(owner);
+
+    guest
+        .request(
+            Operation::PassSupply,
+            &guest_pass(&g1_pub, "join", Some("sw-joined"), Some(inv1_id)),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        guest
+            .request(
+                Operation::JoinStatus,
+                &json!({"operationId": "sw-joined"}).to_string()
+            )
+            .await
+            .unwrap_err()
+            .code(),
+        "pass_required"
+    );
+    guest.take_events();
+    guest
+        .request(
+            Operation::PassSupply,
+            &guest_pass(&g1_pub, "open", Some("sw-joined"), None),
+        )
+        .await
+        .unwrap();
+    let g1_joined = guest
+        .request(
+            Operation::JoinStatus,
+            &json!({"operationId": "sw-joined"}).to_string(),
+        )
+        .await
+        .unwrap();
+    let g1_handle = g1_joined["groupId"].as_str().unwrap().to_owned();
+    drop(guest);
+
+    let pending_dir = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    protect(pending_dir.path(), 0o700);
+    let mut pend = Profile::open_hosted(pending_dir.path(), [3; 16]).unwrap();
+    pend.set_plus_issuers(vec![issuer.public_key()]);
+    pend.set_hosted_roots(Some(vec![ca.clone()]));
+    let join2_req =
+        json!({"operationId": "sw-pending", "locator": inv2["locator"], "displayName": "Bo"})
+            .to_string();
+    assert_eq!(
+        pend.request(Operation::Join, &join2_req)
+            .await
+            .unwrap_err()
+            .code(),
+        "pass_required"
+    );
+    let ev2 = pend.take_events().into_iter().next().unwrap();
+    let g2_pub =
+        PublicKey::from_sec1(&hex::decode(ev2["devicePublicKey"].as_str().unwrap()).unwrap())
+            .unwrap();
+    pend.request(
+        Operation::PassSupply,
+        &guest_pass(&g2_pub, "join", Some("sw-pending"), Some(inv2_id)),
+    )
+    .await
+    .unwrap();
+    let applied2 = pend.request(Operation::Join, &join2_req).await.unwrap();
+    assert_eq!(applied2["state"], "pending");
+    drop(pend);
+
+    // Force legacy NOT NULL schemas without key_alias on all three DBs.
+    {
+        let db = rusqlite::Connection::open(owner_dir.path().join("client.sqlite")).unwrap();
+        db.execute_batch(
+            "ALTER TABLE hosted RENAME TO h_new;
+             CREATE TABLE hosted (
+                op_id BLOB PRIMARY KEY CHECK(length(op_id)=16),
+                request TEXT NOT NULL,
+                secret BLOB NOT NULL CHECK(length(secret)=32),
+                space BLOB UNIQUE CHECK(length(space)=16),
+                owner BLOB CHECK(length(owner)=16),
+                general BLOB CHECK(length(general)=16),
+                state TEXT NOT NULL,
+                CHECK((state='cancelling' AND owner IS NULL AND general IS NULL)
+                   OR (state IN ('reserving','unconfirmed') AND space IS NULL AND owner IS NULL AND general IS NULL)
+                   OR (state='initializing' AND space IS NOT NULL AND owner IS NULL AND general IS NULL)
+                   OR (state='created' AND space IS NOT NULL AND owner IS NOT NULL AND general IS NOT NULL))
+             ) STRICT;
+             INSERT INTO hosted SELECT op_id,request,secret,space,owner,general,state FROM h_new;
+             DROP TABLE h_new;",
+        )
+        .unwrap();
+    }
+    for d in [guest_dir.path(), pending_dir.path()] {
+        let db = rusqlite::Connection::open(d.join("client.sqlite")).unwrap();
+        db.execute_batch(
+            "ALTER TABLE joins RENAME TO j_new;
+             CREATE TABLE joins (
+                op_id TEXT PRIMARY KEY, request TEXT NOT NULL,
+                grp BLOB NOT NULL CHECK(length(grp)=16),
+                invite BLOB NOT NULL CHECK(length(invite)=16),
+                display TEXT NOT NULL,
+                secret BLOB NOT NULL CHECK(length(secret)=32),
+                pending BLOB CHECK(length(pending)=16),
+                expires INTEGER,
+                state TEXT NOT NULL,
+                destination TEXT NOT NULL,
+                started INTEGER NOT NULL DEFAULT 0
+             ) STRICT;
+             INSERT INTO joins SELECT op_id,request,grp,invite,display,secret,pending,expires,state,destination,started FROM j_new;
+             DROP TABLE j_new;",
+        )
+        .unwrap();
+    }
+
+    // Reopen all three WITH a keystore configured; none should create a keystore key.
+    let ks = Arc::new(TestMockKeyStore::default());
+
+    let mut owner = Profile::open_hosted(owner_dir.path(), [1; 16]).unwrap();
+    owner.set_plus_issuers(vec![issuer.public_key()]);
+    owner.set_hosted_roots(Some(vec![ca.clone()]));
+    owner.set_hosted_key_store(Some(ks.clone())).unwrap();
+    let mut pass = claims(&issuer, &server_key, 1, &owner_pub, "open", 120_000);
+    pass.endpoint_ref = [0xe1; 32];
+    let (bytes, expires) = sign(&issuer, pass);
+    owner.request(Operation::PassSupply, &json!({"spaceId": hex::encode(SPACE), "purpose": "open", "origin": origin, "serverKey": hex::encode(server_key.as_bytes()), "pass": bytes, "expires": expires}).to_string()).await.unwrap();
+    assert_eq!(
+        owner
+            .request(
+                Operation::Info,
+                &json!({"groupId": owner_group}).to_string()
+            )
+            .await
+            .unwrap()["name"],
+        "Legacy"
+    );
+    drop(owner);
+    let (sec_ok, alias_null): (bool, bool) =
+        rusqlite::Connection::open(owner_dir.path().join("client.sqlite"))
+            .unwrap()
+            .query_row(
+                "SELECT secret IS NOT NULL, key_alias IS NULL FROM hosted",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+    assert!(sec_ok && alias_null);
+
+    let mut guest = Profile::open_hosted(guest_dir.path(), [2; 16]).unwrap();
+    guest.set_plus_issuers(vec![issuer.public_key()]);
+    guest.set_hosted_roots(Some(vec![ca.clone()]));
+    guest.set_hosted_key_store(Some(ks.clone())).unwrap();
+    guest
+        .request(
+            Operation::PassSupply,
+            &guest_pass(&g1_pub, "open", None, None),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        guest
+            .request(Operation::Info, &json!({"groupId": g1_handle}).to_string())
+            .await
+            .unwrap()["name"],
+        "Legacy"
+    );
+    drop(guest);
+    let (sec_ok, alias_null): (bool, bool) =
+        rusqlite::Connection::open(guest_dir.path().join("client.sqlite"))
+            .unwrap()
+            .query_row(
+                "SELECT secret IS NOT NULL, key_alias IS NULL FROM joins WHERE op_id='sw-joined'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+    assert!(sec_ok && alias_null);
+
+    let mut pend = Profile::open_hosted(pending_dir.path(), [3; 16]).unwrap();
+    pend.set_plus_issuers(vec![issuer.public_key()]);
+    pend.set_hosted_roots(Some(vec![ca]));
+    pend.set_hosted_key_store(Some(ks.clone())).unwrap();
+    pend.request(
+        Operation::PassSupply,
+        &guest_pass(&g2_pub, "join", Some("sw-pending"), Some(inv2_id)),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        pend.request(
+            Operation::JoinStatus,
+            &json!({"operationId": "sw-pending"}).to_string()
+        )
+        .await
+        .unwrap(),
+        applied2
+    );
+    drop(pend);
+    let (sec_ok, alias_null): (bool, bool) =
+        rusqlite::Connection::open(pending_dir.path().join("client.sqlite"))
+            .unwrap()
+            .query_row(
+                "SELECT secret IS NOT NULL, key_alias IS NULL FROM joins WHERE op_id='sw-pending'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+    assert!(sec_ok && alias_null);
+
+    assert!(
+        ks.created.lock().unwrap().is_empty(),
+        "legacy software rows must not generate keystore keys"
+    );
     let _ = stop.send(());
 }
