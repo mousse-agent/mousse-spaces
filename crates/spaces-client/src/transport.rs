@@ -7,8 +7,11 @@ use spaces_core::{
     },
     Id,
 };
-use std::{sync::Arc, time::Duration};
-use tokio::{net::TcpStream, time::timeout};
+use std::{net::SocketAddr, sync::Arc, time::Duration};
+use tokio::{
+    net::{lookup_host, TcpStream},
+    time::timeout,
+};
 use tokio_rustls::{
     client::TlsStream,
     rustls::{
@@ -84,12 +87,34 @@ async fn connect(endpoint: &Endpoint) -> Result<Socket> {
     .map_err(|_| Error::Trust)?
     .with_root_certificates(roots)
     .with_no_client_auth();
-    let stream = match &endpoint.address {
-        Address::Socket(addr) => TcpStream::connect(addr).await,
-        Address::Name { host, port } => TcpStream::connect((host.as_str(), *port)).await,
-    }
-    .map_err(|_| Error::Transport)?;
-    let tls = TlsConnector::from(Arc::new(config))
+    let connector = TlsConnector::from(Arc::new(config));
+    // Every address the name has: a hosted server behind several machines
+    // stays reachable while one of them is down.
+    let addrs: Vec<SocketAddr> = match &endpoint.address {
+        Address::Socket(addr) => vec![*addr],
+        Address::Name { host, port } => lookup_host((host.as_str(), *port))
+            .await
+            .map_err(|_| Error::Transport)?
+            .collect(),
+    };
+    eyeballs::race(addrs, |addr| {
+        setup(addr, endpoint, name.clone(), connector.clone(), pinned)
+    })
+    .await
+}
+
+/// TCP, pinned TLS and the WebSocket upgrade to one address of `endpoint`.
+async fn setup(
+    addr: SocketAddr,
+    endpoint: &Endpoint,
+    name: ServerName<'static>,
+    connector: TlsConnector,
+    pinned: Option<[u8; 32]>,
+) -> Result<Socket> {
+    let stream = TcpStream::connect(addr)
+        .await
+        .map_err(|_| Error::Transport)?;
+    let tls = connector
         .connect(name, stream)
         .await
         .map_err(|_| Error::Trust)?;
@@ -126,6 +151,179 @@ async fn connect(endpoint: &Endpoint) -> Result<Socket> {
         return Err(Error::Trust);
     }
     Ok(socket)
+}
+
+/// Happy Eyeballs across a server's addresses: start the first; whenever the
+/// newest attempt has not finished within [`eyeballs::STAGGER`] or one fails,
+/// start the next beside it. The first finished setup wins. An address that
+/// failed, or was still not ready when a later one won, cools off for
+/// [`eyeballs::COOL_OFF`]: it is tried last until then, so a dead machine
+/// costs one stagger, not one per connection.
+pub(crate) mod eyeballs {
+    use crate::{Error, Result};
+    use futures_util::{stream::FuturesUnordered, StreamExt};
+    use std::{future::Future, net::SocketAddr, sync::Mutex, time::Duration};
+    use tokio::time::{sleep, Instant};
+
+    pub(crate) const STAGGER: Duration = Duration::from_millis(750);
+    pub(crate) const COOL_OFF: Duration = Duration::from_secs(300);
+
+    static COOLING: Mutex<Vec<(SocketAddr, Instant)>> = Mutex::new(Vec::new());
+
+    fn cool(addr: SocketAddr) {
+        let mut cooling = COOLING.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        cooling.retain(|(a, until)| *until > now && *a != addr);
+        if cooling.len() < 256 {
+            cooling.push((addr, now + COOL_OFF));
+        }
+    }
+
+    fn warm(addr: SocketAddr) {
+        let mut cooling = COOLING.lock().unwrap_or_else(|e| e.into_inner());
+        cooling.retain(|(a, _)| *a != addr);
+    }
+
+    /// Distinct addresses in resolver order, cooling ones last (soonest
+    /// back first).
+    pub(crate) fn order(addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
+        let mut cooling = COOLING.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        cooling.retain(|(_, until)| *until > now);
+        let mut out: Vec<SocketAddr> = Vec::with_capacity(addrs.len());
+        for a in addrs {
+            if !out.contains(&a) {
+                out.push(a);
+            }
+        }
+        out.sort_by_key(|a| {
+            cooling
+                .iter()
+                .find(|(c, _)| c == a)
+                .map(|(_, until)| *until)
+        });
+        out
+    }
+
+    pub(crate) async fn race<T, F, Fut>(addrs: Vec<SocketAddr>, mut dial: F) -> Result<T>
+    where
+        F: FnMut(SocketAddr) -> Fut,
+        Fut: Future<Output = Result<T>>,
+    {
+        let mut queue = order(addrs).into_iter();
+        let mut started: Vec<(SocketAddr, bool)> = Vec::new();
+        let mut running = FuturesUnordered::new();
+        let mut start = |queue: &mut std::vec::IntoIter<SocketAddr>,
+                         started: &mut Vec<(SocketAddr, bool)>,
+                         running: &mut FuturesUnordered<_>| {
+            let Some(addr) = queue.next() else {
+                return false;
+            };
+            let at = started.len();
+            started.push((addr, false));
+            let attempt = dial(addr);
+            running.push(async move { (at, attempt.await) });
+            true
+        };
+        let mut error = Error::Transport;
+        if !start(&mut queue, &mut started, &mut running) {
+            return Err(error);
+        }
+        loop {
+            tokio::select! {
+                Some((at, result)) = running.next() => {
+                    started[at].1 = true;
+                    match result {
+                        Ok(won) => {
+                            warm(started[at].0);
+                            for (addr, done) in &started[..at] {
+                                if !done {
+                                    cool(*addr);
+                                }
+                            }
+                            return Ok(won);
+                        }
+                        Err(e) => {
+                            cool(started[at].0);
+                            // A refused certificate says more than a refused connection.
+                            if matches!(e, Error::Trust) || !matches!(error, Error::Trust) {
+                                error = e;
+                            }
+                            if !start(&mut queue, &mut started, &mut running) && running.is_empty() {
+                                return Err(error);
+                            }
+                        }
+                    }
+                }
+                _ = sleep(STAGGER), if queue.len() > 0 => {
+                    start(&mut queue, &mut started, &mut running);
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::future::pending;
+
+        fn addr(n: u8) -> SocketAddr {
+            SocketAddr::from(([192, 0, 2, n], 443))
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn stalled_first_address_loses_after_one_stagger_and_cools_off() {
+            let t0 = Instant::now();
+            let won = race(vec![addr(1), addr(2)], |a| async move {
+                if a == addr(1) {
+                    pending::<Result<SocketAddr>>().await
+                } else {
+                    Ok(a)
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(won, addr(2));
+            assert_eq!(t0.elapsed(), STAGGER);
+            // The stalled one is tried last now, and again after the cool-off.
+            assert_eq!(order(vec![addr(1), addr(2)]), vec![addr(2), addr(1)]);
+            tokio::time::advance(COOL_OFF).await;
+            assert_eq!(order(vec![addr(1), addr(2)]), vec![addr(1), addr(2)]);
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_refused_address_starts_the_next_at_once() {
+            let t0 = Instant::now();
+            let won = race(vec![addr(3), addr(4)], |a| async move {
+                if a == addr(3) {
+                    Err(Error::Transport)
+                } else {
+                    Ok(a)
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(won, addr(4));
+            assert_eq!(t0.elapsed(), Duration::ZERO);
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn all_failing_reports_trust_over_transport() {
+            let r = race(vec![addr(5), addr(6), addr(5)], |a| async move {
+                if a == addr(5) {
+                    Err::<(), _>(Error::Trust)
+                } else {
+                    Err(Error::Transport)
+                }
+            })
+            .await;
+            assert!(matches!(r, Err(Error::Trust)));
+            assert!(matches!(
+                race(Vec::new(), |_| async { Ok(()) }).await,
+                Err(Error::Transport)
+            ));
+        }
+    }
 }
 
 pub fn pin(certificate: &[u8]) -> Result<[u8; 32]> {
