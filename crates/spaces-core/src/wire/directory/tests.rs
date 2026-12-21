@@ -104,6 +104,7 @@ fn page_bounds_progress_and_response_extensions() {
                 owner_member_id: [5; 16],
                 online: false,
                 look: Some(max_look.clone()),
+                inactive: i % 2 == 1,
             })
             .collect(),
         next: None,
@@ -114,6 +115,21 @@ fn page_bounds_progress_and_response_extensions() {
     let decoded = Page::<Bot>::decode(fields(&raw), None, PAGE_LIMIT).unwrap();
     assert_eq!(decoded.items.len(), PAGE_LIMIT as usize);
     assert_eq!(decoded.items[0].look.as_deref(), Some(max_look.as_str()));
+    assert!(!decoded.items[0].inactive);
+    assert!(decoded.items[1].inactive);
+    // Active bots omit field 6 entirely so older strict decoders see unchanged bytes.
+    let active_raw = mousse_net_core::cbor::encode(
+        &Bot {
+            id: [1; 16],
+            name: "Bot".into(),
+            owner_member_id: [5; 16],
+            online: false,
+            look: None,
+            inactive: false,
+        }
+        .encode(),
+    );
+    assert!(Fields::decode(&active_raw).unwrap().optional(6).is_none());
     // Invalid look on the wire is rejected.
     let bad_bot = pack(vec![
         (1, bytes(&[1; 16])),
@@ -123,4 +139,21 @@ fn page_bounds_progress_and_response_extensions() {
         (5, Text("not-a-look".into())),
     ]);
     assert!(Bot::decode(fields(&bad_bot)).is_err());
+    // Inactive bots cannot claim to be online or carry invalid field 6 values.
+    let bad_inactive_online = pack(vec![
+        (1, bytes(&[1; 16])),
+        (2, Text("Bot".into())),
+        (3, bytes(&[5; 16])),
+        (4, Uint(1)),
+        (6, Uint(1)),
+    ]);
+    assert!(Bot::decode(fields(&bad_inactive_online)).is_err());
+    let bad_inactive_val = pack(vec![
+        (1, bytes(&[1; 16])),
+        (2, Text("Bot".into())),
+        (3, bytes(&[5; 16])),
+        (4, Uint(0)),
+        (6, Uint(2)),
+    ]);
+    assert!(Bot::decode(fields(&bad_inactive_val)).is_err());
 }

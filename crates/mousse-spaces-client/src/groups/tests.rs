@@ -157,3 +157,233 @@ async fn unread_and_open_start_after_the_retention_floor() {
     stop.send(()).unwrap();
     server.await.unwrap().unwrap();
 }
+
+#[test]
+fn directory_json_omits_inactive_key_for_active_bots() {
+    use super::directory;
+    use spaces_client::{Bot, ChannelSummary, GroupDirectory, GroupInfo, Member};
+
+    let db = rusqlite::Connection::open_in_memory().unwrap();
+    db.execute_batch("CREATE TABLE positions (scope TEXT, channel BLOB, head INTEGER);")
+        .unwrap();
+    let d = GroupDirectory {
+        group_id: [1; 16],
+        my_member_id: [2; 16],
+        role: "owner".into(),
+        settings: GroupInfo {
+            name: "Atlas".into(),
+            revision: 3,
+            retention_days: 0,
+            members_can_add_channels: true,
+            members_can_invite: false,
+        },
+        channels: vec![ChannelSummary {
+            id: [3; 16],
+            name: "general".into(),
+            is_general: true,
+            head: 0,
+            floor: 0,
+            max_read: None,
+        }],
+        members: vec![Member {
+            id: [2; 16],
+            name: "Mina".into(),
+            role: "owner".into(),
+        }],
+        bots: vec![
+            Bot {
+                id: [4; 16],
+                name: "Active".into(),
+                owner_member_id: [2; 16],
+                online: false,
+                look: None,
+                inactive: false,
+            },
+            Bot {
+                id: [5; 16],
+                name: "Paused".into(),
+                owner_member_id: [2; 16],
+                online: true,
+                look: None,
+                inactive: true,
+            },
+        ],
+    };
+    let out = directory(&db, "g1", d, true, false).unwrap();
+    let bots = out["bots"].as_array().unwrap();
+    assert_eq!(bots.len(), 2);
+    assert!(bots[0].get("inactive").is_none());
+    assert_eq!(bots[0]["online"], json!(false));
+    assert_eq!(bots[1]["inactive"], json!(true));
+    assert_eq!(bots[1]["online"], json!(false));
+}
+
+#[tokio::test]
+async fn inactive_bot_visibility_is_negotiated_via_hello_roundtrip() {
+    use spaces_core::Selection;
+
+    let root = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    common::protect(dir.path(), 0o700);
+    let mina = key(3);
+    let jo = key(4);
+    let jo_laptop = key(5);
+    let active_bot_key = key(6);
+    let helper_bot_key = key(7);
+    let mut store = Service::open(root.path()).unwrap();
+    let g = store.create(&mina, [1; 16], "Atlas", "Mina").unwrap();
+    let seed = store.session(g.group, &mina).unwrap();
+    let jo_id = seed
+        .apply(
+            [2; 16],
+            1,
+            Command::Admit {
+                display: "Jo".into(),
+                admin: false,
+                key: jo.public_key(),
+            },
+        )
+        .unwrap()
+        .id;
+    let active_bot = seed
+        .apply(
+            [3; 16],
+            2,
+            Command::RegisterBot {
+                name: "Active".into(),
+                key: active_bot_key.public_key(),
+            },
+        )
+        .unwrap()
+        .id;
+    let jo_seed = store.session(g.group, &jo).unwrap();
+    let helper_bot = jo_seed
+        .apply(
+            [4; 16],
+            3,
+            Command::RegisterBot {
+                name: "Helper".into(),
+                key: helper_bot_key.public_key(),
+            },
+        )
+        .unwrap()
+        .id;
+    let jo_runner_id = jo_seed.view().unwrap().people.unwrap().device;
+    let (e, stop, server) = serve(store).await;
+    let mut older_e = e.clone();
+    older_e.declare_features = false;
+
+    let mut profile = Profile::open(
+        dir.path(),
+        [9; 16],
+        e.clone(),
+        vec![Enrollment {
+            group: g.group,
+            signer: Box::new(key(3)),
+        }],
+    )
+    .unwrap();
+    let handle = profile.groups[0].handle.clone();
+    let info_input = json!({"groupId": handle}).to_string();
+
+    let mut jo_client = e.open(&jo, g.group).await.unwrap();
+    let req = e.add_device(&jo_laptop, g.group, jo_id).await.unwrap();
+    let laptop_id = jo_client
+        .command(
+            [5; 16],
+            Action::ApproveDevice {
+                request: req.id,
+                applicant: jo_laptop.public_key(),
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Revoking non-runner device leaves Helper active for both clients.
+    let mut owner = e.open(&mina, g.group).await.unwrap();
+    owner
+        .command(
+            [6; 16],
+            Action::Revoke {
+                member: jo_id,
+                device: laptop_id,
+            },
+        )
+        .await
+        .unwrap();
+    let new_dir = owner.group_directory().await.unwrap();
+    assert_eq!(new_dir.bots.len(), 2);
+    assert!(new_dir.bots.iter().all(|b| !b.inactive && !b.online));
+    let mut old_reader = older_e.open(&mina, g.group).await.unwrap();
+    let old_dir = old_reader.group_directory().await.unwrap();
+    assert_eq!(old_dir.bots.len(), 2);
+    assert!(old_dir.bots.iter().all(|b| !b.inactive && !b.online));
+
+    // Revoking runner device shows Helper as inactive ONLY to new clients.
+    owner
+        .command(
+            [7; 16],
+            Action::Revoke {
+                member: jo_id,
+                device: jo_runner_id,
+            },
+        )
+        .await
+        .unwrap();
+    let info = profile.request(Operation::Info, &info_input).await.unwrap();
+    let bots = info["bots"].as_array().unwrap();
+    assert_eq!(bots.len(), 2);
+    let helper_json = bots
+        .iter()
+        .find(|b| b["botId"] == json!(hex::encode(helper_bot)))
+        .unwrap();
+    assert_eq!(helper_json["inactive"], json!(true));
+    assert_eq!(helper_json["online"], json!(false));
+    let active_json = bots
+        .iter()
+        .find(|b| b["botId"] == json!(hex::encode(active_bot)))
+        .unwrap();
+    assert!(active_json.get("inactive").is_none());
+    assert_eq!(active_json["online"], json!(false));
+
+    let mut old_reader = older_e.open(&mina, g.group).await.unwrap();
+    let old_dir = old_reader.group_directory().await.unwrap();
+    assert_eq!(old_dir.bots.len(), 1);
+    assert_eq!(old_dir.bots[0].id, active_bot);
+    assert!(!old_dir.bots[0].inactive);
+
+    // Channel add of inactive bot is still refused.
+    assert_eq!(
+        owner
+            .command(
+                [8; 16],
+                Action::CreateChannel(Selection {
+                    name: "Ops".into(),
+                    members: vec![g.owner],
+                    bots: vec![helper_bot],
+                }),
+            )
+            .await,
+        Err(spaces_client::Error::Denied)
+    );
+
+    // Removing the owner member hides Helper from both new and old clients.
+    // The prior Denied command closed the socket, so reconnect first.
+    let mut owner = e.open(&mina, g.group).await.unwrap();
+    owner
+        .command([9; 16], Action::RemoveMember(jo_id))
+        .await
+        .unwrap();
+    let new_dir = owner.group_directory().await.unwrap();
+    assert_eq!(new_dir.bots.len(), 1);
+    assert_eq!(new_dir.bots[0].id, active_bot);
+    let mut old_reader = older_e.open(&mina, g.group).await.unwrap();
+    let old_dir = old_reader.group_directory().await.unwrap();
+    assert_eq!(old_dir.bots.len(), 1);
+    assert_eq!(old_dir.bots[0].id, active_bot);
+
+    stop.send(()).unwrap();
+    server.await.unwrap().unwrap();
+}

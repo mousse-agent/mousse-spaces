@@ -181,8 +181,12 @@ fn directory(
                 .map(|b| {
                     let mut entry = json!({
                         "botId": hex::encode(b.id), "name": b.name,
-                        "ownerMemberId": hex::encode(b.owner_member_id), "online": b.online
+                        "ownerMemberId": hex::encode(b.owner_member_id),
+                        "online": b.online && !b.inactive
                     });
+                    if b.inactive {
+                        entry["inactive"] = json!(true);
+                    }
                     if include_look {
                         if let Some(look) = b.look {
                             entry["look"] = json!(look);
