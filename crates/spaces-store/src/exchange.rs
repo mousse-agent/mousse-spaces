@@ -704,6 +704,15 @@ impl RemoteSession<'_> {
         self.0.bots(after, limit)
     }
 
+    pub fn bots_with_inactive(
+        &self,
+        after: Option<Id>,
+        limit: u64,
+        include_inactive: bool,
+    ) -> Result<directory::Page<directory::Bot>> {
+        self.0.bots_with_inactive(after, limit, include_inactive)
+    }
+
     pub fn view(&self) -> Result<crate::View> {
         self.0.view()
     }
