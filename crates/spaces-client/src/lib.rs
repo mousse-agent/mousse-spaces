@@ -552,6 +552,106 @@ impl Endpoint {
         })
     }
 
+    /// Open a hosted Space with an `open` pass signed directly by a
+    /// [`SpaceSigner`] (no raw `SoftwareKey` required).
+    pub async fn open_managed_signer<'a, K: SpaceSigner + ?Sized>(
+        &self,
+        device: &'a K,
+        group: Id,
+        pass: Vec<u8>,
+    ) -> Result<Client<'a, K>> {
+        let (transport, mut f) = Transport::authenticate_with(
+            self,
+            Some(group),
+            Login::ManagedOpen { pass },
+            |login, challenge, request| {
+                Ok(login.body_with_signer(challenge, Some(group), request, device)?)
+            },
+        )
+        .await?;
+        if f.text(7)? != "managed" || count(&mut f, 5)? != 1 {
+            return Err(Error::Invalid);
+        }
+        Ok(Client {
+            transport,
+            device,
+            group,
+            server: self.server,
+            member: f.fixed(1)?,
+            device_id: f.fixed(3)?,
+            revision: count(&mut f, 6)?,
+            renewal: None,
+        })
+    }
+
+    /// Bind the owner in a staged hosted Space with a [`SpaceSigner`].
+    pub async fn initialize_with_signer<K: SpaceSigner + ?Sized>(
+        &self,
+        device: &K,
+        group: Id,
+        pass: Vec<u8>,
+        op: Id,
+        name: &str,
+        display: &str,
+    ) -> Result<Created> {
+        let login = Login::Initialize {
+            pass,
+            op,
+            name: name.into(),
+            display: display.into(),
+        };
+        let (_, mut f) = Transport::authenticate_with(
+            self,
+            Some(group),
+            login,
+            |login, challenge, request| {
+                Ok(login.body_with_signer(challenge, Some(group), request, device)?)
+            },
+        )
+        .await?;
+        if f.fixed::<16>(1)? != group || f.uint(4)? != 1 {
+            return Err(Error::Invalid);
+        }
+        Ok(Created {
+            group,
+            owner: f.fixed(2)?,
+            general: f.fixed(3)?,
+        })
+    }
+
+    /// Request to join a hosted Space through an invite using a [`SpaceSigner`].
+    pub async fn join_managed_with_signer<K: SpaceSigner + ?Sized>(
+        &self,
+        device: &K,
+        group: Id,
+        invite: Id,
+        display: &str,
+        pass: Vec<u8>,
+    ) -> Result<Pending> {
+        let login = Login::ManagedJoin {
+            pass,
+            invite,
+            display: display.into(),
+        };
+        let (_, mut f) = Transport::authenticate_with(
+            self,
+            Some(group),
+            login,
+            |login, challenge, request| {
+                Ok(login.body_with_signer(challenge, Some(group), request, device)?)
+            },
+        )
+        .await?;
+        let pending = Pending {
+            id: f.fixed(1)?,
+            applicant: device.public_key(),
+            display: display.into(),
+            expires: count(&mut f, 2)?,
+        };
+        f.finish()?;
+        Ok(pending)
+    }
+
     /// Open a hosted Space with an `open` pass. `auth` proves the login and
     /// must be the key the pass names; `device` signs later records and
     /// must report the same public key.

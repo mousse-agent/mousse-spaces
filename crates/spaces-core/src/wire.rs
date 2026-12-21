@@ -326,6 +326,20 @@ impl Login {
         let proof = sign(self.record(c, g, id, k.public_key()), k);
         self.proof_body(k.public_key(), proof)
     }
+    /// Sign any login proof (including managed `open`, `initialize`, `join`,
+    /// and `pending`) through a [`SpaceSigner`] instead of a raw key.
+    pub fn body_with_signer(
+        &self,
+        c: &Challenge,
+        g: Option<Id>,
+        id: Id,
+        k: &(impl SpaceSigner + ?Sized),
+    ) -> Result<Vec<u8>> {
+        let public = k.public_key();
+        let record = self.record(c, g, id, public);
+        let proof = signer::envelope(k, public, g.unwrap_or([0; 16]), Purpose::Open, record)?;
+        Ok(self.proof_body(public, proof))
+    }
     pub fn open_body(
         c: &Challenge,
         group: Id,

@@ -1929,3 +1929,197 @@ async fn hosted_discovery_lists_without_login_binds_on_open_and_manages_devices(
     );
     let _ = stop.send(());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_new_enrollment_uses_keystore_signer_and_clears_alias() {
+    use mousse_spaces_client::{HostedKeyStore, Profile, SpaceRecord, SpaceSigner};
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+
+    struct MockSigner(SoftwareKey);
+    impl SpaceSigner for MockSigner {
+        fn public_key(&self) -> PublicKey {
+            self.0.public_key()
+        }
+        fn sign(
+            &self,
+            record: &SpaceRecord,
+        ) -> Result<mousse_net_core::identity::RawSignature, mousse_net_core::identity::SignerError>
+        {
+            Ok(self.0.sign_raw(record.as_bytes()))
+        }
+    }
+    #[derive(Default)]
+    struct MockKeyStore {
+        keys: Mutex<HashMap<String, [u8; 32]>>,
+        deleted: Mutex<Vec<String>>,
+    }
+    impl HostedKeyStore for MockKeyStore {
+        fn create(
+            &self,
+            space: Id,
+        ) -> std::result::Result<
+            (String, Box<dyn SpaceSigner>),
+            mousse_net_core::identity::SignerError,
+        > {
+            let alias = format!("hosted-{}", hex::encode(space));
+            let secret = spaces_client::random::<32>().unwrap();
+            let key = SoftwareKey::from_secret_bytes(&secret).unwrap();
+            self.keys.lock().unwrap().insert(alias.clone(), secret);
+            Ok((alias, Box::new(MockSigner(key))))
+        }
+        fn open(
+            &self,
+            alias: &str,
+        ) -> std::result::Result<Box<dyn SpaceSigner>, mousse_net_core::identity::SignerError> {
+            let secret = *self.keys.lock().unwrap().get(alias).ok_or_else(|| {
+                mousse_net_core::identity::SignerError("missing key".into())
+            })?;
+            Ok(Box::new(MockSigner(
+                SoftwareKey::from_secret_bytes(&secret).unwrap(),
+            )))
+        }
+        fn delete(&self, alias: &str) {
+            self.keys.lock().unwrap().remove(alias);
+            self.deleted.lock().unwrap().push(alias.to_owned());
+        }
+    }
+
+    let data = tempfile::tempdir().unwrap();
+    let p1_dir = tempfile::tempdir().unwrap();
+    let p2_dir = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    {
+        protect(p1_dir.path(), 0o700);
+        protect(p2_dir.path(), 0o700);
+    }
+    let (port, ca, stop) = node_with(&data.path().join("node"), true).await;
+    let issuer = key(0x11);
+    let server_key = key(1).public_key();
+    let origin = format!("https://localhost:{port}");
+    let make_pass = |device: &PublicKey, purpose: &str, ep: [u8; 32]| {
+        let mut pass = claims(&issuer, &server_key, 1, device, purpose, 120_000);
+        pass.endpoint_ref = ep;
+        let (bytes, expires) = sign(&issuer, pass);
+        json!({
+            "spaceId": hex::encode(SPACE),
+            "purpose": purpose,
+            "creationOpId": (purpose == "initialize").then_some("0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c"),
+            "origin": origin,
+            "serverKey": hex::encode(server_key.as_bytes()),
+            "pass": bytes,
+            "expires": expires,
+        })
+        .to_string()
+    };
+
+    // Device 1 creates with legacy software key.
+    let mut p1 = Profile::open_hosted(p1_dir.path(), [1; 16]).unwrap();
+    p1.set_plus_issuers(vec![issuer.public_key()]);
+    p1.set_hosted_roots(Some(vec![ca.clone()]));
+    let create_req = json!({
+        "target": "hosted",
+        "opId": "0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c",
+        "name": "Atlas",
+        "displayName": "Ada"
+    })
+    .to_string();
+    let init = p1
+        .request(mousse_spaces_client::Operation::Create, &create_req)
+        .await
+        .unwrap();
+    let dev1_pub = PublicKey::from_sec1(
+        &hex::decode(init["devicePublicKey"].as_str().unwrap()).unwrap(),
+    )
+    .unwrap();
+    p1.request(
+        mousse_spaces_client::Operation::PassSupply,
+        &make_pass(&dev1_pub, "initialize", [0xe1; 32]),
+    )
+    .await
+    .unwrap();
+    let created = p1
+        .request(mousse_spaces_client::Operation::Create, &create_req)
+        .await
+        .unwrap();
+    let general = created["channelId"].as_str().unwrap().to_owned();
+
+    // Device 2 uses MockKeyStore for new enrollment.
+    let ks = Arc::new(MockKeyStore::default());
+    let mut p2 = Profile::open_hosted(p2_dir.path(), [2; 16]).unwrap();
+    p2.set_plus_issuers(vec![issuer.public_key()]);
+    p2.set_hosted_roots(Some(vec![ca.clone()]));
+    p2.set_hosted_key_store(Some(ks.clone())).unwrap();
+    p2.request(
+        mousse_spaces_client::Operation::HostedSync,
+        &json!({
+            "spaces": [{"spaceId": hex::encode(SPACE), "state": "active", "epoch": 1, "owned": true, "name": "Atlas"}],
+            "complete": true
+        })
+        .to_string(),
+    )
+    .await
+    .unwrap();
+    let disc = p2
+        .request(mousse_spaces_client::Operation::List, "{}")
+        .await
+        .unwrap()["groups"][0]["groupId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let err = p2
+        .request(
+            mousse_spaces_client::Operation::Open,
+            &json!({"groupId": disc, "channelId": general}).to_string(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), "pass_required");
+    let ev = p2.take_events().into_iter().next().unwrap();
+    let dev2_pub = PublicKey::from_sec1(
+        &hex::decode(ev["devicePublicKey"].as_str().unwrap()).unwrap(),
+    )
+    .unwrap();
+    let g2 = ev["groupId"].as_str().unwrap().to_owned();
+    drop(p2);
+
+    // Verify client.sqlite holds key_alias and NO raw secret.
+    let (secret_null, alias): (bool, Option<String>) =
+        rusqlite::Connection::open(p2_dir.path().join("client.sqlite"))
+            .unwrap()
+            .query_row(
+                "SELECT secret IS NULL, key_alias FROM discovered_hosted WHERE space=?",
+                [SPACE],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+    assert!(secret_null);
+    let alias = alias.expect("alias persisted");
+
+    // Reopen profile with the same keystore and open the Group.
+    let mut p2 = Profile::open_hosted(p2_dir.path(), [2; 16]).unwrap();
+    p2.set_plus_issuers(vec![issuer.public_key()]);
+    p2.set_hosted_roots(Some(vec![ca]));
+    p2.set_hosted_key_store(Some(ks.clone())).unwrap();
+    p2.request(
+        mousse_spaces_client::Operation::PassSupply,
+        &make_pass(&dev2_pub, "open", [0xe2; 32]),
+    )
+    .await
+    .unwrap();
+    let info = p2
+        .request(
+            mousse_spaces_client::Operation::Info,
+            &json!({"groupId": g2}).to_string(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(info["name"], "Atlas");
+
+    // Clear deletes keystore alias too.
+    p2.request(mousse_spaces_client::Operation::HostedClear, "{}")
+        .await
+        .unwrap();
+    assert_eq!(*ks.deleted.lock().unwrap(), vec![alias]);
+    let _ = stop.send(());
+}

@@ -6,7 +6,7 @@ mod profile;
 
 pub use groups::{preview_hosted_join, Watch};
 pub use mousse_net_core::identity::{RawSignature, SignerError};
-pub use profile::{Enrollment, Profile};
+pub use profile::{Enrollment, HostedKeyStore, Profile};
 use serde::Deserialize;
 use serde_json::Value;
 use spaces_client::Error;

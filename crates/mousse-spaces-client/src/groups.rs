@@ -70,10 +70,7 @@ async fn login<'a>(
         return Ok(endpoint.open_with_signer(entry, entry.group).await);
     };
     let s = hosted.usable()?;
-    let opened = s
-        .endpoint
-        .open_managed_with_signer(&hosted.key, entry, entry.group, s.pass)
-        .await;
+    let opened = s.endpoint.open_managed_signer(entry, entry.group, s.pass).await;
     if matches!(opened, Err(spaces_client::Error::Denied)) {
         hosted.reject();
         return Err(PASS_REQUIRED);
