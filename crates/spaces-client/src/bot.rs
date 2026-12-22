@@ -1,7 +1,7 @@
 //! A registered bot's connection: its channels, people's mentions of it and replies.
 use crate::{
-    decode_history, history_request, random, transport::Transport, verified, Ack, Draft, Endpoint,
-    Error, History, InFlight, Result, Row,
+    decode_history, history_request, outline, random, transport::Transport, verified, Ack, Draft,
+    Endpoint, Error, History, InFlight, Outline, Result, Row,
 };
 use mousse_net_core::identity::SoftwareKey;
 use spaces_core::{
@@ -284,6 +284,23 @@ impl BotClient<'_> {
         Ok(draft)
     }
 
+    /// A reply this bot prepared again, from its [`Outline`] and its text.
+    pub fn rebuild_reply(&self, outline: Outline, channel: Id, text: &str) -> Result<Draft> {
+        if outline.channel != channel {
+            return Err(Error::Conflict);
+        }
+        outline.rebuild(
+            outline::Author {
+                server: self.server,
+                group: self.group,
+                member: self.owner,
+                bot: Some(self.bot),
+                key: self.key.as_ref(),
+            },
+            text,
+        )
+    }
+
     /// Send a reply. If the acknowledgement is lost, reconnect with `open_bot`
     /// and call `reply_status` before sending the same draft again.
     pub async fn transmit(&mut self, draft: &Draft) -> Result<InFlight<'_>> {
@@ -303,7 +320,11 @@ impl BotClient<'_> {
     /// `NotCommitted` allows transmitting the same draft again.
     pub async fn reply_status(&mut self, draft: &Draft) -> Result<ReplyStatus> {
         self.check(draft)?;
-        let id = draft.id();
+        self.status_of(draft.id()).await
+    }
+
+    /// [`reply_status`](Self::reply_status) of a reply of this bot whose text is not at hand.
+    pub async fn status_of(&mut self, id: Id) -> Result<ReplyStatus> {
         let mut f = self
             .transport
             .exchange("send.status", pack(vec![(1, bytes(&id))]), "ok")
