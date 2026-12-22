@@ -154,6 +154,13 @@ async fn node_with(
     root: &Path,
     auto_bind_devices: bool,
 ) -> (u16, Vec<u8>, tokio::sync::oneshot::Sender<()>) {
+    stage_node(root);
+    let (port, ca, stop, _) = serve_node(root, auto_bind_devices).await;
+    (port, ca, stop)
+}
+
+/// Creates a node's store with [`SPACE`] staged in it.
+fn stage_node(root: &Path) {
     fs::create_dir(root).unwrap();
     #[cfg(unix)]
     protect(root, 0o700);
@@ -166,14 +173,19 @@ async fn node_with(
             limits: LIMITS,
         })
         .unwrap();
-    serve_node(root, auto_bind_devices).await
 }
 
-/// Serves the store `node_with` staged, as a restarted node does.
+/// Serves a staged store. The task ends once the node has stopped and let go
+/// of the store, so another node can open it.
 async fn serve_node(
     root: &Path,
     auto_bind_devices: bool,
-) -> (u16, Vec<u8>, tokio::sync::oneshot::Sender<()>) {
+) -> (
+    u16,
+    Vec<u8>,
+    tokio::sync::oneshot::Sender<()>,
+    tokio::task::JoinHandle<()>,
+) {
     let assignments = Assignments::default();
     assignments.set(
         SPACE,
@@ -216,10 +228,14 @@ async fn serve_node(
     .unwrap();
     let port = server.address().unwrap().port();
     let (stop, rx) = tokio::sync::oneshot::channel::<()>();
-    tokio::spawn(server.run(async move {
-        let _ = rx.await;
-    }));
-    (port, ca_cert.der().to_vec(), stop)
+    let task = tokio::spawn(async move {
+        let _ = server
+            .run(async move {
+                let _ = rx.await;
+            })
+            .await;
+    });
+    (port, ca_cert.der().to_vec(), stop, task)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3738,7 +3754,8 @@ async fn a_key_saved_while_enrollment_was_off_joins_once_it_is_on() {
     let (ep1, ep2) = ([0xe1; 32], [0xe2; 32]);
 
     // Enrollment off. Device 1 creates the Group and writes in it.
-    let (port, ca, stop) = node_with(&root, false).await;
+    stage_node(&root);
+    let (port, ca, stop, node) = serve_node(&root, false).await;
     let mut p1 = open_profile(p1_dir.path(), [1; 16], &ca);
     let create = json!({"target": "hosted", "opId": "0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c",
         "name": "testing", "displayName": "Ada"})
@@ -3803,10 +3820,10 @@ async fn a_key_saved_while_enrollment_was_off_joins_once_it_is_on() {
     assert_eq!(kept["groups"][0]["name"], fallback.as_str());
     drop((p1, p2));
     let _ = stop.send(());
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    node.await.unwrap();
 
     // The node restarts with enrollment on, and both devices restart.
-    let (port, ca, stop) = serve_node(&root, true).await;
+    let (port, ca, stop, _) = serve_node(&root, true).await;
     let mut p1 = open_profile(p1_dir.path(), [1; 16], &ca);
     let mut p2 = open_profile(p2_dir.path(), [2; 16], &ca);
     let error = p2.request(Operation::List, "{}").await.unwrap_err();
