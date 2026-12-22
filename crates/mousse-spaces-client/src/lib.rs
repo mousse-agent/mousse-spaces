@@ -3,6 +3,7 @@
 mod groups;
 mod paths;
 mod profile;
+mod scrub;
 
 pub use groups::{preview_hosted_join, Watch};
 pub use mousse_net_core::identity::{RawSignature, SignerError};

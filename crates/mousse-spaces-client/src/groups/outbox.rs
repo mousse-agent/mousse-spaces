@@ -3,6 +3,7 @@ use crate::{Failure, Result, FULL, INVALID, STORAGE};
 use rusqlite::{params, OptionalExtension};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use spaces_client::Outline;
 use spaces_core::{
     wire::{MAX_MENTIONS, MESSAGE},
     Id,
@@ -67,22 +68,17 @@ pub(super) async fn send(profile: &mut Profile, input: &str) -> Result<Value> {
             client.channel_info(original).await?;
             return Err(Failure("id_conflict"));
         }
-        let draft = client
-            .restore_draft(&record, channel, &req.text)
-            .map_err(|e| match e {
-                spaces_client::Error::Invalid => STORAGE,
-                other => other.into(),
-            })?;
-        if draft.mentions() != mentions.as_slice() {
+        let outline = Outline::decode(&record).map_err(|_| STORAGE)?;
+        if outline.mentions != mentions {
             return Err(Failure("id_conflict"));
         }
-        draft
+        client.rebuild_draft(outline, channel, &req.text)?
     } else {
         let draft = client.prepare_mentioning(channel, &req.text, mentions)?;
         let inserted = profile.db.execute(
             "INSERT INTO drafts(scope,client_id,channel,record)
              SELECT ?,?,?,? WHERE (SELECT count(*) FROM drafts)<4096",
-            params![req.group_id, token, channel, draft.record()],
+            params![req.group_id, token, channel, draft.outline().encode()],
         )?;
         if inserted != 1 {
             return Err(FULL);
