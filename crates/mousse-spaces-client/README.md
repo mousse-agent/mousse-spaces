@@ -185,7 +185,7 @@ Terminate the process to cancel an in-flight call and treat writes as uncertain.
 | `groups.bots.list` | `groupId` | Version 2 only, private server only. Read locally: `{groupId, bots: [{botId, name}]}`, the bots this profile runs in that Group. |
 | `groups.bots.pending` | `groupId` | Version 2 only, private server only. Moderators: `{groupId, bots: [{botId, name, ownerMemberId}]}`, bots registered for members who have not approved them yet. |
 | `groups.bots.mentions` | `groupId, botId`, optional `after` | Version 2 only, private server only, for a bot this profile runs. People's mentions of the bot, oldest first, at most 12: `{groupId, botId, start, head, mentions: [{cursor, channelId, messageId, memberId, sequence, text}]}`. The first read records the newest mention as the bot's `start` and returns none: earlier mentions are context, never invocations. Later reads never reach back past `start`, whatever `after` says. A bot's message never appears, so one bot never invokes another. Pass the last handled `cursor` as `after`, and dedupe by cursor and `messageId` before invoking. A page that would not fit one reply frame is cut to its longest oldest-first prefix; read on after its last cursor. A single mention too large alone keeps its IDs, with `text` shortened and `truncated: true` (read it whole with `groups.history`). |
-| `groups.bots.reply` | `groupId, botId, opId, channelId, text` | Version 2 only, private server only. Posts as the bot. The signed reply is kept before it is first sent; a retry with the same `opId` reads its status and sends the same reply again only if it never committed. Returns `{messageId, sequence}`. Once a reply committed, only a small receipt is kept (its draft is dropped): a retry answers from it and sends nothing. The newest 1024 receipts are kept; a reply still in flight is never dropped. A reply the server refused is forgotten. A reply mentions nobody. |
+| `groups.bots.reply` | `groupId, botId, opId, channelId, text` | Version 2 only, private server only. Posts as the bot. The reply's outline is kept before it is first sent, never its text; a retry with the same `opId` reads its status and sends the same reply again only if it never committed. Returns `{messageId, sequence}`. Once a reply committed, only a small receipt is kept (its outline is dropped): a retry answers from it and sends nothing. The newest 1024 receipts are kept; a reply still in flight is never dropped. A reply the server refused is forgotten. A reply mentions nobody. |
 | `groups.bots.reply.status` | `groupId, botId, opId` | Version 2 only, private server only. Never sends: `{state: "committed" \| "purged", messageId, sequence}` or `{state: "not_committed", messageId}`. `unknown_operation` when nothing was kept under that `opId`. |
 
 After `groups.watch`, the child writes unsolicited frames with the same
@@ -222,13 +222,23 @@ and marks through its head. It does not establish a complete archive.
 
 Use a durable client message ID (1â€“128 ASCII letters, digits or `-_:.`)
 unique within the Group handle. Preserve `client.sqlite` with the profile.
-It holds read positions and up to 4096 signed drafts including acknowledged
-messages. Its page cap is 24576. A send commits the exact signed record
-before transmission. On an uncertain outcome, explicitly retry the same
-request with a fresh IPC request ID. The child rechecks current access and
+It holds read positions and the outlines of up to 4096 messages including
+acknowledged ones: everything a message is signed over but its text. Its page
+cap is 24576. A send commits the outline before transmission. On an uncertain
+outcome, explicitly retry the same request with a fresh IPC request ID. The
+same signed record is rebuilt from the outline and the text of the retry, so
+the server answers with the first receipt. The child rechecks current access and
 requires a live matching receipt even after earlier success. Changed text
-or channel cannot reuse a token. No automatic replay or eviction occurs.
+cannot reuse a token once its message committed, and a changed channel or
+mentions never can. No automatic replay or eviction occurs.
 Deleting the database loses retry identity. Never reset it to bypass a limit.
+
+No message text stays in `client.sqlite`, its journal or a temporary file.
+Each open turns messages and bot replies an earlier version stored whole into
+outlines, then writes the file anew, so that its unused parts hold none either.
+When that fails nothing is changed, the profile does not open
+(`storage_unavailable`), and the next open tries again. The digest of a bot
+reply is kept. Copies outside the profile, such as backups, are not reached.
 
 Group edits (`groups.invite`, `groups.pending.decide`, `groups.channels.create`,
 `groups.channels.update`, `groups.permissions`, `groups.retention`,
