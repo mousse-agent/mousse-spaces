@@ -7,8 +7,9 @@ use crate::{Result, STORAGE};
 use rusqlite::{params, Connection};
 use spaces_client::Outline;
 
-/// `user_version` once nothing of the text was left in unused parts of the file.
-const WIPED: i64 = 1;
+/// The file's usual size limit in pages, and the room a conversion may use beyond it.
+const PAGES: i64 = 24576;
+const SPARE: i64 = 1024;
 
 /// Must run before the first transaction. Deleted content is overwritten, and neither the journal of a finished
 /// transaction nor a temporary file keeps a copy.
@@ -27,9 +28,14 @@ pub(crate) fn leave_no_traces(db: &Connection) -> Result<()> {
 }
 
 pub(crate) fn remove_text(db: &mut Connection) -> Result<()> {
+    // A row can need a new page before its old ones are free, also in a full file.
+    db.pragma_update(None, "max_page_count", PAGES + SPARE)?;
     let tx = db.transaction()?;
-    let mut found = false;
-    for (table, column) in [("drafts", "record"), ("bot_replies", "draft")] {
+    // One update for each row, so that its text makes room for its outline.
+    for (table, column, emptied) in [
+        ("drafts", "record", ""),
+        ("bot_replies", "draft", ", text=NULL"),
+    ] {
         let rows: Vec<i64> = tx
             .prepare(&format!(
                 "SELECT rowid FROM {table} WHERE length({column})>0"
@@ -49,25 +55,19 @@ pub(crate) fn remove_text(db: &mut Connection) -> Result<()> {
             // instead of being taken for a new message.
             let outline = Outline::of_record(&stored).map_or(Vec::new(), |o| o.encode());
             tx.execute(
-                &format!("UPDATE {table} SET {column}=? WHERE rowid=?"),
+                &format!("UPDATE {table} SET {column}=?{emptied} WHERE rowid=?"),
                 params![outline, row],
             )?;
-            found = true;
         }
     }
-    found |= tx.execute(
+    tx.execute(
         "UPDATE bot_replies SET text=NULL WHERE text IS NOT NULL",
         [],
-    )? > 0;
-    if found {
-        tx.pragma_update(None, "user_version", 0)?;
-    }
+    )?;
     tx.commit()?;
-    let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    if version < WIPED {
-        // Writes the whole file anew: rows deleted before `secure_delete` was on are still in its unused parts.
-        db.execute_batch("VACUUM")?;
-        db.pragma_update(None, "user_version", WIPED)?;
-    }
+    // Writes the whole file anew: what an earlier version deleted is still in its unused parts. Done at each open, as
+    // nothing tells whether an earlier version ran since the last one.
+    db.execute_batch("VACUUM")?;
+    db.pragma_update(None, "max_page_count", PAGES)?;
     Ok(())
 }

@@ -4,6 +4,7 @@
 //! outline and the text a retry brings along, and signed again: the signature is not part of the digest. So the server
 //! answers a retry with the first receipt, and refuses other text under the same ID once the message committed.
 use crate::{decode_record, Draft, Error, Result};
+use sha2::{Digest, Sha256};
 use spaces_core::{
     wire::{
         bytes, count, key, optional_id, pack, public, text, Fields, Message, Meta, SpaceSigner,
@@ -61,7 +62,14 @@ impl Outline {
         Ok(Draft::open(server, signed, meta)?.outline())
     }
 
+    /// The fields and their checksum. A damaged ID would otherwise be sent as a message of its own.
     pub fn encode(&self) -> Vec<u8> {
+        let fields = self.fields();
+        let sum: [u8; 32] = Sha256::digest(&fields).into();
+        pack(vec![(1, bytes(&fields)), (2, bytes(&sum))])
+    }
+
+    fn fields(&self) -> Vec<u8> {
         let mut fields = vec![
             (1, text(KIND)),
             (2, key(self.server)),
@@ -80,7 +88,14 @@ impl Outline {
     }
 
     pub fn decode(raw: &[u8]) -> Result<Self> {
-        let mut f = Fields::decode(raw)?;
+        let mut sealed = Fields::decode(raw)?;
+        let fields = sealed.bytes(1)?;
+        let sum: [u8; 32] = sealed.fixed(2)?;
+        sealed.finish()?;
+        if sum != <[u8; 32]>::from(Sha256::digest(&fields)) {
+            return Err(Error::Invalid);
+        }
+        let mut f = Fields::decode(&fields)?;
         if f.text(1)? != KIND {
             return Err(Error::Invalid);
         }

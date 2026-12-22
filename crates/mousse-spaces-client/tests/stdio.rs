@@ -3931,8 +3931,7 @@ async fn text_stored_by_an_earlier_version_is_wiped_and_every_message_still_retr
     };
     foreign.truncate(foreign.len() - 3);
     let db = database(dir);
-    db.execute_batch("PRAGMA secure_delete=OFF; PRAGMA user_version=0;")
-        .unwrap();
+    db.execute_batch("PRAGMA secure_delete=OFF;").unwrap();
     let store_draft = |token: &str, record: &[u8], seq: Option<i64>| {
         db.execute(
             "INSERT INTO drafts(scope,client_id,channel,record,seq) VALUES(?,?,?,?,?)",
@@ -4076,7 +4075,7 @@ fn count_locked(dir: &Path) -> Option<i64> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_stop_between_the_conversion_and_the_wipe_is_finished_at_the_next_open() {
+async fn what_an_earlier_version_deleted_is_wiped_at_each_open() {
     let profile = tempfile::tempdir().unwrap();
     let dir = profile.path();
     #[cfg(unix)]
@@ -4085,10 +4084,8 @@ async fn a_stop_between_the_conversion_and_the_wipe_is_finished_at_the_next_open
     let mut p = Pipe::start(dir);
     p.hello();
     close(p);
-    assert_eq!(count(dir, "SELECT * FROM pragma_user_version"), 1);
     let db = database(dir);
-    db.execute_batch("PRAGMA secure_delete=OFF; PRAGMA user_version=0;")
-        .unwrap();
+    db.execute_batch("PRAGMA secure_delete=OFF;").unwrap();
     for n in 0..20 {
         db.execute(
             "INSERT INTO drafts(scope,client_id,channel,record) VALUES('x',?,?,?)",
@@ -4097,13 +4094,114 @@ async fn a_stop_between_the_conversion_and_the_wipe_is_finished_at_the_next_open
         .unwrap();
     }
     db.execute("DELETE FROM drafts", []).unwrap();
+    // A reply an earlier version posted after this one had wiped the file: its row says nothing of the text any more.
+    db.execute_batch(&format!(
+        "INSERT INTO bot_replies(scope,bot,op_id,channel,digest,message,draft,text)
+         VALUES('x',zeroblob(16),'r',zeroblob(16),zeroblob(32),zeroblob(16),CAST('{0}' AS BLOB),'{0}');
+         UPDATE bot_replies SET draft=NULL, text=NULL, seq=1;",
+        REPLY.repeat(300)
+    ))
+    .unwrap();
     drop(db);
     assert_eq!(files_with(dir, SENT), ["client.sqlite"]);
     let mut p = Pipe::start(dir);
     p.hello();
     close(p);
     assert_eq!(files_with(dir, SENT), Vec::<String>::new());
-    assert_eq!(count(dir, "SELECT * FROM pragma_user_version"), 1);
+    assert_eq!(files_with(dir, REPLY), Vec::<String>::new());
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_damaged_outline_is_never_sent_as_a_new_message() {
+    let profile = tempfile::tempdir().unwrap();
+    let dir = profile.path();
+    #[cfg(unix)]
+    protect(dir, 0o700);
+    let (e, stop, task, group, ids) = one_group(dir, 1).await;
+    let mut p = Pipe::start(dir);
+    p.hello();
+    let handle = p.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
+    let send = json!({"groupId":handle,"channelId":hex::encode(ids[0]),"clientMessageId":"m-1",
+        "text":SENT,"mentions":[]});
+    assert_eq!(p.call("groups.send", &send)["result"]["sequence"], "1");
+    close(p);
+    let whole: Vec<u8> = database(dir)
+        .query_row("SELECT record FROM drafts", [], |r| r.get(0))
+        .unwrap();
+    // One changed bit anywhere, its ID included.
+    for at in (0..whole.len()).step_by(7) {
+        let mut damaged = whole.clone();
+        damaged[at] ^= 1;
+        assert!(spaces_client::Outline::decode(&damaged).is_err(), "{at}");
+    }
+    let mut damaged = whole.clone();
+    let id = spaces_client::Outline::decode(&whole).unwrap().id;
+    let at = whole.windows(16).position(|w| w == id).unwrap();
+    damaged[at] ^= 1;
+    database(dir)
+        .execute("UPDATE drafts SET record=?", [damaged])
+        .unwrap();
+    let mut p = Pipe::start(dir);
+    p.hello();
+    assert_eq!(p.call("groups.send", &send)["error"], "storage_unavailable");
+    close(p);
+    let page = e
+        .open(&key(3), group)
+        .await
+        .unwrap()
+        .history(ids[0], None)
+        .await
+        .unwrap();
+    assert_eq!(page.head, 1);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_full_database_is_converted_and_opens() {
+    let profile = tempfile::tempdir().unwrap();
+    let dir = profile.path();
+    #[cfg(unix)]
+    protect(dir, 0o700);
+    let (_e, stop, task, _group, _ids) = one_group(dir, 1).await;
+    let mut p = Pipe::start(dir);
+    p.hello();
+    close(p);
+    let db = database(dir);
+    db.execute_batch(
+        "PRAGMA secure_delete=OFF; PRAGMA synchronous=OFF; PRAGMA max_page_count=24576; BEGIN;",
+    )
+    .unwrap();
+    let pages = || -> i64 {
+        db.query_row("SELECT * FROM pragma_page_count", [], |r| r.get(0))
+            .unwrap()
+    };
+    let insert = |n: i64| {
+        db.execute(
+            "INSERT INTO bot_replies(scope,bot,op_id,channel,digest,message,draft,text)
+             VALUES('x',zeroblob(16),?,zeroblob(16),zeroblob(32),zeroblob(16),zeroblob(17000),?)",
+            rusqlite::params![format!("r-{n}"), REPLY.repeat(900)],
+        )
+    };
+    let mut rows = 0;
+    while pages() < 24000 {
+        insert(rows).unwrap();
+        rows += 1;
+    }
+    db.execute_batch("COMMIT").unwrap();
+    // Until not one more row fits.
+    while insert(rows).is_ok() {
+        rows += 1;
+    }
+    assert!(pages() > 24500 && rows > 1000);
+    drop(db);
+    let mut p = Pipe::start(dir);
+    p.hello();
+    close(p);
+    assert_eq!(count(dir, "SELECT count(*) FROM bot_replies"), rows);
+    assert_eq!(files_with(dir, REPLY), Vec::<String>::new());
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
 }

@@ -235,7 +235,7 @@ Deleting the database loses retry identity. Never reset it to bypass a limit.
 
 No message text stays in `client.sqlite`, its journal or a temporary file.
 Each open turns messages and bot replies an earlier version stored whole into
-outlines, then writes the file anew, so that its unused parts hold none either.
+outlines, and always writes the file anew, so that its unused parts hold none either.
 When that fails nothing is changed, the profile does not open
 (`storage_unavailable`), and the next open tries again. The digest of a bot
 reply is kept. Copies outside the profile, such as backups, are not reached.
