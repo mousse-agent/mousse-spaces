@@ -87,14 +87,8 @@ async fn native_profiles_isolate_positions_and_retry_the_same_message() {
         spki[0] ^= 1;
     }
     let mut untrusted = open(first.path(), 1, &wrong).unwrap();
-    assert_eq!(
-        untrusted
-            .request(Operation::List, "{}")
-            .await
-            .unwrap_err()
-            .code(),
-        "trust_failed"
-    );
+    let listed = untrusted.request(Operation::List, "{}").await.unwrap();
+    assert_eq!(listed["groups"][0]["unreachable"], "trust_failed");
     assert_eq!(calls.opens.load(SeqCst), 0);
     drop(untrusted);
 

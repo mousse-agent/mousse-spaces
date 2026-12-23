@@ -371,9 +371,6 @@ pub(super) fn supply(profile: &mut Profile, input: &str) -> Result<Value> {
         return Err(EXPIRED);
     }
     let pins = profile.pins();
-    if pins.is_empty() {
-        return Err(Failure("unsupported"));
-    }
     // The parent alone is not trusted with the destination: Plus signs the
     // pass, and the pass names the node by the key it proves in `hello`.
     let applicant = if let Some(op) = &req.join_op_id {
@@ -691,6 +688,7 @@ pub(super) fn clear(profile: &mut Profile, input: &str) -> Result<Value> {
             "transfers",
             "transfer_accepts",
             "baselines",
+            "names",
         ] {
             tx.execute(&format!("DELETE FROM {table} WHERE scope=?"), [scope])?;
         }
@@ -748,6 +746,11 @@ pub(super) fn discovered_entries(profile: &Profile) -> Result<Vec<Value>> {
     Ok(out)
 }
 
+/// What a Group whose name this device never saw is called.
+pub(super) fn unnamed(space: Id) -> String {
+    format!("Group {}", &hex::encode(space)[..6])
+}
+
 fn discovered_json(
     profile_id: Id,
     space: Id,
@@ -755,7 +758,7 @@ fn discovered_json(
     owned: bool,
     name: Option<String>,
 ) -> Value {
-    let label = name.unwrap_or_else(|| format!("Group {}", &hex::encode(space)[..6]));
+    let label = name.unwrap_or_else(|| unnamed(space));
     json!({
         "groupId": discovered_handle(profile_id, space),
         "spaceId": hex::encode(space),

@@ -141,7 +141,7 @@ Terminate the process to cancel an in-flight call and treat writes as uncertain.
 
 | Operation | Input fields | Behavior |
 | --- | --- | --- |
-| `groups.list` | optional `cursor` | Returns `groups` with up to one authorized summary and optional `next`. Follow the cursor until absent. A denied Group is omitted even if access changes during the read. Other errors fail the list. |
+| `groups.list` | optional `cursor` | Returns `groups` with up to one authorized summary and optional `next`. Follow the cursor until absent. A denied Group is omitted even if access changes during the read. A Group that cannot be read right now is listed as `{groupId, name, unreachable, channels: []}`: `unreachable` is the reason (an error code) and `name` its last known name. Only faults of the profile itself fail the list. |
 | `groups.info` | `groupId` | Current summary with retention, members and bots at one revision. |
 | `groups.channels.info` | `groupId, channelId` | Current selection and caller-specific controls. |
 | `groups.open` | `groupId, channelId`, optional `after` | Returns the newest contiguous window that fits the encoded reply (up to 12 verified messages), ascending, with the head, and (version 2 only) `floor` when retention removed messages up to that sequence; a version 1 session gets `update_required` instead of a page with that gap. If the entire range after an explicit cursor cannot fit, the read position stays unchanged and the call returns `limit`. |
@@ -222,7 +222,7 @@ and marks through its head. It does not establish a complete archive.
 
 Use a durable client message ID (1â€“128 ASCII letters, digits or `-_:.`)
 unique within the Group handle. Preserve `client.sqlite` with the profile.
-It holds read positions and the outlines of up to 4096 messages including
+It holds read positions, Group names and the outlines of up to 4096 messages including
 acknowledged ones: everything a message is signed over but its text. Its page
 cap is 24576. A send commits the outline before transmission. On an uncertain
 outcome, explicitly retry the same request with a fresh IPC request ID. The
@@ -284,8 +284,8 @@ A version 1 session never sees hosted Groups: they are left out of
 operations return `unsupported`, and no events are written.
 
 Pin the Plus issuer keys in `profile.json` as `"plusIssuers": ["SEC1_HEX", ...]`
-(1-8 keys, provisioned like the server CA). Without them hosted operations
-return `unsupported`. The parent can replace them later with
+(1-8 keys, provisioned like the server CA). Without them `groups.create`
+returns `unsupported` and every pass is `pass_invalid`. The parent can replace them later with
 `groups.issuers.set` (below) without rewriting files.
 
 **Profile with only hosted Groups.** The private server is optional. Leave
@@ -356,7 +356,9 @@ live pass, when the node refused the one it had, and early, while the
 current pass still works, once it expires within 60 seconds. A request that
 needed a pass it did not have fails with `pass_required`; supply one and
 retry the same request (sends and Group edits are already idempotent by
-their tokens).
+their tokens). When no pass can be had for a `groups.list` page, ask for that
+page once more with `unreachable: {groupId, code}`: the Group is then listed
+as unreachable for that reason, or left out for `not_found`.
 
 | Operation | Input fields | Behavior |
 | --- | --- | --- |

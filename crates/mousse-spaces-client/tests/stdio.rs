@@ -192,9 +192,10 @@ async fn pinned_child_reconciles_lost_reply_and_rechecks_access() {
             "groups.list","groups.info","groups.channels.info","groups.open","groups.send"
         ]})
     );
+    let listed = wrong.call("groups.list", &json!({}));
     assert_eq!(
-        wrong.call("groups.list", &json!({}))["error"],
-        "trust_failed"
+        listed["result"]["groups"][0]["unreachable"], "trust_failed",
+        "{listed}"
     );
     wrong.finish();
     provision(*spki);

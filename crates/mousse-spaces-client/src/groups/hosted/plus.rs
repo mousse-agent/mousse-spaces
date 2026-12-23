@@ -1,15 +1,17 @@
 //! Embedded clients supply authenticated HTTP transport only. The profile owns
 //! the operation, device key and pass, including recovery after a process exit.
 use super::*;
-use crate::Operation;
+use crate::{Operation, DENIED, UNAVAILABLE};
 use mousse_net_core::cbor::{
     self, Fields,
     Value::{self as Wire, Bytes, Map, Text},
 };
 use std::future::Future;
 
-const STAGING: Failure = Failure("staging");
-const UNAVAILABLE: Failure = Failure("unavailable");
+const CONFLICT: Failure = Failure("conflict");
+/// These two are about the phone and its account, not about one Group.
+const OFFLINE: Failure = Failure("offline");
+const SIGNED_OUT: Failure = Failure("signed_out");
 impl From<cbor::FieldError> for Failure {
     fn from(_: cbor::FieldError) -> Self {
         UNAVAILABLE
@@ -25,16 +27,23 @@ where
     async fn post(&self, path: &'static str, fields: Vec<(u64, Wire)>) -> Result<Fields> {
         let (status, body) = (self.0)(path, cbor::encode(&Map(fields)))
             .await
-            .ok_or(UNAVAILABLE)?;
+            .ok_or(OFFLINE)?;
+        if status == 401 {
+            return Err(SIGNED_OUT);
+        }
         let mut f = Fields::decode(&body)?;
         if status == 200 {
             return Ok(f);
         }
         Err(match (status, f.text(1)?.as_str()) {
             (404, "not_found") => UNKNOWN,
-            (409, "conflict") => STAGING,
+            (409, "conflict") => CONFLICT,
             (409, "quota") => Failure("group_limit"),
             (402, "not_plus") => Failure("not_plus"),
+            (503, "no_capacity") => Failure("no_capacity"),
+            (503, "issuer_not_ready") => Failure("issuer_not_ready"),
+            (429, _) => Failure("rate_limited"),
+            (500, _) => Failure("internal"),
             _ => UNAVAILABLE,
         })
     }
@@ -157,7 +166,7 @@ where
                                 Ok(()) => create(p, input).await,
                                 Err(e) => Err(e),
                             };
-                            if init.is_none() || !matches!(result, Err(STAGING | PASS_REQUIRED)) {
+                            if init.is_none() || !matches!(result, Err(CONFLICT | PASS_REQUIRED)) {
                                 return result;
                             }
                             p.take_events();
@@ -247,6 +256,8 @@ impl Profile {
         ) {
             return Err(INVALID);
         }
+        // Needs left by earlier requests are not this one's.
+        self.take_events();
         let result = self.request(op, input).await;
         if !matches!(result, Err(PASS_REQUIRED)) {
             return result;
@@ -262,17 +273,25 @@ impl Profile {
             .find(|b| b.hosted.is_some() && event["groupId"] == b.handle)
             .ok_or(INVALID)?;
         let (space, key) = (binding.group, binding.public.as_bytes().to_vec());
-        match plus.resolve(self, space, key, None).await {
-            Err(UNKNOWN) if op == Operation::List => {
-                return Ok(json!({"groups":[],"next":event["groupId"]}));
-            }
-            other => other?,
+        let failed = match plus.resolve(self, space, key, None).await {
+            Ok(()) => match self.request(op, input).await {
+                // A fresh pass refused immediately by the node is a terminal denial
+                // (revoked, reinstall refused, or ambiguous duplicate), not a transient pass miss.
+                Err(PASS_REQUIRED) => DENIED,
+                other => return other,
+            },
+            Err(error) => error,
+        };
+        if op != Operation::List || matches!(failed, OFFLINE | SIGNED_OUT) {
+            return Err(failed);
         }
-        match self.request(op, input).await {
-            // A fresh pass refused immediately by the node is a terminal denial
-            // (revoked, reinstall refused, or ambiguous duplicate), not a transient pass miss.
-            Err(PASS_REQUIRED) => Err(Failure("access_denied")),
-            other => other,
-        }
+        // The list goes on without this Group.
+        let code = match failed {
+            UNKNOWN => "not_found",
+            other => other.code(),
+        };
+        let mut input: Value = object(input)?;
+        input["unreachable"] = json!({"groupId":event["groupId"],"code":code});
+        self.request(op, &input.to_string()).await
     }
 }
