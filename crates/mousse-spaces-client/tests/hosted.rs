@@ -1362,7 +1362,7 @@ async fn embedded_plus_recovers_and_opens_after_restart() {
     let gone =
         |_, _| async { Some((404, cbor::encode(&Map(vec![(1, Text("not_found".into()))])))) };
     let page = p.plus_request("groups.list", "{}", gone).await.unwrap();
-    assert_eq!(page, json!({"groups":[],"next":created["groupId"]}));
+    assert_eq!(page, json!({"groups":[]}));
     let mut second = input;
     second["opId"] = json!(hex::encode([5; 16]));
     assert!(p
@@ -3888,4 +3888,338 @@ async fn a_key_saved_while_enrollment_was_off_joins_once_it_is_on() {
     assert_eq!(last, "access_denied");
     p1.request(Operation::Info, &g1).await.unwrap();
     let _ = stop.send(());
+}
+
+/// How the stand-in Plus and node treat one Space in the tests below.
+#[derive(Clone, Copy, PartialEq)]
+enum Space {
+    Well,
+    /// Plus answers `resolve` with this error.
+    Plus(u16, &'static str),
+    /// Plus gives no answer at all.
+    Silent,
+    /// The node Plus names is on this port, where nothing listens.
+    Node(u16),
+    /// The pass names another node than the one that answers.
+    Imposter,
+    /// The node refuses the pass.
+    Refused,
+}
+
+const BEACON: Id = [0x77; 16];
+type Answer = std::future::Ready<Option<(u16, Vec<u8>)>>;
+
+/// Plus as a phone sees it. `spaces` says how each Space behaves.
+fn phone_plus(
+    port: u16,
+    spaces: impl Fn(Id) -> Space + Clone,
+) -> impl Fn(&'static str, Vec<u8>) -> Answer + Clone {
+    use mousse_net_core::cbor::{
+        self, Fields,
+        Value::{Array, Bytes, Map, Text, Uint},
+    };
+    move |route, body| {
+        let issuer = key(0x11);
+        let mut f = Fields::decode(&body).unwrap();
+        let ok = |fields| Some((200, cbor::encode(&Map(fields))));
+        std::future::ready(match route {
+            "/v1/spaces/issuers" => ok(vec![
+                (1, Uint(1)),
+                (
+                    2,
+                    Array(vec![Map(vec![(
+                        2,
+                        Bytes(issuer.public_key().as_bytes().to_vec()),
+                    )])]),
+                ),
+            ]),
+            "/v1/spaces/reserve" => ok(vec![
+                (1, Bytes(SPACE.to_vec())),
+                (2, Text("reserved".into())),
+            ]),
+            "/v1/spaces/resolve" => {
+                let space: Id = f.fixed(2).unwrap();
+                let device = PublicKey::from_sec1(&f.bytes(3).unwrap()).unwrap();
+                let state = spaces(space);
+                let node = if state == Space::Imposter { 2 } else { 1 };
+                let node = key(node).public_key();
+                let mut pass = claims(&issuer, &node, 1, &device, &f.text(4).unwrap(), 120_000);
+                pass.space_id = space;
+                pass.endpoint_ref = device.fingerprint();
+                if state == Space::Refused {
+                    pass.epoch = 2;
+                }
+                let port = match state {
+                    Space::Plus(status, code) => {
+                        let body = cbor::encode(&Map(vec![(1, Text(code.into()))]));
+                        return std::future::ready(Some((status, body)));
+                    }
+                    Space::Silent => return std::future::ready(None),
+                    Space::Node(port) => port,
+                    _ => port,
+                };
+                let (signed, expires) = sign(&issuer, pass);
+                ok(vec![
+                    (1, Text(format!("wss://localhost:{port}"))),
+                    (2, Bytes(node.as_bytes().to_vec())),
+                    (4, Bytes(hex::decode(signed).unwrap())),
+                    (5, Uint(expires)),
+                ])
+            }
+            _ => panic!("{route}"),
+        })
+    }
+}
+
+/// Pages through the list as the phone does.
+async fn phone_list<F>(p: &mut mousse_spaces_client::Profile, post: F) -> Result<Vec<Value>, String>
+where
+    F: Fn(&'static str, Vec<u8>) -> Answer + Clone,
+{
+    let mut groups = Vec::new();
+    let mut input = json!({});
+    loop {
+        let page = p
+            .plus_request("groups.list", &input.to_string(), post.clone())
+            .await
+            .map_err(|e| e.code().to_owned())?;
+        groups.extend(page["groups"].as_array().unwrap().iter().cloned());
+        match page.get("next") {
+            Some(next) => input = json!({ "cursor": next }),
+            None => return Ok(groups),
+        }
+    }
+}
+
+/// A node with one Group, "Atlas", made on another device of the same person.
+struct Atlas {
+    port: u16,
+    ca: Vec<u8>,
+    /// The device that made it.
+    maker: mousse_spaces_client::Profile,
+    _stop: tokio::sync::oneshot::Sender<()>,
+    _dirs: [tempfile::TempDir; 2],
+}
+
+fn hosted_profile(dir: &Path, id: Id, ca: &[u8]) -> mousse_spaces_client::Profile {
+    #[cfg(unix)]
+    protect(dir, 0o700);
+    let mut p = mousse_spaces_client::Profile::open_hosted(dir, id).unwrap();
+    p.set_hosted_roots(Some(vec![ca.to_vec()]));
+    p
+}
+
+async fn atlas(maker: Id) -> Atlas {
+    let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+    let (port, ca, stop) = node_with(&dirs[0].path().join("node"), true).await;
+    let mut maker = hosted_profile(dirs[1].path(), maker, &ca);
+    let input = json!({"opId":OP,"target":"hosted","name":"Atlas","displayName":"Ada"});
+    let made = maker
+        .plus_request(
+            "groups.create",
+            &input.to_string(),
+            phone_plus(port, |_| Space::Well),
+        )
+        .await
+        .unwrap();
+    assert_eq!(made["state"], "created");
+    Atlas {
+        port,
+        ca,
+        maker,
+        _stop: stop,
+        _dirs: dirs,
+    }
+}
+
+/// Plus lists these Spaces for this person, without names, as it does.
+async fn discover(p: &mut mousse_spaces_client::Profile, spaces: &[Id]) {
+    let spaces: Vec<Value> = spaces
+        .iter()
+        .map(|s| json!({"spaceId":hex::encode(s),"state":"active","epoch":0}))
+        .collect();
+    p.request(
+        mousse_spaces_client::Operation::HostedSync,
+        &json!({"spaces":spaces,"complete":true}).to_string(),
+    )
+    .await
+    .unwrap();
+}
+
+/// Taps every Group found on Plus, which gives this device a key for each.
+async fn tap_all<F>(p: &mut mousse_spaces_client::Profile, post: F) -> Vec<Result<Value, String>>
+where
+    F: Fn(&'static str, Vec<u8>) -> Answer + Clone,
+{
+    let found = p
+        .request(mousse_spaces_client::Operation::List, "{}")
+        .await
+        .unwrap();
+    let mut taps = Vec::new();
+    for group in found["groups"].as_array().unwrap() {
+        let input = json!({ "groupId": group["groupId"] }).to_string();
+        taps.push(
+            p.plus_request("groups.info", &input, post.clone())
+                .await
+                .map_err(|e| e.code().to_owned()),
+        );
+    }
+    taps
+}
+
+/// A phone that never made a Group has no Plus issuer keys yet. Tapping a
+/// Group made elsewhere used to fail, and the list with it from then on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_phone_opens_a_group_made_elsewhere() {
+    let atlas = atlas([1; 16]).await;
+    let dir = tempfile::tempdir().unwrap();
+    let post = phone_plus(atlas.port, |_| Space::Well);
+    let mut phone = hosted_profile(dir.path(), [2; 16], &atlas.ca);
+    discover(&mut phone, &[SPACE]).await;
+    let taps = tap_all(&mut phone, post.clone()).await;
+    let list = phone_list(&mut phone, post.clone()).await;
+    drop(phone);
+    let mut phone = hosted_profile(dir.path(), [2; 16], &atlas.ca);
+    let restarted = phone_list(&mut phone, post).await;
+    assert_eq!(taps[0].as_ref().map(|g| &g["name"]), Ok(&json!("Atlas")));
+    assert_eq!(list.unwrap()[0]["name"], "Atlas");
+    let restarted = restarted.unwrap()[0].clone();
+    assert_eq!(restarted["name"], "Atlas");
+
+    // While it cannot be reached it keeps its place and its name.
+    drop(phone);
+    let mut phone = hosted_profile(dir.path(), [2; 16], &atlas.ca);
+    let busy = phone_plus(atlas.port, |_| Space::Plus(503, "no_capacity"));
+    let list = phone_list(&mut phone, busy).await.unwrap();
+    assert_eq!(list[0]["groupId"], restarted["groupId"]);
+    assert_eq!(
+        (&list[0]["name"], &list[0]["unreachable"]),
+        (&json!("Atlas"), &json!("no_capacity"))
+    );
+}
+
+/// A server that answers nothing costs the wait once per listing, however
+/// many Groups it holds, and the next listing asks it again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_silent_server_is_waited_for_once() {
+    let atlas = atlas([1; 16]).await;
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = silent.local_addr().unwrap().port();
+    let dir = tempfile::tempdir().unwrap();
+    let mut phone = hosted_profile(dir.path(), [2; 16], &atlas.ca);
+    phone.set_plus_issuers(vec![key(0x11).public_key()]);
+    discover(&mut phone, &[BEACON, [0x78; 16], [0x79; 16]]).await;
+    tap_all(&mut phone, phone_plus(port, |_| Space::Silent)).await;
+    for _ in 0..2 {
+        let began = std::time::Instant::now();
+        let list = phone_list(&mut phone, phone_plus(port, |_| Space::Well)).await;
+        let codes: Vec<_> = list
+            .unwrap()
+            .iter()
+            .map(|g| g["unreachable"].clone())
+            .collect();
+        assert_eq!(codes, ["unavailable"; 3]);
+        let waited = began.elapsed().as_secs();
+        assert!((5..20).contains(&waited), "{waited}s");
+    }
+}
+
+/// Whatever is wrong with one Group, the others stay listed, and it stays in
+/// the list with the reason.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_group_with_a_problem_never_hides_the_others() {
+    let atlas = atlas([1; 16]).await;
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let nobody = closed.local_addr().unwrap().port();
+    drop(closed);
+    let mut wrong = Vec::new();
+    for (bad, code) in [
+        (Space::Plus(503, "no_capacity"), "no_capacity"),
+        (Space::Plus(409, "conflict"), "conflict"),
+        (Space::Plus(402, "not_plus"), "not_plus"),
+        (Space::Plus(503, "issuer_not_ready"), "issuer_not_ready"),
+        (Space::Plus(500, "internal"), "internal"),
+        (Space::Node(nobody), "unavailable"),
+        (Space::Imposter, "trust_failed"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut phone = hosted_profile(dir.path(), [2; 16], &atlas.ca);
+        // The keys are pinned already, so only the bad Group differs.
+        phone.set_plus_issuers(vec![key(0x11).public_key()]);
+        let post = phone_plus(
+            atlas.port,
+            move |s| {
+                if s == BEACON {
+                    bad
+                } else {
+                    Space::Well
+                }
+            },
+        );
+        discover(&mut phone, &[SPACE, BEACON]).await;
+        tap_all(&mut phone, post.clone()).await;
+        let list = phone_list(&mut phone, post).await;
+        let shown = list.as_ref().map(|groups| {
+            let named = groups.iter().filter(|g| g["name"] == "Atlas").count();
+            let reason = groups.iter().find_map(|g| g["unreachable"].as_str());
+            (groups.len(), named, reason)
+        });
+        if shown != Ok((2, 1, Some(code))) {
+            wrong.push(format!("{code}: {list:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A Group whose node refuses this device leaves the list, and the next one,
+/// which needs a pass too, is still reached.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_group_does_not_use_up_the_next_ones_pass() {
+    let mut wrong = Vec::new();
+    // The order of the two follows from the profile ID: try both.
+    for id in 1..=6 {
+        let atlas = atlas([id; 16]).await;
+        let mut phone = atlas.maker;
+        discover(&mut phone, &[BEACON]).await;
+        // Its own Group is admitted for now, so the list reaches Beacon.
+        let well = phone_plus(atlas.port, |_| Space::Well);
+        let found = phone_list(&mut phone, well).await.unwrap();
+        let beacon = found.iter().find(|g| g["discovered"] == true).unwrap();
+        let post = phone_plus(atlas.port, |s| match s {
+            BEACON => Space::Plus(409, "conflict"),
+            _ => Space::Refused,
+        });
+        let info = json!({ "groupId": beacon["groupId"] }).to_string();
+        let tap = phone.plus_request("groups.info", &info, post.clone());
+        assert!(tap.await.is_err());
+        drop(phone);
+        let mut phone = hosted_profile(atlas._dirs[1].path(), [id; 16], &atlas.ca);
+        let list = phone_list(&mut phone, post).await;
+        let seen: Option<Vec<_>> = list
+            .as_ref()
+            .ok()
+            .map(|l| l.iter().map(|g| g["unreachable"].as_str()).collect());
+        if seen != Some(vec![Some("conflict")]) {
+            wrong.push(format!("{id}: {list:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Without any answer from Plus nothing can be listed, and the reason says so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_answer_or_a_refused_sign_in_fails_the_whole_list() {
+    let atlas = atlas([1; 16]).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut phone = hosted_profile(dir.path(), [2; 16], &atlas.ca);
+    phone.set_plus_issuers(vec![key(0x11).public_key()]);
+    discover(&mut phone, &[SPACE]).await;
+    tap_all(&mut phone, phone_plus(atlas.port, |_| Space::Silent)).await;
+    for (all, code) in [
+        (Space::Silent, "offline"),
+        (Space::Plus(401, "unauthorized"), "signed_out"),
+    ] {
+        let post = phone_plus(atlas.port, move |_| all);
+        assert_eq!(phone_list(&mut phone, post).await, Err(code.to_owned()));
+    }
 }

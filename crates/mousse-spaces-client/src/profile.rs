@@ -108,7 +108,7 @@ impl Hosted {
     /// parent for one. A pass close to expiry is used once more while a
     /// renewal is requested.
     pub fn usable(&self) -> Result<Supplied> {
-        let now = spaces_client::now().map_err(|_| crate::Failure("unavailable"))?;
+        let now = spaces_client::now().map_err(|_| crate::UNAVAILABLE)?;
         let current = self.supplied.lock().map_err(|_| STORAGE)?.clone();
         match current {
             Some(s) if !pinned(&self.pins, &s.issuer) => {
@@ -132,7 +132,7 @@ impl Hosted {
     /// after asking the parent for one. A pass close to expiry is used once
     /// more while a renewal is requested.
     pub fn bot_usable(&self, hash: [u8; 32], public: PublicKey) -> Result<Supplied> {
-        let now = spaces_client::now().map_err(|_| crate::Failure("unavailable"))?;
+        let now = spaces_client::now().map_err(|_| crate::UNAVAILABLE)?;
         let current = self
             .bot_supplied
             .lock()
@@ -189,6 +189,11 @@ impl Hosted {
                 }
             }
         }
+    }
+    /// The node the current pass names.
+    pub(crate) fn address(&self) -> Option<Address> {
+        let supplied = self.supplied.lock().ok()?;
+        supplied.as_ref().map(|s| s.endpoint.address.clone())
     }
     /// True when the pass about to be presented was never presented before.
     pub(crate) fn is_fresh(&self) -> bool {
@@ -343,6 +348,8 @@ pub struct Profile {
     /// One-use protected inputs. Never written to disk or logged.
     pub(crate) secrets: Vec<(String, zeroize::Zeroizing<String>)>,
     pub(crate) candidates: Vec<Candidate>,
+    /// The server that did not answer the current listing in time.
+    pub(crate) silent: Option<Address>,
 }
 
 /// The reviewed destination of a join: origin, server signing key
@@ -863,6 +870,7 @@ impl Profile {
                 PRIMARY KEY(scope,op_id)
             ) STRICT;
             CREATE TABLE IF NOT EXISTS baselines (scope TEXT PRIMARY KEY) STRICT;
+            CREATE TABLE IF NOT EXISTS names (scope TEXT PRIMARY KEY, name TEXT NOT NULL) STRICT;
             CREATE TABLE IF NOT EXISTS discovered_hosted (
                 space BLOB PRIMARY KEY CHECK(length(space)=16),
                 state TEXT NOT NULL,
@@ -957,6 +965,7 @@ impl Profile {
             hosted_key_store: None,
             secrets: Vec::new(),
             candidates: Vec::new(),
+            silent: None,
         };
         // Issuer keys the parent set earlier win over provisioned ones.
         let saved: Option<(i64, String)> = profile

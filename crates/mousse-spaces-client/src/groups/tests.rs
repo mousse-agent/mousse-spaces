@@ -10,7 +10,7 @@ use spaces_store::Service;
 mod common;
 
 #[tokio::test]
-async fn listing_preserves_other_connection_errors() {
+async fn a_look_keeps_the_reason_it_failed() {
     use spaces_client::Error;
     for (error, expected) in [
         (Error::Trust, "trust_failed"),
@@ -86,15 +86,16 @@ async fn a_denial_after_login_only_omits_that_group() {
     let visible = listed_directory(Ok(other)).await.unwrap().unwrap();
     assert_eq!(visible.group_id, b.group);
     let input = json!({"groupId":first.handle}).to_string();
-    let page = profile.request(Operation::List, "{}").await.unwrap();
-    assert_eq!(page["groups"][0]["name"], "Second");
-    if let Some(next) = page.get("next") {
-        let cursor = json!({"cursor":next}).to_string();
-        assert_eq!(
-            profile.request(Operation::List, &cursor).await.unwrap(),
-            json!({"groups":[]})
-        );
+    let mut listed = Vec::new();
+    let mut input_page = "{}".to_owned();
+    loop {
+        let page = profile.request(Operation::List, &input_page).await.unwrap();
+        listed.extend(page["groups"].as_array().unwrap().clone());
+        let Some(next) = page.get("next") else { break };
+        input_page = json!({ "cursor": next }).to_string();
     }
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0]["name"], "Second");
     assert_eq!(
         profile.request(Operation::Info, &input).await.unwrap_err(),
         DENIED
@@ -166,7 +167,8 @@ fn directory_json_omits_inactive_key_for_active_bots() {
     let db = rusqlite::Connection::open_in_memory().unwrap();
     db.execute_batch(
         "CREATE TABLE positions (scope TEXT, channel BLOB, head INTEGER);
-         CREATE TABLE baselines (scope TEXT PRIMARY KEY);",
+         CREATE TABLE baselines (scope TEXT PRIMARY KEY);
+         CREATE TABLE names (scope TEXT PRIMARY KEY, name TEXT);",
     )
     .unwrap();
     let d = GroupDirectory {

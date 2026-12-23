@@ -13,13 +13,20 @@ mod transfer;
 use crate::{
     object,
     profile::{fixed, Binding, Profile, PASS_REQUIRED},
-    Endpoint, Operation, Result, DENIED, FULL, INVALID,
+    Endpoint, Failure, Operation, Result, DENIED, FULL, INVALID, UNAVAILABLE,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Deserializer};
 use serde_json::{json, Value};
 use spaces_client::{ChannelSummary, Client, GroupDirectory};
 use spaces_core::{wire::MAX, Id};
+use std::time::{Duration, Instant};
+
+/// The longest one Group may take while listing, well under the deadline of
+/// the whole request.
+const GROUP_TIMEOUT: Duration = Duration::from_secs(20);
+/// A server that kept us waiting this long is not asked again in this listing.
+const SLOW: Duration = Duration::from_secs(5);
 
 fn present<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Option<String>, D::Error> {
     String::deserialize(d).map(Some)
@@ -30,6 +37,16 @@ fn present<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Option<String
 struct List {
     #[serde(default, deserialize_with = "present")]
     cursor: Option<String>,
+    #[serde(default)]
+    unreachable: Option<Unreachable>,
+}
+
+/// The parent could not get a pass for this Group.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct Unreachable {
+    group_id: String,
+    code: String,
 }
 
 #[derive(Deserialize)]
@@ -115,15 +132,6 @@ async fn connect<'a>(
     }
 }
 
-/// The Groups this session may see: hosted ones only from version 2.
-fn visible(profile: &Profile) -> impl Iterator<Item = &Binding> {
-    let shown = profile.hosted_visible;
-    profile
-        .groups
-        .iter()
-        .filter(move |g| shown || g.hosted.is_none())
-}
-
 /// True until a newly enrolled device has seen this Group's channels once.
 fn awaiting_baseline(db: &Connection, handle: &str) -> Result<bool> {
     Ok(db.query_row(
@@ -181,6 +189,12 @@ fn directory(
         // Every channel now has a position: the baseline is complete.
         db.execute("DELETE FROM baselines WHERE scope=?", [handle])?;
     }
+    // Kept for the list while the Group cannot be reached.
+    db.execute(
+        "INSERT INTO names VALUES(?,?) ON CONFLICT(scope) DO UPDATE
+         SET name=excluded.name WHERE name!=excluded.name",
+        [handle, &d.settings.name],
+    )?;
     let mut output = json!({
         "groupId":handle,"name":d.settings.name,"revision":d.settings.revision.to_string(),
         "myMemberId":hex::encode(d.my_member_id),"role":d.role,
@@ -228,7 +242,7 @@ async fn listed_directory(
     opened: spaces_client::Result<Client<'_, Binding>>,
 ) -> Result<Option<GroupDirectory>> {
     // Authorization can change between login and any page of the directory.
-    // Omit only this enrollment. A transport or trust error still fails the list.
+    // Omit only this enrollment.
     let view = match opened {
         Ok(mut client) => client.group_directory().await,
         Err(error) => Err(error),
@@ -239,51 +253,100 @@ async fn listed_directory(
     }
 }
 
+/// One Group's directory, or `None` when access ended during the read.
+async fn look(endpoint: &Endpoint, entry: &Binding) -> Result<Option<GroupDirectory>> {
+    let now = spaces_client::now().map_err(|_| UNAVAILABLE)?;
+    // A device the node just refused is not logged in again while listing.
+    if let Some(hosted) = &entry.hosted {
+        if hosted.refused_recently(now) {
+            return Err(DENIED);
+        }
+    }
+    match login(endpoint, entry).await? {
+        Login::Open(opened) => listed_directory(opened).await,
+        Login::Refused => Err(DENIED),
+    }
+}
+
+/// A Group that cannot be read right now, with the reason and its last known
+/// name. It holds no other detail: nothing about it was checked.
+fn unreachable(db: &Connection, entry: &Binding, code: &str) -> Result<Value> {
+    let name: Option<String> = db
+        .query_row(
+            "SELECT name FROM names WHERE scope=?",
+            [&entry.handle],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let name = name.unwrap_or_else(|| hosted::unnamed(entry.group));
+    Ok(json!({"groupId":entry.handle,"name":name,"unreachable":code,"channels":[]}))
+}
+
+/// One enrolled Group per page, so a Group never costs another its place:
+/// whatever is wrong with one is an entry, not a failed list.
 async fn list(profile: &mut Profile, req: List) -> Result<Value> {
     // Discovered-only hosted Spaces come after every enrolled Group, on the
     // last page. Enrolled pages must point onward while any remain.
     let discovered = hosted::discovered_entries(profile)?;
-    let mut iter = visible(profile).peekable();
-    if let Some(cursor) = req.cursor {
-        iter.find(|g| g.handle == cursor).ok_or(INVALID)?;
-    }
-    let now = spaces_client::now().map_err(|_| crate::Failure("unavailable"))?;
-    while let Some(entry) = iter.next() {
-        // A device the node just refused is not logged in again while listing,
-        // so one refused Group never fails or stalls the whole directory.
-        let refused = entry
-            .hosted
-            .as_ref()
-            .is_some_and(|h| h.refused_recently(now));
-        let listed = if refused {
-            None
-        } else {
-            match login(&profile.endpoint, entry).await {
-                Err(DENIED) | Ok(Login::Refused) => None,
-                Ok(Login::Open(opened)) => match listed_directory(opened).await? {
-                    Some(d) => Some(directory(&profile.db, &entry.handle, d, false, false)?),
-                    None => continue,
-                },
-                Err(other) => return Err(other),
-            }
-        };
-        // Plus still lists the Space for this person: show it as discovered,
-        // so opening it reports why. Otherwise leave it out.
-        let group = match listed {
-            Some(group) => group,
-            None => match hosted::refused_entry(profile, entry.group)? {
-                Some(group) => group,
-                None => continue,
-            },
-        };
-        let mut result = json!({"groups":[group]});
-        if iter.peek().is_some() || !discovered.is_empty() {
-            result["next"] = json!(entry.handle);
+    // The Groups this session may see: hosted ones only from version 2.
+    let shown: Vec<usize> = (0..profile.groups.len())
+        .filter(|&i| profile.hosted_visible || profile.groups[i].hosted.is_none())
+        .collect();
+    let at = match req.cursor {
+        None => {
+            profile.silent = None;
+            0
         }
-        return Ok(result);
+        Some(cursor) => {
+            let last = shown
+                .iter()
+                .position(|&i| profile.groups[i].handle == cursor);
+            last.ok_or(INVALID)? + 1
+        }
+    };
+    let Some(&index) = shown.get(at) else {
+        // Read-only discovered-only hosted rows, listed without logging in or generating keys.
+        return Ok(json!({ "groups": discovered }));
+    };
+    let entry = &profile.groups[index];
+    let address = match &entry.hosted {
+        Some(hosted) => hosted.address(),
+        None => Some(profile.endpoint.address.clone()),
+    };
+    let reported = req.unreachable.filter(|u| u.group_id == entry.handle);
+    let group = if let Some(Unreachable { code, .. }) = reported {
+        // Plus does not know this person in the Group: leave it out.
+        match code.as_str() {
+            "not_found" => None,
+            code => Some(unreachable(&profile.db, entry, code)?),
+        }
+    } else {
+        let began = Instant::now();
+        let seen = if address.is_some() && address == profile.silent {
+            Err(UNAVAILABLE)
+        } else {
+            tokio::time::timeout(GROUP_TIMEOUT, look(&profile.endpoint, entry))
+                .await
+                .unwrap_or(Err(UNAVAILABLE))
+        };
+        if seen == Err(UNAVAILABLE) && began.elapsed() >= SLOW {
+            profile.silent = address;
+        }
+        match seen {
+            Ok(Some(d)) => Some(directory(&profile.db, &entry.handle, d, false, false)?),
+            Ok(None) => None,
+            // Plus still lists the Space for this person: show it as discovered,
+            // so opening it reports why. Otherwise leave it out.
+            Err(DENIED) => hosted::refused_entry(profile, entry.group)?,
+            Err(PASS_REQUIRED) => return Err(PASS_REQUIRED),
+            Err(other) => Some(unreachable(&profile.db, entry, other.code())?),
+        }
+    };
+    let mut result = json!({"groups":Vec::from_iter(group)});
+    if at + 1 < shown.len() || !discovered.is_empty() {
+        result["next"] = json!(entry.handle);
     }
-    // Read-only discovered-only hosted rows, listed without logging in or generating keys.
-    Ok(json!({"groups": discovered}))
+    Ok(result)
 }
 
 fn counter(s: &str) -> Result<u64> {
@@ -350,7 +413,7 @@ async fn open(profile: &mut Profile, req: Open) -> Result<Value> {
     // Messages up to the floor were removed by retention; say so when there are any.
     if history.floor > 0 {
         if profile.floorless {
-            return Err(crate::Failure("update_required"));
+            return Err(Failure("update_required"));
         }
         result["floor"] = json!(history.floor.min(history.head).to_string());
     }
@@ -419,7 +482,7 @@ async fn history(profile: &mut Profile, req: Older) -> Result<Value> {
         "head":page.head.to_string(),"messages":[]});
     if page.floor > 0 {
         if profile.floorless {
-            return Err(crate::Failure("update_required"));
+            return Err(Failure("update_required"));
         }
         result["floor"] = json!(page.floor.min(page.head).to_string());
     }
@@ -484,7 +547,7 @@ pub(crate) async fn dispatch(profile: &mut Profile, op: Operation, input: &str) 
                 | Operation::BotsApprove
         )
     {
-        return Err(crate::Failure("unsupported"));
+        return Err(Failure("unsupported"));
     }
     if !profile.hosted_visible {
         // A version 1 session cannot satisfy passes: hosted Groups do not
@@ -496,7 +559,7 @@ pub(crate) async fn dispatch(profile: &mut Profile, op: Operation, input: &str) 
                 | Operation::PassSupply
                 | Operation::IssuersSet
         ) {
-            return Err(crate::Failure("unsupported"));
+            return Err(Failure("unsupported"));
         }
         let named = serde_json::from_str::<Value>(input)
             .ok()

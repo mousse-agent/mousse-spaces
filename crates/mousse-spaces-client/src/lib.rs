@@ -23,6 +23,7 @@ const INVALID: Failure = Failure("invalid_request");
 const DENIED: Failure = Failure("access_denied");
 const STORAGE: Failure = Failure("storage_unavailable");
 const FULL: Failure = Failure("limit");
+const UNAVAILABLE: Failure = Failure("unavailable");
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Failure(&'static str);
 pub type Result<T> = std::result::Result<T, Failure>;
@@ -254,7 +255,7 @@ impl Profile {
             Box::pin(groups::watch(self, input)),
         )
         .await
-        .map_err(|_| Failure("unavailable"))?
+        .map_err(|_| UNAVAILABLE)?
     }
 
     /// Accept one JSON input object and return its result without an IPC envelope.
@@ -264,14 +265,14 @@ impl Profile {
         if input.len() >= LIMIT {
             return Err(FULL);
         }
-        tokio::runtime::Handle::try_current().map_err(|_| Failure("unavailable"))?;
+        tokio::runtime::Handle::try_current().map_err(|_| UNAVAILABLE)?;
         let value = tokio::time::timeout(
             Duration::from_secs(30),
             // Keep the large operation state off the caller's stack.
             Box::pin(groups::dispatch(self, op, input)),
         )
         .await
-        .map_err(|_| Failure("unavailable"))??;
+        .map_err(|_| UNAVAILABLE)??;
         if serde_json::to_vec(&value).map_err(|_| FULL)?.len() >= LIMIT {
             return Err(FULL);
         }
