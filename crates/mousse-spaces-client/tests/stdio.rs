@@ -3758,3 +3758,450 @@ async fn send_mentions_delivers_to_bots_across_members() {
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
 }
+
+/// Files of the profile whose bytes hold this text anywhere, also in unused parts.
+fn files_with(dir: &Path, text: &str) -> Vec<String> {
+    fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            let bytes = fs::read(path).unwrap();
+            bytes.windows(text.len()).any(|w| w == text.as_bytes())
+        })
+        .map(|path| path.file_name().unwrap().to_str().unwrap().to_owned())
+        .collect()
+}
+
+fn database(dir: &Path) -> rusqlite::Connection {
+    rusqlite::Connection::open(dir.join("client.sqlite")).unwrap()
+}
+
+/// Two canaries, so that one row's text never vouches for another's.
+const SENT: &str = "canary-sent-message-7f3a";
+const REPLY: &str = "canary-bot-reply-91bc";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sent_text_never_reaches_the_disk_and_a_killed_client_still_retries_once() {
+    let profile = tempfile::tempdir().unwrap();
+    let dir = profile.path();
+    #[cfg(unix)]
+    protect(dir, 0o700);
+    let (e, stop, task, group, ids, mut p, handle, bot, _) = bot_group(dir).await;
+    let bot_id: [u8; 16] = hex::decode(bot.as_str().unwrap())
+        .unwrap()
+        .try_into()
+        .unwrap();
+    close(p);
+    // The acknowledgement cannot be saved: both messages commit, and their outcome stays unknown here.
+    database(dir)
+        .execute_batch(
+            "CREATE TRIGGER lost_send BEFORE UPDATE OF seq ON drafts BEGIN SELECT RAISE(ABORT,'lost'); END;
+             CREATE TRIGGER lost_reply BEFORE UPDATE OF seq ON bot_replies BEGIN SELECT RAISE(ABORT,'lost'); END;",
+        )
+        .unwrap();
+    p = Pipe::start(dir);
+    p.hello();
+    let send = json!({"groupId":handle,"channelId":hex::encode(ids[0]),"clientMessageId":"m-1",
+        "text":format!("{SENT} \u{1F600}\nline"),"mentions":[hex::encode(bot_id)]});
+    let reply = json!({"groupId":handle,"botId":bot,"opId":"r-1","channelId":hex::encode(ids[0]),
+        "text":REPLY});
+    assert_eq!(p.call("groups.send", &send)["error"], "storage_unavailable");
+    assert_eq!(
+        p.call("groups.bots.reply", &reply)["error"],
+        "storage_unavailable"
+    );
+    p.0.kill().unwrap();
+    p.0.wait().unwrap();
+    assert_eq!(count(dir, "SELECT count(*) FROM drafts"), 1);
+    assert_eq!(count(dir, "SELECT count(*) FROM bot_replies"), 1);
+    assert_eq!(files_with(dir, SENT), Vec::<String>::new());
+    assert_eq!(files_with(dir, REPLY), Vec::<String>::new());
+
+    database(dir)
+        .execute_batch("DROP TRIGGER lost_send; DROP TRIGGER lost_reply;")
+        .unwrap();
+    let mut p = Pipe::start(dir);
+    p.hello();
+    // The status of the reply needs no text. The retry of the message carries it, mentions included.
+    let status = json!({"groupId":handle,"botId":bot,"opId":"r-1"});
+    assert_eq!(
+        p.call("groups.bots.reply.status", &status)["result"]["state"],
+        "committed"
+    );
+    let mut unmentioned = send.clone();
+    unmentioned["mentions"] = json!([]);
+    assert_eq!(p.call("groups.send", &unmentioned)["error"], "id_conflict");
+    let mut changed = send.clone();
+    changed["text"] = json!("other");
+    assert_eq!(p.call("groups.send", &changed)["error"], "id_conflict");
+    let first = p.call("groups.send", &send)["result"].clone();
+    assert_eq!(first["sequence"], "1");
+    assert_eq!(p.call("groups.send", &send)["result"], first);
+    assert_eq!(
+        p.call("groups.bots.reply", &reply)["result"]["sequence"],
+        "2"
+    );
+    close(p);
+    let owner = key(3);
+    let page = e
+        .open(&owner, group)
+        .await
+        .unwrap()
+        .history(ids[0], None)
+        .await
+        .unwrap();
+    assert_eq!(page.head, 2, "each committed once");
+    assert_eq!(files_with(dir, SENT), Vec::<String>::new());
+    assert_eq!(files_with(dir, REPLY), Vec::<String>::new());
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn text_stored_by_an_earlier_version_is_wiped_and_every_message_still_retries_once() {
+    let profile = tempfile::tempdir().unwrap();
+    let dir = profile.path();
+    #[cfg(unix)]
+    protect(dir, 0o700);
+    let (e, stop, task, group, ids, p, handle, bot, _) = bot_group(dir).await;
+    close(p);
+    let scope = handle.as_str().unwrap();
+    let bot_id: [u8; 16] = hex::decode(bot.as_str().unwrap())
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let secret: Vec<u8> = database(dir)
+        .query_row("SELECT secret FROM bot_keys WHERE bot=?", [bot_id], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    let bot_key =
+        mousse_net_core::identity::SoftwareKey::from_secret_bytes(&secret.try_into().unwrap())
+            .unwrap();
+    let text = |n: &str| format!("{SENT} {n}");
+    let owner = key(3);
+    let mut client = e.open(&owner, group).await.unwrap();
+    // Acknowledged, committed without an acknowledgement here, and never sent.
+    let acked = client
+        .prepare_mentioning(ids[0], &text("acked"), vec![bot_id])
+        .unwrap();
+    let uncertain = client.prepare(ids[0], &text("uncertain")).unwrap();
+    let unsent = client.prepare(ids[0], &text("unsent")).unwrap();
+    for draft in [&acked, &uncertain] {
+        client
+            .transmit(draft)
+            .await
+            .unwrap()
+            .acknowledge()
+            .await
+            .unwrap();
+    }
+    drop(client);
+    let mut runner = e.open_bot(&bot_key, group).await.unwrap();
+    let replies = [
+        runner.prepare_reply(ids[0], REPLY, vec![]).unwrap(),
+        runner.prepare_reply(ids[0], REPLY, vec![]).unwrap(),
+    ];
+    runner
+        .transmit(&replies[0])
+        .await
+        .unwrap()
+        .acknowledge()
+        .await
+        .unwrap();
+    drop(runner);
+    // Another person's message, copied into this profile. It must never be sent from here.
+    let mut foreign = unsent.record();
+    let stranger = {
+        let root = tempfile::tempdir().unwrap();
+        let mut store = Service::open(root.path()).unwrap();
+        let g = store.create(&key(6), [9; 16], "Far", "Sam").unwrap();
+        let (far, far_stop, far_task) = serve(store).await;
+        let other = key(6);
+        let record = far
+            .open(&other, g.group)
+            .await
+            .unwrap()
+            .prepare(ids[0], &text("foreign"))
+            .unwrap()
+            .record();
+        far_stop.send(()).unwrap();
+        far_task.await.unwrap().unwrap();
+        record
+    };
+    foreign.truncate(foreign.len() - 3);
+    let db = database(dir);
+    db.execute_batch("PRAGMA secure_delete=OFF;").unwrap();
+    let store_draft = |token: &str, record: &[u8], seq: Option<i64>| {
+        db.execute(
+            "INSERT INTO drafts(scope,client_id,channel,record,seq) VALUES(?,?,?,?,?)",
+            rusqlite::params![scope, token, ids[0], record, seq],
+        )
+        .unwrap();
+    };
+    store_draft("acked", &acked.record(), Some(1));
+    store_draft("uncertain", &uncertain.record(), None);
+    store_draft("unsent", &unsent.record(), None);
+    store_draft("foreign", &stranger, None);
+    store_draft("damaged", &foreign, None);
+    for n in 0..40 {
+        store_draft(&format!("gone-{n}"), &unsent.record(), None);
+    }
+    for (op, draft) in ["r-sent", "r-unsent"].iter().zip(&replies) {
+        use sha2::Digest;
+        db.execute(
+            "INSERT INTO bot_replies(scope,bot,op_id,channel,digest,message,draft,text)
+             VALUES(?,?,?,?,?,?,?,?)",
+            rusqlite::params![
+                scope,
+                bot_id,
+                op,
+                ids[0],
+                sha2::Sha256::digest(REPLY).to_vec(),
+                draft.id(),
+                draft.record(),
+                REPLY
+            ],
+        )
+        .unwrap();
+    }
+    // Deleted rows leave their text in unused parts of the file.
+    db.execute("DELETE FROM drafts WHERE client_id LIKE 'gone-%'", [])
+        .unwrap();
+    // The conversion fails at first. Nothing is lost, and the profile does not open with the text still there.
+    db.execute_batch(
+        "CREATE TRIGGER broken BEFORE UPDATE ON drafts WHEN OLD.client_id='unsent'
+         BEGIN SELECT RAISE(ABORT,'broken'); END;",
+    )
+    .unwrap();
+    drop(db);
+    assert_eq!(files_with(dir, SENT), ["client.sqlite"]);
+    assert_eq!(files_with(dir, REPLY), ["client.sqlite"]);
+    let mut p = Pipe::start(dir);
+    assert_eq!(
+        p.call("hello", &json!({"version":2}))["error"],
+        "storage_unavailable"
+    );
+    close(p);
+    let kept: Vec<u8> = database(dir)
+        .query_row(
+            "SELECT record FROM drafts WHERE client_id='acked'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(kept, acked.record());
+    database(dir).execute_batch("DROP TRIGGER broken").unwrap();
+
+    // Killed right after the conversion: the journal it leaves holds none of the old rows either.
+    let mut p = Pipe::start(dir);
+    p.hello();
+    p.0.kill().unwrap();
+    p.0.wait().unwrap();
+    assert_eq!(files_with(dir, SENT), Vec::<String>::new());
+    assert_eq!(files_with(dir, REPLY), Vec::<String>::new());
+
+    let mut sequences = Vec::new();
+    // Twice: the second time everything was converted before.
+    for _ in 0..2 {
+        let mut p = Pipe::start(dir);
+        p.hello();
+        assert_eq!(
+            count_locked(dir),
+            None,
+            "the client holds the database while it runs"
+        );
+        let mut round = Vec::new();
+        for (token, draft) in [
+            ("acked", &acked),
+            ("uncertain", &uncertain),
+            ("unsent", &unsent),
+        ] {
+            let mentions: Vec<String> = draft.mentions().iter().map(hex::encode).collect();
+            let sent = p.call(
+                "groups.send",
+                &json!({"groupId":handle,"channelId":hex::encode(ids[0]),"clientMessageId":token,
+                    "text":text(token),"mentions":mentions}),
+            )["result"]
+                .clone();
+            assert_eq!(sent["messageId"], hex::encode(draft.id()), "{token}");
+            round.push(sent["sequence"].clone());
+        }
+        for (token, error) in [
+            ("foreign", "access_denied"),
+            ("damaged", "storage_unavailable"),
+        ] {
+            let refused = p.call(
+                "groups.send",
+                &json!({"groupId":handle,"channelId":hex::encode(ids[0]),"clientMessageId":token,
+                    "text":text(token),"mentions":[]}),
+            );
+            assert_eq!(refused["error"], error, "{token}");
+        }
+        for (op, draft) in ["r-sent", "r-unsent"].iter().zip(&replies) {
+            let sent = p.call(
+                "groups.bots.reply",
+                &json!({"groupId":handle,"botId":bot,"opId":op,"channelId":hex::encode(ids[0]),
+                    "text":REPLY}),
+            )["result"]
+                .clone();
+            assert_eq!(sent["messageId"], hex::encode(draft.id()), "{op}");
+            round.push(sent["sequence"].clone());
+        }
+        close(p);
+        sequences.push(round);
+        assert_eq!(files_with(dir, SENT), Vec::<String>::new());
+        assert_eq!(files_with(dir, REPLY), Vec::<String>::new());
+    }
+    assert_eq!(sequences[0], ["1", "2", "4", "3", "5"].map(|n| json!(n)));
+    assert_eq!(sequences[0], sequences[1]);
+    let page = e
+        .open(&owner, group)
+        .await
+        .unwrap()
+        .history(ids[0], None)
+        .await
+        .unwrap();
+    assert_eq!(page.head, 5, "each message exactly once");
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+/// The number of drafts, when another process does not hold the database.
+fn count_locked(dir: &Path) -> Option<i64> {
+    database(dir)
+        .query_row("SELECT count(*) FROM drafts", [], |r| r.get(0))
+        .ok()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_an_earlier_version_deleted_is_wiped_at_each_open() {
+    let profile = tempfile::tempdir().unwrap();
+    let dir = profile.path();
+    #[cfg(unix)]
+    protect(dir, 0o700);
+    let (_e, stop, task, _group, ids) = one_group(dir, 1).await;
+    let mut p = Pipe::start(dir);
+    p.hello();
+    close(p);
+    let db = database(dir);
+    db.execute_batch("PRAGMA secure_delete=OFF;").unwrap();
+    for n in 0..20 {
+        db.execute(
+            "INSERT INTO drafts(scope,client_id,channel,record) VALUES('x',?,?,?)",
+            rusqlite::params![format!("t-{n}"), ids[0], SENT.repeat(300).as_bytes()],
+        )
+        .unwrap();
+    }
+    db.execute("DELETE FROM drafts", []).unwrap();
+    // A reply an earlier version posted after this one had wiped the file: its row says nothing of the text any more.
+    db.execute_batch(&format!(
+        "INSERT INTO bot_replies(scope,bot,op_id,channel,digest,message,draft,text)
+         VALUES('x',zeroblob(16),'r',zeroblob(16),zeroblob(32),zeroblob(16),CAST('{0}' AS BLOB),'{0}');
+         UPDATE bot_replies SET draft=NULL, text=NULL, seq=1;",
+        REPLY.repeat(300)
+    ))
+    .unwrap();
+    drop(db);
+    assert_eq!(files_with(dir, SENT), ["client.sqlite"]);
+    let mut p = Pipe::start(dir);
+    p.hello();
+    close(p);
+    assert_eq!(files_with(dir, SENT), Vec::<String>::new());
+    assert_eq!(files_with(dir, REPLY), Vec::<String>::new());
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_damaged_outline_is_never_sent_as_a_new_message() {
+    let profile = tempfile::tempdir().unwrap();
+    let dir = profile.path();
+    #[cfg(unix)]
+    protect(dir, 0o700);
+    let (e, stop, task, group, ids) = one_group(dir, 1).await;
+    let mut p = Pipe::start(dir);
+    p.hello();
+    let handle = p.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
+    let send = json!({"groupId":handle,"channelId":hex::encode(ids[0]),"clientMessageId":"m-1",
+        "text":SENT,"mentions":[]});
+    assert_eq!(p.call("groups.send", &send)["result"]["sequence"], "1");
+    close(p);
+    let whole: Vec<u8> = database(dir)
+        .query_row("SELECT record FROM drafts", [], |r| r.get(0))
+        .unwrap();
+    // One changed bit anywhere, its ID included.
+    for at in (0..whole.len()).step_by(7) {
+        let mut damaged = whole.clone();
+        damaged[at] ^= 1;
+        assert!(spaces_client::Outline::decode(&damaged).is_err(), "{at}");
+    }
+    let mut damaged = whole.clone();
+    let id = spaces_client::Outline::decode(&whole).unwrap().id;
+    let at = whole.windows(16).position(|w| w == id).unwrap();
+    damaged[at] ^= 1;
+    database(dir)
+        .execute("UPDATE drafts SET record=?", [damaged])
+        .unwrap();
+    let mut p = Pipe::start(dir);
+    p.hello();
+    assert_eq!(p.call("groups.send", &send)["error"], "storage_unavailable");
+    close(p);
+    let page = e
+        .open(&key(3), group)
+        .await
+        .unwrap()
+        .history(ids[0], None)
+        .await
+        .unwrap();
+    assert_eq!(page.head, 1);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_full_database_is_converted_and_opens() {
+    let profile = tempfile::tempdir().unwrap();
+    let dir = profile.path();
+    #[cfg(unix)]
+    protect(dir, 0o700);
+    let (_e, stop, task, _group, _ids) = one_group(dir, 1).await;
+    let mut p = Pipe::start(dir);
+    p.hello();
+    close(p);
+    let db = database(dir);
+    db.execute_batch(
+        "PRAGMA secure_delete=OFF; PRAGMA synchronous=OFF; PRAGMA max_page_count=24576; BEGIN;",
+    )
+    .unwrap();
+    let pages = || -> i64 {
+        db.query_row("SELECT * FROM pragma_page_count", [], |r| r.get(0))
+            .unwrap()
+    };
+    let insert = |n: i64| {
+        db.execute(
+            "INSERT INTO bot_replies(scope,bot,op_id,channel,digest,message,draft,text)
+             VALUES('x',zeroblob(16),?,zeroblob(16),zeroblob(32),zeroblob(16),zeroblob(17000),?)",
+            rusqlite::params![format!("r-{n}"), REPLY.repeat(900)],
+        )
+    };
+    let mut rows = 0;
+    while pages() < 24000 {
+        insert(rows).unwrap();
+        rows += 1;
+    }
+    db.execute_batch("COMMIT").unwrap();
+    // Until not one more row fits.
+    while insert(rows).is_ok() {
+        rows += 1;
+    }
+    assert!(pages() > 24500 && rows > 1000);
+    drop(db);
+    let mut p = Pipe::start(dir);
+    p.hello();
+    close(p);
+    assert_eq!(count(dir, "SELECT count(*) FROM bot_replies"), rows);
+    assert_eq!(files_with(dir, REPLY), Vec::<String>::new());
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}

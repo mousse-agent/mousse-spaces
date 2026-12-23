@@ -2,9 +2,11 @@
 //! Each connection is bound to one Group and one fresh authentication proof.
 mod bot;
 mod directory;
+mod outline;
 mod pairing;
 mod renew;
 pub use bot::{BotClient, Mention, Mentions, ReplyStatus};
+pub use outline::Outline;
 pub use pairing::{ClaimState, SetupCandidate};
 mod transport;
 pub use directory::{Bot, ChannelInfo, ChannelSummary, GroupDirectory, Member, Page, PAGE_LIMIT};
@@ -1312,6 +1314,25 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
             return Err(Error::Conflict);
         }
         Ok(draft)
+    }
+
+    /// The same prepared message again, from its [`Outline`] and the text this
+    /// retry brings along. Other text is refused by the server once the
+    /// message committed.
+    pub fn rebuild_draft(&self, outline: Outline, channel: Id, text: &str) -> Result<Draft> {
+        if outline.channel != channel {
+            return Err(Error::Conflict);
+        }
+        outline.rebuild(
+            outline::Author {
+                server: self.server,
+                group: self.group,
+                member: self.member,
+                bot: None,
+                key: self.device,
+            },
+            text,
+        )
     }
 
     fn check_draft(&self, draft: &Draft) -> Result<()> {

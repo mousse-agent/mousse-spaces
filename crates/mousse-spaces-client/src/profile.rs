@@ -753,8 +753,9 @@ impl Profile {
                 false,
             )?;
         }
-        let db = Connection::open(root.join("client.sqlite"))?;
+        let mut db = Connection::open(root.join("client.sqlite"))?;
         db.busy_timeout(Duration::from_millis(250))?;
+        crate::scrub::leave_no_traces(&db)?;
         db.execute_batch(
             "PRAGMA trusted_schema=OFF;
             PRAGMA synchronous=FULL;
@@ -886,6 +887,7 @@ impl Profile {
                 "ALTER TABLE discovered_hosted ADD COLUMN key_alias TEXT CHECK(key_alias IS NULL OR (length(key_alias) BETWEEN 1 AND 256 AND secret IS NULL));",
             )?;
         }
+        crate::scrub::remove_text(&mut db)?;
         // A Group joined through this profile signs with the key it applied with.
         // Only on the server it was reviewed for. A key joined elsewhere stays
         // in the journal, unenrolled, so its Group ID and proofs are never sent.

@@ -10,7 +10,7 @@ use mousse_net_core::identity::SoftwareKey;
 use rusqlite::{params, OptionalExtension};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use spaces_client::ReplyStatus;
+use spaces_client::{Outline, ReplyStatus};
 use spaces_core::{wire::Action, PublicKey};
 use zeroize::Zeroizing;
 
@@ -939,17 +939,16 @@ fn truncate(row: &mut Value, fits: impl Fn(&Value) -> Result<bool>) -> Result<()
 /// Final reply receipts kept for retries and status reads; older ones are
 /// dropped. A reply still in flight is never dropped.
 const RECEIPTS: i64 = 1024;
-/// Replies in flight, each with its signed draft.
+/// Replies in flight, each with its outline.
 const IN_FLIGHT: i64 = 4096;
 
-/// One reply's journal row: its signed draft and text while in flight, and
+/// One reply's journal row: its outline (never its text) while in flight, and
 /// only a small receipt once it has a final outcome.
 struct Saved {
     channel: [u8; 16],
     digest: [u8; 32],
     message: [u8; 16],
     draft: Option<Vec<u8>>,
-    text: Option<String>,
     seq: Option<i64>,
     purged: bool,
 }
@@ -967,7 +966,7 @@ fn saved(
 ) -> Result<Option<Saved>> {
     Ok(db
         .query_row(
-            "SELECT channel,digest,message,draft,text,seq,purged FROM bot_replies
+            "SELECT channel,digest,message,draft,seq,purged FROM bot_replies
              WHERE scope=? AND bot=? AND op_id=?",
             params![scope, bot, op],
             |r| {
@@ -976,9 +975,8 @@ fn saved(
                     digest: r.get(1)?,
                     message: r.get(2)?,
                     draft: r.get(3)?,
-                    text: r.get(4)?,
-                    seq: r.get(5)?,
-                    purged: r.get(6)?,
+                    seq: r.get(4)?,
+                    purged: r.get(5)?,
                 })
             },
         )
@@ -996,7 +994,7 @@ fn finish(
     purged: bool,
 ) -> Result<()> {
     db.execute(
-        "UPDATE bot_replies SET draft=NULL, text=NULL, seq=?, purged=?
+        "UPDATE bot_replies SET draft=NULL, seq=?, purged=?
          WHERE scope=? AND bot=? AND op_id=?",
         params![
             i64::try_from(ack.seq).map_err(|_| STORAGE)?,
@@ -1022,15 +1020,8 @@ fn sent(ack: &spaces_client::Ack) -> Value {
     json!({"messageId":hex::encode(ack.id),"sequence":ack.seq.to_string()})
 }
 
-fn restore_error(e: spaces_client::Error) -> crate::Failure {
-    match e {
-        spaces_client::Error::Invalid => STORAGE,
-        other => other.into(),
-    }
-}
-
-/// `groups.bots.reply`: post as this bot under an opId. The signed reply is
-/// kept before it is first sent. A retry of a reply with a final outcome
+/// `groups.bots.reply`: post as this bot under an opId. The reply's outline is
+/// kept before it is first sent, never its text. A retry of a reply with a final outcome
 /// answers from its receipt and sends nothing; a retry of one still in flight
 /// reads its status and sends it again only if it never committed. A reply
 /// mentions nobody, so it never invokes another bot.
@@ -1059,10 +1050,8 @@ pub(super) async fn reply(profile: &mut Profile, input: &str) -> Result<Value> {
     let draft = match prior {
         Some(p) => {
             let record = p.draft.ok_or(STORAGE)?;
-            let draft = conn
-                .client()
-                .restore_reply(&record, channel, &req.text)
-                .map_err(restore_error)?;
+            let outline = Outline::decode(&record).map_err(|_| STORAGE)?;
+            let draft = conn.client().rebuild_reply(outline, channel, &req.text)?;
             let status = match conn.client().reply_status(&draft).await {
                 Ok(status) => status,
                 Err(e) if conn.is_reused() && !matches!(e, spaces_client::Error::Denied) => {
@@ -1092,8 +1081,8 @@ pub(super) async fn reply(profile: &mut Profile, input: &str) -> Result<Value> {
         None => {
             let draft = conn.client().prepare_reply(channel, &req.text, vec![])?;
             let inserted = db.execute(
-                "INSERT INTO bot_replies(scope,bot,op_id,channel,digest,message,draft,text)
-                 SELECT ?,?,?,?,?,?,?,? WHERE (SELECT count(*) FROM bot_replies WHERE draft IS NOT NULL)<?",
+                "INSERT INTO bot_replies(scope,bot,op_id,channel,digest,message,draft)
+                 SELECT ?,?,?,?,?,?,? WHERE (SELECT count(*) FROM bot_replies WHERE draft IS NOT NULL)<?",
                 params![
                     req.group_id,
                     bot,
@@ -1101,8 +1090,7 @@ pub(super) async fn reply(profile: &mut Profile, input: &str) -> Result<Value> {
                     channel,
                     digest(&req.text),
                     draft.id(),
-                    draft.record(),
-                    req.text,
+                    draft.outline().encode(),
                     IN_FLIGHT
                 ],
             )?;
@@ -1150,18 +1138,13 @@ pub(super) async fn reply_status(profile: &mut Profile, input: &str) -> Result<V
         let state = if p.purged { "purged" } else { "committed" };
         return Ok(json!({"state":state,"messageId":id,"sequence":seq.to_string()}));
     }
-    let (record, text) = (p.draft.ok_or(STORAGE)?, p.text.ok_or(STORAGE)?);
     let mut conn = BotConn::open(endpoint, groups, &req.group_id, &key).await?;
-    let draft = conn
-        .client()
-        .restore_reply(&record, p.channel, &text)
-        .map_err(restore_error)?;
-    let status = match conn.client().reply_status(&draft).await {
+    let status = match conn.client().status_of(p.message).await {
         Ok(status) => status,
         Err(e) if conn.is_reused() && !matches!(e, spaces_client::Error::Denied) => {
             drop(conn);
             conn = BotConn::open(endpoint, groups, &req.group_id, &key).await?;
-            match conn.client().reply_status(&draft).await {
+            match conn.client().status_of(p.message).await {
                 Ok(status) => status,
                 Err(e) => return Err(conn.fail(e)),
             }

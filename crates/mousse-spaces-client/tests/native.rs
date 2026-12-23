@@ -52,7 +52,7 @@ fn movable<T: Send>(value: T) -> T {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn native_profiles_isolate_positions_and_retry_without_resigning() {
+async fn native_profiles_isolate_positions_and_retry_the_same_message() {
     let cwd = std::env::current_dir().unwrap();
     let data = tempfile::tempdir().unwrap();
     let first = tempfile::tempdir().unwrap();
@@ -179,7 +179,8 @@ async fn native_profiles_isolate_positions_and_retry_without_resigning() {
     let opens = calls.opens.load(SeqCst);
     let ack = a.request(Operation::Send, &original).await.unwrap();
     assert!(calls.opens.load(SeqCst) > opens);
-    assert_eq!(calls.messages.load(SeqCst), 1);
+    // The text is not stored, so each retry signs the same message again: the first send, the changed text, and this.
+    assert_eq!(calls.messages.load(SeqCst), 3);
     assert_eq!(ack["messageId"], page["messages"][0]["messageId"]);
     assert_eq!(ack["sequence"], "1");
     drop(a);
