@@ -302,7 +302,7 @@ fn roster_follows_membership_and_bots() {
         .unwrap();
     assert!(matches!(
         store.settle(req.space_id, req.epoch, "roster", 1).unwrap(),
-        Settlement::Deleted
+        Settlement::Deleted(_)
     ));
     assert!(
         matches!(store.settle(req.space_id,req.epoch,"inspect",u64::MAX).unwrap(),Settlement::Purged(reason) if reason=="deleted")
