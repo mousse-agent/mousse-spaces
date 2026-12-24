@@ -963,6 +963,10 @@ async fn deletion_is_explicit_in_the_supervisor_reply() {
     drop(client);
     let after = admin_call(&r.admin, &roster_request(SPACE)).await.unwrap();
     assert_eq!(outcome(&after), "deleted");
+    // When to ask again, so nobody asks before the files may go.
+    let purge_at = Fields::decode(&after).unwrap().uint(4).unwrap();
+    let hour = 3_600_000;
+    assert!((now().unwrap() + hour - 60_000..=now().unwrap() + hour).contains(&purge_at));
     r.server.abort();
     r.listener.abort();
 }

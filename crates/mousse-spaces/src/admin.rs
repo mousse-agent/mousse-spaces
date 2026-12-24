@@ -571,7 +571,14 @@ fn respond(engine: &mut Engine, body: &[u8], clock: &dyn Fn() -> u64) -> Value {
                 Ok(Settlement::Roster(r)) => return bounded(roster(space, &r)),
                 Ok(Settlement::Active(i)) => return initialized(&i),
                 Ok(Settlement::Pending) => "pending".to_owned(),
-                Ok(Settlement::Deleted) => "deleted".to_owned(),
+                Ok(Settlement::Deleted(until)) => {
+                    return Value::Map(vec![
+                        (1, Value::Text("deleted".into())),
+                        (2, Value::Bytes(space.to_vec())),
+                        (3, Value::Uint(epoch)),
+                        (4, Value::Uint(until)),
+                    ])
+                }
                 Ok(Settlement::Purged(reason)) => format!("purged_{reason}"),
                 Err(_) => return error("storage_unavailable"),
             };

@@ -619,7 +619,7 @@ way, so an expired receipt gets `invalid_receipt`; ask Plus for a fresh one.
 |---|---|
 | staged | `{1: "staged", 2: spaceId, 3: epoch, 4: jobId, 5: handle}` |
 | exists | `{1: "exists", 2: spaceId, 3: epoch, 4: jobId, 5: handle}`: this (spaceId, epoch, jobId) was already staged and its file was revalidated |
-| settlement | `{1: state, 2: spaceId, 3: epoch}` |
+| settlement | `{1: state, 2: spaceId, 3: epoch}`; `deleted` adds `4: purgeAtMs (uint)`, when to ask again so that the files are removed |
 | initialized | `{1: "initialized", 2: spaceId, 3: epoch, 4: jobId, 5: handle, 7: ownerDeviceKeyHash (32), 8: creationOpId (16), 9: intentHash (32), 10: generalChannelId (16), 11: initializedAtMs (uint)}` |
 | roster | `{1: "roster", 2: spaceId, 3: epoch, 4: seq, 5: [{1: personRef (32), 2: role}], 6: [{1: botKeyHash (32), 2: ownerPersonRef (32)}]}` |
 | denied | `{1: "denied", 2: endpointRef, 3: untilMs}` |
