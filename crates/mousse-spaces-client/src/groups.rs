@@ -662,6 +662,20 @@ struct WatchRequest {
     mentions: bool,
     #[serde(default)]
     read_sync: bool,
+    /// Opt in to the resumable watch reply shape (`revision`, per-channel
+    /// `floor` / `maxRead`, and explicit `reason: "reset"` floor events).
+    #[serde(default)]
+    resume: bool,
+    /// Optional start sequence per channel ID (`channelId -> decimal seq`).
+    /// Channels omitted from the map start at the server's current head.
+    #[serde(default)]
+    cursors: Option<std::collections::HashMap<String, String>>,
+    /// Optional last seen Group revision (decimal string).
+    #[serde(default)]
+    revision: Option<String>,
+    /// Optional last seen synced read position per channel ID.
+    #[serde(default)]
+    read_marks: Option<std::collections::HashMap<String, String>>,
 }
 
 /// Live credential renewal state for a hosted Group watch.
@@ -708,6 +722,7 @@ pub struct Watch {
     subscription: spaces_client::Subscription,
     mentions: bool,
     read_sync: bool,
+    resumable: bool,
     hosted_renewal: Option<HostedRenewal>,
 }
 
@@ -733,15 +748,15 @@ impl Watch {
                     None
                 };
                 enum Step {
-                    Event(spaces_client::Result<spaces_client::Event>),
+                    Event(spaces_client::Result<spaces_client::LiveEvent>),
                     PassSupplied,
                     RenewDue,
                 }
                 let step = tokio::select! {
-                    ev = self.subscription.next() => Step::Event(ev),
+                    ev = self.subscription.next_live() => Step::Event(ev),
                     res = renewal.pass_rx.changed() => {
                         if res.is_err() {
-                            Step::Event(self.subscription.next().await)
+                            Step::Event(self.subscription.next_live().await)
                         } else {
                             Step::PassSupplied
                         }
@@ -773,10 +788,10 @@ impl Watch {
                     }
                 }
             } else {
-                self.subscription.next().await?
+                self.subscription.next_live().await?
             };
             match event {
-                spaces_client::Event::Message {
+                spaces_client::LiveEvent::Message {
                     channel,
                     seq,
                     message,
@@ -798,18 +813,27 @@ impl Watch {
                     }
                     return Ok(event);
                 }
-                spaces_client::Event::Changed { revision } => {
+                spaces_client::LiveEvent::Changed { revision } => {
                     return Ok(json!({
                         "ev":"groups.changed","groupId":self.handle,
                         "reason":"revision","revision":revision.to_string()
                     }));
                 }
-                spaces_client::Event::Read { channel, max_read } => {
+                spaces_client::LiveEvent::Read { channel, max_read } => {
                     if self.read_sync {
                         return Ok(json!({
                             "ev":"groups.changed","groupId":self.handle,
                             "channelId":hex::encode(channel),
                             "reason":"read","maxRead":max_read.to_string()
+                        }));
+                    }
+                }
+                spaces_client::LiveEvent::Floor { channel, floor } => {
+                    if self.resumable {
+                        return Ok(json!({
+                            "ev":"groups.changed","groupId":self.handle,
+                            "channelId":hex::encode(channel),
+                            "reason":"reset","cause":"floor","floor":floor.to_string()
                         }));
                     }
                 }
@@ -834,6 +858,29 @@ pub(crate) async fn watch(profile: &mut Profile, input: &str) -> Result<(Value, 
     {
         return Err(INVALID);
     }
+    let resumable = req.resume
+        || req.cursors.is_some()
+        || req.revision.is_some()
+        || req.read_marks.is_some();
+    if req.read_marks.is_some() && !req.read_sync {
+        return Err(INVALID);
+    }
+    let parse_map = |map: Option<std::collections::HashMap<String, String>>| -> Result<Vec<(Id, u64)>> {
+        let mut out = Vec::new();
+        if let Some(map) = map {
+            for (k, v) in map {
+                let id: Id = fixed(&k)?;
+                if !channels.contains(&id) {
+                    return Err(INVALID);
+                }
+                out.push((id, counter(&v)?));
+            }
+        }
+        Ok(out)
+    };
+    let cursor_map = parse_map(req.cursors)?;
+    let read_marks = parse_map(req.read_marks)?;
+    let last_revision = req.revision.as_deref().map(counter).transpose()?;
     let hosted_renewal = {
         let entry = profile
             .groups
@@ -857,25 +904,51 @@ pub(crate) async fn watch(profile: &mut Profile, input: &str) -> Result<(Value, 
             None
         }
     };
-    let mut client = connect(&profile.endpoint, &profile.groups, &req.group_id).await?;
-    let mut cursors = Vec::new();
-    for id in &channels {
-        cursors.push((*id, client.channel_info(*id).await?.summary.head));
-    }
-    // Events start strictly after these heads, which the ack reports: no
-    // gap, and nothing at or before an acknowledged head.
-    let (subscription, _) = client.subscribe(&cursors).await?;
-    let listed: Vec<Value> = cursors
+    let client = connect(&profile.endpoint, &profile.groups, &req.group_id).await?;
+    let opts_channels: Vec<(Id, Option<u64>)> = channels
         .iter()
-        .map(|(id, head)| json!({"channelId":hex::encode(id),"head":head.to_string()}))
+        .map(|id| {
+            let after = cursor_map.iter().find(|(c, _)| c == id).map(|(_, s)| *s);
+            (*id, after)
+        })
         .collect();
+    let (subscription, ack) = client
+        .subscribe_with(spaces_client::SubscribeOptions {
+            channels: &opts_channels,
+            revision: last_revision,
+            read_marks: &read_marks,
+        })
+        .await?;
+    let listed: Vec<Value> = ack
+        .channels
+        .iter()
+        .map(|c| {
+            let mut item = json!({"channelId":hex::encode(c.id),"head":c.head.to_string()});
+            if resumable {
+                if c.floor > 0 {
+                    item["floor"] = json!(c.floor.to_string());
+                }
+                if req.read_sync {
+                    if let Some(max_read) = c.max_read {
+                        item["maxRead"] = json!(max_read.to_string());
+                    }
+                }
+            }
+            item
+        })
+        .collect();
+    let mut reply = json!({"groupId":req.group_id,"channels":listed});
+    if resumable {
+        reply["revision"] = json!(ack.revision.to_string());
+    }
     Ok((
-        json!({"groupId":req.group_id,"channels":listed}),
+        reply,
         Watch {
             handle: req.group_id,
             subscription,
             mentions: req.mentions,
             read_sync: req.read_sync,
+            resumable,
             hosted_renewal,
         },
     ))

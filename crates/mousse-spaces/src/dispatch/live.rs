@@ -38,6 +38,7 @@ pub(crate) struct Subscription {
     member_id: Option<Id>,
     last_reads: Vec<u64>,
     read_sync: bool,
+    watch_resume: bool,
 }
 
 impl State {
@@ -101,11 +102,15 @@ impl Engine {
         let (kind, body, sub) = match self.try_subscribe(state, &r) {
             Ok((body, sub)) => ("ok", body, Some(sub)),
             Err(err) => {
-                let (code, retry) = failure(
-                    err.downcast_ref::<spaces_store::Error>(),
-                    established,
-                    false,
-                );
+                let (code, retry) = if err.is::<super::ResetRequired>() {
+                    ("reset_required", 0)
+                } else {
+                    failure(
+                        err.downcast_ref::<spaces_store::Error>(),
+                        established,
+                        false,
+                    )
+                };
                 *state = State::Closed;
                 ("error", pack(vec![(1, text(code)), (2, Uint(retry))]), None)
             }
@@ -122,36 +127,97 @@ impl Engine {
     fn try_subscribe(&mut self, state: &State, r: &Frame) -> Result<(Vec<u8>, Subscription)> {
         let now = u64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis())?;
         let group = r.group.ok_or(wire::Invalid)?;
-        ensure(matches!(state, State::Active { proof, .. } if proof.group() == Some(group)))?;
+        let (read_sync, watch_resume) = match state {
+            State::Active {
+                proof, features, ..
+            } if proof.group() == Some(group) => (features.read_sync, features.watch_resume),
+            _ => return Err(wire::Invalid.into()),
+        };
         let mut f = Fields::decode(&r.body)?;
         let list = f.array(1)?;
+        let last_revision = if watch_resume {
+            match f.optional(2) {
+                None => None,
+                Some(Uint(v)) if v <= wire::MAX => Some(v),
+                _ => return Err(wire::Invalid.into()),
+            }
+        } else {
+            None
+        };
         f.finish()?;
         ensure((1..=CHANNELS).contains(&list.len()))?;
-        let mut channels: Vec<(Id, u64)> = Vec::new();
+        let mut requested: Vec<(Id, Option<u64>, Option<u64>)> = Vec::with_capacity(list.len());
+        let mut seen = std::collections::HashSet::with_capacity(list.len());
         for item in list {
             let mut c = Fields::from_value(item)?;
             let id = c.fixed(1)?;
-            let after = wire::count(&mut c, 2)?;
+            let after = if watch_resume {
+                match c.optional(2) {
+                    None => None,
+                    Some(Uint(v)) if v <= wire::MAX => Some(v),
+                    _ => return Err(wire::Invalid.into()),
+                }
+            } else {
+                Some(wire::count(&mut c, 2)?)
+            };
+            let last_read = if watch_resume {
+                match c.optional(3) {
+                    None => None,
+                    Some(Uint(v)) if v <= wire::MAX => Some(v),
+                    _ => return Err(wire::Invalid.into()),
+                }
+            } else {
+                None
+            };
             c.finish()?;
-            ensure(channels.iter().all(|(seen, _)| *seen != id))?;
-            channels.push((id, after));
+            ensure(seen.insert(id))?;
+            requested.push((id, after, last_read));
         }
         let session = self.live_session(state, now)?;
-        let mut heads = Vec::new();
-        for (id, after) in &channels {
-            // Checks access and that the cursor is not ahead of the channel.
-            let head = session.since(*id, *after, 1)?.head;
-            ensure(*after <= head)?;
-            heads.push(Map(vec![(1, bytes(id)), (2, Uint(head))]));
-        }
         let revision = session.revision()?;
-        let channel_ids: Vec<Id> = channels.iter().map(|(id, _)| *id).collect();
-        let read_sync = matches!(state, State::Active { features, .. } if features.read_sync);
+        if let Some(last_rev) = last_revision {
+            if last_rev > revision {
+                return Err(super::ResetRequired.into());
+            }
+        }
+        let channel_ids: Vec<Id> = requested.iter().map(|(id, _, _)| *id).collect();
         let (member_id, last_reads) = if read_sync {
             session.read_positions(&channel_ids)?
         } else {
-            (None, vec![0; channels.len()])
+            (None, vec![0; requested.len()])
         };
+        let mut channels = Vec::with_capacity(requested.len());
+        let mut heads = Vec::with_capacity(requested.len());
+        for (i, (id, after, last_read)) in requested.into_iter().enumerate() {
+            // Checks access and reads the current head and retention floor.
+            let page = session.since(id, after.unwrap_or(0), 1)?;
+            if let Some(seq) = after {
+                if seq > page.head {
+                    return if watch_resume {
+                        Err(super::ResetRequired.into())
+                    } else {
+                        Err(wire::Invalid.into())
+                    };
+                }
+            }
+            if read_sync {
+                if let Some(lr) = last_read {
+                    if lr > last_reads[i] {
+                        return Err(super::ResetRequired.into());
+                    }
+                }
+            }
+            let start_after = after.unwrap_or(page.head);
+            channels.push((id, start_after));
+            let mut item = vec![(1, bytes(&id)), (2, Uint(page.head))];
+            if watch_resume && read_sync && member_id.is_some() {
+                item.push((3, Uint(last_reads[i])));
+            }
+            if watch_resume && page.floor > 0 {
+                item.push((4, Uint(page.floor)));
+            }
+            heads.push(Map(item));
+        }
         let body = pack(vec![(1, Uint(revision)), (2, Array(heads))]);
         Ok((
             body,
@@ -163,6 +229,7 @@ impl Engine {
                 member_id,
                 last_reads,
                 read_sync,
+                watch_resume,
             },
         ))
     }
@@ -185,6 +252,9 @@ impl Engine {
             .encode()
         };
         let revision = session.revision()?;
+        if sub.watch_resume && revision < sub.revision {
+            return Err(super::ResetRequired.into());
+        }
         if revision != sub.revision {
             out.push((
                 frame(pack(vec![(1, text("changed")), (6, Uint(revision))])),
@@ -198,6 +268,9 @@ impl Engine {
         };
         'channels: for (i, (channel, after)) in sub.channels.iter().enumerate() {
             let page = session.since(*channel, *after, BATCH)?;
+            if sub.watch_resume && page.head < *after {
+                return Err(super::ResetRequired.into());
+            }
             more |= page.rows.len() as u64 == BATCH;
             let mut last = *after;
             // Retention purged messages after this cursor: move it past them.
