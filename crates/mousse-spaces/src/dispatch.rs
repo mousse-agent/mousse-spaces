@@ -273,6 +273,12 @@ pub(crate) struct Features {
     pub(crate) inactive_bots: bool,
 }
 
+/// Reads that take a page for every few hundred people or bots. Checking the
+/// whole file for each would take the square of the Group's size.
+fn paged(kind: &str) -> bool {
+    matches!(kind, "group.roster" | "channel.roster" | "bot.pending")
+}
+
 pub(crate) enum State {
     New,
     /// A creator code exchange bound to this socket's local channel handle.
@@ -413,12 +419,14 @@ impl Engine {
     }
 
     pub fn respond(&mut self, state: &mut State, request: Frame) -> Frame {
-        if request.group.is_some() {
-            self.close_live(request.group);
-        }
         // Authentication consumes the challenge before consulting the Group.
         let established =
             matches!(&*state, State::Active { proof, .. } if proof.group() == request.group);
+        // The pages of a list share one opened file as well. Signing in closed
+        // it, so each connection's first page checks all of it.
+        if request.group.is_some() && !(established && paged(&request.kind)) {
+            self.close_live(request.group);
+        }
         let (kind, body) = match self.dispatch(state, &request) {
             Ok(response) => response,
             Err(err) => {
@@ -711,7 +719,11 @@ impl Engine {
                             )?;
                             return Ok(("ok", body));
                         }
-                        m.store.authorized(grant)?
+                        if paged(kind) {
+                            m.store.authorized_live(grant)?
+                        } else {
+                            m.store.authorized(grant)?
+                        }
                     }
                     (Backend::Standalone { store, .. }, None)
                         if matches!(proof.login(), Login::Bot) =>
@@ -722,7 +734,11 @@ impl Engine {
                     }
                     (Backend::Standalone { store, creator, .. }, None) => {
                         if !matches!(proof.login(), Login::Creator) {
-                            store.remote(proof)?
+                            if paged(kind) {
+                                store.remote_live(proof)?
+                            } else {
+                                store.remote(proof)?
+                            }
                         } else {
                             let signed = single(&r.body)?;
                             let creator = creator.ok_or(wire::Invalid)?;

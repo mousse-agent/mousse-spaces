@@ -147,6 +147,43 @@ async fn everyone_in_a_large_group_is_listed_and_can_post() {
     server.shutdown().await;
 }
 
+/// The helper gives one read 30 seconds. With every page checking the whole
+/// file, or reading the pages before it, a Group this large took longer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_group_of_forty_thousand_is_read_in_time() {
+    let root = tempfile::tempdir().unwrap();
+    let (server, group, general, jo) = crowd(root.path()).await;
+    let file = root.path().join("spaces").join(hex::encode(group));
+    let mut db = Connection::open(file.join("space.sqlite")).unwrap();
+    let tx = db.transaction().unwrap();
+    for n in 0..40_000 {
+        let row = params![id(0x41, n), format!("More {n}")];
+        let more = "INSERT INTO members(id,display,role) VALUES(?,?,'member')";
+        tx.execute(more, row).unwrap();
+    }
+    tx.commit().unwrap();
+    drop(db);
+    let (mina, guest) = (key(3), key(4));
+    let mut reader = server.endpoint.open(&guest, group).await.unwrap();
+    let limit = std::time::Duration::from_secs(30);
+    let view = tokio::time::timeout(limit, reader.group_directory()).await;
+    let view = view.expect("in time").unwrap();
+    assert_eq!(view.members.len(), PEOPLE + 40_000);
+    let info = tokio::time::timeout(limit, reader.channel_info(general)).await;
+    let info = info.expect("in time").unwrap();
+    assert_eq!(info.member_ids.len(), PEOPLE + 40_000);
+
+    // The pages share one opened file, never one answer: someone removed
+    // between two of them gets nothing more.
+    let first = reader.members(None, ROSTER_PAGE).await.unwrap();
+    let mut owner = server.endpoint.open(&mina, group).await.unwrap();
+    let removed = owner.command([9; 16], Action::RemoveMember(jo)).await;
+    removed.unwrap();
+    let second = reader.members(first.next, ROSTER_PAGE).await;
+    assert_eq!(second.err(), Some(Error::Denied));
+    server.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_older_client_is_told_to_update_instead_of_getting_part_of_a_list() {
     let root = tempfile::tempdir().unwrap();
