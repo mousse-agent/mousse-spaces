@@ -9,7 +9,9 @@ pub use bot::{BotClient, Mention, Mentions, ReplyStatus};
 pub use outline::Outline;
 pub use pairing::{ClaimState, SetupCandidate};
 mod transport;
-pub use directory::{Bot, ChannelInfo, ChannelSummary, GroupDirectory, Member, Page, PAGE_LIMIT};
+pub use directory::{
+    Bot, ChannelInfo, ChannelSummary, GroupDirectory, Member, Page, PAGE_LIMIT, ROSTER_PAGE,
+};
 pub use live::{Event, Subscription};
 use mousse_net_core::identity::SoftwareKey;
 use renew::Renewal;
@@ -1218,22 +1220,55 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
     /// them yet, as `(bot ID, name, owner member ID)`. Withdraw one with
     /// `Action::RemoveBot`.
     pub async fn pending_bots(&mut self) -> Result<Vec<(Id, String, Id)>> {
-        let mut f = self
-            .transport
-            .exchange("bot.pending", pack(vec![]), "ok")
-            .await?;
-        let rows = f.array(1)?;
-        if rows.len() > spaces_core::MAX_BOTS {
-            return Err(Error::Invalid);
+        match self.read_pending_bots().await {
+            // The Group changed between two pages: read it once more.
+            Err(Error::Stale) => self.read_pending_bots().await,
+            result => result,
         }
-        rows.into_iter()
-            .map(|row| {
+    }
+
+    async fn read_pending_bots(&mut self) -> Result<Vec<(Id, String, Id)>> {
+        let paged = self.transport.large_rosters;
+        let mut bots: Vec<(Id, String, Id)> = Vec::new();
+        let mut read_at = None;
+        loop {
+            let mut body = Vec::new();
+            if paged {
+                body.push((2, Uint(ROSTER_PAGE)));
+                body.extend(bots.last().map(|(id, ..)| (1, bytes(id))));
+            }
+            let mut f = self
+                .transport
+                .exchange("bot.pending", pack(body), "ok")
+                .await?;
+            let rows = f.array(1)?;
+            let next = wire::optional_id(&mut f, 2)?;
+            // A next page that brings nothing new could go on for ever.
+            if rows.len() > ROSTER_PAGE as usize || (next.is_some() && rows.is_empty()) {
+                return Err(Error::Invalid);
+            }
+            if paged {
+                let revision = count(&mut f, 3)?;
+                if *read_at.get_or_insert(revision) != revision {
+                    return Err(Error::Stale);
+                }
+            }
+            for row in rows {
                 let mut p = Fields::from_value(row)?;
                 let bot = (p.fixed(1)?, p.text(2)?, p.fixed(3)?);
                 p.finish()?;
-                Ok(bot)
-            })
-            .collect()
+                if bots.last().is_some_and(|(last, ..)| *last >= bot.0) {
+                    return Err(Error::Invalid);
+                }
+                bots.push(bot);
+            }
+            if next.is_none() {
+                return Ok(bots);
+            }
+            if next != bots.last().map(|(id, ..)| *id) {
+                return Err(Error::Invalid);
+            }
+        }
     }
 
     pub async fn pending(&mut self, after: Option<Id>) -> Result<Vec<Pending>> {

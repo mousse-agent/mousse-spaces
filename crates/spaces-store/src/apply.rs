@@ -699,27 +699,39 @@ pub struct PendingBot {
 impl Session<'_> {
     /// Moderators list pending bots so they can withdraw them with `RemoveBot`.
     pub fn pending_bots(&self) -> Result<Vec<PendingBot>> {
+        Ok(self.pending_bots_after(None, i64::MAX as usize)?.0)
+    }
+
+    /// Up to `take` pending bots after `after`, in ID order, and the Group
+    /// revision they were read at.
+    pub fn pending_bots_after(
+        &self,
+        after: Option<Id>,
+        take: usize,
+    ) -> Result<(Vec<PendingBot>, u64)> {
         self.transaction(TransactionBehavior::Deferred, |db, actor| {
             moderator(actor)?;
+            let revision = crate::view::revision(db)?;
             let tracked: bool = db.query_row(
                 "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='pending_bots')",
                 [],
                 |r| r.get(0),
             )?;
             if !tracked {
-                return Ok(Vec::new());
+                return Ok((Vec::new(), revision));
             }
             let mut q = db.prepare(
-                "SELECT b.id,b.name,b.owner FROM pending_bots p JOIN bots b ON b.id=p.bot ORDER BY b.id",
+                "SELECT b.id,b.name,b.owner FROM pending_bots p JOIN bots b ON b.id=p.bot
+                 WHERE b.id>ifnull(?1,x'') ORDER BY b.id LIMIT ?2",
             )?;
-            let rows = q.query_map([], |r| {
+            let rows = q.query_map(params![after, take as i64], |r| {
                 Ok(PendingBot {
                     id: r.get(0)?,
                     name: r.get(1)?,
                     owner: r.get(2)?,
                 })
             })?;
-            Ok(rows.collect::<rusqlite::Result<_>>()?)
+            Ok((rows.collect::<rusqlite::Result<_>>()?, revision))
         })
     }
 }

@@ -23,7 +23,7 @@ fn strict_targets_and_lists() {
         &pack(vec![(1, bytes(&[1; 15])), (2, Uint(1))])
     )
     .is_err());
-    assert!(ChannelInfo::target(&pack(vec![(1, bytes(&[1; 16])), (2, Uint(1))])).is_err());
+    assert!(ChannelInfo::target(&pack(vec![(1, bytes(&[1; 16])), (2, Uint(2))])).is_err());
 }
 
 #[test]
@@ -44,8 +44,8 @@ fn channel_info_binds_target_caller_and_exact_selection() {
         admins_only: false,
         muted: true,
     };
-    let raw = info.encode();
-    let decode = |channel, caller| ChannelInfo::decode(fields(&raw), channel, caller);
+    let raw = info.encode(true);
+    let decode = |channel, caller| ChannelInfo::decode(fields(&raw), channel, caller, true);
     assert!(decode([5; 16], [2; 16]).is_err());
     assert!(decode([1; 16], [4; 16]).is_err());
     let parsed = decode([1; 16], [2; 16]).unwrap();
@@ -53,7 +53,7 @@ fn channel_info_binds_target_caller_and_exact_selection() {
     assert!(parsed.can_manage && !parsed.admins_only && parsed.muted);
     let mut malformed = parsed;
     malformed.member_ids.reverse();
-    assert!(ChannelInfo::decode(fields(&malformed.encode()), [1; 16], [2; 16]).is_err());
+    assert!(ChannelInfo::decode(fields(&malformed.encode(true)), [1; 16], [2; 16], true).is_err());
 }
 
 #[test]

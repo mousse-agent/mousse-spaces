@@ -273,6 +273,7 @@ order shown. Omitted fields keep their positions. Flags use unsigned 0 or 1.
 | --- | --- |
 | `channel.list(after?, limit)` | `([summary], next?, revision)` |
 | `channel.info(channelId)` | `(summary, memberIds, botIds, revision, canManage, adminsOnly, muted)` |
+| `channel.roster(channelId, after?, limit, kind)` | `([id], next?, revision)` |
 | `group.roster(after?, limit, kind)` | `([row], next?, revision)` |
 
 The standalone roster extension takes text `members` for rows
@@ -280,8 +281,21 @@ The standalone roster extension takes text `members` for rows
 Both order by ID bytes. Channels order by `general` first, then name with
 ASCII case folding. Start with no cursor. Pass the last returned ID in
 `next` as the exclusive `after` for that same list, Group and revision.
-Only pages with more visible rows include `next`. Limits are 1–24 so even
-maximum-length names fit a 16 KiB control reply.
+Only pages with more visible rows include `next`. `channel.list` limits are
+1–24 so even maximum-length names fit a 16 KiB control reply.
+
+A server that names `large-rosters` in `challenge` key 2 serves people and
+bots in any number: `group.roster` takes limits up to 256 (24 on an older
+server), and `channel.roster` pages up to 512 IDs of the `members` or `bots`
+with access to one channel. `channel.info` with key 2 set to 1 leaves out both
+ID lists, so its size never depends on the channel, and `bot.pending` takes
+`(after?, limit)` with limits up to 256 and adds `next` at key 2 and the Group
+revision at key 3: pages of different revisions are not one list.
+`Client::channel_info` joins these pages; `Client::channel_state` reads the
+channel without them. Without key 2, `channel.info` and `bot.pending` answer
+`update_required` once a list passes 256 entries, the most an older client
+reads. A list is never cut short. Reading pages does not count toward a
+socket's 256 messages.
 
 A summary is `(channelId, name, isGeneral, head)`. The head is the latest
 channel sequence, zero when empty. It advances independently of the Group
@@ -361,7 +375,7 @@ It sets no limit on signed-in or live devices. Only 64 sockets at a time may
 be signing in; others wait their turn. Each signed-in socket costs one file
 descriptor, so raise the process limit (`ulimit -n`, `LimitNOFILE=`) for a
 large server. When the system has none left, new sockets wait and connected
-devices stay. Each socket allows 256 incoming messages, one outstanding
+devices stay. Each socket allows 256 messages besides list pages, one outstanding
 request, a 60-second idle timeout and a 5-second write timeout.
 It caps creation at 64 catalog entries. Standalone Groups without an
 installed policy allow 4,096 messages. A host policy replaces this count

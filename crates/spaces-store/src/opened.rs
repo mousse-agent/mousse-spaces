@@ -1,4 +1,4 @@
-//! Databases that live delivery keeps open between polls.
+//! Databases that live delivery and the pages of a list keep open between reads.
 //!
 //! Opening a Group's file checks all of it, which takes longer the more it
 //! holds. Every live device polls after every change, so they share one opened

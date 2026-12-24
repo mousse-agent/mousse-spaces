@@ -123,7 +123,7 @@ async fn pick_channel(
         .iter()
         .find(|m| m.id == successor)
         .is_some_and(|m| m.role == "member");
-    let info = client.channel_info(general).await?;
+    let info = client.channel_state(general).await?;
     if !info.admins_only || !successor_is_member {
         return Ok(general);
     }
@@ -144,9 +144,9 @@ async fn pick_channel(
 async fn offer_channels(client: &mut Client<'_, Binding>, d: &GroupDirectory) -> Result<Vec<Id>> {
     let general = general_channel(d)?;
     let mut channels = vec![general];
-    if d.role == "member" && client.channel_info(general).await?.admins_only {
+    if d.role == "member" && client.channel_state(general).await?.admins_only {
         for ch in &d.channels {
-            if ch.id != general && !client.channel_info(ch.id).await?.admins_only {
+            if ch.id != general && !client.channel_state(ch.id).await?.admins_only {
                 channels.push(ch.id);
             }
         }

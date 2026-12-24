@@ -36,6 +36,11 @@ pub const FEATURE_INACTIVE_BOTS: &str = "inactive-bots";
 /// optional `maxRead` field 6 on `ChannelSummary`, and private `"read"` live
 /// events).
 pub const FEATURE_READ_SYNC: &str = "read-sync";
+/// Echoed in `challenge` field 2 by servers that serve rosters of any size:
+/// `group.roster` pages of up to `directory::ROSTER_PAGE` rows,
+/// `channel.info` without its ID lists, `channel.roster` and paged
+/// `bot.pending`.
+pub const FEATURE_LARGE_ROSTERS: &str = "large-rosters";
 pub type Hash = [u8; 32];
 #[derive(Debug, thiserror::Error)]
 #[error("invalid_record")]
@@ -118,7 +123,7 @@ impl Frame {
     /// These reads always fit in a single control reply, including the envelope.
     pub fn reply_limit(request_kind: &str) -> usize {
         match request_kind {
-            "channel.list" | "channel.info" | "group.roster" => CONTROL,
+            "channel.list" | "channel.info" | "channel.roster" => CONTROL,
             _ => FRAME,
         }
     }
