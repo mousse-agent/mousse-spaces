@@ -327,13 +327,27 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
             Ok(Ok(()))
         );
         if let Some(space) = asked {
-            hooks.answered(space, arrived);
+            delivered(&hooks, space, &reply, arrived);
         }
         if !arrived {
             return;
         }
         drop(barrier);
         drop(fence_guard);
+    }
+}
+
+/// What became of a reply to `settle`. A roster in parts is an answer only with
+/// its last part: were a part one, a roster that always loses a later part
+/// would be told of, and read, for ever.
+fn delivered(hooks: &Hooks, space: Id, reply: &[u8], arrived: bool) {
+    let more = Fields::decode(reply).is_ok_and(|mut f| match f.text(1).as_deref() {
+        Ok("roster") => f.optional(7).is_some(),
+        Ok("error") => f.text(6).is_ok_and(|code| code == "too_large"),
+        _ => false,
+    });
+    if !(arrived && more) {
+        hooks.answered(space, arrived);
     }
 }
 
@@ -1245,6 +1259,33 @@ mod tests {
             assert_eq!(told(&l).await, first.then_some([1; 16]));
             assert_eq!(told(&l).await, None);
         }
+    }
+
+    /// A roster in parts of which one is always lost: the parts before it do
+    /// arrive, and yet the supervisor is told once, not for ever.
+    #[tokio::test]
+    async fn a_roster_that_never_arrives_whole_is_told_of_once() {
+        let whole = spaces_store::ManagedRoster {
+            epoch: 1,
+            seq: 1,
+            members: vec![([1; 32], "member".into()); ROSTER_PART + 1],
+            bots: vec![],
+        };
+        let space = [1; 16];
+        let part = |from| cbor::encode(&roster_part(space, whole.clone(), from));
+        let hooks = Hooks::default();
+        let l = hooks.listen();
+        for first in [true, false, false] {
+            delivered(&hooks, space, &cbor::encode(&error("too_large")), true);
+            delivered(&hooks, space, &part(0), true);
+            assert_eq!(told(&l).await, None);
+            delivered(&hooks, space, &part(ROSTER_PART as u64), false);
+            assert_eq!(told(&l).await, first.then_some(space));
+        }
+        // The last part arrived: the next lost one is news again.
+        delivered(&hooks, space, &part(ROSTER_PART as u64), true);
+        delivered(&hooks, space, &part(0), false);
+        assert_eq!(told(&l).await, Some(space));
     }
 
     #[test]
