@@ -34,6 +34,9 @@ pub const REQUEST_MAX: usize = 4096;
 pub const REPLY_MAX: usize = 1024;
 /// Largest `roster` reply; a larger roster answers `too_large`.
 pub const ROSTER_REPLY_MAX: usize = 256 * 1024;
+/// The most members and bots together in one part of a roster. The longest
+/// row takes 71 bytes, so a part always fits a reply.
+pub const ROSTER_PART: usize = 3_000;
 /// Largest signed assignment receipt accepted, as for `plus-space-store`.
 pub const RECEIPT_MAX: usize = 2048;
 const DEADLINE: Duration = Duration::from_secs(5);
@@ -271,6 +274,8 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
             Ok(guard) => {
                 let Ok((reply, changed)) = tokio::task::spawn_blocking(move || {
                     let mut guard = guard;
+                    // It may remove a Space's file.
+                    guard.close_live(None);
                     let value = respond(&mut guard, &body, &now_ms);
                     let changed = is_revoke_ep
                         && Fields::decode(&cbor::encode(&value))
@@ -322,13 +327,27 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
             Ok(Ok(()))
         );
         if let Some(space) = asked {
-            hooks.answered(space, arrived);
+            delivered(&hooks, space, &reply, arrived);
         }
         if !arrived {
             return;
         }
         drop(barrier);
         drop(fence_guard);
+    }
+}
+
+/// What became of a reply to `settle`. A roster in parts is an answer only with
+/// its last part: were a part one, a roster that always loses a later part
+/// would be told of, and read, for ever.
+fn delivered(hooks: &Hooks, space: Id, reply: &[u8], arrived: bool) {
+    let more = Fields::decode(reply).is_ok_and(|mut f| match f.text(1).as_deref() {
+        Ok("roster") => f.optional(7).is_some(),
+        Ok("error") => f.text(6).is_ok_and(|code| code == "too_large"),
+        _ => false,
+    });
+    if !(arrived && more) {
+        hooks.answered(space, arrived);
     }
 }
 
@@ -534,6 +553,28 @@ fn roster(space: Id, r: &spaces_store::ManagedRoster) -> Value {
     ])
 }
 
+/// The rows of a roster from row `from` on, members before bots, and where
+/// the next part starts (key 7) when there is one. Parts of one `seq` make
+/// up one snapshot.
+fn roster_part(space: Id, mut r: spaces_store::ManagedRoster, from: u64) -> Value {
+    let rows = r.members.len() + r.bots.len();
+    let Some(from) = usize::try_from(from).ok().filter(|n| *n <= rows) else {
+        return error("invalid_request");
+    };
+    let end = rows.min(from + ROSTER_PART);
+    let members = r.members.len();
+    r.bots = r.bots[from.max(members) - members..end.max(members) - members].to_vec();
+    r.members = r.members[from.min(members)..end.min(members)].to_vec();
+    let Value::Map(mut v) = roster(space, &r) else {
+        unreachable!()
+    };
+    let read = matches!(&v[0].1, Value::Text(t) if t == "roster");
+    if read && end < rows {
+        v.push((7, Value::Uint(end as u64)));
+    }
+    Value::Map(v)
+}
+
 fn respond(engine: &mut Engine, body: &[u8], clock: &dyn Fn() -> u64) -> Value {
     let Backend::Managed(m) = &mut engine.backend else {
         return error("not_managed");
@@ -584,6 +625,11 @@ fn respond(engine: &mut Engine, body: &[u8], clock: &dyn Fn() -> u64) -> Value {
             let (Ok(epoch), Ok(intent)) = (f.uint(3), f.text(4)) else {
                 return error("invalid_request");
             };
+            let from = match f.optional(5) {
+                None => None,
+                Some(Value::Uint(n)) if intent == "roster" => Some(n),
+                Some(_) => return error("invalid_request"),
+            };
             if f.finish().is_err() {
                 return error("invalid_request");
             }
@@ -601,7 +647,12 @@ fn respond(engine: &mut Engine, body: &[u8], clock: &dyn Fn() -> u64) -> Value {
                 Err(_) => {}
             }
             let state = match settled {
-                Ok(Settlement::Roster(r)) => return bounded(roster(space, &r)),
+                Ok(Settlement::Roster(r)) => {
+                    return match from {
+                        None => bounded(roster(space, &r)),
+                        Some(from) => roster_part(space, r, from),
+                    }
+                }
                 Ok(Settlement::Active(i)) => return initialized(&i),
                 Ok(Settlement::Pending) => "pending".to_owned(),
                 Ok(Settlement::Deleted(until)) => {
@@ -1201,13 +1252,100 @@ mod tests {
             let held = engine.lock().await;
             let mut s = supervisor(&engine, &hooks, 4096);
             write_frame(&mut s, &settle_request([1; 16])).await.unwrap();
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            // Taken: it waits for the engine, so it holds it once more than the
+            // test and the connection do.
+            let taken = async {
+                while Arc::strong_count(&engine) < 3 {
+                    tokio::task::yield_now().await;
+                }
+            };
+            timeout(DEADLINE, taken).await.unwrap();
             // The supervisor waited long enough.
             drop(s);
             drop(held);
             assert_eq!(told(&l).await, first.then_some([1; 16]));
             assert_eq!(told(&l).await, None);
         }
+    }
+
+    /// A roster in parts of which one is always lost: the parts before it do
+    /// arrive, and yet the supervisor is told once, not for ever.
+    #[tokio::test]
+    async fn a_roster_that_never_arrives_whole_is_told_of_once() {
+        let whole = spaces_store::ManagedRoster {
+            epoch: 1,
+            seq: 1,
+            members: vec![([1; 32], "member".into()); ROSTER_PART + 1],
+            bots: vec![],
+        };
+        let space = [1; 16];
+        let part = |from| cbor::encode(&roster_part(space, whole.clone(), from));
+        let hooks = Hooks::default();
+        let l = hooks.listen();
+        for first in [true, false, false] {
+            delivered(&hooks, space, &cbor::encode(&error("too_large")), true);
+            delivered(&hooks, space, &part(0), true);
+            assert_eq!(told(&l).await, None);
+            delivered(&hooks, space, &part(ROSTER_PART as u64), false);
+            assert_eq!(told(&l).await, first.then_some(space));
+        }
+        // The last part arrived: the next lost one is news again.
+        delivered(&hooks, space, &part(ROSTER_PART as u64), true);
+        delivered(&hooks, space, &part(0), false);
+        assert_eq!(told(&l).await, Some(space));
+    }
+
+    #[test]
+    fn the_parts_of_a_large_roster_join_into_all_of_it() {
+        let id = |n: u32| {
+            let mut id = [0; 32];
+            id[..4].copy_from_slice(&n.to_be_bytes());
+            id
+        };
+        let bot = |n: u32| {
+            let mut secret = [7; 32];
+            secret[..4].copy_from_slice(&n.to_be_bytes());
+            let key = spaces_store::SoftwareKey::from_secret_bytes(&secret).unwrap();
+            (key.public_key().as_bytes().to_vec(), id(n))
+        };
+        let whole = spaces_store::ManagedRoster {
+            epoch: 1,
+            seq: 9,
+            members: (0..7_000).map(|n| (id(n), "member".into())).collect(),
+            bots: (0..200).map(bot).collect(),
+        };
+        let (mut members, mut bots, mut from, mut parts) = (vec![], vec![], 0, 0);
+        loop {
+            let raw = cbor::encode(&roster_part([2; 16], whole.clone(), from));
+            assert!(raw.len() <= ROSTER_REPLY_MAX);
+            let mut f = Fields::decode(&raw).unwrap();
+            assert_eq!(f.text(1).unwrap(), "roster");
+            assert_eq!(f.uint(4).unwrap(), 9);
+            members.extend(f.array(5).unwrap());
+            bots.extend(f.array(6).unwrap());
+            parts += 1;
+            match f.optional(7) {
+                Some(Value::Uint(next)) => from = next,
+                _ => break,
+            }
+        }
+        assert_eq!((parts, members.len(), bots.len()), (3, 7_000, 200));
+        let Value::Map(all) = roster([2; 16], &whole) else {
+            unreachable!()
+        };
+        assert_eq!(all[4].1, Value::Array(members));
+        assert_eq!(all[5].1, Value::Array(bots));
+        // A part of the longest rows, bots, fits too.
+        let only_bots = spaces_store::ManagedRoster {
+            members: vec![],
+            bots: vec![bot(1); ROSTER_PART],
+            ..whole.clone()
+        };
+        let raw = cbor::encode(&roster_part([2; 16], only_bots, 0));
+        assert!(raw.len() <= ROSTER_REPLY_MAX);
+        // Past the end is a bad request, never an empty roster.
+        let past = roster_part([2; 16], whole, 7_201);
+        assert_eq!(cbor::encode(&past), cbor::encode(&error("invalid_request")));
     }
 
     #[test]

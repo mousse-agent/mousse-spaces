@@ -1,10 +1,10 @@
 //! Managed files require the embedding host to authenticate every grant.
 mod binding;
+pub use binding::RevokeEndpointOutcome;
 pub(crate) use binding::{
     is_endpoint_revoked, prune_pending_endpoints, record_device_revoked, record_invite_endpoint,
     record_pending_endpoint, revoke_endpoint_in,
 };
-pub use binding::{RevokeEndpointOutcome, MAX_MEMBER_DEVICES};
 mod owner;
 pub use owner::ManagedGrant;
 mod catalog;
@@ -25,6 +25,7 @@ pub(super) const MARKER: &str = "managed.v1";
 pub struct ManagedStore {
     spaces: PathBuf,
     catalog: Connection,
+    pub(crate) opened: crate::opened::Opened,
     _lock: File,
 }
 

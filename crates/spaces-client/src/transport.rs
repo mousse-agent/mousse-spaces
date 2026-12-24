@@ -34,6 +34,10 @@ pub(crate) struct Transport {
     socket: Socket,
     group: Option<Id>,
     pub(crate) server_read_sync: bool,
+    /// The server serves rosters of any size.
+    pub(crate) large_rosters: bool,
+    /// The server takes a large signed command in parts.
+    pub(crate) large_commands: bool,
     pub(crate) server_live_reauth: bool,
     pub(crate) server_watch_resume: bool,
 }
@@ -359,6 +363,8 @@ impl Transport {
             socket,
             group: None,
             server_read_sync: false,
+            large_rosters: false,
+            large_commands: false,
             server_live_reauth: false,
             server_watch_resume: false,
         })
@@ -373,6 +379,8 @@ impl Transport {
             socket,
             group: None,
             server_read_sync: false,
+            large_rosters: false,
+            large_commands: false,
             server_live_reauth: false,
             server_watch_resume: false,
         };
@@ -429,6 +437,8 @@ impl Transport {
         t.server_read_sync = has_feature(spaces_core::wire::FEATURE_READ_SYNC);
         t.server_live_reauth = has_feature(spaces_core::wire::FEATURE_LIVE_REAUTH);
         t.server_watch_resume = has_feature(spaces_core::wire::FEATURE_WATCH_RESUME);
+        t.large_rosters = has_feature(spaces_core::wire::FEATURE_LARGE_ROSTERS);
+        t.large_commands = has_feature(spaces_core::wire::FEATURE_LARGE_COMMANDS);
         t.group = group;
         let request = random()?;
         let body = proof(&login, &challenge, request)?;

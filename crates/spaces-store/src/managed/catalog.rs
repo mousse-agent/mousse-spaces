@@ -96,6 +96,7 @@ impl ManagedStore {
         Ok(Self {
             spaces,
             catalog,
+            opened: Default::default(),
             _lock: lock,
         })
     }

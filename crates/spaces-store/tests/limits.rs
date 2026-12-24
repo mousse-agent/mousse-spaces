@@ -86,7 +86,7 @@ fn limits(version: u64, max_people: u64, max_bytes: u64) -> GroupLimits {
 }
 
 #[test]
-fn last_seat_and_last_byte_are_serialized_and_replay_safe() {
+fn the_last_byte_is_serialized_and_replay_safe() {
     let root = tempfile::tempdir().unwrap();
     let mut store = Service::open(root.path()).unwrap();
     let g = store.create(&key(1), [1; 16], "Atlas", "Mina").unwrap();
@@ -116,11 +116,6 @@ fn last_seat_and_last_byte_are_serialized_and_replay_safe() {
     assert!(matches!(member.send(&raw, 1), Err(Policy(Limit))));
     assert_eq!(owner.history(g.general, None, 1).unwrap().head, 0);
     store.set_limits(g.group, limits(4, 2, full)).unwrap();
-    // Enough bytes to add this person, but no available seat.
-    assert!(matches!(
-        owner.apply([5; 16], 2, admit(3)),
-        Err(Policy(Limit))
-    ));
     let ack = member.send(&raw, 2).unwrap();
     assert_eq!(ack.seq, 1);
     let second = message(g.group, g.general, g.owner, 1, 5, "Two");
@@ -198,10 +193,10 @@ fn refresh_is_monotone_and_never_resets_existing_receipts() {
         Err(Policy(Limit))
     ));
     store.set_limits(g.group, limits(3, 1, 50_000)).unwrap();
+    // Two people under a policy for one: nobody's writes stop.
     let raw = message(g.group, g.general, g.owner, 1, 5, "Over seats");
-    assert!(matches!(owner.send(&raw, 10), Err(Policy(Limit))));
+    assert_eq!(owner.send(&raw, 10).unwrap().seq, 1);
     owner.apply([6; 16], 3, RemoveMember(jo.id)).unwrap();
-    assert_eq!(owner.send(&raw, 11).unwrap().seq, 1);
 }
 
 #[test]
@@ -213,7 +208,6 @@ fn bootstrap_binds_original_policy_without_rolling_back_a_refresh() {
     let size = 319 + 5 + 4;
     let initial = limits(1, 1, size);
     for invalid in [
-        limits(1, 0, size),
         limits(1, 1, size - 1),
         limits(0, 1, size),
         GroupLimits {

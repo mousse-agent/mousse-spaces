@@ -380,10 +380,32 @@ impl Service {
             source: crate::Source::Local(self),
             group,
             key: proof.actor(),
+            live: false,
         };
         if !matches!(session.principal(&db)?, Principal::Person { .. }) {
             return Err(Denied.into());
         }
+        Ok(RemoteSession(session))
+    }
+
+    /// `remote` for one poll of live delivery: the same checks, through the
+    /// file the polls of this Group share.
+    pub fn remote_live(&self, proof: &Proof) -> Result<RemoteSession<'_>> {
+        if !matches!(proof.login(), Login::Open) {
+            return Err(Denied.into());
+        }
+        let session = Session {
+            source: crate::Source::Local(self),
+            group: proof.group().ok_or(Denied)?,
+            key: proof.actor(),
+            live: true,
+        };
+        session.transaction(Deferred, |db, actor| {
+            if !supports_enrollment(db)? || !matches!(actor, Principal::Person { .. }) {
+                return Err(Denied.into());
+            }
+            Ok(())
+        })?;
         Ok(RemoteSession(session))
     }
 
@@ -689,8 +711,18 @@ impl RemoteSession<'_> {
         self.0.channel_list_at(Some(after), limit, Some(revision))
     }
 
-    pub fn channel_info(&self, id: Id) -> Result<directory::ChannelInfo> {
-        self.0.channel_info(id)
+    pub fn channel_info(&self, id: Id, lists: bool) -> Result<directory::ChannelInfo> {
+        self.0.channel_info_with(id, lists)
+    }
+
+    pub fn channel_roster(
+        &self,
+        id: Id,
+        list: directory::List,
+        after: Option<Id>,
+        limit: u64,
+    ) -> Result<directory::ChannelRoster> {
+        self.0.channel_roster(id, list, after, limit)
     }
 
     pub fn members(
@@ -723,8 +755,12 @@ impl RemoteSession<'_> {
     }
 
     /// Moderators only: bots waiting for their owner's approval.
-    pub fn pending_bots(&self) -> Result<Vec<crate::PendingBot>> {
-        self.0.pending_bots()
+    pub fn pending_bots_after(
+        &self,
+        after: Option<Id>,
+        take: usize,
+    ) -> Result<(Vec<crate::PendingBot>, u64)> {
+        self.0.pending_bots_after(after, take)
     }
 
     pub fn history(&self, channel: Id, before: Option<u64>, limit: u64) -> Result<Page> {
@@ -733,6 +769,21 @@ impl RemoteSession<'_> {
 
     pub fn apply_signed(&self, signed: &[u8], now: u64) -> Result<(Receipt, Action)> {
         self.0.apply_signed(signed, now)
+    }
+
+    /// How many people and bots the Group has or had: no selection it ever
+    /// took names more, so a saved one still fits after many have left.
+    pub fn principals(&self) -> Result<u64> {
+        self.0.transaction(Deferred, |db, actor| {
+            if !matches!(actor, Principal::Person { .. }) {
+                return Err(Denied.into());
+            }
+            counter(db.query_row(
+                "SELECT (SELECT count(*) FROM members)+(SELECT count(*) FROM bots)",
+                [],
+                |r| r.get(0),
+            )?)
+        })
     }
 
     pub fn command_status(&self, signed: &[u8]) -> Result<(Receipt, Action)> {

@@ -3,7 +3,8 @@ use super::*;
 #[test]
 fn bounded_binary_frames_and_replies() {
     let mut out = Vec::new();
-    reply(&mut out, 17, Ok(json!({"text":"a".repeat(LIMIT)}))).unwrap();
+    let large = json!({"text":"a".repeat(FRAME)});
+    reply(&mut out, 17, Ok(large), false).unwrap();
     let data = frame(&mut &out[1..], out[0]).unwrap();
     assert_eq!(
         serde_json::from_slice::<Value>(&data[1..]).unwrap(),
@@ -16,6 +17,37 @@ fn bounded_binary_frames_and_replies() {
         &[0, 0, 0, 3, 2, 123, 125],
     ] {
         assert!(frame(&mut &bad[1..], bad[0]).is_err());
+    }
+}
+
+#[test]
+fn a_large_reply_is_whole_again_once_its_parts_are_joined() {
+    // Quotes and wide characters: the most escaping, and cuts inside a character.
+    let large = json!({"text":"\"\u{1F600}a".repeat(FRAME / 4)});
+    let mut out = Vec::new();
+    reply(&mut out, 17, Ok(large.clone()), true).unwrap();
+    let (mut reader, mut joined, mut parts) = (&out[..], String::new(), 0);
+    loop {
+        let first = reader[0];
+        reader = &reader[1..];
+        let data = frame(&mut reader, first).unwrap();
+        let part: Value = serde_json::from_slice(&data[1..]).unwrap();
+        assert_eq!((&part["re"], &part["n"]), (&json!(17), &json!(parts)));
+        joined.push_str(part["part"].as_str().unwrap());
+        parts += 1;
+        if part["more"] == false {
+            break;
+        }
+    }
+    assert!(reader.is_empty() && parts > 2);
+    assert_eq!(serde_json::from_str::<Value>(&joined).unwrap(), large);
+
+    // A small reply and an error keep their one frame.
+    for result in [Ok(json!({"a":1})), Err("limit")] {
+        let (mut whole, mut plain) = (Vec::new(), Vec::new());
+        reply(&mut whole, 17, result.clone(), true).unwrap();
+        reply(&mut plain, 17, result, false).unwrap();
+        assert_eq!(whole, plain);
     }
 }
 

@@ -170,38 +170,6 @@ fn moderators_list_pending_bots_and_removing_a_member_withdraws_theirs() {
 }
 
 #[test]
-fn approval_never_exceeds_the_active_bot_limit() {
-    let f = fixture();
-    let pending = f.run(1, f.owner, 10, register(20, f.jo)).unwrap();
-    let owner = f.store.session(f.group, &key(1)).unwrap();
-    let local = |n: usize| spaces_core::Command::RegisterBot {
-        name: format!("Local {n}"),
-        key: SoftwareKey::from_secret_bytes(&{
-            let mut s = [7u8; 32];
-            s[..8].copy_from_slice(&(n as u64 + 1).to_be_bytes());
-            s
-        })
-        .unwrap()
-        .public_key(),
-    };
-    for n in 0..spaces_core::MAX_BOTS - 1 {
-        let rev = f.revision();
-        let mut op = [0xa0; 16];
-        op[15] = n as u8;
-        owner.apply(op, rev, local(n)).unwrap();
-    }
-    assert_eq!(f.bots().len(), spaces_core::MAX_BOTS - 1);
-    // The pending bot holds the last place, so no further bot fits.
-    let rev = f.revision();
-    assert!(matches!(
-        owner.apply([0xee; 16], rev, local(999)),
-        Err(Policy(Limit))
-    ));
-    f.run(3, f.jo, 11, Action::ApproveBot(pending)).unwrap();
-    assert_eq!(f.bots().len(), spaces_core::MAX_BOTS);
-}
-
-#[test]
 fn only_a_bots_owner_can_set_or_update_its_look() {
     let f = fixture();
     let bot = f.run(3, f.jo, 10, register(20, f.jo)).unwrap();

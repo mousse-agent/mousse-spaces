@@ -2,7 +2,9 @@ use super::{revision, rows, selection, Channel, Connection, Id, Principal, Resul
 use crate::exchange::supports_enrollment;
 use rusqlite::{params, TransactionBehavior::Deferred};
 use spaces_core::{
-    wire::directory::{Bot, ChannelInfo, ChannelSummary, Item, Member, Page, PAGE_LIMIT},
+    wire::directory::{
+        Bot, ChannelInfo, ChannelRoster, ChannelSummary, Item, List, Member, Page, ID_PAGE,
+    },
     Error::{Denied, Limit},
 };
 
@@ -34,7 +36,7 @@ impl Session<'_> {
             if !supports_enrollment(db)? {
                 return Err(Denied.into());
             }
-            if !(1..=PAGE_LIMIT).contains(&limit) {
+            if !(1..=T::LIST.page_limit()).contains(&limit) {
                 return Err(Limit.into());
             }
             // The transaction has already established current Group membership.
@@ -90,12 +92,23 @@ impl Session<'_> {
     }
 
     pub fn channel_info(&self, id: Id) -> Result<ChannelInfo> {
+        self.channel_info_with(id, true)
+    }
+
+    /// `channel_info`, with empty ID lists unless `lists` is set.
+    pub(crate) fn channel_info_with(&self, id: Id, lists: bool) -> Result<ChannelInfo> {
         self.transaction(Deferred, |db, actor| {
             if !supports_enrollment(db)? {
                 return Err(Denied.into());
             }
             let channel = actor.channel(db, id)?;
-            let (member_ids, bot_ids) = selection(db, &actor, &channel)?;
+            let (member_ids, bot_ids) = if lists {
+                selection(db, &actor, &channel)?
+            } else if matches!(actor, Principal::Person { .. }) {
+                Default::default()
+            } else {
+                return Err(Denied.into());
+            };
             let admins_only = crate::channel_prefs::admins_only(db, id)?;
             let muted = crate::channel_prefs::muted(db, &actor, id)?;
             Ok(ChannelInfo {
@@ -110,6 +123,58 @@ impl Session<'_> {
         })
     }
 
+    /// One page of the people or bots with access to a channel. Like every page
+    /// here it starts at its cursor (`id>ifnull(?,x'')`: every ID is larger than
+    /// no bytes): with an `OR` SQLite reads all the pages before it again.
+    pub fn channel_roster(
+        &self,
+        id: Id,
+        list: List,
+        after: Option<Id>,
+        limit: u64,
+    ) -> Result<ChannelRoster> {
+        self.transaction(Deferred, |db, actor| {
+            if !supports_enrollment(db)? || !matches!(actor, Principal::Person { .. }) {
+                return Err(Denied.into());
+            }
+            if !(1..=ID_PAGE).contains(&limit) {
+                return Err(Limit.into());
+            }
+            let channel = actor.channel(db, id)?;
+            let sql = match list {
+                List::Members => {
+                    "SELECT id FROM members WHERE active AND
+                    (?1 OR EXISTS(SELECT 1 FROM channel_members
+                        WHERE channel_id=?2 AND member_id=members.id))
+                    AND id>ifnull(?3,x'') ORDER BY id LIMIT ?4"
+                }
+                List::Bots => {
+                    "SELECT id FROM active_bots WHERE
+                    (?1 OR EXISTS(SELECT 1 FROM channel_bots
+                        WHERE channel_id=?2 AND bot_id=active_bots.id))
+                    AND id>ifnull(?3,x'') ORDER BY id LIMIT ?4"
+                }
+                List::Channels => return Err(Denied.into()),
+            };
+            let take = limit as usize;
+            let mut ids: Vec<Id> = rows(
+                db,
+                sql,
+                params![channel.general, channel.id, after, limit as i64 + 1],
+                |r| r.get(0),
+            )?;
+            let next = (ids.len() > take).then(|| {
+                ids.truncate(take);
+                ids[take - 1]
+            });
+            Ok(ChannelRoster {
+                ids,
+                next,
+                revision: revision(db)?,
+            })
+        })
+    }
+
     pub fn members(&self, after: Option<Id>, limit: u64) -> Result<Page<Member>> {
         self.read_page(limit, None, |db, actor, take| {
             if !matches!(actor, Principal::Person { .. }) {
@@ -118,7 +183,7 @@ impl Session<'_> {
             rows(
                 db,
                 "SELECT id,display,role FROM members WHERE active
-                AND (?1 IS NULL OR id>?1) ORDER BY id LIMIT ?2",
+                AND id>ifnull(?1,x'') ORDER BY id LIMIT ?2",
                 params![after, take as i64],
                 |r| {
                     Ok(Member {
@@ -155,11 +220,11 @@ impl Session<'_> {
                 (false, true, _) => {
                     "SELECT b.id,b.name,b.owner,l.look,0 FROM active_bots b
                     LEFT JOIN bot_looks l ON l.bot=b.id
-                    WHERE ?1 IS NULL OR b.id>?1 ORDER BY b.id LIMIT ?2"
+                    WHERE b.id>ifnull(?1,x'') ORDER BY b.id LIMIT ?2"
                 }
                 (false, false, _) => {
                     "SELECT id,name,owner,NULL,0 FROM active_bots
-                    WHERE ?1 IS NULL OR id>?1 ORDER BY id LIMIT ?2"
+                    WHERE id>ifnull(?1,x'') ORDER BY id LIMIT ?2"
                 }
                 (true, true, true) => {
                     "SELECT b.id,b.name,b.owner,l.look,(NOT b.enabled OR d.revoked)
@@ -169,7 +234,7 @@ impl Session<'_> {
                     LEFT JOIN bot_looks l ON l.bot=b.id
                     WHERE m.active AND (b.enabled OR d.revoked)
                       AND b.id NOT IN (SELECT bot FROM pending_bots)
-                      AND (?1 IS NULL OR b.id>?1) ORDER BY b.id LIMIT ?2"
+                      AND b.id>ifnull(?1,x'') ORDER BY b.id LIMIT ?2"
                 }
                 (true, true, false) => {
                     "SELECT b.id,b.name,b.owner,l.look,(NOT b.enabled OR d.revoked)
@@ -178,7 +243,7 @@ impl Session<'_> {
                     JOIN members m ON m.id=b.owner
                     LEFT JOIN bot_looks l ON l.bot=b.id
                     WHERE m.active AND (b.enabled OR d.revoked)
-                      AND (?1 IS NULL OR b.id>?1) ORDER BY b.id LIMIT ?2"
+                      AND b.id>ifnull(?1,x'') ORDER BY b.id LIMIT ?2"
                 }
                 (true, false, true) => {
                     "SELECT b.id,b.name,b.owner,NULL,(NOT b.enabled OR d.revoked)
@@ -187,7 +252,7 @@ impl Session<'_> {
                     JOIN members m ON m.id=b.owner
                     WHERE m.active AND (b.enabled OR d.revoked)
                       AND b.id NOT IN (SELECT bot FROM pending_bots)
-                      AND (?1 IS NULL OR b.id>?1) ORDER BY b.id LIMIT ?2"
+                      AND b.id>ifnull(?1,x'') ORDER BY b.id LIMIT ?2"
                 }
                 (true, false, false) => {
                     "SELECT b.id,b.name,b.owner,NULL,(NOT b.enabled OR d.revoked)
@@ -195,7 +260,7 @@ impl Session<'_> {
                     JOIN devices d ON d.id=b.runner
                     JOIN members m ON m.id=b.owner
                     WHERE m.active AND (b.enabled OR d.revoked)
-                      AND (?1 IS NULL OR b.id>?1) ORDER BY b.id LIMIT ?2"
+                      AND b.id>ifnull(?1,x'') ORDER BY b.id LIMIT ?2"
                 }
             };
             rows(db, sql, params![after, take as i64], |r| {

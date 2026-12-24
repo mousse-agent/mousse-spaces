@@ -58,7 +58,7 @@ impl Draft {
 impl Outline {
     /// The outline of a message an earlier version stored whole ([`Draft::record`]).
     pub fn of_record(record: &[u8]) -> Result<Self> {
-        let (server, signed, meta) = decode_record(record)?;
+        let (server, signed, meta) = decode_record(record, crate::RECORD)?;
         Ok(Draft::open(server, signed, meta)?.outline())
     }
 

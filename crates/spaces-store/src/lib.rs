@@ -3,6 +3,7 @@
 //! socket proof and current membership in the selected Group.
 mod apply;
 mod devices;
+mod opened;
 pub use devices::{Device, Devices};
 mod bots;
 pub use bots::{BotIdentity, BotSession, Mention, Sent};
@@ -17,7 +18,7 @@ pub use exchange::{Ack, Entry, Lookup, Page, RemoteSession};
 pub use limits::{GroupLimits, GroupUsage};
 pub use managed::{
     Initialization, ManagedGrant, ManagedRoster, ManagedStore, RevokeEndpointOutcome, Settlement,
-    StageReceipt, StageRequest, MAX_MEMBER_DEVICES,
+    StageReceipt, StageRequest,
 };
 mod read_state;
 mod recovery;
@@ -62,6 +63,7 @@ pub fn random_id() -> Result<Id> {
 pub struct Service {
     spaces: PathBuf,
     catalog: Connection,
+    opened: opened::Opened,
     _lock: File,
 }
 
@@ -84,6 +86,8 @@ pub struct Session<'a> {
     source: Source<'a>,
     group: Id,
     key: PublicKey,
+    /// Read through the file live delivery keeps open.
+    live: bool,
 }
 
 enum Principal {
@@ -170,6 +174,7 @@ impl Service {
         Ok(Self {
             spaces,
             catalog,
+            opened: Default::default(),
             _lock: lock,
         })
     }
@@ -189,11 +194,17 @@ impl Service {
         Ok(db)
     }
 
+    /// Close the file kept open for live delivery to `group`, or every one.
+    pub fn close_live(&self, group: Option<Id>) {
+        self.opened.close(group);
+    }
+
     pub fn session(&self, group: Id, key: &SoftwareKey) -> Result<Session<'_>> {
         let session = Session {
             source: Source::Local(self),
             group,
             key: key.public_key(),
+            live: false,
         };
         session.principal(&self.database(group)?)?;
         Ok(session)
