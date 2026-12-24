@@ -110,7 +110,7 @@ impl Session<'_> {
         mode: TransactionBehavior,
         f: impl FnOnce(&Connection, Principal) -> Result<T>,
     ) -> Result<T> {
-        let kept = self.live.then(|| match &self.source {
+        let kept = self.live.then_some(match &self.source {
             crate::Source::Local(service) => &service.opened,
             crate::Source::Managed(store, _) => &store.opened,
         });
