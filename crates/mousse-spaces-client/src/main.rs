@@ -26,6 +26,9 @@ struct Request<'a> {
     op: String,
     #[serde(borrow)]
     input: &'a RawValue,
+    /// The parent joins a reply too large for one frame from its parts.
+    #[serde(default)]
+    parts: bool,
 }
 
 #[derive(Deserialize)]
@@ -83,15 +86,30 @@ fn write(out: &mut impl Write, value: &Value) -> io::Result<()> {
     out.flush()
 }
 
-fn reply(out: &mut impl Write, id: u32, result: Result<Value>) -> io::Result<()> {
-    let mut value = match result {
-        Ok(value) => json!({"re": id, "result":value}),
-        Err(err) => json!({"re": id, "error":err}),
+/// Result bytes in one part. Escaping JSON text inside a JSON string at most
+/// doubles it, which still fits a frame.
+const PART: usize = 100 * 1024;
+
+fn reply(out: &mut impl Write, id: u32, result: Result<Value>, parts: bool) -> io::Result<()> {
+    let result = match result {
+        Ok(value) => value,
+        Err(err) => return write(out, &json!({"re": id, "error":err})),
     };
-    if serde_json::to_vec(&value)?.len() >= LIMIT {
-        value = json!({"re":id,"error":"limit"});
+    let value = json!({"re": id, "result":result});
+    if serde_json::to_vec(&value)?.len() < LIMIT {
+        return write(out, &value);
     }
-    write(out, &value)
+    if !parts {
+        return write(out, &json!({"re":id,"error":"limit"}));
+    }
+    let whole = serde_json::to_string(&value["result"])?;
+    let mut rest = whole.as_str();
+    while !rest.is_empty() {
+        let (part, after) = rest.split_at(rest.floor_char_boundary(PART));
+        rest = after;
+        write(out, &json!({"re":id,"part":part,"more":!rest.is_empty()}))?;
+    }
+    Ok(())
 }
 
 /// Watches a version 2 parent may hold at once.
@@ -383,7 +401,7 @@ async fn serve(
             Err(INVALID)
         };
         let g = dog.arm();
-        reply(&mut writer, req.id, result)?;
+        reply(&mut writer, req.id, result, req.parts)?;
         dog.disarm(g);
         // An unwatch's final frames follow its reply before anything else,
         // so they can never be read as the end of a later watch.
