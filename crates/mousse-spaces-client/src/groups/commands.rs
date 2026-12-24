@@ -15,6 +15,10 @@ const UNSUPPORTED: Failure = Failure("unsupported");
 const UNKNOWN: Failure = Failure("unknown_operation");
 // The command signature expires after 60 seconds. Allow for clock skew.
 const SETTLED_MS: u64 = 61_000;
+/// The signed record of a row `c` of `commands`. One too large for that table
+/// is beside it, and the row's own is empty.
+const RECORD: &str = "coalesce((SELECT l.record FROM large_commands l
+    WHERE length(c.record)=0 AND l.scope=c.scope AND l.op_id=c.op_id),c.record)";
 
 pub(super) fn token(s: &str) -> bool {
     (1..=128).contains(&s.len())
@@ -37,7 +41,7 @@ fn journaled(
 ) -> Result<Option<(Vec<u8>, u64)>> {
     let row = db
         .query_row(
-            "SELECT request,record,expected FROM commands WHERE scope=? AND op_id=?",
+            &format!("SELECT request,{RECORD},expected FROM commands c WHERE scope=? AND op_id=?"),
             params![scope, op],
             |r| {
                 Ok((
@@ -183,6 +187,27 @@ pub(super) async fn execute_with(
     // The transaction ends before anything is sent.
     {
         let tx = db.transaction()?;
+        // Large saves would fill the file. A retry this late finds its reviewed
+        // revision gone, so nothing runs twice without them.
+        let before = settled as i64 - SETTLED_MS as i64;
+        tx.execute(
+            "DELETE FROM large_commands WHERE EXISTS(SELECT 1 FROM commands c
+             WHERE c.scope=large_commands.scope AND c.op_id=large_commands.op_id
+               AND c.settled<?)",
+            [before],
+        )?;
+        tx.execute(
+            "DELETE FROM commands WHERE length(record)=0 AND settled<?",
+            [before],
+        )?;
+        let record = prepared.record();
+        let large = record.len() >= 18_000;
+        if large {
+            tx.execute(
+                "INSERT INTO large_commands(scope,op_id,record) VALUES(?,?,?)",
+                params![scope, op, record],
+            )?;
+        }
         let inserted = tx.execute(
             "INSERT INTO commands(scope,op_id,request,record,expected,settled)
              SELECT ?,?,?,?,?,? WHERE (SELECT count(*) FROM commands)<4096",
@@ -190,7 +215,7 @@ pub(super) async fn execute_with(
                 scope,
                 op,
                 request,
-                prepared.record(),
+                if large { Default::default() } else { record },
                 expected as i64,
                 settled as i64
             ],
@@ -226,7 +251,7 @@ async fn resume(profile: &mut Profile, scope: &str, op: &str) -> Result<Option<V
     let row = profile
         .db
         .query_row(
-            "SELECT request,record,expected,settled FROM commands WHERE scope=? AND op_id=?",
+            &format!("SELECT request,{RECORD},expected,settled FROM commands c WHERE scope=? AND op_id=?"),
             params![scope, op],
             |r| {
                 Ok((
@@ -681,10 +706,15 @@ pub(super) async fn channel(profile: &mut Profile, input: &str, update: bool) ->
         None => ("channels.create", Action::CreateChannel(selection)),
     };
     // Journal the roster as the signer orders it, so a reordered retry matches.
+    // A long list is kept as its digest, which tells a changed retry as well.
     let sorted = |raw: &[String]| {
         let mut ids = raw.to_vec();
         ids.sort_unstable();
-        ids
+        if ids.len() <= 256 {
+            return json!(ids);
+        }
+        use sha2::{Digest, Sha256};
+        json!(hex::encode(Sha256::digest(ids.join(","))))
     };
     let request = json!({"kind":kind,"expectedRevision":req.expected_revision,
         "channelId":req.channel_id,"name":req.name,"memberIds":sorted(&req.member_ids),

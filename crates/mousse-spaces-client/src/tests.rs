@@ -3,7 +3,7 @@ use super::*;
 #[test]
 fn bounded_binary_frames_and_replies() {
     let mut out = Vec::new();
-    let large = json!({"text":"a".repeat(LIMIT)});
+    let large = json!({"text":"a".repeat(FRAME)});
     reply(&mut out, 17, Ok(large), false).unwrap();
     let data = frame(&mut &out[1..], out[0]).unwrap();
     assert_eq!(
@@ -23,7 +23,7 @@ fn bounded_binary_frames_and_replies() {
 #[test]
 fn a_large_reply_is_whole_again_once_its_parts_are_joined() {
     // Quotes and wide characters: the most escaping, and cuts inside a character.
-    let large = json!({"text":"\"\u{1F600}a".repeat(LIMIT / 4)});
+    let large = json!({"text":"\"\u{1F600}a".repeat(FRAME / 4)});
     let mut out = Vec::new();
     reply(&mut out, 17, Ok(large.clone()), true).unwrap();
     let (mut reader, mut joined, mut parts) = (&out[..], String::new(), 0);

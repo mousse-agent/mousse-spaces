@@ -4,7 +4,7 @@ mod paths;
 #[cfg(test)]
 mod tests;
 
-use mousse_spaces_client::{Operation, Profile, CAPABILITIES, CAPABILITIES_V1, LIMIT};
+use mousse_spaces_client::{Operation, Profile, CAPABILITIES, CAPABILITIES_V1, FRAME, LIMIT};
 use serde::Deserialize;
 use serde_json::{json, value::RawValue, Value};
 use std::{
@@ -29,6 +29,44 @@ struct Request<'a> {
     /// The parent joins a reply too large for one frame from its parts.
     #[serde(default)]
     parts: bool,
+}
+
+/// One piece of a request whose input is too large for a frame. The pieces of
+/// a request come one after another, the last with `more` false.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Piece {
+    id: u32,
+    op: String,
+    part: String,
+    more: bool,
+    #[serde(default)]
+    parts: bool,
+}
+
+/// What a request asks, besides its input.
+struct Envelope {
+    id: u32,
+    op: String,
+    parts: bool,
+}
+
+/// The pieces so far of a request.
+struct Joining {
+    id: u32,
+    op: String,
+    /// `None` once it is more than an operation takes: the rest is dropped,
+    /// and the request is answered `limit`.
+    input: Option<String>,
+}
+impl Joining {
+    fn add(&mut self, part: &str) {
+        let fits = |input: &String| input.len() + part.len() < LIMIT;
+        self.input = self.input.take().filter(fits).map(|mut input| {
+            input.push_str(part);
+            input
+        });
+    }
 }
 
 #[derive(Deserialize)]
@@ -67,7 +105,7 @@ fn frame(reader: &mut impl Read, first: u8) -> io::Result<Vec<u8>> {
     let mut header = [first, 0, 0, 0];
     reader.read_exact(&mut header[1..])?;
     let len = u32::from_be_bytes(header) as usize;
-    if !(3..=LIMIT).contains(&len) {
+    if !(3..=FRAME).contains(&len) {
         return Err(io::ErrorKind::InvalidData.into());
     }
     let mut data = vec![0; len];
@@ -96,7 +134,7 @@ fn reply(out: &mut impl Write, id: u32, result: Result<Value>, parts: bool) -> i
         Err(err) => return write(out, &json!({"re": id, "error":err})),
     };
     let value = json!({"re": id, "result":result});
-    if serde_json::to_vec(&value)?.len() < LIMIT {
+    if serde_json::to_vec(&value)?.len() < FRAME {
         return write(out, &value);
     }
     if !parts {
@@ -271,6 +309,7 @@ async fn serve(
     let mut running = std::collections::HashMap::new();
     let mut unwatched: Vec<u64> = Vec::new();
     let delay = test_event_delay();
+    let mut joining: Option<Joining> = None;
     while ids.len() < 65_536 {
         let (generation, data) = tokio::select! {
             data = incoming.recv() => match data {
@@ -290,12 +329,54 @@ async fn serve(
             }
         };
         let raw = std::str::from_utf8(&data[1..]).map_err(|_| io::ErrorKind::InvalidData)?;
-        let req: Request = object(raw).map_err(|_| io::ErrorKind::InvalidData)?;
-        if req.id == 0 || !ids.insert(req.id) {
-            return Err(io::ErrorKind::InvalidData.into());
-        }
-        let input = req.input.get();
-        let result = if let Some(p) = profile.as_mut() {
+        let whole: String;
+        let (req, input) = if let Ok(piece) = object::<Piece>(raw) {
+            let same = |j: &Joining| j.id == piece.id && j.op == piece.op;
+            if !joining
+                .as_ref()
+                .map_or_else(|| piece.id != 0 && ids.insert(piece.id), same)
+            {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            let held = joining.get_or_insert_with(|| Joining {
+                id: piece.id,
+                op: piece.op.clone(),
+                input: Some(String::new()),
+            });
+            held.add(&piece.part);
+            if piece.more {
+                dog.disarm(generation);
+                continue;
+            }
+            let joined = joining.take().and_then(|j| j.input);
+            whole = joined.unwrap_or_default();
+            (
+                Envelope {
+                    id: piece.id,
+                    op: piece.op,
+                    parts: piece.parts,
+                },
+                whole.as_str(),
+            )
+        } else {
+            let req: Request = object(raw).map_err(|_| io::ErrorKind::InvalidData)?;
+            if joining.is_some() || req.id == 0 || !ids.insert(req.id) {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            let input = req.input.get();
+            (
+                Envelope {
+                    id: req.id,
+                    op: req.op,
+                    parts: req.parts,
+                },
+                input,
+            )
+        };
+        let result = if input.is_empty() {
+            // A request in one frame always has an input.
+            Err("limit")
+        } else if let Some(p) = profile.as_mut() {
             if req.op == "hello" {
                 Err(INVALID)
             } else if req.op == "groups.watch" {
