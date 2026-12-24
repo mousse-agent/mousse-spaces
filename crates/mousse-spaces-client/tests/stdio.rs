@@ -4206,3 +4206,370 @@ async fn a_full_database_is_converted_and_opens() {
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
 }
+
+/// A Group of `people` and `bots` with Mina (key 3) as its owner, most of it
+/// written straight to its file.
+fn large_group(root: &Path, people: usize, bots: usize) -> [u8; 16] {
+    let mut store = Service::open(root).unwrap();
+    let g = store.create(&key(3), [1; 16], "Atlas", "Mina").unwrap();
+    drop(store);
+    let file = root.join("spaces").join(hex::encode(g.group));
+    let mut db = rusqlite::Connection::open(file.join("space.sqlite")).unwrap();
+    let tx = db.transaction().unwrap();
+    let id = |kind: u8, n: usize| {
+        let mut id = [kind; 16];
+        id[8..].copy_from_slice(&(n as u64).to_be_bytes());
+        id
+    };
+    for n in 1..people {
+        let row = (id(0x40, n), format!("Person \"{n}\""));
+        tx.execute(
+            "INSERT INTO members(id,display,role) VALUES(?,?,'member')",
+            row,
+        )
+        .unwrap();
+    }
+    for n in 0..bots {
+        // Only registration checks that a key is a real one.
+        let mut public = [4; 65];
+        public[1..17].copy_from_slice(&id(0x50, n));
+        tx.execute(
+            "INSERT INTO bots(id,name,pub,owner,runner)
+             SELECT ?,?,?,member_id,id FROM devices",
+            rusqlite::params![id(0x50, n), format!("Bot {n}"), public],
+        )
+        .unwrap();
+    }
+    tx.commit().unwrap();
+    g.group
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_group_too_large_for_one_frame_arrives_whole_in_parts() {
+    let root = tempfile::tempdir().unwrap();
+    let profile = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    protect(profile.path(), 0o700);
+    let group = large_group(root.path(), 3_000, 1_500);
+    let (e, stop, task) = serve(Service::open(root.path()).unwrap()).await;
+    provision(profile.path(), &e, 9, &[(group, 3)]);
+    let mut p = Pipe::start(profile.path());
+    p.hello();
+    let listed = p.call("groups.list", &json!({}));
+    let input = json!({"groupId":listed["result"]["groups"][0]["groupId"]});
+    // A parent that cannot join parts is told so, never given part of a Group.
+    assert_eq!(p.call("groups.info", &input)["error"], "limit");
+
+    p.1 += 1;
+    let request = json!({"id":p.1,"op":"groups.info","input":input,"parts":true});
+    let data = serde_json::to_vec(&request).unwrap();
+    let out = p.0.stdin.as_mut().unwrap();
+    out.write_all(&((data.len() + 1) as u32).to_be_bytes())
+        .unwrap();
+    out.write_all(&[1]).unwrap();
+    out.write_all(&data).unwrap();
+    out.flush().unwrap();
+    let mut whole = String::new();
+    loop {
+        let frame = p.next_frame();
+        assert_eq!(frame["re"], p.1);
+        whole.push_str(frame["part"].as_str().unwrap());
+        if frame["more"] == false {
+            break;
+        }
+    }
+    let info: Value = serde_json::from_str(&whole).unwrap();
+    assert_eq!(info["members"].as_array().unwrap().len(), 3_000);
+    assert_eq!(info["bots"].as_array().unwrap().len(), 1_500);
+    // Posting does not depend on the size of the Group.
+    let channel = &info["channels"][0]["channelId"];
+    let send = json!({"groupId":input["groupId"],"channelId":channel,
+        "clientMessageId":"first","text":"Hello all","mentions":[]});
+    assert_eq!(p.call("groups.send", &send)["result"]["sequence"], "1");
+    p.finish();
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+impl Pipe {
+    /// `call` for a request in pieces and a reply in parts.
+    fn call_in_parts(&mut self, op: &str, input: &Value) -> Value {
+        self.1 += 1;
+        let text = input.to_string();
+        let pieces: Vec<_> = text.as_bytes().chunks(100_000).collect();
+        for (n, piece) in pieces.iter().enumerate() {
+            let piece = std::str::from_utf8(piece).unwrap();
+            let more = n + 1 < pieces.len();
+            let frame = json!({"id":self.1,"op":op,"part":piece,"n":n,"more":more,"parts":true});
+            let data = serde_json::to_vec(&frame).unwrap();
+            let out = self.0.stdin.as_mut().unwrap();
+            let size = (data.len() + 1) as u32;
+            out.write_all(&size.to_be_bytes()).unwrap();
+            out.write_all(&[1]).unwrap();
+            out.write_all(&data).unwrap();
+            out.flush().unwrap();
+        }
+        let mut whole = String::new();
+        loop {
+            let frame = self.next_frame();
+            assert_eq!(frame["re"], self.1);
+            let Some(part) = frame["part"].as_str() else {
+                return frame;
+            };
+            whole.push_str(part);
+            if frame["more"] == false {
+                return json!({"re":self.1,"result":serde_json::from_str::<Value>(&whole).unwrap()});
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_save_for_thousands_survives_a_restart_and_runs_once() {
+    let root = tempfile::tempdir().unwrap();
+    let profile = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    protect(profile.path(), 0o700);
+    let group = large_group(root.path(), 6_000, 3_000);
+    let (e, stop, task) = serve(Service::open(root.path()).unwrap()).await;
+    provision(profile.path(), &e, 9, &[(group, 3)]);
+    let start = || {
+        let mut p = Pipe::start(profile.path());
+        p.hello();
+        p
+    };
+    let mut p = start();
+    let handle = p.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
+    let info = p.call_in_parts("groups.info", &json!({"groupId":handle}))["result"].clone();
+    let ids = |list: &str, id: &str| -> Vec<Value> {
+        let rows = info[list].as_array().unwrap();
+        rows.iter().map(|row| row[id].clone()).collect()
+    };
+    let save = |op: &str, name: &str, revision: &Value| {
+        json!({"groupId":handle,"opId":op,"expectedRevision":revision,"name":name,
+            "memberIds":ids("members", "memberId"),"botIds":ids("bots", "botId")})
+    };
+    let first = save("save-1", "Everyone", &info["revision"]);
+    assert!(first.to_string().len() > 262_144);
+    let saved = p.call_in_parts("groups.channels.create", &first)["result"].clone();
+    assert!(saved["channelId"].is_string(), "{saved}");
+    p.finish();
+
+    // The reply could have been lost: another helper gives the same answer.
+    let mut p = start();
+    assert_eq!(
+        p.call_in_parts("groups.channels.create", &first)["result"],
+        saved
+    );
+    let status = p.call(
+        "groups.commands.status",
+        &json!({"groupId":handle,"opId":"save-1"}),
+    );
+    assert_eq!(status["result"]["result"], saved);
+    let mut changed = first.clone();
+    changed["botIds"].as_array_mut().unwrap().pop();
+    let conflict = p.call_in_parts("groups.channels.create", &changed);
+    assert_eq!(conflict["error"], "id_conflict");
+    let channel = json!({"groupId":handle,"channelId":saved["channelId"]});
+    let access = p.call_in_parts("groups.channels.info", &channel)["result"].clone();
+    assert_eq!(access["memberIds"].as_array().unwrap().len(), 6_000);
+    assert_eq!(access["botIds"].as_array().unwrap().len(), 3_000);
+    // A wrong ID among thousands is refused, and the helper goes on.
+    let mut wrong = save("save-2", "Wrong", &saved["revision"]);
+    wrong["memberIds"][5] = json!("ee".repeat(16));
+    let refused = p.call_in_parts("groups.channels.create", &wrong);
+    assert_eq!(refused["error"], "access_denied");
+    assert!(p.call("groups.list", &json!({}))["result"].is_object());
+    p.finish();
+
+    // A save's bulk goes once its receipt is known; one refused outright leaves
+    // nothing, and one whose outcome is unclear stays whole.
+    let large = "SELECT count(*) FROM large_commands";
+    assert_eq!(count(profile.path(), large), 1);
+    let mut p = start();
+    let stale = save("save-3", "Late", &info["revision"]);
+    let stale = p.call_in_parts("groups.channels.create", &stale);
+    assert_eq!(stale["error"], "stale_revision");
+    let next = save("save-3", "Again", &saved["revision"]);
+    let next = p.call_in_parts("groups.channels.create", &next)["result"].clone();
+    assert!(next["channelId"].is_string(), "{next}");
+    // Long after, the first save still has its receipt and refuses a changed retry.
+    for _ in 0..2 {
+        assert_eq!(
+            p.call_in_parts("groups.channels.create", &first)["result"],
+            saved
+        );
+        let status = p.call(
+            "groups.commands.status",
+            &json!({"groupId":handle,"opId":"save-1"}),
+        );
+        assert_eq!(status["result"]["result"], saved);
+        let conflict = p.call_in_parts("groups.channels.create", &changed);
+        assert_eq!(conflict["error"], "id_conflict");
+        p.finish();
+        p = start();
+    }
+    p.finish();
+    assert_eq!(count(profile.path(), large), 1);
+    let size = "SELECT max(length(record)) FROM commands";
+    assert!(count(profile.path(), size) <= 17);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+/// A kept receipt is no way around the server: whoever may not read the receipt
+/// there gets nothing here, and gets it again once they may.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_kept_receipt_is_only_for_who_may_still_read_it() {
+    let root = tempfile::tempdir().unwrap();
+    let profile = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    protect(profile.path(), 0o700);
+    let group = large_group(root.path(), 3_000, 0);
+    let store = Service::open(root.path()).unwrap();
+    let admit = Command::Admit {
+        display: "Jo".into(),
+        admin: false,
+        key: key(4).public_key(),
+    };
+    let owner = store.session(group, &key(3)).unwrap();
+    let jo = owner.apply([2; 16], 1, admit).unwrap().id;
+    let allow = |on| Action::Permissions {
+        members_can_add_channels: on,
+        members_can_invite: false,
+    };
+    drop(store);
+    let (e, stop, task) = serve(Service::open(root.path()).unwrap()).await;
+    let mina = key(3);
+    let mut owner = e.open(&mina, group).await.unwrap();
+    owner.command([3; 16], allow(true)).await.unwrap();
+
+    provision(profile.path(), &e, 9, &[(group, 4)]);
+    let mut p = Pipe::start(profile.path());
+    p.hello();
+    let handle = p.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
+    let info = p.call_in_parts("groups.info", &json!({"groupId":handle}))["result"].clone();
+    let rows = info["members"].as_array().unwrap();
+    let everyone: Vec<Value> = rows.iter().map(|row| row["memberId"].clone()).collect();
+    let mut save = json!({"groupId":handle,"opId":"made","expectedRevision":info["revision"],
+        "name":"Everyone","memberIds":everyone,"botIds":[]});
+    let made = p.call_in_parts("groups.channels.create", &save)["result"].clone();
+    let channel = made["channelId"].clone();
+    assert!(channel.is_string(), "{made}");
+    let create = save.clone();
+    save["opId"] = json!("changed");
+    save["name"] = json!("All of us");
+    save["channelId"] = channel.clone();
+    save["expectedRevision"] = made["revision"].clone();
+    let changed = p.call_in_parts("groups.channels.update", &save)["result"].clone();
+    assert_eq!(changed["channelId"], channel);
+
+    let mut read = |made: bool, changed: bool| {
+        for (op, method, input, allowed) in [
+            ("made", "groups.channels.create", &create, made),
+            ("changed", "groups.channels.update", &save, changed),
+        ] {
+            let retry = p.call_in_parts(method, input);
+            let status = json!({"groupId":handle,"opId":op});
+            let status = p.call("groups.commands.status", &status);
+            if allowed {
+                assert_eq!(retry["result"]["channelId"], channel, "{op}: {retry}");
+                assert_eq!(status["result"]["state"], "committed", "{op}: {status}");
+            } else {
+                // As for a save whose bulk is still kept.
+                assert_eq!(retry["error"], "uncertain", "{op}: {retry}");
+                assert_eq!(status["error"], "access_denied", "{op}: {status}");
+            }
+        }
+    };
+    read(true, true);
+    let id: [u8; 16] = hex::decode(channel.as_str().unwrap())
+        .unwrap()
+        .try_into()
+        .unwrap();
+    // Members may no longer add channels, though its creator still manages it.
+    let mut owner = e.open(&mina, group).await.unwrap();
+    owner.command([8; 16], allow(false)).await.unwrap();
+    read(false, true);
+    owner.command([9; 16], allow(true)).await.unwrap();
+    let all = owner.channel_info(id).await.unwrap();
+    let with = |members| Selection {
+        name: "All of us".into(),
+        members,
+        bots: vec![],
+    };
+    // Taken out of the channel, still in the Group.
+    let mut others = all.member_ids.clone();
+    others.retain(|m| *m != jo);
+    let out = Action::UpdateChannel(id, with(others));
+    owner.command([4; 16], out).await.unwrap();
+    read(false, false);
+    let back = Action::UpdateChannel(id, with(all.member_ids));
+    owner.command([5; 16], back).await.unwrap();
+    // Being let in again does not make its creator its manager again.
+    read(true, false);
+    owner.command([6; 16], allow(false)).await.unwrap();
+    read(false, false);
+    let admin = Action::SetAdmin {
+        member: jo,
+        admin: true,
+    };
+    owner.command([7; 16], admin).await.unwrap();
+    read(true, true);
+    p.finish();
+    let large = "SELECT count(*) FROM large_commands";
+    assert_eq!(count(profile.path(), large), 0);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pieces_of_two_requests_are_never_joined() {
+    let profile = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    protect(profile.path(), 0o700);
+    let (_e, stop, task, _group, _ids) = one_group(profile.path(), 1).await;
+    let piece = |id: u32, op: &str, n: u32| json!({"id":id,"op":op,"part":"{","n":n,"more":true});
+    for second in [
+        piece(3, "groups.info", 1),
+        piece(2, "groups.list", 1),
+        // One is missing, or came twice.
+        piece(2, "groups.info", 2),
+        piece(2, "groups.info", 0),
+        json!({"id":3,"op":"groups.list","input":{}}),
+    ] {
+        let mut p = Pipe::start(profile.path());
+        p.hello();
+        for frame in [piece(2, "groups.info", 0), second] {
+            let data = serde_json::to_vec(&frame).unwrap();
+            let out = p.0.stdin.as_mut().unwrap();
+            let size = (data.len() + 1) as u32;
+            out.write_all(&size.to_be_bytes()).unwrap();
+            out.write_all(&[1]).unwrap();
+            out.write_all(&data).unwrap();
+            out.flush().unwrap();
+        }
+        assert!(exits_within(&mut p, std::time::Duration::from_secs(10)));
+    }
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_last_request_of_a_helper_may_still_come_in_pieces() {
+    let profile = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    protect(profile.path(), 0o700);
+    let (_e, stop, task, _group, _ids) = one_group(profile.path(), 1).await;
+    let mut p = Pipe::start(profile.path());
+    p.hello();
+    while p.1 < 65_535 {
+        assert_eq!(p.call("groups.none", &json!({}))["error"], "unsupported");
+    }
+    let padded = json!({"groupId":"x".repeat(250_000)});
+    let last = p.call_in_parts("groups.info", &padded);
+    assert!(last["error"].is_string(), "{last}");
+    p.finish();
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}

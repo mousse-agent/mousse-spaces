@@ -34,6 +34,10 @@ pub(crate) struct Transport {
     socket: Socket,
     group: Option<Id>,
     pub(crate) server_read_sync: bool,
+    /// The server serves rosters of any size.
+    pub(crate) large_rosters: bool,
+    /// The server takes a large signed command in parts.
+    pub(crate) large_commands: bool,
 }
 
 async fn connect(endpoint: &Endpoint) -> Result<Socket> {
@@ -357,6 +361,8 @@ impl Transport {
             socket,
             group: None,
             server_read_sync: false,
+            large_rosters: false,
+            large_commands: false,
         })
     }
 
@@ -369,6 +375,8 @@ impl Transport {
             socket,
             group: None,
             server_read_sync: false,
+            large_rosters: false,
+            large_commands: false,
         };
         let mut hello = vec![(1, bytes(&client)), (2, Array(vec![Uint(1)]))];
         if declare {
@@ -410,14 +418,12 @@ impl Transport {
         };
         let challenge = Challenge::verify(&response.bytes(1)?, endpoint.server, client, now()?)
             .map_err(|_| Error::Trust)?;
-        t.server_read_sync = declare
-            && matches!(
-                response.optional(2),
-                Some(Array(names))
-                    if names
-                        .iter()
-                        .any(|n| matches!(n, Text(s) if s == spaces_core::wire::FEATURE_READ_SYNC))
-            );
+        if let (true, Some(Array(names))) = (declare, response.optional(2)) {
+            let has = |feature| names.iter().any(|n| matches!(n, Text(s) if s == feature));
+            t.server_read_sync = has(spaces_core::wire::FEATURE_READ_SYNC);
+            t.large_rosters = has(spaces_core::wire::FEATURE_LARGE_ROSTERS);
+            t.large_commands = has(spaces_core::wire::FEATURE_LARGE_COMMANDS);
+        }
         t.group = group;
         let request = random()?;
         let body = proof(&login, &challenge, request)?;

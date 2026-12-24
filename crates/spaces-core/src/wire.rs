@@ -3,7 +3,7 @@ pub mod directory;
 mod signer;
 pub use signer::{Purpose, SpaceRecord, SpaceSigner};
 
-use crate::{label, Id, PublicKey, Selection, MAX_BOTS, MAX_PEOPLE};
+use crate::{label, Id, PublicKey, Selection};
 pub use mousse_net_core::cbor::{Fields, Value};
 use mousse_net_core::{
     cbor::{encode, FieldError},
@@ -36,6 +36,16 @@ pub const FEATURE_INACTIVE_BOTS: &str = "inactive-bots";
 /// optional `maxRead` field 6 on `ChannelSummary`, and private `"read"` live
 /// events).
 pub const FEATURE_READ_SYNC: &str = "read-sync";
+/// Echoed in `challenge` field 2 by servers that serve rosters of any size:
+/// `group.roster` pages of up to `directory::ROSTER_PAGE` rows,
+/// `channel.info` without its ID lists, `channel.roster` and paged
+/// `bot.pending`.
+pub const FEATURE_LARGE_ROSTERS: &str = "large-rosters";
+/// Echoed in `challenge` field 2 by servers that take a signed command too
+/// large for one frame as `command.part` frames, then run it by its digest.
+pub const FEATURE_LARGE_COMMANDS: &str = "large-commands";
+/// Bytes of a signed command in one `command.part`.
+pub const COMMAND_PART: usize = 12 * 1024;
 pub type Hash = [u8; 32];
 #[derive(Debug, thiserror::Error)]
 #[error("invalid_record")]
@@ -118,7 +128,7 @@ impl Frame {
     /// These reads always fit in a single control reply, including the envelope.
     pub fn reply_limit(request_kind: &str) -> usize {
         match request_kind {
-            "channel.list" | "channel.info" | "group.roster" => CONTROL,
+            "channel.list" | "channel.info" | "channel.roster" => CONTROL,
             _ => FRAME,
         }
     }
@@ -869,10 +879,11 @@ impl Action {
                 let update = verb == "channel.update";
                 let first = if update { 2 } else { 1 };
                 // The store validates the name after authorizing the mutation.
+                // The frame, or the server's room for its parts, bounds both lists.
                 let selection = Selection {
                     name: p.text(first)?,
-                    members: read_ids(&mut p, first + 1, MAX_PEOPLE)?,
-                    bots: read_ids(&mut p, first + 2, MAX_BOTS)?,
+                    members: read_ids(&mut p, first + 1, usize::MAX)?,
+                    bots: read_ids(&mut p, first + 2, usize::MAX)?,
                 };
                 ensure(selection.members.contains(&caller))?;
                 if update {
@@ -1025,7 +1036,6 @@ impl Mutation {
         g: Option<Id>,
         member: Option<Id>,
     ) -> Result<(Self, u64)> {
-        ensure(raw.len() <= CONTROL)?;
         let mut f = Fields::decode(&checked(raw, actor)?)?;
         ensure(
             f.text(1)? == "mousse-spaces-command-v1"
@@ -1041,7 +1051,10 @@ impl Mutation {
         } else {
             None
         };
-        let action = Action::parse(&f.text(6)?, &f.bytes(7)?, op, actor, member)?;
+        // Only a channel's access list grows with the Group.
+        let verb = f.text(6)?;
+        ensure(raw.len() <= CONTROL || matches!(&*verb, "channel.create" | "channel.update"))?;
+        let action = Action::parse(&verb, &f.bytes(7)?, op, actor, member)?;
         f.finish()?;
         Ok((
             Self {

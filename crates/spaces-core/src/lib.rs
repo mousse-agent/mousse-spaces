@@ -12,8 +12,6 @@ use sha2::{Digest, Sha256};
 use unicode_normalization::UnicodeNormalization;
 
 pub type Id = [u8; 16];
-pub const MAX_PEOPLE: usize = 256;
-pub const MAX_BOTS: usize = 256;
 pub const MAX_CHANNELS: usize = 256;
 pub const MAX_LABEL_BYTES: usize = 4096;
 pub const BOT_LOOK_MAX: usize = 64;
@@ -85,11 +83,8 @@ impl Selection {
         self.normalize_roster()
     }
 
-    /// Bound and order both lists without deduplicating or adding principals.
+    /// Order both lists without deduplicating or adding principals.
     pub fn normalize_roster(&mut self) -> Result<(), Error> {
-        if self.members.len() > MAX_PEOPLE || self.bots.len() > MAX_BOTS {
-            return Err(Error::Limit);
-        }
         for ids in [&mut self.members, &mut self.bots] {
             ids.sort_unstable();
             if ids.windows(2).any(|w| w[0] == w[1]) {

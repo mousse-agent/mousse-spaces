@@ -42,7 +42,8 @@ impl ManagedGrant {
 }
 
 impl ManagedStore {
-    pub(crate) fn assigned(&self, grant: ManagedGrant) -> Result<Connection> {
+    /// Whether the grant is current and names this Space's stage and policy.
+    pub(crate) fn bound(&self, grant: &ManagedGrant) -> Result<()> {
         grant.current()?;
         let r = grant.receipt;
         let l = grant.limits;
@@ -54,6 +55,12 @@ impl ManagedStore {
         if !bound {
             return Err(Denied.into());
         }
+        Ok(())
+    }
+
+    pub(crate) fn assigned(&self, grant: ManagedGrant) -> Result<Connection> {
+        self.bound(&grant)?;
+        let (r, l) = (grant.receipt, grant.limits);
         let dir = files::slot(&self.spaces, r.space_id, false)?;
         let db = r.connect(&dir, false, l)?;
         files::enable_wal(&db)?;
@@ -167,6 +174,35 @@ impl ManagedStore {
         self.open_or_bind(grant, false, now_ms())
     }
 
+    /// `authorized` for one poll of live delivery: the same checks, through
+    /// the file the polls of this Space share.
+    pub fn authorized_live(&self, grant: ManagedGrant) -> Result<RemoteSession<'_>> {
+        let space = grant.receipt.space_id;
+        let mut db = match self.opened.take(space) {
+            Some(db) => {
+                self.bound(&grant)?;
+                db
+            }
+            None => self.assigned(grant)?,
+        };
+        let principal = binding::open_or_bind_tx(&mut db, grant, false, now_ms())?;
+        if !matches!(principal, crate::Principal::Person { .. }) {
+            return Err(spaces_core::Error::Denied.into());
+        }
+        self.opened.keep(space, db);
+        Ok(RemoteSession(Session {
+            source: Source::Managed(self, grant),
+            group: space,
+            key: grant.device,
+            live: true,
+        }))
+    }
+
+    /// Close the file kept open for live delivery to `space`, or every one.
+    pub fn close_live(&self, space: Option<Id>) {
+        self.opened.close(space);
+    }
+
     /// Open an enrolled device, backfilling legacy `NULL` `endpoint_ref` rows
     /// and (only when `auto_bind` is true) binding a fresh device key to the
     /// single active member owning `grant.person_ref`.
@@ -186,6 +222,7 @@ impl ManagedStore {
             source: Source::Managed(self, grant),
             group: grant.receipt.space_id,
             key: grant.device,
+            live: false,
         };
         Ok(RemoteSession(session))
     }
@@ -197,6 +234,7 @@ impl ManagedStore {
             source: Source::Managed(self, grant),
             group: grant.receipt.space_id,
             key: grant.device,
+            live: false,
         };
         crate::bots::checked_bot(session, &self.assigned(grant)?)
     }

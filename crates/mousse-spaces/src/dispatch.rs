@@ -5,7 +5,7 @@ use spaces_core::{
     pass::{Expect, Mode, SpacePass},
     wire::{
         self, bytes, count,
-        directory::{ChannelInfo, List},
+        directory::{ChannelInfo, ChannelRoster, List, LISTED, ROSTER_PAGE},
         ensure, key, optional_id, pack, text, Action, Challenge, Fields, Frame, Login,
         PendingState, Proof,
         Value::*,
@@ -294,6 +294,15 @@ pub(crate) struct Features {
     pub(crate) inactive_bots: bool,
 }
 
+/// Requests that take one frame for every few hundred people or bots. Checking the
+/// whole file for each would take the square of the Group's size.
+fn paged(kind: &str) -> bool {
+    matches!(
+        kind,
+        "group.roster" | "channel.roster" | "bot.pending" | "command.part"
+    )
+}
+
 pub(crate) enum State {
     New,
     /// A creator code exchange bound to this socket's local channel handle.
@@ -308,6 +317,8 @@ pub(crate) enum State {
         features: Features,
         /// Member ID recorded after a `read.advance` for targeted wakeup.
         read_member: Option<Id>,
+        /// The parts so far of a command too large for one frame.
+        upload: Option<Upload>,
     },
     /// A device revoked by its own leave or Group deletion: status only.
     /// A hosted one keeps the pass it was admitted under.
@@ -350,6 +361,68 @@ impl State {
             State::Active { proof, .. } | State::Departed(proof, _) => proof.group(),
             _ => None,
         }
+    }
+}
+
+/// A signed command arriving in parts. Nothing runs until all of it is here
+/// and matches its digest; a lost socket drops it.
+pub(crate) struct Upload {
+    digest: [u8; 32],
+    signed: Vec<u8>,
+    /// The most it may hold: a command naming everyone the Group ever had.
+    room: usize,
+}
+impl Upload {
+    /// Add the part in `body`; returns the bytes held. A part at 0 starts over.
+    fn add(
+        slot: &mut Option<Self>,
+        body: &[u8],
+        room: impl FnOnce() -> Result<usize>,
+    ) -> Result<u64> {
+        let mut f = Fields::decode(body)?;
+        let digest = f.fixed(1)?;
+        let at = count(&mut f, 2)?;
+        let part = f.bytes(3)?;
+        f.finish()?;
+        ensure((1..=wire::COMMAND_PART).contains(&part.len()))?;
+        if at == 0 {
+            *slot = Some(Self {
+                digest,
+                signed: Vec::new(),
+                room: room()?,
+            });
+        }
+        let held = slot
+            .as_mut()
+            .filter(|u| u.digest == digest && u.signed.len() as u64 == at)
+            .ok_or(wire::Invalid)?;
+        if held.signed.len() + part.len() > held.room {
+            *slot = None;
+            return Err(spaces_store::Error::from(spaces_core::Error::Limit).into());
+        }
+        held.signed.extend(part);
+        Ok(held.signed.len() as u64)
+    }
+
+    /// The signed command of a `command` or `status`: in the frame itself, or
+    /// the finished upload it names. An upload is used once.
+    fn signed(slot: &mut Option<Self>, body: &[u8]) -> Result<Vec<u8>> {
+        let mut f = Fields::decode(body)?;
+        let signed = match f.optional(1) {
+            Some(Bytes(signed)) => signed,
+            Some(_) => return Err(wire::Invalid.into()),
+            None => {
+                let digest: [u8; 32] = f.fixed(2)?;
+                let held = slot.take().ok_or(wire::Invalid)?;
+                ensure(
+                    held.digest == digest
+                        && <sha2::Sha256 as sha2::Digest>::digest(&held.signed)[..] == digest,
+                )?;
+                held.signed
+            }
+        };
+        f.finish()?;
+        Ok(signed)
     }
 }
 
@@ -425,10 +498,23 @@ impl Engine {
         }
     }
 
+    /// Close the files live delivery keeps open: `group`'s, or every one.
+    pub fn close_live(&self, group: Option<Id>) {
+        match &self.backend {
+            Backend::Standalone { store, .. } => store.close_live(group),
+            Backend::Managed(m) => m.store.close_live(group),
+        }
+    }
+
     pub fn respond(&mut self, state: &mut State, request: Frame) -> Frame {
         // Authentication consumes the challenge before consulting the Group.
         let established =
             matches!(&*state, State::Active { proof, .. } if proof.group() == request.group);
+        // The pages of a list share one opened file as well. Signing in closed
+        // it, so each connection's first page checks all of it.
+        if request.group.is_some() && !(established && paged(&request.kind)) {
+            self.close_live(request.group);
+        }
         let (kind, body) = match self.dispatch(state, &request) {
             Ok(response) => response,
             Err(err) => {
@@ -527,7 +613,14 @@ impl Engine {
                 };
                 let body = pack(vec![
                     (1, Bytes(c.signed(&self.signing))),
-                    (2, Array(vec![Text(wire::FEATURE_READ_SYNC.into())])),
+                    (
+                        2,
+                        Array(vec![
+                            Text(wire::FEATURE_READ_SYNC.into()),
+                            Text(wire::FEATURE_LARGE_ROSTERS.into()),
+                            Text(wire::FEATURE_LARGE_COMMANDS.into()),
+                        ]),
+                    ),
                 ]);
                 *state = State::Challenged(c, features);
                 Ok(("challenge", body))
@@ -560,6 +653,7 @@ impl Engine {
                                 channel_cursor: None,
                                 features,
                                 read_member: None,
+                                upload: None,
                             },
                             Admitted::Once(endpoint, seq) => State::Finished(endpoint, seq),
                             Admitted::Departed(live) => State::Departed(proof, Some(live)),
@@ -651,6 +745,7 @@ impl Engine {
                     channel_cursor: None,
                     features,
                     read_member: None,
+                    upload: None,
                 };
                 Ok(("ok", body))
             }
@@ -689,6 +784,7 @@ impl Engine {
                     channel_cursor,
                     features,
                     read_member,
+                    upload,
                 },
             ) if proof.group() == r.group => {
                 let session = match (&mut self.backend, grant.as_deref().copied()) {
@@ -720,7 +816,11 @@ impl Engine {
                             )?;
                             return Ok(("ok", body));
                         }
-                        m.store.authorized(grant)?
+                        if paged(kind) {
+                            m.store.authorized_live(grant)?
+                        } else {
+                            m.store.authorized(grant)?
+                        }
                     }
                     (Backend::Standalone { store, .. }, None)
                         if matches!(proof.login(), Login::Bot) =>
@@ -731,7 +831,11 @@ impl Engine {
                     }
                     (Backend::Standalone { store, creator, .. }, None) => {
                         if !matches!(proof.login(), Login::Creator) {
-                            store.remote(proof)?
+                            if paged(kind) {
+                                store.remote_live(proof)?
+                            } else {
+                                store.remote(proof)?
+                            }
                         } else {
                             let signed = single(&r.body)?;
                             let creator = creator.ok_or(wire::Invalid)?;
@@ -785,11 +889,22 @@ impl Engine {
                         }
                     }
                     "channel.info" => {
-                        let mut info = session.channel_info(ChannelInfo::target(&r.body)?)?;
+                        let (channel, lists) = ChannelInfo::target(&r.body)?;
+                        let mut info = session.channel_info(channel, lists)?;
+                        // An older client reads no longer list. Never cut it short.
+                        if info.member_ids.len().max(info.bot_ids.len()) > LISTED {
+                            return Err(UpdateRequired.into());
+                        }
                         if !features.read_sync {
                             info.summary.max_read = None;
                         }
-                        info.encode()
+                        info.encode(lists)
+                    }
+                    "channel.roster" => {
+                        let (channel, list, after, limit) = ChannelRoster::parse(&r.body)?;
+                        session
+                            .channel_roster(channel, list, after, limit)?
+                            .encode()
                     }
                     "read.advance" => {
                         let mut f = Fields::decode(&r.body)?;
@@ -812,8 +927,17 @@ impl Engine {
                             (5, Uint(u64::from(people.members_can_invite))),
                         ])
                     }
+                    "command.part" => {
+                        let room = || {
+                            // An ID takes 17 bytes, besides all else a small command holds.
+                            let ids = usize::try_from(session.principals()?)?;
+                            Ok(ids.saturating_mul(17).saturating_add(wire::CONTROL))
+                        };
+                        let held = Upload::add(upload, &r.body, room)?;
+                        pack(vec![(1, Uint(held))])
+                    }
                     "command" | "status" => {
-                        let signed = single(&r.body)?;
+                        let signed = Upload::signed(upload, &r.body)?;
                         let (receipt, action) = if kind == "status" {
                             session.command_status(&signed)?
                         } else {
@@ -883,9 +1007,26 @@ impl Engine {
                         pack(out)
                     }
                     "bot.pending" => {
-                        Fields::decode(&r.body)?.finish()?;
-                        let rows = session
-                            .pending_bots()?
+                        let mut f = Fields::decode(&r.body)?;
+                        let after = optional_id(&mut f, 1)?;
+                        let paged = f.optional(2);
+                        f.finish()?;
+                        let limit = match paged {
+                            None if after.is_none() => None,
+                            Some(Uint(n)) if (1..=ROSTER_PAGE).contains(&n) => Some(n as usize),
+                            _ => return Err(wire::Invalid.into()),
+                        };
+                        // An older client reads one bounded reply. Never cut it short.
+                        let take = limit.unwrap_or(LISTED);
+                        let (mut pending, revision) =
+                            session.pending_bots_after(after, take + 1)?;
+                        let more = pending.len() > take;
+                        if more && limit.is_none() {
+                            return Err(UpdateRequired.into());
+                        }
+                        pending.truncate(take);
+                        let next = pending.last().filter(|_| more).map(|b| b.id);
+                        let rows = pending
                             .into_iter()
                             .map(|b| {
                                 Map(vec![
@@ -895,7 +1036,10 @@ impl Engine {
                                 ])
                             })
                             .collect();
-                        pack(vec![(1, Array(rows))])
+                        let mut fields = vec![(1, Array(rows))];
+                        fields.extend(next.map(|id: Id| (2, bytes(&id))));
+                        fields.extend(limit.map(|_| (3, Uint(revision))));
+                        pack(fields)
                     }
                     "pending.list" => {
                         let mut f = Fields::decode(&r.body)?;
@@ -1224,5 +1368,57 @@ mod tests {
         assert!(l
             .renew(&pass(1_000), grant(t + Duration::from_secs(60)), 1_000, t)
             .is_err());
+    }
+}
+
+#[cfg(test)]
+mod upload_tests {
+    use super::*;
+
+    fn part(digest: [u8; 32], at: u64, bytes: &[u8]) -> Vec<u8> {
+        let bytes = Bytes(bytes.to_vec());
+        pack(vec![(1, Bytes(digest.to_vec())), (2, Uint(at)), (3, bytes)])
+    }
+
+    #[test]
+    fn an_upload_runs_only_whole_in_order_once_and_within_its_room() {
+        let signed = vec![7; 30_000];
+        let digest: [u8; 32] = <sha2::Sha256 as sha2::Digest>::digest(&signed).into();
+        let named = pack(vec![(2, Bytes(digest.to_vec()))]);
+        let room = || Ok(30_000);
+        let cut = wire::COMMAND_PART;
+        let mut slot = None;
+        // Nothing yet, a part from the middle, and an empty or oversized one.
+        assert!(Upload::signed(&mut slot, &named).is_err());
+        assert!(Upload::add(&mut slot, &part(digest, 5, &signed[..9]), room).is_err());
+        assert!(Upload::add(&mut slot, &part(digest, 0, &[]), room).is_err());
+        assert!(Upload::add(&mut slot, &part(digest, 0, &signed[..=cut]), room).is_err());
+
+        let first = part(digest, 0, &signed[..cut]);
+        assert_eq!(Upload::add(&mut slot, &first, room).unwrap(), cut as u64);
+        // A repeated, skipped or foreign part adds nothing.
+        for (d, at) in [(digest, 1), (digest, 2 * cut as u64), ([1; 32], cut as u64)] {
+            assert!(Upload::add(&mut slot, &part(d, at, &signed[..9]), room).is_err());
+        }
+        // Run too early: refused, and what was there is gone.
+        assert!(Upload::signed(&mut slot, &named).is_err());
+        assert!(slot.is_none());
+
+        // Whole and in order, after starting over.
+        for _ in 0..2 {
+            for (n, bytes) in signed.chunks(cut).enumerate() {
+                Upload::add(&mut slot, &part(digest, (n * cut) as u64, bytes), room).unwrap();
+            }
+        }
+        assert_eq!(Upload::signed(&mut slot, &named).unwrap(), signed);
+        assert!(Upload::signed(&mut slot, &named).is_err());
+
+        // One byte more than the Group's room is refused and freed.
+        let small = || Ok(cut + 1);
+        Upload::add(&mut slot, &first, small).unwrap();
+        let over = part(digest, cut as u64, &signed[..2]);
+        let err = Upload::add(&mut slot, &over, small).unwrap_err();
+        assert_eq!(failure(err.downcast_ref(), true, false).0, "limit");
+        assert!(slot.is_none());
     }
 }

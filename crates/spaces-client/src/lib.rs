@@ -9,7 +9,9 @@ pub use bot::{BotClient, Mention, Mentions, ReplyStatus};
 pub use outline::Outline;
 pub use pairing::{ClaimState, SetupCandidate};
 mod transport;
-pub use directory::{Bot, ChannelInfo, ChannelSummary, GroupDirectory, Member, Page, PAGE_LIMIT};
+pub use directory::{
+    Bot, ChannelInfo, ChannelSummary, GroupDirectory, Member, Page, PAGE_LIMIT, ROSTER_PAGE,
+};
 pub use live::{Event, Subscription};
 use mousse_net_core::identity::SoftwareKey;
 use renew::Renewal;
@@ -778,7 +780,7 @@ impl Draft {
         save_record(path, self.server, &self.signed, self.annotation())
     }
     pub fn load(path: &Path) -> Result<Self> {
-        let (server, signed, meta) = load_record(path)?;
+        let (server, signed, meta) = load_record(path, RECORD)?;
         Self::open(server, signed, meta)
     }
     fn open(server: PublicKey, signed: Vec<u8>, meta: Option<Vec<u8>>) -> Result<Self> {
@@ -805,6 +807,8 @@ impl Draft {
 
 /// The largest outbox record: one message, one annotation and the server key.
 const RECORD: usize = 19_000;
+/// The most read of a saved command, which names everyone a channel is for.
+const COMMAND_RECORD: usize = 64 << 20;
 
 fn encode_record(server: PublicKey, signed: &[u8], meta: Option<&[u8]>) -> Vec<u8> {
     let mut fields = vec![(1, wire::key(server)), (2, bytes(signed))];
@@ -838,16 +842,16 @@ fn save_record(path: &Path, server: PublicKey, signed: &[u8], meta: Option<&[u8]
 }
 type Record = (PublicKey, Vec<u8>, Option<Vec<u8>>);
 
-fn load_record(path: &Path) -> Result<Record> {
+fn load_record(path: &Path, limit: usize) -> Result<Record> {
     let mut data = Vec::new();
     File::open(path)
-        .and_then(|file| file.take(RECORD as u64).read_to_end(&mut data))
+        .and_then(|file| file.take(limit as u64).read_to_end(&mut data))
         .map_err(|_| Error::Outbox)?;
-    decode_record(&data)
+    decode_record(&data, limit)
 }
 
-fn decode_record(data: &[u8]) -> Result<Record> {
-    if data.len() >= RECORD {
+fn decode_record(data: &[u8], limit: usize) -> Result<Record> {
+    if data.len() >= limit {
         return Err(Error::Invalid);
     }
     let mut f = Fields::decode(data)?;
@@ -1056,7 +1060,7 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
 
     /// Restore a command saved with [`PreparedCommand::record`] for this session.
     pub fn restore_command(&self, record: &[u8]) -> Result<PreparedCommand> {
-        let (server, signed, meta) = decode_record(record)?;
+        let (server, signed, meta) = decode_record(record, COMMAND_RECORD)?;
         if meta.is_some() {
             return Err(Error::Invalid);
         }
@@ -1066,7 +1070,7 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
     }
 
     pub fn load_command(&self, path: &Path) -> Result<PreparedCommand> {
-        let (server, signed, meta) = load_record(path)?;
+        let (server, signed, meta) = load_record(path, COMMAND_RECORD)?;
         if meta.is_some() {
             return Err(Error::Invalid);
         }
@@ -1097,10 +1101,27 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
     ) -> Result<CommandInFlight<'_>> {
         let command = self.verify_command(saved)?;
         let request = random()?;
-        self.ready()
-            .await?
-            .write(kind, request, pack(vec![(1, bytes(&saved.signed))]))
-            .await?;
+        let transport = self.ready().await?;
+        // The frame around the record takes less than 256 bytes.
+        let body = if saved.signed.len() + 256 <= wire::CONTROL {
+            vec![(1, bytes(&saved.signed))]
+        } else if transport.large_commands {
+            // The same signed record in parts: the server runs all of it or nothing.
+            let digest = bytes(&<sha2::Sha256 as sha2::Digest>::digest(&saved.signed));
+            let mut held = 0;
+            for part in saved.signed.chunks(wire::COMMAND_PART) {
+                let body = vec![(1, digest.clone()), (2, Uint(held)), (3, bytes(part))];
+                let mut f = transport.exchange("command.part", pack(body), "ok").await?;
+                held += part.len() as u64;
+                if count(&mut f, 1)? != held {
+                    return Err(Error::Invalid);
+                }
+            }
+            vec![(2, digest)]
+        } else {
+            return Err(Error::Limit);
+        };
+        transport.write(kind, request, pack(body)).await?;
         Ok(CommandInFlight {
             transport: &mut self.transport,
             revision: &mut self.revision,
@@ -1218,22 +1239,55 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
     /// them yet, as `(bot ID, name, owner member ID)`. Withdraw one with
     /// `Action::RemoveBot`.
     pub async fn pending_bots(&mut self) -> Result<Vec<(Id, String, Id)>> {
-        let mut f = self
-            .transport
-            .exchange("bot.pending", pack(vec![]), "ok")
-            .await?;
-        let rows = f.array(1)?;
-        if rows.len() > spaces_core::MAX_BOTS {
-            return Err(Error::Invalid);
+        match self.read_pending_bots().await {
+            // The Group changed between two pages: read it once more.
+            Err(Error::Stale) => self.read_pending_bots().await,
+            result => result,
         }
-        rows.into_iter()
-            .map(|row| {
+    }
+
+    async fn read_pending_bots(&mut self) -> Result<Vec<(Id, String, Id)>> {
+        let paged = self.transport.large_rosters;
+        let mut bots: Vec<(Id, String, Id)> = Vec::new();
+        let mut read_at = None;
+        loop {
+            let mut body = Vec::new();
+            if paged {
+                body.push((2, Uint(ROSTER_PAGE)));
+                body.extend(bots.last().map(|(id, ..)| (1, bytes(id))));
+            }
+            let mut f = self
+                .transport
+                .exchange("bot.pending", pack(body), "ok")
+                .await?;
+            let rows = f.array(1)?;
+            let next = wire::optional_id(&mut f, 2)?;
+            // A next page that brings nothing new could go on for ever.
+            if rows.len() > ROSTER_PAGE as usize || (next.is_some() && rows.is_empty()) {
+                return Err(Error::Invalid);
+            }
+            if paged {
+                let revision = count(&mut f, 3)?;
+                if *read_at.get_or_insert(revision) != revision {
+                    return Err(Error::Stale);
+                }
+            }
+            for row in rows {
                 let mut p = Fields::from_value(row)?;
                 let bot = (p.fixed(1)?, p.text(2)?, p.fixed(3)?);
                 p.finish()?;
-                Ok(bot)
-            })
-            .collect()
+                if bots.last().is_some_and(|(last, ..)| *last >= bot.0) {
+                    return Err(Error::Invalid);
+                }
+                bots.push(bot);
+            }
+            if next.is_none() {
+                return Ok(bots);
+            }
+            if next != bots.last().map(|(id, ..)| *id) {
+                return Err(Error::Invalid);
+            }
+        }
     }
 
     pub async fn pending(&mut self, after: Option<Id>) -> Result<Vec<Pending>> {
@@ -1307,7 +1361,7 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
 
     /// Recover only the original signed intent for this authenticated session.
     pub fn restore_draft(&self, record: &[u8], channel: Id, text: &str) -> Result<Draft> {
-        let (server, signed, meta) = decode_record(record)?;
+        let (server, signed, meta) = decode_record(record, RECORD)?;
         let draft = Draft::open(server, signed, meta)?;
         self.check_draft(&draft)?;
         if draft.message.channel != channel || draft.message.text != text {

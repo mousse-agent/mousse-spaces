@@ -56,10 +56,6 @@ fn approval_rechecks_policy_without_consuming_the_pending_request() {
             approve: true,
         },
     );
-    assert!(matches!(
-        remote.apply_signed(&accept, 3),
-        Err(Policy(Limit))
-    ));
     refresh(3, 2, approved - 1);
     assert!(matches!(
         remote.apply_signed(&accept, 3),

@@ -301,7 +301,7 @@ pub(super) fn prepare(profile: &mut Profile, input: &str) -> Result<Value> {
     let secret = Zeroizing::new(*key.secret_bytes());
     let inserted = profile.db.execute(
         "INSERT INTO bot_keys(scope,op_id,name,secret)
-         SELECT ?,?,?,? WHERE (SELECT count(*) FROM bot_keys WHERE secret IS NOT NULL)<256",
+         VALUES(?,?,?,?)",
         params![req.group_id, req.op_id, req.name, secret.as_slice()],
     )?;
     if inserted != 1 {
@@ -858,7 +858,7 @@ pub(super) async fn mentions(profile: &mut Profile, input: &str) -> Result<Value
         };
         conn.finish().await;
         let inserted = db.execute(
-            "INSERT INTO bot_starts(scope,bot,start) SELECT ?,?,? WHERE (SELECT count(*) FROM bot_starts)<256",
+            "INSERT INTO bot_starts(scope,bot,start) VALUES(?,?,?)",
             params![req.group_id, bot, i64::try_from(head).map_err(|_| STORAGE)?],
         )?;
         if inserted != 1 {
@@ -897,7 +897,7 @@ pub(super) async fn mentions(profile: &mut Profile, input: &str) -> Result<Value
         json!({"groupId":req.group_id,"botId":req.bot_id,"start":start.to_string(),
             "head":page.head.to_string(),"mentions":rows})
     };
-    // One reply frame holds at most LIMIT bytes. Keep the longest oldest-first
+    // One reply frame holds at most FRAME bytes. Keep the longest oldest-first
     // prefix that fits; the caller reads on after its last cursor.
     while rows.len() > 1 && !fits(&page_of(&rows))? {
         rows.pop();
@@ -914,7 +914,7 @@ pub(super) async fn mentions(profile: &mut Profile, input: &str) -> Result<Value
 const ENVELOPE: usize = 64;
 
 fn fits(result: &Value) -> Result<bool> {
-    Ok(serde_json::to_vec(result).map_err(|_| STORAGE)?.len() + ENVELOPE < crate::LIMIT)
+    Ok(serde_json::to_vec(result).map_err(|_| STORAGE)?.len() + ENVELOPE < crate::FRAME)
 }
 
 /// Shorten one mention's text until its page fits, and flag it. Its IDs are

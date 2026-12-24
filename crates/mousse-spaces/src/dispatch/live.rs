@@ -89,12 +89,12 @@ impl Engine {
                     .assignments
                     .current(grant.receipt.space_id, grant.receipt.epoch, now)?;
                 ensure(a.limits == grant.limits && a.history_days == history_days)?;
-                Ok(m.store.authorized(grant)?)
+                Ok(m.store.authorized_live(grant)?)
             }
             (Backend::Standalone { store, .. }, None)
                 if !matches!(proof.login(), Login::Creator) =>
             {
-                Ok(store.remote(proof)?)
+                Ok(store.remote_live(proof)?)
             }
             _ => Err(wire::Invalid.into()),
         }

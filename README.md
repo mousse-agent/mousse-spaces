@@ -273,6 +273,7 @@ order shown. Omitted fields keep their positions. Flags use unsigned 0 or 1.
 | --- | --- |
 | `channel.list(after?, limit)` | `([summary], next?, revision)` |
 | `channel.info(channelId)` | `(summary, memberIds, botIds, revision, canManage, adminsOnly, muted)` |
+| `channel.roster(channelId, after?, limit, kind)` | `([id], next?, revision)` |
 | `group.roster(after?, limit, kind)` | `([row], next?, revision)` |
 
 The standalone roster extension takes text `members` for rows
@@ -280,8 +281,21 @@ The standalone roster extension takes text `members` for rows
 Both order by ID bytes. Channels order by `general` first, then name with
 ASCII case folding. Start with no cursor. Pass the last returned ID in
 `next` as the exclusive `after` for that same list, Group and revision.
-Only pages with more visible rows include `next`. Limits are 1–24 so even
-maximum-length names fit a 16 KiB control reply.
+Only pages with more visible rows include `next`. `channel.list` limits are
+1–24 so even maximum-length names fit a 16 KiB control reply.
+
+A server that names `large-rosters` in `challenge` key 2 serves people and
+bots in any number: `group.roster` takes limits up to 256 (24 on an older
+server), and `channel.roster` pages up to 512 IDs of the `members` or `bots`
+with access to one channel. `channel.info` with key 2 set to 1 leaves out both
+ID lists, so its size never depends on the channel, and `bot.pending` takes
+`(after?, limit)` with limits up to 256 and adds `next` at key 2 and the Group
+revision at key 3: pages of different revisions are not one list.
+`Client::channel_info` joins these pages; `Client::channel_state` reads the
+channel without them. Without key 2, `channel.info` and `bot.pending` answer
+`update_required` once a list passes 256 entries, the most an older client
+reads. A list is never cut short. Reading pages does not count toward a
+socket's 256 messages.
 
 A summary is `(channelId, name, isGeneral, head)`. The head is the latest
 channel sequence, zero when empty. It advances independently of the Group
@@ -317,8 +331,16 @@ Use the IDs and revision from the reviewed directory and channel info.
 
 The signed `channel.create` map uses keys 1–3 for name, member IDs and bot
 IDs. `channel.update` puts the channel ID first and uses keys 2–4 for those
-same fields. Both arrays are required, with at most 256 distinct active
-Group IDs of the correct kind per array. The client sorts each by byte
+same fields. Both arrays are required, with distinct active Group IDs of
+the correct kind. A signed command larger than a 16 KiB frame, about 900 IDs,
+goes to a server that names `large-commands` in `challenge` key 2 as
+`command.part` frames `(sha256, offset, bytes)` of up to 12 KiB, each answered
+with the bytes held. `command` or `status` with only the digest at key 2 then
+runs the whole record as one command: one signature, one permission and
+revision check, one transaction and one receipt. A socket holds one upload, no
+larger than a selection of everyone in the Group, and loses it with the
+connection; sending the same saved command again is safe. The client refuses a
+large selection for an older server with `limit` before it sends anything. The client sorts each by byte
 value. The server rejects unsorted or duplicate IDs. Both replies carry
 revision and channel ID at keys 1 and 2.
 
@@ -357,12 +379,16 @@ the exclusive boundary for the next page. Only plain text up to 16 KiB is
 supported. No edits, replies, mentions, subscriptions, search or retention.
 
 This listener serializes store operations and reply release across Groups.
-It allows 16 sockets, 256 incoming messages per socket, one outstanding
-request per socket, a 60-second idle timeout and a 5-second write timeout.
+It sets no limit on signed-in or live devices. Only 64 sockets at a time may
+be signing in; others wait their turn. Each signed-in socket costs one file
+descriptor, so raise the process limit (`ulimit -n`, `LimitNOFILE=`) for a
+large server. When the system has none left, new sockets wait and connected
+devices stay. Each socket allows 256 messages besides list pages, one outstanding
+request, a 60-second idle timeout and a 5-second write timeout.
 It caps creation at 64 catalog entries. Standalone Groups without an
 installed policy allow 4,096 messages. A host policy replaces this count
-with its logical byte budget. Each Group allows 1,024 live invites and
-4,096 open applications. Denial or cancellation frees
+with its logical byte budget. A Group has no limit on people, bots, devices
+or live invites. Up to 4,096 applications may wait for a decision at once. Denial or cancellation frees
 an open slot and blocks that key on the same invite. Open applications and
 retained closures together have a hard limit of 8,192 rows per Group. At that limit
 withdraw an invite or wait for expiry before accepting more applications.
@@ -513,8 +539,8 @@ owner "$group" apply "$revoke_op" "$rev" revoke "$device"
 - `show` and `info` return the current revision. After `stale_revision`, reload
   and review the selection before submitting a fresh operation. Channel edits
   replace the complete name, member list and bot list atomically. Include
-  yourself. Use `-` for no bots. Each Group supports up to 256 active members,
-  256 active bots and 256 channels including `general`.
+  yourself. Use `-` for no bots. A Group takes any number of members and bots,
+  and up to 256 channels including `general`.
 - Only an included creator or included owner/admin may change a private
   channel. A forced removal can leave it without a manager. The owner can
   promote an existing participant through `Command::SetAdmin` in the store API.
@@ -602,6 +628,7 @@ those that `listen`. Unknown fields in a request are refused.
 |---|---|
 | stage | `{1: "stage", 2: spaceId (16 bytes), 3: epoch (uint), 4: receipt (bytes, at most 2048)}` |
 | settle | `{1: "settle", 2: spaceId, 3: epoch, 4: "inspect" or "roster" or "cancel" or "expire"}` |
+| settle (roster part) | `{1: "settle", 2: spaceId, 3: epoch, 4: "roster", 5: from (uint)}` |
 | deny | `{1: "deny", 2: endpointRef (32 bytes), 3: untilMs (uint)}` |
 | undeny | `{1: "undeny", 2: endpointRef (32 bytes)}` |
 | listen | `{1: "listen"}` |
@@ -695,7 +722,10 @@ leave, removal, role change, bot registration or removal, device revocation,
 recording or removing a person reference)
 and never decreases; `epoch`, `seq` and both lists are read in one store
 transaction. A roster larger than 256 KiB answers `too_large`, never a
-truncated list. Person references are never shown to clients. Space files
+truncated list. Read it in parts then: ask with key 5 set to 0, and again with
+the `next` at key 7 of each reply until a reply has none. A part holds up to
+3,000 rows, members before bots. Parts with the same `seq` make up one
+snapshot; when `seq` changes in between, start again at 0. Person references are never shown to clients. Space files
 staged or initialized before this bookkeeping existed gain it the next time
 the store opens them; their earlier members have no person reference.
 
@@ -771,16 +801,17 @@ Send a complete new policy to the owning `Service` on each refresh. Versions
 start at 1 and increase independently of the Group revision. Identical
 updates succeed, older versions return `stale_revision`, and a different
 policy at the same version returns `id_conflict`. Numeric values must fit
-nonnegative signed 64-bit integers. Zero capacity is enforced. The last
+nonnegative signed 64-bit integers. `max_people` is kept and reported but
+never enforced, in new and existing Groups alike. Zero bytes is enforced. The last
 installed policy persists until replaced. The host owns freshness and must
 fence writes if current authority cannot be established. A v3 file missing
 its policy cannot admit writes. There is no policy-setting wire command.
 
 Limits and content writes serialize through immediate SQLite transactions.
 Current authorization and receipt checks precede admission. A new write
-must fit both inclusive limits, including its receipt and related rows,
+must fit the inclusive byte limit, including its receipt and related rows,
 or the transaction rolls back with `limit`. Pending joins consume bytes,
-and approval consumes a seat. The separate invitation, application and roster caps still apply.
+and the separate application cap still applies.
 Downgrading below current usage or setting `read_only` freezes ordinary writes
 without evicting people or deleting history. Reads, authorized retries,
 revocations, removals, strict permission reductions, invite withdrawals,

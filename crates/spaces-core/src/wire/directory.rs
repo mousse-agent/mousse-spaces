@@ -3,10 +3,18 @@ use super::{
     bytes, count, ensure, flag, name, optional_id, pack, read_ids, text, Fields, Invalid, Result,
     Value, Value::*,
 };
-use crate::{ids, Id, MAX_BOTS, MAX_PEOPLE};
+use crate::{ids, Id};
 
 // 24 rows including 120 four-byte characters and metadata fit a 16 KiB control frame.
 pub const PAGE_LIMIT: u64 = 24;
+/// The most people or bots in one page from a server with
+/// `FEATURE_LARGE_ROSTERS`. 256 of the longest rows fit a 256 KiB reply.
+pub const ROSTER_PAGE: u64 = 256;
+/// The most IDs in one `channel.roster` page. They fit a 16 KiB reply.
+pub const ID_PAGE: u64 = 512;
+/// The longest ID list an older client reads from `channel.info`, and the
+/// most rows it reads from `bot.pending`.
+pub const LISTED: usize = 256;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum List {
@@ -16,6 +24,14 @@ pub enum List {
 }
 
 impl List {
+    /// The most rows a server gives in one page of this list.
+    pub fn page_limit(self) -> u64 {
+        match self {
+            Self::Channels => PAGE_LIMIT,
+            Self::Members | Self::Bots => ROSTER_PAGE,
+        }
+    }
+
     pub fn verb(self) -> &'static str {
         match self {
             Self::Channels => "channel.list",
@@ -82,15 +98,16 @@ impl<T: Item> Page<T> {
 
     pub fn decode(mut f: Fields, after: Option<Id>, limit: u64) -> Result<Self> {
         let rows = f.array(1)?;
-        ensure((1..=PAGE_LIMIT).contains(&limit) && rows.len() as u64 <= limit)?;
+        ensure((1..=T::LIST.page_limit()).contains(&limit) && rows.len() as u64 <= limit)?;
         let next = optional_id(&mut f, 2)?;
         let revision = count(&mut f, 3)?;
         ensure(revision > 0)?;
         let mut items: Vec<T> = Vec::with_capacity(rows.len());
         for row in rows {
             let item = T::decode(Fields::from_value(row)?)?;
-            ensure(Some(item.id()) != after && !items.iter().any(|r| r.id() == item.id()))?;
-            if T::LIST != List::Channels {
+            if T::LIST == List::Channels {
+                ensure(Some(item.id()) != after && !items.iter().any(|r| r.id() == item.id()))?;
+            } else {
                 ensure(Some(item.id()) > items.last().map(T::id).or(after))?;
             }
             items.push(item);
@@ -259,44 +276,126 @@ pub struct ChannelInfo {
 }
 
 impl ChannelInfo {
-    pub fn target(body: &[u8]) -> Result<Id> {
-        let mut f = Fields::decode(body)?;
-        let id = f.fixed(1)?;
-        f.finish()?;
-        Ok(id)
+    /// The `channel.info` request. Without `lists` the reply leaves out who
+    /// has access, which `ChannelRoster` pages give.
+    pub fn request(channel: Id, lists: bool) -> Vec<u8> {
+        let mut fields = vec![(1, bytes(&channel))];
+        if !lists {
+            fields.push((2, Uint(1)));
+        }
+        pack(fields)
     }
 
-    pub fn encode(self) -> Vec<u8> {
-        pack(vec![
+    /// The channel asked for, and whether its ID lists are wanted.
+    pub fn target(body: &[u8]) -> Result<(Id, bool)> {
+        let mut f = Fields::decode(body)?;
+        let id = f.fixed(1)?;
+        let lists = match f.optional(2) {
+            None => true,
+            Some(Uint(1)) => false,
+            Some(_) => return Err(Invalid),
+        };
+        f.finish()?;
+        Ok((id, lists))
+    }
+
+    pub fn encode(self, lists: bool) -> Vec<u8> {
+        let mut fields = vec![
             (1, self.summary.encode()),
-            (2, ids(&self.member_ids)),
-            (3, ids(&self.bot_ids)),
             (4, Uint(self.revision)),
             (5, Uint(self.can_manage.into())),
             (6, Uint(self.admins_only.into())),
             (7, Uint(self.muted.into())),
-        ])
+        ];
+        if lists {
+            fields.push((2, ids(&self.member_ids)));
+            fields.push((3, ids(&self.bot_ids)));
+        }
+        pack(fields)
     }
 
-    pub fn decode(mut f: Fields, channel: Id, caller: Id) -> Result<Self> {
+    pub fn decode(mut f: Fields, channel: Id, caller: Id, lists: bool) -> Result<Self> {
         let summary = ChannelSummary::decode(Fields::from_value(f.optional(1).ok_or(Invalid)?)?)?;
-        let member_ids = read_ids(&mut f, 2, MAX_PEOPLE)?;
+        let (member_ids, bot_ids) = if lists {
+            let members = read_ids(&mut f, 2, LISTED)?;
+            ensure(members.contains(&caller))?;
+            (members, read_ids(&mut f, 3, LISTED)?)
+        } else {
+            Default::default()
+        };
         let can_manage = flag(&mut f, 5)?;
         let revision = count(&mut f, 4)?;
-        ensure(
-            revision > 0
-                && summary.id == channel
-                && member_ids.contains(&caller)
-                && !(summary.is_general && can_manage),
-        )?;
+        ensure(revision > 0 && summary.id == channel && !(summary.is_general && can_manage))?;
         Ok(Self {
             summary,
             member_ids,
-            bot_ids: read_ids(&mut f, 3, MAX_BOTS)?,
+            bot_ids,
             revision,
             can_manage,
             admins_only: flag(&mut f, 6)?,
             muted: flag(&mut f, 7)?,
+        })
+    }
+}
+
+/// One page of who has access to a channel, in ID order.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ChannelRoster {
+    pub ids: Vec<Id>,
+    pub next: Option<Id>,
+    pub revision: u64,
+}
+
+impl ChannelRoster {
+    /// `list` is `List::Members` or `List::Bots`.
+    pub fn request(channel: Id, list: List, after: Option<Id>) -> Vec<u8> {
+        let kind = if list == List::Bots {
+            "bots"
+        } else {
+            "members"
+        };
+        let mut fields = vec![(1, bytes(&channel)), (3, Uint(ID_PAGE)), (4, text(kind))];
+        if let Some(id) = after {
+            fields.push((2, bytes(&id)));
+        }
+        pack(fields)
+    }
+
+    pub fn parse(body: &[u8]) -> Result<(Id, List, Option<Id>, u64)> {
+        let mut f = Fields::decode(body)?;
+        let channel = f.fixed(1)?;
+        let after = optional_id(&mut f, 2)?;
+        let limit = count(&mut f, 3)?;
+        let list = match f.text(4)?.as_str() {
+            "members" => List::Members,
+            "bots" => List::Bots,
+            _ => return Err(Invalid),
+        };
+        f.finish()?;
+        Ok((channel, list, after, limit))
+    }
+
+    pub fn encode(self) -> Vec<u8> {
+        let mut fields = vec![(1, ids(&self.ids)), (3, Uint(self.revision))];
+        if let Some(id) = self.next {
+            fields.push((2, bytes(&id)));
+        }
+        pack(fields)
+    }
+
+    pub fn decode(mut f: Fields, after: Option<Id>) -> Result<Self> {
+        let ids = read_ids(&mut f, 1, ID_PAGE as usize)?;
+        let next = optional_id(&mut f, 2)?;
+        let revision = count(&mut f, 3)?;
+        ensure(
+            revision > 0
+                && ids.first().is_none_or(|first| Some(*first) > after)
+                && next.is_none_or(|n| ids.last() == Some(&n)),
+        )?;
+        Ok(Self {
+            ids,
+            next,
+            revision,
         })
     }
 }
