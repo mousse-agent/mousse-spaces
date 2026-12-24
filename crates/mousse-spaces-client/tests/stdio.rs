@@ -4417,6 +4417,112 @@ async fn a_save_for_thousands_survives_a_restart_and_runs_once() {
     task.await.unwrap().unwrap();
 }
 
+/// A kept receipt is no way around the server: whoever may not read the receipt
+/// there gets nothing here, and gets it again once they may.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_kept_receipt_is_only_for_who_may_still_read_it() {
+    let root = tempfile::tempdir().unwrap();
+    let profile = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    protect(profile.path(), 0o700);
+    let group = large_group(root.path(), 3_000, 0);
+    let store = Service::open(root.path()).unwrap();
+    let admit = Command::Admit {
+        display: "Jo".into(),
+        admin: false,
+        key: key(4).public_key(),
+    };
+    let owner = store.session(group, &key(3)).unwrap();
+    let jo = owner.apply([2; 16], 1, admit).unwrap().id;
+    let allow = |on| Action::Permissions {
+        members_can_add_channels: on,
+        members_can_invite: false,
+    };
+    drop(store);
+    let (e, stop, task) = serve(Service::open(root.path()).unwrap()).await;
+    let mina = key(3);
+    let mut owner = e.open(&mina, group).await.unwrap();
+    owner.command([3; 16], allow(true)).await.unwrap();
+
+    provision(profile.path(), &e, 9, &[(group, 4)]);
+    let mut p = Pipe::start(profile.path());
+    p.hello();
+    let handle = p.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
+    let info = p.call_in_parts("groups.info", &json!({"groupId":handle}))["result"].clone();
+    let rows = info["members"].as_array().unwrap();
+    let everyone: Vec<Value> = rows.iter().map(|row| row["memberId"].clone()).collect();
+    let mut save = json!({"groupId":handle,"opId":"made","expectedRevision":info["revision"],
+        "name":"Everyone","memberIds":everyone,"botIds":[]});
+    let made = p.call_in_parts("groups.channels.create", &save)["result"].clone();
+    let channel = made["channelId"].clone();
+    assert!(channel.is_string(), "{made}");
+    let create = save.clone();
+    save["opId"] = json!("changed");
+    save["name"] = json!("All of us");
+    save["channelId"] = channel.clone();
+    save["expectedRevision"] = made["revision"].clone();
+    let changed = p.call_in_parts("groups.channels.update", &save)["result"].clone();
+    assert_eq!(changed["channelId"], channel);
+
+    let mut read = |made: bool, changed: bool| {
+        for (op, method, input, allowed) in [
+            ("made", "groups.channels.create", &create, made),
+            ("changed", "groups.channels.update", &save, changed),
+        ] {
+            let retry = p.call_in_parts(method, input);
+            let status = json!({"groupId":handle,"opId":op});
+            let status = p.call("groups.commands.status", &status);
+            if allowed {
+                assert_eq!(retry["result"]["channelId"], channel, "{op}: {retry}");
+                assert_eq!(status["result"]["state"], "committed", "{op}: {status}");
+            } else {
+                // As for a save whose bulk is still kept.
+                assert_eq!(retry["error"], "uncertain", "{op}: {retry}");
+                assert_eq!(status["error"], "access_denied", "{op}: {status}");
+            }
+        }
+    };
+    read(true, true);
+    let id: [u8; 16] = hex::decode(channel.as_str().unwrap())
+        .unwrap()
+        .try_into()
+        .unwrap();
+    // Members may no longer add channels, though its creator still manages it.
+    let mut owner = e.open(&mina, group).await.unwrap();
+    owner.command([8; 16], allow(false)).await.unwrap();
+    read(false, true);
+    owner.command([9; 16], allow(true)).await.unwrap();
+    let all = owner.channel_info(id).await.unwrap();
+    let with = |members| Selection {
+        name: "All of us".into(),
+        members,
+        bots: vec![],
+    };
+    // Taken out of the channel, still in the Group.
+    let mut others = all.member_ids.clone();
+    others.retain(|m| *m != jo);
+    let out = Action::UpdateChannel(id, with(others));
+    owner.command([4; 16], out).await.unwrap();
+    read(false, false);
+    let back = Action::UpdateChannel(id, with(all.member_ids));
+    owner.command([5; 16], back).await.unwrap();
+    // Being let in again does not make its creator its manager again.
+    read(true, false);
+    owner.command([6; 16], allow(false)).await.unwrap();
+    read(false, false);
+    let admin = Action::SetAdmin {
+        member: jo,
+        admin: true,
+    };
+    owner.command([7; 16], admin).await.unwrap();
+    read(true, true);
+    p.finish();
+    let large = "SELECT count(*) FROM large_commands";
+    assert_eq!(count(profile.path(), large), 0);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pieces_of_two_requests_are_never_joined() {
     let profile = tempfile::tempdir().unwrap();

@@ -29,6 +29,25 @@ fn received(record: &[u8]) -> Option<Id> {
     (*first == RECEIVED).then(|| id.try_into().ok()).flatten()
 }
 
+/// The result ID of a journaled command, if this device may still read it.
+async fn receipt_id(
+    client: &mut Client<'_, Binding>,
+    request: &str,
+    record: &[u8],
+) -> Result<spaces_client::Result<Option<Id>>> {
+    let Some(id) = received(record) else {
+        let saved = restore(client, record)?;
+        return Ok(client.command_status(&saved).await);
+    };
+    // Only a channel's selection is ever that large.
+    let request: Value = serde_json::from_str(request).map_err(|_| STORAGE)?;
+    let created = request["kind"] == "channels.create";
+    Ok(client
+        .may_read_receipt(id, created)
+        .await
+        .map(|()| Some(id)))
+}
+
 /// Keep the receipt of a large command in place of its record.
 fn keep_receipt(
     db: &mut rusqlite::Connection,
@@ -128,18 +147,12 @@ async fn replay(
     endpoint: &Endpoint,
     groups: &[Binding],
     scope: &str,
+    request: &str,
     record: &[u8],
     expected: u64,
 ) -> Result<Receipt> {
     let mut client = connect(endpoint, groups, scope).await?;
-    if let Some(id) = received(record) {
-        return Ok(Receipt {
-            revision: expected + 1,
-            id: Some(id),
-        });
-    }
-    let saved = restore(&client, record)?;
-    let id = match client.command_status(&saved).await {
+    let id = match receipt_id(&mut client, request, record).await? {
         Ok(id) => id,
         // A denied read is not proof of absence: access may have changed after
         // the command committed. Never resend; it stays journaled, outcome unknown.
@@ -232,7 +245,7 @@ pub(super) async fn execute_with(
     beside: Option<BotKey<'_>>,
 ) -> Result<Receipt> {
     if let Some((record, expected)) = journaled(db, scope, op, request)? {
-        let receipt = replay(endpoint, groups, scope, &record, expected).await?;
+        let receipt = replay(endpoint, groups, scope, request, &record, expected).await?;
         keep_receipt(db, scope, op, receipt.id)?;
         return Ok(receipt);
     }
@@ -321,14 +334,7 @@ async fn resume(profile: &mut Profile, scope: &str, op: &str) -> Result<Option<V
         return Err(UNKNOWN);
     };
     let mut client = connect(&profile.endpoint, &profile.groups, scope).await?;
-    let status = match received(&record) {
-        Some(id) => Ok(Some(id)),
-        None => {
-            let saved = client.restore_command(&record).map_err(|_| STORAGE)?;
-            client.command_status(&saved).await
-        }
-    };
-    match status {
+    match receipt_id(&mut client, &request, &record).await? {
         Ok(id) => {
             keep_receipt(&mut profile.db, scope, op, id)?;
             let request: Value = serde_json::from_str(&request).map_err(|_| STORAGE)?;
