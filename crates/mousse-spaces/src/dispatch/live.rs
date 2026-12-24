@@ -13,8 +13,6 @@ use spaces_core::{
 use spaces_store::RemoteSession;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// Channels per subscription.
-pub(crate) const CHANNELS: usize = 8;
 /// Messages per channel in one poll; a full batch polls again.
 const BATCH: u64 = 12;
 /// Encoded event bytes in one poll; the rest follows on the next poll.
@@ -39,6 +37,8 @@ pub(crate) struct Subscription {
     last_reads: Vec<u64>,
     read_sync: bool,
     watch_resume: bool,
+    /// Round-robin cursor so a busy channel cannot starve later channels.
+    next_channel: usize,
 }
 
 impl State {
@@ -145,7 +145,7 @@ impl Engine {
             None
         };
         f.finish()?;
-        ensure((1..=CHANNELS).contains(&list.len()))?;
+        ensure(!list.is_empty())?;
         let mut requested: Vec<(Id, Option<u64>, Option<u64>)> = Vec::with_capacity(list.len());
         let mut seen = std::collections::HashSet::with_capacity(list.len());
         for item in list {
@@ -230,13 +230,14 @@ impl Engine {
                 last_reads,
                 read_sync,
                 watch_resume,
+                next_channel: 0,
             },
         ))
     }
 
     /// Collect pending events. `Err` means access ended: close the socket.
     /// The flag asks for another poll because a batch was full.
-    pub fn events(&mut self, state: &State, sub: &Subscription) -> Result<(Events, bool)> {
+    pub fn events(&mut self, state: &State, sub: &mut Subscription) -> Result<(Events, bool)> {
         let now = u64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis())?;
         let session = self.live_session(state, now)?;
         let mut out = Vec::new();
@@ -266,7 +267,15 @@ impl Engine {
             State::Active { features, .. } => (features.floor, features.live_annotations),
             _ => (false, false),
         };
-        'channels: for (i, (channel, after)) in sub.channels.iter().enumerate() {
+        let count = sub.channels.len();
+        let start = if count == 0 {
+            0
+        } else {
+            sub.next_channel % count
+        };
+        'channels: for offset in 0..count {
+            let i = (start + offset) % count;
+            let (channel, after) = &sub.channels[i];
             let page = session.since(*channel, *after, BATCH)?;
             if sub.watch_resume && page.head < *after {
                 return Err(super::ResetRequired.into());
@@ -306,12 +315,14 @@ impl Engine {
                 let encoded = frame(pack(fields));
                 if bytes_out + encoded.len() > BATCH_BYTES && !out.is_empty() {
                     more = true;
+                    sub.next_channel = i;
                     break 'channels;
                 }
                 bytes_out += encoded.len();
                 last = seq;
                 out.push((encoded, Mark::Message(i, seq)));
             }
+            sub.next_channel = (i + 1) % count;
         }
         if sub.read_sync && sub.member_id.is_some() {
             let ids: Vec<Id> = sub.channels.iter().map(|(id, _)| *id).collect();
