@@ -5,7 +5,7 @@
 //! after the barrier. Delivery resumes from a per-channel cursor: catch-up and
 //! live events come from the same ascending query, so there are no gaps and
 //! no duplicates.
-use super::{failure, Backend, Engine, Live, Result, State};
+use super::{failure, Backend, Engine, Result, State};
 use spaces_core::{
     wire::{self, bytes, ensure, pack, text, Fields, Frame, Login, Value::*},
     Id,
@@ -74,21 +74,15 @@ impl Engine {
             return Err(wire::Invalid.into());
         };
         match (&mut self.backend, grant.as_deref().copied()) {
-            (
-                Backend::Managed(m),
-                Some(Live {
-                    grant,
-                    history_days,
-                    endpoint_ref,
-                    denial_seq,
-                    ..
-                }),
-            ) => {
-                ensure(!m.denials.denied_since(&endpoint_ref, denial_seq))?;
-                let a = m
-                    .assignments
-                    .current(grant.receipt.space_id, grant.receipt.epoch, now)?;
-                ensure(a.limits == grant.limits && a.history_days == history_days)?;
+            (Backend::Managed(m), Some(live)) => {
+                ensure(!m.denials.denied_since(&live.endpoint_ref, live.denial_seq))?;
+                let a = m.assignments.current(
+                    live.grant.receipt.space_id,
+                    live.grant.receipt.epoch,
+                    now,
+                )?;
+                ensure(a.limits == live.grant.limits && a.history_days == live.history_days)?;
+                let grant = live.effective_grant(&a, now, std::time::Instant::now());
                 Ok(m.store.authorized(grant)?)
             }
             (Backend::Standalone { store, .. }, None)

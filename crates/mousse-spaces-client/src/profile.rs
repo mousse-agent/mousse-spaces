@@ -102,6 +102,7 @@ pub(crate) struct Hosted {
     bot_needs: Mutex<Vec<([u8; 32], PublicKey)>>,
     bot_sessions: tokio::sync::Mutex<HashMap<[u8; 32], BotSession>>,
     pins: Pins,
+    pass_tx: tokio::sync::watch::Sender<Option<Supplied>>,
 }
 impl Hosted {
     /// A live `open` pass and its node, or `pass_required` after asking the
@@ -258,10 +259,15 @@ impl Hosted {
         }
     }
     pub fn supply(&self, s: Supplied) -> Result<()> {
-        *self.supplied.lock().map_err(|_| STORAGE)? = Some(s);
+        *self.supplied.lock().map_err(|_| STORAGE)? = Some(s.clone());
         self.need.store(false, Ordering::Relaxed);
         self.fresh.store(true, Ordering::Relaxed);
+        let _ = self.pass_tx.send(Some(s));
         Ok(())
+    }
+    /// Subscribe to freshly supplied `open` passes for an in-place live renewal.
+    pub(crate) fn watch_passes(&self) -> (tokio::sync::watch::Receiver<Option<Supplied>>, Pins) {
+        (self.pass_tx.subscribe(), self.pins.clone())
     }
     pub fn bot_supply(&self, hash: [u8; 32], s: Supplied) -> Result<()> {
         let mut bots = self.bot_supplied.lock().map_err(|_| STORAGE)?;
@@ -505,6 +511,7 @@ pub(crate) fn hosted_binding_signer(
         bot_needs: Mutex::new(Vec::new()),
         bot_sessions: tokio::sync::Mutex::new(HashMap::new()),
         pins: pins.clone(),
+        pass_tx: tokio::sync::watch::channel(None).0,
     };
     Binding {
         handle: hosted_handle(profile_id, group, &public),

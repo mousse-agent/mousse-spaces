@@ -12,7 +12,7 @@ mod transfer;
 
 use crate::{
     object,
-    profile::{fixed, Binding, Profile, PASS_REQUIRED},
+    profile::{fixed, pinned, Binding, Pins, Profile, Supplied, PASS_REQUIRED},
     Endpoint, Failure, Operation, Result, DENIED, FULL, INVALID, UNAVAILABLE,
 };
 use rusqlite::{params, Connection, OptionalExtension};
@@ -664,19 +664,118 @@ struct WatchRequest {
     read_sync: bool,
 }
 
+/// Live credential renewal state for a hosted Group watch.
+struct HostedRenewal {
+    space_id: Id,
+    joined: bool,
+    device_public: spaces_core::PublicKey,
+    pass_rx: tokio::sync::watch::Receiver<Option<Supplied>>,
+    pins: Pins,
+    server: spaces_core::PublicKey,
+    address: spaces_client::Address,
+    asked_for: Option<u64>,
+}
+
+impl HostedRenewal {
+    fn pass_needed_event(&self, handle: &str) -> Value {
+        let mut event = json!({
+            "ev": "pass.needed",
+            "purpose": "open",
+            "groupId": handle,
+            "spaceId": hex::encode(self.space_id),
+        });
+        if self.joined {
+            event["devicePublicKey"] = json!(hex::encode(self.device_public.as_bytes()));
+        }
+        event
+    }
+
+    fn newer_pass(&self, current_expires: u64) -> Option<Vec<u8>> {
+        let supplied = self.pass_rx.borrow().clone()?;
+        if !pinned(&self.pins, &supplied.issuer) {
+            return None;
+        }
+        if supplied.endpoint.server != self.server || supplied.endpoint.address != self.address {
+            return None;
+        }
+        (supplied.expires > current_expires).then_some(supplied.pass)
+    }
+}
+
 /// Live change notices for one Group, from each channel's current head.
 pub struct Watch {
     handle: String,
     subscription: spaces_client::Subscription,
     mentions: bool,
     read_sync: bool,
+    hosted_renewal: Option<HostedRenewal>,
 }
 
 impl Watch {
-    /// The next `groups.changed` event. An error ends the watch.
+    /// The next `groups.changed` (or `pass.needed` for hosted credential
+    /// renewal) event. An error ends the watch.
     pub async fn next(&mut self) -> Result<Value> {
         loop {
-            match self.subscription.next().await? {
+            let can_reauth = self.subscription.can_reauth();
+            let current_expires = self.subscription.pass_expires();
+            let renew_at = self.subscription.renew_at();
+            let event = if let (Some(renewal), true, Some(current_expires), Some(due)) = (
+                self.hosted_renewal.as_mut(),
+                can_reauth,
+                current_expires,
+                renew_at,
+            ) {
+                let ask_now = renewal.asked_for != Some(current_expires);
+                let sleep_dur = if ask_now {
+                    let now_ms = spaces_client::now().unwrap_or(0);
+                    Some(Duration::from_millis(due.saturating_sub(now_ms)))
+                } else {
+                    None
+                };
+                enum Step {
+                    Event(spaces_client::Result<spaces_client::Event>),
+                    PassSupplied,
+                    RenewDue,
+                }
+                let step = tokio::select! {
+                    ev = self.subscription.next() => Step::Event(ev),
+                    res = renewal.pass_rx.changed() => {
+                        if res.is_err() {
+                            Step::Event(self.subscription.next().await)
+                        } else {
+                            Step::PassSupplied
+                        }
+                    }
+                    () = async {
+                        match sleep_dur {
+                            Some(d) => tokio::time::sleep(d).await,
+                            None => std::future::pending().await,
+                        }
+                    } => Step::RenewDue,
+                };
+                match step {
+                    Step::Event(ev) => ev?,
+                    Step::PassSupplied => {
+                        if let Some(pass) = renewal.newer_pass(current_expires) {
+                            self.subscription.reauth(pass).await?;
+                            renewal.asked_for = None;
+                        }
+                        continue;
+                    }
+                    Step::RenewDue => {
+                        if let Some(pass) = renewal.newer_pass(current_expires) {
+                            self.subscription.reauth(pass).await?;
+                            renewal.asked_for = None;
+                            continue;
+                        }
+                        renewal.asked_for = Some(current_expires);
+                        return Ok(renewal.pass_needed_event(&self.handle));
+                    }
+                }
+            } else {
+                self.subscription.next().await?
+            };
+            match event {
                 spaces_client::Event::Message {
                     channel,
                     seq,
@@ -735,6 +834,29 @@ pub(crate) async fn watch(profile: &mut Profile, input: &str) -> Result<(Value, 
     {
         return Err(INVALID);
     }
+    let hosted_renewal = {
+        let entry = profile
+            .groups
+            .iter()
+            .find(|g| g.handle == req.group_id)
+            .ok_or(DENIED)?;
+        if let Some(hosted) = &entry.hosted {
+            let s = hosted.usable()?;
+            let (pass_rx, pins) = hosted.watch_passes();
+            Some(HostedRenewal {
+                space_id: entry.group,
+                joined: hosted.joined,
+                device_public: entry.public,
+                pass_rx,
+                pins,
+                server: s.endpoint.server,
+                address: s.endpoint.address,
+                asked_for: None,
+            })
+        } else {
+            None
+        }
+    };
     let mut client = connect(&profile.endpoint, &profile.groups, &req.group_id).await?;
     let mut cursors = Vec::new();
     for id in &channels {
@@ -754,6 +876,7 @@ pub(crate) async fn watch(profile: &mut Profile, input: &str) -> Result<(Value, 
             subscription,
             mentions: req.mentions,
             read_sync: req.read_sync,
+            hosted_renewal,
         },
     ))
 }
