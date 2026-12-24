@@ -332,8 +332,15 @@ Use the IDs and revision from the reviewed directory and channel info.
 The signed `channel.create` map uses keys 1–3 for name, member IDs and bot
 IDs. `channel.update` puts the channel ID first and uses keys 2–4 for those
 same fields. Both arrays are required, with distinct active Group IDs of
-the correct kind. The signed command fits a 16 KiB frame, about 900 IDs in
-all; a larger selection is refused with `limit`, never cut. The client sorts each by byte
+the correct kind. A signed command larger than a 16 KiB frame, about 900 IDs,
+goes to a server that names `large-commands` in `challenge` key 2 as
+`command.part` frames `(sha256, offset, bytes)` of up to 12 KiB, each answered
+with the bytes held. `command` or `status` with only the digest at key 2 then
+runs the whole record as one command: one signature, one permission and
+revision check, one transaction and one receipt. A socket holds one upload, no
+larger than a selection of everyone in the Group, and loses it with the
+connection; sending the same saved command again is safe. The client refuses a
+large selection for an older server with `limit` before it sends anything. The client sorts each by byte
 value. The server rejects unsorted or duplicate IDs. Both replies carry
 revision and channel ID at keys 1 and 2.
 
