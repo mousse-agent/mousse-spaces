@@ -97,6 +97,35 @@ impl<K: crate::SpaceSigner + ?Sized> Client<'_, K> {
         Ok(info)
     }
 
+    /// Whether this member may read the receipt of a channel it created, or
+    /// else changed, as the server decides for `command_status`: for a caller
+    /// that keeps the receipt without the command. Denied when it may not.
+    pub async fn may_read_receipt(&mut self, channel: Id, created: bool) -> Result<()> {
+        let read = match self.receipt_access(channel, created).await {
+            Err(Error::Stale) => self.receipt_access(channel, created).await,
+            result => result,
+        };
+        // Stale would say the command itself never ran.
+        read.map_err(|e| if e == Error::Stale { Error::Busy } else { e })
+    }
+
+    async fn receipt_access(&mut self, channel: Id, created: bool) -> Result<()> {
+        let anyone_adds = self.group_info().await?.members_can_add_channels;
+        let can_manage = self.channel_state(channel).await?.can_manage;
+        let allowed = if !created {
+            can_manage
+        } else {
+            anyone_adds || {
+                // This member's own row: the first after the ID before it.
+                let before = u128::from_be_bytes(self.member).checked_sub(1);
+                let page = self.members(before.map(u128::to_be_bytes), 1).await?;
+                let me = page.items.first().filter(|m| m.id == self.member);
+                matches!(me.ok_or(Error::Invalid)?.role.as_str(), "owner" | "admin")
+            }
+        };
+        allowed.then_some(()).ok_or(Error::Denied)
+    }
+
     async fn channel_roster(&mut self, channel: Id, list: List) -> Result<Vec<Id>> {
         let mut ids = Vec::new();
         let mut after = None;

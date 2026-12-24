@@ -18,7 +18,11 @@ pub use spaces_core::{
 };
 use std::time::Duration;
 
-pub const LIMIT: usize = 262_144;
+/// The most bytes of one operation's input. Who a channel is for grows with
+/// the Group, so this guards memory only: it is over a million people.
+pub const LIMIT: usize = 64 << 20;
+/// The most bytes of one frame between the helper and its parent.
+pub const FRAME: usize = 262_144;
 const INVALID: Failure = Failure("invalid_request");
 const DENIED: Failure = Failure("access_denied");
 const STORAGE: Failure = Failure("storage_unavailable");
@@ -188,7 +192,7 @@ pub const PRIVATE_ONLY: [&str; 6] = [
 ];
 
 /// Every operation, advertised by a version 2 `hello`.
-pub const CAPABILITIES: [&str; 53] = [
+pub const CAPABILITIES: [&str; 54] = [
     "groups.list",
     "groups.info",
     "groups.channels.info",
@@ -242,6 +246,7 @@ pub const CAPABILITIES: [&str; 53] = [
     "groups.hosted.sync",
     "groups.hosted.clear",
     "groups.reply.parts",
+    "groups.request.parts",
 ];
 
 impl Profile {

@@ -897,7 +897,7 @@ pub(super) async fn mentions(profile: &mut Profile, input: &str) -> Result<Value
         json!({"groupId":req.group_id,"botId":req.bot_id,"start":start.to_string(),
             "head":page.head.to_string(),"mentions":rows})
     };
-    // One reply frame holds at most LIMIT bytes. Keep the longest oldest-first
+    // One reply frame holds at most FRAME bytes. Keep the longest oldest-first
     // prefix that fits; the caller reads on after its last cursor.
     while rows.len() > 1 && !fits(&page_of(&rows))? {
         rows.pop();
@@ -914,7 +914,7 @@ pub(super) async fn mentions(profile: &mut Profile, input: &str) -> Result<Value
 const ENVELOPE: usize = 64;
 
 fn fits(result: &Value) -> Result<bool> {
-    Ok(serde_json::to_vec(result).map_err(|_| STORAGE)?.len() + ENVELOPE < crate::LIMIT)
+    Ok(serde_json::to_vec(result).map_err(|_| STORAGE)?.len() + ENVELOPE < crate::FRAME)
 }
 
 /// Shorten one mention's text until its page fits, and flag it. Its IDs are

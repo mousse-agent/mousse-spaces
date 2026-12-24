@@ -430,7 +430,7 @@ async fn open(profile: &mut Profile, req: Open) -> Result<Value> {
         let message = message_json(&row, req.include_meta);
         size += serde_json::to_vec(&message).map_err(|_| FULL)?.len()
             + usize::from(!messages.is_empty());
-        if size > crate::LIMIT {
+        if size > crate::FRAME {
             // Only an initial open may omit older messages. An explicit
             // continuation must cover every sequence or leave unread intact.
             if after.is_some() || messages.is_empty() {
@@ -495,7 +495,7 @@ async fn history(profile: &mut Profile, req: Older) -> Result<Value> {
         let message = message_json(&row, req.include_meta);
         size += serde_json::to_vec(&message).map_err(|_| FULL)?.len()
             + usize::from(!messages.is_empty());
-        if size > crate::LIMIT {
+        if size > crate::FRAME {
             if messages.is_empty() {
                 return Err(FULL);
             }

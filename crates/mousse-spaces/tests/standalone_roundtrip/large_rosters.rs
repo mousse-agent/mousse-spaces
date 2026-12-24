@@ -4,18 +4,18 @@ use rusqlite::{params, Connection};
 use spaces_client::ROSTER_PAGE;
 
 /// Together far above what one 16 KiB `channel.info` reply held (about 950).
-const PEOPLE: usize = 1_500;
-const BOTS: usize = 1_200;
+pub(super) const PEOPLE: usize = 1_500;
+pub(super) const BOTS: usize = 1_200;
 const PENDING: usize = 600;
 
-fn id(kind: u8, n: usize) -> Id {
+pub(super) fn id(kind: u8, n: usize) -> Id {
     let mut id = [kind; 16];
     id[8..].copy_from_slice(&(n as u64).to_be_bytes());
     id
 }
 
 /// Mina's Group with Jo, and the rest of the crowd written straight to its file.
-async fn crowd(root: &Path) -> (Running, Id, Id, Id) {
+pub(super) async fn crowd(root: &Path) -> (Running, Id, Id, Id) {
     let mut store = Service::open(root).unwrap();
     let g = store.create(&key(3), [1; 16], "Atlas", "Mina").unwrap();
     let admit = Command::Admit {

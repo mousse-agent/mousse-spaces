@@ -15,6 +15,79 @@ const UNSUPPORTED: Failure = Failure("unsupported");
 const UNKNOWN: Failure = Failure("unknown_operation");
 // The command signature expires after 60 seconds. Allow for clock skew.
 const SETTLED_MS: u64 = 61_000;
+/// The signed record of a row `c` of `commands`. One too large for that table
+/// is beside it, and the row's own is empty.
+const RECORD: &str = "coalesce((SELECT l.record FROM large_commands l
+    WHERE length(c.record)=0 AND l.scope=c.scope AND l.op_id=c.op_id),c.record)";
+/// What a large record becomes once its receipt is known: this byte and the
+/// result ID. The opId, its request and its answer stay; the bulk goes.
+const RECEIVED: u8 = 1;
+
+/// The result ID of a large command whose receipt is kept.
+fn received(record: &[u8]) -> Option<Id> {
+    let (first, id) = record.split_first()?;
+    (*first == RECEIVED).then(|| id.try_into().ok()).flatten()
+}
+
+/// The result ID of a journaled command, if this device may still read it.
+async fn receipt_id(
+    client: &mut Client<'_, Binding>,
+    request: &str,
+    record: &[u8],
+) -> Result<spaces_client::Result<Option<Id>>> {
+    let Some(id) = received(record) else {
+        let saved = restore(client, record)?;
+        return Ok(client.command_status(&saved).await);
+    };
+    // Only a channel's selection is ever that large.
+    let request: Value = serde_json::from_str(request).map_err(|_| STORAGE)?;
+    let created = request["kind"] == "channels.create";
+    Ok(client
+        .may_read_receipt(id, created)
+        .await
+        .map(|()| Some(id)))
+}
+
+/// Keep the receipt of a large command in place of its record.
+fn keep_receipt(
+    db: &mut rusqlite::Connection,
+    scope: &str,
+    op: &str,
+    id: Option<Id>,
+) -> Result<()> {
+    let Some(id) = id else { return Ok(()) };
+    let tx = db.transaction()?;
+    let large = tx.execute(
+        "DELETE FROM large_commands WHERE scope=? AND op_id=?",
+        params![scope, op],
+    )?;
+    if large == 1 {
+        let kept = [&[RECEIVED][..], &id].concat();
+        tx.execute(
+            "UPDATE commands SET record=? WHERE scope=? AND op_id=?",
+            params![kept, scope, op],
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+/// Forget a large command the server refused outright: it never ran.
+fn drop_refused(db: &mut rusqlite::Connection, scope: &str, op: &str) -> Result<()> {
+    let tx = db.transaction()?;
+    let large = tx.execute(
+        "DELETE FROM large_commands WHERE scope=? AND op_id=?",
+        params![scope, op],
+    )?;
+    if large == 1 {
+        tx.execute(
+            "DELETE FROM commands WHERE scope=? AND op_id=?",
+            params![scope, op],
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
+}
 
 pub(super) fn token(s: &str) -> bool {
     (1..=128).contains(&s.len())
@@ -37,7 +110,7 @@ fn journaled(
 ) -> Result<Option<(Vec<u8>, u64)>> {
     let row = db
         .query_row(
-            "SELECT request,record,expected FROM commands WHERE scope=? AND op_id=?",
+            &format!("SELECT request,{RECORD},expected FROM commands c WHERE scope=? AND op_id=?"),
             params![scope, op],
             |r| {
                 Ok((
@@ -74,12 +147,12 @@ async fn replay(
     endpoint: &Endpoint,
     groups: &[Binding],
     scope: &str,
+    request: &str,
     record: &[u8],
     expected: u64,
 ) -> Result<Receipt> {
     let mut client = connect(endpoint, groups, scope).await?;
-    let saved = restore(&client, record)?;
-    let id = match client.command_status(&saved).await {
+    let id = match receipt_id(&mut client, request, record).await? {
         Ok(id) => id,
         // A denied read is not proof of absence: access may have changed after
         // the command committed. Never resend; it stays journaled, outcome unknown.
@@ -172,7 +245,9 @@ pub(super) async fn execute_with(
     beside: Option<BotKey<'_>>,
 ) -> Result<Receipt> {
     if let Some((record, expected)) = journaled(db, scope, op, request)? {
-        return replay(endpoint, groups, scope, &record, expected).await;
+        let receipt = replay(endpoint, groups, scope, request, &record, expected).await?;
+        keep_receipt(db, scope, op, receipt.id)?;
+        return Ok(receipt);
     }
     let mut client = connect(endpoint, groups, scope).await?;
     let action = action.ok_or(STORAGE)?;
@@ -183,6 +258,14 @@ pub(super) async fn execute_with(
     // The transaction ends before anything is sent.
     {
         let tx = db.transaction()?;
+        let record = prepared.record();
+        let large = record.len() >= 18_000;
+        if large {
+            tx.execute(
+                "INSERT INTO large_commands(scope,op_id,record) VALUES(?,?,?)",
+                params![scope, op, record],
+            )?;
+        }
         let inserted = tx.execute(
             "INSERT INTO commands(scope,op_id,request,record,expected,settled)
              SELECT ?,?,?,?,?,? WHERE (SELECT count(*) FROM commands)<4096",
@@ -190,7 +273,7 @@ pub(super) async fn execute_with(
                 scope,
                 op,
                 request,
-                prepared.record(),
+                if large { Default::default() } else { record },
                 expected as i64,
                 settled as i64
             ],
@@ -210,11 +293,20 @@ pub(super) async fn execute_with(
         }
         tx.commit()?;
     }
-    let id = client
-        .transmit_command(&prepared)
-        .await?
-        .acknowledge()
-        .await?;
+    let sent = async {
+        client
+            .transmit_command(&prepared)
+            .await?
+            .acknowledge()
+            .await
+    }
+    .await;
+    use spaces_client::Error::{InvalidName, Limit, NameUnavailable, Stale};
+    if matches!(sent, Err(InvalidName | Limit | NameUnavailable | Stale)) {
+        drop_refused(db, scope, op)?;
+    }
+    let id = sent?;
+    keep_receipt(db, scope, op, id)?;
     Ok(Receipt {
         revision: expected + 1,
         id,
@@ -226,7 +318,7 @@ async fn resume(profile: &mut Profile, scope: &str, op: &str) -> Result<Option<V
     let row = profile
         .db
         .query_row(
-            "SELECT request,record,expected,settled FROM commands WHERE scope=? AND op_id=?",
+            &format!("SELECT request,{RECORD},expected,settled FROM commands c WHERE scope=? AND op_id=?"),
             params![scope, op],
             |r| {
                 Ok((
@@ -242,9 +334,9 @@ async fn resume(profile: &mut Profile, scope: &str, op: &str) -> Result<Option<V
         return Err(UNKNOWN);
     };
     let mut client = connect(&profile.endpoint, &profile.groups, scope).await?;
-    let saved = client.restore_command(&record).map_err(|_| STORAGE)?;
-    match client.command_status(&saved).await {
+    match receipt_id(&mut client, &request, &record).await? {
         Ok(id) => {
+            keep_receipt(&mut profile.db, scope, op, id)?;
             let request: Value = serde_json::from_str(&request).map_err(|_| STORAGE)?;
             let receipt = Receipt {
                 revision: expected as u64 + 1,
@@ -681,10 +773,15 @@ pub(super) async fn channel(profile: &mut Profile, input: &str, update: bool) ->
         None => ("channels.create", Action::CreateChannel(selection)),
     };
     // Journal the roster as the signer orders it, so a reordered retry matches.
+    // A long list is kept as its digest, which tells a changed retry as well.
     let sorted = |raw: &[String]| {
         let mut ids = raw.to_vec();
         ids.sort_unstable();
-        ids
+        if ids.len() <= 256 {
+            return json!(ids);
+        }
+        use sha2::{Digest, Sha256};
+        json!(hex::encode(Sha256::digest(ids.join(","))))
     };
     let request = json!({"kind":kind,"expectedRevision":req.expected_revision,
         "channelId":req.channel_id,"name":req.name,"memberIds":sorted(&req.member_ids),
