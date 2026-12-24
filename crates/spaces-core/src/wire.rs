@@ -36,6 +36,10 @@ pub const FEATURE_INACTIVE_BOTS: &str = "inactive-bots";
 /// optional `maxRead` field 6 on `ChannelSummary`, and private `"read"` live
 /// events).
 pub const FEATURE_READ_SYNC: &str = "read-sync";
+/// Declared in `hello` field 3 (and echoed in `challenge` field 2 by capable
+/// servers) to allow `reauth` frames on a subscribed socket so managed live
+/// connections stay open across pass renewals.
+pub const FEATURE_LIVE_REAUTH: &str = "live-reauth";
 pub type Hash = [u8; 32];
 #[derive(Debug, thiserror::Error)]
 #[error("invalid_record")]

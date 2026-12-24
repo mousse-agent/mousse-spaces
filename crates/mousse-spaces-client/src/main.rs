@@ -525,7 +525,9 @@ async fn forward(mut watch: mousse_spaces_client::Watch, id: u64, queue: Queue) 
     loop {
         match watch.next().await {
             Ok(mut event) => {
-                event["watchId"] = json!(id.to_string());
+                if event["ev"] == "groups.changed" {
+                    event["watchId"] = json!(id.to_string());
+                }
                 if !queue.push(id, event) {
                     return;
                 }

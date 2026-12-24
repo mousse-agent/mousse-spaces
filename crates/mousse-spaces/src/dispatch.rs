@@ -56,6 +56,18 @@ pub struct Assignment {
 pub struct Assignments {
     map: Arc<Mutex<HashMap<Id, Assignment>>>,
     file: Arc<crate::live::FileState>,
+    changed: Arc<tokio::sync::watch::Sender<u64>>,
+}
+fn assignment_narrowed(before: &HashMap<Id, Assignment>, after: &HashMap<Id, Assignment>) -> bool {
+    before.iter().any(|(space, old)| {
+        after.get(space).is_none_or(|new| {
+            Assignment {
+                lease_until: old.lease_until,
+                ..*new
+            } != *old
+                || new.lease_until < old.lease_until
+        })
+    })
 }
 impl Assignments {
     /// Load the assignments file into this set. A refused file leaves it
@@ -92,19 +104,48 @@ impl Assignments {
             })
         }))
     }
+    /// Subscribe to removals, term changes, or shortened leases. Pure lease
+    /// extensions do not notify subscribers.
+    pub(crate) fn subscribe(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.changed.subscribe()
+    }
     /// How many reloads were refused so far.
     pub fn rejections(&self) -> u64 {
         self.file.rejections()
     }
     pub fn set(&self, space: Id, assignment: Assignment) {
-        self.lock().insert(space, assignment);
+        let notify = {
+            let mut map = self.lock();
+            let prev = map.insert(space, assignment);
+            prev.is_some_and(|old| {
+                Assignment {
+                    lease_until: old.lease_until,
+                    ..assignment
+                } != old
+                    || assignment.lease_until < old.lease_until
+            })
+        };
+        if notify {
+            self.changed.send_modify(|n| *n = n.wrapping_add(1));
+        }
     }
     pub fn remove(&self, space: Id) {
-        self.lock().remove(&space);
+        let removed = self.lock().remove(&space).is_some();
+        if removed {
+            self.changed.send_modify(|n| *n = n.wrapping_add(1));
+        }
     }
     /// Replace every assignment at once (Spaces left out are revoked).
     pub fn replace(&self, next: HashMap<Id, Assignment>) {
-        *self.lock() = next;
+        let notify = {
+            let mut map = self.lock();
+            let notify = assignment_narrowed(&map, &next);
+            *map = next;
+            notify
+        };
+        if notify {
+            self.changed.send_modify(|n| *n = n.wrapping_add(1));
+        }
     }
     /// Parse an assignments file (sealed, see `seal`, or the deprecated
     /// unsealed form), at most 1 MiB, one Space per line:
@@ -240,10 +281,20 @@ impl Managed {
         Ok((pass, grant, end))
     }
 }
+/// Effective deadline status of a managed session against the current assignments.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EffectiveDeadline {
+    None,
+    Until(Instant),
+    Expired,
+    Denied,
+}
 /// A managed session's grant and the policy it was admitted under.
 #[derive(Clone, Copy)]
 pub(crate) struct Live {
     grant: ManagedGrant,
+    /// Monotonic deadline computed from the admitting or renewed pass expiry alone.
+    pass_deadline: Instant,
     history_days: u64,
     endpoint_ref: [u8; 32],
     /// The denial sequence when this session was admitted.
@@ -253,6 +304,39 @@ pub(crate) struct Live {
     expires: u64,
 }
 impl Live {
+    fn new(
+        grant: ManagedGrant,
+        pass: &SpacePass,
+        denial_seq: u64,
+        purpose: &'static str,
+        now_ms: u64,
+        now: Instant,
+    ) -> Self {
+        let pass_deadline = now + Duration::from_millis(pass.expires.saturating_sub(now_ms));
+        Self {
+            grant,
+            pass_deadline,
+            history_days: pass.limits.history_days,
+            endpoint_ref: pass.endpoint_ref,
+            denial_seq,
+            purpose,
+            expires: pass.expires,
+        }
+    }
+    /// Compute the live grant following the current assignment's renewed lease,
+    /// never extending past `pass_deadline` or the current `lease_until`.
+    pub(crate) fn effective_grant(
+        &self,
+        assigned: &Assignment,
+        now_ms: u64,
+        now: Instant,
+    ) -> ManagedGrant {
+        let lease_deadline =
+            now + Duration::from_millis(assigned.lease_until.saturating_sub(now_ms));
+        let mut grant = self.grant;
+        grant.deadline = self.pass_deadline.min(lease_deadline);
+        grant
+    }
     /// Apply a verified fresh pass. `end` is the session end (Unix ms) that
     /// `fresh.deadline` was computed from; the reply reports that same value.
     fn renew(
@@ -260,11 +344,13 @@ impl Live {
         pass: &SpacePass,
         fresh: ManagedGrant,
         end: u64,
+        current_deadline: Instant,
+        now_ms: u64,
         now: Instant,
     ) -> Result<u64> {
         // Checked under the engine lock: a reauth that arrived in time but
         // waited past the deadline never extends an expired session.
-        ensure(now < self.grant.deadline)?;
+        ensure(now < current_deadline)?;
         // Same Space, device, purpose, endpoint, assignment and policy; a later expiry.
         ensure(
             pass.endpoint_ref == self.endpoint_ref
@@ -275,6 +361,7 @@ impl Live {
                 && pass.expires > self.expires,
         )?;
         self.grant.deadline = fresh.deadline;
+        self.pass_deadline = now + Duration::from_millis(pass.expires.saturating_sub(now_ms));
         self.expires = pass.expires;
         Ok(end)
     }
@@ -292,6 +379,8 @@ pub(crate) struct Features {
     pub(crate) read_sync: bool,
     /// The client accepts inactive bot entries (`inactive` field 6) in `group.roster`.
     pub(crate) inactive_bots: bool,
+    /// The client may send `reauth` frames on a subscribed socket.
+    pub(crate) live_reauth: bool,
 }
 
 pub(crate) enum State {
@@ -325,13 +414,56 @@ impl State {
             _ => None,
         }
     }
-    /// When a managed session's authority ends.
-    pub fn deadline(&self) -> Option<Instant> {
+    /// Whether this session negotiated `reauth` on subscribed sockets.
+    pub fn live_reauth(&self) -> bool {
         match self {
-            State::Active { grant: Some(g), .. } | State::Departed(_, Some(g)) => {
-                Some(g.grant.deadline)
-            }
-            _ => None,
+            State::Active { features, .. } => features.live_reauth,
+            _ => false,
+        }
+    }
+    /// When a managed session's authority ends, following renewed leases on
+    /// `assignments` while never exceeding the pass expiry.
+    pub fn effective_deadline(&self, assignments: Option<&Assignments>) -> EffectiveDeadline {
+        let g = match self {
+            State::Active { grant: Some(g), .. } | State::Departed(_, Some(g)) => g,
+            _ => return EffectiveDeadline::None,
+        };
+        let now = Instant::now();
+        let Some(assignments) = assignments else {
+            return if now < g.grant.deadline {
+                EffectiveDeadline::Until(g.grant.deadline)
+            } else {
+                EffectiveDeadline::Expired
+            };
+        };
+        let Some(now_ms) = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .ok()
+            .and_then(|d| u64::try_from(d.as_millis()).ok())
+        else {
+            return EffectiveDeadline::Expired;
+        };
+        let assigned = {
+            let map = assignments.lock();
+            map.get(&g.grant.receipt.space_id).copied()
+        };
+        let Some(assigned) = assigned else {
+            return EffectiveDeadline::Denied;
+        };
+        if assigned.epoch != g.grant.receipt.epoch
+            || assigned.limits != g.grant.limits
+            || assigned.history_days != g.history_days
+        {
+            return EffectiveDeadline::Denied;
+        }
+        if now_ms >= assigned.lease_until || now >= g.pass_deadline {
+            return EffectiveDeadline::Expired;
+        }
+        let effective = g.effective_grant(&assigned, now_ms, now).deadline;
+        if now >= effective {
+            EffectiveDeadline::Expired
+        } else {
+            EffectiveDeadline::Until(effective)
         }
     }
     /// The endpoint reference of a managed session's pass.
@@ -514,6 +646,9 @@ impl Engine {
                         inactive_bots: names
                             .iter()
                             .any(|n| matches!(n, Text(t) if t == wire::FEATURE_INACTIVE_BOTS)),
+                        live_reauth: names
+                            .iter()
+                            .any(|n| matches!(n, Text(t) if t == wire::FEATURE_LIVE_REAUTH)),
                     },
                     _ => return Err(wire::Invalid.into()),
                 };
@@ -525,10 +660,11 @@ impl Engine {
                     nonce,
                     expires: now + 60_000,
                 };
-                let body = pack(vec![
-                    (1, Bytes(c.signed(&self.signing))),
-                    (2, Array(vec![Text(wire::FEATURE_READ_SYNC.into())])),
-                ]);
+                let mut echoed = vec![Text(wire::FEATURE_READ_SYNC.into())];
+                if features.live_reauth {
+                    echoed.push(Text(wire::FEATURE_LIVE_REAUTH.into()));
+                }
+                let body = pack(vec![(1, Bytes(c.signed(&self.signing))), (2, Array(echoed))]);
                 *state = State::Challenged(c, features);
                 Ok(("challenge", body))
             }
@@ -678,7 +814,12 @@ impl Engine {
                 if live.purpose == "bot" {
                     m.store.bot(fresh)?.identity()?;
                 }
-                let end = live.renew(&pass, fresh, end, Instant::now())?;
+                let now_inst = Instant::now();
+                let assigned =
+                    m.assignments
+                        .current(live.grant.receipt.space_id, live.grant.receipt.epoch, now)?;
+                let current_deadline = live.effective_grant(&assigned, now, now_inst).deadline;
+                let end = live.renew(&pass, fresh, end, current_deadline, now, now_inst)?;
                 Ok(("ok", pack(vec![(1, Uint(end))])))
             }
             (
@@ -692,25 +833,16 @@ impl Engine {
                 },
             ) if proof.group() == r.group => {
                 let session = match (&mut self.backend, grant.as_deref().copied()) {
-                    (
-                        Backend::Managed(m),
-                        Some(Live {
-                            grant,
-                            history_days,
-                            endpoint_ref,
-                            denial_seq,
-                            purpose,
-                            ..
-                        }),
-                    ) => {
-                        ensure(!m.denials.denied_since(&endpoint_ref, denial_seq))?;
+                    (Backend::Managed(m), Some(live)) => {
+                        ensure(!m.denials.denied_since(&live.endpoint_ref, live.denial_seq))?;
                         // The assignment can be revoked or moved mid-session.
-                        let space = grant.receipt.space_id;
-                        let a = m.assignments.current(space, grant.receipt.epoch, now)?;
+                        let space = live.grant.receipt.space_id;
+                        let a = m.assignments.current(space, live.grant.receipt.epoch, now)?;
                         // Any change to the policy (version, limits or
                         // historyDays) ends the session; the pass must be renewed.
-                        ensure(a.limits == grant.limits && a.history_days == history_days)?;
-                        if purpose == "bot" {
+                        ensure(a.limits == live.grant.limits && a.history_days == live.history_days)?;
+                        let grant = live.effective_grant(&a, now, Instant::now());
+                        if live.purpose == "bot" {
                             let body = crate::bot::respond(
                                 m.store.bot(grant)?,
                                 kind,
@@ -1003,6 +1135,14 @@ fn departed_body(d: &spaces_store::Departed, mode: &str) -> Vec<u8> {
 }
 
 impl Engine {
+    /// Handle `reauth` on a subscribed socket without tearing down the subscription.
+    /// Returns `(reply_frame, ok)`. On error, the caller closes the socket.
+    pub fn reauth_live(&mut self, state: &mut State, request: Frame) -> (Frame, bool) {
+        let reply = self.respond(state, request);
+        let ok = reply.kind == "ok";
+        (reply, ok)
+    }
+
     /// Kept out of `dispatch` so its frame stays small in debug builds.
     #[inline(never)]
     fn departed_status(
@@ -1017,11 +1157,13 @@ impl Engine {
             (Backend::Standalone { store, .. }, None) => store.departed_status(proof, &signed)?,
             (Backend::Managed(m), Some(live)) => {
                 ensure(!m.denials.denied_since(&live.endpoint_ref, live.denial_seq))?;
-                let grant = live.grant;
-                let a = m
-                    .assignments
-                    .current(grant.receipt.space_id, grant.receipt.epoch, now)?;
-                ensure(a.limits == grant.limits && a.history_days == live.history_days)?;
+                let a = m.assignments.current(
+                    live.grant.receipt.space_id,
+                    live.grant.receipt.epoch,
+                    now,
+                )?;
+                ensure(a.limits == live.grant.limits && a.history_days == live.history_days)?;
+                let grant = live.effective_grant(&a, now, Instant::now());
                 m.store.departed_status(grant, &signed)?
             }
             _ => return Err(wire::Invalid.into()),
@@ -1046,14 +1188,14 @@ fn managed_auth(m: &mut Managed, proof: &Proof, now: u64) -> Result<(Vec<u8>, Ad
     match proof.login() {
         Login::ManagedOpen { pass } => {
             let (verified, grant) = m.grant(proof, pass, "open", now)?;
-            let live = Box::new(Live {
+            let live = Box::new(Live::new(
                 grant,
-                history_days: verified.limits.history_days,
-                endpoint_ref: verified.endpoint_ref,
+                &verified,
                 denial_seq,
-                purpose: "open",
-                expires: verified.expires,
-            });
+                "open",
+                now,
+                Instant::now(),
+            ));
             match m.store.open_or_bind(grant, m.auto_bind_devices, now) {
                 Ok(session) => Ok((opened(&session, "managed")?, Admitted::Session(live))),
                 Err(denied) => match m.store.departed(grant) {
@@ -1067,14 +1209,14 @@ fn managed_auth(m: &mut Managed, proof: &Proof, now: u64) -> Result<(Vec<u8>, Ad
             let body = crate::bot::opened(&m.store.bot(grant)?)?;
             Ok((
                 body,
-                Admitted::Session(Box::new(Live {
+                Admitted::Session(Box::new(Live::new(
                     grant,
-                    history_days: verified.limits.history_days,
-                    endpoint_ref: verified.endpoint_ref,
+                    &verified,
                     denial_seq,
-                    purpose: "bot",
-                    expires: verified.expires,
-                })),
+                    "bot",
+                    now,
+                    Instant::now(),
+                ))),
             ))
         }
         Login::ManagedJoin {
@@ -1186,6 +1328,7 @@ mod tests {
     fn live(deadline: Instant) -> Live {
         Live {
             grant: grant(deadline),
+            pass_deadline: deadline,
             history_days: 0,
             endpoint_ref: [0; 32],
             denial_seq: 0,
@@ -1201,7 +1344,7 @@ mod tests {
         let mut l = live(t);
         let fresh = grant(t + Duration::from_secs(60));
         assert!(l
-            .renew(&pass(2_000), fresh, 2_000, t + Duration::from_millis(1))
+            .renew(&pass(2_000), fresh, 2_000, t, 1_000, t + Duration::from_millis(1))
             .is_err());
         assert_eq!(l.grant.deadline, t);
     }
@@ -1212,7 +1355,11 @@ mod tests {
         let mut l = live(t + Duration::from_secs(1));
         let fresh = grant(t + Duration::from_secs(60));
         // The lease, not the pass, bounds this end.
-        assert_eq!(l.renew(&pass(90_000), fresh, 61_000, t).unwrap(), 61_000);
+        assert_eq!(
+            l.renew(&pass(90_000), fresh, 61_000, l.grant.deadline, 1_000, t)
+                .unwrap(),
+            61_000
+        );
         assert_eq!(l.grant.deadline, fresh.deadline);
         assert_eq!(l.expires, 90_000);
     }
@@ -1222,7 +1369,14 @@ mod tests {
         let t = Instant::now();
         let mut l = live(t + Duration::from_secs(1));
         assert!(l
-            .renew(&pass(1_000), grant(t + Duration::from_secs(60)), 1_000, t)
+            .renew(
+                &pass(1_000),
+                grant(t + Duration::from_secs(60)),
+                1_000,
+                l.grant.deadline,
+                1_000,
+                t
+            )
             .is_err());
     }
 }

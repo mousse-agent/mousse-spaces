@@ -9,7 +9,7 @@ pub use pairing::{CreatorCode, OnPaired};
 mod live;
 pub use admin::{call as admin_call, changes as admin_changes, Admin, AdminListener, Changes};
 pub use dispatch::{Assignment, Assignments, Managed};
-use dispatch::{Backend, Engine, State, Subscription};
+use dispatch::{Backend, EffectiveDeadline, Engine, State, Subscription};
 use futures_util::{SinkExt, StreamExt};
 pub use live::{
     seal, Denials, DenyError, Issuers, ASSIGNMENTS_FORMAT, DENY_MAX, DENY_MAX_MS,
@@ -655,14 +655,40 @@ async fn session(
         return;
     };
     let mut state = State::New;
+    let (assignments, mut assignments_rx) = match &engine.lock().await.backend {
+        Backend::Managed(m) => (
+            Some(m.assignments.clone()),
+            Some(m.assignments.subscribe()),
+        ),
+        Backend::Standalone { .. } => (None, None),
+    };
     let mut closed = engine.lock().await.closed.subscribe();
     for _ in 0..256 {
         let idle = tokio::time::Instant::now() + Duration::from_secs(60);
-        let expiry = state.deadline().map(tokio::time::Instant::from_std);
+        let expiry = match state.effective_deadline(assignments.as_ref()) {
+            EffectiveDeadline::None => None,
+            EffectiveDeadline::Until(t) => Some(tokio::time::Instant::from_std(t)),
+            EffectiveDeadline::Expired => {
+                expired(&mut socket).await;
+                return;
+            }
+            EffectiveDeadline::Denied => {
+                denied(&mut socket).await;
+                return;
+            }
+        };
         // A denied endpoint closes its session at once, idle or not.
         let revoked = async {
             match (&denials, state.endpoint()) {
                 (Some(d), Some((e, seen))) => d.wait(e, seen).await,
+                _ => std::future::pending().await,
+            }
+        };
+        let narrowed = async {
+            match assignments_rx.as_mut() {
+                Some(rx) if state.endpoint().is_some() => {
+                    let _ = rx.changed().await;
+                }
                 _ => std::future::pending().await,
             }
         };
@@ -671,6 +697,19 @@ async fn session(
             () = revoked => {
                 denied(&mut socket).await;
                 return;
+            }
+            () = narrowed => {
+                match state.effective_deadline(assignments.as_ref()) {
+                    EffectiveDeadline::Denied => {
+                        denied(&mut socket).await;
+                        return;
+                    }
+                    EffectiveDeadline::Expired => {
+                        expired(&mut socket).await;
+                        return;
+                    }
+                    _ => continue,
+                }
             }
             // The Group was deleted: end this session now, not at its next request.
             () = deleted(&mut closed, state.member_of()) => {
@@ -687,10 +726,19 @@ async fn session(
         };
         let msg = match next {
             Ok(Some(Ok(msg))) => msg,
-            // The pass or the assignment lease ended: close an idle session.
+            // The pass or the assignment lease ended (or was renewed meanwhile).
             Err(_) if expiry.is_some_and(|e| e <= tokio::time::Instant::now()) => {
-                expired(&mut socket).await;
-                return;
+                match state.effective_deadline(assignments.as_ref()) {
+                    EffectiveDeadline::Until(_) => continue,
+                    EffectiveDeadline::Denied => {
+                        denied(&mut socket).await;
+                        return;
+                    }
+                    EffectiveDeadline::Expired | EffectiveDeadline::None => {
+                        expired(&mut socket).await;
+                        return;
+                    }
+                }
             }
             Ok(Some(Err(tokio_tungstenite::tungstenite::Error::Capacity(_)))) => {
                 let _ = timeout(
@@ -795,7 +843,18 @@ async fn session(
             else {
                 return;
             };
-            let expiry = next.deadline().map(tokio::time::Instant::from_std);
+            let expiry = match next.effective_deadline(assignments.as_ref()) {
+                EffectiveDeadline::None => None,
+                EffectiveDeadline::Until(t) => Some(tokio::time::Instant::from_std(t)),
+                EffectiveDeadline::Denied => {
+                    denied(&mut socket).await;
+                    return;
+                }
+                EffectiveDeadline::Expired => {
+                    expired(&mut socket).await;
+                    return;
+                }
+            };
             let Some(send_by) = release_by(expiry, tokio::time::Instant::now()) else {
                 expired(&mut socket).await;
                 return;
@@ -899,7 +958,18 @@ async fn session(
             }
         }
         // A reply prepared before the session deadline never leaves after it.
-        let expiry = state.deadline().map(tokio::time::Instant::from_std);
+        let expiry = match state.effective_deadline(assignments.as_ref()) {
+            EffectiveDeadline::None => None,
+            EffectiveDeadline::Until(t) => Some(tokio::time::Instant::from_std(t)),
+            EffectiveDeadline::Denied => {
+                denied(&mut socket).await;
+                return;
+            }
+            EffectiveDeadline::Expired => {
+                expired(&mut socket).await;
+                return;
+            }
+        };
         if reply.len() > reply_limit {
             return;
         }
@@ -1002,42 +1072,62 @@ async fn live_with_keepalive<S>(
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
     let Revocation { fence, denials } = revocation;
-    let expiry = state.deadline().map(tokio::time::Instant::from_std);
+    let (assignments, mut assignments_rx) = match &engine.lock().await.backend {
+        Backend::Managed(m) => (
+            Some(m.assignments.clone()),
+            Some(m.assignments.subscribe()),
+        ),
+        Backend::Standalone { .. } => (None, None),
+    };
     let close = |code: CloseCode, reason: &'static str| CloseFrame {
         code,
         reason: reason.into(),
     };
+    let refresh_expiry = |state: &State, assignments: &Option<Assignments>| match state
+        .effective_deadline(assignments.as_ref())
+    {
+        EffectiveDeadline::None => Ok(None),
+        EffectiveDeadline::Until(t) => Ok(Some(tokio::time::Instant::from_std(t))),
+        EffectiveDeadline::Expired => Err(true),
+        EffectiveDeadline::Denied => Err(false),
+    };
+    let mut expiry;
     let mut poll = true;
     let mut ping = tokio::time::Instant::now() + keepalive;
     loop {
+        expiry = match refresh_expiry(&state, &assignments) {
+            Ok(e) => e,
+            Err(true) => {
+                expired(&mut socket).await;
+                return;
+            }
+            Err(false) => {
+                denied(&mut socket).await;
+                return;
+            }
+        };
         if poll {
             // Authorize and read under the engine lock, then release it: a
-            // slow socket never holds up other sessions.
-            let read = async {
-                let guard = engine.clone().lock_owned().await;
-                // Commands bump the generation while holding the engine lock,
-                // so this matches the state the batch is read from.
-                let authorized = fence.generation.load(std::sync::atomic::Ordering::SeqCst);
-                tokio::task::spawn_blocking(move || {
-                    let mut guard = guard;
-                    let result = guard.events(&state, &sub);
-                    (state, sub, result)
-                })
-                .await
-                .map(|r| (authorized, r))
-            };
-            // The deadline interrupts a poll waiting for the engine lock.
-            let polled = match expiry {
-                Some(e) => match timeout_at(e, read).await {
-                    Ok(r) => r,
-                    Err(_) => {
-                        expired(&mut socket).await;
-                        return;
-                    }
+            // slow socket never holds up other sessions. Acquire the lock
+            // before moving `state` and `sub` so a timeout can safely retry
+            // after checking a renewed lease.
+            let guard = match expiry {
+                Some(e) => match timeout_at(e, engine.clone().lock_owned()).await {
+                    Ok(g) => g,
+                    Err(_) => continue,
                 },
-                None => read.await,
+                None => engine.clone().lock_owned().await,
             };
-            let Ok((authorized, (next, s, result))) = polled else {
+            // Commands bump the generation while holding the engine lock,
+            // so this matches the state the batch is read from.
+            let authorized = fence.generation.load(std::sync::atomic::Ordering::SeqCst);
+            let Ok((next, s, result)) = tokio::task::spawn_blocking(move || {
+                let mut guard = guard;
+                let result = guard.events(&state, &sub);
+                (state, sub, result)
+            })
+            .await
+            else {
                 return;
             };
             (state, sub) = (next, s);
@@ -1070,10 +1160,21 @@ async fn live_with_keepalive<S>(
                 let _open = match expiry {
                     Some(e) => match timeout_at(e, fence.gate.read()).await {
                         Ok(open) => open,
-                        Err(_) => {
-                            expired(&mut socket).await;
-                            return;
-                        }
+                        Err(_) => match refresh_expiry(&state, &assignments) {
+                            Ok(new_e) => {
+                                expiry = new_e;
+                                fenced = true;
+                                break;
+                            }
+                            Err(false) => {
+                                denied(&mut socket).await;
+                                return;
+                            }
+                            Err(true) => {
+                                expired(&mut socket).await;
+                                return;
+                            }
+                        },
                     },
                     None => fence.gate.read().await,
                 };
@@ -1089,6 +1190,17 @@ async fn live_with_keepalive<S>(
                     denied(&mut socket).await;
                     return;
                 }
+                expiry = match refresh_expiry(&state, &assignments) {
+                    Ok(e) => e,
+                    Err(true) => {
+                        expired(&mut socket).await;
+                        return;
+                    }
+                    Err(false) => {
+                        denied(&mut socket).await;
+                        return;
+                    }
+                };
                 if let Some(p) = &limits.send_pause {
                     p.reached.notify_one();
                     p.resume.notified().await;
@@ -1124,18 +1236,44 @@ async fn live_with_keepalive<S>(
                 _ => std::future::pending().await,
             }
         };
+        let narrowed = async {
+            match assignments_rx.as_mut() {
+                Some(rx) if state.endpoint().is_some() => {
+                    let _ = rx.changed().await;
+                }
+                _ => std::future::pending().await,
+            }
+        };
         tokio::select! {
             () = revoked => {
                 denied(&mut socket).await;
                 return;
             }
+            () = narrowed => {
+                poll = true;
+            }
             _ = tokio::time::sleep_until(deadline) => {
-                if expiry.is_some() {
-                    expired(&mut socket).await;
+                if let Err(is_expired) = refresh_expiry(&state, &assignments) {
+                    if is_expired {
+                        expired(&mut socket).await;
+                    } else {
+                        denied(&mut socket).await;
+                    }
                     return;
                 }
             }
             _ = tokio::time::sleep_until(ping) => {
+                expiry = match refresh_expiry(&state, &assignments) {
+                    Ok(e) => e,
+                    Err(true) => {
+                        expired(&mut socket).await;
+                        return;
+                    }
+                    Err(false) => {
+                        denied(&mut socket).await;
+                        return;
+                    }
+                };
                 let now = tokio::time::Instant::now();
                 let Some(send_by) = release_by(expiry, now) else {
                     expired(&mut socket).await;
@@ -1168,8 +1306,68 @@ async fn live_with_keepalive<S>(
                 Some(Ok(Message::Ping(_) | Message::Pong(_))) => {
                     ping = tokio::time::Instant::now() + keepalive;
                 }
+                Some(Ok(Message::Binary(raw))) if state.live_reauth() => {
+                    let frame = match Frame::decode(&raw) {
+                        Ok(f) if f.kind == "reauth" && f.group == Some(sub.group()) => f,
+                        _ => {
+                            let reason = close(CloseCode::Protocol, "subscribed");
+                            let _ = timeout(DEADLINE, socket.close(Some(reason))).await;
+                            return;
+                        }
+                    };
+                    let prev_endpoint = state.endpoint();
+                    let guard = engine.clone().lock_owned().await;
+                    let Ok((next, reply, ok)) = tokio::task::spawn_blocking(move || {
+                        let mut guard = guard;
+                        let (reply, ok) = guard.reauth_live(&mut state, frame);
+                        (state, reply.encode(), ok)
+                    })
+                    .await
+                    else {
+                        return;
+                    };
+                    state = next;
+                    if !ok {
+                        let _held = hold(&denials).await;
+                        if matches!((&denials, prev_endpoint), (Some(d), Some((e, seen))) if d.denied_since(&e, seen)) {
+                            denied(&mut socket).await;
+                            return;
+                        }
+                        let _ = timeout(DEADLINE, socket.send(Message::Binary(reply.into()))).await;
+                        let _ = timeout(DEADLINE, socket.close(Some(close(CloseCode::Policy, "access_denied")))).await;
+                        return;
+                    }
+                    let _held = hold(&denials).await;
+                    if revoked_now(&denials, &state) {
+                        denied(&mut socket).await;
+                        return;
+                    }
+                    expiry = match refresh_expiry(&state, &assignments) {
+                        Ok(e) => e,
+                        Err(true) => {
+                            expired(&mut socket).await;
+                            return;
+                        }
+                        Err(false) => {
+                            denied(&mut socket).await;
+                            return;
+                        }
+                    };
+                    let now = tokio::time::Instant::now();
+                    let Some(send_by) = release_by(expiry, now) else {
+                        expired(&mut socket).await;
+                        return;
+                    };
+                    if !matches!(
+                        timeout_at(send_by, socket.send(Message::Binary(reply.into()))).await,
+                        Ok(Ok(()))
+                    ) {
+                        return;
+                    }
+                    ping = tokio::time::Instant::now() + keepalive;
+                }
                 Some(Ok(Message::Close(_))) | None | Some(Err(_)) => return,
-                // A subscribed socket carries only events.
+                // A subscribed socket carries only events (and `reauth` when negotiated).
                 Some(Ok(_)) => {
                     let reason = close(CloseCode::Protocol, "subscribed");
                     let _ = timeout(DEADLINE, socket.close(Some(reason))).await;

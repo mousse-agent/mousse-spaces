@@ -1,9 +1,10 @@
 //! Live delivery for an open Group session.
-use crate::{count, random, Client, Error, Result, Transport};
+use crate::{count, random, renew, transport::LiveFrame, Client, Error, Result, Transport};
 use spaces_core::{
     wire::{bytes, pack, Fields, Message, Meta, SpaceSigner, Value::*},
     Id,
 };
+use std::collections::VecDeque;
 
 /// Channels per subscription.
 pub const CHANNELS: usize = 8;
@@ -32,6 +33,10 @@ pub struct Subscription {
     group: Id,
     cursors: Vec<(Id, u64)>,
     revision: u64,
+    /// Pass `(expires, due)` in Unix milliseconds for managed sessions.
+    pass_schedule: Option<(u64, u64)>,
+    /// Events received while waiting for an in-place `reauth` reply.
+    buffered: VecDeque<Event>,
 }
 
 impl<K: SpaceSigner + ?Sized> Client<'_, K> {
@@ -73,6 +78,8 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
                 group: self.group,
                 cursors: channels.to_vec(),
                 revision,
+                pass_schedule: self.pass_schedule,
+                buffered: VecDeque::new(),
             },
             out,
         ))
@@ -80,32 +87,85 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
 }
 
 impl Subscription {
+    /// Whether the server negotiated in-place `reauth` on subscribed sockets.
+    pub fn can_reauth(&self) -> bool {
+        self.transport.server_live_reauth
+    }
+
+    /// When a managed subscription should renew its pass (Unix milliseconds).
+    pub fn renew_at(&self) -> Option<u64> {
+        self.pass_schedule.map(|(_, due)| due)
+    }
+
+    /// Expiry of the pass currently backing this managed subscription (Unix ms).
+    pub fn pass_expires(&self) -> Option<u64> {
+        self.pass_schedule.map(|(expires, _)| expires)
+    }
+
+    /// Renew a managed subscription in place with a fresh pass without closing
+    /// the socket. Any events pushed while waiting for the reply are buffered
+    /// and yielded by subsequent [`Subscription::next`] calls in order.
+    pub async fn reauth(&mut self, pass: Vec<u8>) -> Result<u64> {
+        if !self.transport.server_live_reauth {
+            return Err(Error::UpdateRequired);
+        }
+        let next_schedule = renew::schedule(&pass)?;
+        let req_id = random()?;
+        self.transport
+            .write("reauth", req_id, pack(vec![(1, Bytes(pass))]))
+            .await?;
+        loop {
+            match self.transport.event_or_reply(self.request, req_id).await? {
+                LiveFrame::Event(f) => {
+                    if let Some(ev) = self.decode_event(f)? {
+                        self.buffered.push_back(ev);
+                    }
+                }
+                LiveFrame::Reply(mut f) => {
+                    let end = count(&mut f, 1)?;
+                    f.finish().map_err(|_| Error::Invalid)?;
+                    self.pass_schedule = Some(next_schedule);
+                    return Ok(end);
+                }
+            }
+        }
+    }
+
     /// The next event. Waits without a time limit. [`Error::Denied`] means
     /// access ended. [`Error::Transport`] means the connection dropped, for
     /// example because this subscriber fell behind: open a new session and
     /// subscribe again with [`Subscription::cursors`].
     pub async fn next(&mut self) -> Result<Event> {
-        loop {
-            let mut f = self.transport.event(self.request).await?;
-            // Retention purged messages: the next one follows this sequence.
-            let kind = f.text(1)?;
-            if kind == "floor" {
-                let channel: Id = f.fixed(2)?;
-                let floor = count(&mut f, 3)?;
-                f.finish()?;
-                let cursor = self
-                    .cursors
-                    .iter_mut()
-                    .find(|(id, _)| *id == channel)
-                    .ok_or(Error::Invalid)?;
-                if floor <= cursor.1 {
-                    return Err(Error::Invalid);
-                }
-                cursor.1 = floor;
-                continue;
-            }
-            return self.event(&kind, f);
+        if let Some(ev) = self.buffered.pop_front() {
+            return Ok(ev);
         }
+        loop {
+            let f = self.transport.event(self.request).await?;
+            if let Some(ev) = self.decode_event(f)? {
+                return Ok(ev);
+            }
+        }
+    }
+
+    fn decode_event(&mut self, mut f: Fields) -> Result<Option<Event>> {
+        // Retention purged messages: the next one follows this sequence.
+        let kind = f.text(1)?;
+        if kind == "floor" {
+            let channel: Id = f.fixed(2)?;
+            let floor = count(&mut f, 3)?;
+            f.finish()?;
+            let cursor = self
+                .cursors
+                .iter_mut()
+                .find(|(id, _)| *id == channel)
+                .ok_or(Error::Invalid)?;
+            if floor <= cursor.1 {
+                return Err(Error::Invalid);
+            }
+            cursor.1 = floor;
+            return Ok(None);
+        }
+        self.event(&kind, f).map(Some)
     }
 
     fn event(&mut self, kind: &str, mut f: Fields) -> Result<Event> {

@@ -223,6 +223,9 @@ pub struct Client<'a, K: SpaceSigner + ?Sized = SoftwareKey> {
     server: PublicKey,
     /// Set for a managed session that renews its pass itself.
     renewal: Option<Renewal>,
+    /// Pass expiry and renewal-due time (Unix ms) for managed sessions, passed
+    /// to `Subscription` so live sockets can `reauth` in place.
+    pass_schedule: Option<(u64, u64)>,
 }
 impl Endpoint {
     pub async fn create(&self, creator: &SoftwareKey, op: Id, owner: Owner) -> Result<Created> {
@@ -578,6 +581,7 @@ impl Endpoint {
         group: Id,
         pass: Vec<u8>,
     ) -> Result<Client<'a>> {
+        let pass_schedule = renew::schedule(&pass).ok();
         let (transport, mut f) =
             Transport::authenticate(self, device, Some(group), Login::ManagedOpen { pass }).await?;
         if f.text(7)? != "managed" || count(&mut f, 5)? != 1 {
@@ -592,6 +596,7 @@ impl Endpoint {
             device_id: f.fixed(3)?,
             revision: count(&mut f, 6)?,
             renewal: None,
+            pass_schedule,
         })
     }
 
@@ -603,6 +608,7 @@ impl Endpoint {
         group: Id,
         pass: Vec<u8>,
     ) -> Result<Client<'a, K>> {
+        let pass_schedule = renew::schedule(&pass).ok();
         let (transport, mut f) = Transport::authenticate_with(
             self,
             Some(group),
@@ -624,6 +630,7 @@ impl Endpoint {
             device_id: f.fixed(3)?,
             revision: count(&mut f, 6)?,
             renewal: None,
+            pass_schedule,
         })
     }
 
@@ -700,6 +707,7 @@ impl Endpoint {
         if auth.public_key() != device.public_key() {
             return Err(Error::Invalid);
         }
+        let pass_schedule = renew::schedule(&pass).ok();
         let (transport, mut f) =
             Transport::authenticate(self, auth, Some(group), Login::ManagedOpen { pass }).await?;
         if f.text(7)? != "managed" || count(&mut f, 5)? != 1 {
@@ -714,6 +722,7 @@ impl Endpoint {
             device_id: f.fixed(3)?,
             revision: count(&mut f, 6)?,
             renewal: None,
+            pass_schedule,
         })
     }
 
@@ -746,6 +755,7 @@ impl Endpoint {
             device_id: f.fixed(3)?,
             revision: count(&mut f, 6)?,
             renewal: None,
+            pass_schedule: None,
         })
     }
 }
