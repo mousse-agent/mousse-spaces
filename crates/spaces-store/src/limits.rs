@@ -9,7 +9,9 @@ use spaces_core::{
     Error::{Conflict, Denied, Limit, Stale},
 };
 
-/// The host resolves one complete policy per Group. Zero is a real limit.
+/// The host resolves one complete policy per Group. Zero bytes is a real
+/// limit. `max_people` is kept and reported as the host sent it, but never
+/// enforced: a Group takes any number of people.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GroupLimits {
     pub version: u64,
@@ -117,7 +119,7 @@ impl GroupLimits {
     pub(super) fn check_initial(self, name: &str, display: &str) -> Result<()> {
         self.validate()?;
         let initial = 26 + 18 + 98 + 33 + "general".len() + 137 + name.len() + display.len();
-        if self.read_only || self.max_people < 1 || self.max_bytes < initial as u64 {
+        if self.read_only || self.max_bytes < initial as u64 {
             return Err(Limit.into());
         }
         Ok(())
@@ -160,11 +162,7 @@ impl GroupLimits {
 
     pub(super) fn check(self, db: &Connection) -> Result<()> {
         ensure_message_sizes(db)?;
-        let usage = measure(db)?;
-        if self.read_only
-            || usage.active_people > self.max_people
-            || usage.logical_bytes > self.max_bytes
-        {
+        if self.read_only || measure(db)?.logical_bytes > self.max_bytes {
             return Err(Limit.into());
         }
         Ok(())

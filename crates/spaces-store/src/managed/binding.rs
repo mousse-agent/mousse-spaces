@@ -1,10 +1,7 @@
 use super::ManagedGrant;
 use crate::{apply::new_key, random_id, Connection, Error, Id, Principal, Result};
 use rusqlite::{params, OptionalExtension, TransactionBehavior};
-use spaces_core::Error::{Denied, Limit};
-
-/// Maximum active devices allowed per member for automatic binding.
-pub const MAX_MEMBER_DEVICES: usize = 64;
+use spaces_core::Error::Denied;
 
 fn table_exists(db: &Connection, name: &str) -> Result<bool> {
     Ok(db.query_row(
@@ -548,14 +545,6 @@ pub(crate) fn open_or_bind_tx(
         return Err(Denied.into());
     }
     let (member_id, role) = active_members.into_iter().next().unwrap();
-    let device_count: i64 = tx.query_row(
-        "SELECT count(*) FROM devices WHERE member_id=? AND NOT revoked",
-        [member_id],
-        |r| r.get(0),
-    )?;
-    if usize::try_from(device_count).map_err(|_| Error::Invalid)? >= MAX_MEMBER_DEVICES {
-        return Err(Limit.into());
-    }
     let device_id = random_id()?;
     let ts = i64::try_from(now_ms).unwrap_or(0).max(0);
     // Exempt from max_bytes/read_only and never bumps space.revision.

@@ -137,7 +137,7 @@ fn reject_malformed_signed_replacements_without_filling_in_defaults() {
 }
 
 #[test]
-fn maximum_selection_fits_the_control_frame_and_extra_ids_fail() {
+fn only_the_signed_frame_bounds_a_selection() {
     let k = SoftwareKey::from_secret_bytes(&[1; 32]).unwrap();
     let ids = |n: usize| {
         (0..n)
@@ -146,8 +146,8 @@ fn maximum_selection_fits_the_control_frame_and_extra_ids_fail() {
     };
     let mut spec = Selection {
         name: format!("{:>4096}", "x"),
-        members: ids(MAX_PEOPLE),
-        bots: ids(MAX_BOTS),
+        members: ids(300),
+        bots: ids(300),
     };
     spec.members[0] = ME;
     let raw = sign_action(Action::UpdateChannel(CHANNEL, spec.clone()), &k);
@@ -162,9 +162,9 @@ fn maximum_selection_fits_the_control_frame_and_extra_ids_fail() {
     for extra in [true, false] {
         let mut oversized = spec.clone();
         if extra {
-            oversized.members.push([8; 16])
+            oversized.members = ids(1_000)
         } else {
-            oversized.bots.push([8; 16])
+            oversized.bots = ids(1_000)
         }
         assert!(verify(&sign_action(Action::CreateChannel(oversized), &k), &k).is_err());
     }

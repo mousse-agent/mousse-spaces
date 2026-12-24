@@ -1,5 +1,5 @@
 use mousse_spaces::Server;
-use spaces_core::{Command, Id, PublicKey, Selection, MAX_BOTS, MAX_PEOPLE};
+use spaces_core::{Command, Id, PublicKey, Selection};
 use spaces_store::{random_id, Service, SoftwareKey};
 use std::{
     env,
@@ -88,12 +88,9 @@ fn public(raw: &str) -> Result<PublicKey> {
     PublicKey::from_sec1(&bytes).map_err(|_| "invalid_key".into())
 }
 
-fn list(raw: &str, max: usize) -> Result<Vec<Id>> {
+fn list(raw: &str) -> Result<Vec<Id>> {
     if raw == "-" {
         return Ok(Vec::new());
-    }
-    if raw.split(',').count() > max {
-        return Err("limit".into());
     }
     raw.split(',').map(id).collect()
 }
@@ -102,8 +99,8 @@ fn action(args: &[&str]) -> Result<Command> {
     let selection = |name: &str, members: &str, bots: &str| -> Result<Selection> {
         Ok(Selection {
             name: name.into(),
-            members: list(members, MAX_PEOPLE)?,
-            bots: list(bots, MAX_BOTS)?,
+            members: list(members)?,
+            bots: list(bots)?,
         })
     };
     Ok(match args {
