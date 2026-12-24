@@ -104,10 +104,16 @@ fn reply(out: &mut impl Write, id: u32, result: Result<Value>, parts: bool) -> i
     }
     let whole = serde_json::to_string(&value["result"])?;
     let mut rest = whole.as_str();
+    // Numbered: text without one of its parts can still be valid JSON.
+    let mut n = 0;
     while !rest.is_empty() {
         let (part, after) = rest.split_at(rest.floor_char_boundary(PART));
         rest = after;
-        write(out, &json!({"re":id,"part":part,"more":!rest.is_empty()}))?;
+        write(
+            out,
+            &json!({"re":id,"part":part,"n":n,"more":!rest.is_empty()}),
+        )?;
+        n += 1;
     }
     Ok(())
 }

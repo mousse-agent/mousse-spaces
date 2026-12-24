@@ -32,7 +32,7 @@ fn a_large_reply_is_whole_again_once_its_parts_are_joined() {
         reader = &reader[1..];
         let data = frame(&mut reader, first).unwrap();
         let part: Value = serde_json::from_slice(&data[1..]).unwrap();
-        assert_eq!(part["re"], 17);
+        assert_eq!((&part["re"], &part["n"]), (&json!(17), &json!(parts)));
         joined.push_str(part["part"].as_str().unwrap());
         parts += 1;
         if part["more"] == false {
