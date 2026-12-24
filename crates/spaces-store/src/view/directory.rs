@@ -134,12 +134,14 @@ impl Session<'_> {
             let sql = match list {
                 List::Members => {
                     "SELECT id FROM members WHERE active AND
-                    (?1 OR id IN (SELECT member_id FROM channel_members WHERE channel_id=?2))
+                    (?1 OR EXISTS(SELECT 1 FROM channel_members
+                        WHERE channel_id=?2 AND member_id=members.id))
                     AND id>ifnull(?3,x'') ORDER BY id LIMIT ?4"
                 }
                 List::Bots => {
                     "SELECT id FROM active_bots WHERE
-                    (?1 OR id IN (SELECT bot_id FROM channel_bots WHERE channel_id=?2))
+                    (?1 OR EXISTS(SELECT 1 FROM channel_bots
+                        WHERE channel_id=?2 AND bot_id=active_bots.id))
                     AND id>ifnull(?3,x'') ORDER BY id LIMIT ?4"
                 }
                 List::Channels => return Err(Denied.into()),
