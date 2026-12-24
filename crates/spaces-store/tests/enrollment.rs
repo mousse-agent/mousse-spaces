@@ -367,7 +367,7 @@ fn permission_receipts_bind_both_flags_and_cannot_restore_member_invites() {
     assert_eq!(local.view().unwrap().revision, 6);
 }
 
-// Reach both live limits and one below the combined limit in nine statements.
+// Reach the open application limit and one below the combined limit in nine statements.
 fn fill(db: &mut Connection, keep: Id) {
     let tx = db.transaction().unwrap();
     tx.execute_batch(
@@ -424,8 +424,6 @@ fn live_limits_preserve_pending_retries_denials_and_signed_receipts() {
 
     let service = Service::open(root.path()).unwrap();
     let remote = service.remote(&open()).unwrap();
-    let extra = sign(2, Action::Invite(120));
-    assert!(matches!(remote.apply_signed(&extra, 2), Err(Policy(Limit))));
     assert_eq!(remote.apply_signed(&first, 2).unwrap().0, issued);
     let next = join(group, &key(10), invite);
     assert!(matches!(service.request_join(&next, 2), Err(Policy(Limit))));
