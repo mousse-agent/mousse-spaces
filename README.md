@@ -357,8 +357,12 @@ the exclusive boundary for the next page. Only plain text up to 16 KiB is
 supported. No edits, replies, mentions, subscriptions, search or retention.
 
 This listener serializes store operations and reply release across Groups.
-It allows 16 sockets, 256 incoming messages per socket, one outstanding
-request per socket, a 60-second idle timeout and a 5-second write timeout.
+It sets no limit on signed-in or live devices. Only 64 sockets at a time may
+be signing in; others wait their turn. Each signed-in socket costs one file
+descriptor, so raise the process limit (`ulimit -n`, `LimitNOFILE=`) for a
+large server. When the system has none left, new sockets wait and connected
+devices stay. Each socket allows 256 incoming messages, one outstanding
+request, a 60-second idle timeout and a 5-second write timeout.
 It caps creation at 64 catalog entries. Standalone Groups without an
 installed policy allow 4,096 messages. A host policy replaces this count
 with its logical byte budget. Each Group allows 1,024 live invites and
