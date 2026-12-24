@@ -654,6 +654,18 @@ many there are. Ask about every Space once after each `listening`: that covers
 what changed while nobody listened. Rust callers can use
 `mousse_spaces::admin_changes(path)`.
 
+Never ask again on a timer. A `settle` that got no answer is told as `changed`
+when an answer is possible:
+
+- `busy`: once, when the engine is free again.
+- `storage_unavailable`: once the Space's file was read for any later request.
+  Nothing tries the file for this. An epoch or file that is refused for good is
+  not told.
+- An answer that did not reach the supervisor: once, until one arrives.
+
+A server from before this tells none of these. With it, ask about the Space at
+its next change and after the next `listening`.
+
 Plus checks fields 7 and 8 against the reserved creator device
 (the SHA-256 fingerprint of its SEC1 key, as in passes) and creation
 operation; field 9 is the bootstrap hash of the name and display name.

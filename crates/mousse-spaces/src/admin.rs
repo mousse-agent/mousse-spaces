@@ -258,6 +258,10 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
             },
             _ => None,
         };
+        // The Space that the supervisor asks about.
+        let asked = op_is(&reply_op, "settle")
+            .then(|| Fields::decode(&body).ok()?.fixed::<16>(2).ok())
+            .flatten();
         // Never wait for the engine past the receipt's own deadline.
         let wait = match receipt_deadline(&body) {
             Some(until) => Duration::from_millis(until.saturating_sub(now_ms())).min(DEADLINE),
@@ -292,19 +296,35 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
                 reply
             }
             Err(_) if receipt_deadline(&body).is_some() => cbor::encode(&error("stage_refused")),
-            Err(_) => cbor::encode(&error("busy")),
+            Err(_) => {
+                if let Some(space) = asked.filter(|space| hooks.busy(*space)) {
+                    // Told when the engine is free, not asked meanwhile.
+                    let (engine, hooks) = (engine.clone(), hooks.clone());
+                    tokio::spawn(async move {
+                        drop(engine.lock().await);
+                        hooks.free(space);
+                    });
+                }
+                cbor::encode(&error("busy"))
+            }
         };
         let limit = if op_is(&reply_op, "settle") {
             ROSTER_REPLY_MAX
         } else {
             REPLY_MAX
         };
-        if reply.len() > limit
-            || !matches!(
-                timeout(DEADLINE, write_frame(&mut stream, &reply)).await,
-                Ok(Ok(()))
-            )
-        {
+        // Too long now is too long the next time: nothing is told.
+        if reply.len() > limit {
+            return;
+        }
+        let arrived = matches!(
+            timeout(DEADLINE, write_frame(&mut stream, &reply)).await,
+            Ok(Ok(()))
+        );
+        if let Some(space) = asked {
+            hooks.answered(space, arrived);
+        }
+        if !arrived {
             return;
         }
         drop(barrier);
@@ -567,7 +587,20 @@ fn respond(engine: &mut Engine, body: &[u8], clock: &dyn Fn() -> u64) -> Value {
             if f.finish().is_err() {
                 return error("invalid_request");
             }
-            let state = match m.store.settle(space, epoch, &intent, clock()) {
+            let settled = m.store.settle(space, epoch, &intent, clock());
+            match &settled {
+                Ok(_) => engine.hooks.read(space, Some(&intent)),
+                // It may work later. Refused for good is not owed: another
+                // epoch, or a file that is not this Space's.
+                Err(
+                    spaces_store::Error::Storage(_)
+                    | spaces_store::Error::Io(_)
+                    | spaces_store::Error::Busy
+                    | spaces_store::Error::Random,
+                ) => engine.hooks.unread(space, &intent),
+                Err(_) => {}
+            }
+            let state = match settled {
                 Ok(Settlement::Roster(r)) => return bounded(roster(space, &r)),
                 Ok(Settlement::Active(i)) => return initialized(&i),
                 Ok(Settlement::Pending) => "pending".to_owned(),
@@ -1084,6 +1117,97 @@ mod tests {
             cbor::encode(&bounded(roster([2; 16], &big))),
             cbor::encode(&error("too_large"))
         );
+    }
+
+    /// A connection of the supervisor to a server whose engine is `engine`.
+    fn supervisor(
+        engine: &Arc<Mutex<Engine>>,
+        hooks: &Hooks,
+        room: usize,
+    ) -> tokio::io::DuplexStream {
+        let (ours, theirs) = tokio::io::duplex(room);
+        let slot = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
+        tokio::spawn(serve(
+            theirs,
+            slot,
+            engine.clone(),
+            None,
+            crate::Fences::default(),
+            Arc::new(tokio::sync::watch::channel(0).0),
+            hooks.clone(),
+            None,
+        ));
+        ours
+    }
+
+    fn settle_request(space: Id) -> Vec<u8> {
+        cbor::encode(&Value::Map(vec![
+            (1, Value::Text("settle".into())),
+            (2, Value::Bytes(space.to_vec())),
+            (3, Value::Uint(1)),
+            (4, Value::Text("roster".into())),
+        ]))
+    }
+
+    fn standalone(dir: &Path, hooks: &Hooks) -> Arc<Mutex<Engine>> {
+        Arc::new(Mutex::new(Engine {
+            backend: Backend::Standalone {
+                store: spaces_store::Service::open(dir).unwrap(),
+                creator: None,
+                pairing: None,
+            },
+            signing: spaces_store::SoftwareKey::from_secret_bytes(&[1; 32]).unwrap(),
+            closed: tokio::sync::broadcast::channel(4).0,
+            hooks: hooks.clone(),
+        }))
+    }
+
+    async fn told(l: &crate::hooks::Listener) -> Option<Id> {
+        timeout(Duration::from_millis(100), l.next()).await.ok()
+    }
+
+    #[tokio::test]
+    async fn a_busy_engine_is_waited_for_and_told_of_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let hooks = Hooks::default();
+        let engine = standalone(dir.path(), &hooks);
+        let l = hooks.listen();
+        let held = engine.lock().await;
+        // Two askers about one Space, one about another, all turned away.
+        let ask = |n: u8| {
+            let mut s = supervisor(&engine, &hooks, 4096);
+            async move {
+                write_frame(&mut s, &settle_request([n; 16])).await.unwrap();
+                let reply = read_frame(&mut s, REPLY_MAX).await.unwrap().unwrap();
+                assert_eq!(reply, cbor::encode(&error("busy")));
+            }
+        };
+        tokio::join!(ask(1), ask(1), ask(2));
+        assert_eq!(told(&l).await, None, "nothing is told while it is busy");
+        drop(held);
+        let mut spaces = [told(&l).await, told(&l).await];
+        spaces.sort();
+        assert_eq!(spaces, [Some([1; 16]), Some([2; 16])]);
+        assert_eq!(told(&l).await, None);
+    }
+
+    #[tokio::test]
+    async fn a_lost_answer_is_told_of_once_until_one_arrives() {
+        let dir = tempfile::tempdir().unwrap();
+        let hooks = Hooks::default();
+        let engine = standalone(dir.path(), &hooks);
+        let l = hooks.listen();
+        for first in [true, false, false] {
+            let held = engine.lock().await;
+            let mut s = supervisor(&engine, &hooks, 4096);
+            write_frame(&mut s, &settle_request([1; 16])).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            // The supervisor waited long enough.
+            drop(s);
+            drop(held);
+            assert_eq!(told(&l).await, first.then_some([1; 16]));
+            assert_eq!(told(&l).await, None);
+        }
     }
 
     #[test]
