@@ -25,6 +25,7 @@ pub(super) const MARKER: &str = "managed.v1";
 pub struct ManagedStore {
     spaces: PathBuf,
     catalog: Connection,
+    pub(crate) opened: crate::opened::Opened,
     _lock: File,
 }
 
