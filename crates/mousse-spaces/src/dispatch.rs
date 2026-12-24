@@ -5,7 +5,7 @@ use spaces_core::{
     pass::{Expect, Mode, SpacePass},
     wire::{
         self, bytes, count,
-        directory::{ChannelInfo, List},
+        directory::{ChannelInfo, ChannelRoster, List, LISTED, ROSTER_PAGE},
         ensure, key, optional_id, pack, text, Action, Challenge, Fields, Frame, Login,
         PendingState, Proof,
         Value::*,
@@ -517,7 +517,13 @@ impl Engine {
                 };
                 let body = pack(vec![
                     (1, Bytes(c.signed(&self.signing))),
-                    (2, Array(vec![Text(wire::FEATURE_READ_SYNC.into())])),
+                    (
+                        2,
+                        Array(vec![
+                            Text(wire::FEATURE_READ_SYNC.into()),
+                            Text(wire::FEATURE_LARGE_ROSTERS.into()),
+                        ]),
+                    ),
                 ]);
                 *state = State::Challenged(c, features);
                 Ok(("challenge", body))
@@ -770,11 +776,22 @@ impl Engine {
                         }
                     }
                     "channel.info" => {
-                        let mut info = session.channel_info(ChannelInfo::target(&r.body)?)?;
+                        let (channel, lists) = ChannelInfo::target(&r.body)?;
+                        let mut info = session.channel_info(channel, lists)?;
+                        // An older client reads no longer list. Never cut it short.
+                        if info.member_ids.len().max(info.bot_ids.len()) > LISTED {
+                            return Err(UpdateRequired.into());
+                        }
                         if !features.read_sync {
                             info.summary.max_read = None;
                         }
-                        info.encode()
+                        info.encode(lists)
+                    }
+                    "channel.roster" => {
+                        let (channel, list, after, limit) = ChannelRoster::parse(&r.body)?;
+                        session
+                            .channel_roster(channel, list, after, limit)?
+                            .encode()
                     }
                     "read.advance" => {
                         let mut f = Fields::decode(&r.body)?;
@@ -868,9 +885,25 @@ impl Engine {
                         pack(out)
                     }
                     "bot.pending" => {
-                        Fields::decode(&r.body)?.finish()?;
-                        let rows = session
-                            .pending_bots()?
+                        let mut f = Fields::decode(&r.body)?;
+                        let after = optional_id(&mut f, 1)?;
+                        let paged = f.optional(2);
+                        f.finish()?;
+                        let limit = match paged {
+                            None if after.is_none() => None,
+                            Some(Uint(n)) if (1..=ROSTER_PAGE).contains(&n) => Some(n as usize),
+                            _ => return Err(wire::Invalid.into()),
+                        };
+                        // An older client reads one bounded reply. Never cut it short.
+                        let take = limit.unwrap_or(LISTED);
+                        let mut pending = session.pending_bots_after(after, take + 1)?;
+                        let more = pending.len() > take;
+                        if more && limit.is_none() {
+                            return Err(UpdateRequired.into());
+                        }
+                        pending.truncate(take);
+                        let next = pending.last().filter(|_| more).map(|b| b.id);
+                        let rows = pending
                             .into_iter()
                             .map(|b| {
                                 Map(vec![
@@ -880,7 +913,9 @@ impl Engine {
                                 ])
                             })
                             .collect();
-                        pack(vec![(1, Array(rows))])
+                        let mut fields = vec![(1, Array(rows))];
+                        fields.extend(next.map(|id: Id| (2, bytes(&id))));
+                        pack(fields)
                     }
                     "pending.list" => {
                         let mut f = Fields::decode(&r.body)?;

@@ -711,8 +711,18 @@ impl RemoteSession<'_> {
         self.0.channel_list_at(Some(after), limit, Some(revision))
     }
 
-    pub fn channel_info(&self, id: Id) -> Result<directory::ChannelInfo> {
-        self.0.channel_info(id)
+    pub fn channel_info(&self, id: Id, lists: bool) -> Result<directory::ChannelInfo> {
+        self.0.channel_info_with(id, lists)
+    }
+
+    pub fn channel_roster(
+        &self,
+        id: Id,
+        list: directory::List,
+        after: Option<Id>,
+        limit: u64,
+    ) -> Result<directory::ChannelRoster> {
+        self.0.channel_roster(id, list, after, limit)
     }
 
     pub fn members(
@@ -745,8 +755,12 @@ impl RemoteSession<'_> {
     }
 
     /// Moderators only: bots waiting for their owner's approval.
-    pub fn pending_bots(&self) -> Result<Vec<crate::PendingBot>> {
-        self.0.pending_bots()
+    pub fn pending_bots_after(
+        &self,
+        after: Option<Id>,
+        take: usize,
+    ) -> Result<Vec<crate::PendingBot>> {
+        self.0.pending_bots_after(after, take)
     }
 
     pub fn history(&self, channel: Id, before: Option<u64>, limit: u64) -> Result<Page> {

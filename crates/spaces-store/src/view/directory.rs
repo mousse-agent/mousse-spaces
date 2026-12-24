@@ -2,7 +2,9 @@ use super::{revision, rows, selection, Channel, Connection, Id, Principal, Resul
 use crate::exchange::supports_enrollment;
 use rusqlite::{params, TransactionBehavior::Deferred};
 use spaces_core::{
-    wire::directory::{Bot, ChannelInfo, ChannelSummary, Item, Member, Page, PAGE_LIMIT},
+    wire::directory::{
+        Bot, ChannelInfo, ChannelRoster, ChannelSummary, Item, List, Member, Page, ID_PAGE,
+    },
     Error::{Denied, Limit},
 };
 
@@ -34,7 +36,7 @@ impl Session<'_> {
             if !supports_enrollment(db)? {
                 return Err(Denied.into());
             }
-            if !(1..=PAGE_LIMIT).contains(&limit) {
+            if !(1..=T::LIST.page_limit()).contains(&limit) {
                 return Err(Limit.into());
             }
             // The transaction has already established current Group membership.
@@ -80,12 +82,23 @@ impl Session<'_> {
     }
 
     pub fn channel_info(&self, id: Id) -> Result<ChannelInfo> {
+        self.channel_info_with(id, true)
+    }
+
+    /// `channel_info`, with empty ID lists unless `lists` is set.
+    pub(crate) fn channel_info_with(&self, id: Id, lists: bool) -> Result<ChannelInfo> {
         self.transaction(Deferred, |db, actor| {
             if !supports_enrollment(db)? {
                 return Err(Denied.into());
             }
             let channel = actor.channel(db, id)?;
-            let (member_ids, bot_ids) = selection(db, &actor, &channel)?;
+            let (member_ids, bot_ids) = if lists {
+                selection(db, &actor, &channel)?
+            } else if matches!(actor, Principal::Person { .. }) {
+                Default::default()
+            } else {
+                return Err(Denied.into());
+            };
             let admins_only = crate::channel_prefs::admins_only(db, id)?;
             let muted = crate::channel_prefs::muted(db, &actor, id)?;
             Ok(ChannelInfo {
@@ -96,6 +109,54 @@ impl Session<'_> {
                 revision: revision(db)?,
                 admins_only,
                 muted,
+            })
+        })
+    }
+
+    /// One page of the people or bots with access to a channel.
+    pub fn channel_roster(
+        &self,
+        id: Id,
+        list: List,
+        after: Option<Id>,
+        limit: u64,
+    ) -> Result<ChannelRoster> {
+        self.transaction(Deferred, |db, actor| {
+            if !supports_enrollment(db)? || !matches!(actor, Principal::Person { .. }) {
+                return Err(Denied.into());
+            }
+            if !(1..=ID_PAGE).contains(&limit) {
+                return Err(Limit.into());
+            }
+            let channel = actor.channel(db, id)?;
+            let sql = match list {
+                List::Members => {
+                    "SELECT id FROM members WHERE active AND
+                    (?1 OR id IN (SELECT member_id FROM channel_members WHERE channel_id=?2))
+                    AND (?3 IS NULL OR id>?3) ORDER BY id LIMIT ?4"
+                }
+                List::Bots => {
+                    "SELECT id FROM active_bots WHERE
+                    (?1 OR id IN (SELECT bot_id FROM channel_bots WHERE channel_id=?2))
+                    AND (?3 IS NULL OR id>?3) ORDER BY id LIMIT ?4"
+                }
+                List::Channels => return Err(Denied.into()),
+            };
+            let take = limit as usize;
+            let mut ids: Vec<Id> = rows(
+                db,
+                sql,
+                params![channel.general, channel.id, after, limit as i64 + 1],
+                |r| r.get(0),
+            )?;
+            let next = (ids.len() > take).then(|| {
+                ids.truncate(take);
+                ids[take - 1]
+            });
+            Ok(ChannelRoster {
+                ids,
+                next,
+                revision: revision(db)?,
             })
         })
     }

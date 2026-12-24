@@ -699,6 +699,11 @@ pub struct PendingBot {
 impl Session<'_> {
     /// Moderators list pending bots so they can withdraw them with `RemoveBot`.
     pub fn pending_bots(&self) -> Result<Vec<PendingBot>> {
+        self.pending_bots_after(None, i64::MAX as usize)
+    }
+
+    /// Up to `take` pending bots after `after`, in ID order.
+    pub fn pending_bots_after(&self, after: Option<Id>, take: usize) -> Result<Vec<PendingBot>> {
         self.transaction(TransactionBehavior::Deferred, |db, actor| {
             moderator(actor)?;
             let tracked: bool = db.query_row(
@@ -710,9 +715,10 @@ impl Session<'_> {
                 return Ok(Vec::new());
             }
             let mut q = db.prepare(
-                "SELECT b.id,b.name,b.owner FROM pending_bots p JOIN bots b ON b.id=p.bot ORDER BY b.id",
+                "SELECT b.id,b.name,b.owner FROM pending_bots p JOIN bots b ON b.id=p.bot
+                 WHERE ?1 IS NULL OR b.id>?1 ORDER BY b.id LIMIT ?2",
             )?;
-            let rows = q.query_map([], |r| {
+            let rows = q.query_map(params![after, take as i64], |r| {
                 Ok(PendingBot {
                     id: r.get(0)?,
                     name: r.get(1)?,

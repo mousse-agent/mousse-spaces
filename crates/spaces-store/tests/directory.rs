@@ -1,4 +1,9 @@
-use spaces_core::{wire::directory::PAGE_LIMIT, Command::*, Error::*, Selection};
+use spaces_core::{
+    wire::directory::{PAGE_LIMIT, ROSTER_PAGE},
+    Command::*,
+    Error::*,
+    Selection,
+};
 use spaces_store::{Error::Policy, Service, SoftwareKey};
 
 fn key(n: u8) -> SoftwareKey {
@@ -85,7 +90,7 @@ fn visible_cursors_and_selections_follow_current_grants() {
     let tail = creator.members(people.next, 2).unwrap();
     assert_eq!(tail.items[0].id, general.member_ids[2]);
     assert_eq!(tail.next, None);
-    for limit in [0, PAGE_LIMIT + 1, u64::MAX] {
+    for limit in [0, ROSTER_PAGE + 1, u64::MAX] {
         assert!(matches!(creator.members(None, limit), Err(Policy(Limit))));
         assert!(matches!(creator.bots(None, limit), Err(Policy(Limit))));
         assert!(matches!(
