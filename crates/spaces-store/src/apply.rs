@@ -722,7 +722,7 @@ impl Session<'_> {
             }
             let mut q = db.prepare(
                 "SELECT b.id,b.name,b.owner FROM pending_bots p JOIN bots b ON b.id=p.bot
-                 WHERE ?1 IS NULL OR b.id>?1 ORDER BY b.id LIMIT ?2",
+                 WHERE b.id>ifnull(?1,x'') ORDER BY b.id LIMIT ?2",
             )?;
             let rows = q.query_map(params![after, take as i64], |r| {
                 Ok(PendingBot {

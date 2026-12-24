@@ -113,7 +113,9 @@ impl Session<'_> {
         })
     }
 
-    /// One page of the people or bots with access to a channel.
+    /// One page of the people or bots with access to a channel. Like every page
+    /// here it starts at its cursor (`id>ifnull(?,x'')`: every ID is larger than
+    /// no bytes): with an `OR` SQLite reads all the pages before it again.
     pub fn channel_roster(
         &self,
         id: Id,
@@ -133,12 +135,12 @@ impl Session<'_> {
                 List::Members => {
                     "SELECT id FROM members WHERE active AND
                     (?1 OR id IN (SELECT member_id FROM channel_members WHERE channel_id=?2))
-                    AND (?3 IS NULL OR id>?3) ORDER BY id LIMIT ?4"
+                    AND id>ifnull(?3,x'') ORDER BY id LIMIT ?4"
                 }
                 List::Bots => {
                     "SELECT id FROM active_bots WHERE
                     (?1 OR id IN (SELECT bot_id FROM channel_bots WHERE channel_id=?2))
-                    AND (?3 IS NULL OR id>?3) ORDER BY id LIMIT ?4"
+                    AND id>ifnull(?3,x'') ORDER BY id LIMIT ?4"
                 }
                 List::Channels => return Err(Denied.into()),
             };
@@ -169,7 +171,7 @@ impl Session<'_> {
             rows(
                 db,
                 "SELECT id,display,role FROM members WHERE active
-                AND (?1 IS NULL OR id>?1) ORDER BY id LIMIT ?2",
+                AND id>ifnull(?1,x'') ORDER BY id LIMIT ?2",
                 params![after, take as i64],
                 |r| {
                     Ok(Member {
@@ -206,11 +208,11 @@ impl Session<'_> {
                 (false, true, _) => {
                     "SELECT b.id,b.name,b.owner,l.look,0 FROM active_bots b
                     LEFT JOIN bot_looks l ON l.bot=b.id
-                    WHERE ?1 IS NULL OR b.id>?1 ORDER BY b.id LIMIT ?2"
+                    WHERE b.id>ifnull(?1,x'') ORDER BY b.id LIMIT ?2"
                 }
                 (false, false, _) => {
                     "SELECT id,name,owner,NULL,0 FROM active_bots
-                    WHERE ?1 IS NULL OR id>?1 ORDER BY id LIMIT ?2"
+                    WHERE id>ifnull(?1,x'') ORDER BY id LIMIT ?2"
                 }
                 (true, true, true) => {
                     "SELECT b.id,b.name,b.owner,l.look,(NOT b.enabled OR d.revoked)
@@ -220,7 +222,7 @@ impl Session<'_> {
                     LEFT JOIN bot_looks l ON l.bot=b.id
                     WHERE m.active AND (b.enabled OR d.revoked)
                       AND b.id NOT IN (SELECT bot FROM pending_bots)
-                      AND (?1 IS NULL OR b.id>?1) ORDER BY b.id LIMIT ?2"
+                      AND b.id>ifnull(?1,x'') ORDER BY b.id LIMIT ?2"
                 }
                 (true, true, false) => {
                     "SELECT b.id,b.name,b.owner,l.look,(NOT b.enabled OR d.revoked)
@@ -229,7 +231,7 @@ impl Session<'_> {
                     JOIN members m ON m.id=b.owner
                     LEFT JOIN bot_looks l ON l.bot=b.id
                     WHERE m.active AND (b.enabled OR d.revoked)
-                      AND (?1 IS NULL OR b.id>?1) ORDER BY b.id LIMIT ?2"
+                      AND b.id>ifnull(?1,x'') ORDER BY b.id LIMIT ?2"
                 }
                 (true, false, true) => {
                     "SELECT b.id,b.name,b.owner,NULL,(NOT b.enabled OR d.revoked)
@@ -238,7 +240,7 @@ impl Session<'_> {
                     JOIN members m ON m.id=b.owner
                     WHERE m.active AND (b.enabled OR d.revoked)
                       AND b.id NOT IN (SELECT bot FROM pending_bots)
-                      AND (?1 IS NULL OR b.id>?1) ORDER BY b.id LIMIT ?2"
+                      AND b.id>ifnull(?1,x'') ORDER BY b.id LIMIT ?2"
                 }
                 (true, false, false) => {
                     "SELECT b.id,b.name,b.owner,NULL,(NOT b.enabled OR d.revoked)
@@ -246,7 +248,7 @@ impl Session<'_> {
                     JOIN devices d ON d.id=b.runner
                     JOIN members m ON m.id=b.owner
                     WHERE m.active AND (b.enabled OR d.revoked)
-                      AND (?1 IS NULL OR b.id>?1) ORDER BY b.id LIMIT ?2"
+                      AND b.id>ifnull(?1,x'') ORDER BY b.id LIMIT ?2"
                 }
             };
             rows(db, sql, params![after, take as i64], |r| {
