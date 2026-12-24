@@ -201,7 +201,7 @@ pub(super) async fn execute_with(
         if let Some(key) = beside {
             let kept = tx.execute(
                 "INSERT INTO bot_keys(scope,op_id,name,secret)
-                 SELECT ?,?,?,? WHERE (SELECT count(*) FROM bot_keys WHERE secret IS NOT NULL)<256",
+                 VALUES(?,?,?,?)",
                 params![scope, op, key.name, key.secret],
             )?;
             if kept != 1 {
