@@ -693,12 +693,18 @@ async fn a_node_id_that_is_not_the_signing_key_hash_refuses_to_start() {
 }
 
 fn roster_request(space: Id) -> Vec<u8> {
-    cbor::encode(&Value::Map(vec![
+    roster_request_from(space, None)
+}
+
+fn roster_request_from(space: Id, from: Option<u64>) -> Vec<u8> {
+    let mut fields = vec![
         (1, Value::Text("settle".into())),
         (2, Value::Bytes(space.to_vec())),
         (3, Value::Uint(1)),
         (4, Value::Text("roster".into())),
-    ]))
+    ];
+    fields.extend(from.map(|n| (5, Value::Uint(n))));
+    cbor::encode(&Value::Map(fields))
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -710,6 +716,9 @@ async fn roster_lists_person_refs_after_initialization() {
     initialize(&r).await;
     let reply = admin_call(&r.admin, &roster_request(SPACE)).await.unwrap();
     assert_eq!(outcome(&reply), "roster");
+    // A roster that fits is its own only part.
+    let part = roster_request_from(SPACE, Some(0));
+    assert_eq!(admin_call(&r.admin, &part).await.unwrap(), reply);
     let mut f = Fields::decode(&reply).unwrap();
     f.text(1).unwrap();
     assert_eq!(f.fixed::<16>(2).unwrap(), SPACE);
