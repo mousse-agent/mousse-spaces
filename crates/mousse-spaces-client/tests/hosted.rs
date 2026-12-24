@@ -795,6 +795,10 @@ async fn hosted_only_profile_and_issuer_refresh() {
         watcher_caps.contains(&"groups.watch.mentions"),
         "{watcher_caps:?}"
     );
+    assert!(
+        watcher_caps.contains(&"groups.watch.resume"),
+        "{watcher_caps:?}"
+    );
     let open = pass(&issuer, &device, "open", 120_000);
     // Watching before a pass is supplied emits pass.needed before pass_required.
     let watch_req = json!({"groupId":group,"channelIds":[channel]});
