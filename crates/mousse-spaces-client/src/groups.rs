@@ -738,7 +738,7 @@ pub(crate) async fn watch(profile: &mut Profile, input: &str) -> Result<(Value, 
     let mut client = connect(&profile.endpoint, &profile.groups, &req.group_id).await?;
     let mut cursors = Vec::new();
     for id in &channels {
-        cursors.push((*id, client.channel_info(*id).await?.summary.head));
+        cursors.push((*id, client.channel_state(*id).await?.summary.head));
     }
     // Events start strictly after these heads, which the ack reports: no
     // gap, and nothing at or before an acknowledged head.
