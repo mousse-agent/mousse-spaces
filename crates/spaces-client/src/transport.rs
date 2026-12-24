@@ -35,6 +35,7 @@ pub(crate) struct Transport {
     group: Option<Id>,
     pub(crate) server_read_sync: bool,
     pub(crate) server_live_reauth: bool,
+    pub(crate) server_watch_resume: bool,
 }
 
 async fn connect(endpoint: &Endpoint) -> Result<Socket> {
@@ -359,6 +360,7 @@ impl Transport {
             group: None,
             server_read_sync: false,
             server_live_reauth: false,
+            server_watch_resume: false,
         })
     }
 
@@ -372,6 +374,7 @@ impl Transport {
             group: None,
             server_read_sync: false,
             server_live_reauth: false,
+            server_watch_resume: false,
         };
         let mut hello = vec![(1, bytes(&client)), (2, Array(vec![Uint(1)]))];
         if declare {
@@ -384,6 +387,7 @@ impl Transport {
                     Text(spaces_core::wire::FEATURE_READ_SYNC.into()),
                     Text(spaces_core::wire::FEATURE_INACTIVE_BOTS.into()),
                     Text(spaces_core::wire::FEATURE_LIVE_REAUTH.into()),
+                    Text(spaces_core::wire::FEATURE_WATCH_RESUME.into()),
                 ]),
             ));
         }
@@ -424,6 +428,7 @@ impl Transport {
         };
         t.server_read_sync = has_feature(spaces_core::wire::FEATURE_READ_SYNC);
         t.server_live_reauth = has_feature(spaces_core::wire::FEATURE_LIVE_REAUTH);
+        t.server_watch_resume = has_feature(spaces_core::wire::FEATURE_WATCH_RESUME);
         t.group = group;
         let request = random()?;
         let body = proof(&login, &challenge, request)?;
@@ -490,6 +495,7 @@ impl Transport {
                 "limit" => Error::Limit,
                 "pairing_failed" => Error::Pairing,
                 "update_required" => Error::UpdateRequired,
+                "reset_required" => Error::ResetRequired,
                 _ => Error::Invalid,
             }),
             kind if kind == expected => Ok(fields),
@@ -579,6 +585,7 @@ where
                 Some(Ok(Message::Close(Some(close)))) => {
                     return Err(match close.code {
                         CloseCode::Policy if close.reason == "update_required" => Error::UpdateRequired,
+                        CloseCode::Policy if close.reason == "reset_required" => Error::ResetRequired,
                         CloseCode::Policy => Error::Denied,
                         _ => Error::Transport,
                     })

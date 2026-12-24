@@ -10,7 +10,7 @@ pub use outline::Outline;
 pub use pairing::{ClaimState, SetupCandidate};
 mod transport;
 pub use directory::{Bot, ChannelInfo, ChannelSummary, GroupDirectory, Member, Page, PAGE_LIMIT};
-pub use live::{Event, Subscription};
+pub use live::{ChannelAck, Event, LiveEvent, SubscribeAck, SubscribeOptions, Subscription};
 use mousse_net_core::identity::SoftwareKey;
 use renew::Renewal;
 pub use renew::{PassFuture, PassProvider};
@@ -64,6 +64,8 @@ pub enum Error {
     Outbox,
     #[error("update_required")]
     UpdateRequired,
+    #[error("reset_required")]
+    ResetRequired,
 }
 impl From<wire::Invalid> for Error {
     fn from(_: wire::Invalid) -> Self {

@@ -40,6 +40,10 @@ pub const FEATURE_READ_SYNC: &str = "read-sync";
 /// servers) to allow `reauth` frames on a subscribed socket so managed live
 /// connections stay open across pass renewals.
 pub const FEATURE_LIVE_REAUTH: &str = "live-reauth";
+/// Declared in `hello` field 3 (and echoed in `challenge` field 2 by capable
+/// servers) to negotiate resumable watches (optional start cursors, revision
+/// and read-mark baselines, floor and visibility diffs, and `reset_required`).
+pub const FEATURE_WATCH_RESUME: &str = "watch-resume";
 pub type Hash = [u8; 32];
 #[derive(Debug, thiserror::Error)]
 #[error("invalid_record")]

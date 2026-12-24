@@ -381,6 +381,9 @@ pub(crate) struct Features {
     pub(crate) inactive_bots: bool,
     /// The client may send `reauth` frames on a subscribed socket.
     pub(crate) live_reauth: bool,
+    /// Resumable watch negotiation (optional cursors, revision/read baselines,
+    /// `reset_required`, and channel visibility diffs).
+    pub(crate) watch_resume: bool,
 }
 
 pub(crate) enum State {
@@ -485,6 +488,17 @@ impl State {
     }
 }
 
+/// The client's cursor, revision, or read mark is ahead of the server (e.g.
+/// after a restore from backup); the caller must reset and start over.
+#[derive(Debug)]
+pub(crate) struct ResetRequired;
+impl std::fmt::Display for ResetRequired {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("reset_required")
+    }
+}
+impl std::error::Error for ResetRequired {}
+
 /// The client must update to read this Group.
 #[derive(Debug)]
 pub(crate) struct UpdateRequired;
@@ -570,6 +584,8 @@ impl Engine {
                     ("pairing_failed", 0)
                 } else if err.is::<UpdateRequired>() {
                     ("update_required", 0)
+                } else if err.is::<ResetRequired>() {
+                    ("reset_required", 0)
                 } else {
                     failure(err.downcast_ref::<spaces_store::Error>(), established, find)
                 };
@@ -649,6 +665,9 @@ impl Engine {
                         live_reauth: names
                             .iter()
                             .any(|n| matches!(n, Text(t) if t == wire::FEATURE_LIVE_REAUTH)),
+                        watch_resume: names
+                            .iter()
+                            .any(|n| matches!(n, Text(t) if t == wire::FEATURE_WATCH_RESUME)),
                     },
                     _ => return Err(wire::Invalid.into()),
                 };
@@ -663,6 +682,9 @@ impl Engine {
                 let mut echoed = vec![Text(wire::FEATURE_READ_SYNC.into())];
                 if features.live_reauth {
                     echoed.push(Text(wire::FEATURE_LIVE_REAUTH.into()));
+                }
+                if features.watch_resume {
+                    echoed.push(Text(wire::FEATURE_WATCH_RESUME.into()));
                 }
                 let body = pack(vec![(1, Bytes(c.signed(&self.signing))), (2, Array(echoed))]);
                 *state = State::Challenged(c, features);

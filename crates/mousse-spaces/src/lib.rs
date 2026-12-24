@@ -1134,9 +1134,12 @@ async fn live_with_keepalive<S>(
             let (frames, more) = match result {
                 Ok(events) => events,
                 Err(error) => {
-                    // A client that cannot read a retention gap must update.
+                    // A client that cannot read a retention gap must update;
+                    // a cursor ahead of the server must start over.
                     let reason = if error.is::<dispatch::UpdateRequired>() {
                         "update_required"
+                    } else if error.is::<dispatch::ResetRequired>() {
+                        "reset_required"
                     } else {
                         "access_denied"
                     };

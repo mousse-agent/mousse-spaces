@@ -26,17 +26,70 @@ pub enum Event {
     Read { channel: Id, max_read: u64 },
 }
 
+/// Options for [`Client::subscribe_with`].
+pub struct SubscribeOptions<'a> {
+    /// Channels to watch: `(channel_id, after)`. `after: None` starts at the
+    /// server's current head (single round-trip on `watch-resume` servers).
+    pub channels: &'a [(Id, Option<u64>)],
+    /// Last seen Group revision, if resuming.
+    pub revision: Option<u64>,
+    /// Last seen per-channel synced read positions, if resuming.
+    pub read_marks: &'a [(Id, u64)],
+}
+
+/// Per-channel state reported in the `subscribe` acknowledgement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChannelAck {
+    pub id: Id,
+    pub head: u64,
+    pub max_read: Option<u64>,
+    pub floor: u64,
+}
+
+/// Full acknowledgement returned by [`Client::subscribe_with`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SubscribeAck {
+    pub revision: u64,
+    pub channels: Vec<ChannelAck>,
+}
+
+/// Richer event returned by [`Subscription::next_live`], including explicit
+/// retention floor jumps.
+pub enum LiveEvent {
+    Message {
+        channel: Id,
+        seq: u64,
+        committed: u64,
+        message: Message,
+        meta: Option<Box<Meta>>,
+    },
+    Changed {
+        revision: u64,
+    },
+    Read {
+        channel: Id,
+        max_read: u64,
+    },
+    /// Retention purged messages through `floor`; the subscription cursor
+    /// moved to `floor`, and later messages follow it.
+    Floor {
+        channel: Id,
+        floor: u64,
+    },
+}
+
 /// A socket dedicated to events. Send and read on another session.
 pub struct Subscription {
     transport: Transport,
     request: Id,
     group: Id,
     cursors: Vec<(Id, u64)>,
+    read_marks: Vec<(Id, u64)>,
     revision: u64,
     /// Pass `(expires, due)` in Unix milliseconds for managed sessions.
     pass_schedule: Option<(u64, u64)>,
     /// Events received while waiting for an in-place `reauth` reply.
-    buffered: VecDeque<Event>,
+    buffered: VecDeque<LiveEvent>,
 }
 
 impl<K: SpaceSigner + ?Sized> Client<'_, K> {
@@ -44,44 +97,140 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
     /// already received (0 for all). Missed messages arrive first, then live
     /// ones, with no gaps or duplicates. Returns each channel's head.
     pub async fn subscribe(self, channels: &[(Id, u64)]) -> Result<(Subscription, Vec<u64>)> {
-        if !(1..=CHANNELS).contains(&channels.len()) {
+        let opts: Vec<(Id, Option<u64>)> = channels.iter().map(|(id, seq)| (*id, Some(*seq))).collect();
+        let (sub, ack) = self
+            .subscribe_with(SubscribeOptions {
+                channels: &opts,
+                revision: None,
+                read_marks: &[],
+            })
+            .await?;
+        let heads = ack.channels.into_iter().map(|c| c.head).collect();
+        Ok((sub, heads))
+    }
+
+    /// Subscribe with optional start cursors (`None` = start at current head),
+    /// revision baseline, and read-mark baselines. On `watch-resume` servers
+    /// this takes a single round-trip and returns `Error::ResetRequired` when
+    /// any supplied cursor, revision, or read mark is ahead of the server.
+    pub async fn subscribe_with(
+        mut self,
+        opts: SubscribeOptions<'_>,
+    ) -> Result<(Subscription, SubscribeAck)> {
+        if !(1..=CHANNELS).contains(&opts.channels.len()) {
             return Err(Error::Invalid);
+        }
+        let watch_resume = self.transport.server_watch_resume;
+        // On older servers, resolve `None` cursors via `channel_info` first.
+        let mut resolved: Vec<(Id, Option<u64>, Option<u64>)> =
+            Vec::with_capacity(opts.channels.len());
+        for (id, after) in opts.channels {
+            let after = match (after, watch_resume) {
+                (Some(seq), _) => Some(*seq),
+                (None, true) => None,
+                (None, false) => Some(self.channel_info(*id).await?.summary.head),
+            };
+            let read_mark = opts
+                .read_marks
+                .iter()
+                .find(|(cid, _)| cid == id)
+                .map(|(_, m)| *m);
+            resolved.push((*id, after, read_mark));
         }
         let mut transport = self.transport;
         let request = random()?;
-        let list = channels
+        let list = resolved
             .iter()
-            .map(|(id, after)| Map(vec![(1, bytes(id)), (2, Uint(*after))]))
+            .map(|(id, after, read_mark)| {
+                let mut entry = vec![(1, bytes(id))];
+                if let Some(seq) = after {
+                    entry.push((2, Uint(*seq)));
+                }
+                if watch_resume {
+                    if let Some(mark) = read_mark {
+                        entry.push((3, Uint(*mark)));
+                    }
+                }
+                Map(entry)
+            })
             .collect();
-        transport
-            .write("subscribe", request, pack(vec![(1, Array(list))]))
-            .await?;
+        let mut body = vec![(1, Array(list))];
+        if watch_resume {
+            if let Some(rev) = opts.revision {
+                body.push((2, Uint(rev)));
+            }
+        }
+        transport.write("subscribe", request, pack(body)).await?;
         let mut f = transport.read(request, "ok").await?;
         let revision = count(&mut f, 1)?;
+        if opts.revision.is_some_and(|r| r > revision) {
+            return Err(Error::ResetRequired);
+        }
         let heads = f.array(2)?;
-        if heads.len() != channels.len() {
+        if heads.len() != resolved.len() {
             return Err(Error::Invalid);
         }
-        let mut out = Vec::new();
-        for ((id, after), head) in channels.iter().zip(heads) {
-            let mut h = Fields::from_value(head)?;
+        let mut ack_channels = Vec::with_capacity(resolved.len());
+        let mut cursors = Vec::with_capacity(resolved.len());
+        let mut read_marks = Vec::with_capacity(resolved.len());
+        for ((id, after, last_read), head_val) in resolved.iter().zip(heads) {
+            let mut h = Fields::from_value(head_val)?;
             let head = count(&mut h, 2)?;
-            if h.fixed::<16>(1)? != *id || head < *after {
+            if h.fixed::<16>(1)? != *id {
                 return Err(Error::Invalid);
             }
-            out.push(head);
+            let max_read = if watch_resume {
+                match h.optional(3) {
+                    None => None,
+                    Some(Uint(v)) if v <= spaces_core::wire::MAX => Some(v),
+                    _ => return Err(Error::Invalid),
+                }
+            } else {
+                None
+            };
+            let floor = if watch_resume {
+                match h.optional(4) {
+                    None => 0,
+                    Some(Uint(v)) if v <= spaces_core::wire::MAX => v,
+                    _ => return Err(Error::Invalid),
+                }
+            } else {
+                0
+            };
+            if let Some(seq) = after {
+                if head < *seq {
+                    return Err(Error::Invalid);
+                }
+            }
+            if let (Some(lr), Some(mr)) = (last_read, max_read) {
+                if *lr > mr {
+                    return Err(Error::ResetRequired);
+                }
+            }
+            cursors.push((*id, after.unwrap_or(head)));
+            read_marks.push((*id, max_read.unwrap_or(0)));
+            ack_channels.push(ChannelAck {
+                id: *id,
+                head,
+                max_read,
+                floor,
+            });
         }
         Ok((
             Subscription {
                 transport,
                 request,
                 group: self.group,
-                cursors: channels.to_vec(),
+                cursors,
+                read_marks,
                 revision,
                 pass_schedule: self.pass_schedule,
                 buffered: VecDeque::new(),
             },
-            out,
+            SubscribeAck {
+                revision,
+                channels: ack_channels,
+            },
         ))
     }
 }
@@ -102,9 +251,24 @@ impl Subscription {
         self.pass_schedule.map(|(expires, _)| expires)
     }
 
+    /// Whether the server negotiated `watch-resume`.
+    pub fn watch_resume(&self) -> bool {
+        self.transport.server_watch_resume
+    }
+
+    /// Last acknowledged Group revision.
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// Last acknowledged per-channel synced read positions.
+    pub fn read_marks(&self) -> &[(Id, u64)] {
+        &self.read_marks
+    }
+
     /// Renew a managed subscription in place with a fresh pass without closing
     /// the socket. Any events pushed while waiting for the reply are buffered
-    /// and yielded by subsequent [`Subscription::next`] calls in order.
+    /// and yielded by subsequent [`Subscription::next`] / [`Subscription::next_live`] calls in order.
     pub async fn reauth(&mut self, pass: Vec<u8>) -> Result<u64> {
         if !self.transport.server_live_reauth {
             return Err(Error::UpdateRequired);
@@ -117,9 +281,8 @@ impl Subscription {
         loop {
             match self.transport.event_or_reply(self.request, req_id).await? {
                 LiveFrame::Event(f) => {
-                    if let Some(ev) = self.decode_event(f)? {
-                        self.buffered.push_back(ev);
-                    }
+                    let ev = self.decode_live(f)?;
+                    self.buffered.push_back(ev);
                 }
                 LiveFrame::Reply(mut f) => {
                     let end = count(&mut f, 1)?;
@@ -131,23 +294,47 @@ impl Subscription {
         }
     }
 
+    /// The next event, including explicit retention floor jumps.
+    pub async fn next_live(&mut self) -> Result<LiveEvent> {
+        if let Some(ev) = self.buffered.pop_front() {
+            return Ok(ev);
+        }
+        let f = self.transport.event(self.request).await?;
+        self.decode_live(f)
+    }
+
     /// The next event. Waits without a time limit. [`Error::Denied`] means
     /// access ended. [`Error::Transport`] means the connection dropped, for
     /// example because this subscriber fell behind: open a new session and
     /// subscribe again with [`Subscription::cursors`].
     pub async fn next(&mut self) -> Result<Event> {
-        if let Some(ev) = self.buffered.pop_front() {
-            return Ok(ev);
-        }
         loop {
-            let f = self.transport.event(self.request).await?;
-            if let Some(ev) = self.decode_event(f)? {
-                return Ok(ev);
+            match self.next_live().await? {
+                LiveEvent::Floor { .. } => continue,
+                LiveEvent::Message {
+                    channel,
+                    seq,
+                    committed,
+                    message,
+                    meta,
+                } => {
+                    return Ok(Event::Message {
+                        channel,
+                        seq,
+                        committed,
+                        message,
+                        meta,
+                    });
+                }
+                LiveEvent::Changed { revision } => return Ok(Event::Changed { revision }),
+                LiveEvent::Read { channel, max_read } => {
+                    return Ok(Event::Read { channel, max_read });
+                }
             }
         }
     }
 
-    fn decode_event(&mut self, mut f: Fields) -> Result<Option<Event>> {
+    fn decode_live(&mut self, mut f: Fields) -> Result<LiveEvent> {
         // Retention purged messages: the next one follows this sequence.
         let kind = f.text(1)?;
         if kind == "floor" {
@@ -163,12 +350,12 @@ impl Subscription {
                 return Err(Error::Invalid);
             }
             cursor.1 = floor;
-            return Ok(None);
+            return Ok(LiveEvent::Floor { channel, floor });
         }
-        self.event(&kind, f).map(Some)
+        self.event_live(&kind, f)
     }
 
-    fn event(&mut self, kind: &str, mut f: Fields) -> Result<Event> {
+    fn event_live(&mut self, kind: &str, mut f: Fields) -> Result<LiveEvent> {
         match kind {
             "message" => {
                 let (channel, seq, committed, message, meta) = decode_message(f)?;
@@ -182,7 +369,7 @@ impl Subscription {
                     return Err(Error::Invalid);
                 }
                 cursor.1 = seq;
-                Ok(Event::Message {
+                Ok(LiveEvent::Message {
                     channel,
                     seq,
                     committed,
@@ -197,13 +384,16 @@ impl Subscription {
                     return Err(Error::Invalid);
                 }
                 self.revision = revision;
-                Ok(Event::Changed { revision })
+                Ok(LiveEvent::Changed { revision })
             }
             "read" => {
                 let channel: Id = f.fixed(2)?;
                 let max_read = count(&mut f, 3)?;
                 f.finish()?;
-                Ok(Event::Read { channel, max_read })
+                if let Some(mark) = self.read_marks.iter_mut().find(|(id, _)| *id == channel) {
+                    mark.1 = mark.1.max(max_read);
+                }
+                Ok(LiveEvent::Read { channel, max_read })
             }
             _ => Err(Error::Invalid),
         }
