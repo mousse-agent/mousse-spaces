@@ -273,10 +273,13 @@ pub(crate) struct Features {
     pub(crate) inactive_bots: bool,
 }
 
-/// Reads that take a page for every few hundred people or bots. Checking the
+/// Requests that take one frame for every few hundred people or bots. Checking the
 /// whole file for each would take the square of the Group's size.
 fn paged(kind: &str) -> bool {
-    matches!(kind, "group.roster" | "channel.roster" | "bot.pending")
+    matches!(
+        kind,
+        "group.roster" | "channel.roster" | "bot.pending" | "command.part"
+    )
 }
 
 pub(crate) enum State {
