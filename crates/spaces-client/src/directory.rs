@@ -71,7 +71,7 @@ impl<K: crate::SpaceSigner + ?Sized> Client<'_, K> {
         Ok(info)
     }
 
-    async fn collect_pages<T: Item>(&mut self, max: usize) -> Result<Vec<T>> {
+    pub(crate) async fn collect_pages<T: Item>(&mut self, max: usize) -> Result<Vec<T>> {
         let mut after = None;
         let mut items: Vec<T> = Vec::new();
         loop {

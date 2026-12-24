@@ -40,7 +40,7 @@ pub struct SubscribeOptions<'a> {
     /// Channels to watch: `(channel_id, after)`. `after: None` starts at the
     /// server's current head (single round-trip on `watch-resume` servers).
     /// Put the most important first: an older server watches only the first
-    /// eight, and [`SubscribeAck::channels`] names those watched.
+    /// eight, and [`SubscribeAck::not_live`] names the others.
     pub channels: &'a [(Id, Option<u64>)],
     /// Last seen Group revision, if resuming.
     pub revision: Option<u64>,
@@ -62,6 +62,10 @@ pub struct ChannelAck {
 pub struct SubscribeAck {
     pub revision: u64,
     pub channels: Vec<ChannelAck>,
+    /// Channels asked for that nothing is heard from: this server, without
+    /// `watch-resume`, takes eight in one subscription. Show them as not live
+    /// until the server is updated. Empty on every current server.
+    pub not_live: Vec<Id>,
 }
 
 /// Richer event returned by [`Subscription::next_live`], including explicit
@@ -120,7 +124,7 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
                 read_marks: &[],
             })
             .await?;
-        if ack.channels.len() != channels.len() {
+        if !ack.not_live.is_empty() {
             return Err(Error::Invalid);
         }
         let heads = ack.channels.into_iter().map(|c| c.head).collect();
@@ -139,6 +143,24 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
             return Err(Error::Invalid);
         }
         let watch_resume = self.transport.server_watch_resume;
+        let not_live: Vec<Id> = opts.channels[watched(opts.channels, watch_resume).len()..]
+            .iter()
+            .map(|(id, _)| *id)
+            .collect();
+        if !not_live.is_empty() {
+            // The server never sees these. One this member may not read is
+            // refused like any other, not taken for one it can't watch.
+            let visible = self
+                .collect_pages::<spaces_core::wire::directory::ChannelSummary>(
+                    spaces_core::MAX_CHANNELS,
+                )
+                .await?;
+            for id in &not_live {
+                if !visible.iter().any(|c| c.id == *id) {
+                    self.channel_info(*id).await?;
+                }
+            }
+        }
         // On older servers, resolve `None` cursors via `channel_info` first.
         let mut resolved: Vec<(Id, Option<u64>, Option<u64>)> =
             Vec::with_capacity(opts.channels.len());
@@ -248,6 +270,7 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
             SubscribeAck {
                 revision,
                 channels: ack_channels,
+                not_live,
             },
         ))
     }
