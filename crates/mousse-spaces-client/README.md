@@ -134,7 +134,10 @@ Hello validates local provisioning. Remote access is checked on each operation.
 Use unique positive u32 IDs, at most 65536 requests per process. Malformed
 frames, envelopes or duplicate IDs close the pipe. Operation failures carry
 `re` and a bounded `error` code instead of `result`. A reply too large for one
-frame returns `limit`. Remote work has a 30-second deadline and a 45-second
+frame returns `limit`, unless the request envelope has `"parts":true`, which a
+parent may send once `groups.reply.parts` is advertised. Then the result's JSON
+text arrives as consecutive frames `{"re":id,"part":"...","more":true}`, the
+last with `"more":false`: join every `part` and parse it. Remote work has a 30-second deadline and a 45-second
 watchdog covers startup, each active frame and every write,
 including pushed events: a parent that stops reading ends the child. Close stdin for normal shutdown.
 Terminate the process to cancel an in-flight call and treat writes as uncertain.
