@@ -50,6 +50,7 @@ impl Service {
             source: crate::Source::Local(self),
             group,
             key: proof.actor(),
+            live: false,
         };
         checked_bot(session, &db)
     }

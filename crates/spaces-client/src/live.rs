@@ -151,24 +151,22 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
             // The server never sees these. One this member may not read is
             // refused like any other, not taken for one it can't watch.
             let visible = self
-                .collect_pages::<spaces_core::wire::directory::ChannelSummary>(
-                    spaces_core::MAX_CHANNELS,
-                )
+                .collect_pages::<spaces_core::wire::directory::ChannelSummary>()
                 .await?;
             for id in &not_live {
                 if !visible.iter().any(|c| c.id == *id) {
-                    self.channel_info(*id).await?;
+                    self.channel_state(*id).await?;
                 }
             }
         }
-        // On older servers, resolve `None` cursors via `channel_info` first.
+        // On older servers, resolve `None` cursors via `channel_state` first.
         let mut resolved: Vec<(Id, Option<u64>, Option<u64>)> =
             Vec::with_capacity(opts.channels.len());
         for (id, after) in watched(opts.channels, watch_resume) {
             let after = match (after, watch_resume) {
                 (Some(seq), _) => Some(*seq),
                 (None, true) => None,
-                (None, false) => Some(self.channel_info(*id).await?.summary.head),
+                (None, false) => Some(self.channel_state(*id).await?.summary.head),
             };
             let read_mark = opts
                 .read_marks

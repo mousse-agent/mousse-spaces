@@ -18,7 +18,11 @@ pub use spaces_core::{
 };
 use std::time::Duration;
 
-pub const LIMIT: usize = 262_144;
+/// The most bytes of one operation's input. Who a channel is for grows with
+/// the Group, so this guards memory only: it is over a million people.
+pub const LIMIT: usize = 64 << 20;
+/// The most bytes of one frame between the helper and its parent.
+pub const FRAME: usize = 262_144;
 const INVALID: Failure = Failure("invalid_request");
 const DENIED: Failure = Failure("access_denied");
 const STORAGE: Failure = Failure("storage_unavailable");
@@ -189,7 +193,7 @@ pub const PRIVATE_ONLY: [&str; 6] = [
 ];
 
 /// Every operation, advertised by a version 2 `hello`.
-pub const CAPABILITIES: [&str; 53] = [
+pub const CAPABILITIES: [&str; 55] = [
     "groups.list",
     "groups.info",
     "groups.channels.info",
@@ -243,6 +247,8 @@ pub const CAPABILITIES: [&str; 53] = [
     "groups.transfer.status",
     "groups.hosted.sync",
     "groups.hosted.clear",
+    "groups.reply.parts",
+    "groups.request.parts",
 ];
 
 impl Profile {
@@ -268,16 +274,13 @@ impl Profile {
             return Err(FULL);
         }
         tokio::runtime::Handle::try_current().map_err(|_| UNAVAILABLE)?;
-        let value = tokio::time::timeout(
+        // The caller bounds its own frames. A roster has no fixed size.
+        tokio::time::timeout(
             Duration::from_secs(30),
             // Keep the large operation state off the caller's stack.
             Box::pin(groups::dispatch(self, op, input)),
         )
         .await
-        .map_err(|_| UNAVAILABLE)??;
-        if serde_json::to_vec(&value).map_err(|_| FULL)?.len() >= LIMIT {
-            return Err(FULL);
-        }
-        Ok(value)
+        .map_err(|_| UNAVAILABLE)?
     }
 }

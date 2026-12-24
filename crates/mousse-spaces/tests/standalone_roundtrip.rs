@@ -22,6 +22,10 @@ mod channel_selections;
 mod devices;
 #[path = "standalone_roundtrip/directory.rs"]
 mod directory;
+#[path = "standalone_roundtrip/large_rosters.rs"]
+mod large_rosters;
+#[path = "standalone_roundtrip/large_saves.rs"]
+mod large_saves;
 #[path = "standalone_roundtrip/legacy.rs"]
 mod legacy;
 #[path = "standalone_roundtrip/lifecycle.rs"]
@@ -30,6 +34,8 @@ mod lifecycle;
 mod live;
 #[path = "standalone_roundtrip/management.rs"]
 mod management;
+#[path = "standalone_roundtrip/many_devices.rs"]
+mod many_devices;
 #[path = "standalone_roundtrip/public.rs"]
 mod public;
 

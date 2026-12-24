@@ -12,7 +12,7 @@ mod transfer;
 
 use crate::{
     object,
-    profile::{fixed, pinned, Binding, Pins, Profile, Supplied, PASS_REQUIRED},
+    profile::{fixed, pinned, Admission, Binding, Pins, Profile, Supplied, PASS_REQUIRED},
     Endpoint, Failure, Operation, Result, DENIED, FULL, INVALID, UNAVAILABLE,
 };
 use rusqlite::{params, Connection, OptionalExtension};
@@ -430,7 +430,7 @@ async fn open(profile: &mut Profile, req: Open) -> Result<Value> {
         let message = message_json(&row, req.include_meta);
         size += serde_json::to_vec(&message).map_err(|_| FULL)?.len()
             + usize::from(!messages.is_empty());
-        if size > crate::LIMIT {
+        if size > crate::FRAME {
             // Only an initial open may omit older messages. An explicit
             // continuation must cover every sequence or leave unread intact.
             if after.is_some() || messages.is_empty() {
@@ -495,7 +495,7 @@ async fn history(profile: &mut Profile, req: Older) -> Result<Value> {
         let message = message_json(&row, req.include_meta);
         size += serde_json::to_vec(&message).map_err(|_| FULL)?.len()
             + usize::from(!messages.is_empty());
-        if size > crate::LIMIT {
+        if size > crate::FRAME {
             if messages.is_empty() {
                 return Err(FULL);
             }
@@ -685,6 +685,7 @@ struct HostedRenewal {
     device_public: spaces_core::PublicKey,
     pass_rx: tokio::sync::watch::Receiver<Option<Supplied>>,
     pins: Pins,
+    admission: std::sync::Arc<Admission>,
     server: spaces_core::PublicKey,
     address: spaces_client::Address,
     asked_for: Option<u64>,
@@ -713,6 +714,14 @@ impl HostedRenewal {
             return None;
         }
         (supplied.expires > current_expires).then_some(supplied.pass)
+    }
+
+    /// The node took `pass` on the open socket.
+    fn accepted(&mut self, pass: &[u8], refused: u64) {
+        self.asked_for = None;
+        let supplied = self.pass_rx.borrow();
+        let current = supplied.as_ref().is_some_and(|s| s.pass == pass);
+        self.admission.renewed(refused, current);
     }
 }
 
@@ -773,15 +782,17 @@ impl Watch {
                     Step::Event(ev) => ev?,
                     Step::PassSupplied => {
                         if let Some(pass) = renewal.newer_pass(current_expires) {
-                            self.subscription.reauth(pass).await?;
-                            renewal.asked_for = None;
+                            let refused = renewal.admission.refused();
+                            self.subscription.reauth(pass.clone()).await?;
+                            renewal.accepted(&pass, refused);
                         }
                         continue;
                     }
                     Step::RenewDue => {
                         if let Some(pass) = renewal.newer_pass(current_expires) {
-                            self.subscription.reauth(pass).await?;
-                            renewal.asked_for = None;
+                            let refused = renewal.admission.refused();
+                            self.subscription.reauth(pass.clone()).await?;
+                            renewal.accepted(&pass, refused);
                             continue;
                         }
                         renewal.asked_for = Some(current_expires);
@@ -910,6 +921,7 @@ pub(crate) async fn watch(profile: &mut Profile, input: &str) -> Result<(Value, 
                 device_public: entry.public,
                 pass_rx,
                 pins,
+                admission: hosted.admission(),
                 server: s.endpoint.server,
                 address: s.endpoint.address,
                 asked_for: None,

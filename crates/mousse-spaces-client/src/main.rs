@@ -4,7 +4,7 @@ mod paths;
 #[cfg(test)]
 mod tests;
 
-use mousse_spaces_client::{Operation, Profile, CAPABILITIES, CAPABILITIES_V1, LIMIT};
+use mousse_spaces_client::{Operation, Profile, CAPABILITIES, CAPABILITIES_V1, FRAME, LIMIT};
 use serde::Deserialize;
 use serde_json::{json, value::RawValue, Value};
 use std::{
@@ -26,6 +26,51 @@ struct Request<'a> {
     op: String,
     #[serde(borrow)]
     input: &'a RawValue,
+    /// The parent joins a reply too large for one frame from its parts.
+    #[serde(default)]
+    parts: bool,
+}
+
+/// One piece of a request whose input is too large for a frame. The pieces of
+/// a request come one after another, the last with `more` false.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Piece {
+    id: u32,
+    op: String,
+    part: String,
+    n: u32,
+    more: bool,
+    #[serde(default)]
+    parts: bool,
+}
+
+/// What a request asks, besides its input.
+struct Envelope {
+    id: u32,
+    op: String,
+    parts: bool,
+}
+
+/// The pieces so far of a request.
+struct Joining {
+    id: u32,
+    op: String,
+    /// The next piece: a missing one could leave text that is still JSON.
+    next: u32,
+    /// `None` once it is more than an operation takes: the rest is dropped,
+    /// and the request is answered `limit`.
+    input: Option<String>,
+}
+impl Joining {
+    fn add(&mut self, part: &str) {
+        self.next += 1;
+        let fits = |input: &String| input.len() + part.len() < LIMIT;
+        self.input = self.input.take().filter(fits).map(|mut input| {
+            input.push_str(part);
+            input
+        });
+    }
 }
 
 #[derive(Deserialize)]
@@ -64,7 +109,7 @@ fn frame(reader: &mut impl Read, first: u8) -> io::Result<Vec<u8>> {
     let mut header = [first, 0, 0, 0];
     reader.read_exact(&mut header[1..])?;
     let len = u32::from_be_bytes(header) as usize;
-    if !(3..=LIMIT).contains(&len) {
+    if !(3..=FRAME).contains(&len) {
         return Err(io::ErrorKind::InvalidData.into());
     }
     let mut data = vec![0; len];
@@ -83,15 +128,36 @@ fn write(out: &mut impl Write, value: &Value) -> io::Result<()> {
     out.flush()
 }
 
-fn reply(out: &mut impl Write, id: u32, result: Result<Value>) -> io::Result<()> {
-    let mut value = match result {
-        Ok(value) => json!({"re": id, "result":value}),
-        Err(err) => json!({"re": id, "error":err}),
+/// Result bytes in one part. Escaping JSON text inside a JSON string at most
+/// doubles it, which still fits a frame.
+const PART: usize = 100 * 1024;
+
+fn reply(out: &mut impl Write, id: u32, result: Result<Value>, parts: bool) -> io::Result<()> {
+    let result = match result {
+        Ok(value) => value,
+        Err(err) => return write(out, &json!({"re": id, "error":err})),
     };
-    if serde_json::to_vec(&value)?.len() >= LIMIT {
-        value = json!({"re":id,"error":"limit"});
+    let value = json!({"re": id, "result":result});
+    if serde_json::to_vec(&value)?.len() < FRAME {
+        return write(out, &value);
     }
-    write(out, &value)
+    if !parts {
+        return write(out, &json!({"re":id,"error":"limit"}));
+    }
+    let whole = serde_json::to_string(&value["result"])?;
+    let mut rest = whole.as_str();
+    // Numbered: text without one of its parts can still be valid JSON.
+    let mut n = 0;
+    while !rest.is_empty() {
+        let (part, after) = rest.split_at(rest.floor_char_boundary(PART));
+        rest = after;
+        write(
+            out,
+            &json!({"re":id,"part":part,"n":n,"more":!rest.is_empty()}),
+        )?;
+        n += 1;
+    }
+    Ok(())
 }
 
 /// The hard deadline for startup, a partial frame, a request and every
@@ -244,7 +310,9 @@ async fn serve(
     let mut running = std::collections::HashMap::new();
     let mut unwatched: Vec<u64> = Vec::new();
     let delay = test_event_delay();
-    while ids.len() < 65_536 {
+    let mut joining: Option<Joining> = None;
+    // The last request may still have pieces to come.
+    while ids.len() < 65_536 || joining.is_some() {
         let (generation, data) = tokio::select! {
             data = incoming.recv() => match data {
                 Some(data) => data?,
@@ -263,12 +331,55 @@ async fn serve(
             }
         };
         let raw = std::str::from_utf8(&data[1..]).map_err(|_| io::ErrorKind::InvalidData)?;
-        let req: Request = object(raw).map_err(|_| io::ErrorKind::InvalidData)?;
-        if req.id == 0 || !ids.insert(req.id) {
-            return Err(io::ErrorKind::InvalidData.into());
-        }
-        let input = req.input.get();
-        let result = if let Some(p) = profile.as_mut() {
+        let whole: String;
+        let (req, input) = if let Ok(piece) = object::<Piece>(raw) {
+            let same = |j: &Joining| (j.id, &j.op, j.next) == (piece.id, &piece.op, piece.n);
+            if !joining.as_ref().map_or_else(
+                || piece.id != 0 && piece.n == 0 && ids.insert(piece.id),
+                same,
+            ) {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            let held = joining.get_or_insert_with(|| Joining {
+                id: piece.id,
+                op: piece.op.clone(),
+                next: 0,
+                input: Some(String::new()),
+            });
+            held.add(&piece.part);
+            if piece.more {
+                dog.disarm(generation);
+                continue;
+            }
+            let joined = joining.take().and_then(|j| j.input);
+            whole = joined.unwrap_or_default();
+            (
+                Envelope {
+                    id: piece.id,
+                    op: piece.op,
+                    parts: piece.parts,
+                },
+                whole.as_str(),
+            )
+        } else {
+            let req: Request = object(raw).map_err(|_| io::ErrorKind::InvalidData)?;
+            if joining.is_some() || req.id == 0 || !ids.insert(req.id) {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            let input = req.input.get();
+            (
+                Envelope {
+                    id: req.id,
+                    op: req.op,
+                    parts: req.parts,
+                },
+                input,
+            )
+        };
+        let result = if input.is_empty() {
+            // A request in one frame always has an input.
+            Err("limit")
+        } else if let Some(p) = profile.as_mut() {
             if req.op == "hello" {
                 Err(INVALID)
             } else if req.op == "groups.watch" {
@@ -378,7 +489,7 @@ async fn serve(
             Err(INVALID)
         };
         let g = dog.arm();
-        reply(&mut writer, req.id, result)?;
+        reply(&mut writer, req.id, result, req.parts)?;
         dog.disarm(g);
         // An unwatch's final frames follow its reply before anything else,
         // so they can never be read as the end of a later watch.

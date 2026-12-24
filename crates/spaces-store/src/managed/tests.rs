@@ -197,6 +197,7 @@ fn roster_follows_membership_and_bots() {
         source: crate::Source::Managed(&store, grant(k)),
         group: req.space_id,
         key: k.public_key(),
+        live: false,
     };
     let admin = key(6);
     let admitted = session(&owner)
@@ -608,6 +609,7 @@ fn auto_bind_flag_reinstall_ambiguous_duplicates_backfill_and_cap() {
         source: crate::Source::Managed(&store, make_grant(&owner, [0x70; 32], [0xe1; 32])),
         group: req.space_id,
         key: owner.public_key(),
+        live: false,
     };
     owner_session
         .apply([2; 16], 1, Command::RevokeDevice(dev2_id))
@@ -696,11 +698,11 @@ fn auto_bind_flag_reinstall_ambiguous_duplicates_backfill_and_cap() {
         Err(Error::Policy(spaces_core::Error::Denied))
     ));
 
-    // Per-member cap enforced, and auto-bind succeeds while read_only / over max_bytes.
+    // No cap per member, and auto-bind succeeds while read_only / over max_bytes.
     let db = Connection::open(&path).unwrap();
     db.execute("UPDATE admission SET read_only=1, max_bytes=1", [])
         .unwrap();
-    for i in 0..(super::MAX_MEMBER_DEVICES - 2) {
+    for i in 0..100 {
         let mut secret = [0u8; 32];
         secret[0] = 100;
         secret[1] = i as u8;
@@ -724,7 +726,7 @@ fn auto_bind_flag_reinstall_ambiguous_duplicates_backfill_and_cap() {
         max_bytes: 1,
         ..req.limits
     };
-    // Owner has 1 + (MAX - 2) = MAX - 1 active devices -> bind succeeds even read_only/over max_bytes.
+    // The owner has 101 active devices: bind succeeds even read_only/over max_bytes.
     assert!(store
         .open_or_bind(
             ManagedGrant {
@@ -735,18 +737,16 @@ fn auto_bind_flag_reinstall_ambiguous_duplicates_backfill_and_cap() {
             1_006
         )
         .is_ok());
-    // Now owner has MAX active devices -> next bind fails with Limit.
-    assert!(matches!(
-        store.open_or_bind(
+    assert!(store
+        .open_or_bind(
             ManagedGrant {
                 limits: ro_limits,
                 ..make_grant(&key(16), [0x70; 32], [0xe6; 32])
             },
             true,
             1_007
-        ),
-        Err(Error::Policy(spaces_core::Error::Limit))
-    ));
+        )
+        .is_ok());
 }
 
 #[test]
@@ -786,6 +786,7 @@ fn revoke_endpoint_cancels_pending_disables_bots_reports_legacy_and_recovers_own
         source: crate::Source::Managed(&store, make_grant(&owner, [0x70; 32], [0xe1; 32])),
         group: req.space_id,
         key: owner.public_key(),
+        live: false,
     };
     let bot_key = key(21);
     owner_session
@@ -1047,6 +1048,7 @@ fn person_refs_cleanup_rejoin_and_active_duplicate_migration() {
         source: crate::Source::Managed(&store, g2(&o2, [0x70; 32], [0xf1; 32])),
         group: req2.space_id,
         key: o2.public_key(),
+        live: false,
     };
     // Admit and approve Bob ([0x78; 32]).
     let inv1 = o2s

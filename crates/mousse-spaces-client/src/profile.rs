@@ -794,6 +794,10 @@ impl Profile {
                 settled INTEGER NOT NULL,
                 PRIMARY KEY(scope,op_id)
             ) STRICT;
+            CREATE TABLE IF NOT EXISTS large_commands (
+                scope TEXT NOT NULL, op_id TEXT NOT NULL, record BLOB NOT NULL,
+                PRIMARY KEY(scope,op_id)
+            ) STRICT;
             CREATE TABLE IF NOT EXISTS issuers (
                 id INTEGER PRIMARY KEY CHECK(id=1),
                 generation INTEGER NOT NULL CHECK(generation>0),
