@@ -4290,3 +4290,143 @@ async fn a_group_too_large_for_one_frame_arrives_whole_in_parts() {
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
 }
+
+impl Pipe {
+    /// `call` for a request in pieces and a reply in parts.
+    fn call_in_parts(&mut self, op: &str, input: &Value) -> Value {
+        self.1 += 1;
+        let text = input.to_string();
+        let pieces: Vec<_> = text.as_bytes().chunks(100_000).collect();
+        for (n, piece) in pieces.iter().enumerate() {
+            let piece = std::str::from_utf8(piece).unwrap();
+            let more = n + 1 < pieces.len();
+            let frame = json!({"id":self.1,"op":op,"part":piece,"more":more,"parts":true});
+            let data = serde_json::to_vec(&frame).unwrap();
+            let out = self.0.stdin.as_mut().unwrap();
+            let size = (data.len() + 1) as u32;
+            out.write_all(&size.to_be_bytes()).unwrap();
+            out.write_all(&[1]).unwrap();
+            out.write_all(&data).unwrap();
+            out.flush().unwrap();
+        }
+        let mut whole = String::new();
+        loop {
+            let frame = self.next_frame();
+            assert_eq!(frame["re"], self.1);
+            let Some(part) = frame["part"].as_str() else {
+                return frame;
+            };
+            whole.push_str(part);
+            if frame["more"] == false {
+                return json!({"re":self.1,"result":serde_json::from_str::<Value>(&whole).unwrap()});
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_save_for_thousands_survives_a_restart_and_runs_once() {
+    let root = tempfile::tempdir().unwrap();
+    let profile = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    protect(profile.path(), 0o700);
+    let group = large_group(root.path(), 6_000, 3_000);
+    let (e, stop, task) = serve(Service::open(root.path()).unwrap()).await;
+    provision(profile.path(), &e, 9, &[(group, 3)]);
+    let start = || {
+        let mut p = Pipe::start(profile.path());
+        p.hello();
+        p
+    };
+    let mut p = start();
+    let handle = p.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
+    let info = p.call_in_parts("groups.info", &json!({"groupId":handle}))["result"].clone();
+    let ids = |list: &str, id: &str| -> Vec<Value> {
+        let rows = info[list].as_array().unwrap();
+        rows.iter().map(|row| row[id].clone()).collect()
+    };
+    let save = |op: &str, name: &str, revision: &Value| {
+        json!({"groupId":handle,"opId":op,"expectedRevision":revision,"name":name,
+            "memberIds":ids("members", "memberId"),"botIds":ids("bots", "botId")})
+    };
+    let first = save("save-1", "Everyone", &info["revision"]);
+    assert!(first.to_string().len() > 262_144);
+    let saved = p.call_in_parts("groups.channels.create", &first)["result"].clone();
+    assert!(saved["channelId"].is_string(), "{saved}");
+    p.finish();
+
+    // The reply could have been lost: another helper gives the same answer.
+    let mut p = start();
+    assert_eq!(
+        p.call_in_parts("groups.channels.create", &first)["result"],
+        saved
+    );
+    let status = p.call(
+        "groups.commands.status",
+        &json!({"groupId":handle,"opId":"save-1"}),
+    );
+    assert_eq!(status["result"]["result"], saved);
+    let mut changed = first.clone();
+    changed["botIds"].as_array_mut().unwrap().pop();
+    let conflict = p.call_in_parts("groups.channels.create", &changed);
+    assert_eq!(conflict["error"], "id_conflict");
+    let channel = json!({"groupId":handle,"channelId":saved["channelId"]});
+    let access = p.call_in_parts("groups.channels.info", &channel)["result"].clone();
+    assert_eq!(access["memberIds"].as_array().unwrap().len(), 6_000);
+    assert_eq!(access["botIds"].as_array().unwrap().len(), 3_000);
+    // A wrong ID among thousands is refused, and the helper goes on.
+    let mut wrong = save("save-2", "Wrong", &saved["revision"]);
+    wrong["memberIds"][5] = json!("ee".repeat(16));
+    let refused = p.call_in_parts("groups.channels.create", &wrong);
+    assert_eq!(refused["error"], "access_denied");
+    assert!(p.call("groups.list", &json!({}))["result"].is_object());
+    p.finish();
+
+    // Settled large saves make room for the next one.
+    assert_eq!(
+        count(profile.path(), "SELECT count(*) FROM large_commands"),
+        2
+    );
+    {
+        let db = rusqlite::Connection::open(profile.path().join("client.sqlite")).unwrap();
+        db.execute("UPDATE commands SET settled=1", []).unwrap();
+    }
+    let mut p = start();
+    let next = save("save-3", "Again", &saved["revision"]);
+    let next = p.call_in_parts("groups.channels.create", &next);
+    assert!(next["result"]["channelId"].is_string(), "{next}");
+    p.finish();
+    let left = "SELECT (SELECT count(*) FROM large_commands)*10+(SELECT count(*) FROM commands)";
+    assert_eq!(count(profile.path(), left), 11);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pieces_of_two_requests_are_never_joined() {
+    let profile = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    protect(profile.path(), 0o700);
+    let (_e, stop, task, _group, _ids) = one_group(profile.path(), 1).await;
+    let piece = |id: u32, op: &str| json!({"id":id,"op":op,"part":"{","more":true});
+    for second in [
+        piece(3, "groups.info"),
+        piece(2, "groups.list"),
+        json!({"id":3,"op":"groups.list","input":{}}),
+    ] {
+        let mut p = Pipe::start(profile.path());
+        p.hello();
+        for frame in [piece(2, "groups.info"), second] {
+            let data = serde_json::to_vec(&frame).unwrap();
+            let out = p.0.stdin.as_mut().unwrap();
+            let size = (data.len() + 1) as u32;
+            out.write_all(&size.to_be_bytes()).unwrap();
+            out.write_all(&[1]).unwrap();
+            out.write_all(&data).unwrap();
+            out.flush().unwrap();
+        }
+        assert!(exits_within(&mut p, std::time::Duration::from_secs(10)));
+    }
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
