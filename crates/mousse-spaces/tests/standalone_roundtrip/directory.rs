@@ -1,5 +1,5 @@
 use super::*;
-use spaces_client::PAGE_LIMIT;
+use spaces_client::{PAGE_LIMIT, ROSTER_PAGE};
 use spaces_core::Selection;
 
 #[tokio::test]
@@ -41,7 +41,7 @@ async fn directory_pages_follow_live_grants_and_revision() {
     let mut owner = e.open(&mina, g.group).await.unwrap();
     let mut reader = e.open(&jo, g.group).await.unwrap();
     assert_eq!(reader.members(None, 0).await, Err(Error::Limit));
-    assert_eq!(reader.bots(None, PAGE_LIMIT + 1).await, Err(Error::Limit));
+    assert_eq!(reader.bots(None, ROSTER_PAGE + 1).await, Err(Error::Limit));
     let first = reader.members(None, 1).await.unwrap();
     let last = reader.members(first.next, 1).await.unwrap();
     assert_eq!(first.next, Some(first.items[0].id));
