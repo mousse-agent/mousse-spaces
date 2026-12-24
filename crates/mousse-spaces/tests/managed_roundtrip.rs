@@ -1575,3 +1575,309 @@ async fn managed_delete_reply_is_recovered_by_status() {
     assert!(departed.group_info().await.is_err());
     r.shutdown().await;
 }
+
+use tokio::time::timeout;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn subscribed_session_survives_lease_renewals_and_delivers() {
+    let dir = tempfile::tempdir().unwrap();
+    let r = initialized(&dir.path().join("managed")).await;
+    let owner = key(0x33);
+    // Start with a short 1 s lease while the pass is valid for 60 s, and renew
+    // it every 250 ms before any handshake so debug jitter cannot expire it.
+    r.assignments.set(SPACE, assignment(1_000));
+    let assignments = r.assignments.clone();
+    let renewer = tokio::spawn(async move {
+        for _ in 0..10 {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            assignments.set(SPACE, assignment(1_000));
+        }
+    });
+    let mut client =
+        r.e.open_managed(&owner, SPACE, short_pass(0x33, 60_000))
+            .await
+            .unwrap();
+    let general = client.group_directory().await.unwrap().channels[0].id;
+    let (mut sub, _) =
+        r.e.open_managed(&owner, SPACE, short_pass(0x33, 60_000))
+            .await
+            .unwrap()
+            .subscribe(&[(general, 0)])
+            .await
+            .unwrap();
+    // Wait until all renewals finished (~2.5 s, well past the initial 1 s lease).
+    renewer.await.unwrap();
+    // Subscription must still be open and deliver a new message immediately.
+    let mut writer =
+        r.e.open_managed(&owner, SPACE, short_pass(0x33, 60_000))
+            .await
+            .unwrap();
+    let draft = writer.prepare(general, "after-renewal").unwrap();
+    writer
+        .transmit(&draft)
+        .await
+        .unwrap()
+        .acknowledge()
+        .await
+        .unwrap();
+    let ev = timeout(Duration::from_secs(5), sub.next())
+        .await
+        .expect("timed out waiting for event after lease renewal")
+        .expect("subscription closed during lease renewals");
+    assert!(matches!(
+        ev,
+        spaces_client::Event::Message { seq: 1, ref message, .. } if message.text == "after-renewal"
+    ));
+    drop(sub);
+    r.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn subscribed_session_stays_open_across_live_reauth_and_rejects_bad_pass() {
+    let dir = tempfile::tempdir().unwrap();
+    let r = initialized(&dir.path().join("managed")).await;
+    let owner = key(0x33);
+    r.assignments.set(SPACE, assignment(60_000));
+    let mut client =
+        r.e.open_managed(&owner, SPACE, short_pass(0x33, 1_500))
+            .await
+            .unwrap();
+    let general = client.group_directory().await.unwrap().channels[0].id;
+    let (mut sub, _) =
+        r.e.open_managed(&owner, SPACE, short_pass(0x33, 1_500))
+            .await
+            .unwrap()
+            .subscribe(&[(general, 0)])
+            .await
+            .unwrap();
+    assert!(sub.can_reauth());
+    // Extend in place with a fresh pass before the 1.5 s pass expires.
+    let end = sub.reauth(short_pass(0x33, 60_000)).await.unwrap();
+    assert!(end > now().unwrap() + 10_000);
+    // Wait past the original 1.5 s expiry.
+    tokio::time::sleep(Duration::from_millis(1_800)).await;
+    let mut writer =
+        r.e.open_managed(&owner, SPACE, short_pass(0x33, 60_000))
+            .await
+            .unwrap();
+    let draft = writer.prepare(general, "post-reauth").unwrap();
+    writer
+        .transmit(&draft)
+        .await
+        .unwrap()
+        .acknowledge()
+        .await
+        .unwrap();
+    let ev = timeout(Duration::from_secs(5), sub.next())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        ev,
+        spaces_client::Event::Message { seq: 1, ref message, .. } if message.text == "post-reauth"
+    ));
+    // A non-extending pass closes the subscription at once.
+    assert!(sub.reauth(short_pass(0x33, 1_000)).await.is_err());
+    assert!(timeout(Duration::from_secs(2), sub.next())
+        .await
+        .unwrap()
+        .is_err());
+    r.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn subscribed_session_still_closes_when_pass_expires_during_lease_renewal() {
+    let dir = tempfile::tempdir().unwrap();
+    let r = initialized(&dir.path().join("managed")).await;
+    let owner = key(0x33);
+    r.assignments.set(SPACE, assignment(60_000));
+    let mut client =
+        r.e.open_managed(&owner, SPACE, short_pass(0x33, 60_000))
+            .await
+            .unwrap();
+    let general = client.group_directory().await.unwrap().channels[0].id;
+    let (mut sub, _) =
+        r.e.open_managed(&owner, SPACE, short_pass(0x33, 800))
+            .await
+            .unwrap()
+            .subscribe(&[(general, 0)])
+            .await
+            .unwrap();
+    // Renew the lease continuously; the pass itself is NOT renewed.
+    let assignments = r.assignments.clone();
+    let renewer = tokio::spawn(async move {
+        for _ in 0..8 {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assignments.set(SPACE, assignment(60_000));
+        }
+    });
+    let err = timeout(Duration::from_secs(5), sub.next())
+        .await
+        .expect("subscription stayed open past pass expiry")
+        .err();
+    assert_eq!(err, Some(Error::Denied));
+    renewer.abort();
+    r.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn subscribed_session_ends_at_once_on_assignment_removal_or_changed_terms() {
+    let dir = tempfile::tempdir().unwrap();
+    let r = initialized(&dir.path().join("managed")).await;
+    let owner = key(0x33);
+    let mut client =
+        r.e.open_managed(&owner, SPACE, short_pass(0x33, 60_000))
+            .await
+            .unwrap();
+    let general = client.group_directory().await.unwrap().channels[0].id;
+    // 1. Direct removal closes idle subscription immediately.
+    let (mut sub1, _) =
+        r.e.open_managed(&owner, SPACE, short_pass(0x33, 60_000))
+            .await
+            .unwrap()
+            .subscribe(&[(general, 0)])
+            .await
+            .unwrap();
+    r.assignments.remove(SPACE);
+    assert_eq!(
+        timeout(Duration::from_secs(2), sub1.next())
+            .await
+            .expect("removed assignment did not close subscriber")
+            .err(),
+        Some(Error::Denied)
+    );
+    // 2. Changed terms (history_days) closes idle subscription immediately.
+    r.assignments.set(SPACE, assignment(60_000));
+    let (mut sub2, _) =
+        r.e.open_managed(&owner, SPACE, short_pass(0x33, 60_000))
+            .await
+            .unwrap()
+            .subscribe(&[(general, 0)])
+            .await
+            .unwrap();
+    let mut changed = assignment(60_000);
+    changed.history_days = 7;
+    r.assignments.set(SPACE, changed);
+    assert_eq!(
+        timeout(Duration::from_secs(2), sub2.next())
+            .await
+            .expect("changed terms did not close subscriber")
+            .err(),
+        Some(Error::Denied)
+    );
+    r.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn message_in_ninth_unopened_channel_during_lease_rollover() {
+    let dir = tempfile::tempdir().unwrap();
+    let r = initialized(&dir.path().join("managed")).await;
+    let owner = key(0x33);
+    let mut writer =
+        r.e.open_managed(&owner, SPACE, short_pass(0x33, 60_000))
+            .await
+            .unwrap();
+    let dir_view = writer.group_directory().await.unwrap();
+    let general = dir_view.channels[0].id;
+    let me = dir_view.my_member_id;
+    // Create 7 more channels with a generous lease so setup never races parallel load.
+    let mut first_eight = vec![general];
+    for n in 1..=7u8 {
+        let ch = writer
+            .command(
+                [n; 16],
+                spaces_core::wire::Action::CreateChannel(spaces_core::Selection {
+                    name: format!("c{n}"),
+                    members: vec![me],
+                    bots: vec![],
+                }),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        first_eight.push(ch);
+    }
+    // Now switch to a short 1 s lease and roll it while creating the 9th channel.
+    r.assignments.set(SPACE, assignment(1_000));
+    let opts: Vec<(Id, Option<u64>)> = first_eight.iter().map(|id| (*id, Some(0))).collect();
+    let (mut sub, _) =
+        r.e.open_managed(&owner, SPACE, short_pass(0x33, 60_000))
+            .await
+            .unwrap()
+            .subscribe_with(spaces_client::SubscribeOptions {
+                channels: &opts,
+                revision: None,
+                read_marks: &[],
+            })
+            .await
+            .unwrap();
+    // Roll the 1 s lease while creating the 9th channel and posting into it.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    r.assignments.set(SPACE, assignment(1_000));
+    let ninth = writer
+        .command(
+            [9; 16],
+            spaces_core::wire::Action::CreateChannel(spaces_core::Selection {
+                name: "ninth".into(),
+                members: vec![me],
+                bots: vec![],
+            }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let draft = writer.prepare(ninth, "hello-ninth").unwrap();
+    writer
+        .transmit(&draft)
+        .await
+        .unwrap()
+        .acknowledge()
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(750)).await;
+    r.assignments.set(SPACE, assignment(1_000));
+    // Existing subscription stays open across the rollover and reports the 9th channel.
+    let ev = timeout(Duration::from_secs(5), sub.next_live())
+        .await
+        .expect("timed out waiting for changed event across lease rollover")
+        .expect("watch closed during lease rollover");
+    match ev {
+        spaces_client::LiveEvent::Changed {
+            channels_added,
+            channels_removed,
+            ..
+        } => {
+            assert_eq!(channels_added, vec![ninth]);
+            assert!(channels_removed.is_empty());
+        }
+        other => panic!(
+            "expected Changed event, got {:?}",
+            std::mem::discriminant(&other)
+        ),
+    }
+    // Re-subscribe to all 9 channels starting at 0 for the new one and receive its message.
+    let mut all_nine = opts;
+    all_nine.push((ninth, Some(0)));
+    let (mut sub9, ack9) =
+        r.e.open_managed(&owner, SPACE, short_pass(0x33, 60_000))
+            .await
+            .unwrap()
+            .subscribe_with(spaces_client::SubscribeOptions {
+                channels: &all_nine,
+                revision: None,
+                read_marks: &[],
+            })
+            .await
+            .unwrap();
+    assert_eq!(ack9.channels.len(), 9);
+    let msg = timeout(Duration::from_secs(5), sub9.next_live())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        msg,
+        spaces_client::LiveEvent::Message { channel, seq: 1, ref message, .. }
+            if channel == ninth && message.text == "hello-ninth"
+    ));
+    r.shutdown().await;
+}

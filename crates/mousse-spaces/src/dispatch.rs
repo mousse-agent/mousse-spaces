@@ -686,7 +686,10 @@ impl Engine {
                 if features.watch_resume {
                     echoed.push(Text(wire::FEATURE_WATCH_RESUME.into()));
                 }
-                let body = pack(vec![(1, Bytes(c.signed(&self.signing))), (2, Array(echoed))]);
+                let body = pack(vec![
+                    (1, Bytes(c.signed(&self.signing))),
+                    (2, Array(echoed)),
+                ]);
                 *state = State::Challenged(c, features);
                 Ok(("challenge", body))
             }
@@ -837,9 +840,11 @@ impl Engine {
                     m.store.bot(fresh)?.identity()?;
                 }
                 let now_inst = Instant::now();
-                let assigned =
-                    m.assignments
-                        .current(live.grant.receipt.space_id, live.grant.receipt.epoch, now)?;
+                let assigned = m.assignments.current(
+                    live.grant.receipt.space_id,
+                    live.grant.receipt.epoch,
+                    now,
+                )?;
                 let current_deadline = live.effective_grant(&assigned, now, now_inst).deadline;
                 let end = live.renew(&pass, fresh, end, current_deadline, now, now_inst)?;
                 Ok(("ok", pack(vec![(1, Uint(end))])))
@@ -859,10 +864,14 @@ impl Engine {
                         ensure(!m.denials.denied_since(&live.endpoint_ref, live.denial_seq))?;
                         // The assignment can be revoked or moved mid-session.
                         let space = live.grant.receipt.space_id;
-                        let a = m.assignments.current(space, live.grant.receipt.epoch, now)?;
+                        let a = m
+                            .assignments
+                            .current(space, live.grant.receipt.epoch, now)?;
                         // Any change to the policy (version, limits or
                         // historyDays) ends the session; the pass must be renewed.
-                        ensure(a.limits == live.grant.limits && a.history_days == live.history_days)?;
+                        ensure(
+                            a.limits == live.grant.limits && a.history_days == live.history_days,
+                        )?;
                         let grant = live.effective_grant(&a, now, Instant::now());
                         if live.purpose == "bot" {
                             let body = crate::bot::respond(
@@ -1366,7 +1375,14 @@ mod tests {
         let mut l = live(t);
         let fresh = grant(t + Duration::from_secs(60));
         assert!(l
-            .renew(&pass(2_000), fresh, 2_000, t, 1_000, t + Duration::from_millis(1))
+            .renew(
+                &pass(2_000),
+                fresh,
+                2_000,
+                t,
+                1_000,
+                t + Duration::from_millis(1)
+            )
             .is_err());
         assert_eq!(l.grant.deadline, t);
     }

@@ -511,12 +511,15 @@ impl Transport {
 
     /// Read the next frame on a subscribed socket while waiting for a `reauth`
     /// reply (`reauth_id`). Returns either an event frame or the reply fields.
-    pub async fn event_or_reply(
-        &mut self,
-        sub_id: Id,
-        reauth_id: Id,
-    ) -> Result<LiveFrame> {
-        recv_event_or_reply(&mut self.socket, self.group, sub_id, Some(reauth_id), TIMEOUT).await
+    pub async fn event_or_reply(&mut self, sub_id: Id, reauth_id: Id) -> Result<LiveFrame> {
+        recv_event_or_reply(
+            &mut self.socket,
+            self.group,
+            sub_id,
+            Some(reauth_id),
+            TIMEOUT,
+        )
+        .await
     }
 
     pub async fn exchange(&mut self, kind: &str, body: Vec<u8>, expected: &str) -> Result<Fields> {

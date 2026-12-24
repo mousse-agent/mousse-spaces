@@ -747,6 +747,7 @@ impl Watch {
                 } else {
                     None
                 };
+                #[allow(clippy::large_enum_variant)]
                 enum Step {
                     Event(spaces_client::Result<spaces_client::LiveEvent>),
                     PassSupplied,
@@ -824,16 +825,12 @@ impl Watch {
                     });
                     if self.resumable {
                         if !channels_added.is_empty() {
-                            event["channelsAdded"] = json!(channels_added
-                                .iter()
-                                .map(hex::encode)
-                                .collect::<Vec<_>>());
+                            event["channelsAdded"] =
+                                json!(channels_added.iter().map(hex::encode).collect::<Vec<_>>());
                         }
                         if !channels_removed.is_empty() {
-                            event["channelsRemoved"] = json!(channels_removed
-                                .iter()
-                                .map(hex::encode)
-                                .collect::<Vec<_>>());
+                            event["channelsRemoved"] =
+                                json!(channels_removed.iter().map(hex::encode).collect::<Vec<_>>());
                         }
                     }
                     return Ok(event);
@@ -876,26 +873,25 @@ pub(crate) async fn watch(profile: &mut Profile, input: &str) -> Result<(Value, 
     if channels.is_empty() || !channels.iter().all(|id| seen.insert(*id)) {
         return Err(INVALID);
     }
-    let resumable = req.resume
-        || req.cursors.is_some()
-        || req.revision.is_some()
-        || req.read_marks.is_some();
+    let resumable =
+        req.resume || req.cursors.is_some() || req.revision.is_some() || req.read_marks.is_some();
     if req.read_marks.is_some() && !req.read_sync {
         return Err(INVALID);
     }
-    let parse_map = |map: Option<std::collections::HashMap<String, String>>| -> Result<Vec<(Id, u64)>> {
-        let mut out = Vec::new();
-        if let Some(map) = map {
-            for (k, v) in map {
-                let id: Id = fixed(&k)?;
-                if !channels.contains(&id) {
-                    return Err(INVALID);
+    let parse_map =
+        |map: Option<std::collections::HashMap<String, String>>| -> Result<Vec<(Id, u64)>> {
+            let mut out = Vec::new();
+            if let Some(map) = map {
+                for (k, v) in map {
+                    let id: Id = fixed(&k)?;
+                    if !channels.contains(&id) {
+                        return Err(INVALID);
+                    }
+                    out.push((id, counter(&v)?));
                 }
-                out.push((id, counter(&v)?));
             }
-        }
-        Ok(out)
-    };
+            Ok(out)
+        };
     let cursor_map = parse_map(req.cursors)?;
     let read_marks = parse_map(req.read_marks)?;
     let last_revision = req.revision.as_deref().map(counter).transpose()?;

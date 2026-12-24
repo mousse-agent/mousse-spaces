@@ -97,7 +97,8 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
     /// duplicates. Returns each channel's head. Older servers without
     /// `watch-resume` enforce an 8-channel cap.
     pub async fn subscribe(self, channels: &[(Id, u64)]) -> Result<(Subscription, Vec<u64>)> {
-        let opts: Vec<(Id, Option<u64>)> = channels.iter().map(|(id, seq)| (*id, Some(*seq))).collect();
+        let opts: Vec<(Id, Option<u64>)> =
+            channels.iter().map(|(id, seq)| (*id, Some(*seq))).collect();
         let (sub, ack) = self
             .subscribe_with(SubscribeOptions {
                 channels: &opts,
