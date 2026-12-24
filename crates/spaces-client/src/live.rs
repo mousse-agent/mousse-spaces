@@ -23,10 +23,24 @@ pub enum Event {
     Read { channel: Id, max_read: u64 },
 }
 
+/// Channels a server without `watch-resume` takes in one subscription. It
+/// refuses a longer list as a whole.
+const OLD_SERVER_CHANNELS: usize = 8;
+
+fn watched<T>(channels: &[T], watch_resume: bool) -> &[T] {
+    if watch_resume {
+        channels
+    } else {
+        &channels[..channels.len().min(OLD_SERVER_CHANNELS)]
+    }
+}
+
 /// Options for [`Client::subscribe_with`].
 pub struct SubscribeOptions<'a> {
     /// Channels to watch: `(channel_id, after)`. `after: None` starts at the
     /// server's current head (single round-trip on `watch-resume` servers).
+    /// Put the most important first: an older server watches only the first
+    /// eight, and [`SubscribeAck::channels`] names those watched.
     pub channels: &'a [(Id, Option<u64>)],
     /// Last seen Group revision, if resuming.
     pub revision: Option<u64>,
@@ -106,6 +120,9 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
                 read_marks: &[],
             })
             .await?;
+        if ack.channels.len() != channels.len() {
+            return Err(Error::Invalid);
+        }
         let heads = ack.channels.into_iter().map(|c| c.head).collect();
         Ok((sub, heads))
     }
@@ -125,7 +142,7 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
         // On older servers, resolve `None` cursors via `channel_state` first.
         let mut resolved: Vec<(Id, Option<u64>, Option<u64>)> =
             Vec::with_capacity(opts.channels.len());
-        for (id, after) in opts.channels {
+        for (id, after) in watched(opts.channels, watch_resume) {
             let after = match (after, watch_resume) {
                 (Some(seq), _) => Some(*seq),
                 (None, true) => None,
@@ -448,6 +465,14 @@ mod tests {
     use super::*;
     use mousse_net_core::identity::SoftwareKey;
     use spaces_core::wire::text;
+
+    #[test]
+    fn an_older_server_is_asked_for_the_first_eight_channels_only() {
+        let all: Vec<u8> = (0..12).collect();
+        assert_eq!(watched(&all, true), &all[..]);
+        assert_eq!(watched(&all, false), &all[..8]);
+        assert_eq!(watched(&all[..3], false), &all[..3]);
+    }
 
     #[test]
     fn live_message_verifies_optional_annotation_and_rejects_tampered_ones() {

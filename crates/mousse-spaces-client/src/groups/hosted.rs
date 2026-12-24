@@ -6,9 +6,9 @@ mod plus;
 use crate::{
     profile::{
         enroll_hosted_signer, fixed, hosted_handle, pinned, Profile, StoredKey, Supplied,
-        PASS_REQUIRED,
+        MARGIN_MS, PASS_REQUIRED,
     },
-    Endpoint, Failure, PublicKey, Result, SpaceSigner, Trust, INVALID, STORAGE,
+    Endpoint, Failure, PublicKey, Result, SpaceSigner, Trust, INVALID, STORAGE, UNAVAILABLE,
 };
 use mousse_net_core::identity::SoftwareKey;
 use rusqlite::{params, OptionalExtension};
@@ -472,6 +472,11 @@ pub(super) fn supply(profile: &mut Profile, input: &str) -> Result<Value> {
     }
     match (req.purpose.as_str(), req.creation_op_id.as_deref()) {
         ("open", None) => {
+            // It came so late that the next login would not use it. The one
+            // that is there stays.
+            if supplied.expires <= now.saturating_add(MARGIN_MS) {
+                return Err(UNAVAILABLE);
+            }
             if let Some(b) = profile.groups.iter().find(|b| b.group == space) {
                 b.hosted.as_ref().ok_or(crate::DENIED)?.supply(supplied)?;
             } else {
