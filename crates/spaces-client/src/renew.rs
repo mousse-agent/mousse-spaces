@@ -62,11 +62,19 @@ pub(crate) fn next_wake(due: u64, active: u64) -> Wake {
 
 /// When about 30% of the pass's lifetime remains, in Unix milliseconds. The
 /// pass is read, not verified; the server verifies it.
-fn due(pass: &[u8]) -> Result<u64> {
+pub(crate) fn due(pass: &[u8]) -> Result<u64> {
     let env = SignedEnvelope::decode(pass).map_err(|_| Error::Invalid)?;
     let p = SpacePass::decode(&env.record).map_err(|_| Error::Invalid)?;
     let lifetime = p.expires.checked_sub(p.issued_at).ok_or(Error::Invalid)?;
     Ok(p.expires - lifetime * REMAINING_PERCENT / 100)
+}
+
+/// `(expires, due)` in Unix milliseconds read from an unverified pass.
+pub(crate) fn schedule(pass: &[u8]) -> Result<(u64, u64)> {
+    let env = SignedEnvelope::decode(pass).map_err(|_| Error::Invalid)?;
+    let p = SpacePass::decode(&env.record).map_err(|_| Error::Invalid)?;
+    let lifetime = p.expires.checked_sub(p.issued_at).ok_or(Error::Invalid)?;
+    Ok((p.expires, p.expires - lifetime * REMAINING_PERCENT / 100))
 }
 
 impl<K: SpaceSigner + ?Sized> Client<'_, K> {

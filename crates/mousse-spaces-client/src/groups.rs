@@ -12,7 +12,7 @@ mod transfer;
 
 use crate::{
     object,
-    profile::{fixed, Binding, Profile, PASS_REQUIRED},
+    profile::{fixed, pinned, Binding, Pins, Profile, Supplied, PASS_REQUIRED},
     Endpoint, Failure, Operation, Result, DENIED, FULL, INVALID, UNAVAILABLE,
 };
 use rusqlite::{params, Connection, OptionalExtension};
@@ -662,6 +662,58 @@ struct WatchRequest {
     mentions: bool,
     #[serde(default)]
     read_sync: bool,
+    /// Opt in to the resumable watch reply shape (`revision`, per-channel
+    /// `floor` / `maxRead`, and explicit `reason: "reset"` floor events).
+    #[serde(default)]
+    resume: bool,
+    /// Optional start sequence per channel ID (`channelId -> decimal seq`).
+    /// Channels omitted from the map start at the server's current head.
+    #[serde(default)]
+    cursors: Option<std::collections::HashMap<String, String>>,
+    /// Optional last seen Group revision (decimal string).
+    #[serde(default)]
+    revision: Option<String>,
+    /// Optional last seen synced read position per channel ID.
+    #[serde(default)]
+    read_marks: Option<std::collections::HashMap<String, String>>,
+}
+
+/// Live credential renewal state for a hosted Group watch.
+struct HostedRenewal {
+    space_id: Id,
+    joined: bool,
+    device_public: spaces_core::PublicKey,
+    pass_rx: tokio::sync::watch::Receiver<Option<Supplied>>,
+    pins: Pins,
+    server: spaces_core::PublicKey,
+    address: spaces_client::Address,
+    asked_for: Option<u64>,
+}
+
+impl HostedRenewal {
+    fn pass_needed_event(&self, handle: &str) -> Value {
+        let mut event = json!({
+            "ev": "pass.needed",
+            "purpose": "open",
+            "groupId": handle,
+            "spaceId": hex::encode(self.space_id),
+        });
+        if self.joined {
+            event["devicePublicKey"] = json!(hex::encode(self.device_public.as_bytes()));
+        }
+        event
+    }
+
+    fn newer_pass(&self, current_expires: u64) -> Option<Vec<u8>> {
+        let supplied = self.pass_rx.borrow().clone()?;
+        if !pinned(&self.pins, &supplied.issuer) {
+            return None;
+        }
+        if supplied.endpoint.server != self.server || supplied.endpoint.address != self.address {
+            return None;
+        }
+        (supplied.expires > current_expires).then_some(supplied.pass)
+    }
 }
 
 /// Live change notices for one Group, from each channel's current head.
@@ -670,14 +722,77 @@ pub struct Watch {
     subscription: spaces_client::Subscription,
     mentions: bool,
     read_sync: bool,
+    resumable: bool,
+    hosted_renewal: Option<HostedRenewal>,
 }
 
 impl Watch {
-    /// The next `groups.changed` event. An error ends the watch.
+    /// The next `groups.changed` (or `pass.needed` for hosted credential
+    /// renewal) event. An error ends the watch.
     pub async fn next(&mut self) -> Result<Value> {
         loop {
-            match self.subscription.next().await? {
-                spaces_client::Event::Message {
+            let can_reauth = self.subscription.can_reauth();
+            let current_expires = self.subscription.pass_expires();
+            let renew_at = self.subscription.renew_at();
+            let event = if let (Some(renewal), true, Some(current_expires), Some(due)) = (
+                self.hosted_renewal.as_mut(),
+                can_reauth,
+                current_expires,
+                renew_at,
+            ) {
+                let ask_now = renewal.asked_for != Some(current_expires);
+                let sleep_dur = if ask_now {
+                    let now_ms = spaces_client::now().unwrap_or(0);
+                    Some(Duration::from_millis(due.saturating_sub(now_ms)))
+                } else {
+                    None
+                };
+                #[allow(clippy::large_enum_variant)]
+                enum Step {
+                    Event(spaces_client::Result<spaces_client::LiveEvent>),
+                    PassSupplied,
+                    RenewDue,
+                }
+                let step = tokio::select! {
+                    ev = self.subscription.next_live() => Step::Event(ev),
+                    res = renewal.pass_rx.changed() => {
+                        if res.is_err() {
+                            Step::Event(self.subscription.next_live().await)
+                        } else {
+                            Step::PassSupplied
+                        }
+                    }
+                    () = async {
+                        match sleep_dur {
+                            Some(d) => tokio::time::sleep(d).await,
+                            None => std::future::pending().await,
+                        }
+                    } => Step::RenewDue,
+                };
+                match step {
+                    Step::Event(ev) => ev?,
+                    Step::PassSupplied => {
+                        if let Some(pass) = renewal.newer_pass(current_expires) {
+                            self.subscription.reauth(pass).await?;
+                            renewal.asked_for = None;
+                        }
+                        continue;
+                    }
+                    Step::RenewDue => {
+                        if let Some(pass) = renewal.newer_pass(current_expires) {
+                            self.subscription.reauth(pass).await?;
+                            renewal.asked_for = None;
+                            continue;
+                        }
+                        renewal.asked_for = Some(current_expires);
+                        return Ok(renewal.pass_needed_event(&self.handle));
+                    }
+                }
+            } else {
+                self.subscription.next_live().await?
+            };
+            match event {
+                spaces_client::LiveEvent::Message {
                     channel,
                     seq,
                     message,
@@ -699,18 +814,42 @@ impl Watch {
                     }
                     return Ok(event);
                 }
-                spaces_client::Event::Changed { revision } => {
-                    return Ok(json!({
+                spaces_client::LiveEvent::Changed {
+                    revision,
+                    channels_added,
+                    channels_removed,
+                } => {
+                    let mut event = json!({
                         "ev":"groups.changed","groupId":self.handle,
                         "reason":"revision","revision":revision.to_string()
-                    }));
+                    });
+                    if self.resumable {
+                        if !channels_added.is_empty() {
+                            event["channelsAdded"] =
+                                json!(channels_added.iter().map(hex::encode).collect::<Vec<_>>());
+                        }
+                        if !channels_removed.is_empty() {
+                            event["channelsRemoved"] =
+                                json!(channels_removed.iter().map(hex::encode).collect::<Vec<_>>());
+                        }
+                    }
+                    return Ok(event);
                 }
-                spaces_client::Event::Read { channel, max_read } => {
+                spaces_client::LiveEvent::Read { channel, max_read } => {
                     if self.read_sync {
                         return Ok(json!({
                             "ev":"groups.changed","groupId":self.handle,
                             "channelId":hex::encode(channel),
                             "reason":"read","maxRead":max_read.to_string()
+                        }));
+                    }
+                }
+                spaces_client::LiveEvent::Floor { channel, floor } => {
+                    if self.resumable {
+                        return Ok(json!({
+                            "ev":"groups.changed","groupId":self.handle,
+                            "channelId":hex::encode(channel),
+                            "reason":"reset","cause":"floor","floor":floor.to_string()
                         }));
                     }
                 }
@@ -730,30 +869,105 @@ pub(crate) async fn watch(profile: &mut Profile, input: &str) -> Result<(Value, 
         .iter()
         .map(|c| fixed::<16>(c))
         .collect::<Result<Vec<Id>>>()?;
-    if !(1..=8).contains(&channels.len())
-        || (1..channels.len()).any(|i| channels[..i].contains(&channels[i]))
-    {
+    let mut seen = std::collections::HashSet::with_capacity(channels.len());
+    if channels.is_empty() || !channels.iter().all(|id| seen.insert(*id)) {
         return Err(INVALID);
     }
-    let mut client = connect(&profile.endpoint, &profile.groups, &req.group_id).await?;
-    let mut cursors = Vec::new();
-    for id in &channels {
-        cursors.push((*id, client.channel_state(*id).await?.summary.head));
+    let resumable =
+        req.resume || req.cursors.is_some() || req.revision.is_some() || req.read_marks.is_some();
+    if req.read_marks.is_some() && !req.read_sync {
+        return Err(INVALID);
     }
-    // Events start strictly after these heads, which the ack reports: no
-    // gap, and nothing at or before an acknowledged head.
-    let (subscription, _) = client.subscribe(&cursors).await?;
-    let listed: Vec<Value> = cursors
+    let parse_map =
+        |map: Option<std::collections::HashMap<String, String>>| -> Result<Vec<(Id, u64)>> {
+            let mut out = Vec::new();
+            if let Some(map) = map {
+                for (k, v) in map {
+                    let id: Id = fixed(&k)?;
+                    if !channels.contains(&id) {
+                        return Err(INVALID);
+                    }
+                    out.push((id, counter(&v)?));
+                }
+            }
+            Ok(out)
+        };
+    let cursor_map = parse_map(req.cursors)?;
+    let read_marks = parse_map(req.read_marks)?;
+    let last_revision = req.revision.as_deref().map(counter).transpose()?;
+    let hosted_renewal = {
+        let entry = profile
+            .groups
+            .iter()
+            .find(|g| g.handle == req.group_id)
+            .ok_or(DENIED)?;
+        if let Some(hosted) = &entry.hosted {
+            let s = hosted.usable()?;
+            let (pass_rx, pins) = hosted.watch_passes();
+            Some(HostedRenewal {
+                space_id: entry.group,
+                joined: hosted.joined,
+                device_public: entry.public,
+                pass_rx,
+                pins,
+                server: s.endpoint.server,
+                address: s.endpoint.address,
+                asked_for: None,
+            })
+        } else {
+            None
+        }
+    };
+    let client = connect(&profile.endpoint, &profile.groups, &req.group_id).await?;
+    let opts_channels: Vec<(Id, Option<u64>)> = channels
         .iter()
-        .map(|(id, head)| json!({"channelId":hex::encode(id),"head":head.to_string()}))
+        .map(|id| {
+            let after = cursor_map.iter().find(|(c, _)| c == id).map(|(_, s)| *s);
+            (*id, after)
+        })
         .collect();
+    let (subscription, ack) = client
+        .subscribe_with(spaces_client::SubscribeOptions {
+            channels: &opts_channels,
+            revision: last_revision,
+            read_marks: &read_marks,
+        })
+        .await?;
+    let listed: Vec<Value> = ack
+        .channels
+        .iter()
+        .map(|c| {
+            let mut item = json!({"channelId":hex::encode(c.id),"head":c.head.to_string()});
+            if resumable {
+                if c.floor > 0 {
+                    item["floor"] = json!(c.floor.to_string());
+                }
+                if req.read_sync {
+                    if let Some(max_read) = c.max_read {
+                        item["maxRead"] = json!(max_read.to_string());
+                    }
+                }
+            }
+            item
+        })
+        .collect();
+    let mut reply = json!({"groupId":req.group_id,"channels":listed});
+    if resumable {
+        reply["revision"] = json!(ack.revision.to_string());
+        if !ack.not_live.is_empty() {
+            let ids: Vec<String> = ack.not_live.iter().map(hex::encode).collect();
+            reply["notLive"] = json!({"channelIds":ids,"reason":"server_update"});
+        }
+    }
     Ok((
-        json!({"groupId":req.group_id,"channels":listed}),
+        reply,
         Watch {
             handle: req.group_id,
             subscription,
             mentions: req.mentions,
             read_sync: req.read_sync,
+            resumable,
+            hosted_renewal,
         },
     ))
 }

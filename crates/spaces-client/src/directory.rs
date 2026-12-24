@@ -146,7 +146,7 @@ impl<K: crate::SpaceSigner + ?Sized> Client<'_, K> {
         }
     }
 
-    async fn collect_pages<T: Item>(&mut self) -> Result<Vec<T>> {
+    pub(crate) async fn collect_pages<T: Item>(&mut self) -> Result<Vec<T>> {
         let mut after = None;
         let mut items: Vec<T> = Vec::new();
         let mut seen = HashSet::new();

@@ -1433,10 +1433,27 @@ async fn watch_events_start_strictly_after_the_acknowledged_heads() {
     running.store(false, std::sync::atomic::Ordering::SeqCst);
     poster.await.unwrap();
     let head: u64 = first["head"].as_str().unwrap().parse().unwrap();
-    assert_eq!(
-        head,
-        acked + 1,
+    // Notices that wait for the parent are merged to the newest head, so the
+    // first one can be further on. Nothing is skipped: what is read after the
+    // acknowledged head starts right there.
+    assert!(
+        head > acked,
         "first event {head} after acknowledged head {acked}"
+    );
+    p.write(
+        "groups.open",
+        &json!({"groupId":handle,"channelId":busy,"after":acked.to_string()}),
+    );
+    let page = tokio::task::block_in_place(|| loop {
+        let frame = p.next_frame();
+        if frame.get("re").is_some() {
+            break frame;
+        }
+    });
+    assert_eq!(
+        page["result"]["messages"][0]["sequence"],
+        json!((acked + 1).to_string()),
+        "{page}"
     );
     p.0.stdin.take();
     let _ = p.0.wait();
@@ -1668,16 +1685,16 @@ async fn unwatch_ends_the_watch_and_frees_its_slot() {
         json!({"groupId":handle,"unwatched":false})
     );
     let watch = json!({"groupId":handle,"channelIds":[hex::encode(ids[0])]});
-    for _ in 0..8 {
+    // Neither the helper nor the server stops at eight.
+    for _ in 0..12 {
         assert!(p.call("groups.watch", &watch)["result"].is_object());
     }
-    assert_eq!(p.call("groups.watch", &watch)["error"], "limit");
     assert_eq!(
         p.call("groups.unwatch", &unwatch)["result"],
         json!({"groupId":handle,"unwatched":true})
     );
     // One final frame per ended watch, after the reply.
-    for n in 1..=8 {
+    for n in 1..=12 {
         assert_eq!(
             tokio::task::block_in_place(|| p.next_frame()),
             json!({"ev":"groups.changed","groupId":handle,"watchId":n.to_string(),
@@ -4551,6 +4568,201 @@ async fn pieces_of_two_requests_are_never_joined() {
         }
         assert!(exits_within(&mut p, std::time::Duration::from_secs(10)));
     }
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stdio_watch_more_than_eight_groups_and_channels_at_once() {
+    let root = tempfile::tempdir().unwrap();
+    let profile = tempfile::tempdir().unwrap();
+    let dir = profile.path();
+    #[cfg(unix)]
+    protect(dir, 0o700);
+    let mut store = Service::open(root.path()).unwrap();
+    let owner = key(3);
+    // 10 distinct Groups; first Group has 10 channels.
+    let mut groups = Vec::new();
+    let mut first_channels = Vec::new();
+    for i in 0..10u8 {
+        let g = store
+            .create(&owner, [i + 1; 16], &format!("G{i}"), "Mina")
+            .unwrap();
+        if i == 0 {
+            first_channels.push(g.general);
+            let s = store.session(g.group, &owner).unwrap();
+            for c in 1..10u8 {
+                first_channels.push(
+                    s.apply(
+                        [c + 50; 16],
+                        c as u64,
+                        Command::Create(Selection {
+                            name: format!("c{c}"),
+                            members: vec![g.owner],
+                            bots: vec![],
+                        }),
+                    )
+                    .unwrap()
+                    .id,
+                );
+            }
+        }
+        groups.push((g.group, g.general));
+    }
+    let (e, stop, task) = serve(store).await;
+    let specs: Vec<_> = groups.iter().map(|(g, _)| (*g, 3u8)).collect();
+    provision(dir, &e, 9, &specs);
+    let mut p = Pipe::start(dir);
+    p.hello();
+    let mut cursor: Option<Value> = None;
+    let mut listed = Vec::new();
+    loop {
+        let input = match &cursor {
+            None => json!({}),
+            Some(c) => json!({"cursor": c}),
+        };
+        let page = p.call("groups.list", &input)["result"].clone();
+        for g in page["groups"].as_array().unwrap() {
+            listed.push(g.clone());
+        }
+        match page.get("next") {
+            Some(n) => cursor = Some(n.clone()),
+            None => break,
+        }
+    }
+    assert_eq!(listed.len(), 10);
+    // `groups.list` orders by opaque groupId hash; move the 10-channel Group first
+    // so it is always among the 8 watched Groups against this single server.
+    listed.sort_by_key(|g| std::cmp::Reverse(g["channels"].as_array().unwrap().len()));
+    assert_eq!(listed[0]["channels"].as_array().unwrap().len(), 10);
+    // Watch all ten at once; the first has ten channels.
+    for g in &listed {
+        let handle = g["groupId"].as_str().unwrap();
+        let chs: Vec<String> = g["channels"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["channelId"].as_str().unwrap().to_owned())
+            .collect();
+        let res = p.call(
+            "groups.watch",
+            &json!({"groupId": handle, "channelIds": chs}),
+        );
+        assert!(res["result"].is_object(), "watch failed: {res}");
+    }
+    let mut writer = e.open(&owner, groups[0].0).await.unwrap();
+    let tenth = first_channels[9];
+    let draft = writer.prepare(tenth, "hello-10th").unwrap();
+    writer
+        .transmit(&draft)
+        .await
+        .unwrap()
+        .acknowledge()
+        .await
+        .unwrap();
+    let ev = tokio::task::block_in_place(|| p.next_frame());
+    assert_eq!(ev["reason"], "message");
+    assert_eq!(ev["channelId"], hex::encode(tenth));
+    assert_eq!(ev["head"], "1");
+    drop(writer);
+    p.0.stdin.take();
+    let _ = p.0.wait();
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stdio_watch_resume_floor_visibility_and_reset_required() {
+    let root = tempfile::tempdir().unwrap();
+    let profile = tempfile::tempdir().unwrap();
+    let dir = profile.path();
+    #[cfg(unix)]
+    protect(dir, 0o700);
+    let mut store = Service::open(root.path()).unwrap();
+    let owner = key(3);
+    let g = store.create(&owner, [1; 16], "Atlas", "Mina").unwrap();
+    let s = store.session(g.group, &owner).unwrap();
+    let day = 86_400_000u64;
+    let ts = now_ms();
+    let old_msg = spaces_core::wire::Message {
+        group: g.group,
+        channel: g.general,
+        id: [10; 16],
+        member: g.owner,
+        author: owner.public_key(),
+        created: ts - 10 * day,
+        text: "expired".into(),
+    }
+    .signed(&owner)
+    .unwrap();
+    s.send(&old_msg, ts - 10 * day).unwrap();
+    let kept_msg = spaces_core::wire::Message {
+        group: g.group,
+        channel: g.general,
+        id: [11; 16],
+        member: g.owner,
+        author: owner.public_key(),
+        created: ts,
+        text: "kept".into(),
+    }
+    .signed(&owner)
+    .unwrap();
+    s.send(&kept_msg, ts).unwrap();
+    s.apply([2; 16], 1, Command::SetRetention { days: 1, now: ts })
+        .unwrap();
+    let (e, stop, task) = serve(store).await;
+    provision(dir, &e, 9, &[(g.group, 3)]);
+    let general = hex::encode(g.general);
+
+    let mut p = Pipe::start(dir);
+    p.hello();
+    let handle = p.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
+
+    let mut ahead_cursors = serde_json::Map::new();
+    ahead_cursors.insert(general.clone(), json!("99"));
+    let ahead = p.call(
+        "groups.watch",
+        &json!({"groupId":handle,"channelIds":[general],"cursors":ahead_cursors}),
+    );
+    assert_eq!(ahead["error"], "reset_required");
+
+    let mut zero_cursors = serde_json::Map::new();
+    zero_cursors.insert(general.clone(), json!("0"));
+    let started = p.call(
+        "groups.watch",
+        &json!({"groupId":handle,"channelIds":[general],"cursors":zero_cursors,"readSync":true}),
+    );
+    assert_eq!(started["result"]["revision"], "2");
+    assert_eq!(started["result"]["channels"][0]["floor"], "1");
+    assert_eq!(started["result"]["channels"][0]["head"], "2");
+    assert_eq!(started["result"]["channels"][0]["maxRead"], "0");
+    let reset_ev = tokio::task::block_in_place(|| p.next_frame());
+    assert_eq!(reset_ev["reason"], "reset");
+    assert_eq!(reset_ev["cause"], "floor");
+    assert_eq!(reset_ev["floor"], "1");
+    let msg_ev = tokio::task::block_in_place(|| p.next_frame());
+    assert_eq!(msg_ev["reason"], "message");
+    assert_eq!(msg_ev["head"], "2");
+
+    let mut writer = e.open(&owner, g.group).await.unwrap();
+    let added = writer
+        .command(
+            [12; 16],
+            Action::CreateChannel(Selection {
+                name: "news".into(),
+                members: vec![g.owner],
+                bots: vec![],
+            }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let rev_ev = tokio::task::block_in_place(|| p.next_frame());
+    assert_eq!(rev_ev["reason"], "revision");
+    assert_eq!(rev_ev["channelsAdded"], json!([hex::encode(added)]));
+    drop(writer);
+    p.0.stdin.take();
+    let _ = p.0.wait();
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
 }

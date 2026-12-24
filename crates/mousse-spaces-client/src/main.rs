@@ -160,9 +160,6 @@ fn reply(out: &mut impl Write, id: u32, result: Result<Value>, parts: bool) -> i
     Ok(())
 }
 
-/// Watches a version 2 parent may hold at once.
-const WATCHES: usize = 8;
-
 /// The hard deadline for startup, a partial frame, a request and every
 /// stdout write. Tests may only shorten it.
 fn deadline() -> Duration {
@@ -389,8 +386,6 @@ async fn serve(
                 // Pushed events go only to a parent that said hello v2.
                 if version < 2 {
                     Err("unsupported")
-                } else if queue.live() >= WATCHES {
-                    Err("limit")
                 } else {
                     let result =
                         p.watch(input)
@@ -511,8 +506,18 @@ async fn serve(
     Ok(())
 }
 
-/// Notices a watch may have waiting before it is ended with `limit`.
+/// Soft threshold per watch before queued mention messages also coalesce to
+/// the newest head per channel. Plain messages, revisions, read marks and floor
+/// resets always coalesce so memory stays bounded without ending the watch.
 const QUEUED: usize = 256;
+
+fn decimal_field(event: &Value, key: &str) -> u64 {
+    event
+        .get(key)
+        .and_then(Value::as_str)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0)
+}
 
 #[derive(Default)]
 struct Pending {
@@ -522,9 +527,11 @@ struct Pending {
     live: std::collections::HashMap<u64, String>,
 }
 
-/// The IPC event queue. When a watch ends (for example on `access_denied`),
-/// its unwritten notices are dropped and its `ended` notice is the next and
-/// last one written for it: a revocation barrier per watch.
+/// The IPC event queue. Memory is bounded by merging updates to the newest
+/// state per watch/channel rather than dropping notices or ending the watch.
+/// When a watch ends (for example on `access_denied`), its unwritten notices
+/// are dropped and its `ended` notice is the next and last one written for it:
+/// a revocation barrier per watch.
 #[derive(Clone, Default)]
 struct Queue(std::sync::Arc<(std::sync::Mutex<Pending>, tokio::sync::Notify)>);
 impl Queue {
@@ -552,21 +559,142 @@ impl Queue {
         }
         ids
     }
-    /// Watches still running; an ended watch frees its slot at once.
-    fn live(&self) -> usize {
-        self.lock().live.len()
-    }
-    /// Queue a notice. `false` once the watch has ended.
+    /// Queue a notice, merging redundant updates in place instead of ending
+    /// the watch on backpressure. Returns `false` once the watch has ended.
     fn push(&self, watch: u64, event: Value) -> bool {
         let mut p = self.lock();
         if !p.live.contains_key(&watch) {
             return false;
         }
-        if p.items.iter().filter(|(w, _)| *w == watch).count() >= QUEUED {
-            drop(p);
-            return self.end(watch, "limit", &event["groupId"]);
+        let reason = event.get("reason").and_then(Value::as_str);
+        let channel = event.get("channelId").and_then(Value::as_str);
+        let merged = match (event.get("ev").and_then(Value::as_str), reason) {
+            (Some("groups.changed"), Some("revision")) => {
+                if let Some((_, existing)) = p.items.iter_mut().find(|(w, v)| {
+                    *w == watch && v.get("reason").and_then(Value::as_str) == Some("revision")
+                }) {
+                    let mut merged = event.clone();
+                    let ids = |v: &Value, key: &str| -> std::collections::BTreeSet<String> {
+                        v.get(key)
+                            .and_then(Value::as_array)
+                            .map(|a| {
+                                a.iter()
+                                    .filter_map(Value::as_str)
+                                    .map(str::to_owned)
+                                    .collect()
+                            })
+                            .unwrap_or_default()
+                    };
+                    let old_added = ids(existing, "channelsAdded");
+                    let old_removed = ids(existing, "channelsRemoved");
+                    let new_added = ids(&event, "channelsAdded");
+                    let new_removed = ids(&event, "channelsRemoved");
+                    let net_added: Vec<String> = old_added
+                        .union(&new_added)
+                        .filter(|id| !new_removed.contains(*id))
+                        .cloned()
+                        .collect();
+                    let net_removed: Vec<String> = old_removed
+                        .union(&new_removed)
+                        .filter(|id| !new_added.contains(*id))
+                        .cloned()
+                        .collect();
+                    if net_added.is_empty() {
+                        merged.as_object_mut().unwrap().remove("channelsAdded");
+                    } else {
+                        merged["channelsAdded"] = json!(net_added);
+                    }
+                    if net_removed.is_empty() {
+                        merged.as_object_mut().unwrap().remove("channelsRemoved");
+                    } else {
+                        merged["channelsRemoved"] = json!(net_removed);
+                    }
+                    *existing = merged;
+                    true
+                } else {
+                    false
+                }
+            }
+            (Some("groups.changed"), Some("read")) if channel.is_some() => {
+                if let Some((_, existing)) = p.items.iter_mut().find(|(w, v)| {
+                    *w == watch
+                        && v.get("reason").and_then(Value::as_str) == Some("read")
+                        && v.get("channelId").and_then(Value::as_str) == channel
+                }) {
+                    if decimal_field(&event, "maxRead") >= decimal_field(existing, "maxRead") {
+                        *existing = event.clone();
+                    }
+                    true
+                } else {
+                    false
+                }
+            }
+            (Some("groups.changed"), Some("reset")) if channel.is_some() => {
+                let floor = decimal_field(&event, "floor");
+                p.items.retain(|(w, v)| {
+                    !(*w == watch
+                        && v.get("reason").and_then(Value::as_str) == Some("message")
+                        && v.get("channelId").and_then(Value::as_str) == channel
+                        && decimal_field(v, "head") <= floor)
+                });
+                if let Some((_, existing)) = p.items.iter_mut().find(|(w, v)| {
+                    *w == watch
+                        && v.get("reason").and_then(Value::as_str) == Some("reset")
+                        && v.get("channelId").and_then(Value::as_str) == channel
+                }) {
+                    if floor >= decimal_field(existing, "floor") {
+                        *existing = event.clone();
+                    }
+                    true
+                } else {
+                    false
+                }
+            }
+            (Some("groups.changed"), Some("message")) if channel.is_some() => {
+                let has_mentions = event.get("mentions").is_some();
+                let over_soft_cap = p.items.iter().filter(|(w, _)| *w == watch).count() >= QUEUED;
+                let existing = p.items.iter_mut().find(|(w, v)| {
+                    *w == watch
+                        && v.get("reason").and_then(Value::as_str) == Some("message")
+                        && v.get("channelId").and_then(Value::as_str) == channel
+                        && (over_soft_cap || v.get("mentions").is_none() || has_mentions)
+                });
+                if let Some((_, existing)) = existing {
+                    if decimal_field(&event, "head") >= decimal_field(existing, "head") {
+                        *existing = event.clone();
+                    }
+                    if over_soft_cap {
+                        // Collapse all earlier queued messages for this channel
+                        // down to the single newest entry so memory stays bounded.
+                        let newest_head = decimal_field(existing, "head");
+                        let kept = existing.clone();
+                        let mut placed = false;
+                        p.items.retain_mut(|(w, v)| {
+                            let same = *w == watch
+                                && v.get("reason").and_then(Value::as_str) == Some("message")
+                                && v.get("channelId").and_then(Value::as_str) == channel;
+                            if !same {
+                                return true;
+                            }
+                            if !placed && decimal_field(v, "head") == newest_head {
+                                *v = kept.clone();
+                                placed = true;
+                                true
+                            } else {
+                                false
+                            }
+                        });
+                    }
+                    true
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        };
+        if !merged {
+            p.items.push_back((watch, event));
         }
-        p.items.push_back((watch, event));
         drop(p);
         self.0 .1.notify_one();
         true
@@ -636,7 +764,9 @@ async fn forward(mut watch: mousse_spaces_client::Watch, id: u64, queue: Queue) 
     loop {
         match watch.next().await {
             Ok(mut event) => {
-                event["watchId"] = json!(id.to_string());
+                if event["ev"] == "groups.changed" {
+                    event["watchId"] = json!(id.to_string());
+                }
                 if !queue.push(id, event) {
                     return;
                 }

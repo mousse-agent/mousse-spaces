@@ -46,6 +46,14 @@ pub const FEATURE_LARGE_ROSTERS: &str = "large-rosters";
 pub const FEATURE_LARGE_COMMANDS: &str = "large-commands";
 /// Bytes of a signed command in one `command.part`.
 pub const COMMAND_PART: usize = 12 * 1024;
+/// Declared in `hello` field 3 (and echoed in `challenge` field 2 by capable
+/// servers) to allow `reauth` frames on a subscribed socket so managed live
+/// connections stay open across pass renewals.
+pub const FEATURE_LIVE_REAUTH: &str = "live-reauth";
+/// Declared in `hello` field 3 (and echoed in `challenge` field 2 by capable
+/// servers) to negotiate resumable watches (optional start cursors, revision
+/// and read-mark baselines, floor and visibility diffs, and `reset_required`).
+pub const FEATURE_WATCH_RESUME: &str = "watch-resume";
 pub type Hash = [u8; 32];
 #[derive(Debug, thiserror::Error)]
 #[error("invalid_record")]

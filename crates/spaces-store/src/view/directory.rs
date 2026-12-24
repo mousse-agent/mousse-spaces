@@ -65,6 +65,16 @@ impl Session<'_> {
         self.channel_list_at(after, limit, None)
     }
 
+    /// Every channel ID currently visible to this session, sorted.
+    pub fn visible_channel_ids(&self) -> Result<Vec<Id>> {
+        self.transaction(Deferred, |db, actor| {
+            let mut ids: Vec<Id> = actor.channels(db)?.into_iter().map(|c| c.id).collect();
+            ids.sort_unstable();
+            ids.dedup();
+            Ok(ids)
+        })
+    }
+
     pub(crate) fn channel_list_at(
         &self,
         after: Option<Id>,

@@ -38,6 +38,8 @@ pub(crate) struct Transport {
     pub(crate) large_rosters: bool,
     /// The server takes a large signed command in parts.
     pub(crate) large_commands: bool,
+    pub(crate) server_live_reauth: bool,
+    pub(crate) server_watch_resume: bool,
 }
 
 async fn connect(endpoint: &Endpoint) -> Result<Socket> {
@@ -363,6 +365,8 @@ impl Transport {
             server_read_sync: false,
             large_rosters: false,
             large_commands: false,
+            server_live_reauth: false,
+            server_watch_resume: false,
         })
     }
 
@@ -377,6 +381,8 @@ impl Transport {
             server_read_sync: false,
             large_rosters: false,
             large_commands: false,
+            server_live_reauth: false,
+            server_watch_resume: false,
         };
         let mut hello = vec![(1, bytes(&client)), (2, Array(vec![Uint(1)]))];
         if declare {
@@ -388,6 +394,8 @@ impl Transport {
                     Text(spaces_core::wire::FEATURE_DEVICE_ADDED_AT.into()),
                     Text(spaces_core::wire::FEATURE_READ_SYNC.into()),
                     Text(spaces_core::wire::FEATURE_INACTIVE_BOTS.into()),
+                    Text(spaces_core::wire::FEATURE_LIVE_REAUTH.into()),
+                    Text(spaces_core::wire::FEATURE_WATCH_RESUME.into()),
                 ]),
             ));
         }
@@ -418,12 +426,19 @@ impl Transport {
         };
         let challenge = Challenge::verify(&response.bytes(1)?, endpoint.server, client, now()?)
             .map_err(|_| Error::Trust)?;
-        if let (true, Some(Array(names))) = (declare, response.optional(2)) {
-            let has = |feature| names.iter().any(|n| matches!(n, Text(s) if s == feature));
-            t.server_read_sync = has(spaces_core::wire::FEATURE_READ_SYNC);
-            t.large_rosters = has(spaces_core::wire::FEATURE_LARGE_ROSTERS);
-            t.large_commands = has(spaces_core::wire::FEATURE_LARGE_COMMANDS);
-        }
+        let server_features = response.optional(2);
+        let has_feature = |name: &str| {
+            declare
+                && matches!(
+                    &server_features,
+                    Some(Array(names)) if names.iter().any(|n| matches!(n, Text(s) if s == name))
+                )
+        };
+        t.server_read_sync = has_feature(spaces_core::wire::FEATURE_READ_SYNC);
+        t.server_live_reauth = has_feature(spaces_core::wire::FEATURE_LIVE_REAUTH);
+        t.server_watch_resume = has_feature(spaces_core::wire::FEATURE_WATCH_RESUME);
+        t.large_rosters = has_feature(spaces_core::wire::FEATURE_LARGE_ROSTERS);
+        t.large_commands = has_feature(spaces_core::wire::FEATURE_LARGE_COMMANDS);
         t.group = group;
         let request = random()?;
         let body = proof(&login, &challenge, request)?;
@@ -490,6 +505,7 @@ impl Transport {
                 "limit" => Error::Limit,
                 "pairing_failed" => Error::Pairing,
                 "update_required" => Error::UpdateRequired,
+                "reset_required" => Error::ResetRequired,
                 _ => Error::Invalid,
             }),
             kind if kind == expected => Ok(fields),
@@ -503,12 +519,30 @@ impl Transport {
         recv_event(&mut self.socket, self.group, id, KEEPALIVE).await
     }
 
+    /// Read the next frame on a subscribed socket while waiting for a `reauth`
+    /// reply (`reauth_id`). Returns either an event frame or the reply fields.
+    pub async fn event_or_reply(&mut self, sub_id: Id, reauth_id: Id) -> Result<LiveFrame> {
+        recv_event_or_reply(
+            &mut self.socket,
+            self.group,
+            sub_id,
+            Some(reauth_id),
+            TIMEOUT,
+        )
+        .await
+    }
+
     pub async fn exchange(&mut self, kind: &str, body: Vec<u8>, expected: &str) -> Result<Fields> {
         let id = random()?;
         self.write(kind, id, body).await?;
         self.read_bounded(id, expected, Frame::reply_limit(kind))
             .await
     }
+}
+
+pub(crate) enum LiveFrame {
+    Event(Fields),
+    Reply(Fields),
 }
 
 async fn recv_event<S>(
@@ -520,12 +554,32 @@ async fn recv_event<S>(
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
+    match recv_event_or_reply(socket, group, id, None, keepalive).await? {
+        LiveFrame::Event(f) => Ok(f),
+        LiveFrame::Reply(_) => Err(Error::Invalid),
+    }
+}
+
+async fn recv_event_or_reply<S>(
+    socket: &mut WebSocketStream<S>,
+    group: Option<Id>,
+    id: Id,
+    reply_id: Option<Id>,
+    keepalive: Duration,
+) -> Result<LiveFrame>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
     use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+    let deadline = reply_id.map(|_| tokio::time::Instant::now() + keepalive);
     let ping = tokio::time::sleep(keepalive);
     tokio::pin!(ping);
     loop {
         let data = tokio::select! {
             () = &mut ping => {
+                if deadline.is_some() {
+                    return Err(Error::Transport);
+                }
                 timeout(TIMEOUT, socket.send(Message::Ping(Default::default())))
                     .await
                     .map_err(|_| Error::Transport)?
@@ -536,12 +590,15 @@ where
             msg = socket.next() => match msg {
                 Some(Ok(Message::Binary(data))) => data,
                 Some(Ok(Message::Ping(_) | Message::Pong(_))) => {
-                    ping.as_mut().reset(tokio::time::Instant::now() + keepalive);
+                    if deadline.is_none() {
+                        ping.as_mut().reset(tokio::time::Instant::now() + keepalive);
+                    }
                     continue;
                 }
                 Some(Ok(Message::Close(Some(close)))) => {
                     return Err(match close.code {
                         CloseCode::Policy if close.reason == "update_required" => Error::UpdateRequired,
+                        CloseCode::Policy if close.reason == "reset_required" => Error::ResetRequired,
                         CloseCode::Policy => Error::Denied,
                         _ => Error::Transport,
                     })
@@ -550,10 +607,33 @@ where
             },
         };
         let frame = Frame::decode(&data)?;
-        if frame.id != id || frame.group != group || frame.kind != "event" {
+        if frame.group != group {
             return Err(Error::Invalid);
         }
-        return Ok(Fields::decode(&frame.body)?);
+        if frame.id == id && frame.kind == "event" {
+            return Ok(LiveFrame::Event(Fields::decode(&frame.body)?));
+        }
+        if reply_id == Some(frame.id) {
+            let mut fields = Fields::decode(&frame.body)?;
+            return match frame.kind.as_str() {
+                "ok" => Ok(LiveFrame::Reply(fields)),
+                "error" => Err(match fields.text(1)?.as_str() {
+                    "access_denied" => Error::Denied,
+                    "name_unavailable" => Error::NameUnavailable,
+                    "invalid_name" => Error::InvalidName,
+                    "storage_unavailable" => Error::StorageUnavailable,
+                    "busy" => Error::Busy,
+                    "id_conflict" => Error::Conflict,
+                    "stale_revision" => Error::Stale,
+                    "limit" => Error::Limit,
+                    "pairing_failed" => Error::Pairing,
+                    "update_required" => Error::UpdateRequired,
+                    _ => Error::Invalid,
+                }),
+                _ => Err(Error::Invalid),
+            };
+        }
+        return Err(Error::Invalid);
     }
 }
 
