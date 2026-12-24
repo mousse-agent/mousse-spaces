@@ -6,9 +6,6 @@ use spaces_core::{
 };
 use std::collections::VecDeque;
 
-/// Channels per subscription.
-pub const CHANNELS: usize = 8;
-
 /// One pushed event.
 pub enum Event {
     /// A new message. `seq` is always one past the previous one for the channel.
@@ -93,9 +90,10 @@ pub struct Subscription {
 }
 
 impl<K: SpaceSigner + ?Sized> Client<'_, K> {
-    /// Subscribe to up to [`CHANNELS`] channels, each from the last sequence
-    /// already received (0 for all). Missed messages arrive first, then live
-    /// ones, with no gaps or duplicates. Returns each channel's head.
+    /// Subscribe to channels, each from the last sequence already received (0
+    /// for all). Missed messages arrive first, then live ones, with no gaps or
+    /// duplicates. Returns each channel's head. Older servers without
+    /// `watch-resume` enforce an 8-channel cap.
     pub async fn subscribe(self, channels: &[(Id, u64)]) -> Result<(Subscription, Vec<u64>)> {
         let opts: Vec<(Id, Option<u64>)> = channels.iter().map(|(id, seq)| (*id, Some(*seq))).collect();
         let (sub, ack) = self
@@ -117,7 +115,7 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
         mut self,
         opts: SubscribeOptions<'_>,
     ) -> Result<(Subscription, SubscribeAck)> {
-        if !(1..=CHANNELS).contains(&opts.channels.len()) {
+        if opts.channels.is_empty() {
             return Err(Error::Invalid);
         }
         let watch_resume = self.transport.server_watch_resume;

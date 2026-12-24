@@ -853,9 +853,8 @@ pub(crate) async fn watch(profile: &mut Profile, input: &str) -> Result<(Value, 
         .iter()
         .map(|c| fixed::<16>(c))
         .collect::<Result<Vec<Id>>>()?;
-    if !(1..=8).contains(&channels.len())
-        || (1..channels.len()).any(|i| channels[..i].contains(&channels[i]))
-    {
+    let mut seen = std::collections::HashSet::with_capacity(channels.len());
+    if channels.is_empty() || !channels.iter().all(|id| seen.insert(*id)) {
         return Err(INVALID);
     }
     let resumable = req.resume

@@ -1127,7 +1127,7 @@ async fn live_with_keepalive<S>(
             let authorized = fence.generation.load(std::sync::atomic::Ordering::SeqCst);
             let Ok((next, s, result)) = tokio::task::spawn_blocking(move || {
                 let mut guard = guard;
-                let result = guard.events(&state, &sub);
+                let result = guard.events(&state, &mut sub);
                 (state, sub, result)
             })
             .await
