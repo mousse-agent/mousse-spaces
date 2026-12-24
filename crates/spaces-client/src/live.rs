@@ -62,6 +62,8 @@ pub enum LiveEvent {
     },
     Changed {
         revision: u64,
+        channels_added: Vec<Id>,
+        channels_removed: Vec<Id>,
     },
     Read {
         channel: Id,
@@ -324,7 +326,7 @@ impl Subscription {
                         meta,
                     });
                 }
-                LiveEvent::Changed { revision } => return Ok(Event::Changed { revision }),
+                LiveEvent::Changed { revision, .. } => return Ok(Event::Changed { revision }),
                 LiveEvent::Read { channel, max_read } => {
                     return Ok(Event::Read { channel, max_read });
                 }
@@ -377,12 +379,35 @@ impl Subscription {
             }
             "changed" => {
                 let revision = count(&mut f, 6)?;
+                let parse_ids = |val: Option<spaces_core::wire::Value>| -> Result<Vec<Id>> {
+                    match val {
+                        None => Ok(Vec::new()),
+                        Some(Array(items)) => items
+                            .into_iter()
+                            .map(|v| match v {
+                                Bytes(b) => b.try_into().map_err(|_| Error::Invalid),
+                                _ => Err(Error::Invalid),
+                            })
+                            .collect(),
+                        _ => Err(Error::Invalid),
+                    }
+                };
+                let channels_added = parse_ids(f.optional(7))?;
+                let channels_removed = parse_ids(f.optional(8))?;
                 f.finish()?;
                 if revision == self.revision {
                     return Err(Error::Invalid);
                 }
                 self.revision = revision;
-                Ok(LiveEvent::Changed { revision })
+                for id in &channels_removed {
+                    self.cursors.retain(|(c, _)| c != id);
+                    self.read_marks.retain(|(c, _)| c != id);
+                }
+                Ok(LiveEvent::Changed {
+                    revision,
+                    channels_added,
+                    channels_removed,
+                })
             }
             "read" => {
                 let channel: Id = f.fixed(2)?;
