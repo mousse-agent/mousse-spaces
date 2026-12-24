@@ -4433,3 +4433,22 @@ async fn pieces_of_two_requests_are_never_joined() {
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_last_request_of_a_helper_may_still_come_in_pieces() {
+    let profile = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    protect(profile.path(), 0o700);
+    let (_e, stop, task, _group, _ids) = one_group(profile.path(), 1).await;
+    let mut p = Pipe::start(profile.path());
+    p.hello();
+    while p.1 < 65_535 {
+        assert_eq!(p.call("groups.none", &json!({}))["error"], "unsupported");
+    }
+    let padded = json!({"groupId":"x".repeat(250_000)});
+    let last = p.call_in_parts("groups.info", &padded);
+    assert!(last["error"].is_string(), "{last}");
+    p.finish();
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}

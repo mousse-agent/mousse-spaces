@@ -314,7 +314,8 @@ async fn serve(
     let mut unwatched: Vec<u64> = Vec::new();
     let delay = test_event_delay();
     let mut joining: Option<Joining> = None;
-    while ids.len() < 65_536 {
+    // The last request may still have pieces to come.
+    while ids.len() < 65_536 || joining.is_some() {
         let (generation, data) = tokio::select! {
             data = incoming.recv() => match data {
                 Some(data) => data?,
