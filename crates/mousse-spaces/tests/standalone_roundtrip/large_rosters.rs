@@ -102,10 +102,39 @@ async fn everyone_in_a_large_group_is_listed_and_can_post() {
     let mut owner = server.endpoint.open(&mina, group).await.unwrap();
     assert_eq!(owner.pending_bots().await.unwrap().len(), PENDING);
 
-    // Reading the directory again and again stays within one socket.
+    // Reading lists again and again stays within one socket.
     for _ in 0..20 {
         reader.group_directory().await.unwrap();
     }
+    for _ in 0..90 {
+        assert_eq!(owner.pending_bots().await.unwrap().len(), PENDING);
+    }
+    // Bots withdrawn one by one while the list is read: whatever comes back is
+    // the whole list of one moment, never a mix of two.
+    let endpoint = server.endpoint.clone();
+    let withdrawing = tokio::spawn(async move {
+        let mina = key(3);
+        let mut other = endpoint.open(&mina, group).await.unwrap();
+        for n in 0..20u8 {
+            let gone = Action::RemoveBot(id(0x60, usize::from(n)));
+            other.command([200 - n; 16], gone).await.unwrap();
+        }
+    });
+    let mut fewest = PENDING;
+    while !withdrawing.is_finished() {
+        match owner.pending_bots().await {
+            Ok(bots) => {
+                let gone = (0..20).take_while(|n| !bots.iter().any(|b| b.0 == id(0x60, *n)));
+                assert_eq!(bots.len(), PENDING - gone.count());
+                assert!(bots.len() <= fewest);
+                fewest = bots.len();
+            }
+            Err(e) => assert_eq!(e, Error::Stale),
+        }
+    }
+    withdrawing.await.unwrap();
+    assert_eq!(owner.pending_bots().await.unwrap().len(), PENDING - 20);
+    let mut owner = server.endpoint.open(&mina, group).await.unwrap();
     // Someone removed while a client pages through gets nothing more.
     owner
         .command([9; 16], Action::RemoveMember(jo))
