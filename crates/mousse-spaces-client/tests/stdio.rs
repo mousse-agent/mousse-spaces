@@ -1433,10 +1433,27 @@ async fn watch_events_start_strictly_after_the_acknowledged_heads() {
     running.store(false, std::sync::atomic::Ordering::SeqCst);
     poster.await.unwrap();
     let head: u64 = first["head"].as_str().unwrap().parse().unwrap();
-    assert_eq!(
-        head,
-        acked + 1,
+    // Notices that wait for the parent are merged to the newest head, so the
+    // first one can be further on. Nothing is skipped: what is read after the
+    // acknowledged head starts right there.
+    assert!(
+        head > acked,
         "first event {head} after acknowledged head {acked}"
+    );
+    p.write(
+        "groups.open",
+        &json!({"groupId":handle,"channelId":busy,"after":acked.to_string()}),
+    );
+    let page = tokio::task::block_in_place(|| loop {
+        let frame = p.next_frame();
+        if frame.get("re").is_some() {
+            break frame;
+        }
+    });
+    assert_eq!(
+        page["result"]["messages"][0]["sequence"],
+        json!((acked + 1).to_string()),
+        "{page}"
     );
     p.0.stdin.take();
     let _ = p.0.wait();
