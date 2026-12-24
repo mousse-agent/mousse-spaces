@@ -717,11 +717,11 @@ impl HostedRenewal {
     }
 
     /// The node took `pass` on the open socket.
-    fn accepted(&mut self, pass: &[u8], refusals: u64) {
+    fn accepted(&mut self, pass: &[u8], refused: u64) {
         self.asked_for = None;
         let supplied = self.pass_rx.borrow();
         let current = supplied.as_ref().is_some_and(|s| s.pass == pass);
-        self.admission.renewed(refusals, current);
+        self.admission.renewed(refused, current);
     }
 }
 
@@ -782,17 +782,17 @@ impl Watch {
                     Step::Event(ev) => ev?,
                     Step::PassSupplied => {
                         if let Some(pass) = renewal.newer_pass(current_expires) {
-                            let refusals = renewal.admission.refusals();
+                            let refused = renewal.admission.refused();
                             self.subscription.reauth(pass.clone()).await?;
-                            renewal.accepted(&pass, refusals);
+                            renewal.accepted(&pass, refused);
                         }
                         continue;
                     }
                     Step::RenewDue => {
                         if let Some(pass) = renewal.newer_pass(current_expires) {
-                            let refusals = renewal.admission.refusals();
+                            let refused = renewal.admission.refused();
                             self.subscription.reauth(pass.clone()).await?;
-                            renewal.accepted(&pass, refusals);
+                            renewal.accepted(&pass, refused);
                             continue;
                         }
                         renewal.asked_for = Some(current_expires);
