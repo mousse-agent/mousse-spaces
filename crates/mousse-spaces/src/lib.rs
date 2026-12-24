@@ -656,10 +656,7 @@ async fn session(
     };
     let mut state = State::New;
     let (assignments, mut assignments_rx) = match &engine.lock().await.backend {
-        Backend::Managed(m) => (
-            Some(m.assignments.clone()),
-            Some(m.assignments.subscribe()),
-        ),
+        Backend::Managed(m) => (Some(m.assignments.clone()), Some(m.assignments.subscribe())),
         Backend::Standalone { .. } => (None, None),
     };
     let mut closed = engine.lock().await.closed.subscribe();
@@ -1077,10 +1074,7 @@ async fn live_with_keepalive<S>(
 {
     let Revocation { fence, denials } = revocation;
     let (assignments, mut assignments_rx) = match &engine.lock().await.backend {
-        Backend::Managed(m) => (
-            Some(m.assignments.clone()),
-            Some(m.assignments.subscribe()),
-        ),
+        Backend::Managed(m) => (Some(m.assignments.clone()), Some(m.assignments.subscribe())),
         Backend::Standalone { .. } => (None, None),
     };
     let close = |code: CloseCode, reason: &'static str| CloseFrame {

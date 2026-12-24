@@ -454,3 +454,464 @@ async fn live_annotations_reach_declared_clients_and_leave_older_clients_unchang
 
     server.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn watch_resume_handles_cursors_revision_read_marks_and_resets() {
+    let root = tempfile::tempdir().unwrap();
+    let (mina, jo) = (key(3), key(4));
+    let (server, group, general, _) = group(root.path(), &mina, &jo).await;
+    let e = &server.endpoint;
+    let mut owner = e.open(&mina, group).await.unwrap();
+    post(&mut owner, general, "m1").await;
+    post(&mut owner, general, "m2").await;
+
+    // 1. Omitted cursor (`None`) starts at current head in a single round-trip.
+    let (sub, ack) = e
+        .open(&jo, group)
+        .await
+        .unwrap()
+        .subscribe_with(spaces_client::SubscribeOptions {
+            channels: &[(general, None)],
+            revision: None,
+            read_marks: &[],
+        })
+        .await
+        .unwrap();
+    assert!(sub.watch_resume());
+    assert_eq!(ack.channels[0].head, 2);
+    assert_eq!(sub.cursors(), [(general, 2)]);
+    let saved_rev = ack.revision;
+    let saved_cursors = sub.cursors().to_vec();
+    let saved_reads = sub.read_marks().to_vec();
+    drop(sub);
+
+    // 2. While disconnected: messages 3..=4, revision bump, and read advance.
+    post(&mut owner, general, "m3").await;
+    post(&mut owner, general, "m4").await;
+    owner
+        .command([10; 16], Action::Rename("Orbit".into()))
+        .await
+        .unwrap();
+    let mut jo_client = e.open(&jo, group).await.unwrap();
+    let read_now = jo_client.advance_read(general, 2).await.unwrap().unwrap();
+    assert_eq!(read_now, 2);
+
+    // 3. Resume from saved cursors, revision, and read marks: reply carries
+    // new revision & maxRead; messages 3 and 4 arrive with no gaps or dupes.
+    let resume_opts: Vec<(Id, Option<u64>)> = saved_cursors
+        .iter()
+        .map(|(id, seq)| (*id, Some(*seq)))
+        .collect();
+    let (mut sub, ack) = e
+        .open(&jo, group)
+        .await
+        .unwrap()
+        .subscribe_with(spaces_client::SubscribeOptions {
+            channels: &resume_opts,
+            revision: Some(saved_rev),
+            read_marks: &saved_reads,
+        })
+        .await
+        .unwrap();
+    assert!(ack.revision > saved_rev);
+    assert_eq!(ack.channels[0].head, 4);
+    assert_eq!(ack.channels[0].max_read, Some(2));
+    assert_eq!(message(&mut sub).await, (3, "m3".into()));
+    assert_eq!(message(&mut sub).await, (4, "m4".into()));
+    assert!(timeout(Duration::from_millis(200), sub.next())
+        .await
+        .is_err());
+
+    // 4. Cursor, revision, or read mark ahead of server -> explicit ResetRequired.
+    let res = e
+        .open(&jo, group)
+        .await
+        .unwrap()
+        .subscribe_with(spaces_client::SubscribeOptions {
+            channels: &[(general, Some(99))],
+            revision: None,
+            read_marks: &[],
+        })
+        .await;
+    assert_eq!(res.err(), Some(Error::ResetRequired));
+    let res = e
+        .open(&jo, group)
+        .await
+        .unwrap()
+        .subscribe_with(spaces_client::SubscribeOptions {
+            channels: &[(general, Some(4))],
+            revision: Some(999),
+            read_marks: &[],
+        })
+        .await;
+    assert_eq!(res.err(), Some(Error::ResetRequired));
+    let res = e
+        .open(&jo, group)
+        .await
+        .unwrap()
+        .subscribe_with(spaces_client::SubscribeOptions {
+            channels: &[(general, Some(4))],
+            revision: None,
+            read_marks: &[(general, 99)],
+        })
+        .await;
+    assert_eq!(res.err(), Some(Error::ResetRequired));
+
+    // 5. Legacy client (`declare_features = false`) with cursor ahead of head
+    // keeps the old `Error::Denied` behaviour.
+    let mut older = e.clone();
+    older.declare_features = false;
+    let res = older
+        .open(&jo, group)
+        .await
+        .unwrap()
+        .subscribe(&[(general, 99)])
+        .await;
+    assert_eq!(res.err(), Some(Error::Denied));
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn watch_resume_emits_explicit_floor_jump() {
+    let root = tempfile::tempdir().unwrap();
+    let (mina, jo) = (key(3), key(4));
+    let mut store = Service::open(root.path()).unwrap();
+    let g = store.create(&mina, [1; 16], "Atlas", "Mina").unwrap();
+    let s = store.session(g.group, &mina).unwrap();
+    s.apply(
+        [2; 16],
+        1,
+        Command::Admit {
+            display: "Jo".into(),
+            admin: false,
+            key: jo.public_key(),
+        },
+    )
+    .unwrap();
+    let day = 86_400_000u64;
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let old_msg = spaces_core::wire::Message {
+        group: g.group,
+        channel: g.general,
+        id: [10; 16],
+        member: g.owner,
+        author: mina.public_key(),
+        created: now_ms - 10 * day,
+        text: "expired".into(),
+    }
+    .signed(&mina)
+    .unwrap();
+    s.send(&old_msg, now_ms - 10 * day).unwrap();
+    let new_msg = spaces_core::wire::Message {
+        group: g.group,
+        channel: g.general,
+        id: [11; 16],
+        member: g.owner,
+        author: mina.public_key(),
+        created: now_ms,
+        text: "kept".into(),
+    }
+    .signed(&mina)
+    .unwrap();
+    s.send(&new_msg, now_ms).unwrap();
+    s.apply(
+        [3; 16],
+        2,
+        Command::SetRetention {
+            days: 1,
+            now: now_ms,
+        },
+    )
+    .unwrap();
+    drop(store);
+
+    let server = Keys::generate().start(root.path()).await;
+    let (mut sub, ack) = server
+        .endpoint
+        .open(&jo, g.group)
+        .await
+        .unwrap()
+        .subscribe_with(spaces_client::SubscribeOptions {
+            channels: &[(g.general, Some(0))],
+            revision: None,
+            read_marks: &[],
+        })
+        .await
+        .unwrap();
+    assert_eq!(ack.channels[0].floor, 1);
+    assert_eq!(ack.channels[0].head, 2);
+
+    let first = timeout(WAIT, sub.next_live()).await.unwrap().unwrap();
+    assert!(matches!(
+        first,
+        spaces_client::LiveEvent::Floor { channel, floor: 1 } if channel == g.general
+    ));
+    let second = timeout(WAIT, sub.next_live()).await.unwrap().unwrap();
+    assert!(matches!(
+        second,
+        spaces_client::LiveEvent::Message { channel, seq: 2, ref message, .. }
+            if channel == g.general && message.text == "kept"
+    ));
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn watch_reports_channel_visibility_changes_without_closing_group_watch() {
+    let root = tempfile::tempdir().unwrap();
+    let (mina, jo) = (key(3), key(4));
+    let (server, group, general, jo_id) = group(root.path(), &mina, &jo).await;
+    let e = &server.endpoint;
+    let mut owner = e.open(&mina, group).await.unwrap();
+    let me = owner.group_directory().await.unwrap().my_member_id;
+
+    let (mut sub, _) = e
+        .open(&jo, group)
+        .await
+        .unwrap()
+        .subscribe_with(spaces_client::SubscribeOptions {
+            channels: &[(general, Some(0))],
+            revision: None,
+            read_marks: &[],
+        })
+        .await
+        .unwrap();
+
+    // 1. A hidden channel without Jo does not leak its ID.
+    let secret = owner
+        .command(
+            [11; 16],
+            Action::CreateChannel(spaces_core::Selection {
+                name: "secret".into(),
+                members: vec![me],
+                bots: vec![],
+            }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    match timeout(WAIT, sub.next_live()).await.unwrap().unwrap() {
+        spaces_client::LiveEvent::Changed {
+            channels_added,
+            channels_removed,
+            ..
+        } => {
+            assert!(channels_added.is_empty(), "hidden channel leaked");
+            assert!(channels_removed.is_empty());
+        }
+        _ => panic!("expected Changed"),
+    }
+
+    // 2. Granting Jo access to `secret` reports it in `channels_added`.
+    owner
+        .command(
+            [12; 16],
+            Action::UpdateChannel(
+                secret,
+                spaces_core::Selection {
+                    name: "secret".into(),
+                    members: vec![me, jo_id],
+                    bots: vec![],
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    match timeout(WAIT, sub.next_live()).await.unwrap().unwrap() {
+        spaces_client::LiveEvent::Changed {
+            channels_added,
+            channels_removed,
+            ..
+        } => {
+            assert_eq!(channels_added, vec![secret]);
+            assert!(channels_removed.is_empty());
+        }
+        _ => panic!("expected Changed"),
+    }
+
+    // 3. Re-watch including `secret`, then remove Jo from `secret` only:
+    // Group watch must STAY OPEN for `general` and report `channels_removed`.
+    drop(sub);
+    let (mut sub, _) = e
+        .open(&jo, group)
+        .await
+        .unwrap()
+        .subscribe_with(spaces_client::SubscribeOptions {
+            channels: &[(general, Some(0)), (secret, Some(0))],
+            revision: None,
+            read_marks: &[],
+        })
+        .await
+        .unwrap();
+    owner
+        .command(
+            [13; 16],
+            Action::UpdateChannel(
+                secret,
+                spaces_core::Selection {
+                    name: "secret".into(),
+                    members: vec![me],
+                    bots: vec![],
+                },
+            ),
+        )
+        .await
+        .unwrap();
+    post(&mut owner, secret, "private-after-removal").await;
+    post(&mut owner, general, "still-here").await;
+    let ev1 = timeout(WAIT, sub.next_live()).await.unwrap().unwrap();
+    match ev1 {
+        spaces_client::LiveEvent::Changed {
+            channels_added,
+            channels_removed,
+            ..
+        } => {
+            assert!(channels_added.is_empty());
+            assert_eq!(channels_removed, vec![secret]);
+        }
+        _ => panic!("expected Changed with channels_removed"),
+    }
+    let ev2 = timeout(WAIT, sub.next_live()).await.unwrap().unwrap();
+    assert!(matches!(
+        ev2,
+        spaces_client::LiveEvent::Message { channel, seq: 1, ref message, .. }
+            if channel == general && message.text == "still-here"
+    ));
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn more_than_eight_channels_in_one_subscription() {
+    let root = tempfile::tempdir().unwrap();
+    let (mina, jo) = (key(3), key(4));
+    let (server, group, general, jo_id) = group(root.path(), &mina, &jo).await;
+    let e = &server.endpoint;
+    let mut owner = e.open(&mina, group).await.unwrap();
+    let me = owner.group_directory().await.unwrap().my_member_id;
+    let mut channels = vec![general];
+    for n in 1..=11u8 {
+        channels.push(
+            owner
+                .command(
+                    [n + 20; 16],
+                    Action::CreateChannel(spaces_core::Selection {
+                        name: format!("ch-{n}"),
+                        members: vec![me, jo_id],
+                        bots: vec![],
+                    }),
+                )
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+    }
+    let opts: Vec<(Id, Option<u64>)> = channels.iter().map(|id| (*id, Some(0))).collect();
+    let (mut sub, ack) = e
+        .open(&jo, group)
+        .await
+        .unwrap()
+        .subscribe_with(spaces_client::SubscribeOptions {
+            channels: &opts,
+            revision: None,
+            read_marks: &[],
+        })
+        .await
+        .unwrap();
+    assert_eq!(ack.channels.len(), 12);
+    let last = *channels.last().unwrap();
+    post(&mut owner, last, "in-twelfth").await;
+    let ev = timeout(WAIT, sub.next_live()).await.unwrap().unwrap();
+    assert!(matches!(
+        ev,
+        spaces_client::LiveEvent::Message { channel, seq: 1, ref message, .. }
+            if channel == last && message.text == "in-twelfth"
+    ));
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_concurrent_reconnects_resume_without_gaps_or_duplicates() {
+    let root = tempfile::tempdir().unwrap();
+    let (mina, jo) = (key(3), key(4));
+    let (server, group, general, _) = group(root.path(), &mina, &jo).await;
+    let e = &server.endpoint;
+    let mut owner = e.open(&mina, group).await.unwrap();
+    for n in 1..=5 {
+        post(&mut owner, general, &format!("m{n}")).await;
+    }
+    let (mut a, mut b) = tokio::join!(
+        async {
+            e.open(&jo, group)
+                .await
+                .unwrap()
+                .subscribe(&[(general, 1)])
+                .await
+                .unwrap()
+                .0
+        },
+        async {
+            e.open(&jo, group)
+                .await
+                .unwrap()
+                .subscribe(&[(general, 1)])
+                .await
+                .unwrap()
+                .0
+        },
+    );
+    post(&mut owner, general, "m6").await;
+    for sub in [&mut a, &mut b] {
+        for n in 2..=6 {
+            assert_eq!(message(sub).await, (n, format!("m{n}")));
+        }
+        assert!(timeout(Duration::from_millis(200), sub.next())
+            .await
+            .is_err());
+    }
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn server_restart_allows_gapless_resume() {
+    let root = tempfile::tempdir().unwrap();
+    let (mina, jo) = (key(3), key(4));
+    let (server, group, general, _) = group(root.path(), &mina, &jo).await;
+    let mut owner = server.endpoint.open(&mina, group).await.unwrap();
+    post(&mut owner, general, "before-restart").await;
+    let (mut sub, _) = server
+        .endpoint
+        .open(&jo, group)
+        .await
+        .unwrap()
+        .subscribe(&[(general, 0)])
+        .await
+        .unwrap();
+    assert_eq!(message(&mut sub).await, (1, "before-restart".into()));
+    let cursors = sub.cursors().to_vec();
+    drop(sub);
+    drop(owner);
+    server.shutdown().await;
+
+    // Restart server on the same data directory.
+    let server2 = Keys::generate().start(root.path()).await;
+    let mut owner2 = server2.endpoint.open(&mina, group).await.unwrap();
+    post(&mut owner2, general, "after-restart-1").await;
+    post(&mut owner2, general, "after-restart-2").await;
+    let (mut sub2, heads) = server2
+        .endpoint
+        .open(&jo, group)
+        .await
+        .unwrap()
+        .subscribe(&cursors)
+        .await
+        .unwrap();
+    assert_eq!(heads, [3]);
+    assert_eq!(message(&mut sub2).await, (2, "after-restart-1".into()));
+    assert_eq!(message(&mut sub2).await, (3, "after-restart-2".into()));
+    assert!(timeout(Duration::from_millis(200), sub2.next())
+        .await
+        .is_err());
+    server2.shutdown().await;
+}

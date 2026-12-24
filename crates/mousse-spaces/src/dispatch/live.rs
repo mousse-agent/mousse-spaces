@@ -439,7 +439,7 @@ impl Engine {
             let ids: Vec<Id> = active.iter().map(|(id, _)| *id).collect();
             if !ids.is_empty() {
                 if let Ok((_, reads)) = session.read_positions(&ids) {
-                    for ((channel, prev), curr) in active.into_iter().zip(reads.into_iter()) {
+                    for ((channel, prev), curr) in active.into_iter().zip(reads) {
                         if curr > prev {
                             let encoded = frame(pack(vec![
                                 (1, text("read")),
