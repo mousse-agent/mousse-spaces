@@ -137,7 +137,7 @@ fn reject_malformed_signed_replacements_without_filling_in_defaults() {
 }
 
 #[test]
-fn only_the_signed_frame_bounds_a_selection() {
+fn only_a_channel_selection_may_outgrow_the_control_frame() {
     let k = SoftwareKey::from_secret_bytes(&[1; 32]).unwrap();
     let ids = |n: usize| {
         (0..n)
@@ -160,12 +160,22 @@ fn only_the_signed_frame_bounds_a_selection() {
     assert!(frame.encode().len() <= CONTROL);
     assert!(verify(&raw, &k).is_ok());
     for extra in [true, false] {
-        let mut oversized = spec.clone();
+        let mut large = spec.clone();
         if extra {
-            oversized.members = ids(1_000)
+            large.members = ids(5_000);
+            large.members[0] = ME;
+            large.members.sort_unstable();
         } else {
-            oversized.bots = ids(1_000)
+            large.bots = ids(5_000)
         }
-        assert!(verify(&sign_action(Action::CreateChannel(oversized), &k), &k).is_err());
+        for action in [
+            Action::CreateChannel(large.clone()),
+            Action::UpdateChannel(CHANNEL, large.clone()),
+        ] {
+            let raw = sign_action(action, &k);
+            assert!(raw.len() > CONTROL && verify(&raw, &k).is_ok());
+        }
     }
+    let long = "x".repeat(CONTROL);
+    assert!(verify(&sign_action(Action::Rename(long), &k), &k).is_err());
 }
