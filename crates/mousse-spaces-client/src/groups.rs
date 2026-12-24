@@ -966,6 +966,10 @@ pub(crate) async fn watch(profile: &mut Profile, input: &str) -> Result<(Value, 
     let mut reply = json!({"groupId":req.group_id,"channels":listed});
     if resumable {
         reply["revision"] = json!(ack.revision.to_string());
+        if !ack.not_live.is_empty() {
+            let ids: Vec<String> = ack.not_live.iter().map(hex::encode).collect();
+            reply["notLive"] = json!({"channelIds":ids,"reason":"server_update"});
+        }
     }
     Ok((
         reply,
