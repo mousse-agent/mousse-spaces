@@ -404,7 +404,18 @@ impl Engine {
         }
     }
 
+    /// Close the files live delivery keeps open: `group`'s, or every one.
+    pub fn close_live(&self, group: Option<Id>) {
+        match &self.backend {
+            Backend::Standalone { store, .. } => store.close_live(group),
+            Backend::Managed(m) => m.store.close_live(group),
+        }
+    }
+
     pub fn respond(&mut self, state: &mut State, request: Frame) -> Frame {
+        if request.group.is_some() {
+            self.close_live(request.group);
+        }
         // Authentication consumes the challenge before consulting the Group.
         let established =
             matches!(&*state, State::Active { proof, .. } if proof.group() == request.group);

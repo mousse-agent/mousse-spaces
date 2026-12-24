@@ -380,10 +380,32 @@ impl Service {
             source: crate::Source::Local(self),
             group,
             key: proof.actor(),
+            live: false,
         };
         if !matches!(session.principal(&db)?, Principal::Person { .. }) {
             return Err(Denied.into());
         }
+        Ok(RemoteSession(session))
+    }
+
+    /// `remote` for one poll of live delivery: the same checks, through the
+    /// file the polls of this Group share.
+    pub fn remote_live(&self, proof: &Proof) -> Result<RemoteSession<'_>> {
+        if !matches!(proof.login(), Login::Open) {
+            return Err(Denied.into());
+        }
+        let session = Session {
+            source: crate::Source::Local(self),
+            group: proof.group().ok_or(Denied)?,
+            key: proof.actor(),
+            live: true,
+        };
+        session.transaction(Deferred, |db, actor| {
+            if !supports_enrollment(db)? || !matches!(actor, Principal::Person { .. }) {
+                return Err(Denied.into());
+            }
+            Ok(())
+        })?;
         Ok(RemoteSession(session))
     }
 

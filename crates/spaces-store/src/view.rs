@@ -110,9 +110,18 @@ impl Session<'_> {
         mode: TransactionBehavior,
         f: impl FnOnce(&Connection, Principal) -> Result<T>,
     ) -> Result<T> {
-        let mut db = match &self.source {
-            crate::Source::Local(service) => service.database(self.group)?,
-            crate::Source::Managed(store, grant) => store.assigned(*grant)?,
+        let kept = self.live.then_some(match &self.source {
+            crate::Source::Local(service) => &service.opened,
+            crate::Source::Managed(store, _) => &store.opened,
+        });
+        let mut db = match (&self.source, kept.and_then(|k| k.take(self.group))) {
+            (crate::Source::Local(_), Some(db)) => db,
+            (crate::Source::Managed(store, grant), Some(db)) => {
+                store.bound(grant)?;
+                db
+            }
+            (crate::Source::Local(service), None) => service.database(self.group)?,
+            (crate::Source::Managed(store, grant), None) => store.assigned(*grant)?,
         };
         let tx = db.transaction_with_behavior(mode)?;
         let principal = self.principal(&tx)?;
@@ -121,6 +130,9 @@ impl Session<'_> {
             grant.current()?;
         }
         tx.commit()?;
+        if let Some(kept) = kept {
+            kept.keep(self.group, db);
+        }
         Ok(value)
     }
 

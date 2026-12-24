@@ -10,6 +10,8 @@ use std::path::Path;
 
 #[path = "enrollment/limits.rs"]
 mod limits;
+#[path = "enrollment/live.rs"]
+mod live;
 #[path = "enrollment/retirement.rs"]
 mod retirement;
 

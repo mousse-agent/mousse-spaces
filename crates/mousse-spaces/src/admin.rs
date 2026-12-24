@@ -154,6 +154,8 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
             Ok(guard) => {
                 let Ok((reply, changed)) = tokio::task::spawn_blocking(move || {
                     let mut guard = guard;
+                    // It may remove a Space's file.
+                    guard.close_live(None);
                     let value = respond(&mut guard, &body, &now_ms);
                     let changed = is_revoke_ep
                         && Fields::decode(&cbor::encode(&value))
