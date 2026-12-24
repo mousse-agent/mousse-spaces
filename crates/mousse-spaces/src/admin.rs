@@ -1201,7 +1201,14 @@ mod tests {
             let held = engine.lock().await;
             let mut s = supervisor(&engine, &hooks, 4096);
             write_frame(&mut s, &settle_request([1; 16])).await.unwrap();
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            // Taken: it waits for the engine, so it holds it once more than the
+            // test and the connection do.
+            let taken = async {
+                while Arc::strong_count(&engine) < 3 {
+                    tokio::task::yield_now().await;
+                }
+            };
+            timeout(DEADLINE, taken).await.unwrap();
             // The supervisor waited long enough.
             drop(s);
             drop(held);
