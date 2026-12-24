@@ -345,7 +345,7 @@ impl State {
 pub(crate) struct Upload {
     digest: [u8; 32],
     signed: Vec<u8>,
-    /// The most it may hold: a command naming everyone in the Group.
+    /// The most it may hold: a command naming everyone the Group ever had.
     room: usize,
 }
 impl Upload {

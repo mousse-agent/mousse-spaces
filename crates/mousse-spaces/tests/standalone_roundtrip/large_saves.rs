@@ -86,10 +86,29 @@ async fn a_save_for_thousands_applies_whole_or_not_at_all() {
     let info = owner.channel_info(room).await.unwrap();
     assert_eq!((info.member_ids, info.bot_ids), (fewer.members, fewer.bots));
 
+    // Most of them leave, and their bots with them. The first save's receipt
+    // can still be asked for with the whole save.
+    let file = root.path().join("spaces").join(hex::encode(group));
+    let db = rusqlite::Connection::open(file.join("space.sqlite")).unwrap();
+    db.busy_timeout(Duration::from_secs(5)).unwrap();
+    db.execute_batch(
+        "UPDATE bots SET enabled=0;
+         UPDATE members SET active=0 WHERE role='member' AND id IN
+            (SELECT id FROM members WHERE display LIKE 'Person %');",
+    )
+    .unwrap();
+    drop(db);
+    let mut owner = e.open(&mina, group).await.unwrap();
+    assert_eq!(owner.group_directory().await.unwrap().members.len(), 2);
+    assert_eq!(owner.command_status(&saved).await.unwrap(), Some(room));
+
     // Someone who may not edit the channel cannot, however the save arrives.
     let mut reader = e.open(&guest, group).await.unwrap();
-    let mut theirs = everyone("Taken");
-    theirs.members.retain(|m| *m != id(0x40, 7));
+    let theirs = Selection {
+        name: "Taken".into(),
+        members: vec![jo],
+        bots: vec![],
+    };
     let taken = reader
         .command([26; 16], Action::UpdateChannel(room, theirs))
         .await;

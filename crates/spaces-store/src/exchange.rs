@@ -771,15 +771,15 @@ impl RemoteSession<'_> {
         self.0.apply_signed(signed, now)
     }
 
-    /// How many active people and bots the Group has together.
+    /// How many people and bots the Group has or had: no selection it ever
+    /// took names more, so a saved one still fits after many have left.
     pub fn principals(&self) -> Result<u64> {
         self.0.transaction(Deferred, |db, actor| {
             if !matches!(actor, Principal::Person { .. }) {
                 return Err(Denied.into());
             }
             counter(db.query_row(
-                "SELECT (SELECT count(*) FROM members WHERE active)
-                    + (SELECT count(*) FROM active_bots)",
+                "SELECT (SELECT count(*) FROM members)+(SELECT count(*) FROM bots)",
                 [],
                 |r| r.get(0),
             )?)
