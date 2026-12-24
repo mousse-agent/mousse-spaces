@@ -224,7 +224,9 @@ impl Profile {
     /// from now on: call it on a watch's `pass.needed`, which renews the open
     /// socket, and when a watch is refused with `pass_required`. It makes one
     /// `resolve`, and looks up the issuer keys once when they have changed.
-    /// On an error the pass that is there stays. `not_found` means Plus has
+    /// On an error the pass that is there stays, unless its issuer is no longer
+    /// trusted. `pass_expired` means that this device's clock is wrong: a pass
+    /// lasts far longer than the request for it. `not_found` means Plus has
     /// no such Group for this device.
     pub async fn plus_renew<F, T>(&mut self, group: &str, post: F) -> Result<()>
     where

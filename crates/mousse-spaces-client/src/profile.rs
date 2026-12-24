@@ -99,14 +99,25 @@ pub(crate) struct Admission {
     refused_at: AtomicU64,
 }
 impl Admission {
-    /// The node accepted a pass: this device is no longer refused. `current`
-    /// when it is the supplied pass, and not one from before a newer one.
-    pub(crate) fn accepted(&self, current: bool) {
+    /// The refusals so far: what an open socket passes to [`Self::renewed`]
+    /// when it begins to renew.
+    pub(crate) fn refusals(&self) -> u64 {
+        self.refusals.load(Ordering::Relaxed)
+    }
+    /// The node took a pass on an open socket. That ends the refusals from
+    /// before it was sent, and none that came while the answer was on its
+    /// way. `current` when it is the supplied pass, and no newer one is.
+    pub(crate) fn renewed(&self, refusals: u64, current: bool) {
+        let before =
+            self.refusals
+                .compare_exchange(refusals, 0, Ordering::Relaxed, Ordering::Relaxed);
+        if before.is_err() {
+            return;
+        }
+        self.refused_at.store(0, Ordering::Relaxed);
         if current {
             self.fresh.store(false, Ordering::Relaxed);
         }
-        self.refusals.store(0, Ordering::Relaxed);
-        self.refused_at.store(0, Ordering::Relaxed);
     }
 }
 
@@ -220,7 +231,9 @@ impl Hosted {
     }
     /// The node accepted this device: it is no longer refused.
     pub(crate) fn accepted(&self) {
-        self.admission.accepted(true);
+        self.admission.fresh.store(false, Ordering::Relaxed);
+        self.admission.refusals.store(0, Ordering::Relaxed);
+        self.admission.refused_at.store(0, Ordering::Relaxed);
     }
     pub(crate) fn admission(&self) -> Arc<Admission> {
         self.admission.clone()
@@ -282,8 +295,10 @@ impl Hosted {
     pub fn supply(&self, s: Supplied) -> Result<()> {
         *self.supplied.lock().map_err(|_| STORAGE)? = Some(s.clone());
         self.need.store(false, Ordering::Relaxed);
-        self.admission.fresh.store(true, Ordering::Relaxed);
+        // Sent first: an older pass that is taken just now is then seen to be
+        // older, and leaves `fresh` alone.
         let _ = self.pass_tx.send(Some(s));
+        self.admission.fresh.store(true, Ordering::Relaxed);
         Ok(())
     }
     /// Subscribe to freshly supplied `open` passes for an in-place live renewal.
@@ -1168,5 +1183,41 @@ impl Profile {
 
     pub(crate) fn sort(&mut self) {
         self.groups.sort_by(|a, b| a.handle.cmp(&b.handle));
+    }
+}
+
+#[cfg(test)]
+mod admission_tests {
+    use super::*;
+
+    /// A login is refused while the node's answer to a renewal is on its way.
+    #[test]
+    fn a_renewal_ends_only_the_refusals_from_before_it() {
+        for (before, during, left) in [(0, 0, 0), (1, 0, 0), (0, 1, 1), (1, 1, 2)] {
+            let admission = Admission::default();
+            let refuse = |times| {
+                for _ in 0..times {
+                    admission.refusals.fetch_add(1, Ordering::Relaxed);
+                    admission.refused_at.store(7, Ordering::Relaxed);
+                }
+            };
+            refuse(before);
+            let known = admission.refusals();
+            refuse(during);
+            admission.renewed(known, true);
+            assert_eq!(admission.refusals(), left);
+            let kept = admission.refused_at.load(Ordering::Relaxed) != 0;
+            assert_eq!(kept, left > 0);
+        }
+    }
+
+    #[test]
+    fn an_older_pass_that_is_taken_leaves_a_newer_one_fresh() {
+        let admission = Admission::default();
+        admission.fresh.store(true, Ordering::Relaxed);
+        admission.renewed(0, false);
+        assert!(admission.fresh.load(Ordering::Relaxed));
+        admission.renewed(0, true);
+        assert!(!admission.fresh.load(Ordering::Relaxed));
     }
 }
