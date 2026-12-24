@@ -22,7 +22,7 @@ use spaces_store::{Service, SoftwareKey};
 use std::{future::Future, io, net::SocketAddr, sync::Arc, time::Duration};
 use tokio::{
     net::{TcpListener, TcpStream},
-    sync::{watch, Mutex},
+    sync::{watch, Mutex, OwnedSemaphorePermit, Semaphore},
     task::JoinSet,
     time::{timeout, timeout_at},
 };
@@ -44,10 +44,12 @@ use tokio_tungstenite::{
 };
 
 const DEADLINE: Duration = Duration::from_secs(5);
-const CONNECTIONS: usize = 16;
-/// Subscriptions stay below the connection cap so idle subscribers never
-/// take every slot from request sessions.
-const SUBSCRIPTIONS: usize = CONNECTIONS / 2;
+/// Sockets that have not signed in yet. A signed-in session gives its place
+/// back, so this never limits how many devices are connected or live.
+const SIGNING_IN: usize = 64;
+/// How long to wait before accepting again when the system has no room for
+/// another socket.
+const ACCEPT_AGAIN: Duration = Duration::from_millis(100);
 /// How long one event may wait for a subscriber's socket. A subscriber that
 /// falls further behind loses its connection and resumes from its cursors.
 const EVENT_SEND: Duration = Duration::from_secs(2);
@@ -68,27 +70,26 @@ pub struct Server {
     read_wakes: ReadWakes,
     live: LiveLimits,
     fences: Fences,
-    subscribed: Arc<std::sync::atomic::AtomicUsize>,
     /// A managed server's deny list; a denied session closes at once.
     denials: Option<Denials>,
     finds: Finds,
 }
 
-/// One held subscription slot, released on drop.
-struct Slot(Arc<std::sync::atomic::AtomicUsize>);
-impl Slot {
-    fn take(count: &Arc<std::sync::atomic::AtomicUsize>) -> Option<Self> {
-        use std::sync::atomic::Ordering::SeqCst;
-        count
-            .fetch_update(SeqCst, SeqCst, |n| (n < SUBSCRIPTIONS).then_some(n + 1))
-            .ok()
-            .map(|_| Self(count.clone()))
-    }
-}
-impl Drop for Slot {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
-    }
+/// Whether accepting can go on after `e`: that one peer left, or the system
+/// has no room for another socket until one closes.
+fn can_accept_again(e: &io::Error) -> bool {
+    use io::ErrorKind::{ConnectionAborted, ConnectionReset, Interrupted, OutOfMemory};
+    // No file descriptors or socket buffers left.
+    #[cfg(windows)]
+    const FULL: &[i32] = &[10024, 10055];
+    #[cfg(target_os = "linux")]
+    const FULL: &[i32] = &[23, 24, 105];
+    #[cfg(not(any(windows, target_os = "linux")))]
+    const FULL: &[i32] = &[23, 24, 55];
+    matches!(
+        e.kind(),
+        ConnectionAborted | ConnectionReset | Interrupted | OutOfMemory
+    ) || e.raw_os_error().is_some_and(|n| FULL.contains(&n))
 }
 
 /// How far a subscriber may fall behind before its connection is dropped.
@@ -432,7 +433,6 @@ impl Server {
             read_wakes: ReadWakes::default(),
             live: LiveLimits::default(),
             fences: Fences::default(),
-            subscribed: Default::default(),
             finds: Finds::default(),
         })
     }
@@ -503,13 +503,27 @@ impl Server {
         }
         .to_ascii_lowercase();
         let mut tasks = JoinSet::new();
+        let signing_in = Arc::new(Semaphore::new(SIGNING_IN));
         tokio::pin!(stop);
         loop {
             tokio::select! {
                 _ = &mut stop => break,
                 Some(_) = tasks.join_next(), if !tasks.is_empty() => {},
-                accepted = self.listener.accept(), if tasks.len() < CONNECTIONS => {
-                    let (stream, peer) = accepted?;
+                (place, accepted) = async {
+                    let place = signing_in.clone().acquire_owned().await;
+                    (place, self.listener.accept().await)
+                } => {
+                    let place = place.map_err(io::Error::other)?;
+                    let (stream, peer) = match accepted {
+                        Ok(accepted) => accepted,
+                        Err(e) if can_accept_again(&e) => {
+                            tokio::select! {
+                                _ = &mut stop => break,
+                                () = tokio::time::sleep(ACCEPT_AGAIN) => continue,
+                            }
+                        }
+                        Err(e) => return Err(e),
+                    };
                     if self.public.is_some() || peer.ip().is_loopback() {
                         if let Some(size) = self.live.send_buffer {
                             socket2::SockRef::from(&stream).set_send_buffer_size(size)?;
@@ -524,10 +538,10 @@ impl Server {
                                 read_wakes: self.read_wakes.clone(),
                                 limits: self.live.clone(),
                                 fences: self.fences.clone(),
-                                subscribed: self.subscribed.clone(),
                                 denials: self.denials.clone(),
                                 finds: self.finds.clone(),
                                 peer: peer.ip(),
+                                place,
                             },
                         ));
                     }
@@ -568,10 +582,11 @@ struct Shared {
     read_wakes: ReadWakes,
     limits: LiveLimits,
     fences: Fences,
-    subscribed: Arc<std::sync::atomic::AtomicUsize>,
     denials: Option<Denials>,
     finds: Finds,
     peer: std::net::IpAddr,
+    /// This socket's place among those still signing in.
+    place: OwnedSemaphorePermit,
 }
 
 async fn connection(
@@ -621,11 +636,12 @@ async fn session(
         read_wakes,
         limits,
         fences,
-        subscribed,
         denials,
         finds,
         peer,
+        place,
     } = shared;
+    let mut place = Some(place);
     let config = WebSocketConfig::default()
         .read_buffer_size(8192)
         .write_buffer_size(8192)
@@ -753,18 +769,6 @@ async fn session(
             return;
         }
         if frame.kind == "subscribe" {
-            let Some(slot) = Slot::take(&subscribed) else {
-                use spaces_core::wire::{pack, text, Value::Uint};
-                let busy = Frame {
-                    id: frame.id,
-                    group: frame.group,
-                    kind: "error".into(),
-                    body: pack(vec![(1, text("busy")), (2, Uint(1))]),
-                };
-                let raw = Message::Binary(busy.encode().into());
-                let _ = timeout(DEADLINE, socket.send(raw)).await;
-                return;
-            };
             // Register before the first poll so no commit is missed.
             let wake = changes.subscribe();
             // Hold the gate until the ack is written: no revocation commits
@@ -816,7 +820,6 @@ async fn session(
                     socket, next, sub, engine, wake, read_wake, limits, revocation,
                 )
                 .await;
-                drop(slot);
             }
             return;
         }
@@ -858,6 +861,9 @@ async fn session(
             return;
         };
         state = next;
+        if matches!(state, State::Active { .. } | State::Departed(..)) {
+            drop(place.take());
+        }
         *pairing = match &state {
             State::Pairing(channel) => Some(*channel),
             _ => None,
@@ -1239,6 +1245,23 @@ fn release_by(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_full_system_or_a_lost_peer_never_stops_the_listener() {
+        #[cfg(windows)]
+        let full = [10024, 10055];
+        #[cfg(not(windows))]
+        let full = [23, 24];
+        for code in full {
+            assert!(super::can_accept_again(&std::io::Error::from_raw_os_error(
+                code
+            )));
+        }
+        use std::io::ErrorKind::{ConnectionAborted, InvalidInput, PermissionDenied};
+        assert!(super::can_accept_again(&ConnectionAborted.into()));
+        assert!(!super::can_accept_again(&InvalidInput.into()));
+        assert!(!super::can_accept_again(&PermissionDenied.into()));
+    }
+
     use super::*;
     use tokio::time::Instant;
 
