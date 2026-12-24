@@ -175,6 +175,8 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
                 .map(|(_, m)| *m);
             resolved.push((*id, after, read_mark));
         }
+        // What the member may read was listed at this revision.
+        let listed = self.revision;
         let mut transport = self.transport;
         let request = random()?;
         let list = resolved
@@ -203,6 +205,11 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
         let revision = count(&mut f, 1)?;
         if opts.revision.is_some_and(|r| r > revision) {
             return Err(Error::ResetRequired);
+        }
+        // The server checked access only to the channels it watches. Something
+        // changed since the others were listed, maybe access to one of them.
+        if !not_live.is_empty() && revision != listed {
+            return Err(Error::Stale);
         }
         let heads = f.array(2)?;
         if heads.len() != resolved.len() {
