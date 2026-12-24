@@ -19,6 +19,56 @@ const SETTLED_MS: u64 = 61_000;
 /// is beside it, and the row's own is empty.
 const RECORD: &str = "coalesce((SELECT l.record FROM large_commands l
     WHERE length(c.record)=0 AND l.scope=c.scope AND l.op_id=c.op_id),c.record)";
+/// What a large record becomes once its receipt is known: this byte and the
+/// result ID. The opId, its request and its answer stay; the bulk goes.
+const RECEIVED: u8 = 1;
+
+/// The result ID of a large command whose receipt is kept.
+fn received(record: &[u8]) -> Option<Id> {
+    let (first, id) = record.split_first()?;
+    (*first == RECEIVED).then(|| id.try_into().ok()).flatten()
+}
+
+/// Keep the receipt of a large command in place of its record.
+fn keep_receipt(
+    db: &mut rusqlite::Connection,
+    scope: &str,
+    op: &str,
+    id: Option<Id>,
+) -> Result<()> {
+    let Some(id) = id else { return Ok(()) };
+    let tx = db.transaction()?;
+    let large = tx.execute(
+        "DELETE FROM large_commands WHERE scope=? AND op_id=?",
+        params![scope, op],
+    )?;
+    if large == 1 {
+        let kept = [&[RECEIVED][..], &id].concat();
+        tx.execute(
+            "UPDATE commands SET record=? WHERE scope=? AND op_id=?",
+            params![kept, scope, op],
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+/// Forget a large command the server refused outright: it never ran.
+fn drop_refused(db: &mut rusqlite::Connection, scope: &str, op: &str) -> Result<()> {
+    let tx = db.transaction()?;
+    let large = tx.execute(
+        "DELETE FROM large_commands WHERE scope=? AND op_id=?",
+        params![scope, op],
+    )?;
+    if large == 1 {
+        tx.execute(
+            "DELETE FROM commands WHERE scope=? AND op_id=?",
+            params![scope, op],
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
+}
 
 pub(super) fn token(s: &str) -> bool {
     (1..=128).contains(&s.len())
@@ -82,6 +132,12 @@ async fn replay(
     expected: u64,
 ) -> Result<Receipt> {
     let mut client = connect(endpoint, groups, scope).await?;
+    if let Some(id) = received(record) {
+        return Ok(Receipt {
+            revision: expected + 1,
+            id: Some(id),
+        });
+    }
     let saved = restore(&client, record)?;
     let id = match client.command_status(&saved).await {
         Ok(id) => id,
@@ -176,7 +232,9 @@ pub(super) async fn execute_with(
     beside: Option<BotKey<'_>>,
 ) -> Result<Receipt> {
     if let Some((record, expected)) = journaled(db, scope, op, request)? {
-        return replay(endpoint, groups, scope, &record, expected).await;
+        let receipt = replay(endpoint, groups, scope, &record, expected).await?;
+        keep_receipt(db, scope, op, receipt.id)?;
+        return Ok(receipt);
     }
     let mut client = connect(endpoint, groups, scope).await?;
     let action = action.ok_or(STORAGE)?;
@@ -187,19 +245,6 @@ pub(super) async fn execute_with(
     // The transaction ends before anything is sent.
     {
         let tx = db.transaction()?;
-        // Large saves would fill the file. A retry this late finds its reviewed
-        // revision gone, so nothing runs twice without them.
-        let before = settled as i64 - SETTLED_MS as i64;
-        tx.execute(
-            "DELETE FROM large_commands WHERE EXISTS(SELECT 1 FROM commands c
-             WHERE c.scope=large_commands.scope AND c.op_id=large_commands.op_id
-               AND c.settled<?)",
-            [before],
-        )?;
-        tx.execute(
-            "DELETE FROM commands WHERE length(record)=0 AND settled<?",
-            [before],
-        )?;
         let record = prepared.record();
         let large = record.len() >= 18_000;
         if large {
@@ -235,11 +280,20 @@ pub(super) async fn execute_with(
         }
         tx.commit()?;
     }
-    let id = client
-        .transmit_command(&prepared)
-        .await?
-        .acknowledge()
-        .await?;
+    let sent = async {
+        client
+            .transmit_command(&prepared)
+            .await?
+            .acknowledge()
+            .await
+    }
+    .await;
+    use spaces_client::Error::{InvalidName, Limit, NameUnavailable, Stale};
+    if matches!(sent, Err(InvalidName | Limit | NameUnavailable | Stale)) {
+        drop_refused(db, scope, op)?;
+    }
+    let id = sent?;
+    keep_receipt(db, scope, op, id)?;
     Ok(Receipt {
         revision: expected + 1,
         id,
@@ -267,9 +321,16 @@ async fn resume(profile: &mut Profile, scope: &str, op: &str) -> Result<Option<V
         return Err(UNKNOWN);
     };
     let mut client = connect(&profile.endpoint, &profile.groups, scope).await?;
-    let saved = client.restore_command(&record).map_err(|_| STORAGE)?;
-    match client.command_status(&saved).await {
+    let status = match received(&record) {
+        Some(id) => Ok(Some(id)),
+        None => {
+            let saved = client.restore_command(&record).map_err(|_| STORAGE)?;
+            client.command_status(&saved).await
+        }
+    };
+    match status {
         Ok(id) => {
+            keep_receipt(&mut profile.db, scope, op, id)?;
             let request: Value = serde_json::from_str(&request).map_err(|_| STORAGE)?;
             let receipt = Receipt {
                 revision: expected as u64 + 1,

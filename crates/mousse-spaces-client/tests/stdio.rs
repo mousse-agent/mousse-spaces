@@ -4382,22 +4382,37 @@ async fn a_save_for_thousands_survives_a_restart_and_runs_once() {
     assert!(p.call("groups.list", &json!({}))["result"].is_object());
     p.finish();
 
-    // Settled large saves make room for the next one.
-    assert_eq!(
-        count(profile.path(), "SELECT count(*) FROM large_commands"),
-        2
-    );
-    {
-        let db = rusqlite::Connection::open(profile.path().join("client.sqlite")).unwrap();
-        db.execute("UPDATE commands SET settled=1", []).unwrap();
-    }
+    // A save's bulk goes once its receipt is known; one refused outright leaves
+    // nothing, and one whose outcome is unclear stays whole.
+    let large = "SELECT count(*) FROM large_commands";
+    assert_eq!(count(profile.path(), large), 1);
     let mut p = start();
+    let stale = save("save-3", "Late", &info["revision"]);
+    let stale = p.call_in_parts("groups.channels.create", &stale);
+    assert_eq!(stale["error"], "stale_revision");
     let next = save("save-3", "Again", &saved["revision"]);
-    let next = p.call_in_parts("groups.channels.create", &next);
-    assert!(next["result"]["channelId"].is_string(), "{next}");
+    let next = p.call_in_parts("groups.channels.create", &next)["result"].clone();
+    assert!(next["channelId"].is_string(), "{next}");
+    // Long after, the first save still has its receipt and refuses a changed retry.
+    for _ in 0..2 {
+        assert_eq!(
+            p.call_in_parts("groups.channels.create", &first)["result"],
+            saved
+        );
+        let status = p.call(
+            "groups.commands.status",
+            &json!({"groupId":handle,"opId":"save-1"}),
+        );
+        assert_eq!(status["result"]["result"], saved);
+        let conflict = p.call_in_parts("groups.channels.create", &changed);
+        assert_eq!(conflict["error"], "id_conflict");
+        p.finish();
+        p = start();
+    }
     p.finish();
-    let left = "SELECT (SELECT count(*) FROM large_commands)*10+(SELECT count(*) FROM commands)";
-    assert_eq!(count(profile.path(), left), 11);
+    assert_eq!(count(profile.path(), large), 1);
+    let size = "SELECT max(length(record)) FROM commands";
+    assert!(count(profile.path(), size) <= 17);
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
 }
