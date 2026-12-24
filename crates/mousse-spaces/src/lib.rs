@@ -3,15 +3,16 @@
 mod admin;
 mod bot;
 mod dispatch;
+mod hooks;
 mod pairing;
 pub use pairing::{CreatorCode, OnPaired};
 mod live;
-pub use admin::{call as admin_call, Admin, AdminListener};
+pub use admin::{call as admin_call, changes as admin_changes, Admin, AdminListener, Changes};
 pub use dispatch::{Assignment, Assignments, Managed};
 use dispatch::{Backend, Engine, State, Subscription};
 use futures_util::{SinkExt, StreamExt};
 pub use live::{
-    seal, watch_issuers, Denials, DenyError, Issuers, ASSIGNMENTS_FORMAT, DENY_MAX, DENY_MAX_MS,
+    seal, Denials, DenyError, Issuers, ASSIGNMENTS_FORMAT, DENY_MAX, DENY_MAX_MS,
     ISSUER_KEYS_FORMAT,
 };
 use spaces_core::{
@@ -72,6 +73,8 @@ pub struct Server {
     /// A managed server's deny list; a denied session closes at once.
     denials: Option<Denials>,
     finds: Finds,
+    /// Tells the supervisor which Spaces changed.
+    hooks: hooks::Hooks,
 }
 
 /// One held subscription slot, released on drop.
@@ -417,7 +420,9 @@ impl Server {
             Backend::Managed(m) => Some(m.denials.clone()),
             Backend::Standalone { .. } => None,
         };
+        let hooks = hooks::Hooks::default();
         Ok(Self {
+            hooks: hooks.clone(),
             denials,
             listener,
             tls: TlsAcceptor::from(Arc::new(config)),
@@ -425,6 +430,7 @@ impl Server {
                 backend,
                 signing,
                 closed: tokio::sync::broadcast::channel(64).0,
+                hooks,
             })),
             public,
             pin,
@@ -443,6 +449,8 @@ impl Server {
             denials: self.denials.clone(),
             fences: self.fences.clone(),
             changes: self.changes.clone(),
+            hooks: self.hooks.clone(),
+            files: None,
         })
     }
     /// Tighten or relax the slow-subscriber bounds.
@@ -527,6 +535,7 @@ impl Server {
                                 subscribed: self.subscribed.clone(),
                                 denials: self.denials.clone(),
                                 finds: self.finds.clone(),
+                                hooks: self.hooks.clone(),
                                 peer: peer.ip(),
                             },
                         ));
@@ -571,6 +580,7 @@ struct Shared {
     subscribed: Arc<std::sync::atomic::AtomicUsize>,
     denials: Option<Denials>,
     finds: Finds,
+    hooks: hooks::Hooks,
     peer: std::net::IpAddr,
 }
 
@@ -624,6 +634,7 @@ async fn session(
         subscribed,
         denials,
         finds,
+        hooks,
         peer,
     } = shared;
     let config = WebSocketConfig::default()
@@ -877,6 +888,10 @@ async fn session(
         drop(guard);
         if write && committed {
             changes.send_modify(|n| *n = n.wrapping_add(1));
+        }
+        // Members, bots, the owner or the Group itself may have changed.
+        if let ("command", true, Some(group)) = (kind.as_str(), committed, group) {
+            hooks.changed(group);
         }
         if kind == "read.advance" && committed {
             if let (Some(group), Some(member)) = (group, state.read_member()) {
@@ -1195,35 +1210,6 @@ where
     .await;
 }
 
-/// Re-read an assignments file every `interval` and apply it to `live`,
-/// renewals and revocations alike. A file that fails to parse keeps the last
-/// good state and logs one line without its contents.
-pub fn watch_assignments(
-    live: Assignments,
-    path: std::path::PathBuf,
-    interval: Duration,
-) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        let mut tick = tokio::time::interval(interval);
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        let mut failing = false;
-        loop {
-            tick.tick().await;
-            let (p, l) = (path.clone(), live.clone());
-            match tokio::task::spawn_blocking(move || l.load_file(&p)).await {
-                Ok(Ok(())) => {
-                    failing = false;
-                }
-                _ if !failing => {
-                    failing = true;
-                    eprintln!("assignments file unreadable; keeping the last good assignments");
-                }
-                _ => {}
-            }
-        }
-    })
-}
-
 /// The latest moment a reply may still be sent: the send timeout, cut short
 /// by the session deadline. `None` once the deadline has passed.
 fn release_by(
@@ -1290,6 +1276,7 @@ mod tests {
             },
             signing,
             closed: tokio::sync::broadcast::channel(4).0,
+            hooks: Default::default(),
         };
         let mut state = State::New;
         let client_id = [9u8; 32];

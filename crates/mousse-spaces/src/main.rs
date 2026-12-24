@@ -339,18 +339,6 @@ fn serve_managed(
     let signing = load(signing)?;
     let live_issuers = managed.issuers.clone();
     runtime()?.block_on(async {
-        // Pick up rotated issuer keys while serving.
-        let _issuers = mousse_spaces::watch_issuers(
-            live_issuers,
-            issuer_file.into(),
-            std::time::Duration::from_secs(2),
-        );
-        // Pick up renewals and revocations while serving.
-        let _watch = mousse_spaces::watch_assignments(
-            live,
-            assignment_file.into(),
-            std::time::Duration::from_secs(2),
-        );
         let (cert, tls_key) = (material(cert)?, material(tls_key)?);
         let addr = addr.parse()?;
         let server = match host {
@@ -367,6 +355,11 @@ fn serve_managed(
                     .admin()
                     .await
                     .ok_or("not_managed")?
+                    // Rotated keys, renewals and revocations, on `reload`.
+                    .with_files(
+                        (live_issuers, issuer_file.into()),
+                        (live, assignment_file.into()),
+                    )
                     .bind(path.as_ref())?;
                 eprintln!("Admin socket at {path}.");
                 Some(tokio::spawn(listener.run(std::future::pending())))

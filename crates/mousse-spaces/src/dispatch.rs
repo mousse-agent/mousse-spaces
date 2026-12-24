@@ -27,6 +27,8 @@ pub(crate) struct Engine {
     pub signing: SoftwareKey,
     /// Announces a deleted Group so its idle sockets close at once.
     pub closed: tokio::sync::broadcast::Sender<Id>,
+    /// Tells the supervisor of a Group its owner just initialized.
+    pub hooks: crate::hooks::Hooks,
 }
 pub(crate) enum Backend {
     /// Self-hosted: a provisioned or paired creator key; never accepts a
@@ -70,6 +72,25 @@ impl Assignments {
                 Err(e)
             }
         }
+    }
+    /// As [`Self::load_file`]. True when a Space was left out or its terms
+    /// changed, not when leases were renewed or Spaces added.
+    pub(crate) fn reload_file(
+        &self,
+        path: &std::path::Path,
+    ) -> std::result::Result<bool, wire::Invalid> {
+        let before = self.lock().clone();
+        self.load_file(path)?;
+        let now = self.lock();
+        Ok(before.iter().any(|(space, old)| {
+            now.get(space).is_none_or(|new| {
+                let lease_until = old.lease_until;
+                Assignment {
+                    lease_until,
+                    ..*new
+                } != *old
+            })
+        }))
     }
     /// How many reloads were refused so far.
     pub fn rejections(&self) -> u64 {
@@ -523,6 +544,11 @@ impl Engine {
                 let (store, creator) = match &mut self.backend {
                     Backend::Managed(m) => {
                         let (body, grant) = managed_auth(m, &proof, now)?;
+                        if let (Login::Initialize { .. }, Some(space)) =
+                            (proof.login(), proof.group())
+                        {
+                            self.hooks.changed(space);
+                        }
                         let kind = match proof.login() {
                             Login::ManagedJoin { .. } => "pending",
                             _ => "ok",
