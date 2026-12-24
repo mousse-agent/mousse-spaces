@@ -3,12 +3,11 @@
 use spaces_core::{pass::IssuerKeys, wire, PublicKey};
 use std::{
     collections::HashMap,
-    path::{Path, PathBuf},
+    path::Path,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex, RwLock,
     },
-    time::Duration,
 };
 use tokio::sync::watch;
 
@@ -181,34 +180,6 @@ impl Issuers {
     }
 }
 
-/// Re-read the issuer key file every `interval`. A file that fails to parse
-/// keeps the last good keys and logs one line without its contents.
-pub fn watch_issuers(
-    live: Issuers,
-    path: PathBuf,
-    interval: Duration,
-) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        let mut tick = tokio::time::interval(interval);
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        let mut failing = false;
-        loop {
-            tick.tick().await;
-            let (p, l) = (path.clone(), live.clone());
-            match tokio::task::spawn_blocking(move || l.load_file(&p)).await {
-                Ok(Ok(())) => {
-                    failing = false;
-                }
-                _ if !failing => {
-                    failing = true;
-                    eprintln!("issuer keys file unreadable; keeping the last good keys");
-                }
-                _ => {}
-            }
-        }
-    })
-}
-
 /// Most endpoint references denied at once.
 pub const DENY_MAX: usize = 4096;
 /// Longest denial, in milliseconds (30 days).
@@ -336,6 +307,7 @@ impl Denials {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     #[test]
     fn sealed_files_refuse_torn_and_altered_copies() {

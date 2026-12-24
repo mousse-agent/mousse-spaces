@@ -5,7 +5,11 @@
 //!
 //! Frames: 4-byte big-endian length, then one canonical CBOR map. Requests
 //! are 1..=4096 bytes, replies at most 1024. See the README for the fields.
-use crate::dispatch::{Backend, Engine};
+use crate::{
+    dispatch::{Backend, Engine},
+    hooks::Hooks,
+    Assignments, Issuers,
+};
 use mousse_net_core::cbor::{self, Fields, Value};
 use spaces_core::{
     pass::{IssuerKeys, SignedEnvelope},
@@ -15,13 +19,13 @@ use spaces_store::{GroupLimits, StageReceipt, StageRequest};
 use std::{
     future::Future,
     io,
-    path::Path,
+    path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
-    sync::Mutex,
+    sync::{Mutex, OwnedSemaphorePermit, Semaphore},
     task::JoinSet,
     time::timeout,
 };
@@ -47,6 +51,32 @@ pub struct Admin {
     pub(crate) denials: Option<crate::Denials>,
     pub(crate) fences: crate::Fences,
     pub(crate) changes: Arc<tokio::sync::watch::Sender<u64>>,
+    pub(crate) hooks: Hooks,
+    pub(crate) files: Option<Files>,
+}
+
+/// The supervisor's files, read again when it says that it replaced them.
+#[derive(Clone)]
+pub(crate) struct Files {
+    issuers: (Issuers, PathBuf),
+    assignments: (Assignments, PathBuf),
+    /// One reload at a time: an older copy never replaces a newer one.
+    turn: Arc<std::sync::Mutex<()>>,
+}
+
+impl Files {
+    /// Read both files; a refused one keeps what is in use. The first is true
+    /// when a Space lost its assignment or its terms changed, false when at
+    /// most leases were renewed. The second is true when both were accepted.
+    fn reload(&self) -> (bool, bool) {
+        let _turn = self.turn.lock().unwrap_or_else(|e| e.into_inner());
+        let issuers = self.issuers.0.load_file(&self.issuers.1);
+        let narrowed = self.assignments.0.reload_file(&self.assignments.1);
+        (
+            matches!(narrowed, Ok(true)),
+            issuers.is_ok() && narrowed.is_ok(),
+        )
+    }
 }
 
 /// A bound admin listener; `run` serves it until `stop`.
@@ -55,10 +85,27 @@ pub struct AdminListener {
     denials: Option<crate::Denials>,
     fences: crate::Fences,
     changes: Arc<tokio::sync::watch::Sender<u64>>,
+    hooks: Hooks,
+    files: Option<Files>,
     inner: platform::Listener,
 }
 
 impl Admin {
+    /// Answer `reload` by reading these files again. Without them `reload`
+    /// is refused.
+    pub fn with_files(
+        mut self,
+        issuers: (Issuers, PathBuf),
+        assignments: (Assignments, PathBuf),
+    ) -> Self {
+        self.files = Some(Files {
+            issuers,
+            assignments,
+            turn: Default::default(),
+        });
+        self
+    }
+
     /// Bind the admin endpoint at `path`: a filesystem path on Unix, a
     /// `\\.\pipe\NAME` on Windows. A network address is refused.
     pub fn bind(self, path: &Path) -> io::Result<AdminListener> {
@@ -71,6 +118,8 @@ impl Admin {
             denials: self.denials,
             fences: self.fences,
             changes: self.changes,
+            hooks: self.hooks,
+            files: self.files,
             inner: platform::Listener::bind(path)?,
         })
     }
@@ -79,19 +128,27 @@ impl Admin {
 impl AdminListener {
     pub async fn run(mut self, stop: impl Future<Output = ()>) -> io::Result<()> {
         let mut tasks = JoinSet::new();
+        // Held while a connection sends requests, not while it listens.
+        let slots = Arc::new(Semaphore::new(CONNECTIONS));
         tokio::pin!(stop);
         loop {
             tokio::select! {
                 _ = &mut stop => break,
                 Some(_) = tasks.join_next(), if !tasks.is_empty() => {},
-                accepted = self.inner.accept(), if tasks.len() < CONNECTIONS => {
-                    if let Some(stream) = accepted? {
+                (slot, accepted) = async {
+                    let slot = slots.clone().acquire_owned().await;
+                    (slot, self.inner.accept().await)
+                } => {
+                    if let (Ok(slot), Some(stream)) = (slot, accepted?) {
                         tasks.spawn(serve(
                             stream,
+                            slot,
                             self.engine.clone(),
                             self.denials.clone(),
                             self.fences.clone(),
                             self.changes.clone(),
+                            self.hooks.clone(),
+                            self.files.clone(),
                         ));
                     }
                 }
@@ -103,31 +160,87 @@ impl AdminListener {
     }
 }
 
+async fn send<S: AsyncWrite + Unpin>(stream: &mut S, message: &Value) -> bool {
+    let body = cbor::encode(message);
+    matches!(
+        timeout(DEADLINE, write_frame(stream, &body)).await,
+        Ok(Ok(()))
+    )
+}
+
+/// Tell this connection of each Space that changed, until it closes.
+async fn listen<S: AsyncRead + AsyncWrite + Unpin>(mut stream: S, hooks: Hooks) {
+    // Listening before the reply: the supervisor asks about everything once
+    // it has the reply, so no change falls in between.
+    let listener = hooks.listen();
+    let mut message = named("listening");
+    let mut byte = [0; 1];
+    while send(&mut stream, &message).await {
+        tokio::select! {
+            space = listener.next() => {
+                message = Value::Map(vec![
+                    (1, Value::Text("changed".into())),
+                    (2, Value::Bytes(space.to_vec())),
+                ]);
+            }
+            // The supervisor closed it, or sent what is never read here.
+            _ = stream.read(&mut byte) => return,
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
     mut stream: S,
+    slot: OwnedSemaphorePermit,
     engine: Arc<Mutex<Engine>>,
     denials: Option<crate::Denials>,
     fences: crate::Fences,
     changes: Arc<tokio::sync::watch::Sender<u64>>,
+    hooks: Hooks,
+    files: Option<Files>,
 ) {
     for _ in 0..REQUESTS {
         let Ok(Ok(Some(body))) = timeout(DEADLINE, read_frame(&mut stream, REQUEST_MAX)).await
         else {
             return;
         };
+        if body == cbor::encode(&named("listen")) {
+            drop(slot);
+            return listen(stream, hooks).await;
+        }
+        if body == cbor::encode(&named("reload")) {
+            let read = files.clone();
+            let read = tokio::task::spawn_blocking(move || read.map(|f| f.reload())).await;
+            let reply = match read {
+                Ok(Some((narrowed, accepted))) => {
+                    // Open subscriptions are authorized again now.
+                    if narrowed {
+                        changes.send_modify(|n| *n = n.wrapping_add(1));
+                    }
+                    if accepted {
+                        named("reloaded")
+                    } else {
+                        error("invalid_files")
+                    }
+                }
+                Ok(None) => error("invalid_request"),
+                Err(_) => return,
+            };
+            if !send(&mut stream, &reply).await {
+                return;
+            }
+            continue;
+        }
         // `deny` is a barrier: it waits for every managed send that passed
         // its denial check, and holds new ones until its reply is written.
         let reply_op = Fields::decode(&body).ok().and_then(|mut f| f.text(1).ok());
         let is_deny = op_is(&reply_op, "deny");
         let is_revoke_ep = op_is(&reply_op, "revoke_endpoint");
-        let revoke_fence = if is_revoke_ep {
-            Fields::decode(&body)
-                .ok()
-                .and_then(|mut f| f.fixed::<16>(2).ok())
-                .map(|space| fences.get(space))
-        } else {
-            None
-        };
+        let revoked_in = is_revoke_ep
+            .then(|| Fields::decode(&body).ok()?.fixed::<16>(2).ok())
+            .flatten();
+        let revoke_fence = revoked_in.map(|space| fences.get(space));
         let fence_guard = match &revoke_fence {
             Some(f) => Some(f.gate.write().await),
             None => None,
@@ -177,6 +290,9 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
                             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     }
                     changes.send_modify(|n| *n = n.wrapping_add(1));
+                    if let Some(space) = revoked_in {
+                        hooks.changed(space);
+                    }
                 }
                 reply
             }
@@ -236,12 +352,50 @@ pub async fn call(path: &Path, request: &[u8]) -> io::Result<Vec<u8>> {
         .ok_or_else(|| io::ErrorKind::UnexpectedEof.into())
 }
 
+/// The Spaces that changed, as the server at an admin endpoint tells them.
+pub struct Changes(Box<dyn Stream>);
+trait Stream: AsyncRead + Send + Unpin {}
+impl<S: AsyncRead + Send + Unpin> Stream for S {}
+
+/// Send `listen` to the admin endpoint at `path`. Every change committed
+/// after this returns is told: ask about each Space once now, and again
+/// after every reconnect.
+pub async fn changes(path: &Path) -> io::Result<Changes> {
+    let mut s = platform::connect(path).await?;
+    write_frame(&mut s, &cbor::encode(&named("listen"))).await?;
+    let mut changes = Changes(Box::new(s));
+    let ready = read_frame(&mut changes.0, REPLY_MAX).await?;
+    if ready != Some(cbor::encode(&named("listening"))) {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(changes)
+}
+
+impl Changes {
+    /// The next Space that changed; an error once the connection ended.
+    pub async fn next(&mut self) -> io::Result<Id> {
+        let body = read_frame(&mut self.0, REPLY_MAX)
+            .await?
+            .ok_or(io::ErrorKind::UnexpectedEof)?;
+        let space = || {
+            let mut f = Fields::decode(&body).ok()?;
+            (f.text(1).ok()? == "changed").then(|| f.fixed(2).ok())?
+        };
+        space().ok_or_else(|| io::ErrorKind::InvalidData.into())
+    }
+}
+
 fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .ok()
         .and_then(|d| d.as_millis().try_into().ok())
         .unwrap_or(0)
+}
+
+/// A message that is only its name.
+fn named(name: &str) -> Value {
+    Value::Map(vec![(1, Value::Text(name.into()))])
 }
 
 fn error(code: &str) -> Value {
@@ -454,7 +608,14 @@ fn respond(engine: &mut Engine, body: &[u8], clock: &dyn Fn() -> u64) -> Value {
                 }
                 Ok(Settlement::Active(i)) => return initialized(&i),
                 Ok(Settlement::Pending) => "pending".to_owned(),
-                Ok(Settlement::Deleted) => "deleted".to_owned(),
+                Ok(Settlement::Deleted(until)) => {
+                    return Value::Map(vec![
+                        (1, Value::Text("deleted".into())),
+                        (2, Value::Bytes(space.to_vec())),
+                        (3, Value::Uint(epoch)),
+                        (4, Value::Uint(until)),
+                    ])
+                }
                 Ok(Settlement::Purged(reason)) => format!("purged_{reason}"),
                 Err(_) => return error("storage_unavailable"),
             };
@@ -837,8 +998,7 @@ mod platform {
         let mut options = ServerOptions::new();
         options
             .first_pipe_instance(first)
-            .reject_remote_clients(true)
-            .max_instances(super::CONNECTIONS + 1);
+            .reject_remote_clients(true);
         // SAFETY: attrs and the descriptor outlive the call.
         unsafe {
             options.create_with_security_attributes_raw(

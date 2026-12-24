@@ -412,12 +412,13 @@ impl StageReceipt {
     }
 }
 
-/// Result of a supervisor poll, serialized with staging and initialization.
+/// What a supervisor is told of a Space, serialized with staging and initialization.
 pub enum Settlement {
     Pending,
     Active(Initialization),
     Roster(ManagedRoster),
-    Deleted,
+    /// Its files may be removed from this time on (Unix milliseconds).
+    Deleted(u64),
     Purged(String),
 }
 
@@ -495,7 +496,7 @@ impl ManagedStore {
                             self.initialization(id)?.ok_or(Error::Invalid)?,
                         ))
                     }
-                    "deleted" if now < until => return Ok(Settlement::Deleted),
+                    "deleted" if now < until => return Ok(Settlement::Deleted(until)),
                     "deleted" => reason = "deleted",
                     "staged" => {}
                     _ => return Err(Error::Invalid),

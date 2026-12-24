@@ -100,6 +100,7 @@ struct Running {
     more: std::sync::Mutex<Vec<mousse_spaces::Admin>>,
     admin: PathBuf,
     issuers: Issuers,
+    assignments: Assignments,
     denials: Denials,
     server: tokio::task::JoinHandle<std::io::Result<()>>,
     listener: tokio::task::JoinHandle<std::io::Result<()>>,
@@ -138,7 +139,7 @@ async fn start(dir: &Path) -> Running {
             store: ManagedStore::open(&root).unwrap(),
             issuers: issuers.clone(),
             denials: denials.clone(),
-            assignments,
+            assignments: assignments.clone(),
             node_id: node_id(),
             boot_id: BOOT,
             auto_bind_devices: false,
@@ -168,6 +169,7 @@ async fn start(dir: &Path) -> Running {
         more: more.into(),
         admin,
         issuers,
+        assignments,
         denials,
         listener: tokio::spawn(listener.run(std::future::pending())),
         server: tokio::spawn(server.run(std::future::pending())),
@@ -256,50 +258,184 @@ async fn status_reports_the_owner_initialization() {
     r.listener.abort();
 }
 
+fn named(name: &str) -> Vec<u8> {
+    cbor::encode(&Value::Map(vec![(1, Value::Text(name.into()))]))
+}
+
+async fn heard(changes: &mut mousse_spaces::Changes) -> Option<Id> {
+    let wait = std::time::Duration::from_secs(5);
+    tokio::time::timeout(wait, changes.next()).await.ok()?.ok()
+}
+
+/// Nothing is told within a moment.
+async fn quiet(changes: &mut mousse_spaces::Changes) -> bool {
+    let wait = std::time::Duration::from_millis(300);
+    tokio::time::timeout(wait, changes.next()).await.is_err()
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn rotated_issuer_keys_apply_while_serving() {
+async fn a_supervisor_is_told_of_each_committed_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let r = start(dir.path()).await;
+    // More than the connections that may send requests at once.
+    let mut all = Vec::new();
+    for _ in 0..12 {
+        all.push(mousse_spaces::admin_changes(&r.admin).await.unwrap());
+    }
+    let staged = admin_call(&r.admin, &stage(SPACE, receipt(&key(0x11), SPACE)))
+        .await
+        .unwrap();
+    assert_eq!(outcome(&staged), "staged");
+    let owner = key(0x33);
+    // Refused: nothing was committed, so nothing is told.
+    let refused = pass_by(&key(0x12), &owner, "initialize", [0xe0; 32]);
+    assert!(r
+        .e
+        .initialize(&owner, SPACE, refused, OP, "Team", "Ada")
+        .await
+        .is_err());
+    assert!(quiet(&mut all[0]).await);
+    let created =
+        r.e.initialize(&owner, SPACE, pass(&owner), OP, "Team", "Ada")
+            .await
+            .unwrap();
+    for changes in &mut all {
+        assert_eq!(heard(changes).await, Some(SPACE));
+    }
+    // Already committed when it was told.
+    let state = admin_call(&r.admin, &status(SPACE)).await.unwrap();
+    assert_eq!(outcome(&state), "initialized");
+
+    let open = pass_by(&key(0x11), &owner, "open", [0xe0; 32]);
+    let mut client = r.e.open_managed(&owner, SPACE, open).await.unwrap();
+    // A message changes nothing that the supervisor keeps.
+    let draft = client.prepare(created.general, "hello").unwrap();
+    client
+        .transmit(&draft)
+        .await
+        .unwrap()
+        .acknowledge()
+        .await
+        .unwrap();
+    assert!(quiet(&mut all[0]).await);
+    client
+        .command([4; 16], Action::Invite(now().unwrap() + 60_000))
+        .await
+        .unwrap();
+    assert_eq!(heard(&mut all[0]).await, Some(SPACE));
+
+    // One that connects again hears what comes after it.
+    all.remove(0);
+    let mut again = mousse_spaces::admin_changes(&r.admin).await.unwrap();
+    assert!(quiet(&mut again).await);
+    client.command([5; 16], Action::DeleteGroup).await.unwrap();
+    assert_eq!(heard(&mut again).await, Some(SPACE));
+    let state = admin_call(&r.admin, &status(SPACE)).await.unwrap();
+    assert_eq!(outcome(&state), "deleted");
+    // The end of the server is told as a lost connection, never as quiet.
+    r.listener.abort();
+    assert_eq!(heard(&mut again).await, None);
+    r.server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_revoked_endpoint_is_told_to_the_supervisor() {
     let dir = tempfile::tempdir().unwrap();
     let r = start(dir.path()).await;
     initialize(&r).await;
-    let file = dir.path().join("issuers.txt");
-    let line = |k: u8| {
-        mousse_spaces::seal(
-            mousse_spaces::ISSUER_KEYS_FORMAT,
-            &[hex::encode(key(k).public_key().as_bytes())],
-        )
+    let mut changes = mousse_spaces::admin_changes(&r.admin).await.unwrap();
+    let revoke = cbor::encode(&Value::Map(vec![
+        (1, Value::Text("revoke_endpoint".into())),
+        (2, Value::Bytes(SPACE.to_vec())),
+        (3, Value::Bytes([0xe0; 32].to_vec())),
+    ]));
+    let reply = admin_call(&r.admin, &revoke).await.unwrap();
+    assert_eq!(outcome(&reply), "revoked");
+    assert_eq!(heard(&mut changes).await, Some(SPACE));
+    r.server.abort();
+    r.listener.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reload_applies_both_files_before_it_answers() {
+    let dir = tempfile::tempdir().unwrap();
+    let r = start(dir.path()).await;
+    let general = initialize(&r).await;
+    // Without files, `reload` is refused.
+    let reply = admin_call(&r.admin, &named("reload")).await.unwrap();
+    assert_eq!(outcome(&reply), "error:invalid_request");
+
+    let (issuers, assigned) = (dir.path().join("issuers"), dir.path().join("assigned"));
+    let keys = |k: u8| {
+        let entry = hex::encode(key(k).public_key().as_bytes());
+        mousse_spaces::seal(mousse_spaces::ISSUER_KEYS_FORMAT, &[entry])
     };
-    std::fs::write(&file, line(0x11)).unwrap();
-    let watch = mousse_spaces::watch_issuers(
-        r.issuers.clone(),
-        file.clone(),
-        std::time::Duration::from_millis(20),
-    );
+    let lease = |until: u64| {
+        let entry = format!(
+            "{} 1 {until} {} {} {} 0 full",
+            hex::encode(SPACE),
+            LIMITS.version,
+            LIMITS.max_people,
+            LIMITS.max_bytes
+        );
+        mousse_spaces::seal(mousse_spaces::ASSIGNMENTS_FORMAT, &[entry])
+    };
+    std::fs::write(&issuers, keys(0x11)).unwrap();
+    std::fs::write(&assigned, lease(now().unwrap() + 600_000)).unwrap();
+    let admin = admin_path(&dir.path().join("files"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        let mut private = std::fs::DirBuilder::new();
+        private
+            .mode(0o700)
+            .create(dir.path().join("files"))
+            .unwrap();
+    }
+    let spare = r.spare.lock().unwrap().take().unwrap();
+    let listener = spare
+        .with_files(
+            (r.issuers.clone(), issuers.clone()),
+            (r.assignments.clone(), assigned.clone()),
+        )
+        .bind(&admin)
+        .unwrap();
+    let listener = tokio::spawn(listener.run(std::future::pending()));
+    let reload = || async { outcome(&admin_call(&admin, &named("reload")).await.unwrap()) };
     let owner = key(0x33);
     let open = |issuer: u8| {
-        let e = r.e.clone();
-        let owner = owner.clone();
-        async move {
-            let p = pass_by(&key(issuer), &owner, "open", [0xe0; 32]);
-            e.open_managed(&owner, SPACE, p).await.is_ok()
-        }
+        let p = pass_by(&key(issuer), &owner, "open", [0xe0; 32]);
+        r.e.open_managed(&owner, SPACE, p)
     };
-    assert!(open(0x11).await);
-    assert!(!open(0x12).await);
-    // Rotate to a new key: the old one stops working without a restart.
-    std::fs::write(&file, line(0x12)).unwrap();
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-    assert!(open(0x12).await);
-    assert!(!open(0x11).await);
-    // An unreadable file keeps the last good keys.
-    std::fs::write(&file, "not hex").unwrap();
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-    assert!(open(0x12).await);
-    // A torn rotation to another key keeps the last good keys too.
-    let torn = line(0x13);
-    std::fs::write(&file, &torn[..torn.len() - 10]).unwrap();
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-    assert!(open(0x12).await);
-    watch.abort();
+    let subscribed = open(0x11).await.unwrap();
+    let (mut events, _) = subscribed.subscribe(&[(general, 0)]).await.unwrap();
+
+    // A new file alone changes nothing: the server never looks by itself.
+    std::fs::write(&issuers, keys(0x12)).unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(2_500)).await;
+    assert!(open(0x11).await.is_ok());
+    // Told, the rotation holds at once. No wait anywhere below.
+    assert_eq!(reload().await, "reloaded");
+    assert!(open(0x12).await.is_ok());
+    assert!(open(0x11).await.is_err());
+
+    // Unreadable and torn files keep what is in use, and are not confirmed.
+    let torn = keys(0x13);
+    for bad in ["not hex", &torn[..torn.len() - 10]] {
+        std::fs::write(&issuers, bad).unwrap();
+        assert_eq!(reload().await, "error:invalid_files");
+        assert!(open(0x12).await.is_ok());
+    }
+    // A refused file never holds back a revocation in the other one.
+    let none = mousse_spaces::seal(mousse_spaces::ASSIGNMENTS_FORMAT, &[]);
+    std::fs::write(&assigned, none).unwrap();
+    assert_eq!(reload().await, "error:invalid_files");
+    assert!(open(0x12).await.is_err());
+    // An idle subscription ends too, without a message to wake it.
+    let wait = std::time::Duration::from_secs(5);
+    let ended = tokio::time::timeout(wait, events.next()).await.unwrap();
+    assert!(matches!(ended, Err(spaces_client::Error::Denied)));
+    listener.abort();
     r.server.abort();
     r.listener.abort();
 }
@@ -836,6 +972,10 @@ async fn deletion_is_explicit_in_the_supervisor_reply() {
     drop(client);
     let after = admin_call(&r.admin, &roster_request(SPACE)).await.unwrap();
     assert_eq!(outcome(&after), "deleted");
+    // When to ask again, so nobody asks before the files may go.
+    let purge_at = Fields::decode(&after).unwrap().uint(4).unwrap();
+    let hour = 3_600_000;
+    assert!((now().unwrap() + hour - 60_000..=now().unwrap() + hour).contains(&purge_at));
     r.server.abort();
     r.listener.abort();
 }

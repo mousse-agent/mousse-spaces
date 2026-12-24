@@ -5,16 +5,17 @@
 //! after the barrier. Delivery resumes from a per-channel cursor: catch-up and
 //! live events come from the same ascending query, so there are no gaps and
 //! no duplicates.
-use super::{failure, Backend, Engine, Live, Result, State};
+use super::{failure, Backend, Engine, Result, State};
 use spaces_core::{
     wire::{self, bytes, ensure, pack, text, Fields, Frame, Login, Value::*},
     Id,
 };
 use spaces_store::RemoteSession;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::{
+    collections::BTreeSet,
+    time::{SystemTime, UNIX_EPOCH},
+};
 
-/// Channels per subscription.
-pub(crate) const CHANNELS: usize = 8;
 /// Messages per channel in one poll; a full batch polls again.
 const BATCH: u64 = 12;
 /// Encoded event bytes in one poll; the rest follows on the next poll.
@@ -22,9 +23,13 @@ const BATCH_BYTES: usize = 1 << 20;
 
 /// What a sent event moves forward on the subscription.
 pub(crate) enum Mark {
-    Message(usize, u64),
-    Changed(u64),
-    Read(usize, u64),
+    Message(Id, u64),
+    Changed {
+        revision: u64,
+        added: Vec<Id>,
+        removed: Vec<Id>,
+    },
+    Read(Id, u64),
 }
 
 /// Encoded event frames with what each moves forward once sent.
@@ -38,6 +43,12 @@ pub(crate) struct Subscription {
     member_id: Option<Id>,
     last_reads: Vec<u64>,
     read_sync: bool,
+    watch_resume: bool,
+    /// Round-robin cursor so a busy channel cannot starve later channels.
+    next_channel: usize,
+    /// Channels visible to this principal at the last acknowledged revision
+    /// (populated for `watch-resume` subscriptions to compute visibility diffs).
+    visible_channels: BTreeSet<Id>,
 }
 
 impl State {
@@ -60,9 +71,37 @@ impl Subscription {
     /// Record an event as sent. Unsent events are read again on the next poll.
     pub fn delivered(&mut self, mark: Mark) {
         match mark {
-            Mark::Message(i, seq) => self.channels[i].1 = seq,
-            Mark::Changed(revision) => self.revision = revision,
-            Mark::Read(i, seq) => self.last_reads[i] = self.last_reads[i].max(seq),
+            Mark::Message(channel, seq) => {
+                if let Some((_, cur)) = self.channels.iter_mut().find(|(id, _)| *id == channel) {
+                    *cur = seq;
+                }
+            }
+            Mark::Changed {
+                revision,
+                added,
+                removed,
+            } => {
+                self.revision = revision;
+                for id in added {
+                    self.visible_channels.insert(id);
+                }
+                for id in &removed {
+                    self.visible_channels.remove(id);
+                    if let Some(pos) = self.channels.iter().position(|(c, _)| c == id) {
+                        self.channels.remove(pos);
+                        if pos < self.last_reads.len() {
+                            self.last_reads.remove(pos);
+                        }
+                    }
+                }
+            }
+            Mark::Read(channel, seq) => {
+                if let Some(pos) = self.channels.iter().position(|(id, _)| *id == channel) {
+                    if let Some(last) = self.last_reads.get_mut(pos) {
+                        *last = (*last).max(seq);
+                    }
+                }
+            }
         }
     }
 }
@@ -74,21 +113,15 @@ impl Engine {
             return Err(wire::Invalid.into());
         };
         match (&mut self.backend, grant.as_deref().copied()) {
-            (
-                Backend::Managed(m),
-                Some(Live {
-                    grant,
-                    history_days,
-                    endpoint_ref,
-                    denial_seq,
-                    ..
-                }),
-            ) => {
-                ensure(!m.denials.denied_since(&endpoint_ref, denial_seq))?;
-                let a = m
-                    .assignments
-                    .current(grant.receipt.space_id, grant.receipt.epoch, now)?;
-                ensure(a.limits == grant.limits && a.history_days == history_days)?;
+            (Backend::Managed(m), Some(live)) => {
+                ensure(!m.denials.denied_since(&live.endpoint_ref, live.denial_seq))?;
+                let a = m.assignments.current(
+                    live.grant.receipt.space_id,
+                    live.grant.receipt.epoch,
+                    now,
+                )?;
+                ensure(a.limits == live.grant.limits && a.history_days == live.history_days)?;
+                let grant = live.effective_grant(&a, now, std::time::Instant::now());
                 Ok(m.store.authorized_live(grant)?)
             }
             (Backend::Standalone { store, .. }, None)
@@ -107,11 +140,15 @@ impl Engine {
         let (kind, body, sub) = match self.try_subscribe(state, &r) {
             Ok((body, sub)) => ("ok", body, Some(sub)),
             Err(err) => {
-                let (code, retry) = failure(
-                    err.downcast_ref::<spaces_store::Error>(),
-                    established,
-                    false,
-                );
+                let (code, retry) = if err.is::<super::ResetRequired>() {
+                    ("reset_required", 0)
+                } else {
+                    failure(
+                        err.downcast_ref::<spaces_store::Error>(),
+                        established,
+                        false,
+                    )
+                };
                 *state = State::Closed;
                 ("error", pack(vec![(1, text(code)), (2, Uint(retry))]), None)
             }
@@ -128,35 +165,101 @@ impl Engine {
     fn try_subscribe(&mut self, state: &State, r: &Frame) -> Result<(Vec<u8>, Subscription)> {
         let now = u64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis())?;
         let group = r.group.ok_or(wire::Invalid)?;
-        ensure(matches!(state, State::Active { proof, .. } if proof.group() == Some(group)))?;
+        let (read_sync, watch_resume) = match state {
+            State::Active {
+                proof, features, ..
+            } if proof.group() == Some(group) => (features.read_sync, features.watch_resume),
+            _ => return Err(wire::Invalid.into()),
+        };
         let mut f = Fields::decode(&r.body)?;
         let list = f.array(1)?;
+        let last_revision = if watch_resume {
+            match f.optional(2) {
+                None => None,
+                Some(Uint(v)) if v <= wire::MAX => Some(v),
+                _ => return Err(wire::Invalid.into()),
+            }
+        } else {
+            None
+        };
         f.finish()?;
-        ensure((1..=CHANNELS).contains(&list.len()))?;
-        let mut channels: Vec<(Id, u64)> = Vec::new();
+        ensure(!list.is_empty())?;
+        let mut requested: Vec<(Id, Option<u64>, Option<u64>)> = Vec::with_capacity(list.len());
+        let mut seen = std::collections::HashSet::with_capacity(list.len());
         for item in list {
             let mut c = Fields::from_value(item)?;
             let id = c.fixed(1)?;
-            let after = wire::count(&mut c, 2)?;
+            let after = if watch_resume {
+                match c.optional(2) {
+                    None => None,
+                    Some(Uint(v)) if v <= wire::MAX => Some(v),
+                    _ => return Err(wire::Invalid.into()),
+                }
+            } else {
+                Some(wire::count(&mut c, 2)?)
+            };
+            let last_read = if watch_resume {
+                match c.optional(3) {
+                    None => None,
+                    Some(Uint(v)) if v <= wire::MAX => Some(v),
+                    _ => return Err(wire::Invalid.into()),
+                }
+            } else {
+                None
+            };
             c.finish()?;
-            ensure(channels.iter().all(|(seen, _)| *seen != id))?;
-            channels.push((id, after));
+            ensure(seen.insert(id))?;
+            requested.push((id, after, last_read));
         }
         let session = self.live_session(state, now)?;
-        let mut heads = Vec::new();
-        for (id, after) in &channels {
-            // Checks access and that the cursor is not ahead of the channel.
-            let head = session.since(*id, *after, 1)?.head;
-            ensure(*after <= head)?;
-            heads.push(Map(vec![(1, bytes(id)), (2, Uint(head))]));
-        }
         let revision = session.revision()?;
-        let channel_ids: Vec<Id> = channels.iter().map(|(id, _)| *id).collect();
-        let read_sync = matches!(state, State::Active { features, .. } if features.read_sync);
+        if let Some(last_rev) = last_revision {
+            if last_rev > revision {
+                return Err(super::ResetRequired.into());
+            }
+        }
+        let channel_ids: Vec<Id> = requested.iter().map(|(id, _, _)| *id).collect();
         let (member_id, last_reads) = if read_sync {
             session.read_positions(&channel_ids)?
         } else {
-            (None, vec![0; channels.len()])
+            (None, vec![0; requested.len()])
+        };
+        let mut channels = Vec::with_capacity(requested.len());
+        let mut heads = Vec::with_capacity(requested.len());
+        for (i, (id, after, last_read)) in requested.into_iter().enumerate() {
+            // Checks access and reads the current head and retention floor.
+            let page = session.since(id, after.unwrap_or(0), 1)?;
+            if let Some(seq) = after {
+                if seq > page.head {
+                    return if watch_resume {
+                        Err(super::ResetRequired.into())
+                    } else {
+                        Err(wire::Invalid.into())
+                    };
+                }
+            }
+            if read_sync {
+                if let Some(lr) = last_read {
+                    if lr > last_reads[i] {
+                        return Err(super::ResetRequired.into());
+                    }
+                }
+            }
+            let start_after = after.unwrap_or(page.head);
+            channels.push((id, start_after));
+            let mut item = vec![(1, bytes(&id)), (2, Uint(page.head))];
+            if watch_resume && read_sync && member_id.is_some() {
+                item.push((3, Uint(last_reads[i])));
+            }
+            if watch_resume && page.floor > 0 {
+                item.push((4, Uint(page.floor)));
+            }
+            heads.push(Map(item));
+        }
+        let visible_channels = if watch_resume {
+            session.visible_channel_ids()?.into_iter().collect()
+        } else {
+            BTreeSet::new()
         };
         let body = pack(vec![(1, Uint(revision)), (2, Array(heads))]);
         Ok((
@@ -169,13 +272,16 @@ impl Engine {
                 member_id,
                 last_reads,
                 read_sync,
+                watch_resume,
+                next_channel: 0,
+                visible_channels,
             },
         ))
     }
 
     /// Collect pending events. `Err` means access ended: close the socket.
     /// The flag asks for another poll because a batch was full.
-    pub fn events(&mut self, state: &State, sub: &Subscription) -> Result<(Events, bool)> {
+    pub fn events(&mut self, state: &State, sub: &mut Subscription) -> Result<(Events, bool)> {
         let now = u64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis())?;
         let session = self.live_session(state, now)?;
         let mut out = Vec::new();
@@ -191,10 +297,44 @@ impl Engine {
             .encode()
         };
         let revision = session.revision()?;
+        if sub.watch_resume && revision < sub.revision {
+            return Err(super::ResetRequired.into());
+        }
+        let mut removed_now: BTreeSet<Id> = BTreeSet::new();
         if revision != sub.revision {
+            let (added, removed) = if sub.watch_resume {
+                let visible_now: BTreeSet<Id> =
+                    session.visible_channel_ids()?.into_iter().collect();
+                let added: Vec<Id> = visible_now
+                    .difference(&sub.visible_channels)
+                    .copied()
+                    .collect();
+                let removed: Vec<Id> = sub
+                    .visible_channels
+                    .difference(&visible_now)
+                    .copied()
+                    .collect();
+                for id in &removed {
+                    removed_now.insert(*id);
+                }
+                (added, removed)
+            } else {
+                (Vec::new(), Vec::new())
+            };
+            let mut fields = vec![(1, text("changed")), (6, Uint(revision))];
+            if !added.is_empty() {
+                fields.push((7, Array(added.iter().map(|id| bytes(id)).collect())));
+            }
+            if !removed.is_empty() {
+                fields.push((8, Array(removed.iter().map(|id| bytes(id)).collect())));
+            }
             out.push((
-                frame(pack(vec![(1, text("changed")), (6, Uint(revision))])),
-                Mark::Changed(revision),
+                frame(pack(fields)),
+                Mark::Changed {
+                    revision,
+                    added,
+                    removed,
+                },
             ));
         }
         let mut bytes_out: usize = out.iter().map(|(f, _)| f.len()).sum();
@@ -202,10 +342,50 @@ impl Engine {
             State::Active { features, .. } => (features.floor, features.live_annotations),
             _ => (false, false),
         };
-        'channels: for (i, (channel, after)) in sub.channels.iter().enumerate() {
-            let page = session.since(*channel, *after, BATCH)?;
+        let count = sub.channels.len();
+        let start = if count == 0 {
+            0
+        } else {
+            sub.next_channel % count
+        };
+        'channels: for offset in 0..count {
+            let i = (start + offset) % count;
+            let (channel, after) = sub.channels[i];
+            if removed_now.contains(&channel) {
+                sub.next_channel = (i + 1) % count;
+                continue;
+            }
+            let page = match session.since(channel, after, BATCH) {
+                Ok(page) => page,
+                Err(spaces_store::Error::Policy(spaces_core::Error::Denied))
+                    if sub.watch_resume && session.revision().is_ok() =>
+                {
+                    // Lost access to one channel while staying in the Group.
+                    removed_now.insert(channel);
+                    if out.is_empty() {
+                        out.push((
+                            frame(pack(vec![
+                                (1, text("changed")),
+                                (6, Uint(revision)),
+                                (8, Array(vec![bytes(&channel)])),
+                            ])),
+                            Mark::Changed {
+                                revision,
+                                added: Vec::new(),
+                                removed: vec![channel],
+                            },
+                        ));
+                    }
+                    sub.next_channel = (i + 1) % count;
+                    continue;
+                }
+                Err(e) => return Err(e.into()),
+            };
+            if sub.watch_resume && page.head < after {
+                return Err(super::ResetRequired.into());
+            }
             more |= page.rows.len() as u64 == BATCH;
-            let mut last = *after;
+            let mut last = after;
             // Retention purged messages after this cursor: move it past them.
             // Only a client that declared the floor feature understands this.
             if page.floor > last {
@@ -214,19 +394,19 @@ impl Engine {
                 }
                 let encoded = frame(pack(vec![
                     (1, text("floor")),
-                    (2, bytes(channel)),
+                    (2, bytes(&channel)),
                     (3, Uint(page.floor)),
                 ]));
                 bytes_out += encoded.len();
                 last = page.floor;
-                out.push((encoded, Mark::Message(i, last)));
+                out.push((encoded, Mark::Message(channel, last)));
             }
             for row in page.rows {
                 ensure(row.seq == last + 1)?;
                 let seq = row.seq;
                 let mut fields = vec![
                     (1, text("message")),
-                    (2, bytes(channel)),
+                    (2, bytes(&channel)),
                     (3, Uint(row.seq)),
                     (4, Uint(row.committed)),
                     (5, Bytes(row.signed)),
@@ -239,31 +419,37 @@ impl Engine {
                 let encoded = frame(pack(fields));
                 if bytes_out + encoded.len() > BATCH_BYTES && !out.is_empty() {
                     more = true;
+                    sub.next_channel = i;
                     break 'channels;
                 }
                 bytes_out += encoded.len();
                 last = seq;
-                out.push((encoded, Mark::Message(i, seq)));
+                out.push((encoded, Mark::Message(channel, seq)));
             }
+            sub.next_channel = (i + 1) % count;
         }
         if sub.read_sync && sub.member_id.is_some() {
-            let ids: Vec<Id> = sub.channels.iter().map(|(id, _)| *id).collect();
-            if let Ok((_, reads)) = session.read_positions(&ids) {
-                for (i, ((channel, _), (&prev, &curr))) in sub
-                    .channels
-                    .iter()
-                    .zip(sub.last_reads.iter().zip(reads.iter()))
-                    .enumerate()
-                {
-                    if curr > prev {
-                        let encoded = frame(pack(vec![
-                            (1, text("read")),
-                            (2, bytes(channel)),
-                            (3, Uint(curr)),
-                        ]));
-                        if bytes_out + encoded.len() <= BATCH_BYTES {
-                            bytes_out += encoded.len();
-                            out.push((encoded, Mark::Read(i, curr)));
+            let active: Vec<(Id, u64)> = sub
+                .channels
+                .iter()
+                .zip(sub.last_reads.iter())
+                .filter(|((id, _), _)| !removed_now.contains(id))
+                .map(|((id, _), &prev)| (*id, prev))
+                .collect();
+            let ids: Vec<Id> = active.iter().map(|(id, _)| *id).collect();
+            if !ids.is_empty() {
+                if let Ok((_, reads)) = session.read_positions(&ids) {
+                    for ((channel, prev), curr) in active.into_iter().zip(reads) {
+                        if curr > prev {
+                            let encoded = frame(pack(vec![
+                                (1, text("read")),
+                                (2, bytes(&channel)),
+                                (3, Uint(curr)),
+                            ]));
+                            if bytes_out + encoded.len() <= BATCH_BYTES {
+                                bytes_out += encoded.len();
+                                out.push((encoded, Mark::Read(channel, curr)));
+                            }
                         }
                     }
                 }

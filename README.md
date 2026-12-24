@@ -621,8 +621,8 @@ Each frame is a 4-byte big-endian length followed by one canonical CBOR map
 (integer keys, as in `mousse-net-core::cbor`). Requests are 1 to 4096 bytes,
 replies at most 1024, except `roster` replies, which may be up to 256 KiB.
 A connection carries up to 16 requests, each read
-within 5 seconds; at most 4 connections are served at once. Unknown fields
-in a request are refused.
+within 5 seconds; at most 4 connections send requests at once, not counting
+those that `listen`. Unknown fields in a request are refused.
 
 | Request | Fields |
 |---|---|
@@ -631,6 +631,8 @@ in a request are refused.
 | settle (roster part) | `{1: "settle", 2: spaceId, 3: epoch, 4: "roster", 5: from (uint)}` |
 | deny | `{1: "deny", 2: endpointRef (32 bytes), 3: untilMs (uint)}` |
 | undeny | `{1: "undeny", 2: endpointRef (32 bytes)}` |
+| listen | `{1: "listen"}` |
+| reload | `{1: "reload"}` |
 
 The receipt is the signed `mousse-spaces-assignment-v1` envelope the Plus
 issuer signs for a `stage` job. An issuer pinned in `ISSUER_KEYS` (chosen by key ID, key 2) signed
@@ -644,16 +646,18 @@ way, so an expired receipt gets `invalid_receipt`; ask Plus for a fresh one.
 |---|---|
 | staged | `{1: "staged", 2: spaceId, 3: epoch, 4: jobId, 5: handle}` |
 | exists | `{1: "exists", 2: spaceId, 3: epoch, 4: jobId, 5: handle}`: this (spaceId, epoch, jobId) was already staged and its file was revalidated |
-| settlement | `{1: state, 2: spaceId, 3: epoch}` |
+| settlement | `{1: state, 2: spaceId, 3: epoch}`; `deleted` adds `4: purgeAtMs (uint)`, when to ask again so that the files are removed |
 | initialized | `{1: "initialized", 2: spaceId, 3: epoch, 4: jobId, 5: handle, 7: ownerDeviceKeyHash (32), 8: creationOpId (16), 9: intentHash (32), 10: generalChannelId (16), 11: initializedAtMs (uint)}` |
 | roster | `{1: "roster", 2: spaceId, 3: epoch, 4: seq, 5: [{1: personRef (32), 2: role}], 6: [{1: botKeyHash (32), 2: ownerPersonRef (32)}]}` |
 | denied | `{1: "denied", 2: endpointRef, 3: untilMs}` |
 | undenied | `{1: "undenied", 2: endpointRef}` (also when nothing was denied) |
+| listening | `{1: "listening"}`, then `{1: "changed", 2: spaceId}` for each change |
+| reloaded | `{1: "reloaded"}`: both files are in use |
 | error | `{1: "error", 6: code}` |
 
 Error codes: `invalid_request`, `invalid_receipt`, `stage_refused` (the
 store refused it, for example another epoch or job for this Space), `busy`,
-`storage_unavailable`, `deny_list_full`, `too_large` and `not_managed`. Retry `stage` with the same receipt
+`storage_unavailable`, `deny_list_full`, `too_large`, `invalid_files` and `not_managed`. Retry `stage` with the same receipt
 after any uncertain result while it is still fresh. Rust callers can use
 `mousse_spaces::admin_call(path, request)`.
 
@@ -666,6 +670,16 @@ the departing device's receipt for an hour and then removes the files.
 `purged_deleted`, `purged_cancelled` and `purged_expired` confirm removal.
 The catalog records the terminal outcome before unlinking files so a retry
 can complete interrupted removal and delayed jobs cannot restage the ID.
+
+`listen` turns the connection into a stream of changes. The server writes
+`changed` right after it committed something the supervisor keeps: the owner
+initialized the Space, a command changed it (people, roles, bots, settings,
+deletion), or an endpoint was revoked. Messages and read positions are not
+told. It names the Space, not what changed: ask with `settle`. Changes to one
+Space that wait for a slow supervisor are merged, so none is dropped however
+many there are. Ask about every Space once after each `listening`: that covers
+what changed while nobody listened. Rust callers can use
+`mousse_spaces::admin_changes(path)`.
 
 Plus checks fields 7 and 8 against the reserved creator device
 (the SHA-256 fingerprint of its SEC1 key, as in passes) and creation
@@ -707,7 +721,13 @@ the store opens them; their earlier members have no person reference.
 `SERVER_KEY` (the pass `nodeId`); `serve --managed` and
 `serve-public --managed` refuse to start otherwise.
 
-`ISSUER_KEYS` is re-read every 2 seconds, like `ASSIGNMENTS`.
+`ISSUER_KEYS` and `ASSIGNMENTS` are read at startup and again on `reload`,
+never by themselves: send it after replacing either. `reloaded` means that
+both are in use, for the next login on. A Space that was left out or whose
+terms changed ends its open sessions and subscriptions at once. When a file is
+refused the reply is `invalid_files`; the other one still applies. Without an
+answer the server may hold the old files: no session outlives the lease in
+`ASSIGNMENTS`, so access ends then.
 
 Both files are sealed, so a torn or altered copy is never read as a smaller
 set (an empty `ASSIGNMENTS` would revoke every Space):

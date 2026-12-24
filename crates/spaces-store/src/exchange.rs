@@ -806,6 +806,11 @@ impl RemoteSession<'_> {
             .transaction(Deferred, |db, _| crate::view::revision(db))
     }
 
+    /// Every channel ID currently visible to this session, sorted.
+    pub fn visible_channel_ids(&self) -> Result<Vec<Id>> {
+        self.0.visible_channel_ids()
+    }
+
     /// Send with a signed annotation carrying bot mentions.
     pub fn send_with(&self, signed: &[u8], meta: Option<&[u8]>, now: u64) -> Result<Ack> {
         self.0.send_with(signed, meta, now)

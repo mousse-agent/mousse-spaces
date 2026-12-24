@@ -43,6 +43,7 @@ impl From<Error> for Failure {
             Error::Conflict => Self("id_conflict"),
             Error::Pairing => Self("pairing_failed"),
             Error::UpdateRequired => Self("update_required"),
+            Error::ResetRequired => Self("reset_required"),
             Error::StorageUnavailable | Error::Outbox => STORAGE,
             _ => Self("unavailable"),
         }
@@ -192,7 +193,7 @@ pub const PRIVATE_ONLY: [&str; 6] = [
 ];
 
 /// Every operation, advertised by a version 2 `hello`.
-pub const CAPABILITIES: [&str; 54] = [
+pub const CAPABILITIES: [&str; 55] = [
     "groups.list",
     "groups.info",
     "groups.channels.info",
@@ -217,6 +218,7 @@ pub const CAPABILITIES: [&str; 54] = [
     "groups.issuers.set",
     "groups.watch",
     "groups.watch.mentions",
+    "groups.watch.resume",
     "groups.unwatch",
     "groups.devices",
     "groups.protect",
