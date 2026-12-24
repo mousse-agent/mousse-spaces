@@ -87,17 +87,35 @@ pub trait HostedKeyStore: Send + Sync {
 /// `groups.list` logins. Opening it always tries again.
 pub(crate) const REFUSED_MS: u64 = 60_000;
 
-pub(crate) struct Hosted {
-    /// Joined members have no creation journal in the parent.
-    pub(crate) joined: bool,
-    supplied: Mutex<Option<Supplied>>,
-    need: AtomicBool,
+/// Whether the node admits this device, as its answers told so far. An open
+/// watch that renews its pass learns it too.
+#[derive(Default)]
+pub(crate) struct Admission {
     /// The supplied pass has not been presented to the node yet.
     fresh: AtomicBool,
     /// Fresh passes the node refused in a row since it last admitted us.
     refusals: AtomicU64,
     /// When the node last refused a fresh pass for the final time (0: never).
     refused_at: AtomicU64,
+}
+impl Admission {
+    /// The node accepted a pass: this device is no longer refused. `current`
+    /// when it is the supplied pass, and not one from before a newer one.
+    pub(crate) fn accepted(&self, current: bool) {
+        if current {
+            self.fresh.store(false, Ordering::Relaxed);
+        }
+        self.refusals.store(0, Ordering::Relaxed);
+        self.refused_at.store(0, Ordering::Relaxed);
+    }
+}
+
+pub(crate) struct Hosted {
+    /// Joined members have no creation journal in the parent.
+    pub(crate) joined: bool,
+    supplied: Mutex<Option<Supplied>>,
+    need: AtomicBool,
+    admission: Arc<Admission>,
     bot_supplied: Mutex<HashMap<[u8; 32], Supplied>>,
     bot_needs: Mutex<Vec<([u8; 32], PublicKey)>>,
     bot_sessions: tokio::sync::Mutex<HashMap<[u8; 32], BotSession>>,
@@ -198,13 +216,14 @@ impl Hosted {
     }
     /// True when the pass about to be presented was never presented before.
     pub(crate) fn is_fresh(&self) -> bool {
-        self.fresh.load(Ordering::Relaxed)
+        self.admission.fresh.load(Ordering::Relaxed)
     }
     /// The node accepted this device: it is no longer refused.
     pub(crate) fn accepted(&self) {
-        self.fresh.store(false, Ordering::Relaxed);
-        self.refusals.store(0, Ordering::Relaxed);
-        self.refused_at.store(0, Ordering::Relaxed);
+        self.admission.accepted(true);
+    }
+    pub(crate) fn admission(&self) -> Arc<Admission> {
+        self.admission.clone()
     }
     /// The node refused a pass Plus had just issued. The first time, forget
     /// it and ask for another (the Space may have just moved). Twice in a
@@ -212,8 +231,8 @@ impl Hosted {
     /// enrollment is off): forget the pass without asking again and return
     /// true.
     pub(crate) fn refuse(&self, now: u64) -> bool {
-        self.fresh.store(false, Ordering::Relaxed);
-        if self.refusals.fetch_add(1, Ordering::Relaxed) == 0 {
+        self.admission.fresh.store(false, Ordering::Relaxed);
+        if self.admission.refusals.fetch_add(1, Ordering::Relaxed) == 0 {
             self.reject();
             return false;
         }
@@ -221,12 +240,14 @@ impl Hosted {
             *s = None;
         }
         self.need.store(false, Ordering::Relaxed);
-        self.refused_at.store(now.max(1), Ordering::Relaxed);
+        self.admission
+            .refused_at
+            .store(now.max(1), Ordering::Relaxed);
         true
     }
     /// Refused by the node within the last [`REFUSED_MS`].
     pub(crate) fn refused_recently(&self, now: u64) -> bool {
-        let at = self.refused_at.load(Ordering::Relaxed);
+        let at = self.admission.refused_at.load(Ordering::Relaxed);
         at != 0 && now < at.saturating_add(REFUSED_MS)
     }
     /// The node refused the pass: forget it and ask for another.
@@ -261,7 +282,7 @@ impl Hosted {
     pub fn supply(&self, s: Supplied) -> Result<()> {
         *self.supplied.lock().map_err(|_| STORAGE)? = Some(s.clone());
         self.need.store(false, Ordering::Relaxed);
-        self.fresh.store(true, Ordering::Relaxed);
+        self.admission.fresh.store(true, Ordering::Relaxed);
         let _ = self.pass_tx.send(Some(s));
         Ok(())
     }
@@ -504,9 +525,7 @@ pub(crate) fn hosted_binding_signer(
         joined,
         supplied: Mutex::new(None),
         need: AtomicBool::new(false),
-        fresh: AtomicBool::new(false),
-        refusals: AtomicU64::new(0),
-        refused_at: AtomicU64::new(0),
+        admission: Arc::default(),
         bot_supplied: Mutex::new(HashMap::new()),
         bot_needs: Mutex::new(Vec::new()),
         bot_sessions: tokio::sync::Mutex::new(HashMap::new()),
