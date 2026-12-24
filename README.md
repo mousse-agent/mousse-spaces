@@ -331,8 +331,9 @@ Use the IDs and revision from the reviewed directory and channel info.
 
 The signed `channel.create` map uses keys 1–3 for name, member IDs and bot
 IDs. `channel.update` puts the channel ID first and uses keys 2–4 for those
-same fields. Both arrays are required, with at most 256 distinct active
-Group IDs of the correct kind per array. The client sorts each by byte
+same fields. Both arrays are required, with distinct active Group IDs of
+the correct kind. The signed command fits a 16 KiB frame, about 900 IDs in
+all; a larger selection is refused with `limit`, never cut. The client sorts each by byte
 value. The server rejects unsorted or duplicate IDs. Both replies carry
 revision and channel ID at keys 1 and 2.
 
@@ -379,8 +380,8 @@ devices stay. Each socket allows 256 messages besides list pages, one outstandin
 request, a 60-second idle timeout and a 5-second write timeout.
 It caps creation at 64 catalog entries. Standalone Groups without an
 installed policy allow 4,096 messages. A host policy replaces this count
-with its logical byte budget. Each Group allows 1,024 live invites and
-4,096 open applications. Denial or cancellation frees
+with its logical byte budget. A Group has no limit on people, bots, devices
+or live invites. Up to 4,096 applications may wait for a decision at once. Denial or cancellation frees
 an open slot and blocks that key on the same invite. Open applications and
 retained closures together have a hard limit of 8,192 rows per Group. At that limit
 withdraw an invite or wait for expiry before accepting more applications.
@@ -531,8 +532,8 @@ owner "$group" apply "$revoke_op" "$rev" revoke "$device"
 - `show` and `info` return the current revision. After `stale_revision`, reload
   and review the selection before submitting a fresh operation. Channel edits
   replace the complete name, member list and bot list atomically. Include
-  yourself. Use `-` for no bots. Each Group supports up to 256 active members,
-  256 active bots and 256 channels including `general`.
+  yourself. Use `-` for no bots. A Group takes any number of members and bots,
+  and up to 256 channels including `general`.
 - Only an included creator or included owner/admin may change a private
   channel. A forced removal can leave it without a manager. The owner can
   promote an existing participant through `Command::SetAdmin` in the store API.
@@ -757,16 +758,17 @@ Send a complete new policy to the owning `Service` on each refresh. Versions
 start at 1 and increase independently of the Group revision. Identical
 updates succeed, older versions return `stale_revision`, and a different
 policy at the same version returns `id_conflict`. Numeric values must fit
-nonnegative signed 64-bit integers. Zero capacity is enforced. The last
+nonnegative signed 64-bit integers. `max_people` is kept and reported but
+never enforced, in new and existing Groups alike. Zero bytes is enforced. The last
 installed policy persists until replaced. The host owns freshness and must
 fence writes if current authority cannot be established. A v3 file missing
 its policy cannot admit writes. There is no policy-setting wire command.
 
 Limits and content writes serialize through immediate SQLite transactions.
 Current authorization and receipt checks precede admission. A new write
-must fit both inclusive limits, including its receipt and related rows,
+must fit the inclusive byte limit, including its receipt and related rows,
 or the transaction rolls back with `limit`. Pending joins consume bytes,
-and approval consumes a seat. The separate invitation, application and roster caps still apply.
+and the separate application cap still applies.
 Downgrading below current usage or setting `read_only` freezes ordinary writes
 without evicting people or deleting history. Reads, authorized retries,
 revocations, removals, strict permission reductions, invite withdrawals,

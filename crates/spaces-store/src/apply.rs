@@ -8,7 +8,7 @@ use rusqlite::{params, OptionalExtension, TransactionBehavior};
 use spaces_core::{
     Command::{self, *},
     Error::*,
-    PublicKey, Selection, MAX_BOTS, MAX_CHANNELS, MAX_PEOPLE,
+    PublicKey, Selection, MAX_CHANNELS,
 };
 
 #[derive(Debug, PartialEq)]
@@ -195,7 +195,6 @@ impl Session<'_> {
                     admin,
                 } => {
                     new_key(db, key)?;
-                    capacity(db, "SELECT count(*) FROM members WHERE active", MAX_PEOPLE)?;
                     let member = random_id()?;
                     let role = if admin { "admin" } else { "member" };
                     db.execute(
@@ -210,7 +209,7 @@ impl Session<'_> {
                 }
                 RegisterBot { name, key } => {
                     new_key(db, key)?;
-                    bot_capacity(db)?;
+                    pending_table(db)?;
                     let bot = random_id()?;
                     db.execute(
                         "INSERT INTO bots(id,name,pub,owner,runner) VALUES(?,?,?,?,?)",
@@ -220,7 +219,7 @@ impl Session<'_> {
                 }
                 RegisterBotFor { name, key, owner: target } => {
                     new_key(db, key)?;
-                    bot_capacity(db)?;
+                    pending_table(db)?;
                     // The owner's own registering device, else their first active device.
                     let runner: Id = if target == id {
                         device
@@ -249,8 +248,6 @@ impl Session<'_> {
                 ApproveBot(bot) => {
                     pending_table(db)?;
                     changed(db.execute("DELETE FROM pending_bots WHERE bot=?", [bot])?)?;
-                    // Recheck at approval; older files may hold more pending bots.
-                    capacity(db, "SELECT count(*) FROM active_bots", MAX_BOTS)?;
                     // The approving device becomes the runner.
                     changed(db.execute(
                         "UPDATE bots SET enabled=1,runner=? WHERE id=? AND owner=? AND NOT enabled",
@@ -261,7 +258,6 @@ impl Session<'_> {
                 ApproveBotWithKey { bot, key } => {
                     pending_table(db)?;
                     changed(db.execute("DELETE FROM pending_bots WHERE bot=?", [bot])?)?;
-                    capacity(db, "SELECT count(*) FROM active_bots", MAX_BOTS)?;
                     changed(db.execute(
                         "UPDATE bots SET enabled=1,runner=? WHERE id=? AND owner=? AND NOT enabled AND pub=?",
                         params![device, bot, id, key.as_bytes().as_slice()],
@@ -326,7 +322,6 @@ impl Session<'_> {
                     if expires <= now || expires > now.saturating_add(86_400_000) {
                         return Err(Denied.into());
                     }
-                    capacity(db, "SELECT count(*) FROM invites", 1024)?;
                     ensure_retirement(db)?;
                     let invite = random_id()?;
                     // The moderator form also works on unextended v2 files.
@@ -369,7 +364,6 @@ impl Session<'_> {
                         .ok_or(Denied)?;
                     if approve {
                         new_key(db, applicant)?;
-                        capacity(db, "SELECT count(*) FROM members WHERE active", MAX_PEOPLE)?;
                         changed(db.execute("UPDATE invites SET closed=1 WHERE id=? AND NOT closed", [invite])?)?;
                         let member = random_id()?;
                         let dev_id = random_id()?;
@@ -734,14 +728,4 @@ impl Session<'_> {
             Ok((rows.collect::<rusqlite::Result<_>>()?, revision))
         })
     }
-}
-
-/// Active and pending bots together stay within the bot limit.
-fn bot_capacity(db: &Connection) -> Result<()> {
-    pending_table(db)?;
-    capacity(
-        db,
-        "SELECT (SELECT count(*) FROM active_bots)+(SELECT count(*) FROM pending_bots)",
-        MAX_BOTS,
-    )
 }

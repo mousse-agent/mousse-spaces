@@ -4206,3 +4206,87 @@ async fn a_full_database_is_converted_and_opens() {
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
 }
+
+/// A Group of `people` and `bots` with Mina (key 3) as its owner, most of it
+/// written straight to its file.
+fn large_group(root: &Path, people: usize, bots: usize) -> [u8; 16] {
+    let mut store = Service::open(root).unwrap();
+    let g = store.create(&key(3), [1; 16], "Atlas", "Mina").unwrap();
+    drop(store);
+    let file = root.join("spaces").join(hex::encode(g.group));
+    let mut db = rusqlite::Connection::open(file.join("space.sqlite")).unwrap();
+    let tx = db.transaction().unwrap();
+    let id = |kind: u8, n: usize| {
+        let mut id = [kind; 16];
+        id[8..].copy_from_slice(&(n as u64).to_be_bytes());
+        id
+    };
+    for n in 1..people {
+        let row = (id(0x40, n), format!("Person \"{n}\""));
+        tx.execute(
+            "INSERT INTO members(id,display,role) VALUES(?,?,'member')",
+            row,
+        )
+        .unwrap();
+    }
+    for n in 0..bots {
+        // Only registration checks that a key is a real one.
+        let mut public = [4; 65];
+        public[1..17].copy_from_slice(&id(0x50, n));
+        tx.execute(
+            "INSERT INTO bots(id,name,pub,owner,runner)
+             SELECT ?,?,?,member_id,id FROM devices",
+            rusqlite::params![id(0x50, n), format!("Bot {n}"), public],
+        )
+        .unwrap();
+    }
+    tx.commit().unwrap();
+    g.group
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_group_too_large_for_one_frame_arrives_whole_in_parts() {
+    let root = tempfile::tempdir().unwrap();
+    let profile = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    protect(profile.path(), 0o700);
+    let group = large_group(root.path(), 3_000, 1_500);
+    let (e, stop, task) = serve(Service::open(root.path()).unwrap()).await;
+    provision(profile.path(), &e, 9, &[(group, 3)]);
+    let mut p = Pipe::start(profile.path());
+    p.hello();
+    let listed = p.call("groups.list", &json!({}));
+    let input = json!({"groupId":listed["result"]["groups"][0]["groupId"]});
+    // A parent that cannot join parts is told so, never given part of a Group.
+    assert_eq!(p.call("groups.info", &input)["error"], "limit");
+
+    p.1 += 1;
+    let request = json!({"id":p.1,"op":"groups.info","input":input,"parts":true});
+    let data = serde_json::to_vec(&request).unwrap();
+    let out = p.0.stdin.as_mut().unwrap();
+    out.write_all(&((data.len() + 1) as u32).to_be_bytes())
+        .unwrap();
+    out.write_all(&[1]).unwrap();
+    out.write_all(&data).unwrap();
+    out.flush().unwrap();
+    let mut whole = String::new();
+    loop {
+        let frame = p.next_frame();
+        assert_eq!(frame["re"], p.1);
+        whole.push_str(frame["part"].as_str().unwrap());
+        if frame["more"] == false {
+            break;
+        }
+    }
+    let info: Value = serde_json::from_str(&whole).unwrap();
+    assert_eq!(info["members"].as_array().unwrap().len(), 3_000);
+    assert_eq!(info["bots"].as_array().unwrap().len(), 1_500);
+    // Posting does not depend on the size of the Group.
+    let channel = &info["channels"][0]["channelId"];
+    let send = json!({"groupId":input["groupId"],"channelId":channel,
+        "clientMessageId":"first","text":"Hello all","mentions":[]});
+    assert_eq!(p.call("groups.send", &send)["result"]["sequence"], "1");
+    p.finish();
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}

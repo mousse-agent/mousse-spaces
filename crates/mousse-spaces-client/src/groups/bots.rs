@@ -301,7 +301,7 @@ pub(super) fn prepare(profile: &mut Profile, input: &str) -> Result<Value> {
     let secret = Zeroizing::new(*key.secret_bytes());
     let inserted = profile.db.execute(
         "INSERT INTO bot_keys(scope,op_id,name,secret)
-         SELECT ?,?,?,? WHERE (SELECT count(*) FROM bot_keys WHERE secret IS NOT NULL)<256",
+         VALUES(?,?,?,?)",
         params![req.group_id, req.op_id, req.name, secret.as_slice()],
     )?;
     if inserted != 1 {
@@ -858,7 +858,7 @@ pub(super) async fn mentions(profile: &mut Profile, input: &str) -> Result<Value
         };
         conn.finish().await;
         let inserted = db.execute(
-            "INSERT INTO bot_starts(scope,bot,start) SELECT ?,?,? WHERE (SELECT count(*) FROM bot_starts)<256",
+            "INSERT INTO bot_starts(scope,bot,start) VALUES(?,?,?)",
             params![req.group_id, bot, i64::try_from(head).map_err(|_| STORAGE)?],
         )?;
         if inserted != 1 {

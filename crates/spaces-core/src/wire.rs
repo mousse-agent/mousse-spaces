@@ -3,7 +3,7 @@ pub mod directory;
 mod signer;
 pub use signer::{Purpose, SpaceRecord, SpaceSigner};
 
-use crate::{label, Id, PublicKey, Selection, MAX_BOTS, MAX_PEOPLE};
+use crate::{label, Id, PublicKey, Selection};
 pub use mousse_net_core::cbor::{Fields, Value};
 use mousse_net_core::{
     cbor::{encode, FieldError},
@@ -874,10 +874,11 @@ impl Action {
                 let update = verb == "channel.update";
                 let first = if update { 2 } else { 1 };
                 // The store validates the name after authorizing the mutation.
+                // The size of the signed record bounds both lists.
                 let selection = Selection {
                     name: p.text(first)?,
-                    members: read_ids(&mut p, first + 1, MAX_PEOPLE)?,
-                    bots: read_ids(&mut p, first + 2, MAX_BOTS)?,
+                    members: read_ids(&mut p, first + 1, usize::MAX)?,
+                    bots: read_ids(&mut p, first + 2, usize::MAX)?,
                 };
                 ensure(selection.members.contains(&caller))?;
                 if update {

@@ -139,3 +139,61 @@ async fn sockets_that_never_sign_in_do_not_end_live_devices() {
     crowd.live(2, 1).await;
     crowd.server.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dozen_bots_are_asked_and_everyone_live_hears_each_answer() {
+    const BOTS: usize = 12;
+    let root = tempfile::tempdir().unwrap();
+    let crowd = crowd(root.path()).await;
+    let owner = nth(0);
+    let mut writer = crowd
+        .server
+        .endpoint
+        .open(&owner, crowd.group)
+        .await
+        .unwrap();
+    let mut bots = Vec::new();
+    for n in 0..BOTS {
+        let register = Action::RegisterBot {
+            name: format!("Bot {n}"),
+            key: nth(1_000 + n).public_key(),
+            owner: crowd.ids[0],
+        };
+        let mut op = [6; 16];
+        op[0] = n as u8;
+        bots.push(writer.command(op, register).await.unwrap().unwrap());
+    }
+    let mut subs = Vec::new();
+    for n in 1..=20 {
+        subs.push(crowd.live(n, 0).await);
+    }
+    bots.sort_unstable();
+    let ask = writer
+        .prepare_mentioning(crowd.general, "Everyone, report", bots)
+        .unwrap();
+    let sent = writer.transmit(&ask).await.unwrap();
+    sent.acknowledge().await.unwrap();
+    // Every bot is connected at the same time, beside the people.
+    let keys: Vec<_> = (0..BOTS).map(|n| nth(1_000 + n)).collect();
+    let mut runners = Vec::new();
+    for key in &keys {
+        let endpoint = &crowd.server.endpoint;
+        runners.push(endpoint.open_bot(key, crowd.group).await.unwrap());
+    }
+    for (n, runner) in runners.iter_mut().enumerate() {
+        let asked = runner.mentions(Some(0)).await.unwrap();
+        assert_eq!(asked.rows.len(), 1, "bot {n}");
+        let answer = runner
+            .prepare_reply(crowd.general, &format!("Bot {n} here"), vec![])
+            .unwrap();
+        let sent = runner.transmit(&answer).await.unwrap();
+        sent.acknowledge().await.unwrap();
+    }
+    for sub in &mut subs {
+        assert_eq!(next(sub).await, Ok((1, "Everyone, report".into())));
+        for n in 0..BOTS {
+            assert_eq!(next(sub).await, Ok((n as u64 + 2, format!("Bot {n} here"))));
+        }
+    }
+    crowd.server.shutdown().await;
+}
