@@ -4300,7 +4300,7 @@ impl Pipe {
         for (n, piece) in pieces.iter().enumerate() {
             let piece = std::str::from_utf8(piece).unwrap();
             let more = n + 1 < pieces.len();
-            let frame = json!({"id":self.1,"op":op,"part":piece,"more":more,"parts":true});
+            let frame = json!({"id":self.1,"op":op,"part":piece,"n":n,"more":more,"parts":true});
             let data = serde_json::to_vec(&frame).unwrap();
             let out = self.0.stdin.as_mut().unwrap();
             let size = (data.len() + 1) as u32;
@@ -4408,15 +4408,18 @@ async fn pieces_of_two_requests_are_never_joined() {
     #[cfg(unix)]
     protect(profile.path(), 0o700);
     let (_e, stop, task, _group, _ids) = one_group(profile.path(), 1).await;
-    let piece = |id: u32, op: &str| json!({"id":id,"op":op,"part":"{","more":true});
+    let piece = |id: u32, op: &str, n: u32| json!({"id":id,"op":op,"part":"{","n":n,"more":true});
     for second in [
-        piece(3, "groups.info"),
-        piece(2, "groups.list"),
+        piece(3, "groups.info", 1),
+        piece(2, "groups.list", 1),
+        // One is missing, or came twice.
+        piece(2, "groups.info", 2),
+        piece(2, "groups.info", 0),
         json!({"id":3,"op":"groups.list","input":{}}),
     ] {
         let mut p = Pipe::start(profile.path());
         p.hello();
-        for frame in [piece(2, "groups.info"), second] {
+        for frame in [piece(2, "groups.info", 0), second] {
             let data = serde_json::to_vec(&frame).unwrap();
             let out = p.0.stdin.as_mut().unwrap();
             let size = (data.len() + 1) as u32;

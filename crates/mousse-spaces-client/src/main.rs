@@ -39,6 +39,7 @@ struct Piece {
     id: u32,
     op: String,
     part: String,
+    n: u32,
     more: bool,
     #[serde(default)]
     parts: bool,
@@ -55,12 +56,15 @@ struct Envelope {
 struct Joining {
     id: u32,
     op: String,
+    /// The next piece: a missing one could leave text that is still JSON.
+    next: u32,
     /// `None` once it is more than an operation takes: the rest is dropped,
     /// and the request is answered `limit`.
     input: Option<String>,
 }
 impl Joining {
     fn add(&mut self, part: &str) {
+        self.next += 1;
         let fits = |input: &String| input.len() + part.len() < LIMIT;
         self.input = self.input.take().filter(fits).map(|mut input| {
             input.push_str(part);
@@ -331,16 +335,17 @@ async fn serve(
         let raw = std::str::from_utf8(&data[1..]).map_err(|_| io::ErrorKind::InvalidData)?;
         let whole: String;
         let (req, input) = if let Ok(piece) = object::<Piece>(raw) {
-            let same = |j: &Joining| j.id == piece.id && j.op == piece.op;
-            if !joining
-                .as_ref()
-                .map_or_else(|| piece.id != 0 && ids.insert(piece.id), same)
-            {
+            let same = |j: &Joining| (j.id, &j.op, j.next) == (piece.id, &piece.op, piece.n);
+            if !joining.as_ref().map_or_else(
+                || piece.id != 0 && piece.n == 0 && ids.insert(piece.id),
+                same,
+            ) {
                 return Err(io::ErrorKind::InvalidData.into());
             }
             let held = joining.get_or_insert_with(|| Joining {
                 id: piece.id,
                 op: piece.op.clone(),
+                next: 0,
                 input: Some(String::new()),
             });
             held.add(&piece.part);
