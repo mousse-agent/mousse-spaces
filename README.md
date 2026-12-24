@@ -621,6 +621,7 @@ in a request are refused.
 |---|---|
 | stage | `{1: "stage", 2: spaceId (16 bytes), 3: epoch (uint), 4: receipt (bytes, at most 2048)}` |
 | settle | `{1: "settle", 2: spaceId, 3: epoch, 4: "inspect" or "roster" or "cancel" or "expire"}` |
+| settle (roster part) | `{1: "settle", 2: spaceId, 3: epoch, 4: "roster", 5: from (uint)}` |
 | deny | `{1: "deny", 2: endpointRef (32 bytes), 3: untilMs (uint)}` |
 | undeny | `{1: "undeny", 2: endpointRef (32 bytes)}` |
 
@@ -688,7 +689,10 @@ leave, removal, role change, bot registration or removal, device revocation,
 recording or removing a person reference)
 and never decreases; `epoch`, `seq` and both lists are read in one store
 transaction. A roster larger than 256 KiB answers `too_large`, never a
-truncated list. Person references are never shown to clients. Space files
+truncated list. Read it in parts then: ask with key 5 set to 0, and again with
+the `next` at key 7 of each reply until a reply has none. A part holds up to
+3,000 rows, members before bots. Parts with the same `seq` make up one
+snapshot; when `seq` changes in between, start again at 0. Person references are never shown to clients. Space files
 staged or initialized before this bookkeeping existed gain it the next time
 the store opens them; their earlier members have no person reference.
 
