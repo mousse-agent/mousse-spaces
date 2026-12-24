@@ -1,7 +1,7 @@
 //! Embedded clients supply authenticated HTTP transport only. The profile owns
 //! the operation, device key and pass, including recovery after a process exit.
 use super::*;
-use crate::{Operation, DENIED, UNAVAILABLE};
+use crate::{Operation, DENIED};
 use mousse_net_core::cbor::{
     self, Fields,
     Value::{self as Wire, Bytes, Map, Text},
@@ -218,6 +218,31 @@ impl Profile {
             Ok(value)
         })
         .transpose()
+    }
+
+    /// Ask Plus once for a fresh `open` pass of this hosted Group, and use it
+    /// from now on: call it on a watch's `pass.needed`, which renews the open
+    /// socket, and when a watch is refused with `pass_required`. It makes one
+    /// `resolve`, and looks up the issuer keys once when they have changed.
+    /// On an error the pass that is there stays, unless its issuer is no longer
+    /// trusted. `pass_expired` means that this device's clock is wrong: a pass
+    /// lasts far longer than the request for it. `not_found` means Plus has
+    /// no such Group for this device.
+    pub async fn plus_renew<F, T>(&mut self, group: &str, post: F) -> Result<()>
+    where
+        F: Fn(&'static str, Vec<u8>) -> T,
+        T: Future<Output = Option<(u16, Vec<u8>)>>,
+    {
+        let binding = self
+            .groups
+            .iter()
+            .find(|b| b.hosted.is_some() && b.handle == group)
+            .ok_or(DENIED)?;
+        let (space, key) = (binding.group, binding.public.as_bytes().to_vec());
+        match Plus(post).resolve(self, space, key, None).await {
+            Err(UNKNOWN) => Err(Failure("not_found")),
+            other => other,
+        }
     }
 
     /// The callback is bound to one linked account for the whole request.
