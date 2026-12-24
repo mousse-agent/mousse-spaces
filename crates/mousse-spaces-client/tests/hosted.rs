@@ -4102,6 +4102,44 @@ async fn a_phone_opens_a_group_made_elsewhere() {
     );
 }
 
+/// A watch is refused without a pass. One renewal asks Plus once, and the
+/// watch then starts. A refusal by Plus changes nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_watch_without_a_pass_starts_after_one_renewal() {
+    let atlas = atlas([1; 16]).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut phone = hosted_profile(dir.path(), [2; 16], &atlas.ca);
+    discover(&mut phone, &[SPACE]).await;
+    let well = phone_plus(atlas.port, |_| Space::Well);
+    let group = tap_all(&mut phone, well.clone()).await.remove(0).unwrap();
+    let handle = group["groupId"].as_str().unwrap().to_owned();
+    let input = json!({"groupId":handle,"channelIds":[group["channels"][0]["channelId"]]});
+    let input = input.to_string();
+    // After a restart the keys are there and the pass is not.
+    drop(phone);
+    let mut phone = hosted_profile(dir.path(), [2; 16], &atlas.ca);
+    let refused = |r: mousse_spaces_client::Result<_>| r.map(|_: (Value, _)| ()).unwrap_err();
+    assert_eq!(refused(phone.watch(&input).await).code(), "pass_required");
+
+    let gone = phone_plus(atlas.port, |_| Space::Plus(404, "not_found"));
+    let error = phone.plus_renew(&handle, gone).await.unwrap_err();
+    assert_eq!(error.code(), "not_found");
+    assert_eq!(refused(phone.watch(&input).await).code(), "pass_required");
+    let error = phone.plus_renew("other", well.clone()).await.unwrap_err();
+    assert_eq!(error.code(), "access_denied");
+
+    let asked = std::sync::atomic::AtomicUsize::new(0);
+    let counted = |path: &'static str, body: Vec<u8>| {
+        if path == "/v1/spaces/resolve" {
+            asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        well(path, body)
+    };
+    phone.plus_renew(&handle, counted).await.unwrap();
+    assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 1);
+    phone.watch(&input).await.unwrap();
+}
+
 /// A server that answers nothing costs the wait once per listing, however
 /// many Groups it holds, and the next listing asks it again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
