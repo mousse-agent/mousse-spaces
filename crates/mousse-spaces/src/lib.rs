@@ -934,6 +934,10 @@ async fn session(
         let Ok((guard, next, reply)) = tokio::task::spawn_blocking(move || {
             let reply = guard.respond(&mut state, frame);
             let committed = reply.kind == "ok";
+            // The Group's file was read: tell a supervisor it failed before.
+            if let (Some(group), true) = (group, reply.kind != "error") {
+                guard.hooks.read(group, None);
+            }
             (guard, state, (reply.encode(), committed))
         })
         .await

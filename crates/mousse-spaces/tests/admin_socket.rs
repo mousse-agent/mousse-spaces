@@ -871,6 +871,53 @@ async fn roster_lists_person_refs_after_initialization() {
     r.listener.abort();
 }
 
+/// The supervisor never asks again by itself: it is told when a Space whose
+/// file could not be read was read for someone else.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_space_that_could_not_be_read_is_told_once_it_was() {
+    let dir = tempfile::tempdir().unwrap();
+    let r = start(dir.path()).await;
+    initialize(&r).await;
+    let mut changes = mousse_spaces::admin_changes(&r.admin).await.unwrap();
+    let mut file = None;
+    let mut dirs = vec![dir.path().join("managed")];
+    while let Some(d) = dirs.pop() {
+        for entry in std::fs::read_dir(d).unwrap() {
+            let path = entry.unwrap().path();
+            let of_space = path.to_string_lossy().contains(&hex::encode(SPACE));
+            if path.is_dir() {
+                dirs.push(path);
+            } else if of_space && path.extension().is_some_and(|e| e == "sqlite") {
+                file = Some(path);
+            }
+        }
+    }
+    let file = file.expect("the Space's file");
+    let whole = std::fs::read(&file).unwrap();
+    let mut broken = whole.clone();
+    broken[..16].fill(0xff);
+    std::fs::write(&file, broken).unwrap();
+    let failed = admin_call(&r.admin, &roster_request(SPACE)).await.unwrap();
+    assert_eq!(outcome(&failed), "error:storage_unavailable");
+    assert!(quiet(&mut changes).await);
+    std::fs::write(&file, whole).unwrap();
+    // Nobody tries the file for this.
+    assert!(quiet(&mut changes).await);
+    let owner = key(0x33);
+    let open = pass_by(&key(0x11), &owner, "open", [0xe0; 32]);
+    let mut client = r.e.open_managed(&owner, SPACE, open).await.unwrap();
+    client.group_info().await.unwrap();
+    assert_eq!(heard(&mut changes).await, Some(SPACE));
+    client.group_info().await.unwrap();
+    assert!(quiet(&mut changes).await);
+    let reply = admin_call(&r.admin, &roster_request(SPACE)).await.unwrap();
+    assert_eq!(outcome(&reply), "roster");
+    client.group_info().await.unwrap();
+    assert!(quiet(&mut changes).await);
+    r.server.abort();
+    r.listener.abort();
+}
+
 /// `pass_by` for `purpose`, re-signed with another person and, for `join`, an invite.
 fn pass_as(device: &SoftwareKey, purpose: &str, person: [u8; 32], invite: Option<Id>) -> Vec<u8> {
     let issuer = key(0x11);
