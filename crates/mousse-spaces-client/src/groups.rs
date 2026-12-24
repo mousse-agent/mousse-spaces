@@ -813,11 +813,30 @@ impl Watch {
                     }
                     return Ok(event);
                 }
-                spaces_client::LiveEvent::Changed { revision } => {
-                    return Ok(json!({
+                spaces_client::LiveEvent::Changed {
+                    revision,
+                    channels_added,
+                    channels_removed,
+                } => {
+                    let mut event = json!({
                         "ev":"groups.changed","groupId":self.handle,
                         "reason":"revision","revision":revision.to_string()
-                    }));
+                    });
+                    if self.resumable {
+                        if !channels_added.is_empty() {
+                            event["channelsAdded"] = json!(channels_added
+                                .iter()
+                                .map(hex::encode)
+                                .collect::<Vec<_>>());
+                        }
+                        if !channels_removed.is_empty() {
+                            event["channelsRemoved"] = json!(channels_removed
+                                .iter()
+                                .map(hex::encode)
+                                .collect::<Vec<_>>());
+                        }
+                    }
+                    return Ok(event);
                 }
                 spaces_client::LiveEvent::Read { channel, max_read } => {
                     if self.read_sync {

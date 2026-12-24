@@ -11,7 +11,10 @@ use spaces_core::{
     Id,
 };
 use spaces_store::RemoteSession;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::{
+    collections::BTreeSet,
+    time::{SystemTime, UNIX_EPOCH},
+};
 
 /// Messages per channel in one poll; a full batch polls again.
 const BATCH: u64 = 12;
@@ -20,9 +23,13 @@ const BATCH_BYTES: usize = 1 << 20;
 
 /// What a sent event moves forward on the subscription.
 pub(crate) enum Mark {
-    Message(usize, u64),
-    Changed(u64),
-    Read(usize, u64),
+    Message(Id, u64),
+    Changed {
+        revision: u64,
+        added: Vec<Id>,
+        removed: Vec<Id>,
+    },
+    Read(Id, u64),
 }
 
 /// Encoded event frames with what each moves forward once sent.
@@ -39,6 +46,9 @@ pub(crate) struct Subscription {
     watch_resume: bool,
     /// Round-robin cursor so a busy channel cannot starve later channels.
     next_channel: usize,
+    /// Channels visible to this principal at the last acknowledged revision
+    /// (populated for `watch-resume` subscriptions to compute visibility diffs).
+    visible_channels: BTreeSet<Id>,
 }
 
 impl State {
@@ -61,9 +71,37 @@ impl Subscription {
     /// Record an event as sent. Unsent events are read again on the next poll.
     pub fn delivered(&mut self, mark: Mark) {
         match mark {
-            Mark::Message(i, seq) => self.channels[i].1 = seq,
-            Mark::Changed(revision) => self.revision = revision,
-            Mark::Read(i, seq) => self.last_reads[i] = self.last_reads[i].max(seq),
+            Mark::Message(channel, seq) => {
+                if let Some((_, cur)) = self.channels.iter_mut().find(|(id, _)| *id == channel) {
+                    *cur = seq;
+                }
+            }
+            Mark::Changed {
+                revision,
+                added,
+                removed,
+            } => {
+                self.revision = revision;
+                for id in added {
+                    self.visible_channels.insert(id);
+                }
+                for id in &removed {
+                    self.visible_channels.remove(id);
+                    if let Some(pos) = self.channels.iter().position(|(c, _)| c == id) {
+                        self.channels.remove(pos);
+                        if pos < self.last_reads.len() {
+                            self.last_reads.remove(pos);
+                        }
+                    }
+                }
+            }
+            Mark::Read(channel, seq) => {
+                if let Some(pos) = self.channels.iter().position(|(id, _)| *id == channel) {
+                    if let Some(last) = self.last_reads.get_mut(pos) {
+                        *last = (*last).max(seq);
+                    }
+                }
+            }
         }
     }
 }
@@ -218,6 +256,11 @@ impl Engine {
             }
             heads.push(Map(item));
         }
+        let visible_channels = if watch_resume {
+            session.visible_channel_ids()?.into_iter().collect()
+        } else {
+            BTreeSet::new()
+        };
         let body = pack(vec![(1, Uint(revision)), (2, Array(heads))]);
         Ok((
             body,
@@ -231,6 +274,7 @@ impl Engine {
                 read_sync,
                 watch_resume,
                 next_channel: 0,
+                visible_channels,
             },
         ))
     }
@@ -256,10 +300,41 @@ impl Engine {
         if sub.watch_resume && revision < sub.revision {
             return Err(super::ResetRequired.into());
         }
+        let mut removed_now: BTreeSet<Id> = BTreeSet::new();
         if revision != sub.revision {
+            let (added, removed) = if sub.watch_resume {
+                let visible_now: BTreeSet<Id> =
+                    session.visible_channel_ids()?.into_iter().collect();
+                let added: Vec<Id> = visible_now
+                    .difference(&sub.visible_channels)
+                    .copied()
+                    .collect();
+                let removed: Vec<Id> = sub
+                    .visible_channels
+                    .difference(&visible_now)
+                    .copied()
+                    .collect();
+                for id in &removed {
+                    removed_now.insert(*id);
+                }
+                (added, removed)
+            } else {
+                (Vec::new(), Vec::new())
+            };
+            let mut fields = vec![(1, text("changed")), (6, Uint(revision))];
+            if !added.is_empty() {
+                fields.push((7, Array(added.iter().map(|id| bytes(id)).collect())));
+            }
+            if !removed.is_empty() {
+                fields.push((8, Array(removed.iter().map(|id| bytes(id)).collect())));
+            }
             out.push((
-                frame(pack(vec![(1, text("changed")), (6, Uint(revision))])),
-                Mark::Changed(revision),
+                frame(pack(fields)),
+                Mark::Changed {
+                    revision,
+                    added,
+                    removed,
+                },
             ));
         }
         let mut bytes_out: usize = out.iter().map(|(f, _)| f.len()).sum();
@@ -275,13 +350,42 @@ impl Engine {
         };
         'channels: for offset in 0..count {
             let i = (start + offset) % count;
-            let (channel, after) = &sub.channels[i];
-            let page = session.since(*channel, *after, BATCH)?;
-            if sub.watch_resume && page.head < *after {
+            let (channel, after) = sub.channels[i];
+            if removed_now.contains(&channel) {
+                sub.next_channel = (i + 1) % count;
+                continue;
+            }
+            let page = match session.since(channel, after, BATCH) {
+                Ok(page) => page,
+                Err(spaces_store::Error::Policy(spaces_core::Error::Denied))
+                    if sub.watch_resume && session.revision().is_ok() =>
+                {
+                    // Lost access to one channel while staying in the Group.
+                    removed_now.insert(channel);
+                    if out.is_empty() {
+                        out.push((
+                            frame(pack(vec![
+                                (1, text("changed")),
+                                (6, Uint(revision)),
+                                (8, Array(vec![bytes(&channel)])),
+                            ])),
+                            Mark::Changed {
+                                revision,
+                                added: Vec::new(),
+                                removed: vec![channel],
+                            },
+                        ));
+                    }
+                    sub.next_channel = (i + 1) % count;
+                    continue;
+                }
+                Err(e) => return Err(e.into()),
+            };
+            if sub.watch_resume && page.head < after {
                 return Err(super::ResetRequired.into());
             }
             more |= page.rows.len() as u64 == BATCH;
-            let mut last = *after;
+            let mut last = after;
             // Retention purged messages after this cursor: move it past them.
             // Only a client that declared the floor feature understands this.
             if page.floor > last {
@@ -290,19 +394,19 @@ impl Engine {
                 }
                 let encoded = frame(pack(vec![
                     (1, text("floor")),
-                    (2, bytes(channel)),
+                    (2, bytes(&channel)),
                     (3, Uint(page.floor)),
                 ]));
                 bytes_out += encoded.len();
                 last = page.floor;
-                out.push((encoded, Mark::Message(i, last)));
+                out.push((encoded, Mark::Message(channel, last)));
             }
             for row in page.rows {
                 ensure(row.seq == last + 1)?;
                 let seq = row.seq;
                 let mut fields = vec![
                     (1, text("message")),
-                    (2, bytes(channel)),
+                    (2, bytes(&channel)),
                     (3, Uint(row.seq)),
                     (4, Uint(row.committed)),
                     (5, Bytes(row.signed)),
@@ -320,28 +424,32 @@ impl Engine {
                 }
                 bytes_out += encoded.len();
                 last = seq;
-                out.push((encoded, Mark::Message(i, seq)));
+                out.push((encoded, Mark::Message(channel, seq)));
             }
             sub.next_channel = (i + 1) % count;
         }
         if sub.read_sync && sub.member_id.is_some() {
-            let ids: Vec<Id> = sub.channels.iter().map(|(id, _)| *id).collect();
-            if let Ok((_, reads)) = session.read_positions(&ids) {
-                for (i, ((channel, _), (&prev, &curr))) in sub
-                    .channels
-                    .iter()
-                    .zip(sub.last_reads.iter().zip(reads.iter()))
-                    .enumerate()
-                {
-                    if curr > prev {
-                        let encoded = frame(pack(vec![
-                            (1, text("read")),
-                            (2, bytes(channel)),
-                            (3, Uint(curr)),
-                        ]));
-                        if bytes_out + encoded.len() <= BATCH_BYTES {
-                            bytes_out += encoded.len();
-                            out.push((encoded, Mark::Read(i, curr)));
+            let active: Vec<(Id, u64)> = sub
+                .channels
+                .iter()
+                .zip(sub.last_reads.iter())
+                .filter(|((id, _), _)| !removed_now.contains(id))
+                .map(|((id, _), &prev)| (*id, prev))
+                .collect();
+            let ids: Vec<Id> = active.iter().map(|(id, _)| *id).collect();
+            if !ids.is_empty() {
+                if let Ok((_, reads)) = session.read_positions(&ids) {
+                    for ((channel, prev), curr) in active.into_iter().zip(reads.into_iter()) {
+                        if curr > prev {
+                            let encoded = frame(pack(vec![
+                                (1, text("read")),
+                                (2, bytes(&channel)),
+                                (3, Uint(curr)),
+                            ]));
+                            if bytes_out + encoded.len() <= BATCH_BYTES {
+                                bytes_out += encoded.len();
+                                out.push((encoded, Mark::Read(channel, curr)));
+                            }
                         }
                     }
                 }

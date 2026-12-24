@@ -462,7 +462,43 @@ impl Queue {
                 if let Some((_, existing)) = p.items.iter_mut().find(|(w, v)| {
                     *w == watch && v.get("reason").and_then(Value::as_str) == Some("revision")
                 }) {
-                    *existing = event.clone();
+                    let mut merged = event.clone();
+                    let ids = |v: &Value, key: &str| -> std::collections::BTreeSet<String> {
+                        v.get(key)
+                            .and_then(Value::as_array)
+                            .map(|a| {
+                                a.iter()
+                                    .filter_map(Value::as_str)
+                                    .map(str::to_owned)
+                                    .collect()
+                            })
+                            .unwrap_or_default()
+                    };
+                    let old_added = ids(existing, "channelsAdded");
+                    let old_removed = ids(existing, "channelsRemoved");
+                    let new_added = ids(&event, "channelsAdded");
+                    let new_removed = ids(&event, "channelsRemoved");
+                    let net_added: Vec<String> = old_added
+                        .union(&new_added)
+                        .filter(|id| !new_removed.contains(*id))
+                        .cloned()
+                        .collect();
+                    let net_removed: Vec<String> = old_removed
+                        .union(&new_removed)
+                        .filter(|id| !new_added.contains(*id))
+                        .cloned()
+                        .collect();
+                    if net_added.is_empty() {
+                        merged.as_object_mut().unwrap().remove("channelsAdded");
+                    } else {
+                        merged["channelsAdded"] = json!(net_added);
+                    }
+                    if net_removed.is_empty() {
+                        merged.as_object_mut().unwrap().remove("channelsRemoved");
+                    } else {
+                        merged["channelsRemoved"] = json!(net_removed);
+                    }
+                    *existing = merged;
                     true
                 } else {
                     false
