@@ -1220,10 +1220,20 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
     /// them yet, as `(bot ID, name, owner member ID)`. Withdraw one with
     /// `Action::RemoveBot`.
     pub async fn pending_bots(&mut self) -> Result<Vec<(Id, String, Id)>> {
+        match self.read_pending_bots().await {
+            // The Group changed between two pages: read it once more.
+            Err(Error::Stale) => self.read_pending_bots().await,
+            result => result,
+        }
+    }
+
+    async fn read_pending_bots(&mut self) -> Result<Vec<(Id, String, Id)>> {
+        let paged = self.transport.large_rosters;
         let mut bots: Vec<(Id, String, Id)> = Vec::new();
+        let mut read_at = None;
         loop {
             let mut body = Vec::new();
-            if self.transport.large_rosters {
+            if paged {
                 body.push((2, Uint(ROSTER_PAGE)));
                 body.extend(bots.last().map(|(id, ..)| (1, bytes(id))));
             }
@@ -1233,8 +1243,15 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
                 .await?;
             let rows = f.array(1)?;
             let next = wire::optional_id(&mut f, 2)?;
-            if rows.len() > ROSTER_PAGE as usize {
+            // A next page that brings nothing new could go on for ever.
+            if rows.len() > ROSTER_PAGE as usize || (next.is_some() && rows.is_empty()) {
                 return Err(Error::Invalid);
+            }
+            if paged {
+                let revision = count(&mut f, 3)?;
+                if *read_at.get_or_insert(revision) != revision {
+                    return Err(Error::Stale);
+                }
             }
             for row in rows {
                 let mut p = Fields::from_value(row)?;

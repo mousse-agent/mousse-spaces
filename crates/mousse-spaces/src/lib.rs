@@ -764,7 +764,7 @@ async fn session(
         // Each page of a large roster is its own request.
         if matches!(
             frame.kind.as_str(),
-            "channel.list" | "group.roster" | "channel.roster"
+            "channel.list" | "group.roster" | "channel.roster" | "bot.pending"
         ) {
             left += 1;
         }

@@ -759,7 +759,7 @@ impl RemoteSession<'_> {
         &self,
         after: Option<Id>,
         take: usize,
-    ) -> Result<Vec<crate::PendingBot>> {
+    ) -> Result<(Vec<crate::PendingBot>, u64)> {
         self.0.pending_bots_after(after, take)
     }
 

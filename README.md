@@ -289,7 +289,8 @@ bots in any number: `group.roster` takes limits up to 256 (24 on an older
 server), and `channel.roster` pages up to 512 IDs of the `members` or `bots`
 with access to one channel. `channel.info` with key 2 set to 1 leaves out both
 ID lists, so its size never depends on the channel, and `bot.pending` takes
-`(after?, limit)` with limits up to 256 and adds `next` at key 2.
+`(after?, limit)` with limits up to 256 and adds `next` at key 2 and the Group
+revision at key 3: pages of different revisions are not one list.
 `Client::channel_info` joins these pages; `Client::channel_state` reads the
 channel without them. Without key 2, `channel.info` and `bot.pending` answer
 `update_required` once a list passes 256 entries, the most an older client

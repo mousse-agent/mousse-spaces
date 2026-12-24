@@ -896,7 +896,8 @@ impl Engine {
                         };
                         // An older client reads one bounded reply. Never cut it short.
                         let take = limit.unwrap_or(LISTED);
-                        let mut pending = session.pending_bots_after(after, take + 1)?;
+                        let (mut pending, revision) =
+                            session.pending_bots_after(after, take + 1)?;
                         let more = pending.len() > take;
                         if more && limit.is_none() {
                             return Err(UpdateRequired.into());
@@ -915,6 +916,7 @@ impl Engine {
                             .collect();
                         let mut fields = vec![(1, Array(rows))];
                         fields.extend(next.map(|id: Id| (2, bytes(&id))));
+                        fields.extend(limit.map(|_| (3, Uint(revision))));
                         pack(fields)
                     }
                     "pending.list" => {
