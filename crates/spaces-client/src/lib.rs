@@ -780,7 +780,7 @@ impl Draft {
         save_record(path, self.server, &self.signed, self.annotation())
     }
     pub fn load(path: &Path) -> Result<Self> {
-        let (server, signed, meta) = load_record(path)?;
+        let (server, signed, meta) = load_record(path, RECORD)?;
         Self::open(server, signed, meta)
     }
     fn open(server: PublicKey, signed: Vec<u8>, meta: Option<Vec<u8>>) -> Result<Self> {
@@ -807,6 +807,8 @@ impl Draft {
 
 /// The largest outbox record: one message, one annotation and the server key.
 const RECORD: usize = 19_000;
+/// The most read of a saved command, which names everyone a channel is for.
+const COMMAND_RECORD: usize = 64 << 20;
 
 fn encode_record(server: PublicKey, signed: &[u8], meta: Option<&[u8]>) -> Vec<u8> {
     let mut fields = vec![(1, wire::key(server)), (2, bytes(signed))];
@@ -840,16 +842,16 @@ fn save_record(path: &Path, server: PublicKey, signed: &[u8], meta: Option<&[u8]
 }
 type Record = (PublicKey, Vec<u8>, Option<Vec<u8>>);
 
-fn load_record(path: &Path) -> Result<Record> {
+fn load_record(path: &Path, limit: usize) -> Result<Record> {
     let mut data = Vec::new();
     File::open(path)
-        .and_then(|file| file.take(RECORD as u64).read_to_end(&mut data))
+        .and_then(|file| file.take(limit as u64).read_to_end(&mut data))
         .map_err(|_| Error::Outbox)?;
-    decode_record(&data)
+    decode_record(&data, limit)
 }
 
-fn decode_record(data: &[u8]) -> Result<Record> {
-    if data.len() >= RECORD {
+fn decode_record(data: &[u8], limit: usize) -> Result<Record> {
+    if data.len() >= limit {
         return Err(Error::Invalid);
     }
     let mut f = Fields::decode(data)?;
@@ -1058,7 +1060,7 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
 
     /// Restore a command saved with [`PreparedCommand::record`] for this session.
     pub fn restore_command(&self, record: &[u8]) -> Result<PreparedCommand> {
-        let (server, signed, meta) = decode_record(record)?;
+        let (server, signed, meta) = decode_record(record, COMMAND_RECORD)?;
         if meta.is_some() {
             return Err(Error::Invalid);
         }
@@ -1068,7 +1070,7 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
     }
 
     pub fn load_command(&self, path: &Path) -> Result<PreparedCommand> {
-        let (server, signed, meta) = load_record(path)?;
+        let (server, signed, meta) = load_record(path, COMMAND_RECORD)?;
         if meta.is_some() {
             return Err(Error::Invalid);
         }
@@ -1099,10 +1101,27 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
     ) -> Result<CommandInFlight<'_>> {
         let command = self.verify_command(saved)?;
         let request = random()?;
-        self.ready()
-            .await?
-            .write(kind, request, pack(vec![(1, bytes(&saved.signed))]))
-            .await?;
+        let transport = self.ready().await?;
+        // The frame around the record takes less than 256 bytes.
+        let body = if saved.signed.len() + 256 <= wire::CONTROL {
+            vec![(1, bytes(&saved.signed))]
+        } else if transport.large_commands {
+            // The same signed record in parts: the server runs all of it or nothing.
+            let digest = bytes(&<sha2::Sha256 as sha2::Digest>::digest(&saved.signed));
+            let mut held = 0;
+            for part in saved.signed.chunks(wire::COMMAND_PART) {
+                let body = vec![(1, digest.clone()), (2, Uint(held)), (3, bytes(part))];
+                let mut f = transport.exchange("command.part", pack(body), "ok").await?;
+                held += part.len() as u64;
+                if count(&mut f, 1)? != held {
+                    return Err(Error::Invalid);
+                }
+            }
+            vec![(2, digest)]
+        } else {
+            return Err(Error::Limit);
+        };
+        transport.write(kind, request, pack(body)).await?;
         Ok(CommandInFlight {
             transport: &mut self.transport,
             revision: &mut self.revision,
@@ -1342,7 +1361,7 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
 
     /// Recover only the original signed intent for this authenticated session.
     pub fn restore_draft(&self, record: &[u8], channel: Id, text: &str) -> Result<Draft> {
-        let (server, signed, meta) = decode_record(record)?;
+        let (server, signed, meta) = decode_record(record, RECORD)?;
         let draft = Draft::open(server, signed, meta)?;
         self.check_draft(&draft)?;
         if draft.message.channel != channel || draft.message.text != text {

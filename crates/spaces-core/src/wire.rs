@@ -41,6 +41,11 @@ pub const FEATURE_READ_SYNC: &str = "read-sync";
 /// `channel.info` without its ID lists, `channel.roster` and paged
 /// `bot.pending`.
 pub const FEATURE_LARGE_ROSTERS: &str = "large-rosters";
+/// Echoed in `challenge` field 2 by servers that take a signed command too
+/// large for one frame as `command.part` frames, then run it by its digest.
+pub const FEATURE_LARGE_COMMANDS: &str = "large-commands";
+/// Bytes of a signed command in one `command.part`.
+pub const COMMAND_PART: usize = 12 * 1024;
 pub type Hash = [u8; 32];
 #[derive(Debug, thiserror::Error)]
 #[error("invalid_record")]
@@ -874,7 +879,7 @@ impl Action {
                 let update = verb == "channel.update";
                 let first = if update { 2 } else { 1 };
                 // The store validates the name after authorizing the mutation.
-                // The size of the signed record bounds both lists.
+                // The frame, or the server's room for its parts, bounds both lists.
                 let selection = Selection {
                     name: p.text(first)?,
                     members: read_ids(&mut p, first + 1, usize::MAX)?,
@@ -1031,7 +1036,6 @@ impl Mutation {
         g: Option<Id>,
         member: Option<Id>,
     ) -> Result<(Self, u64)> {
-        ensure(raw.len() <= CONTROL)?;
         let mut f = Fields::decode(&checked(raw, actor)?)?;
         ensure(
             f.text(1)? == "mousse-spaces-command-v1"
@@ -1047,7 +1051,10 @@ impl Mutation {
         } else {
             None
         };
-        let action = Action::parse(&f.text(6)?, &f.bytes(7)?, op, actor, member)?;
+        // Only a channel's access list grows with the Group.
+        let verb = f.text(6)?;
+        ensure(raw.len() <= CONTROL || matches!(&*verb, "channel.create" | "channel.update"))?;
+        let action = Action::parse(&verb, &f.bytes(7)?, op, actor, member)?;
         f.finish()?;
         Ok((
             Self {

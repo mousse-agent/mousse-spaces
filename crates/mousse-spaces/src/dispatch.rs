@@ -293,6 +293,8 @@ pub(crate) enum State {
         features: Features,
         /// Member ID recorded after a `read.advance` for targeted wakeup.
         read_member: Option<Id>,
+        /// The parts so far of a command too large for one frame.
+        upload: Option<Upload>,
     },
     /// A device revoked by its own leave or Group deletion: status only.
     /// A hosted one keeps the pass it was admitted under.
@@ -335,6 +337,68 @@ impl State {
             State::Active { proof, .. } | State::Departed(proof, _) => proof.group(),
             _ => None,
         }
+    }
+}
+
+/// A signed command arriving in parts. Nothing runs until all of it is here
+/// and matches its digest; a lost socket drops it.
+pub(crate) struct Upload {
+    digest: [u8; 32],
+    signed: Vec<u8>,
+    /// The most it may hold: a command naming everyone in the Group.
+    room: usize,
+}
+impl Upload {
+    /// Add the part in `body`; returns the bytes held. A part at 0 starts over.
+    fn add(
+        slot: &mut Option<Self>,
+        body: &[u8],
+        room: impl FnOnce() -> Result<usize>,
+    ) -> Result<u64> {
+        let mut f = Fields::decode(body)?;
+        let digest = f.fixed(1)?;
+        let at = count(&mut f, 2)?;
+        let part = f.bytes(3)?;
+        f.finish()?;
+        ensure((1..=wire::COMMAND_PART).contains(&part.len()))?;
+        if at == 0 {
+            *slot = Some(Self {
+                digest,
+                signed: Vec::new(),
+                room: room()?,
+            });
+        }
+        let held = slot
+            .as_mut()
+            .filter(|u| u.digest == digest && u.signed.len() as u64 == at)
+            .ok_or(wire::Invalid)?;
+        if held.signed.len() + part.len() > held.room {
+            *slot = None;
+            return Err(spaces_store::Error::from(spaces_core::Error::Limit).into());
+        }
+        held.signed.extend(part);
+        Ok(held.signed.len() as u64)
+    }
+
+    /// The signed command of a `command` or `status`: in the frame itself, or
+    /// the finished upload it names. An upload is used once.
+    fn signed(slot: &mut Option<Self>, body: &[u8]) -> Result<Vec<u8>> {
+        let mut f = Fields::decode(body)?;
+        let signed = match f.optional(1) {
+            Some(Bytes(signed)) => signed,
+            Some(_) => return Err(wire::Invalid.into()),
+            None => {
+                let digest: [u8; 32] = f.fixed(2)?;
+                let held = slot.take().ok_or(wire::Invalid)?;
+                ensure(
+                    held.digest == digest
+                        && <sha2::Sha256 as sha2::Digest>::digest(&held.signed)[..] == digest,
+                )?;
+                held.signed
+            }
+        };
+        f.finish()?;
+        Ok(signed)
     }
 }
 
@@ -530,6 +594,7 @@ impl Engine {
                         Array(vec![
                             Text(wire::FEATURE_READ_SYNC.into()),
                             Text(wire::FEATURE_LARGE_ROSTERS.into()),
+                            Text(wire::FEATURE_LARGE_COMMANDS.into()),
                         ]),
                     ),
                 ]);
@@ -559,6 +624,7 @@ impl Engine {
                                 channel_cursor: None,
                                 features,
                                 read_member: None,
+                                upload: None,
                             },
                             Admitted::Once(endpoint, seq) => State::Finished(endpoint, seq),
                             Admitted::Departed(live) => State::Departed(proof, Some(live)),
@@ -650,6 +716,7 @@ impl Engine {
                     channel_cursor: None,
                     features,
                     read_member: None,
+                    upload: None,
                 };
                 Ok(("ok", body))
             }
@@ -688,6 +755,7 @@ impl Engine {
                     channel_cursor,
                     features,
                     read_member,
+                    upload,
                 },
             ) if proof.group() == r.group => {
                 let session = match (&mut self.backend, grant.as_deref().copied()) {
@@ -830,8 +898,17 @@ impl Engine {
                             (5, Uint(u64::from(people.members_can_invite))),
                         ])
                     }
+                    "command.part" => {
+                        let room = || {
+                            // An ID takes 17 bytes, besides all else a small command holds.
+                            let ids = usize::try_from(session.principals()?)?;
+                            Ok(ids.saturating_mul(17).saturating_add(wire::CONTROL))
+                        };
+                        let held = Upload::add(upload, &r.body, room)?;
+                        pack(vec![(1, Uint(held))])
+                    }
                     "command" | "status" => {
-                        let signed = single(&r.body)?;
+                        let signed = Upload::signed(upload, &r.body)?;
                         let (receipt, action) = if kind == "status" {
                             session.command_status(&signed)?
                         } else {
@@ -1262,5 +1339,57 @@ mod tests {
         assert!(l
             .renew(&pass(1_000), grant(t + Duration::from_secs(60)), 1_000, t)
             .is_err());
+    }
+}
+
+#[cfg(test)]
+mod upload_tests {
+    use super::*;
+
+    fn part(digest: [u8; 32], at: u64, bytes: &[u8]) -> Vec<u8> {
+        let bytes = Bytes(bytes.to_vec());
+        pack(vec![(1, Bytes(digest.to_vec())), (2, Uint(at)), (3, bytes)])
+    }
+
+    #[test]
+    fn an_upload_runs_only_whole_in_order_once_and_within_its_room() {
+        let signed = vec![7; 30_000];
+        let digest: [u8; 32] = <sha2::Sha256 as sha2::Digest>::digest(&signed).into();
+        let named = pack(vec![(2, Bytes(digest.to_vec()))]);
+        let room = || Ok(30_000);
+        let cut = wire::COMMAND_PART;
+        let mut slot = None;
+        // Nothing yet, a part from the middle, and an empty or oversized one.
+        assert!(Upload::signed(&mut slot, &named).is_err());
+        assert!(Upload::add(&mut slot, &part(digest, 5, &signed[..9]), room).is_err());
+        assert!(Upload::add(&mut slot, &part(digest, 0, &[]), room).is_err());
+        assert!(Upload::add(&mut slot, &part(digest, 0, &signed[..=cut]), room).is_err());
+
+        let first = part(digest, 0, &signed[..cut]);
+        assert_eq!(Upload::add(&mut slot, &first, room).unwrap(), cut as u64);
+        // A repeated, skipped or foreign part adds nothing.
+        for (d, at) in [(digest, 1), (digest, 2 * cut as u64), ([1; 32], cut as u64)] {
+            assert!(Upload::add(&mut slot, &part(d, at, &signed[..9]), room).is_err());
+        }
+        // Run too early: refused, and what was there is gone.
+        assert!(Upload::signed(&mut slot, &named).is_err());
+        assert!(slot.is_none());
+
+        // Whole and in order, after starting over.
+        for _ in 0..2 {
+            for (n, bytes) in signed.chunks(cut).enumerate() {
+                Upload::add(&mut slot, &part(digest, (n * cut) as u64, bytes), room).unwrap();
+            }
+        }
+        assert_eq!(Upload::signed(&mut slot, &named).unwrap(), signed);
+        assert!(Upload::signed(&mut slot, &named).is_err());
+
+        // One byte more than the Group's room is refused and freed.
+        let small = || Ok(cut + 1);
+        Upload::add(&mut slot, &first, small).unwrap();
+        let over = part(digest, cut as u64, &signed[..2]);
+        let err = Upload::add(&mut slot, &over, small).unwrap_err();
+        assert_eq!(failure(err.downcast_ref(), true, false).0, "limit");
+        assert!(slot.is_none());
     }
 }

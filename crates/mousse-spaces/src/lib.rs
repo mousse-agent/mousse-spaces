@@ -50,7 +50,7 @@ const SIGNING_IN: usize = 64;
 /// How long to wait before accepting again when the system has no room for
 /// another socket.
 const ACCEPT_AGAIN: Duration = Duration::from_millis(100);
-/// Requests one socket may send, besides reading pages of a list.
+/// Requests one socket may send, besides pages of a list and parts of a command.
 const MESSAGES: usize = 256;
 /// How long one event may wait for a subscriber's socket. A subscriber that
 /// falls further behind loses its connection and resumes from its cursors.
@@ -727,6 +727,7 @@ async fn session(
                 "hello"
                     | "auth"
                     | "command"
+                    | "command.part"
                     | "status"
                     | "send"
                     | "history"
@@ -761,10 +762,10 @@ async fn session(
             .await;
             return;
         };
-        // Each page of a large roster is its own request.
+        // Each page of a large roster, and part of a large save, is its own request.
         if matches!(
             frame.kind.as_str(),
-            "channel.list" | "group.roster" | "channel.roster" | "bot.pending"
+            "channel.list" | "group.roster" | "channel.roster" | "bot.pending" | "command.part"
         ) {
             left += 1;
         }

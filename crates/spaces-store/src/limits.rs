@@ -237,8 +237,11 @@ pub(super) fn command_limits(
             let (members, bots) = crate::view::selection(db, actor, &channel)?;
             channel.name == spec.name
                 && (spec.members.len() < members.len() || spec.bots.len() < bots.len())
-                && spec.members.iter().all(|id| members.contains(id))
-                && spec.bots.iter().all(|id| bots.contains(id))
+                && spec
+                    .members
+                    .iter()
+                    .all(|id| members.binary_search(id).is_ok())
+                && spec.bots.iter().all(|id| bots.binary_search(id).is_ok())
         }
         _ => false,
     };

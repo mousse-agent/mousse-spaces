@@ -24,6 +24,8 @@ mod devices;
 mod directory;
 #[path = "standalone_roundtrip/large_rosters.rs"]
 mod large_rosters;
+#[path = "standalone_roundtrip/large_saves.rs"]
+mod large_saves;
 #[path = "standalone_roundtrip/legacy.rs"]
 mod legacy;
 #[path = "standalone_roundtrip/lifecycle.rs"]

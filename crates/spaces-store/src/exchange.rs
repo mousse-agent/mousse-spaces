@@ -771,6 +771,21 @@ impl RemoteSession<'_> {
         self.0.apply_signed(signed, now)
     }
 
+    /// How many active people and bots the Group has together.
+    pub fn principals(&self) -> Result<u64> {
+        self.0.transaction(Deferred, |db, actor| {
+            if !matches!(actor, Principal::Person { .. }) {
+                return Err(Denied.into());
+            }
+            counter(db.query_row(
+                "SELECT (SELECT count(*) FROM members WHERE active)
+                    + (SELECT count(*) FROM active_bots)",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+    }
+
     pub fn command_status(&self, signed: &[u8]) -> Result<(Receipt, Action)> {
         self.0.signed_command(signed, None)
     }
