@@ -980,6 +980,57 @@ async fn deny_waits_for_an_authorized_event_and_nothing_follows_it() {
     r.shutdown().await;
 }
 
+/// A request that passed its denial check may still commit. `deny` answers after
+/// that, and refuses whatever comes later at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn deny_waits_for_a_request_that_still_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("managed");
+    let r = start(&root).await;
+    let (issuer, owner) = (key(0x11), key(0x33));
+    let bound = pass(&issuer, &owner, "initialize");
+    let made = r.e.initialize(&owner, SPACE, bound, OP, "Team", "Ada");
+    let general = made.await.unwrap().general;
+    let open = || async {
+        let e = r.e.clone();
+        let owner: &'static SoftwareKey = Box::leak(Box::new(key(0x33)));
+        let bound = pass(&key(0x11), owner, "open");
+        e.open_managed(owner, SPACE, bound).await
+    };
+    let mut w = open().await.unwrap();
+    let mut late = open().await.unwrap();
+    let file = root.join("spaces").join(hex::encode(SPACE));
+    let blocker = rusqlite::Connection::open(file.join("space.sqlite")).unwrap();
+    blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let sending = tokio::spawn(async move {
+        let draft = w.prepare(general, "running").unwrap();
+        w.transmit(&draft).await?.acknowledge().await
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let path = r.admin.clone();
+    let until = now().unwrap() + 60_000;
+    let mut deny = tokio::spawn(async move { admin_deny(&path, [0xe0; 32], until).await });
+    let early = tokio::time::timeout(Duration::from_millis(300), &mut deny).await;
+    assert!(early.is_err(), "deny returned while a request still ran");
+    // It holds already for all others.
+    assert!(r.denials.denied(&[0xe0; 32], now().unwrap()));
+    assert!(late.history(general, None).await.is_err());
+    let messages = || -> i64 {
+        blocker
+            .query_row("SELECT count(*) FROM messages", [], |r| r.get(0))
+            .unwrap()
+    };
+    assert_eq!(messages(), 0);
+    blocker.execute_batch("ROLLBACK").unwrap();
+    assert_eq!(deny.await.unwrap(), "denied");
+    // It is committed by now, and its reply does not leave any more.
+    assert_eq!(messages(), 1);
+    assert!(sending.await.unwrap().is_err());
+    assert!(open().await.is_err());
+    r.shutdown().await;
+}
+
 fn short_pass(device: u8, lifetime_ms: u64) -> Vec<u8> {
     pass_with(
         &key(0x11),

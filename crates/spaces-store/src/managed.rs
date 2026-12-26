@@ -11,20 +11,27 @@ mod catalog;
 #[cfg(test)]
 mod tests;
 
-use crate::{files, install_schema, limits, recovery, Error, GroupLimits, Id, Result};
+use crate::{
+    files, install_schema, limits, opened::Held, recovery, Error, GroupLimits, Id, Result,
+};
 use rusqlite::{params, Connection, TransactionBehavior};
 use spaces_core::{wire::MAX, Error::Limit};
 use std::{
     fs::File,
     path::{Path, PathBuf},
+    sync::{Mutex, MutexGuard},
 };
 
 pub(super) const MARKER: &str = "managed.v1";
 
 /// An exclusive managed root. The host authenticates assignments before staging.
+/// Calls for different Spaces can run side by side; those for one Space wait
+/// for each other.
 pub struct ManagedStore {
     spaces: PathBuf,
-    catalog: Connection,
+    /// Which Spaces there are. Held for a moment, never while waiting for a
+    /// Space: see [`crate::opened`].
+    catalog: Mutex<Connection>,
     pub(crate) opened: crate::opened::Opened,
     _lock: File,
 }
@@ -47,14 +54,29 @@ pub struct StageReceipt {
 }
 
 impl ManagedStore {
+    fn catalog(&self) -> MutexGuard<'_, Connection> {
+        self.catalog.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// Reserve one assignment and persist its empty database. Retry the exact
     /// request after any uncertain result. No epoch transition is implied.
-    pub fn stage(&mut self, request: StageRequest) -> Result<StageReceipt> {
+    pub fn stage(&self, request: StageRequest) -> Result<StageReceipt> {
         self.stage_with_sync(request, files::sync_directory)
     }
 
     fn stage_with_sync(
-        &mut self,
+        &self,
+        request: StageRequest,
+        sync: impl FnMut(&Path) -> Result<()>,
+    ) -> Result<StageReceipt> {
+        self.opened.hold(request.space_id, |held| {
+            self.stage_held(held, request, sync)
+        })
+    }
+
+    fn stage_held(
+        &self,
+        held: &Held<'_>,
         request: StageRequest,
         mut sync: impl FnMut(&Path) -> Result<()>,
     ) -> Result<StageReceipt> {
@@ -65,7 +87,7 @@ impl ManagedStore {
         if !files::check(&self.spaces, true)? {
             return Err(Error::Invalid);
         }
-        if self.catalog.query_row(
+        if self.catalog().query_row(
             "SELECT EXISTS(SELECT 1 FROM retired WHERE space_id=?)",
             [request.space_id],
             |r| r.get::<_, bool>(0),
@@ -74,12 +96,12 @@ impl ManagedStore {
         }
         let (receipt, complete) = self.reserve(request)?;
         if !complete {
-            files::checkpoint(&self.catalog)?;
+            files::checkpoint(&self.catalog())?;
             sync(self.spaces.parent().ok_or(Error::Invalid)?)?;
         }
 
         // A retry checks the file again.
-        self.opened.close(request.space_id);
+        drop(held.take());
         let dir = files::slot(&self.spaces, request.space_id, !complete)?;
         let mut db = receipt.connect(&dir, !complete, request.limits)?;
         if !complete && files::empty(&db)? {
@@ -117,7 +139,7 @@ impl ManagedStore {
             files::flush_group(db, &dir)?;
             sync(&dir)?;
             sync(&self.spaces)?;
-            if self.catalog.execute(
+            if self.catalog().execute(
                 "UPDATE stages SET complete=1 WHERE handle=? AND complete=0",
                 [receipt.handle],
             )? != 1
@@ -181,11 +203,16 @@ impl ManagedStore {
     /// The roster of an initialized Space, read in one transaction so the
     /// epoch, sequence and entries form one snapshot.
     pub fn roster(&self, space_id: Id) -> Result<Option<ManagedRoster>> {
-        if self.initialization(space_id)?.is_none() {
+        self.opened
+            .hold(space_id, |held| self.roster_held(held, space_id))
+    }
+
+    fn roster_held(&self, held: &Held<'_>, space_id: Id) -> Result<Option<ManagedRoster>> {
+        if self.initialization_held(held, space_id)?.is_none() {
             return Ok(None);
         }
         let receipt = self.assignment(space_id)?.ok_or(Error::Invalid)?;
-        self.with(receipt, |db| {
+        self.with_held(held, receipt, |db| {
         let tx = db.transaction()?;
         let (epoch, seq) = tx.query_row(
             "SELECT s.epoch,r.seq FROM stage s, roster_seq r WHERE s.singleton=1 AND r.singleton=1",
@@ -222,7 +249,7 @@ impl ManagedStore {
     }
 
     fn policy(&self, space_id: Id) -> Result<GroupLimits> {
-        Ok(self.catalog.query_row(
+        Ok(self.catalog().query_row(
             "SELECT version,max_people,max_bytes,read_only FROM stages WHERE space_id=?",
             [space_id],
             |r| {
@@ -242,7 +269,7 @@ impl ManagedStore {
     pub fn assignment(&self, space_id: Id) -> Result<Option<StageReceipt>> {
         use rusqlite::OptionalExtension;
         Ok(self
-            .catalog
+            .catalog()
             .query_row(
                 "SELECT epoch,job_id,handle FROM stages WHERE space_id=? AND complete=1",
                 [space_id],
@@ -284,17 +311,24 @@ impl ManagedStore {
         endpoint_ref: [u8; 32],
         now_ms: u64,
     ) -> Result<RevokeEndpointOutcome> {
-        revoke_endpoint_in(self, space_id, endpoint_ref, now_ms)
+        self.opened.hold(space_id, |held| {
+            revoke_endpoint_in(self, held, space_id, endpoint_ref, now_ms)
+        })
     }
 
     /// The initialization of `space_id`'s completed stage, once the owner
     /// has initialized it.
     pub fn initialization(&self, space_id: Id) -> Result<Option<Initialization>> {
+        self.opened
+            .hold(space_id, |held| self.initialization_held(held, space_id))
+    }
+
+    fn initialization_held(&self, held: &Held<'_>, space_id: Id) -> Result<Option<Initialization>> {
         use rusqlite::OptionalExtension;
         let Some(receipt) = self.assignment(space_id)? else {
             return Ok(None);
         };
-        self.with(receipt, |db| {
+        self.with_held(held, receipt, |db| {
             db.query_row(
                 "SELECT r.actor,r.op,r.intent,r.result,s.initialized_ms FROM stage s, receipts r
              JOIN channels c ON c.id=r.result WHERE r.revision=1 AND c.is_general",
@@ -422,13 +456,25 @@ pub enum Settlement {
 }
 
 impl ManagedStore {
-    pub fn settle(&mut self, id: Id, epoch: u64, intent: &str, now: u64) -> Result<Settlement> {
+    pub fn settle(&self, id: Id, epoch: u64, intent: &str, now: u64) -> Result<Settlement> {
+        self.opened
+            .hold(id, |held| self.settle_held(held, id, epoch, intent, now))
+    }
+
+    fn settle_held(
+        &self,
+        held: &Held<'_>,
+        id: Id,
+        epoch: u64,
+        intent: &str,
+        now: u64,
+    ) -> Result<Settlement> {
         use rusqlite::OptionalExtension;
         if epoch == 0 {
             return Err(Error::Invalid);
         }
         let retired = self
-            .catalog
+            .catalog()
             .query_row(
                 "SELECT epoch,reason FROM retired WHERE space_id=?",
                 [id],
@@ -442,7 +488,7 @@ impl ManagedStore {
             reason
         } else {
             let stage = self
-                .catalog
+                .catalog()
                 .query_row(
                     "SELECT epoch,job_id,complete FROM stages WHERE space_id=?",
                     [id],
@@ -470,27 +516,30 @@ impl ManagedStore {
             if !reason.is_empty() && files::slot(&self.spaces, id, false)?.try_exists()? {
                 let (_, job_id, complete) = stage.ok_or(Error::Invalid)?;
                 if !complete {
-                    self.stage(StageRequest {
+                    let request = StageRequest {
                         space_id: id,
                         epoch,
                         job_id,
                         limits: self.policy(id)?,
-                    })?;
+                    };
+                    self.stage_held(held, request, files::sync_directory)?;
                 }
             }
             if let Some(receipt) = self.assignment(id)? {
-                let (state, until) = self.with(receipt, |db| {
+                let (state, until) = self.with_held(held, receipt, |db| {
                     Ok(db.query_row("SELECT state,purge_ms FROM stage", [], |r| {
                         Ok((r.get::<_, String>(0)?, crate::view::read_revision(r, 1)?))
                     })?)
                 })?;
                 match state.as_str() {
                     "active" if intent == "roster" => {
-                        return Ok(Settlement::Roster(self.roster(id)?.ok_or(Error::Invalid)?))
+                        return Ok(Settlement::Roster(
+                            self.roster_held(held, id)?.ok_or(Error::Invalid)?,
+                        ))
                     }
                     "active" => {
                         return Ok(Settlement::Active(
-                            self.initialization(id)?.ok_or(Error::Invalid)?,
+                            self.initialization_held(held, id)?.ok_or(Error::Invalid)?,
                         ))
                     }
                     "deleted" if now < until => return Ok(Settlement::Deleted(until)),
@@ -504,7 +553,8 @@ impl ManagedStore {
             }
             // Fence delayed stage requests before unlinking. A crash after
             // commit resumes removal on the next poll, even with no file.
-            let tx = self.catalog.transaction()?;
+            let mut catalog = self.catalog();
+            let tx = catalog.transaction()?;
             tx.execute("DELETE FROM stages WHERE space_id=?", [id])?;
             tx.execute(
                 "INSERT INTO retired VALUES(?,?,?)",
@@ -518,7 +568,7 @@ impl ManagedStore {
             reason.to_owned()
         };
         // Close the file before removing it.
-        self.opened.close(id);
+        drop(held.take());
         let dir = files::slot(&self.spaces, id, false)?;
         if dir.try_exists()? {
             std::fs::remove_dir_all(dir)?;

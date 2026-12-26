@@ -25,7 +25,7 @@ use std::{
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
-    sync::{Mutex, OwnedSemaphorePermit, Semaphore},
+    sync::{OwnedSemaphorePermit, Semaphore},
     task::JoinSet,
     time::timeout,
 };
@@ -47,7 +47,7 @@ const REQUESTS: usize = 16;
 
 /// The managed engine, shared with the admin listener.
 pub struct Admin {
-    pub(crate) engine: Arc<Mutex<Engine>>,
+    pub(crate) engine: Arc<Engine>,
     pub(crate) denials: Option<crate::Denials>,
     pub(crate) fences: crate::Fences,
     pub(crate) changes: crate::GroupWakes,
@@ -81,7 +81,7 @@ impl Files {
 
 /// A bound admin listener; `run` serves it until `stop`.
 pub struct AdminListener {
-    engine: Arc<Mutex<Engine>>,
+    engine: Arc<Engine>,
     denials: Option<crate::Denials>,
     fences: crate::Fences,
     changes: crate::GroupWakes,
@@ -155,7 +155,7 @@ impl AdminListener {
             }
         }
         tasks.shutdown().await;
-        drop(self.engine.lock().await);
+        self.engine.work.finished().await;
         Ok(())
     }
 }
@@ -193,7 +193,7 @@ async fn listen<S: AsyncRead + AsyncWrite + Unpin>(mut stream: S, hooks: Hooks) 
 async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
     mut stream: S,
     slot: OwnedSemaphorePermit,
-    engine: Arc<Mutex<Engine>>,
+    engine: Arc<Engine>,
     denials: Option<crate::Denials>,
     fences: crate::Fences,
     changes: crate::GroupWakes,
@@ -233,58 +233,43 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
             }
             continue;
         }
-        // `deny` is a barrier: it waits for every managed send that passed
-        // its denial check, and holds new ones until its reply is written.
         let reply_op = Fields::decode(&body).ok().and_then(|mut f| f.text(1).ok());
         let is_deny = op_is(&reply_op, "deny");
         let is_revoke_ep = op_is(&reply_op, "revoke_endpoint");
-        let revoked_in = is_revoke_ep
-            .then(|| Fields::decode(&body).ok()?.fixed::<16>(2).ok())
-            .flatten();
+        // The Space that this is about; `deny` and `undeny` name an endpoint.
+        let space = Fields::decode(&body)
+            .ok()
+            .and_then(|mut f| f.fixed::<16>(2).ok());
+        let revoked_in = space.filter(|_| is_revoke_ep);
         let revoke_fence = revoked_in.map(|space| fences.get(space));
         let fence_guard = match &revoke_fence {
             Some(f) => Some(f.gate.write().await),
             None => None,
         };
-        let barrier = match (&denials, is_deny) {
-            (Some(d), true) => match timeout(BARRIER_WAIT, d.barrier()).await {
-                Ok(g) => Some(g),
-                Err(_) => {
-                    let busy = cbor::encode(&error("busy"));
-                    if timeout(DEADLINE, write_frame(&mut stream, &busy))
-                        .await
-                        .is_err()
-                    {
-                        return;
-                    }
-                    continue;
-                }
-            },
-            _ => None,
-        };
         // The Space that the supervisor asks about.
-        let asked = op_is(&reply_op, "settle")
-            .then(|| Fields::decode(&body).ok()?.fixed::<16>(2).ok())
-            .flatten();
-        // Never wait for the engine past the receipt's own deadline.
+        let asked = space.filter(|_| op_is(&reply_op, "settle"));
+        // Never wait for the Space past the receipt's own deadline.
         let wait = match receipt_deadline(&body) {
             Some(until) => Duration::from_millis(until.saturating_sub(now_ms())).min(DEADLINE),
             None => DEADLINE,
         };
-        let reply = match timeout(wait, engine.clone().lock_owned()).await {
-            Ok(guard) => {
-                let Ok((reply, changed)) = tokio::task::spawn_blocking(move || {
-                    let mut guard = guard;
-                    let value = respond(&mut guard, &body, &now_ms);
+        let turn = async {
+            match space {
+                Some(space) => Some(engine.turns.group(space).await),
+                None => None,
+            }
+        };
+        let mut reply = match timeout(wait, turn).await {
+            Ok(turn) => {
+                let responded = engine.run(move |engine| {
+                    let _turn = turn;
+                    let value = respond(engine, &body, &now_ms);
+                    let reply = cbor::encode(&value);
                     let changed = is_revoke_ep
-                        && Fields::decode(&cbor::encode(&value))
-                            .ok()
-                            .and_then(|mut f| f.text(1).ok())
-                            .is_some_and(|s| s == "revoked" || s == "purged");
-                    (cbor::encode(&value), changed)
-                })
-                .await
-                else {
+                        && (status_is(&reply, "revoked") || status_is(&reply, "purged"));
+                    (reply, changed)
+                });
+                let Ok((reply, changed)) = responded.await else {
                     return;
                 };
                 if changed {
@@ -302,16 +287,30 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
             Err(_) if receipt_deadline(&body).is_some() => cbor::encode(&error("stage_refused")),
             Err(_) => {
                 if let Some(space) = asked.filter(|space| hooks.busy(*space)) {
-                    // Told when the engine is free, not asked meanwhile.
-                    let (engine, hooks) = (engine.clone(), hooks.clone());
+                    // Told when the Space is free, not asked meanwhile.
+                    let (turns, hooks) = (engine.turns.clone(), hooks.clone());
                     tokio::spawn(async move {
-                        drop(engine.lock().await);
+                        drop(turns.group(space).await);
                         hooks.free(space);
                     });
                 }
                 cbor::encode(&error("busy"))
             }
         };
+        // `deny` is a barrier. The denial holds by now, so what starts from here
+        // on is refused. Wait for requests that passed their check before it,
+        // while other Spaces go on, and then for such sends. New sends are held
+        // until its reply is written.
+        let mut barrier = None;
+        if let (Some(d), true) = (&denials, is_deny && status_is(&reply, "denied")) {
+            barrier = match timeout(DEADLINE, engine.work.finished()).await {
+                Ok(()) => timeout(BARRIER_WAIT, d.barrier()).await.ok(),
+                Err(_) => None,
+            };
+            if barrier.is_none() {
+                reply = cbor::encode(&error("busy"));
+            }
+        }
         let limit = if op_is(&reply_op, "settle") {
             ROSTER_REPLY_MAX
         } else {
@@ -449,7 +448,7 @@ fn receipt(status: &str, r: StageReceipt) -> Value {
 }
 
 /// Key 10 of a stage request's receipt, read without verifying it. Used
-/// only to bound waiting; the full check happens under the lock.
+/// only to bound waiting; the full check happens in the Space's turn.
 fn receipt_deadline(body: &[u8]) -> Option<u64> {
     let mut f = Fields::decode(body).ok()?;
     if f.text(1).ok()? != "stage" {
@@ -462,7 +461,7 @@ fn receipt_deadline(body: &[u8]) -> Option<u64> {
 /// Stage a verified request. Nothing is acknowledged once the receipt's
 /// deadline has passed, as in the Plus worker.
 fn finish_stage(
-    store: &mut spaces_store::ManagedStore,
+    store: &spaces_store::ManagedStore,
     request: StageRequest,
     until: u64,
     clock: &dyn Fn() -> u64,
@@ -514,6 +513,10 @@ fn bounded(reply: Value) -> Value {
     } else {
         reply
     }
+}
+
+fn status_is(reply: &[u8], name: &str) -> bool {
+    Fields::decode(reply).is_ok_and(|mut f| f.text(1).is_ok_and(|status| status == name))
 }
 
 fn op_is(op: &Option<String>, name: &str) -> bool {
@@ -574,8 +577,8 @@ fn roster_part(space: Id, mut r: spaces_store::ManagedRoster, from: u64) -> Valu
     Value::Map(v)
 }
 
-fn respond(engine: &mut Engine, body: &[u8], clock: &dyn Fn() -> u64) -> Value {
-    let Backend::Managed(m) = &mut engine.backend else {
+fn respond(engine: &Engine, body: &[u8], clock: &dyn Fn() -> u64) -> Value {
+    let Backend::Managed(m) = &engine.backend else {
         return error("not_managed");
     };
     let Ok(mut f) = Fields::decode(body) else {
@@ -710,7 +713,7 @@ fn respond(engine: &mut Engine, body: &[u8], clock: &dyn Fn() -> u64) -> Value {
             else {
                 return error("invalid_receipt");
             };
-            finish_stage(&mut m.store, request, until, clock)
+            finish_stage(&m.store, request, until, clock)
         }
         _ => error("invalid_request"),
     }
@@ -1110,7 +1113,7 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
         }
-        let mut store = spaces_store::ManagedStore::open(&root).unwrap();
+        let store = spaces_store::ManagedStore::open(&root).unwrap();
         let request = StageRequest {
             space_id: [1; 16],
             epoch: 1,
@@ -1128,10 +1131,10 @@ mod tests {
             ticks.set(ticks.get() + 1);
             999 + ticks.get()
         };
-        let reply = cbor::encode(&finish_stage(&mut store, request, 1001, &clock));
+        let reply = cbor::encode(&finish_stage(&store, request, 1001, &clock));
         assert_eq!(reply, cbor::encode(&error("stage_refused")));
         // With time left, the same request is answered.
-        let reply = finish_stage(&mut store, request, u64::MAX, &|| 1);
+        let reply = finish_stage(&store, request, u64::MAX, &|| 1);
         let mut f = Fields::decode(&cbor::encode(&reply)).unwrap();
         assert_ne!(f.text(1).unwrap(), "error");
     }
@@ -1170,11 +1173,7 @@ mod tests {
     }
 
     /// A connection of the supervisor to a server whose engine is `engine`.
-    fn supervisor(
-        engine: &Arc<Mutex<Engine>>,
-        hooks: &Hooks,
-        room: usize,
-    ) -> tokio::io::DuplexStream {
+    fn supervisor(engine: &Arc<Engine>, hooks: &Hooks, room: usize) -> tokio::io::DuplexStream {
         let (ours, theirs) = tokio::io::duplex(room);
         let slot = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
         tokio::spawn(serve(
@@ -1199,17 +1198,15 @@ mod tests {
         ]))
     }
 
-    fn standalone(dir: &Path, hooks: &Hooks) -> Arc<Mutex<Engine>> {
-        Arc::new(Mutex::new(Engine {
-            backend: Backend::Standalone {
-                store: spaces_store::Service::open(dir).unwrap(),
-                creator: None,
-                pairing: None,
-            },
+    fn standalone(dir: &Path, hooks: &Hooks) -> Arc<Engine> {
+        Arc::new(Engine {
+            backend: Backend::standalone(spaces_store::Service::open(dir).unwrap(), None),
             signing: spaces_store::SoftwareKey::from_secret_bytes(&[1; 32]).unwrap(),
             closed: tokio::sync::broadcast::channel(4).0,
             hooks: hooks.clone(),
-        }))
+            turns: Default::default(),
+            work: Default::default(),
+        })
     }
 
     async fn told(l: &crate::hooks::Listener) -> Option<Id> {
@@ -1217,12 +1214,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_busy_engine_is_waited_for_and_told_of_once() {
+    async fn a_busy_space_is_waited_for_and_told_of_once() {
         let dir = tempfile::tempdir().unwrap();
         let hooks = Hooks::default();
         let engine = standalone(dir.path(), &hooks);
         let l = hooks.listen();
-        let held = engine.lock().await;
+        let held = (
+            engine.turns.group([1; 16]).await,
+            engine.turns.group([2; 16]).await,
+        );
         // Two askers about one Space, one about another, all turned away.
         let ask = |n: u8| {
             let mut s = supervisor(&engine, &hooks, 4096);
@@ -1248,13 +1248,12 @@ mod tests {
         let engine = standalone(dir.path(), &hooks);
         let l = hooks.listen();
         for first in [true, false, false] {
-            let held = engine.lock().await;
+            let held = engine.turns.group([1; 16]).await;
             let mut s = supervisor(&engine, &hooks, 4096);
             write_frame(&mut s, &settle_request([1; 16])).await.unwrap();
-            // Taken: it waits for the engine, so it holds it once more than the
-            // test and the connection do.
+            // Taken: it waits for the turn that the test has.
             let taken = async {
-                while Arc::strong_count(&engine) < 3 {
+                while engine.turns.queued([1; 16]) < 2 {
                     tokio::task::yield_now().await;
                 }
             };

@@ -23,6 +23,8 @@ pub use managed::{
 mod read_state;
 mod recovery;
 mod retention;
+#[cfg(test)]
+mod side_by_side;
 pub use retention::MAX_DAYS as MAX_RETENTION_DAYS;
 mod view;
 
@@ -35,6 +37,7 @@ use spaces_core::{bootstrap_hash, label, Error::*, Id, PublicKey};
 use std::{
     fs::File,
     path::{Path, PathBuf},
+    sync::{Mutex, MutexGuard},
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -60,9 +63,13 @@ pub fn random_id() -> Result<Id> {
     Ok(id)
 }
 
+/// Calls for different Groups can run side by side; those for one Group wait
+/// for each other.
 pub struct Service {
     spaces: PathBuf,
-    catalog: Connection,
+    /// Which Groups there are. Held for a moment, never while waiting for a
+    /// Group: see [`opened`].
+    catalog: Mutex<Connection>,
     opened: opened::Opened,
     _lock: File,
 }
@@ -171,20 +178,27 @@ impl Service {
         let (spaces, catalog, lock) = files::open(root.as_ref())?;
         Ok(Self {
             spaces,
-            catalog,
+            catalog: Mutex::new(catalog),
             opened: Default::default(),
             _lock: lock,
         })
     }
 
-    /// Open and check a published Group's file. Use [`Self::with`] instead.
-    fn database(&self, group: Id) -> Result<Connection> {
-        let ready: bool = self.catalog.query_row(
+    fn catalog(&self) -> MutexGuard<'_, Connection> {
+        self.catalog.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn ready(&self, group: Id) -> Result<bool> {
+        Ok(self.catalog().query_row(
             "SELECT EXISTS(SELECT 1 FROM groups WHERE id=? AND ready)",
             [group],
             |r| r.get(0),
-        )?;
-        if !ready {
+        )?)
+    }
+
+    /// Open and check a published Group's file. Use [`Self::with`] instead.
+    fn database(&self, group: Id) -> Result<Connection> {
+        if !self.ready(group)? {
             return Err(Denied.into());
         }
         let db = files::database(&self.spaces, group, false, |_| Ok(()))?;
@@ -194,8 +208,9 @@ impl Service {
 
     /// Run `f` on the one opened file of `group`. `f` authorizes for itself.
     fn with<T>(&self, group: Id, f: impl FnOnce(&mut Connection) -> Result<T>) -> Result<T> {
-        self.opened
-            .with(&self.spaces, group, || self.database(group), f)
+        self.opened.hold(group, |held| {
+            held.with(&self.spaces, || self.database(group), f)
+        })
     }
 
     /// Close `group`'s file. The next request opens and checks it again.
@@ -244,7 +259,7 @@ impl Service {
     }
 
     fn bootstrap(
-        &mut self,
+        &self,
         (creator, public, intent): (PublicKey, PublicKey, Option<[u8; 32]>),
         op: Id,
         name: &str,
@@ -267,43 +282,37 @@ impl Service {
         };
         let grant = creator.as_bytes().as_slice();
         let actor = public.as_bytes().as_slice();
-        let pending = self
-            .catalog
+        let catalog = self.catalog();
+        let pending = catalog
             .query_row(
-                "SELECT id,intent,ready FROM groups WHERE actor=? AND op=?",
+                "SELECT id,intent FROM groups WHERE actor=? AND op=?",
                 params![grant, op],
-                |r| {
-                    Ok((
-                        r.get::<_, Id>(0)?,
-                        r.get::<_, [u8; 32]>(1)?,
-                        r.get::<_, bool>(2)?,
-                    ))
-                },
+                |r| Ok((r.get::<_, Id>(0)?, r.get::<_, [u8; 32]>(1)?)),
             )
             .optional()?;
-        let (group, ready) = match pending {
-            Some((group, intent, ready)) if intent == hash => (group, ready),
+        let group = match pending {
+            Some((group, intent)) if intent == hash => group,
             Some(_) => return Err(Conflict.into()),
             None => {
                 if let Some(policy) = limits {
                     policy.check_initial(&name, &display)?;
                 }
                 if intent.is_some()
-                    && self
-                        .catalog
+                    && catalog
                         .query_row("SELECT count(*) FROM groups", [], |r| r.get::<_, i64>(0))?
                         >= 64
                 {
                     return Err(Limit.into());
                 }
                 let id = random_id()?;
-                self.catalog.execute(
+                catalog.execute(
                     "INSERT INTO groups VALUES(?,?,?,?,0)",
                     params![id, grant, op, hash],
                 )?;
-                (id, false)
+                id
             }
         };
+        drop(catalog);
         let receipt = |db: &Connection| -> Result<Created> {
             db.query_row(
                 "SELECT d.member_id,r.result FROM receipts r JOIN devices d ON r.actor=d.pub
@@ -322,39 +331,42 @@ impl Service {
             .optional()?
             .ok_or(Denied.into())
         };
-        if ready {
-            return self.with(group, |db| receipt(db));
-        }
-        // The operator provisions the root. Its entries include both the
-        // catalog and spaces/, even after an interrupted first creation.
-        files::checkpoint(&self.catalog)?;
-        sync_directory(self.spaces.parent().ok_or(Error::Invalid)?)?;
-        let mut db = files::database(&self.spaces, group, true, |db| receipt(db).map(|_| ()))?;
-        let initialize = files::empty(&db)?;
-        if initialize {
-            files::enable_wal(&db)?;
-            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            install_schema(&tx)?;
-            seed(&tx, group, actor, op, hash, &name, &display)?;
-            if let Some(policy) = limits {
-                policy.install(&tx)?;
-                policy.check(&tx)?;
+        self.opened.hold(group, |held| {
+            // Read here: the same operation may just have published it.
+            if self.ready(group)? {
+                return held.with(&self.spaces, || self.database(group), |db| receipt(db));
             }
-            tx.commit()?;
-        }
-        files::verify(&db, group)?;
-        let created = receipt(&db)?;
-        if !initialize {
-            files::enable_wal(&db)?;
-        }
-        // Repeat every barrier on retry, even if the receipt already exists.
-        let directory = self.spaces.join(hex::encode(group));
-        files::flush_group(db, &directory)?;
-        sync_directory(&directory)?;
-        sync_directory(&self.spaces)?;
-        self.catalog
-            .execute("UPDATE groups SET ready=1 WHERE id=?", [group])?;
-        Ok(created)
+            // The operator provisions the root. Its entries include both the
+            // catalog and spaces/, even after an interrupted first creation.
+            files::checkpoint(&self.catalog())?;
+            sync_directory(self.spaces.parent().ok_or(Error::Invalid)?)?;
+            let mut db = files::database(&self.spaces, group, true, |db| receipt(db).map(|_| ()))?;
+            let initialize = files::empty(&db)?;
+            if initialize {
+                files::enable_wal(&db)?;
+                let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                install_schema(&tx)?;
+                seed(&tx, group, actor, op, hash, &name, &display)?;
+                if let Some(policy) = limits {
+                    policy.install(&tx)?;
+                    policy.check(&tx)?;
+                }
+                tx.commit()?;
+            }
+            files::verify(&db, group)?;
+            let created = receipt(&db)?;
+            if !initialize {
+                files::enable_wal(&db)?;
+            }
+            // Repeat every barrier on retry, even if the receipt already exists.
+            let directory = self.spaces.join(hex::encode(group));
+            files::flush_group(db, &directory)?;
+            sync_directory(&directory)?;
+            sync_directory(&self.spaces)?;
+            self.catalog()
+                .execute("UPDATE groups SET ready=1 WHERE id=?", [group])?;
+            Ok(created)
+        })
     }
 }
 
@@ -364,7 +376,7 @@ mod tests {
 
     fn pending(service: &Service) -> Id {
         service
-            .catalog
+            .catalog()
             .query_row(
                 "SELECT id FROM groups WHERE NOT ready AND (SELECT count(*) FROM groups)=1",
                 [],

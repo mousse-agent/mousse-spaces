@@ -7,6 +7,7 @@ mod hooks;
 mod pairing;
 pub use pairing::{CreatorCode, OnPaired};
 mod live;
+mod turns;
 pub use admin::{call as admin_call, changes as admin_changes, Admin, AdminListener, Changes};
 pub use dispatch::{Assignment, Assignments, Managed};
 use dispatch::{Backend, EffectiveDeadline, Engine, State, Subscription};
@@ -23,7 +24,7 @@ use spaces_store::{Service, SoftwareKey};
 use std::{future::Future, io, net::SocketAddr, sync::Arc, time::Duration};
 use tokio::{
     net::{TcpListener, TcpStream},
-    sync::{watch, Mutex, OwnedSemaphorePermit, Semaphore},
+    sync::{watch, OwnedSemaphorePermit, Semaphore},
     task::JoinSet,
     time::{timeout, timeout_at},
 };
@@ -62,7 +63,7 @@ const KEEPALIVE: Duration = Duration::from_secs(25);
 pub struct Server {
     listener: TcpListener,
     tls: TlsAcceptor,
-    engine: Arc<Mutex<Engine>>,
+    engine: Arc<Engine>,
     /// Public host name or IP clients dial. `None` keeps the loopback-only mode.
     public: Option<String>,
     /// SHA-256 of the leaf's DER SubjectPublicKeyInfo, for setup links.
@@ -212,25 +213,8 @@ impl<K: Copy + Eq + std::hash::Hash> Drop for Wake<K> {
     }
 }
 
-#[derive(Clone, Default)]
-pub(crate) struct Fences(
-    Arc<std::sync::Mutex<std::collections::HashMap<spaces_core::Id, std::sync::Weak<Fence>>>>,
-);
-impl Fences {
-    /// The fence for a Group an established session is authorized for. An
-    /// entry lives only while a session holds it, so the map is bounded by
-    /// open connections.
-    pub(crate) fn get(&self, group: spaces_core::Id) -> Arc<Fence> {
-        let mut map = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(live) = map.get(&group).and_then(std::sync::Weak::upgrade) {
-            return live;
-        }
-        map.retain(|_, w| w.strong_count() > 0);
-        let fence = Arc::new(Fence::default());
-        map.insert(group, Arc::downgrade(&fence));
-        fence
-    }
-}
+/// The fence of each Group that an established session is authorized for.
+pub(crate) type Fences = turns::Keyed<spaces_core::Id, Fence>;
 impl Default for LiveLimits {
     fn default() -> Self {
         Self {
@@ -349,11 +333,7 @@ impl Server {
         if !addr.ip().is_loopback() || Some(signing.public_key()) == creator {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        let backend = Backend::Standalone {
-            store,
-            creator,
-            pairing: None,
-        };
+        let backend = Backend::standalone(store, creator);
         Self::bind_backend(addr, None, backend, cert, pkcs8, signing).await
     }
 
@@ -373,11 +353,7 @@ impl Server {
         if Some(signing.public_key()) == creator {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        let backend = Backend::Standalone {
-            store,
-            creator,
-            pairing: None,
-        };
+        let backend = Backend::standalone(store, creator);
         Self::bind_backend(
             addr,
             Some(public_host(host)?),
@@ -470,12 +446,14 @@ impl Server {
             denials,
             listener,
             tls: TlsAcceptor::from(Arc::new(config)),
-            engine: Arc::new(Mutex::new(Engine {
+            engine: Arc::new(Engine {
                 backend,
                 signing,
                 closed: tokio::sync::broadcast::channel(64).0,
                 hooks,
-            })),
+                turns: Default::default(),
+                work: Default::default(),
+            }),
             public,
             pin,
             changes: GroupWakes::default(),
@@ -487,7 +465,7 @@ impl Server {
     }
     /// The owner-only local admin interface of a managed server.
     pub async fn admin(&self) -> Option<Admin> {
-        matches!(self.engine.lock().await.backend, Backend::Managed(_)).then(|| Admin {
+        matches!(self.engine.backend, Backend::Managed(_)).then(|| Admin {
             engine: self.engine.clone(),
             denials: self.denials.clone(),
             fences: self.fences.clone(),
@@ -520,17 +498,13 @@ impl Server {
             .and_then(|t| u64::try_from(t.as_millis()).ok())
             .ok_or(io::ErrorKind::InvalidInput)?;
         let loopback = self.public.is_none();
-        let mut engine = self.engine.lock().await;
-        let issued =
-            pairing::Pairing::issue(&engine.signing, &origin, self.pin, loopback, now, on_paired)?;
-        let dispatch::Backend::Standalone {
-            creator: None,
-            pairing,
-            ..
-        } = &mut engine.backend
-        else {
-            return Err(io::ErrorKind::AlreadyExists.into());
-        };
+        let signing = &self.engine.signing;
+        let issued = pairing::Pairing::issue(signing, &origin, self.pin, loopback, now, on_paired)?;
+        let (mut pairing, _) = self
+            .engine
+            .backend
+            .unclaimed()
+            .ok_or(io::ErrorKind::AlreadyExists)?;
         // An unused code that has expired can be replaced.
         if let Some(slot) = pairing.as_mut() {
             slot.expire(now);
@@ -602,7 +576,7 @@ impl Server {
         }
         tasks.shutdown().await;
         // A cancelled socket may have an in-flight blocking commit.
-        drop(self.engine.lock().await);
+        self.engine.work.finished().await;
         Ok(())
     }
 }
@@ -646,14 +620,14 @@ async fn connection(
     stream: TcpStream,
     host: String,
     tls: TlsAcceptor,
-    engine: Arc<Mutex<Engine>>,
+    engine: Arc<Engine>,
     shared: Shared,
 ) {
     let mut pairing = None;
     session(stream, host, tls, engine.clone(), shared, &mut pairing).await;
     // A socket that leaves mid-exchange frees the creator code slot.
     if let Some(channel) = pairing {
-        engine.lock().await.abandon(channel);
+        let _ = engine.run(move |engine| engine.abandon(channel)).await;
     }
 }
 
@@ -680,7 +654,7 @@ async fn session(
     stream: TcpStream,
     host: String,
     tls: TlsAcceptor,
-    engine: Arc<Mutex<Engine>>,
+    engine: Arc<Engine>,
     shared: Shared,
     pairing: &mut Option<spaces_core::Id>,
 ) {
@@ -714,11 +688,11 @@ async fn session(
         return;
     };
     let mut state = State::New;
-    let (assignments, mut assignments_rx) = match &engine.lock().await.backend {
+    let (assignments, mut assignments_rx) = match &engine.backend {
         Backend::Managed(m) => (Some(m.assignments.clone()), Some(m.assignments.subscribe())),
         Backend::Standalone { .. } => (None, None),
     };
-    let mut closed = engine.lock().await.closed.subscribe();
+    let mut closed = engine.closed.subscribe();
     let mut left = MESSAGES;
     while left > 0 {
         left -= 1;
@@ -889,14 +863,13 @@ async fn session(
                 Some(f) => Some(f.gate.read().await),
                 None => None,
             };
-            let guard = engine.clone().lock_owned().await;
-            let Ok((next, reply, sub)) = tokio::task::spawn_blocking(move || {
-                let mut guard = guard;
-                let (reply, sub) = guard.subscribe(&mut state, frame);
+            let turn = engine.turn(&state, &frame).await;
+            let subscribed = engine.run(move |engine| {
+                let _turn = turn;
+                let (reply, sub) = engine.subscribe(&mut state, frame);
                 (state, reply.encode(), sub)
-            })
-            .await
-            else {
+            });
+            let Ok((next, reply, sub)) = subscribed.await else {
                 return;
             };
             let expiry = match next.effective_deadline(assignments.as_ref()) {
@@ -972,18 +945,17 @@ async fn session(
             Some(f) => Some(f.gate.read().await),
             None => None,
         };
-        let mut guard = engine.clone().lock_owned().await;
-        let Ok((guard, next, reply)) = tokio::task::spawn_blocking(move || {
-            let reply = guard.respond(&mut state, frame);
+        let turn = engine.turn(&state, &frame).await;
+        let responded = engine.run(move |engine| {
+            let reply = engine.respond(&mut state, frame);
             let committed = reply.kind == "ok";
             // The Group's file was read: tell a supervisor it failed before.
             if let (Some(group), true) = (group, reply.kind != "error") {
-                guard.hooks.read(group, None);
+                engine.hooks.read(group, None);
             }
-            (guard, state, (reply.encode(), committed))
-        })
-        .await
-        else {
+            (turn, state, (reply.encode(), committed))
+        });
+        let Ok((turn, next, reply)) = responded.await else {
             return;
         };
         state = next;
@@ -1004,9 +976,9 @@ async fn session(
         if let Some(b) = barrier {
             open = Some(b.downgrade());
         }
-        // Build under the lock, send after it: a slow reader never holds up
+        // Build in the turn, send after it: a slow reader never holds up
         // other sessions.
-        drop(guard);
+        drop(turn);
         if let (true, true, Some(group)) = (write, committed, group) {
             changes.notify(group);
         }
@@ -1105,7 +1077,7 @@ async fn live<S>(
     socket: tokio_tungstenite::WebSocketStream<S>,
     state: State,
     sub: Subscription,
-    engine: Arc<Mutex<Engine>>,
+    engine: Arc<Engine>,
     wake: Wake<spaces_core::Id>,
     read_wake: Option<Wake<(spaces_core::Id, spaces_core::Id)>>,
     limits: LiveLimits,
@@ -1124,7 +1096,7 @@ async fn live_with_keepalive<S>(
     mut socket: tokio_tungstenite::WebSocketStream<S>,
     mut state: State,
     mut sub: Subscription,
-    engine: Arc<Mutex<Engine>>,
+    engine: Arc<Engine>,
     mut wake: Wake<spaces_core::Id>,
     mut read_wake: Option<Wake<(spaces_core::Id, spaces_core::Id)>>,
     limits: LiveLimits,
@@ -1134,7 +1106,7 @@ async fn live_with_keepalive<S>(
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
     let Revocation { fence, denials } = revocation;
-    let (assignments, mut assignments_rx) = match &engine.lock().await.backend {
+    let (assignments, mut assignments_rx) = match &engine.backend {
         Backend::Managed(m) => (Some(m.assignments.clone()), Some(m.assignments.subscribe())),
         Backend::Standalone { .. } => (None, None),
     };
@@ -1166,27 +1138,27 @@ async fn live_with_keepalive<S>(
             }
         };
         if poll {
-            // Authorize and read under the engine lock, then release it: a
-            // slow socket never holds up other sessions. Acquire the lock
-            // before moving `state` and `sub` so a timeout can safely retry
-            // after checking a renewed lease.
-            let guard = match expiry {
-                Some(e) => match timeout_at(e, engine.clone().lock_owned()).await {
-                    Ok(g) => g,
+            // Authorize and read in the Group's turn, then end it: a slow
+            // socket never holds up other sessions. Wait for the turn before
+            // moving `state` and `sub` so a timeout can safely retry after
+            // checking a renewed lease.
+            let turn = engine.turns.group(sub.group());
+            let turn = match expiry {
+                Some(e) => match timeout_at(e, turn).await {
+                    Ok(turn) => turn,
                     Err(_) => continue,
                 },
-                None => engine.clone().lock_owned().await,
+                None => turn.await,
             };
-            // Commands bump the generation while holding the engine lock,
-            // so this matches the state the batch is read from.
+            // Commands bump the generation before their turn ends, so this
+            // matches the state the batch is read from.
             let authorized = fence.generation.load(std::sync::atomic::Ordering::SeqCst);
-            let Ok((next, s, result)) = tokio::task::spawn_blocking(move || {
-                let mut guard = guard;
-                let result = guard.events(&state, &mut sub);
+            let polled = engine.run(move |engine| {
+                let _turn = turn;
+                let result = engine.events(&state, &mut sub);
                 (state, sub, result)
-            })
-            .await
-            else {
+            });
+            let Ok((next, s, result)) = polled.await else {
                 return;
             };
             (state, sub) = (next, s);
@@ -1381,14 +1353,13 @@ async fn live_with_keepalive<S>(
                         }
                     };
                     let prev_endpoint = state.endpoint();
-                    let guard = engine.clone().lock_owned().await;
-                    let Ok((next, reply, ok)) = tokio::task::spawn_blocking(move || {
-                        let mut guard = guard;
-                        let (reply, ok) = guard.reauth_live(&mut state, frame);
+                    let turn = engine.turns.group(sub.group()).await;
+                    let renewed = engine.run(move |engine| {
+                        let _turn = turn;
+                        let (reply, ok) = engine.reauth_live(&mut state, frame);
                         (state, reply.encode(), ok)
-                    })
-                    .await
-                    else {
+                    });
+                    let Ok((next, reply, ok)) = renewed.await else {
                         return;
                     };
                     state = next;
@@ -1635,15 +1606,13 @@ mod tests {
         let created = store.create(&owner, [1; 16], "Atlas", "Mina").unwrap();
         drop(store);
 
-        let mut engine = Engine {
-            backend: Backend::Standalone {
-                store: Service::open(dir.path()).unwrap(),
-                creator: None,
-                pairing: None,
-            },
+        let engine = Engine {
+            backend: Backend::standalone(Service::open(dir.path()).unwrap(), None),
             signing,
             closed: tokio::sync::broadcast::channel(4).0,
             hooks: Default::default(),
+            turns: Default::default(),
+            work: Default::default(),
         };
         let mut state = State::New;
         let client_id = [9u8; 32];
@@ -1701,7 +1670,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let wake = GroupWakes::default().subscribe(created.group);
-        let engine = Arc::new(Mutex::new(engine));
+        let engine = Arc::new(engine);
         let server_task = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
             let ws = accept_async(stream).await.unwrap();

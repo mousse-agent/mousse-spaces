@@ -108,11 +108,11 @@ impl Subscription {
 
 impl Engine {
     /// Authorize the session the same way `dispatch` does for every request.
-    fn live_session(&mut self, state: &State, now: u64) -> Result<RemoteSession<'_>> {
+    fn live_session(&self, state: &State, now: u64) -> Result<RemoteSession<'_>> {
         let State::Active { proof, grant, .. } = state else {
             return Err(wire::Invalid.into());
         };
-        match (&mut self.backend, grant.as_deref().copied()) {
+        match (&self.backend, grant.as_deref().copied()) {
             (Backend::Managed(m), Some(live)) => {
                 ensure(!m.denials.denied_since(&live.endpoint_ref, live.denial_seq))?;
                 let a = m.assignments.current(
@@ -134,7 +134,7 @@ impl Engine {
     }
 
     /// Handle `subscribe`. On success the socket carries only events from now on.
-    pub fn subscribe(&mut self, state: &mut State, r: Frame) -> (Frame, Option<Subscription>) {
+    pub fn subscribe(&self, state: &mut State, r: Frame) -> (Frame, Option<Subscription>) {
         let established =
             matches!(&*state, State::Active { proof, .. } if proof.group() == r.group);
         let (kind, body, sub) = match self.try_subscribe(state, &r) {
@@ -162,7 +162,7 @@ impl Engine {
         (reply, sub)
     }
 
-    fn try_subscribe(&mut self, state: &State, r: &Frame) -> Result<(Vec<u8>, Subscription)> {
+    fn try_subscribe(&self, state: &State, r: &Frame) -> Result<(Vec<u8>, Subscription)> {
         let now = u64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis())?;
         let group = r.group.ok_or(wire::Invalid)?;
         let (read_sync, watch_resume) = match state {
@@ -281,7 +281,7 @@ impl Engine {
 
     /// Collect pending events. `Err` means access ended: close the socket.
     /// The flag asks for another poll because a batch was full.
-    pub fn events(&mut self, state: &State, sub: &mut Subscription) -> Result<(Events, bool)> {
+    pub fn events(&self, state: &State, sub: &mut Subscription) -> Result<(Events, bool)> {
         let now = u64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis())?;
         let session = self.live_session(state, now)?;
         let mut out = Vec::new();

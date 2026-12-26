@@ -44,7 +44,7 @@ struct Owed {
     /// Could not be read, by Space: what was asked. Settled by the next
     /// request that reads the Space's file. Nothing here tries the file.
     unread: BTreeMap<Id, BTreeSet<String>>,
-    /// Waiting for the engine, so that one wait is enough for a Space.
+    /// Waiting for the Space, so that one wait is enough.
     busy: BTreeSet<Id>,
     /// Told once that an answer got lost, and none arrived since.
     lost: BTreeSet<Id>,
@@ -92,8 +92,8 @@ impl Hooks {
         }
     }
 
-    /// True for the first to wait for the engine on behalf of the Space, who
-    /// calls `free` when it has it.
+    /// True for the first to wait for the Space, who calls `free` when it has
+    /// its turn.
     pub(crate) fn busy(&self, space: Id) -> bool {
         self.owed().busy.insert(space)
     }

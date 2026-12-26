@@ -40,6 +40,8 @@ mod management;
 mod many_devices;
 #[path = "standalone_roundtrip/public.rs"]
 mod public;
+#[path = "standalone_roundtrip/side_by_side.rs"]
+mod side_by_side;
 
 fn key(n: u8) -> SoftwareKey {
     SoftwareKey::from_secret_bytes(&[n; 32]).unwrap()

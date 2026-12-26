@@ -1,4 +1,5 @@
 mod live;
+use crate::turns::{Turn, Turns, Work};
 pub(crate) use live::Subscription;
 use spaces_core::creator_pairing::Failed;
 use spaces_core::{
@@ -17,11 +18,14 @@ use spaces_store::{
 };
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, MutexGuard, OnceLock},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+/// The creator code of a server without a creator.
+type Code = Option<Box<crate::pairing::Pairing>>;
+/// Shared by every connection. A request for a Group needs that Group's turn.
 pub(crate) struct Engine {
     pub backend: Backend,
     pub signing: SoftwareKey,
@@ -29,14 +33,17 @@ pub(crate) struct Engine {
     pub closed: tokio::sync::broadcast::Sender<Id>,
     /// Tells the supervisor of a Group its owner just initialized.
     pub hooks: crate::hooks::Hooks,
+    pub turns: Turns,
+    pub work: Work,
 }
 pub(crate) enum Backend {
     /// Self-hosted: a provisioned or paired creator key; never accepts a
-    /// Space pass. `creator` is `None` until a creator code is confirmed.
+    /// Space pass. `creator` is empty until a creator code is confirmed, and
+    /// then never changes.
     Standalone {
         store: Service,
-        creator: Option<PublicKey>,
-        pairing: Option<Box<crate::pairing::Pairing>>,
+        creator: OnceLock<PublicKey>,
+        pairing: Mutex<Code>,
     },
     /// Hosted by Mousse Plus: every session needs a pass from a pinned issuer.
     Managed(Managed),
@@ -348,7 +355,7 @@ impl Live {
         now_ms: u64,
         now: Instant,
     ) -> Result<u64> {
-        // Checked under the engine lock: a reauth that arrived in time but
+        // Checked in the Group's turn: a reauth that arrived in time but
         // waited past the deadline never extends an expired session.
         ensure(now < current_deadline)?;
         // Same Space, device, purpose, endpoint, assignment and policy; a later expiry.
@@ -611,30 +618,85 @@ fn failure(
     }
 }
 
-impl Engine {
-    /// The live creator code slot of a standalone server with no creator yet.
-    fn unclaimed(&mut self) -> std::result::Result<&mut crate::pairing::Pairing, Failed> {
-        match &mut self.backend {
-            Backend::Standalone {
-                creator: None,
-                pairing: Some(slot),
-                ..
-            } => Ok(&mut **slot),
-            _ => Err(Failed),
+impl Backend {
+    pub fn standalone(store: Service, creator: Option<PublicKey>) -> Self {
+        Self::Standalone {
+            store,
+            creator: creator.map_or_else(OnceLock::new, OnceLock::from),
+            pairing: Default::default(),
         }
+    }
+    /// The creator code slot of a standalone server with no creator yet. The
+    /// creator is only ever set while this is held.
+    pub fn unclaimed(&self) -> Option<(MutexGuard<'_, Code>, &OnceLock<PublicKey>)> {
+        let Self::Standalone {
+            creator, pairing, ..
+        } = self
+        else {
+            return None;
+        };
+        let slot = pairing.lock().unwrap_or_else(|e| e.into_inner());
+        creator.get().is_none().then_some((slot, creator))
+    }
+}
+
+impl Engine {
+    /// Run `f` on a blocking thread. It goes on when the caller is gone.
+    pub async fn run<T: Send + 'static>(
+        self: &Arc<Self>,
+        f: impl FnOnce(&Self) -> T + Send + 'static,
+    ) -> std::result::Result<T, tokio::task::JoinError> {
+        let (engine, running) = (self.clone(), self.work.start());
+        tokio::task::spawn_blocking(move || {
+            let out = f(&engine);
+            // The store is let go of before this counts as finished.
+            drop(engine);
+            drop(running);
+            out
+        })
+        .await
+    }
+
+    /// Wait until `frame` may run. The turns are kept until its result is
+    /// known. A frame that names no Group uses none, except the creator's.
+    pub async fn turn(self: &Arc<Self>, state: &State, frame: &Frame) -> [Option<Turn>; 2] {
+        if let Some(group) = frame.group {
+            return [None, Some(self.turns.group(group).await)];
+        }
+        let Some((creator, op)) = creation(state, frame) else {
+            return [None, None];
+        };
+        // One attempt at a time, so that the next one finds its Group.
+        let attempt = self.turns.creation(op).await;
+        let reserved = self
+            .run(move |engine| match &engine.backend {
+                Backend::Standalone { store, .. } => store.reserved(creator, op).ok().flatten(),
+                Backend::Managed(_) => None,
+            })
+            .await;
+        let group = match reserved {
+            Ok(Some(group)) => Some(self.turns.group(group).await),
+            _ => None,
+        };
+        [Some(attempt), group]
     }
 
     /// Free the slot when a socket leaves mid-exchange.
-    pub fn abandon(&mut self, channel: Id) {
+    pub fn abandon(&self, channel: Id) {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |t| u64::try_from(t.as_millis()).unwrap_or(u64::MAX));
-        if let Ok(slot) = self.unclaimed() {
+        if let Some(slot) = self
+            .backend
+            .unclaimed()
+            .as_mut()
+            .and_then(|(s, _)| s.as_mut())
+        {
             slot.abandon(channel, now);
         }
     }
 
-    pub fn respond(&mut self, state: &mut State, request: Frame) -> Frame {
+    pub fn respond(&self, state: &mut State, request: Frame) -> Frame {
         // Authentication consumes the challenge before consulting the Group.
         let established =
             matches!(&*state, State::Active { proof, .. } if proof.group() == request.group);
@@ -667,12 +729,13 @@ impl Engine {
         }
     }
 
-    fn dispatch(&mut self, state: &mut State, r: &Frame) -> Result<(&'static str, Vec<u8>)> {
+    fn dispatch(&self, state: &mut State, r: &Frame) -> Result<(&'static str, Vec<u8>)> {
         let now = u64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis())?;
         match (r.kind.as_str(), &mut *state) {
             ("pair.hello", State::New) => {
                 ensure(r.group.is_none())?;
-                let slot = self.unclaimed()?;
+                let (mut slot, _) = self.backend.unclaimed().ok_or(Failed)?;
+                let slot = slot.as_mut().ok_or(Failed)?;
                 let mut channel = [0; 16];
                 getrandom::fill(&mut channel).map_err(|_| Failed)?;
                 let body = slot.hello(channel, &r.body, now)?;
@@ -682,22 +745,20 @@ impl Engine {
             ("pair.begin", State::Pairing(channel)) => {
                 ensure(r.group.is_none())?;
                 let channel = *channel;
-                Ok(("ok", self.unclaimed()?.begin(channel, &r.body, now)?))
+                let (mut slot, _) = self.backend.unclaimed().ok_or(Failed)?;
+                let slot = slot.as_mut().ok_or(Failed)?;
+                Ok(("ok", slot.begin(channel, &r.body, now)?))
             }
             ("pair.finish", State::Pairing(channel)) => {
                 let channel = *channel;
                 *state = State::Closed;
                 ensure(r.group.is_none())?;
                 let server = self.signing.public_key();
-                let (key, claim) = self.unclaimed()?.finish(channel, &r.body, now)?;
+                let (mut pairing, creator) = self.backend.unclaimed().ok_or(Failed)?;
+                let slot = pairing.as_mut().ok_or(Failed)?;
+                let (key, claim) = slot.finish(channel, &r.body, now)?;
                 ensure(key != server)?;
-                let Backend::Standalone {
-                    creator, pairing, ..
-                } = &mut self.backend
-                else {
-                    return Err(Failed.into());
-                };
-                *creator = Some(key);
+                creator.set(key).map_err(|_| Failed)?;
                 *pairing = None;
                 Ok(("ok", pack(vec![(1, bytes(&claim))])))
             }
@@ -769,7 +830,7 @@ impl Engine {
                 };
                 let proof = Proof::verify(r, c, now)?;
                 ensure(proof.actor() != self.signing.public_key())?;
-                let (store, creator) = match &mut self.backend {
+                let (store, creator) = match &self.backend {
                     Backend::Managed(m) => {
                         let (body, grant) = managed_auth(m, &proof, now)?;
                         if let (Login::Initialize { .. }, Some(space)) =
@@ -795,7 +856,7 @@ impl Engine {
                         };
                         return Ok((kind, body));
                     }
-                    Backend::Standalone { store, creator, .. } => (store, *creator),
+                    Backend::Standalone { store, creator, .. } => (store, creator.get().copied()),
                 };
                 let body = match proof.login() {
                     // A standalone server never accepts a hosted pass.
@@ -929,7 +990,7 @@ impl Engine {
                     upload,
                 },
             ) if proof.group() == r.group => {
-                let session = match (&mut self.backend, grant.as_deref().copied()) {
+                let session = match (&self.backend, grant.as_deref().copied()) {
                     (Backend::Managed(m), Some(live)) => {
                         ensure(!m.denials.denied_since(&live.endpoint_ref, live.denial_seq))?;
                         // The assignment can be revoked or moved mid-session.
@@ -967,7 +1028,7 @@ impl Engine {
                             store.remote(proof)?
                         } else {
                             let signed = single(&r.body)?;
-                            let creator = creator.ok_or(wire::Invalid)?;
+                            let creator = *creator.get().ok_or(wire::Invalid)?;
                             let created = match kind {
                                 "command" => store.create_signed(proof, creator, &signed, now)?,
                                 // A lookup never creates; absence is an empty reply.
@@ -1245,6 +1306,21 @@ impl Engine {
     }
 }
 
+/// The creator and operation ID of a signed create, or a question about one.
+fn creation(state: &State, frame: &Frame) -> Option<(PublicKey, Id)> {
+    let State::Active { proof, .. } = state else {
+        return None;
+    };
+    if !matches!(proof.login(), Login::Creator)
+        || !matches!(frame.kind.as_str(), "command" | "status")
+    {
+        return None;
+    }
+    let signed = single(&frame.body).ok()?;
+    let (mutation, _) = wire::Mutation::verify_record(&signed, proof.actor(), None, None).ok()?;
+    Some((proof.actor(), mutation.op))
+}
+
 fn opened(session: &RemoteSession<'_>, mode: &str) -> Result<Vec<u8>> {
     let view = session.view()?;
     let people = view.people.ok_or(wire::Invalid)?;
@@ -1282,7 +1358,7 @@ fn departed_body(d: &spaces_store::Departed, mode: &str) -> Vec<u8> {
 impl Engine {
     /// Handle `reauth` on a subscribed socket without tearing down the subscription.
     /// Returns `(reply_frame, ok)`. On error, the caller closes the socket.
-    pub fn reauth_live(&mut self, state: &mut State, request: Frame) -> (Frame, bool) {
+    pub fn reauth_live(&self, state: &mut State, request: Frame) -> (Frame, bool) {
         let reply = self.respond(state, request);
         let ok = reply.kind == "ok";
         (reply, ok)
@@ -1327,7 +1403,7 @@ enum Admitted {
     Once([u8; 32], u64),
 }
 
-fn managed_auth(m: &mut Managed, proof: &Proof, now: u64) -> Result<(Vec<u8>, Admitted)> {
+fn managed_auth(m: &Managed, proof: &Proof, now: u64) -> Result<(Vec<u8>, Admitted)> {
     // Read before any pass is checked, so no denial slips between.
     let denial_seq = m.denials.seq();
     match proof.login() {
@@ -1484,7 +1560,7 @@ mod tests {
 
     #[test]
     fn renewal_never_revives_an_expired_session() {
-        // The reauth arrived in time but waited on the engine lock past the deadline.
+        // The reauth arrived in time but waited for its turn past the deadline.
         let t = Instant::now();
         let mut l = live(t);
         let fresh = grant(t + Duration::from_secs(60));

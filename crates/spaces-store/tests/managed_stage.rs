@@ -41,7 +41,7 @@ fn replay_binds_the_assignment_and_leaves_all_content_empty() {
     let root = private_root();
     let path = root.path();
     let req = request();
-    let mut store = ManagedStore::open(path).unwrap();
+    let store = ManagedStore::open(path).unwrap();
     assert!(matches!(ManagedStore::open(path), Err(Error::Busy)));
     let receipt = store.stage(req).unwrap();
     assert_eq!(
@@ -50,7 +50,7 @@ fn replay_binds_the_assignment_and_leaves_all_content_empty() {
     );
     drop(store);
     assert!(Service::open(path).is_err());
-    let mut store = ManagedStore::open(path).unwrap();
+    let store = ManagedStore::open(path).unwrap();
     assert_eq!(store.stage(req).unwrap(), receipt);
     for changed in [
         StageRequest {
@@ -127,7 +127,7 @@ fn replay_binds_the_assignment_and_leaves_all_content_empty() {
 #[test]
 fn invalid_counters_do_not_reserve_a_job() {
     let root = private_root();
-    let mut store = ManagedStore::open(root.path()).unwrap();
+    let store = ManagedStore::open(root.path()).unwrap();
     let req = request();
     for bad in [
         StageRequest { epoch: 0, ..req },
@@ -214,7 +214,7 @@ fn verify_the_actual_stage_on_every_replay() {
         ..req
     };
     let open = || ManagedStore::open(root.path()).unwrap();
-    let mut store = open();
+    let store = open();
     let first = store.stage(req).unwrap();
     let second = store.stage(other).unwrap();
     assert_ne!(first.handle, second.handle);
@@ -253,7 +253,7 @@ fn unsafe_paths_and_linked_files_fail_closed() {
         std::os::unix::fs::symlink(root.path(), &alias).unwrap();
         assert!(ManagedStore::open(alias.join(".")).is_err());
     }
-    let mut store = ManagedStore::open(root.path()).unwrap();
+    let store = ManagedStore::open(root.path()).unwrap();
     let receipt = store.stage(req).unwrap();
     drop(store);
     let path = file(root.path(), req);

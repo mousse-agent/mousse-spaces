@@ -378,9 +378,13 @@ newest signed messages, newest first. Pass the oldest returned sequence as
 the exclusive boundary for the next page. Only plain text up to 16 KiB is
 supported. No edits, replies, mentions, subscriptions, search or retention.
 
-This listener serializes store operations and reply release across Groups.
-It keeps the files of up to 64 Groups open and checks all of a file only when
-it opens it, so reading the newest messages takes as long with a long history
+Requests for one Group take turns, in the order they came, and a command waits
+for older replies of its Group to be sent. Different Groups don't wait for each
+other: a request that is waiting for its Group occupies no thread. The server
+still has two threads for store operations, so two Groups that stall at the same
+time hold up the others.
+It keeps the files of up to 64 Groups open besides those in use, and checks all
+of a file only when it opens it, so reading the newest messages takes as long with a long history
 as with a short one. Every request still reads membership, access and policy
 again. A file
 unused for ten minutes is closed when another Group is used. While the server
@@ -563,13 +567,14 @@ Keep the root lock, `managed.v1` marker, catalog, Space files and SQLite
 sidecars together. Standalone and managed roots have incompatible formats.
 
 The host must authenticate the assignment and verify its freshness before
-calling this synchronous Rust API. Use one store per volume and serialize
-calls on a blocking worker. Only the host chooses the root.
+calling this synchronous Rust API. Use one store per volume and call it from
+blocking workers: calls for one Space wait for each other, those for different
+Spaces run side by side. Only the host chooses the root.
 
 ```rust
 use spaces_store::{GroupLimits, ManagedStore, StageRequest};
 
-let mut store = ManagedStore::open(root)?;
+let store = ManagedStore::open(root)?;
 let receipt = store.stage(StageRequest {
     space_id, epoch, job_id,
     limits: GroupLimits { version, max_people, max_bytes, read_only },
@@ -668,8 +673,8 @@ store refused it, for example another epoch or job for this Space), `busy`,
 after any uncertain result while it is still fresh. Rust callers can use
 `mousse_spaces::admin_call(path, request)`.
 
-The store serializes settlement with staging and initialization. A pending
-Space answers `pending` until the supervisor requests cancellation or expiry.
+The store serializes settlement of a Space with its staging and
+initialization. A pending Space answers `pending` until the supervisor requests cancellation or expiry.
 Once initialized it returns the first receipt, even when cancellation races
 with initialization. An active Space answers a roster request with its members
 and bots. Only a committed owner deletion yields `deleted`. The host retains
@@ -691,7 +696,7 @@ what changed while nobody listened. Rust callers can use
 Never ask again on a timer. A `settle` that got no answer is told as `changed`
 when an answer is possible:
 
-- `busy`: once, when the engine is free again.
+- `busy`: once, when the Space is free again.
 - `storage_unavailable`: once the Space's file was read for any later request.
   Nothing tries the file for this. An epoch or file that is refused for good is
   not told.
@@ -709,8 +714,11 @@ recorded in the same transaction as the owner and general channel.
 `deny` refuses every pass whose `endpointRef` (pass key 16) matches until
 `untilMs`, and closes open sessions and subscriptions admitted with it at
 once (close code policy, reason `access_denied`). `deny` is a barrier: it
-answers only after every reply, ack or event that already passed its denial
-check has been written, and nothing for that endpoint is written after it. `untilMs` must
+answers only after every request that already passed its denial check has ended
+and every such reply, ack or event has been written. Nothing is committed or
+written for that endpoint after it. The denial holds from the start: when a
+request or a send takes too long the reply is `busy`, and new requests are
+refused already. Send `deny` again to know that the older ones are over. `untilMs` must
 lie in the future and at most 30 days ahead. A later `deny` can only extend
 a denial; `undeny` lifts it for new passes only. Every `deny` gets a
 sequence number, and a session admitted before it closes even if the

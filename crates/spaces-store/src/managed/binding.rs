@@ -264,11 +264,12 @@ pub struct RevokeEndpointOutcome {
 /// `enrollment_log` rows.
 pub(crate) fn revoke_endpoint_in(
     store: &super::ManagedStore,
+    held: &crate::opened::Held<'_>,
     space_id: Id,
     endpoint_ref: [u8; 32],
     now_ms: u64,
 ) -> Result<RevokeEndpointOutcome> {
-    let retired: bool = store.catalog.query_row(
+    let retired: bool = store.catalog().query_row(
         "SELECT EXISTS(SELECT 1 FROM retired WHERE space_id=?)",
         [space_id],
         |r| r.get(0),
@@ -280,7 +281,7 @@ pub(crate) fn revoke_endpoint_in(
         });
     }
     let receipt = store.assignment(space_id)?.ok_or(Error::Invalid)?;
-    store.with(receipt, |db| {
+    store.with_held(held, receipt, |db| {
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         ensure_managed_binding(&tx)?;
         let ts = i64::try_from(now_ms).unwrap_or(0).max(0);
