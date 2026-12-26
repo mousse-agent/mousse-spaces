@@ -1043,7 +1043,12 @@ fn a_denial_holds_while_the_server_has_no_thread() {
         .build()
         .unwrap();
     runtime.block_on(async {
-        let r = start(&root).await;
+        let (polled, mut polls) = tokio::sync::mpsc::unbounded_channel();
+        let live = mousse_spaces::LiveLimits {
+            polled: Some(polled),
+            ..Default::default()
+        };
+        let r = start_with(&root, live).await;
         let (issuer, owner) = (key(0x11), key(0x33));
         let bound = pass(&issuer, &owner, "initialize");
         let made = r.e.initialize(&owner, SPACE, bound, OP, "Team", "Ada");
@@ -1058,6 +1063,8 @@ fn a_denial_holds_while_the_server_has_no_thread() {
             .subscribe(&[(general, 0)])
             .await
             .unwrap();
+        // Its first look for messages needs a thread too: only then is it idle.
+        assert_eq!(polls.recv().await, Some(SPACE));
 
         let started = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
         let threads = [(); 2].map(|()| {

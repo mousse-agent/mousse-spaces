@@ -721,7 +721,8 @@ recorded in the same transaction as the owner and general channel.
 
 `deny` refuses every pass whose `endpointRef` (pass key 16) matches until
 `untilMs`, and closes open sessions and subscriptions admitted with it at
-once (close code policy, reason `access_denied`). `deny` and `undeny` change
+once (close code policy, reason `access_denied`). One that is waiting for the
+store closes when that wait is over, and is sent nothing more. `deny` and `undeny` change
 memory only: they take effect when they are read, even while every thread of
 the server is busy. `deny` is also a barrier: it answers `denied` only after
 all store work that was started or queued before it, in any Space, has ended and
