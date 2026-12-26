@@ -72,6 +72,7 @@ impl ManagedStore {
         let dir = files::slot(&self.spaces, receipt.space_id, false)?;
         let db = receipt.connect(&dir, false, policy)?;
         files::enable_wal(&db)?;
+        crate::usage::audit(&db)?;
         Ok(db)
     }
 

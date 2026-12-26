@@ -830,7 +830,8 @@ Ordinary creation stays v2. Legacy v1 stays local-only and cannot opt in.
 For early v3 files, the next successful policy refresh (even with identical
 limits) or admitted growth builds the missing message size index in the same
 transaction. Reads and receipt replays leave the schema unchanged. The index
-does not change the logical byte count.
+does not change the logical byte count. The running total described below is
+added to older v3 files in the same way.
 
 Send a complete new policy to the owning `Service` on each refresh. Versions
 start at 1 and increase independently of the Group revision. Identical
@@ -858,7 +859,7 @@ receipts still count and may increase usage above the limit.
 `Service::usage` returns the accounting version, active people and logical
 bytes for one snapshot. Each active member row counts once, including the
 owner, even if all its devices are revoked. Devices and bots consume no seats.
-The [accounting query](crates/spaces-store/src/usage_v1.sql) recomputes
+The [accounting query](crates/spaces-store/src/usage_v1.sql) computes
 usage from retained rows. Sum these charges per row, adding string lengths
 in stored UTF-8 bytes. Inactive rows count until physically removed.
 
@@ -875,13 +876,38 @@ in stored UTF-8 bytes. Inactive rows count until physically removed.
 | Pending or denied request | 98 + stored display name |
 | Approval binding | 81 |
 | Message including its receipt | 169 + exact canonical signed envelope length |
+| Mentions or bot annotation of a message | 32 + signed annotation length |
+| Mention | 40 |
+| Bot reply receipt | 80 |
 
 Fixed fields use 16-byte IDs, 65-byte public keys, 32-byte digests, 8-byte
 integers and single-byte flags or roles. Reserve the creator slot even
 when empty and permission flags even on older v2 files. The initial cost
 is 319 bytes plus Group and owner names. Catalog, policy, schema, indexes,
 page overhead, journals and backups are outside this measure. Budget disk
-space separately. Recalculation scans retained metadata on limited writes.
+space separately.
+
+`Service::usage` always counts every row. A limited write doesn't: a file with
+a policy keeps its logical bytes in the table `usage_total`, and admission
+compares that with the limit, however long the history is. Triggers
+(`usage_v1_*`) change the total in the transaction of each counted change, so
+both commit or roll back together. The total is metadata: it is not charged,
+and the file stays v3.
+
+- Installing or refreshing a policy counts the Group once and adds the total and
+  its triggers. An older v3 file gets them from the next refresh or admitted
+  write. Until then, each write that is refused for its size counts everything
+  again, as before. Reads, replays and refused writes never change the file.
+- An older server can write to the file. It runs the triggers too, as they are
+  part of the file. A table that it adds, for example with a Group's first bot
+  message, has no triggers: the next admitted write sees that and counts once
+  more.
+- Opening a file compares the total with a full count. If they differ, for
+  example after a repair by hand, the total isn't used, and the next refresh or
+  admitted write replaces it. The Group stays available.
+
+Deleting many rows at once, by retention or with the Group, changes the total
+for each row.
 
 ### Publication and recovery
 
