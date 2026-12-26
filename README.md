@@ -888,3 +888,7 @@ The service removes staging files on success and error. An abrupt process
 exit can leave private copies behind. Inspect and remove leftover
 `.recovery-*` directories with the service stopped. Never remove the original
 database's SQLite sidecars as part of that cleanup.
+
+## Licence
+
+Mousse Spaces is available under the [MIT licence](LICENSE).
