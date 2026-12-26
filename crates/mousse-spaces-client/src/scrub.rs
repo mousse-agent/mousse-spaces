@@ -1,15 +1,16 @@
 //! No message text stays in `client.sqlite`.
 //!
-//! Earlier versions stored every sent message and pending bot reply whole. Each open turns such rows into outlines,
+//! Earlier versions stored every sent message and pending bot reply whole. An open turns such rows into outlines,
 //! which still answer retries, and wipes what SQLite left of the text. The profile does not open when that fails: it
 //! is tried again at the next open, and nothing is lost meanwhile.
+//!
+//! That reads and rewrites the whole file, so it is only done when needed. The file itself tells: its triggers run in
+//! every version that writes to it, and clear the mark of a wiped file in the transaction that stores the text.
+//! A transaction that is rolled back takes that back too, but can leave its text in pages that were free before it. So
+//! a wiped file also has `auto_vacuum=FULL`, which every version follows: it never keeps a free page.
 use crate::{Result, STORAGE};
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use spaces_client::Outline;
-
-/// The file's usual size limit in pages, and the room a conversion may use beyond it.
-const PAGES: i64 = 24576;
-const SPARE: i64 = 1024;
 
 /// Must run before the first transaction. Deleted content is overwritten, and neither the journal of a finished
 /// transaction nor a temporary file keeps a copy.
@@ -27,9 +28,80 @@ pub(crate) fn leave_no_traces(db: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// Whether this column of a new row holds anything but an outline. An outline names its kind right behind the headers
+/// of its two maps, the outer one with a length of one or two bytes. A whole message has the server's key there, 65
+/// bytes long. What is not known to be an outline counts as text.
+fn whole(column: &str) -> String {
+    let kind = hex::encode(b"\x01\x78\x1emousse-spaces-draft-outline-v1");
+    format!(
+        "length({column})>0 AND (substr({column},3,2)=x'5841'
+         OR (substr({column},6,33)<>x'{kind}' AND substr({column},7,33)<>x'{kind}'))"
+    )
+}
+
+/// The triggers that notice text, by name.
+fn triggers() -> [(&'static str, String); 4] {
+    let drafts = whole("NEW.record");
+    let replies = format!("NEW.text IS NOT NULL OR ({})", whole("NEW.draft"));
+    [
+        ("text_in_new_draft", "INSERT ON drafts", &drafts),
+        ("text_in_draft", "UPDATE OF record ON drafts", &drafts),
+        ("text_in_new_reply", "INSERT ON bot_replies", &replies),
+        (
+            "text_in_reply",
+            "UPDATE OF draft,text ON bot_replies",
+            &replies,
+        ),
+    ]
+    .map(|(name, event, text)| {
+        let sql = format!(
+            "CREATE TRIGGER {name} AFTER {event} WHEN {text}
+             BEGIN UPDATE wiped SET clean=0; END"
+        );
+        (name, sql)
+    })
+}
+
+/// Sets up the mark and its triggers, within the transaction that opens the profile. The mark says nothing about the
+/// time one of them was missing.
+pub(crate) fn watch(db: &Connection) -> Result<()> {
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS wiped (
+            id INTEGER PRIMARY KEY CHECK(id=1),
+            clean INTEGER NOT NULL CHECK(clean IN (0,1))
+        ) STRICT;
+        INSERT OR IGNORE INTO wiped VALUES(1,0);",
+    )?;
+    for (name, sql) in triggers() {
+        let found: Option<String> = db
+            .query_row(
+                "SELECT sql FROM sqlite_schema WHERE type='trigger' AND name=?",
+                [name],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if found.as_ref() != Some(&sql) {
+            db.execute_batch(&format!(
+                "UPDATE wiped SET clean=0; DROP TRIGGER IF EXISTS {name}; {sql};"
+            ))?;
+        }
+    }
+    Ok(())
+}
+
+/// Nothing has stored text since the last wipe, and no free page may hold any.
+fn is_wiped(db: &Connection) -> Result<bool> {
+    let clean: bool = db.query_row("SELECT clean FROM wiped", [], |r| r.get(0))?;
+    let full: i64 = db.query_row("PRAGMA auto_vacuum", [], |r| r.get(0))?;
+    let free: i64 = db.query_row("PRAGMA freelist_count", [], |r| r.get(0))?;
+    Ok(clean && full == 1 && free == 0)
+}
+
+/// Needs [`watch`] first, and the lock it was called under.
 pub(crate) fn remove_text(db: &mut Connection) -> Result<()> {
-    // A row can need a new page before its old ones are free, also in a full file.
-    db.pragma_update(None, "max_page_count", PAGES + SPARE)?;
+    if is_wiped(db)? {
+        return Ok(());
+    }
     let tx = db.transaction()?;
     // One update for each row, so that its text makes room for its outline.
     for (table, column, emptied) in [
@@ -65,9 +137,8 @@ pub(crate) fn remove_text(db: &mut Connection) -> Result<()> {
         [],
     )?;
     tx.commit()?;
-    // Writes the whole file anew: what an earlier version deleted is still in its unused parts. Done at each open, as
-    // nothing tells whether an earlier version ran since the last one.
-    db.execute_batch("VACUUM")?;
-    db.pragma_update(None, "max_page_count", PAGES)?;
+    // Writes the whole file anew: what an earlier version deleted is still in its unused parts. A stop anywhere before
+    // the mark is set has all of this done again.
+    db.execute_batch("PRAGMA auto_vacuum=FULL; VACUUM; UPDATE wiped SET clean=1;")?;
     Ok(())
 }

@@ -140,6 +140,14 @@ async fn pair_create_and_manage_devices_over_profile_operations() {
             .unwrap(),
         json!({"state":"retry"})
     );
+    // However many Groups were created before.
+    drop(a);
+    many(
+        &db,
+        "creations(op_id,request,secret,state,destination)
+         SELECT 'old-'||n,'{}',zeroblob(32),'new','x'",
+    );
+    let mut a = open(first.path(), 1, &endpoint);
     let created = call(&mut a, Operation::Create, create.clone())
         .await
         .unwrap();
@@ -219,6 +227,12 @@ async fn pair_create_and_manage_devices_over_profile_operations() {
     assert_eq!(listed["devices"].as_array().unwrap().len(), 1);
     let add = json!({"action":"add","operationId":"add-1","group":listed["group"],
         "memberId":listed["memberId"]});
+    drop(open(second.path(), 2, &endpoint));
+    many(
+        &second.path().join("client.sqlite"),
+        "device_adds(op_id,request,grp,member,secret,state,destination)
+         SELECT 'old-'||n,'{}',zeroblob(16),zeroblob(16),zeroblob(32),'new','x'",
+    );
     let mut b = open(second.path(), 2, &endpoint);
     let pending = call(&mut b, Operation::Devices, add.clone()).await.unwrap();
     assert_eq!(pending["state"], "pending");
@@ -503,4 +517,15 @@ async fn a_hosted_only_profile_leaves_out_private_server_operations() {
     ] {
         assert_eq!(call(&mut p, op, input).await, Err("unsupported"));
     }
+}
+
+/// 256 more rows, the number at which these journals once stopped.
+fn many(db: &std::path::Path, rows: &str) {
+    rusqlite::Connection::open(db)
+        .unwrap()
+        .execute_batch(&format!(
+            "WITH RECURSIVE s(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM s WHERE n<256)
+             INSERT INTO {rows} FROM s"
+        ))
+        .unwrap();
 }

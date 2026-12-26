@@ -863,7 +863,11 @@ async fn lost_join_reply_recovers_on_the_reviewed_server_only() {
     let db = rusqlite::Connection::open(&db_path).unwrap();
     db.execute_batch(
         "CREATE TRIGGER lose_reply BEFORE UPDATE OF pending ON joins
-        BEGIN SELECT RAISE(ABORT,'interrupted'); END;",
+        BEGIN SELECT RAISE(ABORT,'interrupted'); END;
+        -- However many joins came before: 256 once was the limit.
+        WITH RECURSIVE s(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM s WHERE n<256)
+        INSERT INTO joins(op_id,request,grp,invite,display,secret,state,destination,started)
+        SELECT 'old-'||n,'{}',zeroblob(16),zeroblob(16),'Jo',zeroblob(32),'cancelled','x',0 FROM s;",
     )
     .unwrap();
     drop(db);
@@ -4093,7 +4097,7 @@ fn count_locked(dir: &Path) -> Option<i64> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn what_an_earlier_version_deleted_is_wiped_at_each_open() {
+async fn what_an_earlier_version_deleted_is_wiped_at_the_next_open() {
     let profile = tempfile::tempdir().unwrap();
     let dir = profile.path();
     #[cfg(unix)]
@@ -4112,7 +4116,7 @@ async fn what_an_earlier_version_deleted_is_wiped_at_each_open() {
         .unwrap();
     }
     db.execute("DELETE FROM drafts", []).unwrap();
-    // A reply an earlier version posted after this one had wiped the file: its row says nothing of the text any more.
+    // An earlier version posted a reply after this one had wiped the file: its row says nothing of the text any more.
     db.execute_batch(&format!(
         "INSERT INTO bot_replies(scope,bot,op_id,channel,digest,message,draft,text)
          VALUES('x',zeroblob(16),'r',zeroblob(16),zeroblob(32),zeroblob(16),CAST('{0}' AS BLOB),'{0}');
@@ -4183,9 +4187,10 @@ async fn a_full_database_is_converted_and_opens() {
     let dir = profile.path();
     #[cfg(unix)]
     protect(dir, 0o700);
-    let (_e, stop, task, _group, _ids) = one_group(dir, 1).await;
+    let (_e, stop, task, _group, ids) = one_group(dir, 1).await;
     let mut p = Pipe::start(dir);
     p.hello();
+    let handle = p.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
     close(p);
     let db = database(dir);
     db.execute_batch(
@@ -4220,6 +4225,27 @@ async fn a_full_database_is_converted_and_opens() {
     close(p);
     assert_eq!(count(dir, "SELECT count(*) FROM bot_replies"), rows);
     assert_eq!(files_with(dir, REPLY), Vec::<String>::new());
+
+    // Full of records that all stay: there is no size at which sending ends.
+    let db = database(dir);
+    db.execute_batch(
+        "PRAGMA synchronous=OFF;
+         WITH RECURSIVE s(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM s WHERE n<110)
+         INSERT INTO large_commands SELECT 'x',n,zeroblob(1000000) FROM s;",
+    )
+    .unwrap();
+    drop(db);
+    assert!(count(dir, "SELECT * FROM pragma_page_count") > 24576);
+    let mut p = Pipe::start(dir);
+    p.hello();
+    // Enough that they cannot all fit into pages already there.
+    for n in 1..=40 {
+        let send = json!({"groupId":handle,"channelId":hex::encode(ids[0]),
+            "clientMessageId":format!("m-{n}"),"text":"hello","mentions":[]});
+        let sent = p.call("groups.send", &send);
+        assert_eq!(sent["result"]["sequence"], n.to_string(), "{sent}");
+    }
+    close(p);
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
 }
@@ -4782,6 +4808,587 @@ async fn the_last_request_of_a_helper_may_still_come_in_pieces() {
     let last = p.call_in_parts("groups.info", &padded);
     assert!(last["error"].is_string(), "{last}");
     p.finish();
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+/// Every later answer is lost: the server commits, and this column of the
+/// journal is never written. Undone with `DROP TRIGGER lost`.
+fn lose(dir: &Path, column: &str, table: &str) {
+    database(dir)
+        .execute_batch(&format!(
+            "CREATE TRIGGER lost BEFORE UPDATE OF {column} ON {table}
+             BEGIN SELECT RAISE(ABORT,'lost'); END;"
+        ))
+        .unwrap();
+}
+
+/// A handle as an SQL string.
+fn quoted(handle: &Value) -> String {
+    format!("'{}'", handle.as_str().unwrap())
+}
+
+fn reopen(p: Pipe, dir: &Path) -> Pipe {
+    close(p);
+    let mut p = Pipe::start(dir);
+    p.hello();
+    p
+}
+
+/// `s(n)`: 1 to 4096, the number of rows at which each journal once stopped.
+const FULL: &str = "WITH RECURSIVE s(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM s WHERE n<4096)";
+
+/// How many entries are really made before a retry, after the 4096 written
+/// straight to the journal. Each takes a debug build some 50 ms, so set
+/// `LATE_RETRY_ENTRIES=1001` to have every one of a long wait be real.
+fn later() -> usize {
+    std::env::var("LATE_RETRY_ENTRIES").map_or(10, |n| n.parse().unwrap())
+}
+
+/// Two Groups of the same owner on one server, and their handles in a profile.
+/// The server's folder comes first: it goes when the caller drops it.
+async fn two_groups(
+    dir: &Path,
+) -> (
+    tempfile::TempDir,
+    spaces_client::Endpoint,
+    tokio::sync::oneshot::Sender<()>,
+    tokio::task::JoinHandle<std::io::Result<()>>,
+    [(Value, [u8; 16], [u8; 16]); 2],
+) {
+    let root = tempfile::tempdir().unwrap();
+    let mut store = Service::open(root.path()).unwrap();
+    let atlas = store.create(&key(3), [1; 16], "Atlas", "Mina").unwrap();
+    let other = store.create(&key(5), [2; 16], "Other", "Mina").unwrap();
+    let (e, stop, task) = serve(store).await;
+    provision(dir, &e, 9, &[(atlas.group, 3), (other.group, 5)]);
+    let mut p = Pipe::start(dir);
+    p.hello();
+    let first = p.call("groups.list", &json!({}))["result"].clone();
+    let second = p.call("groups.list", &json!({"cursor":first["next"]}))["result"].clone();
+    close(p);
+    let handle = |name: &str| {
+        [&first, &second]
+            .iter()
+            .find(|page| page["groups"][0]["name"] == name)
+            .unwrap()["groups"][0]["groupId"]
+            .clone()
+    };
+    let groups = [
+        (handle("Atlas"), atlas.group, atlas.general),
+        (handle("Other"), other.group, other.general),
+    ];
+    (root, e, stop, task, groups)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_message_is_posted_once_however_many_were_sent_before_its_retry() {
+    let profile = tempfile::tempdir().unwrap();
+    let dir = profile.path();
+    #[cfg(unix)]
+    protect(dir, 0o700);
+    let (_root, e, stop, task, groups) = two_groups(dir).await;
+    let [(atlas, group, general), (other, _, busy)] = groups;
+    let message = |id: &str| {
+        json!({"groupId":atlas,"channelId":hex::encode(general),"clientMessageId":id,
+            "text":format!("text of {id}"),"mentions":[]})
+    };
+    let mut p = Pipe::start(dir);
+    p.hello();
+    // The client got this answer. Its parent stops before it keeps it.
+    let answered = p.call("groups.send", &message("answered"))["result"].clone();
+    assert_eq!(answered["sequence"], "1");
+    close(p);
+    // This one arrives too, but not even the client learns it.
+    lose(dir, "seq", "drafts");
+    let mut p = Pipe::start(dir);
+    p.hello();
+    assert_eq!(
+        p.call("groups.send", &message("lost"))["error"],
+        "storage_unavailable"
+    );
+    close(p);
+    // Then the old limit is reached, with messages delivered to another Group.
+    database(dir)
+        .execute_batch(&format!(
+            "DROP TRIGGER lost;
+             {FULL} INSERT INTO drafts(scope,client_id,channel,record,seq)
+             SELECT {other},'old-'||n,channel,record,n FROM s,drafts WHERE client_id='answered'",
+            other = quoted(&other)
+        ))
+        .unwrap();
+    let mut p = Pipe::start(dir);
+    p.hello();
+    for n in 1..=later() {
+        let send = json!({"groupId":other,"channelId":hex::encode(busy),
+            "clientMessageId":format!("other-{n}"),"text":"hello","mentions":[]});
+        let sent = p.call("groups.send", &send);
+        assert_eq!(sent["result"]["sequence"], n.to_string(), "{sent}");
+    }
+    p.0.kill().unwrap();
+    p.0.wait().unwrap();
+
+    let mut p = Pipe::start(dir);
+    p.hello();
+    assert_eq!(
+        p.call("groups.send", &message("answered"))["result"],
+        answered
+    );
+    let found = p.call("groups.send", &message("lost"))["result"].clone();
+    assert_eq!(found["sequence"], "2");
+    let mut p = reopen(p, dir);
+    assert_eq!(
+        p.call("groups.send", &message("answered"))["result"],
+        answered
+    );
+    assert_eq!(p.call("groups.send", &message("lost"))["result"], found);
+    let mut changed = message("answered");
+    changed["text"] = json!("other");
+    assert_eq!(p.call("groups.send", &changed)["error"], "id_conflict");
+    close(p);
+    let owner = key(3);
+    let mut observer = e.open(&owner, group).await.unwrap();
+    let page = observer.history(general, None).await.unwrap();
+    assert_eq!((page.head, page.rows.len()), (2, 2), "each is there once");
+    assert_eq!(
+        count(dir, "SELECT count(*) FROM drafts"),
+        2 + 4096 + later() as i64
+    );
+    drop(observer);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_group_edit_runs_once_however_many_were_made_before_its_retry() {
+    let profile = tempfile::tempdir().unwrap();
+    let dir = profile.path();
+    #[cfg(unix)]
+    protect(dir, 0o700);
+    let (_root, e, stop, task, groups) = two_groups(dir).await;
+    let [(atlas, group, general), (other, _, busy)] = groups;
+    let owner = key(3);
+    let mut observer = e.open(&owner, group).await.unwrap();
+    let me = hex::encode(observer.member());
+    let start = observer.group_info().await.unwrap().revision;
+    drop(observer);
+    let mut p = Pipe::start(dir);
+    p.hello();
+    // Making a channel, renaming it twice, and muting and unmuting another:
+    // a repeat of the first rename or of the mute would undo what came after.
+    let mut create = json!({"groupId":atlas,"opId":"create","expectedRevision":start.to_string(),
+        "name":"Plans","memberIds":[me],"botIds":[]});
+    let created = p.call("groups.channels.create", &create)["result"].clone();
+    let channel = created["channelId"].clone();
+    assert!(channel.is_string());
+    let mut edits = vec![("groups.channels.create", create.clone(), created)];
+    create["channelId"] = channel.clone();
+    for (n, name) in ["Roadmap", "Launch"].iter().enumerate() {
+        let mut rename = create.clone();
+        rename["opId"] = json!(format!("rename-{n}"));
+        rename["name"] = json!(name);
+        rename["expectedRevision"] = json!((start + 1 + n as u64).to_string());
+        let renamed = p.call("groups.channels.update", &rename)["result"].clone();
+        edits.push(("groups.channels.update", rename, renamed));
+    }
+    let mute = |group: &Value, channel: [u8; 16], op: String, muted: bool| {
+        json!({"groupId":group,"opId":op,
+        "channelId":hex::encode(channel),"muted":muted})
+    };
+    for muted in [true, false] {
+        let input = mute(&atlas, general, format!("mute-{muted}"), muted);
+        let done = p.call("groups.channels.mute", &input)["result"].clone();
+        edits.push(("groups.channels.mute", input, done));
+    }
+    for (op, input, result) in &edits {
+        assert!(result.is_object(), "{op} {input}: {result}");
+    }
+    close(p);
+    // Then the old limit is reached, with edits of another Group.
+    database(dir)
+        .execute_batch(&format!(
+            "{FULL} INSERT INTO commands(scope,op_id,request,record,expected,settled)
+             SELECT {other},'old-'||n,request,record,expected,settled FROM s,commands
+             WHERE op_id='create'",
+            other = quoted(&other)
+        ))
+        .unwrap();
+    let mut p = Pipe::start(dir);
+    p.hello();
+    for n in 1..=later() {
+        let input = mute(&other, busy, format!("other-{n}"), n % 2 == 1);
+        let done = p.call("groups.channels.mute", &input);
+        assert!(done["result"].is_object(), "{done}");
+    }
+    p.0.kill().unwrap();
+    p.0.wait().unwrap();
+
+    let mut p = Pipe::start(dir);
+    p.hello();
+    for _ in 0..2 {
+        for (op, input, result) in &edits {
+            assert_eq!(&p.call(op, input)["result"], result, "{op} {input}");
+            let status = json!({"groupId":atlas,"opId":input["opId"]});
+            let read = p.call("groups.commands.status", &status)["result"].clone();
+            assert_eq!(&read["result"], result, "{op} {input}");
+        }
+        p = reopen(p, dir);
+    }
+    let info = |p: &mut Pipe, channel: Value| {
+        p.call(
+            "groups.channels.info",
+            &json!({"groupId":atlas,"channelId":channel}),
+        )["result"]
+            .clone()
+    };
+    assert_eq!(info(&mut p, channel)["name"], "Launch");
+    assert_eq!(info(&mut p, json!(hex::encode(general)))["muted"], false);
+    close(p);
+    let mut observer = e.open(&owner, group).await.unwrap();
+    assert_eq!(
+        observer.group_info().await.unwrap().revision,
+        start + 3,
+        "each ran once"
+    );
+    assert_eq!(
+        count(dir, "SELECT count(*) FROM commands"),
+        5 + 4096 + later() as i64
+    );
+    drop(observer);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_group_is_handed_over_once_with_4096_transfers_before_each_retry() {
+    let root = tempfile::tempdir().unwrap();
+    let mut store = Service::open(root.path()).unwrap();
+    let owner_key = key(3);
+    let g = store.create(&owner_key, [1; 16], "Atlas", "Mina").unwrap();
+    let sam = store
+        .session(g.group, &owner_key)
+        .unwrap()
+        .apply(
+            [2; 16],
+            1,
+            Command::Admit {
+                display: "Sam".into(),
+                key: key(4).public_key(),
+                admin: false,
+            },
+        )
+        .unwrap()
+        .id;
+    let (e, stop, task) = serve(store).await;
+    let (owner_dir, sam_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (od, sd) = (owner_dir.path(), sam_dir.path());
+    let mut handles = vec![];
+    for (dir, profile, n) in [(od, 11, 3), (sd, 12, 4)] {
+        #[cfg(unix)]
+        protect(dir, 0o700);
+        provision(dir, &e, profile, &[(g.group, n)]);
+        let mut p = Pipe::start(dir);
+        p.hello();
+        handles.push(p.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone());
+        close(p);
+    }
+    // Past the old limit, before the first step and again before each retry.
+    let fill = |dir: &Path, tag: &str| {
+        database(dir)
+            .execute_batch(&format!(
+                "{FULL} INSERT INTO transfers(scope,op_id,request,transfer_op,successor,expected,
+                    expires,channel,offer_text,offer_draft,offer_seq)
+                 SELECT 'x','{tag}'||n,'{{}}',zeroblob(16),zeroblob(16),1,1,zeroblob(16),'',x'00',1
+                 FROM s;
+                 {FULL} INSERT INTO transfer_accepts(scope,op_id,request,transfer_op,expected,
+                    expires,channel,reply_text,reply_draft,reply_seq)
+                 SELECT 'x','{tag}'||n,'{{}}',zeroblob(16),1,1,zeroblob(16),'',x'00',1 FROM s;
+                 {FULL} INSERT INTO commands(scope,op_id,request,record,expected,settled)
+                 SELECT 'x','{tag}'||n,'{{}}',x'00',1,1 FROM s;"
+            ))
+            .unwrap();
+    };
+    fill(od, "before-");
+    fill(sd, "before-");
+
+    let mut observer = e.open(&owner_key, g.group).await.unwrap();
+    let revision = observer.group_info().await.unwrap().revision;
+    let offer = json!({"groupId":handles[0],"opId":"give","expectedRevision":revision.to_string(),
+        "successorMemberId":hex::encode(sam)});
+    // Where the answer is noted here, that is lost once. Every step is then
+    // repeated behind thousands of later ones, and after a reopen.
+    let twice = |dir: &Path, noted: Option<(&str, &str)>, op: &str, input: &Value| {
+        if let Some((column, table)) = noted {
+            lose(dir, column, table);
+            let mut p = Pipe::start(dir);
+            p.hello();
+            let lost = p.call(op, input);
+            assert_eq!(lost["error"], "storage_unavailable", "{op}: {lost}");
+            close(p);
+            database(dir).execute_batch("DROP TRIGGER lost").unwrap();
+        }
+        let mut p = Pipe::start(dir);
+        p.hello();
+        let found = p.call(op, input)["result"].clone();
+        close(p);
+        fill(dir, op);
+        let mut p = Pipe::start(dir);
+        p.hello();
+        assert_eq!(p.call(op, input)["result"], found);
+        close(p);
+        found
+    };
+    let offered = twice(
+        od,
+        Some(("offer_seq", "transfers")),
+        "groups.transfer.offer",
+        &offer,
+    );
+    assert_eq!(offered["state"], "offered");
+    let accept = json!({"groupId":handles[1],"opId":"take","transferId":offered["transferId"],
+        "expectedRevision":revision.to_string()});
+    let accepted = twice(
+        sd,
+        Some(("reply_seq", "transfer_accepts")),
+        "groups.transfer.accept",
+        &accept,
+    );
+    assert_eq!(accepted["state"], "accepted");
+    let status = json!({"groupId":handles[0],"opId":"give"});
+    let done = twice(od, None, "groups.transfer.status", &status);
+    assert_eq!(done["state"], "committed");
+
+    let head = observer.history(g.general, None).await.unwrap().head;
+    assert_eq!(head, 2, "one offer and one acceptance");
+    assert_eq!(observer.group_info().await.unwrap().revision, revision + 1);
+    drop(observer);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+/// Opens and closes the profile. Whether that wrote the file anew, or anything to it at all.
+fn open_writes(dir: &Path) -> bool {
+    let before = fs::read(dir.join("client.sqlite")).unwrap();
+    let mut p = Pipe::start(dir);
+    p.hello();
+    close(p);
+    before != fs::read(dir.join("client.sqlite")).unwrap()
+}
+
+/// The database as a version before outlines used it: what it deletes stays in the file.
+fn earlier(dir: &Path) -> rusqlite::Connection {
+    let db = database(dir);
+    db.execute_batch("PRAGMA secure_delete=OFF; PRAGMA journal_mode=DELETE;")
+        .unwrap();
+    db
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_wiped_profile_is_not_written_again_by_an_open_or_by_what_this_version_keeps() {
+    let profile = tempfile::tempdir().unwrap();
+    let dir = profile.path();
+    #[cfg(unix)]
+    protect(dir, 0o700);
+    let (_e, stop, task, _group, ids, p, handle, bot, _) = bot_group(dir).await;
+    close(p);
+    assert!(!open_writes(dir));
+    let channel = hex::encode(ids[0]);
+    let mut p = Pipe::start(dir);
+    p.hello();
+    // Outlines of both lengths, a reply, and an edit.
+    for (id, mentions) in [("plain", json!([])), ("mentioning", json!([bot]))] {
+        let send = json!({"groupId":handle,"channelId":channel,"clientMessageId":id,
+            "text":SENT,"mentions":mentions});
+        assert!(p.call("groups.send", &send)["result"].is_object());
+    }
+    let reply = json!({"groupId":handle,"botId":bot,"opId":"r-1","channelId":channel,"text":REPLY});
+    assert!(p.call("groups.bots.reply", &reply)["result"].is_object());
+    let mute = json!({"groupId":handle,"opId":"mute","channelId":channel,"muted":true});
+    assert!(p.call("groups.channels.mute", &mute)["result"].is_object());
+    close(p);
+    assert!(!open_writes(dir));
+    assert_eq!(
+        count(dir, "SELECT count(*) FROM drafts WHERE length(record)<256"),
+        0
+    );
+
+    // Rows deleted later, as when a Group is left, are no reason either.
+    database(dir)
+        .execute_batch(&format!(
+            "PRAGMA secure_delete=ON;
+             {FULL} INSERT INTO drafts(scope,client_id,channel,record,seq)
+             SELECT 'x','old-'||n,channel,record,n FROM s,drafts WHERE client_id='plain';
+             DELETE FROM drafts WHERE scope='x';"
+        ))
+        .unwrap();
+    assert!(!open_writes(dir));
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn text_an_earlier_version_stores_after_a_wipe_is_wiped_however_it_left_it() {
+    let profile = tempfile::tempdir().unwrap();
+    let dir = profile.path();
+    #[cfg(unix)]
+    protect(dir, 0o700);
+    let (e, stop, task, group, ids) = one_group(dir, 1).await;
+    let owner = key(3);
+    let draft = e
+        .open(&owner, group)
+        .await
+        .unwrap()
+        .prepare(ids[0], &SENT.repeat(300))
+        .unwrap();
+    let (whole, outline) = (draft.record(), draft.outline().encode());
+    let mut p = Pipe::start(dir);
+    p.hello();
+    close(p);
+    let reply = "INSERT INTO bot_replies(scope,bot,op_id,channel,digest,message,draft,text)
+         VALUES('x',zeroblob(16),'r',zeroblob(16),zeroblob(32),zeroblob(16),";
+    let new_draft =
+        "INSERT INTO drafts(scope,client_id,channel,record) VALUES('x','d',zeroblob(16),";
+    // Each way text gets into the file. Then its row says nothing of it any more.
+    for (how, first, then) in [
+        ("a new message", format!("{new_draft}?1)"), None),
+        (
+            "a changed message",
+            format!("{new_draft}?2)"),
+            Some("UPDATE drafts SET record=?1"),
+        ),
+        ("a new reply", format!("{reply}?1,NULL)"), None),
+        (
+            "a changed reply",
+            format!("{reply}?2,NULL)"),
+            Some("UPDATE bot_replies SET draft=?1"),
+        ),
+        (
+            "the text of a reply",
+            format!("{reply}?2,NULL)"),
+            Some("UPDATE bot_replies SET text=CAST(?1 AS TEXT)"),
+        ),
+    ] {
+        let db = earlier(dir);
+        for sql in [Some(first.as_str()), then].into_iter().flatten() {
+            let mut statement = db.prepare(sql).unwrap();
+            for (n, value) in [&whole, &outline].into_iter().enumerate() {
+                if sql.contains(&format!("?{}", n + 1)) {
+                    statement.raw_bind_parameter(n + 1, value).unwrap();
+                }
+            }
+            statement.raw_execute().unwrap();
+        }
+        db.execute_batch("DELETE FROM drafts; DELETE FROM bot_replies;")
+            .unwrap();
+        drop(db);
+        assert_eq!(files_with(dir, SENT), ["client.sqlite"], "{how}");
+        assert!(open_writes(dir), "{how}");
+        assert_eq!(files_with(dir, SENT), Vec::<String>::new(), "{how}");
+        assert!(!open_writes(dir), "{how}");
+    }
+
+    // It also counts when a trigger was gone meanwhile.
+    let db = earlier(dir);
+    db.execute_batch("DROP TRIGGER text_in_new_draft").unwrap();
+    db.execute(&format!("{new_draft}?1)"), [&whole]).unwrap();
+    db.execute("DELETE FROM drafts", []).unwrap();
+    drop(db);
+    assert_eq!(files_with(dir, SENT), ["client.sqlite"]);
+    assert!(open_writes(dir));
+    assert_eq!(files_with(dir, SENT), Vec::<String>::new());
+
+    // The wipe is done, but this version stops before it can note that: the next open does all of it again.
+    let db = earlier(dir);
+    db.execute(&format!("{new_draft}?1)"), [&whole]).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER stopped BEFORE UPDATE ON wiped WHEN NEW.clean=1
+         BEGIN SELECT RAISE(ABORT,'stopped'); END;",
+    )
+    .unwrap();
+    drop(db);
+    let mut p = Pipe::start(dir);
+    assert_eq!(
+        p.call("hello", &json!({"version":2}))["error"],
+        "storage_unavailable"
+    );
+    close(p);
+    assert_eq!(count(dir, "SELECT clean FROM wiped"), 0);
+    let db = earlier(dir);
+    db.execute_batch("DROP TRIGGER stopped").unwrap();
+    db.execute("UPDATE drafts SET record=?", [&whole]).unwrap();
+    drop(db);
+    assert!(open_writes(dir));
+    assert_eq!(files_with(dir, SENT), Vec::<String>::new());
+    assert_eq!(count(dir, "SELECT count(*) FROM drafts"), 1);
+    assert!(!open_writes(dir));
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+/// The mark is set back with the transaction that cleared it, so this rests on the file never having a free page: a
+/// rolled-back transaction does not restore those.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_earlier_version_killed_while_it_stores_text_leaves_none() {
+    let profile = tempfile::tempdir().unwrap();
+    let dir = profile.path();
+    #[cfg(unix)]
+    protect(dir, 0o700);
+    let (_e, stop, task, _group, ids) = one_group(dir, 1).await;
+    let mut p = Pipe::start(dir);
+    p.hello();
+    let handle = p.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
+    let send = json!({"groupId":handle,"channelId":hex::encode(ids[0]),"clientMessageId":"m",
+        "text":"hello","mentions":[]});
+    let sent = p.call("groups.send", &send)["result"].clone();
+    close(p);
+    for wiped in [true, false] {
+        let db = earlier(dir);
+        if !wiped {
+            // The same without this version's setting: the open must see the free pages.
+            db.execute_batch("PRAGMA auto_vacuum=NONE; VACUUM;")
+                .unwrap();
+        }
+        db.execute_batch(&format!(
+            "{FULL} INSERT INTO drafts(scope,client_id,channel,record,seq)
+             SELECT 'x','old-'||n,channel,record,n FROM s,drafts WHERE client_id='m';
+             DELETE FROM drafts WHERE scope='x';"
+        ))
+        .unwrap();
+        drop(db);
+        let db = earlier(dir);
+        // Too small a cache for what follows, so it reaches the file before a commit.
+        db.execute_batch("PRAGMA cache_size=5; BEGIN;").unwrap();
+        for n in 0..60 {
+            db.execute(
+                "INSERT INTO drafts(scope,client_id,channel,record) VALUES('x',?,zeroblob(16),?)",
+                rusqlite::params![format!("text-{n}"), SENT.repeat(300).as_bytes()],
+            )
+            .unwrap();
+        }
+        // The files as a kill right now leaves them.
+        let killed = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        protect(killed.path(), 0o700);
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            fs::copy(&path, killed.path().join(path.file_name().unwrap())).unwrap();
+        }
+        drop(db);
+        assert!(files_with(killed.path(), SENT).contains(&"client.sqlite".to_owned()));
+        // Without the check for free pages, the second file would pass for a wiped one.
+        let left = tempfile::tempdir().unwrap();
+        for name in ["client.sqlite", "client.sqlite-journal"] {
+            fs::copy(killed.path().join(name), left.path().join(name)).unwrap();
+        }
+        assert_eq!(count(left.path(), "SELECT clean FROM wiped"), 1);
+        assert_eq!(files_with(left.path(), SENT).is_empty(), wiped);
+        let mut p = Pipe::start(killed.path());
+        p.hello();
+        assert_eq!(p.call("groups.send", &send)["result"], sent);
+        close(p);
+        assert_eq!(files_with(killed.path(), SENT), Vec::<String>::new());
+        assert_eq!(count(killed.path(), "SELECT count(*) FROM drafts"), 1);
+    }
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
 }

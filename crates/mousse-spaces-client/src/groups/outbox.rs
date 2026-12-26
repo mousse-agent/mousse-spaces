@@ -75,14 +75,11 @@ pub(super) async fn send(profile: &mut Profile, input: &str) -> Result<Value> {
         client.rebuild_draft(outline, channel, &req.text)?
     } else {
         let draft = client.prepare_mentioning(channel, &req.text, mentions)?;
-        let inserted = profile.db.execute(
+        profile.db.execute(
             "INSERT INTO drafts(scope,client_id,channel,record)
-             SELECT ?,?,?,? WHERE (SELECT count(*) FROM drafts)<4096",
+             VALUES(?,?,?,?)",
             params![req.group_id, token, channel, draft.outline().encode()],
         )?;
-        if inserted != 1 {
-            return Err(FULL);
-        }
         draft
     };
 

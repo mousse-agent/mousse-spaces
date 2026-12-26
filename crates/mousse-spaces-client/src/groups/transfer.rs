@@ -4,7 +4,7 @@
 //! with its own device key and posts it back, and the owner submits
 //! `Action::TransferOwner` within the 60-second acceptance window.
 use super::{commands::token, connect, counter, fixed, object, Profile};
-use crate::{profile::Binding, Failure, Result, DENIED, FULL, INVALID, STORAGE};
+use crate::{profile::Binding, Failure, Result, DENIED, INVALID, STORAGE};
 use rusqlite::{params, OptionalExtension};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -392,9 +392,9 @@ pub(super) async fn offer(profile: &mut Profile, input: &str) -> Result<Value> {
         })
     );
     let draft = client.prepare(channel, &offer_text)?;
-    let inserted = profile.db.execute(
+    profile.db.execute(
         "INSERT INTO transfers(scope,op_id,request,transfer_op,successor,expected,expires,channel,offer_text,offer_draft)
-         SELECT ?,?,?,?,?,?,?,?,?,? WHERE (SELECT count(*) FROM transfers)<4096",
+         VALUES(?,?,?,?,?,?,?,?,?,?)",
         params![
             req.group_id,
             req.op_id,
@@ -408,9 +408,6 @@ pub(super) async fn offer(profile: &mut Profile, input: &str) -> Result<Value> {
             draft.record()
         ],
     )?;
-    if inserted != 1 {
-        return Err(FULL);
-    }
     let ack = client.transmit(&draft).await?.acknowledge().await?;
     let seq = i64::try_from(ack.seq).map_err(|_| STORAGE)?;
     profile.db.execute(
@@ -625,9 +622,9 @@ pub(super) async fn accept(profile: &mut Profile, input: &str) -> Result<Value> 
         })
     );
     let draft = client.prepare(channel, &reply_text)?;
-    let inserted = profile.db.execute(
+    profile.db.execute(
         "INSERT INTO transfer_accepts(scope,op_id,request,transfer_op,expected,expires,channel,reply_text,reply_draft)
-         SELECT ?,?,?,?,?,?,?,?,? WHERE (SELECT count(*) FROM transfer_accepts)<4096",
+         VALUES(?,?,?,?,?,?,?,?,?)",
         params![
             req.group_id,
             req.op_id,
@@ -640,9 +637,6 @@ pub(super) async fn accept(profile: &mut Profile, input: &str) -> Result<Value> 
             draft.record()
         ],
     )?;
-    if inserted != 1 {
-        return Err(FULL);
-    }
     let ack = client.transmit(&draft).await?.acknowledge().await?;
     let seq = i64::try_from(ack.seq).map_err(|_| STORAGE)?;
     profile.db.execute(
@@ -766,9 +760,9 @@ pub(super) async fn status(profile: &mut Profile, input: &str) -> Result<Value> 
         if updated != 1 {
             return Err(STORAGE);
         }
-        let inserted = tx.execute(
+        tx.execute(
             "INSERT INTO commands(scope,op_id,request,record,expected,settled)
-             SELECT ?,?,?,?,?,? WHERE (SELECT count(*) FROM commands)<4096",
+             VALUES(?,?,?,?,?,?)",
             params![
                 req.group_id,
                 req.op_id,
@@ -778,9 +772,6 @@ pub(super) async fn status(profile: &mut Profile, input: &str) -> Result<Value> 
                 settled as i64
             ],
         )?;
-        if inserted != 1 {
-            return Err(FULL);
-        }
         tx.commit()?;
     }
 

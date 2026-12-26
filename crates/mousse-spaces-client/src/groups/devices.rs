@@ -343,9 +343,9 @@ async fn add(profile: &mut Profile, op: &str, group: &str, member: &str) -> Resu
                     break key;
                 }
             };
-            let inserted = profile.db.execute(
+            profile.db.execute(
                 "INSERT INTO device_adds(op_id,request,grp,member,secret,state,destination)
-                 SELECT ?,?,?,?,?,'new',? WHERE (SELECT count(*) FROM device_adds)<256",
+                 VALUES(?,?,?,?,?,'new',?)",
                 params![
                     op,
                     request,
@@ -355,9 +355,6 @@ async fn add(profile: &mut Profile, op: &str, group: &str, member: &str) -> Resu
                     destination(&profile.endpoint)?
                 ],
             )?;
-            if inserted != 1 {
-                return Err(crate::FULL);
-            }
             row(profile, op)?.ok_or(STORAGE)?
         }
     };

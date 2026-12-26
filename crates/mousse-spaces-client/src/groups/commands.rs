@@ -1,7 +1,7 @@
 //! Signed Group edits with a durable journal. A command is committed locally
 //! before it is sent. Only an explicit retry with the same opId resends it.
 use super::{connect, counter, fixed, object, Profile};
-use crate::{profile::Binding, Failure, Result, DENIED, FULL, INVALID, STORAGE};
+use crate::{profile::Binding, Failure, Result, DENIED, INVALID, STORAGE};
 use rusqlite::{params, OptionalExtension};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -266,9 +266,9 @@ pub(super) async fn execute_with(
                 params![scope, op, record],
             )?;
         }
-        let inserted = tx.execute(
+        tx.execute(
             "INSERT INTO commands(scope,op_id,request,record,expected,settled)
-             SELECT ?,?,?,?,?,? WHERE (SELECT count(*) FROM commands)<4096",
+             VALUES(?,?,?,?,?,?)",
             params![
                 scope,
                 op,
@@ -278,18 +278,12 @@ pub(super) async fn execute_with(
                 settled as i64
             ],
         )?;
-        if inserted != 1 {
-            return Err(FULL);
-        }
         if let Some(key) = beside {
-            let kept = tx.execute(
+            tx.execute(
                 "INSERT INTO bot_keys(scope,op_id,name,secret)
                  VALUES(?,?,?,?)",
                 params![scope, op, key.name, key.secret],
             )?;
-            if kept != 1 {
-                return Err(FULL);
-            }
         }
         tx.commit()?;
     }
