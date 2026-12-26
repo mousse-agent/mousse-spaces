@@ -4108,6 +4108,176 @@ async fn a_phone_opens_a_group_made_elsewhere() {
     );
 }
 
+/// Counts what reaches Plus, then answers as `post` does.
+fn counted<'a, F>(
+    post: F,
+    calls: &'a std::sync::atomic::AtomicUsize,
+) -> impl Fn(&'static str, Vec<u8>) -> Answer + Clone + 'a
+where
+    F: Fn(&'static str, Vec<u8>) -> Answer + Clone + 'a,
+{
+    move |route, body| {
+        calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        post(route, body)
+    }
+}
+
+/// A phone that opened a channel through Plus reads the page below `before`
+/// with the Group ID open returned, and again after a restart, when its pass
+/// is gone and one renewal brings it back, as for open.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_phone_reads_older_history_through_plus() {
+    let atlas = atlas([1; 16]).await;
+    let dir = tempfile::tempdir().unwrap();
+    let well = phone_plus(atlas.port, |_| Space::Well);
+    let mut phone = hosted_profile(dir.path(), [2; 16], &atlas.ca);
+    discover(&mut phone, &[SPACE]).await;
+    let group = tap_all(&mut phone, well.clone()).await.remove(0).unwrap();
+    let channel = group["channels"][0]["channelId"].clone();
+    for (n, text) in ["one", "two", "three"].iter().enumerate() {
+        let send = json!({"groupId":group["groupId"],"channelId":channel,
+            "clientMessageId":format!("m{n}"),"text":text,"mentions":[]});
+        phone
+            .plus_request("groups.send", &send.to_string(), well.clone())
+            .await
+            .unwrap();
+    }
+    let open = json!({"groupId":group["groupId"],"channelId":channel}).to_string();
+    let opened = phone
+        .plus_request("groups.open", &open, well.clone())
+        .await
+        .unwrap();
+    assert_eq!(opened["head"], "3");
+    let older = json!({"groupId":opened["groupId"],"channelId":channel,"before":"3"}).to_string();
+    let page = phone
+        .plus_request("groups.history", &older, well.clone())
+        .await
+        .unwrap();
+    let texts: Vec<_> = page["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| (m["sequence"].clone(), m["text"].clone()))
+        .collect();
+    assert_eq!(
+        texts,
+        [(json!("1"), json!("one")), (json!("2"), json!("two"))]
+    );
+    assert_eq!(page["head"], "3");
+
+    // After a restart the keys are there and the pass is not: one resolve.
+    drop(phone);
+    let mut phone = hosted_profile(dir.path(), [2; 16], &atlas.ca);
+    let calls = std::sync::atomic::AtomicUsize::new(0);
+    let resolves = std::sync::atomic::AtomicUsize::new(0);
+    let post = |route: &'static str, body| {
+        if route == "/v1/spaces/resolve" {
+            resolves.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        well(route, body)
+    };
+    let older = json!({"groupId":opened["groupId"],"channelId":channel,"before":"2"}).to_string();
+    let page = phone
+        .plus_request("groups.history", &older, counted(post, &calls))
+        .await
+        .unwrap();
+    assert_eq!(page["messages"][0]["text"], "one");
+    assert_eq!(page["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(resolves.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert!(phone.take_events().is_empty(), "the need was met");
+}
+
+/// A device the node refuses gets `access_denied` from history, as from open.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_phone_is_denied_history_as_open() {
+    let atlas = atlas([1; 16]).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut phone = hosted_profile(dir.path(), [2; 16], &atlas.ca);
+    discover(&mut phone, &[SPACE]).await;
+    let well = phone_plus(atlas.port, |_| Space::Well);
+    let group = tap_all(&mut phone, well).await.remove(0).unwrap();
+    let channel = group["channels"][0]["channelId"].clone();
+    let open = json!({"groupId":group["groupId"],"channelId":channel}).to_string();
+    let older = json!({"groupId":group["groupId"],"channelId":channel,"before":"1"}).to_string();
+    let refused = phone_plus(atlas.port, |_| Space::Refused);
+    for (first, then) in [
+        ("groups.history", "groups.open"),
+        ("groups.open", "groups.history"),
+    ] {
+        // Each starts without a pass, as after a restart.
+        drop(phone);
+        phone = hosted_profile(dir.path(), [2; 16], &atlas.ca);
+        let mut codes = Vec::new();
+        for method in [first, then] {
+            let input = if method == "groups.open" {
+                &open
+            } else {
+                &older
+            };
+            let error = phone
+                .plus_request(method, input, refused.clone())
+                .await
+                .unwrap_err();
+            codes.push(error.code().to_owned());
+        }
+        assert_eq!(codes, ["access_denied", "access_denied"], "{first} first");
+    }
+}
+
+/// A malformed history read is refused before anything reaches Plus or the
+/// node, and history does not enrol a discovered Group: callers open first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_bad_history_read_reaches_nothing() {
+    let atlas = atlas([1; 16]).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut phone = hosted_profile(dir.path(), [2; 16], &atlas.ca);
+    discover(&mut phone, &[SPACE]).await;
+    let calls = std::sync::atomic::AtomicUsize::new(0);
+    let well = phone_plus(atlas.port, |_| Space::Well);
+    let found = phone
+        .request(mousse_spaces_client::Operation::List, "{}")
+        .await
+        .unwrap();
+    let discovered = found["groups"][0]["groupId"].clone();
+    let channel = hex::encode([3u8; 16]);
+    let read = |extra: Value| {
+        let mut input = json!({"groupId":discovered,"channelId":channel});
+        input
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        input.to_string()
+    };
+    for (input, code) in [
+        (read(json!({"before":"0"})), "invalid_request"),
+        (read(json!({"before":"01"})), "invalid_request"),
+        (read(json!({"before":"-1"})), "invalid_request"),
+        (read(json!({"before":"x"})), "invalid_request"),
+        (read(json!({"before":2})), "invalid_request"),
+        (read(json!({})), "invalid_request"),
+        (read(json!({"before":"2","after":"1"})), "invalid_request"),
+        (
+            read(json!({"before":"2","channelId":"00"})),
+            "invalid_request",
+        ),
+        // A discovered Group is not enrolled by history.
+        (read(json!({"before":"2"})), "access_denied"),
+    ] {
+        let error = phone
+            .plus_request("groups.history", &input, counted(well.clone(), &calls))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), code, "{input}");
+    }
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    let found = phone
+        .request(mousse_spaces_client::Operation::List, "{}")
+        .await
+        .unwrap();
+    assert_eq!(found["groups"][0]["groupId"], discovered);
+    assert_eq!(found["groups"][0]["discovered"], true);
+}
+
 /// A watch is refused without a pass. One renewal asks Plus once, and the
 /// watch then starts. A refusal by Plus changes nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
