@@ -7,6 +7,7 @@ mod hooks;
 mod pairing;
 pub use pairing::{CreatorCode, OnPaired};
 mod live;
+mod threads;
 mod turns;
 pub use admin::{call as admin_call, changes as admin_changes, Admin, AdminListener, Changes};
 pub use dispatch::{Assignment, Assignments, Managed};
@@ -22,6 +23,7 @@ use spaces_core::{
 };
 use spaces_store::{Service, SoftwareKey};
 use std::{future::Future, io, net::SocketAddr, sync::Arc, time::Duration};
+pub use threads::runtime;
 use tokio::{
     net::{TcpListener, TcpStream},
     sync::{watch, OwnedSemaphorePermit, Semaphore},

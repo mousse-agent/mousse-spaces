@@ -4,11 +4,13 @@ use super::*;
 
 const WAIT: Duration = Duration::from_secs(20);
 
-/// Two Groups of Mina's.
-fn groups(root: &Path) -> [(Id, Id); 2] {
+/// Groups of Mina's.
+fn groups<const N: usize>(root: &Path) -> [(Id, Id); N] {
     let mut store = Service::open(root).unwrap();
-    [1, 2].map(|n| {
-        let g = store.create(&key(3), [n; 16], "Atlas", "Mina").unwrap();
+    std::array::from_fn(|n| {
+        let g = store
+            .create(&key(3), [n as u8 + 1; 16], "Atlas", "Mina")
+            .unwrap();
         (g.group, g.general)
     })
 }
@@ -34,14 +36,9 @@ fn owned_by_mina(op: Id) -> Owner {
     Owner::new(op, "Atlas".into(), "Mina".into(), &key(3))
 }
 
+/// On a host with one processor, which has the fewest threads.
 fn serving(test: impl std::future::Future<Output = ()>) {
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .max_blocking_threads(2)
-        .enable_all()
-        .build()
-        .unwrap();
-    runtime.block_on(test);
+    mousse_spaces::runtime(1).unwrap().block_on(test);
 }
 
 #[test]
@@ -89,6 +86,43 @@ fn a_group_that_stalls_holds_up_only_itself() {
         assert_eq!(post(e, a, "after").await, Ok(last + 1));
         server.shutdown().await;
     });
+}
+
+/// Three Groups that stall leave a thread for the others, on any host.
+#[test]
+fn several_groups_that_stall_hold_up_only_themselves() {
+    for cpus in [1, 2, 16] {
+        let root = tempfile::tempdir().unwrap();
+        let [quiet, stalling @ ..] = groups::<4>(root.path());
+        mousse_spaces::runtime(cpus).unwrap().block_on(async {
+            let server = Keys::generate().start(root.path()).await;
+            let e = &server.endpoint;
+            for g in [&[quiet], &stalling[..]].concat() {
+                assert_eq!(post(e, g, "first").await, Ok(1));
+            }
+            let stalled = stalling.map(|g| stall(root.path(), g.0));
+            // Two seconds for each, one after the other in each Group.
+            let waiting = stalling.map(|g| {
+                [(); 4].map(|()| {
+                    let e = e.clone();
+                    tokio::spawn(async move { post(&e, g, "stalled").await })
+                })
+            });
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            for n in 2..=5 {
+                assert_eq!(timeout(WAIT, post(e, quiet, "quiet")).await.unwrap(), Ok(n));
+            }
+            for group in &waiting {
+                let done = group.iter().filter(|w| w.is_finished()).count();
+                assert!(done < group.len(), "{cpus} processors: waited for a Group");
+            }
+            drop(stalled);
+            for w in waiting.into_iter().flatten() {
+                let _ = timeout(WAIT, w).await.unwrap().unwrap();
+            }
+            server.shutdown().await;
+        });
+    }
 }
 
 /// The creator asks again about a Group that is busy.

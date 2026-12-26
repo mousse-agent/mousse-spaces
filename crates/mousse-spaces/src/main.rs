@@ -159,11 +159,9 @@ fn material(path: &str) -> Result<Vec<u8>> {
 }
 
 fn runtime() -> Result<tokio::runtime::Runtime> {
-    Ok(tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .max_blocking_threads(2)
-        .enable_all()
-        .build()?)
+    // Those this process may use: affinity and a container's limit count.
+    let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
+    Ok(mousse_spaces::runtime(cpus)?)
 }
 
 fn run(args: &[&str]) -> Result<()> {

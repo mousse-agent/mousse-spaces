@@ -1256,7 +1256,7 @@ mod tests {
         })
     }
 
-    /// As many threads as `mousse-spaces serve` has.
+    /// Limit the pool to the two store threads that `occupy` can hold.
     fn serving(test: impl Future<Output = ()>) {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
