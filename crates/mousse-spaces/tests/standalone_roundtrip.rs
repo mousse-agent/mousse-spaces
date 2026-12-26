@@ -9,7 +9,7 @@ use spaces_core::{
     Command, Id,
 };
 use spaces_store::{Service, SoftwareKey};
-use std::{path::Path, time::Duration};
+use std::{net::SocketAddr, path::Path, time::Duration};
 use tokio::{sync::oneshot, task::JoinHandle, time::timeout};
 
 #[path = "standalone_roundtrip/bots.rs"]
@@ -22,6 +22,8 @@ mod channel_selections;
 mod devices;
 #[path = "standalone_roundtrip/directory.rs"]
 mod directory;
+#[path = "standalone_roundtrip/interrupted.rs"]
+mod interrupted;
 #[path = "standalone_roundtrip/large_rosters.rs"]
 mod large_rosters;
 #[path = "standalone_roundtrip/large_saves.rs"]
@@ -79,9 +81,22 @@ impl Keys {
     }
 
     async fn start_with(&self, root: &Path, live: mousse_spaces::LiveLimits) -> Running {
+        self.serve("127.0.0.1:0".parse().unwrap(), root, live).await
+    }
+
+    async fn start_at(&self, addr: SocketAddr, root: &Path) -> Running {
+        self.serve(addr, root, Default::default()).await
+    }
+
+    async fn serve(
+        &self,
+        addr: SocketAddr,
+        root: &Path,
+        live: mousse_spaces::LiveLimits,
+    ) -> Running {
         let signing = key(1);
         let server = Server::bind(
-            "127.0.0.1:0".parse().unwrap(),
+            addr,
             Service::open(root).unwrap(),
             self.cert.clone(),
             self.tls.clone(),

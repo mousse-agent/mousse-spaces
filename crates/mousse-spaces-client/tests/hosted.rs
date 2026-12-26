@@ -357,6 +357,26 @@ async fn hosted_group_create_open_send_and_renew() {
     // The node proves key(1), not the key the pass names, so nothing is sent.
     let (_, reply) = p.call("groups.create", &create);
     assert_eq!(reply["error"], "trust_failed");
+    // A connection cut during the TLS handshake says nothing about the node.
+    // The create can be tried again, and it succeeds below.
+    let cut = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut interrupted = supply("initialize", &pass(&issuer, &device, "initialize", 120_000));
+    interrupted["origin"] = json!(format!(
+        "https://localhost:{}",
+        cut.local_addr().unwrap().port()
+    ));
+    p.call("groups.pass.supply", &interrupted);
+    let dropped = std::thread::spawn(move || {
+        let (mut stream, _) = cut.accept().unwrap();
+        let mut record = [0; 5];
+        stream.read_exact(&mut record).unwrap();
+        let len = usize::from(u16::from_be_bytes([record[3], record[4]]));
+        stream.read_exact(&mut vec![0; len]).unwrap();
+    });
+    let (events, reply) = p.call("groups.create", &create);
+    dropped.join().unwrap();
+    assert!(events.is_empty());
+    assert_eq!(reply["error"], "unavailable");
     // The node refuses the pass (stale epoch) after it was sent. That answer
     // is not proof the Space was never initialized (a commit can precede a
     // failed reply), so the child recovers through an open pass and the
