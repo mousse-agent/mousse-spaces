@@ -7,7 +7,7 @@ use rusqlite::{Connection, OptionalExtension};
 use sha2::{Digest, Sha256};
 use spaces_client::Address;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::Path,
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -482,24 +482,35 @@ fn enroll(
     if groups.iter().filter(|g| g.on(&endpoint.server)).count() >= MAX_PRIVATE {
         return Err(STORAGE);
     }
-    let digest = Sha256::new()
-        .chain_update(b"spaces-profile-group-v1")
-        .chain_update(profile_id)
-        .chain_update(endpoint.server.as_bytes())
-        .chain_update(group)
-        .chain_update(public.as_bytes())
-        .finalize();
-    let handle = hex::encode(&digest[..16]);
     push(
         groups,
         Binding {
-            handle,
+            handle: private_handle(profile_id, endpoint, group, &public),
             group,
             public,
             signer,
             home: Home::Private(endpoint.clone()),
         },
     )
+}
+
+fn private_handle(profile_id: Id, server: &Endpoint, group: Id, public: &PublicKey) -> String {
+    let digest = Sha256::new()
+        .chain_update(b"spaces-profile-group-v1")
+        .chain_update(profile_id)
+        .chain_update(server.server.as_bytes())
+        .chain_update(group)
+        .chain_update(public.as_bytes())
+        .finalize();
+    hex::encode(&digest[..16])
+}
+
+/// The handles this profile confirmed leaving or deleting. Their receipts stay.
+fn departed(db: &Connection) -> Result<HashSet<String>> {
+    Ok(db
+        .prepare("SELECT scope FROM departures")?
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?)
 }
 
 /// A server picks its own Group IDs, so the same ID on two private servers is
@@ -517,22 +528,6 @@ fn push(groups: &mut Vec<Binding>, binding: Binding) -> Result<()> {
     }
     groups.push(binding);
     Ok(())
-}
-
-/// Bind a Group hosted by Mousse Plus. Its handle does not depend on the
-/// node serving it, so it stays stable when the Space moves.
-pub(crate) fn enroll_hosted(
-    groups: &mut Vec<Binding>,
-    profile_id: Id,
-    group: Id,
-    secret: &[u8; 32],
-    pins: &Pins,
-    joined: bool,
-) -> Result<()> {
-    push(
-        groups,
-        hosted_binding(profile_id, group, secret, pins, joined)?,
-    )
 }
 
 /// Device key material persisted in `client.sqlite`: either a grandfathered
@@ -616,7 +611,9 @@ pub(crate) fn hosted_binding_signer(
 }
 
 /// Bind a Group hosted by Mousse Plus backed by a [`SpaceSigner`] handle
-/// (such as a platform keystore key) instead of a raw 32-byte secret.
+/// (such as a platform keystore key) instead of a raw 32-byte secret. Its
+/// handle does not depend on the node serving it, so it stays stable when the
+/// Space moves.
 pub(crate) fn enroll_hosted_signer(
     groups: &mut Vec<Binding>,
     profile_id: Id,
@@ -631,7 +628,7 @@ pub(crate) fn enroll_hosted_signer(
     )
 }
 
-pub(crate) fn hosted_binding(
+fn hosted_binding(
     profile_id: Id,
     group: Id,
     secret: &[u8; 32],
@@ -844,12 +841,6 @@ impl Profile {
         }
         check(root, true, false, true)?;
         let pins: Pins = Arc::default();
-        let mut groups: Vec<Binding> = Vec::new();
-        for (server, PrivateServer { enrollments, .. }) in servers.iter().zip(provisioned) {
-            for Enrollment { group, signer } in enrollments {
-                enroll(&mut groups, profile_id, server, group, signer)?;
-            }
-        }
         for suffix in ["", "-wal", "-shm", "-journal"] {
             check(
                 &root.join(format!("client.sqlite{suffix}")),
@@ -998,6 +989,19 @@ impl Profile {
             )?;
         }
         crate::scrub::remove_text(&mut db)?;
+        // A Group left or deleted here stays retired, whichever key it had. It
+        // is passed over before anything else, so the key of a later join of
+        // the same Group finds its place free.
+        let retired = departed(&db)?;
+        let mut groups: Vec<Binding> = Vec::new();
+        for (server, PrivateServer { enrollments, .. }) in servers.iter().zip(provisioned) {
+            for Enrollment { group, signer } in enrollments {
+                let handle = private_handle(profile_id, server, group, &signer.public_key());
+                if !retired.contains(&handle) {
+                    enroll(&mut groups, profile_id, server, group, signer)?;
+                }
+            }
+        }
         // A Group joined through this profile signs with the key it applied with.
         // Only on the server it was reviewed for. A key joined elsewhere stays
         // in the journal, unenrolled, so its Group ID and proofs are never sent.
@@ -1014,13 +1018,15 @@ impl Profile {
             let Some(server) = reviewed_server(&servers, &reviewed) else {
                 continue;
             };
-            if groups
-                .iter()
-                .any(|g| g.group == group && g.on(&server.server))
+            let key = SoftwareKey::from_secret_bytes(&secret).map_err(|_| STORAGE)?;
+            let handle = private_handle(profile_id, server, group, &key.public_key());
+            if retired.contains(&handle)
+                || groups
+                    .iter()
+                    .any(|g| g.group == group && g.on(&server.server))
             {
                 continue;
             }
-            let key = SoftwareKey::from_secret_bytes(&secret).map_err(|_| STORAGE)?;
             enroll(&mut groups, profile_id, server, group, Box::new(key))?;
         }
         // Hosted creations and approved applicants use the original device key.
@@ -1035,24 +1041,13 @@ impl Profile {
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
             .collect::<rusqlite::Result<_>>()?;
         for (group, secret, joined) in hosted {
-            if groups.iter().any(|g| g.group == group) {
+            let binding =
+                hosted_binding(profile_id, group, &Zeroizing::new(secret), &pins, joined)?;
+            if retired.contains(&binding.handle) || groups.iter().any(|g| g.group == group) {
                 continue;
             }
-            enroll_hosted(
-                &mut groups,
-                profile_id,
-                group,
-                &Zeroizing::new(secret),
-                &pins,
-                joined,
-            )?;
+            push(&mut groups, binding)?;
         }
-        // A Group this profile confirmed leaving or deleting stays retired here.
-        let retired: Vec<String> = db
-            .prepare("SELECT scope FROM departures")?
-            .query_map([], |r| r.get(0))?
-            .collect::<rusqlite::Result<_>>()?;
-        groups.retain(|g| !retired.contains(&g.handle));
         let mut profile = Self {
             servers,
             groups,
@@ -1100,11 +1095,7 @@ impl Profile {
         let Some(store) = store else {
             return Ok(());
         };
-        let retired: Vec<String> = self
-            .db
-            .prepare("SELECT scope FROM departures")?
-            .query_map([], |r| r.get(0))?
-            .collect::<rusqlite::Result<_>>()?;
+        let retired = departed(&self.db)?;
         let rows: Vec<(Id, String, bool)> = self
             .db
             .prepare(
@@ -1273,13 +1264,18 @@ impl Profile {
     }
 
     /// Bind a Group to the private server that let this key in, unless it is
-    /// bound there already. Returns its handle.
+    /// bound there already. Returns its handle, also of a Group this profile
+    /// has left with this key, which stays unbound.
     pub(crate) fn bind(
         &mut self,
         server: &Arc<Endpoint>,
         group: Id,
         key: SoftwareKey,
     ) -> Result<String> {
+        let handle = private_handle(self.profile_id, server, group, &key.public_key());
+        if departed(&self.db)?.contains(&handle) {
+            return Ok(handle);
+        }
         if self.on_server(server, group).is_none() {
             enroll(
                 &mut self.groups,
@@ -1369,7 +1365,8 @@ mod binding_tests {
             Err(crate::FULL)
         );
         let pins = Pins::default();
-        enroll_hosted(&mut groups, [0; 16], [6; 16], &[3; 32], &pins, false).unwrap();
+        let hosted = hosted_binding([0; 16], [6; 16], &[3; 32], &pins, false).unwrap();
+        push(&mut groups, hosted).unwrap();
         assert_eq!(
             enroll(&mut groups, [0; 16], &a, [6; 16], key(3)),
             Err(crate::FULL)

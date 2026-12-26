@@ -955,6 +955,130 @@ async fn lost_join_reply_recovers_on_the_reviewed_server_only() {
     }
 }
 
+/// Invite, apply and approve: `guest` joins the owner's Group `handle` as `op`.
+fn join_as(owner: &mut Pipe, handle: &Value, guest: &mut Pipe, op: &str) -> Value {
+    let scope = json!({"groupId":handle});
+    let issue = json!({"groupId":handle,"opId":format!("invite-{op}"),"action":"invite.issue",
+        "purpose":"member","expires":now_ms() + 3_600_000});
+    let locator = owner.call("groups.invite", &issue)["result"]["locator"].clone();
+    let join = json!({"operationId":op,"locator":locator,"displayName":"Jo"});
+    let pending = guest.call("groups.join", &join);
+    assert_eq!(pending["result"]["state"], "pending", "{pending}");
+    let requests = owner.call("groups.pending.list", &scope)["result"]["requests"].clone();
+    let revision = owner.call("groups.info", &scope)["result"]["revision"].clone();
+    let decide = json!({"groupId":handle,"opId":format!("decide-{op}"),"approve":true,
+        "expectedRevision":revision,"requestId":requests[0]["requestId"]});
+    let decided = owner.call("groups.pending.decide", &decide);
+    assert!(decided["result"]["revision"].is_string(), "{decided}");
+    let joined = guest.call("groups.join.status", &json!({"operationId":op}))["result"].clone();
+    assert_eq!(joined["state"], "joined");
+    joined["groupId"].clone()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_group_left_and_joined_again_is_there_after_a_restart() {
+    let Some(ip) = lan_ip() else {
+        eprintln!("skipped: no non-loopback interface");
+        return;
+    };
+    let root = tempfile::tempdir().unwrap();
+    let mut store = Service::open(root.path()).unwrap();
+    let atlas = store.create(&key(3), [1; 16], "Atlas", "Mina").unwrap();
+    let other = store.create(&key(5), [2; 16], "Other", "Sam").unwrap();
+    let admit = Command::Admit {
+        display: "Jo".into(),
+        key: key(4).public_key(),
+        admin: false,
+    };
+    let owned = store.session(atlas.group, &key(3)).unwrap();
+    owned.apply([3; 16], 1, admit).unwrap();
+    let (e, stop, task) = serve_lan(store, ip).await;
+    let (owner_dir, guest_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let dir = guest_dir.path();
+    #[cfg(unix)]
+    for d in [owner_dir.path(), dir] {
+        protect(d, 0o700);
+    }
+    provision(owner_dir.path(), &e, 7, &[(atlas.group, 3)]);
+    // The first key of the Group is a provisioned one, the later ones are joined.
+    provision(dir, &e, 8, &[(atlas.group, 4), (other.group, 5)]);
+    let start = |dir: &Path| {
+        let mut p = Pipe::start(dir);
+        p.hello();
+        p
+    };
+    let mut owner = start(owner_dir.path());
+    let handle = owner.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
+    let mut guest = start(dir);
+    let listed = |p: &mut Pipe| {
+        let (mut rows, mut input) = (Vec::new(), json!({}));
+        loop {
+            let page = p.call("groups.list", &input)["result"].clone();
+            rows.extend(page["groups"].as_array().unwrap().iter().cloned());
+            let Some(next) = page.get("next") else {
+                return rows;
+            };
+            input = json!({ "cursor": next });
+        }
+    };
+    let rows = listed(&mut guest);
+    let first = rows.iter().find(|r| r["name"] == "Atlas").unwrap()["groupId"].clone();
+
+    let mut held = vec![first];
+    let mut receipts = Vec::new();
+    for op in ["join-1", "join-2"] {
+        let now = held.last().unwrap().clone();
+        let revision =
+            guest.call("groups.info", &json!({"groupId":now}))["result"]["revision"].clone();
+        let leave = json!({"groupId":now,"opId":format!("leave-{op}"),"expectedRevision":revision});
+        let left = guest.call("groups.leave", &leave)["result"].clone();
+        assert!(left["revision"].is_string());
+        receipts.push((leave, left));
+        assert_eq!(reachable(&mut guest), ["Other"]);
+
+        let again = join_as(&mut owner, &handle, &mut guest, op);
+        assert!(!held.contains(&again));
+        held.push(again.clone());
+        for _ in 0..2 {
+            assert_eq!(reachable(&mut guest), ["Atlas", "Other"]);
+            let send = json!({"groupId":again,"channelId":hex::encode(atlas.general),
+                "text":"Back","clientMessageId":format!("m-{op}"),"mentions":[]});
+            assert!(guest.call("groups.send", &send)["result"]["sequence"].is_string());
+            // What was left keeps its receipt, and stays closed.
+            for (leave, left) in &receipts {
+                assert_eq!(guest.call("groups.leave", leave)["result"], *left);
+                let old = json!({"groupId":leave["groupId"]});
+                assert_eq!(guest.call("groups.info", &old)["error"], "access_denied");
+            }
+            guest.finish();
+            guest = start(dir);
+        }
+    }
+    // Asked about the join it left, the profile does not take that key up again.
+    let asked = guest.call("groups.join.status", &json!({"operationId":"join-1"}));
+    assert_eq!(asked["error"], "access_denied");
+    let atlas_now: Vec<Value> = listed(&mut guest)
+        .into_iter()
+        .filter(|r| r["name"] == "Atlas")
+        .map(|r| r["groupId"].clone())
+        .collect();
+    assert_eq!(atlas_now, held[2..]);
+    guest.finish();
+    owner.finish();
+    let db = rusqlite::Connection::open(dir.join("client.sqlite")).unwrap();
+    let kept: (i64, i64) = db
+        .query_row(
+            "SELECT (SELECT count(*) FROM departures),
+                (SELECT count(*) FROM joins WHERE state='joined')",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(kept, (2, 2));
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
 /// `profile.json` as [`provision`] wrote it, with one more server.
 fn provision_further(dir: &Path, e: &spaces_client::Endpoint, ca_name: &str) {
     let Trust::Pinned { ca, spki } = &e.trust else {

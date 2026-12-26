@@ -655,6 +655,57 @@ fn hosted_upgrade_preserves_attempts_and_completed_groups() {
     assert_eq!(count, 3);
 }
 
+/// A Group made here, handed over, left and joined again: the row of its
+/// creation keeps the old key, and must not stand in for the new one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hosted_group_left_and_joined_again_opens_with_the_new_key() {
+    use mousse_spaces_client::{Operation, Profile};
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    #[cfg(unix)]
+    protect(dir, 0o700);
+    let db = || rusqlite::Connection::open(dir.join("client.sqlite")).unwrap();
+    let open = || {
+        let mut p = Profile::open_hosted(dir, [9; 16]).unwrap();
+        p.set_plus_issuers(vec![key(0x11).public_key()]);
+        p
+    };
+    drop(open());
+    db().execute(
+        "INSERT INTO hosted(op_id,request,secret,space,owner,general,state)
+         VALUES(?,'{}',?,?,?,?,'created')",
+        rusqlite::params![[0x0cu8; 16], [2u8; 32], SPACE, [3u8; 16], [4u8; 16]],
+    )
+    .unwrap();
+    let asked = |events: Vec<Value>| {
+        assert_eq!(events.len(), 1);
+        (events[0]["groupId"].clone(), events[0]["spaceId"].clone())
+    };
+    let mut p = open();
+    assert!(p.request(Operation::List, "{}").await.is_err());
+    let (old, _) = asked(p.take_events());
+    drop(p);
+    db().execute(
+        "INSERT INTO departures VALUES(?,'leave-1','{}','{}')",
+        [old.as_str().unwrap()],
+    )
+    .unwrap();
+    db().execute(
+        "INSERT INTO joins(op_id,request,grp,invite,display,secret,state,destination)
+         VALUES('again','{}',?,?,'Jo',?,'joined','managed')",
+        rusqlite::params![SPACE, [6u8; 16], [5u8; 32]],
+    )
+    .unwrap();
+    for _ in 0..2 {
+        let mut p = open();
+        let listed = p.request(Operation::List, "{}").await;
+        assert_eq!(listed.unwrap_err().code(), "pass_required");
+        let (new, space) = asked(p.take_events());
+        assert_ne!(new, old);
+        assert_eq!(space, hex::encode(SPACE));
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hosted_only_profile_and_issuer_refresh() {
     let data = tempfile::tempdir().unwrap();

@@ -228,7 +228,12 @@ async fn joined(profile: &mut Profile, op: &str, row: &Row) -> Result<Value> {
     let server = profile.server_for(&row.destination)?;
     let handle = profile.bind(&server, row.group, key(row)?)?;
     set_state(profile, op, "joined")?;
-    let binding = profile.on_server(&server, row.group).ok_or(STORAGE)?;
+    // Left since: only the key of a new join opens it.
+    let binding = profile
+        .groups
+        .iter()
+        .find(|g| g.handle == handle)
+        .ok_or(crate::DENIED)?;
     let mut client = server.open_with_signer(binding, binding.group).await?;
     let member = client.member();
     let directory = client.group_directory().await?;
