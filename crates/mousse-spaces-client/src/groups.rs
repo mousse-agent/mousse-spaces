@@ -4,7 +4,6 @@ mod creation;
 mod devices;
 mod hosted;
 mod join;
-mod journal;
 pub use join::preview_hosted_join;
 mod outbox;
 #[cfg(test)]

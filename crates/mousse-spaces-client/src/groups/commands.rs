@@ -1,6 +1,6 @@
 //! Signed Group edits with a durable journal. A command is committed locally
 //! before it is sent. Only an explicit retry with the same opId resends it.
-use super::{connect, counter, fixed, journal, object, Profile};
+use super::{connect, counter, fixed, object, Profile};
 use crate::{profile::Binding, Failure, Result, DENIED, INVALID, STORAGE};
 use rusqlite::{params, OptionalExtension};
 use serde::Deserialize;
@@ -247,9 +247,6 @@ pub(super) async fn execute_with(
     if let Some((record, expected)) = journaled(db, scope, op, request)? {
         let receipt = replay(endpoint, groups, scope, request, &record, expected).await?;
         keep_receipt(db, scope, op, receipt.id)?;
-        if !finishes_here(request)? {
-            journal::confirm(db, scope, op)?;
-        }
         return Ok(receipt);
     }
     let mut client = connect(endpoint, groups, scope).await?;
@@ -261,7 +258,6 @@ pub(super) async fn execute_with(
     // The transaction ends before anything is sent.
     {
         let tx = db.transaction()?;
-        journal::trim_commands(&tx)?;
         let record = prepared.record();
         let large = record.len() >= 18_000;
         if large {
@@ -305,9 +301,6 @@ pub(super) async fn execute_with(
     }
     let id = sent?;
     keep_receipt(db, scope, op, id)?;
-    if !finishes_here(request)? {
-        journal::confirm(db, scope, op)?;
-    }
     Ok(Receipt {
         revision: expected + 1,
         id,
@@ -345,9 +338,6 @@ async fn resume(profile: &mut Profile, scope: &str, op: &str) -> Result<Option<V
             };
             // Finish what a stop after the commit left undone locally.
             super::bots::settle(&profile.db, &profile.groups, scope, &request, &receipt)?;
-            if !leaving(&request) {
-                journal::confirm(&profile.db, scope, op)?;
-            }
             Ok(Some(json!({"opId":op,"state":"committed",
                 "result":output(profile, scope, &request, &receipt)?})))
         }
@@ -637,19 +627,6 @@ pub(super) async fn status(profile: &mut Profile, input: &str) -> Result<Value> 
         }
         other => other?.ok_or(UNKNOWN),
     }
-}
-
-/// Whether a committed command has a local step after it, so that its row is
-/// still needed: a bot's key to settle, or the Group to retire. The caller
-/// confirms a bot command after that step. A departure is never confirmed; its
-/// one row stays.
-fn finishes_here(request: &str) -> Result<bool> {
-    let request: Value = serde_json::from_str(request).map_err(|_| STORAGE)?;
-    Ok(leaving(&request)
-        || matches!(
-            request["kind"].as_str(),
-            Some("bots.register" | "bots.approve" | "bots.remove")
-        ))
 }
 
 /// A journaled leave or delete.

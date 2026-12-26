@@ -7,10 +7,6 @@ use crate::{Result, STORAGE};
 use rusqlite::{params, Connection};
 use spaces_client::Outline;
 
-/// The file's usual size limit in pages, and the room a conversion may use beyond it.
-const PAGES: i64 = 24576;
-const SPARE: i64 = 1024;
-
 /// Must run before the first transaction. Deleted content is overwritten, and neither the journal of a finished
 /// transaction nor a temporary file keeps a copy.
 pub(crate) fn leave_no_traces(db: &Connection) -> Result<()> {
@@ -28,8 +24,6 @@ pub(crate) fn leave_no_traces(db: &Connection) -> Result<()> {
 }
 
 pub(crate) fn remove_text(db: &mut Connection) -> Result<()> {
-    // A row can need a new page before its old ones are free, also in a full file.
-    db.pragma_update(None, "max_page_count", PAGES + SPARE)?;
     let tx = db.transaction()?;
     // One update for each row, so that its text makes room for its outline.
     for (table, column, emptied) in [
@@ -68,6 +62,5 @@ pub(crate) fn remove_text(db: &mut Connection) -> Result<()> {
     // Writes the whole file anew: what an earlier version deleted is still in its unused parts. Done at each open, as
     // nothing tells whether an earlier version ran since the last one.
     db.execute_batch("VACUUM")?;
-    db.pragma_update(None, "max_page_count", PAGES)?;
     Ok(())
 }

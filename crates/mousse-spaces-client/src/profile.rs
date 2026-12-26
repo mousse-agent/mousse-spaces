@@ -698,24 +698,6 @@ fn prepare_hosted(db: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// Earlier versions did not note which commands and transfers the server
-/// confirmed. Theirs count as unknown, and stay.
-fn prepare_confirmed(db: &Connection) -> Result<()> {
-    for table in ["commands", "transfers"] {
-        let has: bool = db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?) WHERE name='confirmed')",
-            [table],
-            |r| r.get(0),
-        )?;
-        if !has {
-            db.execute_batch(&format!(
-                "ALTER TABLE {table} ADD COLUMN confirmed INTEGER NOT NULL DEFAULT 0 CHECK(confirmed IN (0,1));"
-            ))?;
-        }
-    }
-    Ok(())
-}
-
 // Runs inside the profile's exclusive setup transaction so existing software
 // rows stay intact while managed joins gain nullable secret + key_alias.
 fn prepare_joins(db: &Connection) -> Result<()> {
@@ -843,7 +825,6 @@ impl Profile {
         db.execute_batch(
             "PRAGMA trusted_schema=OFF;
             PRAGMA synchronous=FULL;
-            PRAGMA max_page_count=24576;
             PRAGMA locking_mode=EXCLUSIVE;
             BEGIN EXCLUSIVE;
             CREATE TABLE IF NOT EXISTS positions (
@@ -862,7 +843,6 @@ impl Profile {
                 record BLOB NOT NULL CHECK(length(record)<18000),
                 expected INTEGER NOT NULL CHECK(expected>=0),
                 settled INTEGER NOT NULL,
-                confirmed INTEGER NOT NULL DEFAULT 0 CHECK(confirmed IN (0,1)),
                 PRIMARY KEY(scope,op_id)
             ) STRICT;
             CREATE TABLE IF NOT EXISTS large_commands (
@@ -938,7 +918,6 @@ impl Profile {
                 offer_draft BLOB NOT NULL CHECK(length(offer_draft)<18000),
                 offer_seq INTEGER CHECK(offer_seq>0),
                 submit_record BLOB CHECK(length(submit_record)<18000),
-                confirmed INTEGER NOT NULL DEFAULT 0 CHECK(confirmed IN (0,1)),
                 PRIMARY KEY(scope,op_id)
             ) STRICT;
             CREATE TABLE IF NOT EXISTS transfer_accepts (
@@ -967,7 +946,6 @@ impl Profile {
         )?;
         prepare_hosted(&db)?;
         prepare_joins(&db)?;
-        prepare_confirmed(&db)?;
         db.execute_batch("COMMIT;")?;
         let has_alias: bool = db.query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('discovered_hosted') WHERE name='key_alias')",
