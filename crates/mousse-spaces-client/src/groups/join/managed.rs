@@ -23,9 +23,9 @@ pub(super) fn available(profile: &Profile) -> Result<()> {
 }
 
 /// A moderator can remove a guest while the profile is offline. A new
-/// invitation may replace that enrollment, never a creation or private key.
+/// invitation may replace that enrollment, never a creation.
 pub(super) fn check_destination(profile: &Profile, group: Id, invite: Id) -> Result<()> {
-    if let Some(b) = profile.groups.iter().find(|b| b.group == group) {
+    if let Some(b) = profile.groups.iter().find(|b| b.hosts(group)) {
         if !b.hosted().is_some_and(|h| h.joined)
             || profile.db.query_row(
                 "SELECT EXISTS(SELECT 1 FROM joins WHERE destination='managed'
@@ -191,7 +191,7 @@ async fn open(
         )?;
         tx.execute("UPDATE joins SET state='joined' WHERE op_id=?", [op])?;
         tx.commit()?;
-        profile.groups.retain(|g| g.group != r.group);
+        profile.groups.retain(|g| !g.hosts(r.group));
         profile.groups.push(binding);
         profile.sort();
         (handle, directory)
@@ -199,7 +199,7 @@ async fn open(
         let b = profile
             .groups
             .iter()
-            .find(|b| b.group == r.group && b.hosted().is_some() && b.public == public)
+            .find(|b| b.hosts(r.group) && b.public == public)
             .ok_or(DENIED)?;
         let mut client = crate::groups::connect(&profile.groups, &b.handle).await?;
         (b.handle.clone(), client.group_directory().await?)

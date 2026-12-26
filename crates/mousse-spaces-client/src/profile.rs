@@ -53,6 +53,11 @@ impl Binding {
             Home::Private(_) => None,
         }
     }
+    /// Whether this is the hosted Group on this Space. A private Group can
+    /// have the same ID: whatever concerns Plus must ask here.
+    pub(crate) fn hosts(&self, space: Id) -> bool {
+        self.group == space && self.hosted().is_some()
+    }
     /// Whether this is on the private server with this signing key.
     fn on(&self, server: &PublicKey) -> bool {
         matches!(&self.home, Home::Private(e) if e.server == *server)
@@ -513,15 +518,16 @@ fn departed(db: &Connection) -> Result<HashSet<String>> {
         .collect::<rusqlite::Result<_>>()?)
 }
 
-/// A server picks its own Group IDs, so the same ID on two private servers is
-/// two Groups. Next to a hosted Group it is refused.
+/// A server picks its own Group IDs, so the same ID on two private servers, or
+/// on one of them and on Plus, is two Groups.
 fn push(groups: &mut Vec<Binding>, binding: Binding) -> Result<()> {
     if groups.iter().any(|b| {
         b.handle == binding.handle
             || b.group == binding.group
                 && match (&b.home, &binding.home) {
                     (Home::Private(a), Home::Private(b)) => a.server == b.server,
-                    _ => true,
+                    (Home::Plus(_), Home::Plus(_)) => true,
+                    _ => false,
                 }
     }) {
         return Err(crate::FULL);
@@ -1043,7 +1049,7 @@ impl Profile {
         for (group, secret, joined) in hosted {
             let binding =
                 hosted_binding(profile_id, group, &Zeroizing::new(secret), &pins, joined)?;
-            if retired.contains(&binding.handle) || groups.iter().any(|g| g.group == group) {
+            if retired.contains(&binding.handle) || groups.iter().any(|g| g.hosts(group)) {
                 continue;
             }
             push(&mut groups, binding)?;
@@ -1110,7 +1116,7 @@ impl Profile {
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
             .collect::<rusqlite::Result<_>>()?;
         for (group, alias, joined) in rows {
-            if self.groups.iter().any(|g| g.group == group) {
+            if self.groups.iter().any(|g| g.hosts(group)) {
                 continue;
             }
             // Skip aliases the keystore cannot open (e.g. invalidated key) so
@@ -1251,13 +1257,6 @@ impl Profile {
             .find(|g| g.group == group && g.on(&server.server))
     }
 
-    /// Whether a Group on this server would clash with one this profile has.
-    pub(crate) fn taken(&self, server: &Endpoint, group: Id) -> bool {
-        self.groups
-            .iter()
-            .any(|g| g.group == group && (g.hosted().is_some() || g.on(&server.server)))
-    }
-
     /// Whether one private server already has as many Groups as it may.
     pub(crate) fn full(&self, server: &Endpoint) -> bool {
         self.groups.iter().filter(|g| g.on(&server.server)).count() >= MAX_PRIVATE
@@ -1349,7 +1348,7 @@ mod binding_tests {
 
     /// A server picks its own Group IDs, also one that is taken elsewhere.
     #[test]
-    fn a_group_id_is_told_apart_by_its_server_and_never_replaces_a_hosted_group() {
+    fn a_group_id_is_told_apart_by_its_server_and_from_a_hosted_group() {
         let server = |n| {
             let at = std::net::SocketAddr::from(([127, 0, 0, 1], 1));
             Arc::new(Endpoint::pinned(at, vec![1], [0; 32], key(n).public_key()))
@@ -1365,13 +1364,14 @@ mod binding_tests {
             Err(crate::FULL)
         );
         let pins = Pins::default();
-        let hosted = hosted_binding([0; 16], [6; 16], &[3; 32], &pins, false).unwrap();
-        push(&mut groups, hosted).unwrap();
-        assert_eq!(
-            enroll(&mut groups, [0; 16], &a, [6; 16], key(3)),
-            Err(crate::FULL)
-        );
-        assert!(groups[2].hosted().is_some());
+        let hosted = |n| hosted_binding([0; 16], [5; 16], &[n; 32], &pins, false).unwrap();
+        push(&mut groups, hosted(3)).unwrap();
+        assert_eq!(push(&mut groups, hosted(4)), Err(crate::FULL));
+        let found: Vec<bool> = groups.iter().map(|g| g.hosts([5; 16])).collect();
+        assert_eq!(found, [false, false, true]);
+        assert!(groups
+            .iter()
+            .all(|g| g.handle != groups[2].handle || g.hosts([5; 16])));
     }
 
     #[test]

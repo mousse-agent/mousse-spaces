@@ -135,6 +135,8 @@ control listener, discovery, setup or pairing commands.
    answer, its Group is `unreachable` and no other server is asked. A Group
    saved on a server that is no longer listed stays in `client.sqlite`, out of
    use, and is there again under the same `groupId` once the server is back.
+   A Group on a private server and a hosted one can have the same wire ID.
+   They are two Groups with their own `groupId`, key and data.
 5. Start the isolated listener as described above. Launch the trusted
    executable by absolute path with the sole argument `stdio`, the private
    directory as cwd and anonymous stdin/stdout pipes. No environment settings

@@ -144,15 +144,6 @@ pub(super) async fn devices(profile: &mut Profile, input: &str) -> Result<Value>
             if profile.servers.is_empty() {
                 return Err(Failure("unsupported"));
             }
-            if let Ok(group_id) = fixed::<16>(&group) {
-                if profile
-                    .groups
-                    .iter()
-                    .any(|g| g.group == group_id && g.hosted().is_some())
-                {
-                    return Err(Failure("unsupported"));
-                }
-            }
             add(
                 profile,
                 &operation_id,
@@ -360,8 +351,13 @@ async fn add(
         Some(row) => row,
         None => {
             let (group, member): (Id, Id) = (fixed(group)?, fixed(member)?);
+            // Most likely the hosted Group is meant, which adds no devices this
+            // way. No private server hears of it, unless one is named.
+            if server.is_none() && profile.groups.iter().any(|g| g.hosts(group)) {
+                return Err(Failure("unsupported"));
+            }
             let server = applying(profile, server)?;
-            if profile.taken(&server, group) {
+            if profile.on_server(&server, group).is_some() {
                 return Err(Failure("existing"));
             }
             let key = loop {

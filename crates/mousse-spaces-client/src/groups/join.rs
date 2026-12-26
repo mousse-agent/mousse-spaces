@@ -322,7 +322,7 @@ pub(super) async fn join(profile: &mut Profile, input: &str) -> Result<Value> {
             "managed".to_owned()
         }
         Some(server) => {
-            if profile.taken(server, group) {
+            if profile.on_server(server, group).is_some() {
                 return Err(Failure("existing"));
             }
             if profile.full(server) {

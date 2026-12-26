@@ -142,7 +142,7 @@ fn result(profile: &Profile, op: &str, row: &Row) -> Result<Value> {
             let handle = profile
                 .groups
                 .iter()
-                .find(|b| b.group == group && b.hosted().is_some())
+                .find(|b| b.hosts(group))
                 .ok_or(STORAGE)?
                 .handle
                 .clone();
@@ -397,7 +397,7 @@ pub(super) fn supply(profile: &mut Profile, input: &str) -> Result<Value> {
                 let b = profile
                     .groups
                     .iter()
-                    .find(|b| b.group == space && b.hosted().is_some())
+                    .find(|b| b.hosts(space))
                     .ok_or(crate::DENIED)?;
                 if !super::bots::has_bot_key(&profile.db, &b.handle, &bot_hash)? {
                     return Err(crate::DENIED);
@@ -413,13 +413,8 @@ pub(super) fn supply(profile: &mut Profile, input: &str) -> Result<Value> {
                 (pubkey.fingerprint(), None)
             }
             (_, None, None) => {
-                let pubkey = match profile.groups.iter().find(|b| b.group == space) {
-                    Some(b) => {
-                        if b.hosted().is_none() {
-                            return Err(crate::DENIED);
-                        }
-                        b.public
-                    }
+                let pubkey = match profile.groups.iter().find(|b| b.hosts(space)) {
+                    Some(b) => b.public,
                     None => {
                         let (op, public) = recovering(profile, space, signed.device_key_hash)?;
                         recovery_op = Some(op);
@@ -477,7 +472,7 @@ pub(super) fn supply(profile: &mut Profile, input: &str) -> Result<Value> {
             if supplied.expires <= now.saturating_add(MARGIN_MS) {
                 return Err(UNAVAILABLE);
             }
-            if let Some(b) = profile.groups.iter().find(|b| b.group == space) {
+            if let Some(b) = profile.groups.iter().find(|b| b.hosts(space)) {
                 b.hosted().ok_or(crate::DENIED)?.supply(supplied)?;
             } else {
                 let op = recovery_op.ok_or(crate::DENIED)?;
@@ -504,7 +499,7 @@ pub(super) fn supply(profile: &mut Profile, input: &str) -> Result<Value> {
             let b = profile
                 .groups
                 .iter()
-                .find(|b| b.group == space)
+                .find(|b| b.hosts(space))
                 .ok_or(crate::DENIED)?;
             b.hosted()
                 .ok_or(crate::DENIED)?
@@ -736,7 +731,7 @@ pub(super) fn discovered_entries(profile: &Profile) -> Result<Vec<Value>> {
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut out = Vec::new();
     for (space, epoch, owned, name) in rows {
-        if profile.groups.iter().any(|g| g.group == space) {
+        if profile.groups.iter().any(|g| g.hosts(space)) {
             continue;
         }
         out.push(discovered_json(
@@ -819,7 +814,7 @@ pub(super) fn resolve_or_enroll_discovered(profile: &mut Profile, handle: &str) 
         return Ok(handle.to_owned());
     };
     if let Some(alias) = existing_alias {
-        if !profile.groups.iter().any(|g| g.group == space) {
+        if !profile.groups.iter().any(|g| g.hosts(space)) {
             let store = profile.hosted_key_store.as_ref().ok_or(STORAGE)?;
             let signer = store.open(&alias).map_err(|_| crate::STORAGE)?;
             enroll_hosted_signer(
@@ -835,7 +830,7 @@ pub(super) fn resolve_or_enroll_discovered(profile: &mut Profile, handle: &str) 
         return Ok(profile
             .groups
             .iter()
-            .find(|g| g.group == space)
+            .find(|g| g.hosts(space))
             .ok_or(STORAGE)?
             .handle
             .clone());
@@ -856,7 +851,7 @@ pub(super) fn resolve_or_enroll_discovered(profile: &mut Profile, handle: &str) 
             }
             new_device_baseline(&tx, &scope)?;
             tx.commit()?;
-            if !profile.groups.iter().any(|g| g.group == space) {
+            if !profile.groups.iter().any(|g| g.hosts(space)) {
                 enroll_hosted_signer(
                     &mut profile.groups,
                     profile.profile_id,
@@ -870,7 +865,7 @@ pub(super) fn resolve_or_enroll_discovered(profile: &mut Profile, handle: &str) 
             return Ok(profile
                 .groups
                 .iter()
-                .find(|g| g.group == space)
+                .find(|g| g.hosts(space))
                 .ok_or(STORAGE)?
                 .handle
                 .clone());
@@ -906,7 +901,7 @@ pub(super) fn resolve_or_enroll_discovered(profile: &mut Profile, handle: &str) 
             Zeroizing::new(saved)
         }
     };
-    if !profile.groups.iter().any(|g| g.group == space) {
+    if !profile.groups.iter().any(|g| g.hosts(space)) {
         let signer = SoftwareKey::from_secret_bytes(&secret).map_err(|_| STORAGE)?;
         enroll_hosted_signer(
             &mut profile.groups,
@@ -921,7 +916,7 @@ pub(super) fn resolve_or_enroll_discovered(profile: &mut Profile, handle: &str) 
     Ok(profile
         .groups
         .iter()
-        .find(|g| g.group == space)
+        .find(|g| g.hosts(space))
         .ok_or(STORAGE)?
         .handle
         .clone())
