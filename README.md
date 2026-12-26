@@ -381,8 +381,12 @@ supported. No edits, replies, mentions, subscriptions, search or retention.
 Requests for one Group take turns, in the order they came, and a command waits
 for older replies of its Group to be sent. Different Groups don't wait for each
 other: a request that is waiting for its Group occupies no thread. The server
-still has two threads for store operations, so two Groups that stall at the same
-time hold up the others.
+looks once, when it starts, at how many processors it may use, including
+affinity and a container's limit. It has one worker for each, at least 2 and at
+most 16, and starts up to two threads for each to run store operations, at least
+4 and at most 64. A thread that isn't used ends after ten seconds. A Group that
+stalls, for example on a slow disk, occupies one of those threads: only when as
+many Groups stall at the same time as there are threads do they hold up the others.
 It keeps the files of up to 64 Groups open besides those in use, and checks all
 of a file only when it opens it, so reading the newest messages takes as long with a long history
 as with a short one. Every request still reads membership, access and policy
