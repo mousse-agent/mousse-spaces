@@ -70,6 +70,19 @@ pub async fn serve_lan(
     oneshot::Sender<()>,
     tokio::task::JoinHandle<std::io::Result<()>>,
 ) {
+    serve_lan_at(store, ip, std::net::SocketAddr::new(ip, 0)).await
+}
+
+/// `serve_lan`, listening at `bind`. Clients dial `ip` at the same port.
+async fn serve_lan_at(
+    store: Service,
+    ip: std::net::IpAddr,
+    bind: std::net::SocketAddr,
+) -> (
+    Endpoint,
+    oneshot::Sender<()>,
+    tokio::task::JoinHandle<std::io::Result<()>>,
+) {
     let mut ca = CertificateParams::new(Vec::<String>::new()).unwrap();
     ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
     ca.key_usages.push(KeyUsagePurpose::KeyCertSign);
@@ -81,7 +94,7 @@ pub async fn serve_lan(
         .signed_by(&tls, &Issuer::new(ca, issuer_key))
         .unwrap();
     let server = Server::bind_public(
-        std::net::SocketAddr::new(ip, 0),
+        bind,
         &ip.to_string(),
         store,
         cert.der().to_vec(),
@@ -92,7 +105,7 @@ pub async fn serve_lan(
     .await
     .unwrap();
     let endpoint = Endpoint::pinned(
-        server.address().unwrap(),
+        std::net::SocketAddr::new(ip, server.address().unwrap().port()),
         root.der().to_vec(),
         pin(cert.der()).unwrap(),
         key(1).public_key(),
@@ -102,6 +115,134 @@ pub async fn serve_lan(
         let _ = rx.await;
     }));
     (endpoint, stop, task)
+}
+
+/// `serve_lan` behind a relay that can hold an answer back.
+#[allow(dead_code)]
+pub async fn serve_lan_relayed(
+    store: Service,
+    ip: std::net::IpAddr,
+) -> (
+    Endpoint,
+    oneshot::Sender<()>,
+    tokio::task::JoinHandle<std::io::Result<()>>,
+    Relay,
+) {
+    use std::net::{Ipv4Addr, SocketAddr};
+    use tokio::net::TcpListener;
+    // The server checks the port that clients name: both listen at the same.
+    for _ in 0..20 {
+        let listener = TcpListener::bind((ip, 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let inner = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+        if std::net::TcpListener::bind(inner).is_err() {
+            continue;
+        }
+        let (endpoint, stop, task) = serve_lan_at(store, ip, inner).await;
+        return (endpoint, stop, task, Relay::start(listener, inner));
+    }
+    panic!("no port free at both addresses");
+}
+
+/// Passes bytes on between clients and a server, and holds back one answer
+/// when told to. It waits for the time it was given, never for an event.
+#[allow(dead_code)]
+pub struct Relay {
+    plan: std::sync::Arc<std::sync::Mutex<Plan>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+#[derive(Default)]
+struct Plan {
+    /// The answer to hold, counted from the start of a connection, and how long.
+    hold: Option<(usize, std::time::Duration)>,
+    /// When it came, in Unix milliseconds.
+    held: Option<u64>,
+}
+
+#[allow(dead_code)]
+impl Relay {
+    /// What the server answers on a connection, in order: its TLS handshake,
+    /// the WebSocket upgrade, the challenge, and the reply to the login.
+    pub const CHALLENGE: usize = 3;
+    pub const REPLY: usize = 4;
+
+    fn start(listener: tokio::net::TcpListener, server: std::net::SocketAddr) -> Self {
+        let plan = std::sync::Arc::<std::sync::Mutex<Plan>>::default();
+        let shared = plan.clone();
+        let task = tokio::spawn(async move {
+            let mut open = tokio::task::JoinSet::new();
+            while let Ok((client, _)) = listener.accept().await {
+                let server = tokio::net::TcpStream::connect(server).await.unwrap();
+                open.spawn(pass(client, server, shared.clone()));
+            }
+        });
+        Self { plan, task }
+    }
+
+    /// Hold this answer back, on the next connection that gets that far.
+    pub fn hold(&self, answer: usize, time: std::time::Duration) {
+        *self.plan.lock().unwrap() = Plan {
+            hold: Some((answer, time)),
+            held: None,
+        };
+    }
+
+    /// When the held answer came. Fails if there was none.
+    pub fn held(&self) -> u64 {
+        let held = self.plan.lock().unwrap().held.take();
+        held.expect("the answer to hold back never came")
+    }
+}
+
+impl Drop for Relay {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+async fn pass(
+    mut client: tokio::net::TcpStream,
+    mut server: tokio::net::TcpStream,
+    plan: std::sync::Arc<std::sync::Mutex<Plan>>,
+) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (mut asked, mut answers) = (false, 0);
+    let (mut up, mut down) = (vec![0; 16_384], vec![0; 16_384]);
+    loop {
+        let sent = tokio::select! {
+            read = client.read(&mut up) => match read {
+                Ok(n) if n > 0 => {
+                    asked = true;
+                    server.write_all(&up[..n]).await
+                }
+                _ => return,
+            },
+            read = server.read(&mut down) => match read {
+                Ok(n) if n > 0 => {
+                    answers += usize::from(std::mem::take(&mut asked));
+                    let wait = {
+                        let mut plan = plan.lock().unwrap();
+                        let due = plan.hold.take_if(|(answer, _)| *answer == answers);
+                        if due.is_some() {
+                            let now = std::time::SystemTime::now();
+                            let now = now.duration_since(std::time::UNIX_EPOCH).unwrap();
+                            plan.held = Some(now.as_millis() as u64);
+                        }
+                        due
+                    };
+                    if let Some((_, time)) = wait {
+                        tokio::time::sleep(time).await;
+                    }
+                    client.write_all(&down[..n]).await
+                }
+                _ => return,
+            },
+        };
+        if sent.is_err() {
+            return;
+        }
+    }
 }
 
 #[cfg(unix)]
