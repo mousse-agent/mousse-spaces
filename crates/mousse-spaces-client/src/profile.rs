@@ -439,8 +439,8 @@ pub struct Profile {
     /// One-use protected inputs. Never written to disk or logged.
     pub(crate) secrets: Vec<(String, zeroize::Zeroizing<String>)>,
     pub(crate) candidates: Vec<Candidate>,
-    /// The server that did not answer the current listing in time.
-    pub(crate) silent: Option<Address>,
+    /// The servers that did not answer the current listing in time.
+    pub(crate) silent: Vec<Address>,
 }
 
 /// The reviewed destination of a join: origin, server signing key
@@ -1071,7 +1071,7 @@ impl Profile {
             hosted_key_store: None,
             secrets: Vec::new(),
             candidates: Vec::new(),
-            silent: None,
+            silent: Vec::new(),
         };
         // Issuer keys the parent set earlier win over provisioned ones.
         let saved: Option<(i64, String)> = profile

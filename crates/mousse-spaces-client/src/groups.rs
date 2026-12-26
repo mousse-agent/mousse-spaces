@@ -293,7 +293,7 @@ async fn list(profile: &mut Profile, req: List) -> Result<Value> {
         .collect();
     let at = match req.cursor {
         None => {
-            profile.silent = None;
+            profile.silent.clear();
             0
         }
         Some(cursor) => {
@@ -321,7 +321,7 @@ async fn list(profile: &mut Profile, req: List) -> Result<Value> {
         }
     } else {
         let began = Instant::now();
-        let seen = if address.is_some() && address == profile.silent {
+        let seen = if address.as_ref().is_some_and(|a| profile.silent.contains(a)) {
             Err(UNAVAILABLE)
         } else {
             tokio::time::timeout(GROUP_TIMEOUT, look(entry))
@@ -329,7 +329,7 @@ async fn list(profile: &mut Profile, req: List) -> Result<Value> {
                 .unwrap_or(Err(UNAVAILABLE))
         };
         if seen == Err(UNAVAILABLE) && began.elapsed() >= SLOW {
-            profile.silent = address;
+            profile.silent.extend(address);
         }
         match seen {
             Ok(Some(d)) => Some(directory(&profile.db, &entry.handle, d, false, false)?),

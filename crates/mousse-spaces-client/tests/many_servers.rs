@@ -217,6 +217,49 @@ async fn a_group_stays_on_its_server_through_reopens_and_an_outage() {
     }
 }
 
+/// Each takes ten seconds to give up on, and their Groups take turns in the list.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn each_silent_server_is_waited_for_once_in_a_listing() {
+    let root = folder();
+    // A real server's trust, at an address where nobody ever answers.
+    let mut silent = Vec::new();
+    for n in [1, 11] {
+        let data = folder();
+        let store = Service::open(data.path()).unwrap();
+        let any = "127.0.0.1:0".parse().unwrap();
+        let (mut endpoint, stop, task) = Loopback::signing_as(n)
+            .serve(any, store, key(2).public_key())
+            .await;
+        stop.send(()).unwrap();
+        task.await.unwrap().unwrap();
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        server.set_nonblocking(true).unwrap();
+        endpoint.address = server.local_addr().unwrap().into();
+        silent.push((server, endpoint));
+    }
+    // The first digit of a Group ID says which server it is on.
+    let groups = |n: u8| [n, n + 1, n + 2].map(|g| ([g; 16], 3));
+    let servers = vec![
+        on(&silent[0].1, &groups(0x10)),
+        on(&silent[1].1, &groups(0x20)),
+    ];
+    let mut p = Profile::open_servers(root.path(), PROFILE, servers).unwrap();
+    let rows = listed(&mut p).await;
+    assert_eq!(rows.len(), 6);
+    assert!(rows.iter().all(|r| r["unreachable"] == "unavailable"));
+    // "Group 101010" is what a Group without a known name is called.
+    let mut turns: Vec<u8> = rows
+        .iter()
+        .map(|r| r["name"].as_str().unwrap().as_bytes()[6])
+        .collect();
+    turns.dedup();
+    assert!(turns.len() > 2, "{turns:?}");
+    for (server, _) in &silent {
+        let asked = std::iter::from_fn(|| server.accept().ok()).count();
+        assert_eq!(asked, 1);
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn each_server_is_trusted_by_its_own_pins() {
     let (data_a, data_b, root) = (folder(), folder(), folder());
