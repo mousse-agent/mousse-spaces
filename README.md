@@ -827,11 +827,11 @@ marker, policy and receipts together on restore. Reconcile with the current
 host policy before resuming writes. Opening a file does not install limits.
 Ordinary creation stays v2. Legacy v1 stays local-only and cannot opt in.
 
-For early v3 files, the next successful policy refresh (even with identical
-limits) or admitted growth builds the missing message size index in the same
-transaction. Reads and receipt replays leave the schema unchanged. The index
-does not change the logical byte count. The running total described below is
-added to older v3 files in the same way.
+An early v3 file may lack the message size index or the running total.
+A successful write that checks the byte limit adds the missing parts in
+the same transaction. On a standalone `Service`, calling `set_limits`
+also does this, even with identical limits. Neither the index nor the
+total counts toward the byte limit.
 
 Send a complete new policy to the owning `Service` on each refresh. Versions
 start at 1 and increase independently of the Group revision. Identical
@@ -887,27 +887,27 @@ is 319 bytes plus Group and owner names. Catalog, policy, schema, indexes,
 page overhead, journals and backups are outside this measure. Budget disk
 space separately.
 
-`Service::usage` always counts every row. A limited write doesn't: a file with
-a policy keeps its logical bytes in the table `usage_total`, and admission
-compares that with the limit, however long the history is. Triggers
-(`usage_v1_*`) change the total in the transaction of each counted change, so
-both commit or roll back together. The total is metadata: it is not charged,
-and the file stays v3.
+`Service::usage` counts the retained rows. To check a write against the
+byte limit, the store uses the logical byte total in `usage_total`. SQLite
+triggers (`usage_v1_*`) update it in the transaction that changes the rows.
+The rows and the total commit or roll back together. The file stays v3.
 
-- Installing or refreshing a policy counts the Group once and adds the total and
-  its triggers. An older v3 file gets them from the next refresh or admitted
-  write. Until then, each write that is refused for its size counts everything
-  again, as before. Reads, replays and refused writes never change the file.
-- An older server can write to the file. It runs the triggers too, as they are
-  part of the file. A table that it adds, for example with a Group's first bot
-  message, has no triggers: the next admitted write sees that and counts once
-  more.
-- Opening a file compares the total with a full count. If they differ, for
-  example after a repair by hand, the total isn't used, and the next refresh or
-  admitted write replaces it. The Group stays available.
+- The store counts all rows when it first builds the total. Opening a file
+  checks an existing total against a full count. If they disagree, the
+  store ignores the total until it can rebuild it.
+- An older server also runs the triggers stored in the file. If it creates
+  a table without them, for example on the first bot mention, the next
+  byte limit check counts all rows again.
+- A successful write that checks the byte limit saves the rebuilt total
+  and triggers. A standalone host can also call `Service::set_limits`.
+  Managed Spaces have no policy refresh. A full older Space can therefore
+  need a recount on every size refusal until a write fits.
+- Reads, receipt replays and refused writes leave the schema unchanged.
+  Cleanup commands that skip the limit check still update an existing
+  total but do not install a missing one.
 
-Deleting many rows at once, by retention or with the Group, changes the total
-for each row.
+Deleting many rows at once, by retention or with the Group, updates an
+existing total for each row.
 
 ### Publication and recovery
 
