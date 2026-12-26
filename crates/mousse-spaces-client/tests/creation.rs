@@ -2,11 +2,12 @@
 //! device through the profile operations the desktop uses.
 mod common;
 
-use common::{key, serve_unclaimed};
+use common::{key, serve_unclaimed, Loopback};
 use mousse_spaces_client::{Operation, Profile};
 use serde_json::{json, Value};
-use spaces_store::Service;
+use spaces_store::{Service, SoftwareKey};
 use std::path::Path;
+use tokio::io::AsyncReadExt;
 
 async fn call(p: &mut Profile, op: Operation, input: Value) -> Result<Value, &'static str> {
     p.request(op, &input.to_string())
@@ -301,6 +302,88 @@ async fn pair_create_and_manage_devices_over_profile_operations() {
     assert!(handles.contains(&group));
 
     drop((a, b));
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+/// Cutting the TLS handshake leaves a create open to try again. Only a server
+/// that fails verification ends it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_create_cut_during_the_tls_handshake_can_be_tried_again() {
+    let data = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    common::protect(root.path(), 0o700);
+    let store = || Service::open(data.path()).unwrap();
+    let server = Loopback::new();
+    let (code, (endpoint, stop, task)) = server.serve_unclaimed(store()).await;
+    let addr = endpoint.address.loopback().unwrap();
+    let mut p = open(root.path(), 1, &endpoint);
+    let c = candidate(&mut p, &format!("{} {}", code.link, &*code.code)).await;
+    let confirm =
+        json!({"operationId":"pair-1","decision":"connect","candidateId":c["candidateId"]});
+    let ready = call(&mut p, Operation::Confirm, confirm).await.unwrap();
+    assert_eq!(ready["state"], "ready");
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+
+    // Something at that address takes the ClientHello and hangs up.
+    let cut = tokio::net::TcpListener::bind(addr).await.unwrap();
+    let cut = tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = cut.accept().await.unwrap();
+            let mut record = [0; 5];
+            stream.read_exact(&mut record).await.unwrap();
+            let len = usize::from(u16::from_be_bytes([record[3], record[4]]));
+            stream.read_exact(&mut vec![0; len]).await.unwrap();
+        }
+    });
+    let request = |op: &str| {
+        json!({"opId":op,"target":{"serverHandle":ready["serverHandle"]},
+            "name":"Atlas","displayName":"Mina"})
+    };
+    let status = json!({"operationId":"create-1"});
+    let pending = json!({"state":"pending"});
+    assert_eq!(
+        call(&mut p, Operation::Create, request("create-1")).await,
+        Ok(pending.clone())
+    );
+    assert_eq!(
+        call(&mut p, Operation::Status, status.clone()).await,
+        Ok(pending)
+    );
+    cut.abort();
+    assert!(cut.await.unwrap_err().is_cancelled());
+
+    // Another server at that address is refused, not waited for.
+    drop(p);
+    let creator: [u8; 32] = rusqlite::Connection::open(root.path().join("client.sqlite"))
+        .unwrap()
+        .query_row("SELECT creator FROM servers", [], |r| r.get(0))
+        .unwrap();
+    let creator = SoftwareKey::from_secret_bytes(&creator)
+        .unwrap()
+        .public_key();
+    let mut p = open(root.path(), 1, &endpoint);
+    let (_, stop, task) = Loopback::new().serve(addr, store(), creator).await;
+    assert_eq!(
+        call(&mut p, Operation::Create, request("create-2")).await,
+        Ok(json!({"state":"failed","errorCode":"trust_failed"}))
+    );
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+
+    // The server is back: nothing was created, and the same operation works.
+    let (_, stop, task) = server.serve(addr, store(), creator).await;
+    assert_eq!(
+        call(&mut p, Operation::Status, status).await,
+        Ok(json!({"state":"retry"}))
+    );
+    let created = call(&mut p, Operation::Create, request("create-1"))
+        .await
+        .unwrap();
+    assert_eq!(created["state"], "created");
+    drop(p);
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
 }

@@ -7,7 +7,7 @@ use spaces_core::{
     },
     Id,
 };
-use std::{net::SocketAddr, sync::Arc, time::Duration};
+use std::{io, net::SocketAddr, sync::Arc, time::Duration};
 use tokio::{
     net::{lookup_host, TcpStream},
     time::timeout,
@@ -112,6 +112,19 @@ async fn connect(endpoint: &Endpoint) -> Result<Socket> {
     .await
 }
 
+/// Whether a failed TLS handshake lost its connection or was refused. Only the
+/// socket failures listed here are a lost connection. All else is a refusal:
+/// what rustls rejects (certificate, name, protocol, alert) and anything
+/// unknown.
+fn handshake_error(error: &io::Error) -> Error {
+    use io::ErrorKind::*;
+    match error.kind() {
+        UnexpectedEof | ConnectionReset | ConnectionAborted | BrokenPipe | NotConnected
+        | TimedOut | NetworkDown | NetworkUnreachable | HostUnreachable => Error::Transport,
+        _ => Error::Trust,
+    }
+}
+
 /// TCP, pinned TLS and the WebSocket upgrade to one address of `endpoint`.
 async fn setup(
     addr: SocketAddr,
@@ -126,7 +139,7 @@ async fn setup(
     let tls = connector
         .connect(name, stream)
         .await
-        .map_err(|_| Error::Trust)?;
+        .map_err(|e| handshake_error(&e))?;
     let der = tls
         .get_ref()
         .1
