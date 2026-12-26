@@ -271,6 +271,7 @@ impl Profile {
                 | Operation::Info
                 | Operation::ChannelInfo
                 | Operation::Open
+                | Operation::History
                 | Operation::Send
                 | Operation::PendingList
                 | Operation::PendingDecide
