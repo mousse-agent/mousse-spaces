@@ -392,10 +392,10 @@ descriptor, so raise the process limit (`ulimit -n`, `LimitNOFILE=`) for a
 large server. When the system has none left, new sockets wait and connected
 devices stay. Each socket allows 256 messages besides list pages, one outstanding
 request, a 60-second idle timeout and a 5-second write timeout.
-It caps creation at 64 catalog entries. Standalone Groups without an
-installed policy allow 4,096 messages. A host policy replaces this count
-with its logical byte budget. A Group has no limit on people, bots, devices
-or live invites. Up to 4,096 applications may wait for a decision at once. Denial or cancellation frees
+It caps creation at 64 catalog entries. A Group has no limit on people, bots,
+devices, messages or live invites. A standalone Group without an installed
+policy can be written in for as long as the disk has room; a host policy sets
+a logical byte budget. Up to 4,096 applications may wait for a decision at once. Denial or cancellation frees
 an open slot and blocks that key on the same invite. Open applications and
 retained closures together have a hard limit of 8,192 rows per Group. At that limit
 withdraw an invite or wait for expiry before accepting more applications.

@@ -1041,14 +1041,10 @@ impl Session<'_> {
             if m.created > now.saturating_add(120_000) {
                 return Err(Denied.into());
             }
-            // A host policy bounds retained messages by their signed bytes
-            // and metadata. Keep the original count guard on standalone files.
-            // Expired messages free room before the count guard.
+            // Only a host policy bounds retained messages, by their signed
+            // bytes and metadata. Expired messages free room first.
             crate::retention::purge(db, now)?;
             let policy = crate::limits::current(db)?;
-            if policy.is_none() {
-                capacity(db, "SELECT count(*) FROM messages", 4096)?;
-            }
             let seq = crate::retention::head(db, m.channel)?
                 .checked_add(1)
                 .ok_or(Limit)?;

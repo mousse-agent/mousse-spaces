@@ -2,7 +2,7 @@ use spaces_core::{
     wire::Message,
     Command::*,
     Error::{Conflict, Denied, Limit, Stale},
-    Id,
+    Id, Selection,
 };
 use spaces_store::{Error::Policy, GroupLimits, GroupUsage, Service, SoftwareKey};
 
@@ -307,7 +307,7 @@ fn frozen_group_allows_strict_access_reductions_but_no_grants_or_noops() {
 }
 
 #[test]
-fn host_storage_budget_replaces_the_standalone_message_count_guard() {
+fn only_a_host_budget_limits_how_many_messages_a_group_keeps() {
     let root = tempfile::tempdir().unwrap();
     let mut store = Service::open(root.path()).unwrap();
     let g = store.create(&key(1), [1; 16], "Atlas", "Mina").unwrap();
@@ -320,8 +320,8 @@ fn host_storage_budget_replaces_the_standalone_message_count_guard() {
         .unwrap();
     drop(store);
 
-    // Populate the legacy row boundary without 4,095 fsyncs. Only the new
-    // message goes through receipt and signature verification below.
+    // Fill the Group up to its old limit without 4,095 fsyncs. Only the new
+    // messages go through receipt and signature verification below.
     let db = rusqlite::Connection::open(
         root.path()
             .join("spaces")
@@ -340,15 +340,27 @@ fn host_storage_budget_replaces_the_standalone_message_count_guard() {
 
     let store = Service::open(root.path()).unwrap();
     let owner = store.session(g.group, &key(1)).unwrap();
-    assert!(matches!(owner.send(&next, 2), Err(Policy(Limit))));
-    let before = store.usage(g.group).unwrap().logical_bytes;
-    let budget = before + 169 + next.len() as u64;
-    store.set_limits(g.group, limits(1, 1, budget)).unwrap();
     assert_eq!(owner.send(&next, 2).unwrap().seq, 4097);
+    let room = Selection {
+        name: "Design".into(),
+        members: vec![g.owner],
+        bots: vec![],
+    };
+    let room = owner.apply([9; 16], 1, Create(room)).unwrap().id;
+    let elsewhere = message(g.group, room, g.owner, 1, 3, "elsewhere");
+    assert_eq!(owner.send(&elsewhere, 2).unwrap().seq, 1);
+    let third = message(g.group, g.general, g.owner, 1, 4, "third");
+    assert_eq!(owner.send(&third, 2).unwrap().seq, 4098);
+
+    let before = store.usage(g.group).unwrap().logical_bytes;
+    let last = message(g.group, g.general, g.owner, 1, 5, "last");
+    let budget = before + 169 + last.len() as u64;
+    store.set_limits(g.group, limits(1, 1, budget)).unwrap();
+    assert_eq!(owner.send(&last, 2).unwrap().seq, 4099);
     assert_eq!(store.usage(g.group).unwrap().logical_bytes, budget);
-    let extra = message(g.group, g.general, g.owner, 1, 3, "extra");
+    let extra = message(g.group, g.general, g.owner, 1, 6, "extra");
     assert!(matches!(owner.send(&extra, 3), Err(Policy(Limit))));
-    assert_eq!(owner.send(&next, 4).unwrap().seq, 4097);
+    assert_eq!(owner.send(&last, 4).unwrap().seq, 4099);
 }
 
 #[test]
