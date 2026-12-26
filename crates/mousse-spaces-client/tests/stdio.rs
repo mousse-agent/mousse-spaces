@@ -4097,7 +4097,7 @@ fn count_locked(dir: &Path) -> Option<i64> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn what_an_earlier_version_deleted_is_wiped_at_each_open() {
+async fn what_an_earlier_version_deleted_is_wiped_at_the_next_open() {
     let profile = tempfile::tempdir().unwrap();
     let dir = profile.path();
     #[cfg(unix)]
@@ -4116,7 +4116,7 @@ async fn what_an_earlier_version_deleted_is_wiped_at_each_open() {
         .unwrap();
     }
     db.execute("DELETE FROM drafts", []).unwrap();
-    // A reply an earlier version posted after this one had wiped the file: its row says nothing of the text any more.
+    // An earlier version posted a reply after this one had wiped the file: its row says nothing of the text any more.
     db.execute_batch(&format!(
         "INSERT INTO bot_replies(scope,bot,op_id,channel,digest,message,draft,text)
          VALUES('x',zeroblob(16),'r',zeroblob(16),zeroblob(32),zeroblob(16),CAST('{0}' AS BLOB),'{0}');
@@ -4846,15 +4846,17 @@ fn later() -> usize {
 }
 
 /// Two Groups of the same owner on one server, and their handles in a profile.
+/// The server's folder comes first: it goes when the caller drops it.
 async fn two_groups(
     dir: &Path,
 ) -> (
+    tempfile::TempDir,
     spaces_client::Endpoint,
     tokio::sync::oneshot::Sender<()>,
     tokio::task::JoinHandle<std::io::Result<()>>,
     [(Value, [u8; 16], [u8; 16]); 2],
 ) {
-    let root = Box::leak(Box::new(tempfile::tempdir().unwrap()));
+    let root = tempfile::tempdir().unwrap();
     let mut store = Service::open(root.path()).unwrap();
     let atlas = store.create(&key(3), [1; 16], "Atlas", "Mina").unwrap();
     let other = store.create(&key(5), [2; 16], "Other", "Mina").unwrap();
@@ -4876,7 +4878,7 @@ async fn two_groups(
         (handle("Atlas"), atlas.group, atlas.general),
         (handle("Other"), other.group, other.general),
     ];
-    (e, stop, task, groups)
+    (root, e, stop, task, groups)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -4885,7 +4887,8 @@ async fn a_message_is_posted_once_however_many_were_sent_before_its_retry() {
     let dir = profile.path();
     #[cfg(unix)]
     protect(dir, 0o700);
-    let (e, stop, task, [(atlas, group, general), (other, _, busy)]) = two_groups(dir).await;
+    let (_root, e, stop, task, groups) = two_groups(dir).await;
+    let [(atlas, group, general), (other, _, busy)] = groups;
     let message = |id: &str| {
         json!({"groupId":atlas,"channelId":hex::encode(general),"clientMessageId":id,
             "text":format!("text of {id}"),"mentions":[]})
@@ -4962,7 +4965,8 @@ async fn a_group_edit_runs_once_however_many_were_made_before_its_retry() {
     let dir = profile.path();
     #[cfg(unix)]
     protect(dir, 0o700);
-    let (e, stop, task, [(atlas, group, general), (other, _, busy)]) = two_groups(dir).await;
+    let (_root, e, stop, task, groups) = two_groups(dir).await;
+    let [(atlas, group, general), (other, _, busy)] = groups;
     let owner = key(3);
     let mut observer = e.open(&owner, group).await.unwrap();
     let me = hex::encode(observer.member());
@@ -5158,6 +5162,233 @@ async fn a_group_is_handed_over_once_with_4096_transfers_before_each_retry() {
     assert_eq!(head, 2, "one offer and one acceptance");
     assert_eq!(observer.group_info().await.unwrap().revision, revision + 1);
     drop(observer);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+/// Opens and closes the profile. Whether that wrote the file anew, or anything to it at all.
+fn open_writes(dir: &Path) -> bool {
+    let before = fs::read(dir.join("client.sqlite")).unwrap();
+    let mut p = Pipe::start(dir);
+    p.hello();
+    close(p);
+    before != fs::read(dir.join("client.sqlite")).unwrap()
+}
+
+/// The database as a version before outlines used it: what it deletes stays in the file.
+fn earlier(dir: &Path) -> rusqlite::Connection {
+    let db = database(dir);
+    db.execute_batch("PRAGMA secure_delete=OFF; PRAGMA journal_mode=DELETE;")
+        .unwrap();
+    db
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_wiped_profile_is_not_written_again_by_an_open_or_by_what_this_version_keeps() {
+    let profile = tempfile::tempdir().unwrap();
+    let dir = profile.path();
+    #[cfg(unix)]
+    protect(dir, 0o700);
+    let (_e, stop, task, _group, ids, p, handle, bot, _) = bot_group(dir).await;
+    close(p);
+    assert!(!open_writes(dir));
+    let channel = hex::encode(ids[0]);
+    let mut p = Pipe::start(dir);
+    p.hello();
+    // Outlines of both lengths, a reply, and an edit.
+    for (id, mentions) in [("plain", json!([])), ("mentioning", json!([bot]))] {
+        let send = json!({"groupId":handle,"channelId":channel,"clientMessageId":id,
+            "text":SENT,"mentions":mentions});
+        assert!(p.call("groups.send", &send)["result"].is_object());
+    }
+    let reply = json!({"groupId":handle,"botId":bot,"opId":"r-1","channelId":channel,"text":REPLY});
+    assert!(p.call("groups.bots.reply", &reply)["result"].is_object());
+    let mute = json!({"groupId":handle,"opId":"mute","channelId":channel,"muted":true});
+    assert!(p.call("groups.channels.mute", &mute)["result"].is_object());
+    close(p);
+    assert!(!open_writes(dir));
+    assert_eq!(
+        count(dir, "SELECT count(*) FROM drafts WHERE length(record)<256"),
+        0
+    );
+
+    // Rows deleted later, as when a Group is left, are no reason either.
+    database(dir)
+        .execute_batch(&format!(
+            "PRAGMA secure_delete=ON;
+             {FULL} INSERT INTO drafts(scope,client_id,channel,record,seq)
+             SELECT 'x','old-'||n,channel,record,n FROM s,drafts WHERE client_id='plain';
+             DELETE FROM drafts WHERE scope='x';"
+        ))
+        .unwrap();
+    assert!(!open_writes(dir));
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn text_an_earlier_version_stores_after_a_wipe_is_wiped_however_it_left_it() {
+    let profile = tempfile::tempdir().unwrap();
+    let dir = profile.path();
+    #[cfg(unix)]
+    protect(dir, 0o700);
+    let (e, stop, task, group, ids) = one_group(dir, 1).await;
+    let owner = key(3);
+    let draft = e
+        .open(&owner, group)
+        .await
+        .unwrap()
+        .prepare(ids[0], &SENT.repeat(300))
+        .unwrap();
+    let (whole, outline) = (draft.record(), draft.outline().encode());
+    let mut p = Pipe::start(dir);
+    p.hello();
+    close(p);
+    let reply = "INSERT INTO bot_replies(scope,bot,op_id,channel,digest,message,draft,text)
+         VALUES('x',zeroblob(16),'r',zeroblob(16),zeroblob(32),zeroblob(16),";
+    let new_draft =
+        "INSERT INTO drafts(scope,client_id,channel,record) VALUES('x','d',zeroblob(16),";
+    // Each way text gets into the file. Then its row says nothing of it any more.
+    for (how, first, then) in [
+        ("a new message", format!("{new_draft}?1)"), None),
+        (
+            "a changed message",
+            format!("{new_draft}?2)"),
+            Some("UPDATE drafts SET record=?1"),
+        ),
+        ("a new reply", format!("{reply}?1,NULL)"), None),
+        (
+            "a changed reply",
+            format!("{reply}?2,NULL)"),
+            Some("UPDATE bot_replies SET draft=?1"),
+        ),
+        (
+            "the text of a reply",
+            format!("{reply}?2,NULL)"),
+            Some("UPDATE bot_replies SET text=CAST(?1 AS TEXT)"),
+        ),
+    ] {
+        let db = earlier(dir);
+        for sql in [Some(first.as_str()), then].into_iter().flatten() {
+            let mut statement = db.prepare(sql).unwrap();
+            for (n, value) in [&whole, &outline].into_iter().enumerate() {
+                if sql.contains(&format!("?{}", n + 1)) {
+                    statement.raw_bind_parameter(n + 1, value).unwrap();
+                }
+            }
+            statement.raw_execute().unwrap();
+        }
+        db.execute_batch("DELETE FROM drafts; DELETE FROM bot_replies;")
+            .unwrap();
+        drop(db);
+        assert_eq!(files_with(dir, SENT), ["client.sqlite"], "{how}");
+        assert!(open_writes(dir), "{how}");
+        assert_eq!(files_with(dir, SENT), Vec::<String>::new(), "{how}");
+        assert!(!open_writes(dir), "{how}");
+    }
+
+    // It also counts when a trigger was gone meanwhile.
+    let db = earlier(dir);
+    db.execute_batch("DROP TRIGGER text_in_new_draft").unwrap();
+    db.execute(&format!("{new_draft}?1)"), [&whole]).unwrap();
+    db.execute("DELETE FROM drafts", []).unwrap();
+    drop(db);
+    assert_eq!(files_with(dir, SENT), ["client.sqlite"]);
+    assert!(open_writes(dir));
+    assert_eq!(files_with(dir, SENT), Vec::<String>::new());
+
+    // The wipe is done, but this version stops before it can note that: the next open does all of it again.
+    let db = earlier(dir);
+    db.execute(&format!("{new_draft}?1)"), [&whole]).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER stopped BEFORE UPDATE ON wiped WHEN NEW.clean=1
+         BEGIN SELECT RAISE(ABORT,'stopped'); END;",
+    )
+    .unwrap();
+    drop(db);
+    let mut p = Pipe::start(dir);
+    assert_eq!(
+        p.call("hello", &json!({"version":2}))["error"],
+        "storage_unavailable"
+    );
+    close(p);
+    assert_eq!(count(dir, "SELECT clean FROM wiped"), 0);
+    let db = earlier(dir);
+    db.execute_batch("DROP TRIGGER stopped").unwrap();
+    db.execute("UPDATE drafts SET record=?", [&whole]).unwrap();
+    drop(db);
+    assert!(open_writes(dir));
+    assert_eq!(files_with(dir, SENT), Vec::<String>::new());
+    assert_eq!(count(dir, "SELECT count(*) FROM drafts"), 1);
+    assert!(!open_writes(dir));
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+/// The mark is set back with the transaction that cleared it, so this rests on the file never having a free page: a
+/// rolled-back transaction does not restore those.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_earlier_version_killed_while_it_stores_text_leaves_none() {
+    let profile = tempfile::tempdir().unwrap();
+    let dir = profile.path();
+    #[cfg(unix)]
+    protect(dir, 0o700);
+    let (_e, stop, task, _group, ids) = one_group(dir, 1).await;
+    let mut p = Pipe::start(dir);
+    p.hello();
+    let handle = p.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
+    let send = json!({"groupId":handle,"channelId":hex::encode(ids[0]),"clientMessageId":"m",
+        "text":"hello","mentions":[]});
+    let sent = p.call("groups.send", &send)["result"].clone();
+    close(p);
+    for wiped in [true, false] {
+        let db = earlier(dir);
+        if !wiped {
+            // The same without this version's setting: the open must see the free pages.
+            db.execute_batch("PRAGMA auto_vacuum=NONE; VACUUM;")
+                .unwrap();
+        }
+        db.execute_batch(&format!(
+            "{FULL} INSERT INTO drafts(scope,client_id,channel,record,seq)
+             SELECT 'x','old-'||n,channel,record,n FROM s,drafts WHERE client_id='m';
+             DELETE FROM drafts WHERE scope='x';"
+        ))
+        .unwrap();
+        drop(db);
+        let db = earlier(dir);
+        // Too small a cache for what follows, so it reaches the file before a commit.
+        db.execute_batch("PRAGMA cache_size=5; BEGIN;").unwrap();
+        for n in 0..60 {
+            db.execute(
+                "INSERT INTO drafts(scope,client_id,channel,record) VALUES('x',?,zeroblob(16),?)",
+                rusqlite::params![format!("text-{n}"), SENT.repeat(300).as_bytes()],
+            )
+            .unwrap();
+        }
+        // The files as a kill right now leaves them.
+        let killed = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        protect(killed.path(), 0o700);
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            fs::copy(&path, killed.path().join(path.file_name().unwrap())).unwrap();
+        }
+        drop(db);
+        assert!(files_with(killed.path(), SENT).contains(&"client.sqlite".to_owned()));
+        // Without the check for free pages, the second file would pass for a wiped one.
+        let left = tempfile::tempdir().unwrap();
+        for name in ["client.sqlite", "client.sqlite-journal"] {
+            fs::copy(killed.path().join(name), left.path().join(name)).unwrap();
+        }
+        assert_eq!(count(left.path(), "SELECT clean FROM wiped"), 1);
+        assert_eq!(files_with(left.path(), SENT).is_empty(), wiped);
+        let mut p = Pipe::start(killed.path());
+        p.hello();
+        assert_eq!(p.call("groups.send", &send)["result"], sent);
+        close(p);
+        assert_eq!(files_with(killed.path(), SENT), Vec::<String>::new());
+        assert_eq!(count(killed.path(), "SELECT count(*) FROM drafts"), 1);
+    }
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
 }

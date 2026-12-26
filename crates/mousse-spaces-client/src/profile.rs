@@ -946,6 +946,7 @@ impl Profile {
         )?;
         prepare_hosted(&db)?;
         prepare_joins(&db)?;
+        crate::scrub::watch(&db)?;
         db.execute_batch("COMMIT;")?;
         let has_alias: bool = db.query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('discovered_hosted') WHERE name='key_alias')",

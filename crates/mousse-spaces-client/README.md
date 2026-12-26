@@ -239,21 +239,24 @@ It holds read positions, Group names and the outline of every message sent,
 acknowledged ones included: everything a message is signed over but its text.
 Outlines, commands and transfers are kept for as long as the profile holds the
 Group, so a retry finds its record however late it comes. No number of them and
-no file size stops the profile; only the disk does. Each open reads and rewrites
-the whole file, so it takes longer as the file grows. A send commits the outline
+no file size stops the profile; only the disk does. A send commits the outline
 before transmission. On an uncertain outcome, explicitly retry the same request
 with a fresh IPC request ID. The same signed record is rebuilt from the outline
-and the text of the retry, so the server answers with the first receipt. The child rechecks current access and
-requires a live matching receipt even after earlier success. Changed text
+and the text of the retry, so the server answers with the first receipt. The
+child rechecks current access and requires a live matching receipt even after earlier success. Changed text
 cannot reuse a token once its message committed, and a changed channel or
 mentions never can. No automatic replay or eviction occurs.
 Deleting the database loses retry identity. Never reset it.
 
 No message text stays in `client.sqlite`, its journal or a temporary file.
-Each open turns messages and bot replies an earlier version stored whole into
-outlines, and always writes the file anew, so that its unused parts hold none either.
-When that fails nothing is changed, the profile does not open
-(`storage_unavailable`), and the next open tries again. The digest of a bot
+An open turns messages and bot replies an earlier version stored whole into
+outlines, and writes the file anew, so that its unused parts hold none either.
+That takes about as much memory as the file is large. It is done at the first
+open with this version, and again only when an earlier version stored text or
+the file has free pages that may hold some. Triggers in the file note such text,
+whichever version writes it. Every other open neither reads all records nor
+rewrites the file. When a wipe fails no record is lost, the profile does not
+open (`storage_unavailable`), and the next open tries again. The digest of a bot
 reply is kept. Copies outside the profile, such as backups, are not reached.
 
 Group edits (`groups.invite`, `groups.pending.decide`, `groups.channels.create`,
