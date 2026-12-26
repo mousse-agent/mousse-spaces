@@ -475,3 +475,64 @@ async fn creations_and_new_devices_go_to_the_server_they_name() {
         task.await.unwrap().unwrap();
     }
 }
+
+/// 60 on each of five servers: every one is there, also after a restart. Every
+/// tenth takes a message and still has it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_profile_holds_300_private_groups() {
+    let root = folder();
+    let mut servers = Vec::new();
+    for n in 11..=15 {
+        let data = folder();
+        let mut store = Service::open(data.path()).unwrap();
+        let groups: Vec<_> = (0..60)
+            .map(|g| {
+                let name = format!("Group {n}-{g}");
+                store.create(&key(3), [g; 16], &name, "Mina").unwrap()
+            })
+            .collect();
+        let any = "127.0.0.1:0".parse().unwrap();
+        let (endpoint, stop, task) = Loopback::signing_as(n)
+            .serve(any, store, key(2).public_key())
+            .await;
+        servers.push((endpoint, groups, stop, task, data));
+    }
+    let open = || {
+        let servers = servers.iter().map(|(endpoint, groups, ..)| {
+            let groups: Vec<_> = groups.iter().map(|g| (g.group, 3)).collect();
+            on(endpoint, &groups)
+        });
+        Profile::open_servers(root.path(), PROFILE, servers.collect()).unwrap()
+    };
+    let mut p = open();
+    let rows = listed(&mut p).await;
+    let names: std::collections::HashSet<_> = rows.iter().map(|r| r["name"].to_string()).collect();
+    assert_eq!((rows.len(), names.len()), (300, 300));
+    let send = |row: &Value| {
+        json!({"groupId":row["groupId"],"channelId":row["channels"][0]["channelId"],
+            "text":row["name"],"clientMessageId":"hi","mentions":[]})
+    };
+    assert!(rows.iter().all(|r| r.get("unreachable").is_none()));
+    for row in rows.iter().step_by(10) {
+        let sent = call(&mut p, Operation::Send, send(row)).await.unwrap();
+        assert_eq!(sent["sequence"], "1");
+    }
+    drop(p);
+    let mut p = open();
+    let after = listed(&mut p).await;
+    let handles =
+        |rows: &[Value]| -> Vec<Value> { rows.iter().map(|r| r["groupId"].clone()).collect() };
+    assert_eq!(handles(&after), handles(&rows));
+    assert!(after.iter().all(|r| r.get("unreachable").is_none()));
+    for row in rows.iter().step_by(10) {
+        let page = json!({"groupId":row["groupId"],"channelId":row["channels"][0]["channelId"]});
+        let page = call(&mut p, Operation::Open, page).await.unwrap();
+        assert_eq!(page["messages"].as_array().unwrap().len(), 1);
+        assert_eq!(page["messages"][0]["text"], row["name"]);
+    }
+    drop(p);
+    for (_, _, stop, task, _data) in servers {
+        stop.send(()).unwrap();
+        task.await.unwrap().unwrap();
+    }
+}

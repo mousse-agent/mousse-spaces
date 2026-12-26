@@ -472,9 +472,6 @@ fn reviewed_server<'a>(servers: &'a [Arc<Endpoint>], reviewed: &str) -> Option<&
         .find(|s| destination(s).is_ok_and(|d| d == reviewed))
 }
 
-/// The most Groups on one private server.
-pub(crate) const MAX_PRIVATE: usize = 16;
-
 /// Bind one enrolled Group under its stable, profile-scoped handle.
 fn enroll(
     groups: &mut Vec<Binding>,
@@ -484,9 +481,6 @@ fn enroll(
     signer: Box<dyn SpaceSigner>,
 ) -> Result<()> {
     let public = signer.public_key();
-    if groups.iter().filter(|g| g.on(&endpoint.server)).count() >= MAX_PRIVATE {
-        return Err(STORAGE);
-    }
     push(
         groups,
         Binding {
@@ -1257,11 +1251,6 @@ impl Profile {
             .find(|g| g.group == group && g.on(&server.server))
     }
 
-    /// Whether one private server already has as many Groups as it may.
-    pub(crate) fn full(&self, server: &Endpoint) -> bool {
-        self.groups.iter().filter(|g| g.on(&server.server)).count() >= MAX_PRIVATE
-    }
-
     /// Bind a Group to the private server that let this key in, unless it is
     /// bound there already. Returns its handle, also of a Group this profile
     /// has left with this key, which stays unbound.
@@ -1372,21 +1361,5 @@ mod binding_tests {
         assert!(groups
             .iter()
             .all(|g| g.handle != groups[2].handle || g.hosts([5; 16])));
-    }
-
-    #[test]
-    fn a_full_server_leaves_room_on_another() {
-        let at = std::net::SocketAddr::from(([127, 0, 0, 1], 1));
-        let server = |n| Arc::new(Endpoint::pinned(at, vec![1], [0; 32], key(n).public_key()));
-        let (a, b) = (server(1), server(2));
-        let mut groups = Vec::new();
-        for n in 0..MAX_PRIVATE as u8 {
-            enroll(&mut groups, [0; 16], &a, [n; 16], key(3)).unwrap();
-        }
-        assert_eq!(
-            enroll(&mut groups, [0; 16], &a, [99; 16], key(3)),
-            Err(STORAGE)
-        );
-        enroll(&mut groups, [0; 16], &b, [99; 16], key(3)).unwrap();
     }
 }

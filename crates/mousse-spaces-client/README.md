@@ -22,7 +22,7 @@ async fn start(
 }
 ```
 
-* Supply a stable 16-byte profile ID, 1â€“16 distinct enrolled Group IDs
+* Supply a stable 16-byte profile ID, any number of distinct enrolled Group IDs
   and one trusted `Endpoint { address, ca, spki, server }`. Use a loopback
   `SocketAddr` with a nonzero port, DER CA bytes (1â€“65536), a 32-byte TLS
   leaf SPKI SHA-256 pin and the server signing `PublicKey`. Each request
@@ -112,12 +112,12 @@ control listener, discovery, setup or pairing commands.
    }
    ```
 
-   Use 1â€“16 distinct Group IDs on one server, each with its own
+   Use any number of distinct Group IDs on one server, each with its own
    `<group-id>.key` containing exactly 32 raw bytes. All hex is lowercase.
    The JSON and CA files are limited to 64 KiB each.
 
    For more servers add `servers`, each with its own key, pin and CA file in
-   the same directory, and up to 16 `groups`. Leave `groups` out for a server
+   the same directory, and its `groups`. Leave `groups` out for a server
    you will join or create on. A signing key and a Group ID appear once in the
    whole file. Without the three fields above, `servers` alone also works.
 
@@ -340,7 +340,7 @@ out `address`, `serverKey`, `spki`, `groups`, `servers` and `ca.der`, and give
 { "version": 1, "profileId": "PROFILE_ID", "plusIssuers": ["SEC1_HEX"] }
 ```
 
-Give all three of `address`, `serverKey` and `spki` (with 1-16 `groups`) or
+Give all three of `address`, `serverKey` and `spki` (with any `groups`) or
 none of them. A profile with neither a private server nor issuer keys is
 refused at `hello` with `storage_unavailable`. A profile with only issuer keys supports
 hosted invitations and joins in version 2. A version 1 session lists no
@@ -417,8 +417,8 @@ Once created or joined, a hosted Group appears in `groups.list` and works with
 `groups.history` and the Group edits, each using the current `open` pass.
 Passes and nodes are kept in memory only, so after a restart every hosted
 Group asks again. The device key lives in `client.sqlite` and is enrolled at
-every start. Plus admits hosted Groups against the current plan. The private
-server enrollment limit applies only to private Groups.
+every start. Plus admits hosted Groups against the current plan. A profile
+itself sets no limit on how many Groups it holds.
 
 Hosted nodes are trusted through the public WebPKI roots. In test and debug
 builds only (a release build refuses it), add `"hostedRoots": "FILE"` to `profile.json` naming one DER root

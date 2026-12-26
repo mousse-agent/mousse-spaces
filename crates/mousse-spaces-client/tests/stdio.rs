@@ -1079,6 +1079,56 @@ async fn a_group_left_and_joined_again_is_there_after_a_restart() {
     task.await.unwrap().unwrap();
 }
 
+/// Sixteen Groups on one server was the most a profile could open or join.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_17th_and_18th_private_group_join_and_stay_after_a_restart() {
+    let Some(ip) = lan_ip() else {
+        eprintln!("skipped: no non-loopback interface");
+        return;
+    };
+    let root = tempfile::tempdir().unwrap();
+    let mut store = Service::open(root.path()).unwrap();
+    let new: Vec<_> = [("Atlas", 1), ("Borealis", 2)]
+        .map(|(name, op)| store.create(&key(3), [op; 16], name, "Mina").unwrap())
+        .into();
+    let held: Vec<_> = (10..26)
+        .map(|n| {
+            let name = format!("Group {n}");
+            let made = store.create(&key(5), [n; 16], &name, "Jo").unwrap();
+            (made.group, 5)
+        })
+        .collect();
+    let (e, stop, task) = serve_lan(store, ip).await;
+    let (owner_dir, guest_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    #[cfg(unix)]
+    for d in [owner_dir.path(), guest_dir.path()] {
+        protect(d, 0o700);
+    }
+    let owned: Vec<_> = new.iter().map(|g| (g.group, 3)).collect();
+    provision(owner_dir.path(), &e, 7, &owned);
+    provision(guest_dir.path(), &e, 8, &held);
+    let mut owner = Pipe::start(owner_dir.path());
+    owner.hello();
+    let first = owner.call("groups.list", &json!({}))["result"].clone();
+    let second = owner.call("groups.list", &json!({"cursor":first["next"]}))["result"].clone();
+    let mut guest = Pipe::start(guest_dir.path());
+    guest.hello();
+    for (n, page) in [first, second].iter().enumerate() {
+        let (handle, op) = (&page["groups"][0]["groupId"], format!("join-{n}"));
+        let joined = join_as(&mut owner, handle, &mut guest, &op);
+        guest.finish();
+        guest = Pipe::start(guest_dir.path());
+        guest.hello();
+        assert_eq!(reachable(&mut guest).len(), 17 + n);
+        let info = guest.call("groups.info", &json!({"groupId":joined}))["result"].clone();
+        assert_eq!(info["name"], page["groups"][0]["name"]);
+    }
+    guest.finish();
+    owner.finish();
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
 /// `profile.json` as [`provision`] wrote it, with one more server.
 fn provision_further(dir: &Path, e: &spaces_client::Endpoint, ca_name: &str) {
     let Trust::Pinned { ca, spki } = &e.trust else {

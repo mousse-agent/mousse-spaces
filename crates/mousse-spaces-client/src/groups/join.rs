@@ -325,9 +325,6 @@ pub(super) async fn join(profile: &mut Profile, input: &str) -> Result<Value> {
             if profile.on_server(server, group).is_some() {
                 return Err(Failure("existing"));
             }
-            if profile.full(server) {
-                return Err(crate::FULL);
-            }
             destination(server)?
         }
     };
