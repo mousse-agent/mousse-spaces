@@ -1035,6 +1035,25 @@ fn started(dir: &Path) -> i64 {
         .unwrap()
 }
 
+/// Lock a Group's file until the result rolls back: a request that opens it
+/// waits. The server keeps the file open, and lets go of one that moved away.
+async fn hold(
+    e: &spaces_client::Endpoint,
+    group: spaces_core::Id,
+    owner: &spaces_store::SoftwareKey,
+    root: &Path,
+) -> rusqlite::Connection {
+    let slot = root.join("spaces").join(hex::encode(group));
+    let away = root.join("away");
+    std::fs::rename(&slot, &away).unwrap();
+    assert!(e.open(owner, group).await.is_err());
+    std::fs::rename(&away, &slot).unwrap();
+    let lock = rusqlite::Connection::open(slot.join("space.sqlite")).unwrap();
+    lock.execute_batch("PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE; CREATE TABLE held(x);")
+        .unwrap();
+    lock
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_lost_join_counts_from_the_challenge_and_a_store_fault_is_not_absence() {
     let Some(ip) = lan_ip() else {
@@ -1073,28 +1092,21 @@ async fn a_lost_join_counts_from_the_challenge_and_a_store_fault_is_not_absence(
     .unwrap();
     drop(db);
     let join = json!({"operationId":"join-1","locator":locator,"displayName":"Jo"});
-    let space = root
-        .path()
-        .join("spaces")
-        .join(hex::encode(atlas.group))
-        .join("space.sqlite");
-    let hold = |space: &Path| {
-        let lock = rusqlite::Connection::open(space).unwrap();
-        lock.execute_batch("PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE; CREATE TABLE held(x);")
-            .unwrap();
-        lock
-    };
     // Delay the server's challenge: another login waits on a locked store
     // while it holds the server, until the lock is released a second later.
     let mut guest = Pipe::start(guest_dir.path());
     guest.hello();
-    let lock = hold(&space);
     let owner_key = key(3);
+    let lock = hold(&e, atlas.group, &owner_key, root.path()).await;
     let blocker = {
         let e = e.clone();
         tokio::spawn(async move { e.open(&owner_key, atlas.group).await.is_ok() })
     };
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    // It holds the server once a login to the other Group gets no answer.
+    let (sam, wait) = (key(5), std::time::Duration::from_millis(300));
+    while let Ok(login) = tokio::time::timeout(wait, e.open(&sam, other.group)).await {
+        login.unwrap();
+    }
     let before = now_ms() as i64;
     let release = std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(1000));
@@ -1117,7 +1129,7 @@ async fn a_lost_join_counts_from_the_challenge_and_a_store_fault_is_not_absence(
     db.execute_batch("DROP TRIGGER lose_reply; UPDATE joins SET started=0")
         .unwrap();
     drop(db);
-    let lock = hold(&space);
+    let lock = hold(&e, atlas.group, &key(3), root.path()).await;
     let op = json!({"operationId":"join-1"});
     let mut guest = Pipe::start(guest_dir.path());
     guest.hello();
@@ -1136,6 +1148,7 @@ async fn a_lost_join_counts_from_the_challenge_and_a_store_fault_is_not_absence(
     // A lookup sent just before the deadline but answered after it: its
     // "none" is stale, so cancel stays uncertain instead of finalizing.
     let db = rusqlite::Connection::open(&db_path).unwrap();
+    let lock = hold(&e, atlas.group, &key(3), root.path()).await;
     let deadline_soon = now_ms() as i64 - 61_000 + 600;
     db.execute(
         "INSERT INTO joins(op_id,request,grp,invite,display,secret,state,destination,started)
@@ -1146,7 +1159,6 @@ async fn a_lost_join_counts_from_the_challenge_and_a_store_fault_is_not_absence(
     drop(db);
     let mut guest = Pipe::start(guest_dir.path());
     guest.hello();
-    let lock = hold(&space);
     let release = std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(1500));
         lock.execute_batch("ROLLBACK").unwrap();
