@@ -67,8 +67,8 @@ pub struct Server {
     public: Option<String>,
     /// SHA-256 of the leaf's DER SubjectPublicKeyInfo, for setup links.
     pin: [u8; 32],
-    /// Bumped after every committed write; subscribers then poll.
-    changes: Arc<watch::Sender<u64>>,
+    /// Told after every committed write; that Group's subscribers then poll.
+    changes: GroupWakes,
     /// Per-(group, member) wakeups for synced read positions.
     read_wakes: ReadWakes,
     live: LiveLimits,
@@ -115,6 +115,9 @@ pub struct LiveLimits {
     /// before it is sent.
     #[doc(hidden)]
     pub reply_pause: Option<(String, Arc<Pause>)>,
+    /// Test hook: told the Group after each poll of a subscription.
+    #[doc(hidden)]
+    pub polled: Option<tokio::sync::mpsc::UnboundedSender<spaces_core::Id>>,
 }
 
 /// Test hook for [`LiveLimits::pause`].
@@ -134,40 +137,74 @@ struct Fence {
     gate: tokio::sync::RwLock<()>,
     generation: std::sync::atomic::AtomicU64,
 }
-/// Read-position wakes by (Group, member).
-type ReadWakeMap = std::collections::HashMap<
-    (spaces_core::Id, spaces_core::Id),
-    std::sync::Weak<watch::Sender<u64>>,
->;
+/// Wakes subscribers by key. An entry lives only while a subscriber waits on
+/// it, so the map is bounded by open connections.
+pub(crate) struct Wakes<K>(Arc<std::sync::Mutex<std::collections::HashMap<K, watch::Sender<u64>>>>);
+/// Every committed write wakes the subscribers of its own Group.
+pub(crate) type GroupWakes = Wakes<spaces_core::Id>;
+/// Synced read positions wake by (Group, member).
+type ReadWakes = Wakes<(spaces_core::Id, spaces_core::Id)>;
 
-#[derive(Clone, Default)]
-pub(crate) struct ReadWakes(Arc<std::sync::Mutex<ReadWakeMap>>);
-impl ReadWakes {
-    fn subscribe(
-        &self,
-        group: spaces_core::Id,
-        member: spaces_core::Id,
-    ) -> (Arc<watch::Sender<u64>>, watch::Receiver<u64>) {
-        let mut map = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(tx) = map.get(&(group, member)).and_then(std::sync::Weak::upgrade) {
-            let rx = tx.subscribe();
-            return (tx, rx);
-        }
-        map.retain(|_, w| w.strong_count() > 0);
-        let (tx, rx) = watch::channel(0);
-        let tx = Arc::new(tx);
-        map.insert((group, member), Arc::downgrade(&tx));
-        (tx, rx)
+impl<K> Clone for Wakes<K> {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
     }
-    fn notify(&self, group: spaces_core::Id, member: spaces_core::Id) {
-        let tx = self
-            .0
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&(group, member))
-            .and_then(std::sync::Weak::upgrade);
-        if let Some(tx) = tx {
+}
+impl<K> Default for Wakes<K> {
+    fn default() -> Self {
+        Self(Default::default())
+    }
+}
+impl<K: Copy + Eq + std::hash::Hash> Wakes<K> {
+    fn map(&self) -> std::sync::MutexGuard<'_, std::collections::HashMap<K, watch::Sender<u64>>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    /// Hear of every `notify` from now on, until dropped.
+    fn subscribe(&self, key: K) -> Wake<K> {
+        let rx = self
+            .map()
+            .entry(key)
+            .or_insert_with(|| watch::channel(0).0)
+            .subscribe();
+        Wake {
+            all: self.clone(),
+            key,
+            rx,
+        }
+    }
+    /// Call after the commit.
+    pub(crate) fn notify(&self, key: K) {
+        if let Some(tx) = self.map().get(&key) {
             tx.send_modify(|n| *n = n.wrapping_add(1));
+        }
+    }
+    pub(crate) fn notify_all(&self) {
+        for tx in self.map().values() {
+            tx.send_modify(|n| *n = n.wrapping_add(1));
+        }
+    }
+}
+
+/// One subscriber's place in [`Wakes`].
+struct Wake<K: Copy + Eq + std::hash::Hash> {
+    all: Wakes<K>,
+    key: K,
+    rx: watch::Receiver<u64>,
+}
+impl<K: Copy + Eq + std::hash::Hash> Wake<K> {
+    async fn changed(&mut self) -> Result<(), watch::error::RecvError> {
+        self.rx.changed().await
+    }
+}
+impl<K: Copy + Eq + std::hash::Hash> Drop for Wake<K> {
+    fn drop(&mut self) {
+        let mut map = self.all.map();
+        // The last subscriber takes the entry along.
+        if map
+            .get(&self.key)
+            .is_some_and(|tx| tx.receiver_count() <= 1)
+        {
+            map.remove(&self.key);
         }
     }
 }
@@ -199,6 +236,7 @@ impl Default for LiveLimits {
             pause: None,
             send_pause: None,
             reply_pause: None,
+            polled: None,
         }
     }
 }
@@ -437,7 +475,7 @@ impl Server {
             })),
             public,
             pin,
-            changes: Arc::new(watch::channel(0).0),
+            changes: GroupWakes::default(),
             read_wakes: ReadWakes::default(),
             live: LiveLimits::default(),
             fences: Fences::default(),
@@ -589,7 +627,7 @@ impl Finds {
 }
 
 struct Shared {
-    changes: Arc<watch::Sender<u64>>,
+    changes: GroupWakes,
     read_wakes: ReadWakes,
     limits: LiveLimits,
     fences: Fences,
@@ -839,10 +877,11 @@ async fn session(
         }
         if frame.kind == "subscribe" {
             // Register before the first poll so no commit is missed.
-            let wake = changes.subscribe();
+            let group = established(&state, &frame);
+            let wake = group.map(|g| changes.subscribe(g));
             // Hold the gate until the ack is written: no revocation commits
             // between authorizing the subscription and acknowledging it.
-            let fence = established(&state, &frame).map(|g| fences.get(g));
+            let fence = group.map(|g| fences.get(g));
             let open = match &fence {
                 Some(f) => Some(f.gate.read().await),
                 None => None,
@@ -891,10 +930,10 @@ async fn session(
             }
             drop(held);
             drop(open);
-            if let (Some(sub), Some(fence)) = (sub, fence) {
+            if let (Some(sub), Some(fence), Some(wake)) = (sub, fence, wake) {
                 let read_wake = sub
                     .member_id()
-                    .map(|m| read_wakes.subscribe(sub.group(), m));
+                    .map(|m| read_wakes.subscribe((sub.group(), m)));
                 let revocation = Revocation { fence, denials };
                 live(
                     socket, next, sub, engine, wake, read_wake, limits, revocation,
@@ -965,8 +1004,8 @@ async fn session(
         // Build under the lock, send after it: a slow reader never holds up
         // other sessions.
         drop(guard);
-        if write && committed {
-            changes.send_modify(|n| *n = n.wrapping_add(1));
+        if let (true, true, Some(group)) = (write, committed, group) {
+            changes.notify(group);
         }
         // Members, bots, the owner or the Group itself may have changed.
         if let ("command", true, Some(group)) = (kind.as_str(), committed, group) {
@@ -974,7 +1013,7 @@ async fn session(
         }
         if kind == "read.advance" && committed {
             if let (Some(group), Some(member)) = (group, state.read_member()) {
-                read_wakes.notify(group, member);
+                read_wakes.notify((group, member));
             }
         }
         // A reply prepared before the session deadline never leaves after it.
@@ -1064,8 +1103,8 @@ async fn live<S>(
     state: State,
     sub: Subscription,
     engine: Arc<Mutex<Engine>>,
-    wake: watch::Receiver<u64>,
-    read_wake: Option<(Arc<watch::Sender<u64>>, watch::Receiver<u64>)>,
+    wake: Wake<spaces_core::Id>,
+    read_wake: Option<Wake<(spaces_core::Id, spaces_core::Id)>>,
     limits: LiveLimits,
     revocation: Revocation,
 ) where
@@ -1083,8 +1122,8 @@ async fn live_with_keepalive<S>(
     mut state: State,
     mut sub: Subscription,
     engine: Arc<Mutex<Engine>>,
-    mut wake: watch::Receiver<u64>,
-    mut read_wake: Option<(Arc<watch::Sender<u64>>, watch::Receiver<u64>)>,
+    mut wake: Wake<spaces_core::Id>,
+    mut read_wake: Option<Wake<(spaces_core::Id, spaces_core::Id)>>,
     limits: LiveLimits,
     revocation: Revocation,
     keepalive: Duration,
@@ -1148,6 +1187,9 @@ async fn live_with_keepalive<S>(
                 return;
             };
             (state, sub) = (next, s);
+            if let Some(polled) = &limits.polled {
+                let _ = polled.send(sub.group());
+            }
             let (frames, more) = match result {
                 Ok(events) => events,
                 Err(error) => {
@@ -1313,7 +1355,7 @@ async fn live_with_keepalive<S>(
             }
             read_changed = async {
                 match read_wake.as_mut() {
-                    Some((_, rx)) => rx.changed().await,
+                    Some(wake) => wake.changed().await,
                     None => std::future::pending().await,
                 }
             } => {
@@ -1493,6 +1535,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_wake_reaches_only_its_group_and_the_last_to_leave_cleans_up() {
+        use futures_util::FutureExt;
+        let wakes = GroupWakes::default();
+        let (a, b) = ([1; 16], [2; 16]);
+        let (mut a1, mut a2, mut quiet) =
+            (wakes.subscribe(a), wakes.subscribe(a), wakes.subscribe(b));
+        wakes.notify(a);
+        assert!(a1.changed().now_or_never().is_some());
+        assert!(a2.changed().now_or_never().is_some());
+        assert!(quiet.changed().now_or_never().is_none());
+        wakes.notify_all();
+        assert!(a1.changed().now_or_never().is_some());
+        assert!(quiet.changed().now_or_never().is_some());
+
+        // One of two leaving takes nothing from the other.
+        drop(a1);
+        wakes.notify(a);
+        assert!(a2.changed().now_or_never().is_some());
+        drop((a2, quiet));
+        assert!(wakes.map().is_empty());
+        // Nobody listens: nothing is kept for later.
+        wakes.notify(a);
+        assert!(wakes.map().is_empty());
+        assert!(wakes.subscribe(a).changed().now_or_never().is_none());
+    }
+
+    #[tokio::test]
     async fn idle_live_socket_sends_ping() {
         use tokio_tungstenite::{accept_async, client_async};
 
@@ -1568,7 +1637,7 @@ mod tests {
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let (stop_tx, stop_rx) = watch::channel(0u64);
+        let wake = GroupWakes::default().subscribe(created.group);
         let engine = Arc::new(Mutex::new(engine));
         let server_task = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
@@ -1578,7 +1647,7 @@ mod tests {
                 state,
                 sub,
                 engine,
-                stop_rx,
+                wake,
                 None,
                 LiveLimits::default(),
                 Revocation {
@@ -1602,7 +1671,6 @@ mod tests {
             "expected Ping frame, got {msg:?}"
         );
         drop(client);
-        drop(stop_tx);
         server_task.await.unwrap();
     }
 }

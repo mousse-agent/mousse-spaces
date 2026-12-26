@@ -339,10 +339,14 @@ async fn a_supervisor_is_told_of_each_committed_change() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_revoked_endpoint_is_told_to_the_supervisor() {
+async fn a_revoked_endpoint_loses_its_watch_and_is_told_to_the_supervisor() {
     let dir = tempfile::tempdir().unwrap();
     let r = start(dir.path()).await;
-    initialize(&r).await;
+    let general = initialize(&r).await;
+    let owner = key(0x33);
+    let open = pass_by(&key(0x11), &owner, "open", [0xe0; 32]);
+    let watch = r.e.open_managed(&owner, SPACE, open).await.unwrap();
+    let (mut events, _) = watch.subscribe(&[(general, 0)]).await.unwrap();
     let mut changes = mousse_spaces::admin_changes(&r.admin).await.unwrap();
     let revoke = cbor::encode(&Value::Map(vec![
         (1, Value::Text("revoke_endpoint".into())),
@@ -352,6 +356,10 @@ async fn a_revoked_endpoint_is_told_to_the_supervisor() {
     let reply = admin_call(&r.admin, &revoke).await.unwrap();
     assert_eq!(outcome(&reply), "revoked");
     assert_eq!(heard(&mut changes).await, Some(SPACE));
+    // An idle watch ends too, without a message to wake it.
+    let wait = std::time::Duration::from_secs(5);
+    let ended = tokio::time::timeout(wait, events.next()).await.unwrap();
+    assert!(matches!(ended, Err(spaces_client::Error::Denied)));
     r.server.abort();
     r.listener.abort();
 }
