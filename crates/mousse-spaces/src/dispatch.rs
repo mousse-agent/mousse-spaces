@@ -646,15 +646,41 @@ impl Engine {
         self: &Arc<Self>,
         f: impl FnOnce(&Self) -> T + Send + 'static,
     ) -> std::result::Result<T, tokio::task::JoinError> {
+        tokio::task::spawn_blocking(self.job(f)).await
+    }
+
+    /// As [`Self::run`], but `None` when no thread was free by `until`. Then
+    /// `f` was dropped, with all it holds, and never runs. Once it started, its
+    /// result is waited for.
+    pub async fn run_by<T: Send + 'static>(
+        self: &Arc<Self>,
+        until: tokio::time::Instant,
+        f: impl FnOnce(&Self) -> T + Send + 'static,
+    ) -> std::result::Result<Option<T>, tokio::task::JoinError> {
+        // Whoever takes the job first decides: a thread, or the deadline.
+        let job = Arc::new(Mutex::new(Some(self.job(f))));
+        let take = |job: &Mutex<Option<_>>| job.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let waiting = job.clone();
+        let mut done = tokio::task::spawn_blocking(move || {
+            let job = take(&waiting);
+            job.map(|job| job())
+        });
+        match tokio::time::timeout_at(until, &mut done).await {
+            Ok(done) => done,
+            Err(_) if take(&job).is_some() => Ok(None),
+            Err(_) => done.await,
+        }
+    }
+
+    fn job<T>(self: &Arc<Self>, f: impl FnOnce(&Self) -> T) -> impl FnOnce() -> T {
         let (engine, running) = (self.clone(), self.work.start());
-        tokio::task::spawn_blocking(move || {
+        move || {
             let out = f(&engine);
             // The store is let go of before this counts as finished.
             drop(engine);
             drop(running);
             out
-        })
-        .await
+        }
     }
 
     /// Wait until `frame` may run. The turns are kept until its result is

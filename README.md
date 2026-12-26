@@ -651,7 +651,8 @@ issuer signs for a `stage` job. An issuer pinned in `ISSUER_KEYS` (chosen by key
 it, keys 3 and 4 name this node and boot, key 7 is `stage`, epoch and policy
 version are 1, both limits are positive, key 10 lies 1 to 30 000 ms ahead and
 key 11 is 1. Its Space and epoch must equal fields 2 and 3. If the receipt's key 10 passes while
-waiting for the server or while staging, the reply is `stage_refused`. A retry is verified the same
+waiting for the Space or a thread, nothing is staged, and the reply is `stage_refused`. It is the
+same when key 10 passes while staging, or after 5 seconds without a start. A retry is verified the same
 way, so an expired receipt gets `invalid_receipt`; ask Plus for a fresh one.
 
 | Reply | Fields |
@@ -669,7 +670,10 @@ way, so an expired receipt gets `invalid_receipt`; ask Plus for a fresh one.
 
 Error codes: `invalid_request`, `invalid_receipt`, `stage_refused` (the
 store refused it, for example another epoch or job for this Space), `busy`,
-`storage_unavailable`, `deny_list_full`, `too_large`, `invalid_files` and `not_managed`. Retry `stage` with the same receipt
+`storage_unavailable`, `deny_list_full`, `too_large`, `invalid_files` and `not_managed`.
+Except for `deny` and `reload`, a request that could not start within 5 seconds, as its Space or every
+thread was in use, answers `busy`: it did nothing and won't later. One that
+started is answered when it ends. `reload` waits for a thread however long it takes. Retry `stage` with the same receipt
 after any uncertain result while it is still fresh. Rust callers can use
 `mousse_spaces::admin_call(path, request)`.
 
@@ -696,7 +700,7 @@ what changed while nobody listened. Rust callers can use
 Never ask again on a timer. A `settle` that got no answer is told as `changed`
 when an answer is possible:
 
-- `busy`: once, when the Space is free again.
+- `busy`: once, when the Space and a thread are free again.
 - `storage_unavailable`: once the Space's file was read for any later request.
   Nothing tries the file for this. An epoch or file that is refused for good is
   not told.
@@ -713,12 +717,16 @@ recorded in the same transaction as the owner and general channel.
 
 `deny` refuses every pass whose `endpointRef` (pass key 16) matches until
 `untilMs`, and closes open sessions and subscriptions admitted with it at
-once (close code policy, reason `access_denied`). `deny` is a barrier: it
-answers only after every request that already passed its denial check has ended
-and every such reply, ack or event has been written. Nothing is committed or
-written for that endpoint after it. The denial holds from the start: when a
-request or a send takes too long the reply is `busy`, and new requests are
-refused already. Send `deny` again to know that the older ones are over. `untilMs` must
+once (close code policy, reason `access_denied`). `deny` and `undeny` change
+memory only: they take effect when they are read, even while every thread of
+the server is busy. `deny` is also a barrier: it answers `denied` only after
+all store work that was started or queued before it, in any Space, has ended and
+every reply, ack or event that had passed its denial check has been written.
+Nothing is committed or written for that endpoint after `denied`. When the older
+work takes more than 5 seconds, or the older sends then more than 60, the reply
+is `busy`: the denial holds, new passes and requests of that endpoint are
+refused, but something from before it may still end. Send the same `deny` again
+until it answers `denied`. `untilMs` must
 lie in the future and at most 30 days ahead. A later `deny` can only extend
 a denial; `undeny` lifts it for new passes only. Every `deny` gets a
 sequence number, and a session admitted before it closes even if the

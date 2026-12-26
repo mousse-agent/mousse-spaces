@@ -8,6 +8,7 @@
 use crate::{
     dispatch::{Backend, Engine},
     hooks::Hooks,
+    turns::Work,
     Assignments, Issuers,
 };
 use mousse_net_core::cbor::{self, Fields, Value};
@@ -25,9 +26,9 @@ use std::{
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
-    sync::{OwnedSemaphorePermit, Semaphore},
+    sync::{OwnedRwLockWriteGuard, OwnedSemaphorePermit, Semaphore},
     task::JoinSet,
-    time::timeout,
+    time::{timeout, timeout_at, Instant},
 };
 
 pub const REQUEST_MAX: usize = 4096;
@@ -234,34 +235,43 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
             continue;
         }
         let reply_op = Fields::decode(&body).ok().and_then(|mut f| f.text(1).ok());
-        let is_deny = op_is(&reply_op, "deny");
+        if op_is(&reply_op, "deny") || op_is(&reply_op, "undeny") {
+            let (reply, barrier) = deny(denials.as_ref(), &engine.work, &body).await;
+            if !send(&mut stream, &reply).await {
+                return;
+            }
+            drop(barrier);
+            continue;
+        }
         let is_revoke_ep = op_is(&reply_op, "revoke_endpoint");
-        // The Space that this is about; `deny` and `undeny` name an endpoint.
+        // The Space that this is about.
         let space = Fields::decode(&body)
             .ok()
             .and_then(|mut f| f.fixed::<16>(2).ok());
         let revoked_in = space.filter(|_| is_revoke_ep);
         let revoke_fence = revoked_in.map(|space| fences.get(space));
-        let fence_guard = match &revoke_fence {
-            Some(f) => Some(f.gate.write().await),
-            None => None,
-        };
         // The Space that the supervisor asks about.
         let asked = space.filter(|_| op_is(&reply_op, "settle"));
-        // Never wait for the Space past the receipt's own deadline.
-        let wait = match receipt_deadline(&body) {
-            Some(until) => Duration::from_millis(until.saturating_sub(now_ms())).min(DEADLINE),
-            None => DEADLINE,
-        };
-        let turn = async {
-            match space {
+        // Never start past the receipt's own deadline. One that has passed
+        // already is told so, when it is verified.
+        let receipt = receipt_deadline(&body);
+        let left = receipt.map(|until| until.saturating_sub(now_ms()));
+        let wait = left.filter(|ms| *ms > 0).map(Duration::from_millis);
+        let until = Instant::now() + wait.unwrap_or(DEADLINE).min(DEADLINE);
+        let ready = async {
+            let fence_guard = match &revoke_fence {
+                Some(f) => Some(f.gate.write().await),
+                None => None,
+            };
+            let turn = match space {
                 Some(space) => Some(engine.turns.group(space).await),
                 None => None,
-            }
+            };
+            (fence_guard, turn)
         };
-        let mut reply = match timeout(wait, turn).await {
-            Ok(turn) => {
-                let responded = engine.run(move |engine| {
+        let (fence_guard, answer) = match timeout_at(until, ready).await {
+            Ok((fence_guard, turn)) => {
+                let responded = engine.run_by(until, move |engine| {
                     let _turn = turn;
                     let value = respond(engine, &body, &now_ms);
                     let reply = cbor::encode(&value);
@@ -269,9 +279,15 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
                         && (status_is(&reply, "revoked") || status_is(&reply, "purged"));
                     (reply, changed)
                 });
-                let Ok((reply, changed)) = responded.await else {
+                let Ok(answer) = responded.await else {
                     return;
                 };
+                (fence_guard, answer)
+            }
+            Err(_) => (None, None),
+        };
+        let reply = match answer {
+            Some((reply, changed)) => {
                 if changed {
                     if let Some(f) = &revoke_fence {
                         f.generation
@@ -284,33 +300,22 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
                 }
                 reply
             }
-            Err(_) if receipt_deadline(&body).is_some() => cbor::encode(&error("stage_refused")),
-            Err(_) => {
+            // It did not start in time, and does not start later either.
+            None if receipt.is_some() => cbor::encode(&error("stage_refused")),
+            None => {
                 if let Some(space) = asked.filter(|space| hooks.busy(*space)) {
-                    // Told when the Space is free, not asked meanwhile.
+                    // Told when the Space and a thread are free, not asked
+                    // meanwhile.
                     let (turns, hooks) = (engine.turns.clone(), hooks.clone());
                     tokio::spawn(async move {
                         drop(turns.group(space).await);
+                        let _ = tokio::task::spawn_blocking(|| ()).await;
                         hooks.free(space);
                     });
                 }
                 cbor::encode(&error("busy"))
             }
         };
-        // `deny` is a barrier. The denial holds by now, so what starts from here
-        // on is refused. Wait for requests that passed their check before it,
-        // while other Spaces go on, and then for such sends. New sends are held
-        // until its reply is written.
-        let mut barrier = None;
-        if let (Some(d), true) = (&denials, is_deny && status_is(&reply, "denied")) {
-            barrier = match timeout(DEADLINE, engine.work.finished()).await {
-                Ok(()) => timeout(BARRIER_WAIT, d.barrier()).await.ok(),
-                Err(_) => None,
-            };
-            if barrier.is_none() {
-                reply = cbor::encode(&error("busy"));
-            }
-        }
         let limit = if op_is(&reply_op, "settle") {
             ROSTER_REPLY_MAX
         } else {
@@ -330,8 +335,35 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
         if !arrived {
             return;
         }
-        drop(barrier);
         drop(fence_guard);
+    }
+}
+
+/// Answer `deny` or `undeny`. These change memory only, so they need no thread
+/// of the store: a denial holds at once, however busy that is.
+///
+/// `deny` is a barrier. From the denial on, what starts is refused. Wait for
+/// the work from before it, which may have passed its check, while everything
+/// else goes on, and then for such sends. New sends are held for as long as the
+/// caller keeps the guard, which is until the reply is written.
+async fn deny(
+    denials: Option<&crate::Denials>,
+    work: &Work,
+    body: &[u8],
+) -> (Value, Option<OwnedRwLockWriteGuard<()>>) {
+    let Some(denials) = denials else {
+        return (error("not_managed"), None);
+    };
+    let reply = respond_denial(denials, body, now_ms());
+    if !status_is(&cbor::encode(&reply), "denied") {
+        return (reply, None);
+    }
+    if timeout(DEADLINE, work.finished()).await.is_err() {
+        return (error("busy"), None);
+    }
+    match timeout(BARRIER_WAIT, denials.barrier()).await {
+        Ok(barrier) => (reply, Some(barrier)),
+        Err(_) => (error("busy"), None),
     }
 }
 
@@ -577,6 +609,43 @@ fn roster_part(space: Id, mut r: spaces_store::ManagedRoster, from: u64) -> Valu
     Value::Map(v)
 }
 
+/// `deny` and `undeny`. This gets the deny list only, never the store.
+fn respond_denial(denials: &crate::Denials, body: &[u8], now: u64) -> Value {
+    let invalid = || error("invalid_request");
+    let Ok(mut f) = Fields::decode(body) else {
+        return invalid();
+    };
+    let (Ok(op), Ok(endpoint)) = (f.text(1), f.fixed::<32>(2)) else {
+        return invalid();
+    };
+    let reply = |status: &str, extra: Option<u64>| {
+        let mut v = vec![
+            (1, Value::Text(status.into())),
+            (2, Value::Bytes(endpoint.to_vec())),
+        ];
+        v.extend(extra.map(|u| (3, Value::Uint(u))));
+        Value::Map(v)
+    };
+    if op == "undeny" {
+        if f.finish().is_err() {
+            return invalid();
+        }
+        denials.undeny(&endpoint);
+        return reply("undenied", None);
+    }
+    let Ok(until) = f.uint(3) else {
+        return invalid();
+    };
+    if f.finish().is_err() {
+        return invalid();
+    }
+    match denials.deny(endpoint, until, now) {
+        Ok(()) => reply("denied", Some(until)),
+        Err(crate::DenyError::Invalid) => invalid(),
+        Err(crate::DenyError::Full) => error("deny_list_full"),
+    }
+}
+
 fn respond(engine: &Engine, body: &[u8], clock: &dyn Fn() -> u64) -> Value {
     let Backend::Managed(m) = &engine.backend else {
         return error("not_managed");
@@ -587,37 +656,6 @@ fn respond(engine: &Engine, body: &[u8], clock: &dyn Fn() -> u64) -> Value {
     let Ok(op) = f.text(1) else {
         return error("invalid_request");
     };
-    if let "deny" | "undeny" = op.as_str() {
-        let Ok(endpoint) = f.fixed::<32>(2) else {
-            return error("invalid_request");
-        };
-        let reply = |status: &str, extra: Option<u64>| {
-            let mut v = vec![
-                (1, Value::Text(status.into())),
-                (2, Value::Bytes(endpoint.to_vec())),
-            ];
-            v.extend(extra.map(|u| (3, Value::Uint(u))));
-            Value::Map(v)
-        };
-        if op == "undeny" {
-            if f.finish().is_err() {
-                return error("invalid_request");
-            }
-            m.denials.undeny(&endpoint);
-            return reply("undenied", None);
-        }
-        let Ok(until) = f.uint(3) else {
-            return error("invalid_request");
-        };
-        if f.finish().is_err() {
-            return error("invalid_request");
-        }
-        return match m.denials.deny(endpoint, until, clock()) {
-            Ok(()) => reply("denied", Some(until)),
-            Err(crate::DenyError::Invalid) => error("invalid_request"),
-            Err(crate::DenyError::Full) => error("deny_list_full"),
-        };
-    }
     let Ok(space) = f.fixed::<16>(2) else {
         return error("invalid_request");
     };
@@ -1174,13 +1212,22 @@ mod tests {
 
     /// A connection of the supervisor to a server whose engine is `engine`.
     fn supervisor(engine: &Arc<Engine>, hooks: &Hooks, room: usize) -> tokio::io::DuplexStream {
+        supervisor_of(engine, hooks, room, None)
+    }
+
+    fn supervisor_of(
+        engine: &Arc<Engine>,
+        hooks: &Hooks,
+        room: usize,
+        denials: Option<crate::Denials>,
+    ) -> tokio::io::DuplexStream {
         let (ours, theirs) = tokio::io::duplex(room);
         let slot = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
         tokio::spawn(serve(
             theirs,
             slot,
             engine.clone(),
-            None,
+            denials,
             crate::Fences::default(),
             crate::GroupWakes::default(),
             hooks.clone(),
@@ -1207,6 +1254,146 @@ mod tests {
             turns: Default::default(),
             work: Default::default(),
         })
+    }
+
+    /// As many threads as `mousse-spaces serve` has.
+    fn serving(test: impl Future<Output = ()>) {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .max_blocking_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(test);
+    }
+
+    /// Work that occupies both threads until it is told to end.
+    async fn occupy(engine: &Arc<Engine>) -> [std::sync::mpsc::Sender<()>; 2] {
+        let started = Arc::new(Semaphore::new(0));
+        let ends = [(); 2].map(|()| {
+            let (end, ended) = std::sync::mpsc::channel::<()>();
+            let (engine, started) = (engine.clone(), started.clone());
+            tokio::spawn(async move {
+                let work = engine.run(move |_| {
+                    started.add_permits(1);
+                    let _ = ended.recv();
+                });
+                work.await.unwrap();
+            });
+            end
+        });
+        let both = timeout(DEADLINE, started.acquire_many(2)).await;
+        drop(both.unwrap().unwrap());
+        ends
+    }
+
+    #[test]
+    fn a_denial_holds_at_once_and_is_confirmed_after_older_work() {
+        let dir = tempfile::tempdir().unwrap();
+        serving(async {
+            let hooks = Hooks::default();
+            let engine = standalone(dir.path(), &hooks);
+            let denials = crate::Denials::default();
+            let mut s = supervisor_of(&engine, &hooks, 4096, Some(denials.clone()));
+            let [first, second] = occupy(&engine).await;
+            let until = now_ms() + 60_000;
+            let request = |op: &str, endpoint: [u8; 32], until: Option<u64>| {
+                let mut v = vec![
+                    (1, Value::Text(op.into())),
+                    (2, Value::Bytes(endpoint.to_vec())),
+                ];
+                v.extend(until.map(|u| (3, Value::Uint(u))));
+                cbor::encode(&Value::Map(v))
+            };
+            // Lifting a denial waits for nothing.
+            let (e, other) = ([7; 32], [8; 32]);
+            denials.deny(other, until, now_ms()).unwrap();
+            let lift = request("undeny", other, None);
+            write_frame(&mut s, &lift).await.unwrap();
+            let lifted = timeout(DEADLINE / 2, read_frame(&mut s, REPLY_MAX)).await;
+            let lifted = lifted.unwrap().unwrap().unwrap();
+            assert!(status_is(&lifted, "undenied"));
+            assert!(!denials.denied(&other, now_ms()));
+
+            let seen = denials.seq();
+            let began = Instant::now();
+            let deny = request("deny", e, Some(until));
+            write_frame(&mut s, &deny).await.unwrap();
+            let holds = timeout(DEADLINE / 2, denials.wait(e, seen)).await;
+            assert!(holds.is_ok(), "the denial waited for a thread");
+            assert!(denials.denied(&e, now_ms()));
+            // Other sends are not held up meanwhile.
+            assert!(timeout(DEADLINE / 5, denials.hold()).await.is_ok());
+
+            let reply = read_frame(&mut s, REPLY_MAX).await.unwrap().unwrap();
+            assert_eq!(reply, cbor::encode(&error("busy")));
+            assert!(began.elapsed() >= DEADLINE);
+            assert!(denials.denied(&e, now_ms()));
+
+            // Sent again: confirmed once all of the older work is over.
+            write_frame(&mut s, &deny).await.unwrap();
+            let mut reply = std::pin::pin!(read_frame(&mut s, REPLY_MAX));
+            drop(first);
+            let early = timeout(Duration::from_millis(200), &mut reply).await;
+            assert!(early.is_err(), "confirmed while older work ran");
+            drop(second);
+            let reply = timeout(DEADLINE, reply).await.unwrap().unwrap().unwrap();
+            assert!(status_is(&reply, "denied"));
+        });
+    }
+
+    #[test]
+    fn a_question_without_a_thread_is_turned_away_in_time() {
+        let dir = tempfile::tempdir().unwrap();
+        serving(async {
+            let hooks = Hooks::default();
+            let engine = standalone(dir.path(), &hooks);
+            let l = hooks.listen();
+            let threads = occupy(&engine).await;
+            let mut s = supervisor(&engine, &hooks, 4096);
+            write_frame(&mut s, &settle_request([1; 16])).await.unwrap();
+            let reply = timeout(DEADLINE * 2, read_frame(&mut s, REPLY_MAX)).await;
+            let reply = reply.expect("no answer in time").unwrap().unwrap();
+            assert_eq!(reply, cbor::encode(&error("busy")));
+            // It let go of the Space, and is not told before a thread is free.
+            assert_eq!(engine.turns.queued([1; 16]), 0);
+            assert_eq!(told(&l).await, None);
+            drop(threads);
+            let free = timeout(DEADLINE, l.next()).await;
+            assert_eq!(free.unwrap(), [1; 16]);
+            assert_eq!(told(&l).await, None);
+        });
+    }
+
+    #[test]
+    fn a_job_runs_whole_or_never() {
+        let dir = tempfile::tempdir().unwrap();
+        serving(async {
+            let engine = standalone(dir.path(), &Hooks::default());
+            let soon = || Instant::now() + Duration::from_millis(100);
+            // Started in time: its result counts, however late it is.
+            let slow = engine.run_by(soon(), |_| {
+                std::thread::sleep(Duration::from_millis(400));
+                1
+            });
+            assert_eq!(slow.await.unwrap(), Some(1));
+
+            let threads = occupy(&engine).await;
+            let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let held = ran.clone();
+            let late = engine.run_by(soon(), move |_| {
+                held.store(true, std::sync::atomic::Ordering::SeqCst)
+            });
+            assert_eq!(late.await.unwrap(), None);
+            assert_eq!(Arc::strong_count(&ran), 1, "it still holds something");
+            drop(threads);
+            // Both threads took what was queued before this, and it is no more.
+            engine.work.finished().await;
+            tokio::join!(engine.run(|_| ()), engine.run(|_| ()))
+                .0
+                .unwrap();
+            assert!(!ran.load(std::sync::atomic::Ordering::SeqCst));
+        });
     }
 
     async fn told(l: &crate::hooks::Listener) -> Option<Id> {
