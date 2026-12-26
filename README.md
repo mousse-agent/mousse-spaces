@@ -378,26 +378,33 @@ newest signed messages, newest first. Pass the oldest returned sequence as
 the exclusive boundary for the next page. Only plain text up to 16 KiB is
 supported. No edits, replies, mentions, subscriptions, search or retention.
 
-Requests for one Group take turns, in the order they came, and a command waits
-for older replies of its Group to be sent. Different Groups don't wait for each
-other: a request that is waiting for its Group occupies no thread. The server
-looks once, when it starts, at how many processors it may use, including
-affinity and a container's limit. It has one worker for each, at least 2 and at
-most 16, and starts up to two threads for each to run store operations, at least
-4 and at most 64. A thread that isn't used ends after ten seconds. A Group that
-stalls, for example on a slow disk, occupies one of those threads: only when as
-many Groups stall at the same time as there are threads do they hold up the others.
-It keeps the files of up to 64 Groups open besides those in use, and checks all
-of a file only when it opens it, so reading the newest messages takes as long with a long history
-as with a short one. Every request still reads membership, access and policy
-again. A file
-unused for ten minutes is closed when another Group is used. While the server
-runs, new messages can be in a file's `-wal` sidecar only: stop the server
-before copying its files for a backup.
-It sets no limit on signed-in or live devices. Only 64 sockets at a time may
-be signing in; others wait their turn. Each signed-in socket costs one file
-descriptor, so raise the process limit (`ulimit -n`, `LimitNOFILE=`) for a
-large server. When the system has none left, new sockets wait and connected
+Requests for one Group take turns in arrival order. A command waits for older
+replies in that Group to go out. A request waiting for its turn occupies no
+thread. Connected devices in other Groups can keep working while a store
+thread is free. New connections also need a sign-in slot.
+
+At startup the server checks how many processors it can use, taking CPU
+affinity and container limits into account. It runs one worker per processor
+(minimum 2, maximum 16). It starts store threads as needed, up to twice the
+processor count (minimum 4, maximum 64). An idle store thread exits after
+ten seconds. A slow disk can tie up a store thread for each affected Group.
+
+The server keeps up to 64 idle Group databases open alongside the active
+ones. It checks the whole file on open and checks membership, access and
+policy on every request. It closes a database idle for ten minutes when
+another Group is used. Stop the server before copying its files for backup.
+Recent messages may still be in the `-wal` file.
+
+After an unclean shutdown, opening a database with SQLite sidecar files
+requires a temporary copy of the database and any journal or write-ahead
+log in the same directory. Allow disk space for several such copies when
+many Groups reconnect together.
+
+The server has 64 sign-in slots. Other connections wait, even if they are
+for a different Group. There is no fixed limit on signed-in or live devices.
+When sizing the file descriptor limit (`ulimit -n`, `LimitNOFILE=`), count
+one per socket and allow for each open database and its `-wal` and `-shm`
+files. If the system runs out of descriptors, new sockets wait and connected
 devices stay. Each socket allows 256 messages besides list pages, one outstanding
 request, a 60-second idle timeout and a 5-second write timeout.
 It caps creation at 64 catalog entries. A Group has no limit on people, bots,
