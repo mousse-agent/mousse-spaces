@@ -2,7 +2,7 @@ mod common;
 
 #[cfg(unix)]
 use common::protect;
-use common::{key, lan_ip, serve, serve_lan};
+use common::{key, lan_ip, serve, serve_lan, serve_lan_relayed, Relay};
 use serde_json::{json, Value};
 use spaces_client::Trust;
 use spaces_core::{wire::Action, Command, Selection};
@@ -1049,7 +1049,7 @@ async fn a_lost_join_counts_from_the_challenge_and_a_store_fault_is_not_absence(
     let mut store = Service::open(root.path()).unwrap();
     let atlas = store.create(&key(3), [1; 16], "Atlas", "Mina").unwrap();
     let other = store.create(&key(5), [2; 16], "Other", "Sam").unwrap();
-    let (e, stop, task) = serve_lan(store, ip).await;
+    let (e, stop, task, relay) = serve_lan_relayed(store, ip).await;
     let (owner_dir, guest_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     #[cfg(unix)]
     for d in [owner_dir.path(), guest_dir.path()] {
@@ -1077,41 +1077,17 @@ async fn a_lost_join_counts_from_the_challenge_and_a_store_fault_is_not_absence(
     .unwrap();
     drop(db);
     let join = json!({"operationId":"join-1","locator":locator,"displayName":"Jo"});
-    let space = root
-        .path()
-        .join("spaces")
-        .join(hex::encode(atlas.group))
-        .join("space.sqlite");
-    let hold = |space: &Path| {
-        let lock = rusqlite::Connection::open(space).unwrap();
-        lock.execute_batch("PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE; CREATE TABLE held(x);")
-            .unwrap();
-        lock
-    };
-    // Delay the server's challenge: another login waits on a locked store
-    // while it holds the server, until the lock is released a second later.
+    // The server's challenge takes a second to arrive.
     let mut guest = Pipe::start(guest_dir.path());
     guest.hello();
-    let lock = hold(&space);
-    let owner_key = key(3);
-    let blocker = {
-        let e = e.clone();
-        tokio::spawn(async move { e.open(&owner_key, atlas.group).await.is_ok() })
-    };
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    relay.hold(Relay::CHALLENGE, std::time::Duration::from_millis(1000));
     let before = now_ms() as i64;
-    let release = std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(1000));
-        lock.execute_batch("ROLLBACK").unwrap();
-        drop(lock);
-    });
     assert_eq!(
         guest.call("groups.join", &join)["error"],
         "storage_unavailable"
     );
     guest.finish();
-    release.join().unwrap();
-    blocker.await.unwrap();
+    relay.held();
     // The window starts when the challenge arrived, not when the join was journaled.
     assert!(started(guest_dir.path()) >= before + 600);
 
@@ -1121,7 +1097,10 @@ async fn a_lost_join_counts_from_the_challenge_and_a_store_fault_is_not_absence(
     db.execute_batch("DROP TRIGGER lose_reply; UPDATE joins SET started=0")
         .unwrap();
     drop(db);
-    let lock = hold(&space);
+    // The server holds the request, and cannot write while this lock is held.
+    let slot = root.path().join("spaces").join(hex::encode(atlas.group));
+    let lock = rusqlite::Connection::open(slot.join("space.sqlite")).unwrap();
+    lock.execute_batch("BEGIN IMMEDIATE").unwrap();
     let op = json!({"operationId":"join-1"});
     let mut guest = Pipe::start(guest_dir.path());
     guest.hello();
@@ -1140,28 +1119,28 @@ async fn a_lost_join_counts_from_the_challenge_and_a_store_fault_is_not_absence(
     // A lookup sent just before the deadline but answered after it: its
     // "none" is stale, so cancel stays uncertain instead of finalizing.
     let db = rusqlite::Connection::open(&db_path).unwrap();
-    let deadline_soon = now_ms() as i64 - 61_000 + 600;
+    let wait = std::time::Duration::from_millis(2000);
+    let deadline = now_ms() + wait.as_millis() as u64;
     db.execute(
         "INSERT INTO joins(op_id,request,grp,invite,display,secret,state,destination,started)
          SELECT 'ghost','{}',grp,?,display,?,'new',destination,? FROM joins WHERE op_id='join-1'",
-        rusqlite::params![[9u8; 16].as_slice(), [7u8; 32].as_slice(), deadline_soon],
+        rusqlite::params![
+            [9u8; 16].as_slice(),
+            [7u8; 32].as_slice(),
+            deadline as i64 - 61_000
+        ],
     )
     .unwrap();
     drop(db);
     let mut guest = Pipe::start(guest_dir.path());
     guest.hello();
-    let lock = hold(&space);
-    let release = std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(1500));
-        lock.execute_batch("ROLLBACK").unwrap();
-        drop(lock);
-    });
+    relay.hold(Relay::REPLY, wait);
     let ghost = json!({"operationId":"ghost"});
     assert_eq!(
         guest.call("groups.join.cancel", &ghost)["error"],
         "uncertain"
     );
-    release.join().unwrap();
+    assert!(relay.held() < deadline, "asked too late to prove anything");
     // Asked after the deadline, the same answer is final.
     assert_eq!(
         guest.call("groups.join.cancel", &ghost)["result"],

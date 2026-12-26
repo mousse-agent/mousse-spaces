@@ -197,7 +197,6 @@ fn roster_follows_membership_and_bots() {
         source: crate::Source::Managed(&store, grant(k)),
         group: req.space_id,
         key: k.public_key(),
-        live: false,
     };
     let admin = key(6);
     let admitted = session(&owner)
@@ -363,7 +362,7 @@ fn join_cleanup_rolls_back_when_the_lease_ends_mid_prune() {
         endpoint_ref: [0x80; 32],
     };
     store.initialize(grant, [3; 16], "Team", "Ada").unwrap();
-    let mut db = store.assigned(grant).unwrap();
+    let mut db = store.database(grant.receipt).unwrap();
     // An invitation that has already expired: only a committed prune deletes it.
     db.execute(
         "INSERT INTO invites(id,issuer,expires) SELECT ?,id,1 FROM devices LIMIT 1",
@@ -609,7 +608,6 @@ fn auto_bind_flag_reinstall_ambiguous_duplicates_backfill_and_cap() {
         source: crate::Source::Managed(&store, make_grant(&owner, [0x70; 32], [0xe1; 32])),
         group: req.space_id,
         key: owner.public_key(),
-        live: false,
     };
     owner_session
         .apply([2; 16], 1, Command::RevokeDevice(dev2_id))
@@ -786,7 +784,6 @@ fn revoke_endpoint_cancels_pending_disables_bots_reports_legacy_and_recovers_own
         source: crate::Source::Managed(&store, make_grant(&owner, [0x70; 32], [0xe1; 32])),
         group: req.space_id,
         key: owner.public_key(),
-        live: false,
     };
     let bot_key = key(21);
     owner_session
@@ -1048,7 +1045,6 @@ fn person_refs_cleanup_rejoin_and_active_duplicate_migration() {
         source: crate::Source::Managed(&store, g2(&o2, [0x70; 32], [0xf1; 32])),
         group: req2.space_id,
         key: o2.public_key(),
-        live: false,
     };
     // Admit and approve Bob ([0x78; 32]).
     let inv1 = o2s
@@ -1139,4 +1135,91 @@ fn person_refs_cleanup_rejoin_and_active_duplicate_migration() {
             },
         )
         .is_ok());
+}
+
+// The kept file never stands in for a grant: each use needs one that is
+// current, names this stage and policy, and has no revoked endpoint.
+#[test]
+fn an_opened_file_still_needs_a_current_grant_and_goes_with_its_space() {
+    use spaces_core::{Command, Error::Denied};
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("volume");
+    fs::create_dir(&root).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let mut store = ManagedStore::open(&root).unwrap();
+    let req = request();
+    let receipt = store.stage(req).unwrap();
+    let now = std::time::Instant::now();
+    let good = ManagedGrant {
+        receipt,
+        limits: req.limits,
+        device: key(5).public_key(),
+        deadline: now + std::time::Duration::from_secs(60),
+        person_ref: [0x70; 32],
+        endpoint_ref: [0x80; 32],
+    };
+    let created = store.initialize(good, [3; 16], "Team", "Ada").unwrap();
+    let read = |store: &ManagedStore, grant| -> Result<u64> {
+        Ok(store
+            .authorized(grant)?
+            .history(created.general, None, 1)?
+            .head)
+    };
+    assert_eq!(read(&store, good).unwrap(), 0);
+
+    // Only opening the file again would notice this damage.
+    let space = root.join("spaces").join(hex::encode(req.space_id));
+    let db = Connection::open(space.join("space.sqlite")).unwrap();
+    db.execute_batch(
+        "PRAGMA foreign_keys=OFF;
+         INSERT INTO channel_members VALUES(randomblob(16),randomblob(16));",
+    )
+    .unwrap();
+    drop(db);
+
+    let mut other_policy = good;
+    other_policy.limits.version += 1;
+    let mut read_only = good;
+    read_only.limits.read_only = true;
+    let mut other_epoch = good;
+    other_epoch.receipt.epoch += 1;
+    let mut other_stage = good;
+    other_stage.receipt.handle = [9; 16];
+    let mut other_endpoint = good;
+    other_endpoint.endpoint_ref = [0x81; 32];
+    let mut stranger = good;
+    stranger.device = key(6).public_key();
+    for grant in [
+        other_policy,
+        read_only,
+        other_epoch,
+        other_stage,
+        other_endpoint,
+        stranger,
+    ] {
+        assert!(matches!(read(&store, grant), Err(Error::Policy(Denied))));
+    }
+    let mut ended = good;
+    ended.deadline = now;
+    assert!(matches!(read(&store, ended), Err(Error::Policy(Stale))));
+    // None of that, nor the supervisor asking, opened the file again.
+    assert_eq!(read(&store, good).unwrap(), 0);
+    store.revoke_endpoint(req.space_id, [0x82; 32], 1).unwrap();
+    let asked = store.settle(req.space_id, req.epoch, "roster", 1).unwrap();
+    assert!(matches!(asked, Settlement::Roster(_)));
+
+    store
+        .authorized(good)
+        .unwrap()
+        .0
+        .apply([4; 16], 1, Command::DeleteGroup)
+        .unwrap();
+    let purged = store.settle(req.space_id, req.epoch, "inspect", u64::MAX);
+    assert!(matches!(purged.unwrap(), Settlement::Purged(_)));
+    assert!(!space.exists() && store.opened.take(req.space_id).is_none());
+    assert!(matches!(read(&store, good), Err(Error::Policy(Denied))));
 }

@@ -198,6 +198,35 @@ pub(super) fn slot(spaces: &Path, group: Id, create: bool) -> Result<PathBuf> {
     Ok(dir)
 }
 
+pub(super) fn space(spaces: &Path, group: Id) -> PathBuf {
+    spaces.join(hex::encode(group)).join("space.sqlite")
+}
+
+/// Tells a Group's file from one put in its place. Windows does not let an
+/// open file be replaced.
+#[derive(PartialEq, Eq)]
+pub(super) struct Identity(#[cfg(unix)] (u64, u64));
+
+/// What is at the path of `group`'s file now. Opens nothing on Unix, where
+/// closing a second handle would release SQLite's locks.
+pub(super) fn identity(spaces: &Path, group: Id) -> Result<Option<Identity>> {
+    let path = space(spaces, group);
+    if !check(spaces, true)?
+        || !check(&spaces.join(hex::encode(group)), true)?
+        || !check(&path, false)?
+    {
+        return Ok(None);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let file = path.symlink_metadata()?;
+        Ok(Some(Identity((file.dev(), file.ino()))))
+    }
+    #[cfg(not(unix))]
+    Ok(Some(Identity()))
+}
+
 pub(super) fn verify(db: &Connection, group: Id) -> Result<()> {
     format(db, 0x4d535043)?;
     verify_contents(db, group)

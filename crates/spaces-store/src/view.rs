@@ -110,30 +110,20 @@ impl Session<'_> {
         mode: TransactionBehavior,
         f: impl FnOnce(&Connection, Principal) -> Result<T>,
     ) -> Result<T> {
-        let kept = self.live.then_some(match &self.source {
-            crate::Source::Local(service) => &service.opened,
-            crate::Source::Managed(store, _) => &store.opened,
-        });
-        let mut db = match (&self.source, kept.and_then(|k| k.take(self.group))) {
-            (crate::Source::Local(_), Some(db)) => db,
-            (crate::Source::Managed(store, grant), Some(db)) => {
-                store.bound(grant)?;
-                db
+        let run = |db: &mut Connection| {
+            let tx = db.transaction_with_behavior(mode)?;
+            let principal = self.principal(&tx)?;
+            let value = f(&tx, principal)?;
+            if let crate::Source::Managed(_, grant) = &self.source {
+                grant.current()?;
             }
-            (crate::Source::Local(service), None) => service.database(self.group)?,
-            (crate::Source::Managed(store, grant), None) => store.assigned(*grant)?,
+            tx.commit()?;
+            Ok(value)
         };
-        let tx = db.transaction_with_behavior(mode)?;
-        let principal = self.principal(&tx)?;
-        let value = f(&tx, principal)?;
-        if let crate::Source::Managed(_, grant) = &self.source {
-            grant.current()?;
+        match &self.source {
+            crate::Source::Local(service) => service.with(self.group, run),
+            crate::Source::Managed(store, grant) => store.assigned(*grant, run),
         }
-        tx.commit()?;
-        if let Some(kept) = kept {
-            kept.keep(self.group, db);
-        }
-        Ok(value)
     }
 
     pub fn view(&self) -> Result<View> {

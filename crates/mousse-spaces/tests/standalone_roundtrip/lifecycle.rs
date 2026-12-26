@@ -196,3 +196,40 @@ async fn lose_reply(
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn a_running_server_checks_a_group_file_once() {
+    let root = tempfile::tempdir().unwrap();
+    let mina = key(3);
+    let mut store = Service::open(root.path()).unwrap();
+    let g = store.create(&mina, [1; 16], "Atlas", "Mina").unwrap();
+    drop(store);
+    let server = Keys::generate().start(root.path()).await;
+    let first = server.endpoint.open(&mina, g.group).await.unwrap();
+
+    // Harmless to these requests, but refused when the file is opened.
+    let slot = root.path().join("spaces").join(hex::encode(g.group));
+    let db = rusqlite::Connection::open(slot.join("space.sqlite")).unwrap();
+    db.execute_batch(
+        "PRAGMA foreign_keys=OFF;
+         INSERT INTO channel_members VALUES(randomblob(16),randomblob(16));",
+    )
+    .unwrap();
+    drop(db);
+
+    // Signing in again, refusing a stranger, reading and changing the Group.
+    drop(first);
+    assert!(server.endpoint.open(&key(4), g.group).await.is_err());
+    let mut client = server.endpoint.open(&mina, g.group).await.unwrap();
+    assert_eq!(client.history(g.general, None).await.unwrap().head, 0);
+    client
+        .command([2; 16], Action::Rename("Later".into()))
+        .await
+        .unwrap();
+    assert_eq!(client.history(g.general, None).await.unwrap().head, 0);
+    server.shutdown().await;
+
+    let server = Keys::generate().start(root.path()).await;
+    assert!(server.endpoint.open(&mina, g.group).await.is_err());
+    server.shutdown().await;
+}

@@ -43,7 +43,7 @@ impl ManagedGrant {
 
 impl ManagedStore {
     /// Whether the grant is current and names this Space's stage and policy.
-    pub(crate) fn bound(&self, grant: &ManagedGrant) -> Result<()> {
+    fn bound(&self, grant: &ManagedGrant) -> Result<()> {
         grant.current()?;
         let r = grant.receipt;
         let l = grant.limits;
@@ -58,14 +58,43 @@ impl ManagedStore {
         Ok(())
     }
 
-    pub(crate) fn assigned(&self, grant: ManagedGrant) -> Result<Connection> {
-        self.bound(&grant)?;
-        let (r, l) = (grant.receipt, grant.limits);
-        let dir = files::slot(&self.spaces, r.space_id, false)?;
-        let db = r.connect(&dir, false, l)?;
+    /// Close a Space's file. The next request opens and checks it again.
+    pub fn close(&self, space: Id) {
+        self.opened.close(space);
+    }
+
+    /// Open and check a stage's file. Use [`Self::with`] instead.
+    pub(super) fn database(&self, receipt: StageReceipt) -> Result<Connection> {
+        let policy = self.policy(receipt.space_id)?;
+        let dir = files::slot(&self.spaces, receipt.space_id, false)?;
+        let db = receipt.connect(&dir, false, policy)?;
         files::enable_wal(&db)?;
-        grant.current()?;
         Ok(db)
+    }
+
+    /// Run `f` on the one opened file of a completed stage, for the host.
+    pub(super) fn with<T>(
+        &self,
+        receipt: StageReceipt,
+        f: impl FnOnce(&mut Connection) -> Result<T>,
+    ) -> Result<T> {
+        self.opened
+            .with(&self.spaces, receipt.space_id, || self.database(receipt), f)
+    }
+
+    /// [`Self::with`] under a grant, checked before the file is used. `f`
+    /// authorizes the device, and checks the grant again before a commit.
+    pub(crate) fn assigned<T>(
+        &self,
+        grant: ManagedGrant,
+        f: impl FnOnce(&mut Connection) -> Result<T>,
+    ) -> Result<T> {
+        self.bound(&grant)?;
+        self.with(grant.receipt, |db| {
+            // Opening may have taken a while.
+            grant.current()?;
+            f(db)
+        })
     }
 
     /// Bind the original owner and general channel in the staged file. The
@@ -82,7 +111,7 @@ impl ManagedStore {
         let display = label(display)?;
         let actor = grant.device.as_bytes().as_slice();
         let hash = spaces_core::bootstrap_hash(&name, &display);
-        let mut db = self.assigned(grant)?;
+        let result = self.assigned(grant, |db| {
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let exists: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM space)", [], |r| r.get(0))?;
         let result = if exists {
@@ -116,6 +145,9 @@ impl ManagedStore {
         };
         grant.current()?;
         tx.commit()?;
+        Ok(result)
+        })?;
+        let db = self.opened.take(group).ok_or(Error::Invalid)?;
         let dir = files::slot(&self.spaces, group, false)?;
         files::flush_group(db, &dir)?;
         files::sync_directory(&dir)?;
@@ -132,18 +164,19 @@ impl ManagedStore {
         display: &str,
         now: u64,
     ) -> Result<spaces_core::wire::Pending> {
-        let mut db = self.assigned(grant)?;
         // Never commit after the grant ends, even if the writer lock held us.
-        crate::exchange::request_join(
-            &mut db,
-            grant.device,
-            invite,
-            display,
-            now,
-            Some(grant.person_ref),
-            Some(grant.endpoint_ref),
-            &|| grant.current(),
-        )
+        self.assigned(grant, |db| {
+            crate::exchange::request_join(
+                db,
+                grant.device,
+                invite,
+                display,
+                now,
+                Some(grant.person_ref),
+                Some(grant.endpoint_ref),
+                &|| grant.current(),
+            )
+        })
     }
 
     /// Check or cancel the device's own join request for `invite`, under the
@@ -156,51 +189,23 @@ impl ManagedStore {
         invite: Id,
         now: u64,
     ) -> Result<spaces_core::wire::PendingState> {
-        let mut db = self.assigned(grant)?;
-        crate::exchange::pending_request(
-            &mut db,
-            grant.device,
-            id,
-            cancel,
-            Some(invite),
-            now,
-            &|| grant.current(),
-        )
+        self.assigned(grant, |db| {
+            crate::exchange::pending_request(
+                db,
+                grant.device,
+                id,
+                cancel,
+                Some(invite),
+                now,
+                &|| grant.current(),
+            )
+        })
     }
 
     /// Open only an enrolled device. Every read and write rechecks the grant
     /// and the current membership inside the assigned database.
     pub fn authorized(&self, grant: ManagedGrant) -> Result<RemoteSession<'_>> {
         self.open_or_bind(grant, false, now_ms())
-    }
-
-    /// `authorized` for one poll of live delivery: the same checks, through
-    /// the file the polls of this Space share.
-    pub fn authorized_live(&self, grant: ManagedGrant) -> Result<RemoteSession<'_>> {
-        let space = grant.receipt.space_id;
-        let mut db = match self.opened.take(space) {
-            Some(db) => {
-                self.bound(&grant)?;
-                db
-            }
-            None => self.assigned(grant)?,
-        };
-        let principal = binding::open_or_bind_tx(&mut db, grant, false, now_ms())?;
-        if !matches!(principal, crate::Principal::Person { .. }) {
-            return Err(spaces_core::Error::Denied.into());
-        }
-        self.opened.keep(space, db);
-        Ok(RemoteSession(Session {
-            source: Source::Managed(self, grant),
-            group: space,
-            key: grant.device,
-            live: true,
-        }))
-    }
-
-    /// Close the file kept open for live delivery to `space`, or every one.
-    pub fn close_live(&self, space: Option<Id>) {
-        self.opened.close(space);
     }
 
     /// Open an enrolled device, backfilling legacy `NULL` `endpoint_ref` rows
@@ -212,9 +217,10 @@ impl ManagedStore {
         auto_bind: bool,
         now_ms: u64,
     ) -> Result<RemoteSession<'_>> {
-        let mut db = self.assigned(grant)?;
         // A bot key never gets a member session, whatever pass it holds.
-        let principal = binding::open_or_bind_tx(&mut db, grant, auto_bind, now_ms)?;
+        let principal = self.assigned(grant, |db| {
+            binding::open_or_bind_tx(db, grant, auto_bind, now_ms)
+        })?;
         if !matches!(principal, crate::Principal::Person { .. }) {
             return Err(spaces_core::Error::Denied.into());
         }
@@ -222,7 +228,6 @@ impl ManagedStore {
             source: Source::Managed(self, grant),
             group: grant.receipt.space_id,
             key: grant.device,
-            live: false,
         };
         Ok(RemoteSession(session))
     }
@@ -234,8 +239,7 @@ impl ManagedStore {
             source: Source::Managed(self, grant),
             group: grant.receipt.space_id,
             key: grant.device,
-            live: false,
         };
-        crate::bots::checked_bot(session, &self.assigned(grant)?)
+        self.assigned(grant, |db| crate::bots::checked_bot(session, db))
     }
 }

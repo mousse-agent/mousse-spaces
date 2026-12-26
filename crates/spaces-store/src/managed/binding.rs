@@ -280,110 +280,110 @@ pub(crate) fn revoke_endpoint_in(
         });
     }
     let receipt = store.assignment(space_id)?.ok_or(Error::Invalid)?;
-    let policy = store.policy(space_id)?;
-    let dir = crate::files::slot(&store.spaces, space_id, false)?;
-    let mut db = receipt.connect(&dir, false, policy)?;
-    crate::files::enable_wal(&db)?;
-    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    ensure_managed_binding(&tx)?;
-    let ts = i64::try_from(now_ms).unwrap_or(0).max(0);
-    let inserted = tx.execute(
-        "INSERT OR IGNORE INTO revoked_endpoints(endpoint_ref,revoked_at) VALUES(?,?)",
-        params![endpoint_ref, ts],
-    )?;
-
-    let already_revoked: i64 = tx.query_row(
-        "SELECT count(*) FROM devices WHERE endpoint_ref=? AND revoked=1",
-        [endpoint_ref],
-        |r| r.get(0),
-    )?;
-
-    let to_revoke: Vec<(Id, Id)> = tx
-        .prepare("SELECT id, member_id FROM devices WHERE endpoint_ref=? AND NOT revoked")?
-        .query_map([endpoint_ref], |r| Ok((r.get(0)?, r.get(1)?)))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-
-    for &(dev_id, member_id) in &to_revoke {
-        tx.execute("UPDATE devices SET revoked=1 WHERE id=?", [dev_id])?;
-        crate::devices::drop_requests_of(&tx, dev_id)?;
-        log_enrollment(
-            &tx,
-            "revoke_endpoint",
-            Some(dev_id),
-            Some(member_id),
-            Some(endpoint_ref),
-            None,
-            now_ms,
+    store.with(receipt, |db| {
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        ensure_managed_binding(&tx)?;
+        let ts = i64::try_from(now_ms).unwrap_or(0).max(0);
+        let inserted = tx.execute(
+            "INSERT OR IGNORE INTO revoked_endpoints(endpoint_ref,revoked_at) VALUES(?,?)",
+            params![endpoint_ref, ts],
         )?;
-    }
-    if to_revoke.is_empty() && inserted == 1 {
-        log_enrollment(
-            &tx,
-            "revoke_endpoint",
-            None,
-            None,
-            Some(endpoint_ref),
-            None,
-            now_ms,
-        )?;
-    }
 
-    let bots_before: i64 = tx.query_row("SELECT count(*) FROM bots WHERE enabled=1", [], |r| {
-        r.get(0)
-    })?;
-    crate::apply::disable_orphans(&tx)?;
-    let bots_after: i64 = tx.query_row("SELECT count(*) FROM bots WHERE enabled=1", [], |r| {
-        r.get(0)
-    })?;
-    let disabled_bots = bots_before.saturating_sub(bots_after) as u64;
+        let already_revoked: i64 = tx.query_row(
+            "SELECT count(*) FROM devices WHERE endpoint_ref=? AND revoked=1",
+            [endpoint_ref],
+            |r| r.get(0),
+        )?;
 
-    // Cancel any pending join requests tied to this endpoint in the same tx.
-    let pending_ids: Vec<Id> = tx
-        .prepare("SELECT pending FROM pending_endpoint_refs WHERE endpoint_ref=?")?
-        .query_map([endpoint_ref], |r| r.get(0))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    let has_pending_persons = table_exists(&tx, "pending_person_refs")?;
-    for &pending_id in &pending_ids {
-        tx.execute(
-            "UPDATE pending SET denied=1, display='' WHERE id=?",
-            [pending_id],
-        )?;
-        tx.execute(
-            "DELETE FROM pending_endpoint_refs WHERE pending=?",
-            [pending_id],
-        )?;
-        if has_pending_persons {
-            tx.execute(
-                "DELETE FROM pending_person_refs WHERE pending=?",
-                [pending_id],
+        let to_revoke: Vec<(Id, Id)> = tx
+            .prepare("SELECT id, member_id FROM devices WHERE endpoint_ref=? AND NOT revoked")?
+            .query_map([endpoint_ref], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+
+        for &(dev_id, member_id) in &to_revoke {
+            tx.execute("UPDATE devices SET revoked=1 WHERE id=?", [dev_id])?;
+            crate::devices::drop_requests_of(&tx, dev_id)?;
+            log_enrollment(
+                &tx,
+                "revoke_endpoint",
+                Some(dev_id),
+                Some(member_id),
+                Some(endpoint_ref),
+                None,
+                now_ms,
             )?;
         }
-        log_enrollment(
-            &tx,
-            "cancel_pending",
-            None,
-            None,
-            Some(endpoint_ref),
-            None,
-            now_ms,
-        )?;
-    }
+        if to_revoke.is_empty() && inserted == 1 {
+            log_enrollment(
+                &tx,
+                "revoke_endpoint",
+                None,
+                None,
+                Some(endpoint_ref),
+                None,
+                now_ms,
+            )?;
+        }
 
-    let unmapped_legacy_devices: i64 = tx.query_row(
-        "SELECT count(*) FROM devices d JOIN members m ON m.id=d.member_id
+        let bots_before: i64 =
+            tx.query_row("SELECT count(*) FROM bots WHERE enabled=1", [], |r| {
+                r.get(0)
+            })?;
+        crate::apply::disable_orphans(&tx)?;
+        let bots_after: i64 =
+            tx.query_row("SELECT count(*) FROM bots WHERE enabled=1", [], |r| {
+                r.get(0)
+            })?;
+        let disabled_bots = bots_before.saturating_sub(bots_after) as u64;
+
+        // Cancel any pending join requests tied to this endpoint in the same tx.
+        let pending_ids: Vec<Id> = tx
+            .prepare("SELECT pending FROM pending_endpoint_refs WHERE endpoint_ref=?")?
+            .query_map([endpoint_ref], |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let has_pending_persons = table_exists(&tx, "pending_person_refs")?;
+        for &pending_id in &pending_ids {
+            tx.execute(
+                "UPDATE pending SET denied=1, display='' WHERE id=?",
+                [pending_id],
+            )?;
+            tx.execute(
+                "DELETE FROM pending_endpoint_refs WHERE pending=?",
+                [pending_id],
+            )?;
+            if has_pending_persons {
+                tx.execute(
+                    "DELETE FROM pending_person_refs WHERE pending=?",
+                    [pending_id],
+                )?;
+            }
+            log_enrollment(
+                &tx,
+                "cancel_pending",
+                None,
+                None,
+                Some(endpoint_ref),
+                None,
+                now_ms,
+            )?;
+        }
+
+        let unmapped_legacy_devices: i64 = tx.query_row(
+            "SELECT count(*) FROM devices d JOIN members m ON m.id=d.member_id
          WHERE m.active AND NOT d.revoked AND d.endpoint_ref IS NULL",
-        [],
-        |r| r.get(0),
-    )?;
+            [],
+            |r| r.get(0),
+        )?;
 
-    tx.commit()?;
-    Ok(RevokeEndpointOutcome {
-        revoked_devices: to_revoke.len() as u64,
-        already_revoked: already_revoked.max(0) as u64,
-        canceled_requests: pending_ids.len() as u64,
-        disabled_bots,
-        unmapped_legacy_devices: unmapped_legacy_devices.max(0) as u64,
-        purged: false,
+        tx.commit()?;
+        Ok(RevokeEndpointOutcome {
+            revoked_devices: to_revoke.len() as u64,
+            already_revoked: already_revoked.max(0) as u64,
+            canceled_requests: pending_ids.len() as u64,
+            disabled_bots,
+            unmapped_legacy_devices: unmapped_legacy_devices.max(0) as u64,
+            purged: false,
+        })
     })
 }
 

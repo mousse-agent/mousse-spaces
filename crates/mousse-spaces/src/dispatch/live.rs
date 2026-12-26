@@ -122,12 +122,12 @@ impl Engine {
                 )?;
                 ensure(a.limits == live.grant.limits && a.history_days == live.history_days)?;
                 let grant = live.effective_grant(&a, now, std::time::Instant::now());
-                Ok(m.store.authorized_live(grant)?)
+                Ok(m.store.authorized(grant)?)
             }
             (Backend::Standalone { store, .. }, None)
                 if !matches!(proof.login(), Login::Creator) =>
             {
-                Ok(store.remote_live(proof)?)
+                Ok(store.remote(proof)?)
             }
             _ => Err(wire::Invalid.into()),
         }

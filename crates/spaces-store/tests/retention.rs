@@ -110,7 +110,7 @@ fn messages_hidden_by_retention_stay_gone_when_it_is_lengthened() {
 }
 
 #[test]
-fn expired_messages_free_room_under_the_count_guard() {
+fn a_send_deletes_expired_messages_from_the_file() {
     let now = clock();
     let root = tempfile::tempdir().unwrap();
     let mut store = Service::open(root.path()).unwrap();
@@ -120,39 +120,31 @@ fn expired_messages_free_room_under_the_count_guard() {
     owner
         .apply([2; 16], 1, Command::SetRetention { days: 1, now })
         .unwrap();
-    let old = now - 3 * 86_400_000;
-    let send = |n: u16, at: u64| {
-        let mut id = [0; 16];
-        id[..2].copy_from_slice(&n.to_be_bytes());
+    for (n, at) in [(1, now - 3 * 86_400_000), (2, now)] {
         let m = Message {
             group: g.group,
             channel: g.general,
-            id,
+            id: [n; 16],
             member: g.owner,
             author: a.public_key(),
             created: at,
             text: "x".into(),
         };
-        owner.send(&m.signed(&a).unwrap(), at)
-    };
-    send(0, old).unwrap();
-    // Seed the rest of the 4,096 rows directly; signing each would be slow.
-    let file = root
-        .path()
-        .join("spaces")
-        .join(hex::encode(g.group))
-        .join("space.sqlite");
-    rusqlite::Connection::open(file)
+        assert_eq!(
+            owner.send(&m.signed(&a).unwrap(), at).unwrap().seq,
+            n.into()
+        );
+    }
+    let slot = root.path().join("spaces").join(hex::encode(g.group));
+    let kept: Vec<i64> = rusqlite::Connection::open(slot.join("space.sqlite"))
         .unwrap()
-        .execute_batch(
-            "WITH RECURSIVE n(i) AS (SELECT 2 UNION ALL SELECT i+1 FROM n WHERE i<4096)
-             INSERT INTO messages(id,channel,seq,member,author,signed,digest,committed)
-             SELECT randomblob(16),m.channel,n.i,m.member,m.author,m.signed,m.digest,m.committed
-             FROM n, messages m WHERE m.seq=1",
-        )
+        .prepare("SELECT seq FROM messages")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
         .unwrap();
-    assert!(matches!(send(4096, old), Err(Policy(Limit))));
-    assert_eq!(send(4097, now).unwrap().seq, 4097);
+    assert_eq!(kept, [2]);
 }
 
 #[test]

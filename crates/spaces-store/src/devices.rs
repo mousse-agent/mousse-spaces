@@ -120,50 +120,51 @@ impl Service {
         let Login::AddDevice { member } = proof.login() else {
             return Err(Denied.into());
         };
-        let mut db = self.remote_database(proof.group().ok_or(Denied)?)?;
-        let tx = db.transaction_with_behavior(Immediate)?;
-        ensure_table(&tx)?;
-        prune(&tx, now)?;
-        let applicant = proof.actor();
-        // Revoked keys stay bound to their old device, so they can never reapply.
-        new_key(&tx, applicant)?;
-        let active: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM members m JOIN devices d ON d.member_id=m.id
+        self.with_remote(proof.group().ok_or(Denied)?, |db| {
+            let tx = db.transaction_with_behavior(Immediate)?;
+            ensure_table(&tx)?;
+            prune(&tx, now)?;
+            let applicant = proof.actor();
+            // Revoked keys stay bound to their old device, so they can never reapply.
+            new_key(&tx, applicant)?;
+            let active: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM members m JOIN devices d ON d.member_id=m.id
              WHERE m.id=? AND m.active AND NOT d.revoked)",
-            [member],
-            |r| r.get(0),
-        )?;
-        if !active {
-            return Err(Denied.into());
-        }
-        let key = applicant.as_bytes().as_slice();
-        let existing = tx
-            .query_row(
-                "SELECT id,member,expires FROM device_requests WHERE applicant=?",
-                [key],
-                |r| Ok((r.get::<_, Id>(0)?, r.get::<_, Id>(1)?, r.get::<_, i64>(2)?)),
-            )
-            .optional()?;
-        let (id, expires) = match existing {
-            Some((id, owner, expires)) if owner == *member => (id, expires),
-            Some(_) => return Err(Denied.into()),
-            None => {
-                capacity(&tx, "SELECT count(*) FROM device_requests", MAX_REQUESTS)?;
-                let id = crate::random_id()?;
-                let expires = integer(now.checked_add(REQUEST_LIFETIME).ok_or(Limit)?)?;
-                tx.execute(
-                    "INSERT INTO device_requests VALUES(?,?,?,?)",
-                    params![id, member, key, expires],
-                )?;
-                crate::limits::check_growth(&tx)?;
-                (id, expires)
+                [member],
+                |r| r.get(0),
+            )?;
+            if !active {
+                return Err(Denied.into());
             }
-        };
-        tx.commit()?;
-        Ok(DeviceRequest {
-            id,
-            applicant,
-            expires: u64::try_from(expires).map_err(|_| Error::Invalid)?,
+            let key = applicant.as_bytes().as_slice();
+            let existing = tx
+                .query_row(
+                    "SELECT id,member,expires FROM device_requests WHERE applicant=?",
+                    [key],
+                    |r| Ok((r.get::<_, Id>(0)?, r.get::<_, Id>(1)?, r.get::<_, i64>(2)?)),
+                )
+                .optional()?;
+            let (id, expires) = match existing {
+                Some((id, owner, expires)) if owner == *member => (id, expires),
+                Some(_) => return Err(Denied.into()),
+                None => {
+                    capacity(&tx, "SELECT count(*) FROM device_requests", MAX_REQUESTS)?;
+                    let id = crate::random_id()?;
+                    let expires = integer(now.checked_add(REQUEST_LIFETIME).ok_or(Limit)?)?;
+                    tx.execute(
+                        "INSERT INTO device_requests VALUES(?,?,?,?)",
+                        params![id, member, key, expires],
+                    )?;
+                    crate::limits::check_growth(&tx)?;
+                    (id, expires)
+                }
+            };
+            tx.commit()?;
+            Ok(DeviceRequest {
+                id,
+                applicant,
+                expires: u64::try_from(expires).map_err(|_| Error::Invalid)?,
+            })
         })
     }
 }

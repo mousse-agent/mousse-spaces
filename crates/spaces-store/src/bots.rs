@@ -45,14 +45,12 @@ impl Service {
             return Err(Denied.into());
         }
         let group = proof.group().ok_or(Denied)?;
-        let db = self.remote_database(group)?;
         let session = Session {
             source: crate::Source::Local(self),
             group,
             key: proof.actor(),
-            live: false,
         };
-        checked_bot(session, &db)
+        self.with_remote(group, |db| checked_bot(session, db))
     }
 }
 

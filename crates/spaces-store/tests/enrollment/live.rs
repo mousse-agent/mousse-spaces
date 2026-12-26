@@ -1,7 +1,7 @@
 use super::*;
 
 #[test]
-fn live_reads_share_a_checked_file_but_never_an_old_answer() {
+fn requests_share_a_checked_file_but_never_an_old_answer() {
     let root = tempfile::tempdir().unwrap();
     let mut service = Service::open(root.path()).unwrap();
     let g = service.create(&key(1), [1; 16], "Atlas", "Owner").unwrap();
@@ -16,11 +16,11 @@ fn live_reads_share_a_checked_file_but_never_an_old_answer() {
         let id = owner.apply([n; 16], u64::from(n) - 1, admit).unwrap().id;
         people.push(id);
     }
-    let live = |n: u8| service.remote_live(&proof(g.group, &key(n), Login::Open));
+    let live = |n: u8| service.remote(&proof(g.group, &key(n), Login::Open));
     for n in 1..=4 {
         assert_eq!(live(n).unwrap().revision().unwrap(), 4);
     }
-    // The next poll sees each change, whoever kept the file open.
+    // The next request sees each change, whoever kept the file open.
     let held = live(3).unwrap();
     owner
         .apply([9; 16], 4, Command::RemoveMember(people[0]))
@@ -34,13 +34,19 @@ fn live_reads_share_a_checked_file_but_never_an_old_answer() {
     // A stranger, a bot and another purpose get nothing from it either.
     assert!(matches!(live(8), Err(Policy(Denied))));
     let status = proof(g.group, &key(1), Login::PendingStatus([1; 16]));
-    assert!(matches!(service.remote_live(&status), Err(Policy(Denied))));
+    assert!(matches!(service.remote(&status), Err(Policy(Denied))));
 
-    // Damage is found as soon as a request has closed the shared file.
-    live(1).unwrap();
-    service.close_live(Some(g.group));
+    // The file is checked when it is opened. Refusing a stranger does not
+    // open it again, so nobody without access can make the server do so.
     let db = offline(root.path(), g.group);
-    db.execute("UPDATE members SET role='member'", []).unwrap();
+    db.execute_batch(
+        "PRAGMA foreign_keys=OFF;
+         INSERT INTO channel_members VALUES(randomblob(16),randomblob(16));",
+    )
+    .unwrap();
     drop(db);
+    assert!(matches!(live(8), Err(Policy(Denied))));
+    assert_eq!(live(1).unwrap().view().unwrap().revision, 6);
+    service.close(g.group);
     assert!(matches!(live(1), Err(spaces_store::Error::Invalid)));
 }
