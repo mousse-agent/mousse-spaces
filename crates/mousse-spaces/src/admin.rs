@@ -50,7 +50,7 @@ pub struct Admin {
     pub(crate) engine: Arc<Mutex<Engine>>,
     pub(crate) denials: Option<crate::Denials>,
     pub(crate) fences: crate::Fences,
-    pub(crate) changes: Arc<tokio::sync::watch::Sender<u64>>,
+    pub(crate) changes: crate::GroupWakes,
     pub(crate) hooks: Hooks,
     pub(crate) files: Option<Files>,
 }
@@ -84,7 +84,7 @@ pub struct AdminListener {
     engine: Arc<Mutex<Engine>>,
     denials: Option<crate::Denials>,
     fences: crate::Fences,
-    changes: Arc<tokio::sync::watch::Sender<u64>>,
+    changes: crate::GroupWakes,
     hooks: Hooks,
     files: Option<Files>,
     inner: platform::Listener,
@@ -196,7 +196,7 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
     engine: Arc<Mutex<Engine>>,
     denials: Option<crate::Denials>,
     fences: crate::Fences,
-    changes: Arc<tokio::sync::watch::Sender<u64>>,
+    changes: crate::GroupWakes,
     hooks: Hooks,
     files: Option<Files>,
 ) {
@@ -214,9 +214,10 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
             let read = tokio::task::spawn_blocking(move || read.map(|f| f.reload())).await;
             let reply = match read {
                 Ok(Some((narrowed, accepted))) => {
-                    // Open subscriptions are authorized again now.
+                    // The file covers every Space: all open subscriptions are
+                    // authorized again now.
                     if narrowed {
-                        changes.send_modify(|n| *n = n.wrapping_add(1));
+                        changes.notify_all();
                     }
                     if accepted {
                         named("reloaded")
@@ -291,8 +292,8 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
                         f.generation
                             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     }
-                    changes.send_modify(|n| *n = n.wrapping_add(1));
                     if let Some(space) = revoked_in {
+                        changes.notify(space);
                         hooks.changed(space);
                     }
                 }
@@ -1182,7 +1183,7 @@ mod tests {
             engine.clone(),
             None,
             crate::Fences::default(),
-            Arc::new(tokio::sync::watch::channel(0).0),
+            crate::GroupWakes::default(),
             hooks.clone(),
             None,
         ));

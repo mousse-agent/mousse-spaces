@@ -124,6 +124,68 @@ async fn a_removed_member_stops_receiving() {
     server.shutdown().await;
 }
 
+/// Every write polls the subscribers of its own Group once, and no others.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_busy_group_never_wakes_a_quiet_one() {
+    const WRITES: usize = 20;
+    let root = tempfile::tempdir().unwrap();
+    let (mina, jo) = (key(3), key(4));
+    let mut store = Service::open(root.path()).unwrap();
+    let groups = [1, 2].map(|n| {
+        let g = store.create(&mina, [n; 16], "Atlas", "Mina").unwrap();
+        let admit = Command::Admit {
+            display: "Jo".into(),
+            admin: false,
+            key: jo.public_key(),
+        };
+        let owner = store.session(g.group, &mina).unwrap();
+        (g, owner.apply([9; 16], 1, admit).unwrap().id)
+    });
+    drop(store);
+    let [(a, jo_in_a), (b, _)] = groups;
+    let (tx, mut polled) = tokio::sync::mpsc::unbounded_channel();
+    let live = mousse_spaces::LiveLimits {
+        polled: Some(tx),
+        ..Default::default()
+    };
+    let server = Keys::generate().start_with(root.path(), live).await;
+    let e = &server.endpoint;
+    // Each subscription polls once by itself; wait for it.
+    let client = e.open(&jo, a.group).await.unwrap();
+    let (mut in_a, _) = client.subscribe(&[(a.general, 0)]).await.unwrap();
+    assert_eq!(timeout(WAIT, polled.recv()).await.unwrap(), Some(a.group));
+    let client = e.open(&jo, b.group).await.unwrap();
+    let (mut in_b, _) = client.subscribe(&[(b.general, 0)]).await.unwrap();
+    assert_eq!(timeout(WAIT, polled.recv()).await.unwrap(), Some(b.group));
+
+    // First one Group is busy, then the other.
+    for (g, sub) in [(&a, &mut in_a), (&b, &mut in_b)] {
+        let mut owner = e.open(&mina, g.group).await.unwrap();
+        for n in 1..=WRITES {
+            let text = format!("{n}");
+            assert_eq!(post(&mut owner, g.general, &text).await, n as u64);
+            assert_eq!(message(sub).await, (n as u64, text));
+        }
+        let polls: Vec<Id> = std::iter::from_fn(|| polled.try_recv().ok()).collect();
+        assert_eq!(polls, [g.group; WRITES]);
+    }
+
+    // Losing access in one Group is noticed there at once, and only there.
+    let mut owner = e.open(&mina, a.group).await.unwrap();
+    let removed = owner.command([10; 16], Action::RemoveMember(jo_in_a)).await;
+    removed.unwrap();
+    let ended = timeout(WAIT, in_a.next()).await.unwrap();
+    assert_eq!(ended.err(), Some(Error::Denied));
+    let mut owner = e.open(&mina, b.group).await.unwrap();
+    post(&mut owner, b.general, "still here").await;
+    let next = message(&mut in_b).await;
+    assert_eq!(next, (WRITES as u64 + 1, "still here".into()));
+    assert_eq!(polled.try_recv(), Ok(a.group));
+    assert_eq!(polled.try_recv(), Ok(b.group));
+    assert!(polled.try_recv().is_err());
+    server.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_reconnect_resumes_without_gaps_or_duplicates() {
     let root = tempfile::tempdir().unwrap();
