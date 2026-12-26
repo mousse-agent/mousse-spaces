@@ -189,7 +189,7 @@ async fn start_managed_node(
     #[cfg(unix)]
     common::protect(root, 0o700);
     {
-        let mut store = ManagedStore::open(root).unwrap();
+        let store = ManagedStore::open(root).unwrap();
         for (space_id, job_id) in [(SPACE_A, [3; 16]), (SPACE_B, [4; 16])] {
             store
                 .stage(StageRequest {
