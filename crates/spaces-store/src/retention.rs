@@ -91,7 +91,8 @@ pub(crate) fn purge(db: &Connection, now: u64) -> Result<()> {
          ) STRICT;",
     )?;
     let channels = {
-        let mut q = db.prepare("SELECT DISTINCT channel FROM messages")?;
+        // Not those of the messages: that would read all of them.
+        let mut q = db.prepare("SELECT id FROM channels")?;
         let rows = q.query_map([], |r| r.get::<_, Id>(0))?;
         rows.collect::<rusqlite::Result<Vec<_>>>()?
     };

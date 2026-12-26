@@ -1,4 +1,5 @@
-//! Host-only accounting. Use the same snapshot for reporting and admission.
+//! Host-only accounting. Reporting counts every row, admission uses the total
+//! that [`crate::usage`] keeps of them.
 use crate::{
     exchange::supports_enrollment, view::read_revision, Connection, Error, Id, Principal, Result,
     Service,
@@ -133,7 +134,10 @@ impl GroupLimits {
         }
         self.validate()?;
         match current(tx)? {
-            Some(old) if old == self => return ensure_message_sizes(tx),
+            Some(old) if old == self => {
+                ensure_message_sizes(tx)?;
+                return crate::usage::total(tx).map(|_| ());
+            }
             Some(old) if old.version > self.version => return Err(Stale.into()),
             Some(old) if old.version == self.version => return Err(Conflict.into()),
             Some(_) => (),
@@ -159,12 +163,13 @@ impl GroupLimits {
                 self.read_only
             ],
         )?;
+        crate::usage::total(tx)?;
         Ok(())
     }
 
     pub(super) fn check(self, db: &Connection) -> Result<()> {
         ensure_message_sizes(db)?;
-        if self.read_only || measure(db)?.logical_bytes > self.max_bytes {
+        if self.read_only || crate::usage::total(db)? > self.max_bytes {
             return Err(Limit.into());
         }
         Ok(())
@@ -256,7 +261,9 @@ pub(super) fn command_limits(
     Ok(Some(limits))
 }
 
-fn measure(db: &Connection) -> Result<GroupUsage> {
+/// The full count: what usage is by definition. Admission uses
+/// [`crate::usage::total`], which must always equal it.
+pub(crate) fn measure(db: &Connection) -> Result<GroupUsage> {
     // Older files only acquire this table on their first approval.
     let tracked: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='approved_joins')",

@@ -26,6 +26,7 @@ mod retention;
 #[cfg(test)]
 mod side_by_side;
 pub use retention::MAX_DAYS as MAX_RETENTION_DAYS;
+mod usage;
 mod view;
 
 pub use apply::{PendingBot, Receipt};
@@ -203,6 +204,7 @@ impl Service {
         }
         let db = files::database(&self.spaces, group, false, |_| Ok(()))?;
         files::enable_wal(&db)?;
+        usage::audit(&db)?;
         Ok(db)
     }
 

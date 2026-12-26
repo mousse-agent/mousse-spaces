@@ -827,10 +827,11 @@ marker, policy and receipts together on restore. Reconcile with the current
 host policy before resuming writes. Opening a file does not install limits.
 Ordinary creation stays v2. Legacy v1 stays local-only and cannot opt in.
 
-For early v3 files, the next successful policy refresh (even with identical
-limits) or admitted growth builds the missing message size index in the same
-transaction. Reads and receipt replays leave the schema unchanged. The index
-does not change the logical byte count.
+An early v3 file may lack the message size index or the running total.
+A successful write that checks the byte limit adds the missing parts in
+the same transaction. On a standalone `Service`, calling `set_limits`
+also does this, even with identical limits. Neither the index nor the
+total counts toward the byte limit.
 
 Send a complete new policy to the owning `Service` on each refresh. Versions
 start at 1 and increase independently of the Group revision. Identical
@@ -858,7 +859,7 @@ receipts still count and may increase usage above the limit.
 `Service::usage` returns the accounting version, active people and logical
 bytes for one snapshot. Each active member row counts once, including the
 owner, even if all its devices are revoked. Devices and bots consume no seats.
-The [accounting query](crates/spaces-store/src/usage_v1.sql) recomputes
+The [accounting query](crates/spaces-store/src/usage_v1.sql) computes
 usage from retained rows. Sum these charges per row, adding string lengths
 in stored UTF-8 bytes. Inactive rows count until physically removed.
 
@@ -875,13 +876,38 @@ in stored UTF-8 bytes. Inactive rows count until physically removed.
 | Pending or denied request | 98 + stored display name |
 | Approval binding | 81 |
 | Message including its receipt | 169 + exact canonical signed envelope length |
+| Mentions or bot annotation of a message | 32 + signed annotation length |
+| Mention | 40 |
+| Bot reply receipt | 80 |
 
 Fixed fields use 16-byte IDs, 65-byte public keys, 32-byte digests, 8-byte
 integers and single-byte flags or roles. Reserve the creator slot even
 when empty and permission flags even on older v2 files. The initial cost
 is 319 bytes plus Group and owner names. Catalog, policy, schema, indexes,
 page overhead, journals and backups are outside this measure. Budget disk
-space separately. Recalculation scans retained metadata on limited writes.
+space separately.
+
+`Service::usage` counts the retained rows. To check a write against the
+byte limit, the store uses the logical byte total in `usage_total`. SQLite
+triggers (`usage_v1_*`) update it in the transaction that changes the rows.
+The rows and the total commit or roll back together. The file stays v3.
+
+- The store counts all rows when it first builds the total. Opening a file
+  checks an existing total against a full count. If they disagree, the
+  store ignores the total until it can rebuild it.
+- An older server also runs the triggers stored in the file. If it creates
+  a table without them, for example on the first bot mention, the next
+  byte limit check counts all rows again.
+- A successful write that checks the byte limit saves the rebuilt total
+  and triggers. A standalone host can also call `Service::set_limits`.
+  Managed Spaces have no policy refresh. A full older Space can therefore
+  need a recount on every size refusal until a write fits.
+- Reads, receipt replays and refused writes leave the schema unchanged.
+  Cleanup commands that skip the limit check still update an existing
+  total but do not install a missing one.
+
+Deleting many rows at once, by retention or with the Group, updates an
+existing total for each row.
 
 ### Publication and recovery
 
