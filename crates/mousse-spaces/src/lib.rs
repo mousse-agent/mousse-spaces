@@ -139,7 +139,9 @@ struct Fence {
 }
 /// Wakes subscribers by key. An entry lives only while a subscriber waits on
 /// it, so the map is bounded by open connections.
-pub(crate) struct Wakes<K>(Arc<std::sync::Mutex<std::collections::HashMap<K, watch::Sender<u64>>>>);
+pub(crate) struct Wakes<K>(Arc<std::sync::Mutex<WakeMap<K>>>);
+/// Each key's subscribers, counted under the map's lock, and what wakes them.
+type WakeMap<K> = std::collections::HashMap<K, (usize, watch::Sender<u64>)>;
 /// Every committed write wakes the subscribers of its own Group.
 pub(crate) type GroupWakes = Wakes<spaces_core::Id>;
 /// Synced read positions wake by (Group, member).
@@ -156,16 +158,16 @@ impl<K> Default for Wakes<K> {
     }
 }
 impl<K: Copy + Eq + std::hash::Hash> Wakes<K> {
-    fn map(&self) -> std::sync::MutexGuard<'_, std::collections::HashMap<K, watch::Sender<u64>>> {
+    fn map(&self) -> std::sync::MutexGuard<'_, WakeMap<K>> {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
     /// Hear of every `notify` from now on, until dropped.
     fn subscribe(&self, key: K) -> Wake<K> {
-        let rx = self
-            .map()
-            .entry(key)
-            .or_insert_with(|| watch::channel(0).0)
-            .subscribe();
+        let mut map = self.map();
+        let (count, tx) = map.entry(key).or_insert_with(|| (0, watch::channel(0).0));
+        *count += 1;
+        let rx = tx.subscribe();
+        drop(map);
         Wake {
             all: self.clone(),
             key,
@@ -174,12 +176,12 @@ impl<K: Copy + Eq + std::hash::Hash> Wakes<K> {
     }
     /// Call after the commit.
     pub(crate) fn notify(&self, key: K) {
-        if let Some(tx) = self.map().get(&key) {
+        if let Some((_, tx)) = self.map().get(&key) {
             tx.send_modify(|n| *n = n.wrapping_add(1));
         }
     }
     pub(crate) fn notify_all(&self) {
-        for tx in self.map().values() {
+        for (_, tx) in self.map().values() {
             tx.send_modify(|n| *n = n.wrapping_add(1));
         }
     }
@@ -199,12 +201,13 @@ impl<K: Copy + Eq + std::hash::Hash> Wake<K> {
 impl<K: Copy + Eq + std::hash::Hash> Drop for Wake<K> {
     fn drop(&mut self) {
         let mut map = self.all.map();
-        // The last subscriber takes the entry along.
-        if map
-            .get(&self.key)
-            .is_some_and(|tx| tx.receiver_count() <= 1)
-        {
-            map.remove(&self.key);
+        // The last subscriber takes the entry along. The receiver is dropped
+        // only after this lock, so its own count would come too late.
+        if let Some((count, _)) = map.get_mut(&self.key) {
+            *count -= 1;
+            if *count == 0 {
+                map.remove(&self.key);
+            }
         }
     }
 }
@@ -1559,6 +1562,66 @@ mod tests {
         wakes.notify(a);
         assert!(wakes.map().is_empty());
         assert!(wakes.subscribe(a).changed().now_or_never().is_none());
+    }
+
+    /// A leaving subscriber's receiver outlives its turn at the map. Held here,
+    /// so that both have had their turn before either receiver is gone.
+    #[test]
+    fn receivers_not_dropped_yet_never_keep_an_entry() {
+        use futures_util::FutureExt;
+        let wakes = GroupWakes::default();
+        let group = [1; 16];
+        let (a, b) = (wakes.subscribe(group), wakes.subscribe(group));
+        let _late = (a.rx.clone(), b.rx.clone());
+        drop(a);
+        drop(b);
+        assert!(wakes.map().is_empty());
+
+        // Another arrives between the two: it keeps the entry, and only it.
+        let (a, b) = (wakes.subscribe(group), wakes.subscribe(group));
+        let _late = (a.rx.clone(), b.rx.clone());
+        drop(a);
+        let mut newcomer = wakes.subscribe(group);
+        drop(b);
+        wakes.notify(group);
+        assert!(newcomer.changed().now_or_never().is_some());
+        drop(newcomer);
+        assert!(wakes.map().is_empty());
+
+        // Another arrives after both: it starts an entry of its own.
+        let mut newcomer = wakes.subscribe(group);
+        assert!(newcomer.changed().now_or_never().is_none());
+        wakes.notify(group);
+        assert!(newcomer.changed().now_or_never().is_some());
+    }
+
+    /// The last two leave at the same moment, alone or while another arrives.
+    #[test]
+    fn subscribers_leaving_at_once_clean_up_and_keep_a_newcomer() {
+        use futures_util::FutureExt;
+        let wakes = GroupWakes::default();
+        let group = [1; 16];
+        for round in 0..500 {
+            let start = std::sync::Barrier::new(3);
+            let leaving = [wakes.subscribe(group), wakes.subscribe(group)];
+            let newcomer = std::thread::scope(|s| {
+                for wake in leaving {
+                    let start = &start;
+                    s.spawn(move || {
+                        start.wait();
+                        drop(wake);
+                    });
+                }
+                start.wait();
+                (round % 2 == 1).then(|| wakes.subscribe(group))
+            });
+            assert_eq!(wakes.map().len(), usize::from(newcomer.is_some()));
+            if let Some(mut newcomer) = newcomer {
+                wakes.notify(group);
+                assert!(newcomer.changed().now_or_never().is_some());
+            }
+            assert!(wakes.map().is_empty(), "left behind in round {round}");
+        }
     }
 
     #[tokio::test]
