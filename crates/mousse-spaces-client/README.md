@@ -235,15 +235,20 @@ and marks through its head. It does not establish a complete archive.
 
 Use a durable client message ID (1â€“128 ASCII letters, digits or `-_:.`)
 unique within the Group handle. Preserve `client.sqlite` with the profile.
-It holds read positions, Group names and the outlines of up to 4096 messages including
-acknowledged ones: everything a message is signed over but its text. Its page
-cap is 24576. A send commits the outline before transmission. On an uncertain
-outcome, explicitly retry the same request with a fresh IPC request ID. The
+It holds read positions, Group names and the outlines of sent messages:
+everything a message is signed over but its text. A message without an answer
+keeps its outline for as long as it takes. Of the acknowledged ones the 1000
+answered last are kept, over all Groups; the send of a new message drops older
+ones. No number of messages, commands, transfers, joins or creations stops the
+profile; only the size of the file is capped, at 24576 pages. A send commits
+the outline before transmission. On an uncertain outcome, explicitly retry the same request with a fresh IPC request ID. The
 same signed record is rebuilt from the outline and the text of the retry, so
 the server answers with the first receipt. The child rechecks current access and
 requires a live matching receipt even after earlier success. Changed text
 cannot reuse a token once its message committed, and a changed channel or
-mentions never can. No automatic replay or eviction occurs.
+mentions never can. Nothing is replayed automatically. A message ID is only
+known while its outline is kept: never repeat an acknowledged send after 1000
+newer ones, as it would be a new message.
 Deleting the database loses retry identity. Never reset it to bypass a limit.
 
 No message text stays in `client.sqlite`, its journal or a temporary file.
@@ -258,7 +263,10 @@ Group edits (`groups.invite`, `groups.pending.decide`, `groups.channels.create`,
 `groups.channels.posting`, `groups.channels.mute`, `groups.leave`, `groups.delete`) take an `opId`
 (1–128 ASCII letters, digits or `-_:.`) unique within the Group handle.
 The child signs the command at the reviewed revision and journals it in
-`client.sqlite` before sending it. Up to 4096 commands are kept. Reusing an
+`client.sqlite` before sending it. Commands without a known outcome are kept,
+and the 1000 confirmed last. An older confirmed `opId` is forgotten:
+`groups.commands.status` answers `unknown_operation`, and using it again is a new
+command. Ownership transfers and acceptances are kept the same way. Reusing an
 opId with a different request returns `id_conflict`. To recover a lost reply,
 call `groups.commands.status`, or explicitly retry the same request, which
 reads the receipt on a fresh connection. The server answers a missing and an

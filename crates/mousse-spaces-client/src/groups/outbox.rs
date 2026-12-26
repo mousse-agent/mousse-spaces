@@ -1,4 +1,4 @@
-use super::{connect, fixed, object, Profile};
+use super::{connect, fixed, journal, object, Profile};
 use crate::{Failure, Result, FULL, INVALID, STORAGE};
 use rusqlite::{params, OptionalExtension};
 use serde::Deserialize;
@@ -75,13 +75,14 @@ pub(super) async fn send(profile: &mut Profile, input: &str) -> Result<Value> {
         client.rebuild_draft(outline, channel, &req.text)?
     } else {
         let draft = client.prepare_mentioning(channel, &req.text, mentions)?;
-        let inserted = profile.db.execute(
-            "INSERT INTO drafts(scope,client_id,channel,record)
-             SELECT ?,?,?,? WHERE (SELECT count(*) FROM drafts)<4096",
-            params![req.group_id, token, channel, draft.outline().encode()],
-        )?;
-        if inserted != 1 {
-            return Err(FULL);
+        {
+            let tx = profile.db.transaction()?;
+            journal::trim_drafts(&tx)?;
+            tx.execute(
+                "INSERT INTO drafts(scope,client_id,channel,record) VALUES(?,?,?,?)",
+                params![req.group_id, token, channel, draft.outline().encode()],
+            )?;
+            tx.commit()?;
         }
         draft
     };
@@ -90,8 +91,11 @@ pub(super) async fn send(profile: &mut Profile, input: &str) -> Result<Value> {
     let ack = client.transmit(&draft).await?.acknowledge().await?;
     let seq = i64::try_from(ack.seq).map_err(|_| STORAGE)?;
     if profile.db.execute(
-        "UPDATE drafts SET seq=?1 WHERE scope=?2 AND client_id=?3
-         AND (seq IS NULL OR seq=?1)",
+        concat!(
+            "UPDATE drafts SET seq=?1,",
+            journal::newest!("drafts"),
+            " WHERE scope=?2 AND client_id=?3 AND (seq IS NULL OR seq=?1)"
+        ),
         params![seq, req.group_id, token],
     )? != 1
     {

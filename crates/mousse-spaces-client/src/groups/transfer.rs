@@ -3,12 +3,12 @@
 //! is admins-only for a regular member), the successor signs an `Acceptance`
 //! with its own device key and posts it back, and the owner submits
 //! `Action::TransferOwner` within the 60-second acceptance window.
-use super::{commands::token, connect, counter, fixed, object, Profile};
-use crate::{profile::Binding, Failure, Result, DENIED, FULL, INVALID, STORAGE};
+use super::{commands::token, connect, counter, fixed, journal, object, Profile};
+use crate::{profile::Binding, Failure, Result, DENIED, INVALID, STORAGE};
 use rusqlite::{params, OptionalExtension};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use spaces_client::{Client, Endpoint, GroupDirectory, Row};
+use spaces_client::{Client, GroupDirectory, Row};
 use spaces_core::{
     wire::{Acceptance, Action, SpaceSigner},
     Id,
@@ -246,15 +246,26 @@ fn transfer_reply(scope: &str, op_id: &str, row: &TransferRow, state: &str, expi
     })
 }
 
+fn committed(scope: &str, op_id: &str, row: &TransferRow) -> Value {
+    json!({
+        "opId": op_id,
+        "groupId": scope,
+        "transferId": hex::encode(row.transfer_op),
+        "successorMemberId": hex::encode(row.successor),
+        "expectedRevision": row.expected.to_string(),
+        "state": "committed",
+        "revision": (row.expected + 1).to_string()
+    })
+}
+
 async fn resolve_submitted(
-    endpoint: &Endpoint,
-    groups: &[Binding],
+    profile: &mut Profile,
     scope: &str,
     op_id: &str,
     row: &TransferRow,
 ) -> Result<Value> {
     let record = row.submit_record.as_deref().ok_or(STORAGE)?;
-    let mut client = match connect(endpoint, groups, scope).await {
+    let mut client = match connect(&profile.endpoint, &profile.groups, scope).await {
         Ok(client) => client,
         // A revoked device after a lost transfer reply is not proof either way.
         Err(e) if e.code() == "access_denied" => return Err(UNCERTAIN),
@@ -265,15 +276,10 @@ async fn resolve_submitted(
         other => other.into(),
     })?;
     match client.command_status(&saved).await {
-        Ok(_) => Ok(json!({
-            "opId": op_id,
-            "groupId": scope,
-            "transferId": hex::encode(row.transfer_op),
-            "successorMemberId": hex::encode(row.successor),
-            "expectedRevision": row.expected.to_string(),
-            "state": "committed",
-            "revision": (row.expected + 1).to_string()
-        })),
+        Ok(_) => {
+            journal::confirm(&profile.db, scope, op_id)?;
+            Ok(committed(scope, op_id, row))
+        }
         // Denied is not proof of absence: never resend a prepared transfer.
         Err(spaces_client::Error::Denied) => Err(UNCERTAIN),
         Err(other) => Err(other.into()),
@@ -329,14 +335,7 @@ pub(super) async fn offer(profile: &mut Profile, input: &str) -> Result<Value> {
             return Err(Failure("id_conflict"));
         }
         if row.submit_record.is_some() {
-            return resolve_submitted(
-                &profile.endpoint,
-                &profile.groups,
-                &req.group_id,
-                &req.op_id,
-                &row,
-            )
-            .await;
+            return resolve_submitted(profile, &req.group_id, &req.op_id, &row).await;
         }
         let now = spaces_client::now()?;
         if now >= row.expires {
@@ -392,24 +391,27 @@ pub(super) async fn offer(profile: &mut Profile, input: &str) -> Result<Value> {
         })
     );
     let draft = client.prepare(channel, &offer_text)?;
-    let inserted = profile.db.execute(
-        "INSERT INTO transfers(scope,op_id,request,transfer_op,successor,expected,expires,channel,offer_text,offer_draft)
-         SELECT ?,?,?,?,?,?,?,?,?,? WHERE (SELECT count(*) FROM transfers)<4096",
-        params![
-            req.group_id,
-            req.op_id,
-            text,
-            transfer_op,
-            successor,
-            expected as i64,
-            expires as i64,
-            channel,
-            offer_text,
-            draft.record()
-        ],
-    )?;
-    if inserted != 1 {
-        return Err(FULL);
+    {
+        let tx = profile.db.transaction()?;
+        journal::trim_transfers(&tx, now)?;
+        tx.execute(
+            "INSERT INTO transfers(scope,op_id,request,transfer_op,successor,expected,expires,
+             channel,offer_text,offer_draft)
+             VALUES(?,?,?,?,?,?,?,?,?,?)",
+            params![
+                req.group_id,
+                req.op_id,
+                text,
+                transfer_op,
+                successor,
+                expected as i64,
+                expires as i64,
+                channel,
+                offer_text,
+                draft.record()
+            ],
+        )?;
+        tx.commit()?;
     }
     let ack = client.transmit(&draft).await?.acknowledge().await?;
     let seq = i64::try_from(ack.seq).map_err(|_| STORAGE)?;
@@ -625,23 +627,26 @@ pub(super) async fn accept(profile: &mut Profile, input: &str) -> Result<Value> 
         })
     );
     let draft = client.prepare(channel, &reply_text)?;
-    let inserted = profile.db.execute(
-        "INSERT INTO transfer_accepts(scope,op_id,request,transfer_op,expected,expires,channel,reply_text,reply_draft)
-         SELECT ?,?,?,?,?,?,?,?,? WHERE (SELECT count(*) FROM transfer_accepts)<4096",
-        params![
-            req.group_id,
-            req.op_id,
-            text,
-            transfer_op,
-            expected as i64,
-            expires as i64,
-            channel,
-            reply_text,
-            draft.record()
-        ],
-    )?;
-    if inserted != 1 {
-        return Err(FULL);
+    {
+        let tx = profile.db.transaction()?;
+        journal::trim_accepts(&tx, now)?;
+        tx.execute(
+            "INSERT INTO transfer_accepts(scope,op_id,request,transfer_op,expected,expires,
+             channel,reply_text,reply_draft)
+             VALUES(?,?,?,?,?,?,?,?,?)",
+            params![
+                req.group_id,
+                req.op_id,
+                text,
+                transfer_op,
+                expected as i64,
+                expires as i64,
+                channel,
+                reply_text,
+                draft.record()
+            ],
+        )?;
+        tx.commit()?;
     }
     let ack = client.transmit(&draft).await?.acknowledge().await?;
     let seq = i64::try_from(ack.seq).map_err(|_| STORAGE)?;
@@ -669,14 +674,7 @@ pub(super) async fn status(profile: &mut Profile, input: &str) -> Result<Value> 
         return Err(UNKNOWN);
     };
     if row.submit_record.is_some() {
-        return resolve_submitted(
-            &profile.endpoint,
-            &profile.groups,
-            &req.group_id,
-            &req.op_id,
-            &row,
-        )
-        .await;
+        return resolve_submitted(profile, &req.group_id, &req.op_id, &row).await;
     }
 
     let now = spaces_client::now()?;
@@ -766,9 +764,10 @@ pub(super) async fn status(profile: &mut Profile, input: &str) -> Result<Value> 
         if updated != 1 {
             return Err(STORAGE);
         }
-        let inserted = tx.execute(
+        journal::trim_commands(&tx)?;
+        tx.execute(
             "INSERT INTO commands(scope,op_id,request,record,expected,settled)
-             SELECT ?,?,?,?,?,? WHERE (SELECT count(*) FROM commands)<4096",
+             VALUES(?,?,?,?,?,?)",
             params![
                 req.group_id,
                 req.op_id,
@@ -778,9 +777,6 @@ pub(super) async fn status(profile: &mut Profile, input: &str) -> Result<Value> 
                 settled as i64
             ],
         )?;
-        if inserted != 1 {
-            return Err(FULL);
-        }
         tx.commit()?;
     }
 
@@ -790,15 +786,10 @@ pub(super) async fn status(profile: &mut Profile, input: &str) -> Result<Value> 
         .acknowledge()
         .await
     {
-        Ok(_) => Ok(json!({
-            "opId": req.op_id,
-            "groupId": req.group_id,
-            "transferId": hex::encode(row.transfer_op),
-            "successorMemberId": hex::encode(row.successor),
-            "expectedRevision": row.expected.to_string(),
-            "state": "committed",
-            "revision": (row.expected + 1).to_string()
-        })),
+        Ok(_) => {
+            journal::confirm(&profile.db, &req.group_id, &req.op_id)?;
+            Ok(committed(&req.group_id, &req.op_id, &row))
+        }
         Err(spaces_client::Error::Denied)
             if spaces_client::now().unwrap_or(u64::MAX) >= signed_expires =>
         {

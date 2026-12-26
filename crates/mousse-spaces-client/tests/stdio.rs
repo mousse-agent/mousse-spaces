@@ -753,7 +753,7 @@ async fn command_recovery_reconnects_and_never_reports_absent_on_denial() {
     let request = json!({"kind":"invite.revoke","inviteId":hex::encode(invite)}).to_string();
     let db = rusqlite::Connection::open(dir.join("client.sqlite")).unwrap();
     db.execute(
-        "INSERT INTO commands VALUES(?,?,?,?,?,0)",
+        "INSERT INTO commands(scope,op_id,request,record,expected,settled) VALUES(?,?,?,?,?,0)",
         rusqlite::params![
             handle.as_str().unwrap(),
             "revoke-1",
@@ -863,7 +863,11 @@ async fn lost_join_reply_recovers_on_the_reviewed_server_only() {
     let db = rusqlite::Connection::open(&db_path).unwrap();
     db.execute_batch(
         "CREATE TRIGGER lose_reply BEFORE UPDATE OF pending ON joins
-        BEGIN SELECT RAISE(ABORT,'interrupted'); END;",
+        BEGIN SELECT RAISE(ABORT,'interrupted'); END;
+        -- However many joins came before: 256 once was the limit.
+        WITH RECURSIVE s(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM s WHERE n<256)
+        INSERT INTO joins(op_id,request,grp,invite,display,secret,state,destination,started)
+        SELECT 'old-'||n,'{}',zeroblob(16),zeroblob(16),'Jo',zeroblob(32),'cancelled','x',0 FROM s;",
     )
     .unwrap();
     drop(db);
@@ -2275,7 +2279,20 @@ async fn the_reply_journal_keeps_only_small_receipts_and_never_fills_up() {
     );
     assert_eq!(count(dir, "SELECT count(*) FROM bot_replies"), 1);
 
-    // A journal already full of final receipts, and one reply still in flight.
+    // One reply commits, but its answer is lost.
+    lose(dir, "seq", "bot_replies");
+    let mut p = Pipe::start(dir);
+    p.hello();
+    let mut lost = reply.clone();
+    lost["opId"] = json!("lost");
+    assert_eq!(
+        p.call("groups.bots.reply", &lost)["error"],
+        "storage_unavailable"
+    );
+    close(p);
+    database(dir).execute_batch("DROP TRIGGER lost").unwrap();
+
+    // Then come thousands of final receipts, and as many replies still in flight.
     let db = rusqlite::Connection::open(dir.join("client.sqlite")).unwrap();
     let bot_bytes = hex::decode(bot.as_str().unwrap()).unwrap();
     for n in 0..5000 {
@@ -2294,8 +2311,9 @@ async fn the_reply_journal_keeps_only_small_receipts_and_never_fills_up() {
         .unwrap();
     }
     db.execute(
-        "INSERT INTO bot_replies(scope,bot,op_id,channel,digest,message,draft)
-         VALUES(?,?,'pending-1',?,?,?,x'00')",
+        "WITH RECURSIVE s(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM s WHERE n<4096)
+         INSERT INTO bot_replies(scope,bot,op_id,channel,digest,message,draft)
+         SELECT ?,?,'pending-'||n,?,?,?,x'00' FROM s",
         rusqlite::params![
             handle.as_str().unwrap(),
             bot_bytes,
@@ -2313,14 +2331,21 @@ async fn the_reply_journal_keeps_only_small_receipts_and_never_fills_up() {
     next["opId"] = json!("reply-2");
     let sent = p.call("groups.bots.reply", &next)["result"].clone();
     assert!(sent.is_object());
+    let found = p.call("groups.bots.reply", &lost)["result"].clone();
+    assert_eq!(found["sequence"], "2");
     close(p);
-    assert!(count(dir, "SELECT count(*) FROM bot_replies") <= 1100);
+    assert!(
+        count(
+            dir,
+            "SELECT count(*) FROM bot_replies WHERE seq IS NOT NULL"
+        ) <= 1100
+    );
     assert_eq!(
         count(
             dir,
-            "SELECT count(*) FROM bot_replies WHERE op_id='pending-1'"
+            "SELECT count(*) FROM bot_replies WHERE op_id LIKE 'pending-%'"
         ),
-        1
+        4096
     );
 
     // A retry of a committed reply answers from its receipt and sends nothing: the server is gone.
@@ -2329,6 +2354,7 @@ async fn the_reply_journal_keeps_only_small_receipts_and_never_fills_up() {
     let mut p = Pipe::start(dir);
     p.hello();
     assert_eq!(p.call("groups.bots.reply", &next)["result"], sent);
+    assert_eq!(p.call("groups.bots.reply", &lost)["result"], found);
     let mut changed = next.clone();
     changed["text"] = json!("Other");
     assert_eq!(
@@ -2547,7 +2573,7 @@ async fn a_departure_whose_receipt_window_has_ended_is_uncertain() {
     let request = json!({"kind":"member.leave","expectedRevision":expected.to_string()});
     let db = rusqlite::Connection::open(dir.join("client.sqlite")).unwrap();
     db.execute(
-        "INSERT INTO commands VALUES(?,?,?,?,?,0)",
+        "INSERT INTO commands(scope,op_id,request,record,expected,settled) VALUES(?,?,?,?,?,0)",
         rusqlite::params![
             handle.as_str().unwrap(),
             "leave-1",
@@ -4782,6 +4808,318 @@ async fn the_last_request_of_a_helper_may_still_come_in_pieces() {
     let last = p.call_in_parts("groups.info", &padded);
     assert!(last["error"].is_string(), "{last}");
     p.finish();
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+/// Every later answer is lost: the server commits, and this column of the
+/// journal is never written. Undone with `DROP TRIGGER lost`.
+fn lose(dir: &Path, column: &str, table: &str) {
+    database(dir)
+        .execute_batch(&format!(
+            "CREATE TRIGGER lost BEFORE UPDATE OF {column} ON {table}
+             BEGIN SELECT RAISE(ABORT,'lost'); END;"
+        ))
+        .unwrap();
+}
+
+fn reopen(p: Pipe, dir: &Path) -> Pipe {
+    close(p);
+    let mut p = Pipe::start(dir);
+    p.hello();
+    p
+}
+
+/// `s(n)`: 1 to 4096, the number of rows at which each journal once stopped.
+const FULL: &str = "WITH RECURSIVE s(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM s WHERE n<4096)";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_device_sends_past_4096_messages_and_an_unanswered_one_is_never_posted_twice() {
+    let profile = tempfile::tempdir().unwrap();
+    let dir = profile.path();
+    #[cfg(unix)]
+    protect(dir, 0o700);
+    let (e, stop, task, group, ids) = one_group(dir, 1).await;
+    let mut p = Pipe::start(dir);
+    p.hello();
+    let handle = p.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
+    let message = |id: &str| {
+        json!({"groupId":handle,"channelId":hex::encode(ids[0]),"clientMessageId":id,
+            "text":format!("text of {id}"),"mentions":[]})
+    };
+    close(p);
+    // The oldest message arrives, but this device never learns it.
+    lose(dir, "seq", "drafts");
+    let mut p = Pipe::start(dir);
+    p.hello();
+    assert_eq!(
+        p.call("groups.send", &message("lost"))["error"],
+        "storage_unavailable"
+    );
+    close(p);
+    let db = database(dir);
+    db.execute_batch("DROP TRIGGER lost").unwrap();
+    db.execute_batch(&format!(
+        "{FULL} INSERT INTO drafts(scope,client_id,channel,record,seq)
+         SELECT scope,'old-'||n,channel,record,n FROM s,drafts WHERE client_id='lost'"
+    ))
+    .unwrap();
+    drop(db);
+
+    let mut p = Pipe::start(dir);
+    p.hello();
+    let mut sent = vec![];
+    for (id, seq) in [("m-4097", "2"), ("m-4098", "3")] {
+        let reply = p.call("groups.send", &message(id));
+        assert_eq!(reply["result"]["sequence"], seq, "{reply}");
+        sent.push((id, reply["result"].clone()));
+    }
+    close(p);
+    assert_eq!(
+        count(dir, "SELECT count(*) FROM drafts WHERE seq IS NULL"),
+        1,
+        "the unanswered message is kept"
+    );
+    assert!(count(dir, "SELECT count(*) FROM drafts") <= 1002);
+
+    let mut p = Pipe::start(dir);
+    p.hello();
+    let found = p.call("groups.send", &message("lost"))["result"].clone();
+    assert_eq!(found["sequence"], "1");
+    // Its answer is new, so the next message must not push it out again.
+    let next = p.call("groups.send", &message("m-4099"));
+    assert_eq!(next["result"]["sequence"], "4");
+    sent.push(("m-4099", next["result"].clone()));
+    sent.push(("lost", found));
+    let mut p = reopen(p, dir);
+    for (id, first) in &sent {
+        assert_eq!(&p.call("groups.send", &message(id))["result"], first);
+    }
+    close(p);
+    let owner = key(3);
+    let page = e
+        .open(&owner, group)
+        .await
+        .unwrap()
+        .history(ids[0], None)
+        .await
+        .unwrap();
+    assert_eq!(page.head, 4, "each committed once");
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_device_edits_groups_past_4096_commands_and_an_unanswered_one_never_runs_twice() {
+    let profile = tempfile::tempdir().unwrap();
+    let dir = profile.path();
+    #[cfg(unix)]
+    protect(dir, 0o700);
+    let (e, stop, task, group, _) = one_group(dir, 1).await;
+    let owner = key(3);
+    let mut observer = e.open(&owner, group).await.unwrap();
+    let me = hex::encode(observer.member());
+    let mut p = Pipe::start(dir);
+    p.hello();
+    let handle = p.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
+    let first = observer.group_info().await.unwrap().revision;
+    let create = |id: &str, after: u64| {
+        json!({"groupId":handle,"opId":id,"expectedRevision":(first + after).to_string(),
+            "name":id,"memberIds":[me],"botIds":[]})
+    };
+    close(p);
+    // The oldest edit commits, but this device never learns it.
+    lose(dir, "confirmed", "commands");
+    let mut p = Pipe::start(dir);
+    p.hello();
+    let lost = create("lost", 0);
+    assert_eq!(
+        p.call("groups.channels.create", &lost)["error"],
+        "storage_unavailable"
+    );
+    close(p);
+    // An earlier version never noted which edits were confirmed: all of its rows stay.
+    let db = database(dir);
+    db.execute_batch(&format!(
+        "DROP TRIGGER lost;
+         ALTER TABLE commands DROP COLUMN confirmed;
+         {FULL} INSERT INTO commands(scope,op_id,request,record,expected,settled)
+         SELECT scope,'unknown-'||n,request,record,expected,settled FROM s,commands
+         WHERE op_id='lost';"
+    ))
+    .unwrap();
+    drop(db);
+    let mut p = Pipe::start(dir);
+    p.hello();
+    let second = p.call("groups.channels.create", &create("second", 1));
+    assert!(second["result"].is_object(), "{second}");
+    close(p);
+    database(dir)
+        .execute_batch(&format!(
+            "{FULL} INSERT INTO commands(scope,op_id,request,record,expected,settled,confirmed)
+             SELECT scope,'old-'||n,request,record,expected,settled,1 FROM s,commands
+             WHERE op_id='lost'"
+        ))
+        .unwrap();
+    let mut p = Pipe::start(dir);
+    p.hello();
+    let third = p.call("groups.channels.create", &create("third", 2));
+    assert!(third["result"].is_object(), "{third}");
+    close(p);
+    assert_eq!(
+        count(dir, "SELECT count(*) FROM commands WHERE confirmed=0"),
+        4097,
+        "no edit without a known outcome is dropped"
+    );
+    assert!(count(dir, "SELECT count(*) FROM commands WHERE confirmed=1") <= 1001);
+
+    let mut p = Pipe::start(dir);
+    p.hello();
+    let found = p.call("groups.channels.create", &lost)["result"].clone();
+    assert!(found.is_object());
+    // Its answer is new, so the next edit must not push it out again.
+    let fourth = p.call("groups.channels.create", &create("fourth", 3));
+    assert!(fourth["result"].is_object(), "{fourth}");
+    let mut p = reopen(p, dir);
+    assert_eq!(p.call("groups.channels.create", &lost)["result"], found);
+    assert_eq!(
+        p.call("groups.channels.create", &create("third", 2))["result"],
+        third["result"]
+    );
+    let status = json!({"groupId":handle,"opId":"lost"});
+    assert_eq!(
+        p.call("groups.commands.status", &status)["result"]["result"],
+        found
+    );
+    close(p);
+    assert_eq!(
+        observer.group_info().await.unwrap().revision,
+        first + 4,
+        "each ran once"
+    );
+    drop(observer);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_group_is_handed_over_past_4096_transfers_and_every_step_happens_once() {
+    let root = tempfile::tempdir().unwrap();
+    let mut store = Service::open(root.path()).unwrap();
+    let owner_key = key(3);
+    let g = store.create(&owner_key, [1; 16], "Atlas", "Mina").unwrap();
+    let sam = store
+        .session(g.group, &owner_key)
+        .unwrap()
+        .apply(
+            [2; 16],
+            1,
+            Command::Admit {
+                display: "Sam".into(),
+                key: key(4).public_key(),
+                admin: false,
+            },
+        )
+        .unwrap()
+        .id;
+    let (e, stop, task) = serve(store).await;
+    let (owner_dir, sam_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (od, sd) = (owner_dir.path(), sam_dir.path());
+    let mut handles = vec![];
+    for (dir, profile, n) in [(od, 11, 3), (sd, 12, 4)] {
+        #[cfg(unix)]
+        protect(dir, 0o700);
+        provision(dir, &e, profile, &[(g.group, n)]);
+        let mut p = Pipe::start(dir);
+        p.hello();
+        handles.push(p.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone());
+        close(p);
+    }
+    // Both journals are past the old limit with finished rows, and hold some
+    // without a known outcome from an earlier version.
+    database(od)
+        .execute_batch(&format!(
+            "ALTER TABLE transfers DROP COLUMN confirmed;
+             {FULL} INSERT INTO transfers(scope,op_id,request,transfer_op,successor,expected,
+                expires,channel,offer_text,offer_draft,offer_seq,submit_record)
+             SELECT 'x','old-'||n,'{{}}',zeroblob(16),zeroblob(16),1,1,zeroblob(16),'',x'00',
+                iif(n=1,NULL,1),iif(n=2,x'00',NULL) FROM s;
+             {FULL} INSERT INTO commands(scope,op_id,request,record,expected,settled,confirmed)
+             SELECT 'x','old-'||n,'{{}}',x'00',1,1,1 FROM s;"
+        ))
+        .unwrap();
+    database(sd)
+        .execute_batch(&format!(
+            "{FULL} INSERT INTO transfer_accepts(scope,op_id,request,transfer_op,expected,
+                expires,channel,reply_text,reply_draft,reply_seq)
+             SELECT 'x','old-'||n,'{{}}',zeroblob(16),1,1,zeroblob(16),'',x'00',
+                iif(n=1,NULL,1) FROM s;"
+        ))
+        .unwrap();
+
+    let mut observer = e.open(&owner_key, g.group).await.unwrap();
+    let revision = observer.group_info().await.unwrap().revision;
+    let offer = json!({"groupId":handles[0],"opId":"give","expectedRevision":revision.to_string(),
+        "successorMemberId":hex::encode(sam)});
+    // The answer to each step is lost once, and the step is repeated after a reopen.
+    let twice = |dir: &Path, (column, table): (&str, &str), op: &str, input: &Value| {
+        lose(dir, column, table);
+        let mut p = Pipe::start(dir);
+        p.hello();
+        let lost = p.call(op, input);
+        assert_eq!(lost["error"], "storage_unavailable", "{op}: {lost}");
+        close(p);
+        database(dir).execute_batch("DROP TRIGGER lost").unwrap();
+        let mut p = Pipe::start(dir);
+        p.hello();
+        let found = p.call(op, input)["result"].clone();
+        let mut p = reopen(p, dir);
+        assert_eq!(p.call(op, input)["result"], found);
+        close(p);
+        found
+    };
+    let offered = twice(
+        od,
+        ("offer_seq", "transfers"),
+        "groups.transfer.offer",
+        &offer,
+    );
+    assert_eq!(offered["state"], "offered");
+    let accept = json!({"groupId":handles[1],"opId":"take","transferId":offered["transferId"],
+        "expectedRevision":revision.to_string()});
+    let accepted = twice(
+        sd,
+        ("reply_seq", "transfer_accepts"),
+        "groups.transfer.accept",
+        &accept,
+    );
+    assert_eq!(accepted["state"], "accepted");
+    let status = json!({"groupId":handles[0],"opId":"give"});
+    let done = twice(
+        od,
+        ("confirmed", "transfers"),
+        "groups.transfer.status",
+        &status,
+    );
+    assert_eq!(done["state"], "committed");
+
+    let head = observer.history(g.general, None).await.unwrap().head;
+    assert_eq!(head, 2, "one offer and one acceptance");
+    assert_eq!(observer.group_info().await.unwrap().revision, revision + 1);
+    for (dir, table, unknown) in [
+        (od, "transfers", "'old-1','old-2'"),
+        (sd, "transfer_accepts", "'old-1'"),
+    ] {
+        let kept = format!("SELECT count(*) FROM {table} WHERE op_id IN ({unknown})");
+        assert_eq!(
+            count(dir, &kept),
+            unknown.split(',').count() as i64,
+            "{table}: no unknown outcome is dropped"
+        );
+        assert!(count(dir, &format!("SELECT count(*) FROM {table}")) <= 1003);
+    }
+    assert!(count(od, "SELECT count(*) FROM commands") <= 1001);
+    drop(observer);
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
 }

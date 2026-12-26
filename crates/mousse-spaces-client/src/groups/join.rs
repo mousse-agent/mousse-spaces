@@ -338,7 +338,7 @@ pub(super) async fn join(profile: &mut Profile, input: &str) -> Result<Value> {
     if reviewed != "managed" && profile.groups.iter().filter(|g| g.hosted.is_none()).count() >= 16 {
         return Err(crate::FULL);
     }
-    let inserted = if reviewed == "managed" {
+    if reviewed == "managed" {
         if let Some(store) = profile.hosted_key_store.clone() {
             let digest = Sha256::new()
                 .chain_update(b"spaces-join-key-v1")
@@ -350,7 +350,7 @@ pub(super) async fn join(profile: &mut Profile, input: &str) -> Result<Value> {
             let (alias, _signer) = store.create(key_id).map_err(|_| STORAGE)?;
             let res = profile.db.execute(
                 "INSERT INTO joins(op_id,request,grp,invite,display,secret,key_alias,state,destination,started)
-                 SELECT ?,?,?,?,?,NULL,?,'new',?,? WHERE (SELECT count(*) FROM joins)<256",
+                 VALUES(?,?,?,?,?,NULL,?,'new',?,?)",
                 params![
                     op,
                     request,
@@ -362,16 +362,9 @@ pub(super) async fn join(profile: &mut Profile, input: &str) -> Result<Value> {
                     0i64
                 ],
             );
-            match res {
-                Ok(1) => 1,
-                Ok(other) => {
-                    store.delete(&alias);
-                    other
-                }
-                Err(err) => {
-                    store.delete(&alias);
-                    return Err(err.into());
-                }
+            if let Err(err) = res {
+                store.delete(&alias);
+                return Err(err.into());
             }
         } else {
             let key = loop {
@@ -382,7 +375,7 @@ pub(super) async fn join(profile: &mut Profile, input: &str) -> Result<Value> {
             };
             profile.db.execute(
                 "INSERT INTO joins(op_id,request,grp,invite,display,secret,key_alias,state,destination,started)
-                 SELECT ?,?,?,?,?,?,NULL,'new',?,? WHERE (SELECT count(*) FROM joins)<256",
+                 VALUES(?,?,?,?,?,?,NULL,'new',?,?)",
                 params![
                     op,
                     request,
@@ -393,7 +386,7 @@ pub(super) async fn join(profile: &mut Profile, input: &str) -> Result<Value> {
                     reviewed,
                     0i64
                 ],
-            )?
+            )?;
         }
     } else {
         let key = loop {
@@ -404,7 +397,7 @@ pub(super) async fn join(profile: &mut Profile, input: &str) -> Result<Value> {
         };
         profile.db.execute(
             "INSERT INTO joins(op_id,request,grp,invite,display,secret,key_alias,state,destination,started)
-             SELECT ?,?,?,?,?,?,NULL,'new',?,? WHERE (SELECT count(*) FROM joins)<256",
+             VALUES(?,?,?,?,?,?,NULL,'new',?,?)",
             params![
                 op,
                 request,
@@ -416,10 +409,7 @@ pub(super) async fn join(profile: &mut Profile, input: &str) -> Result<Value> {
                 // Private joins note the challenge, managed joins note the first send.
                 0i64
             ],
-        )?
-    };
-    if inserted != 1 {
-        return Err(crate::FULL);
+        )?;
     }
     let row = row_of(profile, op)?;
     if row.destination == "managed" {

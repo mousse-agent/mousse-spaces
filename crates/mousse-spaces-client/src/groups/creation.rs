@@ -303,14 +303,11 @@ pub(super) async fn create(profile: &mut Profile, input: &str) -> Result<Value> 
         Some(_) => {}
         None => {
             let owner = fresh_key()?;
-            let inserted = profile.db.execute(
+            profile.db.execute(
                 "INSERT INTO creations(op_id,request,secret,state,destination)
-                 SELECT ?,?,?,'new',? WHERE (SELECT count(*) FROM creations)<256",
+                 VALUES(?,?,?,'new',?)",
                 params![req.op_id, request, &*owner.secret_bytes(), here],
             )?;
-            if inserted != 1 {
-                return Err(crate::FULL);
-            }
         }
     }
     submit(profile, &req.op_id).await

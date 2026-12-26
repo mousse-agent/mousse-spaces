@@ -1,7 +1,7 @@
 //! A member's own bots. The bot key is made and kept here, in `client.sqlite`;
 //! the parent sees only bot IDs and names. Registering and removing go through
 //! the same opId journal as the other Group edits.
-use super::{commands, commands::token, connect, counter, object, Profile};
+use super::{commands, commands::token, connect, counter, journal, object, Profile};
 use crate::{
     profile::{fixed, Binding, BotSession, Hosted, MAX_BOT_SESSIONS, PASS_REQUIRED},
     Result, INVALID, STORAGE,
@@ -473,6 +473,7 @@ pub(super) async fn register(profile: &mut Profile, input: &str) -> Result<Value
         &request,
         &receipt,
     )?;
+    journal::confirm(&profile.db, &req.group_id, &req.op_id)?;
     commands::output(profile, &req.group_id, &request, &receipt)
 }
 
@@ -541,6 +542,7 @@ pub(super) async fn approve(profile: &mut Profile, input: &str) -> Result<Value>
         &request,
         &receipt,
     )?;
+    journal::confirm(&profile.db, &req.group_id, &req.op_id)?;
     commands::output(profile, &req.group_id, &request, &receipt)
 }
 
@@ -573,6 +575,7 @@ pub(super) async fn remove(profile: &mut Profile, input: &str) -> Result<Value> 
         &request,
         &receipt,
     )?;
+    journal::confirm(&profile.db, &req.group_id, &req.op_id)?;
     commands::output(profile, &req.group_id, &request, &receipt)
 }
 
@@ -939,8 +942,6 @@ fn truncate(row: &mut Value, fits: impl Fn(&Value) -> Result<bool>) -> Result<()
 /// Final reply receipts kept for retries and status reads; older ones are
 /// dropped. A reply still in flight is never dropped.
 const RECEIPTS: i64 = 1024;
-/// Replies in flight, each with its outline.
-const IN_FLIGHT: i64 = 4096;
 
 /// One reply's journal row: its outline (never its text) while in flight, and
 /// only a small receipt once it has a final outcome.
@@ -994,8 +995,11 @@ fn finish(
     purged: bool,
 ) -> Result<()> {
     db.execute(
-        "UPDATE bot_replies SET draft=NULL, seq=?, purged=?
-         WHERE scope=? AND bot=? AND op_id=?",
+        concat!(
+            "UPDATE bot_replies SET draft=NULL, seq=?, purged=?,",
+            journal::newest!("bot_replies"),
+            " WHERE scope=? AND bot=? AND op_id=?"
+        ),
         params![
             i64::try_from(ack.seq).map_err(|_| STORAGE)?,
             purged,
@@ -1080,9 +1084,9 @@ pub(super) async fn reply(profile: &mut Profile, input: &str) -> Result<Value> {
         }
         None => {
             let draft = conn.client().prepare_reply(channel, &req.text, vec![])?;
-            let inserted = db.execute(
+            db.execute(
                 "INSERT INTO bot_replies(scope,bot,op_id,channel,digest,message,draft)
-                 SELECT ?,?,?,?,?,?,? WHERE (SELECT count(*) FROM bot_replies WHERE draft IS NOT NULL)<?",
+                 VALUES(?,?,?,?,?,?,?)",
                 params![
                     req.group_id,
                     bot,
@@ -1090,13 +1094,9 @@ pub(super) async fn reply(profile: &mut Profile, input: &str) -> Result<Value> {
                     channel,
                     digest(&req.text),
                     draft.id(),
-                    draft.outline().encode(),
-                    IN_FLIGHT
+                    draft.outline().encode()
                 ],
             )?;
-            if inserted != 1 {
-                return Err(crate::FULL);
-            }
             draft
         }
     };
