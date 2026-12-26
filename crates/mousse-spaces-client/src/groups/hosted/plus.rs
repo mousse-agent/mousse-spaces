@@ -236,7 +236,7 @@ impl Profile {
         let binding = self
             .groups
             .iter()
-            .find(|b| b.hosted.is_some() && b.handle == group)
+            .find(|b| b.hosted().is_some() && b.handle == group)
             .ok_or(DENIED)?;
         let (space, key) = (binding.group, binding.public.as_bytes().to_vec());
         match Plus(post).resolve(self, space, key, None).await {
@@ -296,7 +296,7 @@ impl Profile {
         let binding = self
             .groups
             .iter()
-            .find(|b| b.hosted.is_some() && event["groupId"] == b.handle)
+            .find(|b| b.hosted().is_some() && event["groupId"] == b.handle)
             .ok_or(INVALID)?;
         let (space, key) = (binding.group, binding.public.as_bytes().to_vec());
         let failed = match plus.resolve(self, space, key, None).await {

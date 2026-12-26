@@ -51,7 +51,7 @@ pub(super) async fn send(profile: &mut Profile, input: &str) -> Result<Value> {
     }
     let mentions = parse_mentions(&req.mentions)?;
 
-    let mut client = connect(&profile.endpoint, &profile.groups, &req.group_id).await?;
+    let mut client = connect(&profile.groups, &req.group_id).await?;
     client.channel_state(channel).await?;
     // The profile holds the exclusive DB lock. Never span a network await
     // with a transaction, and never transmit before the insert has committed.

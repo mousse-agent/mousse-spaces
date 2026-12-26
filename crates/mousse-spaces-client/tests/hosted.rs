@@ -154,20 +154,29 @@ async fn node_with(
     root: &Path,
     auto_bind_devices: bool,
 ) -> (u16, Vec<u8>, tokio::sync::oneshot::Sender<()>) {
-    stage_node(root);
-    let (port, ca, stop, _) = serve_node(root, auto_bind_devices).await;
+    node_of(root, SPACE, auto_bind_devices).await
+}
+
+/// A node that serves this Space.
+async fn node_of(
+    root: &Path,
+    space: Id,
+    auto_bind_devices: bool,
+) -> (u16, Vec<u8>, tokio::sync::oneshot::Sender<()>) {
+    stage_node(root, space);
+    let (port, ca, stop, _) = serve_node(root, space, auto_bind_devices).await;
     (port, ca, stop)
 }
 
-/// Creates a node's store with [`SPACE`] staged in it.
-fn stage_node(root: &Path) {
+/// Creates a node's store with `space` staged in it.
+fn stage_node(root: &Path, space: Id) {
     fs::create_dir(root).unwrap();
     #[cfg(unix)]
     protect(root, 0o700);
     ManagedStore::open(root)
         .unwrap()
         .stage(StageRequest {
-            space_id: SPACE,
+            space_id: space,
             epoch: 1,
             job_id: [3; 16],
             limits: LIMITS,
@@ -179,6 +188,7 @@ fn stage_node(root: &Path) {
 /// of the store, so another node can open it.
 async fn serve_node(
     root: &Path,
+    space: Id,
     auto_bind_devices: bool,
 ) -> (
     u16,
@@ -188,7 +198,7 @@ async fn serve_node(
 ) {
     let assignments = Assignments::default();
     assignments.set(
-        SPACE,
+        space,
         Assignment {
             epoch: 1,
             lease_until: now().unwrap() + 600_000,
@@ -653,6 +663,57 @@ fn hosted_upgrade_preserves_attempts_and_completed_groups() {
         )
         .unwrap();
     assert_eq!(count, 3);
+}
+
+/// A Group made here, handed over, left and joined again: the row of its
+/// creation keeps the old key, and must not stand in for the new one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hosted_group_left_and_joined_again_opens_with_the_new_key() {
+    use mousse_spaces_client::{Operation, Profile};
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    #[cfg(unix)]
+    protect(dir, 0o700);
+    let db = || rusqlite::Connection::open(dir.join("client.sqlite")).unwrap();
+    let open = || {
+        let mut p = Profile::open_hosted(dir, [9; 16]).unwrap();
+        p.set_plus_issuers(vec![key(0x11).public_key()]);
+        p
+    };
+    drop(open());
+    db().execute(
+        "INSERT INTO hosted(op_id,request,secret,space,owner,general,state)
+         VALUES(?,'{}',?,?,?,?,'created')",
+        rusqlite::params![[0x0cu8; 16], [2u8; 32], SPACE, [3u8; 16], [4u8; 16]],
+    )
+    .unwrap();
+    let asked = |events: Vec<Value>| {
+        assert_eq!(events.len(), 1);
+        (events[0]["groupId"].clone(), events[0]["spaceId"].clone())
+    };
+    let mut p = open();
+    assert!(p.request(Operation::List, "{}").await.is_err());
+    let (old, _) = asked(p.take_events());
+    drop(p);
+    db().execute(
+        "INSERT INTO departures VALUES(?,'leave-1','{}','{}')",
+        [old.as_str().unwrap()],
+    )
+    .unwrap();
+    db().execute(
+        "INSERT INTO joins(op_id,request,grp,invite,display,secret,state,destination)
+         VALUES('again','{}',?,?,'Jo',?,'joined','managed')",
+        rusqlite::params![SPACE, [6u8; 16], [5u8; 32]],
+    )
+    .unwrap();
+    for _ in 0..2 {
+        let mut p = open();
+        let listed = p.request(Operation::List, "{}").await;
+        assert_eq!(listed.unwrap_err().code(), "pass_required");
+        let (new, space) = asked(p.take_events());
+        assert_ne!(new, old);
+        assert_eq!(space, hex::encode(SPACE));
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3778,8 +3839,8 @@ async fn a_key_saved_while_enrollment_was_off_joins_once_it_is_on() {
     let (ep1, ep2) = ([0xe1; 32], [0xe2; 32]);
 
     // Enrollment off. Device 1 creates the Group and writes in it.
-    stage_node(&root);
-    let (port, ca, stop, node) = serve_node(&root, false).await;
+    stage_node(&root, SPACE);
+    let (port, ca, stop, node) = serve_node(&root, SPACE, false).await;
     let mut p1 = open_profile(p1_dir.path(), [1; 16], &ca);
     let create = json!({"target": "hosted", "opId": "0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c",
         "name": "testing", "displayName": "Ada"})
@@ -3847,7 +3908,7 @@ async fn a_key_saved_while_enrollment_was_off_joins_once_it_is_on() {
     node.await.unwrap();
 
     // The node restarts with enrollment on, and both devices restart.
-    let (port, ca, stop, _) = serve_node(&root, true).await;
+    let (port, ca, stop, _) = serve_node(&root, SPACE, true).await;
     let mut p1 = open_profile(p1_dir.path(), [1; 16], &ca);
     let mut p2 = open_profile(p2_dir.path(), [2; 16], &ca);
     let error = p2.request(Operation::List, "{}").await.unwrap_err();
@@ -4581,4 +4642,149 @@ async fn no_answer_or_a_refused_sign_in_fails_the_whole_list() {
         let post = phone_plus(atlas.port, move |_| all);
         assert_eq!(phone_list(&mut phone, post).await, Err(code.to_owned()));
     }
+}
+
+/// A private server and Plus can hold a Group each under one ID. Neither takes
+/// the other's place, handle, key or messages, now or after a restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hosted_group_and_a_private_one_with_its_id_stay_two_groups() {
+    use mousse_net_core::cbor::{
+        self,
+        Value::{Bytes, Map, Text},
+    };
+    use mousse_spaces_client::{Enrollment, Operation, Profile};
+    let dirs = [(); 4].map(|()| tempfile::tempdir().unwrap());
+    let [private, node, maker, mine] = &dirs;
+    let mut store = Service::open(private.path()).unwrap();
+    let local = store.create(&key(3), [1; 16], "Private", "Mina").unwrap();
+    let space = local.group;
+    let (e, stop, task) = serve(store).await;
+    let (port, ca, _stop) = node_of(&node.path().join("node"), space, true).await;
+    let known = phone_plus(port, |_| Space::Well);
+    let plus = move |route: &'static str, body: Vec<u8>| match route {
+        "/v1/spaces/reserve" => {
+            let reply = Map(vec![
+                (1, Bytes(space.to_vec())),
+                (2, Text("reserved".into())),
+            ]);
+            std::future::ready(Some((200, cbor::encode(&reply))))
+        }
+        _ => known(route, body),
+    };
+    let mut maker = hosted_profile(maker.path(), [1; 16], &ca);
+    let input = json!({"opId":OP,"target":"hosted","name":"Atlas","displayName":"Ada"});
+    let made = maker
+        .plus_request("groups.create", &input.to_string(), plus.clone())
+        .await
+        .unwrap();
+    assert_eq!(made["state"], "created");
+
+    #[cfg(unix)]
+    protect(mine.path(), 0o700);
+    let open = |groups: &[u8]| {
+        let enrolled = groups.iter().map(|&n| Enrollment {
+            group: space,
+            signer: Box::new(key(n)),
+        });
+        let mut p = Profile::open(mine.path(), [2; 16], e.clone(), enrolled.collect()).unwrap();
+        p.set_hosted_roots(Some(vec![ca.clone()]));
+        p.set_plus_issuers(vec![key(0x11).public_key()]);
+        p
+    };
+    // Found on Plus first. Its handle is what the app keeps.
+    let mut p = open(&[]);
+    discover(&mut p, &[space]).await;
+    let found = phone_list(&mut p, plus.clone()).await.unwrap();
+    let saved = found[0]["groupId"].clone();
+    drop(p);
+
+    // The private one arrives. The other is still in the list, and its handle
+    // opens it and nothing else.
+    let mut p = open(&[3]);
+    let rows = phone_list(&mut p, plus.clone()).await.unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["name"], "Private");
+    let of_private = rows[0]["groupId"].clone();
+    assert_eq!(rows[1]["groupId"], saved);
+    let info = p
+        .plus_request(
+            "groups.info",
+            &json!({"groupId":saved}).to_string(),
+            plus.clone(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(info["name"], "Atlas");
+    let of_hosted = info["groupId"].clone();
+    assert_ne!(of_hosted, of_private);
+    // Only the private one has a server to name.
+    for (handle, named) in [(&of_private, true), (&of_hosted, false)] {
+        let list = json!({"action":"list","groupId":handle,"includeServer":true});
+        let listed = p
+            .plus_request("groups.devices", &list.to_string(), plus.clone())
+            .await
+            .unwrap();
+        assert_eq!(listed.get("server").is_some(), named);
+    }
+    // A new device is never added on the private server by a hosted Group's ID.
+    let add = json!({"action":"add","operationId":"add-1","group":hex::encode(space),
+        "memberId":info["myMemberId"]});
+    let refused = p.request(Operation::Devices, &add.to_string()).await;
+    assert_eq!(refused.unwrap_err().code(), "unsupported");
+
+    let both = [
+        (&of_private, hex::encode(local.general), "for the server"),
+        (
+            &of_hosted,
+            made["channelId"].as_str().unwrap().to_owned(),
+            "for Plus",
+        ),
+    ];
+    let mut sent = Vec::new();
+    for round in 0..3 {
+        for (n, (handle, channel, text)) in both.iter().enumerate() {
+            let send = json!({"groupId":handle,"channelId":channel,"text":text,
+                "clientMessageId":"same","mentions":[]});
+            let receipt = p
+                .plus_request("groups.send", &send.to_string(), plus.clone())
+                .await
+                .unwrap();
+            if round == 0 {
+                sent.push(receipt.clone());
+            }
+            assert_eq!(receipt, sent[n]);
+            let page = json!({"groupId":handle,"channelId":channel});
+            let page = p
+                .plus_request("groups.open", &page.to_string(), plus.clone())
+                .await
+                .unwrap();
+            let messages = page["messages"].as_array().unwrap();
+            assert_eq!(messages.len(), 1);
+            assert_eq!(messages[0]["text"], *text);
+        }
+        drop(p);
+        p = open(&[3]);
+        let rows = phone_list(&mut p, plus.clone()).await.unwrap();
+        let name = |h: &Value| {
+            let row = rows.iter().find(|r| r["groupId"] == *h).unwrap();
+            row["name"].clone()
+        };
+        assert_eq!(rows.len(), 2);
+        assert_eq!(name(&of_private), "Private");
+        assert_eq!(name(&of_hosted), "Atlas");
+    }
+
+    // Signing out of Plus takes only the hosted one.
+    p.request(Operation::HostedClear, "{}").await.unwrap();
+    drop(p);
+    let mut p = open(&[3]);
+    let rows = phone_list(&mut p, plus.clone()).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["groupId"], of_private);
+    let page = json!({"groupId":of_private,"channelId":hex::encode(local.general)});
+    let page = p.request(Operation::Open, &page.to_string()).await.unwrap();
+    assert_eq!(page["messages"][0]["text"], "for the server");
+    drop((p, maker));
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
 }

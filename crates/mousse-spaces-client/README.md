@@ -22,12 +22,15 @@ async fn start(
 }
 ```
 
-* Supply a stable 16-byte profile ID, 1â€“16 distinct enrolled Group IDs
+* Supply a stable 16-byte profile ID, any number of distinct enrolled Group IDs
   and one trusted `Endpoint { address, ca, spki, server }`. Use a loopback
   `SocketAddr` with a nonzero port, DER CA bytes (1â€“65536), a 32-byte TLS
   leaf SPKI SHA-256 pin and the server signing `PublicKey`. Each request
   checks trust and current authorization when connecting. Pairing is
   outside this interface. An IP endpoint always needs pinned trust.
+  For Groups on several servers call `Profile::open_servers` with one
+  `PrivateServer { endpoint, enrollments }` for each. Give each signing key
+  once. The same Group ID on two servers is two Groups.
 * Implement `SpaceSigner: Send + Sync` with `public_key(&self) -> PublicKey`
   and `sign(&self, record: &SpaceRecord) -> std::result::Result<RawSignature, SignerError>`.
   All types are re-exported. Bind the native handle to its enrolled Group
@@ -109,9 +112,31 @@ control listener, discovery, setup or pairing commands.
    }
    ```
 
-   Use 1â€“16 distinct Group IDs on one server, each with its own
+   Use any number of distinct Group IDs on one server, each with its own
    `<group-id>.key` containing exactly 32 raw bytes. All hex is lowercase.
    The JSON and CA files are limited to 64 KiB each.
+
+   For more servers add `servers`, each with its own key, pin and CA file in
+   the same directory, and its `groups`. Leave `groups` out for a server
+   you will join or create on. A signing key and a Group ID appear once in the
+   whole file. Without the three fields above, `servers` alone also works.
+
+   ```json
+   "servers": [{
+     "address": "192.0.2.7:8443",
+     "serverKey": "SERVER_PUBLIC_HEX",
+     "spki": "PIN",
+     "ca": "ca-2.der",
+     "groups": []
+   }]
+   ```
+
+   Each Group is reached at its own server only. When that server does not
+   answer, its Group is `unreachable` and no other server is asked. A Group
+   saved on a server that is no longer listed stays in `client.sqlite`, out of
+   use, and is there again under the same `groupId` once the server is back.
+   A Group on a private server and a hosted one can have the same wire ID.
+   They are two Groups with their own `groupId`, key and data.
 5. Start the isolated listener as described above. Launch the trusted
    executable by absolute path with the sole argument `stdio`, the private
    directory as cwd and anonymous stdin/stdout pipes. No environment settings
@@ -172,16 +197,16 @@ Terminate the process to cancel an in-flight call and treat writes as uncertain.
 | `groups.transfer.accept` | `groupId, opId, transferId, expectedRevision` | Version 2 only. Successor verifies the live offer, signs an `Acceptance` with its device key (60-second window), journals the reply and posts it to `#general`. Returns `{opId, groupId, transferId, expectedRevision, expires, state}` (`accepted` or `expired`). |
 | `groups.transfer.status` | `groupId, opId` | Version 2 only. Owner polls or completes a journaled transfer. Once the successor's acceptance appears within its 60-second window, journals and submits `Action::TransferOwner` and returns `{..., state: "committed", revision}`. After a prepared submission, reads the receipt via `command_status` and returns `uncertain` on a denied lookup, never resending. Also readable via `groups.commands.status`. |
 | `groups.commands.status` | `groupId, opId` | Reads the receipt without running the command: `{opId, state: "committed", result}`. A denied read (access may have changed since) returns `access_denied`, never absence. An unknown opId returns `unknown_operation`. |
-| `groups.join.preview` | `locator` | Parses a Join locator offline. Returns `{kind: "managed", expires}` for Plus or `{kind: "standalone", host, fingerprint, expires}` for the configured private server. A different private server returns `trust_failed`. |
+| `groups.join.preview` | `locator` | Parses a Join locator offline. Returns `{kind: "managed", expires}` for Plus or `{kind: "standalone", host, fingerprint, expires}` for a configured private server. Any other private server returns `trust_failed`. |
 | `groups.join` | `operationId, locator, displayName` | Applies with a new key. Returns `{operationId, state: "pending", comparison, expires}`. |
 | `groups.join.status` | `operationId` | Returns the pending result, `{state: "joined", groupId, memberId, channelId}`, `{state: "failed", errorCode: "closed"}`, or `{state: "cancelled"}`. For a private join, if a lost reply left no request ID, the child looks the request up on the server with the applicant key, saves its ID and answers as usual; `{state: "retry"}` means the server holds no request, asked only after the original could no longer land. `uncertain` means the server could not give that explicit answer (unreachable, busy or a storage fault), or less than a minute has passed since the last server challenge a join was signed for. |
 | `groups.join.cancel` | `operationId` | Withdraws the request and returns `{state: "cancelled"}`. Private requests can be looked up after a lost reply. For hosted recovery see below. An approval that committed first returns the joined result. |
-| `groups.devices` | `action: "list", groupId`, optional `cursor`, `revoked` | Returns `groupId, group, memberId`, up to 64 active (or, with `revoked: true`, revoked) `devices` of `deviceId, current, revoked`, optional `next`, and open `requests` of `requestId, comparison, expires` for this member. |
+| `groups.devices` | `action: "list", groupId`, optional `cursor`, `revoked`, `includeServer` | Returns `groupId, group, memberId`, up to 64 active (or, with `revoked: true`, revoked) `devices` of `deviceId, current, revoked`, optional `next`, and open `requests` of `requestId, comparison, expires` for this member. For a private Group also `server`, the fingerprint of its server's key, with `includeServer: true` or when the profile has several private servers. |
 | `groups.devices` | `action: "approve", groupId, opId, expectedRevision, requestId` | Approves a listed request for this member. Returns `revision, deviceId`. Journaled like other edits; repeating the opId returns the same receipt. |
 | `groups.devices` | `action: "revoke", groupId, opId, expectedRevision, deviceId` | Revokes one of this member's devices. Returns `revision`. |
-| `groups.devices` | `action: "add", operationId, group, memberId` | On the new device, with `group` and `memberId` from the other device's list. Returns `{operationId, state: "pending", requestId, comparison, expires}`. Repeat the same call after approval to get `{operationId, state: "added", groupId}`. |
+| `groups.devices` | `action: "add", operationId, group, memberId`, optional `server` | On the new device, with `group` and `memberId` from the other device's list. `server` is the `server` of that list. With several servers it is required, and without it the call is `invalid_request`. Returns `{operationId, state: "pending", requestId, comparison, expires}`. Repeat the same call after approval to get `{operationId, state: "added", groupId}`. |
 | `groups.protect` | `value` | Holds a private input in memory and returns a one-use `codeHandle`. For a server link the value is the setup link and code separated by whitespace. |
-| `groups.connect` | `intent: "create", locator: "server_link", codeHandle` | Parses the link offline and returns `candidateId, host, fingerprint, trust, capabilities` (`["create"]`). `trust` is `verified` only when the link names this profile's origin, server key and TLS pin, else `mismatch`. |
+| `groups.connect` | `intent: "create", locator: "server_link", codeHandle` | Parses the link offline and returns `candidateId, host, fingerprint, trust, capabilities` (`["create"]`). `trust` is `verified` only when the link names the origin, server key and TLS pin of one of this profile's servers, else `mismatch`. |
 | `groups.confirm` | `operationId, decision: "connect", candidateId` | Claims creator rights with the code. Returns `{state: "ready", serverHandle}` or `{state: "failed", errorCode}` (`trust_failed`, `pairing_failed`, `unsupported`). The candidate is single use. The creator key and claim are journaled per server before it is contacted. Any later confirmation for that server, under any `operationId`, resumes the saved claim through claim status and returns the same handle. While a sent finish could still commit (code lifetime plus the attempt window, 11 minutes) it returns `pairing_pending` and keeps the key. |
 | `groups.create` (private server) | `opId, target: {serverHandle}, name, displayName`, optional `projectId, agentIds` | Creates a Group as the claimed creator with a new owner key and enrolls it. Returns `{state: "created", groupId, channelId}`, `{state: "pending"}` when the reply was lost, or `{state: "failed", errorCode}`. A string `target` such as `"hosted"` goes to hosted creation (see below). Retry with the same `opId`. |
 | `groups.status` | `operationId` (the create `opId`) | `{state: "retry"}` when nothing was journaled, so nothing was sent. Otherwise looks up the receipt on the server without sending the create: the created result, or `retry` when the server has no such Group. Only an explicit `groups.create` with the same `opId` sends it again. |
@@ -275,8 +300,8 @@ Nothing is replayed automatically.
 
 A join is journaled under its `operationId` with a new software key before the
 server is contacted. The key is stored in `client.sqlite`, and a Group approved
-for it is enrolled at once and again on every start. Private joins must target this
-profile's own server; a locator is never followed elsewhere. The reviewed
+for it is enrolled at once and again on every start. Private joins must target one
+of this profile's own servers; a locator is never followed elsewhere. The reviewed
 origin, server key fingerprint and TLS pin are saved with the operation, and
 retry, status and cancel return `trust_failed` without contacting anything if
 the profile's endpoint has changed. At start, a joined Group is enrolled only if its saved
@@ -307,15 +332,15 @@ Pin the Plus issuer keys in `profile.json` as `"plusIssuers": ["SEC1_HEX", ...]`
 returns `unsupported` and every pass is `pass_invalid`. The parent can replace them later with
 `groups.issuers.set` (below) without rewriting files.
 
-**Profile with only hosted Groups.** The private server is optional. Leave
-out `address`, `serverKey`, `spki`, `groups` and `ca.der`, and give
+**Profile with only hosted Groups.** Private servers are optional. Leave
+out `address`, `serverKey`, `spki`, `groups`, `servers` and `ca.der`, and give
 `plusIssuers` instead:
 
 ```json
 { "version": 1, "profileId": "PROFILE_ID", "plusIssuers": ["SEC1_HEX"] }
 ```
 
-Give all three of `address`, `serverKey` and `spki` (with 1-16 `groups`) or
+Give all three of `address`, `serverKey` and `spki` (with any `groups`) or
 none of them. A profile with neither a private server nor issuer keys is
 refused at `hello` with `storage_unavailable`. A profile with only issuer keys supports
 hosted invitations and joins in version 2. A version 1 session lists no
@@ -392,8 +417,8 @@ Once created or joined, a hosted Group appears in `groups.list` and works with
 `groups.history` and the Group edits, each using the current `open` pass.
 Passes and nodes are kept in memory only, so after a restart every hosted
 Group asks again. The device key lives in `client.sqlite` and is enrolled at
-every start. Plus admits hosted Groups against the current plan. The private
-server enrollment limit applies only to private Groups.
+every start. Plus admits hosted Groups against the current plan. A profile
+itself sets no limit on how many Groups it holds.
 
 Hosted nodes are trusted through the public WebPKI roots. In test and debug
 builds only (a release build refuses it), add `"hostedRoots": "FILE"` to `profile.json` naming one DER root
@@ -402,7 +427,7 @@ certificate in the profile directory; this also allows a
 `cargo test --locked -p mousse-spaces-client --test hosted`.
 
 A profile may start with no enrolled Groups and pair as creator. The setup
-link must name this profile's own server. Protected inputs and candidates
+link must name one of this profile's own servers. Protected inputs and candidates
 live only in memory, at most eight each. The creator key, owner keys and
 added device keys are stored in `client.sqlite` with their reviewed
 destination, and Groups created or added here are enrolled again on start.

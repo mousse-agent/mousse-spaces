@@ -5,8 +5,8 @@ use super::{
     connect, counter, object, Profile,
 };
 use crate::{
-    profile::{destination, enroll, fixed},
-    Failure, Result, INVALID, STORAGE,
+    profile::{destination, fixed, Home},
+    Endpoint, Failure, Result, INVALID, STORAGE,
 };
 use mousse_net_core::identity::SoftwareKey;
 use rusqlite::{params, OptionalExtension};
@@ -16,6 +16,7 @@ use spaces_core::{
     wire::{Action, DeviceRequest},
     Id,
 };
+use std::sync::Arc;
 use zeroize::Zeroizing;
 
 #[derive(Deserialize)]
@@ -28,6 +29,9 @@ enum Request {
         cursor: Option<String>,
         #[serde(default)]
         revoked: bool,
+        /// Also name the server, for a new device that has several.
+        #[serde(default)]
+        include_server: bool,
     },
     #[serde(rename = "approve", rename_all = "camelCase")]
     Approve {
@@ -49,6 +53,9 @@ enum Request {
         operation_id: String,
         group: String,
         member_id: String,
+        /// The server's key fingerprint, needed only with several servers.
+        #[serde(default)]
+        server: Option<String>,
     },
 }
 
@@ -58,9 +65,19 @@ pub(super) async fn devices(profile: &mut Profile, input: &str) -> Result<Value>
             group_id,
             cursor,
             revoked,
+            include_server,
         } => {
             let after = cursor.as_deref().map(fixed).transpose()?;
-            list(profile, &group_id, after, revoked).await
+            let mut out = list(profile, &group_id, after, revoked).await?;
+            // A parent that checks fields exactly gets a new one only when it
+            // asked, or when it gave this profile several servers.
+            if include_server || profile.servers.len() > 1 {
+                let binding = profile.groups.iter().find(|g| g.handle == group_id);
+                if let Some(Home::Private(server)) = binding.map(|b| &b.home) {
+                    out["server"] = json!(hex::encode(server.server.fingerprint()));
+                }
+            }
+            Ok(out)
         }
         Request::Approve {
             group_id,
@@ -72,7 +89,7 @@ pub(super) async fn devices(profile: &mut Profile, input: &str) -> Result<Value>
             if profile
                 .groups
                 .iter()
-                .any(|g| g.handle == group_id && g.hosted.is_some())
+                .any(|g| g.handle == group_id && g.hosted().is_some())
             {
                 return Err(Failure("unsupported"));
             }
@@ -92,7 +109,7 @@ pub(super) async fn devices(profile: &mut Profile, input: &str) -> Result<Value>
             }
             // Approve only a request this device just listed, with its exact key.
             let applicant = {
-                let mut client = connect(&profile.endpoint, &profile.groups, &group_id).await?;
+                let mut client = connect(&profile.groups, &group_id).await?;
                 let list = client.devices(None, false).await?;
                 list.requests
                     .into_iter()
@@ -117,9 +134,7 @@ pub(super) async fn devices(profile: &mut Profile, input: &str) -> Result<Value>
             device_id,
         } => {
             let device: Id = fixed(&device_id)?;
-            let member = connect(&profile.endpoint, &profile.groups, &group_id)
-                .await?
-                .member();
+            let member = connect(&profile.groups, &group_id).await?.member();
             let text = json!({"kind":"device.revoke","expectedRevision":expected_revision,
                 "deviceId":device_id})
             .to_string();
@@ -137,20 +152,19 @@ pub(super) async fn devices(profile: &mut Profile, input: &str) -> Result<Value>
             operation_id,
             group,
             member_id,
+            server,
         } => {
-            if !profile.private {
+            if profile.servers.is_empty() {
                 return Err(Failure("unsupported"));
             }
-            if let Ok(group_id) = fixed::<16>(&group) {
-                if profile
-                    .groups
-                    .iter()
-                    .any(|g| g.group == group_id && g.hosted.is_some())
-                {
-                    return Err(Failure("unsupported"));
-                }
-            }
-            add(profile, &operation_id, &group, &member_id).await
+            add(
+                profile,
+                &operation_id,
+                &group,
+                &member_id,
+                server.as_deref(),
+            )
+            .await
         }
     }
 }
@@ -164,7 +178,6 @@ async fn replayed(
 ) -> Result<Value> {
     let receipt = execute(
         &mut profile.db,
-        &profile.endpoint,
         &profile.groups,
         scope,
         op,
@@ -197,7 +210,6 @@ async fn command(
     }
     let receipt = execute(
         &mut profile.db,
-        &profile.endpoint,
         &profile.groups,
         scope,
         op,
@@ -221,7 +233,7 @@ async fn list(
         .find(|g| g.handle == scope)
         .ok_or(crate::DENIED)?;
     let group = binding.group;
-    let mut client = connect(&profile.endpoint, &profile.groups, scope).await?;
+    let mut client = connect(&profile.groups, scope).await?;
     let member = client.member();
     let list = client.devices(after, revoked).await?;
     let devices: Vec<Value> = list
@@ -318,23 +330,47 @@ fn pending(op: &str, row: &Row) -> Result<Value> {
     )
 }
 
-async fn add(profile: &mut Profile, op: &str, group: &str, member: &str) -> Result<Value> {
+/// The server a new device applies to. A Group ID goes only to the one named.
+fn applying(profile: &Profile, fingerprint: Option<&str>) -> Result<Arc<Endpoint>> {
+    let found = match (fingerprint, profile.servers.as_slice()) {
+        (None, [only]) => Some(only),
+        (None, _) => return Err(INVALID),
+        (Some(f), servers) => {
+            let f: [u8; 32] = fixed(f)?;
+            servers.iter().find(|s| s.server.fingerprint() == f)
+        }
+    };
+    found.cloned().ok_or(Failure("trust_failed"))
+}
+
+async fn add(
+    profile: &mut Profile,
+    op: &str,
+    group: &str,
+    member: &str,
+    server: Option<&str>,
+) -> Result<Value> {
     if !token(op) {
         return Err(INVALID);
     }
-    let request = json!({"group":group,"memberId":member}).to_string();
+    let mut request = json!({"group":group,"memberId":member});
+    if let Some(server) = server {
+        request["server"] = json!(server);
+    }
+    let request = request.to_string();
     let saved = row(profile, op)?;
     let row = match saved {
         Some(row) if row.request != request => return Err(Failure("id_conflict")),
-        Some(row) => {
-            if row.destination != destination(&profile.endpoint)? {
-                return Err(Failure("trust_failed"));
-            }
-            row
-        }
+        Some(row) => row,
         None => {
             let (group, member): (Id, Id) = (fixed(group)?, fixed(member)?);
-            if profile.groups.iter().any(|g| g.group == group) {
+            // Most likely the hosted Group is meant, which adds no devices this
+            // way. No private server hears of it, unless one is named.
+            if server.is_none() && profile.groups.iter().any(|g| g.hosts(group)) {
+                return Err(Failure("unsupported"));
+            }
+            let server = applying(profile, server)?;
+            if profile.on_server(&server, group).is_some() {
                 return Err(Failure("existing"));
             }
             let key = loop {
@@ -352,16 +388,17 @@ async fn add(profile: &mut Profile, op: &str, group: &str, member: &str) -> Resu
                     group,
                     member,
                     &*key.secret_bytes(),
-                    destination(&profile.endpoint)?
+                    destination(&server)?
                 ],
             )?;
             row(profile, op)?.ok_or(STORAGE)?
         }
     };
     let key = SoftwareKey::from_secret_bytes(&row.secret).map_err(|_| STORAGE)?;
+    let server = profile.server_for(&row.destination)?;
     // Approved already, even if an earlier reply was lost.
-    match profile.endpoint.open(&key, row.group).await {
-        Ok(_) => return added(profile, op, &row, key),
+    match server.open(&key, row.group).await {
+        Ok(_) => return added(profile, &server, op, &row, key),
         Err(spaces_client::Error::Denied) => {}
         Err(other) => return Err(other.into()),
     }
@@ -373,10 +410,7 @@ async fn add(profile: &mut Profile, op: &str, group: &str, member: &str) -> Resu
             return pending(op, &row);
         }
     }
-    let request = profile
-        .endpoint
-        .add_device(&key, row.group, row.member)
-        .await?;
+    let request = server.add_device(&key, row.group, row.member).await?;
     profile.db.execute(
         "UPDATE device_adds SET request_id=?,expires=?,state='pending' WHERE op_id=?",
         params![request.id, request.expires as i64, op],
@@ -388,21 +422,16 @@ async fn add(profile: &mut Profile, op: &str, group: &str, member: &str) -> Resu
     pending(op, &row)
 }
 
-fn added(profile: &mut Profile, op: &str, row: &Row, key: SoftwareKey) -> Result<Value> {
-    if !profile.groups.iter().any(|g| g.group == row.group) {
-        let (id, endpoint) = (profile.profile_id, profile.endpoint.clone());
-        enroll(&mut profile.groups, id, &endpoint, row.group, Box::new(key))?;
-        profile.sort();
-    }
+fn added(
+    profile: &mut Profile,
+    server: &Arc<Endpoint>,
+    op: &str,
+    row: &Row,
+    key: SoftwareKey,
+) -> Result<Value> {
+    let handle = profile.bind(server, row.group, key)?;
     profile
         .db
         .execute("UPDATE device_adds SET state='added' WHERE op_id=?", [op])?;
-    let handle = profile
-        .groups
-        .iter()
-        .find(|g| g.group == row.group)
-        .ok_or(STORAGE)?
-        .handle
-        .clone();
     Ok(json!({"operationId":op,"state":"added","groupId":handle}))
 }

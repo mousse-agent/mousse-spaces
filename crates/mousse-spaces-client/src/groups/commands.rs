@@ -1,7 +1,10 @@
 //! Signed Group edits with a durable journal. A command is committed locally
 //! before it is sent. Only an explicit retry with the same opId resends it.
 use super::{connect, counter, fixed, object, Profile};
-use crate::{profile::Binding, Failure, Result, DENIED, INVALID, STORAGE};
+use crate::{
+    profile::{Binding, Home},
+    Failure, Result, DENIED, INVALID, STORAGE,
+};
 use rusqlite::{params, OptionalExtension};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -144,14 +147,13 @@ fn journaled(
 /// not proof that no receipt exists, and the server closes that connection, so
 /// the resend uses a fresh one and rechecks access itself.
 async fn replay(
-    endpoint: &Endpoint,
     groups: &[Binding],
     scope: &str,
     request: &str,
     record: &[u8],
     expected: u64,
 ) -> Result<Receipt> {
-    let mut client = connect(endpoint, groups, scope).await?;
+    let mut client = connect(groups, scope).await?;
     let id = match receipt_id(&mut client, request, record).await? {
         Ok(id) => id,
         // A denied read is not proof of absence: access may have changed after
@@ -176,7 +178,6 @@ fn restore(client: &Client<'_, Binding>, record: &[u8]) -> Result<PreparedComman
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn execute(
     db: &mut rusqlite::Connection,
-    endpoint: &Endpoint,
     groups: &[Binding],
     scope: &str,
     op: &str,
@@ -184,18 +185,7 @@ pub(super) async fn execute(
     expected: u64,
     action: Option<Action>,
 ) -> Result<Receipt> {
-    execute_with(
-        db,
-        endpoint,
-        groups,
-        scope,
-        op,
-        request,
-        Some(expected),
-        action,
-        None,
-    )
-    .await
+    execute_with(db, groups, scope, op, request, Some(expected), action, None).await
 }
 
 /// [`execute`] for a personal command that takes no reviewed revision (a mute):
@@ -203,25 +193,13 @@ pub(super) async fn execute(
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn execute_current(
     db: &mut rusqlite::Connection,
-    endpoint: &Endpoint,
     groups: &[Binding],
     scope: &str,
     op: &str,
     request: &str,
     action: Action,
 ) -> Result<Receipt> {
-    execute_with(
-        db,
-        endpoint,
-        groups,
-        scope,
-        op,
-        request,
-        None,
-        Some(action),
-        None,
-    )
-    .await
+    execute_with(db, groups, scope, op, request, None, Some(action), None).await
 }
 
 /// A new bot's key, kept beside the journal entry of its registration and
@@ -235,7 +213,6 @@ pub(super) struct BotKey<'a> {
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn execute_with(
     db: &mut rusqlite::Connection,
-    endpoint: &Endpoint,
     groups: &[Binding],
     scope: &str,
     op: &str,
@@ -245,11 +222,11 @@ pub(super) async fn execute_with(
     beside: Option<BotKey<'_>>,
 ) -> Result<Receipt> {
     if let Some((record, expected)) = journaled(db, scope, op, request)? {
-        let receipt = replay(endpoint, groups, scope, request, &record, expected).await?;
+        let receipt = replay(groups, scope, request, &record, expected).await?;
         keep_receipt(db, scope, op, receipt.id)?;
         return Ok(receipt);
     }
-    let mut client = connect(endpoint, groups, scope).await?;
+    let mut client = connect(groups, scope).await?;
     let action = action.ok_or(STORAGE)?;
     // Without a reviewed revision, sign at this session's own.
     let expected = expected.unwrap_or_else(|| client.revision());
@@ -327,7 +304,7 @@ async fn resume(profile: &mut Profile, scope: &str, op: &str) -> Result<Option<V
     let Some((request, record, expected, _settled)) = row else {
         return Err(UNKNOWN);
     };
-    let mut client = connect(&profile.endpoint, &profile.groups, scope).await?;
+    let mut client = connect(&profile.groups, scope).await?;
     match receipt_id(&mut client, &request, &record).await? {
         Ok(id) => {
             keep_receipt(&mut profile.db, scope, op, id)?;
@@ -360,15 +337,9 @@ pub(super) fn output(
     Ok(match request["kind"].as_str() {
         Some("invite.issue") => {
             let expires = request["expires"].as_u64().ok_or(STORAGE)?;
-            let group = profile
-                .groups
-                .iter()
-                .find(|g| g.handle == scope)
-                .ok_or(DENIED)?
-                .group;
             let invite = r.id.ok_or(STORAGE)?;
             json!({"groupId":scope,"inviteId":hex::encode(invite),"purpose":"member",
-                "locator":invitation(profile, group, invite, expires)?,"expires":expires})
+                "locator":invitation(profile, scope, invite, expires)?,"expires":expires})
         }
         Some("bots.register") => json!({"revision":revision,"botId":id()?}),
         Some("channels.create" | "channels.update") => {
@@ -385,9 +356,8 @@ pub(super) fn output(
 }
 
 /// A private invitation must name a publicly reachable server.
-fn private_destination(profile: &Profile) -> Result<locator::Destination> {
+fn private_destination(endpoint: &Endpoint) -> Result<locator::Destination> {
     use sha2::{Digest, Sha256};
-    let endpoint = &profile.endpoint;
     if endpoint.address.loopback().is_some() {
         return Err(UNSUPPORTED);
     }
@@ -409,20 +379,20 @@ fn private_destination(profile: &Profile) -> Result<locator::Destination> {
     }))
 }
 
-fn invitation(profile: &Profile, group: Id, invite: Id, expires: u64) -> Result<String> {
+/// A link to one Group on the server that holds it.
+fn invitation(profile: &Profile, scope: &str, invite: Id, expires: u64) -> Result<String> {
     let binding = profile
         .groups
         .iter()
-        .find(|b| b.group == group)
+        .find(|b| b.handle == scope)
         .ok_or(DENIED)?;
-    let destination = if binding.hosted.is_some() {
-        locator::Destination::Managed
-    } else {
-        private_destination(profile)?
+    let destination = match &binding.home {
+        Home::Plus(_) => locator::Destination::Managed,
+        Home::Private(server) => private_destination(server)?,
     };
     let link = locator::Locator::Join {
         destination,
-        group,
+        group: binding.group,
         invite,
         expires,
     };
@@ -469,17 +439,16 @@ pub(super) async fn invite(profile: &mut Profile, input: &str) -> Result<Value> 
         ),
         _ => return Err(INVALID),
     };
-    let client = connect(&profile.endpoint, &profile.groups, &req.group_id).await?;
+    let client = connect(&profile.groups, &req.group_id).await?;
     if let Action::Invite(expires) = action {
         // Check the locator can be issued before creating a live invitation.
-        invitation(profile, client.group(), [1; 16], expires)?;
+        invitation(profile, &req.group_id, [1; 16], expires)?;
     }
     let text = request.to_string();
     let expected = client.revision();
     drop(client);
     let receipt = execute(
         &mut profile.db,
-        &profile.endpoint,
         &profile.groups,
         &req.group_id,
         &req.op_id,
@@ -502,7 +471,7 @@ struct PendingList {
 pub(super) async fn pending_list(profile: &mut Profile, input: &str) -> Result<Value> {
     let req: PendingList = object(input)?;
     let after = req.cursor.as_deref().map(fixed).transpose()?;
-    let mut client = connect(&profile.endpoint, &profile.groups, &req.group_id).await?;
+    let mut client = connect(&profile.groups, &req.group_id).await?;
     let group = client.group();
     let rows = client.pending(after).await?;
     let requests: Vec<Value> = rows
@@ -555,7 +524,7 @@ pub(super) async fn pending_decide(profile: &mut Profile, input: &str) -> Result
     let request = json!({"kind":"pending.decide","requestId":req.request_id,
         "approve":req.approve,"expectedRevision":req.expected_revision});
     let text = request.to_string();
-    let mut client = connect(&profile.endpoint, &profile.groups, &req.group_id).await?;
+    let mut client = connect(&profile.groups, &req.group_id).await?;
     let action = if journaled(&profile.db, &req.group_id, &req.op_id, &text)?.is_some() {
         // The journal holds the signed decision. It is never re-signed.
         None
@@ -568,7 +537,6 @@ pub(super) async fn pending_decide(profile: &mut Profile, input: &str) -> Result
     drop(client);
     let receipt = execute(
         &mut profile.db,
-        &profile.endpoint,
         &profile.groups,
         &req.group_id,
         &req.op_id,
@@ -684,7 +652,7 @@ fn retire(
     if let Some(binding) = profile
         .groups
         .iter()
-        .find(|g| g.handle == scope && g.hosted.is_some())
+        .find(|g| g.handle == scope && g.hosted().is_some())
     {
         let group = binding.group;
         deleted_aliases = tx
@@ -783,7 +751,6 @@ pub(super) async fn channel(profile: &mut Profile, input: &str, update: bool) ->
     let text = request.to_string();
     let receipt = execute(
         &mut profile.db,
-        &profile.endpoint,
         &profile.groups,
         &req.group_id,
         &req.op_id,
@@ -821,7 +788,6 @@ pub(super) async fn permissions(profile: &mut Profile, input: &str) -> Result<Va
     };
     let receipt = execute(
         &mut profile.db,
-        &profile.endpoint,
         &profile.groups,
         &req.group_id,
         &req.op_id,
@@ -854,7 +820,6 @@ pub(super) async fn retention(profile: &mut Profile, input: &str) -> Result<Valu
     let text = request.to_string();
     let receipt = execute(
         &mut profile.db,
-        &profile.endpoint,
         &profile.groups,
         &req.group_id,
         &req.op_id,
@@ -889,7 +854,6 @@ pub(super) async fn posting(profile: &mut Profile, input: &str) -> Result<Value>
     let text = request.to_string();
     let receipt = execute(
         &mut profile.db,
-        &profile.endpoint,
         &profile.groups,
         &req.group_id,
         &req.op_id,
@@ -925,7 +889,6 @@ pub(super) async fn mute(profile: &mut Profile, input: &str) -> Result<Value> {
     // Prepared and sent on one session, at its revision: a mute does not change it.
     let receipt = execute_current(
         &mut profile.db,
-        &profile.endpoint,
         &profile.groups,
         &req.group_id,
         &req.op_id,
@@ -974,14 +937,13 @@ pub(super) async fn depart(profile: &mut Profile, input: &str, delete: bool) -> 
     } else if delete {
         Some(Action::DeleteGroup)
     } else {
-        let client = connect(&profile.endpoint, &profile.groups, &req.group_id).await?;
+        let client = connect(&profile.groups, &req.group_id).await?;
         let me = client.member();
         drop(client);
         Some(Action::RemoveMember(me))
     };
     let receipt = match execute(
         &mut profile.db,
-        &profile.endpoint,
         &profile.groups,
         &req.group_id,
         &req.op_id,
