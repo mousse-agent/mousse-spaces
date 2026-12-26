@@ -1355,8 +1355,10 @@ mod tests {
             let reply = timeout(DEADLINE * 2, read_frame(&mut s, REPLY_MAX)).await;
             let reply = reply.expect("no answer in time").unwrap().unwrap();
             assert_eq!(reply, cbor::encode(&error("busy")));
-            // It let go of the Space, and is not told before a thread is free.
-            assert_eq!(engine.turns.queued([1; 16]), 0);
+            // It let go of the Space, though both threads are still in use, and
+            // is not told before one is free.
+            let turn = timeout(DEADLINE / 2, engine.turns.group([1; 16])).await;
+            drop(turn.expect("the Space is still taken"));
             assert_eq!(told(&l).await, None);
             drop(threads);
             let free = timeout(DEADLINE, l.next()).await;
@@ -1370,10 +1372,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         serving(async {
             let engine = standalone(dir.path(), &Hooks::default());
-            let soon = || Instant::now() + Duration::from_millis(100);
             // Started in time: its result counts, however late it is.
-            let slow = engine.run_by(soon(), |_| {
-                std::thread::sleep(Duration::from_millis(400));
+            let until = Instant::now() + Duration::from_secs(1);
+            let slow = engine.run_by(until, move |_| {
+                while Instant::now() < until + Duration::from_millis(100) {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
                 1
             });
             assert_eq!(slow.await.unwrap(), Some(1));
@@ -1381,7 +1385,8 @@ mod tests {
             let threads = occupy(&engine).await;
             let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let held = ran.clone();
-            let late = engine.run_by(soon(), move |_| {
+            let soon = Instant::now() + Duration::from_millis(100);
+            let late = engine.run_by(soon, move |_| {
                 held.store(true, std::sync::atomic::Ordering::SeqCst)
             });
             assert_eq!(late.await.unwrap(), None);
