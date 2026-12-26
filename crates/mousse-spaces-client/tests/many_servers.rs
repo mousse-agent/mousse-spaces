@@ -423,6 +423,22 @@ async fn creations_and_new_devices_go_to_the_server_they_name() {
     )
     .await
     .unwrap();
+    // The list names it. A profile with one server says so only when asked, as
+    // its parent may not know the field.
+    assert_eq!(own["server"], hex::encode(b.server.fingerprint()));
+    drop(p);
+    let mut p = open(&root, 1, &[&b]);
+    for (asked, named) in [(false, None), (true, own.get("server"))] {
+        let mut list = json!({"action":"list","groupId":made["groupId"]});
+        if asked {
+            list["includeServer"] = json!(true);
+        }
+        let same = call(&mut p, Operation::Devices, list).await.unwrap();
+        assert_eq!(same["devices"], own["devices"]);
+        assert_eq!(same.get("server"), named);
+    }
+    drop(p);
+    let mut p = open(&root, 1, &[&a, &b]);
     let mut second = open(&laptop, 2, &[&a, &b]);
     let mut add = json!({"action":"add","operationId":"add-1","group":own["group"],
         "memberId":own["memberId"]});
@@ -435,7 +451,7 @@ async fn creations_and_new_devices_go_to_the_server_they_name() {
         call(&mut second, Operation::Devices, add.clone()).await,
         Err("trust_failed")
     );
-    add["server"] = json!(hex::encode(b.server.fingerprint()));
+    add["server"] = own["server"].clone();
     let pending = call(&mut second, Operation::Devices, add.clone())
         .await
         .unwrap();

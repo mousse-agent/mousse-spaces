@@ -4717,6 +4717,15 @@ async fn a_hosted_group_and_a_private_one_with_its_id_stay_two_groups() {
     assert_eq!(info["name"], "Atlas");
     let of_hosted = info["groupId"].clone();
     assert_ne!(of_hosted, of_private);
+    // Only the private one has a server to name.
+    for (handle, named) in [(&of_private, true), (&of_hosted, false)] {
+        let list = json!({"action":"list","groupId":handle,"includeServer":true});
+        let listed = p
+            .plus_request("groups.devices", &list.to_string(), plus.clone())
+            .await
+            .unwrap();
+        assert_eq!(listed.get("server").is_some(), named);
+    }
     // A new device is never added on the private server by a hosted Group's ID.
     let add = json!({"action":"add","operationId":"add-1","group":hex::encode(space),
         "memberId":info["myMemberId"]});

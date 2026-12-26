@@ -5,7 +5,7 @@ use super::{
     connect, counter, object, Profile,
 };
 use crate::{
-    profile::{destination, fixed},
+    profile::{destination, fixed, Home},
     Endpoint, Failure, Result, INVALID, STORAGE,
 };
 use mousse_net_core::identity::SoftwareKey;
@@ -29,6 +29,9 @@ enum Request {
         cursor: Option<String>,
         #[serde(default)]
         revoked: bool,
+        /// Also name the server, for a new device that has several.
+        #[serde(default)]
+        include_server: bool,
     },
     #[serde(rename = "approve", rename_all = "camelCase")]
     Approve {
@@ -62,9 +65,19 @@ pub(super) async fn devices(profile: &mut Profile, input: &str) -> Result<Value>
             group_id,
             cursor,
             revoked,
+            include_server,
         } => {
             let after = cursor.as_deref().map(fixed).transpose()?;
-            list(profile, &group_id, after, revoked).await
+            let mut out = list(profile, &group_id, after, revoked).await?;
+            // A parent that checks fields exactly gets a new one only when it
+            // asked, or when it gave this profile several servers.
+            if include_server || profile.servers.len() > 1 {
+                let binding = profile.groups.iter().find(|g| g.handle == group_id);
+                if let Some(Home::Private(server)) = binding.map(|b| &b.home) {
+                    out["server"] = json!(hex::encode(server.server.fingerprint()));
+                }
+            }
+            Ok(out)
         }
         Request::Approve {
             group_id,
