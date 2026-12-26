@@ -51,27 +51,29 @@ impl Service {
     /// Install on v2 or replace a policy with a newer version, without
     /// changing the membership revision or deleting any over-limit data.
     pub fn set_limits(&self, group: Id, limits: GroupLimits) -> Result<()> {
-        let mut db = self.database(group)?;
-        let tx = db.transaction_with_behavior(Immediate)?;
-        limits.install(&tx)?;
-        tx.commit()?;
-        Ok(())
+        self.with(group, |db| {
+            let tx = db.transaction_with_behavior(Immediate)?;
+            limits.install(&tx)?;
+            tx.commit()?;
+            Ok(())
+        })
     }
 
     pub fn limits(&self, group: Id) -> Result<Option<GroupLimits>> {
-        current(&self.database(group)?)
+        self.with(group, |db| current(db))
     }
 
     /// A consistent observation, never a reservation for a later write.
     pub fn usage(&self, group: Id) -> Result<GroupUsage> {
-        let mut db = self.database(group)?;
-        let tx = db.transaction()?;
-        if !supports_enrollment(&tx)? {
-            return Err(Denied.into());
-        }
-        let usage = measure(&tx)?;
-        tx.commit()?;
-        Ok(usage)
+        self.with(group, |db| {
+            let tx = db.transaction()?;
+            if !supports_enrollment(&tx)? {
+                return Err(Denied.into());
+            }
+            let usage = measure(&tx)?;
+            tx.commit()?;
+            Ok(usage)
+        })
     }
 }
 

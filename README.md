@@ -379,6 +379,13 @@ the exclusive boundary for the next page. Only plain text up to 16 KiB is
 supported. No edits, replies, mentions, subscriptions, search or retention.
 
 This listener serializes store operations and reply release across Groups.
+It keeps the files of up to 64 Groups open and checks all of a file only when
+it opens it, so reading the newest messages takes as long with a long history
+as with a short one. Every request still reads membership, access and policy
+again. A file
+unused for ten minutes is closed when another Group is used. While the server
+runs, new messages can be in a file's `-wal` sidecar only: stop the server
+before copying its files for a backup.
 It sets no limit on signed-in or live devices. Only 64 sockets at a time may
 be signing in; others wait their turn. Each signed-in socket costs one file
 descriptor, so raise the process limit (`ulimit -n`, `LimitNOFILE=`) for a

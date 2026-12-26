@@ -274,12 +274,17 @@ fn approved(db: &Connection, pending: Id, applicant: &[u8], invite: Option<Id>) 
 }
 
 impl Service {
-    pub(crate) fn remote_database(&self, group: Id) -> Result<Connection> {
-        let db = self.database(group)?;
-        if !supports_enrollment(&db)? {
-            return Err(Denied.into());
-        }
-        Ok(db)
+    pub(crate) fn with_remote<T>(
+        &self,
+        group: Id,
+        f: impl FnOnce(&mut Connection) -> Result<T>,
+    ) -> Result<T> {
+        self.with(group, |db| {
+            if !supports_enrollment(db)? {
+                return Err(Denied.into());
+            }
+            f(db)
+        })
     }
 
     pub fn create_signed(
@@ -343,20 +348,21 @@ impl Service {
             Some((_, saved, _)) if saved != intent => return Err(Conflict.into()),
             Some((group, _, true)) => group,
         };
-        let db = self.database(group)?;
-        Ok(Some(db.query_row(
-            "SELECT d.member_id,r.result FROM receipts r JOIN devices d ON r.actor=d.pub
+        self.with(group, |db| {
+            Ok(Some(db.query_row(
+                "SELECT d.member_id,r.result FROM receipts r JOIN devices d ON r.actor=d.pub
              JOIN channels c ON c.id=r.result
              WHERE r.actor=? AND r.op=? AND r.intent=? AND r.revision=1 AND c.is_general",
-            params![owner.device.as_bytes().as_slice(), mutation.op, intent],
-            |r| {
-                Ok(Created {
-                    group,
-                    owner: r.get(0)?,
-                    general: r.get(1)?,
-                })
-            },
-        )?))
+                params![owner.device.as_bytes().as_slice(), mutation.op, intent],
+                |r| {
+                    Ok(Created {
+                        group,
+                        owner: r.get(0)?,
+                        general: r.get(1)?,
+                    })
+                },
+            )?))
+        })
     }
 
     /// A socket proof cannot authorize an unsigned local administration command.
@@ -375,37 +381,15 @@ impl Service {
             return Err(Denied.into());
         }
         let group = proof.group().ok_or(Denied)?;
-        let db = self.remote_database(group)?;
         let session = Session {
             source: crate::Source::Local(self),
             group,
             key: proof.actor(),
-            live: false,
         };
-        if !matches!(session.principal(&db)?, Principal::Person { .. }) {
+        let actor = self.with_remote(group, |db| session.principal(db))?;
+        if !matches!(actor, Principal::Person { .. }) {
             return Err(Denied.into());
         }
-        Ok(RemoteSession(session))
-    }
-
-    /// `remote` for one poll of live delivery: the same checks, through the
-    /// file the polls of this Group share.
-    pub fn remote_live(&self, proof: &Proof) -> Result<RemoteSession<'_>> {
-        if !matches!(proof.login(), Login::Open) {
-            return Err(Denied.into());
-        }
-        let session = Session {
-            source: crate::Source::Local(self),
-            group: proof.group().ok_or(Denied)?,
-            key: proof.actor(),
-            live: true,
-        };
-        session.transaction(Deferred, |db, actor| {
-            if !supports_enrollment(db)? || !matches!(actor, Principal::Person { .. }) {
-                return Err(Denied.into());
-            }
-            Ok(())
-        })?;
         Ok(RemoteSession(session))
     }
 
@@ -415,25 +399,27 @@ impl Service {
             Login::PendingCancel(id) => (*id, true),
             _ => return Err(Denied.into()),
         };
-        let mut db = self.remote_database(proof.group().ok_or(Denied)?)?;
-        pending_request(&mut db, proof.actor(), id, cancel, None, now, &|| Ok(()))
+        self.with_remote(proof.group().ok_or(Denied)?, |db| {
+            pending_request(db, proof.actor(), id, cancel, None, now, &|| Ok(()))
+        })
     }
 
     pub fn request_join(&self, proof: &Proof, now: u64) -> Result<Pending> {
         let Login::Join { invite, display } = proof.login() else {
             return Err(Denied.into());
         };
-        let mut db = self.remote_database(proof.group().ok_or(Denied)?)?;
-        request_join(
-            &mut db,
-            proof.actor(),
-            *invite,
-            display,
-            now,
-            None,
-            None,
-            &|| Ok(()),
-        )
+        self.with_remote(proof.group().ok_or(Denied)?, |db| {
+            request_join(
+                db,
+                proof.actor(),
+                *invite,
+                display,
+                now,
+                None,
+                None,
+                &|| Ok(()),
+            )
+        })
     }
 
     /// The proving applicant key's own request for one invitation: its ID and
@@ -443,24 +429,26 @@ impl Service {
         let Login::PendingFind(invite) = proof.login() else {
             return Err(Denied.into());
         };
+        let found = self.with_remote(proof.group().ok_or(Denied)?, |db| {
+            let key = proof.actor();
+            let key = key.as_bytes().as_slice();
+            // Read first: a key with no request never takes the write lock.
+            let first = lookup(db, invite, key)?;
+            if first != Lookup::None && !matches!(first, Lookup::Unknown) {
+                let tx = db.transaction_with_behavior(Immediate)?;
+                prune(&tx, now)?;
+                let found = lookup(&tx, invite, key)?;
+                tx.commit()?;
+                return Ok(found);
+            }
+            Ok(first)
+        });
         // A Group that does not exist, or does not take joins, answers as one
         // where this key has no request: a lookup never reveals existence.
-        let mut db = match self.remote_database(proof.group().ok_or(Denied)?) {
-            Err(Error::Policy(Denied)) => return Ok(Lookup::None),
-            other => other?,
-        };
-        let key = proof.actor();
-        let key = key.as_bytes().as_slice();
-        // Read first: a key with no request never takes the write lock.
-        let first = lookup(&db, invite, key)?;
-        if first != Lookup::None && !matches!(first, Lookup::Unknown) {
-            let tx = db.transaction_with_behavior(Immediate)?;
-            prune(&tx, now)?;
-            let found = lookup(&tx, invite, key)?;
-            tx.commit()?;
-            return Ok(found);
+        match found {
+            Err(Error::Policy(Denied)) => Ok(Lookup::None),
+            other => other,
         }
-        Ok(first)
     }
 }
 

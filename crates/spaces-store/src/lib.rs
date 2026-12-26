@@ -86,8 +86,6 @@ pub struct Session<'a> {
     source: Source<'a>,
     group: Id,
     key: PublicKey,
-    /// Read through the file live delivery keeps open.
-    live: bool,
 }
 
 enum Principal {
@@ -179,6 +177,7 @@ impl Service {
         })
     }
 
+    /// Open and check a published Group's file. Use [`Self::with`] instead.
     fn database(&self, group: Id) -> Result<Connection> {
         let ready: bool = self.catalog.query_row(
             "SELECT EXISTS(SELECT 1 FROM groups WHERE id=? AND ready)",
@@ -189,13 +188,18 @@ impl Service {
             return Err(Denied.into());
         }
         let db = files::database(&self.spaces, group, false, |_| Ok(()))?;
-        files::verify(&db, group)?;
         files::enable_wal(&db)?;
         Ok(db)
     }
 
-    /// Close the file kept open for live delivery to `group`, or every one.
-    pub fn close_live(&self, group: Option<Id>) {
+    /// Run `f` on the one opened file of `group`. `f` authorizes for itself.
+    fn with<T>(&self, group: Id, f: impl FnOnce(&mut Connection) -> Result<T>) -> Result<T> {
+        self.opened
+            .with(&self.spaces, group, || self.database(group), f)
+    }
+
+    /// Close `group`'s file. The next request opens and checks it again.
+    pub fn close(&self, group: Id) {
         self.opened.close(group);
     }
 
@@ -204,9 +208,8 @@ impl Service {
             source: Source::Local(self),
             group,
             key: key.public_key(),
-            live: false,
         };
-        session.principal(&self.database(group)?)?;
+        self.with(group, |db| session.principal(db))?;
         Ok(session)
     }
 
@@ -301,12 +304,6 @@ impl Service {
                 (id, false)
             }
         };
-        if !ready {
-            // The operator provisions the root. Its entries include both the
-            // catalog and spaces/, even after an interrupted first creation.
-            files::checkpoint(&self.catalog)?;
-            sync_directory(self.spaces.parent().ok_or(Error::Invalid)?)?;
-        }
         let receipt = |db: &Connection| -> Result<Created> {
             db.query_row(
                 "SELECT d.member_id,r.result FROM receipts r JOIN devices d ON r.actor=d.pub
@@ -325,8 +322,15 @@ impl Service {
             .optional()?
             .ok_or(Denied.into())
         };
-        let mut db = files::database(&self.spaces, group, !ready, |db| receipt(db).map(|_| ()))?;
-        let initialize = !ready && files::empty(&db)?;
+        if ready {
+            return self.with(group, |db| receipt(db));
+        }
+        // The operator provisions the root. Its entries include both the
+        // catalog and spaces/, even after an interrupted first creation.
+        files::checkpoint(&self.catalog)?;
+        sync_directory(self.spaces.parent().ok_or(Error::Invalid)?)?;
+        let mut db = files::database(&self.spaces, group, true, |db| receipt(db).map(|_| ()))?;
+        let initialize = files::empty(&db)?;
         if initialize {
             files::enable_wal(&db)?;
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -343,15 +347,13 @@ impl Service {
         if !initialize {
             files::enable_wal(&db)?;
         }
-        if !ready {
-            // Repeat every barrier on retry, even if the receipt already exists.
-            let directory = self.spaces.join(hex::encode(group));
-            files::flush_group(db, &directory)?;
-            sync_directory(&directory)?;
-            sync_directory(&self.spaces)?;
-            self.catalog
-                .execute("UPDATE groups SET ready=1 WHERE id=?", [group])?;
-        }
+        // Repeat every barrier on retry, even if the receipt already exists.
+        let directory = self.spaces.join(hex::encode(group));
+        files::flush_group(db, &directory)?;
+        sync_directory(&directory)?;
+        sync_directory(&self.spaces)?;
+        self.catalog
+            .execute("UPDATE groups SET ready=1 WHERE id=?", [group])?;
         Ok(created)
     }
 }

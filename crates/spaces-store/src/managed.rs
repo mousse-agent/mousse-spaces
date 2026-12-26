@@ -78,6 +78,8 @@ impl ManagedStore {
             sync(self.spaces.parent().ok_or(Error::Invalid)?)?;
         }
 
+        // A retry checks the file again.
+        self.opened.close(request.space_id);
         let dir = files::slot(&self.spaces, request.space_id, !complete)?;
         let mut db = receipt.connect(&dir, !complete, request.limits)?;
         if !complete && files::empty(&db)? {
@@ -183,9 +185,7 @@ impl ManagedStore {
             return Ok(None);
         }
         let receipt = self.assignment(space_id)?.ok_or(Error::Invalid)?;
-        let policy = self.policy(space_id)?;
-        let dir = files::slot(&self.spaces, space_id, false)?;
-        let mut db = receipt.connect(&dir, false, policy)?;
+        self.with(receipt, |db| {
         let tx = db.transaction()?;
         let (epoch, seq) = tx.query_row(
             "SELECT s.epoch,r.seq FROM stage s, roster_seq r WHERE s.singleton=1 AND r.singleton=1",
@@ -218,6 +218,7 @@ impl ManagedStore {
             members,
             bots,
         }))
+        })
     }
 
     fn policy(&self, space_id: Id) -> Result<GroupLimits> {
@@ -287,33 +288,31 @@ impl ManagedStore {
     }
 
     /// The initialization of `space_id`'s completed stage, once the owner
-    /// has initialized it. The file is reverified first.
+    /// has initialized it.
     pub fn initialization(&self, space_id: Id) -> Result<Option<Initialization>> {
         use rusqlite::OptionalExtension;
         let Some(receipt) = self.assignment(space_id)? else {
             return Ok(None);
         };
-        let policy = self.policy(space_id)?;
-        // The store's checked open: file, sidecars, binding and contents.
-        let dir = files::slot(&self.spaces, space_id, false)?;
-        let db = receipt.connect(&dir, false, policy)?;
-        db.query_row(
-            "SELECT r.actor,r.op,r.intent,r.result,s.initialized_ms FROM stage s, receipts r
+        self.with(receipt, |db| {
+            db.query_row(
+                "SELECT r.actor,r.op,r.intent,r.result,s.initialized_ms FROM stage s, receipts r
              JOIN channels c ON c.id=r.result WHERE r.revision=1 AND c.is_general",
-            [],
-            |r| {
-                Ok(Initialization {
-                    receipt,
-                    device: r.get(0)?,
-                    op: r.get(1)?,
-                    intent: r.get(2)?,
-                    general: r.get(3)?,
-                    initialized_at: crate::view::read_revision(r, 4)?,
-                })
-            },
-        )
-        .optional()
-        .map_err(Into::into)
+                [],
+                |r| {
+                    Ok(Initialization {
+                        receipt,
+                        device: r.get(0)?,
+                        op: r.get(1)?,
+                        intent: r.get(2)?,
+                        general: r.get(3)?,
+                        initialized_at: crate::view::read_revision(r, 4)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(Into::into)
+        })
     }
 }
 
@@ -480,13 +479,11 @@ impl ManagedStore {
                 }
             }
             if let Some(receipt) = self.assignment(id)? {
-                let dir = files::slot(&self.spaces, id, false)?;
-                let policy = self.policy(id)?;
-                let db = receipt.connect(&dir, false, policy)?;
-                let (state, until) = db.query_row("SELECT state,purge_ms FROM stage", [], |r| {
-                    Ok((r.get::<_, String>(0)?, crate::view::read_revision(r, 1)?))
+                let (state, until) = self.with(receipt, |db| {
+                    Ok(db.query_row("SELECT state,purge_ms FROM stage", [], |r| {
+                        Ok((r.get::<_, String>(0)?, crate::view::read_revision(r, 1)?))
+                    })?)
                 })?;
-                drop(db);
                 match state.as_str() {
                     "active" if intent == "roster" => {
                         return Ok(Settlement::Roster(self.roster(id)?.ok_or(Error::Invalid)?))
@@ -520,6 +517,8 @@ impl ManagedStore {
             tx.commit()?;
             reason.to_owned()
         };
+        // Close the file before removing it.
+        self.opened.close(id);
         let dir = files::slot(&self.spaces, id, false)?;
         if dir.try_exists()? {
             std::fs::remove_dir_all(dir)?;

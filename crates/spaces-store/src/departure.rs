@@ -131,28 +131,28 @@ impl Service {
         if !matches!(proof.login(), Login::Open) {
             return Err(Denied.into());
         }
-        departed_in(
-            &mut self.database(proof.group().ok_or(Denied)?)?,
-            proof.actor(),
-        )
+        self.with(proof.group().ok_or(Denied)?, |db| {
+            departed_in(db, proof.actor())
+        })
     }
 
     pub fn departed_status(&self, proof: &Proof, signed: &[u8]) -> Result<(Receipt, Action)> {
         let group = proof.group().ok_or(Denied)?;
-        status_in(&mut self.database(group)?, group, proof.actor(), signed)
+        self.with(group, |db| status_in(db, group, proof.actor(), signed))
     }
 }
 
 impl ManagedStore {
     /// The same status-only path for a hosted Space, under a valid pass.
     pub fn departed(&self, grant: ManagedGrant) -> Result<Departed> {
-        departed_in(&mut self.assigned(grant)?, grant.device)
+        self.assigned(grant, |db| departed_in(db, grant.device))
     }
 
     pub fn departed_status(&self, grant: ManagedGrant, signed: &[u8]) -> Result<(Receipt, Action)> {
-        let mut db = self.assigned(grant)?;
-        let receipt = status_in(&mut db, grant.receipt.space_id, grant.device, signed)?;
-        grant.current()?;
-        Ok(receipt)
+        self.assigned(grant, |db| {
+            let receipt = status_in(db, grant.receipt.space_id, grant.device, signed)?;
+            grant.current()?;
+            Ok(receipt)
+        })
     }
 }
