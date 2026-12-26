@@ -980,6 +980,135 @@ async fn deny_waits_for_an_authorized_event_and_nothing_follows_it() {
     r.shutdown().await;
 }
 
+/// A request that passed its denial check may still commit. `deny` answers after
+/// that, and refuses whatever comes later at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn deny_waits_for_a_request_that_still_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("managed");
+    let r = start(&root).await;
+    let (issuer, owner) = (key(0x11), key(0x33));
+    let bound = pass(&issuer, &owner, "initialize");
+    let made = r.e.initialize(&owner, SPACE, bound, OP, "Team", "Ada");
+    let general = made.await.unwrap().general;
+    let open = || async {
+        let e = r.e.clone();
+        let owner: &'static SoftwareKey = Box::leak(Box::new(key(0x33)));
+        let bound = pass(&key(0x11), owner, "open");
+        e.open_managed(owner, SPACE, bound).await
+    };
+    let mut w = open().await.unwrap();
+    let mut late = open().await.unwrap();
+    let file = root.join("spaces").join(hex::encode(SPACE));
+    let blocker = rusqlite::Connection::open(file.join("space.sqlite")).unwrap();
+    blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let sending = tokio::spawn(async move {
+        let draft = w.prepare(general, "running").unwrap();
+        w.transmit(&draft).await?.acknowledge().await
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let path = r.admin.clone();
+    let until = now().unwrap() + 60_000;
+    let mut deny = tokio::spawn(async move { admin_deny(&path, [0xe0; 32], until).await });
+    let early = tokio::time::timeout(Duration::from_millis(300), &mut deny).await;
+    assert!(early.is_err(), "deny returned while a request still ran");
+    // It holds already for all others.
+    assert!(r.denials.denied(&[0xe0; 32], now().unwrap()));
+    assert!(late.history(general, None).await.is_err());
+    let messages = || -> i64 {
+        blocker
+            .query_row("SELECT count(*) FROM messages", [], |r| r.get(0))
+            .unwrap()
+    };
+    assert_eq!(messages(), 0);
+    blocker.execute_batch("ROLLBACK").unwrap();
+    assert_eq!(deny.await.unwrap(), "denied");
+    // It is committed by now, and its reply does not leave any more.
+    assert_eq!(messages(), 1);
+    assert!(sending.await.unwrap().is_err());
+    assert!(open().await.is_err());
+    r.shutdown().await;
+}
+
+/// Both threads of the server are held for longer than `deny` waits.
+#[test]
+fn a_denial_holds_while_the_server_has_no_thread() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("managed");
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .max_blocking_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let r = start(&root).await;
+        let (issuer, owner) = (key(0x11), key(0x33));
+        let bound = pass(&issuer, &owner, "initialize");
+        let made = r.e.initialize(&owner, SPACE, bound, OP, "Team", "Ada");
+        let general = made.await.unwrap().general;
+        let open = || {
+            r.e.open_managed(&owner, SPACE, pass(&issuer, &owner, "open"))
+        };
+        let mut writer = open().await.unwrap();
+        let (mut sub, _) = open()
+            .await
+            .unwrap()
+            .subscribe(&[(general, 0)])
+            .await
+            .unwrap();
+
+        let started = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+        let threads = [(); 2].map(|()| {
+            let (end, ended) = std::sync::mpsc::channel::<()>();
+            let started = started.clone();
+            tokio::task::spawn_blocking(move || {
+                started.add_permits(1);
+                let _ = ended.recv();
+            });
+            end
+        });
+        drop(started.acquire_many(2).await.unwrap());
+        // From before the denial, and still without a thread.
+        let draft = writer.prepare(general, "queued").unwrap();
+        let sending = writer.transmit(&draft).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        let began = std::time::Instant::now();
+        let until = now().unwrap() + 60_000;
+        let endpoint = [0xe0; 32];
+        let path = r.admin.clone();
+        let deny = tokio::spawn(async move { admin_deny(&path, endpoint, until).await });
+        // The session that is idle ends at once.
+        let end = tokio::time::timeout(Duration::from_secs(3), sub.next()).await;
+        let end = end.expect("the denial waited for a thread");
+        assert!(matches!(end, Err(Error::Denied)));
+        assert!(r.denials.denied(&endpoint, now().unwrap()));
+        // A new sign-in waits for a thread, to be refused.
+        let late = {
+            let (e, bound) = (r.e.clone(), pass(&issuer, &owner, "open"));
+            tokio::spawn(async move { e.open_managed(&key(0x33), SPACE, bound).await.is_ok() })
+        };
+        assert_eq!(deny.await.unwrap(), "error");
+        assert!(began.elapsed() >= Duration::from_secs(5));
+        assert!(r.denials.denied(&endpoint, now().unwrap()));
+
+        drop(threads);
+        assert_eq!(admin_deny(&r.admin, endpoint, until).await, "denied");
+        assert!(sending.acknowledge().await.is_err());
+        assert!(!late.await.unwrap(), "a denied endpoint signed in");
+        assert!(open().await.is_err());
+        let file = root.join("spaces").join(hex::encode(SPACE));
+        let messages: i64 = rusqlite::Connection::open(file.join("space.sqlite"))
+            .unwrap()
+            .query_row("SELECT count(*) FROM messages", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(messages, 0, "a request committed after the denial");
+        r.shutdown().await;
+    });
+}
+
 fn short_pass(device: u8, lifetime_ms: u64) -> Vec<u8> {
     pass_with(
         &key(0x11),

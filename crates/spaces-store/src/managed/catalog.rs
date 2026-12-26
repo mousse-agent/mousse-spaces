@@ -5,6 +5,7 @@ use spaces_core::Error::{Conflict, Stale};
 use std::{
     fs::{self, File},
     path::{Component, Path},
+    sync::Mutex,
 };
 
 fn verify(db: &Connection) -> Result<()> {
@@ -95,15 +96,15 @@ impl ManagedStore {
         )?;
         Ok(Self {
             spaces,
-            catalog,
+            catalog: Mutex::new(catalog),
             opened: Default::default(),
             _lock: lock,
         })
     }
 
-    // One root lock and &mut self serialize lookup and reservation. A pending
-    // row fences the Space and job even before the first file write.
-    pub(super) fn reserve(&mut self, req: StageRequest) -> Result<(StageReceipt, bool)> {
+    // The root lock and the catalog's serialize lookup and reservation. A
+    // pending row fences the Space and job even before the first file write.
+    pub(super) fn reserve(&self, req: StageRequest) -> Result<(StageReceipt, bool)> {
         let StageRequest {
             space_id,
             epoch,
@@ -113,8 +114,8 @@ impl ManagedStore {
         // stage checked the wire bounds before entering the catalog.
         let [version, people, bytes] =
             [limits.version, limits.max_people, limits.max_bytes].map(|v| v as i64);
-        let prior = self
-            .catalog
+        let catalog = self.catalog();
+        let prior = catalog
             .query_row(
                 "SELECT epoch,handle,complete,
                  job_id=?2 AND version=?3 AND max_people=?4 AND max_bytes=?5 AND read_only=?6
@@ -139,7 +140,7 @@ impl ManagedStore {
                     return Err(Error::Invalid);
                 }
                 let handle = random_id()?;
-                let changed = self.catalog.execute(
+                let changed = catalog.execute(
                     "INSERT INTO stages VALUES(?,?,?,?,?,?,?,?,0) ON CONFLICT(job_id) DO NOTHING",
                     params![
                         space_id,

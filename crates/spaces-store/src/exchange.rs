@@ -288,7 +288,7 @@ impl Service {
     }
 
     pub fn create_signed(
-        &mut self,
+        &self,
         proof: &Proof,
         creator: PublicKey,
         signed: &[u8],
@@ -311,6 +311,18 @@ impl Service {
         )
     }
 
+    /// The Group that `creator`'s create with this operation ID reserved.
+    pub fn reserved(&self, creator: PublicKey, op: Id) -> Result<Option<Id>> {
+        Ok(self
+            .catalog()
+            .query_row(
+                "SELECT id FROM groups WHERE actor=? AND op=?",
+                params![creator.as_bytes().as_slice(), op],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
     /// Look up the receipt of a signed create without running it. Returns
     /// `None` when this creator never started that operation or it is not
     /// published yet. A changed intent under the same operation conflicts.
@@ -330,7 +342,7 @@ impl Service {
         };
         let intent = owner.intent(mutation.op);
         let row = self
-            .catalog
+            .catalog()
             .query_row(
                 "SELECT id,intent,ready FROM groups WHERE actor=? AND op=?",
                 params![creator.as_bytes().as_slice(), mutation.op],

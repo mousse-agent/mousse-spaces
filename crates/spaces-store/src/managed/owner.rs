@@ -1,5 +1,8 @@
 use super::{binding, ManagedStore, StageReceipt};
-use crate::{files, seed, Created, Error, GroupLimits, Id, RemoteSession, Result, Session, Source};
+use crate::{
+    files, opened::Held, seed, Created, Error, GroupLimits, Id, RemoteSession, Result, Session,
+    Source,
+};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use spaces_core::{
     label,
@@ -48,7 +51,7 @@ impl ManagedStore {
         let r = grant.receipt;
         let l = grant.limits;
         let signed = |v| i64::try_from(v).map_err(|_| Error::Invalid);
-        let bound: bool=self.catalog.query_row(
+        let bound: bool=self.catalog().query_row(
             "SELECT EXISTS(SELECT 1 FROM stages WHERE complete=1 AND space_id=? AND epoch=?
               AND job_id=? AND handle=? AND version=? AND max_people=? AND max_bytes=? AND read_only=?)",
             params![r.space_id,signed(r.epoch)?,r.job_id,r.handle,signed(l.version)?,signed(l.max_people)?,signed(l.max_bytes)?,l.read_only], |row|row.get(0))?;
@@ -63,7 +66,7 @@ impl ManagedStore {
         self.opened.close(space);
     }
 
-    /// Open and check a stage's file. Use [`Self::with`] instead.
+    /// Open and check a stage's file. Use [`Self::with_held`] instead.
     pub(super) fn database(&self, receipt: StageReceipt) -> Result<Connection> {
         let policy = self.policy(receipt.space_id)?;
         let dir = files::slot(&self.spaces, receipt.space_id, false)?;
@@ -73,24 +76,35 @@ impl ManagedStore {
     }
 
     /// Run `f` on the one opened file of a completed stage, for the host.
-    pub(super) fn with<T>(
+    pub(crate) fn with_held<T>(
         &self,
+        held: &Held<'_>,
         receipt: StageReceipt,
         f: impl FnOnce(&mut Connection) -> Result<T>,
     ) -> Result<T> {
-        self.opened
-            .with(&self.spaces, receipt.space_id, || self.database(receipt), f)
+        held.with(&self.spaces, || self.database(receipt), f)
     }
 
-    /// [`Self::with`] under a grant, checked before the file is used. `f`
+    /// [`Self::with_held`] under a grant, checked before the file is used. `f`
     /// authorizes the device, and checks the grant again before a commit.
     pub(crate) fn assigned<T>(
         &self,
         grant: ManagedGrant,
         f: impl FnOnce(&mut Connection) -> Result<T>,
     ) -> Result<T> {
+        self.opened.hold(grant.receipt.space_id, |held| {
+            self.assigned_held(held, grant, f)
+        })
+    }
+
+    fn assigned_held<T>(
+        &self,
+        held: &Held<'_>,
+        grant: ManagedGrant,
+        f: impl FnOnce(&mut Connection) -> Result<T>,
+    ) -> Result<T> {
         self.bound(&grant)?;
-        self.with(grant.receipt, |db| {
+        self.with_held(held, grant.receipt, |db| {
             // Opening may have taken a while.
             grant.current()?;
             f(db)
@@ -100,7 +114,7 @@ impl ManagedStore {
     /// Bind the original owner and general channel in the staged file. The
     /// same operation can be retried after either process loses its reply.
     pub fn initialize(
-        &mut self,
+        &self,
         grant: ManagedGrant,
         op: Id,
         name: &str,
@@ -111,7 +125,8 @@ impl ManagedStore {
         let display = label(display)?;
         let actor = grant.device.as_bytes().as_slice();
         let hash = spaces_core::bootstrap_hash(&name, &display);
-        let result = self.assigned(grant, |db| {
+        self.opened.hold(group, |held| {
+        let result = self.assigned_held(held, grant, |db| {
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let exists: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM space)", [], |r| r.get(0))?;
         let result = if exists {
@@ -147,12 +162,13 @@ impl ManagedStore {
         tx.commit()?;
         Ok(result)
         })?;
-        let db = self.opened.take(group).ok_or(Error::Invalid)?;
+        let db = held.take().ok_or(Error::Invalid)?;
         let dir = files::slot(&self.spaces, group, false)?;
         files::flush_group(db, &dir)?;
         files::sync_directory(&dir)?;
         grant.current()?;
         Ok(result)
+        })
     }
 
     /// Ask to join through an invite. The pass only reaches the Space; the

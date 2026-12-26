@@ -32,6 +32,10 @@ fn node_id() -> [u8; 32] {
 
 /// The `mousse-spaces-assignment-v1` stage record the Plus issuer signs.
 fn receipt(issuer: &SoftwareKey, space: Id) -> Vec<u8> {
+    receipt_until(issuer, space, now().unwrap() + 20_000)
+}
+
+fn receipt_until(issuer: &SoftwareKey, space: Id, until: u64) -> Vec<u8> {
     let record = cbor::encode(&Value::Map(vec![
         (1, Value::Text("mousse-spaces-assignment-v1".into())),
         (
@@ -51,7 +55,7 @@ fn receipt(issuer: &SoftwareKey, space: Id) -> Vec<u8> {
             ]),
         ),
         (9, Value::Uint(1)),
-        (10, Value::Uint(now().unwrap() + 20_000)),
+        (10, Value::Uint(until)),
         (11, Value::Uint(1)),
         (12, Value::Bytes(JOB.to_vec())),
     ]));
@@ -581,6 +585,54 @@ async fn stage_while_serving_then_initialize() {
     assert_eq!(created.group, SPACE);
     r.server.abort();
     r.listener.abort();
+}
+
+/// The server has no thread for it until the receipt has expired.
+#[test]
+fn a_stage_that_could_not_start_in_time_writes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .max_blocking_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let r = start(dir.path()).await;
+        let started = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+        let threads = [(); 2].map(|()| {
+            let (end, ended) = std::sync::mpsc::channel::<()>();
+            let started = started.clone();
+            tokio::task::spawn_blocking(move || {
+                started.add_permits(1);
+                let _ = ended.recv();
+            });
+            end
+        });
+        drop(started.acquire_many(2).await.unwrap());
+        let until = now().unwrap() + 1_000;
+        let raw = receipt_until(&key(0x11), SPACE, until);
+        let request = stage(SPACE, raw.clone());
+        let reply = admin_call(&r.admin, &request);
+        let reply = tokio::time::timeout(std::time::Duration::from_secs(4), reply).await;
+        let reply = reply.expect("no answer when the receipt expired").unwrap();
+        assert_eq!(outcome(&reply), "error:stage_refused");
+        assert!(now().unwrap() >= until);
+        drop(threads);
+        // Neither then nor when a thread is free again.
+        let reply = admin_call(&r.admin, &status(SPACE)).await.unwrap();
+        assert_eq!(outcome(&reply), "pending");
+        let spaces = dir.path().join("managed").join("spaces");
+        assert_eq!(std::fs::read_dir(&spaces).unwrap().count(), 0);
+        // An expired receipt is told so, and a fresh one is taken.
+        let reply = admin_call(&r.admin, &request).await.unwrap();
+        assert_eq!(outcome(&reply), "error:invalid_receipt");
+        let fresh = stage(SPACE, receipt(&key(0x11), SPACE));
+        let reply = admin_call(&r.admin, &fresh).await.unwrap();
+        assert_eq!(outcome(&reply), "staged");
+        r.server.abort();
+        r.listener.abort();
+    });
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

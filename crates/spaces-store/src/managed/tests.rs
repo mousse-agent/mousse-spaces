@@ -21,7 +21,7 @@ fn request() -> StageRequest {
 
 fn state(store: &ManagedStore) -> (Id, bool) {
     store
-        .catalog
+        .catalog()
         .query_row("SELECT handle, complete FROM stages", [], |row| {
             Ok((row.get(0)?, row.get(1)?))
         })
@@ -43,7 +43,7 @@ fn interrupted_stage() {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
         }
-        let mut store = ManagedStore::open(root).unwrap();
+        let store = ManagedStore::open(root).unwrap();
         let mut barriers = ["reservation", "file", "directory"].into_iter();
         store
             .stage_with_sync(req, |path| {
@@ -67,7 +67,7 @@ fn interrupted_stage() {
             .status()
             .unwrap();
         assert_eq!(status.code(), Some(73));
-        let mut store = ManagedStore::open(&root).unwrap();
+        let store = ManagedStore::open(&root).unwrap();
         let (handle, complete) = state(&store);
         assert_eq!(complete, point == "reply");
         let spaces = root.join("spaces");
@@ -116,7 +116,7 @@ fn initialization_wins_against_late_cancellation() {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
     }
-    let mut store = ManagedStore::open(&root).unwrap();
+    let store = ManagedStore::open(&root).unwrap();
     let req = request();
     let receipt = store.stage(req).unwrap();
     assert_eq!(store.initialization(req.space_id).unwrap(), None);
@@ -172,7 +172,7 @@ fn roster_follows_membership_and_bots() {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
     }
-    let mut store = ManagedStore::open(&root).unwrap();
+    let store = ManagedStore::open(&root).unwrap();
     let req = request();
     let receipt = store.stage(req).unwrap();
     assert_eq!(store.roster(req.space_id).unwrap(), None);
@@ -319,7 +319,7 @@ fn retirement_survives_restart_and_fences_delayed_stage() {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
     }
-    let mut store = ManagedStore::open(&root).unwrap();
+    let store = ManagedStore::open(&root).unwrap();
     let req = request();
     store.stage(req).unwrap();
     let id = req.space_id;
@@ -329,7 +329,7 @@ fn retirement_survives_restart_and_fences_delayed_stage() {
         matches!(store.settle(id,req.epoch,"expire",1).unwrap(), Settlement::Purged(s) if s=="expired")
     );
     drop(store);
-    let mut store = ManagedStore::open(root).unwrap();
+    let store = ManagedStore::open(root).unwrap();
     assert!(store.stage(req).is_err());
     assert!(
         matches!(store.settle(id,req.epoch,"inspect",1).unwrap(), Settlement::Purged(s) if s=="expired")
@@ -349,7 +349,7 @@ fn join_cleanup_rolls_back_when_the_lease_ends_mid_prune() {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
     }
-    let mut store = ManagedStore::open(&root).unwrap();
+    let store = ManagedStore::open(&root).unwrap();
     let req = request();
     let receipt = store.stage(req).unwrap();
     let owner = key(5);
@@ -413,7 +413,7 @@ fn pre_lifecycle_stages_can_initialize_or_expire_after_restart() {
             fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
         }
         let req = request();
-        let mut store = ManagedStore::open(&root).unwrap();
+        let store = ManagedStore::open(&root).unwrap();
         let receipt = store.stage(req).unwrap();
         drop(store);
         let path = root
@@ -428,7 +428,7 @@ fn pre_lifecycle_stages_can_initialize_or_expire_after_restart() {
         )
         .unwrap();
         drop(db);
-        let mut store = ManagedStore::open(&root).unwrap();
+        let store = ManagedStore::open(&root).unwrap();
         if expire {
             assert!(matches!(
                 store.settle(req.space_id, req.epoch, "expire", 1).unwrap(),
@@ -467,7 +467,7 @@ fn pre_lifecycle_foreign_binding_is_untouched() {
         fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
     }
     let req = request();
-    let mut store = ManagedStore::open(&root).unwrap();
+    let store = ManagedStore::open(&root).unwrap();
     store.stage(req).unwrap();
     let path = root
         .join("spaces")
@@ -486,12 +486,12 @@ fn pre_lifecycle_foreign_binding_is_untouched() {
     assert!(store.settle(req.space_id, req.epoch, "expire", 1).is_err());
     // The worker crashed after the file commit, before marking the catalog complete.
     store
-        .catalog
+        .catalog()
         .execute("UPDATE stages SET complete=0", [])
         .unwrap();
     assert!(store.settle(req.space_id, req.epoch, "expire", 1).is_err());
     assert_eq!(fs::read(&path).unwrap(), before);
-    store.catalog.execute("DELETE FROM stages", []).unwrap();
+    store.catalog().execute("DELETE FROM stages", []).unwrap();
     assert!(store.settle(req.space_id, req.epoch, "cancel", 1).is_err());
     assert_eq!(fs::read(&path).unwrap(), before);
 }
@@ -507,7 +507,7 @@ fn auto_bind_flag_reinstall_ambiguous_duplicates_backfill_and_cap() {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
     }
-    let mut store = ManagedStore::open(&root).unwrap();
+    let store = ManagedStore::open(&root).unwrap();
     let req = request();
     let receipt = store.stage(req).unwrap();
     let make_grant = |k: &crate::SoftwareKey, person: [u8; 32], ep: [u8; 32]| ManagedGrant {
@@ -716,7 +716,7 @@ fn auto_bind_flag_reinstall_ambiguous_duplicates_backfill_and_cap() {
     }
     drop(db);
     store
-        .catalog
+        .catalog()
         .execute("UPDATE stages SET read_only=1, max_bytes=1", [])
         .unwrap();
     let ro_limits = GroupLimits {
@@ -758,7 +758,7 @@ fn revoke_endpoint_cancels_pending_disables_bots_reports_legacy_and_recovers_own
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
     }
-    let mut store = ManagedStore::open(&root).unwrap();
+    let store = ManagedStore::open(&root).unwrap();
     let req = request();
     let receipt = store.stage(req).unwrap();
     let make_grant = |k: &crate::SoftwareKey, person: [u8; 32], ep: [u8; 32]| ManagedGrant {
@@ -936,7 +936,7 @@ fn person_refs_cleanup_rejoin_and_active_duplicate_migration() {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
     }
-    let mut store = ManagedStore::open(&root).unwrap();
+    let store = ManagedStore::open(&root).unwrap();
     let req = request();
     let receipt = store.stage(req).unwrap();
     let make_grant = |k: &crate::SoftwareKey, person: [u8; 32], ep: [u8; 32]| ManagedGrant {
@@ -1150,7 +1150,7 @@ fn an_opened_file_still_needs_a_current_grant_and_goes_with_its_space() {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
     }
-    let mut store = ManagedStore::open(&root).unwrap();
+    let store = ManagedStore::open(&root).unwrap();
     let req = request();
     let receipt = store.stage(req).unwrap();
     let now = std::time::Instant::now();
@@ -1220,6 +1220,12 @@ fn an_opened_file_still_needs_a_current_grant_and_goes_with_its_space() {
         .unwrap();
     let purged = store.settle(req.space_id, req.epoch, "inspect", u64::MAX);
     assert!(matches!(purged.unwrap(), Settlement::Purged(_)));
-    assert!(!space.exists() && store.opened.take(req.space_id).is_none());
+    assert!(
+        !space.exists()
+            && store
+                .opened
+                .hold(req.space_id, |held| held.take())
+                .is_none()
+    );
     assert!(matches!(read(&store, good), Err(Error::Policy(Denied))));
 }
