@@ -7,7 +7,7 @@ mod scrub;
 
 pub use groups::{preview_hosted_join, Watch};
 pub use mousse_net_core::identity::{RawSignature, SignerError};
-pub use profile::{Enrollment, HostedKeyStore, Profile};
+pub use profile::{Enrollment, HostedKeyStore, PrivateServer, Profile};
 use serde::Deserialize;
 use serde_json::Value;
 use spaces_client::Error;
@@ -181,7 +181,7 @@ pub const CAPABILITIES_V1: [&str; 5] = [
     "groups.send",
 ];
 
-/// Operations that go through the profile's own private server. A profile
+/// Operations that go through one of the profile's private servers. A profile
 /// with only hosted Groups does not advertise them.
 pub const PRIVATE_ONLY: [&str; 6] = [
     "groups.protect",

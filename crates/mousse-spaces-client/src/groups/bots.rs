@@ -3,7 +3,7 @@
 //! the same opId journal as the other Group edits.
 use super::{commands, commands::token, connect, counter, object, Profile};
 use crate::{
-    profile::{fixed, Binding, BotSession, Hosted, MAX_BOT_SESSIONS, PASS_REQUIRED},
+    profile::{fixed, Binding, BotSession, Home, Hosted, MAX_BOT_SESSIONS, PASS_REQUIRED},
     Result, INVALID, STORAGE,
 };
 use mousse_net_core::identity::SoftwareKey;
@@ -114,7 +114,7 @@ fn check_private_group(profile: &Profile, group_id: &str) -> Result<()> {
         .iter()
         .find(|g| g.handle == group_id)
         .ok_or(crate::DENIED)?;
-    if entry.hosted.is_some() {
+    if entry.hosted().is_some() {
         return Err(crate::Failure("unsupported"));
     }
     Ok(())
@@ -160,7 +160,7 @@ pub(super) fn settle(
             if let Some(hosted) = groups
                 .iter()
                 .find(|g| g.handle == scope)
-                .and_then(|g| g.hosted.as_ref())
+                .and_then(|g| g.hosted())
             {
                 let secret: Option<Zeroizing<[u8; 32]>> = db
                     .query_row(
@@ -367,7 +367,6 @@ pub(super) async fn register(profile: &mut Profile, input: &str) -> Result<Value
         // Replays the kept command (or refuses a changed request); never a new key.
         commands::execute(
             &mut profile.db,
-            &profile.endpoint,
             &profile.groups,
             &req.group_id,
             &req.op_id,
@@ -386,7 +385,7 @@ pub(super) async fn register(profile: &mut Profile, input: &str) -> Result<Value
             return Err(crate::Failure("id_conflict"));
         }
         let me = {
-            let mut client = connect(&profile.endpoint, &profile.groups, &req.group_id).await?;
+            let mut client = connect(&profile.groups, &req.group_id).await?;
             client.group_directory().await?.my_member_id
         };
         if owner == me {
@@ -399,7 +398,6 @@ pub(super) async fn register(profile: &mut Profile, input: &str) -> Result<Value
         };
         let sent = commands::execute_with(
             &mut profile.db,
-            &profile.endpoint,
             &profile.groups,
             &req.group_id,
             &req.op_id,
@@ -423,7 +421,7 @@ pub(super) async fn register(profile: &mut Profile, input: &str) -> Result<Value
         }
     } else {
         let owner = {
-            let mut client = connect(&profile.endpoint, &profile.groups, &req.group_id).await?;
+            let mut client = connect(&profile.groups, &req.group_id).await?;
             client.group_directory().await?.my_member_id
         };
         let key = new_key()?;
@@ -435,7 +433,6 @@ pub(super) async fn register(profile: &mut Profile, input: &str) -> Result<Value
         let secret = Zeroizing::new(*key.secret_bytes());
         let sent = commands::execute_with(
             &mut profile.db,
-            &profile.endpoint,
             &profile.groups,
             &req.group_id,
             &req.op_id,
@@ -513,7 +510,6 @@ pub(super) async fn approve(profile: &mut Profile, input: &str) -> Result<Value>
     }
     let sent = commands::execute(
         &mut profile.db,
-        &profile.endpoint,
         &profile.groups,
         &req.group_id,
         &req.op_id,
@@ -557,7 +553,6 @@ pub(super) async fn remove(profile: &mut Profile, input: &str) -> Result<Value> 
         json!({"kind":"bots.remove","expectedRevision":req.expected_revision,"botId":req.bot_id});
     let receipt = commands::execute(
         &mut profile.db,
-        &profile.endpoint,
         &profile.groups,
         &req.group_id,
         &req.op_id,
@@ -593,7 +588,6 @@ pub(super) async fn set_look(profile: &mut Profile, input: &str) -> Result<Value
     });
     let receipt = commands::execute(
         &mut profile.db,
-        &profile.endpoint,
         &profile.groups,
         &req.group_id,
         &req.op_id,
@@ -630,7 +624,7 @@ pub(super) fn list(profile: &mut Profile, input: &str) -> Result<Value> {
 /// have not approved them yet.
 pub(super) async fn pending(profile: &mut Profile, input: &str) -> Result<Value> {
     let req: Group = object(input)?;
-    let mut client = connect(&profile.endpoint, &profile.groups, &req.group_id).await?;
+    let mut client = connect(&profile.groups, &req.group_id).await?;
     let rows = client.pending_bots().await?;
     let bots: Vec<Value> = rows
         .into_iter()
@@ -696,22 +690,20 @@ enum BotConn<'a> {
 }
 
 impl<'a> BotConn<'a> {
-    async fn open(
-        endpoint: &'a spaces_client::Endpoint,
-        groups: &'a [Binding],
-        scope: &str,
-        key: &'a SoftwareKey,
-    ) -> Result<Self> {
+    async fn open(groups: &'a [Binding], scope: &str, key: &'a SoftwareKey) -> Result<Self> {
         let entry = groups
             .iter()
             .find(|g| g.handle == scope)
             .ok_or(crate::DENIED)?;
-        let Some(hosted) = &entry.hosted else {
-            let owned = SoftwareKey::from_secret_bytes(&Zeroizing::new(*key.secret_bytes()))
-                .map_err(|_| STORAGE)?;
-            return Ok(Self::Private(Box::new(
-                endpoint.open_bot_owned(owned, entry.group).await?,
-            )));
+        let hosted = match &entry.home {
+            Home::Plus(hosted) => hosted,
+            Home::Private(server) => {
+                let owned = SoftwareKey::from_secret_bytes(&Zeroizing::new(*key.secret_bytes()))
+                    .map_err(|_| STORAGE)?;
+                return Ok(Self::Private(Box::new(
+                    server.open_bot_owned(owned, entry.group).await?,
+                )));
+            }
         };
         let public = key.public_key();
         let hash = public.fingerprint();
@@ -834,7 +826,7 @@ pub(super) async fn mentions(profile: &mut Profile, input: &str) -> Result<Value
     let bot: [u8; 16] = fixed(&req.bot_id)?;
     let after = req.after.as_deref().map(counter).transpose()?;
     let key = run_key(profile, &req.group_id, &bot)?;
-    let (db, endpoint, groups) = (&mut profile.db, &profile.endpoint, &profile.groups);
+    let (db, groups) = (&mut profile.db, &profile.groups);
     let start: Option<i64> = db
         .query_row(
             "SELECT start FROM bot_starts WHERE scope=? AND bot=?",
@@ -842,13 +834,13 @@ pub(super) async fn mentions(profile: &mut Profile, input: &str) -> Result<Value
             |r| r.get(0),
         )
         .optional()?;
-    let mut conn = BotConn::open(endpoint, groups, &req.group_id, &key).await?;
+    let mut conn = BotConn::open(groups, &req.group_id, &key).await?;
     let Some(start) = start else {
         let head = match conn.client().mention_head().await {
             Ok(head) => head,
             Err(e) if conn.is_reused() && !matches!(e, spaces_client::Error::Denied) => {
                 drop(conn);
-                conn = BotConn::open(endpoint, groups, &req.group_id, &key).await?;
+                conn = BotConn::open(groups, &req.group_id, &key).await?;
                 match conn.client().mention_head().await {
                     Ok(head) => head,
                     Err(e) => return Err(conn.fail(e)),
@@ -875,7 +867,7 @@ pub(super) async fn mentions(profile: &mut Profile, input: &str) -> Result<Value
         Ok(page) => page,
         Err(e) if conn.is_reused() && !matches!(e, spaces_client::Error::Denied) => {
             drop(conn);
-            conn = BotConn::open(endpoint, groups, &req.group_id, &key).await?;
+            conn = BotConn::open(groups, &req.group_id, &key).await?;
             match conn.client().mentions(cursor).await {
                 Ok(page) => page,
                 Err(e) => return Err(conn.fail(e)),
@@ -1036,7 +1028,7 @@ pub(super) async fn reply(profile: &mut Profile, input: &str) -> Result<Value> {
         return Err(crate::FULL);
     }
     let key = run_key(profile, &req.group_id, &bot)?;
-    let (db, endpoint, groups) = (&mut profile.db, &profile.endpoint, &profile.groups);
+    let (db, groups) = (&mut profile.db, &profile.groups);
     let prior = saved(db, &req.group_id, &bot, &req.op_id)?;
     if let Some(p) = &prior {
         if p.channel != channel || p.digest != digest(&req.text) {
@@ -1046,7 +1038,7 @@ pub(super) async fn reply(profile: &mut Profile, input: &str) -> Result<Value> {
             return Ok(receipt(p, seq));
         }
     }
-    let mut conn = BotConn::open(endpoint, groups, &req.group_id, &key).await?;
+    let mut conn = BotConn::open(groups, &req.group_id, &key).await?;
     let draft = match prior {
         Some(p) => {
             let record = p.draft.ok_or(STORAGE)?;
@@ -1056,7 +1048,7 @@ pub(super) async fn reply(profile: &mut Profile, input: &str) -> Result<Value> {
                 Ok(status) => status,
                 Err(e) if conn.is_reused() && !matches!(e, spaces_client::Error::Denied) => {
                     drop(conn);
-                    conn = BotConn::open(endpoint, groups, &req.group_id, &key).await?;
+                    conn = BotConn::open(groups, &req.group_id, &key).await?;
                     match conn.client().reply_status(&draft).await {
                         Ok(status) => status,
                         Err(e) => return Err(conn.fail(e)),
@@ -1130,7 +1122,7 @@ pub(super) async fn reply_status(profile: &mut Profile, input: &str) -> Result<V
     let req: ReplyOp = object(input)?;
     let bot: [u8; 16] = fixed(&req.bot_id)?;
     let key = run_key(profile, &req.group_id, &bot)?;
-    let (db, endpoint, groups) = (&mut profile.db, &profile.endpoint, &profile.groups);
+    let (db, groups) = (&mut profile.db, &profile.groups);
     let p =
         saved(db, &req.group_id, &bot, &req.op_id)?.ok_or(crate::Failure("unknown_operation"))?;
     let id = hex::encode(p.message);
@@ -1138,12 +1130,12 @@ pub(super) async fn reply_status(profile: &mut Profile, input: &str) -> Result<V
         let state = if p.purged { "purged" } else { "committed" };
         return Ok(json!({"state":state,"messageId":id,"sequence":seq.to_string()}));
     }
-    let mut conn = BotConn::open(endpoint, groups, &req.group_id, &key).await?;
+    let mut conn = BotConn::open(groups, &req.group_id, &key).await?;
     let status = match conn.client().status_of(p.message).await {
         Ok(status) => status,
         Err(e) if conn.is_reused() && !matches!(e, spaces_client::Error::Denied) => {
             drop(conn);
-            conn = BotConn::open(endpoint, groups, &req.group_id, &key).await?;
+            conn = BotConn::open(groups, &req.group_id, &key).await?;
             match conn.client().status_of(p.message).await {
                 Ok(status) => status,
                 Err(e) => return Err(conn.fail(e)),

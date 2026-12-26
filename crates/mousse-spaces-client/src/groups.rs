@@ -12,8 +12,8 @@ mod transfer;
 
 use crate::{
     object,
-    profile::{fixed, pinned, Admission, Binding, Pins, Profile, Supplied, PASS_REQUIRED},
-    Endpoint, Failure, Operation, Result, DENIED, FULL, INVALID, UNAVAILABLE,
+    profile::{fixed, pinned, Admission, Binding, Home, Pins, Profile, Supplied, PASS_REQUIRED},
+    Failure, Operation, Result, DENIED, FULL, INVALID, UNAVAILABLE,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Deserializer};
@@ -84,18 +84,21 @@ enum Login<'a> {
     Refused,
 }
 
-/// Log in to one enrolled Group. A hosted Group uses the node and `open`
+/// Log in to one enrolled Group, at its own server and no other. A hosted Group uses the node and `open`
 /// pass its parent supplied; without a live pass this fails with
 /// `pass_required` and raises `pass.needed`. A node that refuses a pass it
 /// may have accepted before is treated the same way, so the parent fetches
 /// a fresh one. A node that refuses a fresh pass twice in a row does not
 /// admit this device (revoked, reinstalled, or enrollment off): that is
 /// `access_denied`, and no further pass is asked for.
-async fn login<'a>(endpoint: &Endpoint, entry: &'a Binding) -> Result<Login<'a>> {
-    let Some(hosted) = &entry.hosted else {
-        return Ok(Login::Open(
-            endpoint.open_with_signer(entry, entry.group).await,
-        ));
+async fn login(entry: &Binding) -> Result<Login<'_>> {
+    let hosted = match &entry.home {
+        Home::Plus(hosted) => hosted,
+        Home::Private(server) => {
+            return Ok(Login::Open(
+                server.open_with_signer(entry, entry.group).await,
+            ))
+        }
     };
     let s = hosted.usable()?;
     let fresh = hosted.is_fresh();
@@ -120,13 +123,9 @@ async fn login<'a>(endpoint: &Endpoint, entry: &'a Binding) -> Result<Login<'a>>
     Ok(Login::Open(opened))
 }
 
-async fn connect<'a>(
-    endpoint: &Endpoint,
-    groups: &'a [Binding],
-    handle: &str,
-) -> Result<Client<'a, Binding>> {
+async fn connect<'a>(groups: &'a [Binding], handle: &str) -> Result<Client<'a, Binding>> {
     let entry = groups.iter().find(|g| g.handle == handle).ok_or(DENIED)?;
-    match login(endpoint, entry).await? {
+    match login(entry).await? {
         Login::Open(opened) => Ok(opened?),
         Login::Refused => Err(PASS_REQUIRED),
     }
@@ -254,15 +253,15 @@ async fn listed_directory(
 }
 
 /// One Group's directory, or `None` when access ended during the read.
-async fn look(endpoint: &Endpoint, entry: &Binding) -> Result<Option<GroupDirectory>> {
+async fn look(entry: &Binding) -> Result<Option<GroupDirectory>> {
     let now = spaces_client::now().map_err(|_| UNAVAILABLE)?;
     // A device the node just refused is not logged in again while listing.
-    if let Some(hosted) = &entry.hosted {
+    if let Some(hosted) = entry.hosted() {
         if hosted.refused_recently(now) {
             return Err(DENIED);
         }
     }
-    match login(endpoint, entry).await? {
+    match login(entry).await? {
         Login::Open(opened) => listed_directory(opened).await,
         Login::Refused => Err(DENIED),
     }
@@ -290,7 +289,7 @@ async fn list(profile: &mut Profile, req: List) -> Result<Value> {
     let discovered = hosted::discovered_entries(profile)?;
     // The Groups this session may see: hosted ones only from version 2.
     let shown: Vec<usize> = (0..profile.groups.len())
-        .filter(|&i| profile.hosted_visible || profile.groups[i].hosted.is_none())
+        .filter(|&i| profile.hosted_visible || profile.groups[i].hosted().is_none())
         .collect();
     let at = match req.cursor {
         None => {
@@ -309,9 +308,9 @@ async fn list(profile: &mut Profile, req: List) -> Result<Value> {
         return Ok(json!({ "groups": discovered }));
     };
     let entry = &profile.groups[index];
-    let address = match &entry.hosted {
-        Some(hosted) => hosted.address(),
-        None => Some(profile.endpoint.address.clone()),
+    let address = match &entry.home {
+        Home::Plus(hosted) => hosted.address(),
+        Home::Private(server) => Some(server.address.clone()),
     };
     let reported = req.unreachable.filter(|u| u.group_id == entry.handle);
     let group = if let Some(Unreachable { code, .. }) = reported {
@@ -325,7 +324,7 @@ async fn list(profile: &mut Profile, req: List) -> Result<Value> {
         let seen = if address.is_some() && address == profile.silent {
             Err(UNAVAILABLE)
         } else {
-            tokio::time::timeout(GROUP_TIMEOUT, look(&profile.endpoint, entry))
+            tokio::time::timeout(GROUP_TIMEOUT, look(entry))
                 .await
                 .unwrap_or(Err(UNAVAILABLE))
         };
@@ -382,7 +381,7 @@ async fn open(profile: &mut Profile, req: Open) -> Result<Value> {
     let group_id = hosted::resolve_or_enroll_discovered(profile, &req.group_id)?;
     let id: Id = fixed(&req.channel_id)?;
     let after = req.after.as_deref().map(counter).transpose()?;
-    let mut client = connect(&profile.endpoint, &profile.groups, &group_id).await?;
+    let mut client = connect(&profile.groups, &group_id).await?;
     // Whether this device had read this channel before this open; checked
     // before a new device's baseline is set.
     let had_local: Option<i64> = profile
@@ -476,7 +475,7 @@ async fn history(profile: &mut Profile, req: Older) -> Result<Value> {
     if before == 0 {
         return Err(INVALID);
     }
-    let mut client = connect(&profile.endpoint, &profile.groups, &req.group_id).await?;
+    let mut client = connect(&profile.groups, &req.group_id).await?;
     let page = client.history(id, Some(before)).await?;
     let mut result = json!({"groupId":req.group_id,"channelId":req.channel_id,
         "head":page.head.to_string(),"messages":[]});
@@ -535,8 +534,8 @@ async fn create(profile: &mut Profile, input: &str) -> Result<Value> {
 }
 
 pub(crate) async fn dispatch(profile: &mut Profile, op: Operation, input: &str) -> Result<Value> {
-    // Hosted profiles support invitations, joining, and own-device management without a private endpoint.
-    if !profile.private
+    // Hosted profiles support invitations, joining, and own-device management without a private server.
+    if profile.servers.is_empty()
         && matches!(
             op,
             Operation::Protect
@@ -568,7 +567,7 @@ pub(crate) async fn dispatch(profile: &mut Profile, op: Operation, input: &str) 
             if profile
                 .groups
                 .iter()
-                .any(|g| g.handle == handle && g.hosted.is_some())
+                .any(|g| g.handle == handle && g.hosted().is_some())
             {
                 return Err(DENIED);
             }
@@ -579,7 +578,7 @@ pub(crate) async fn dispatch(profile: &mut Profile, op: Operation, input: &str) 
         Operation::Info => {
             let req: Info = object(input)?;
             let group_id = hosted::resolve_or_enroll_discovered(profile, &req.group_id)?;
-            let mut client = connect(&profile.endpoint, &profile.groups, &group_id).await?;
+            let mut client = connect(&profile.groups, &group_id).await?;
             let directory_view = client.group_directory().await?;
             directory(
                 &profile.db,
@@ -592,7 +591,7 @@ pub(crate) async fn dispatch(profile: &mut Profile, op: Operation, input: &str) 
         Operation::ChannelInfo => {
             let req: Channel = object(input)?;
             let id = fixed(&req.channel_id)?;
-            let mut client = connect(&profile.endpoint, &profile.groups, &req.group_id).await?;
+            let mut client = connect(&profile.groups, &req.group_id).await?;
             let info = client.channel_info(id).await?;
             let mut result = summary(&profile.db, &req.group_id, &info.summary)?;
             result["groupId"] = json!(req.group_id);
@@ -912,7 +911,7 @@ pub(crate) async fn watch(profile: &mut Profile, input: &str) -> Result<(Value, 
             .iter()
             .find(|g| g.handle == req.group_id)
             .ok_or(DENIED)?;
-        if let Some(hosted) = &entry.hosted {
+        if let Some(hosted) = entry.hosted() {
             let s = hosted.usable()?;
             let (pass_rx, pins) = hosted.watch_passes();
             Some(HostedRenewal {
@@ -930,7 +929,7 @@ pub(crate) async fn watch(profile: &mut Profile, input: &str) -> Result<(Value, 
             None
         }
     };
-    let client = connect(&profile.endpoint, &profile.groups, &req.group_id).await?;
+    let client = connect(&profile.groups, &req.group_id).await?;
     let opts_channels: Vec<(Id, Option<u64>)> = channels
         .iter()
         .map(|id| {

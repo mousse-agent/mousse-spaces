@@ -3,8 +3,8 @@
 //! `GroupCreationAdapter`: protect, connect, confirm, then create.
 use super::{commands::token, object, Profile};
 use crate::{
-    profile::{destination, enroll, Candidate},
-    Failure, Result, INVALID, STORAGE,
+    profile::{destination, Candidate},
+    Endpoint, Failure, Result, INVALID, STORAGE,
 };
 use mousse_net_core::identity::SoftwareKey;
 use rusqlite::{params, OptionalExtension};
@@ -13,6 +13,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use spaces_client::ClaimState;
 use spaces_core::{wire::Owner, Id};
+use std::sync::Arc;
 use zeroize::Zeroizing;
 
 /// In-memory handles and candidates kept per process.
@@ -76,12 +77,22 @@ pub(super) fn connect(profile: &mut Profile, input: &str) -> Result<Value> {
     let (Some(link), Some(code), None) = (parts.next(), parts.next(), parts.next()) else {
         return Err(INVALID);
     };
-    let review = profile
-        .endpoint
-        .review_setup_link(link)
-        .map_err(|_| INVALID)?;
+    // Offline: the server the link names, or how the link reads if there is none.
+    let mut reviewed = None;
+    for server in &profile.servers {
+        if let Ok(review) = server.review_setup_link(link) {
+            let matches = review.matches;
+            if matches || reviewed.is_none() {
+                reviewed = Some((review, matches.then(|| server.clone())));
+            }
+            if matches {
+                break;
+            }
+        }
+    }
+    let (review, server) = reviewed.ok_or(INVALID)?;
     let candidate_id = opaque()?;
-    let trust = if review.matches {
+    let trust = if server.is_some() {
         "verified"
     } else {
         "mismatch"
@@ -93,7 +104,7 @@ pub(super) fn connect(profile: &mut Profile, input: &str) -> Result<Value> {
         id: candidate_id.clone(),
         link: link.to_owned(),
         code: Zeroizing::new(code.to_owned()),
-        matches: review.matches,
+        server,
     });
     Ok(
         json!({"candidateId":candidate_id,"host":format!("{}:{}", review.host, review.port),
@@ -114,20 +125,46 @@ struct Confirm {
 /// lifetime plus the attempt window. Until then a saved claim is never dropped.
 const CLAIM_WINDOW_MS: u64 = 600_000 + 60_000;
 
-/// The saved claim for this profile's server, whatever confirmation started it.
 /// A saved claim: handle, state, creator secret and start time (Unix ms).
 type SavedClaim = (String, String, [u8; 32], u64);
 
-fn saved_claim(profile: &Profile) -> Result<Option<SavedClaim>> {
+/// The saved claim for one server, whatever confirmation started it.
+fn saved_claim(profile: &Profile, server: &Endpoint) -> Result<Option<SavedClaim>> {
     Ok(profile
         .db
         .query_row(
             "SELECT handle,state,creator,started FROM servers WHERE destination=?
              ORDER BY state='ready' DESC LIMIT 1",
-            [destination(&profile.endpoint)?],
+            [destination(server)?],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get::<_, i64>(3)? as u64)),
         )
         .optional()?)
+}
+
+/// The server a confirmation is about: the one its candidate names, the only
+/// one there is, or the one this operation began on. `None` when the candidate
+/// names a server this profile does not have.
+fn confirming(profile: &Profile, req: &Confirm) -> Result<Option<Arc<Endpoint>>> {
+    let id = req.candidate_id.as_ref();
+    let candidate = profile.candidates.iter().find(|c| Some(&c.id) == id);
+    if let Some(server) = candidate.and_then(|c| c.server.clone()) {
+        return Ok(Some(server));
+    }
+    if let [only] = profile.servers.as_slice() {
+        return Ok(Some(only.clone()));
+    }
+    if candidate.is_some() {
+        return Ok(None);
+    }
+    let began: Option<String> = profile
+        .db
+        .query_row(
+            "SELECT destination FROM servers WHERE op_id=?",
+            [&req.operation_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    profile.server_for(&began.ok_or(INVALID)?).map(Some)
 }
 
 /// Claim creator rights with the reviewed candidate. Returns a server handle.
@@ -143,13 +180,19 @@ pub(super) async fn confirm(profile: &mut Profile, input: &str) -> Result<Value>
         return Ok(json!({"state":"failed","errorCode":"unsupported"}));
     }
     let op = req.operation_id.as_str();
-    if let Some((handle, state, secret, started)) = saved_claim(profile)? {
+    let Some(server) = confirming(profile, &req)? else {
+        profile
+            .candidates
+            .retain(|c| Some(&c.id) != req.candidate_id.as_ref());
+        return Ok(json!({"state":"failed","errorCode":"trust_failed"}));
+    };
+    if let Some((handle, state, secret, started)) = saved_claim(profile, &server)? {
         if state == "ready" {
             return Ok(json!({"state":"ready","serverHandle":handle}));
         }
         let creator =
             SoftwareKey::from_secret_bytes(&Zeroizing::new(secret)).map_err(|_| STORAGE)?;
-        match profile.endpoint.claim_status(&creator).await? {
+        match server.claim_status(&creator).await? {
             ClaimState::Installed => return ready(profile, &handle),
             // A delayed finish may still commit. Keep the key until it cannot.
             ClaimState::NotInstalled
@@ -176,7 +219,7 @@ pub(super) async fn confirm(profile: &mut Profile, input: &str) -> Result<Value>
         .ok_or(INVALID)?;
     // A candidate is single use, whatever the outcome.
     let candidate = profile.candidates.remove(at);
-    if !candidate.matches {
+    if candidate.server.is_none() {
         return Ok(json!({"state":"failed","errorCode":"trust_failed"}));
     }
     let creator = fresh_key()?;
@@ -191,14 +234,13 @@ pub(super) async fn confirm(profile: &mut Profile, input: &str) -> Result<Value>
             &*creator.secret_bytes(),
             claim,
             spaces_client::now()? as i64,
-            destination(&profile.endpoint)?
+            destination(&server)?
         ],
     )?;
     // The row is saved as "may commit" before contact, so a stop at any
     // point keeps the key. The flag records whether the finish was sent.
     let sent = std::sync::atomic::AtomicBool::new(false);
-    let outcome = profile
-        .endpoint
+    let outcome = server
         .claim_creator(&candidate.link, &candidate.code, &creator, claim, || {
             sent.store(true, std::sync::atomic::Ordering::SeqCst);
             Ok(())
@@ -280,15 +322,17 @@ pub(super) async fn create(profile: &mut Profile, input: &str) -> Result<Value> 
     };
     let name = spaces_core::label(&req.name).map_err(|_| Failure("invalid_name"))?;
     let display = spaces_core::label(&req.display_name).map_err(|_| Failure("invalid_name"))?;
-    let here = destination(&profile.endpoint)?;
-    let known: bool = profile.db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM servers WHERE handle=? AND destination=? AND state='ready')",
-        params![server, here],
-        |r| r.get(0),
-    )?;
-    if !known {
-        return Err(crate::DENIED);
-    }
+    // The handle names the server it was claimed on, if the profile has it.
+    let here: String = profile
+        .db
+        .query_row(
+            "SELECT destination FROM servers WHERE handle=? AND state='ready'",
+            [&server],
+            |r| r.get(0),
+        )
+        .optional()?
+        .ok_or(crate::DENIED)?;
+    profile.server_for(&here).map_err(|_| crate::DENIED)?;
     let request = json!({"server":server,"name":name,"displayName":display}).to_string();
     let saved: Option<String> = profile
         .db
@@ -332,26 +376,27 @@ pub(super) async fn status(profile: &mut Profile, input: &str) -> Result<Value> 
     if !known {
         return Ok(json!({"state":"retry"}));
     }
-    let (creator, op, record, owner) = journaled(profile, &req.operation_id)?;
-    let created = match profile.endpoint.create_status(&creator, op, record).await {
+    let (server, creator, op, record, owner) = journaled(profile, &req.operation_id)?;
+    let created = match server.create_status(&creator, op, record).await {
         Ok(Some(created)) => created,
         Ok(None) => return Ok(json!({"state":"retry"})),
         Err(spaces_client::Error::Transport) => return Ok(json!({"state":"pending"})),
         Err(e) => return Ok(json!({"state":"failed","errorCode":crate::Failure::from(e).code()})),
     };
-    finish(profile, &req.operation_id, created, owner)
+    finish(profile, &server, &req.operation_id, created, owner)
 }
 
-/// The creator, server operation ID, owner record and owner key of a journaled create.
-fn journaled(profile: &Profile, op_id: &str) -> Result<(SoftwareKey, Id, Owner, SoftwareKey)> {
+/// Its server, creator, server operation ID, owner record and owner key.
+type Journaled = (Arc<Endpoint>, SoftwareKey, Id, Owner, SoftwareKey);
+
+/// A journaled create, for the server it was reviewed for only.
+fn journaled(profile: &Profile, op_id: &str) -> Result<Journaled> {
     let (request, secret, reviewed): (String, [u8; 32], String) = profile.db.query_row(
         "SELECT request,secret,destination FROM creations WHERE op_id=?",
         [op_id],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )?;
-    if reviewed != destination(&profile.endpoint)? {
-        return Err(Failure("trust_failed"));
-    }
+    let home = profile.server_for(&reviewed)?;
     let request: Value = serde_json::from_str(&request).map_err(|_| STORAGE)?;
     let (Some(server), Some(name), Some(display)) = (
         request["server"].as_str(),
@@ -363,8 +408,8 @@ fn journaled(profile: &Profile, op_id: &str) -> Result<(SoftwareKey, Id, Owner, 
     let creator: [u8; 32] = profile
         .db
         .query_row(
-            "SELECT creator FROM servers WHERE handle=? AND state='ready'",
-            [server],
+            "SELECT creator FROM servers WHERE handle=? AND destination=? AND state='ready'",
+            [server, reviewed.as_str()],
             |r| r.get(0),
         )
         .optional()?
@@ -380,49 +425,34 @@ fn journaled(profile: &Profile, op_id: &str) -> Result<(SoftwareKey, Id, Owner, 
     let mut op: Id = [0; 16];
     op.copy_from_slice(&digest[..16]);
     let record = Owner::new(op, name.to_owned(), display.to_owned(), &owner);
-    Ok((creator, op, record, owner))
+    Ok((home, creator, op, record, owner))
 }
 
 /// Send (or explicitly resend) the journaled create for `op_id`.
 async fn submit(profile: &mut Profile, op_id: &str) -> Result<Value> {
-    let (creator, op, record, owner) = journaled(profile, op_id)?;
-    let created = match profile.endpoint.create(&creator, op, record).await {
+    let (server, creator, op, record, owner) = journaled(profile, op_id)?;
+    let created = match server.create(&creator, op, record).await {
         Ok(created) => created,
         // The create may have committed. Check status to resolve it.
         Err(spaces_client::Error::Transport) => return Ok(json!({"state":"pending"})),
         Err(e) => return Ok(json!({"state":"failed","errorCode":crate::Failure::from(e).code()})),
     };
-    finish(profile, op_id, created, owner)
+    finish(profile, &server, op_id, created, owner)
 }
 
 /// Record and enroll a created Group, and report it.
 fn finish(
     profile: &mut Profile,
+    server: &Arc<Endpoint>,
     op_id: &str,
     created: spaces_client::Created,
     owner: SoftwareKey,
 ) -> Result<Value> {
+    // First, so an ID the server may not use is never saved.
+    let handle = profile.bind(server, created.group, owner)?;
     profile.db.execute(
         "UPDATE creations SET grp=?,state='created' WHERE op_id=?",
         params![created.group, op_id],
     )?;
-    if !profile.groups.iter().any(|g| g.group == created.group) {
-        let (id, endpoint) = (profile.profile_id, profile.endpoint.clone());
-        enroll(
-            &mut profile.groups,
-            id,
-            &endpoint,
-            created.group,
-            Box::new(owner),
-        )?;
-        profile.sort();
-    }
-    let handle = profile
-        .groups
-        .iter()
-        .find(|g| g.group == created.group)
-        .ok_or(STORAGE)?
-        .handle
-        .clone();
     Ok(json!({"state":"created","groupId":handle,"channelId":hex::encode(created.general)}))
 }

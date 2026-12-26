@@ -2,7 +2,7 @@ mod common;
 
 #[cfg(unix)]
 use common::protect;
-use common::{key, lan_ip, serve, serve_lan, serve_lan_relayed, Relay};
+use common::{key, lan_ip, serve, serve_lan, serve_lan_as, serve_lan_relayed, Relay};
 use serde_json::{json, Value};
 use spaces_client::Trust;
 use spaces_core::{wire::Action, Command, Selection};
@@ -948,6 +948,138 @@ async fn lost_join_reply_recovers_on_the_reviewed_server_only() {
     guest.hello();
     let back = guest.call("groups.info", &atlas_on_b)["result"].clone();
     assert_eq!(back["name"], "Atlas");
+    guest.finish();
+    for (stop, task) in [(stop, task), (stop2, task2)] {
+        stop.send(()).unwrap();
+        task.await.unwrap().unwrap();
+    }
+}
+
+/// `profile.json` as [`provision`] wrote it, with one more server.
+fn provision_further(dir: &Path, e: &spaces_client::Endpoint, ca_name: &str) {
+    let Trust::Pinned { ca, spki } = &e.trust else {
+        unreachable!()
+    };
+    fs::write(dir.join("ca-2.der"), ca).unwrap();
+    let path = dir.join("profile.json");
+    let mut config: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    config["servers"] = json!([{"address":e.address.to_string(),"ca":ca_name,
+        "serverKey":hex::encode(e.server.as_bytes()),"spki":hex::encode(spki)}]);
+    config["plusIssuers"] = json!([hex::encode(key(30).public_key().as_bytes())]);
+    fs::write(path, serde_json::to_vec(&config).unwrap()).unwrap();
+}
+
+/// The names of every Group listed, none of them unreachable.
+fn reachable(p: &mut Pipe) -> Vec<String> {
+    let (mut names, mut input) = (Vec::new(), json!({}));
+    loop {
+        let page = p.call("groups.list", &input)["result"].clone();
+        for row in page["groups"].as_array().unwrap() {
+            assert!(row.get("unreachable").is_none());
+            names.push(row["name"].as_str().unwrap().to_owned());
+        }
+        let Some(next) = page.get("next") else {
+            names.sort();
+            return names;
+        };
+        input = json!({ "cursor": next });
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_join_goes_to_the_server_its_link_names_next_to_hosted_groups() {
+    let Some(ip) = lan_ip() else {
+        eprintln!("skipped: no non-loopback interface");
+        return;
+    };
+    let (home, away) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut store = Service::open(home.path()).unwrap();
+    let other = store.create(&key(5), [2; 16], "Other", "Sam").unwrap();
+    let (a, stop, task) = serve(store).await;
+    let mut store = Service::open(away.path()).unwrap();
+    let atlas = store.create(&key(3), [1; 16], "Atlas", "Mina").unwrap();
+    let (b, stop2, task2) = serve_lan_as(store, ip, 11).await;
+    let (owner_dir, guest_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    #[cfg(unix)]
+    for d in [owner_dir.path(), guest_dir.path()] {
+        protect(d, 0o700);
+    }
+    provision(owner_dir.path(), &b, 7, &[(atlas.group, 3)]);
+    let mut owner = Pipe::start(owner_dir.path());
+    owner.hello();
+    let handle = owner.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
+    let issue = json!({"groupId":handle,"opId":"invite-1","action":"invite.issue",
+        "purpose":"member","expires":now_ms() + 3_600_000});
+    let locator = owner.call("groups.invite", &issue)["result"]["locator"].clone();
+    let join = json!({"operationId":"join-1","locator":locator,"displayName":"Jo"});
+    let op = json!({"operationId":"join-1"});
+
+    // A profile with one server and a Group that Plus lists. The link's server
+    // is not its own: a join is refused until it is provisioned.
+    let dir = guest_dir.path();
+    provision(dir, &a, 8, &[(other.group, 5)]);
+    let mut guest = Pipe::start(dir);
+    guest.hello();
+    assert_eq!(guest.call("groups.join", &join)["error"], "trust_failed");
+    let plus = json!({"complete":true,"spaces":[{"spaceId":hex::encode([0x5a; 16]),
+        "state":"active","epoch":1,"owned":false,"name":"Hosted"}]});
+    assert_eq!(
+        guest.call("groups.hosted.sync", &plus)["result"]["active"],
+        1
+    );
+    guest.finish();
+    let before = fs::read(dir.join("profile.json")).unwrap();
+    for bad in ["../ca-2.der", ".ca-2.der", ""] {
+        provision_further(dir, &b, bad);
+        let mut guest = Pipe::start(dir);
+        let hello = guest.call("hello", &json!({"version":2}));
+        assert_eq!(hello["error"], "storage_unavailable");
+        guest.finish();
+        fs::write(dir.join("profile.json"), &before).unwrap();
+    }
+    provision_further(dir, &b, "ca-2.der");
+    let mut guest = Pipe::start(dir);
+    guest.hello();
+    assert_eq!(
+        guest.call("groups.join", &join)["result"]["state"],
+        "pending"
+    );
+    guest.finish();
+
+    let requests = owner.call("groups.pending.list", &json!({"groupId":handle}))["result"].clone();
+    let revision =
+        owner.call("groups.info", &json!({"groupId":handle}))["result"]["revision"].clone();
+    let decide = json!({"groupId":handle,"opId":"decide-1","expectedRevision":revision,
+        "requestId":requests["requests"][0]["requestId"],"approve":true});
+    assert!(owner
+        .call("groups.pending.decide", &decide)
+        .get("result")
+        .is_some());
+    owner.finish();
+
+    // Without that server the saved join waits; it never asks the first one.
+    let with_both = fs::read(dir.join("profile.json")).unwrap();
+    fs::write(dir.join("profile.json"), &before).unwrap();
+    let mut guest = Pipe::start(dir);
+    guest.hello();
+    assert_eq!(
+        guest.call("groups.join.status", &op)["error"],
+        "trust_failed"
+    );
+    guest.finish();
+    fs::write(dir.join("profile.json"), &with_both).unwrap();
+    let mut guest = Pipe::start(dir);
+    guest.hello();
+    let joined = guest.call("groups.join.status", &op)["result"].clone();
+    assert_eq!(joined["state"], "joined");
+    guest.finish();
+
+    // All three kinds are in one list, and signing out of Plus leaves both servers.
+    let mut guest = Pipe::start(dir);
+    guest.hello();
+    assert_eq!(reachable(&mut guest), ["Atlas", "Hosted", "Other"]);
+    guest.call("groups.hosted.clear", &json!({}));
+    assert_eq!(reachable(&mut guest), ["Atlas", "Other"]);
     guest.finish();
     for (stop, task) in [(stop, task), (stop2, task2)] {
         stop.send(()).unwrap();

@@ -26,7 +26,7 @@ pub(super) fn available(profile: &Profile) -> Result<()> {
 /// invitation may replace that enrollment, never a creation or private key.
 pub(super) fn check_destination(profile: &Profile, group: Id, invite: Id) -> Result<()> {
     if let Some(b) = profile.groups.iter().find(|b| b.group == group) {
-        if !b.hosted.as_ref().is_some_and(|h| h.joined)
+        if !b.hosted().is_some_and(|h| h.joined)
             || profile.db.query_row(
                 "SELECT EXISTS(SELECT 1 FROM joins WHERE destination='managed'
              AND grp=? AND invite=? AND state='joined')",
@@ -182,7 +182,7 @@ async fn open(
             return Err(Failure("existing"));
         }
         let handle = binding.handle.clone();
-        binding.hosted.as_ref().ok_or(STORAGE)?.supply(s)?;
+        binding.hosted().ok_or(STORAGE)?.supply(s)?;
         // Keep the prior guest key until the new enrollment is durable.
         let tx = profile.db.transaction()?;
         tx.execute(
@@ -199,10 +199,9 @@ async fn open(
         let b = profile
             .groups
             .iter()
-            .find(|b| b.group == r.group && b.hosted.is_some() && b.public == public)
+            .find(|b| b.group == r.group && b.hosted().is_some() && b.public == public)
             .ok_or(DENIED)?;
-        let mut client =
-            crate::groups::connect(&profile.endpoint, &profile.groups, &b.handle).await?;
+        let mut client = crate::groups::connect(&profile.groups, &b.handle).await?;
         (b.handle.clone(), client.group_directory().await?)
     };
     let mut result = json!({"operationId":op,"state":"joined","groupId":handle,"memberId":hex::encode(directory.my_member_id)});

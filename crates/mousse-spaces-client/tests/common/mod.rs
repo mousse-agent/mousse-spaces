@@ -24,10 +24,17 @@ pub struct Loopback {
     ca: Vec<u8>,
     cert: Vec<u8>,
     tls: Vec<u8>,
+    /// Which key signs for the server.
+    identity: u8,
 }
 #[allow(dead_code)]
 impl Loopback {
     pub fn new() -> Self {
+        Self::signing_as(1)
+    }
+
+    /// A server of its own: another certificate, CA and signing key.
+    pub fn signing_as(identity: u8) -> Self {
         let mut ca = CertificateParams::new(Vec::<String>::new()).unwrap();
         ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
         ca.key_usages.push(KeyUsagePurpose::KeyCertSign);
@@ -42,6 +49,7 @@ impl Loopback {
             ca: root.der().to_vec(),
             cert: cert.der().to_vec(),
             tls: tls.serialize_der(),
+            identity,
         }
     }
 
@@ -51,7 +59,7 @@ impl Loopback {
             store,
             self.cert.clone(),
             self.tls.clone(),
-            key(1),
+            key(self.identity),
             creator,
         )
         .await
@@ -63,7 +71,7 @@ impl Loopback {
             server.address().unwrap(),
             self.ca.clone(),
             pin(&self.cert).unwrap(),
-            key(1).public_key(),
+            key(self.identity).public_key(),
         );
         let (stop, rx) = oneshot::channel();
         let task = tokio::spawn(server.run(async move {
@@ -116,7 +124,13 @@ pub async fn serve_lan(
     oneshot::Sender<()>,
     tokio::task::JoinHandle<std::io::Result<()>>,
 ) {
-    serve_lan_at(store, ip, std::net::SocketAddr::new(ip, 0)).await
+    serve_lan_as(store, ip, 1).await
+}
+
+/// `serve_lan` with another signing key.
+#[allow(dead_code)]
+pub async fn serve_lan_as(store: Service, ip: std::net::IpAddr, identity: u8) -> Running {
+    serve_lan_at(store, ip, std::net::SocketAddr::new(ip, 0), identity).await
 }
 
 /// `serve_lan`, listening at `bind`. Clients dial `ip` at the same port.
@@ -124,6 +138,7 @@ async fn serve_lan_at(
     store: Service,
     ip: std::net::IpAddr,
     bind: std::net::SocketAddr,
+    identity: u8,
 ) -> (
     Endpoint,
     oneshot::Sender<()>,
@@ -145,7 +160,7 @@ async fn serve_lan_at(
         store,
         cert.der().to_vec(),
         tls.serialize_der(),
-        key(1),
+        key(identity),
         key(2).public_key(),
     )
     .await
@@ -154,7 +169,7 @@ async fn serve_lan_at(
         std::net::SocketAddr::new(ip, server.address().unwrap().port()),
         root.der().to_vec(),
         pin(cert.der()).unwrap(),
-        key(1).public_key(),
+        key(identity).public_key(),
     );
     let (stop, rx) = oneshot::channel();
     let task = tokio::spawn(server.run(async move {
@@ -184,7 +199,7 @@ pub async fn serve_lan_relayed(
         if std::net::TcpListener::bind(inner).is_err() {
             continue;
         }
-        let (endpoint, stop, task) = serve_lan_at(store, ip, inner).await;
+        let (endpoint, stop, task) = serve_lan_at(store, ip, inner, 1).await;
         return (endpoint, stop, task, Relay::start(listener, inner));
     }
     panic!("no port free at both addresses");

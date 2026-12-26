@@ -142,7 +142,7 @@ fn result(profile: &Profile, op: &str, row: &Row) -> Result<Value> {
             let handle = profile
                 .groups
                 .iter()
-                .find(|b| b.group == group && b.hosted.is_some())
+                .find(|b| b.group == group && b.hosted().is_some())
                 .ok_or(STORAGE)?
                 .handle
                 .clone();
@@ -397,7 +397,7 @@ pub(super) fn supply(profile: &mut Profile, input: &str) -> Result<Value> {
                 let b = profile
                     .groups
                     .iter()
-                    .find(|b| b.group == space && b.hosted.is_some())
+                    .find(|b| b.group == space && b.hosted().is_some())
                     .ok_or(crate::DENIED)?;
                 if !super::bots::has_bot_key(&profile.db, &b.handle, &bot_hash)? {
                     return Err(crate::DENIED);
@@ -415,7 +415,7 @@ pub(super) fn supply(profile: &mut Profile, input: &str) -> Result<Value> {
             (_, None, None) => {
                 let pubkey = match profile.groups.iter().find(|b| b.group == space) {
                     Some(b) => {
-                        if b.hosted.is_none() {
+                        if b.hosted().is_none() {
                             return Err(crate::DENIED);
                         }
                         b.public
@@ -478,7 +478,7 @@ pub(super) fn supply(profile: &mut Profile, input: &str) -> Result<Value> {
                 return Err(UNAVAILABLE);
             }
             if let Some(b) = profile.groups.iter().find(|b| b.group == space) {
-                b.hosted.as_ref().ok_or(crate::DENIED)?.supply(supplied)?;
+                b.hosted().ok_or(crate::DENIED)?.supply(supplied)?;
             } else {
                 let op = recovery_op.ok_or(crate::DENIED)?;
                 // Only persist the signed destination after all pass checks.
@@ -506,8 +506,7 @@ pub(super) fn supply(profile: &mut Profile, input: &str) -> Result<Value> {
                 .iter()
                 .find(|b| b.group == space)
                 .ok_or(crate::DENIED)?;
-            b.hosted
-                .as_ref()
+            b.hosted()
                 .ok_or(crate::DENIED)?
                 .bot_supply(bot_hash, supplied)?;
         }
@@ -668,7 +667,7 @@ pub(super) fn clear(profile: &mut Profile, input: &str) -> Result<Value> {
     let scopes: Vec<String> = profile
         .groups
         .iter()
-        .filter(|g| g.hosted.is_some())
+        .filter(|g| g.hosted().is_some())
         .map(|g| g.handle.clone())
         .collect();
     let aliases: Vec<String> = profile
@@ -707,7 +706,7 @@ pub(super) fn clear(profile: &mut Profile, input: &str) -> Result<Value> {
             store.delete(&alias);
         }
     }
-    profile.groups.retain(|g| g.hosted.is_none());
+    profile.groups.retain(|g| g.hosted().is_none());
     profile.initializing.clear();
     profile.joining.clear();
     profile.join_need = None;

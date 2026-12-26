@@ -1,10 +1,10 @@
-//! Join a Group on this profile's server with a member invitation. The
+//! Join a Group on one of this profile's servers with a member invitation. The
 //! applicant key and request are journaled before the server is contacted.
 mod managed;
 use super::{commands::token, object, Profile};
 use crate::{
-    profile::{destination, enroll, StoredKey},
-    Failure, PublicKey, Result, INVALID, STORAGE,
+    profile::{destination, StoredKey},
+    Endpoint, Failure, PublicKey, Result, INVALID, STORAGE,
 };
 pub(super) use managed::applicant;
 use mousse_net_core::identity::SoftwareKey;
@@ -14,6 +14,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use spaces_client::{locator, Found, PendingState};
 use spaces_core::{wire::Pending, Id};
+use std::sync::Arc;
 use zeroize::Zeroizing;
 
 const UNKNOWN: Failure = Failure("unknown_operation");
@@ -26,6 +27,7 @@ struct Invitation {
     expires: u64,
     host: String,
     fingerprint: [u8; 32],
+    server: Arc<Endpoint>,
 }
 
 /// Refuse to recover a join on any server but the one it was reviewed for.
@@ -33,10 +35,7 @@ fn bound(profile: &Profile, row: &Row) -> Result<()> {
     if row.destination == "managed" {
         return managed::available(profile);
     }
-    if !profile.private || row.destination != destination(&profile.endpoint)? {
-        return Err(Failure("trust_failed"));
-    }
-    Ok(())
+    profile.server_for(&row.destination).map(|_| ())
 }
 
 fn parse(input: &str) -> Result<locator::Locator> {
@@ -54,7 +53,7 @@ pub fn preview_hosted_join(input: &str) -> Result<Value> {
 }
 
 fn invitation(profile: &Profile, link: locator::Locator) -> Result<Invitation> {
-    if !profile.private {
+    if profile.servers.is_empty() {
         return Err(Failure("unsupported"));
     }
     let locator::Locator::Join {
@@ -71,9 +70,7 @@ fn invitation(profile: &Profile, link: locator::Locator) -> Result<Invitation> {
         locator::Trust::Ca => "ca".into(),
     };
     let reviewed = format!("{} {} {pin}", c.origin.https(), hex::encode(c.fingerprint));
-    if reviewed != destination(&profile.endpoint)? {
-        return Err(Failure("trust_failed"));
-    }
+    let server = profile.server_for(&reviewed)?;
     let fingerprint = c.fingerprint;
     Ok(Invitation {
         group,
@@ -81,6 +78,7 @@ fn invitation(profile: &Profile, link: locator::Locator) -> Result<Invitation> {
         expires,
         host: c.origin.https(),
         fingerprint,
+        server,
     })
 }
 
@@ -227,28 +225,11 @@ fn set_state(profile: &Profile, op: &str, state: &str) -> Result<()> {
 
 /// Enroll an approved Group and report its handle, member and general channel.
 async fn joined(profile: &mut Profile, op: &str, row: &Row) -> Result<Value> {
-    if !profile.groups.iter().any(|g| g.group == row.group) {
-        let (id, endpoint) = (profile.profile_id, profile.endpoint.clone());
-        enroll(
-            &mut profile.groups,
-            id,
-            &endpoint,
-            row.group,
-            Box::new(key(row)?),
-        )?;
-        profile.sort();
-    }
+    let server = profile.server_for(&row.destination)?;
+    let handle = profile.bind(&server, row.group, key(row)?)?;
     set_state(profile, op, "joined")?;
-    let binding = profile
-        .groups
-        .iter()
-        .find(|g| g.group == row.group)
-        .ok_or(STORAGE)?;
-    let handle = binding.handle.clone();
-    let mut client = profile
-        .endpoint
-        .open_with_signer(binding, binding.group)
-        .await?;
+    let binding = profile.on_server(&server, row.group).ok_or(STORAGE)?;
+    let mut client = server.open_with_signer(binding, binding.group).await?;
     let member = client.member();
     let directory = client.group_directory().await?;
     let mut result = json!({"operationId":op,"state":"joined","groupId":handle,
@@ -315,7 +296,7 @@ pub(super) async fn join(profile: &mut Profile, input: &str) -> Result<Value> {
             }
         };
     }
-    let (group, invite, reviewed) = match parse(&req.locator)? {
+    let (group, invite, server) = match parse(&req.locator)? {
         locator::Locator::Join {
             destination: locator::Destination::Managed,
             group,
@@ -323,21 +304,28 @@ pub(super) async fn join(profile: &mut Profile, input: &str) -> Result<Value> {
             ..
         } => {
             managed::available(profile)?;
-            (group, invite, "managed".to_owned())
+            (group, invite, None)
         }
         link => {
             let i = invitation(profile, link)?;
-            (i.group, i.invite, destination(&profile.endpoint)?)
+            (i.group, i.invite, Some(i.server))
         }
     };
-    if reviewed == "managed" {
-        managed::check_destination(profile, group, invite)?;
-    } else if profile.groups.iter().any(|g| g.group == group) {
-        return Err(Failure("existing"));
-    }
-    if reviewed != "managed" && profile.groups.iter().filter(|g| g.hosted.is_none()).count() >= 16 {
-        return Err(crate::FULL);
-    }
+    let reviewed = match &server {
+        None => {
+            managed::check_destination(profile, group, invite)?;
+            "managed".to_owned()
+        }
+        Some(server) => {
+            if profile.taken(server, group) {
+                return Err(Failure("existing"));
+            }
+            if profile.full(server) {
+                return Err(crate::FULL);
+            }
+            destination(server)?
+        }
+    };
     if reviewed == "managed" {
         if let Some(store) = profile.hosted_key_store.clone() {
             let digest = Sha256::new()
@@ -420,11 +408,11 @@ pub(super) async fn join(profile: &mut Profile, input: &str) -> Result<Value> {
 
 async fn apply(profile: &mut Profile, op: &str, mut row: Row) -> Result<Value> {
     let key = key(&row)?;
+    let server = profile.server_for(&row.destination)?;
     // Record when the server's challenge arrived, before the application is
     // signed and sent. The application can land only while it is live.
     let db = std::sync::Mutex::new(&mut profile.db);
-    let pending = profile
-        .endpoint
+    let pending = server
         .join_noting(&key, row.group, row.invite, &row.display, || {
             let now = spaces_client::now()?;
             let db = db.lock().map_err(|_| spaces_client::Error::Outbox)?;
@@ -477,7 +465,7 @@ async fn locate(profile: &mut Profile, op: &str, mut row: Row) -> Result<Located
     // "none" asked before the deadline says nothing about a join landing later.
     let asked = spaces_client::now()?;
     let found = profile
-        .endpoint
+        .server_for(&row.destination)?
         .find_pending(&key, row.group, row.invite)
         .await;
     match found {
@@ -523,7 +511,8 @@ async fn status_of(profile: &mut Profile, op: &str, mut row: Row) -> Result<Valu
     }
     let key = key(&row)?;
     let id = row.pending.ok_or(STORAGE)?;
-    match profile.endpoint.pending_status(&key, row.group, id).await? {
+    let server = profile.server_for(&row.destination)?;
+    match server.pending_status(&key, row.group, id).await? {
         PendingState::Pending => pending_result(op, &row, key.public_key()),
         PendingState::Approved => joined(profile, op, &row).await,
         PendingState::Closed => {
@@ -573,7 +562,8 @@ pub(super) async fn cancel(profile: &mut Profile, input: &str) -> Result<Value> 
     let key = key(&row)?;
     let id = row.pending.ok_or(STORAGE)?;
     // An approval that committed first wins and is reported as joined.
-    match profile.endpoint.cancel_pending(&key, row.group, id).await? {
+    let server = profile.server_for(&row.destination)?;
+    match server.cancel_pending(&key, row.group, id).await? {
         PendingState::Approved => joined(profile, op, &row).await,
         _ => {
             set_state(profile, op, "cancelled")?;

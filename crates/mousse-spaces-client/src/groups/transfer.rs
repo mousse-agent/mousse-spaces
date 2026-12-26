@@ -8,7 +8,7 @@ use crate::{profile::Binding, Failure, Result, DENIED, INVALID, STORAGE};
 use rusqlite::{params, OptionalExtension};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use spaces_client::{Client, Endpoint, GroupDirectory, Row};
+use spaces_client::{Client, GroupDirectory, Row};
 use spaces_core::{
     wire::{Acceptance, Action, SpaceSigner},
     Id,
@@ -247,14 +247,13 @@ fn transfer_reply(scope: &str, op_id: &str, row: &TransferRow, state: &str, expi
 }
 
 async fn resolve_submitted(
-    endpoint: &Endpoint,
     groups: &[Binding],
     scope: &str,
     op_id: &str,
     row: &TransferRow,
 ) -> Result<Value> {
     let record = row.submit_record.as_deref().ok_or(STORAGE)?;
-    let mut client = match connect(endpoint, groups, scope).await {
+    let mut client = match connect(groups, scope).await {
         Ok(client) => client,
         // A revoked device after a lost transfer reply is not proof either way.
         Err(e) if e.code() == "access_denied" => return Err(UNCERTAIN),
@@ -289,7 +288,7 @@ async fn ensure_offer_sent(
     if row.offer_seq.is_some() {
         return Ok(());
     }
-    let mut client = connect(&profile.endpoint, &profile.groups, scope).await?;
+    let mut client = connect(&profile.groups, scope).await?;
     let draft = client
         .restore_draft(&row.offer_draft, row.channel, &row.offer_text)
         .map_err(|e| match e {
@@ -329,14 +328,7 @@ pub(super) async fn offer(profile: &mut Profile, input: &str) -> Result<Value> {
             return Err(Failure("id_conflict"));
         }
         if row.submit_record.is_some() {
-            return resolve_submitted(
-                &profile.endpoint,
-                &profile.groups,
-                &req.group_id,
-                &req.op_id,
-                &row,
-            )
-            .await;
+            return resolve_submitted(&profile.groups, &req.group_id, &req.op_id, &row).await;
         }
         let now = spaces_client::now()?;
         if now >= row.expires {
@@ -367,7 +359,7 @@ pub(super) async fn offer(profile: &mut Profile, input: &str) -> Result<Value> {
         return Err(Failure("id_conflict"));
     }
 
-    let mut client = connect(&profile.endpoint, &profile.groups, &req.group_id).await?;
+    let mut client = connect(&profile.groups, &req.group_id).await?;
     let d = client.group_directory().await?;
     if d.role != "owner" {
         return Err(DENIED);
@@ -428,7 +420,7 @@ pub(super) async fn offer(profile: &mut Profile, input: &str) -> Result<Value> {
 /// `groups.transfer.pending`: list live ownership transfer offers addressed to this member.
 pub(super) async fn pending(profile: &mut Profile, input: &str) -> Result<Value> {
     let req: PendingReq = object(input)?;
-    let mut client = connect(&profile.endpoint, &profile.groups, &req.group_id).await?;
+    let mut client = connect(&profile.groups, &req.group_id).await?;
     let d = client.group_directory().await?;
     if d.role == "owner" {
         return Ok(json!({"groupId": req.group_id, "offers": []}));
@@ -534,7 +526,7 @@ pub(super) async fn accept(profile: &mut Profile, input: &str) -> Result<Value> 
             }));
         }
         if row.reply_seq.is_none() {
-            let mut client = connect(&profile.endpoint, &profile.groups, &req.group_id).await?;
+            let mut client = connect(&profile.groups, &req.group_id).await?;
             let draft = client
                 .restore_draft(&row.reply_draft, row.channel, &row.reply_text)
                 .map_err(|e| match e {
@@ -569,7 +561,7 @@ pub(super) async fn accept(profile: &mut Profile, input: &str) -> Result<Value> 
         .find(|g| g.handle == req.group_id)
         .ok_or(DENIED)?
         .public_key();
-    let mut client = connect(&profile.endpoint, &profile.groups, &req.group_id).await?;
+    let mut client = connect(&profile.groups, &req.group_id).await?;
     let d = client.group_directory().await?;
     if d.role == "owner" {
         return Err(DENIED);
@@ -663,18 +655,11 @@ pub(super) async fn status(profile: &mut Profile, input: &str) -> Result<Value> 
         return Err(UNKNOWN);
     };
     if row.submit_record.is_some() {
-        return resolve_submitted(
-            &profile.endpoint,
-            &profile.groups,
-            &req.group_id,
-            &req.op_id,
-            &row,
-        )
-        .await;
+        return resolve_submitted(&profile.groups, &req.group_id, &req.op_id, &row).await;
     }
 
     let now = spaces_client::now()?;
-    let mut client = connect(&profile.endpoint, &profile.groups, &req.group_id).await?;
+    let mut client = connect(&profile.groups, &req.group_id).await?;
     let d = client.group_directory().await?;
     if d.settings.revision != row.expected {
         return Ok(transfer_reply(
