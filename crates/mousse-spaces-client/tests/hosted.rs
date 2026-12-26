@@ -4108,16 +4108,22 @@ async fn a_phone_opens_a_group_made_elsewhere() {
     );
 }
 
-/// Counts what reaches Plus, then answers as `post` does.
+const RESOLVE: Option<&str> = Some("/v1/spaces/resolve");
+
+/// Counts what reaches Plus on `only` (every route when `None`), then answers
+/// as `post` does.
 fn counted<'a, F>(
     post: F,
     calls: &'a std::sync::atomic::AtomicUsize,
+    only: Option<&'static str>,
 ) -> impl Fn(&'static str, Vec<u8>) -> Answer + Clone + 'a
 where
     F: Fn(&'static str, Vec<u8>) -> Answer + Clone + 'a,
 {
     move |route, body| {
-        calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if only.is_none_or(|only| only == route) {
+            calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
         post(route, body)
     }
 }
@@ -4168,17 +4174,10 @@ async fn a_phone_reads_older_history_through_plus() {
     // After a restart the keys are there and the pass is not: one resolve.
     drop(phone);
     let mut phone = hosted_profile(dir.path(), [2; 16], &atlas.ca);
-    let calls = std::sync::atomic::AtomicUsize::new(0);
     let resolves = std::sync::atomic::AtomicUsize::new(0);
-    let post = |route: &'static str, body| {
-        if route == "/v1/spaces/resolve" {
-            resolves.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        }
-        well(route, body)
-    };
     let older = json!({"groupId":opened["groupId"],"channelId":channel,"before":"2"}).to_string();
     let page = phone
-        .plus_request("groups.history", &older, counted(post, &calls))
+        .plus_request("groups.history", &older, counted(well, &resolves, RESOLVE))
         .await
         .unwrap();
     assert_eq!(page["messages"][0]["text"], "one");
@@ -4187,7 +4186,9 @@ async fn a_phone_reads_older_history_through_plus() {
     assert!(phone.take_events().is_empty(), "the need was met");
 }
 
-/// A device the node refuses gets `access_denied` from history, as from open.
+/// A device the node refuses gets `access_denied` from history, as from open,
+/// after at most one renewal. A channel it may not read is denied with no
+/// renewal at all.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_refused_phone_is_denied_history_as_open() {
     let atlas = atlas([1; 16]).await;
@@ -4195,10 +4196,43 @@ async fn a_refused_phone_is_denied_history_as_open() {
     let mut phone = hosted_profile(dir.path(), [2; 16], &atlas.ca);
     discover(&mut phone, &[SPACE]).await;
     let well = phone_plus(atlas.port, |_| Space::Well);
-    let group = tap_all(&mut phone, well).await.remove(0).unwrap();
+    let group = tap_all(&mut phone, well.clone()).await.remove(0).unwrap();
     let channel = group["channels"][0]["channelId"].clone();
     let open = json!({"groupId":group["groupId"],"channelId":channel}).to_string();
     let older = json!({"groupId":group["groupId"],"channelId":channel,"before":"1"}).to_string();
+    let input = |method| {
+        if method == "groups.open" {
+            &open
+        } else {
+            &older
+        }
+    };
+
+    // With a good pass, a channel this device is not in.
+    let other = hex::encode([3u8; 16]);
+    for (method, input) in [
+        (
+            "groups.open",
+            json!({"groupId":group["groupId"],"channelId":other}),
+        ),
+        (
+            "groups.history",
+            json!({"groupId":group["groupId"],"channelId":other,"before":"1"}),
+        ),
+    ] {
+        let resolves = std::sync::atomic::AtomicUsize::new(0);
+        let error = phone
+            .plus_request(
+                method,
+                &input.to_string(),
+                counted(well.clone(), &resolves, RESOLVE),
+            )
+            .await
+            .unwrap_err();
+        let resolves = resolves.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!((error.code(), resolves), ("access_denied", 0), "{method}");
+    }
+
     let refused = phone_plus(atlas.port, |_| Space::Refused);
     for (first, then) in [
         ("groups.history", "groups.open"),
@@ -4207,20 +4241,21 @@ async fn a_refused_phone_is_denied_history_as_open() {
         // Each starts without a pass, as after a restart.
         drop(phone);
         phone = hosted_profile(dir.path(), [2; 16], &atlas.ca);
-        let mut codes = Vec::new();
+        let mut seen = Vec::new();
         for method in [first, then] {
-            let input = if method == "groups.open" {
-                &open
-            } else {
-                &older
-            };
+            let resolves = std::sync::atomic::AtomicUsize::new(0);
+            let post = counted(refused.clone(), &resolves, RESOLVE);
             let error = phone
-                .plus_request(method, input, refused.clone())
+                .plus_request(method, input(method), post)
                 .await
                 .unwrap_err();
-            codes.push(error.code().to_owned());
+            let resolves = resolves.load(std::sync::atomic::Ordering::SeqCst);
+            seen.push((error.code().to_owned(), resolves));
         }
-        assert_eq!(codes, ["access_denied", "access_denied"], "{first} first");
+        // The first has no pass and renews once; neither renews again.
+        assert_eq!(seen[0], ("access_denied".to_owned(), 1), "{first} first");
+        assert_eq!(seen[1].0, "access_denied", "{first} first");
+        assert!(seen[1].1 <= 1, "{first} first: {seen:?}");
     }
 }
 
@@ -4264,7 +4299,11 @@ async fn a_bad_history_read_reaches_nothing() {
         (read(json!({"before":"2"})), "access_denied"),
     ] {
         let error = phone
-            .plus_request("groups.history", &input, counted(well.clone(), &calls))
+            .plus_request(
+                "groups.history",
+                &input,
+                counted(well.clone(), &calls, None),
+            )
             .await
             .unwrap_err();
         assert_eq!(error.code(), code, "{input}");
