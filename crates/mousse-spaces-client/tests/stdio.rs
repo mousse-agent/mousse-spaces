@@ -543,6 +543,26 @@ async fn invite_join_approve_and_read_general_over_lan() {
     let plans = json!({"groupId":joined["groupId"],"channelId":created["channelId"]});
     let seen = guest.call("groups.channels.info", &plans)["result"].clone();
     assert_eq!(seen["name"], "Plans");
+    // Who can read: the roster at the channel's revision, and nobody else.
+    let names = |v: &Value| -> Vec<(Value, Value)> {
+        v["readers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| (r["name"].clone(), r["because"].clone()))
+            .collect()
+    };
+    let readers = guest.call("groups.audience", &plans)["result"].clone();
+    assert_eq!(readers["open"], false);
+    assert_eq!(readers["revision"], created["revision"]);
+    assert_eq!(readers["bots"], json!([]));
+    let mut both = names(&readers);
+    both.sort_by_key(|(name, _)| name.to_string());
+    assert_eq!(both.len(), 2);
+    assert!(both.iter().all(|(_, why)| *why == json!(["member"])));
+    let everyone = guest.call("groups.audience", &general)["result"].clone();
+    assert_eq!(everyone["open"], true);
+    assert_eq!(names(&everyone).len(), 2);
     let mut update = create.clone();
     update["opId"] = json!("channel-2");
     update["expectedRevision"] = created["revision"].clone();
@@ -554,6 +574,16 @@ async fn invite_join_approve_and_read_general_over_lan() {
         guest.call("groups.channels.info", &plans)["error"],
         "access_denied"
     );
+    // Removed from the roster: no audience for the guest, one reader left.
+    assert_eq!(
+        guest.call("groups.audience", &plans)["error"],
+        "access_denied"
+    );
+    let mine = json!({"groupId":handle,"channelId":created["channelId"]});
+    let left = owner.call("groups.audience", &mine)["result"].clone();
+    assert_eq!(left["revision"], updated["revision"]);
+    assert_eq!(left["readers"].as_array().unwrap().len(), 1);
+    assert_eq!(left["readers"][0]["memberId"], me);
     let mut stale = update.clone();
     stale["opId"] = json!("channel-3");
     assert_eq!(
