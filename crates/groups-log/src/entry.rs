@@ -134,7 +134,180 @@ fn change(c: &Change) -> Value {
     Value::Map(fields)
 }
 
+/// Reads back what [`change`] and [`Entry::encode`] wrote. Anything else,
+/// including unknown or missing keys, is invalid.
+mod read {
+    use super::*;
+
+    pub(super) fn map(v: Value) -> Result<Vec<(u64, Value)>, Error> {
+        match v {
+            Value::Map(m) => Ok(m),
+            _ => Err(Error::Invalid),
+        }
+    }
+
+    /// The values of `keys`, in order, with no other key present.
+    pub(super) fn fields<const N: usize>(v: Value, keys: [u64; N]) -> Result<[Value; N], Error> {
+        let m = map(v)?;
+        if m.len() != N || m.iter().zip(keys).any(|((k, _), want)| *k != want) {
+            return Err(Error::Invalid);
+        }
+        let values: Vec<Value> = m.into_iter().map(|(_, v)| v).collect();
+        values.try_into().map_err(|_| Error::Invalid)
+    }
+
+    pub(super) fn fixed<const N: usize>(v: Value) -> Result<[u8; N], Error> {
+        match v {
+            Value::Bytes(b) => b.try_into().map_err(|_| Error::Invalid),
+            _ => Err(Error::Invalid),
+        }
+    }
+
+    pub(super) fn uint(v: Value) -> Result<u64, Error> {
+        match v {
+            Value::Uint(n) => Ok(n),
+            _ => Err(Error::Invalid),
+        }
+    }
+
+    pub(super) fn small(v: Value) -> Result<u32, Error> {
+        u32::try_from(uint(v)?).map_err(|_| Error::Invalid)
+    }
+
+    pub(super) fn flag(v: Value) -> Result<bool, Error> {
+        match uint(v)? {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err(Error::Invalid),
+        }
+    }
+
+    pub(super) fn list(v: Value) -> Result<Vec<Value>, Error> {
+        match v {
+            Value::Array(a) => Ok(a),
+            _ => Err(Error::Invalid),
+        }
+    }
+
+    pub(super) fn subject(v: Value) -> Result<Subject, Error> {
+        let m = map(v)?;
+        match m.as_slice() {
+            [(1, Value::Uint(0))] => Ok(Subject::Everyone),
+            [(1, Value::Uint(1)), (2, id)] => Ok(Subject::Role(fixed(id.clone())?)),
+            [(1, Value::Uint(2)), (2, id)] => Ok(Subject::Person(fixed(id.clone())?)),
+            _ => Err(Error::Invalid),
+        }
+    }
+
+    pub(super) fn change(v: Value) -> Result<Change, Error> {
+        let m = map(v)?;
+        let kind = match m.first() {
+            Some((1, Value::Uint(k))) => *k,
+            _ => return Err(Error::Invalid),
+        };
+        let v = Value::Map(m);
+        Ok(match kind {
+            1 => {
+                let [_, s, p] = fields(v, [1, 2, 3])?;
+                Change::Member {
+                    stay: fixed(s)?,
+                    present: flag(p)?,
+                }
+            }
+            2 => {
+                let [_, d, p] = fields(v, [1, 2, 3])?;
+                Change::Admin {
+                    device: fixed(d)?,
+                    present: flag(p)?,
+                }
+            }
+            3 => {
+                let [_, r, ver, ms] = fields(v, [1, 2, 3, 4])?;
+                let members = list(ms)?.into_iter().map(fixed).collect::<Result<_, _>>()?;
+                Change::Role {
+                    role: fixed(r)?,
+                    version: small(ver)?,
+                    members,
+                }
+            }
+            4 => {
+                let [_, r, ver] = fields(v, [1, 2, 3])?;
+                Change::RoleRemoved {
+                    role: fixed(r)?,
+                    version: small(ver)?,
+                }
+            }
+            5 => {
+                let [_, id, ver, bot, ability, to] = fields(v, [1, 2, 3, 4, 5, 6])?;
+                let ability = match ability {
+                    Value::Text(t) => t,
+                    _ => return Err(Error::Invalid),
+                };
+                let to = list(to)?
+                    .into_iter()
+                    .map(subject)
+                    .collect::<Result<_, _>>()?;
+                Change::Right(Right {
+                    id: fixed(id)?,
+                    version: small(ver)?,
+                    bot: fixed(bot)?,
+                    ability,
+                    to,
+                })
+            }
+            6 => {
+                let [_, r, ver] = fields(v, [1, 2, 3])?;
+                Change::RightRevoked {
+                    right: fixed(r)?,
+                    version: small(ver)?,
+                }
+            }
+            7 => {
+                let [_, g] = fields(v, [1, 2])?;
+                Change::Fence {
+                    generation: uint(g)?,
+                }
+            }
+            _ => return Err(Error::Invalid),
+        })
+    }
+}
+
 impl Entry {
+    /// The whole entry, signature included, for storage and the wire.
+    pub fn encode(&self) -> Vec<u8> {
+        encode(&Value::Map(vec![
+            (1, b(&self.group)),
+            (2, b(&self.op)),
+            (3, b(&self.seen)),
+            (4, b(self.author.as_bytes())),
+            (5, change(&self.change)),
+            (6, b(self.signature.as_bytes())),
+        ]))
+    }
+
+    /// Read an encoded entry and check its signature.
+    pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
+        let v = mousse_net_core::cbor::decode(bytes).map_err(|_| Error::Invalid)?;
+        let [group, op, seen, author, c, sig] = read::fields(v, [1, 2, 3, 4, 5, 6])?;
+        let author: [u8; 65] = read::fixed(author)?;
+        let sig: [u8; 64] = read::fixed(sig)?;
+        let entry = Self {
+            group: read::fixed(group)?,
+            op: read::fixed(op)?,
+            seen: read::fixed(seen)?,
+            author: PublicKey::from_sec1(&author).map_err(|_| Error::Invalid)?,
+            change: read::change(c)?,
+            signature: RawSignature::from_slice(&sig).map_err(|_| Error::Invalid)?,
+        };
+        entry.verify()?;
+        // One encoding only: what was read must be what would be written.
+        if entry.encode() != bytes {
+            return Err(Error::Invalid);
+        }
+        Ok(entry)
+    }
+
     /// The bytes the author signs: everything but the signature.
     fn signed_bytes(
         group: &GroupId,
@@ -152,7 +325,19 @@ impl Entry {
         ]))
     }
 
-    pub fn sign(key: &SoftwareKey, group: GroupId, op: OpId, seen: Hash, change: Change) -> Self {
+    pub fn sign(
+        key: &SoftwareKey,
+        group: GroupId,
+        op: OpId,
+        seen: Hash,
+        mut change: Change,
+    ) -> Self {
+        // Lists are kept in their encoded order, so a decoded entry equals this one.
+        match &mut change {
+            Change::Role { members, .. } => members.sort(),
+            Change::Right(r) => r.to.sort(),
+            _ => {}
+        }
         let author = key.public_key();
         let bytes = Self::signed_bytes(&group, &op, &seen, &author, &change);
         let signature = key.sign_raw(&digest(ENTRY, &bytes));
