@@ -82,6 +82,8 @@ pub enum Operation {
     Info,
     #[serde(rename = "groups.channels.info")]
     ChannelInfo,
+    #[serde(rename = "groups.audience")]
+    Audience,
     #[serde(rename = "groups.open")]
     Open,
     #[serde(rename = "groups.send")]
@@ -193,10 +195,11 @@ pub const PRIVATE_ONLY: [&str; 6] = [
 ];
 
 /// Every operation, advertised by a version 2 `hello`.
-pub const CAPABILITIES: [&str; 57] = [
+pub const CAPABILITIES: [&str; 58] = [
     "groups.list",
     "groups.info",
     "groups.channels.info",
+    "groups.audience",
     "groups.open",
     "groups.send",
     "groups.send.mentions",
