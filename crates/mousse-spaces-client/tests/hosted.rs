@@ -4788,3 +4788,84 @@ async fn a_hosted_group_and_a_private_one_with_its_id_stay_two_groups() {
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
 }
+
+/// A phone's key is in `client.sqlite` too. An older copy still has it, and the send is recovered. With a new file the
+/// phone enrolls again as another device, and the saved send is refused rather than posted a second time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hosted_send_is_recovered_from_an_older_store_and_refused_after_a_new_enrollment() {
+    let mut atlas = atlas([1; 16]).await;
+    let post = phone_plus(atlas.port, |_| Space::Well);
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("client.sqlite");
+    let open = || hosted_profile(dir.path(), [2; 16], &atlas.ca);
+    let mut phone = open();
+    discover(&mut phone, &[SPACE]).await;
+    let group = tap_all(&mut phone, post.clone()).await.remove(0).unwrap();
+    let handle = group["groupId"].clone();
+    let general = group["channels"][0]["channelId"].clone();
+    drop(phone);
+    let saved = fs::read(&db).unwrap();
+    let send = |n: u8| {
+        json!({"groupId":handle,"channelId":general,"clientMessageId":hex::encode([n; 16]),
+            "createdAt":now().unwrap() - 5_000,"text":"On my way","mentions":[]})
+        .to_string()
+    };
+    let (first, later) = (send(1), send(2));
+    let mut phone = open();
+    let receipt = phone
+        .plus_request("groups.send", &first, post.clone())
+        .await
+        .unwrap();
+    assert_eq!(receipt["sequence"], "1");
+    drop(phone);
+    fs::write(&db, &saved).unwrap();
+
+    let mut phone = open();
+    let page = json!({"groupId":handle,"channelId":general,"before":"9",
+        "clientMessageIds":[hex::encode([1; 16])]})
+    .to_string();
+    let read = async |phone: &mut mousse_spaces_client::Profile| {
+        let page = phone
+            .plus_request("groups.history", &page, post.clone())
+            .await
+            .unwrap();
+        page["messages"].as_array().unwrap().clone()
+    };
+    let before = read(&mut phone).await;
+    assert_eq!(before.len(), 1);
+    assert!(before[0].get("clientMessageId").is_none());
+    let again = phone
+        .plus_request("groups.send", &first, post.clone())
+        .await
+        .unwrap();
+    assert_eq!(again, receipt);
+    let after = read(&mut phone).await;
+    assert_eq!(after[0]["messageId"], receipt["messageId"]);
+    assert_eq!(after[0]["clientMessageId"], hex::encode([1; 16]));
+    let next = phone
+        .plus_request("groups.send", &later, post.clone())
+        .await
+        .unwrap();
+    assert_eq!(next["sequence"], "2");
+    drop(phone);
+
+    fs::remove_file(&db).unwrap();
+    let mut phone = open();
+    discover(&mut phone, &[SPACE]).await;
+    let group = tap_all(&mut phone, post.clone()).await.remove(0).unwrap();
+    assert_ne!(group["groupId"], handle);
+    let refused = phone
+        .plus_request("groups.send", &first, post.clone())
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code(), "access_denied");
+    drop(phone);
+    let made = phone_list(&mut atlas.maker, post.clone()).await.unwrap()[0]["groupId"].clone();
+    let read = json!({"groupId":made,"channelId":general}).to_string();
+    let there = atlas
+        .maker
+        .plus_request("groups.open", &read, post)
+        .await
+        .unwrap();
+    assert_eq!(there["head"], "2");
+}

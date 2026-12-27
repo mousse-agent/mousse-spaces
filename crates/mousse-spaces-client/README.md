@@ -179,7 +179,7 @@ Terminate the process to cancel an in-flight call and treat writes as uncertain.
 | `groups.info` | `groupId` | Current summary with retention, members and bots at one revision. |
 | `groups.channels.info` | `groupId, channelId` | Current selection and caller-specific controls. |
 | `groups.open` | `groupId, channelId`, optional `after`, `clientMessageIds` | Returns the newest contiguous window that fits the encoded reply (up to 12 verified messages), ascending, with the head, and (version 2 only) `floor` when retention removed messages up to that sequence; a version 1 session gets `update_required` instead of a page with that gap. If the entire range after an explicit cursor cannot fit, the read position stays unchanged and the call returns `limit`. Once the channel was opened here before, and the server shares read positions, the reply has the member's new one as `maxRead`. It counts towards the frame, and is left out when it could not be had or no longer fits. |
-| `groups.send` | `groupId, channelId, clientMessageId, text, mentions` | Nonblank text up to 16384 UTF-8 bytes and up to 32 unique bot IDs in `mentions` (when `groups.send.mentions` is advertised). Returns the scoped IDs, actual message ID and sequence. |
+| `groups.send` | `groupId, channelId, clientMessageId, text, mentions`, optional `createdAt` | Nonblank text up to 16384 UTF-8 bytes and up to 32 unique bot IDs in `mentions` (when `groups.send.mentions` is advertised). Returns the scoped IDs, actual message ID and sequence. `createdAt` makes the send recoverable (see below). |
 | `groups.invite` | `groupId, opId, action`, then `purpose: "member", expires` for `invite.issue` or `inviteId` for `invite.revoke` | Issue returns `groupId, inviteId, purpose, locator, expires` (Unix ms). Revoke returns `revision`. A private loopback endpoint cannot issue an invitation. Hosted Groups issue managed invitations even on profiles with a private loopback server. |
 | `groups.pending.list` | `groupId`, optional `cursor` | Returns `requests` of `requestId, displayName, comparison, expires` (up to 16) and optional `next`. |
 | `groups.pending.decide` | `groupId, opId, expectedRevision, requestId, approve` | Approves or denies one join request. Returns `revision`. |
@@ -305,6 +305,43 @@ The match is made in this process, after the server allowed the read. The IDs
 are never sent to the server, and a refused read returns only its error. Asking
 changes no saved send. `groups.open` marks messages as read as it does without
 the field. Events never carry a `clientMessageId`.
+
+**A send that survives a lost or older `client.sqlite`.** When
+`groups.send.recoverable` is advertised (version 2), `groups.send` takes an
+optional `createdAt`: when the person sent the message, a JSON integer of Unix
+milliseconds from 1 to 9007199254740991. `clientMessageId` must then be 32
+lowercase hex digits of a random 128-bit value, never a counter or a hash of the
+text. The client derives the message ID from the `groupId` and `clientMessageId`
+and uses `createdAt` for the message time. This lets the server recognize the
+same send even if the client has lost its outline. A successful retry returns
+the original `messageId` and `sequence`.
+
+- Before the first call, save the whole request encrypted: `groupId`,
+  `channelId`, `clientMessageId`, `createdAt`, `text` and `mentions`, with the
+  account and its place in the queue. After a restart, repeat it unchanged and in
+  order. The child stores no text and keeps no order.
+- The request never changes, `createdAt` included. Edited text is a new send.
+- Only a receipt or a verified history match (above) confirms a send. If the
+  pages you read have no match, retry the saved request unchanged.
+- `id_conflict` leaves delivery uncertain. The request may have changed, or
+  retention may have deleted a message and its bot mentions. In that case the
+  server can no longer verify the mentions even on an exact retry. Stop
+  automatic retries, keep the text available to its owner and never resend it
+  under a new ID automatically.
+- `access_denied` confirms nothing either. Keep the message, and send nothing
+  until the person has access again. The server also gives it for a `createdAt`
+  more than two minutes ahead of its clock.
+- A device that enrolled again has a new key and a new `groupId`, and the old one
+  is refused. Never move a saved request to the new `groupId`: the message may
+  have arrived from the old one, and would be posted twice. Let the person decide.
+- Use `createdAt` from the first attempt on. A send first tried without it keeps
+  its own message ID while its outline is there, and is not recoverable without.
+- `null`, any other type or range, and another form of `clientMessageId` are
+  `invalid_request`, before anything is contacted. So is the field in version 1.
+  Without the field a send works as it always did.
+
+Neither the `clientMessageId` nor the `groupId` is sent to the server, only a
+message ID made from their SHA-256.
 
 No message text stays in `client.sqlite`, its journal or a temporary file.
 An open turns messages and bot replies an earlier version stored whole into
