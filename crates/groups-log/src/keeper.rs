@@ -171,6 +171,13 @@ pub struct MemoryKeeper {
     pub down: bool,
 }
 
+/// What an append or send would do, before anything is recorded.
+pub(crate) enum Prepared<R> {
+    /// Already recorded under this ID: the first answer.
+    Replay(R),
+    New(R),
+}
+
 impl MemoryKeeper {
     pub fn new(key: SoftwareKey, genesis: AccessState) -> Self {
         Self {
@@ -187,6 +194,11 @@ impl MemoryKeeper {
         self.key.public_key()
     }
 
+    /// The state this keeper has confirmed.
+    pub fn state(&self) -> &AccessState {
+        &self.state
+    }
+
     fn up(&self) -> Result<(), KeeperError> {
         if self.down {
             Err(KeeperError::Unavailable)
@@ -195,21 +207,23 @@ impl MemoryKeeper {
         }
     }
 
-    fn stale(&self) -> KeeperError {
+    pub(crate) fn stale(&self) -> KeeperError {
         KeeperError::Stale {
             head: self.state.head,
             generation: self.state.generation,
         }
     }
-}
 
-impl Keeper for MemoryKeeper {
-    fn append(&mut self, entry: &Entry) -> Result<Receipt, KeeperError> {
+    /// Check an append against the current state without changing anything.
+    pub(crate) fn prepare_append(
+        &self,
+        entry: &Entry,
+    ) -> Result<Prepared<(Receipt, AccessState)>, KeeperError> {
         self.up()?;
         if let Some(&at) = self.ops.get(&entry.op) {
             let (first, receipt) = &self.log[at];
             return if first.hash() == entry.hash() {
-                Ok(receipt.clone())
+                Ok(Prepared::Replay((receipt.clone(), self.state.clone())))
             } else {
                 Err(KeeperError::Conflict)
             };
@@ -230,24 +244,30 @@ impl Keeper for MemoryKeeper {
             signature: self.key.sign_raw(&[]),
         };
         receipt.signature = sign(&self.key, RECEIPT, &receipt.bytes());
-        self.ops.insert(entry.op, self.log.len());
-        self.log.push((entry.clone(), receipt.clone()));
-        self.state = next;
-        Ok(receipt)
+        Ok(Prepared::New((receipt, next)))
     }
 
-    fn receipt(&self, op: &OpId) -> Result<Option<Receipt>, KeeperError> {
-        self.up()?;
-        Ok(self.ops.get(op).map(|&at| self.log[at].1.clone()))
+    /// Take confirmed entries and the state after them, once they are stored.
+    pub(crate) fn record(&mut self, confirmed: Vec<(Entry, Receipt)>, state: AccessState) {
+        for (entry, receipt) in confirmed {
+            self.ops.insert(entry.op, self.log.len());
+            self.log.push((entry, receipt));
+        }
+        self.state = state;
     }
 
-    fn head(&self, nonce: [u8; 32]) -> Result<HeadProof, KeeperError> {
+    /// A proof of `state`, which the caller has checked is current.
+    pub(crate) fn proof(
+        &self,
+        state: &AccessState,
+        nonce: [u8; 32],
+    ) -> Result<HeadProof, KeeperError> {
         self.up()?;
         let mut proof = HeadProof {
-            group: self.state.group,
-            position: self.state.position,
-            head: self.state.head,
-            generation: self.state.generation,
+            group: state.group,
+            position: state.position,
+            head: state.head,
+            generation: state.generation,
             nonce,
             // Replaced below, once the other fields are set.
             signature: self.key.sign_raw(&[]),
@@ -256,14 +276,15 @@ impl Keeper for MemoryKeeper {
         Ok(proof)
     }
 
-    fn commit_send(&mut self, intent: &SendIntent) -> Result<SendReceipt, KeeperError> {
+    /// Check a send against the current state without recording it.
+    pub(crate) fn prepare_send(
+        &self,
+        intent: &SendIntent,
+    ) -> Result<Prepared<SendReceipt>, KeeperError> {
         self.up()?;
         if let Some(first) = self.sends.get(&intent.message) {
-            let same = first.intent.content == intent.content
-                && first.intent.readers == intent.readers
-                && first.intent.group == intent.group;
-            return if same {
-                Ok(first.clone())
+            return if same_send(&first.intent, intent) {
+                Ok(Prepared::Replay(first.clone()))
             } else {
                 Err(KeeperError::Conflict)
             };
@@ -288,13 +309,51 @@ impl Keeper for MemoryKeeper {
         }
         let position = self.state.position;
         let signature = sign(&self.key, SEND, &SendReceipt::bytes(intent, position));
-        let receipt = SendReceipt {
+        Ok(Prepared::New(SendReceipt {
             intent: intent.clone(),
             position,
             signature,
-        };
-        self.sends.insert(intent.message, receipt.clone());
-        Ok(receipt)
+        }))
+    }
+
+    pub(crate) fn record_send(&mut self, receipt: SendReceipt) {
+        self.sends.insert(receipt.intent.message, receipt);
+    }
+}
+
+/// A retry of the same send: same Group, content and readers.
+pub(crate) fn same_send(first: &SendIntent, again: &SendIntent) -> bool {
+    first.group == again.group && first.content == again.content && first.readers == again.readers
+}
+
+impl Keeper for MemoryKeeper {
+    fn append(&mut self, entry: &Entry) -> Result<Receipt, KeeperError> {
+        match self.prepare_append(entry)? {
+            Prepared::Replay((receipt, _)) => Ok(receipt),
+            Prepared::New((receipt, next)) => {
+                self.record(vec![(entry.clone(), receipt.clone())], next);
+                Ok(receipt)
+            }
+        }
+    }
+
+    fn receipt(&self, op: &OpId) -> Result<Option<Receipt>, KeeperError> {
+        self.up()?;
+        Ok(self.ops.get(op).map(|&at| self.log[at].1.clone()))
+    }
+
+    fn head(&self, nonce: [u8; 32]) -> Result<HeadProof, KeeperError> {
+        self.proof(&self.state, nonce)
+    }
+
+    fn commit_send(&mut self, intent: &SendIntent) -> Result<SendReceipt, KeeperError> {
+        match self.prepare_send(intent)? {
+            Prepared::Replay(receipt) => Ok(receipt),
+            Prepared::New(receipt) => {
+                self.record_send(receipt.clone());
+                Ok(receipt)
+            }
+        }
     }
 
     fn sent(&self, message: &MessageId) -> Result<Option<SendReceipt>, KeeperError> {
