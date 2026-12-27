@@ -3,7 +3,7 @@
 //! The server knows a message by its ID and the digest of its signed record. That record is rebuilt exactly from an
 //! outline and the text a retry brings along, and signed again: the signature is not part of the digest. So the server
 //! answers a retry with the first receipt, and refuses other text under the same ID once the message committed.
-use crate::{decode_record, Draft, Error, Result};
+use crate::{decode_record, Draft, Error, Result, Row};
 use sha2::{Digest, Sha256};
 use spaces_core::{
     wire::{
@@ -28,7 +28,7 @@ pub struct Outline {
     bot: Option<Id>,
 }
 
-/// Who rebuilds a message: only its own author on its own server may.
+/// Whose message it is: only its own author on its own server may rebuild it.
 pub(crate) struct Author<'a, K: ?Sized> {
     pub server: PublicKey,
     pub group: Id,
@@ -121,18 +121,39 @@ impl Outline {
         Ok(outline)
     }
 
+    fn is_by<K: SpaceSigner + ?Sized>(&self, by: &Author<'_, K>) -> bool {
+        self.server == by.server
+            && self.group == by.group
+            && self.member == by.member
+            && self.author == by.key.public_key()
+            && self.bot == by.bot
+    }
+
+    /// Whether this verified row is the message, in everything but its text.
+    pub(crate) fn is<K: SpaceSigner + ?Sized>(&self, by: &Author<'_, K>, row: &Row) -> bool {
+        let m = &row.message;
+        let (mentions, bot) = row
+            .meta
+            .as_ref()
+            .map_or((&[][..], None), |meta| (&meta.mentions[..], meta.bot));
+        self.is_by(by)
+            && self.id == m.id
+            && self.group == m.group
+            && self.channel == m.channel
+            && self.member == m.member
+            && self.author == m.author
+            && self.created == m.created
+            && self.mentions == mentions
+            && self.bot == bot
+    }
+
     /// The same message again, from the text the caller still has.
     pub(crate) fn rebuild<K: SpaceSigner + ?Sized>(
         self,
         by: Author<'_, K>,
         text: &str,
     ) -> Result<Draft> {
-        if self.server != by.server
-            || self.group != by.group
-            || self.member != by.member
-            || self.author != by.key.public_key()
-            || self.bot != by.bot
-        {
+        if !self.is_by(&by) {
             return Err(Error::Denied);
         }
         let message = Message {
@@ -158,5 +179,56 @@ impl Outline {
             signed,
             meta,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::SoftwareKey;
+
+    /// A server takes no such message. If one sent it, it would be a bot's, whoever signed it.
+    #[test]
+    fn a_row_in_a_bots_name_is_never_a_persons_message() {
+        let device = SoftwareKey::from_secret_bytes(&[3; 32]).unwrap();
+        let author = Author {
+            server: device.public_key(),
+            group: [1; 16],
+            member: [2; 16],
+            bot: None,
+            key: &device,
+        };
+        let row = |bot| {
+            let message = Message {
+                group: [1; 16],
+                channel: [4; 16],
+                id: [5; 16],
+                member: [2; 16],
+                author: device.public_key(),
+                created: 6,
+                text: "hello".into(),
+            };
+            let signed = message.signed(&device).unwrap();
+            Row {
+                meta: Some(Meta::for_message(&signed, vec![], bot).unwrap()),
+                message,
+                seq: 1,
+                committed: 6,
+            }
+        };
+        let m = row(None).message;
+        let outline = Outline {
+            server: author.server,
+            group: m.group,
+            channel: m.channel,
+            id: m.id,
+            member: m.member,
+            author: m.author,
+            created: m.created,
+            mentions: vec![],
+            bot: None,
+        };
+        assert!(outline.is(&author, &row(None)));
+        assert!(!outline.is(&author, &row(Some([7; 16]))));
     }
 }

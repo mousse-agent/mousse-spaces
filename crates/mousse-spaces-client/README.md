@@ -178,12 +178,12 @@ Terminate the process to cancel an in-flight call and treat writes as uncertain.
 | `groups.list` | optional `cursor` | Returns `groups` with up to one authorized summary and optional `next`. Follow the cursor until absent. A denied Group is omitted even if access changes during the read. A Group that cannot be read right now is listed as `{groupId, name, unreachable, channels: []}`: `unreachable` is the reason (an error code) and `name` its last known name. Only faults of the profile itself fail the list. |
 | `groups.info` | `groupId` | Current summary with retention, members and bots at one revision. |
 | `groups.channels.info` | `groupId, channelId` | Current selection and caller-specific controls. |
-| `groups.open` | `groupId, channelId`, optional `after` | Returns the newest contiguous window that fits the encoded reply (up to 12 verified messages), ascending, with the head, and (version 2 only) `floor` when retention removed messages up to that sequence; a version 1 session gets `update_required` instead of a page with that gap. If the entire range after an explicit cursor cannot fit, the read position stays unchanged and the call returns `limit`. |
+| `groups.open` | `groupId, channelId`, optional `after`, `clientMessageIds` | Returns the newest contiguous window that fits the encoded reply (up to 12 verified messages), ascending, with the head, and (version 2 only) `floor` when retention removed messages up to that sequence; a version 1 session gets `update_required` instead of a page with that gap. If the entire range after an explicit cursor cannot fit, the read position stays unchanged and the call returns `limit`. Once the channel was opened here before, and the server shares read positions, the reply has the member's new one as `maxRead`. It counts towards the frame, and is left out when it could not be had or no longer fits. |
 | `groups.send` | `groupId, channelId, clientMessageId, text, mentions` | Nonblank text up to 16384 UTF-8 bytes and up to 32 unique bot IDs in `mentions` (when `groups.send.mentions` is advertised). Returns the scoped IDs, actual message ID and sequence. |
 | `groups.invite` | `groupId, opId, action`, then `purpose: "member", expires` for `invite.issue` or `inviteId` for `invite.revoke` | Issue returns `groupId, inviteId, purpose, locator, expires` (Unix ms). Revoke returns `revision`. A private loopback endpoint cannot issue an invitation. Hosted Groups issue managed invitations even on profiles with a private loopback server. |
 | `groups.pending.list` | `groupId`, optional `cursor` | Returns `requests` of `requestId, displayName, comparison, expires` (up to 16) and optional `next`. |
 | `groups.pending.decide` | `groupId, opId, expectedRevision, requestId, approve` | Approves or denies one join request. Returns `revision`. |
-| `groups.history` | `groupId, channelId, before` | Up to 12 messages just before `before`, ascending, within one frame, with the head and any retention `floor`. Does not change the read position. Page on from the lowest returned sequence. |
+| `groups.history` | `groupId, channelId, before`, optional `clientMessageIds` | Up to 12 messages just before `before`, ascending, within one frame, with the head and any retention `floor`. Does not change the read position. Page on from the lowest returned sequence. |
 | `groups.channels.create` | `groupId, opId, expectedRevision, name, memberIds, botIds` | Returns `revision, channelId`. The caller must be one of `memberIds`. |
 | `groups.channels.update` | the same plus `channelId` | Replaces the name and roster. Returns `revision, channelId`. |
 | `groups.permissions` | `groupId, opId, expectedRevision, membersCanAddChannels, membersCanInvite` | Returns `revision`. |
@@ -272,6 +272,39 @@ child rechecks current access and requires a live matching receipt even after ea
 cannot reuse a token once its message committed, and a changed channel or
 mentions never can. No automatic replay or eviction occurs.
 Deleting the database loses retry identity. Never reset it.
+
+**Finding a send whose answer was lost.** When `groups.messages.sent` is
+advertised (version 2), `groups.open` and `groups.history` take an optional
+`clientMessageIds`: up to 64 different client message IDs of sends the parent
+is unsure about. A message on the returned page that is one of them carries its
+`clientMessageId`, and no other message does. Without the field no message in
+any reply has one.
+
+- A name means that the server has that send, with this `messageId`, `sequence`
+  and text. It is given only when the signed message agrees with the outline
+  saved for that ID in this Group and channel: server, message ID, member, this
+  device's key, time and mentions. Text, author or sequence alone never count,
+  so the same words from another device, or sent twice, stay separate.
+- No name says nothing. The send may be on another page, may still be on its way
+  or may never have arrived, or its record may be damaged or contradict another
+  one. Keep the send as uncertain, and retry it only with its original ID.
+- A name is final. A later failure or timeout of that send does not undo it.
+- With more than 64 uncertain sends, ask in batches. `groups.history` with
+  `before` one above the `head` reads the newest page again and leaves the read
+  position alone. New messages can move the page between two batches, so join
+  the replies by `messageId`. Older pages need their own request.
+- Names count towards the frame. A page may then hold fewer messages than
+  without them: page on with `groups.history` as usual. With an `after`,
+  `groups.open` returns `limit` when the whole range no longer fits, and marks
+  nothing as read. Ask without the field or with fewer IDs.
+- More than 64 IDs, a repeated or malformed one, or `null` is
+  `invalid_request`, before anything is contacted. An empty list asks for
+  nothing. Version 1 refuses the field, as it always did.
+
+The match is made in this process, after the server allowed the read. The IDs
+are never sent to the server, and a refused read returns only its error. Asking
+changes no saved send. `groups.open` marks messages as read as it does without
+the field. Events never carry a `clientMessageId`.
 
 No message text stays in `client.sqlite`, its journal or a temporary file.
 An open turns messages and bot replies an earlier version stored whole into

@@ -163,6 +163,25 @@ async fn native_profiles_isolate_positions_and_retry_the_same_message() {
     let mut a = open(first.path(), 1, &endpoint).unwrap();
     let page = a.request(Operation::Open, &target(handle)).await.unwrap();
     assert_eq!(page["head"], "1");
+    // Both profiles are the same device and use the same client message ID. Each is told of its own send only.
+    let asking = |id: &serde_json::Value| {
+        json!({"groupId":id, "channelId":hex::encode(g.general), "clientMessageIds":["same-token"]})
+            .to_string()
+    };
+    let named = |page: &serde_json::Value| -> Vec<serde_json::Value> {
+        let rows = page["messages"].as_array().unwrap();
+        rows.iter().map(|m| m["clientMessageId"].clone()).collect()
+    };
+    // Read as an older page, which leaves the read position alone.
+    let older = |id: &serde_json::Value| {
+        let mut older: serde_json::Value = serde_json::from_str(&asking(id)).unwrap();
+        older["before"] = json!("2");
+        older.to_string()
+    };
+    let mine = a.request(Operation::History, &older(handle)).await;
+    assert_eq!(named(&mine.unwrap()), ["same-token"]);
+    let theirs = b.request(Operation::History, &older(second_handle)).await;
+    assert_eq!(named(&theirs.unwrap()), [json!(null)]);
     assert_eq!(
         a.request(Operation::Send, &send(handle, "changed"))
             .await
@@ -204,6 +223,10 @@ async fn native_profiles_isolate_positions_and_retry_the_same_message() {
         .unwrap();
     assert_eq!(another["sequence"], "2");
     assert_ne!(another["messageId"], ack["messageId"]);
+    let mine = a.request(Operation::Open, &asking(handle)).await.unwrap();
+    assert_eq!(named(&mine), [json!("same-token"), json!(null)]);
+    let theirs = b.request(Operation::Open, &asking(second_handle)).await;
+    assert_eq!(named(&theirs.unwrap()), [json!(null), json!("same-token")]);
     drop((a, b));
     for root in [&first, &second] {
         assert!(root.path().join("client.sqlite").is_file());

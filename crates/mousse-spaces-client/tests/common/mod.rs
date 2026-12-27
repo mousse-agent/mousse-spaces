@@ -249,6 +249,18 @@ impl Relay {
         };
     }
 
+    /// Bound the wait even if the client fails before requesting the answer.
+    pub async fn wait_for_hold(&self) {
+        use std::time::Duration;
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while self.plan.lock().unwrap().held.is_none() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the answer to hold back never came");
+    }
+
     /// When the held answer came. Fails if there was none.
     pub fn held(&self) -> u64 {
         let held = self.plan.lock().unwrap().held.take();

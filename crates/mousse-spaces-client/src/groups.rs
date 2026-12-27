@@ -28,8 +28,12 @@ const GROUP_TIMEOUT: Duration = Duration::from_secs(20);
 /// A server that kept us waiting this long is not asked again in this listing.
 const SLOW: Duration = Duration::from_secs(5);
 
-fn present<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Option<String>, D::Error> {
-    String::deserialize(d).map(Some)
+fn present<'de, D, T>(d: D) -> std::result::Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(d).map(Some)
 }
 
 #[derive(Deserialize)]
@@ -73,6 +77,9 @@ struct Open {
     after: Option<String>,
     #[serde(default)]
     include_meta: bool,
+    /// Sends of this profile to name in the reply, where they are on the page.
+    #[serde(default, deserialize_with = "present")]
+    client_message_ids: Option<Vec<String>>,
 }
 
 /// How logging in to one enrolled Group ended. Short-lived, so the size
@@ -356,13 +363,16 @@ fn counter(s: &str) -> Result<u64> {
     Ok(n)
 }
 
-fn message_json(row: &spaces_client::Row, include_meta: bool) -> Value {
+fn message_json(row: &spaces_client::Row, include_meta: bool, sent: Option<&&str>) -> Value {
     let mut message = json!({
         "messageId": hex::encode(row.message.id),
         "sequence": row.seq.to_string(),
         "memberId": hex::encode(row.message.member),
         "text": row.message.text
     });
+    if let Some(token) = sent {
+        message["clientMessageId"] = json!(token);
+    }
     if include_meta {
         if let Some(meta) = &row.meta {
             if let Some(bot) = meta.bot {
@@ -378,6 +388,8 @@ fn message_json(row: &spaces_client::Row, include_meta: bool) -> Value {
 }
 
 async fn open(profile: &mut Profile, req: Open) -> Result<Value> {
+    let asked = req.client_message_ids.as_deref();
+    outbox::check(profile, asked)?;
     let group_id = hosted::resolve_or_enroll_discovered(profile, &req.group_id)?;
     let id: Id = fixed(&req.channel_id)?;
     let after = req.after.as_deref().map(counter).transpose()?;
@@ -416,20 +428,30 @@ async fn open(profile: &mut Profile, req: Open) -> Result<Value> {
         }
         result["floor"] = json!(history.floor.min(history.head).to_string());
     }
-    // Budget the frame tag and widest reply ID. The signed page is bounded
+    // Owner decision #3: first open on a new device seeds local positions at
+    // the observed head WITHOUT advancing the shared read position. Subsequent
+    // reads advance synced read state when the server negotiated read-sync.
+    let syncs = had_local.is_some() && client.supports_read_sync();
+    // Budget the frame tag, the widest reply ID and the read position, which
+    // is only known once the page is marked as read. The signed page is bounded
     // separately and JSON escaping can expand its text several times over.
-    let mut size = 1 + serde_json::to_vec(&json!({"re":u32::MAX,"result":&result}))
-        .map_err(|_| FULL)?
-        .len();
+    let head = history.head.to_string();
+    let mut frame = json!({"re":u32::MAX,"result":&result});
+    if syncs {
+        frame["result"]["maxRead"] = json!(head);
+    }
+    let mut size = 1 + serde_json::to_vec(&frame).map_err(|_| FULL)?.len();
+    let sent = outbox::sent(&profile.db, &client, &group_id, id, asked, &history.rows)?;
     let mut messages = Vec::new();
     for row in history.rows {
         if row.seq <= after.unwrap_or_default() {
             break;
         }
-        let message = message_json(&row, req.include_meta);
-        size += serde_json::to_vec(&message).map_err(|_| FULL)?.len()
+        let message = message_json(&row, req.include_meta, sent.get(&row.seq));
+        let with = size
+            + serde_json::to_vec(&message).map_err(|_| FULL)?.len()
             + usize::from(!messages.is_empty());
-        if size > crate::FRAME {
+        if with > crate::FRAME {
             // Only an initial open may omit older messages. An explicit
             // continuation must cover every sequence or leave unread intact.
             if after.is_some() || messages.is_empty() {
@@ -437,6 +459,7 @@ async fn open(profile: &mut Profile, req: Open) -> Result<Value> {
             }
             break;
         }
+        size = with;
         messages.push(message);
     }
     messages.reverse();
@@ -446,12 +469,15 @@ async fn open(profile: &mut Profile, req: Open) -> Result<Value> {
         ON CONFLICT(scope,channel) DO UPDATE SET head=max(head,excluded.head)",
         params![group_id, id, history.head as i64],
     )?;
-    // Owner decision #3: first open on a new device seeds local positions at
-    // the observed head WITHOUT advancing the shared read position. Subsequent
-    // reads advance synced read state when the server negotiated read-sync.
-    if had_local.is_some() && client.supports_read_sync() {
+    if syncs {
         if let Ok(Some(max_read)) = client.advance_read(id, history.head).await {
-            result["maxRead"] = json!(max_read.to_string());
+            let max_read = max_read.to_string();
+            // Another device may have read past this page meanwhile. Then the
+            // number can be longer than `head`. The page is marked as read by
+            // now, so it goes out without the position rather than not at all.
+            if size + max_read.len().saturating_sub(head.len()) <= crate::FRAME {
+                result["maxRead"] = json!(max_read);
+            }
         }
     }
     Ok(result)
@@ -465,11 +491,15 @@ struct Older {
     before: String,
     #[serde(default)]
     include_meta: bool,
+    #[serde(default, deserialize_with = "present")]
+    client_message_ids: Option<Vec<String>>,
 }
 
 /// Messages just before `before`, ascending. Read positions are unchanged.
 /// Page on with the lowest returned sequence until it is "1" or none remain.
 async fn history(profile: &mut Profile, req: Older) -> Result<Value> {
+    let asked = req.client_message_ids.as_deref();
+    outbox::check(profile, asked)?;
     let id: Id = fixed(&req.channel_id)?;
     let before = counter(&req.before)?;
     if before == 0 {
@@ -488,10 +518,11 @@ async fn history(profile: &mut Profile, req: Older) -> Result<Value> {
     let mut size = 1 + serde_json::to_vec(&json!({"re":u32::MAX,"result":&result}))
         .map_err(|_| FULL)?
         .len();
+    let sent = outbox::sent(&profile.db, &client, &req.group_id, id, asked, &page.rows)?;
     let mut messages = Vec::new();
     // Rows arrive newest first. Keep the contiguous run that fits next to `before`.
     for row in page.rows {
-        let message = message_json(&row, req.include_meta);
+        let message = message_json(&row, req.include_meta, sent.get(&row.seq));
         size += serde_json::to_vec(&message).map_err(|_| FULL)?.len()
             + usize::from(!messages.is_empty());
         if size > crate::FRAME {
