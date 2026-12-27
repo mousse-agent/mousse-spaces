@@ -509,8 +509,11 @@ dependencies = [
 name = "groups-log"
 version = "0.1.0"
 dependencies = [
+ "groups-log",
  "mousse-net-core",
+ "rusqlite",
  "sha2",
+ "tempfile",
  "thiserror",
 ]
 

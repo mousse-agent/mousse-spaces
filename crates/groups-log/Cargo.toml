@@ -13,3 +13,13 @@ workspace = true
 mousse-net-core.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
+# The durable keeper. Same version as spaces-store, so nothing new to fetch.
+rusqlite = { version = "0.38", features = ["bundled"], optional = true }
+
+[features]
+sqlite = ["dep:rusqlite"]
+
+[dev-dependencies]
+tempfile.workspace = true
+# The durable keeper's tests run in the workspace test run too.
+groups-log = { path = ".", features = ["sqlite"] }

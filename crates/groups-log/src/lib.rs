@@ -9,6 +9,8 @@
 //!
 //! Nothing here does I/O or reads a clock. No server path uses it yet.
 
+#[cfg(feature = "sqlite")]
+pub mod durable;
 pub mod entry;
 pub mod fold;
 pub mod gate;
