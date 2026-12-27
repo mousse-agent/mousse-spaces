@@ -5794,12 +5794,7 @@ async fn a_send_whose_answer_was_lost_is_named_once_and_only_on_its_own_device()
     // After the login come the answers to the channel check and to the send.
     relay.hold(Relay::REPLY + 2, std::time::Duration::from_secs(600));
     p.write("groups.send", &sending(&mine));
-    let mut waited = 0;
-    while !relay.holds() {
-        assert!(waited < 2000, "the answer never came");
-        waited += 1;
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    }
+    relay.wait_for_hold().await;
     p.0.kill().unwrap();
     p.0.wait().unwrap();
     assert_eq!(
@@ -6443,9 +6438,7 @@ async fn a_read_position_that_grew_too_long_never_costs_the_page() {
     let wait = std::time::Duration::from_secs(2);
     relay.hold(Relay::REPLY + 1, wait);
     p.write("groups.open", &tail);
-    while !relay.holds() {
-        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-    }
+    relay.wait_for_hold().await;
     assert_eq!(post(&mut other).await, 10);
     assert_eq!(other.advance_read(g.general, 10).await.unwrap(), Some(10));
     assert!(now_ms() < relay.held() + 1900, "too late to prove anything");
