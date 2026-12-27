@@ -270,6 +270,7 @@ impl Profile {
             Operation::List
                 | Operation::Info
                 | Operation::ChannelInfo
+                | Operation::Audience
                 | Operation::Open
                 | Operation::History
                 | Operation::Send
