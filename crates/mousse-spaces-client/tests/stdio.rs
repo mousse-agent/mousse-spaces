@@ -6270,3 +6270,191 @@ async fn a_name_that_no_longer_fits_leaves_out_the_oldest_message() {
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
 }
+
+/// Fill a channel so that the last eight messages leave exactly `room` bytes
+/// of a frame, without a read position or any name. The last one is unread.
+fn fill(p: &mut Pipe, read: &Value, room: usize) {
+    let send = |p: &mut Pipe, n: usize, text: &str| {
+        let mut send = read.clone();
+        send["clientMessageId"] = json!(long_id(read, n));
+        send["text"] = json!(text);
+        send["mentions"] = json!([]);
+        let sent = p.call("groups.send", &send);
+        assert!(sent.get("result").is_some(), "{sent}");
+        sent["result"]["sequence"].clone()
+    };
+    let limit = spaces_core::wire::MESSAGE;
+    // A newline takes two bytes in JSON.
+    let large = format!("a{}", "\n".repeat(limit - 1));
+    for n in 1..=7 {
+        send(p, n, &large);
+    }
+    let mut page = p.call("groups.open", read)["result"].clone();
+    page.as_object_mut().unwrap().remove("maxRead");
+    let rows = page["messages"].as_array_mut().unwrap();
+    rows.drain(..rows.len() - 7);
+    let bytes = |v: &Value| serde_json::to_vec(v).unwrap().len();
+    let used = 1 + bytes(&json!({"re":u32::MAX,"result":page}));
+    let around = bytes(&page["messages"][6]) - bytes(&page["messages"][6]["text"]) + 2;
+    let left = mousse_spaces_client::FRAME - used - 1 - around - room;
+    let newlines = left / 2 - 100;
+    let last = "a".repeat(left - 2 * newlines) + &"\n".repeat(newlines);
+    assert!(last.len() <= limit);
+    let head: usize = page["head"].as_str().unwrap().parse().unwrap();
+    assert_eq!(send(p, 8, &last), (head + 1).to_string());
+}
+
+/// The longest client message ID, of the n-th message of this channel.
+fn long_id(read: &Value, n: usize) -> String {
+    let channel = read["channelId"].as_str().unwrap();
+    format!("{n}-{channel:-<126}")
+}
+
+/// What a name and a one-digit read position add to a page.
+const NAME: usize = r#","clientMessageId":"""#.len() + 128;
+const POSITION: usize = r#","maxRead":"8""#.len();
+
+/// A page that does not fit is refused before anything is marked as read, here or on the server. One byte more and it
+/// is whole.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_page_is_marked_as_read_only_when_it_fits_with_its_read_position() {
+    let (profile, fresh) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let dir = profile.path();
+    #[cfg(unix)]
+    for dir in [dir, fresh.path()] {
+        protect(dir, 0o700);
+    }
+    let rooms = [
+        // Fits until the position is added.
+        (true, NAME),
+        (true, NAME + POSITION - 1),
+        (true, NAME + POSITION),
+        (false, POSITION - 1),
+        (false, POSITION),
+        (false, 0),
+    ];
+    let (e, stop, task, group, ids) = one_group(dir, rooms.len()).await;
+    let mut p = Pipe::start(dir);
+    p.hello();
+    let handle = p.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
+    let rows = |reply: &Value| -> Vec<u64> {
+        let rows = reply["result"]["messages"].as_array().expect("a page");
+        rows.iter()
+            .map(|m| m["sequence"].as_str().unwrap().parse().unwrap())
+            .collect()
+    };
+    for ((name, room), id) in rooms.into_iter().zip(&ids) {
+        let read = json!({"groupId":handle,"channelId":hex::encode(id)});
+        fill(&mut p, &read, room);
+        // Both positions, the shared one as the server has it.
+        let position = |p: &mut Pipe| {
+            let info = p.call("groups.channels.info", &read)["result"].clone();
+            let local: i64 = info["unread"].as_i64().unwrap();
+            (local, info["maxRead"].as_str().map(str::to_owned))
+        };
+        let before = position(&mut p);
+        assert_eq!(before.0, 1);
+        let open = if name {
+            asking(&read, json!([long_id(&read, 8)]))
+        } else {
+            read.clone()
+        };
+        let mut all = open.clone();
+        all["after"] = json!("0");
+        let fits = room >= POSITION + if name { NAME } else { 0 };
+        let whole = p.call("groups.open", &all);
+        if fits {
+            assert_eq!(rows(&whole), (1..=8).collect::<Vec<_>>(), "{name} {room}");
+            assert_eq!(whole["result"]["maxRead"], "8");
+        } else {
+            assert_eq!(
+                position(&mut p),
+                before,
+                "{name} {room}: {}",
+                whole["error"]
+            );
+            assert_eq!(whole["error"], "limit", "{name} {room}");
+        }
+        // Without `after` the oldest message gives way.
+        let latest = p.call("groups.open", &open);
+        let first = if fits { 1 } else { 2 };
+        assert_eq!(rows(&latest), (first..=8).collect::<Vec<_>>());
+        assert_eq!(latest["result"]["maxRead"], "8");
+        assert_eq!(position(&mut p), (0, Some("8".into())));
+        let named_rows = if name {
+            vec![("8".into(), long_id(&read, 8))]
+        } else {
+            vec![]
+        };
+        assert_eq!(named(&latest), named_rows);
+        // An older page has no read position to make room for.
+        let mut older = read.clone();
+        older["before"] = json!("9");
+        assert_eq!(rows(&p.call("groups.history", &older)).len(), 8);
+    }
+    close(p);
+    // The first open of a profile has none either: it fits to the last byte.
+    provision(fresh.path(), &e, 8, &[(group, 3)]);
+    let mut p = Pipe::start(fresh.path());
+    p.hello();
+    let handle = p.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
+    let read = json!({"groupId":handle,"channelId":hex::encode(ids.last().unwrap()),"after":"0"});
+    let first = p.call("groups.open", &read);
+    assert_eq!(rows(&first).len(), 8);
+    assert!(first["result"].get("maxRead").is_none());
+    close(p);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+/// Another device reads on while a full page is on its way. The position that comes back has a digit more than the
+/// page has room for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_read_position_that_grew_too_long_never_costs_the_page() {
+    let Some(ip) = lan_ip() else {
+        eprintln!("skipped: no non-loopback interface");
+        return;
+    };
+    let root = tempfile::tempdir().unwrap();
+    let mut store = Service::open(root.path()).unwrap();
+    let g = store.create(&key(3), [1; 16], "Atlas", "Mina").unwrap();
+    let (e, stop, task, relay) = serve_lan_relayed(store, ip).await;
+    let owner = key(3);
+    let mut other = e.open(&owner, g.group).await.unwrap();
+    let post = async |other: &mut spaces_client::Client<'_>| {
+        let draft = other.prepare(g.general, "hello").unwrap();
+        let sent = other.transmit(&draft).await.unwrap();
+        sent.acknowledge().await.unwrap().seq
+    };
+    let profile = tempfile::tempdir().unwrap();
+    let dir = profile.path();
+    #[cfg(unix)]
+    protect(dir, 0o700);
+    provision(dir, &e, 9, &[(g.group, 3)]);
+    let mut p = Pipe::start(dir);
+    p.hello();
+    let handle = p.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
+    let read = json!({"groupId":handle,"channelId":hex::encode(g.general)});
+    assert_eq!(post(&mut other).await, 1);
+    fill(&mut p, &read, POSITION);
+    let mut tail = read.clone();
+    tail["after"] = json!("1");
+    // The page is the first answer after the login. It has 9 messages when it leaves the server.
+    let wait = std::time::Duration::from_secs(2);
+    relay.hold(Relay::REPLY + 1, wait);
+    p.write("groups.open", &tail);
+    while !relay.holds() {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert_eq!(post(&mut other).await, 10);
+    assert_eq!(other.advance_read(g.general, 10).await.unwrap(), Some(10));
+    assert!(now_ms() < relay.held() + 1900, "too late to prove anything");
+    let page = p.next_frame();
+    assert_eq!(page["result"]["head"], "9", "{}", page["error"]);
+    assert_eq!(page["result"]["messages"].as_array().unwrap().len(), 8);
+    assert!(page["result"].get("maxRead").is_none());
+    close(p);
+    drop((other, relay));
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}

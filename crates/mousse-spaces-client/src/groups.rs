@@ -428,11 +428,19 @@ async fn open(profile: &mut Profile, req: Open) -> Result<Value> {
         }
         result["floor"] = json!(history.floor.min(history.head).to_string());
     }
-    // Budget the frame tag and widest reply ID. The signed page is bounded
+    // Owner decision #3: first open on a new device seeds local positions at
+    // the observed head WITHOUT advancing the shared read position. Subsequent
+    // reads advance synced read state when the server negotiated read-sync.
+    let syncs = had_local.is_some() && client.supports_read_sync();
+    // Budget the frame tag, the widest reply ID and the read position, which
+    // is only known once the page is marked as read. The signed page is bounded
     // separately and JSON escaping can expand its text several times over.
-    let mut size = 1 + serde_json::to_vec(&json!({"re":u32::MAX,"result":&result}))
-        .map_err(|_| FULL)?
-        .len();
+    let head = history.head.to_string();
+    let mut frame = json!({"re":u32::MAX,"result":&result});
+    if syncs {
+        frame["result"]["maxRead"] = json!(head);
+    }
+    let mut size = 1 + serde_json::to_vec(&frame).map_err(|_| FULL)?.len();
     let sent = outbox::sent(&profile.db, &client, &group_id, id, asked, &history.rows)?;
     let mut messages = Vec::new();
     for row in history.rows {
@@ -440,9 +448,10 @@ async fn open(profile: &mut Profile, req: Open) -> Result<Value> {
             break;
         }
         let message = message_json(&row, req.include_meta, sent.get(&row.seq));
-        size += serde_json::to_vec(&message).map_err(|_| FULL)?.len()
+        let with = size
+            + serde_json::to_vec(&message).map_err(|_| FULL)?.len()
             + usize::from(!messages.is_empty());
-        if size > crate::FRAME {
+        if with > crate::FRAME {
             // Only an initial open may omit older messages. An explicit
             // continuation must cover every sequence or leave unread intact.
             if after.is_some() || messages.is_empty() {
@@ -450,6 +459,7 @@ async fn open(profile: &mut Profile, req: Open) -> Result<Value> {
             }
             break;
         }
+        size = with;
         messages.push(message);
     }
     messages.reverse();
@@ -459,12 +469,15 @@ async fn open(profile: &mut Profile, req: Open) -> Result<Value> {
         ON CONFLICT(scope,channel) DO UPDATE SET head=max(head,excluded.head)",
         params![group_id, id, history.head as i64],
     )?;
-    // Owner decision #3: first open on a new device seeds local positions at
-    // the observed head WITHOUT advancing the shared read position. Subsequent
-    // reads advance synced read state when the server negotiated read-sync.
-    if had_local.is_some() && client.supports_read_sync() {
+    if syncs {
         if let Ok(Some(max_read)) = client.advance_read(id, history.head).await {
-            result["maxRead"] = json!(max_read.to_string());
+            let max_read = max_read.to_string();
+            // Another device may have read past this page meanwhile. Then the
+            // number can be longer than `head`. The page is marked as read by
+            // now, so it goes out without the position rather than not at all.
+            if size + max_read.len().saturating_sub(head.len()) <= crate::FRAME {
+                result["maxRead"] = json!(max_read);
+            }
         }
     }
     Ok(result)
