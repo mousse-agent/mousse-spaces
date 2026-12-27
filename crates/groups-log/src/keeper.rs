@@ -1,0 +1,310 @@
+//! The keeper's contract, and an in-memory double for tests.
+//!
+//! The keeper serializes two things on one head: changes of access, and
+//! commits of restricted sends (candidate S1). A send names the head its
+//! readers were checked at. If a change was confirmed after that head, the
+//! send is refused and the sender checks its readers again. A removal and a
+//! send are therefore always in one order, also while ciphertext is uploading.
+
+use crate::entry::Entry;
+use crate::fold::AccessState;
+use crate::{digest, Error, GroupId, Hash, MessageId, OpId, Stay};
+use mousse_net_core::identity::{PublicKey, RawSignature, SoftwareKey};
+use std::collections::BTreeMap;
+
+const RECEIPT: &[u8] = b"mousse groups-log receipt v1";
+const PROOF: &[u8] = b"mousse groups-log head proof v1";
+const SEND: &[u8] = b"mousse groups-log send v1";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum KeeperError {
+    /// The head or generation moved on. Fold to `head` and try again.
+    #[error("stale")]
+    Stale { head: Hash, generation: u64 },
+    /// The same ID was used before for something else.
+    #[error("conflict")]
+    Conflict,
+    /// The keeper's own rules refuse it (signature, authority, readers).
+    #[error("refused")]
+    Refused(Error),
+    #[error("unavailable")]
+    Unavailable,
+}
+
+fn sign(key: &SoftwareKey, domain: &[u8], bytes: &[u8]) -> RawSignature {
+    key.sign_raw(&digest(domain, bytes))
+}
+
+fn check(key: &PublicKey, domain: &[u8], bytes: &[u8], sig: &RawSignature) -> Result<(), Error> {
+    key.verify(&digest(domain, bytes), sig)
+        .map_err(|_| Error::Invalid)
+}
+
+/// The keeper recorded `entry` durably at `position`, after `prev`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Receipt {
+    pub group: GroupId,
+    pub op: OpId,
+    pub position: u64,
+    pub prev: Hash,
+    pub entry: Hash,
+    pub head: Hash,
+    /// The writer generation it was appended under.
+    pub generation: u64,
+    pub signature: RawSignature,
+}
+
+impl Receipt {
+    fn bytes(&self) -> Vec<u8> {
+        let mut b = self.group.to_vec();
+        b.extend_from_slice(&self.op);
+        b.extend_from_slice(&self.position.to_be_bytes());
+        b.extend_from_slice(&self.prev);
+        b.extend_from_slice(&self.entry);
+        b.extend_from_slice(&self.head);
+        b.extend_from_slice(&self.generation.to_be_bytes());
+        b
+    }
+    pub fn verify(&self, keeper: &PublicKey) -> Result<(), Error> {
+        check(keeper, RECEIPT, &self.bytes(), &self.signature)
+    }
+}
+
+/// The keeper's current head, bound to a nonce of the asker's.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HeadProof {
+    pub group: GroupId,
+    pub position: u64,
+    pub head: Hash,
+    pub generation: u64,
+    pub nonce: [u8; 32],
+    pub signature: RawSignature,
+}
+
+impl HeadProof {
+    fn bytes(&self) -> Vec<u8> {
+        let mut b = self.group.to_vec();
+        b.extend_from_slice(&self.position.to_be_bytes());
+        b.extend_from_slice(&self.head);
+        b.extend_from_slice(&self.generation.to_be_bytes());
+        b.extend_from_slice(&self.nonce);
+        b
+    }
+    pub fn verify(&self, keeper: &PublicKey) -> Result<(), Error> {
+        check(keeper, PROOF, &self.bytes(), &self.signature)
+    }
+}
+
+/// A restricted send, as committed: exact content for exact readers, checked
+/// at one head.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SendIntent {
+    pub group: GroupId,
+    pub message: MessageId,
+    /// Hash of the exact ciphertext and its key records.
+    pub content: Hash,
+    /// Sorted, without repeats.
+    pub readers: Vec<Stay>,
+    pub head: Hash,
+    pub generation: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SendReceipt {
+    pub intent: SendIntent,
+    /// The number of confirmed changes before it.
+    pub position: u64,
+    pub signature: RawSignature,
+}
+
+impl SendReceipt {
+    fn bytes(intent: &SendIntent, position: u64) -> Vec<u8> {
+        let mut b = intent.group.to_vec();
+        b.extend_from_slice(&intent.message);
+        b.extend_from_slice(&intent.content);
+        b.extend_from_slice(&(intent.readers.len() as u64).to_be_bytes());
+        for r in &intent.readers {
+            b.extend_from_slice(r);
+        }
+        b.extend_from_slice(&intent.head);
+        b.extend_from_slice(&intent.generation.to_be_bytes());
+        b.extend_from_slice(&position.to_be_bytes());
+        b
+    }
+    pub fn verify(&self, keeper: &PublicKey) -> Result<(), Error> {
+        check(
+            keeper,
+            SEND,
+            &Self::bytes(&self.intent, self.position),
+            &self.signature,
+        )
+    }
+}
+
+/// What a keeper does, for one Group. A real keeper commits durably, in a
+/// failure domain apart from the server, before it answers.
+pub trait Keeper {
+    /// Append `entry` if it was made at the current head and passes the
+    /// Group's rules. The same op with the same entry returns the first
+    /// receipt, even after the head moved; with another entry it conflicts.
+    fn append(&mut self, entry: &Entry) -> Result<Receipt, KeeperError>;
+    fn receipt(&self, op: &OpId) -> Result<Option<Receipt>, KeeperError>;
+    fn head(&self, nonce: [u8; 32]) -> Result<HeadProof, KeeperError>;
+    /// Commit a restricted send at the current head. The same message with
+    /// the same content and readers returns the first receipt, even after the
+    /// head moved: it was ordered before that change.
+    fn commit_send(&mut self, intent: &SendIntent) -> Result<SendReceipt, KeeperError>;
+    /// The committed send of `message`, after a lost answer or a conflict.
+    fn sent(&self, message: &MessageId) -> Result<Option<SendReceipt>, KeeperError>;
+    /// Confirmed entries after `position`, for devices to fold.
+    fn since(&self, position: u64) -> Result<Vec<(Entry, Receipt)>, KeeperError>;
+}
+
+/// In-memory keeper for tests. It keeps no copy on disk.
+pub struct MemoryKeeper {
+    key: SoftwareKey,
+    state: AccessState,
+    log: Vec<(Entry, Receipt)>,
+    ops: BTreeMap<OpId, usize>,
+    sends: BTreeMap<MessageId, SendReceipt>,
+    /// Set by tests: the keeper does not answer.
+    pub down: bool,
+}
+
+impl MemoryKeeper {
+    pub fn new(key: SoftwareKey, genesis: AccessState) -> Self {
+        Self {
+            key,
+            state: genesis,
+            log: Vec::new(),
+            ops: BTreeMap::new(),
+            sends: BTreeMap::new(),
+            down: false,
+        }
+    }
+
+    pub fn public_key(&self) -> PublicKey {
+        self.key.public_key()
+    }
+
+    fn up(&self) -> Result<(), KeeperError> {
+        if self.down {
+            Err(KeeperError::Unavailable)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn stale(&self) -> KeeperError {
+        KeeperError::Stale {
+            head: self.state.head,
+            generation: self.state.generation,
+        }
+    }
+}
+
+impl Keeper for MemoryKeeper {
+    fn append(&mut self, entry: &Entry) -> Result<Receipt, KeeperError> {
+        self.up()?;
+        if let Some(&at) = self.ops.get(&entry.op) {
+            let (first, receipt) = &self.log[at];
+            return if first.hash() == entry.hash() {
+                Ok(receipt.clone())
+            } else {
+                Err(KeeperError::Conflict)
+            };
+        }
+        if entry.seen != self.state.head {
+            return Err(self.stale());
+        }
+        let next = self.state.apply(entry).map_err(KeeperError::Refused)?;
+        let mut receipt = Receipt {
+            group: self.state.group,
+            op: entry.op,
+            position: next.position,
+            prev: self.state.head,
+            entry: entry.hash(),
+            head: next.head,
+            generation: self.state.generation,
+            // Replaced below, once the other fields are set.
+            signature: self.key.sign_raw(&[]),
+        };
+        receipt.signature = sign(&self.key, RECEIPT, &receipt.bytes());
+        self.ops.insert(entry.op, self.log.len());
+        self.log.push((entry.clone(), receipt.clone()));
+        self.state = next;
+        Ok(receipt)
+    }
+
+    fn receipt(&self, op: &OpId) -> Result<Option<Receipt>, KeeperError> {
+        self.up()?;
+        Ok(self.ops.get(op).map(|&at| self.log[at].1.clone()))
+    }
+
+    fn head(&self, nonce: [u8; 32]) -> Result<HeadProof, KeeperError> {
+        self.up()?;
+        let mut proof = HeadProof {
+            group: self.state.group,
+            position: self.state.position,
+            head: self.state.head,
+            generation: self.state.generation,
+            nonce,
+            // Replaced below, once the other fields are set.
+            signature: self.key.sign_raw(&[]),
+        };
+        proof.signature = sign(&self.key, PROOF, &proof.bytes());
+        Ok(proof)
+    }
+
+    fn commit_send(&mut self, intent: &SendIntent) -> Result<SendReceipt, KeeperError> {
+        self.up()?;
+        if let Some(first) = self.sends.get(&intent.message) {
+            let same = first.intent.content == intent.content
+                && first.intent.readers == intent.readers
+                && first.intent.group == intent.group;
+            return if same {
+                Ok(first.clone())
+            } else {
+                Err(KeeperError::Conflict)
+            };
+        }
+        if intent.group != self.state.group {
+            return Err(KeeperError::Refused(Error::Invalid));
+        }
+        if intent.head != self.state.head || intent.generation != self.state.generation {
+            return Err(self.stale());
+        }
+        let sorted = intent.readers.windows(2).all(|w| w[0] < w[1]);
+        if !sorted || intent.readers.is_empty() {
+            return Err(KeeperError::Refused(Error::Invalid));
+        }
+        // Only present members can be readers at this head.
+        if intent
+            .readers
+            .iter()
+            .any(|r| !self.state.members.contains(r))
+        {
+            return Err(KeeperError::Refused(Error::NotAllowed));
+        }
+        let position = self.state.position;
+        let signature = sign(&self.key, SEND, &SendReceipt::bytes(intent, position));
+        let receipt = SendReceipt {
+            intent: intent.clone(),
+            position,
+            signature,
+        };
+        self.sends.insert(intent.message, receipt.clone());
+        Ok(receipt)
+    }
+
+    fn sent(&self, message: &MessageId) -> Result<Option<SendReceipt>, KeeperError> {
+        self.up()?;
+        Ok(self.sends.get(message).cloned())
+    }
+
+    fn since(&self, position: u64) -> Result<Vec<(Entry, Receipt)>, KeeperError> {
+        self.up()?;
+        let from = usize::try_from(position).map_err(|_| KeeperError::Refused(Error::Invalid))?;
+        Ok(self.log.get(from..).unwrap_or_default().to_vec())
+    }
+}

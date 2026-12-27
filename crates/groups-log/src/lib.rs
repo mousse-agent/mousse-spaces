@@ -10,6 +10,8 @@
 //! Nothing here does I/O or reads a clock. No server path uses it yet.
 
 pub mod entry;
+pub mod fold;
+pub mod keeper;
 
 /// SHA-256 over a domain tag and canonical bytes.
 pub type Hash = [u8; 32];
