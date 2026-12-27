@@ -1,13 +1,17 @@
-use super::{connect, fixed, object, Profile};
+use super::{connect, fixed, object, Binding, Profile};
 use crate::{Failure, Result, FULL, INVALID, STORAGE};
-use rusqlite::{params, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use spaces_client::Outline;
+use spaces_client::{Client, Outline, Row};
 use spaces_core::{
     wire::{MAX_MENTIONS, MESSAGE},
     Id,
 };
+use std::collections::{HashMap, HashSet};
+
+/// The most sends one page is checked for.
+const CANDIDATES: usize = 64;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
@@ -34,16 +38,82 @@ fn parse_mentions(raw: &[String]) -> Result<Vec<Id>> {
     Ok(ids)
 }
 
+fn is_token(token: &str) -> bool {
+    (1..=128).contains(&token.len())
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_:.".contains(&b))
+}
+
+/// Refuse a request for matches before anything is contacted. Version 1 never
+/// had the field, so there it stays an unknown one.
+pub(super) fn check(profile: &Profile, asked: Option<&[String]>) -> Result<()> {
+    let Some(tokens) = asked else {
+        return Ok(());
+    };
+    let mut seen = HashSet::new();
+    if profile.floorless
+        || tokens.len() > CANDIDATES
+        || !tokens.iter().all(|t| is_token(t) && seen.insert(t))
+    {
+        return Err(INVALID);
+    }
+    Ok(())
+}
+
+/// Which rows of a page are sends of this device, by sequence, among the
+/// client message IDs the caller asks about. Reads only. The page must come
+/// from `client`, so its server allowed this read just now.
+///
+/// A row is named only when it is the one message saved under that ID. A
+/// record that is damaged, contradicts its receipt or shares its message with
+/// another one names nothing: the send then stays as uncertain as it was.
+pub(super) fn sent<'t>(
+    db: &Connection,
+    client: &Client<'_, Binding>,
+    scope: &str,
+    channel: Id,
+    asked: Option<&'t [String]>,
+    rows: &[Row],
+) -> Result<HashMap<u64, &'t str>> {
+    let mut found = HashMap::new();
+    let Some(tokens) = asked else {
+        return Ok(found);
+    };
+    let mut claims: HashMap<Id, usize> = HashMap::new();
+    let mut saved =
+        db.prepare("SELECT record,seq FROM drafts WHERE scope=? AND client_id=? AND channel=?")?;
+    for token in tokens {
+        let draft = saved
+            .query_row(params![scope, token, channel], |row| {
+                Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Option<i64>>(1)?))
+            })
+            .optional()?;
+        let Some((record, receipt)) = draft else {
+            continue;
+        };
+        let Ok(outline) = Outline::decode(&record) else {
+            continue;
+        };
+        for row in rows.iter().filter(|row| client.is_outlined(&outline, row)) {
+            *claims.entry(row.message.id).or_default() += 1;
+            if receipt.is_none_or(|seq| u64::try_from(seq) == Ok(row.seq)) {
+                found.insert(row.seq, token.as_str());
+            }
+        }
+    }
+    let contested = |row: &Row| claims.get(&row.message.id).is_some_and(|n| *n > 1);
+    for row in rows.iter().filter(|row| contested(row)) {
+        found.remove(&row.seq);
+    }
+    Ok(found)
+}
+
 pub(super) async fn send(profile: &mut Profile, input: &str) -> Result<Value> {
     let req: SendText = object(input)?;
     let channel: Id = fixed(&req.channel_id)?;
     let token = &req.client_message_id;
-    if !(1..=128).contains(&token.len())
-        || !token
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"-_:.".contains(&b))
-        || req.text.trim().is_empty()
-    {
+    if !is_token(token) || req.text.trim().is_empty() {
         return Err(INVALID);
     }
     if req.text.len() > MESSAGE {

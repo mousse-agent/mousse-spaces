@@ -249,6 +249,11 @@ impl Relay {
         };
     }
 
+    /// Whether the answer to hold back came.
+    pub fn holds(&self) -> bool {
+        self.plan.lock().unwrap().held.is_some()
+    }
+
     /// When the held answer came. Fails if there was none.
     pub fn held(&self) -> u64 {
         let held = self.plan.lock().unwrap().held.take();

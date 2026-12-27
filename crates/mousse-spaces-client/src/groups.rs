@@ -28,8 +28,12 @@ const GROUP_TIMEOUT: Duration = Duration::from_secs(20);
 /// A server that kept us waiting this long is not asked again in this listing.
 const SLOW: Duration = Duration::from_secs(5);
 
-fn present<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Option<String>, D::Error> {
-    String::deserialize(d).map(Some)
+fn present<'de, D, T>(d: D) -> std::result::Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(d).map(Some)
 }
 
 #[derive(Deserialize)]
@@ -73,6 +77,9 @@ struct Open {
     after: Option<String>,
     #[serde(default)]
     include_meta: bool,
+    /// Sends of this profile to name in the reply, where they are on the page.
+    #[serde(default, deserialize_with = "present")]
+    client_message_ids: Option<Vec<String>>,
 }
 
 /// How logging in to one enrolled Group ended. Short-lived, so the size
@@ -356,13 +363,16 @@ fn counter(s: &str) -> Result<u64> {
     Ok(n)
 }
 
-fn message_json(row: &spaces_client::Row, include_meta: bool) -> Value {
+fn message_json(row: &spaces_client::Row, include_meta: bool, sent: Option<&&str>) -> Value {
     let mut message = json!({
         "messageId": hex::encode(row.message.id),
         "sequence": row.seq.to_string(),
         "memberId": hex::encode(row.message.member),
         "text": row.message.text
     });
+    if let Some(token) = sent {
+        message["clientMessageId"] = json!(token);
+    }
     if include_meta {
         if let Some(meta) = &row.meta {
             if let Some(bot) = meta.bot {
@@ -378,6 +388,8 @@ fn message_json(row: &spaces_client::Row, include_meta: bool) -> Value {
 }
 
 async fn open(profile: &mut Profile, req: Open) -> Result<Value> {
+    let asked = req.client_message_ids.as_deref();
+    outbox::check(profile, asked)?;
     let group_id = hosted::resolve_or_enroll_discovered(profile, &req.group_id)?;
     let id: Id = fixed(&req.channel_id)?;
     let after = req.after.as_deref().map(counter).transpose()?;
@@ -421,12 +433,13 @@ async fn open(profile: &mut Profile, req: Open) -> Result<Value> {
     let mut size = 1 + serde_json::to_vec(&json!({"re":u32::MAX,"result":&result}))
         .map_err(|_| FULL)?
         .len();
+    let sent = outbox::sent(&profile.db, &client, &group_id, id, asked, &history.rows)?;
     let mut messages = Vec::new();
     for row in history.rows {
         if row.seq <= after.unwrap_or_default() {
             break;
         }
-        let message = message_json(&row, req.include_meta);
+        let message = message_json(&row, req.include_meta, sent.get(&row.seq));
         size += serde_json::to_vec(&message).map_err(|_| FULL)?.len()
             + usize::from(!messages.is_empty());
         if size > crate::FRAME {
@@ -465,11 +478,15 @@ struct Older {
     before: String,
     #[serde(default)]
     include_meta: bool,
+    #[serde(default, deserialize_with = "present")]
+    client_message_ids: Option<Vec<String>>,
 }
 
 /// Messages just before `before`, ascending. Read positions are unchanged.
 /// Page on with the lowest returned sequence until it is "1" or none remain.
 async fn history(profile: &mut Profile, req: Older) -> Result<Value> {
+    let asked = req.client_message_ids.as_deref();
+    outbox::check(profile, asked)?;
     let id: Id = fixed(&req.channel_id)?;
     let before = counter(&req.before)?;
     if before == 0 {
@@ -488,10 +505,11 @@ async fn history(profile: &mut Profile, req: Older) -> Result<Value> {
     let mut size = 1 + serde_json::to_vec(&json!({"re":u32::MAX,"result":&result}))
         .map_err(|_| FULL)?
         .len();
+    let sent = outbox::sent(&profile.db, &client, &req.group_id, id, asked, &page.rows)?;
     let mut messages = Vec::new();
     // Rows arrive newest first. Keep the contiguous run that fits next to `before`.
     for row in page.rows {
-        let message = message_json(&row, req.include_meta);
+        let message = message_json(&row, req.include_meta, sent.get(&row.seq));
         size += serde_json::to_vec(&message).map_err(|_| FULL)?.len()
             + usize::from(!messages.is_empty());
         if size > crate::FRAME {

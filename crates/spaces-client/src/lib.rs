@@ -1389,16 +1389,23 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
         if outline.channel != channel {
             return Err(Error::Conflict);
         }
-        outline.rebuild(
-            outline::Author {
-                server: self.server,
-                group: self.group,
-                member: self.member,
-                bot: None,
-                key: self.device,
-            },
-            text,
-        )
+        outline.rebuild(self.author(), text)
+    }
+
+    /// Whether a history row is the message this device prepared as `outline`:
+    /// the same signed record but for its text, which an outline does not hold.
+    pub fn is_outlined(&self, outline: &Outline, row: &Row) -> bool {
+        outline.is(&self.author(), row)
+    }
+
+    fn author(&self) -> outline::Author<'_, K> {
+        outline::Author {
+            server: self.server,
+            group: self.group,
+            member: self.member,
+            bot: None,
+            key: self.device,
+        }
     }
 
     fn check_draft(&self, draft: &Draft) -> Result<()> {
