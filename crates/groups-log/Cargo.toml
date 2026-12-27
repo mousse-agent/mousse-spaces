@@ -1,0 +1,15 @@
+[package]
+name = "groups-log"
+description = "Confirmed Group access log: signed entries, the keeper contract and the pure fold. Candidate for review, not used by the server yet."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+mousse-net-core.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
