@@ -6451,3 +6451,277 @@ async fn a_read_position_that_grew_too_long_never_costs_the_page() {
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
 }
+
+/// A send as an app keeps it, to repeat it unchanged.
+fn recoverable(read: &Value, n: u8) -> Value {
+    let mut send = read.clone();
+    send["clientMessageId"] = json!(hex::encode([n; 16]));
+    send["createdAt"] = json!(now_ms() - 5_000);
+    send["text"] = json!("On my way");
+    send["mentions"] = json!([]);
+    send
+}
+
+/// Put back what `client.sqlite` was, or leave none. The client must be closed.
+fn restore(dir: &Path, saved: Option<&[u8]>) {
+    let path = dir.join("client.sqlite");
+    match saved {
+        Some(bytes) => fs::write(path, bytes).unwrap(),
+        None => fs::remove_file(path).unwrap(),
+    }
+}
+
+/// The server has the message, and the profile has lost every trace of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_repeated_send_gets_its_first_receipt_from_an_older_and_from_a_new_store() {
+    let profile = tempfile::tempdir().unwrap();
+    let dir = profile.path();
+    #[cfg(unix)]
+    protect(dir, 0o700);
+    let (e, stop, task, group, ids) = one_group(dir, 2).await;
+    let mut p = Pipe::start(dir);
+    p.hello();
+    let handle = p.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
+    close(p);
+    let owner = key(3);
+    for (n, (id, older)) in ids.iter().zip([true, false]).enumerate() {
+        let saved = fs::read(dir.join("client.sqlite")).unwrap();
+        let read = json!({"groupId":handle,"channelId":hex::encode(id)});
+        let send = recoverable(&read, n as u8 + 1);
+        let mut p = Pipe::start(dir);
+        p.hello();
+        let first = p.call("groups.send", &send)["result"].clone();
+        assert_eq!(first["sequence"], "1");
+        close(p);
+        restore(dir, older.then_some(&saved));
+        let mut p = Pipe::start(dir);
+        p.hello();
+        let mut page = asking(&read, json!([send["clientMessageId"]]));
+        page["before"] = json!("9");
+        let before = p.call("groups.history", &page);
+        assert_eq!(before["result"]["messages"].as_array().unwrap().len(), 1);
+        assert_eq!(named(&before), names(&[]), "nothing is left of the send");
+
+        assert_eq!(p.call("groups.send", &send)["result"], first);
+        assert_eq!(p.call("groups.send", &send)["result"], first);
+        let token = send["clientMessageId"].as_str().unwrap();
+        assert_eq!(
+            named(&p.call("groups.history", &page)),
+            names(&[("1", token)])
+        );
+        let next = p.call("groups.send", &recoverable(&read, n as u8 + 101));
+        assert_eq!(next["result"]["sequence"], "2");
+        close(p);
+        let mut observer = e.open(&owner, group).await.unwrap();
+        let there = observer.history(*id, None).await.unwrap();
+        assert_eq!((there.head, there.rows.len()), (2, 2));
+        assert_eq!(first["messageId"], hex::encode(there.rows[1].message.id));
+        assert_eq!(send["createdAt"], there.rows[1].message.created);
+    }
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+/// Another message under the ID of one that arrived is never sent, confirmed or kept in its place.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_changed_send_is_refused_and_leaves_the_original_repeatable() {
+    let profile = tempfile::tempdir().unwrap();
+    let dir = profile.path();
+    #[cfg(unix)]
+    protect(dir, 0o700);
+    let (e, stop, task, group, ids, p, handle, bot, _) = bot_group(dir).await;
+    close(p);
+    let owner = key(3);
+    let mut observer = e.open(&owner, group).await.unwrap();
+    let me = observer.member();
+    let side = Selection {
+        name: "Side".into(),
+        members: vec![me],
+        bots: vec![],
+    };
+    let side = observer
+        .command([9; 16], Action::CreateChannel(side))
+        .await
+        .unwrap()
+        .unwrap();
+    let saved = fs::read(dir.join("client.sqlite")).unwrap();
+    let read = json!({"groupId":handle,"channelId":hex::encode(ids[0])});
+    let send = recoverable(&read, 1);
+    let mut p = Pipe::start(dir);
+    p.hello();
+    let first = p.call("groups.send", &send)["result"].clone();
+    assert_eq!(first["sequence"], "1");
+    close(p);
+    let kept = fs::read(dir.join("client.sqlite")).unwrap();
+    let time = send["createdAt"].as_u64().unwrap();
+    for (field, value, lost) in [
+        ("text", json!("Not coming"), "id_conflict"),
+        ("createdAt", json!(time + 1), "id_conflict"),
+        ("mentions", json!([bot]), "id_conflict"),
+        ("channelId", json!(hex::encode(side)), "access_denied"),
+    ] {
+        let mut changed = send.clone();
+        changed[field] = value;
+        for (store, error) in [(&kept, "id_conflict"), (&saved, lost)] {
+            restore(dir, Some(store));
+            let mut p = Pipe::start(dir);
+            p.hello();
+            for _ in 0..2 {
+                let reply = p.call("groups.send", &changed);
+                assert_eq!(reply["error"], error, "{field}: {reply}");
+            }
+            let mut p = reopen(p, dir);
+            assert_eq!(p.call("groups.send", &send)["result"], first, "{field}");
+            close(p);
+        }
+    }
+    for (channel, head) in [(ids[0], 1), (side, 0)] {
+        assert_eq!(observer.history(channel, None).await.unwrap().head, head);
+    }
+    drop(observer);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_recoverable_send_is_asked_for_exactly_and_older_callers_keep_theirs() {
+    let profile = tempfile::tempdir().unwrap();
+    let dir = profile.path();
+    #[cfg(unix)]
+    protect(dir, 0o700);
+    let (e, stop, task, group, ids) = one_group(dir, 1).await;
+    let mut p = Pipe::start(dir);
+    p.call("hello", &json!({"version":1}));
+    let handle = p.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
+    let read = json!({"groupId":handle,"channelId":hex::encode(ids[0])});
+    let send = recoverable(&read, 1);
+    assert_eq!(p.call("groups.send", &send)["error"], "invalid_request");
+    let mut p = reopen(p, dir);
+    let with = |field: &str, value: Value| {
+        let mut send = send.clone();
+        send[field] = value;
+        send
+    };
+    for bad in [
+        json!(null),
+        json!(0),
+        json!(-1),
+        json!(1.5),
+        json!(1e12),
+        json!("1800000000000"),
+        json!(true),
+        json!(1u64 << 53),
+        json!(u64::MAX),
+    ] {
+        let reply = p.call("groups.send", &with("createdAt", bad.clone()));
+        assert_eq!(reply["error"], "invalid_request", "{bad}");
+    }
+    for bad in ["m-1", &"A".repeat(32), &"a".repeat(31), &"a".repeat(64)] {
+        let reply = p.call("groups.send", &with("clientMessageId", json!(bad)));
+        assert_eq!(reply["error"], "invalid_request", "{bad}");
+    }
+    close(p);
+    assert_eq!(count(dir, "SELECT count(*) FROM drafts"), 0);
+
+    // First tried by a caller without the field, whose answer was lost.
+    let mut old = recoverable(&read, 2);
+    let time = old.as_object_mut().unwrap().remove("createdAt").unwrap();
+    lose(dir, "seq", "drafts");
+    let mut p = Pipe::start(dir);
+    p.hello();
+    assert_eq!(p.call("groups.send", &old)["error"], "storage_unavailable");
+    close(p);
+    database(dir).execute_batch("DROP TRIGGER lost").unwrap();
+    let mut p = Pipe::start(dir);
+    p.hello();
+    let first = p.call("groups.send", &old)["result"].clone();
+    assert_eq!(first["sequence"], "1");
+    let mut newer = old.clone();
+    newer["createdAt"] = time;
+    assert_eq!(p.call("groups.send", &newer)["result"], first);
+    // And the other way round.
+    let second = p.call("groups.send", &send)["result"].clone();
+    assert_eq!(second["sequence"], "2");
+    let mut without = send.clone();
+    without.as_object_mut().unwrap().remove("createdAt");
+    assert_eq!(p.call("groups.send", &without)["result"], second);
+    close(p);
+    // An ID belongs to one profile's Group. The same one elsewhere is another message.
+    let elsewhere = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    protect(elsewhere.path(), 0o700);
+    provision(elsewhere.path(), &e, 8, &[(group, 3)]);
+    let mut p = Pipe::start(elsewhere.path());
+    p.hello();
+    let mut third = send.clone();
+    third["groupId"] = p.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
+    assert_eq!(p.call("groups.send", &third)["result"]["sequence"], "3");
+    close(p);
+    let owner = key(3);
+    let mut observer = e.open(&owner, group).await.unwrap();
+    assert_eq!(observer.history(ids[0], None).await.unwrap().head, 3);
+    drop(observer);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+/// Without access nothing is sent or confirmed, whether or not the message arrived before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_recoverable_send_waits_for_access() {
+    let (root, profile) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let dir = profile.path();
+    #[cfg(unix)]
+    protect(dir, 0o700);
+    let mut store = Service::open(root.path()).unwrap();
+    let g = store.create(&key(3), [1; 16], "Atlas", "Mina").unwrap();
+    let session = store.session(g.group, &key(3)).unwrap();
+    let admit = Command::Admit {
+        display: "Jo".into(),
+        key: key(4).public_key(),
+        admin: false,
+    };
+    let guest = session.apply([3; 16], 1, admit).unwrap().id;
+    let team = |members| Selection {
+        name: "Team".into(),
+        members,
+        bots: vec![],
+    };
+    let both = vec![g.owner, guest];
+    let shared = Command::Create(team(both.clone()));
+    let shared = session.apply([4; 16], 2, shared).unwrap().id;
+    let (e, stop, task) = serve(store).await;
+    provision(dir, &e, 9, &[(g.group, 4)]);
+    let mut p = Pipe::start(dir);
+    p.hello();
+    let handle = p.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
+    close(p);
+    let saved = fs::read(dir.join("client.sqlite")).unwrap();
+    let read = json!({"groupId":handle,"channelId":hex::encode(shared)});
+    let (arrived, waiting) = (recoverable(&read, 1), recoverable(&read, 2));
+    let mut p = Pipe::start(dir);
+    p.hello();
+    let first = p.call("groups.send", &arrived)["result"].clone();
+    assert_eq!(first["sequence"], "1");
+    close(p);
+    restore(dir, Some(&saved));
+
+    let owner = key(3);
+    let mut observer = e.open(&owner, g.group).await.unwrap();
+    let removal = Action::UpdateChannel(shared, team(vec![g.owner]));
+    observer.command([5; 16], removal).await.unwrap();
+    let mut p = Pipe::start(dir);
+    p.hello();
+    for send in [&arrived, &waiting] {
+        assert_eq!(p.call("groups.send", send)["error"], "access_denied");
+    }
+    assert_eq!(observer.history(shared, None).await.unwrap().head, 1);
+    let back = Action::UpdateChannel(shared, team(both));
+    observer.command([6; 16], back).await.unwrap();
+    assert_eq!(p.call("groups.send", &arrived)["result"], first);
+    assert_eq!(p.call("groups.send", &waiting)["result"]["sequence"], "2");
+    assert_eq!(observer.history(shared, None).await.unwrap().head, 2);
+    close(p);
+    drop(observer);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}

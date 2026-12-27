@@ -23,7 +23,7 @@ pub struct Outline {
     pub id: Id,
     member: Id,
     author: PublicKey,
-    created: u64,
+    pub created: u64,
     pub mentions: Vec<Id>,
     bot: Option<Id>,
 }

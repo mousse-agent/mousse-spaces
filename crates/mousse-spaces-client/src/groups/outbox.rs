@@ -1,9 +1,10 @@
-use super::{connect, fixed, object, Binding, Profile};
+use super::{connect, fixed, object, present, Binding, Profile};
 use crate::{Failure, Result, FULL, INVALID, STORAGE};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use spaces_client::{Client, Outline, Row};
+use sha2::{Digest, Sha256};
+use spaces_client::{Client, Error, Outline, Row};
 use spaces_core::{
     wire::{MAX_MENTIONS, MESSAGE},
     Id,
@@ -12,6 +13,8 @@ use std::collections::{HashMap, HashSet};
 
 /// The most sends one page is checked for.
 const CANDIDATES: usize = 64;
+/// The largest integer every JSON parser keeps exact.
+const SAFE_INTEGER: u64 = (1 << 53) - 1;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
@@ -19,6 +22,9 @@ struct SendText {
     group_id: String,
     channel_id: String,
     client_message_id: String,
+    /// When the person sent it, in Unix ms. Makes the send recoverable.
+    #[serde(default, deserialize_with = "present")]
+    created_at: Option<u64>,
     text: String,
     mentions: Vec<String>,
 }
@@ -43,6 +49,21 @@ fn is_token(token: &str) -> bool {
         && token
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"-_:.".contains(&b))
+}
+
+/// The message ID of a recoverable send. A profile that went back to an older
+/// copy, or lost its file, comes to the same one again, so the server
+/// recognises a message it has. The handle stands for this profile, Group and
+/// device key. The token is random, so the ID gives neither away.
+fn recoverable_id(handle: &str, token: Id) -> Id {
+    let digest = Sha256::new()
+        .chain_update(b"mousse-spaces-recoverable-send-v1")
+        .chain_update(handle)
+        .chain_update(token)
+        .finalize();
+    let mut id = Id::default();
+    id.copy_from_slice(&digest[..16]);
+    id
 }
 
 /// Refuse a request for matches before anything is contacted. Version 1 never
@@ -120,6 +141,14 @@ pub(super) async fn send(profile: &mut Profile, input: &str) -> Result<Value> {
         return Err(FULL);
     }
     let mentions = parse_mentions(&req.mentions)?;
+    let recoverable = match req.created_at {
+        None => None,
+        Some(created) if !profile.floorless && (1..=SAFE_INTEGER).contains(&created) => {
+            Some((recoverable_id(&req.group_id, fixed(token)?), created))
+        }
+        // Version 1 never had the field.
+        Some(_) => return Err(INVALID),
+    };
 
     let mut client = connect(&profile.groups, &req.group_id).await?;
     client.channel_state(channel).await?;
@@ -133,18 +162,25 @@ pub(super) async fn send(profile: &mut Profile, input: &str) -> Result<Value> {
             |row| Ok((row.get::<_, Id>(0)?, row.get::<_, Vec<u8>>(1)?)),
         )
         .optional()?;
+    let unsaved = prior.is_none();
     let draft = if let Some((original, record)) = prior {
         if original != channel {
             client.channel_state(original).await?;
             return Err(Failure("id_conflict"));
         }
         let outline = Outline::decode(&record).map_err(|_| STORAGE)?;
-        if outline.mentions != mentions {
+        // A send first tried without a time has an ID of its own and keeps it.
+        let other_time =
+            recoverable.is_some_and(|(id, created)| outline.id == id && outline.created != created);
+        if outline.mentions != mentions || other_time {
             return Err(Failure("id_conflict"));
         }
         client.rebuild_draft(outline, channel, &req.text)?
     } else {
-        let draft = client.prepare_mentioning(channel, &req.text, mentions)?;
+        let draft = match recoverable {
+            Some((id, created)) => client.prepare_as(id, created, channel, &req.text, mentions)?,
+            None => client.prepare_mentioning(channel, &req.text, mentions)?,
+        };
         profile.db.execute(
             "INSERT INTO drafts(scope,client_id,channel,record)
              VALUES(?,?,?,?)",
@@ -154,7 +190,18 @@ pub(super) async fn send(profile: &mut Profile, input: &str) -> Result<Value> {
     };
 
     // Even acknowledged records go back through the current server grant.
-    let ack = client.transmit(&draft).await?.acknowledge().await?;
+    let ack = match client.transmit(&draft).await?.acknowledge().await {
+        Err(refused @ (Error::Conflict | Error::Denied)) if unsaved && recoverable.is_some() => {
+            // The server may have the original of this send, which this one is
+            // not. Left here, its outline would stand in the original's way.
+            profile.db.execute(
+                "DELETE FROM drafts WHERE scope=? AND client_id=? AND seq IS NULL",
+                params![req.group_id, token],
+            )?;
+            return Err(refused.into());
+        }
+        ack => ack?,
+    };
     let seq = i64::try_from(ack.seq).map_err(|_| STORAGE)?;
     if profile.db.execute(
         "UPDATE drafts SET seq=?1 WHERE scope=?2 AND client_id=?3

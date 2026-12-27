@@ -1338,8 +1338,17 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
 
     /// Sign a message that mentions these bots; each needs access to the
     /// channel. Clients from before bots see the text without the mentions.
-    pub fn prepare_mentioning(
+    pub fn prepare_mentioning(&self, channel: Id, text: &str, mentions: Vec<Id>) -> Result<Draft> {
+        self.prepare_as(random()?, now()?, channel, text, mentions)
+    }
+
+    /// The same with an ID and a time (Unix ms) of the caller's. Equal input
+    /// is the same message to the server, also when no [`Outline`] of it is
+    /// left. Never give one ID to two messages.
+    pub fn prepare_as(
         &self,
+        id: Id,
+        created: u64,
         channel: Id,
         text: &str,
         mut mentions: Vec<Id>,
@@ -1350,10 +1359,10 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
             group: self.group,
             member: self.member,
             author: self.device.public_key(),
-            id: random()?,
+            id,
             channel,
             text: text.into(),
-            created: now()?,
+            created,
         };
         let signed = message.signed_with(self.device)?;
         let meta = if mentions.is_empty() {
