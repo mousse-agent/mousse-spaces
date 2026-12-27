@@ -311,19 +311,23 @@ the field. Events never carry a `clientMessageId`.
 optional `createdAt`: when the person sent the message, a JSON integer of Unix
 milliseconds from 1 to 9007199254740991. `clientMessageId` must then be 32
 lowercase hex digits of a random 128-bit value, never a counter or a hash of the
-text. The two and the `groupId` decide the message ID and its time, so the same
-request is the same message with or without its outline. A repeated one returns
-the first receipt, with the original `messageId` and `sequence`.
+text. The client derives the message ID from the `groupId` and `clientMessageId`
+and uses `createdAt` for the message time. This lets the server recognize the
+same send even if the client has lost its outline. A successful retry returns
+the original `messageId` and `sequence`.
 
 - Before the first call, save the whole request encrypted: `groupId`,
   `channelId`, `clientMessageId`, `createdAt`, `text` and `mentions`, with the
   account and its place in the queue. After a restart, repeat it unchanged and in
   order. The child stores no text and keeps no order.
 - The request never changes, `createdAt` included. Edited text is a new send.
-- Only a receipt, or a `clientMessageId` on a message (above), confirms a send.
-  `id_conflict` never does: this request differs from the one first sent under
-  its ID. It is not sent under another ID, and the original can still be
-  repeated. Show it as failed. Without a name on any page, repeat the request.
+- Only a receipt or a verified history match (above) confirms a send. If the
+  pages you read have no match, retry the saved request unchanged.
+- `id_conflict` leaves delivery uncertain. The request may have changed, or
+  retention may have deleted a message and its bot mentions. In that case the
+  server can no longer verify the mentions even on an exact retry. Stop
+  automatic retries, keep the text available to its owner and never resend it
+  under a new ID automatically.
 - `access_denied` confirms nothing either. Keep the message, and send nothing
   until the person has access again. The server also gives it for a `createdAt`
   more than two minutes ahead of its clock.
