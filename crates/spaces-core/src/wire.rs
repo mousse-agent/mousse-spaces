@@ -1,4 +1,5 @@
 //! The only signing entry points accept typed Space records.
+pub mod answer;
 pub mod approvals;
 pub mod directory;
 pub mod genesis;
@@ -756,6 +757,14 @@ pub enum Action {
         bot: Id,
         right: crate::rights::AnswerRight,
     },
+    /// `personal.rights.version`: the owner's rights version of their
+    /// personal bot, raised on every narrowing or change. It ends every
+    /// answer authorization made under an earlier one (`wire::answer`).
+    /// PENDING REVIEW (D2/D3).
+    PersonalRightsVersion {
+        bot: Id,
+        version: u64,
+    },
 }
 impl Action {
     fn parts(&self, actor: Id) -> (&'static str, Vec<u8>) {
@@ -902,6 +911,10 @@ impl Action {
                 ]),
             ),
             Self::RemoveRole(role) => ("role.remove", pack(vec![(1, bytes(role))])),
+            Self::PersonalRightsVersion { bot, version } => (
+                "personal.rights.version",
+                pack(vec![(1, bytes(bot)), (2, Uint(*version))]),
+            ),
             Self::SetAnswerRight { bot, right } => (
                 "bot.right",
                 pack(vec![
@@ -1054,6 +1067,10 @@ impl Action {
                 members: read_ids(&mut p, 3, crate::rights::MAX_NAMED)?,
             },
             "role.remove" => Self::RemoveRole(p.fixed(1)?),
+            "personal.rights.version" => Self::PersonalRightsVersion {
+                bot: p.fixed(1)?,
+                version: count(&mut p, 2)?,
+            },
             "bot.right" => {
                 let bot = p.fixed(1)?;
                 // The only ability a Group bot's right covers so far.

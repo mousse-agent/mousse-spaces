@@ -208,6 +208,12 @@ pub enum Command {
         bot: Id,
         right: rights::AnswerRight,
     },
+    /// The owner raises their personal bot's rights version
+    /// (`personal.rights.version`). PENDING REVIEW (D2/D3).
+    PersonalRightsVersion {
+        bot: Id,
+        version: u64,
+    },
 }
 
 fn bytes(data: &[u8]) -> Value {
@@ -394,6 +400,11 @@ impl Command {
                 ]
             }
             Self::RemoveRole(role) => vec![Text("role.remove".into()), bytes(role)],
+            Self::PersonalRightsVersion { bot, version } => vec![
+                Text("personal.rights.version".into()),
+                bytes(bot),
+                Uint(*version),
+            ],
             Self::SetAnswerRight { bot, right } => {
                 right.normalize()?;
                 vec![
