@@ -31,12 +31,46 @@ use spaces_core::{
 };
 
 /// Whether the Group's owner is one its verified genesis allows: the
-/// creating owner, or, under local authority only, a later owner whose term
-/// the server reports in the same `group.info` answer (field 7, above 0).
-/// Keeper Groups and changes without a reported term stay fenced.
+/// creating owner, or, under signed Local authority only, an owner reached
+/// through the store's authenticated transfers ([`transferred`]). A term
+/// alone or a changed-owner flag alone is not enough; Keeper Groups stay
+/// fenced on any change (spec/local-owner-transfer.md in mousse-spaces).
 pub(crate) fn owner_verified(g: &spaces_client::GenesisStatus) -> bool {
-    !g.owner_changed
-        || (matches!(g.record.authority(), Signed::Local) && g.owner_term.is_some_and(|t| t > 0))
+    !g.owner_changed || (matches!(g.record.authority(), Signed::Local) && transferred(g))
+}
+
+/// Whether the transfers in the same `group.info` answer carry ownership
+/// from the owner the genesis names to the active owner the server names:
+/// one unbroken chain, revisions rising, each with the successor's
+/// acceptance for this Group, its op and the revision before it, signed by
+/// the device it names; the last at exactly the owner term (field 7).
+pub(crate) fn transferred(g: &spaces_client::GenesisStatus) -> bool {
+    let (Some(term), Some(owner), Some(last)) = (g.owner_term, g.owner, g.transfers.last()) else {
+        return false;
+    };
+    if term == 0 || last.revision != term {
+        return false;
+    }
+    let (mut holder, mut at) = (g.record.owner_stay, 0);
+    for t in &g.transfers {
+        if t.previous != holder || t.revision <= at {
+            return false;
+        }
+        let accepted = PublicKey::from_sec1(&t.accepting_device)
+            .ok()
+            .and_then(|k| spaces_core::wire::Acceptance::verify(&t.acceptance, k).ok())
+            .is_some_and(|a| {
+                a.group == g.record.group
+                    && a.op == t.op
+                    && a.successor == t.successor
+                    && a.revision.checked_add(1) == Some(t.revision)
+            });
+        if !accepted {
+            return false;
+        }
+        (holder, at) = (t.successor, t.revision);
+    }
+    holder == owner
 }
 
 /// Who confirms effects in one Group, from its verified genesis.
@@ -223,7 +257,35 @@ pub(crate) mod tests {
             },
             owner_changed: false,
             owner_term: Some(0),
+            transfers: Vec::new(),
+            owner: Some([4; 16]),
         }
+    }
+
+    /// The Group handed from [4] to [5] at revision 7, as the store records
+    /// it: [5]'s device (key 40) signed the acceptance for revision 6.
+    pub(crate) fn handed(mut g: spaces_client::GenesisStatus) -> spaces_client::GenesisStatus {
+        let op = [9; 16];
+        let acceptance = spaces_core::wire::Acceptance {
+            group: g.record.group,
+            op,
+            successor: [5; 16],
+            revision: 6,
+            expires: 1_000,
+        }
+        .signed(&key(40));
+        g.owner_changed = true;
+        g.owner_term = Some(7);
+        g.owner = Some([5; 16]);
+        g.transfers = vec![spaces_client::OwnerTransfer {
+            revision: 7,
+            op,
+            previous: g.record.owner_stay,
+            successor: [5; 16],
+            acceptance,
+            accepting_device: key(40).public_key().as_bytes().to_vec(),
+        }];
+        g
     }
 
     #[test]
@@ -274,39 +336,49 @@ pub(crate) mod tests {
     fn a_verified_owner_change_keeps_local_authority_and_nothing_else_does() {
         let server = key(30).public_key();
         let w = server.fingerprint();
-        // Handed over: the server reports the new owner's term.
-        let mut handed = genesis(None, true, w);
-        handed.owner_changed = true;
-        handed.owner_term = Some(7);
-        assert!(owner_verified(&handed));
+        // Handed over through the store's authenticated transfer.
+        let ok = handed(genesis(None, true, w));
+        assert!(owner_verified(&ok));
         assert_eq!(
-            Authority::of(Some(&handed), [1; 16], &server),
+            Authority::of(Some(&ok), [1; 16], &server),
             Authority::Local(w)
         );
-        // A change with no reported term, or term 0: not verifiable.
-        for term in [None, Some(0)] {
-            let mut g = handed.clone();
-            g.owner_term = term;
-            assert!(!owner_verified(&g));
-            assert_eq!(
-                Authority::of(Some(&g), [1; 16], &server),
-                Authority::Unknown
-            );
-        }
-        // Keeper Groups stay fenced on any owner change.
+        // A numeric term alone, or the changed flag alone: not enough.
+        let mut term_only = genesis(None, true, w);
+        term_only.owner_changed = true;
+        term_only.owner_term = Some(7);
+        assert!(!owner_verified(&term_only));
+        let broken = |f: fn(&mut spaces_client::GenesisStatus)| {
+            let mut g = ok.clone();
+            f(&mut g);
+            owner_verified(&g)
+        };
+        // A term the last transfer isn't at, or none.
+        assert!(!broken(|g| g.owner_term = Some(8)));
+        assert!(!broken(|g| g.owner_term = None));
+        // Another active owner than the chain reaches, or none named.
+        assert!(!broken(|g| g.owner = Some([6; 16])));
+        assert!(!broken(|g| g.owner = None));
+        // A chain that doesn't start at the genesis owner.
+        assert!(!broken(|g| g.transfers[0].previous = [3; 16]));
+        // An acceptance by another device, for another op or Group.
+        assert!(!broken(
+            |g| g.transfers[0].accepting_device = key(41).public_key().as_bytes().to_vec()
+        ));
+        assert!(!broken(|g| g.transfers[0].op = [8; 16]));
+        assert!(!broken(|g| g.record.group = [2; 16]));
+        // Keeper Groups stay fenced, chain or not.
         let keepers = Keepers {
             keeper: key(31).public_key(),
             witness: key(32).public_key(),
         };
-        let mut kept = genesis(Some(keepers), false, w);
-        kept.owner_changed = true;
-        kept.owner_term = Some(7);
+        let kept = handed(genesis(Some(keepers), false, w));
         assert!(!owner_verified(&kept));
         assert_eq!(
             Authority::of(Some(&kept), [1; 16], &server),
             Authority::Unknown
         );
-        // No change: verified whatever the term says.
+        // No change: verified.
         assert!(owner_verified(&genesis(None, true, w)));
     }
 

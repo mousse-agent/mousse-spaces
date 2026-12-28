@@ -207,7 +207,9 @@ pub(super) fn observe(db: &Connection, handle: &str, d: &GroupDirectory, seen: &
             // fence; any other change, or a directory that disagrees with
             // the creating owner while none is reported, is.
             let changed = if s.owner_changed {
+                // Verified, and this device's own view agrees on who owns it.
                 !super::authority::owner_verified(s)
+                    || (d.role == "owner") != (s.owner == Some(d.my_member_id))
             } else {
                 (d.role == "owner") != mine
             };
@@ -295,6 +297,8 @@ mod tests {
             },
             owner_changed: changed,
             owner_term: None,
+            transfers: Vec::new(),
+            owner: None,
         }))
     }
 
@@ -333,26 +337,56 @@ mod tests {
 
     #[test]
     fn a_verified_owner_change_is_no_fence_and_an_unverified_one_is() {
-        let handed = |term: Option<u64>| {
+        // Handed from [2] to [3] at revision 9 through the store's transfer;
+        // `term` is what the server reports, `chain` whether it sends the
+        // transfer.
+        let handed = |term: Option<u64>, chain: bool| {
             let Seen::Held(mut s) = held(2, true) else {
                 unreachable!()
             };
             s.record.local = true;
             s.owner_term = term;
+            s.owner = Some([3; 16]);
+            if chain {
+                let device =
+                    mousse_net_core::identity::SoftwareKey::from_secret_bytes(&[40; 32]).unwrap();
+                let acceptance = spaces_core::wire::Acceptance {
+                    group: [1; 16],
+                    op: [7; 16],
+                    successor: [3; 16],
+                    revision: 8,
+                    expires: 1_000,
+                }
+                .signed(&device);
+                s.transfers = vec![spaces_client::OwnerTransfer {
+                    revision: 9,
+                    op: [7; 16],
+                    previous: [2; 16],
+                    successor: [3; 16],
+                    acceptance,
+                    accepting_device: device.public_key().as_bytes().to_vec(),
+                }];
+            }
             Seen::Held(s)
         };
         let db = Connection::open_in_memory().unwrap();
-        // Local authority, the new owner's term reported: the former owner
-        // (now a member) and the new owner both keep private work.
-        observe(&db, "a", &dir(2, "member"), &handed(Some(9)));
+        // Local authority, the transfer shown: the former owner (now a
+        // member) and the new owner both keep private work.
+        observe(&db, "a", &dir(2, "member"), &handed(Some(9), true));
         assert!(!private_fenced(&db, "a") && !owner_changed(&db, "a"));
-        observe(&db, "b", &dir(3, "owner"), &handed(Some(9)));
+        observe(&db, "b", &dir(3, "owner"), &handed(Some(9), true));
         assert!(!private_fenced(&db, "b"));
-        // No term reported, or a non-local record: fenced, for good.
-        observe(&db, "c", &dir(2, "member"), &handed(None));
+        // A directory that disagrees with the chain's owner: fenced.
+        observe(&db, "e", &dir(4, "owner"), &handed(Some(9), true));
+        assert!(private_fenced(&db, "e"));
+        // A term alone (no transfer shown), or none: fenced, for good.
+        observe(&db, "c", &dir(2, "member"), &handed(Some(9), false));
         assert!(private_fenced(&db, "c") && owner_changed(&db, "c"));
-        observe(&db, "c", &dir(2, "member"), &handed(Some(9)));
+        observe(&db, "c", &dir(2, "member"), &handed(Some(9), true));
         assert!(private_fenced(&db, "c"));
+        observe(&db, "f", &dir(2, "member"), &handed(None, true));
+        assert!(private_fenced(&db, "f"));
+        // A non-local record: fenced.
         observe(&db, "d", &dir(2, "member"), &held(2, true));
         assert!(private_fenced(&db, "d"));
     }

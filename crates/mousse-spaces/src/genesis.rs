@@ -123,21 +123,45 @@ pub(crate) fn permit(
 }
 
 /// `group.info` field 6, present only when a genesis is stored:
-/// `bytes({1: signed record, 2: owner changed 0|1})`. A client that doesn't
-/// read it ignores it; one that does denies private work when it is absent
-/// or says changed.
+/// `bytes({1: signed record, 2: owner changed 0|1, 3?: transfers, 4?: active
+/// owner})`. A client that doesn't read it ignores it; one that does denies
+/// private work when it is absent or says changed, unless (signed Local
+/// authority only) the transfers in key 3 carry ownership from the genesis
+/// owner to the active owner in key 4, each with the successor's signed
+/// acceptance, the last at the owner term (field 7):
+/// spec/local-owner-transfer.md. Key 3 is
+/// `[{1 revision, 2 op, 3 previous, 4 successor, 5 acceptance, 6 accepting
+/// device (SEC1)}]`, oldest first.
 pub(crate) fn info_field(session: &RemoteSession<'_>) -> Result<Option<(u64, wire::Value)>> {
     let Some(stored) = session.genesis()? else {
         return Ok(None);
     };
     let changed = u64::from(!stored.owner_unchanged);
-    Ok(Some((
-        6,
-        wire::bytes(&wire::pack(vec![
-            (1, wire::bytes(&stored.signed)),
-            (2, wire::Value::Uint(changed)),
-        ])),
-    )))
+    let mut fields = vec![
+        (1, wire::bytes(&stored.signed)),
+        (2, wire::Value::Uint(changed)),
+    ];
+    let (transfers, owner) = session.owner_transfers()?;
+    if !transfers.is_empty() {
+        let chain = transfers
+            .iter()
+            .map(|t| {
+                wire::Value::Map(vec![
+                    (1, wire::Value::Uint(t.revision)),
+                    (2, wire::bytes(&t.op)),
+                    (3, wire::bytes(&t.previous)),
+                    (4, wire::bytes(&t.successor)),
+                    (5, wire::bytes(&t.acceptance)),
+                    (6, wire::bytes(&t.accepting_device)),
+                ])
+            })
+            .collect();
+        fields.push((3, wire::Value::Array(chain)));
+    }
+    if let Some(owner) = owner {
+        fields.push((4, wire::bytes(&owner)));
+    }
+    Ok(Some((6, wire::bytes(&wire::pack(fields)))))
 }
 
 #[cfg(test)]

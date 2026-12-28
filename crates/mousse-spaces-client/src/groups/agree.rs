@@ -225,10 +225,12 @@ pub(crate) async fn term(groups: &[crate::profile::Binding], handle: &str) -> Re
 }
 
 /// Judge `state` in the Group owner's current term (`term`, read around the
-/// policy read). The policy source refuses any Group whose owner changed, so
-/// a state it gives is in the creating owner's term (0), and every grant
-/// naming that owner was made in it. No grant records its own term yet: in
-/// any later term nothing is marked, and each grant needs the new owner's
+/// policy read). The policy source gives a state only for the creating
+/// owner's term (0) or, under signed Local authority, a term reached
+/// through the store's authenticated transfers
+/// (`authority::owner_verified`). No grant records its own term yet: only
+/// in term 0 are the grants naming the owner marked as made in it; in any
+/// later term nothing is marked, so each grant needs the new owner's
 /// agreement. Shared by agree and the approvals' agreements list.
 pub(crate) fn in_term(state: &mut super::policy::PolicyState, term: u64) {
     state.group_owner_term = Some(term);

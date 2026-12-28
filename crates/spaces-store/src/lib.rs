@@ -26,7 +26,7 @@ mod genesis;
 mod limits;
 mod managed;
 pub use exchange::{Ack, Entry, Lookup, Page, RemoteSession};
-pub use genesis::{Authority as GroupAuthority, StoredGenesis};
+pub use genesis::{Authority as GroupAuthority, StoredGenesis, Transfer as OwnerTransfer};
 pub use limits::{GroupLimits, GroupUsage};
 pub use managed::{
     Initialization, ManagedGrant, ManagedRoster, ManagedStore, RevokeEndpointOutcome, Settlement,

@@ -1,0 +1,91 @@
+# Local authority across an ownership transfer
+
+Status: decided (Decision A), for signed Local authority only.
+
+## Rule
+
+A Group whose owner-signed genesis chose **Local** authority keeps that
+authority after its ownership changes **only** when the change is this
+store's own authenticated `TransferOwner`. Anything else fences it, as D8
+requires. Keeper (keeper and witness) Groups are unchanged: any owner change
+fences them.
+
+## What counts as an authenticated transfer
+
+A transfer counts only when every one of these holds:
+
+1. **The owner authorized it.** The `TransferOwner` command came from the
+   active owner's device. Its receipt at that revision names that device as
+   actor and the transfer's op.
+2. **The successor accepted it.** The successor signed a fresh acceptance
+   (`wire::Acceptance`) for this Group, this op and the revision before it,
+   with one of their active devices. That successor was an active member
+   when it was applied.
+3. **It is recorded atomically.** `apply` records the transfer
+   (`owner_transfers`) in the same transaction that moves the owner role and
+   sets the owner term. The record holds the revision, op, previous owner,
+   the authorizing device, the successor, the signed acceptance and the
+   accepting device.
+
+## When Local authority holds
+
+`spaces-store` `genesis::authority` gives Local authority only when:
+
+- the stored genesis still verifies and names this Group;
+- its writer is the one it was signed with. The server also compares the
+  writer to its own signing key (`local::mode`), so the original writer
+  continues. Local mode has no writer generation.
+- and **either** the owner and the creating device are unchanged (the D8
+  case), **or** `attested` finds one unbroken chain of recorded transfers:
+  - the chain starts at the owner the genesis names;
+  - each transfer's previous owner is the last one's successor;
+  - each is backed by its receipt and its re-verified acceptance;
+  - it ends at the active owner;
+  - the last transfer is at exactly the owner term, within the current
+    revision.
+
+## What does not count
+
+None of these give Local authority:
+
+- a numeric owner term alone;
+- `owner_unchanged = false` alone;
+- a broken, reordered or tampered chain;
+- a revoked creating device alone, without a transfer;
+- a missing genesis, or another Group's;
+- a writer that isn't this server;
+- any unverifiable change;
+- a Keeper genesis.
+
+Groups whose owner changed before transfers were recorded have no chain, so
+they stay fenced.
+
+## Earlier terms stay fenced
+
+- **Grants:** grants agreed under an earlier owner term are not carried over.
+  `agree::in_term` marks grants only in the creating owner's term, so in any
+  later term each grant waits for the new owner's agreement
+  (`new_group_owner`).
+- **Receipts and approvals:** a local receipt (release or confirmation)
+  decided before the current owner term no longer vouches
+  (`genesis::vouches` requires `revision >= term`). A release or approval
+  from an earlier term is refused at commit.
+- **Receipt readers:** they stay scoped. A receipt vouches only for its exact
+  readers, bots and epoch.
+
+## What clients check
+
+`group.info` field 6 carries the record, the owner-changed flag, the
+recorded transfers (key 3: revision, op, previous, successor, acceptance,
+accepting device) and the active owner (key 4). Field 7 is the owner term.
+
+A client (`authority::owner_verified`) accepts a Local owner change only
+when the transfers form the same chain as above:
+
+- each acceptance verifies under the device it names, for this Group, its
+  op and the revision before it;
+- the last transfer is at exactly the owner term;
+- the chain ends at the active owner;
+- its own directory agrees on who that owner is.
+
+Otherwise the client fences private work, as before.
