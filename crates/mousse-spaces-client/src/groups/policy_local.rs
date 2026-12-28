@@ -24,7 +24,7 @@ use super::policy_source::{view, NativeSource};
 use super::requests::Actor;
 use crate::{Failure, Result};
 use groups_log::DeviceId;
-use serde_json::json;
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use spaces_client::GroupDirectory;
 use spaces_core::wire::genesis::GenesisRecord;
@@ -68,6 +68,82 @@ pub struct LocalRead {
     pub roles: RoleList,
     /// Every bot in the directory, with its `right.read`.
     pub rights: Vec<(Id, RightRead)>,
+    /// This reader's own personal bots, each with the latest record of its
+    /// owner's sealed grants (`personal_io::sealed_rights`), if any.
+    pub sealed: Vec<(Id, Option<(u64, super::personal::Admission)>)>,
+}
+
+/// The rights a personal bot of this reader's has, from its owner's sealed
+/// record at exactly the server's `personal.rights.version`. None saved yet
+/// (version 0, no record): nobody but its owner. Any other mismatch, a
+/// stale record or a missing one: `cannot_check`.
+fn sealed_rights(
+    bot: &Id,
+    server: Option<u64>,
+    sealed: Option<&(u64, super::personal::Admission)>,
+    members: &[spaces_client::Member],
+    role_ids: &BTreeSet<Id>,
+) -> Result<Vec<Right>> {
+    let version = server.ok_or(CANNOT_CHECK)?;
+    let Some((at, admission)) = sealed else {
+        ensure(version == 0)?;
+        return Ok(Vec::new());
+    };
+    ensure(*at == version)?;
+    let mut out = Vec::with_capacity(admission.grants.len());
+    for g in &admission.grants {
+        let mut to = Vec::with_capacity(g.to.len());
+        for s in &g.to {
+            to.push(match s {
+                Value::String(e) if e == "everyone" => Subject::Everyone,
+                Value::Object(m) => {
+                    if let Some(role) = m.get("role").and_then(Value::as_str) {
+                        let id: Id = hex::decode(role)
+                            .ok()
+                            .and_then(|b| b.try_into().ok())
+                            .ok_or(CANNOT_CHECK)?;
+                        ensure(role_ids.contains(&id))?;
+                        Subject::Role { role: role.into() }
+                    } else {
+                        let person = m
+                            .get("person")
+                            .and_then(Value::as_str)
+                            .ok_or(CANNOT_CHECK)?;
+                        let stay = m.get("stay").and_then(Value::as_str).ok_or(CANNOT_CHECK)?;
+                        ensure(members.iter().any(|x| hexs(&x.id) == person))?;
+                        Subject::Person {
+                            person: person.into(),
+                            stay: stay.into(),
+                        }
+                    }
+                }
+                _ => return Err(CANNOT_CHECK),
+            });
+        }
+        let agreed: Vec<RoleMembership> = g
+            .agreed
+            .iter()
+            .map(|j| RoleMembership {
+                role: j.role.clone(),
+                stay: j.stay.clone(),
+                join_id: j.join_id.clone(),
+            })
+            .collect();
+        out.push(Right {
+            id: format!("{}:{}", hexs(bot), g.ability),
+            version,
+            bot: hexs(bot),
+            ability: g.ability.clone(),
+            ability_version: g.ability_version,
+            scope: g.scope.clone(),
+            to,
+            agreed: (!agreed.is_empty()).then_some(agreed),
+            group_owner: Some(g.group_owner.clone()),
+            group_owner_term: None,
+            alone: g.alone.then_some(true),
+        });
+    }
+    Ok(out)
 }
 
 fn hexs(id: &Id) -> String {
@@ -134,6 +210,28 @@ pub fn local_access(r: &LocalRead, handle: &str, device: &DeviceId) -> Result<Ac
         ensure(x.owner == owner)?;
         // The server's projection must agree with this reader's role now.
         ensure(editor == x.allowed.is_none() || x.personal)?;
+        // This reader's own personal bot: its owner's sealed grants, never
+        // a server holder list (D2/D3).
+        let own = d
+            .bots
+            .iter()
+            .any(|b| b.id == *bot && b.personal && !b.inactive && b.owner_member_id == r.me);
+        if own {
+            ensure(x.personal)?;
+            let sealed = r
+                .sealed
+                .iter()
+                .find(|(b, _)| b == bot)
+                .ok_or(CANNOT_CHECK)?;
+            rights.extend(sealed_rights(
+                bot,
+                x.personal_version,
+                sealed.1.as_ref(),
+                &d.members,
+                &role_ids,
+            )?);
+            continue;
+        }
         let to = match (&x.right, x.allowed) {
             (Some(right), None) => {
                 let mut to = Vec::new();
@@ -221,13 +319,26 @@ async fn read_local(profile: &mut crate::Profile, handle: &str, group: Id) -> Re
     for b in &directory.bots {
         rights.push((b.id, client.answer_right(b.id).await?));
     }
+    let me = client.member();
+    drop(client);
+    // The owner's sealed grants of each of this reader's personal bots.
+    let mut sealed = Vec::new();
+    for b in &directory.bots {
+        if b.personal && b.owner_member_id == me && !b.inactive {
+            sealed.push((
+                b.id,
+                super::personal_io::sealed_rights(profile, handle, b.id).await?,
+            ));
+        }
+    }
     Ok(LocalRead {
         group,
-        me: client.member(),
+        me,
         revision,
         directory,
         roles,
         rights,
+        sealed,
     })
 }
 
@@ -404,7 +515,73 @@ mod tests {
                     personal_version: None,
                 },
             )],
+            sealed: vec![],
         }
+    }
+
+    /// The same Group with the bot as the owner's personal bot, its server
+    /// rights version at `server` and the owner's sealed record `sealed`.
+    fn personal(server: Option<u64>, sealed: Option<(u64, Vec<Value>)>) -> LocalRead {
+        let mut r = read(OWNER, 5, 3, false);
+        r.directory.bots[0].personal = true;
+        r.rights[0].1.personal = true;
+        r.rights[0].1.personal_version = server;
+        let record = sealed.map(|(v, to)| {
+            let grant = json!({"ability":"answer","abilityVersion":1,"scope":[],"to":to,
+                "groupOwner":hexs(&OWNER)});
+            let admission = json!({"owner":hexs(&OWNER),"name":"Notes","about":"",
+                "skills":[],"grants":[grant]});
+            (v, serde_json::from_value(admission).unwrap())
+        });
+        r.sealed = vec![(BOT, record)];
+        r
+    }
+
+    fn sam() -> Value {
+        json!({"person":hexs(&SAM),"stay":hexs(&SAM)})
+    }
+
+    #[test]
+    fn the_owners_personal_bot_has_its_sealed_grants() {
+        let s = state(&personal(Some(2), Some((2, vec![sam()])))).unwrap();
+        assert_eq!(s.rights.len(), 1, "{:?}", s.rights);
+        assert_eq!(s.rights[0].to, vec![me(SAM)]);
+        assert_eq!(s.rights[0].version, 2);
+        // Nothing saved yet (version 0, no record): only its owner.
+        assert!(state(&personal(Some(0), None)).unwrap().rights.is_empty());
+    }
+
+    #[test]
+    fn a_stale_or_missing_sealed_record_is_cannot_check() {
+        // The server moved to 3; the record read is still 2.
+        assert_eq!(state(&personal(Some(3), Some((2, vec![sam()])))).err(), NO);
+        // The server has a version but no record could be read.
+        assert_eq!(state(&personal(Some(1), None)).err(), NO);
+        // No server version for a personal bot.
+        assert_eq!(state(&personal(None, Some((1, vec![sam()])))).err(), NO);
+        // A record naming someone who isn't a member now.
+        let gone = json!({"person":hexs(&[9; 16]),"stay":hexs(&[9; 16])});
+        assert_eq!(state(&personal(Some(1), Some((1, vec![gone])))).err(), NO);
+    }
+
+    #[test]
+    fn a_revoked_grant_is_gone_at_the_next_version() {
+        let before = state(&personal(Some(2), Some((2, vec![sam()])))).unwrap();
+        assert_eq!(before.rights[0].to, vec![me(SAM)]);
+        // The owner saved again without Sam: version 3, nobody named.
+        let after = state(&personal(Some(3), Some((3, vec![])))).unwrap();
+        assert_eq!(after.rights.len(), 1);
+        assert!(after.rights[0].to.is_empty());
+        assert_ne!(before.rights_version, after.rights_version);
+    }
+
+    #[test]
+    fn private_answers_is_in_the_catalogue() {
+        let v = local_view(&read(OWNER, 5, 3, true), "h").unwrap();
+        assert!(v
+            .abilities
+            .iter()
+            .any(|a| a.id == "private_answers" && a.version == 1));
     }
 
     fn state(r: &LocalRead) -> Result<crate::groups::policy::PolicyState> {
