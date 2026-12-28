@@ -552,6 +552,11 @@ impl crate::Session<'_> {
                 owner,
                 allowed,
                 personal: personal(db, bot)?,
+                personal_version: if personal(db, bot)? {
+                    Some(personal_version(db, bot)?)
+                } else {
+                    None
+                },
             })
         })
     }

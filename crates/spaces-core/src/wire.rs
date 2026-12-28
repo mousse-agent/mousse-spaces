@@ -1517,9 +1517,14 @@ mod tests {
             owner: [9; 16],
             allowed: None,
             personal: true,
+            personal_version: Some(4),
         };
         let back = roles::RightRead::decode(Fields::decode(&read.encode()).unwrap()).unwrap();
         assert!(back.personal);
+        assert_eq!(back.personal_version, Some(4));
+        // A version without the personal kind is refused.
+        let stray = pack(vec![(1, Uint(1)), (6, bytes(&[9; 16])), (9, Uint(4))]);
+        assert!(roles::RightRead::decode(Fields::decode(&stray).unwrap()).is_err());
         let zero = pack(vec![(1, Uint(1)), (6, bytes(&[9; 16])), (8, Uint(0))]);
         assert!(roles::RightRead::decode(Fields::decode(&zero).unwrap()).is_err());
     }
@@ -1767,6 +1772,10 @@ pub mod roles {
         /// PENDING architecture review (D7): the bot's signed kind. Key 8,
         /// sent only as 1. A personal bot's holders go to its owner alone.
         pub personal: bool,
+        /// PENDING REVIEW (D2/D3): a personal bot's current rights version,
+        /// key 9, only beside key 8 (0 before its owner set one). An answer
+        /// authorization (`wire::answer`) must name exactly this version.
+        pub personal_version: Option<u64>,
     }
 
     impl RightRead {
@@ -1797,6 +1806,9 @@ pub mod roles {
             }
             if self.personal {
                 fields.push((8, Uint(1)));
+                if let Some(v) = self.personal_version {
+                    fields.push((9, Uint(v)));
+                }
             }
             fields.sort_by_key(|(k, _)| *k);
             pack(fields)
@@ -1832,6 +1844,11 @@ pub mod roles {
                 Some(Uint(1)) => true,
                 Some(_) => return Err(Invalid),
             };
+            let personal_version = match f.optional(9) {
+                None => None,
+                Some(Uint(v)) if personal && v <= super::MAX => Some(v),
+                Some(_) => return Err(Invalid),
+            };
             f.finish()?;
             Ok(Self {
                 revision,
@@ -1839,6 +1856,7 @@ pub mod roles {
                 owner,
                 allowed,
                 personal,
+                personal_version,
             })
         }
     }
@@ -1875,6 +1893,7 @@ pub mod roles {
                     owner: [9; 16],
                     allowed: None,
                     personal: false,
+                    personal_version: None,
                 };
                 assert_eq!(
                     RightRead::decode(Fields::decode(&read.encode()).unwrap()).unwrap(),
@@ -1893,6 +1912,7 @@ pub mod roles {
                 owner: [9; 16],
                 allowed: Some(true),
                 personal: false,
+                personal_version: None,
             };
             let back = RightRead::decode(Fields::decode(&projected.encode()).unwrap()).unwrap();
             assert_eq!(back.right, Some(AnswerRight::default()));
