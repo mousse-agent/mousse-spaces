@@ -296,6 +296,7 @@ impl Session<'_> {
                     }
                     crate::read_state::clear(db, Some(target))?;
                     crate::rights::forget_member(db, target)?;
+                    crate::private::forget_member(db, target)?;
                     target
                 }
                 RemoveBot(bot) => {
@@ -309,6 +310,7 @@ impl Session<'_> {
                         db.execute("DELETE FROM channel_bots WHERE bot_id=?", [bot])?;
                     }
                     crate::rights::forget_bot(db, bot)?;
+                    crate::private::forget_bot(db, bot)?;
                     bot
                 }
                 SetBotLook { bot, look } => {

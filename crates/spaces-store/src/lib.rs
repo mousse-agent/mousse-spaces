@@ -7,6 +7,7 @@ mod opened;
 pub use devices::{Device, Devices};
 mod bots;
 pub use bots::{BotIdentity, BotSession, Mention, Sent};
+pub use private::{PrivateEntry, PrivateRow, Replier};
 mod departure;
 pub use departure::Departed;
 mod channel_prefs;
@@ -20,6 +21,7 @@ pub use managed::{
     Initialization, ManagedGrant, ManagedRoster, ManagedStore, RevokeEndpointOutcome, Settlement,
     StageReceipt, StageRequest,
 };
+mod private;
 mod read_state;
 mod recovery;
 mod retention;

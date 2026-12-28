@@ -104,6 +104,16 @@ impl BotSession<'_> {
         self.0.send_reply(signed, Some(meta), reply_to, now)
     }
 
+    /// A reply in a private conversation this bot is in.
+    pub fn private_send(&self, conversation: Id, signed: &[u8]) -> Result<u64> {
+        self.0.private_send(conversation, signed)
+    }
+
+    /// Replies in a private conversation this bot is in.
+    pub fn private_open(&self, conversation: Id, after: u64) -> Result<Vec<crate::PrivateEntry>> {
+        self.0.private_open(conversation, after)
+    }
+
     /// Look up a reply this bot already sent, by ID. Never sends. A reply
     /// removed by retention is still reported, marked `purged`.
     pub fn sent(&self, id: Id) -> Result<Option<Sent>> {
