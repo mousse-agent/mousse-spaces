@@ -610,6 +610,8 @@ fn failure(
         ),
         // A private send under an old key epoch; nothing was stored.
         Some(Error::ReadersChanged) => ("readers_changed", 0),
+        // Not released by the keeper to every reader; nothing was stored.
+        Some(Error::Unconfirmed) => ("unconfirmed", 1),
         // Preserve policy outcomes such as a valid invite reaching capacity.
         // Storage conditions are private until the session is established.
         // A lookup must never read a storage fault as proof of absence.
