@@ -8001,7 +8001,10 @@ async fn a_link_adds_only_the_member_it_names_and_not_after_they_leave() {
     // B, Jo's added device, is refused now, and finishing again says so.
     assert_eq!(b.call("groups.devices", &add)["error"], "access_denied");
     let gone = b.call("groups.info", &json!({"groupId":added["groupId"]}));
-    assert!(gone.get("result").is_none() && gone["error"].is_string(), "{gone}");
+    assert!(
+        gone.get("result").is_none() && gone["error"].is_string(),
+        "{gone}"
+    );
     // A new device applying with Jo's old link is refused too.
     let mut c = Pipe::start(c_dir.path());
     c.hello();
