@@ -15,6 +15,7 @@ pub use join::preview_hosted_join;
 mod outbox;
 mod owner_ops;
 mod owner_stream;
+mod personal;
 mod policy;
 mod policy_source;
 mod publication;
