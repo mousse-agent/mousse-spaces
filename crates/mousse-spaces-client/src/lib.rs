@@ -117,6 +117,22 @@ pub enum Operation {
     PrivatePreview,
     #[serde(rename = "groups.private.status")]
     PrivateStatus,
+    #[serde(rename = "groups.requests.list")]
+    RequestsList,
+    #[serde(rename = "groups.requests.cancel")]
+    RequestsCancel,
+    #[serde(rename = "groups.requests.confirm")]
+    RequestsConfirm,
+    #[serde(rename = "groups.requests.mine")]
+    RequestsMine,
+    #[serde(rename = "groups.approvals.list")]
+    ApprovalsList,
+    #[serde(rename = "groups.approvals.decide")]
+    ApprovalsDecide,
+    #[serde(rename = "groups.approvals.revise")]
+    ApprovalsRevise,
+    #[serde(rename = "groups.approvals.end")]
+    ApprovalsEnd,
     #[serde(rename = "groups.private.drafts.list")]
     PrivateDraftsList,
     #[serde(rename = "groups.private.drafts.save")]
