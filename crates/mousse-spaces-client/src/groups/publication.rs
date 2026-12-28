@@ -337,7 +337,7 @@ async fn found(profile: &Profile, handle: &str, group: Id, op: &str) -> Result<O
         return Ok(None);
     };
     let opened = client
-        .private_open(conversation, seq.saturating_sub(1), false, &seal)
+        .private_open(conversation, seq.saturating_sub(1), &seal)
         .await?;
     let reply = opened
         .replies

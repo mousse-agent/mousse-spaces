@@ -46,7 +46,6 @@ pub fn seal_key() -> Result<SoftwareKey> {
 }
 
 /// One reply, opened on this device.
-#[derive(Clone, Debug, PartialEq)]
 pub struct Reply {
     pub seq: u64,
     pub epoch: u64,
@@ -73,7 +72,6 @@ pub struct NewKey {
 }
 
 /// Replies after a position, opened, and the conversation's head.
-#[derive(Debug)]
 pub struct Opened {
     pub head: u64,
     pub replies: Vec<Reply>,
@@ -139,15 +137,9 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
     /// Announce this device's seal key with its proof, so readers can seal
     /// keys to it. The same key again changes nothing.
     pub async fn private_enroll(&mut self, seal: &SoftwareKey) -> Result<()> {
-        let binding = wp::SealBinding {
-            group: self.group,
-            member: self.member,
-            device: self.device.public_key(),
-            seal: seal.public_key(),
-        };
         let body = wp::Enroll {
             key: seal.public_key(),
-            proof: binding.signed_with(self.device)?,
+            proof: wp::sign_enrollment(self.device, self.group, self.member, seal.public_key())?,
         }
         .encode();
         self.private_exchange("private.enroll", body)
@@ -207,13 +199,7 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
             if members.binary_search(&d.member).is_err() {
                 return Err(Error::Invalid);
             }
-            let binding = wp::SealBinding {
-                group: self.group,
-                member: d.member,
-                device: d.device,
-                seal: d.seal,
-            };
-            if binding.verify(&d.proof).is_ok() {
+            if d.verify(self.group).is_ok() {
                 if !seals.contains(&d.seal) {
                     seals.push(d.seal);
                 }
@@ -317,6 +303,7 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
             with: with.to_vec(),
             bots: bots.to_vec(),
             first: first.to_vec(),
+            epoch: record.epoch,
             record: record.encode(),
         }
         .encode();
@@ -372,10 +359,9 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
         Ok(())
     }
 
-    /// `read`: the server moves this member's read position to the head.
-    async fn private_read(&mut self, id: Id, after: u64, read: bool) -> Result<wp::Opened> {
+    async fn private_read(&mut self, id: Id, after: u64) -> Result<wp::Opened> {
         let f = self
-            .private_exchange("private.open", wp::Open { id, after, read }.encode())
+            .private_exchange("private.open", wp::Open { id, after }.encode())
             .await?;
         Ok(wp::Opened::decode(f)?)
     }
@@ -413,7 +399,8 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
         id: Id,
         seal: &SoftwareKey,
     ) -> Result<BTreeMap<u64, ConversationKey>> {
-        let opened = self.private_read(id, wire::MAX, false).await?;
+        // After the last sequence there can be: no replies, every key record.
+        let opened = self.private_read(id, wire::MAX - 1).await?;
         if !opened.entries.is_empty() {
             return Err(Error::Invalid);
         }
@@ -421,15 +408,15 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
     }
 
     /// Replies after `after` this member may read, opened, oldest first.
-    /// `read`: they are now read, for every device of this member.
+    /// The server cuts a long page to one frame: while the last sequence is
+    /// below `head`, ask again after it. Opening marks nothing read.
     pub async fn private_open(
         &mut self,
         id: Id,
         after: u64,
-        read: bool,
         seal: &SoftwareKey,
     ) -> Result<Opened> {
-        let opened = self.private_read(id, after, read).await?;
+        let opened = self.private_read(id, after).await?;
         let keys = self.private_keys(id, &opened.records, seal)?;
         let mut replies = Vec::with_capacity(opened.entries.len());
         let mut expected = after.saturating_add(1);
@@ -456,14 +443,13 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
                 seq: entry.seq,
                 epoch: entry.epoch,
                 message,
-                bot: entry.bot,
+                // The wire's entries do not say which bot wrote a reply.
+                bot: None,
                 text,
                 mentions,
             });
         }
-        if replies.last().is_some_and(|r| r.seq != opened.head) {
-            return Err(Error::Invalid);
-        }
+
         Ok(Opened {
             head: opened.head,
             replies,

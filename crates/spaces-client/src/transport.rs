@@ -423,7 +423,7 @@ impl Transport {
                     Text(spaces_core::wire::FEATURE_LIVE_REAUTH.into()),
                     Text(spaces_core::wire::FEATURE_WATCH_RESUME.into()),
                     Text(spaces_core::wire::FEATURE_ROLES.into()),
-                    Text(spaces_core::wire::private::FEATURE_PRIVATE.into()),
+                    Text(spaces_core::wire::FEATURE_PRIVATE.into()),
                 ]),
             ));
         }
@@ -466,7 +466,7 @@ impl Transport {
         t.server_live_reauth = has_feature(spaces_core::wire::FEATURE_LIVE_REAUTH);
         t.server_watch_resume = has_feature(spaces_core::wire::FEATURE_WATCH_RESUME);
         t.server_roles = has_feature(spaces_core::wire::FEATURE_ROLES);
-        t.server_private = has_feature(spaces_core::wire::private::FEATURE_PRIVATE);
+        t.server_private = has_feature(spaces_core::wire::FEATURE_PRIVATE);
         // A known-legacy server, or one that refused the feature list, has no
         // private-v0: that is an answer too.
         t.features_asked = endpoint.declare_features;

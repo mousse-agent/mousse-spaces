@@ -646,7 +646,7 @@ pub(super) async fn open(profile: &mut Profile, input: &str) -> Result<Value> {
         None => hidden(&c).max(c.head.saturating_sub(PAGE)),
     };
     // The server marks them read for every device of this member.
-    let opened = client.private_open(id, from, true, &seal).await?;
+    let opened = client.private_open(id, from, &seal).await?;
     if opened.head != c.head {
         // The conversation moved between the two reads: read it again.
         return Err(Failure("stale_revision"));
@@ -675,7 +675,7 @@ pub(super) async fn history(profile: &mut Profile, input: &str) -> Result<Value>
     }
     let from = hidden(&c).max((before - 1).saturating_sub(PAGE));
     // The wire has no upper bound: it reads to the head. Bounded by FRAME below.
-    let opened = client.private_open(id, from, false, &seal).await?;
+    let opened = client.private_open(id, from, &seal).await?;
     let result = page(&profile.db, &req.group_id, &c, &opened, Some(before))?;
     if serde_json::to_vec(&result).map_err(|_| FULL)?.len() + 64 > crate::FRAME {
         return Err(FULL);
