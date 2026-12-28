@@ -1645,7 +1645,7 @@ mod tests {
 /// `role.list` (no body) and `right.read` (field 1: bot) replies, for servers
 /// that echo [`FEATURE_ROLES`].
 pub mod roles {
-    use super::{ensure, pack, read_ids, sorted_ids, text, Fields, Invalid, Result, Value};
+    use super::{bytes, ensure, pack, read_ids, sorted_ids, text, Fields, Invalid, Result, Value};
     use crate::rights::{role_name, AnswerRight, Role, MAX_NAMED, MAX_ROLES};
     use crate::Id;
     use Value::*;
@@ -1663,11 +1663,25 @@ pub mod roles {
                 .roles
                 .iter()
                 .map(|r| {
-                    Map(vec![
+                    let mut pairs: Vec<(Id, Option<u64>)> = r
+                        .members
+                        .iter()
+                        .enumerate()
+                        .map(|(i, m)| (*m, r.joined.get(i).copied()))
+                        .collect();
+                    pairs.sort_unstable_by_key(|p| p.0);
+                    let mut fields = vec![
                         (1, Bytes(r.id.to_vec())),
                         (2, text(&r.name)),
-                        (3, sorted_ids(&r.members)),
-                    ])
+                        (3, Array(pairs.iter().map(|p| bytes(&p.0)).collect())),
+                    ];
+                    if !r.joined.is_empty() && r.joined.len() == r.members.len() {
+                        fields.push((
+                            4,
+                            Array(pairs.iter().map(|p| Uint(p.1.unwrap_or(0))).collect()),
+                        ));
+                    }
+                    Map(fields)
                 })
                 .collect();
             pack(vec![(1, Uint(self.revision)), (2, Array(roles))])
@@ -1683,10 +1697,26 @@ pub mod roles {
             let mut roles: Vec<Role> = Vec::with_capacity(items.len());
             for item in items {
                 let mut r = Fields::from_value(item).map_err(|_| Invalid)?;
+                let id = r.fixed(1)?;
+                let name = role_name(&r.text(2)?).map_err(|_| Invalid)?;
+                let members = read_ids(&mut r, 3, MAX_NAMED)?;
+                // One join revision per member, in the members' order.
+                let joined = match r.optional(4) {
+                    None => Vec::new(),
+                    Some(Array(revs)) if revs.len() == members.len() => revs
+                        .into_iter()
+                        .map(|v| match v {
+                            Uint(n) if n <= super::MAX => Ok(n),
+                            _ => Err(Invalid),
+                        })
+                        .collect::<Result<Vec<u64>>>()?,
+                    Some(_) => return Err(Invalid),
+                };
                 let role = Role {
-                    id: r.fixed(1)?,
-                    name: role_name(&r.text(2)?).map_err(|_| Invalid)?,
-                    members: read_ids(&mut r, 3, MAX_NAMED)?,
+                    id,
+                    name,
+                    members,
+                    joined,
                 };
                 r.finish()?;
                 // Ordered by ID, without repeats.
@@ -1802,6 +1832,7 @@ pub mod roles {
                     id: [1; 16],
                     name: "Finance".into(),
                     members: vec![[2; 16], [3; 16]],
+                    joined: vec![4, 6],
                 }],
             };
             let back = RoleList::decode(Fields::decode(&list.encode()).unwrap()).unwrap();
@@ -1851,11 +1882,13 @@ pub mod roles {
                         id: [2; 16],
                         name: "B".into(),
                         members: vec![],
+                        joined: vec![],
                     },
                     Role {
                         id: [1; 16],
                         name: "A".into(),
                         members: vec![],
+                        joined: vec![],
                     },
                 ],
             };

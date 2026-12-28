@@ -1182,7 +1182,14 @@ impl Engine {
                     }
                     "role.list" => {
                         Fields::decode(&r.body)?.finish()?;
-                        let body = session.roles()?.encode();
+                        let mut list = session.roles()?;
+                        // An older client refuses key 4.
+                        if !features.personal {
+                            for role in &mut list.roles {
+                                role.joined.clear();
+                            }
+                        }
+                        let body = list.encode();
                         // Room for the reply's framing; a list too large for
                         // one frame is refused rather than cut short.
                         if body.len() > wire::FRAME - 1024 {

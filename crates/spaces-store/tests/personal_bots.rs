@@ -3,7 +3,7 @@
 use spaces_core::{
     rights::AnswerRight,
     wire::{Action, Mutation},
-    Command::{Admit, SetAnswerRight},
+    Command::{Admit, Rename, SaveRole, SetAnswerRight},
     Error::*,
     Id,
 };
@@ -91,7 +91,8 @@ impl Fixture {
     /// Register Jo's personal bot and turn it on with Jo's own approval.
     fn admitted(&self, n: u8, op: u8) -> Id {
         let bot = self.run(3, self.jo, op, personal(n)).unwrap();
-        self.run(3, self.jo, op + 1, Action::ApproveBot(bot)).unwrap();
+        self.run(3, self.jo, op + 1, Action::ApproveBot(bot))
+            .unwrap();
         bot
     }
 }
@@ -255,4 +256,51 @@ fn a_group_bot_keeps_editor_rights() {
         .answer_right(bot)
         .unwrap();
     assert!(!read.personal && read.allowed.is_none());
+}
+
+#[test]
+fn a_role_join_is_a_new_one_after_leaving_and_coming_back() {
+    let f = fixture();
+    let design = [7; 16];
+    let save = |op: u8, members: Vec<Id>| {
+        let s = f.store.session(f.group, &key(1)).unwrap();
+        s.apply(
+            [op; 16],
+            f.revision(),
+            SaveRole {
+                role: design,
+                name: "Design".into(),
+                members,
+            },
+        )
+        .unwrap();
+    };
+    let joined = |member: Id| {
+        let s = f.store.session(f.group, &key(1)).unwrap();
+        let list = s.roles().unwrap();
+        let role = list.roles.iter().find(|r| r.id == design).unwrap();
+        let at = role.members.iter().position(|m| *m == member)?;
+        Some(role.joined[at])
+    };
+    let mut members = vec![f.admin, f.jo];
+    members.sort();
+    save(10, members.clone());
+    let first = joined(f.jo).unwrap();
+    assert_eq!(Some(first), joined(f.admin));
+    // An unrelated edit, and a save that keeps Jo, keep Jo's join.
+    let s = f.store.session(f.group, &key(1)).unwrap();
+    s.apply([11; 16], f.revision(), Rename("Atlas 2".into()))
+        .unwrap();
+    save(12, members.clone());
+    assert_eq!(joined(f.jo), Some(first));
+    // Jo leaves Design and comes back: a different join.
+    save(13, vec![f.admin]);
+    assert_eq!(joined(f.jo), None);
+    save(14, members);
+    let again = joined(f.jo).unwrap();
+    assert_ne!(again, first);
+    assert_eq!(joined(f.admin), Some(first));
+    // The file closed and opened again reports the same joins.
+    f.store.close(f.group);
+    assert_eq!(joined(f.jo), Some(again));
 }

@@ -432,6 +432,9 @@ mod tests {
         let mut theirs = read(Some(AnswerRight::default()), Some(false));
         theirs.personal = true;
         let v = project("g1", BOT, &theirs).unwrap();
-        assert_eq!((v["personal"].clone(), v["canEdit"].clone()), (json!(true), json!(false)));
+        assert_eq!(
+            (v["personal"].clone(), v["canEdit"].clone()),
+            (json!(true), json!(false))
+        );
     }
 }

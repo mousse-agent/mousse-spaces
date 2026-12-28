@@ -144,9 +144,10 @@ fn personal_keys(
     }
     held.into_iter()
         .filter(|(bot, _)| {
-            directory.bots.iter().any(|b| {
-                b.id == *bot && b.personal && b.owner_member_id == directory.my_member_id
-            })
+            directory
+                .bots
+                .iter()
+                .any(|b| b.id == *bot && b.personal && b.owner_member_id == directory.my_member_id)
         })
         .map(|(_, secret)| secret)
         .collect()
