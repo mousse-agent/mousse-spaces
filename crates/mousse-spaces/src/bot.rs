@@ -99,8 +99,14 @@ pub(crate) fn respond(
             pack(result)
         }
         "send" => {
-            let (signed, meta, reply_to) = bot_send_body(&r.body)?;
-            let ack = session.send(&signed, &meta.ok_or(wire::Invalid)?, reply_to, now)?;
+            let (signed, meta, reply_to, authorization) = bot_send_body(&r.body)?;
+            let ack = session.send_authorized(
+                &signed,
+                &meta.ok_or(wire::Invalid)?,
+                reply_to,
+                authorization.as_deref(),
+                now,
+            )?;
             ack_body(&ack)
         }
         // Resolve a lost acknowledgement by message ID; never sends. An
@@ -140,7 +146,12 @@ fn ack_body(ack: &spaces_store::Ack) -> Vec<u8> {
 /// A bot's `send`: the signed message, its annotation and, as field 3, the
 /// mention it answers.
 /// The signed message, its annotation and the mention it answers.
-type BotSend = (Vec<u8>, Option<Vec<u8>>, Option<spaces_core::Id>);
+type BotSend = (
+    Vec<u8>,
+    Option<Vec<u8>>,
+    Option<spaces_core::Id>,
+    Option<Vec<u8>>,
+);
 
 fn bot_send_body(body: &[u8]) -> Result<BotSend> {
     let mut f = Fields::decode(body)?;
@@ -155,8 +166,14 @@ fn bot_send_body(body: &[u8]) -> Result<BotSend> {
         Some(Bytes(raw)) => Some(raw.try_into().map_err(|_| wire::Invalid)?),
         Some(_) => return Err(wire::Invalid.into()),
     };
+    // A personal bot's owner authorization (`wire::answer`, PENDING REVIEW).
+    let authorization = match f.optional(4) {
+        None => None,
+        Some(Bytes(raw)) if raw.len() <= wire::answer::MAX => Some(raw),
+        Some(_) => return Err(wire::Invalid.into()),
+    };
     f.finish()?;
-    Ok((signed, meta, reply_to))
+    Ok((signed, meta, reply_to, authorization))
 }
 
 pub(crate) fn send_body(body: &[u8]) -> Result<(Vec<u8>, Option<Vec<u8>>)> {

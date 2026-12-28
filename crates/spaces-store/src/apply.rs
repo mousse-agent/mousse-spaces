@@ -121,6 +121,11 @@ impl Session<'_> {
                 SaveRole { .. } | RemoveRole(_) => moderator,
                 // A personal bot's rights: its owner alone.
                 SetAnswerRight { bot, .. } => crate::rights::may_edit(db, *bot, id, moderator)?,
+                // Only a personal bot's own owner raises its rights version.
+                PersonalRightsVersion { bot, .. } => {
+                    crate::rights::personal(db, *bot)?
+                        && crate::rights::may_edit(db, *bot, id, false)?
+                }
             };
             if !authorized {
                 return Err(Denied.into());
@@ -542,6 +547,10 @@ impl Session<'_> {
                 }
                 SetAnswerRight { bot, right } => {
                     crate::rights::set_answer_right(db, bot, &right)?;
+                    bot
+                }
+                PersonalRightsVersion { bot, version } => {
+                    crate::rights::set_personal_version(db, bot, version)?;
                     bot
                 }
                 Create(spec) => save_channel(db, id, None, spec)?,
