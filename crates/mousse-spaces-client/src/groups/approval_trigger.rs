@@ -319,6 +319,9 @@ pub(crate) async fn raise(profile: &mut Profile, handle: &str, only: Option<Id>)
         }
         advance(&profile.db, handle, &f.conversation, f.seq)?;
     }
+    // Owner-only replies still due (a restart between supply and
+    // publication): each goes out at most once, checked again first.
+    let _ = engine.release().await;
     let events = engine.events();
     drop(engine);
     drop(ports);
