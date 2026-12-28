@@ -193,6 +193,26 @@ fn holders(r: &AnswerRight) -> Vec<Value> {
     to
 }
 
+/// By Group handle: the latest Group revision at which this device saw its
+/// access change (a revision event on a watch). A read made before it may
+/// show a holder list to someone demoted since: it is discarded.
+static SEEN: std::sync::Mutex<std::collections::BTreeMap<String, u64>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// The Group changed at `revision`: older reads of who holds what are late.
+pub(super) fn saw_change(handle: &str, revision: u64) {
+    if let Ok(mut seen) = SEEN.lock() {
+        let at = seen.entry(handle.to_owned()).or_default();
+        *at = (*at).max(revision);
+    }
+}
+
+/// A read at `revision` is late when the Group is known to have changed since.
+fn late(handle: &str, revision: u64) -> bool {
+    SEEN.lock()
+        .is_ok_and(|seen| seen.get(handle).is_some_and(|at| revision < *at))
+}
+
 async fn rights_of(profile: &mut Profile, group: &str, bot_hex: &str) -> Result<Value> {
     let bot = fixed::<16>(bot_hex)?;
     let mut client = connect(&profile.groups, group).await?;
@@ -200,6 +220,11 @@ async fn rights_of(profile: &mut Profile, group: &str, bot_hex: &str) -> Result<
         return Err(UNSUPPORTED);
     }
     let read = client.answer_right(bot).await?;
+    // A reply older than a change this device saw is discarded, never shown:
+    // it may name holders to someone no longer allowed to see them.
+    if late(group, read.revision) {
+        return Err(STALE);
+    }
     project(group, bot_hex, &read)
 }
 
@@ -361,6 +386,18 @@ pub(super) async fn features(profile: &mut Profile, input: &str) -> Result<Value
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_holder_list_read_before_a_change_seen_is_late() {
+        let h = "h-late";
+        assert!(!late(h, 3));
+        saw_change(h, 5);
+        assert!(late(h, 4));
+        assert!(!late(h, 5) && !late(h, 6));
+        // Never backwards.
+        saw_change(h, 2);
+        assert!(late(h, 4));
+    }
+
     use super::*;
 
     const BOT: &str = "02020202020202020202020202020202";

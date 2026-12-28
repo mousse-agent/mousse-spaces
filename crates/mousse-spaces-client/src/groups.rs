@@ -963,6 +963,8 @@ impl Watch {
                     channels_added,
                     channels_removed,
                 } => {
+                    // Older reads of who holds what are late from now on.
+                    roles::saw_change(&self.handle, revision);
                     // A revision may change roles, rights, members or the
                     // owner, and it does not say which: invalidate first, then
                     // tell, after the revision itself. This watch has already
