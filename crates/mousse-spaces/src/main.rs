@@ -332,6 +332,8 @@ fn serve_managed(
         auto_bind_devices,
     };
     let signing = load(signing)?;
+    // Off unless MOUSSE_SPACES_PRIVATE=1 and the keeper and witness are set.
+    mousse_spaces::gate_config::launch(&signing);
     let live_issuers = managed.issuers.clone();
     runtime()?.block_on(async {
         let (cert, tls_key) = (material(cert)?, material(tls_key)?);
@@ -378,6 +380,8 @@ fn serve(
 ) -> Result<()> {
     let store = Service::open(root)?;
     let signing = load(signing)?;
+    // Off unless MOUSSE_SPACES_PRIVATE=1 and the keeper and witness are set.
+    mousse_spaces::gate_config::launch(&signing);
     let (creator, pair) = match creator.strip_prefix('@') {
         None => (Some(public(creator)?), None),
         Some(path) => match std::fs::read_to_string(path) {
