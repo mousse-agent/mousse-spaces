@@ -784,6 +784,12 @@ impl RemoteSession<'_> {
     ) -> Result<Vec<crate::SealDevice>> {
         self.0.private_devices(place, whose)
     }
+    pub fn bot_bind(&self, bot: Id, proof: &[u8]) -> Result<()> {
+        self.0.bot_bind(bot, proof)
+    }
+    pub fn bot_keys(&self, channel: Id, bots: &[Id]) -> Result<Vec<crate::BoundBot>> {
+        self.0.bot_keys(channel, bots)
+    }
 
     /// A bot's `answer` right at the current revision. Members only.
     pub fn answer_right(&self, bot: Id) -> Result<spaces_core::wire::roles::RightRead> {

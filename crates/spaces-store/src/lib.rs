@@ -9,6 +9,8 @@ pub use requests::{AbilityRight, Refusal};
 mod devices;
 mod opened;
 pub use devices::{Device, Devices};
+mod bot_keys;
+pub use bot_keys::BoundBot;
 mod bots;
 pub use bots::{BotIdentity, BotSession, Mention, Sent};
 pub use private::{
