@@ -1,4 +1,6 @@
 mod audience;
+mod roles;
+pub use roles::METHODS as PERMISSION_METHODS;
 mod bots;
 mod commands;
 mod creation;
@@ -637,6 +639,12 @@ pub(crate) async fn dispatch(profile: &mut Profile, op: Operation, input: &str) 
             Ok(result)
         }
         Operation::Audience => Box::pin(audience::audience(profile, input)).await,
+        Operation::Features => Box::pin(roles::features(profile, input)).await,
+        Operation::RolesList => Box::pin(roles::list(profile, input)).await,
+        Operation::RolesSave => Box::pin(roles::save(profile, input)).await,
+        Operation::RolesRemove => Box::pin(roles::remove(profile, input)).await,
+        Operation::RightsRead => Box::pin(roles::read(profile, input)).await,
+        Operation::RightsSave => Box::pin(roles::save_rights(profile, input)).await,
         Operation::Open => open(profile, object(input)?).await,
         Operation::Send => outbox::send(profile, input).await,
         Operation::Invite => Box::pin(commands::invite(profile, input)).await,

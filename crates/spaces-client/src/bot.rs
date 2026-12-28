@@ -41,6 +41,8 @@ pub struct BotClient<'a> {
 pub struct Mention {
     pub cursor: u64,
     pub row: Row,
+    /// From a server with roles: whether its author may ask this bot now.
+    pub allowed: Option<bool>,
 }
 
 /// One page of mentions and the newest mention cursor in the Group.
@@ -205,6 +207,11 @@ impl BotClient<'_> {
             let seq = count(&mut row, 3)?;
             let committed = count(&mut row, 4)?;
             let (message, meta) = verified(&row.bytes(5)?, Some(row.bytes(6)?))?;
+            let allowed = match row.optional(7) {
+                None => None,
+                Some(Uint(n)) if n <= 1 => Some(n == 1),
+                Some(_) => return Err(Error::Invalid),
+            };
             row.finish()?;
             let invokes = meta
                 .as_ref()
@@ -223,6 +230,7 @@ impl BotClient<'_> {
             last = cursor;
             out.push(Mention {
                 cursor,
+                allowed,
                 row: Row {
                     message,
                     meta,
@@ -304,11 +312,35 @@ impl BotClient<'_> {
     /// Send a reply. If the acknowledgement is lost, reconnect with `open_bot`
     /// and call `reply_status` before sending the same draft again.
     pub async fn transmit(&mut self, draft: &Draft) -> Result<InFlight<'_>> {
+        self.transmit_reply(draft, None).await
+    }
+
+    /// Send a reply naming the mention it answers. A server with roles
+    /// commits it only if that mention's author may ask this bot now.
+    pub async fn transmit_reply(
+        &mut self,
+        draft: &Draft,
+        reply_to: Option<Id>,
+    ) -> Result<InFlight<'_>> {
         self.check(draft)?;
         let request = random()?;
-        self.transport
-            .write("send", request, draft.send_body())
-            .await?;
+        let body = match reply_to {
+            None => draft.send_body(),
+            Some(id) => {
+                // A server without roles would refuse the extra field.
+                if !self.transport.server_roles {
+                    return Err(Error::UpdateRequired);
+                }
+                let mut f = Fields::decode(&draft.send_body())?;
+                let mut fields = vec![(1, bytes(&f.bytes(1)?))];
+                if let Some(Bytes(raw)) = f.optional(2) {
+                    fields.push((2, bytes(&raw)));
+                }
+                fields.push((3, bytes(&id)));
+                pack(fields)
+            }
+        };
+        self.transport.write("send", request, body).await?;
         Ok(InFlight {
             transport: &mut self.transport,
             request,

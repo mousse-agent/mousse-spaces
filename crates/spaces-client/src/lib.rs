@@ -1172,6 +1172,47 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
         self.transport.server_read_sync
     }
 
+    /// Whether this Group's server keeps roles and answer rights.
+    pub fn supports_roles(&self) -> bool {
+        self.transport.server_roles
+    }
+
+    /// Every role of the Group, at a revision no older than this session's.
+    pub async fn roles(&mut self) -> Result<wire::roles::RoleList> {
+        if !self.transport.server_roles {
+            return Err(Error::UpdateRequired);
+        }
+        let f = self
+            .ready()
+            .await?
+            .exchange("role.list", pack(vec![]), "ok")
+            .await?;
+        let list = wire::roles::RoleList::decode(f)?;
+        if list.revision < self.revision {
+            return Err(Error::Invalid);
+        }
+        self.revision = list.revision;
+        Ok(list)
+    }
+
+    /// A bot's answer right, as this member may see it.
+    pub async fn answer_right(&mut self, bot: Id) -> Result<wire::roles::RightRead> {
+        if !self.transport.server_roles {
+            return Err(Error::UpdateRequired);
+        }
+        let f = self
+            .ready()
+            .await?
+            .exchange("right.read", wire::roles::RightRead::request(bot), "ok")
+            .await?;
+        let read = wire::roles::RightRead::decode(f)?;
+        if read.revision < self.revision {
+            return Err(Error::Invalid);
+        }
+        self.revision = read.revision;
+        Ok(read)
+    }
+
     /// Monotonically advance the member's synced read position in `channel`.
     /// Returns `Ok(None)` without sending a frame when the server did not
     /// advertise `read-sync` (falling back safely to local positions).

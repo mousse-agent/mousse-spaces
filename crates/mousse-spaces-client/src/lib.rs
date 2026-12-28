@@ -1,6 +1,8 @@
 //! One ordered, enrolled profile. The host supplies its own Tokio runtime,
 //! private root and signing handles. Dropping the profile releases the database.
 mod groups;
+/// The permission methods this client implements at all (`permissionMethods`).
+pub use groups::PERMISSION_METHODS;
 mod paths;
 mod profile;
 mod scrub;
@@ -84,6 +86,18 @@ pub enum Operation {
     ChannelInfo,
     #[serde(rename = "groups.audience")]
     Audience,
+    #[serde(rename = "groups.features")]
+    Features,
+    #[serde(rename = "groups.roles.list")]
+    RolesList,
+    #[serde(rename = "groups.roles.save")]
+    RolesSave,
+    #[serde(rename = "groups.roles.remove")]
+    RolesRemove,
+    #[serde(rename = "groups.rights.read")]
+    RightsRead,
+    #[serde(rename = "groups.rights.save")]
+    RightsSave,
     #[serde(rename = "groups.open")]
     Open,
     #[serde(rename = "groups.send")]
@@ -195,11 +209,20 @@ pub const PRIVATE_ONLY: [&str; 6] = [
 ];
 
 /// Every operation, advertised by a version 2 `hello`.
-pub const CAPABILITIES: [&str; 58] = [
+pub const CAPABILITIES: [&str; 67] = [
     "groups.list",
     "groups.info",
     "groups.channels.info",
     "groups.audience",
+    "groups.features",
+    "groups.roles.list",
+    "groups.roles.save",
+    "groups.roles.remove",
+    "groups.rights.read",
+    "groups.rights.save",
+    "groups.roles",
+    "groups.rights.answer",
+    "groups.bots.reply.checked",
     "groups.open",
     "groups.send",
     "groups.send.mentions",

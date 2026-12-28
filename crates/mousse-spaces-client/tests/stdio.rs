@@ -6755,3 +6755,174 @@ async fn a_recoverable_send_waits_for_access() {
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn roles_and_a_bots_answer_right_decide_whom_it_answers() {
+    let profile = tempfile::tempdir().unwrap();
+    let dir = profile.path();
+    #[cfg(unix)]
+    protect(dir, 0o700);
+    let (e, stop, task, group, ids) = one_group(dir, 1).await;
+    let general = hex::encode(ids[0]);
+    let mut p = Pipe::start(dir);
+    p.hello();
+    let handle = p.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
+    let at = json!({"groupId":handle});
+
+    // The owner may read and edit both.
+    let features = p.call("groups.features", &at)["result"]["methods"].clone();
+    for m in [
+        "groups.roles.list",
+        "groups.roles.save",
+        "groups.roles.remove",
+        "groups.rights.read",
+        "groups.rights.save",
+    ] {
+        assert!(features.as_array().unwrap().contains(&json!(m)), "{m}");
+    }
+    let empty = p.call("groups.roles.list", &at)["result"].clone();
+    assert_eq!(empty["roles"], json!([]));
+    assert_eq!(empty["canEdit"], true);
+    let v0 = empty["version"].as_u64().unwrap();
+    let me = p.call("groups.info", &at)["result"]["myMemberId"].clone();
+
+    // A role, created under an opId: a lost answer is the same result.
+    let save = json!({"groupId":handle,"opId":"role-1","expectedVersion":v0,"name":"Ops","memberIds":[me]});
+    let saved = p.call("groups.roles.save", &save)["result"].clone();
+    let role = saved["roles"][0]["roleId"].clone();
+    assert_eq!(saved["roles"][0]["name"], "Ops");
+    assert_eq!(saved["version"].as_u64().unwrap(), v0 + 1);
+    assert_eq!(
+        p.call("groups.roles.save", &save)["result"]["roles"][0]["roleId"],
+        role
+    );
+    let status = p.call(
+        "groups.commands.status",
+        &json!({"groupId":handle,"opId":"role-1"}),
+    )["result"]
+        .clone();
+    assert_eq!(status["result"], json!({"version":v0 + 1,"roleId":role}));
+    let mut other = save.clone();
+    other["name"] = json!("Other");
+    assert_eq!(p.call("groups.roles.save", &other)["error"], "id_conflict");
+    let mut stale = save.clone();
+    stale["opId"] = json!("role-2");
+    assert_eq!(
+        p.call("groups.roles.save", &stale)["error"],
+        "stale_revision"
+    );
+
+    // A bot with no right saved: unset, and only "answer" is offered.
+    let info = p.call("groups.info", &at)["result"].clone();
+    let bot = p.call(
+        "groups.bots.register",
+        &json!({"groupId":handle,"opId":"bot-1",
+        "expectedRevision":info["revision"],"name":"Helper"}),
+    )["result"]["botId"]
+        .clone();
+    let bot_id: [u8; 16] = hex::decode(bot.as_str().unwrap())
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let right_at = json!({"groupId":handle,"botId":bot});
+    let unset = p.call("groups.rights.read", &right_at)["result"].clone();
+    assert_eq!(unset["set"], false);
+    assert_eq!(
+        unset["abilities"],
+        json!([{"abilityId":"answer","kind":"answer","version":1,"to":[]}])
+    );
+    assert_eq!(unset["canEdit"], true);
+    assert_eq!(unset["groupOwner"], me);
+
+    // Only Ops may ask.
+    let version = unset["version"].as_u64().unwrap();
+    let grant = |op: &str, v: u64, to: Value| {
+        json!({"groupId":handle,"opId":op,"expectedVersion":v,
+        "botId":bot,"abilities":[{"abilityId":"answer","version":1,"to":to}]})
+    };
+    let read = p.call(
+        "groups.rights.save",
+        &grant("right-1", version, json!([{"kind":"role","roleId":role}])),
+    )["result"]
+        .clone();
+    assert_eq!(read["set"], true);
+    assert_eq!(
+        read["abilities"][0]["to"],
+        json!([{"kind":"role","roleId":role}])
+    );
+
+    // The owner, in Ops, asks; the bot's mention marks it allowed and the reply commits.
+    let feed = json!({"groupId":handle,"botId":bot});
+    p.call("groups.bots.mentions", &feed);
+    let owner = key(3);
+    let mut writer = e.open(&owner, group).await.unwrap();
+    let ask = writer
+        .prepare_mentioning(ids[0], "help", vec![bot_id])
+        .unwrap();
+    writer
+        .transmit(&ask)
+        .await
+        .unwrap()
+        .acknowledge()
+        .await
+        .unwrap();
+    let rows = p.call("groups.bots.mentions", &feed)["result"]["mentions"].clone();
+    assert_eq!(rows[0]["allowed"], true);
+    let reply = json!({"groupId":handle,"botId":bot,"opId":"reply-1","channelId":general,
+        "text":"On it","replyTo":hex::encode(ask.id())});
+    assert!(p.call("groups.bots.reply", &reply)["result"]["messageId"].is_string());
+
+    // Nobody may ask now: the next reply to the same mention is refused and not kept.
+    let version = read["version"].as_u64().unwrap();
+    let nobody =
+        p.call("groups.rights.save", &grant("right-2", version, json!([])))["result"].clone();
+    assert_eq!(
+        (nobody["set"].clone(), nobody["abilities"][0]["to"].clone()),
+        (json!(true), json!([]))
+    );
+    let mut again = reply.clone();
+    again["opId"] = json!("reply-2");
+    assert_eq!(
+        p.call("groups.bots.reply", &again)["error"],
+        "access_denied"
+    );
+    assert_eq!(
+        p.call("groups.bots.reply", &again)["error"],
+        "access_denied"
+    );
+
+    // Only holders of the one ability change; anything else is refused, never dropped.
+    let version = nobody["version"].as_u64().unwrap();
+    let mut two = grant("right-3", version, json!([]));
+    two["abilities"] = json!([{"abilityId":"answer","version":1,"to":[]},{"abilityId":"answer","version":1,"to":[]}]);
+    assert_eq!(
+        p.call("groups.rights.save", &two)["error"],
+        "invalid_request"
+    );
+    let mut deploy = grant("right-4", version, json!([]));
+    deploy["abilities"][0]["abilityId"] = json!("deploy");
+    assert_eq!(
+        p.call("groups.rights.save", &deploy)["error"],
+        "invalid_request"
+    );
+    let mut extra = grant("right-5", version, json!([]));
+    extra["about"] = json!("words");
+    assert_eq!(
+        p.call("groups.rights.save", &extra)["error"],
+        "invalid_request"
+    );
+
+    // Removing the role keeps the right, without it.
+    let v = p.call("groups.roles.list", &at)["result"]["version"]
+        .as_u64()
+        .unwrap();
+    let removed = p.call(
+        "groups.roles.remove",
+        &json!({"groupId":handle,"opId":"role-3","expectedVersion":v,"roleId":role}),
+    )["result"]
+        .clone();
+    assert_eq!(removed["roles"], json!([]));
+    close(p);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}

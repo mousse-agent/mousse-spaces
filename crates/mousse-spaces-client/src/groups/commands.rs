@@ -350,6 +350,9 @@ pub(super) fn output(
             "muted":request["muted"].as_bool().ok_or(STORAGE)?}),
         Some("transfer.offer") => json!({"revision":revision,
             "successorMemberId":request["successorMemberId"]}),
+        // Roles and rights answer with the Group revision as a number.
+        Some("roles.save") => json!({"version":r.revision,"roleId":request["roleId"]}),
+        Some("roles.remove" | "rights.save") => json!({ "version": r.revision }),
         Some(_) => json!({ "revision": revision }),
         None => return Err(STORAGE),
     })

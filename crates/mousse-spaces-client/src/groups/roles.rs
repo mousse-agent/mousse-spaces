@@ -1,0 +1,319 @@
+//! Roles and a Group bot's `answer` right (permissions plan, stage 3).
+//!
+//! Versions are the Group revision as a JSON number. Who holds a right is
+//! shown only to the owner and admins; the server sends anyone else just
+//! whether they may ask, and this maps it to the contract's shape.
+
+use super::{commands, connect, fixed, object, Profile};
+use crate::{Failure, Result, INVALID};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use spaces_core::{rights::AnswerRight, wire::Action, Id};
+
+/// JSON numbers are exact up to here.
+const SAFE: u64 = (1 << 53) - 1;
+const UNSUPPORTED: Failure = Failure("unsupported");
+
+fn version(n: u64) -> Result<Value> {
+    if n > SAFE {
+        return Err(INVALID);
+    }
+    Ok(json!(n))
+}
+
+fn expected(n: u64) -> Result<u64> {
+    if n > SAFE {
+        return Err(INVALID);
+    }
+    Ok(n)
+}
+
+/// A role created under this opId always gets the same ID.
+fn derived_role(group: &str, op: &str) -> Id {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::new()
+        .chain_update(b"mousse role v1")
+        .chain_update(group.as_bytes())
+        .chain_update([0])
+        .chain_update(op.as_bytes())
+        .finalize();
+    digest[..16].try_into().unwrap_or([0; 16])
+}
+
+fn ids(list: &[String]) -> Result<Vec<Id>> {
+    let mut out = list
+        .iter()
+        .map(|s| fixed::<16>(s))
+        .collect::<Result<Vec<Id>>>()?;
+    out.sort_unstable();
+    if out.windows(2).any(|w| w[0] == w[1]) {
+        return Err(INVALID);
+    }
+    Ok(out)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct Group {
+    group_id: String,
+}
+
+/// Whether this member is the owner or an admin, read on `client`.
+async fn editor(client: &mut spaces_client::Client<'_, crate::profile::Binding>) -> Result<bool> {
+    let d = client.group_directory().await?;
+    Ok(matches!(d.role.as_str(), "owner" | "admin"))
+}
+
+async fn roles_of(profile: &mut Profile, group: &str) -> Result<Value> {
+    let mut client = connect(&profile.groups, group).await?;
+    if !client.supports_roles() {
+        return Err(UNSUPPORTED);
+    }
+    let can_edit = editor(&mut client).await?;
+    let list = client.roles().await?;
+    let roles: Vec<Value> = list
+        .roles
+        .iter()
+        .map(|r| {
+            json!({"roleId":hex::encode(r.id),"name":r.name,
+                "memberIds":r.members.iter().map(hex::encode).collect::<Vec<_>>()})
+        })
+        .collect();
+    Ok(json!({"groupId":group,"version":version(list.revision)?,"roles":roles,"canEdit":can_edit}))
+}
+
+/// `groups.roles.list`
+pub(super) async fn list(profile: &mut Profile, input: &str) -> Result<Value> {
+    let req: Group = object(input)?;
+    roles_of(profile, &req.group_id).await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct SaveRole {
+    group_id: String,
+    op_id: String,
+    expected_version: u64,
+    #[serde(default)]
+    role_id: Option<String>,
+    name: String,
+    member_ids: Vec<String>,
+}
+
+/// `groups.roles.save`: create (no roleId) or replace a role.
+pub(super) async fn save(profile: &mut Profile, input: &str) -> Result<Value> {
+    let req: SaveRole = object(input)?;
+    if !commands::token(&req.op_id) {
+        return Err(INVALID);
+    }
+    let expected = expected(req.expected_version)?;
+    let role = match &req.role_id {
+        Some(id) => fixed::<16>(id)?,
+        None => derived_role(&req.group_id, &req.op_id),
+    };
+    let members = ids(&req.member_ids)?;
+    let name = spaces_core::rights::role_name(&req.name).map_err(|_| Failure("invalid_name"))?;
+    let request = json!({"kind":"roles.save","expectedVersion":expected,"roleId":hex::encode(role),
+        "name":name,"memberIds":members.iter().map(hex::encode).collect::<Vec<_>>()});
+    commands::execute(
+        &mut profile.db,
+        &profile.groups,
+        &req.group_id,
+        &req.op_id,
+        &request.to_string(),
+        expected,
+        Some(Action::SaveRole {
+            role,
+            name,
+            members,
+        }),
+    )
+    .await?;
+    roles_of(profile, &req.group_id).await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct RemoveRole {
+    group_id: String,
+    op_id: String,
+    expected_version: u64,
+    role_id: String,
+}
+
+/// `groups.roles.remove`
+pub(super) async fn remove(profile: &mut Profile, input: &str) -> Result<Value> {
+    let req: RemoveRole = object(input)?;
+    if !commands::token(&req.op_id) {
+        return Err(INVALID);
+    }
+    let expected = expected(req.expected_version)?;
+    let role = fixed::<16>(&req.role_id)?;
+    let request = json!({"kind":"roles.remove","expectedVersion":expected,"roleId":req.role_id});
+    commands::execute(
+        &mut profile.db,
+        &profile.groups,
+        &req.group_id,
+        &req.op_id,
+        &request.to_string(),
+        expected,
+        Some(Action::RemoveRole(role)),
+    )
+    .await?;
+    roles_of(profile, &req.group_id).await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct Bot {
+    group_id: String,
+    bot_id: String,
+}
+
+fn holders(r: &AnswerRight) -> Vec<Value> {
+    let mut to = Vec::new();
+    if r.everyone {
+        to.push(json!({"kind":"everyone"}));
+    }
+    to.extend(
+        r.roles
+            .iter()
+            .map(|id| json!({"kind":"role","roleId":hex::encode(id)})),
+    );
+    to.extend(
+        r.people
+            .iter()
+            .map(|id| json!({"kind":"person","memberId":hex::encode(id)})),
+    );
+    to
+}
+
+async fn rights_of(profile: &mut Profile, group: &str, bot_hex: &str) -> Result<Value> {
+    let bot = fixed::<16>(bot_hex)?;
+    let mut client = connect(&profile.groups, group).await?;
+    if !client.supports_roles() {
+        return Err(UNSUPPORTED);
+    }
+    let read = client.answer_right(bot).await?;
+    let answer = |to: Vec<Value>| json!({"abilityId":"answer","kind":"answer","version":1,"to":to});
+    let can_edit = read.allowed.is_none();
+    let abilities = match (&read.right, read.allowed) {
+        // An editor sees who holds it.
+        (Some(r), None) => vec![answer(holders(r))],
+        (None, None) => vec![answer(vec![])],
+        // Anyone else sees only what they can use, without holders.
+        (None, Some(_)) | (Some(_), Some(true)) => vec![answer(vec![])],
+        (Some(_), Some(false)) => vec![],
+    };
+    Ok(
+        json!({"groupId":group,"botId":bot_hex,"version":version(read.revision)?,
+        "personal":false,"set":read.right.is_some(),"abilities":abilities,
+        "groupOwner":hex::encode(read.owner),"canEdit":can_edit}),
+    )
+}
+
+/// `groups.rights.read`
+pub(super) async fn read(profile: &mut Profile, input: &str) -> Result<Value> {
+    let req: Bot = object(input)?;
+    rights_of(profile, &req.group_id, &req.bot_id).await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase", tag = "kind")]
+enum Holder {
+    #[serde(rename = "everyone")]
+    Everyone,
+    #[serde(rename = "role", rename_all = "camelCase")]
+    Role { role_id: String },
+    #[serde(rename = "person", rename_all = "camelCase")]
+    Person { member_id: String },
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct Ability {
+    ability_id: String,
+    version: u64,
+    to: Vec<Holder>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct SaveRights {
+    group_id: String,
+    op_id: String,
+    expected_version: u64,
+    bot_id: String,
+    abilities: Vec<Ability>,
+}
+
+/// `groups.rights.save`: only the `answer` ability's holders can change.
+pub(super) async fn save_rights(profile: &mut Profile, input: &str) -> Result<Value> {
+    let req: SaveRights = object(input)?;
+    if !commands::token(&req.op_id) {
+        return Err(INVALID);
+    }
+    let expected = expected(req.expected_version)?;
+    let bot = fixed::<16>(&req.bot_id)?;
+    let [ability] = req.abilities.as_slice() else {
+        return Err(INVALID);
+    };
+    if ability.ability_id != "answer" || ability.version != 1 {
+        return Err(INVALID);
+    }
+    let mut right = AnswerRight::default();
+    let (mut roles, mut people) = (Vec::new(), Vec::new());
+    for h in &ability.to {
+        match h {
+            Holder::Everyone if !right.everyone => right.everyone = true,
+            Holder::Everyone => return Err(INVALID),
+            Holder::Role { role_id } => roles.push(role_id.clone()),
+            Holder::Person { member_id } => people.push(member_id.clone()),
+        }
+    }
+    right.roles = ids(&roles)?;
+    right.people = ids(&people)?;
+    let to = holders(&right);
+    let request =
+        json!({"kind":"rights.save","expectedVersion":expected,"botId":req.bot_id,"to":to});
+    commands::execute(
+        &mut profile.db,
+        &profile.groups,
+        &req.group_id,
+        &req.op_id,
+        &request.to_string(),
+        expected,
+        Some(Action::SetAnswerRight { bot, right }),
+    )
+    .await?;
+    rights_of(profile, &req.group_id, &req.bot_id).await
+}
+
+/// The permission methods this client implements at all.
+pub const METHODS: [&str; 6] = [
+    "groups.features",
+    "groups.roles.list",
+    "groups.roles.save",
+    "groups.roles.remove",
+    "groups.rights.read",
+    "groups.rights.save",
+];
+
+/// `groups.features`: what works in this Group for this person now. Only
+/// what this Group's own server has; edits only for the owner and admins.
+pub(super) async fn features(profile: &mut Profile, input: &str) -> Result<Value> {
+    let req: Group = object(input)?;
+    let mut client = connect(&profile.groups, &req.group_id).await?;
+    let mut methods = vec!["groups.features", "groups.audience"];
+    if client.supports_roles() {
+        methods.extend(["groups.roles.list", "groups.rights.read"]);
+        if editor(&mut client).await? {
+            methods.extend([
+                "groups.roles.save",
+                "groups.roles.remove",
+                "groups.rights.save",
+            ]);
+        }
+    }
+    Ok(json!({ "methods": methods }))
+}
