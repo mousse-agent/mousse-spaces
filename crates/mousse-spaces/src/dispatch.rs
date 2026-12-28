@@ -396,6 +396,8 @@ pub(crate) struct Features {
     /// PENDING architecture review (D7): the client reads a bot's signed
     /// kind (roster bot key 7, `right.read` key 8).
     pub(crate) personal: bool,
+    /// The client reads the `private` live event (`private-v0`).
+    pub(crate) private: bool,
 }
 
 pub(crate) enum State {
@@ -838,6 +840,9 @@ impl Engine {
                         personal: names
                             .iter()
                             .any(|n| matches!(n, Text(t) if t == wire::FEATURE_PERSONAL)),
+                        private: names
+                            .iter()
+                            .any(|n| matches!(n, Text(t) if t == wire::FEATURE_PRIVATE)),
                     },
                     _ => return Err(wire::Invalid.into()),
                 };
