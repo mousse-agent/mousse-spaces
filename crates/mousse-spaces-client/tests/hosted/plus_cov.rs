@@ -1381,8 +1381,10 @@ async fn hosted_receipts_and_publications_refuse_others_and_end_with_revoked_rig
     );
     assert_eq!(rows["result"]["records"], json!([]), "{rows}");
 
-    // The owner narrows the bot's rights: a new receipt or publication at
-    // the earlier versions is refused; what was stored stays.
+    // The owner asks again while allowed, then narrows the bot's rights:
+    // a receipt or publication for that ask at the earlier versions is
+    // refused; what was stored stays.
+    let b = ask(&mut h, &bot, "ask-2", Some(&a.conversation));
     let at = json!({"groupId":group});
     let v0 = h.p.call("groups.roles.list", &at).1["result"]["version"].clone();
     // A personal save consents to the role's members as shown: an empty
@@ -1398,17 +1400,14 @@ async fn hosted_receipts_and_publications_refuse_others_and_end_with_revoked_rig
         "narrow",
         json!([{"kind":"role","roleId":role_id}]),
     );
-    let b = ask(&mut h, &bot, "ask-2", Some(&a.conversation));
     let (_, refused) = h.p.call(
         "groups.owner.receipts.record",
         &record_of(&group, "receipt-2", &b, &bot, &v),
     );
     assert_eq!(refused["error"], "cannot_check", "{refused}");
     let (late, _) = commit_of(&group, &b, &bot, &v);
-    assert_eq!(
-        h.p.call("groups.owner.publication.commit", &late).1["result"],
-        "stale"
-    );
+    let (_, stale) = h.p.call("groups.owner.publication.commit", &late);
+    assert_eq!(stale["result"], "stale", "{stale}");
     let rows_at = json!({"groupId":group,"botId":bot});
     let (_, rows) = h.p.call("groups.owner.receipts", &rows_at);
     assert_eq!(rows["result"]["records"], json!([row.clone()]), "{rows}");
