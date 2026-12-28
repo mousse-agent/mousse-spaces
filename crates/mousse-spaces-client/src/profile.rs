@@ -443,6 +443,9 @@ pub struct Profile {
     pub(crate) silent: Vec<Address>,
     /// `groups.changed` notices raised by the last request, written before its reply.
     pub(crate) permission_events: Vec<serde_json::Value>,
+    /// Drawn when this runner loads the profile; memory only. A new login
+    /// (hello) or a restart gives a new one (`groups.owner.session`).
+    pub(crate) login_epoch: [u8; 32],
 }
 
 /// The reviewed destination of a join: origin, server signing key
@@ -1069,6 +1072,7 @@ impl Profile {
             candidates: Vec::new(),
             silent: Vec::new(),
             permission_events: Vec::new(),
+            login_epoch: spaces_client::random::<32>()?,
         };
         // Issuer keys the parent set earlier win over provisioned ones.
         let saved: Option<(i64, String)> = profile

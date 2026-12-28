@@ -59,6 +59,111 @@ fn group_of(input: &str) -> Result<String> {
     Ok(group.to_owned())
 }
 
+// ——— The owner session (desktop `ownerSession.ts`) ———
+
+fn sha_hex(domain: &[u8], parts: &[&[u8]]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update((domain.len() as u64).to_be_bytes());
+    h.update(domain);
+    for p in parts {
+        h.update((p.len() as u64).to_be_bytes());
+        h.update(p);
+    }
+    hex::encode(h.finalize())
+}
+
+/// The profile login: the profile this runner loaded at hello, and the
+/// epoch drawn then.
+pub(crate) fn owner_id(profile_id: &Id) -> String {
+    sha_hex(b"mousse owner id v1", &[profile_id])
+}
+
+/// One Group's session epoch: the login epoch, the Group, the member the
+/// server bound this device's signed login to, and that device.
+pub(crate) fn group_epoch(login: &[u8; 32], group: &Id, member: &Id, device: &Id) -> String {
+    sha_hex(b"mousse owner epoch v1", &[login, group, member, device])
+}
+
+/// `groups.owner.session {groupId?}` (desktop version 2 only):
+/// `{profileId, ownerId, epoch, groupId?, actor?: {memberId, stay}}`.
+/// Every call checks again; nothing is cached.
+pub(super) async fn session(profile: &mut Profile, input: &str) -> Result<Value> {
+    let raw: Value = crate::object(input)?;
+    let o = raw.as_object().ok_or(INVALID)?;
+    if o.keys().any(|k| k != "groupId") {
+        return Err(INVALID);
+    }
+    let profile_id = profile.profile_id;
+    let login = profile.login_epoch;
+    let mut out = json!({
+        "profileId": hex::encode(profile_id),
+        "ownerId": owner_id(&profile_id),
+        "epoch": hex::encode(login),
+    });
+    let Some(handle) = o.get("groupId") else {
+        return Ok(out);
+    };
+    let handle = handle.as_str().filter(|h| !h.is_empty()).ok_or(INVALID)?;
+    let entry = profile
+        .groups
+        .iter()
+        .find(|g| g.handle == handle)
+        .ok_or(crate::DENIED)?;
+    route(entry.hosted().is_some(), profile.hosted_visible).ok_or(crate::DENIED)?;
+    let group = entry.group;
+    let mut client = connect(&profile.groups, handle)
+        .await
+        .map_err(|_| CANNOT_CHECK)?;
+    let d = client.group_directory().await.map_err(|_| CANNOT_CHECK)?;
+    let member = client.member();
+    // The member the login was bound to must be the one the verified
+    // directory names as this reader, in this Group.
+    if d.my_member_id != member || client.group() != group {
+        return Err(CANNOT_CHECK);
+    }
+    let device = client.device_id();
+    out["epoch"] = json!(group_epoch(&login, &group, &member, &device));
+    out["groupId"] = json!(handle);
+    // A membership stay is the member ID on this server: a rejoin always
+    // gets a new one (genesis `owner_stay`).
+    out["actor"] = json!({"memberId": hex::encode(member), "stay": hex::encode(member)});
+    Ok(out)
+}
+
+// ——— What a Group's features list ———
+
+/// The owner-stream methods one Group's `groups.features` lists, and
+/// whether it lists `ownerTools`. Only to a version 2 desktop session, never
+/// for a hosted Group, and only when this Group's session offered both
+/// private conversations (verified, see `private::features`) and the owner
+/// stream. Publication, policy and wake methods have no verified support
+/// yet (keeper key, member-facing log, sealed handoff), so none is listed.
+pub(crate) fn owner_features(
+    desktop_v2: bool,
+    hosted: bool,
+    private_offered: bool,
+    owner_stream: bool,
+) -> (Vec<&'static str>, bool) {
+    let supported = desktop_v2 && !hosted && private_offered && owner_stream;
+    let methods = if supported {
+        vec![
+            "groups.owner.requests",
+            "groups.owner.commit",
+            "groups.owner.journal.read",
+            "groups.owner.journal.append",
+        ]
+    } else {
+        Vec::new()
+    };
+    let tools = super::tools::advertise(desktop_v2, hosted, supported);
+    let mut methods = methods;
+    if tools {
+        methods.push("groups.owner.tools.observe");
+    }
+    (methods, tools)
+}
+
 // ——— Request notices to the Group's watches ———
 
 /// By Group handle: bumped once per committed request change.
@@ -437,15 +542,13 @@ mod tests {
         assert!(other.is_err());
     }
 
-    /// None of these has verified support yet, so none is advertised, and
-    /// none is ever a phone permission method.
+    /// Methods without verified support are never advertised; the owner
+    /// stream methods are in the version 2 list only as private-server
+    /// operations, and a Group lists them only with verified support. None
+    /// is ever a phone permission method.
     #[test]
-    fn unverified_owner_operations_are_never_advertised() {
-        for name in [
-            "groups.owner.requests",
-            "groups.owner.commit",
-            "groups.owner.journal.read",
-            "groups.owner.journal.append",
+    fn advertisement_only_with_support() {
+        let unsupported = [
             "groups.owner.publication.lookup",
             "groups.owner.publication.commit",
             "groups.owner.current",
@@ -453,19 +556,65 @@ mod tests {
             "groups.wake.take",
             "groups.requests.list",
             "groups.approvals.list",
-        ] {
-            assert!(!crate::CAPABILITIES.contains(&name), "{name} advertised");
-            assert!(!crate::CAPABILITIES_V1.contains(&name), "{name} in v1");
+        ];
+        let owner = [
+            "groups.owner.requests",
+            "groups.owner.commit",
+            "groups.owner.journal.read",
+            "groups.owner.journal.append",
+            "groups.owner.tools.observe",
+        ];
+        for name in unsupported.iter().chain(owner.iter()) {
+            assert!(!crate::CAPABILITIES_V1.contains(name), "{name} in v1");
             assert!(
-                !super::super::PERMISSION_METHODS.contains(&name),
+                !super::super::PERMISSION_METHODS.contains(name),
                 "{name} on the phone"
             );
-            // Each is a desktop operation the engine knows by name.
             let op = serde::de::value::StrDeserializer::<serde::de::value::Error>::new(name);
             assert!(
                 <Operation as serde::Deserialize>::deserialize(op).is_ok(),
                 "{name}"
             );
         }
+        for name in unsupported {
+            assert!(!crate::CAPABILITIES.contains(&name), "{name} advertised");
+        }
+        for name in owner {
+            assert!(crate::CAPABILITIES.contains(&name), "{name}");
+            assert!(crate::PRIVATE_ONLY.contains(&name), "{name} for hosted");
+        }
+        // Per Group: everything verified, or nothing.
+        let (all, tools) = owner_features(true, false, true, true);
+        assert_eq!(all, owner.to_vec());
+        assert!(tools);
+        for (v2, hosted, private, stream) in [
+            (false, false, true, true),
+            (true, true, true, true),
+            (true, false, false, true),
+            (true, false, true, false),
+        ] {
+            assert_eq!(owner_features(v2, hosted, private, stream), (vec![], false));
+        }
+    }
+
+    #[test]
+    fn a_session_epoch_changes_with_the_login_member_or_device_only() {
+        let (login, other_login) = ([1u8; 32], [2u8; 32]);
+        let (g, m, d) = ([3u8; 16], [4u8; 16], [5u8; 16]);
+        let e = group_epoch(&login, &g, &m, &d);
+        assert_eq!(e, group_epoch(&login, &g, &m, &d));
+        assert_eq!(e.len(), 64);
+        assert_ne!(e, group_epoch(&other_login, &g, &m, &d), "a new login");
+        assert_ne!(e, group_epoch(&login, &g, &[6; 16], &d), "a rejoin");
+        assert_ne!(e, group_epoch(&login, &g, &m, &[7; 16]), "another device");
+        assert_ne!(e, group_epoch(&login, &[8; 16], &m, &d), "another Group");
+        // The owner ID is the same everywhere for one profile.
+        assert_eq!(owner_id(&[9; 16]), owner_id(&[9; 16]));
+        assert_ne!(owner_id(&[9; 16]), owner_id(&[10; 16]));
+        // A desktop v2 operation, never v1 or the phone.
+        let name = "groups.owner.session";
+        assert!(crate::CAPABILITIES.contains(&name));
+        assert!(!crate::CAPABILITIES_V1.contains(&name));
+        assert!(!super::super::PERMISSION_METHODS.contains(&name));
     }
 }
