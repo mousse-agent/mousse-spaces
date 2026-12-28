@@ -139,6 +139,14 @@ pub enum Operation {
     ApprovalsRevise,
     #[serde(rename = "groups.approvals.end")]
     ApprovalsEnd,
+    /// Desktop only (version 2): the bot's draft for a card, asked with
+    /// `groups.approvals.draft.needed`.
+    #[serde(rename = "groups.approvals.draft.context")]
+    ApprovalsDraftContext,
+    #[serde(rename = "groups.approvals.draft.supply")]
+    ApprovalsDraftSupply,
+    #[serde(rename = "groups.approvals.draft.fail")]
+    ApprovalsDraftFail,
     /// Desktop only (version 2): the trusted runtime's request source.
     #[serde(rename = "groups.owner.requests")]
     OwnerRequests,
@@ -328,7 +336,7 @@ pub const PRIVATE_ONLY: [&str; 8] = [
 ];
 
 /// Every operation, advertised by a version 2 `hello`.
-pub const CAPABILITIES: [&str; 117] = [
+pub const CAPABILITIES: [&str; 120] = [
     "groups.list",
     "groups.info",
     "groups.channels.info",
@@ -368,6 +376,9 @@ pub const CAPABILITIES: [&str; 117] = [
     "groups.approvals.decide",
     "groups.approvals.revise",
     "groups.approvals.end",
+    "groups.approvals.draft.context",
+    "groups.approvals.draft.supply",
+    "groups.approvals.draft.fail",
     "groups.owner.requests",
     "groups.owner.commit",
     "groups.owner.journal.read",

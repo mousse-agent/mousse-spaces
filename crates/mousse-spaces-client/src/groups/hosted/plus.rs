@@ -279,6 +279,9 @@ impl Profile {
                 | Operation::ApprovalsDecide
                 | Operation::ApprovalsRevise
                 | Operation::ApprovalsEnd
+                | Operation::ApprovalsDraftContext
+                | Operation::ApprovalsDraftSupply
+                | Operation::ApprovalsDraftFail
         ) {
             return match self.request(op, input).await {
                 Err(PASS_REQUIRED) => Err(UNAVAILABLE),

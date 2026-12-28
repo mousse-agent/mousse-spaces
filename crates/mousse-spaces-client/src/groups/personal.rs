@@ -666,6 +666,20 @@ pub(super) fn admitted(db: &Connection, scope: &str, bot: &Id) -> Result<bool> {
     )?)
 }
 
+/// Each personal bot this profile admitted in `scope`: (bot ID hex, its
+/// mousseBotId). Read from the admission journal, with no network.
+pub(super) fn admitted_bots(db: &Connection, scope: &str) -> Result<Vec<(String, String)>> {
+    tables(db)?;
+    let mut q = db.prepare(
+        "SELECT bot,mousse_bot FROM personal_admissions
+         WHERE scope=? AND state='committed' AND bot IS NOT NULL ORDER BY mousse_bot",
+    )?;
+    let rows = q.query_map([scope], |r| {
+        Ok((hex::encode(r.get::<_, Vec<u8>>(0)?), r.get::<_, String>(1)?))
+    })?;
+    Ok(rows.collect::<std::result::Result<_, _>>()?)
+}
+
 /// The mousseBotIds this owner already admitted in `scope`.
 pub(super) fn joined(db: &Connection, scope: &str) -> Result<Vec<String>> {
     tables(db)?;

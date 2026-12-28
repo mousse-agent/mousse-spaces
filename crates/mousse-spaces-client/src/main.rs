@@ -480,6 +480,9 @@ async fn serve(
                                     | Operation::TransferPending
                                     | Operation::TransferAccept
                                     | Operation::TransferStatus
+                                    | Operation::ApprovalsDraftContext
+                                    | Operation::ApprovalsDraftSupply
+                                    | Operation::ApprovalsDraftFail
                                     | Operation::OwnerRequests
                                     | Operation::OwnerCommit
                                     | Operation::OwnerJournalRead

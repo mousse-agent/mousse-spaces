@@ -593,8 +593,11 @@ pub(crate) async fn across<P: Ports>(
         }
         return Ok(json!({"cards": cards, "agreements": agreements}));
     }
-    let approval = input
-        .get("approvalId")
+    // A draft call names its job; any other, its card.
+    let draft = method.starts_with("groups.approvals.draft.");
+    let key = if draft { "jobId" } else { "approvalId" };
+    let wanted = input
+        .get(key)
         .and_then(Value::as_str)
         .ok_or(INVALID)?
         .to_owned();
@@ -603,19 +606,33 @@ pub(crate) async fn across<P: Ports>(
         found.push(match seat {
             Ok(p) => p.load().await.map(|rows| {
                 rows.iter()
-                    .map(|r| (r.approval_id.clone(), r.context.group_id.clone()))
+                    .filter_map(|r| {
+                        let id = if draft {
+                            r.draft.as_ref()?.job.clone()
+                        } else {
+                            r.approval_id.clone()
+                        };
+                        Some((id, r.context.group_id.clone()))
+                    })
                     .collect()
             }),
             Err(e) => Err(*e),
         });
     }
-    let i = pick(&found, handles, &approval)?;
+    // A job no card holds is not available; a card none holds is void.
+    let i = match pick(&found, handles, &wanted) {
+        Err(e) if draft && e == VOID => return Err(Failure("not_available")),
+        other => other?,
+    };
     let p = seats[i].as_mut().map_err(|_| CANNOT_CHECK)?;
     let mut engine = Approvals::new(p);
     let out = match method {
         "groups.approvals.decide" => engine.decide(input).await,
         "groups.approvals.revise" => engine.revise(input).await,
         "groups.approvals.end" => engine.end(input).await,
+        "groups.approvals.draft.context" => engine.draft_context(input).await,
+        "groups.approvals.draft.supply" => engine.supply(input).await,
+        "groups.approvals.draft.fail" => engine.fail(input).await,
         _ => Err(INVALID),
     };
     events.extend(engine.events());
@@ -790,6 +807,9 @@ pub(super) async fn approvals(profile: &mut Profile, op: Operation, input: &str)
         Operation::ApprovalsDecide => "groups.approvals.decide",
         Operation::ApprovalsRevise => "groups.approvals.revise",
         Operation::ApprovalsEnd => "groups.approvals.end",
+        Operation::ApprovalsDraftContext => "groups.approvals.draft.context",
+        Operation::ApprovalsDraftSupply => "groups.approvals.draft.supply",
+        Operation::ApprovalsDraftFail => "groups.approvals.draft.fail",
         _ => return Err(INVALID),
     };
     let mut raw: Value = crate::object(input)?;
@@ -824,18 +844,19 @@ pub(super) async fn approvals(profile: &mut Profile, op: Operation, input: &str)
         if *r == Route::Hosted {
             bots = hosted_seats(profile, handle, *group).await?;
         }
-        prepared.push((handle.clone(), seal, bots));
+        let admitted = super::personal::admitted_bots(&profile.db, handle).unwrap_or_default();
+        prepared.push((handle.clone(), seal, bots, admitted));
     }
     // Each Group's verified policy state, read once for this call: the
     // keeper log, or live server reads for a local-authority Group. One that
     // cannot be verified draws and refreshes no card (`cannot_check`).
     let now = unix_ms()?;
     let mut policies = Vec::with_capacity(prepared.len());
-    for (handle, _, _) in &prepared {
+    for (handle, _, _, _) in &prepared {
         policies.push(group_policy(profile, handle, now).await.ok());
     }
     let mut clients = Vec::with_capacity(prepared.len());
-    for (handle, _, _) in &prepared {
+    for (handle, _, _, _) in &prepared {
         let opened = match connect(&profile.groups, handle).await {
             Ok(mut c) if c.supports_private() => match general(&mut c).await {
                 Ok(place) => {
@@ -850,14 +871,17 @@ pub(super) async fn approvals(profile: &mut Profile, op: Operation, input: &str)
         clients.push(opened);
     }
     let mut seats: Vec<Result<ApprovalIo<'_, '_>>> = Vec::with_capacity(clients.len());
-    for ((opened, (handle, seal, bots)), policy) in clients.iter_mut().zip(prepared).zip(policies) {
+    for ((opened, (handle, seal, bots, admitted)), policy) in
+        clients.iter_mut().zip(prepared).zip(policies)
+    {
         seats.push(match (opened, seal) {
             (Ok((client, place, authority)), Ok(seal)) => Ok(ApprovalIo::new(
                 OwnerIo::new(client, handle, seal, *place, *authority),
                 bots,
                 offset,
                 policy,
-            )),
+            )
+            .with_admitted(admitted)),
             _ => Err(CANNOT_CHECK),
         });
     }
@@ -914,6 +938,24 @@ mod tests {
         assert_eq!(*seated[0], [3; 32]);
         // Without the negotiated kind nothing is personal, keys or not.
         assert!(personal_keys(&d, false, held()).is_empty());
+    }
+
+    #[test]
+    fn draft_calls_are_for_a_version_2_desktop_only() {
+        for name in [
+            "groups.approvals.draft.context",
+            "groups.approvals.draft.supply",
+            "groups.approvals.draft.fail",
+        ] {
+            assert!(crate::CAPABILITIES.contains(&name), "{name}");
+            assert!(!crate::CAPABILITIES_V1.contains(&name), "{name} in v1");
+            assert!(
+                !super::super::PERMISSION_METHODS.contains(&name),
+                "{name} on the phone"
+            );
+            // Never offered by a Group to its members.
+            assert!(!request_features(true, true, true, true).contains(&name));
+        }
     }
 
     #[test]
