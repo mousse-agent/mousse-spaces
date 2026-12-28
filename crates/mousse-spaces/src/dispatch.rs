@@ -608,6 +608,8 @@ fn failure(
             },
             0,
         ),
+        // A private send under an old key epoch; nothing was stored.
+        Some(Error::ReadersChanged) => ("readers_changed", 0),
         // Preserve policy outcomes such as a valid invite reaching capacity.
         // Storage conditions are private until the session is established.
         // A lookup must never read a storage fault as proof of absence.
@@ -743,7 +745,10 @@ impl Engine {
                     failure(err.downcast_ref::<spaces_store::Error>(), established, find)
                 };
                 // A stale continuation can restart at page one on this socket.
-                if !(established && request.kind == "channel.list" && code == "stale_revision") {
+                // So can a private send after the readers changed.
+                let recoverable = (request.kind == "channel.list" && code == "stale_revision")
+                    || (request.kind == "private.send" && code == "readers_changed");
+                if !(established && recoverable) {
                     *state = State::Closed;
                 }
                 ("error", pack(vec![(1, text(code)), (2, Uint(retry))]))
