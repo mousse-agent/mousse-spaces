@@ -1,0 +1,1713 @@
+//! `groups.approvals.*`: the approval card, for the bot's owner alone
+//! (permissions plan §3 "The approval card", §7), matching desktop
+//! `src/shared/groupPermissions.ts` and `src/mms/groups/approvals` at 2742782c.
+//!
+//! Profile-routed: no `groupId`. Every card lives in the owner's own sealed
+//! stream ([`Ports::load`]/[`Ports::append`] over `owner.*`), one record per
+//! request, appended only after the head it was read at. Apps get cards and
+//! agreements, never a record.
+//!
+//! A card is void, and a new one is drawn, when a reader is added, the
+//! question is edited or removed, the asker leaves, a right or source changes
+//! (a paused bot is a rights change), or a day passed since the question.
+//! "Once" and "Today" record the owner's consent, then the bot publishes the
+//! exact reply under one ID ([`Ports::prepare`], [`Ports::publish`]) after an
+//! owner-stream entry with an approval effect, confirmed by the keeper, allowed
+//! exactly those bytes. A lost answer is looked up by that ID
+//! ([`Ports::lookup`]) and never sent twice. "Today" lets the bot repeat the
+//! same words and files, in the same conversation to the same readers, until
+//! local midnight fixed at the tap and never longer than a day.
+//!
+//! Each change tells the owner's own windows `groups.changed` with
+//! `reason: "permissions"`, `what: "approvals"` and the Group: no words.
+use crate::{Failure, Result, INVALID};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeSet;
+
+pub(crate) const METHODS: [&str; 4] = [
+    "groups.approvals.list",
+    "groups.approvals.decide",
+    "groups.approvals.revise",
+    "groups.approvals.end",
+];
+
+pub(crate) const DAY: u64 = 86_400_000;
+const MAX_CHARS: usize = 4000;
+const MAX_FILES: usize = 10;
+
+const CHECK: Failure = Failure("cannot_check");
+const VOID: Failure = Failure("approval_void");
+const STALE: Failure = Failure("stale_revision");
+const EXPIRED: Failure = Failure("expired");
+const CONFLICT: Failure = Failure("id_conflict");
+
+// ——— Records: the sealed plaintext of owner-stream entries (desktop `OwnerRecord`) ———
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Reader {
+    pub member_id: String,
+    pub name: String,
+    pub why: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bot_id: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct BotRef {
+    pub bot_id: String,
+    pub name: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Audience {
+    pub version: u64,
+    pub everyone: bool,
+    pub readers: Vec<Reader>,
+    pub bots: Vec<BotRef>,
+    pub later_read_earlier: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unconfirmed: Option<bool>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Release {
+    Approval,
+    OwnerOnly,
+    OthersSource,
+}
+
+/// Where and what was asked, as the profile's policy checked it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Context {
+    pub group_id: String,
+    pub channel_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation_id: Option<String>,
+    pub bot_id: String,
+    pub asker_id: String,
+    pub asker_name: String,
+    pub message_id: String,
+    pub question: String,
+    pub audience: Audience,
+    pub can_today: bool,
+    pub owner_id: String,
+    pub request_id: String,
+    pub started: u64,
+    pub question_version: String,
+    pub rights_version: String,
+    pub source_version: String,
+    /// One membership per reader, in reader order.
+    pub stays: Vec<String>,
+    pub last_addition: u64,
+    pub release: Release,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Selection {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub member_ids: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub without_others_source: Option<bool>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct File {
+    pub name: String,
+    pub base64: String,
+    pub photo: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Nothing {
+    NotFound,
+    Failed,
+    TooLong,
+    OthersSource,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Answer {
+    pub text: String,
+    pub files: Vec<File>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nothing: Option<Nothing>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum State {
+    Open,
+    Nothing,
+    Void,
+    Sending,
+    Sent,
+    Rejected,
+    Today,
+    Ended,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Change {
+    Readers,
+    Question,
+    Text,
+    Rights,
+    Source,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Pending {
+    /// The publication's one ID.
+    pub id: String,
+    /// A Today repeat: the new request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repeat: Option<String>,
+    /// The encoded publication, once allowed in the stream: always resent
+    /// byte for byte.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub publication: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Operation {
+    pub id: String,
+    pub intent: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repeat_sent_as: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Record {
+    pub revision: u64,
+    pub at: u64,
+    pub context: Context,
+    pub selection: Selection,
+    pub answer: Answer,
+    pub approval_id: String,
+    pub state: State,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changed: Option<Vec<Change>>,
+    /// The commitment recorded at the press.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub consent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issued: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sent_as: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending: Option<Pending>,
+    pub operations: Vec<Operation>,
+}
+
+/// What Mousse, never the bot, says of a published reply.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Mark {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ok_by: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub earlier_to: Option<String>,
+}
+
+/// One reply to publish, exactly as the owner allowed it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Delivery {
+    pub id: String,
+    pub revision: u64,
+    pub context: Context,
+    pub digest: String,
+    pub issued: u64,
+    pub expires: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repeat: Option<String>,
+    pub text: String,
+    pub files: Vec<File>,
+    pub mark: Mark,
+}
+
+pub(crate) enum Looked {
+    Sent(String),
+    Absent,
+}
+
+pub(crate) enum Delivered {
+    Sent(String),
+    /// Readers or epoch moved on: nothing went out.
+    Stale,
+}
+
+/// What the engine needs of the profile. Bound to one signed-in owner; no
+/// fallback to a Group log, a local cache or an unconfirmed clock.
+pub(crate) trait Ports {
+    /// The owner's member ID.
+    fn owner(&self) -> &str;
+    /// Confirmed Unix milliseconds.
+    fn now(&self) -> Result<u64>;
+    /// The next local midnight after `at`, on this device.
+    fn next_midnight(&self, at: u64) -> Result<u64>;
+    /// Every record, at the verified heads of the owner's streams.
+    async fn load(&mut self) -> Result<Vec<Record>>;
+    /// Seal `row` to the owner's devices and append it after the head it was
+    /// read at; false when that head moved. `effect`: the encoded
+    /// publication it allows, which the keeper must confirm first.
+    async fn append(&mut self, row: &Record, effect: Option<&[u8]>) -> Result<bool>;
+    /// Waiting for this owner, outside any card (desktop `PendingAgreement`).
+    async fn agreements(&mut self) -> Result<Vec<Value>>;
+    /// Check the request and its whole read set again. `None`: denied
+    /// (asker left, question removed). For a repeat, the new request's right
+    /// and place are checked and the original binding returned.
+    async fn current(
+        &mut self,
+        request: &str,
+        selection: &Selection,
+        repeat: Option<&str>,
+    ) -> Result<Option<Context>>;
+    /// A tool-free draft from the owner's own notes; `None`: nothing found.
+    async fn draft(
+        &mut self,
+        context: &Context,
+        selection: &Selection,
+    ) -> Result<Option<(String, Vec<File>)>>;
+    /// Seal the reply under the conversation's epoch key and sign it with the
+    /// bot's key: the encoded `wire::approvals::Publication`.
+    async fn prepare(&mut self, delivery: &Delivery) -> Result<Vec<u8>>;
+    async fn lookup(&mut self, id: &str) -> Result<Looked>;
+    async fn publish(&mut self, publication: &[u8]) -> Result<Delivered>;
+}
+
+// ——— Digests: SHA-256 hex of canonical JSON (sorted keys, no spaces) ———
+
+fn canonical(v: &Value, out: &mut String) {
+    match v {
+        Value::Array(items) => {
+            out.push('[');
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                canonical(item, out);
+            }
+            out.push(']');
+        }
+        Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort_unstable();
+            out.push('{');
+            for (i, k) in keys.into_iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push_str(&Value::String(k.clone()).to_string());
+                out.push(':');
+                canonical(&map[k], out);
+            }
+            out.push('}');
+        }
+        scalar => out.push_str(&scalar.to_string()),
+    }
+}
+
+pub(crate) fn digest(v: &impl Serialize) -> Result<String> {
+    let value = serde_json::to_value(v).map_err(|_| CHECK)?;
+    let mut text = String::new();
+    canonical(&value, &mut text);
+    Ok(hex::encode(Sha256::digest(text.as_bytes())))
+}
+
+fn random_id() -> Result<String> {
+    Ok(hex::encode(
+        spaces_client::random::<16>().map_err(|_| CHECK)?,
+    ))
+}
+
+// ——— Plain text only ———
+
+fn hidden(c: char) -> bool {
+    let n = c as u32;
+    c.is_control()
+        || matches!(n,
+            0xAD | 0x34F | 0x61C | 0x115F | 0x1160 | 0x17B4 | 0x17B5 | 0x180E | 0x3164
+            | 0xFEFF | 0xFFA0 | 0x600..=0x605 | 0x6DD | 0x70F | 0x180B..=0x180F
+            | 0x200B..=0x200F | 0x202A..=0x202E | 0x2060..=0x206F | 0xFE00..=0xFE0F
+            | 0xFFF0..=0xFFFB | 0x1BCA0..=0x1BCA3 | 0x1D173..=0x1D17A | 0xE0000..=0xE0FFF)
+}
+
+/// Plain text: only LF among control and invisible characters.
+pub(crate) fn visible(text: &str) -> bool {
+    text.chars().all(|c| c == '\n' || !hidden(c))
+}
+
+/// An answer may also hold tabs, and joiners and variation selectors inside
+/// emoji (approximated: after a character outside ASCII, or a keycap base).
+pub(crate) fn visible_answer(text: &str) -> bool {
+    let mut prev: Option<char> = None;
+    for c in text.chars() {
+        let ok = match c {
+            '\n' | '\t' => true,
+            '\u{200D}' | '\u{FE0F}' | '\u{20E3}' => {
+                prev.is_some_and(|p| !p.is_ascii() || p.is_ascii_digit() || p == '#' || p == '*')
+            }
+            c => !hidden(c),
+        };
+        if !ok {
+            return false;
+        }
+        prev = Some(c);
+    }
+    true
+}
+
+fn empty(nothing: Nothing) -> Answer {
+    Answer {
+        text: String::new(),
+        files: Vec::new(),
+        nothing: Some(nothing),
+    }
+}
+
+fn answer_of(text: String, files: Vec<File>) -> Answer {
+    if files.len() > MAX_FILES || text.chars().count() > MAX_CHARS {
+        return empty(Nothing::TooLong);
+    }
+    let named = |f: &File| {
+        !f.name.trim().is_empty()
+            && visible(&f.name)
+            && !f.name.contains(['\\', '/', '\n'])
+            && !f.base64.is_empty()
+    };
+    if !visible_answer(&text)
+        || (text.trim().is_empty() && files.is_empty())
+        || !files.iter().all(named)
+    {
+        return empty(Nothing::Failed);
+    }
+    Answer {
+        text,
+        files,
+        nothing: None,
+    }
+}
+
+// ——— Checks ———
+
+/// Every reader bound to exactly one membership; the asker, the owner and
+/// the bot among them.
+fn check_readers(c: &Context) -> Result<()> {
+    let a = &c.audience;
+    let readers: BTreeSet<&str> = a.readers.iter().map(|r| r.member_id.as_str()).collect();
+    let bots: BTreeSet<&str> = a.bots.iter().map(|b| b.bot_id.as_str()).collect();
+    let stays: BTreeSet<&str> = c.stays.iter().map(String::as_str).collect();
+    let blank = readers
+        .iter()
+        .chain(&bots)
+        .chain(&stays)
+        .any(|s| s.trim().is_empty());
+    let ok = a.unconfirmed.is_none()
+        && c.last_addition <= a.version
+        && a.readers.len() == c.stays.len()
+        && readers.len() == c.stays.len()
+        && stays.len() == c.stays.len()
+        && bots.len() == a.bots.len()
+        && !blank
+        && readers.contains(c.asker_id.as_str())
+        && readers.contains(c.owner_id.as_str())
+        && bots.contains(c.bot_id.as_str());
+    let owner_only = c.release != Release::OwnerOnly
+        || (c.conversation_id.is_some()
+            && !a.everyone
+            && !a.later_read_earlier
+            && readers.len() == 1
+            && bots.len() == 1);
+    if ok && owner_only {
+        Ok(())
+    } else {
+        Err(CHECK)
+    }
+}
+
+fn card_digest(row: &Record) -> Result<String> {
+    digest(&json!({
+        "approvalId": row.approval_id,
+        "context": row.context,
+        "answer": row.answer,
+        "selection": row.selection,
+        "expires": row.context.started + DAY,
+    }))
+}
+
+fn consent_digest(row: &Record) -> Result<String> {
+    let mut m = Map::new();
+    m.insert("card".into(), json!(card_digest(row)?));
+    if let Some(i) = row.issued {
+        m.insert("issued".into(), json!(i));
+    }
+    if let Some(u) = row.until {
+        m.insert("until".into(), json!(u));
+    }
+    digest(&Value::Object(m))
+}
+
+fn stay_of<'c>(c: &'c Context, member: &str) -> Option<&'c str> {
+    let i = c
+        .audience
+        .readers
+        .iter()
+        .position(|r| r.member_id == member)?;
+    c.stays.get(i).map(String::as_str)
+}
+
+/// Nothing in a record that records a press was replaced since.
+fn check_consent(row: &Record) -> Result<()> {
+    let pending = row.pending.as_ref();
+    if pending.is_none() && !matches!(row.state, State::Today | State::Sending) {
+        return Ok(());
+    }
+    let c = &row.context;
+    let day = c.started + DAY;
+    let Some(issued) = row.issued else {
+        return Err(CHECK);
+    };
+    let bad = row.consent.as_deref() != Some(consent_digest(row)?.as_str())
+        || row.answer.nothing.is_some()
+        || c.release == Release::OthersSource
+        || issued < c.started
+        || issued > row.at
+        || issued >= day
+        || row
+            .until
+            .is_some_and(|u| !c.can_today || u <= issued || u > day)
+        || (row.state == State::Sending
+            && (pending.is_none_or(|p| p.id.is_empty() || p.repeat.is_some())
+                || row.sent_as.is_some()))
+        || (matches!(row.state, State::Today | State::Ended)
+            && (row.sent_as.is_none()
+                || row.until.is_none()
+                || pending.is_some_and(|p| p.id.is_empty() || p.repeat.is_none())))
+        || (pending.is_some()
+            && !matches!(row.state, State::Sending | State::Today | State::Ended));
+    if bad {
+        return Err(CHECK);
+    }
+    if let Some(request) = pending.and_then(|p| p.repeat.as_ref()) {
+        let id = digest(&json!(["repeat", request]))?;
+        let op = row.operations.iter().find(|o| o.id == id);
+        if op.map(|o| o.intent.clone()) != Some(digest(&json!([row.approval_id, request]))?)
+            || op.is_some_and(|o| o.repeat_sent_as.is_some())
+        {
+            return Err(CHECK);
+        }
+    }
+    Ok(())
+}
+
+/// What changed between the card's context and the current one. Fails when
+/// the two cannot both be true (a reader's membership moved, a version went
+/// back).
+pub(crate) fn changes(before: &Context, after: &Context, once: bool) -> Result<Vec<Change>> {
+    for (i, stay) in after.stays.iter().enumerate() {
+        if let Some(p) = before.stays.iter().position(|s| s == stay) {
+            if before.audience.readers[p].member_id != after.audience.readers[i].member_id {
+                return Err(CHECK);
+            }
+        }
+    }
+    let (b, a) = (&before.audience, &after.audience);
+    let new_stay = after.stays.iter().any(|s| !before.stays.contains(s));
+    // A subset alone cannot prove a departure; versions are local to a place.
+    if before.conversation_id == after.conversation_id {
+        if a.version < b.version || after.last_addition < before.last_addition {
+            return Err(CHECK);
+        }
+        if a.version == b.version && (after.stays.len() != before.stays.len() || new_stay) {
+            return Err(CHECK);
+        }
+    }
+    let mut out = Vec::new();
+    if before.question_version != after.question_version || before.question != after.question {
+        out.push(Change::Question);
+    }
+    if before.rights_version != after.rights_version || before.can_today != after.can_today {
+        out.push(Change::Rights);
+    }
+    if before.source_version != after.source_version || before.release != after.release {
+        out.push(Change::Source);
+    }
+    let fewer = after.stays.len() < before.stays.len();
+    if before.conversation_id != after.conversation_id
+        || before.last_addition != after.last_addition
+        || digest(&b.bots)? != digest(&a.bots)?
+        || b.later_read_earlier != a.later_read_earlier
+        || b.everyone != a.everyone
+        || new_stay
+        || (!(once && fewer) && b.version != a.version)
+        || (!once && before.stays.len() != after.stays.len())
+    {
+        out.push(Change::Readers);
+    }
+    Ok(out)
+}
+
+fn same_request(a: &Context, b: &Context) -> bool {
+    a.request_id == b.request_id
+        && a.owner_id == b.owner_id
+        && a.group_id == b.group_id
+        && a.channel_id == b.channel_id
+        && a.bot_id == b.bot_id
+        && a.message_id == b.message_id
+        && a.asker_id == b.asker_id
+        && a.started == b.started
+        && stay_of(a, &a.owner_id) == stay_of(b, &b.owner_id)
+        && stay_of(a, &a.asker_id) == stay_of(b, &b.asker_id)
+}
+
+fn describe(f: &File) -> Value {
+    let pad = f.base64.bytes().rev().take_while(|b| *b == b'=').count();
+    let bytes = (f.base64.len() / 4 * 3).saturating_sub(pad);
+    if f.photo {
+        json!({"name": f.name, "bytes": bytes, "preview": format!("data:image/png;base64,{}", f.base64)})
+    } else {
+        json!({"name": f.name, "bytes": bytes, "hiddenDetails": true})
+    }
+}
+
+/// The card a window draws. Never the record.
+fn card(row: &Record) -> Result<Value> {
+    let c = &row.context;
+    let mut v = json!({
+        "groupId": c.group_id, "channelId": c.channel_id, "botId": c.bot_id,
+        "askerId": c.asker_id, "askerName": c.asker_name, "messageId": c.message_id,
+        "question": c.question, "audience": c.audience, "approvalId": row.approval_id,
+        "state": row.state, "expires": c.started + DAY,
+        "canToday": c.can_today && row.state == State::Open,
+        "text": row.answer.text, "files": row.answer.files.iter().map(describe).collect::<Vec<_>>(),
+        "digest": card_digest(row)?,
+    });
+    let set = |v: &mut Value, k: &str, x: Value| {
+        v[k] = x;
+    };
+    if let Some(conv) = &c.conversation_id {
+        set(&mut v, "conversationId", json!(conv));
+    }
+    if let Some(bot) = c.audience.bots.iter().find(|b| b.bot_id == c.bot_id) {
+        if !bot.name.trim().is_empty() {
+            set(&mut v, "botName", json!(bot.name));
+        }
+    }
+    if let Some(changed) = &row.changed {
+        set(&mut v, "changed", json!(changed));
+    }
+    if let Some(s) = &row.sent_as {
+        set(&mut v, "sentAs", json!(s));
+    }
+    if let Some(u) = row.until {
+        set(&mut v, "until", json!(u));
+    }
+    if let Some(n) = row.answer.nothing {
+        set(&mut v, "nothing", json!(n));
+    }
+    Ok(v)
+}
+
+// ——— The engine ———
+
+pub(crate) struct Approvals<'p, P: Ports> {
+    ports: &'p mut P,
+    /// Groups whose cards changed, for `groups.changed`.
+    touched: BTreeSet<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Nil {}
+
+#[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+enum Decision {
+    Once,
+    Today,
+    Reject,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct Decide {
+    approval_id: String,
+    op_id: String,
+    digest: String,
+    decision: Decision,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct Revise {
+    approval_id: String,
+    op_id: String,
+    digest: String,
+    #[serde(default)]
+    text: Option<String>,
+    #[serde(default)]
+    member_ids: Option<Vec<String>>,
+    #[serde(default)]
+    without_others_source: Option<bool>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct End {
+    approval_id: String,
+    op_id: String,
+}
+
+fn proposal(row: &mut Record, context: Context, answer: Answer) -> Result<()> {
+    row.state = if answer.nothing.is_some() {
+        State::Nothing
+    } else {
+        State::Open
+    };
+    row.context = context;
+    row.answer = answer;
+    row.approval_id = random_id()?;
+    Ok(())
+}
+
+impl<'p, P: Ports> Approvals<'p, P> {
+    pub(crate) fn new(ports: &'p mut P) -> Self {
+        Self {
+            ports,
+            touched: BTreeSet::new(),
+        }
+    }
+
+    /// `groups.changed` for each Group whose cards changed: no words.
+    pub(crate) fn events(&self) -> Vec<Value> {
+        self.touched
+            .iter()
+            .map(|g| json!({"ev": "groups.changed", "groupId": g, "reason": "permissions", "what": "approvals"}))
+            .collect()
+    }
+
+    fn time(&self, row: Option<&Record>) -> Result<u64> {
+        let now = self.ports.now()?;
+        if now < row.map_or(0, |r| r.at) {
+            return Err(CHECK);
+        }
+        Ok(now)
+    }
+
+    async fn read(&mut self) -> Result<Vec<Record>> {
+        let rows = self.ports.load().await?;
+        let mut seen = BTreeSet::new();
+        for row in &rows {
+            if row.context.owner_id != self.ports.owner()
+                || !seen.insert(row.context.request_id.clone())
+            {
+                return Err(CHECK);
+            }
+            check_readers(&row.context)?;
+            check_consent(row)?;
+            self.time(Some(row))?;
+        }
+        Ok(rows)
+    }
+
+    async fn write(&mut self, row: Record, effect: Option<&[u8]>) -> Result<Record> {
+        let mut next = row;
+        next.at = self.time(Some(&next))?;
+        next.revision += 1;
+        if next.context.owner_id != self.ports.owner() {
+            return Err(CHECK);
+        }
+        check_consent(&next)?;
+        if !self.ports.append(&next, effect).await? {
+            return Err(STALE);
+        }
+        self.touched.insert(next.context.group_id.clone());
+        Ok(next)
+    }
+
+    async fn current(
+        &mut self,
+        id: &str,
+        selection: &Selection,
+        repeat: Option<&str>,
+    ) -> Result<Option<Context>> {
+        let Some(c) = self.ports.current(id, selection, repeat).await? else {
+            return Ok(None);
+        };
+        check_readers(&c)?;
+        if id.is_empty()
+            || c.request_id != id
+            || c.owner_id != self.ports.owner()
+            || c.started > self.time(None)?
+            || c.question_version.is_empty()
+            || c.rights_version.is_empty()
+            || c.source_version.is_empty()
+            || !visible(&c.question)
+        {
+            return Err(CHECK);
+        }
+        Ok(Some(c))
+    }
+
+    async fn draft(&mut self, c: &Context, selection: &Selection) -> Answer {
+        if c.release == Release::OthersSource {
+            return empty(Nothing::OthersSource);
+        }
+        match self.ports.draft(c, selection).await {
+            Ok(None) => empty(Nothing::NotFound),
+            Ok(Some((text, files))) => answer_of(text, files),
+            Err(_) => empty(Nothing::Failed),
+        }
+    }
+
+    /// Internal: a card for a request that needs its owner. Never offered to
+    /// the asker, who sees only whether it waits.
+    pub(crate) async fn propose(&mut self, request: &str) -> Result<Value> {
+        if let Some(row) = self
+            .read()
+            .await?
+            .into_iter()
+            .find(|r| r.context.request_id == request)
+        {
+            let row = self.refresh(row, false).await?;
+            return card(&row);
+        }
+        let c = self
+            .current(request, &Selection::default(), None)
+            .await?
+            .ok_or(VOID)?;
+        if self.time(None)? >= c.started + DAY {
+            return Err(EXPIRED);
+        }
+        let answer = self.draft(&c, &Selection::default()).await;
+        let mut row = Record {
+            revision: 0,
+            at: c.started,
+            context: c.clone(),
+            selection: Selection::default(),
+            answer: answer.clone(),
+            approval_id: String::new(),
+            state: State::Open,
+            changed: None,
+            consent: None,
+            issued: None,
+            until: None,
+            sent_as: None,
+            pending: None,
+            operations: Vec::new(),
+        };
+        proposal(&mut row, c, answer)?;
+        let row = self.write(row, None).await?;
+        let row = if row.context.release == Release::OwnerOnly && row.state == State::Open {
+            self.queue(row, false).await?
+        } else {
+            self.refresh(row, false).await?
+        };
+        card(&row)
+    }
+
+    /// `groups.approvals.list`: what waits for this owner.
+    pub(crate) async fn list(&mut self) -> Result<Value> {
+        let mut cards = Vec::new();
+        for row in self.read().await? {
+            let row = self.refresh(row, false).await?;
+            let shown = matches!(
+                row.state,
+                State::Open | State::Nothing | State::Sending | State::Today
+            );
+            if shown && row.context.release != Release::OwnerOnly {
+                cards.push(card(&row)?);
+            }
+        }
+        let agreements = self.ports.agreements().await?;
+        Ok(json!({"cards": cards, "agreements": agreements}))
+    }
+
+    /// The asker's view: whether it waits, went out, or has no answer.
+    pub(crate) async fn status(&mut self, request: &str) -> Result<&'static str> {
+        let rows = self.read().await?;
+        let Some(row) = rows.iter().find(|r| r.context.request_id == request) else {
+            return Ok("waiting_for_owner");
+        };
+        if row.sent_as.is_some() {
+            return Ok("done");
+        }
+        if row.state == State::Rejected || self.time(Some(row))? >= row.context.started + DAY {
+            return Ok("no_answer");
+        }
+        Ok("waiting_for_owner")
+    }
+
+    /// The record an operation is for, whether it is a retry, and the
+    /// operations with this one added.
+    async fn operation(
+        &mut self,
+        action: &str,
+        input: &Value,
+        approval: &str,
+        op_id: &str,
+        expected: Option<&str>,
+    ) -> Result<(Record, bool, Vec<Operation>)> {
+        if !super::commands::token(op_id) {
+            return Err(STALE);
+        }
+        let rows = self.read().await?;
+        let intent = digest(&json!({"action": action, "input": input}))?;
+        for row in &rows {
+            if let Some(op) = row.operations.iter().find(|o| o.id == op_id) {
+                if op.intent != intent {
+                    return Err(CONFLICT);
+                }
+                return Ok((row.clone(), true, row.operations.clone()));
+            }
+        }
+        let row = rows
+            .into_iter()
+            .find(|r| r.approval_id == approval)
+            .ok_or(VOID)?;
+        if action != "end" && expected != Some(card_digest(&row)?.as_str()) {
+            return Err(VOID);
+        }
+        let mut operations = row.operations.clone();
+        operations.push(Operation {
+            id: op_id.into(),
+            intent,
+            repeat_sent_as: None,
+        });
+        Ok((row, false, operations))
+    }
+
+    /// `groups.approvals.decide`
+    pub(crate) async fn decide(&mut self, input: &Value) -> Result<Value> {
+        let d: Decide = serde_json::from_value(input.clone()).map_err(|_| INVALID)?;
+        let (row, retry, operations) = self
+            .operation("decide", input, &d.approval_id, &d.op_id, Some(&d.digest))
+            .await?;
+        if retry {
+            if row.approval_id != d.approval_id {
+                return Err(VOID);
+            }
+            let repeat = row.pending.as_ref().is_some_and(|p| p.repeat.is_some());
+            let row = if repeat {
+                row
+            } else {
+                self.deliver(row).await?
+            };
+            let row = self.refresh(row, false).await?;
+            return card(&row);
+        }
+        if !matches!(row.state, State::Open | State::Nothing) {
+            return Err(VOID);
+        }
+        if self.time(Some(&row))? >= row.context.started + DAY {
+            return Err(EXPIRED);
+        }
+        if d.decision == Decision::Reject {
+            let mut next = row;
+            next.operations = operations;
+            next.state = State::Rejected;
+            let next = self.write(next, None).await?;
+            return card(&next);
+        }
+        if row.state != State::Open {
+            return Err(VOID);
+        }
+        let refreshed = self
+            .refresh(row.clone(), d.decision == Decision::Once)
+            .await?;
+        if refreshed.approval_id != d.approval_id || refreshed.state != State::Open {
+            return Err(VOID);
+        }
+        let mut next = row;
+        next.operations = operations;
+        let next = self.queue(next, d.decision == Decision::Today).await?;
+        card(&next)
+    }
+
+    /// `groups.approvals.revise`: other words or fewer readers. The card
+    /// before it is void; this one has a digest of its own.
+    pub(crate) async fn revise(&mut self, input: &Value) -> Result<Value> {
+        let r: Revise = serde_json::from_value(input.clone()).map_err(|_| INVALID)?;
+        let (row, retry, operations) = self
+            .operation("revise", input, &r.approval_id, &r.op_id, Some(&r.digest))
+            .await?;
+        if retry {
+            return card(&row);
+        }
+        let without = r.without_others_source == Some(true);
+        let others =
+            row.answer.nothing == Some(Nothing::OthersSource) && row.state == State::Nothing;
+        if row.state != State::Open && !(others && without) {
+            return Err(VOID);
+        }
+        if self.time(Some(&row))? >= row.context.started + DAY {
+            return Err(EXPIRED);
+        }
+        let mut selection = row.selection.clone();
+        if let Some(m) = &r.member_ids {
+            selection.member_ids = Some(m.clone());
+        }
+        if without {
+            selection.without_others_source = Some(true);
+        }
+        let c = self
+            .current(&row.context.request_id, &selection, None)
+            .await?
+            .ok_or(VOID)?;
+        let moved = c.stays.iter().enumerate().any(|(i, stay)| {
+            let before = row.context.stays.iter().position(|s| s == stay);
+            before
+                .and_then(|p| row.context.audience.readers.get(p))
+                .map(|r| &r.member_id)
+                != Some(&c.audience.readers[i].member_id)
+        });
+        if !same_request(&row.context, &c) || moved {
+            return Err(VOID);
+        }
+        if let Some(members) = &r.member_ids {
+            let chosen: BTreeSet<&String> = members.iter().collect();
+            let bad = c.conversation_id.is_none()
+                || c.audience.everyone
+                || c.audience.later_read_earlier
+                || chosen.len() != members.len()
+                || chosen.len() >= row.context.stays.len()
+                || chosen.len() != c.stays.len()
+                || c.audience
+                    .readers
+                    .iter()
+                    .any(|x| !chosen.contains(&x.member_id))
+                || c.audience.bots.iter().any(|b| {
+                    !row.context
+                        .audience
+                        .bots
+                        .iter()
+                        .any(|p| p.bot_id == b.bot_id)
+                });
+            if bad {
+                return Err(VOID);
+            }
+        }
+        let mut changed = changes(&row.context, &c, false)?;
+        if !without && changed.iter().any(|x| *x != Change::Readers) {
+            return Err(VOID);
+        }
+        let mut answer = if without {
+            self.draft(&c, &selection).await
+        } else {
+            row.answer.clone()
+        };
+        if let Some(text) = r.text {
+            if answer.nothing.is_some()
+                || !visible_answer(&text)
+                || text.chars().count() > MAX_CHARS
+                || (text.trim().is_empty() && answer.files.is_empty())
+            {
+                return Err(VOID);
+            }
+            answer.text = text;
+            changed.push(Change::Text);
+        }
+        let mut next = row;
+        next.operations = operations;
+        proposal(&mut next, c, answer)?;
+        next.changed = Some(changed);
+        next.selection = selection;
+        let next = self.write(next, None).await?;
+        card(&next)
+    }
+
+    /// `groups.approvals.end`: stop a Today allowance.
+    pub(crate) async fn end(&mut self, input: &Value) -> Result<Value> {
+        let e: End = serde_json::from_value(input.clone()).map_err(|_| INVALID)?;
+        let (row, retry, operations) = self
+            .operation("end", input, &e.approval_id, &e.op_id, None)
+            .await?;
+        if retry {
+            return card(&row);
+        }
+        if row.state != State::Today {
+            return Err(VOID);
+        }
+        let mut next = row;
+        next.operations = operations;
+        next.state = State::Ended;
+        let next = self.write(next, None).await?;
+        card(&next)
+    }
+
+    /// Bring a card up to date: void after a change that matters, and a new
+    /// card in its place when it was not sent yet.
+    async fn refresh(&mut self, row: Record, once: bool) -> Result<Record> {
+        if !matches!(
+            row.state,
+            State::Open | State::Nothing | State::Today | State::Sending
+        ) {
+            return Ok(row);
+        }
+        // The first send needs its receipt before anything can be said of it.
+        if row.state == State::Sending && !once {
+            return Ok(row);
+        }
+        let limit = (row.context.started + DAY).min(row.until.unwrap_or(u64::MAX));
+        let c = if self.time(Some(&row))? >= limit {
+            None
+        } else {
+            self.current(&row.context.request_id, &row.selection, None)
+                .await?
+        };
+        let mut ended = row.clone();
+        ended.pending = row.pending.clone().filter(|p| p.repeat.is_some());
+        ended.state = if row.sent_as.is_some() {
+            State::Ended
+        } else {
+            State::Void
+        };
+        let Some(c) = c.filter(|c| same_request(&row.context, c)) else {
+            return self.write(ended, None).await;
+        };
+        let changed = changes(&row.context, &c, once && row.until.is_none())?;
+        if changed.is_empty() {
+            return Ok(row);
+        }
+        if row.sent_as.is_some() {
+            return self.write(ended, None).await;
+        }
+        // A new question or source needs a new draft; never one while a
+        // queued OK is being sent.
+        let answer = if changed.iter().any(|x| *x != Change::Readers) {
+            if row.pending.is_some() {
+                empty(Nothing::Failed)
+            } else {
+                self.draft(&c, &row.selection).await
+            }
+        } else {
+            row.answer.clone()
+        };
+        let mut next = ended;
+        proposal(&mut next, c, answer)?;
+        next.changed = Some(changed);
+        next.issued = None;
+        next.until = None;
+        next.consent = None;
+        self.write(next, None).await
+    }
+
+    /// Record the owner's press, then deliver.
+    async fn queue(&mut self, row: Record, today: bool) -> Result<Record> {
+        let issued = self.time(Some(&row))?;
+        let day = row.context.started + DAY;
+        if issued >= day {
+            return Err(EXPIRED);
+        }
+        if today && !row.context.can_today {
+            return Err(VOID);
+        }
+        let until = if today {
+            Some(self.ports.next_midnight(issued)?.min(issued + DAY).min(day))
+        } else {
+            None
+        };
+        let mut next = row;
+        next.issued = Some(issued);
+        next.until = until;
+        next.consent = Some(consent_digest(&next)?);
+        next.state = State::Sending;
+        next.pending = Some(Pending {
+            id: random_id()?,
+            repeat: None,
+            publication: None,
+        });
+        let next = self.write(next, None).await?;
+        self.deliver(next).await
+    }
+
+    /// Publish what is pending, once: look the ID up first, and send only
+    /// the bytes the stream allowed.
+    async fn deliver(&mut self, row: Record) -> Result<Record> {
+        let Some(p) = row.pending.clone() else {
+            return Ok(row);
+        };
+        let mut row = row;
+        if p.repeat.is_some()
+            && row.state == State::Today
+            && self.time(Some(&row))? >= row.until.ok_or(CHECK)?
+        {
+            row = self.refresh(row, false).await?;
+        }
+        let sent_as = match self.ports.lookup(&p.id).await.map_err(|_| CHECK)? {
+            Looked::Sent(s) => s,
+            Looked::Absent => {
+                let current = self.refresh(row.clone(), true).await?;
+                if current.pending.is_none() {
+                    return Ok(current);
+                }
+                if current.state == State::Ended {
+                    let mut done = current;
+                    done.pending = None;
+                    return self.write(done, None).await;
+                }
+                let request = row.context.request_id.clone();
+                let selection = row.selection.clone();
+                let Some(context) = self
+                    .current(&request, &selection, p.repeat.as_deref())
+                    .await?
+                else {
+                    if p.repeat.is_some() {
+                        let mut dropped = row;
+                        dropped.pending = None;
+                        self.write(dropped, None).await?;
+                        return Err(VOID);
+                    }
+                    return Err(CHECK);
+                };
+                if !same_request(&row.context, &context)
+                    || !changes(&row.context, &context, row.until.is_none())?.is_empty()
+                {
+                    return Err(CHECK);
+                }
+                let expires = row.until.unwrap_or(row.context.started + DAY);
+                if self.time(Some(&row))? >= expires {
+                    return Err(EXPIRED);
+                }
+                let publication = match &p.publication {
+                    Some(stored) => hex::decode(stored).map_err(|_| CHECK)?,
+                    None => {
+                        let approval = context.release == Release::Approval;
+                        let delivery = Delivery {
+                            id: p.id.clone(),
+                            revision: row.revision,
+                            digest: card_digest(&row)?,
+                            issued: row.issued.ok_or(CHECK)?,
+                            expires,
+                            repeat: p.repeat.clone(),
+                            // Word for word what the owner saw: never new words.
+                            text: row.answer.text.clone(),
+                            files: row.answer.files.clone(),
+                            mark: Mark {
+                                ok_by: approval.then(|| context.owner_id.clone()),
+                                earlier_to: p.repeat.as_ref().map(|_| row.context.question.clone()),
+                            },
+                            context,
+                        };
+                        let bytes = self.ports.prepare(&delivery).await?;
+                        let mut allowed = row;
+                        allowed.pending = Some(Pending {
+                            publication: Some(hex::encode(&bytes)),
+                            ..p.clone()
+                        });
+                        row = self.write(allowed, Some(&bytes)).await?;
+                        bytes
+                    }
+                };
+                match self.ports.publish(&publication).await.map_err(|_| CHECK)? {
+                    Delivered::Sent(s) => s,
+                    Delivered::Stale => return Err(CHECK),
+                }
+            }
+        };
+        if sent_as.is_empty() {
+            return Err(CHECK);
+        }
+        let repeat_id = match &p.repeat {
+            Some(r) => Some(digest(&json!(["repeat", r]))?),
+            None => None,
+        };
+        let now = self.time(Some(&row))?;
+        let ended = row.state == State::Ended || row.until.is_some_and(|u| now >= u);
+        let mut done = row;
+        done.pending = None;
+        if done.sent_as.is_none() {
+            done.sent_as = Some(sent_as.clone());
+        }
+        done.state = if ended {
+            State::Ended
+        } else if done.until.is_some() {
+            State::Today
+        } else {
+            State::Sent
+        };
+        for op in &mut done.operations {
+            if Some(&op.id) == repeat_id.as_ref() {
+                op.repeat_sent_as = Some(sent_as.clone());
+            }
+        }
+        // It went out. A lost append leaves only bookkeeping uncertain: the
+        // next look finds the same ID first.
+        self.write(done, None).await.map_err(|_| CHECK)
+    }
+
+    /// Internal: the bot answers a new request with a reply allowed for
+    /// today. No new words, files or place; the new request must qualify
+    /// for this exact place on its own. Returns the repeat's message.
+    pub(crate) async fn repeat(&mut self, approval: &str, request: &str) -> Result<String> {
+        let rows = self.read().await?;
+        let original = rows
+            .iter()
+            .find(|r| r.approval_id == approval)
+            .cloned()
+            .ok_or(VOID)?;
+        if request.is_empty() || rows.iter().any(|r| r.context.request_id == request) {
+            return Err(VOID);
+        }
+        let id = digest(&json!(["repeat", request]))?;
+        let intent = digest(&json!([approval, request]))?;
+        let sent = |row: &Record| {
+            row.operations
+                .iter()
+                .find(|o| o.id == id)
+                .and_then(|o| o.repeat_sent_as.clone())
+                .ok_or(VOID)
+        };
+        if let Some(previous) = rows.iter().flat_map(|r| &r.operations).find(|o| o.id == id) {
+            if previous.intent != intent {
+                return Err(CONFLICT);
+            }
+            let ours = original
+                .pending
+                .as_ref()
+                .is_some_and(|p| p.repeat.as_deref() == Some(request));
+            let result = if ours {
+                self.deliver(original).await?
+            } else {
+                original
+            };
+            return sent(&result);
+        }
+        let row = self.refresh(original, false).await?;
+        if row.state != State::Today
+            || row.until.is_none()
+            || row.sent_as.is_none()
+            || !row.context.can_today
+        {
+            return Err(VOID);
+        }
+        if row.pending.is_some() {
+            return Err(CHECK);
+        }
+        let c = self
+            .current(&row.context.request_id, &row.selection, Some(request))
+            .await?;
+        match &c {
+            Some(c)
+                if same_request(&row.context, c) && changes(&row.context, c, false)?.is_empty() => {
+            }
+            _ => return Err(VOID),
+        }
+        let mut next = row;
+        next.pending = Some(Pending {
+            id: random_id()?,
+            repeat: Some(request.into()),
+            publication: None,
+        });
+        next.operations.push(Operation {
+            id: id.clone(),
+            intent,
+            repeat_sent_as: None,
+        });
+        let next = self.write(next, None).await?;
+        let result = self.deliver(next).await?;
+        sent(&result)
+    }
+
+    /// After a restart: finish what was pending, and bring every card up to date.
+    pub(crate) async fn recover(&mut self) -> Result<()> {
+        let mut held = false;
+        for row in self.read().await? {
+            let done = if row.state == State::Open && row.context.release == Release::OwnerOnly {
+                self.queue(row, false).await.map(|_| ())
+            } else {
+                match self.deliver(row).await {
+                    Ok(r) => self.refresh(r, false).await.map(|_| ()),
+                    Err(e) => Err(e),
+                }
+            };
+            // One disconnected Group must not strand another's receipt.
+            held |= done.is_err();
+        }
+        if held {
+            Err(CHECK)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// Run one `groups.approvals.*` method for the profile's owner. Returns the
+/// result and the `groups.changed` events for the owner's own windows.
+pub(crate) async fn call<P: Ports>(
+    ports: &mut P,
+    method: &str,
+    input: &str,
+) -> Result<(Value, Vec<Value>)> {
+    let input: Value = crate::object(input)?;
+    let mut engine = Approvals::new(ports);
+    let out = match method {
+        "groups.approvals.list" => {
+            serde_json::from_value::<Nil>(input).map_err(|_| INVALID)?;
+            engine.list().await
+        }
+        "groups.approvals.decide" => engine.decide(&input).await,
+        "groups.approvals.revise" => engine.revise(&input).await,
+        "groups.approvals.end" => engine.end(&input).await,
+        _ => Err(INVALID),
+    };
+    // Tell the owner's windows even when a refresh changed cards and the
+    // call itself was then refused.
+    let events = engine.events();
+    out.map(|v| (v, events))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    const QUESTION: &str = "When is the launch?";
+    const WORDS: &str = "Thursday at nine.";
+
+    fn reader(id: &str) -> Reader {
+        Reader {
+            member_id: id.into(),
+            name: id.to_uppercase(),
+            why: "member".into(),
+            bot_id: None,
+        }
+    }
+
+    fn context(request: &str) -> Context {
+        Context {
+            group_id: "g1".into(),
+            channel_id: "c1".into(),
+            conversation_id: Some("conv".into()),
+            bot_id: "bot".into(),
+            asker_id: "ada".into(),
+            asker_name: "Ada".into(),
+            message_id: "m1".into(),
+            question: QUESTION.into(),
+            audience: Audience {
+                version: 1,
+                everyone: false,
+                readers: vec![reader("own"), reader("ada")],
+                bots: vec![BotRef {
+                    bot_id: "bot".into(),
+                    name: "Helper".into(),
+                }],
+                later_read_earlier: false,
+                unconfirmed: None,
+            },
+            can_today: true,
+            owner_id: "own".into(),
+            request_id: request.into(),
+            started: 1_000,
+            question_version: "q1".into(),
+            rights_version: "r1".into(),
+            source_version: "s1".into(),
+            stays: vec!["st-own".into(), "st-ada".into()],
+            last_addition: 1,
+            release: Release::Approval,
+        }
+    }
+
+    #[derive(Default)]
+    struct Fake {
+        owner: String,
+        now: u64,
+        midnight: u64,
+        rows: HashMap<String, Record>,
+        contexts: HashMap<String, Context>,
+        prepared: Vec<Delivery>,
+        effects: Vec<Vec<u8>>,
+        published: HashMap<String, String>,
+        publishes: usize,
+        /// The append after a send is lost once.
+        lose_sent_write: bool,
+    }
+
+    fn fake() -> Fake {
+        let mut f = Fake {
+            owner: "own".into(),
+            now: 2_000,
+            midnight: 50_000,
+            ..Fake::default()
+        };
+        f.contexts.insert("r1".into(), context("r1"));
+        f
+    }
+
+    impl Ports for Fake {
+        fn owner(&self) -> &str {
+            &self.owner
+        }
+        fn now(&self) -> Result<u64> {
+            Ok(self.now)
+        }
+        fn next_midnight(&self, _: u64) -> Result<u64> {
+            Ok(self.midnight)
+        }
+        async fn load(&mut self) -> Result<Vec<Record>> {
+            let mut rows: Vec<Record> = self.rows.values().cloned().collect();
+            rows.sort_by(|a, b| a.context.request_id.cmp(&b.context.request_id));
+            Ok(rows)
+        }
+        async fn append(&mut self, row: &Record, effect: Option<&[u8]>) -> Result<bool> {
+            if self.lose_sent_write && row.sent_as.is_some() {
+                self.lose_sent_write = false;
+                return Err(Failure("storage_unavailable"));
+            }
+            let head = self
+                .rows
+                .get(&row.context.request_id)
+                .map_or(0, |r| r.revision);
+            if row.revision != head + 1 {
+                return Ok(false);
+            }
+            if let Some(e) = effect {
+                self.effects.push(e.to_vec());
+            }
+            self.rows
+                .insert(row.context.request_id.clone(), row.clone());
+            Ok(true)
+        }
+        async fn agreements(&mut self) -> Result<Vec<Value>> {
+            Ok(Vec::new())
+        }
+        async fn current(
+            &mut self,
+            request: &str,
+            _: &Selection,
+            repeat: Option<&str>,
+        ) -> Result<Option<Context>> {
+            // A repeat is checked as its own request, bound to the original.
+            if let Some(r) = repeat {
+                if !self.contexts.contains_key(r) {
+                    return Ok(None);
+                }
+            }
+            Ok(self.contexts.get(request).cloned())
+        }
+        async fn draft(
+            &mut self,
+            _: &Context,
+            _: &Selection,
+        ) -> Result<Option<(String, Vec<File>)>> {
+            Ok(Some((
+                WORDS.into(),
+                vec![File {
+                    name: "plan.txt".into(),
+                    base64: "cGxhbg==".into(),
+                    photo: false,
+                }],
+            )))
+        }
+        async fn prepare(&mut self, d: &Delivery) -> Result<Vec<u8>> {
+            self.prepared.push(d.clone());
+            Ok(serde_json::to_vec(&json!({"id": d.id, "text": d.text, "files": d.files})).unwrap())
+        }
+        async fn lookup(&mut self, id: &str) -> Result<Looked> {
+            Ok(match self.published.get(id) {
+                Some(s) => Looked::Sent(s.clone()),
+                None => Looked::Absent,
+            })
+        }
+        async fn publish(&mut self, publication: &[u8]) -> Result<Delivered> {
+            // Only bytes the owner's stream allowed go out.
+            assert!(self.effects.iter().any(|e| e == publication));
+            let v: Value = serde_json::from_slice(publication).unwrap();
+            let id = v["id"].as_str().unwrap().to_owned();
+            if !self.published.contains_key(&id) {
+                self.publishes += 1;
+                self.published.insert(id.clone(), format!("sent-{id}"));
+            }
+            Ok(Delivered::Sent(self.published[&id].clone()))
+        }
+    }
+
+    async fn open_card(f: &mut Fake) -> Value {
+        Approvals::new(f).propose("r1").await.unwrap()
+    }
+
+    fn decide(card: &Value, op: &str, decision: &str) -> String {
+        json!({"approvalId": card["approvalId"], "opId": op, "digest": card["digest"], "decision": decision})
+            .to_string()
+    }
+
+    fn run<T>(f: impl std::future::Future<Output = T>) -> T {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(f)
+    }
+
+    #[test]
+    fn a_reader_added_voids_the_card_and_draws_a_new_one() {
+        run(async {
+            let mut f = fake();
+            let first = open_card(&mut f).await;
+            assert_eq!(first["state"], "open");
+            // Someone joins the conversation.
+            let c = f.contexts.get_mut("r1").unwrap();
+            c.audience.readers.push(reader("bob"));
+            c.stays.push("st-bob".into());
+            c.audience.version = 2;
+            c.last_addition = 2;
+            let (list, events) = call(&mut f, "groups.approvals.list", "{}").await.unwrap();
+            let cards = list["cards"].as_array().unwrap();
+            assert_eq!(cards.len(), 1);
+            assert_ne!(cards[0]["approvalId"], first["approvalId"]);
+            assert_eq!(cards[0]["changed"], json!(["readers"]));
+            assert_eq!(cards[0]["audience"]["readers"].as_array().unwrap().len(), 3);
+            assert_eq!(
+                events,
+                vec![
+                    json!({"ev": "groups.changed", "groupId": "g1", "reason": "permissions", "what": "approvals"})
+                ]
+            );
+            // The OK on the old card is refused; nothing went out.
+            let old = call(
+                &mut f,
+                "groups.approvals.decide",
+                &decide(&first, "op1", "once"),
+            )
+            .await;
+            assert_eq!(old.unwrap_err(), VOID);
+            assert_eq!(f.publishes, 0);
+            // Apps get cards, never a record.
+            assert!(cards[0].get("operations").is_none() && cards[0].get("consent").is_none());
+        });
+    }
+
+    #[test]
+    fn today_repeats_word_for_word_in_the_same_place_only() {
+        run(async {
+            let mut f = fake();
+            let card = open_card(&mut f).await;
+            let (today, _) = call(
+                &mut f,
+                "groups.approvals.decide",
+                &decide(&card, "op1", "today"),
+            )
+            .await
+            .unwrap();
+            assert_eq!(today["state"], "today");
+            assert_eq!(today["until"], json!(50_000));
+            assert_eq!(f.publishes, 1);
+            // A new question asks the same: the same words and files go out,
+            // marked with the first question.
+            f.contexts.insert("r2".into(), context("r1"));
+            let approval = today["approvalId"].as_str().unwrap().to_owned();
+            Approvals::new(&mut f)
+                .repeat(&approval, "r2")
+                .await
+                .unwrap();
+            assert_eq!(f.publishes, 2);
+            let (a, b) = (&f.prepared[0], &f.prepared[1]);
+            assert_eq!((&a.text, &a.files), (&b.text, &b.files));
+            assert_eq!(b.text, WORDS);
+            assert_eq!(b.mark.earlier_to.as_deref(), Some(QUESTION));
+            assert_eq!(a.context.conversation_id, b.context.conversation_id);
+            // Another reader now: no repeat, and the allowance has ended.
+            f.contexts.insert("r3".into(), context("r1"));
+            let c = f.contexts.get_mut("r1").unwrap();
+            c.audience.readers.push(reader("bob"));
+            c.stays.push("st-bob".into());
+            c.audience.version = 2;
+            c.last_addition = 2;
+            let refused = Approvals::new(&mut f).repeat(&approval, "r3").await;
+            assert_eq!(refused.unwrap_err(), VOID);
+            assert_eq!(f.publishes, 2);
+            assert_eq!(f.rows["r1"].state, State::Ended);
+        });
+    }
+
+    #[test]
+    fn today_ends_at_the_midnight_fixed_at_the_tap() {
+        run(async {
+            let mut f = fake();
+            let card = open_card(&mut f).await;
+            call(
+                &mut f,
+                "groups.approvals.decide",
+                &decide(&card, "op1", "today"),
+            )
+            .await
+            .unwrap();
+            let approval = f.rows["r1"].approval_id.clone();
+            // The device's midnight moving later changes nothing.
+            f.midnight = 80_000;
+            f.now = 50_000;
+            f.contexts.insert("r2".into(), context("r1"));
+            let late = Approvals::new(&mut f).repeat(&approval, "r2").await;
+            assert_eq!(late.unwrap_err(), VOID);
+            assert_eq!(f.publishes, 1);
+        });
+    }
+
+    #[test]
+    fn a_retry_after_a_lost_answer_never_publishes_twice() {
+        run(async {
+            let mut f = fake();
+            let card = open_card(&mut f).await;
+            let input = decide(&card, "op1", "once");
+            f.lose_sent_write = true;
+            let lost = call(&mut f, "groups.approvals.decide", &input).await;
+            assert_eq!(lost.unwrap_err(), CHECK);
+            assert_eq!(f.publishes, 1);
+            // The same press again: looked up by its ID, not sent again.
+            let (sent, _) = call(&mut f, "groups.approvals.decide", &input)
+                .await
+                .unwrap();
+            assert_eq!(sent["state"], "sent");
+            assert_eq!(f.publishes, 1);
+            assert_eq!(f.effects.len(), 1);
+            // The same opId for something else conflicts.
+            let other = decide(&card, "op1", "reject");
+            let conflict = call(&mut f, "groups.approvals.decide", &other).await;
+            assert_eq!(conflict.unwrap_err(), CONFLICT);
+        });
+    }
+
+    #[test]
+    fn records_of_another_owner_are_refused() {
+        run(async {
+            let mut f = fake();
+            open_card(&mut f).await;
+            // A record not of this owner in the stream: nothing is shown.
+            let mut foreign = f.rows["r1"].clone();
+            foreign.context.owner_id = "eve".into();
+            foreign.context.request_id = "r9".into();
+            f.rows.insert("r9".into(), foreign);
+            assert_eq!(
+                call(&mut f, "groups.approvals.list", "{}")
+                    .await
+                    .unwrap_err(),
+                CHECK
+            );
+            // A request whose owner is someone else gets no card.
+            let mut f = fake();
+            f.contexts.get_mut("r1").unwrap().owner_id = "eve".into();
+            assert_eq!(
+                Approvals::new(&mut f).propose("r1").await.unwrap_err(),
+                CHECK
+            );
+            // A group ID is not an input: approvals are profile-routed.
+            let routed = call(&mut f, "groups.approvals.list", r#"{"groupId":"g1"}"#).await;
+            assert_eq!(routed.unwrap_err(), INVALID);
+        });
+    }
+}
