@@ -298,7 +298,14 @@ impl Ports for Live<'_> {
         let Ok(place) = super::owner_ops::general(&mut client).await else {
             return Step::Uncertain;
         };
-        let mut io = OwnerIo::new(&mut client, self.scope.clone(), seal, place, None);
+        // The admission entry is not an effect: no authority confirms it.
+        let mut io = OwnerIo::new(
+            &mut client,
+            self.scope.clone(),
+            seal,
+            place,
+            super::authority::Authority::Unknown,
+        );
         for _ in 0..3 {
             match io.find(intent).await {
                 Ok(Some(found)) if found == plain => return Step::Done(()),
