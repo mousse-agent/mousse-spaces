@@ -55,6 +55,13 @@ pub(crate) struct Transport {
 }
 
 async fn connect(endpoint: &Endpoint) -> Result<Socket> {
+    connect_via(endpoint, None).await
+}
+
+/// Connect to `endpoint`, dialing exactly `dial` when given: addresses the
+/// caller already checked for the name, which is still the TLS name.
+/// Without them the name is resolved here.
+async fn connect_via(endpoint: &Endpoint, dial: Option<&[SocketAddr]>) -> Result<Socket> {
     let name = match &endpoint.address {
         Address::Socket(addr) => {
             if addr.port() == 0 || addr.ip().is_unspecified() || addr.ip().is_multicast() {
@@ -122,9 +129,11 @@ async fn connect(endpoint: &Endpoint) -> Result<Socket> {
     let connector = TlsConnector::from(Arc::new(config));
     // Every address the name has: a hosted server behind several machines
     // stays reachable while one of them is down.
-    let addrs: Vec<SocketAddr> = match &endpoint.address {
-        Address::Socket(addr) => vec![*addr],
-        Address::Name { host, port } => lookup_host((host.as_str(), *port))
+    let addrs: Vec<SocketAddr> = match (dial, &endpoint.address) {
+        (Some([]), _) => return Err(Error::Transport),
+        (Some(dial), _) => dial.to_vec(),
+        (None, Address::Socket(addr)) => vec![*addr],
+        (None, Address::Name { host, port }) => lookup_host((host.as_str(), *port))
             .await
             .map_err(|_| Error::Transport)?
             .collect(),
@@ -464,7 +473,17 @@ impl Transport {
         client: [u8; 32],
         declare: bool,
     ) -> Result<(Self, Fields)> {
-        let socket = timeout(TIMEOUT, connect(endpoint))
+        Self::hello_via(endpoint, client, declare, None).await
+    }
+
+    /// `hello`, dialing exactly `dial` when given (see `connect_via`).
+    pub(crate) async fn hello_via(
+        endpoint: &Endpoint,
+        client: [u8; 32],
+        declare: bool,
+        dial: Option<&[SocketAddr]>,
+    ) -> Result<(Self, Fields)> {
+        let socket = timeout(TIMEOUT, connect_via(endpoint, dial))
             .await
             .map_err(|_| Error::Transport)??;
         let mut t = Self {

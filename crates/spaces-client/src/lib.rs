@@ -192,8 +192,15 @@ impl Endpoint {
     /// from its signed hello, only if the key's SHA-256 is `fingerprint`.
     /// For adding a server a person confirmed from a link: `Error::Trust`
     /// when the TLS pin or the key differs, `Error::Transport` when the
-    /// server cannot be reached.
-    pub async fn discover(address: Address, trust: Trust, fingerprint: [u8; 32]) -> Result<Self> {
+    /// server cannot be reached. With `dial`, only those addresses are
+    /// dialed, the ones the caller checked for a host name, which stays the
+    /// TLS name; the name is not resolved again.
+    pub async fn discover(
+        address: Address,
+        trust: Trust,
+        fingerprint: [u8; 32],
+        dial: Option<&[SocketAddr]>,
+    ) -> Result<Self> {
         use sha2::{Digest, Sha256};
         // Not used before the key is known: only the hello is sent.
         let unknown = SoftwareKey::from_secret_bytes(&[1; 32])
@@ -206,7 +213,7 @@ impl Endpoint {
             declare_features: false,
         };
         let client = random()?;
-        let (_, mut response) = Box::pin(Transport::hello(&probe, client, false)).await?;
+        let (_, mut response) = Box::pin(Transport::hello_via(&probe, client, false, dial)).await?;
         let raw = response.bytes(1)?;
         let server = wire::Challenge::named_server(&raw).map_err(|_| Error::Trust)?;
         let named: [u8; 32] = Sha256::digest(server.as_bytes()).into();
