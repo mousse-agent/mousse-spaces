@@ -555,7 +555,8 @@ async fn hosted_agreements_and_receipts_are_the_owners_and_end_with_an_owner_cha
     assert!(receipts["result"]["receipts"].is_array(), "{receipts}");
 
     // The owner hands the Group to Jo. Sam's agreement, waiting from the
-    // earlier term, decides nothing now and agree is no longer offered.
+    // earlier term, decides nothing now; agree stays offered, judged in
+    // Jo's term (a verified change: local authority, the term reported).
     let revision = h.p.call("groups.info", &at).1["result"]["revision"].clone();
     let offer = json!({"groupId":group,"opId":"x1","expectedRevision":revision,
         "successorMemberId":jo.id});
@@ -582,7 +583,7 @@ async fn hosted_agreements_and_receipts_are_the_owners_and_end_with_an_owner_cha
         "{late}"
     );
     let offered = methods(&mut h.p, &group);
-    assert!(!has(&offered, "groups.rights.agree"), "{offered:?}");
+    assert!(has(&offered, "groups.rights.agree"), "{offered:?}");
     for m in [jo.p, sam.p, h.p] {
         kill(m);
     }

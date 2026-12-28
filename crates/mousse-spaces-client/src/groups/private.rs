@@ -352,7 +352,12 @@ pub(super) async fn features(
 pub(super) async fn owner_unchanged(client: &mut Session<'_>, d: &GroupDirectory) -> bool {
     match client.genesis_status().await {
         Ok(Some(s)) => {
-            !s.owner_changed && (d.role == "owner") == (d.my_member_id == s.record.owner_stay)
+            if s.owner_changed {
+                // A verified change: the directory's owner is the new one.
+                super::authority::owner_verified(&s)
+            } else {
+                (d.role == "owner") == (d.my_member_id == s.record.owner_stay)
+            }
         }
         _ => false,
     }

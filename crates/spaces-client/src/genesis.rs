@@ -13,6 +13,10 @@ pub struct GenesisStatus {
     pub record: GenesisRecord,
     /// The server saw the owner or the creating device change since.
     pub owner_changed: bool,
+    /// The store revision the current owner's term began at (`group.info`
+    /// field 7, pending review): 0 for the creating owner, `None` when the
+    /// server doesn't send it. Read from the same answer as the record.
+    pub owner_term: Option<u64>,
 }
 
 /// A new Group's genesis: this server as writer and LOCAL authority, so a
@@ -81,9 +85,15 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
         if record.group != self.group {
             return Err(Error::Invalid);
         }
+        let owner_term = match f.optional(7) {
+            None => None,
+            Some(Value::Uint(n)) => Some(n),
+            Some(_) => return Err(Error::Invalid),
+        };
         Ok(Some(GenesisStatus {
             record,
             owner_changed,
+            owner_term,
         }))
     }
 

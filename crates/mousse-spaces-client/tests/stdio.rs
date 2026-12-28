@@ -7747,10 +7747,11 @@ async fn local_mode_agreements_and_receipts_against_a_real_server() {
     task.await.unwrap().unwrap();
 }
 
-/// After the Group's owner changes, nothing that depends on the office is
-/// decided from an earlier term: agree is no longer offered or decided.
+/// After a verified owner change (local authority, the new term reported),
+/// nothing is decided from an earlier term, and the new owner's term waits
+/// on the personal bot's owner: listed and decidable.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_owner_change_leaves_no_earlier_term_to_agree_under() {
+async fn an_owner_change_asks_for_the_new_term_and_refuses_an_earlier_one() {
     let root = Box::leak(Box::new(tempfile::tempdir().unwrap()));
     let (store, g, kim, lee, role) = agreement_group(root.path());
     let (e, stop, task) = serve(store).await;
@@ -7833,14 +7834,40 @@ async fn an_owner_change_leaves_no_earlier_term_to_agree_under() {
     let late = ask(&mut m, "groups.rights.agree", &decide);
     assert!(late.get("result").is_none(), "{late}");
     assert!(
-        ["cannot_check", "stale_revision"].contains(&late["error"].as_str().unwrap()),
+        ["cannot_check", "stale_revision", "not_available"]
+            .contains(&late["error"].as_str().unwrap()),
         "{late}"
     );
+    // Agree is still offered: the change is verified, not a fence.
     let methods =
         ask(&mut m, "groups.features", &json!({"groupId":mh}))["result"]["methods"].clone();
     assert!(
-        !methods.to_string().contains("groups.rights.agree"),
+        methods.to_string().contains("groups.rights.agree"),
         "{methods}"
+    );
+    // Kim's term waits on Mina, the bot's owner: listed, and decidable.
+    let now = ask(&mut m, "groups.rights.read", &at)["result"].clone();
+    let office = now["agreements"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["kind"] == "new_group_owner")
+        .cloned();
+    let office = office.unwrap_or_else(|| panic!("{now}"));
+    assert_eq!(office["memberId"], hex::encode(kim), "{office}");
+    let yes = json!({"groupId":mh,"opId":"office-yes","expectedVersion":now["version"],
+        "botId":hex::encode(bot),"agreementId":office["agreementId"],"yes":true});
+    let decided = ask(&mut m, "groups.rights.agree", &yes);
+    assert!(decided.get("result").is_some(), "{decided}");
+    // Agreed: it no longer waits.
+    let after = ask(&mut m, "groups.rights.read", &at)["result"].clone();
+    assert!(
+        !after["agreements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|x| x["kind"] == "new_group_owner"),
+        "{after}"
     );
     close(m);
     stop.send(()).unwrap();
