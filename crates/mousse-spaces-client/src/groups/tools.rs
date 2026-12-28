@@ -1,32 +1,37 @@
 //! Owner tool approvals for a personal bot's calendar abilities (stage 4,
 //! draft; not registered yet). Desktop contract: mousse
-//! `src/shared/groupPermissions.ts` @ 59daef1e (`AbilityResource.tool`,
-//! `AbilityRight.paused`, `BotRightsChange.abilities[].tools`).
+//! `src/shared/groupPermissions.ts` @ 59daef1e, save rules as corrected at
+//! 3e14b9c9 (`AbilityResource.tool`, `AbilityRight.paused`,
+//! `BotRightsChange.abilities[].tools`).
 //!
 //! Tool approvals ride on the ordinary `groups.rights.read` and
-//! `groups.rights.save` ([`read`], [`save`] wrap `roles::read` and
-//! `roles::save_rights`):
+//! `groups.rights.save` of a personal bot ([`read`], [`save`] wrap
+//! `roles::read` and `roles::save_rights`):
 //!
 //! - **Save** splits the change. Everything but `tools` goes to the Group
 //!   server as today. `tools` never does: it becomes one sealed entry
 //!   `tool.approve {group, bot, opId, [abilityId, abilityVersion, tools]}` in
 //!   the owner's own journal (`owner.append`, stream "tools"), bound to the
 //!   ability version the server returned.
+//! - `tools` may be a subset of `scope`. A scope ID without a supplied digest
+//!   keeps its previous approval at the expected version, exactly, but
+//!   disabled: it never counts again until a later save supplies a digest.
 //! - An approval counts only while its `abilityVersion` is the ability's
 //!   current server version. So if the append fails after the server save,
 //!   the ability simply has no approved tools (paused), with no partial
-//!   effect; a retry with the same opId completes it. A first save that grants
-//!   a scope and approves its tools together is valid for the same reason:
-//!   the approval becomes active only once both have committed.
-//! - **Read**, for the bot's owner only, merges the journal in: each scope
-//!   resource gets `tool: {digest, changed?: true}`, and an ability whose
-//!   approval is missing, outdated, or no longer matches what the desktop
-//!   observed gets `paused: "changed"`. Anyone else gets no tool data at all.
-//! - **`groups.owner.tools.observe`** records the live digest, isolated
-//!   profile and installation of one resource on this device, after checking
-//!   the resource ID against them. A mismatch durably pauses through a sealed
-//!   `tool.pause` entry. Nothing but a new save lifts it.
+//!   effect; the same opId again completes it and then returns the first
+//!   result. A first save that grants a scope and approves its tools together
+//!   is valid for the same reason: the approval becomes active only once both
+//!   have committed.
+//! - **Read**, for the bot's owner only, merges the journal in. Anyone else,
+//!   Group admins included, gets no tool data at all.
+//! - **`groups.owner.tools.observe`** records the live tool of one resource
+//!   on this device and durably pauses an approval it no longer matches.
 //! - [`for_dispatch`] is the check `groups.wake.take` runs.
+//!
+//! Every entry here is an owner-only effect: it says which of the owner's own
+//! tools the owner's own bot may run. It is never an approval for delivery to
+//! anyone, and nothing outside this file reads it.
 //!
 //! The journal holds IDs and digests only. Tool names, accounts, MCP metadata
 //! and schemas are never stored here or sent to the Group server; the desktop
@@ -56,12 +61,17 @@ const MAX_TEXT: usize = 256;
 /// Compare-and-swap attempts on the journal before answering `busy`.
 const ATTEMPTS: usize = 3;
 
+/// `tool_pending` keeps one row per opId: `plan` until the approval is in the
+/// journal (`done`), then `result`, the reply a replay of that opId gets.
 const TABLES: &str = "
 CREATE TABLE IF NOT EXISTS tool_pending (
     op_id TEXT PRIMARY KEY, scope TEXT NOT NULL,
     bot BLOB NOT NULL CHECK(length(bot)=16),
-    request TEXT NOT NULL,
-    produced TEXT
+    request BLOB NOT NULL CHECK(length(request)=32),
+    plan TEXT NOT NULL,
+    produced TEXT,
+    result TEXT,
+    done INTEGER NOT NULL DEFAULT 0 CHECK(done IN (0,1))
 ) STRICT;
 CREATE TABLE IF NOT EXISTS tool_observed (
     scope TEXT NOT NULL, bot BLOB NOT NULL CHECK(length(bot)=16),
@@ -76,8 +86,6 @@ fn prepare(db: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// Per ability of one save: (abilityId, version the change expects, tools).
-type Tools = Vec<(String, u64, Vec<(String, [u8; 32])>)>;
 type Folded = Vec<((Id, String), State)>;
 
 // ---- Identities. ----
@@ -150,12 +158,27 @@ fn runs_bot(db: &Connection, scope: &str, bot: &Id) -> Result<bool> {
 
 // ---- The journal. ----
 
-/// Approved tools of one ability at one server version: (resource ID, digest).
+/// One approved tool. A disabled one is an earlier approval kept as it was
+/// for a resource the owner did not approve again: it never counts.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Tool {
+    id: String,
+    digest: [u8; 32],
+    disabled: bool,
+}
+
+/// Approved tools of one ability at one server version.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Approved {
     ability: String,
     version: u64,
-    tools: Vec<(String, [u8; 32])>,
+    tools: Vec<Tool>,
+}
+
+impl Approved {
+    fn tool(&self, id: &str) -> Option<&Tool> {
+        self.tools.iter().find(|t| t.id == id)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -182,7 +205,13 @@ fn approved_cbor(a: &Approved) -> Cbor {
     let tools = a
         .tools
         .iter()
-        .map(|(id, d)| Cbor::Array(vec![Cbor::Text(id.clone()), Cbor::Bytes(d.to_vec())]))
+        .map(|t| {
+            Cbor::Array(vec![
+                Cbor::Text(t.id.clone()),
+                Cbor::Bytes(t.digest.to_vec()),
+                Cbor::Uint(u64::from(t.disabled)),
+            ])
+        })
         .collect();
     Cbor::Map(vec![
         (1, Cbor::Text(a.ability.clone())),
@@ -231,12 +260,16 @@ impl Entry {
 
     /// `None` for anything else, which is not ours to read.
     fn decode(raw: &[u8]) -> Option<Self> {
-        fn tool(v: Cbor) -> Option<(String, [u8; 32])> {
-            let Cbor::Array(pair) = v else { return None };
-            let mut pair = pair.into_iter();
-            match (pair.next()?, pair.next()?, pair.next()) {
-                (Cbor::Text(id), Cbor::Bytes(d), None) if hex64(&id) => {
-                    Some((id, d.try_into().ok()?))
+        fn tool(v: Cbor) -> Option<Tool> {
+            let Cbor::Array(parts) = v else { return None };
+            let mut parts = parts.into_iter();
+            match (parts.next()?, parts.next()?, parts.next()?, parts.next()) {
+                (Cbor::Text(id), Cbor::Bytes(d), Cbor::Uint(off @ (0 | 1)), None) if hex64(&id) => {
+                    Some(Tool {
+                        id,
+                        digest: d.try_into().ok()?,
+                        disabled: off == 1,
+                    })
                 }
                 _ => None,
             }
@@ -317,10 +350,18 @@ struct State {
     paused: Vec<(String, [u8; 32])>,
 }
 
+impl State {
+    /// The digest of an enabled, unpaused approval for `id`.
+    fn live(&self, id: &str) -> Option<[u8; 32]> {
+        let t = self.approved.tool(id).filter(|t| !t.disabled)?;
+        (!self.paused.contains(&(t.id.clone(), t.digest))).then_some(t.digest)
+    }
+}
+
 /// Fold the verified journal of one Group, oldest first. An approval
 /// replaces an older one only with an equal or newer ability version and
-/// clears its pauses; a pause applies only to the approval and digest it
-/// names.
+/// clears its pauses; a pause applies only to the enabled tool and the
+/// approval it names.
 fn fold<'a>(group: Id, entries: impl IntoIterator<Item = (u64, &'a [u8])>) -> Folded {
     let mut state: Folded = Vec::new();
     for (seq, raw) in entries {
@@ -355,9 +396,12 @@ fn fold<'a>(group: Id, entries: impl IntoIterator<Item = (u64, &'a [u8])>) -> Fo
             }) if g == group => {
                 let key = (bot, ability);
                 if let Some((_, s)) = state.iter_mut().find(|(k, _)| *k == key) {
-                    let pair = (resource, digest);
-                    if s.at == approval && s.approved.tools.contains(&pair) {
-                        s.paused.push(pair);
+                    let enabled = s
+                        .approved
+                        .tool(&resource)
+                        .is_some_and(|t| !t.disabled && t.digest == digest);
+                    if s.at == approval && enabled {
+                        s.paused.push((resource, digest));
                     }
                 }
             }
@@ -481,7 +525,11 @@ fn strip(rights: &mut Value) {
     }
 }
 
-/// Merge the owner's approvals into `rights` (see the module docs).
+/// Merge the owner's approvals into `rights`. Each scope resource with an
+/// approval at the ability's current version gets `tool: {digest}`, with
+/// `changed: true` when it is disabled, durably paused, or differs from the
+/// digest last observed on this device. An ability with a selected (`on`)
+/// resource lacking a live approval gets `paused: "changed"`.
 fn merge(
     db: &Connection,
     scope: &str,
@@ -511,26 +559,19 @@ fn merge(
                     continue;
                 };
                 let on = r["on"] == true;
-                let approved = current.and_then(|s| {
-                    s.approved
-                        .tools
-                        .iter()
-                        .find(|(i, _)| *i == id)
-                        .map(|(_, d)| *d)
-                });
-                let Some(digest) = approved else {
+                let Some(tool) = current.and_then(|s| s.approved.tool(&id)) else {
                     changed |= on;
                     continue;
                 };
-                let paused = current.is_some_and(|s| s.paused.contains(&(id.clone(), digest)));
-                let differs =
-                    observed(db, scope, bot, &ability, &id)?.is_some_and(|o| o.digest != digest);
-                let mut tool = json!({ "digest": hex::encode(digest) });
-                if paused || differs {
-                    tool["changed"] = json!(true);
+                let live = current.and_then(|s| s.live(&id)).is_some();
+                let differs = observed(db, scope, bot, &ability, &id)?
+                    .is_some_and(|o| o.digest != tool.digest);
+                let mut out = json!({ "digest": hex::encode(tool.digest) });
+                if !live || differs {
+                    out["changed"] = json!(true);
                     changed |= on;
                 }
-                r["tool"] = tool;
+                r["tool"] = out;
             }
         }
         if changed {
@@ -580,49 +621,153 @@ pub(crate) async fn read(profile: &mut Profile, input: &str) -> Result<Value> {
 
 // ---- Save. ----
 
-/// Take the tools part off one change: per ability, its tools, checked
-/// against its scope. `None` when the change approves no tools.
-fn split(change: &mut Value) -> Result<Option<Tools>> {
+/// One calendar ability of a change, `tools` taken off.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Asked {
+    ability: String,
+    /// The version the change expects (its pin).
+    version: u64,
+    to: Vec<Value>,
+    scope: Vec<String>,
+    /// Supplied digests: a subset of `scope`.
+    supplied: Vec<(String, [u8; 32])>,
+}
+
+/// Take `tools` off every ability of a change and check its shape: only
+/// calendar abilities may carry tools; ids are unique, in `scope`, with
+/// 64-lowercase-hex digests. Returns the calendar abilities, and whether
+/// any `tools` was present at all.
+fn split(change: &mut Value) -> Result<(Vec<Asked>, bool)> {
     let abilities = change["abilities"].as_array_mut().ok_or(INVALID)?;
-    let mut out = Vec::new();
+    let (mut out, mut any) = (Vec::new(), false);
     for a in abilities.iter_mut() {
-        let Some(tools) = a.as_object_mut().and_then(|o| o.remove("tools")) else {
-            continue;
-        };
+        let tools = a.as_object_mut().and_then(|o| o.remove("tools"));
+        any |= tools.is_some();
         let ability = a["abilityId"].as_str().ok_or(INVALID)?.to_owned();
         if !ABILITIES.contains(&ability.as_str()) {
-            return Err(INVALID);
+            if tools.is_some() {
+                return Err(INVALID);
+            }
+            continue;
         }
         let version = a["version"].as_u64().ok_or(INVALID)?;
-        let scope: Vec<&str> = a["scope"]
-            .as_array()
-            .ok_or(INVALID)?
-            .iter()
-            .map(|s| s.as_str().filter(|s| hex64(s)).ok_or(INVALID))
-            .collect::<Result<_>>()?;
-        let mut approved: Vec<(String, [u8; 32])> = Vec::new();
-        for t in tools.as_array().ok_or(INVALID)? {
+        let to = a["to"].as_array().cloned().unwrap_or_default();
+        let mut scope: Vec<String> = Vec::new();
+        for s in a["scope"].as_array().map(Vec::as_slice).unwrap_or_default() {
+            let s = s.as_str().filter(|s| hex64(s)).ok_or(INVALID)?;
+            if scope.iter().any(|x| x == s) {
+                return Err(INVALID);
+            }
+            scope.push(s.to_owned());
+        }
+        let mut supplied: Vec<(String, [u8; 32])> = Vec::new();
+        for t in tools
+            .as_ref()
+            .map(|t| t.as_array().ok_or(INVALID))
+            .transpose()?
+            .into_iter()
+            .flatten()
+        {
             let t = t.as_object().ok_or(INVALID)?;
             if t.len() != 2 {
                 return Err(INVALID);
             }
             let id = t.get("id").and_then(Value::as_str).ok_or(INVALID)?;
             let digest = digest32(t.get("digest").and_then(Value::as_str).ok_or(INVALID)?)?;
-            if !hex64(id) || approved.iter().any(|(i, _)| i == id) {
+            let duplicate = supplied.iter().any(|(i, _)| i == id);
+            if !scope.iter().any(|s| s == id) || duplicate {
                 return Err(INVALID);
             }
-            approved.push((id.to_owned(), digest));
+            supplied.push((id.to_owned(), digest));
         }
-        // Exactly one tool per selected resource: nothing extra, nothing missing.
-        if approved.len() != scope.len()
-            || !scope.iter().all(|s| approved.iter().any(|(i, _)| i == s))
-        {
-            return Err(INVALID);
-        }
-        approved.sort();
-        out.push((ability, version, approved));
+        scope.sort();
+        supplied.sort();
+        out.push(Asked {
+            ability,
+            version,
+            to,
+            scope,
+            supplied,
+        });
     }
-    Ok((!out.is_empty()).then_some(out))
+    Ok((out, any))
+}
+
+/// The approvals a save will write, checked against everything it pins.
+/// Nothing is written unless every check holds.
+///
+/// - The ability's server version equals the change's (`stale_revision`).
+/// - A supplied digest equals the live one observed on this device
+///   (`stale_revision`): only supplied digests need a live check.
+/// - A scope ID without a digest keeps its approval at the expected version,
+///   exactly, disabled; with none, the save is refused (`invalid_request`).
+/// - With no enabled tool left (an empty scope, or all disabled), `to` may
+///   keep its holders or drop some, never gain one (`invalid_request`).
+///
+/// Removal and revocation need no live check: they work offline.
+fn plan(
+    asked: &[Asked],
+    current: &Value,
+    state: &[((Id, String), State)],
+    bot: &Id,
+    live: impl Fn(&str, &str) -> Result<Option<[u8; 32]>>,
+) -> Result<Vec<Approved>> {
+    let mut out = Vec::new();
+    for a in asked {
+        let now = ability_of(current, &a.ability);
+        if now.and_then(|n| n["version"].as_u64()) != Some(a.version) {
+            return Err(STALE);
+        }
+        let prior = state_of(state, bot, &a.ability).filter(|s| s.approved.version == a.version);
+        let mut tools = Vec::new();
+        for id in &a.scope {
+            match a.supplied.iter().find(|(i, _)| i == id) {
+                Some((_, digest)) => {
+                    if live(&a.ability, id)? != Some(*digest) {
+                        return Err(STALE);
+                    }
+                    tools.push(Tool {
+                        id: id.clone(),
+                        digest: *digest,
+                        disabled: false,
+                    });
+                }
+                None => {
+                    let old = prior.and_then(|p| p.approved.tool(id)).ok_or(INVALID)?;
+                    tools.push(Tool {
+                        disabled: true,
+                        ..old.clone()
+                    });
+                }
+            }
+        }
+        if tools.iter().all(|t| t.disabled) {
+            let held: Vec<Value> = now
+                .and_then(|n| n["to"].as_array().cloned())
+                .unwrap_or_default();
+            let everyone = held.iter().any(|h| h["kind"] == "everyone");
+            if !everyone && !a.to.iter().all(|h| held.contains(h)) {
+                return Err(INVALID);
+            }
+        }
+        out.push(Approved {
+            ability: a.ability.clone(),
+            version: a.version,
+            tools,
+        });
+    }
+    Ok(out)
+}
+
+/// `groups.personal.add` checks, should that op go through native: every
+/// scope ID of a calendar ability needs a supplied digest.
+pub(crate) fn check_personal_add(change: &mut Value) -> Result<()> {
+    let (asked, _) = split(change)?;
+    if asked.iter().all(|a| a.supplied.len() == a.scope.len()) {
+        Ok(())
+    } else {
+        Err(INVALID)
+    }
 }
 
 #[derive(Deserialize)]
@@ -633,98 +778,118 @@ struct SaveIds {
     bot_id: String,
 }
 
-fn encode_request(tools: &Tools) -> String {
-    let rows: Vec<(&str, u64, Vec<(&str, String)>)> = tools
+/// `(ability, version)` pairs, as stored.
+type Versions = Vec<(String, u64)>;
+
+fn encode_plan(plan: &[Approved]) -> String {
+    let rows: Vec<Value> = plan
         .iter()
-        .map(|(a, v, t)| {
-            (
-                a.as_str(),
-                *v,
-                t.iter()
-                    .map(|(i, d)| (i.as_str(), hex::encode(d)))
-                    .collect(),
-            )
+        .map(|a| {
+            json!([
+                a.ability,
+                a.version,
+                a.tools
+                    .iter()
+                    .map(|t| json!([t.id, hex::encode(t.digest), t.disabled]))
+                    .collect::<Vec<_>>()
+            ])
         })
         .collect();
-    serde_json::to_string(&rows).expect("plain values serialize")
+    Value::Array(rows).to_string()
 }
 
-fn parse_request(raw: &str) -> Result<Tools> {
-    let rows: Vec<(String, u64, Vec<(String, String)>)> =
+fn parse_plan(raw: &str) -> Result<Vec<Approved>> {
+    let rows: Vec<(String, u64, Vec<(String, String, bool)>)> =
         serde_json::from_str(raw).map_err(|_| INVALID)?;
     rows.into_iter()
-        .map(|(a, v, t)| {
-            let t = t
+        .map(|(ability, version, tools)| {
+            let tools = tools
                 .into_iter()
-                .map(|(i, d)| Ok((i, digest32(&d)?)))
+                .map(|(id, d, disabled)| {
+                    Ok(Tool {
+                        id,
+                        digest: digest32(&d)?,
+                        disabled,
+                    })
+                })
                 .collect::<Result<_>>()?;
-            Ok((a, v, t))
+            Ok(Approved {
+                ability,
+                version,
+                tools,
+            })
         })
         .collect()
 }
 
-/// `groups.rights.save`. Without `tools`, exactly `roles::save_rights`.
-/// With them, for the bot's owner only:
-/// 1. All pins first: every ability `version` against the server's (else
-///    `stale_revision`, nothing written), and the journal must be readable.
+/// `groups.rights.save`. For a personal bot's calendar abilities, by its
+/// owner only:
+/// 1. Every pin and rule at once ([`plan`]); any mismatch answers with
+///    nothing written.
 /// 2. The approval is stored pending locally under the opId.
 /// 3. The server save under its opId, without `tools`.
 /// 4. One `tool.approve` entry bound to the versions the server produced.
-/// 5. The pending row is cleared.
+/// 5. The reply is kept under the opId.
 ///
-/// A stop between 3 and 5 leaves the approval pending: the same opId again,
-/// or the next owner read, finishes it if the server still has the versions
-/// that save produced, and drops it otherwise. Until then the ability has no
-/// approved tools for its current version, so it is paused: no partial
-/// effect.
+/// The same opId again returns that reply, or finishes what a stop left
+/// (step 3 is idempotent on the opId, step 4 on its intent). Until step 4,
+/// the ability has no live approval for its current version: paused, never
+/// partial. Anything else is exactly `roles::save_rights`.
 pub(crate) async fn save(profile: &mut Profile, input: &str) -> Result<Value> {
     let mut change: Value = object(input)?;
+    let request: [u8; 32] = Sha256::digest(change.to_string().as_bytes()).into();
     let ids: SaveIds = serde_json::from_value(change.clone()).map_err(|_| INVALID)?;
     if !commands::token(&ids.op_id) {
         return Err(INVALID);
     }
-    let Some(tools) = split(&mut change)? else {
-        return roles::save_rights(profile, input).await;
-    };
+    let (asked, any_tools) = split(&mut change)?;
     let group_part = change.to_string();
     let scope = ids.group_id.clone();
-    let group = group_of(profile, &scope)?;
     let bot = bot_id(&ids.bot_id)?;
-    let request = encode_request(&tools);
     prepare(&profile.db)?;
-    let pending: Option<(String, Option<String>)> = profile
+    let row: Option<([u8; 32], String, Option<String>, Option<String>)> = profile
         .db
         .query_row(
-            "SELECT request,produced FROM tool_pending WHERE op_id=? AND scope=? AND bot=?",
+            "SELECT request,plan,produced,result FROM tool_pending WHERE op_id=? AND scope=? AND bot=?",
             params![ids.op_id, scope, bot],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
         .optional()?;
-    if pending.as_ref().is_some_and(|(r, _)| *r != request) {
-        return Err(CONFLICT);
-    }
-    let produced = match pending.and_then(|(_, p)| p) {
-        // The server save committed earlier: only the journal is left.
-        Some(produced) => {
-            serde_json::from_str::<Vec<(String, u64)>>(&produced).map_err(|_| INVALID)?
+    let (planned, produced) = match row {
+        Some((asked_before, ..)) if asked_before != request => return Err(CONFLICT),
+        Some((_, _, _, Some(result))) => return serde_json::from_str(&result).map_err(|_| INVALID),
+        Some((_, plan, produced, None)) => {
+            let plan = parse_plan(&plan)?;
+            let produced = match produced.and_then(|p| serde_json::from_str::<Versions>(&p).ok()) {
+                Some(p) => p,
+                // Stopped during the server save: the same opId again.
+                None => {
+                    let saved = roles::save_rights(profile, &group_part).await?;
+                    record_produced(&profile.db, &ids.op_id, &saved, &plan)?
+                }
+            };
+            (plan, produced)
         }
         None => {
+            if asked.is_empty() && !any_tools {
+                return roles::save_rights(profile, input).await;
+            }
             let current = roles::read(profile, &read_input(&scope, &bot)).await?;
             if !owns(&profile.db, &scope, &bot, &current)? {
-                return Err(DENIED);
+                if any_tools {
+                    return Err(DENIED);
+                }
+                return roles::save_rights(profile, input).await;
             }
-            journal(profile, &scope, group).await?;
-            // A first save may grant the scope and approve its tools at once:
-            // the ability's version is pinned like any other.
-            if tools
-                .iter()
-                .any(|(a, v, _)| version_of(&current, a) != Some(*v))
-            {
-                return Err(STALE);
-            }
+            let group = group_of(profile, &scope)?;
+            let (state, _) = journal(profile, &scope, group).await?;
+            let db = &profile.db;
+            let planned = plan(&asked, &current, &state, &bot, |ability, id| {
+                Ok(observed(db, &scope, &bot, ability, id)?.map(|o| o.digest))
+            })?;
             profile.db.execute(
-                "INSERT OR IGNORE INTO tool_pending (op_id,scope,bot,request) VALUES (?,?,?,?)",
-                params![ids.op_id, scope, bot, request],
+                "INSERT INTO tool_pending (op_id,scope,bot,request,plan) VALUES (?,?,?,?,?)",
+                params![ids.op_id, scope, bot, request, encode_plan(&planned)],
             )?;
             let saved = match roles::save_rights(profile, &group_part).await {
                 Ok(saved) => saved,
@@ -735,20 +900,35 @@ pub(crate) async fn save(profile: &mut Profile, input: &str) -> Result<Value> {
                     return Err(e);
                 }
             };
-            let produced = produced_versions(&saved, &tools).ok_or(STALE)?;
-            profile.db.execute(
-                "UPDATE tool_pending SET produced=? WHERE op_id=?",
-                params![
-                    serde_json::to_string(&produced).expect("plain values serialize"),
-                    ids.op_id
-                ],
-            )?;
-            produced
+            let produced = record_produced(&profile.db, &ids.op_id, &saved, &planned)?;
+            (planned, produced)
         }
     };
-    approve(profile, &scope, group, bot, &ids.op_id, &tools, &produced).await?;
-    forget(&profile.db, &ids.op_id)?;
-    read(profile, &read_input(&scope, &bot)).await
+    let group = group_of(profile, &scope)?;
+    approve(profile, &scope, group, bot, &ids.op_id, &planned, &produced).await?;
+    let result = read(profile, &read_input(&scope, &bot)).await?;
+    profile.db.execute(
+        "UPDATE tool_pending SET result=? WHERE op_id=?",
+        params![result.to_string(), ids.op_id],
+    )?;
+    Ok(result)
+}
+
+fn record_produced(
+    db: &Connection,
+    op: &str,
+    saved: &Value,
+    plan: &[Approved],
+) -> Result<Versions> {
+    let produced = produced_versions(saved, plan).ok_or(STALE)?;
+    db.execute(
+        "UPDATE tool_pending SET produced=? WHERE op_id=?",
+        params![
+            serde_json::to_string(&produced).expect("plain values serialize"),
+            op
+        ],
+    )?;
+    Ok(produced)
 }
 
 fn forget(db: &Connection, op: &str) -> Result<()> {
@@ -757,35 +937,34 @@ fn forget(db: &Connection, op: &str) -> Result<()> {
 }
 
 /// The version the server gave each approved ability in its reply.
-fn produced_versions(saved: &Value, tools: &Tools) -> Option<Vec<(String, u64)>> {
-    tools
-        .iter()
-        .map(|(a, _, _)| Some((a.clone(), version_of(saved, a)?)))
+fn produced_versions(saved: &Value, plan: &[Approved]) -> Option<Versions> {
+    plan.iter()
+        .map(|a| Some((a.ability.clone(), version_of(saved, &a.ability)?)))
         .collect()
 }
 
-/// Append the one `tool.approve` entry of an opId.
+/// Append the one `tool.approve` entry of an opId, each ability bound to
+/// the version the server produced for it.
 async fn approve(
     profile: &mut Profile,
     scope: &str,
     group: Id,
     bot: Id,
     op: &str,
-    tools: &Tools,
+    plan: &[Approved],
     produced: &[(String, u64)],
 ) -> Result<()> {
-    let abilities = tools
+    let abilities = plan
         .iter()
-        .map(|(a, _, t)| {
+        .map(|a| {
             let version = produced
                 .iter()
-                .find(|(p, _)| p == a)
+                .find(|(p, _)| *p == a.ability)
                 .map(|(_, v)| *v)
                 .ok_or(STALE)?;
             Ok(Approved {
-                ability: a.clone(),
                 version,
-                tools: t.clone(),
+                ..a.clone()
             })
         })
         .collect::<Result<_>>()?;
@@ -800,13 +979,14 @@ async fn approve(
 }
 
 /// Finish or drop approvals a stop left pending in this Group. True when
-/// one was finished.
+/// one was finished. Never commits a server save nobody asked again for:
+/// one not known to have committed is dropped.
 async fn finish_pending(profile: &mut Profile, scope: &str, group: Id) -> Result<bool> {
     prepare(&profile.db)?;
     let rows: Vec<(String, Id, String, Option<String>)> = {
-        let mut q = profile
-            .db
-            .prepare("SELECT op_id,bot,request,produced FROM tool_pending WHERE scope=?")?;
+        let mut q = profile.db.prepare(
+            "SELECT op_id,bot,plan,produced FROM tool_pending WHERE scope=? AND result IS NULL AND done=0",
+        )?;
         let rows = q
             .query_map([scope], |r| {
                 Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
@@ -815,18 +995,19 @@ async fn finish_pending(profile: &mut Profile, scope: &str, group: Id) -> Result
         rows
     };
     let mut finished = false;
-    for (op, bot, request, produced) in rows {
-        let Ok(tools) = parse_request(&request) else {
+    for (op, bot, plan, produced) in rows {
+        let Ok(plan) = parse_plan(&plan) else {
             forget(&profile.db, &op)?;
             continue;
         };
-        let produced = match produced.and_then(|p| serde_json::from_str(&p).ok()) {
+        let produced: Option<Versions> = match produced.and_then(|p| serde_json::from_str(&p).ok())
+        {
             Some(p) => Some(p),
             // The receipt for this opId, if the save committed.
             None => {
                 let status = json!({"groupId": scope, "opId": op}).to_string();
                 match commands::status(profile, &status).await {
-                    Ok(s) if s["state"] == "committed" => produced_versions(&s["result"], &tools),
+                    Ok(s) if s["state"] == "committed" => produced_versions(&s["result"], &plan),
                     Ok(_) => continue,
                     Err(e)
                         if matches!(e.code(), "unavailable" | "busy" | "storage_unavailable") =>
@@ -838,14 +1019,24 @@ async fn finish_pending(profile: &mut Profile, scope: &str, group: Id) -> Result
             }
         };
         let current = roles::read(profile, &read_input(scope, &bot)).await?;
-        let still = produced.as_ref().is_some_and(|p: &Vec<(String, u64)>| {
-            p.iter().all(|(a, v)| version_of(&current, a) == Some(*v))
-        });
-        if let (true, Some(p)) = (still, produced) {
-            approve(profile, scope, group, bot, &op, &tools, &p).await?;
-            finished = true;
+        let still = produced
+            .as_ref()
+            .is_some_and(|p| p.iter().all(|(a, v)| version_of(&current, a) == Some(*v)));
+        match (still, produced) {
+            (true, Some(p)) => {
+                approve(profile, scope, group, bot, &op, &plan, &p).await?;
+                finished = true;
+                // Kept, done: a replay of the opId computes its reply.
+                profile.db.execute(
+                    "UPDATE tool_pending SET produced=?, done=1 WHERE op_id=?",
+                    params![
+                        serde_json::to_string(&p).expect("plain values serialize"),
+                        op
+                    ],
+                )?;
+            }
+            _ => forget(&profile.db, &op)?,
         }
-        forget(&profile.db, &op)?;
     }
     Ok(finished)
 }
@@ -865,8 +1056,8 @@ struct Observe {
     provider_calendar_id: String,
 }
 
-/// Durably pause the approval in force for (bot, ability, resource) unless
-/// it is paused already.
+/// Durably pause the enabled approval in force for (bot, ability, resource)
+/// unless it is paused already.
 async fn pause(
     profile: &mut Profile,
     scope: &str,
@@ -877,16 +1068,13 @@ async fn pause(
 ) -> Result<()> {
     append(profile, scope, group, |state| {
         let s = state_of(state, &bot, ability)?;
-        let (_, digest) = s.approved.tools.iter().find(|(i, _)| i == resource)?;
-        if s.paused.contains(&(resource.to_owned(), *digest)) {
-            return None;
-        }
+        let digest = s.live(resource)?;
         Some(Entry::Pause {
             group,
             bot,
             ability: ability.to_owned(),
             resource: resource.to_owned(),
-            digest: *digest,
+            digest,
             approval: s.at,
         })
     })
@@ -938,18 +1126,13 @@ pub(crate) async fn observe(profile: &mut Profile, input: &str) -> Result<Value>
         params![scope, bot, req.ability_id, req.resource_id, digest, isolated, installation],
     )?;
     let (state, _) = journal(profile, scope, group).await?;
-    let approved = state_of(&state, &bot, &req.ability_id).and_then(|s| {
-        let (_, d) = s
-            .approved
-            .tools
-            .iter()
-            .find(|(i, _)| *i == req.resource_id)?;
-        Some((*d, s.paused.contains(&(req.resource_id.clone(), *d))))
-    });
-    match approved {
-        None => Ok(json!({ "paused": false })),
-        Some((_, true)) => Ok(json!({ "paused": true })),
-        Some((d, false)) if d == digest => Ok(json!({ "paused": false })),
+    let Some(s) = state_of(&state, &bot, &req.ability_id) else {
+        return Ok(json!({ "paused": false }));
+    };
+    match s.live(&req.resource_id) {
+        // Nothing enabled to pause; a disabled tool already does not count.
+        None => Ok(json!({ "paused": s.approved.tool(&req.resource_id).is_some() })),
+        Some(approved) if approved == digest => Ok(json!({ "paused": false })),
         Some(_) => {
             pause(
                 profile,
@@ -967,14 +1150,15 @@ pub(crate) async fn observe(profile: &mut Profile, input: &str) -> Result<Value>
 
 // ---- Dispatch. ----
 
-/// The check `groups.wake.take` runs before it gives anything out. The bot
-/// is personal and run by this profile; the ability is granted with the
-/// resource in scope and on; the approval for the ability's current server
-/// version names the resource, is not paused, and its digest equals the one
-/// last observed here. Returns the take response's `selection`
-/// `{resourceId, digest, isolatedProfileId, installationId}`, the last two
-/// from the verified observation. `not_available` otherwise; a transient
-/// failure as it is.
+/// The check `groups.wake.take` runs before it gives anything out, for the
+/// owner's own bot running the owner's own tool. The bot is personal and run
+/// by this profile; the ability is granted with the resource in scope and
+/// on; the approval for the ability's current server version names the
+/// resource, enabled and unpaused, and its digest equals the one last
+/// observed here. Returns the take response's `selection` `{resourceId,
+/// digest, isolatedProfileId, installationId}`, the last two from the
+/// verified observation. `not_available` otherwise; a transient failure as
+/// it is. Never an approval for delivery to anyone.
 pub(crate) async fn for_dispatch(
     profile: &mut Profile,
     scope: &str,
@@ -999,20 +1183,12 @@ pub(crate) async fn for_dispatch(
         return Err(NOT_AVAILABLE);
     }
     let (state, _) = journal(profile, scope, group).await?;
-    let s = state_of(&state, &bot, ability)
+    let digest = state_of(&state, &bot, ability)
         .filter(|s| s.approved.version == version)
+        .and_then(|s| s.live(resource))
         .ok_or(NOT_AVAILABLE)?;
-    let (_, digest) = s
-        .approved
-        .tools
-        .iter()
-        .find(|(i, _)| i == resource)
-        .ok_or(NOT_AVAILABLE)?;
-    if s.paused.contains(&(resource.to_owned(), *digest)) {
-        return Err(NOT_AVAILABLE);
-    }
     let seen = observed(&profile.db, scope, &bot, ability, resource)?.ok_or(NOT_AVAILABLE)?;
-    if seen.digest != *digest {
+    if seen.digest != digest {
         return Err(NOT_AVAILABLE);
     }
     Ok(json!({
@@ -1042,7 +1218,15 @@ mod tests {
         hex::encode([n; 32])
     }
 
-    fn approve_entry(version: u64, tools: &[(String, [u8; 32])]) -> Vec<u8> {
+    fn tool(n: u8, d: u8, disabled: bool) -> Tool {
+        Tool {
+            id: r(n),
+            digest: [d; 32],
+            disabled,
+        }
+    }
+
+    fn approve_entry(version: u64, tools: &[Tool]) -> Vec<u8> {
         Entry::Approve {
             group: GROUP,
             bot: BOT,
@@ -1089,8 +1273,8 @@ mod tests {
     }
 
     #[test]
-    fn journal_entries_carry_ids_and_digests_only() {
-        let raw = approve_entry(3, &[(r(1), [7; 32])]);
+    fn journal_entries_round_trip_and_stay_in_their_group() {
+        let raw = approve_entry(3, &[tool(1, 7, false), tool(2, 8, true)]);
         assert_eq!(Entry::decode(&raw).map(|e| e.encode()), Some(raw.clone()));
         let other = cbor::encode(&Cbor::Map(vec![(1, Cbor::Text("approval".into()))]));
         assert_eq!(Entry::decode(&other), None);
@@ -1105,134 +1289,325 @@ mod tests {
     }
 
     #[test]
-    fn approvals_follow_versions_and_pauses_need_reapproval() {
-        let t = vec![(r(1), [7; 32])];
+    fn versions_pauses_and_disabled_tools() {
+        let t = [tool(1, 7, false)];
         let s = fold_all(&[approve_entry(3, &t)]);
-        assert_eq!(state_of(&s, &BOT, "free_busy").unwrap().approved.version, 3);
+        assert_eq!(
+            state_of(&s, &BOT, "free_busy").unwrap().live(&r(1)),
+            Some([7; 32])
+        );
         // An older approval landing later does not replace a newer one.
         let s = fold_all(&[approve_entry(4, &t), approve_entry(3, &t)]);
         assert_eq!(state_of(&s, &BOT, "free_busy").unwrap().approved.version, 4);
         // A pause names the approval it pauses.
         let s = fold_all(&[approve_entry(3, &t), pause_entry([7; 32], 1)]);
-        assert_eq!(state_of(&s, &BOT, "free_busy").unwrap().paused, t);
+        assert_eq!(state_of(&s, &BOT, "free_busy").unwrap().live(&r(1)), None);
         let s = fold_all(&[approve_entry(3, &t), pause_entry([7; 32], 9)]);
-        assert!(state_of(&s, &BOT, "free_busy").unwrap().paused.is_empty());
-        // Only a new approval (a new save) lifts it, and it can be paused again.
+        assert!(state_of(&s, &BOT, "free_busy")
+            .unwrap()
+            .live(&r(1))
+            .is_some());
+        // Only a new save lifts it.
         let s = fold_all(&[
             approve_entry(3, &t),
             pause_entry([7; 32], 1),
             approve_entry(4, &t),
         ]);
-        assert!(state_of(&s, &BOT, "free_busy").unwrap().paused.is_empty());
-        assert_ne!(
-            Entry::decode(&pause_entry([7; 32], 1)).unwrap().intent(),
-            Entry::decode(&pause_entry([7; 32], 3)).unwrap().intent()
-        );
+        assert!(state_of(&s, &BOT, "free_busy")
+            .unwrap()
+            .live(&r(1))
+            .is_some());
+        // A disabled tool never counts.
+        let s = fold_all(&[approve_entry(3, &[tool(1, 7, true)])]);
+        assert_eq!(state_of(&s, &BOT, "free_busy").unwrap().live(&r(1)), None);
     }
 
-    fn change(tools: Value, scope: Value) -> Value {
+    fn change(tools: Value, scope: Value, to: Value) -> Value {
         json!({"groupId":"g1","opId":"op1","expectedVersion":1,"botId":hex::encode(BOT),
             "about":"","skills":[],
-            "abilities":[{"abilityId":"free_busy","version":3,"to":[],"scope":scope,"tools":tools}]})
+            "abilities":[{"abilityId":"free_busy","version":3,"to":to,"scope":scope,"tools":tools}]})
     }
 
     #[test]
-    fn save_splits_tools_off_and_checks_them_against_scope() {
-        let mut c = change(json!([{"id":r(1),"digest":r(7)}]), json!([r(1)]));
-        let tools = split(&mut c).unwrap().unwrap();
+    fn split_takes_tools_off_and_checks_their_shape() {
+        let mut c = change(
+            json!([{"id":r(1),"digest":r(7)}]),
+            json!([r(1), r(2)]),
+            json!([]),
+        );
+        let (asked, any) = split(&mut c).unwrap();
+        assert!(any);
+        assert_eq!(asked[0].scope, vec![r(1), r(2)]);
         assert_eq!(
-            tools,
-            vec![("free_busy".to_string(), 3, vec![(r(1), [7; 32])])]
+            asked[0].supplied,
+            vec![(r(1), [7; 32])],
+            "a subset of scope"
         );
         let sent = c.to_string();
         assert!(
             !sent.contains("tools") && !sent.contains(&r(7)),
-            "tools never reach the Group server"
+            "never to the server"
         );
-        assert_eq!(parse_request(&encode_request(&tools)).unwrap(), tools);
-        let refused = |tools: Value, scope: Value| split(&mut change(tools, scope)).is_err();
-        assert!(refused(json!([]), json!([r(1)])), "missing");
+        let refused =
+            |tools: Value, scope: Value| split(&mut change(tools, scope, json!([]))).is_err();
+        assert!(
+            refused(json!([{"id":r(2),"digest":r(7)}]), json!([r(1)])),
+            "outside scope"
+        );
         assert!(
             refused(
-                json!([{"id":r(1),"digest":r(7)},{"id":r(2),"digest":r(7)}]),
+                json!([{"id":r(1),"digest":r(7)},{"id":r(1),"digest":r(8)}]),
                 json!([r(1)])
             ),
-            "extra"
+            "duplicate"
         );
-        assert!(
-            refused(
-                json!([{"id":r(1),"digest":r(7)},{"id":r(1),"digest":r(7)}]),
-                json!([r(1), r(1)])
-            ),
-            "repeated"
-        );
-        assert!(
-            refused(
-                json!([{"id":r(1),"digest":r(7).to_uppercase()}]),
-                json!([r(1)])
-            ),
-            "not lowercase"
-        );
-        assert!(
-            refused(json!([{"id":r(1),"digest":r(7),"name":"x"}]), json!([r(1)])),
-            "no names"
-        );
-        let mut answer = change(json!([]), json!([]));
+        assert!(refused(json!([]), json!([r(1), r(1)])), "duplicate scope");
+        assert!(refused(
+            json!([{"id":r(1),"digest":r(7).to_uppercase()}]),
+            json!([r(1)])
+        ));
+        assert!(refused(
+            json!([{"id":r(1),"digest":r(7),"name":"x"}]),
+            json!([r(1)])
+        ));
+        let mut answer = change(json!([]), json!([]), json!([]));
         answer["abilities"][0]["abilityId"] = json!("answer");
         assert!(
             split(&mut answer).is_err(),
-            "tools only for calendar abilities"
+            "tools only on calendar abilities"
         );
-        let mut none = change(json!([]), json!([]));
-        none["abilities"][0]
-            .as_object_mut()
-            .unwrap()
-            .remove("tools");
-        assert_eq!(split(&mut none).unwrap(), None);
     }
 
-    /// A first save may grant a scope and approve its tools together: the
-    /// approval is bound to the version that save produces and counts only
-    /// once both the server save and the journal entry have committed.
+    fn current(version: u64, to: Value) -> Value {
+        json!({"personal":true,"abilities":[{"abilityId":"free_busy","version":version,"to":to,
+            "scope":[{"id":r(1),"on":true},{"id":r(2),"on":true}]}]})
+    }
+
+    fn asked(scope: &[u8], supplied: &[(u8, u8)], to: Value) -> Vec<Asked> {
+        vec![Asked {
+            ability: "free_busy".into(),
+            version: 3,
+            to: to.as_array().cloned().unwrap(),
+            scope: scope.iter().map(|n| r(*n)).collect(),
+            supplied: supplied.iter().map(|(n, d)| (r(*n), [*d; 32])).collect(),
+        }]
+    }
+
+    /// Live digests on this device: r(1) and r(2) are at 7 and 8.
+    fn live(_: &str, id: &str) -> Result<Option<[u8; 32]>> {
+        Ok(if id == r(1) {
+            Some([7; 32])
+        } else if id == r(2) {
+            Some([8; 32])
+        } else {
+            None
+        })
+    }
+
     #[test]
-    fn an_approval_counts_only_at_the_current_server_version() {
-        let db = Connection::open_in_memory().unwrap();
-        let t = vec![(r(1), [7; 32])];
-        let rights = |version: u64| {
-            json!({"personal":true,"abilities":[{"abilityId":"free_busy","version":version,
-                "scope":[{"id":r(1),"name":"Work","on":true}]}]})
-        };
-        // The first save produced version 4, but its entry has not landed:
-        // no tool, paused.
-        let mut before = rights(4);
-        merge(&db, "g1", &BOT, &[], &mut before).unwrap();
-        assert!(before["abilities"][0]["scope"][0].get("tool").is_none());
-        assert_eq!(before["abilities"][0]["paused"], "changed");
-        // Both committed: approved.
-        let state = fold_all(&[approve_entry(4, &t)]);
-        let mut v4 = rights(4);
-        merge(&db, "g1", &BOT, &state, &mut v4).unwrap();
-        assert_eq!(
-            v4["abilities"][0]["scope"][0]["tool"],
-            json!({"digest":r(7)})
-        );
-        assert!(v4["abilities"][0].get("paused").is_none());
-        // The server moved on: the approval no longer counts.
-        let mut v5 = rights(5);
-        merge(&db, "g1", &BOT, &state, &mut v5).unwrap();
-        assert!(v5["abilities"][0]["scope"][0].get("tool").is_none());
-        assert_eq!(v5["abilities"][0]["paused"], "changed");
-        // Observed something else on this device: changed.
-        prepare(&db).unwrap();
-        db.execute(
-            "INSERT INTO tool_observed VALUES ('g1',?,?,?,?,'iso','inst')",
-            params![BOT, "free_busy", r(1), [8u8; 32]],
+    fn plan_keeps_unsupplied_ids_disabled_and_checks_supplied_ones_live() {
+        let me = json!([{"kind":"person","memberId":"m1"}]);
+        let prior = fold_all(&[approve_entry(3, &[tool(1, 7, false), tool(2, 5, false)])]);
+        // r(2) not supplied: its old pin, exactly, disabled. r(1) live.
+        let p = plan(
+            &asked(&[1, 2], &[(1, 7)], me.clone()),
+            &current(3, me.clone()),
+            &prior,
+            &BOT,
+            live,
         )
         .unwrap();
-        let mut seen = rights(4);
-        merge(&db, "g1", &BOT, &state, &mut seen).unwrap();
-        assert_eq!(seen["abilities"][0]["scope"][0]["tool"]["changed"], true);
-        assert_eq!(seen["abilities"][0]["paused"], "changed");
+        assert_eq!(p[0].tools, vec![tool(1, 7, false), tool(2, 5, true)]);
+        // A supplied digest that is not the live one.
+        assert_eq!(
+            plan(
+                &asked(&[1], &[(1, 9)], me.clone()),
+                &current(3, me.clone()),
+                &prior,
+                &BOT,
+                live
+            ),
+            Err(STALE)
+        );
+        // A new scope ID with no earlier approval and no digest.
+        assert_eq!(
+            plan(
+                &asked(&[1, 4], &[(1, 7)], me.clone()),
+                &current(3, me.clone()),
+                &prior,
+                &BOT,
+                live
+            ),
+            Err(INVALID)
+        );
+        // The earlier approval is for another version: nothing to keep.
+        let older = fold_all(&[approve_entry(2, &[tool(2, 5, false)])]);
+        assert_eq!(
+            plan(
+                &asked(&[2], &[], me.clone()),
+                &current(3, me.clone()),
+                &older,
+                &BOT,
+                live
+            ),
+            Err(INVALID)
+        );
+        // Pins: the server's version moved.
+        assert_eq!(
+            plan(
+                &asked(&[1], &[(1, 7)], me.clone()),
+                &current(4, me.clone()),
+                &prior,
+                &BOT,
+                live
+            ),
+            Err(STALE)
+        );
+    }
+
+    /// A first save may grant a scope and approve its tools together: with no
+    /// earlier approval, every scope ID is supplied, and the approval is
+    /// bound to the version that save produces.
+    #[test]
+    fn a_first_save_grants_and_approves_together() {
+        let p = plan(
+            &asked(&[1, 2], &[(1, 7), (2, 8)], json!([])),
+            &current(3, json!([])),
+            &[],
+            &BOT,
+            live,
+        )
+        .unwrap();
+        assert!(p[0].tools.iter().all(|t| !t.disabled));
+    }
+
+    #[test]
+    fn a_dormant_ability_never_gains_holders() {
+        let me = json!([{"kind":"person","memberId":"m1"}]);
+        let more = json!([{"kind":"person","memberId":"m1"},{"kind":"role","roleId":"r1"}]);
+        let prior = fold_all(&[approve_entry(3, &[tool(1, 7, false)])]);
+        // All disabled: the same holders or fewer only.
+        assert!(plan(
+            &asked(&[1], &[], me.clone()),
+            &current(3, me.clone()),
+            &prior,
+            &BOT,
+            live
+        )
+        .is_ok());
+        assert!(plan(
+            &asked(&[1], &[], json!([])),
+            &current(3, me.clone()),
+            &prior,
+            &BOT,
+            live
+        )
+        .is_ok());
+        assert_eq!(
+            plan(
+                &asked(&[1], &[], more.clone()),
+                &current(3, me.clone()),
+                &prior,
+                &BOT,
+                live
+            ),
+            Err(INVALID)
+        );
+        // Clearing the last calendar: valid with the holders it had or fewer.
+        assert!(plan(
+            &asked(&[], &[], me.clone()),
+            &current(3, me.clone()),
+            &prior,
+            &BOT,
+            live
+        )
+        .is_ok());
+        assert_eq!(
+            plan(
+                &asked(&[], &[], more.clone()),
+                &current(3, me.clone()),
+                &prior,
+                &BOT,
+                live
+            ),
+            Err(INVALID)
+        );
+        // With a live tool, holders may grow.
+        assert!(plan(
+            &asked(&[1], &[(1, 7)], more),
+            &current(3, me),
+            &prior,
+            &BOT,
+            live
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn removal_and_revocation_need_no_live_check() {
+        let offline =
+            |_: &str, _: &str| -> Result<Option<[u8; 32]>> { Err(Failure("unavailable")) };
+        let prior = fold_all(&[approve_entry(3, &[tool(1, 7, false), tool(2, 8, false)])]);
+        // Remove r(2), keep r(1) disabled: no live lookup at all.
+        assert!(plan(
+            &asked(&[1], &[], json!([])),
+            &current(3, json!([])),
+            &prior,
+            &BOT,
+            offline
+        )
+        .is_ok());
+        assert!(plan(
+            &asked(&[], &[], json!([])),
+            &current(3, json!([])),
+            &prior,
+            &BOT,
+            offline
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn personal_add_needs_a_digest_for_every_scope_id() {
+        let mut all = change(json!([{"id":r(1),"digest":r(7)}]), json!([r(1)]), json!([]));
+        assert!(check_personal_add(&mut all).is_ok());
+        let mut some = change(
+            json!([{"id":r(1),"digest":r(7)}]),
+            json!([r(1), r(2)]),
+            json!([]),
+        );
+        assert_eq!(check_personal_add(&mut some), Err(INVALID));
+    }
+
+    #[test]
+    fn plans_round_trip_through_storage() {
+        let p = vec![Approved {
+            ability: "free_busy".into(),
+            version: 3,
+            tools: vec![tool(1, 7, false), tool(2, 8, true)],
+        }];
+        assert_eq!(parse_plan(&encode_plan(&p)).unwrap(), p);
+    }
+
+    #[test]
+    fn read_merges_only_live_approvals_at_the_current_version() {
+        let db = Connection::open_in_memory().unwrap();
+        let state = fold_all(&[approve_entry(3, &[tool(1, 7, false), tool(2, 8, true)])]);
+        let mut v3 = current(3, json!([]));
+        merge(&db, "g1", &BOT, &state, &mut v3).unwrap();
+        let scope = &v3["abilities"][0]["scope"];
+        assert_eq!(scope[0]["tool"], json!({"digest":r(7)}));
+        assert_eq!(
+            scope[1]["tool"],
+            json!({"digest":r(8),"changed":true}),
+            "disabled"
+        );
+        assert_eq!(v3["abilities"][0]["paused"], "changed");
+        // Before the entry lands, or after the server moved on: no tools.
+        let mut v4 = current(4, json!([]));
+        merge(&db, "g1", &BOT, &state, &mut v4).unwrap();
+        assert!(v4["abilities"][0]["scope"][0].get("tool").is_none());
+        assert_eq!(v4["abilities"][0]["paused"], "changed");
     }
 
     #[test]
