@@ -332,6 +332,13 @@ async fn the_owner_asking_their_bot_alone_is_raised_by_the_trigger_and_published
     )
     .unwrap();
     let jo_handle = first_handle(&mut jo_p).await;
+    // Private calls need a verified watch running in that profile.
+    let (_, _jo_watch) = super::watch(
+        &mut jo_p,
+        &json!({"groupId": jo_handle, "channelIds": [general]}).to_string(),
+    )
+    .await
+    .unwrap();
     call(
         &mut jo_p,
         Operation::PrivateChannels,
@@ -415,6 +422,7 @@ async fn the_owner_asking_their_bot_alone_is_raised_by_the_trigger_and_published
         "{opened}"
     );
 
+    drop(_jo_watch);
     drop(mina);
     drop(jo_p);
     stop.send(()).unwrap();
