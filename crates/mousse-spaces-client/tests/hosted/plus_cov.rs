@@ -1670,3 +1670,95 @@ async fn hosted_bot_keys_are_discovered_across_members_and_end_with_removal_or_r
     }
     let _ = h.stop.send(());
 }
+
+/// Rows of `table` in the profile's `client.sqlite`; 0 when it was never
+/// made.
+fn rows(dir: &Path, table: &str) -> i64 {
+    let db = rusqlite::Connection::open(dir.join("client.sqlite")).unwrap();
+    let made: bool = db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?)",
+            [table],
+            |r| r.get(0),
+        )
+        .unwrap();
+    if !made {
+        return 0;
+    }
+    db.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
+        .unwrap()
+}
+
+/// A cold process on a Plus-hosted Group holds no pass. A new receipt, a new
+/// publication, a journal append and a wake open each answer
+/// `pass_required` with one `pass.needed` (purpose `open`) and write
+/// nothing: no receipt row, no publication, no journal record, no
+/// single-use open, no bot binding. With the pass supplied, the same
+/// receipt and publication go through once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cold_hosted_process_writes_nothing_for_owner_writes_before_its_pass() {
+    let mut h = hosted().await;
+    let group = h.group.clone();
+    let channel = h.channel.clone();
+    let bot = personal_bot(&mut h);
+    let a = ask(&mut h, &bot, "ask-cold", None);
+    let v = versions(&mut h.p, &group);
+    let record = record_of(&group, "receipt-cold", &a, &bot, &v);
+    let (commit, receipt) = commit_of(&group, &a, &bot, &v);
+    let lookup = json!({"groupId":group,"opId":receipt["opId"]});
+    let rows_at = json!({"groupId":group,"botId":bot});
+    let action = "ab".repeat(32);
+    let append = json!({"groupId":group,"id":action,
+        "next":{"digest":"d1","attempt":"a1"}});
+    let journal = json!({"groupId":group,"id":action});
+    let fence = json!({"group":group,"requestId":a.request,"step":a.request});
+    let open = json!({"groupId":group,"requestId":a.request,"fence":fence});
+    let binds = rows(h.dir.path(), "bot_key_binds");
+
+    kill(std::mem::replace(&mut h.p, Pipe::start(h.dir.path())));
+    h.p.call("hello", &json!({"version":2}));
+    for (op, input) in [
+        ("groups.owner.receipts.record", &record),
+        ("groups.owner.publication.commit", &commit),
+        ("groups.owner.journal.append", &append),
+        ("groups.wake.open", &open),
+    ] {
+        let (events, reply) = h.p.call(op, input);
+        assert_eq!(reply["error"], "pass_required", "{op}: {reply}");
+        let asked = needs(&events);
+        assert_eq!(asked.len(), 1, "{op}: {events:?}");
+        assert_eq!(asked[0]["purpose"], "open", "{op}");
+        assert_eq!(asked[0]["groupId"], group, "{op}");
+    }
+    assert_eq!(rows(h.dir.path(), "group_opens"), 0, "no open recorded");
+    assert_eq!(rows(h.dir.path(), "bot_key_binds"), binds, "no binding");
+
+    let pass = open_pass(&h);
+    assert_eq!(h.p.call("groups.pass.supply", &pass).1["result"], json!({}));
+    watch(&mut h.p, &group, &channel);
+    let (_, stored) = h.p.call("groups.owner.receipts", &rows_at);
+    assert_eq!(stored["result"]["records"], json!([]), "{stored}");
+    assert_eq!(
+        h.p.call("groups.owner.publication.lookup", &lookup).1["result"],
+        "absent"
+    );
+    assert_eq!(
+        h.p.call("groups.owner.journal.read", &journal).1["result"],
+        json!({})
+    );
+    // The retry: each stored once.
+    let (_, row) = h.p.call("groups.owner.receipts.record", &record);
+    assert_eq!(row["result"]["receipt"]["requestId"], a.request, "{row}");
+    let (_, stored) = h.p.call("groups.owner.receipts", &rows_at);
+    assert_eq!(stored["result"]["records"], json!([row["result"]]));
+    assert_eq!(
+        h.p.call("groups.owner.publication.commit", &commit).1["result"],
+        receipt
+    );
+    assert_eq!(
+        h.p.call("groups.owner.journal.append", &append).1["result"],
+        json!({"accepted":true})
+    );
+    kill(h.p);
+    let _ = h.stop.send(());
+}
