@@ -169,6 +169,24 @@ fn post(
     bot.send(&raw, &meta, None, 1)
 }
 
+/// A bot's reply answering the mention in message `to`, as every bot reply
+/// must (rights::check_reply).
+fn answer(
+    bot: &spaces_store::BotSession<'_>,
+    (raw, meta): (Vec<u8>, Vec<u8>),
+    to: u8,
+) -> spaces_store::Result<spaces_store::Ack> {
+    bot.send(&raw, &meta, Some([to; 16]), 1)
+}
+
+impl Atlas {
+    /// The owner lets everyone ask `bot`, through the signed setting.
+    fn grant(&self, bot: Id, op: u8) {
+        self.by(MINA, op, self.right(bot, true, vec![], vec![]))
+            .unwrap();
+    }
+}
+
 fn denied<T>(r: spaces_store::Result<T>) -> bool {
     matches!(r, Err(Policy(Denied)))
 }
@@ -212,25 +230,42 @@ fn a_bot_reads_and_posts_only_in_its_channels() {
         ids(build.channel_list(None, 24).unwrap()),
         [a.general, a.design]
     );
+    // Jo asks Build in Design, and anyone may ask it.
+    a.grant(a.build, 30);
+    a.says(JO, a.design, 9, vec![a.build]).unwrap();
     a.says(JO, a.design, 1, vec![]).unwrap();
     assert!(denied(notes.history(a.design, None, 12)));
-    assert_eq!(build.history(a.design, None, 12).unwrap().rows.len(), 1);
-    assert!(denied(post(
+    assert_eq!(build.history(a.design, None, 12).unwrap().rows.len(), 2);
+    // Outside its channels a bot is denied, even answering a mention there.
+    assert!(denied(answer(
         &notes,
-        a.reply(NOTES, a.notes, a.design, 2, vec![])
+        a.reply(NOTES, a.notes, a.design, 2, vec![]),
+        9
     )));
-    post(&build, a.reply(BUILD, a.build, a.design, 3, vec![])).unwrap();
-    // A bot signs only as itself, under its owner, and always names itself.
+    // Where nobody asked it, a bot is denied even with the right granted:
+    // no message answered, or one that never mentioned it.
     assert!(denied(post(
         &build,
-        a.reply(BUILD, a.notes, a.design, 4, vec![])
+        a.reply(BUILD, a.build, a.design, 7, vec![])
+    )));
+    assert!(denied(answer(
+        &build,
+        a.reply(BUILD, a.build, a.design, 8, vec![]),
+        1
+    )));
+    answer(&build, a.reply(BUILD, a.build, a.design, 3, vec![]), 9).unwrap();
+    // A bot signs only as itself, under its owner, and always names itself.
+    assert!(denied(answer(
+        &build,
+        a.reply(BUILD, a.notes, a.design, 4, vec![]),
+        9
     )));
     let forged = Message {
         member: a.owner,
         ..a.message(BUILD, a.design, 5)
     };
     let (raw, meta) = a.signed(forged, BUILD, vec![], Some(a.build));
-    assert!(denied(build.send(&raw, &meta.unwrap(), None, 1)));
+    assert!(denied(build.send(&raw, &meta.unwrap(), Some([9; 16]), 1)));
     let (raw, _) = a.reply(BUILD, a.build, a.design, 6, vec![]);
     assert!(denied(a.person(JO).send(&raw, 1)));
     // A bot's reply is marked as one in the history people read.
@@ -283,14 +318,21 @@ fn a_bots_mention_of_another_bot_is_not_an_invocation() {
         .store
         .bot(&proof(a.group, &key(NOTES), Login::Bot))
         .unwrap();
-    post(&build, a.reply(BUILD, a.build, a.general, 1, vec![a.notes])).unwrap();
+    a.grant(a.build, 30);
+    a.says(JO, a.general, 9, vec![a.build]).unwrap();
+    answer(
+        &build,
+        a.reply(BUILD, a.build, a.general, 1, vec![a.notes]),
+        9,
+    )
+    .unwrap();
     assert_eq!(
         a.person(MINA)
             .history(a.general, None, 12)
             .unwrap()
             .rows
             .len(),
-        1
+        2
     );
     assert!(notes.mentions(0, 12).unwrap().is_empty());
 }
@@ -336,10 +378,12 @@ fn a_committed_reply_is_found_by_id_after_access_changes() {
         .store
         .bot(&proof(a.group, &key(BUILD), Login::Bot))
         .unwrap();
+    a.grant(a.build, 29);
+    a.says(JO, a.design, 9, vec![a.build]).unwrap();
     let reply = a.reply(BUILD, a.build, a.design, 1, vec![]);
     let id = Message::verify(&reply.0).unwrap().0.id;
     assert_eq!(build.sent(id).unwrap(), None);
-    let ack = post(&build, reply.clone()).unwrap();
+    let ack = answer(&build, reply.clone(), 9).unwrap();
     assert_eq!(build.sent(id).unwrap().map(|s| s.ack), Some(ack.clone()));
     // People and other bots learn nothing about it.
     assert_eq!(a.person(JO).sent(id).unwrap(), None);
@@ -363,7 +407,7 @@ fn a_committed_reply_is_found_by_id_after_access_changes() {
         build.sent(id).unwrap().map(|s| (s.ack, s.purged)),
         Some((ack, false))
     );
-    assert!(denied(post(&build, reply)));
+    assert!(denied(answer(&build, reply, 9)));
 }
 
 #[test]
@@ -373,9 +417,15 @@ fn clients_from_before_bots_still_read_every_message() {
         .store
         .bot(&proof(a.group, &key(BUILD), Login::Bot))
         .unwrap();
+    a.grant(a.build, 30);
     a.says(JO, a.general, 1, vec![]).unwrap();
     a.says(JO, a.general, 2, vec![a.build]).unwrap();
-    post(&build, a.reply(BUILD, a.build, a.general, 3, vec![a.notes])).unwrap();
+    answer(
+        &build,
+        a.reply(BUILD, a.build, a.general, 3, vec![a.notes]),
+        2,
+    )
+    .unwrap();
     let page = a.person(MINA).history(a.general, None, 12).unwrap();
     assert_eq!(page.rows.len(), 3);
     for row in &page.rows {
@@ -393,8 +443,9 @@ fn retention_can_delete_messages_with_mentions_and_replies() {
         .store
         .bot(&proof(a.group, &key(BUILD), Login::Bot))
         .unwrap();
+    a.grant(a.build, 30);
     a.says(JO, a.general, 1, vec![a.build]).unwrap();
-    post(&build, a.reply(BUILD, a.build, a.general, 2, vec![])).unwrap();
+    answer(&build, a.reply(BUILD, a.build, a.general, 2, vec![]), 1).unwrap();
     let file = a
         .root
         .path()
@@ -486,9 +537,11 @@ fn a_purged_reply_is_still_reported_as_committed() {
         .store
         .bot(&proof(a.group, &key(BUILD), Login::Bot))
         .unwrap();
+    a.grant(a.build, 30);
+    a.says(JO, a.general, 9, vec![a.build]).unwrap();
     let reply = a.reply(BUILD, a.build, a.general, 1, vec![]);
     let id = Message::verify(&reply.0).unwrap().0.id;
-    let ack = post(&build, reply.clone()).unwrap();
+    let ack = answer(&build, reply.clone(), 9).unwrap();
     let file = a
         .root
         .path()
@@ -501,8 +554,9 @@ fn a_purged_reply_is_still_reported_as_committed() {
         .unwrap();
     let sent = build.sent(id).unwrap().unwrap();
     assert_eq!((sent.ack.clone(), sent.purged), (ack.clone(), true));
-    // A retry resolves to the original receipt instead of committing again.
-    assert_eq!(post(&build, reply).unwrap(), ack);
+    // A retry resolves to the original receipt instead of committing again,
+    // also with the mention it answered purged.
+    assert_eq!(answer(&build, reply, 9).unwrap(), ack);
     assert!(a
         .person(MINA)
         .history(a.general, None, 12)
@@ -543,6 +597,7 @@ fn storage_admission_counts_annotations_mentions_and_receipts() {
         read_only: false,
     };
     let used = || a.store.usage(a.group).unwrap().logical_bytes;
+    a.grant(a.build, 30);
     let start = used();
     let (raw, meta) = a.signed(a.message(JO, a.general, 1), JO, vec![a.build], None);
     let meta = meta.unwrap();
@@ -567,7 +622,7 @@ fn storage_admission_counts_annotations_mentions_and_receipts() {
     // A bot reply also keeps a receipt that survives retention.
     let (reply, reply_meta) = a.reply(BUILD, a.build, a.general, 2, vec![]);
     let cost = 169 + reply.len() as u64 + 32 + reply_meta.len() as u64 + 80;
-    build.send(&reply, &reply_meta, None, 1).unwrap();
+    build.send(&reply, &reply_meta, Some([1; 16]), 1).unwrap();
     assert_eq!(used(), annotated + cost);
 }
 
@@ -620,11 +675,20 @@ fn with_no_right_saved_a_bot_answers_nobody_until_an_editor_grants_it() {
     let (raw, meta) = a.reply(BUILD, a.build, a.design, 2, vec![]);
     assert!(denied(build.send(&raw, &meta, None, 1)));
     assert!(denied(build.send(&raw, &meta, Some([1; 16]), 1)));
-    assert!(a.person(MINA).answer_right(a.build).unwrap().right.is_none());
+    assert!(a
+        .person(MINA)
+        .answer_right(a.build)
+        .unwrap()
+        .right
+        .is_none());
     // A member who may not edit is told only that they may not ask.
-    assert_eq!(a.person(JO).answer_right(a.build).unwrap().allowed, Some(false));
+    assert_eq!(
+        a.person(JO).answer_right(a.build).unwrap().allowed,
+        Some(false)
+    );
     // The owner grants it through the normal setting; then it answers.
-    a.by(MINA, 20, a.right(a.build, false, vec![], vec![a.jo])).unwrap();
+    a.by(MINA, 20, a.right(a.build, false, vec![], vec![a.jo]))
+        .unwrap();
     build.send(&raw, &meta, Some([1; 16]), 1).unwrap();
 }
 
