@@ -1272,6 +1272,31 @@ fn enrolling_a_device_starts_a_new_epoch_sealed_to_it() {
     );
 }
 
+/// Where a conversation stands is seen by its current readers only: the
+/// live `private` event tells no one else that it exists.
+#[test]
+fn only_a_conversations_current_readers_see_where_it_stands() {
+    let a = atlas();
+    a.parent(a.general, 1);
+    let conv = [67; 16];
+    a.start(JO, a.jo, conv, a.general, &[], &[]).unwrap();
+    let marks = |n: u8| a.person(n).private_marks().unwrap();
+    let jo = marks(JO);
+    assert_eq!(jo.len(), 1);
+    assert_eq!((jo[0].conversation, jo[0].channel), (conv, a.general));
+    assert!(jo[0].head >= 1);
+    assert_eq!(marks(MINA).len(), 1, "the owner reads it");
+    assert!(marks(KIM).is_empty(), "outside it");
+    // Added, Kim sees it and everyone's epoch moves; removed, Kim sees
+    // nothing of it again.
+    a.person(JO).private_add(conv, a.kim).unwrap();
+    assert_eq!(marks(KIM).len(), 1);
+    assert!(marks(JO)[0].epoch > jo[0].epoch);
+    a.person(JO).private_remove(conv, a.kim).unwrap();
+    assert!(marks(KIM).is_empty(), "removed");
+    assert_eq!(marks(JO).len(), 1);
+}
+
 /// A device added to a member (the phone a desktop's link adds) joins in a
 /// new epoch with its own seal key. No earlier epoch is sealed to it again.
 #[test]

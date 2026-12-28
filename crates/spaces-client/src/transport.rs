@@ -1,4 +1,4 @@
-use crate::{now, random, Address, Endpoint, Error, Result, SoftwareKey, Trust};
+use crate::{locator, now, random, Address, Endpoint, Error, Reach, Result, SoftwareKey, Trust};
 use futures_util::{SinkExt, StreamExt};
 use sha2::{Digest, Sha256};
 use spaces_core::{
@@ -133,15 +133,84 @@ async fn connect_via(endpoint: &Endpoint, dial: Option<&[SocketAddr]>) -> Result
         (Some([]), _) => return Err(Error::Transport),
         (Some(dial), _) => dial.to_vec(),
         (None, Address::Socket(addr)) => vec![*addr],
-        (None, Address::Name { host, port }) => lookup_host((host.as_str(), *port))
-            .await
-            .map_err(|_| Error::Transport)?
-            .collect(),
+        (None, Address::Name { host, port }) => {
+            let found = resolve(host, *port).await?;
+            match endpoint.reach {
+                Reach::Checked { private } => allowed(host, *port, private, found)?,
+                Reach::Any => found,
+            }
+        }
     };
     eyeballs::race(addrs, |addr| {
         setup(addr, endpoint, name.clone(), connector.clone(), pinned)
     })
     .await
+}
+
+/// Test builds of dependents only: what a host name resolves to.
+#[cfg(feature = "test-names")]
+static TEST_NAMES: std::sync::Mutex<Vec<(String, Vec<std::net::IpAddr>)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Make `host` resolve to `ips` in this process (feature `test-names`).
+#[cfg(feature = "test-names")]
+pub fn resolve_name_for_tests(host: &str, ips: Vec<std::net::IpAddr>) {
+    let mut names = TEST_NAMES.lock().unwrap_or_else(|e| e.into_inner());
+    names.retain(|(name, _)| name != host);
+    names.push((host.to_owned(), ips));
+}
+
+/// Every address `host` has.
+async fn resolve(host: &str, port: u16) -> Result<Vec<SocketAddr>> {
+    #[cfg(feature = "test-names")]
+    {
+        let named = TEST_NAMES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .find(|(name, _)| name == host)
+            .map(|(_, ips)| ips.clone());
+        if let Some(ips) = named {
+            return Ok(ips
+                .into_iter()
+                .map(|ip| SocketAddr::new(ip, port))
+                .collect());
+        }
+    }
+    Ok(lookup_host((host, port))
+        .await
+        .map_err(|_| Error::Transport)?
+        .collect())
+}
+
+/// For a server trusted by host name: only the resolved addresses the link
+/// address rules allow, a private one only for a server reviewed as private.
+fn allowed(
+    host: &str,
+    port: u16,
+    private: bool,
+    found: Vec<SocketAddr>,
+) -> Result<Vec<SocketAddr>> {
+    let origin = if port == 443 {
+        format!("https://{host}")
+    } else {
+        format!("https://{host}:{port}")
+    };
+    let origin: locator::Origin = origin.parse().map_err(|_| Error::Blocked)?;
+    let kept: Vec<SocketAddr> = found
+        .into_iter()
+        .filter(|a| match origin.check_resolved(a.ip()) {
+            Ok(locator::AddressPolicy::Public | locator::AddressPolicy::Resolve) => true,
+            Ok(locator::AddressPolicy::ConfirmPrivate | locator::AddressPolicy::SameMachine) => {
+                private
+            }
+            Err(_) => false,
+        })
+        .collect();
+    if kept.is_empty() {
+        return Err(Error::Blocked);
+    }
+    Ok(kept)
 }
 
 /// Accepts any certificate chain and name, and still checks the handshake
@@ -621,7 +690,7 @@ impl Transport {
         }
         let mut fields = Fields::decode(&response.body)?;
         match response.kind.as_str() {
-            "error" => Err(match fields.text(1)?.as_str() {
+            "error" => Err(match diag(fields.text(1)?).as_str() {
                 "access_denied" => Error::Denied,
                 "name_unavailable" => Error::NameUnavailable,
                 "invalid_name" => Error::InvalidName,
@@ -745,7 +814,7 @@ where
             let mut fields = Fields::decode(&frame.body)?;
             return match frame.kind.as_str() {
                 "ok" => Ok(LiveFrame::Reply(fields)),
-                "error" => Err(match fields.text(1)?.as_str() {
+                "error" => Err(match diag(fields.text(1)?).as_str() {
                     "access_denied" => Error::Denied,
                     "name_unavailable" => Error::NameUnavailable,
                     "invalid_name" => Error::InvalidName,
@@ -818,11 +887,75 @@ pub(crate) mod legacy {
     }
 }
 
+/// Debug builds only, and only with `MOUSSE_SPACES_DIAG` set: name each
+/// server error code on stderr, as codes this client does not know all read
+/// as `Invalid`.
+fn diag(code: String) -> String {
+    #[cfg(debug_assertions)]
+    if std::env::var_os("MOUSSE_SPACES_DIAG").is_some() {
+        eprintln!("mousse-spaces diag: server error {code}");
+    }
+    code
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use tokio::net::TcpListener;
     use tokio_tungstenite::{accept_async, client_async};
+
+    fn at(ip: &str) -> SocketAddr {
+        SocketAddr::new(ip.parse().unwrap(), 8443)
+    }
+
+    /// A server trusted by host name is reached only where the link
+    /// address rules allow, and on a private address only if it was
+    /// reviewed there.
+    #[test]
+    fn a_trusted_name_reaches_only_the_addresses_the_rules_allow() {
+        let host = "spaces.example.com";
+        for blocked in ["127.0.0.1", "169.254.169.254", "0.0.0.0", "224.0.0.1"] {
+            assert!(
+                matches!(
+                    allowed(host, 8443, true, vec![at(blocked)]),
+                    Err(Error::Blocked)
+                ),
+                "{blocked}"
+            );
+        }
+        assert!(matches!(
+            allowed(host, 8443, true, vec![]),
+            Err(Error::Blocked)
+        ));
+        // An allowed address is kept and a blocked one beside it dropped.
+        assert_eq!(
+            allowed(
+                host,
+                8443,
+                false,
+                vec![at("127.0.0.1"), at("93.184.216.34")]
+            )
+            .unwrap(),
+            vec![at("93.184.216.34")]
+        );
+        // Reviewed public: a private address is not reached. Reviewed private: it is.
+        assert!(matches!(
+            allowed(host, 8443, false, vec![at("192.168.1.10")]),
+            Err(Error::Blocked)
+        ));
+        assert_eq!(
+            allowed(host, 8443, true, vec![at("192.168.1.10")]).unwrap(),
+            vec![at("192.168.1.10")]
+        );
+        // The default port is named the way origins name it.
+        assert!(allowed(
+            host,
+            443,
+            false,
+            vec![SocketAddr::new("93.184.216.34".parse().unwrap(), 443)]
+        )
+        .is_ok());
+    }
 
     #[tokio::test]
     async fn idle_event_socket_sends_ping_and_delivers_event() {

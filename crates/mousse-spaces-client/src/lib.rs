@@ -13,7 +13,7 @@ pub use profile::{Enrollment, HostedKeyStore, PrivateServer, Profile};
 use serde::Deserialize;
 use serde_json::Value;
 use spaces_client::Error;
-pub use spaces_client::{Address, Endpoint, Trust};
+pub use spaces_client::{Address, Endpoint, Reach, Trust};
 pub use spaces_core::{
     wire::{Purpose, SpaceRecord, SpaceSigner},
     Id, PublicKey,
@@ -48,6 +48,7 @@ impl From<Error> for Failure {
             Error::ResetRequired => Self("reset_required"),
             Error::ReadersNotReady => Self("readers_not_ready"),
             Error::ReadersChanged => Self("readers_changed"),
+            Error::Blocked => Self("blocked_address"),
             Error::StorageUnavailable | Error::Outbox => STORAGE,
             _ => Self("unavailable"),
         }

@@ -6,16 +6,13 @@
 //! Written without a local build (owner directive); CI runs it.
 use crate::{Enrollment, Operation, Profile};
 use common::{key, serve};
-use mousse_net_core::identity::SoftwareKey;
 use serde_json::{json, Value};
-use spaces_core::{rights::AnswerRight, wire::Action, Command, Id};
+use spaces_core::{Command, Id};
 use spaces_store::Service;
 
 #[path = "../../tests/common/mod.rs"]
 #[allow(clippy::duplicate_mod)]
 mod common;
-
-const BOT_SECRET: [u8; 32] = [21; 32];
 
 async fn call(p: &mut Profile, op: Operation, input: Value) -> Result<Value, &'static str> {
     p.request(op, &input.to_string())
@@ -62,36 +59,6 @@ async fn a_request_raises_one_card_once_and_never_for_a_stale_or_unallowed_asker
     };
     let jo = admit(2, "Jo", 4);
     let sam = admit(3, "Sam", 5);
-    let bot_key = SoftwareKey::from_secret_bytes(&BOT_SECRET).unwrap();
-    let bot = mina_session
-        .apply(
-            [4; 16],
-            rev(&mina_session),
-            Command::RegisterPersonalBot {
-                name: "Notes".into(),
-                key: bot_key.public_key(),
-            },
-        )
-        .unwrap()
-        .id;
-    mina_session
-        .apply([5; 16], rev(&mina_session), Command::ApproveBot(bot))
-        .unwrap();
-    mina_session
-        .apply(
-            [6; 16],
-            rev(&mina_session),
-            Command::SetAnswerRight {
-                bot,
-                right: AnswerRight {
-                    everyone: false,
-                    roles: vec![],
-                    people: vec![jo, sam],
-                },
-            },
-        )
-        .unwrap();
-    drop(mina_session);
     drop(store);
     let (endpoint, stop, server) = serve(Service::open(data.path()).unwrap()).await;
 
@@ -117,12 +84,6 @@ async fn a_request_raises_one_card_once_and_never_for_a_stale_or_unallowed_asker
 
     let mut mina = open(roots[0].path(), 9, 3);
     let handle = first_handle(&mut mina).await;
-    mina.db
-        .execute(
-            "INSERT INTO bot_keys(scope,op_id,name,secret,bot,removed) VALUES(?,?,?,?,?,0)",
-            rusqlite::params![handle, "bot-1", "Notes", BOT_SECRET, bot],
-        )
-        .unwrap();
     let (_, _mina_watch) = super::watch(&mut mina, &watch(&handle)).await.unwrap();
     call(
         &mut mina,
@@ -131,6 +92,11 @@ async fn a_request_raises_one_card_once_and_never_for_a_stale_or_unallowed_asker
     )
     .await
     .unwrap();
+
+    // Her personal bot, admitted; Jo and Sam may ask it by her sealed grant.
+    let (bot, _) =
+        super::approvals_live::admit_personal(&mut mina, &handle, &general, "notes").await;
+    super::approvals_live::grant_answer(&mut mina, &handle, bot, "grant-1", &[jo, sam]).await;
 
     // A member asks Mina's bot in a new private conversation.
     async fn ask(p: &mut Profile, general: &str, bot: Id, op: &str, text: &str) -> String {
@@ -181,23 +147,8 @@ async fn a_request_raises_one_card_once_and_never_for_a_stale_or_unallowed_asker
     // loses the right to ask the bot. No card.
     let mut sam_p = open(roots[2].path(), 7, 5);
     let second = ask(&mut sam_p, &general, bot, "q-2", "And the menu?").await;
-    let admin_key = key(3);
-    let mut admin = endpoint.open(&admin_key, g.group).await.unwrap();
-    admin
-        .command(
-            [7; 16],
-            Action::SetAnswerRight {
-                bot,
-                right: AnswerRight {
-                    everyone: false,
-                    roles: vec![],
-                    people: vec![jo],
-                },
-            },
-        )
-        .await
-        .unwrap();
-    drop(admin);
+    // Mina saves her bot's rights again without Sam (her sealed record).
+    super::approvals_live::grant_answer(&mut mina, &handle, bot, "grant-2", &[jo]).await;
     assert_eq!(mina.raise_approvals(&handle, None).await, 0);
     let listed = call(&mut mina, Operation::ApprovalsList, json!({}))
         .await

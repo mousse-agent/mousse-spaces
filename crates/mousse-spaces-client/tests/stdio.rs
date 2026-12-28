@@ -399,6 +399,44 @@ async fn pinned_child_reconciles_lost_reply_and_rechecks_access() {
     task.await.unwrap().unwrap();
 }
 
+/// A fresh install: profile.json names no server and no Plus issuers. The
+/// profile opens, offers server review and trust, lists nothing, and opens
+/// again after a restart with the same empty profile.json.
+#[test]
+fn an_empty_profile_opens_and_can_begin_trusting_a_server() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    #[cfg(unix)]
+    protect(dir, 0o700);
+    fs::write(
+        dir.join("profile.json"),
+        serde_json::to_vec(&json!({"version":1,"profileId":hex::encode([0x3c; 16])})).unwrap(),
+    )
+    .unwrap();
+    for _ in 0..2 {
+        let mut p = Pipe::start(dir);
+        p.hello();
+        let caps = mousse_spaces_client::CAPABILITIES;
+        for op in [
+            "groups.server.review",
+            "groups.server.trust",
+            "groups.join.preview",
+            "groups.connect",
+        ] {
+            assert!(caps.contains(&op), "{op}");
+        }
+        assert_eq!(
+            p.call("groups.list", &json!({}))["result"]["groups"],
+            json!([])
+        );
+        assert_eq!(
+            p.call("groups.join.preview", &json!({"locator":"x"}))["error"],
+            "invalid_request"
+        );
+        p.finish();
+    }
+}
+
 fn provision(dir: &Path, e: &spaces_client::Endpoint, profile: u8, groups: &[([u8; 16], u8)]) {
     let Trust::Pinned { ca, spki } = &e.trust else {
         unreachable!()
@@ -1750,17 +1788,16 @@ async fn watch_events_start_strictly_after_the_acknowledged_heads() {
     let busy = hex::encode(ids[0]);
     let watch =
         json!({"groupId":handle,"channelIds":ids.iter().map(hex::encode).collect::<Vec<_>>()});
-    // Keep posting to the first channel while the watch starts.
-    let running = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
-    let flag = running.clone();
-    let poster = tokio::spawn(async move {
-        let owner = key(3);
-        while flag.load(std::sync::atomic::Ordering::SeqCst) {
+    // A fixed number of posts, never racing the watch: five before it
+    // starts, three once it has answered, so all that is read after the
+    // acknowledged head fits one page.
+    let post = |n: usize| {
+        let e = e.clone();
+        let ids = ids.clone();
+        async move {
+            let owner = key(3);
             let mut writer = e.open(&owner, group).await.unwrap();
-            for _ in 0..100 {
-                if !flag.load(std::sync::atomic::Ordering::SeqCst) {
-                    break;
-                }
+            for _ in 0..n {
                 let draft = writer.prepare(ids[0], "x").unwrap();
                 writer
                     .transmit(&draft)
@@ -1771,22 +1808,22 @@ async fn watch_events_start_strictly_after_the_acknowledged_heads() {
                     .unwrap();
             }
         }
-    });
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    };
+    post(5).await;
     let ack = tokio::task::block_in_place(|| p.call("groups.watch", &watch));
     let acked: u64 = ack["result"]["channels"][0]["head"]
         .as_str()
         .unwrap()
         .parse()
         .unwrap();
+    assert_eq!(acked, 5, "{ack}");
+    post(3).await;
     let first = tokio::task::block_in_place(|| loop {
         let frame = p.next_frame();
         if frame["channelId"] == busy {
             break frame;
         }
     });
-    running.store(false, std::sync::atomic::Ordering::SeqCst);
-    poster.await.unwrap();
     let head: u64 = first["head"].as_str().unwrap().parse().unwrap();
     // Notices that wait for the parent are merged to the newest head, so the
     // first one can be further on. Nothing is skipped: what is read after the
@@ -7129,11 +7166,12 @@ async fn a_demoted_admin_gets_no_holder_list_after_the_change() {
     task.await.unwrap().unwrap();
 }
 
-/// D7 against a real server: without the keeper log's confirmed role joins
-/// (the verified policy source), the roster can't be shown for consent, so
-/// list and add fail closed and nothing is registered. Version 2 only.
+/// Personal bot admission is desktop (version 2) only. The owner's first
+/// list sends the creating device's Local genesis, so the Group is verified
+/// and the roster is shown. (A Group with no verified genesis fails closed:
+/// `an_ordinary_member_cannot_add_a_personal_bot_yet`.)
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_personal_add_fails_closed_without_verified_role_joins() {
+async fn personal_admission_is_version_2_only_and_verified_after_the_first_list() {
     let profile = tempfile::tempdir().unwrap();
     let dir = profile.path();
     #[cfg(unix)]
@@ -7153,23 +7191,12 @@ async fn a_personal_add_fails_closed_without_verified_role_joins() {
 
     let mut p = Pipe::start(dir);
     p.hello();
+    p.call("groups.list", &json!({}));
     let me = p.call("groups.info", &group)["result"]["myMemberId"].clone();
-    assert_eq!(
-        p.call("groups.personal.list", &group)["error"],
-        "cannot_check"
-    );
-    let add = json!({"groupId":handle,"channelId":"05".repeat(16),"mousseBotId":"bot-notes",
-        "opId":"add-1","snapshotId":"0".repeat(64),"rolesVersion":1,"digest":"d".repeat(64),
-        "admission":{"owner":me,"name":"Notes","about":"","skills":[],"grants":[]}});
-    assert_eq!(p.call("groups.personal.add", &add)["error"], "cannot_check");
-    let status = json!({"groupId":handle,"opId":"add-1","digest":"d".repeat(64)});
-    assert_eq!(
-        p.call("groups.personal.status", &status)["result"]["state"],
-        "absent"
-    );
-    assert_eq!(p.call("groups.info", &group)["result"]["bots"], json!([]));
+    let listed = p.call("groups.personal.list", &group);
+    assert_eq!(listed["result"]["owner"], me, "{listed}");
+    assert!(listed["result"]["snapshotId"].is_string(), "{listed}");
     close(p);
-    assert_eq!(count(dir, "SELECT count(*) FROM bot_keys"), 0);
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
 }
@@ -7404,19 +7431,10 @@ async fn a_local_mode_personal_add_completes_with_one_visible_bot() {
     task.await.unwrap().unwrap();
 }
 
-/// A local-mode Group with a personal bot of Mina's granted `answer` to the
-/// Design role (Kim and Lee): its store, Group, bot and the two members.
-fn agreement_group(
-    root: &Path,
-) -> (
-    Service,
-    spaces_store::Created,
-    [u8; 16],
-    [u8; 16],
-    [u8; 16],
-    [u8; 16],
-) {
-    use spaces_core::{rights::AnswerRight, wire::Mutation};
+/// A local-mode Group of Mina's with Kim and Lee and an empty Design role:
+/// its store, Group, the two members and the role. The personal bot is
+/// admitted by the test's own profile ([`admit_notes`]).
+fn agreement_group(root: &Path) -> (Service, spaces_store::Created, [u8; 16], [u8; 16], [u8; 16]) {
     let mut store = Service::open(root).unwrap();
     let g = store.create(&key(3), [1; 16], "Atlas", "Mina").unwrap();
     local_genesis(&store, g.group, g.owner, 3);
@@ -7445,39 +7463,49 @@ fn agreement_group(
         Command::SaveRole {
             role,
             name: "Design".into(),
-            members: vec![kim, lee],
+            members: vec![],
         },
     )
     .unwrap();
-    let signed = |op: u8, action: Action| {
-        let raw = Mutation {
-            op: [op; 16],
-            revision: Some(rev(&mina)),
-            action,
-        }
-        .signed(&key(3), Some(g.group), Some(g.owner), 100);
-        mina.apply_signed(&raw, 1).unwrap().0.id
-    };
-    let bot = signed(
-        5,
-        Action::RegisterPersonalBot {
-            name: "Notes".into(),
-            key: key(20).public_key(),
-        },
+    (store, g, kim, lee, role)
+}
+
+/// Mina's personal bot Notes, admitted for real with `answer` to Design
+/// while it is empty; then Kim and Lee join Design, so each join waits for
+/// Mina's agreement. Returns the bot ID.
+fn admit_notes(
+    p: &mut Pipe,
+    handle: &Value,
+    g: &spaces_store::Created,
+    kim: [u8; 16],
+    lee: [u8; 16],
+    role: [u8; 16],
+) -> [u8; 16] {
+    let at = json!({"groupId":handle});
+    let me = ask(p, "groups.info", &at)["result"]["myMemberId"].clone();
+    let roster = ask(p, "groups.personal.list", &at)["result"].clone();
+    let add = json!({"groupId":handle,"channelId":hex::encode(g.general),"mousseBotId":"notes",
+        "opId":"add-notes","snapshotId":roster["snapshotId"],"rolesVersion":roster["rolesVersion"],
+        "digest":"d".repeat(64),
+        "admission":{"owner":me,"name":"Notes","about":"","skills":[],"grants":[
+            {"ability":"answer","abilityVersion":1,"scope":[],"to":[{"role":hex::encode(role)}],
+             "agreed":[],"groupOwner":me,"alone":false}]}});
+    let added = ask(p, "groups.personal.add", &add);
+    let bot = added["result"]["botId"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{added}"))
+        .to_owned();
+    let version = ask(p, "groups.roles.list", &at)["result"]["version"].clone();
+    let mut members = vec![hex::encode(kim), hex::encode(lee)];
+    members.sort();
+    let saved = ask(
+        p,
+        "groups.roles.save",
+        &json!({"groupId":handle,"opId":"design-join","expectedVersion":version,
+            "roleId":hex::encode(role),"name":"Design","memberIds":members}),
     );
-    signed(6, Action::ApproveBot(bot));
-    signed(
-        7,
-        Action::SetAnswerRight {
-            bot,
-            right: AnswerRight {
-                everyone: false,
-                roles: vec![role],
-                people: vec![],
-            },
-        },
-    );
-    (store, g, bot, kim, lee, role)
+    assert!(saved["result"].is_object(), "{saved}");
+    hex::decode(bot).unwrap().try_into().unwrap()
 }
 
 /// One call while a watch may push events: the reply to this request,
@@ -7499,7 +7527,7 @@ fn ask(p: &mut Pipe, op: &str, input: &Value) -> Value {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn local_mode_agreements_and_receipts_against_a_real_server() {
     let root = Box::leak(Box::new(tempfile::tempdir().unwrap()));
-    let (store, g, bot, kim, lee, role) = agreement_group(root.path());
+    let (store, g, kim, lee, role) = agreement_group(root.path());
     let (e, stop, task) = serve(store).await;
     let profile = tempfile::tempdir().unwrap();
     let dir = profile.path();
@@ -7515,6 +7543,7 @@ async fn local_mode_agreements_and_receipts_against_a_real_server() {
         &json!({"groupId":handle,"channelIds":[hex::encode(g.general)]}),
     );
     assert!(watched["result"].is_object(), "{watched}");
+    let bot = admit_notes(&mut p, &handle, &g, kim, lee, role);
     // Offered on this verified local Group.
     let methods =
         ask(&mut p, "groups.features", &json!({"groupId":handle}))["result"]["methods"].clone();
@@ -7576,13 +7605,31 @@ async fn local_mode_agreements_and_receipts_against_a_real_server() {
     let left = after["agreements"].as_array().unwrap();
     assert_eq!(left.len(), 1, "{after}");
     assert_eq!(left[0]["memberId"], hex::encode(lee));
-    // KNOWN GAP (personal rights.save, not this op): a personal bot's server
-    // right that names a role lets every member of it ask, agreed or not.
-    // Here the role covers Kim already, so the grant adds nobody.
+    // The yes is in the sealed record: Kim's exact join is agreed, the role
+    // stays the holder, and the rights version moved by one.
     let to = after["abilities"][0]["to"].to_string();
     assert!(
         to.contains(&hex::encode(role)) && !to.contains(&hex::encode(kim)),
         "{to}"
+    );
+    assert_eq!(
+        after["version"],
+        json!(version.as_u64().unwrap() + 1),
+        "{after}"
+    );
+    let mut runner_at = at.clone();
+    runner_at["includeRunner"] = json!(true);
+    let sealed = ask(&mut p, "groups.rights.read", &runner_at)["result"].clone();
+    let agreed = sealed["runner"]["admission"]["grants"][0]["agreed"].clone();
+    assert_eq!(
+        agreed
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|j| j["stay"].clone())
+            .collect::<Vec<_>>(),
+        [json!(hex::encode(kim))],
+        "{sealed}"
     );
 
     // The same opId: the first decision, nothing new; other input conflicts.
@@ -7615,10 +7662,17 @@ async fn local_mode_agreements_and_receipts_against_a_real_server() {
     )["result"]
         .clone();
     assert_eq!(no["agreements"], json!([]), "{no}");
-    // A no adds nobody (the role-wide gap above still lets Lee ask).
+    // A no adds nobody: Lee's join is not agreed in the sealed record.
     assert!(!no["abilities"][0]["to"]
         .to_string()
         .contains(&hex::encode(lee)));
+    let sealed = ask(&mut p, "groups.rights.read", &runner_at)["result"].clone();
+    assert!(
+        !sealed["runner"]["admission"]["grants"][0]["agreed"]
+            .to_string()
+            .contains(&hex::encode(lee)),
+        "{sealed}"
+    );
     assert_eq!(
         ask(
             &mut p,
@@ -7628,21 +7682,8 @@ async fn local_mode_agreements_and_receipts_against_a_real_server() {
         "stale_revision"
     );
 
-    // Receipts: this profile runs the bot (its key kept as an admission does).
+    // Receipts: this profile runs the bot (its admission kept its key).
     close(p);
-    rusqlite::Connection::open(dir.join("client.sqlite"))
-        .unwrap()
-        .execute(
-            "INSERT INTO bot_keys(scope,op_id,name,secret,bot,removed) VALUES(?,?,?,?,?,0)",
-            rusqlite::params![
-                handle.as_str().unwrap(),
-                "add-1",
-                "Notes",
-                vec![20u8; 32],
-                bot.to_vec()
-            ],
-        )
-        .unwrap();
     let mut p = Pipe::start(dir);
     p.hello();
     p.call(
@@ -7711,7 +7752,7 @@ async fn local_mode_agreements_and_receipts_against_a_real_server() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_owner_change_leaves_no_earlier_term_to_agree_under() {
     let root = Box::leak(Box::new(tempfile::tempdir().unwrap()));
-    let (store, g, bot, kim, _lee, _role) = agreement_group(root.path());
+    let (store, g, kim, lee, role) = agreement_group(root.path());
     let (e, stop, task) = serve(store).await;
     let (mina_dir, kim_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     #[cfg(unix)]
@@ -7729,8 +7770,38 @@ async fn an_owner_change_leaves_no_earlier_term_to_agree_under() {
         &json!({"groupId":mh,"channelIds":[hex::encode(g.general)]}),
     );
     ask(&mut m, "groups.private.channels", &json!({"groupId":mh}));
+    let bot = admit_notes(&mut m, &mh, &g, kim, lee, role);
     let at = json!({"groupId":mh,"botId":hex::encode(bot)});
+    let both = ask(&mut m, "groups.rights.read", &at)["result"].clone();
+    assert_eq!(both["agreements"].as_array().unwrap().len(), 2, "{both}");
+    let for_lee = both["agreements"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["memberId"] == hex::encode(lee))
+        .unwrap()
+        .clone();
+    // Lee leaves Design: Lee's join is no longer pending, and deciding it
+    // is stale.
+    let version =
+        ask(&mut m, "groups.roles.list", &json!({"groupId":mh}))["result"]["version"].clone();
+    let saved = ask(
+        &mut m,
+        "groups.roles.save",
+        &json!({"groupId":mh,"opId":"design-lee-out","expectedVersion":version,
+            "roleId":hex::encode(role),"name":"Design","memberIds":[hex::encode(kim)]}),
+    );
+    assert!(saved["result"].is_object(), "{saved}");
     let before = ask(&mut m, "groups.rights.read", &at)["result"].clone();
+    let left = before["agreements"].as_array().unwrap();
+    assert_eq!(left.len(), 1, "{before}");
+    assert_eq!(left[0]["memberId"], hex::encode(kim));
+    let gone = json!({"groupId":mh,"opId":"lee-gone","expectedVersion":before["version"],
+        "botId":hex::encode(bot),"agreementId":for_lee["agreementId"],"yes":true});
+    assert_eq!(
+        ask(&mut m, "groups.rights.agree", &gone)["error"],
+        "stale_revision"
+    );
     let agreement = before["agreements"][0].clone();
     assert!(agreement.is_object(), "{before}");
 
@@ -8154,6 +8225,91 @@ async fn a_personal_bots_calendar_pins_stay_in_its_sealed_record() {
         save(&mut p, "save-5", &r, with_pin, &longer)["error"],
         "invalid_request"
     );
+    close(p);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+/// groups.owner.tools.observe on a personal bot compares with its sealed
+/// pin alone: the same digest isn't paused; a changed digest, a calendar
+/// turned off, and a calendar gone are each paused; and observing never
+/// changes the record (its version and pins stay as the owner saved them).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn observing_a_personal_bots_calendar_compares_with_its_sealed_pin_only() {
+    use sha2::{Digest, Sha256};
+    let root = Box::leak(Box::new(tempfile::tempdir().unwrap()));
+    let mut store = Service::open(root.path()).unwrap();
+    let g = store.create(&key(3), [1; 16], "Atlas", "Mina").unwrap();
+    local_genesis(&store, g.group, g.owner, 3);
+    let (e, stop, task) = serve(store).await;
+    let profile = tempfile::tempdir().unwrap();
+    let dir = profile.path();
+    #[cfg(unix)]
+    protect(dir, 0o700);
+    provision(dir, &e, 9, &[(g.group, 3)]);
+    let mut p = Pipe::start(dir);
+    p.hello();
+    let handle = p.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
+    let group = json!({"groupId":handle});
+    let me = p.call("groups.info", &group)["result"]["myMemberId"].clone();
+    let roster = p.call("groups.personal.list", &group)["result"].clone();
+    // The desktop's calendar resource ID (`tools::resource_id`).
+    let (iso, inst, provider) = ("iso-1", "inst-1", "cal-1");
+    let canonical = json!(["group-calendar-v1", iso, inst, provider]).to_string();
+    let cal = hex::encode(Sha256::digest(canonical.as_bytes()));
+    let pin = "a".repeat(64);
+    let add = json!({"groupId":handle,"channelId":hex::encode(g.general),"mousseBotId":"bot-obs",
+        "opId":"add-obs","snapshotId":roster["snapshotId"],"rolesVersion":roster["rolesVersion"],
+        "digest":"d".repeat(64),
+        "admission":{"owner":me,"name":"Calendar","about":"","skills":[],"grants":[
+            {"ability":"free_busy","abilityVersion":1,"scope":[cal],"to":[],"agreed":[],
+             "groupOwner":me,"alone":false,"tools":[{"id":cal,"digest":pin}]}]}});
+    let added = p.call("groups.personal.add", &add);
+    let bot = added["result"]["botId"].clone();
+    assert!(bot.is_string(), "{added}");
+    let observe = |p: &mut Pipe, digest: &str| {
+        let r = p.call(
+            "groups.owner.tools.observe",
+            &json!({"groupId":handle,"botId":bot,"abilityId":"free_busy","resourceId":cal,
+                "digest":digest,"isolatedProfileId":iso,"installationId":inst,
+                "providerCalendarId":provider}),
+        );
+        assert!(r["result"].is_object(), "{r}");
+        r["result"]["paused"].clone()
+    };
+    let at = json!({"groupId":handle,"botId":bot});
+    let before = p.call("groups.rights.read", &at)["result"].clone();
+    // The same pin: not paused.
+    assert_eq!(observe(&mut p, &pin), json!(false));
+    // A changed digest: paused, and the record is untouched.
+    assert_eq!(observe(&mut p, &"b".repeat(64)), json!(true));
+    let after = p.call("groups.rights.read", &at)["result"].clone();
+    assert_eq!(after["version"], before["version"]);
+    assert_eq!(after["abilities"], before["abilities"]);
+    // Turned off by the owner's save (the pin left out): paused.
+    let save = |p: &mut Pipe, op: &str, r: &Value, abilities: Value| {
+        let saved = p.call(
+            "groups.rights.save",
+            &json!({"groupId":handle,"opId":op,"expectedVersion":r["version"],"botId":bot,
+                "rolesVersion":r["rolesVersion"],"about":"","skills":[],"abilities":abilities}),
+        );
+        assert!(saved["result"].is_object(), "{saved}");
+        saved["result"].clone()
+    };
+    let off = save(
+        &mut p,
+        "obs-off",
+        &after,
+        json!([{"abilityId":"free_busy","version":1,"to":[],"scope":[cal]}]),
+    );
+    assert_eq!(observe(&mut p, &pin), json!(true));
+    // Gone from the record altogether: paused.
+    let gone = save(&mut p, "obs-gone", &off, json!([]));
+    assert_eq!(observe(&mut p, &pin), json!(true));
+    // Observing wrote nothing: the record is still the owner's last save.
+    let last = p.call("groups.rights.read", &at)["result"].clone();
+    assert_eq!(last["version"], gone["version"]);
+    assert_eq!(last["abilities"], gone["abilities"]);
     close(p);
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();

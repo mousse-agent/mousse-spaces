@@ -713,11 +713,13 @@ fn a_refused_personal_answer_stores_nothing_and_an_old_version_never_commits() {
     let mut mention = current.clone();
     mention.mention = [31; 16];
     refused(&signed(&mention, 3), 1);
-    // Another member's device, by its own signature or naming Jo's.
+    // Another member's device, by its own signature: refused by the server.
     let mut device = current.clone();
     device.device = key(2).public_key();
     refused(&signed(&device, 2), 1);
-    refused(&signed(&current, 2), 1);
+    // Naming Jo's device under another device's signature can't even be
+    // made: the signer must be the device it names.
+    assert!(current.signed_with(&key(2)).is_err());
 
     // The ID is still free: Jo's current authorization commits it once.
     let valid = signed(&current, 3);

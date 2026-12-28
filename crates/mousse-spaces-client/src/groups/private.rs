@@ -30,6 +30,17 @@ use std::collections::BTreeMap;
 
 pub(super) type Session<'a> = Client<'a, crate::profile::Binding>;
 
+/// Debug builds only, and only with `MOUSSE_SPACES_DIAG` set: which step of
+/// a private change failed, and how, on stderr.
+fn diag(step: &str, error: &dyn std::fmt::Debug) {
+    #[cfg(debug_assertions)]
+    if std::env::var_os("MOUSSE_SPACES_DIAG").is_some() {
+        eprintln!("mousse-spaces diag: private {step}: {error:?}");
+    }
+    #[cfg(not(debug_assertions))]
+    let _ = (step, error);
+}
+
 /// JSON numbers are exact up to here.
 const SAFE: u64 = (1 << 53) - 1;
 const UNSUPPORTED: Failure = Failure("unsupported");
@@ -153,7 +164,13 @@ pub(super) fn revoke(handle: &str) {
 /// authority. Nothing kept from the old membership may restore what it saw.
 /// Call inside the retiring transaction.
 pub(super) fn forget(db: &Connection, scope: &str) -> Result<()> {
-    for table in ["private_seal_keys", "private_ops", "private_drafts"] {
+    for table in [
+        "private_seal_keys",
+        "private_ops",
+        "private_drafts",
+        "private_asks",
+        "group_asks_received",
+    ] {
         let exists: bool = db.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?)",
             [table],
@@ -361,6 +378,13 @@ fn tables(db: &Connection) -> Result<()> {
             seq INTEGER,
             done INTEGER NOT NULL DEFAULT 0,
             PRIMARY KEY(scope, op_id)
+         ) STRICT;
+         CREATE TABLE IF NOT EXISTS private_asks (
+            scope TEXT NOT NULL,
+            op_id TEXT NOT NULL,
+            bot BLOB NOT NULL CHECK(length(bot)=16),
+            slip BLOB NOT NULL,
+            PRIMARY KEY(scope, op_id, bot)
          ) STRICT;
 ",
     )?;
@@ -1035,6 +1059,12 @@ fn delete_op(db: &Connection, scope: &str, op: &str) -> Result<()> {
         "DELETE FROM private_ops WHERE scope=? AND op_id=? AND seq IS NULL AND done=0",
         params![scope, op],
     )?;
+    // Its asks' slips go with it; a stored op keeps them.
+    db.execute(
+        "DELETE FROM private_asks WHERE scope=?1 AND op_id=?2
+         AND NOT EXISTS(SELECT 1 FROM private_ops WHERE scope=?1 AND op_id=?2)",
+        params![scope, op],
+    )?;
     Ok(())
 }
 
@@ -1112,7 +1142,17 @@ pub(super) async fn start(profile: &mut Profile, input: &str) -> Result<Value> {
         .private_key(channel, conversation, 1, &readers, &bots, &seal)
         .await?;
     let created = spaces_client::now()?;
-    let signed = client.private_prepare(
+    let data = ask_data(
+        &profile.db,
+        &profile.groups,
+        &client,
+        scope,
+        op_id,
+        conversation,
+        message,
+        &mentions,
+    )?;
+    let signed = client.private_prepare_with(
         &key,
         conversation,
         1,
@@ -1120,6 +1160,7 @@ pub(super) async fn start(profile: &mut Profile, input: &str) -> Result<Value> {
         created,
         &req.text,
         mentions.clone(),
+        data.as_deref(),
     )?;
     // Committed before the first transmission; never spans a network await.
     profile.db.execute(
@@ -1162,6 +1203,7 @@ async fn start_asks(
     let seal = seal_key(&profile.db, scope)?;
     let (mut client, d) = session(&profile.groups, scope).await?;
     record_asks(
+        &mut profile.db,
         &profile.groups,
         seal,
         &mut client,
@@ -1257,7 +1299,10 @@ pub(super) async fn current_key(
     c: &Conversation,
     seal: &mousse_net_core::identity::SoftwareKey,
 ) -> Result<(ConversationKey, Vec<Skipped>)> {
-    let mut keys = client.private_epoch_keys(c.id, seal).await?;
+    let mut keys = client
+        .private_epoch_keys(c.id, seal)
+        .await
+        .inspect_err(|e| diag("epoch keys", e))?;
     if let Some(key) = keys.remove(&c.epoch) {
         // Never send under a record sealed to a device that is not exactly
         // the readers' current ones.
@@ -1266,8 +1311,13 @@ pub(super) async fn current_key(
     }
     let new = client
         .private_key(c.channel, c.id, c.epoch, &c.readers, &c.bots, seal)
-        .await?;
-    match client.private_rekey(c.id, &new.record).await {
+        .await
+        .inspect_err(|e| diag("new key", e))?;
+    match client
+        .private_rekey(c.id, &new.record)
+        .await
+        .inspect_err(|e| diag("rekey", e))
+    {
         Ok(()) => Ok((new.key, new.skipped)),
         // Another reader stored this epoch's record first: use theirs.
         Err(Error::Conflict) => client
@@ -1303,6 +1353,7 @@ pub(super) async fn send(profile: &mut Profile, input: &str) -> Result<Value> {
                 (ask_seal, session(&profile.groups, scope).await)
             {
                 let recorded = record_asks(
+                    &mut profile.db,
                     &profile.groups,
                     ask_seal,
                     &mut client,
@@ -1346,7 +1397,17 @@ pub(super) async fn send(profile: &mut Profile, input: &str) -> Result<Value> {
                 if !recipients_hold(&mut client, id, c.channel, c.epoch).await? {
                     return Err(RECIPIENTS);
                 }
-                let signed = client.private_prepare(
+                let data = ask_data(
+                    &profile.db,
+                    &profile.groups,
+                    &client,
+                    scope,
+                    op_id,
+                    id,
+                    message,
+                    &mentions,
+                )?;
+                let signed = client.private_prepare_with(
                     &key,
                     id,
                     c.epoch,
@@ -1354,6 +1415,7 @@ pub(super) async fn send(profile: &mut Profile, input: &str) -> Result<Value> {
                     spaces_client::now()?,
                     &req.text,
                     mentions.clone(),
+                    data.as_deref(),
                 )?;
                 let epoch = i64::try_from(c.epoch).map_err(|_| INVALID)?;
                 profile.db.execute(
@@ -1385,6 +1447,7 @@ pub(super) async fn send(profile: &mut Profile, input: &str) -> Result<Value> {
                 let ask_seal = seal_key(&profile.db, scope);
                 if let Ok(ask_seal) = ask_seal {
                     let recorded = record_asks(
+                        &mut profile.db,
                         &profile.groups,
                         ask_seal,
                         &mut client,
@@ -1468,6 +1531,24 @@ fn pending_asks(db: &Connection, scope: &str) -> Result<Vec<PendingAsks>> {
     Ok(out)
 }
 
+/// Of `bots`, those whose slip this send or start kept and sealed into its
+/// message (`private_asks`), read before any await.
+fn kept_asks(db: &Connection, scope: &str, op: &str, bots: &[Id]) -> Result<Vec<Id>> {
+    tables(db)?;
+    let mut out = Vec::with_capacity(bots.len());
+    for bot in bots {
+        let kept: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM private_asks WHERE scope=? AND op_id=? AND bot=?)",
+            params![scope, op, bot],
+            |r| r.get(0),
+        )?;
+        if kept {
+            out.push(*bot);
+        }
+    }
+    Ok(out)
+}
+
 /// Whether a failure means the asks can never be recorded from here: this
 /// person or device was removed, or the conversation isn't theirs any more.
 fn asks_gone(f: Failure) -> bool {
@@ -1498,8 +1579,17 @@ async fn try_retry_asks(profile: &mut Profile, scope: &str) -> Result<()> {
         Err(f) => return Err(f),
     };
     for r in rows {
+        // Only the slips sealed into the message itself are recorded, the
+        // same signed bytes (`private_asks`); none is made anew here. An ask
+        // whose slip isn't kept can't be recorded faithfully: dropped.
+        let bots = kept_asks(&profile.db, scope, &r.op, &r.bots)?;
+        if bots.is_empty() {
+            clear_asks(&profile.db, scope, &r.op)?;
+            continue;
+        }
         let seal = seal_key(&profile.db, scope)?;
         let recorded = record_asks(
+            &mut profile.db,
             &profile.groups,
             seal,
             &mut client,
@@ -1508,7 +1598,7 @@ async fn try_retry_asks(profile: &mut Profile, scope: &str) -> Result<()> {
             &r.op,
             r.conversation,
             r.message,
-            &r.bots,
+            &bots,
             None,
         )
         .await;
@@ -1544,12 +1634,88 @@ pub(super) fn request_id(scope: &str, op_id: &str, bot: &Id) -> Id {
     )
 }
 
+/// The signed slip of this op's ask of `bot`: made once and kept, so every
+/// resend seals, and every record keeps, the same signed bytes.
+#[allow(clippy::too_many_arguments)]
+fn ask_slip(
+    db: &Connection,
+    binding: &crate::profile::Binding,
+    scope: &str,
+    op_id: &str,
+    conversation: Id,
+    message: Id,
+    me: Id,
+    bot: &Id,
+) -> Result<Vec<u8>> {
+    tables(db)?;
+    let kept = |db: &Connection| -> Result<Option<Vec<u8>>> {
+        Ok(db
+            .query_row(
+                "SELECT slip FROM private_asks WHERE scope=? AND op_id=? AND bot=?",
+                params![scope, op_id, bot],
+                |r| r.get(0),
+            )
+            .optional()?)
+    };
+    if let Some(slip) = kept(db)? {
+        return Ok(slip);
+    }
+    let slip = spaces_core::wire::requests::Slip {
+        group: binding.group,
+        request: request_id(scope, op_id, bot),
+        asker: me,
+        bot: *bot,
+        place: conversation,
+        question: message,
+        at: spaces_client::now()?,
+    }
+    .signed_with(binding)
+    .map_err(|_| Failure("cannot_check"))?;
+    // Another call may have kept one first: that one stands.
+    db.execute(
+        "INSERT OR IGNORE INTO private_asks(scope,op_id,bot,slip) VALUES(?,?,?,?)",
+        params![scope, op_id, bot, slip],
+    )?;
+    kept(db)?.ok_or(STORAGE)
+}
+
+/// The structured data a message mentioning bots carries: the signed slip
+/// of each ask (`asks.rs`), sealed with the words to the same readers.
+/// None without mentions, or where the server keeps no owner stream (no
+/// request is recorded there).
+#[allow(clippy::too_many_arguments)]
+fn ask_data(
+    db: &Connection,
+    groups: &[crate::profile::Binding],
+    client: &Session<'_>,
+    scope: &str,
+    op_id: &str,
+    conversation: Id,
+    message: Id,
+    mentions: &[Id],
+) -> Result<Option<Vec<u8>>> {
+    if mentions.is_empty() || !client.supports_owner_stream() {
+        return Ok(None);
+    }
+    let binding = groups
+        .iter()
+        .find(|g| g.handle == scope)
+        .ok_or(crate::DENIED)?;
+    let me = client.member();
+    let slips = mentions
+        .iter()
+        .map(|bot| ask_slip(db, binding, scope, op_id, conversation, message, me, bot))
+        .collect::<Result<Vec<_>>>()?;
+    Ok(Some(super::asks::encode(&slips)))
+}
+
 /// Each bot this send mentioned is asked: a slip signed by this device
 /// (asker, bot, the conversation, the message) is recorded, waiting, in this
 /// member's own requests stream (`requests::record_asked`), once. A Group
 /// whose server keeps no owner stream records nothing.
 #[allow(clippy::too_many_arguments)]
 async fn record_asks(
+    db: &mut Connection,
     groups: &[crate::profile::Binding],
     seal: mousse_net_core::identity::SoftwareKey,
     client: &mut Session<'_>,
@@ -1582,17 +1748,8 @@ async fn record_asks(
     // Only bots still in the conversation are asked.
     for bot in mentions.iter().filter(|b| c.bots.contains(b)) {
         let request = request_id(scope, op_id, bot);
-        let slip = spaces_core::wire::requests::Slip {
-            group: binding.group,
-            request,
-            asker: me,
-            bot: *bot,
-            place: conversation,
-            question: message,
-            at: spaces_client::now()?,
-        }
-        .signed_with(binding)
-        .map_err(|_| Failure("cannot_check"))?;
+        // The slip sealed into the message, the same signed bytes.
+        let slip = ask_slip(db, binding, scope, op_id, conversation, message, me, bot)?;
         asks.push(Stored {
             record: RequestRecord {
                 group_id: scope.to_owned(),
@@ -1651,8 +1808,12 @@ pub(super) async fn people(profile: &mut Profile, input: &str) -> Result<Value> 
             return confirmed(scope, op_id, op);
         }
     }
-    let (mut client, d) = session(&profile.groups, scope).await?;
-    let c = find(&mut client, &d, id).await?;
+    let (mut client, d) = session(&profile.groups, scope)
+        .await
+        .inspect_err(|e| diag("session", e))?;
+    let c = find(&mut client, &d, id)
+        .await
+        .inspect_err(|e| diag("find", e))?;
     if bots != c.bots {
         return Err(UNSUPPORTED);
     }
@@ -1676,7 +1837,10 @@ pub(super) async fn people(profile: &mut Profile, input: &str) -> Result<Value> 
         .iter()
         .filter(|m| c.readers.binary_search(m).is_err())
     {
-        client.private_add(id, *member).await?;
+        client
+            .private_add(id, *member)
+            .await
+            .inspect_err(|e| diag("add", e))?;
         changed = true;
     }
     for member in c
@@ -1684,13 +1848,18 @@ pub(super) async fn people(profile: &mut Profile, input: &str) -> Result<Value> 
         .iter()
         .filter(|m| chosen.binary_search(m).is_err() && !fixed_readers.contains(m))
     {
-        client.private_remove(id, *member).await?;
+        client
+            .private_remove(id, *member)
+            .await
+            .inspect_err(|e| diag("remove", e))?;
         changed = true;
     }
     let mut skipped = Vec::new();
     if changed || prior.is_some() {
         // The new epoch needs a key that only the readers now can open.
-        let now = find(&mut client, &d, id).await?;
+        let now = find(&mut client, &d, id)
+            .await
+            .inspect_err(|e| diag("find after the change", e))?;
         skipped = current_key(&mut client, &now, &seal).await?.1;
     }
     drop(client);
@@ -2017,7 +2186,13 @@ mod tests {
         let w = Verified::new("left");
         assert!(verified("left"));
         forget(&db, "left").unwrap();
-        for table in ["private_seal_keys", "private_ops", "private_drafts"] {
+        for table in [
+            "private_seal_keys",
+            "private_ops",
+            "private_drafts",
+            "private_asks",
+            "group_asks_received",
+        ] {
             let count = |scope: &str| -> i64 {
                 db.query_row(
                     &format!("SELECT count(*) FROM {table} WHERE scope=?"),
@@ -2153,6 +2328,25 @@ mod tests {
         assert!(pending_asks(&db, "g").unwrap().is_empty());
         // Another Group's pending asks are its own.
         assert!(pending_asks(&db, "other").unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_pending_ask_is_retried_only_with_the_slip_its_message_carries() {
+        let db = Connection::open_in_memory().unwrap();
+        tables(&db).unwrap();
+        db.execute(
+            "INSERT INTO private_asks(scope,op_id,bot,slip) VALUES('g','op',?,x'0102')",
+            params![[1u8; 16]],
+        )
+        .unwrap();
+        // Bot 1's slip was sealed into the message; bot 2's never was.
+        assert_eq!(
+            kept_asks(&db, "g", "op", &[[1; 16], [2; 16]]).unwrap(),
+            vec![[1; 16]]
+        );
+        // Another send, another Group: nothing kept.
+        assert!(kept_asks(&db, "g", "other", &[[1; 16]]).unwrap().is_empty());
+        assert!(kept_asks(&db, "h", "op", &[[1; 16]]).unwrap().is_empty());
     }
 
     #[test]

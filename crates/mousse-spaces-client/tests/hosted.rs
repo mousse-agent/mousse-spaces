@@ -748,12 +748,13 @@ async fn hosted_only_profile_and_issuer_refresh() {
             ],
         )
         .unwrap();
-    // Neither a private server nor Plus issuers: invalid.
+    // Neither a private server nor Plus issuers: a fresh install, which
+    // opens and can trust a server from a link.
     write(json!({"version":1,"profileId":hex::encode([9;16]),"hostedRoots":"hosted.der"}));
     let mut p = Pipe::start(dir);
     assert_eq!(
-        p.call("hello", &json!({"version":2})).1["error"],
-        "storage_unavailable"
+        p.call("hello", &json!({"version":2})).1["result"]["version"],
+        2
     );
     p.finish();
     // Only Plus issuers: valid. The pinned key is not the one signing yet.
@@ -764,19 +765,23 @@ async fn hosted_only_profile_and_issuer_refresh() {
     let mut p = Pipe::start(dir);
     let (_, hello) = p.call("hello", &json!({"version":2}));
     assert_eq!(hello["result"]["version"], 2, "{hello}");
-    // Only what this profile can do is advertised: no private-server ops.
+    // Everything is advertised, setup included, before any private server
+    // is trusted: a cached hello stays right after the first trust.
     let advertised: Vec<&str> = hello["result"]["capabilities"]
         .as_array()
         .unwrap()
         .iter()
         .map(|c| c.as_str().unwrap())
         .collect();
-    let expected: Vec<&str> = mousse_spaces_client::CAPABILITIES
-        .iter()
-        .copied()
-        .filter(|c| !mousse_spaces_client::PRIVATE_ONLY.contains(c))
-        .collect();
-    assert_eq!(advertised, expected);
+    assert_eq!(advertised, mousse_spaces_client::CAPABILITIES.to_vec());
+    for op in [
+        "groups.protect",
+        "groups.connect",
+        "groups.confirm",
+        "groups.status",
+    ] {
+        assert!(advertised.contains(&op), "{op}");
+    }
     assert_eq!(
         p.call("groups.list", &json!({})).1["result"],
         json!({"groups":[]})
@@ -928,7 +933,8 @@ async fn hosted_only_profile_and_issuer_refresh() {
         assert!(methods.contains(&m), "{m}: {features}");
     }
     assert_eq!(features["result"]["ownerTools"], true, "{features}");
-    assert!(!methods.contains(&"groups.approvals.list"), "{features}");
+    // Approvals verify from the same local genesis (native approvals context).
+    assert!(methods.contains(&"groups.approvals.list"), "{features}");
     let send2 = json!({"groupId":group,"channelId":channel,"clientMessageId":"m-2",
         "text":"live hosted","mentions":[]});
     let (events, sent2) = p.call("groups.send", &send2);

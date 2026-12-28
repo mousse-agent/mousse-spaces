@@ -593,6 +593,10 @@ fn merge(
 struct Read {
     group_id: String,
     bot_id: String,
+    /// Passed on to `roles::read`, which answers or refuses it.
+    #[serde(default)]
+    #[allow(dead_code)]
+    include_runner: bool,
 }
 
 /// Whether this profile is the bot's current authenticated owner and the
@@ -1213,6 +1217,13 @@ pub(crate) async fn for_dispatch(
     if !in_scope {
         return Err(NOT_AVAILABLE);
     }
+    // A personal bot: its sealed record's pin, the only one, against what
+    // this device last observed.
+    if super::personal::admitted(&profile.db, scope, &bot)? {
+        let pin = super::personal_io::pin(profile, scope, bot, ability, resource).await?;
+        let seen = observed(&profile.db, scope, &bot, ability, resource)?;
+        return personal_selection(resource, pin, seen);
+    }
     let (state, _) = journal(profile, scope, group).await?;
     let digest = state_of(&state, &bot, ability)
         .filter(|s| s.approved.version == version)
@@ -1228,6 +1239,58 @@ pub(crate) async fn for_dispatch(
         "isolatedProfileId": seen.isolated_profile,
         "installationId": seen.installation,
     }))
+}
+
+/// The take response's selection for a personal bot: only when its sealed
+/// pin is on and this device last observed exactly that digest.
+fn personal_selection(
+    resource: &str,
+    pin: Option<(String, bool)>,
+    seen: Option<Observed>,
+) -> Result<Value> {
+    let (Some((digest, true)), Some(seen)) = (pin, seen) else {
+        return Err(NOT_AVAILABLE);
+    };
+    if hex::encode(seen.digest) != digest {
+        return Err(NOT_AVAILABLE);
+    }
+    Ok(json!({
+        "resourceId": resource,
+        "digest": digest,
+        "isolatedProfileId": seen.isolated_profile,
+        "installationId": seen.installation,
+    }))
+}
+
+#[cfg(test)]
+mod personal_dispatch {
+    use super::*;
+
+    fn seen(n: u8) -> Option<Observed> {
+        Some(Observed {
+            digest: [n; 32],
+            isolated_profile: "iso".into(),
+            installation: "inst".into(),
+        })
+    }
+
+    #[test]
+    fn a_personal_bot_runs_only_its_sealed_pin_as_last_observed() {
+        let sealed = Some((hex::encode([1; 32]), true));
+        let ok = personal_selection("r", sealed.clone(), seen(1)).unwrap();
+        assert_eq!(ok["digest"], json!(hex::encode([1; 32])));
+        assert_eq!(ok["installationId"], "inst");
+        // The tool changed since: refused.
+        assert_eq!(
+            personal_selection("r", sealed.clone(), seen(2)),
+            Err(NOT_AVAILABLE)
+        );
+        // Never observed here, turned off, or not in the record: refused.
+        assert_eq!(personal_selection("r", sealed, None), Err(NOT_AVAILABLE));
+        let off = Some((hex::encode([1; 32]), false));
+        assert_eq!(personal_selection("r", off, seen(1)), Err(NOT_AVAILABLE));
+        assert_eq!(personal_selection("r", None, seen(1)), Err(NOT_AVAILABLE));
+    }
 }
 
 /// Whether `groups.features` lists `ownerTools`: on the desktop runner with

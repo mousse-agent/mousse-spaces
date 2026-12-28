@@ -350,3 +350,63 @@ pub(crate) fn enroll(
     session.private_enroll(r.key.as_bytes(), &r.proof)?;
     Ok(Enrolled.encode())
 }
+
+/// Bot key bindings serve local-authority Groups only: a keeper-named
+/// Group takes keys through its confirmed log instead.
+fn local_only(mode: Mode<'_>) -> Result<()> {
+    if matches!(mode, Mode::Local(_)) {
+        Ok(())
+    } else {
+        Err(spaces_store::Error::from(spaces_core::Error::Denied).into())
+    }
+}
+
+/// `bot.bind`: keep the caller's runner-signed binding of its own enabled
+/// bot's key. The store checks the proof against this Group, the caller's
+/// device and member, and the bot's registered key and runner.
+pub(crate) fn bot_bind(
+    session: &RemoteSession<'_>,
+    mode: Mode<'_>,
+    body: &[u8],
+) -> Result<Vec<u8>> {
+    local_only(mode)?;
+    let r = wire::bot_keys::Bind::decode(body)?;
+    session.bot_bind(r.bot, &r.proof)?;
+    Ok(Enrolled.encode())
+}
+
+/// `bot.keys`: the current bindings of bots the caller sees in a channel.
+/// Readers check each against its owner's devices themselves.
+pub(crate) fn bot_keys(
+    session: &RemoteSession<'_>,
+    mode: Mode<'_>,
+    body: &[u8],
+) -> Result<Vec<u8>> {
+    local_only(mode)?;
+    let r = wire::bot_keys::Lookup::decode(body)?;
+    let bots = session
+        .bot_keys(r.place, &r.bots)?
+        .into_iter()
+        .map(|b| wire::bot_keys::BotKey {
+            bot: b.bot,
+            owner: b.owner,
+            key: b.key,
+            runner: b.runner,
+            proof: b.proof,
+        })
+        .collect();
+    fits(wire::bot_keys::BotKeys { bots }.encode())
+}
+
+#[cfg(test)]
+mod bot_key_tests {
+    use super::*;
+
+    #[test]
+    fn bot_keys_serve_local_authority_only_whatever_the_keeper_gate() {
+        let key = spaces_store::SoftwareKey::from_secret_bytes(&[1; 32]).unwrap();
+        assert!(local_only(Mode::Local(&key)).is_ok());
+        // A keeper-named Group is refused even where the keeper gate is open.
+        assert!(local_only(Mode::Keeper).is_err());
+    }
+}

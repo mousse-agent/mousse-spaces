@@ -3,11 +3,13 @@ mod agreements;
 mod approval_source;
 mod approval_trigger;
 mod approvals;
+mod asks;
 mod audience;
 mod drafts;
 mod private;
 mod roles;
 pub use roles::METHODS as PERMISSION_METHODS;
+mod bot_binds;
 mod bots;
 mod commands;
 mod creation;
@@ -21,6 +23,8 @@ pub use join::preview_hosted_join;
 mod approval_trigger_live;
 #[cfg(test)]
 mod approvals_live;
+#[cfg(test)]
+mod asks_live;
 mod authority;
 mod handoff;
 mod outbox;
@@ -643,18 +647,10 @@ async fn create(profile: &mut Profile, input: &str) -> Result<Value> {
 }
 
 pub(crate) async fn dispatch(profile: &mut Profile, op: Operation, input: &str) -> Result<Value> {
-    // Hosted profiles support invitations, joining, and own-device management without a private server.
-    if profile.servers.is_empty()
-        && matches!(
-            op,
-            Operation::Protect
-                | Operation::Connect
-                | Operation::Confirm
-                | Operation::Status
-                | Operation::BotsPrepare
-                | Operation::BotsApprove
-        )
-    {
+    // Setup (protect, connect, confirm, status) works before the first
+    // trusted server: connect answers `new` and confirm needs a trusted
+    // candidate. Bot setup needs a private server.
+    if profile.servers.is_empty() && matches!(op, Operation::BotsPrepare | Operation::BotsApprove) {
         return Err(Failure("unsupported"));
     }
     if !profile.hosted_visible {

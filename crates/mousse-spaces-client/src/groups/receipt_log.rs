@@ -430,11 +430,11 @@ impl Ports for Native<'_> {
         let Ok(plain) = serde_json::to_vec(row) else {
             return Appended::Unknown;
         };
-        let written: Result<Appended> = async {
-            Ok(with_io!(self, io => io.write(STREAM, expected, intent, &plain, false).await))
-        }
-        .await;
-        written.unwrap_or(Appended::Unknown)
+        // Through a method, not an async block: a block would capture
+        // `self.profile.db` by shared reference and stop being Send.
+        self.write_plain(expected, intent, &plain)
+            .await
+            .unwrap_or(Appended::Unknown)
     }
     fn runs(&self, bot: &str) -> Result<bool> {
         super::tools::runs_bot(&self.profile.db, &self.handle, &super::fixed::<16>(bot)?)
@@ -454,6 +454,15 @@ impl Ports for Native<'_> {
 }
 
 impl Native<'_> {
+    async fn write_plain(
+        &mut self,
+        expected: &Hash,
+        intent: &Hash,
+        plain: &[u8],
+    ) -> Result<Appended> {
+        Ok(with_io!(self, io => io.write(STREAM, expected, intent, plain, false).await))
+    }
+
     /// The Group ID behind this handle, as the owner stream names it.
     fn group(&self) -> Result<spaces_core::Id> {
         self.profile
