@@ -344,7 +344,11 @@ impl Ports for Live<'_> {
             .run(op, request, || Action::ApproveBot(bot), None)
             .await
         {
-            Step::Done(_) => Step::Done(()),
+            Step::Done(_) => {
+                // Now enabled: bind its key so other members can check it.
+                super::bot_binds::after_commit(self.profile, &self.scope).await;
+                Step::Done(())
+            }
             Step::Uncertain => Step::Uncertain,
             Step::Refused(f) => Step::Refused(f),
         }
@@ -698,6 +702,24 @@ impl Live<'_> {
     }
 }
 
+/// The latest sealed record of this member's own personal `bot`, read and
+/// verified from their owner stream, or `None` when there is none yet. The
+/// caller compares its version with the server's `personal.rights.version`
+/// from the same read it builds on (`policy_local`); `Live::rights` is the
+/// same reader with that check made on a fresh read.
+pub(super) async fn sealed_rights(
+    profile: &mut Profile,
+    scope: &str,
+    bot: Id,
+) -> Result<Option<(u64, personal::Admission)>> {
+    let mut live = Live::open(profile, scope).await?;
+    if !live.mine(bot).await? {
+        return Err(personal::ACCESS_DENIED);
+    }
+    let plains = live.sealed().await?;
+    super::personal_rights::latest(&plains, &hex::encode(bot))
+}
+
 /// `groups.rights.read` of the owner's own personal bot: the owner
 /// projection of the verified sealed record. Never a server holder list.
 pub(super) async fn owner_read(profile: &mut Profile, group: &str, bot: &str) -> Result<Value> {
@@ -915,4 +937,95 @@ pub(super) async fn pin(
                 g.scope.iter().any(|s| s == resource) && !g.off.iter().any(|o| o == resource),
             ))
         }))
+}
+
+/// The owner's yes to one role join for `bot`'s answer grant: that exact
+/// join joins `agreed` in the next sealed record, and the server's rights
+/// version moves to it. Idempotent: a join already agreed, or a record
+/// already written whose version the server hasn't reached yet, is
+/// finished. A join that isn't live any more is stale.
+pub(crate) async fn agree_join(
+    profile: &mut Profile,
+    group: &str,
+    bot: Id,
+    role: &str,
+    stay: &str,
+    join_id: &str,
+) -> Result<()> {
+    let mut live = Live::open(profile, group).await?;
+    if !live.mine(bot).await? {
+        return Err(personal::ACCESS_DENIED);
+    }
+    let bot_hex = hex::encode(bot);
+    let plains = live.sealed().await?;
+    let (sealed, mut body) =
+        super::personal_rights::latest(&plains, &bot_hex)?.ok_or(CANNOT_CHECK)?;
+    let server = rights_version(&mut live, bot).await?;
+    let join = personal::Join {
+        role: role.into(),
+        stay: stay.into(),
+        join_id: join_id.into(),
+    };
+    let op_of = |v: u64| {
+        use sha2::{Digest, Sha256};
+        let h = Sha256::new()
+            .chain_update(b"mousse-groups-personal-agree-v0")
+            .chain_update(group.as_bytes())
+            .chain_update(bot)
+            .chain_update(join_id.as_bytes())
+            .chain_update(v.to_be_bytes())
+            .finalize();
+        let intent: [u8; 32] = h.into();
+        (intent, format!("pa-agree-{}", hex::encode(&intent[..16])))
+    };
+    let agreed = |b: &personal::Admission| {
+        b.grants
+            .iter()
+            .any(|g| g.ability == "answer" && g.agreed.contains(&join))
+    };
+    // Written before, its version not yet the server's: only the bump left.
+    if sealed == server + 1 && agreed(&body) {
+        let (_, op) = op_of(server);
+        return match live.publish(&op, bot, server).await {
+            Step::Done(()) => Ok(()),
+            Step::Uncertain => Err(personal::UNCERTAIN),
+            Step::Refused(f) => Err(f),
+        };
+    }
+    if sealed != server {
+        return Err(CANNOT_CHECK);
+    }
+    if agreed(&body) {
+        return Ok(());
+    }
+    let now = live.snapshot().await?;
+    let holds = now
+        .roles
+        .iter()
+        .any(|r| r.id == role && r.joins.contains(&join));
+    let Some(g) = body.grants.iter_mut().find(|g| {
+        g.ability == "answer"
+            && g.to
+                .iter()
+                .any(|s| s.get("role").and_then(Value::as_str) == Some(role))
+    }) else {
+        // The grant doesn't name this role: nothing to add.
+        return Ok(());
+    };
+    if !holds {
+        return Err(personal::STALE);
+    }
+    g.agreed.push(join);
+    let (intent, op) = op_of(server);
+    let plain = super::personal_rights::record(group, &bot_hex, &op, server + 1, &body);
+    match live.record(&intent, &plain).await {
+        Step::Done(()) => {}
+        Step::Uncertain => return Err(personal::UNCERTAIN),
+        Step::Refused(_) => return Err(personal::CONFLICT),
+    }
+    match live.publish(&op, bot, server).await {
+        Step::Done(()) => Ok(()),
+        Step::Uncertain => Err(personal::UNCERTAIN),
+        Step::Refused(f) => Err(f),
+    }
 }

@@ -392,10 +392,11 @@ async fn verified_step(
     use super::policy::PolicySource;
     let id = fixed::<16>(request).map_err(|_| Failure("cannot_check"))?;
     let chain = super::requests::local_chain(profile, handle, id).await?;
-    let at = chain
-        .links
+    // The fence names the step by its desktop ID (`slip.id` before any
+    // step, then each step's link), as `handoff::step_ids` gives them.
+    let at = super::handoff::step_ids(&chain)
         .iter()
-        .position(|l| hex::encode(l) == step)
+        .position(|id| id == step)
         .ok_or(Failure("cannot_check"))?;
     let now = spaces_client::now()?;
     let state = {

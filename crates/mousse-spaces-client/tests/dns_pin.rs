@@ -2,14 +2,17 @@
 //! checked: the host name stays the TLS name and is not resolved again.
 mod common;
 
-use common::serve;
+use common::serve_named;
 use mousse_spaces_client::{Address, Endpoint, Trust};
 use spaces_store::Service;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn discovery_dials_only_the_checked_addresses() {
     let data = tempfile::tempdir().unwrap();
-    let (e, stop, task) = serve(Service::open(data.path()).unwrap()).await;
+    // The server expects to be dialed by that name.
+    let host = "spaces.dns-pin.invalid";
+    let loopback = std::net::IpAddr::from([127, 0, 0, 1]);
+    let (e, stop, task) = serve_named(Service::open(data.path()).unwrap(), loopback, host).await;
     let Address::Socket(at) = e.address else {
         panic!("a test server on an address")
     };
@@ -19,7 +22,7 @@ async fn discovery_dials_only_the_checked_addresses() {
     let fingerprint = e.server.fingerprint();
     // A name no resolver answers (RFC 6761), and the leaf pin a link gives.
     let name = Address::Name {
-        host: "spaces.dns-pin.invalid".into(),
+        host: host.into(),
         port: at.port(),
     };
     let leaf = Trust::Pinned {

@@ -690,7 +690,7 @@ impl Transport {
         }
         let mut fields = Fields::decode(&response.body)?;
         match response.kind.as_str() {
-            "error" => Err(match fields.text(1)?.as_str() {
+            "error" => Err(match diag(fields.text(1)?).as_str() {
                 "access_denied" => Error::Denied,
                 "name_unavailable" => Error::NameUnavailable,
                 "invalid_name" => Error::InvalidName,
@@ -814,7 +814,7 @@ where
             let mut fields = Fields::decode(&frame.body)?;
             return match frame.kind.as_str() {
                 "ok" => Ok(LiveFrame::Reply(fields)),
-                "error" => Err(match fields.text(1)?.as_str() {
+                "error" => Err(match diag(fields.text(1)?).as_str() {
                     "access_denied" => Error::Denied,
                     "name_unavailable" => Error::NameUnavailable,
                     "invalid_name" => Error::InvalidName,
@@ -885,6 +885,17 @@ pub(crate) mod legacy {
             servers.push((server, Instant::now()));
         }
     }
+}
+
+/// Debug builds only, and only with `MOUSSE_SPACES_DIAG` set: name each
+/// server error code on stderr, as codes this client does not know all read
+/// as `Invalid`.
+fn diag(code: String) -> String {
+    #[cfg(debug_assertions)]
+    if std::env::var_os("MOUSSE_SPACES_DIAG").is_some() {
+        eprintln!("mousse-spaces diag: server error {code}");
+    }
+    code
 }
 
 #[cfg(test)]

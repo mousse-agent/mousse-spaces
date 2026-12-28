@@ -593,6 +593,10 @@ fn merge(
 struct Read {
     group_id: String,
     bot_id: String,
+    /// Passed on to `roles::read`, which answers or refuses it.
+    #[serde(default)]
+    #[allow(dead_code)]
+    include_runner: bool,
 }
 
 /// Whether this profile is the bot's current authenticated owner and the

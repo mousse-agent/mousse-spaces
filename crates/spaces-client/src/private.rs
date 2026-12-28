@@ -497,9 +497,11 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
             record: record.encode(),
         }
         .encode();
-        self.private_exchange("private.rekey", body)
-            .await?
-            .finish()?;
+        // The server answers with the epoch it stored the record under.
+        let f = self.private_exchange("private.rekey", body).await?;
+        if wp::Changed::decode(f)?.epoch != record.epoch {
+            return Err(Error::Invalid);
+        }
         Ok(())
     }
 

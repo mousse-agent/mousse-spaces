@@ -21,8 +21,6 @@ use spaces_store::Service;
 #[allow(clippy::duplicate_mod)]
 mod common;
 
-const BOT_SECRET: [u8; 32] = [20; 32];
-
 async fn call(p: &mut Profile, op: Operation, input: Value) -> Result<Value, &'static str> {
     p.request(op, &input.to_string())
         .await
@@ -36,7 +34,13 @@ async fn first_handle(p: &mut Profile) -> String {
 
 /// Draw the card for `request` as the profile's engine does when a request
 /// needs its owner (the same ports `groups.approvals.*` use).
-async fn propose(p: &mut Profile, handle: &str, group: Id, request: &str) -> Value {
+async fn propose(
+    p: &mut Profile,
+    handle: &str,
+    group: Id,
+    request: &str,
+    secret: [u8; 32],
+) -> Value {
     let now = spaces_client::now().unwrap();
     let policy = owner_ops::group_policy(p, handle, now).await.ok();
     assert!(policy.is_some(), "the Group's policy state verifies");
@@ -46,11 +50,11 @@ async fn propose(p: &mut Profile, handle: &str, group: Id, request: &str) -> Val
         unreachable!()
     };
     let bot_client = server
-        .open_bot_owned(SoftwareKey::from_secret_bytes(&BOT_SECRET).unwrap(), group)
+        .open_bot_owned(SoftwareKey::from_secret_bytes(&secret).unwrap(), group)
         .await
         .unwrap();
     let seat = BotSeat {
-        key: SoftwareKey::from_secret_bytes(&BOT_SECRET).unwrap(),
+        key: SoftwareKey::from_secret_bytes(&secret).unwrap(),
         client: bot_client,
     };
     let mut client = connect(&p.groups, handle).await.unwrap();
@@ -61,6 +65,72 @@ async fn propose(p: &mut Profile, handle: &str, group: Id, request: &str) -> Val
     let mut ports = ApprovalIo::new(io, vec![seat], Some(0), policy);
     let mut engine = Approvals::new(&mut ports);
     engine.propose(request).await.unwrap()
+}
+
+/// The owner admits a personal bot of theirs (`groups.personal.add`): its
+/// sealed admission record and the server's rights version 1. Returns the
+/// bot and the key the profile keeps for it.
+pub(super) async fn admit_personal(
+    p: &mut Profile,
+    handle: &str,
+    general: &str,
+    name: &str,
+) -> (Id, [u8; 32]) {
+    let info = call(p, Operation::Info, json!({"groupId": handle}))
+        .await
+        .unwrap();
+    let roster = call(p, Operation::PersonalList, json!({"groupId": handle}))
+        .await
+        .unwrap();
+    let added = call(
+        p,
+        Operation::PersonalAdd,
+        json!({"groupId": handle, "channelId": general, "mousseBotId": format!("bot-{name}"),
+            "opId": format!("add-{name}"), "snapshotId": roster["snapshotId"],
+            "rolesVersion": roster["rolesVersion"], "digest": "d".repeat(64),
+            "admission": {"owner": info["myMemberId"], "name": name, "about": "",
+                "skills": [], "grants": []}}),
+    )
+    .await;
+    let bot_hex = added.as_ref().map(|a| a["botId"].clone());
+    let bot: Id = bot_hex
+        .ok()
+        .and_then(|b| b.as_str().and_then(|s| hex::decode(s).ok()))
+        .and_then(|b| b.try_into().ok())
+        .unwrap_or_else(|| panic!("{added:?}"));
+    let secret: [u8; 32] =
+        p.db.query_row(
+            "SELECT secret FROM bot_keys WHERE scope=? AND bot=?",
+            rusqlite::params![handle, bot],
+            |r| r.get(0),
+        )
+        .unwrap();
+    (bot, secret)
+}
+
+/// The owner lets exactly `people` ask their personal bot, through
+/// `groups.rights.save`: the next sealed record and rights version.
+pub(super) async fn grant_answer(p: &mut Profile, handle: &str, bot: Id, op: &str, people: &[Id]) {
+    let read = call(
+        p,
+        Operation::RightsRead,
+        json!({"groupId": handle, "botId": hex::encode(bot)}),
+    )
+    .await
+    .unwrap();
+    let to: Vec<Value> = people
+        .iter()
+        .map(|m| json!({"kind": "person", "memberId": hex::encode(m)}))
+        .collect();
+    let saved = call(
+        p,
+        Operation::RightsSave,
+        json!({"groupId": handle, "opId": op, "expectedVersion": read["version"],
+            "botId": hex::encode(bot), "rolesVersion": read["rolesVersion"],
+            "abilities": [{"abilityId": "answer", "version": 1, "to": to}]}),
+    )
+    .await;
+    assert!(saved.is_ok(), "{saved:?} {read}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -84,37 +154,6 @@ async fn an_approval_is_drawn_written_allowed_and_published_with_a_local_receipt
         )
         .unwrap()
         .id;
-    let bot = mina_session
-        .apply(
-            [3; 16],
-            rev(&mina_session),
-            Command::RegisterPersonalBot {
-                name: "Notes".into(),
-                key: SoftwareKey::from_secret_bytes(&BOT_SECRET)
-                    .unwrap()
-                    .public_key(),
-            },
-        )
-        .unwrap()
-        .id;
-    mina_session
-        .apply([4; 16], rev(&mina_session), Command::ApproveBot(bot))
-        .unwrap();
-    // Jo may ask Mina's bot: a request needs the asker to hold its right.
-    mina_session
-        .apply(
-            [5; 16],
-            rev(&mina_session),
-            Command::SetAnswerRight {
-                bot,
-                right: spaces_core::rights::AnswerRight {
-                    everyone: false,
-                    roles: vec![],
-                    people: vec![jo],
-                },
-            },
-        )
-        .unwrap();
     drop(store);
     let (endpoint, stop, server) = serve(Service::open(data.path()).unwrap()).await;
 
@@ -137,14 +176,8 @@ async fn an_approval_is_drawn_written_allowed_and_published_with_a_local_receipt
     let mut jo_p = open(&jo_root, 8, 4);
     let general = hex::encode(g.general);
 
-    // Mina: the local genesis, a live watch, her seal key, her bot's key.
+    // Mina: the local genesis, a live watch, her seal key.
     let handle = first_handle(&mut mina).await;
-    mina.db
-        .execute(
-            "INSERT INTO bot_keys(scope,op_id,name,secret,bot,removed) VALUES(?,?,?,?,?,0)",
-            rusqlite::params![handle, "bot-1", "Notes", BOT_SECRET, bot],
-        )
-        .unwrap();
     let watch = |h: &str| json!({"groupId": h, "channelIds": [general]}).to_string();
     let (_, _mina_watch) = super::watch(&mut mina, &watch(&handle)).await.unwrap();
     call(
@@ -154,6 +187,9 @@ async fn an_approval_is_drawn_written_allowed_and_published_with_a_local_receipt
     )
     .await
     .unwrap();
+    // Her personal bot, admitted; Jo may ask it by her sealed grant.
+    let (bot, secret) = admit_personal(&mut mina, &handle, &general, "notes").await;
+    grant_answer(&mut mina, &handle, bot, "grant-1", &[jo]).await;
     // Jo asks Mina's bot in a private conversation.
     let jo_handle = first_handle(&mut jo_p).await;
     let (_, _jo_watch) = super::watch(&mut jo_p, &watch(&jo_handle)).await.unwrap();
@@ -180,7 +216,7 @@ async fn an_approval_is_drawn_written_allowed_and_published_with_a_local_receipt
     let conversation = started["conversationId"].as_str().unwrap().to_owned();
 
     // The card, from verified reads only.
-    let card = propose(&mut mina, &handle, g.group, &request).await;
+    let card = propose(&mut mina, &handle, g.group, &request, secret).await;
     assert_eq!(card["question"], "When is the launch?", "{card}");
     assert_eq!(card["askerId"], hex::encode(jo), "{card}");
     assert_eq!(card["botId"], hex::encode(bot), "{card}");
@@ -269,7 +305,7 @@ async fn an_approval_is_drawn_written_allowed_and_published_with_a_local_receipt
     .await
     .unwrap();
     let request2 = second["receipt"]["messageId"].as_str().unwrap().to_owned();
-    let card2 = propose(&mut mina, &handle, g.group, &request2).await;
+    let card2 = propose(&mut mina, &handle, g.group, &request2, secret).await;
     let revision = call(&mut jo_p, Operation::Info, json!({"groupId": jo_handle}))
         .await
         .unwrap()["revision"]
