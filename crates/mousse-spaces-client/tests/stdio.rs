@@ -399,6 +399,42 @@ async fn pinned_child_reconciles_lost_reply_and_rechecks_access() {
     task.await.unwrap().unwrap();
 }
 
+/// A fresh install: profile.json names no server and no Plus issuers. The
+/// profile opens, offers server review and trust, lists nothing, and opens
+/// again after a restart with the same empty profile.json.
+#[test]
+fn an_empty_profile_opens_and_can_begin_trusting_a_server() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    fs::write(
+        dir.join("profile.json"),
+        serde_json::to_vec(&json!({"version":1,"profileId":hex::encode([0x3c; 16])})).unwrap(),
+    )
+    .unwrap();
+    for _ in 0..2 {
+        let mut p = Pipe::start(dir);
+        p.hello();
+        let caps = mousse_spaces_client::CAPABILITIES;
+        for op in [
+            "groups.server.review",
+            "groups.server.trust",
+            "groups.join.preview",
+            "groups.connect",
+        ] {
+            assert!(caps.contains(&op), "{op}");
+        }
+        assert_eq!(
+            p.call("groups.list", &json!({}))["result"]["groups"],
+            json!([])
+        );
+        assert_eq!(
+            p.call("groups.join.preview", &json!({"locator":"x"}))["error"],
+            "invalid_request"
+        );
+        p.finish();
+    }
+}
+
 fn provision(dir: &Path, e: &spaces_client::Endpoint, profile: u8, groups: &[([u8; 16], u8)]) {
     let Trust::Pinned { ca, spki } = &e.trust else {
         unreachable!()
