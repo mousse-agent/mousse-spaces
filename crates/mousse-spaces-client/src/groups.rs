@@ -788,14 +788,18 @@ pub struct Watch {
     hosted_renewal: Option<HostedRenewal>,
     /// Notices already decided, written before reading the socket again.
     pending: std::collections::VecDeque<Value>,
-    /// The roles and rights versions last told, from the subscription's
-    /// revision on: anything newer changed while this watch ran.
-    roles: u64,
-    rights: u64,
     /// Held while this watch verifies private conversations for its Group.
     private: Option<private::Verified>,
-    /// The error that ended the watch, after its final invalidation.
-    ended: Option<Failure>,
+}
+
+/// Until the Group's native authority is revoked; never without one.
+async fn revocation(private: &mut Option<private::Verified>) {
+    if let Some(v) = private {
+        if v.revoked.changed().await.is_ok() {
+            return;
+        }
+    }
+    std::future::pending::<()>().await
 }
 
 /// A `permissions` notice. It says what to read again, never what changed.
@@ -807,18 +811,13 @@ impl Watch {
     /// The next `groups.changed` (or `pass.needed` for hosted credential
     /// renewal) event. An error ends the watch.
     pub async fn next(&mut self) -> Result<Value> {
-        if let Some(error) = self.ended.take() {
-            return Err(error);
+        let result = self.next_event().await;
+        if result.is_err() && self.private.take().is_some() {
+            // Disconnected: features are unverified until a fresh offer, and
+            // other watches of the Group are told. This one ends (`ended`).
+            private::revoke(&self.handle);
         }
-        match self.next_event().await {
-            // Fail closed: private is no longer offered, and the windows are
-            // told to read again, before the watch ends.
-            Err(error) if self.private.take().is_some() => {
-                self.ended = Some(error);
-                Ok(permissions(&self.handle, "private"))
-            }
-            other => other,
-        }
+        result
     }
 
     async fn next_event(&mut self) -> Result<Value> {
@@ -847,6 +846,7 @@ impl Watch {
                     Event(spaces_client::Result<spaces_client::LiveEvent>),
                     PassSupplied,
                     RenewDue,
+                    Revoked,
                 }
                 let step = tokio::select! {
                     ev = self.subscription.next_live() => Step::Event(ev),
@@ -863,9 +863,11 @@ impl Watch {
                             None => std::future::pending().await,
                         }
                     } => Step::RenewDue,
+                    () = revocation(&mut self.private) => Step::Revoked,
                 };
                 match step {
                     Step::Event(ev) => ev?,
+                    Step::Revoked => return Ok(permissions(&self.handle, "rights")),
                     Step::PassSupplied => {
                         if let Some(pass) = renewal.newer_pass(current_expires) {
                             let refused = renewal.admission.refused();
@@ -886,7 +888,14 @@ impl Watch {
                     }
                 }
             } else {
-                self.subscription.next_live().await?
+                tokio::select! {
+                    ev = self.subscription.next_live() => ev?,
+                    // Revoked elsewhere (a feature no longer offered, an owner
+                    // change): already invalidated, now told.
+                    () = revocation(&mut self.private) => {
+                        return Ok(permissions(&self.handle, "rights"));
+                    }
+                }
             };
             match event {
                 spaces_client::LiveEvent::Message {
@@ -915,19 +924,16 @@ impl Watch {
                     revision,
                     channels_added,
                     channels_removed,
-                    roles,
-                    rights,
                 } => {
-                    // Only servers that say when roles and rights last changed
-                    // raise these; the server sends a member only what they may see.
-                    if let Some(at) = roles.filter(|at| *at > self.roles) {
-                        self.roles = at;
-                        self.pending.push_back(permissions(&self.handle, "roles"));
+                    // A revision may change roles, rights, members or the
+                    // owner, and it does not say which: invalidate first, then
+                    // tell, after the revision itself. This watch has already
+                    // heard its own revocation.
+                    private::revoke(&self.handle);
+                    if let Some(v) = self.private.as_mut() {
+                        v.revoked.borrow_and_update();
                     }
-                    if let Some(at) = rights.filter(|at| *at > self.rights) {
-                        self.rights = at;
-                        self.pending.push_back(permissions(&self.handle, "rights"));
-                    }
+                    self.pending.push_back(permissions(&self.handle, "rights"));
                     let mut event = json!({
                         "ev":"groups.changed","groupId":self.handle,
                         "reason":"revision","revision":revision.to_string()
@@ -1098,10 +1104,7 @@ pub(crate) async fn watch(profile: &mut Profile, input: &str) -> Result<(Value, 
             resumable,
             hosted_renewal,
             pending: std::collections::VecDeque::new(),
-            roles: ack.revision,
-            rights: ack.revision,
             private: verified,
-            ended: None,
         },
     ))
 }

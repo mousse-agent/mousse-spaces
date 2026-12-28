@@ -59,54 +59,131 @@ pub const METHODS: [&str; 9] = [
     "groups.private.status",
 ];
 
-/// Groups with an active, verified watch, by handle: private conversations
-/// are offered and served only while one runs (fail closed on its loss).
-static VERIFIED: std::sync::Mutex<BTreeMap<String, usize>> = std::sync::Mutex::new(BTreeMap::new());
+/// The native authority for private conversations in one Group.
+struct Authority {
+    /// Live watches whose server echoed `private-v0` when they began.
+    watches: usize,
+    /// Verified now: a fresh echo with a live watch, and nothing revoked since.
+    verified: bool,
+    /// Bumped on every revocation; each watch of the Group hears it.
+    revoked: tokio::sync::watch::Sender<u64>,
+}
 
-/// Held by a watch whose server echoed `private-v0`. Dropped when the watch
-/// ends or fails, and private is no longer offered until another verifies.
-pub(super) struct Verified(String);
+/// By Group handle. Private conversations are offered and served only while
+/// the Group's authority is verified (fail closed).
+static AUTHORITY: std::sync::Mutex<BTreeMap<String, Authority>> =
+    std::sync::Mutex::new(BTreeMap::new());
+
+fn with<T>(f: impl FnOnce(&mut BTreeMap<String, Authority>) -> T) -> Option<T> {
+    AUTHORITY.lock().ok().map(|mut map| f(&mut map))
+}
+
+/// Held by a watch whose server echoed `private-v0`: a fresh offer, which
+/// verifies the Group. Dropped when the watch ends.
+pub(super) struct Verified {
+    handle: String,
+    /// Changes when the Group's authority is revoked.
+    pub(super) revoked: tokio::sync::watch::Receiver<u64>,
+}
 
 impl Verified {
     pub(super) fn new(handle: &str) -> Self {
-        if let Ok(mut map) = VERIFIED.lock() {
-            *map.entry(handle.to_owned()).or_default() += 1;
+        let revoked = with(|map| {
+            let a = map.entry(handle.to_owned()).or_insert_with(|| Authority {
+                watches: 0,
+                verified: false,
+                revoked: tokio::sync::watch::channel(0).0,
+            });
+            a.watches += 1;
+            a.verified = true;
+            a.revoked.subscribe()
+        })
+        .unwrap_or_else(|| tokio::sync::watch::channel(0).1);
+        Self {
+            handle: handle.to_owned(),
+            revoked,
         }
-        Self(handle.to_owned())
     }
 }
 
 impl Drop for Verified {
     fn drop(&mut self) {
-        if let Ok(mut map) = VERIFIED.lock() {
-            if let Some(n) = map.get_mut(&self.0) {
-                *n -= 1;
-                if *n == 0 {
-                    map.remove(&self.0);
+        with(|map| {
+            if let Some(a) = map.get_mut(&self.handle) {
+                a.watches = a.watches.saturating_sub(1);
+                if a.watches == 0 {
+                    map.remove(&self.handle);
                 }
             }
-        }
+        });
     }
 }
 
+/// Invalidate the native authority of a Group: private operations refuse
+/// and features drop them until a fresh offer, and every watch of it is told.
+/// Nothing is cached beyond this flag: features and conversation keys are read
+/// afresh by each request. Call it BEFORE telling anyone.
+pub(super) fn revoke(handle: &str) {
+    with(|map| {
+        if let Some(a) = map.get_mut(handle) {
+            a.verified = false;
+            a.revoked.send_modify(|n| *n += 1);
+        }
+    });
+}
+
+/// A fresh connection echoed `private-v0`: with a live watch, that renews.
+fn renew(handle: &str) {
+    with(|map| {
+        if let Some(a) = map.get_mut(handle) {
+            a.verified = a.watches > 0;
+        }
+    });
+}
+
 fn verified(handle: &str) -> bool {
-    VERIFIED.lock().is_ok_and(|map| map.contains_key(handle))
+    with(|map| map.get(handle).is_some_and(|a| a.verified && a.watches > 0)).unwrap_or(false)
+}
+
+/// Check what a fresh connection offers against the Group's authority: lose
+/// it when `private-v0` is no longer echoed or the owner changed, renew it
+/// otherwise. Only a change from verified tells the watches.
+fn offered(handle: &str, echoes: bool, d: &GroupDirectory) -> Result<()> {
+    if !echoes {
+        if verified(handle) {
+            revoke(handle);
+        }
+        return Err(UNSUPPORTED);
+    }
+    if d.settings.owner_changed {
+        if verified(handle) {
+            revoke(handle);
+        }
+        return Err(OWNER_CHANGED);
+    }
+    renew(handle);
+    if !verified(handle) {
+        return Err(UNSUPPORTED);
+    }
+    Ok(())
 }
 
 /// What `groups.features` adds for this Group: all nine, only when its server
-/// echoed `private-v0`, a verified watch of it is running, and its owner has
-/// not changed since its genesis.
+/// echoed `private-v0` on this connection, a verified watch of it is running,
+/// and its owner has not changed since its genesis.
 pub(super) async fn features(
     client: &mut Session<'_>,
     handle: &str,
 ) -> Result<&'static [&'static str]> {
-    if !client.supports_private() || !verified(handle) {
+    let echoes = client.supports_private();
+    if !echoes && !verified(handle) {
         return Ok(&[]);
     }
-    if client.group_directory().await?.settings.owner_changed {
-        return Ok(&[]);
-    }
-    Ok(&METHODS)
+    let d = client.group_directory().await?;
+    Ok(match offered(handle, echoes, &d) {
+        Ok(()) => &METHODS,
+        Err(_) => &[],
+    })
 }
 
 fn tables(db: &Connection) -> Result<()> {
@@ -204,15 +281,13 @@ async fn session<'a>(
     groups: &'a [crate::profile::Binding],
     group: &str,
 ) -> Result<(Session<'a>, GroupDirectory)> {
-    if !verified(group) {
-        return Err(UNSUPPORTED);
-    }
     let mut client = connect(groups, group).await?;
-    if !client.supports_private() {
+    let echoes = client.supports_private();
+    if !echoes && !verified(group) {
         return Err(UNSUPPORTED);
     }
     let d = client.group_directory().await?;
-    fenced(&d)?;
+    offered(group, echoes, &d)?;
     Ok((client, d))
 }
 
@@ -1312,14 +1387,44 @@ mod tests {
 
     #[test]
     fn private_is_offered_only_while_a_verified_watch_runs() {
-        assert!(!verified("h-test"));
-        let a = Verified::new("h-test");
-        let b = Verified::new("h-test");
-        assert!(verified("h-test"));
+        let h = "h-test";
+        assert!(!verified(h));
+        let a = Verified::new(h);
+        let b = Verified::new(h);
+        assert!(verified(h));
         drop(a);
-        assert!(verified("h-test"));
+        assert!(verified(h));
         drop(b);
-        assert!(!verified("h-test"));
+        assert!(!verified(h));
+    }
+
+    #[test]
+    fn a_revocation_refuses_until_a_fresh_offer_and_tells_every_watch() {
+        let h = "h-revoke";
+        let mut d = directory();
+        let mut w = Verified::new(h);
+        w.revoked.borrow_and_update();
+        revoke(h);
+        assert!(!verified(h));
+        assert!(w.revoked.has_changed().unwrap());
+        // A fresh echo with the watch still live renews.
+        assert_eq!(offered(h, true, &d), Ok(()));
+        // The server no longer echoes private-v0: lost, and told once.
+        w.revoked.borrow_and_update();
+        assert_eq!(offered(h, false, &d), Err(UNSUPPORTED));
+        assert!(w.revoked.has_changed().unwrap());
+        w.revoked.borrow_and_update();
+        assert_eq!(offered(h, false, &d), Err(UNSUPPORTED));
+        assert!(!w.revoked.has_changed().unwrap());
+        // An owner change fences, whatever the echo.
+        assert_eq!(offered(h, true, &d), Ok(()));
+        d.settings.owner_changed = true;
+        assert_eq!(offered(h, true, &d), Err(OWNER_CHANGED));
+        assert!(!verified(h));
+        drop(w);
+        // No live watch: a fresh echo alone does not verify.
+        d.settings.owner_changed = false;
+        assert_eq!(offered(h, true, &d), Err(UNSUPPORTED));
     }
 
     #[test]
