@@ -46,6 +46,7 @@ impl From<Error> for Failure {
             Error::Pairing => Self("pairing_failed"),
             Error::UpdateRequired => Self("update_required"),
             Error::ResetRequired => Self("reset_required"),
+            Error::ReadersNotReady => Self("readers_not_ready"),
             Error::ReadersChanged => Self("readers_changed"),
             Error::StorageUnavailable | Error::Outbox => STORAGE,
             _ => Self("unavailable"),

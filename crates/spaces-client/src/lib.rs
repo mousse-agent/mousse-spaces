@@ -77,6 +77,9 @@ pub enum Error {
     /// A private send named an epoch whose readers changed: nothing was stored.
     #[error("readers_changed")]
     ReadersChanged,
+    /// A chosen reader has no device enrolled to open a private conversation yet.
+    #[error("readers_not_ready")]
+    ReadersNotReady,
 }
 impl From<wire::Invalid> for Error {
     fn from(_: wire::Invalid) -> Self {

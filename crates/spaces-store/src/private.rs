@@ -1376,9 +1376,14 @@ impl Session<'_> {
                     .collect::<std::result::Result<Vec<_>, _>>()?;
                 let excluded_through = visible - 1;
                 let read = read_position(db, id, whom(&actor))?.max(excluded_through);
+                // The reader's own replies are never unread for them.
+                let own = |member: &Id, bot: &Option<Id>| match &actor {
+                    Principal::Person { id, .. } => bot.is_none() && member == id,
+                    Principal::Bot(b) => bot.as_ref() == Some(b),
+                };
                 let mut unread = 0;
-                for (seq, ..) in &replies {
-                    if counter(*seq)? > read {
+                for (seq, _, member, bot) in &replies {
+                    if counter(*seq)? > read && !own(member, bot) {
                         unread += 1;
                     }
                 }

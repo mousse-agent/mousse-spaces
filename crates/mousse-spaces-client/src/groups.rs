@@ -283,7 +283,7 @@ async fn listed_directory(
 }
 
 /// One Group's directory, or `None` when access ended during the read.
-async fn look(entry: &Binding) -> Result<Option<(GroupDirectory, genesis::Seen)>> {
+async fn look(db: &Connection, entry: &Binding) -> Result<Option<(GroupDirectory, genesis::Seen)>> {
     let now = spaces_client::now().map_err(|_| UNAVAILABLE)?;
     // A device the node just refused is not logged in again while listing.
     if let Some(hosted) = entry.hosted() {
@@ -293,7 +293,11 @@ async fn look(entry: &Binding) -> Result<Option<(GroupDirectory, genesis::Seen)>
     }
     match login(entry).await? {
         Login::Open(opened) => {
-            let (opened, seen) = genesis::status(opened).await;
+            let (mut opened, seen) = genesis::status(opened).await;
+            // A member can be sealed to from its first list on.
+            if let Ok(client) = opened.as_mut() {
+                private::enroll(db, &entry.handle, client).await;
+            }
             Ok(listed_directory(opened).await?.map(|d| (d, seen)))
         }
         Login::Refused => Err(DENIED),
@@ -358,7 +362,7 @@ async fn list(profile: &mut Profile, req: List) -> Result<Value> {
         let seen = if address.as_ref().is_some_and(|a| profile.silent.contains(a)) {
             Err(UNAVAILABLE)
         } else {
-            tokio::time::timeout(GROUP_TIMEOUT, look(entry))
+            tokio::time::timeout(GROUP_TIMEOUT, look(&profile.db, entry))
                 .await
                 .unwrap_or(Err(UNAVAILABLE))
         };
@@ -1130,6 +1134,10 @@ pub(crate) async fn watch(profile: &mut Profile, input: &str) -> Result<(Value, 
             Ok(d) => private::owner_unchanged(&mut client, &d).await,
             Err(_) => false,
         };
+    // This device can be sealed to from its first verified watch on.
+    if has_private {
+        private::enroll(&profile.db, &req.group_id, &mut client).await;
+    }
     let opts_channels: Vec<(Id, Option<u64>)> = channels
         .iter()
         .map(|id| {

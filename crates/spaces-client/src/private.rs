@@ -77,6 +77,10 @@ pub struct NewKey {
 pub struct Opened {
     pub head: u64,
     pub replies: Vec<Reply>,
+    /// Sequences sealed under an epoch this device holds no key for: sent
+    /// before this device was enrolled, or to devices other than this one.
+    /// They are never opened here.
+    pub unreadable: Vec<u64>,
     /// The readers and bots of each epoch's verified key record, by epoch.
     pub readers: BTreeMap<u64, (Vec<Id>, Vec<Id>)>,
 }
@@ -236,7 +240,7 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
         &mut self,
         members: &[Id],
         place: Id,
-    ) -> Result<(Vec<PublicKey>, Vec<Skipped>)> {
+    ) -> Result<(Vec<PublicKey>, Vec<Skipped>, Vec<Id>)> {
         let body = wp::Devices {
             members: members.to_vec(),
             place,
@@ -245,6 +249,8 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
         let f = self.private_exchange("private.devices", body).await?;
         let mut seals = Vec::new();
         let mut skipped = Vec::new();
+        // The members with at least one device whose proof holds.
+        let mut ready: Vec<Id> = Vec::new();
         for d in wp::DeviceKeys::decode(f)?.devices {
             // A device of somebody not asked about is never sealed to.
             if members.binary_search(&d.member).is_err() {
@@ -254,6 +260,9 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
                 if !seals.contains(&d.seal) {
                     seals.push(d.seal);
                 }
+                if !ready.contains(&d.member) {
+                    ready.push(d.member);
+                }
             } else {
                 skipped.push(Skipped {
                     member: d.member,
@@ -261,7 +270,7 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
                 });
             }
         }
-        Ok((seals, skipped))
+        Ok((seals, skipped, ready))
     }
 
     /// A new key for `epoch` and its record, sealed to every device of every
@@ -279,7 +288,12 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
         if readers.binary_search(&self.member).is_err() {
             return Err(Error::Denied);
         }
-        let (devices, skipped) = self.private_devices(readers, place).await?;
+        let (devices, skipped, ready) = self.private_devices(readers, place).await?;
+        // Never seal for a reader who has no device that could open it: they
+        // would be named a reader and left unable to read.
+        if readers.iter().any(|r| !ready.contains(r)) {
+            return Err(Error::ReadersNotReady);
+        }
         if !devices.contains(&seal.public_key()) {
             // Without its own key this device could not read what it sends.
             return Err(Error::Invalid);
@@ -324,7 +338,7 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
         }
         let record = current.ok_or(Error::ReadersChanged)?;
         // The conversation's own readers, asked by one of them.
-        let (devices, skipped) = self.private_devices(&record.readers, id).await?;
+        let (devices, skipped, _) = self.private_devices(&record.readers, id).await?;
         if !skipped.is_empty() || !record.sealed_to_exactly(&devices) {
             return Err(Error::ReadersChanged);
         }
@@ -341,7 +355,7 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
         record: &KeyRecord,
         place: Id,
     ) -> Result<bool> {
-        let (devices, _) = self.private_devices(&record.readers, place).await?;
+        let (devices, _, _) = self.private_devices(&record.readers, place).await?;
         Ok(exact_recipients(
             record,
             &record.readers,
@@ -556,19 +570,27 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
         let opened = self.private_read(id, after).await?;
         let (keys, readers) = self.private_keys(id, &opened.records, seal)?;
         let mut replies = Vec::with_capacity(opened.entries.len());
+        let mut unreadable = Vec::new();
+        let mut seen = false;
         let mut expected = after.saturating_add(1);
         for entry in opened.entries {
             let (message, _) = Message::verify(&entry.signed)?;
             // Sequences are contiguous from where this reader starts.
             if entry.seq < expected
                 || entry.seq > opened.head
-                || (!replies.is_empty() && entry.seq != expected)
+                || (seen && entry.seq != expected)
                 || message.group != self.group
                 || message.channel != id
             {
                 return Err(Error::Invalid);
             }
             expected = entry.seq + 1;
+            seen = true;
+            // A verified record of this epoch with nothing for this device.
+            if !keys.contains_key(&entry.epoch) && readers.contains_key(&entry.epoch) {
+                unreadable.push(entry.seq);
+                continue;
+            }
             let key = keys.get(&entry.epoch).ok_or(Error::Invalid)?;
             let sealed = BASE64
                 .decode(message.text.as_bytes())
@@ -592,6 +614,7 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
             head: opened.head,
             replies,
             readers,
+            unreadable,
         })
     }
 }
