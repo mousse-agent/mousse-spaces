@@ -79,7 +79,7 @@ impl Service {
 }
 
 pub(super) fn current(db: &Connection) -> Result<Option<GroupLimits>> {
-    match db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? {
+    match crate::rights::base_version(db)? {
         1 | 2 => Ok(None),
         3 => Ok(Some(db.query_row(
             "SELECT version,max_people,max_bytes,read_only FROM admission
@@ -141,17 +141,21 @@ impl GroupLimits {
             Some(old) if old.version > self.version => return Err(Stale.into()),
             Some(old) if old.version == self.version => return Err(Conflict.into()),
             Some(_) => (),
-            None => tx.execute_batch(
-                "CREATE TABLE admission (
+            None => {
+                tx.execute_batch(
+                    "CREATE TABLE admission (
                     singleton INTEGER PRIMARY KEY CHECK(singleton=1),
                     accounting INTEGER NOT NULL CHECK(accounting=1),
                     version INTEGER NOT NULL CHECK(version>0),
                     max_people INTEGER NOT NULL CHECK(max_people>=0),
                     max_bytes INTEGER NOT NULL CHECK(max_bytes>=0),
                     read_only INTEGER NOT NULL CHECK(read_only IN (0,1))
-                 ) STRICT;
-                 PRAGMA user_version=3;",
-            )?,
+                 ) STRICT;",
+                )?;
+                // Keep the rights mark: 3, or 5 when roles or rights exist.
+                let version = if crate::rights::marked(tx)? { 5 } else { 3 };
+                tx.execute_batch(&format!("PRAGMA user_version={version};"))?;
+            }
         }
         ensure_message_sizes(tx)?;
         tx.execute(

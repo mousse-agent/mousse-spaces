@@ -166,7 +166,7 @@ fn post(
     bot: &spaces_store::BotSession<'_>,
     (raw, meta): (Vec<u8>, Vec<u8>),
 ) -> spaces_store::Result<spaces_store::Ack> {
-    bot.send(&raw, &meta, 1)
+    bot.send(&raw, &meta, None, 1)
 }
 
 fn denied<T>(r: spaces_store::Result<T>) -> bool {
@@ -230,7 +230,7 @@ fn a_bot_reads_and_posts_only_in_its_channels() {
         ..a.message(BUILD, a.design, 5)
     };
     let (raw, meta) = a.signed(forged, BUILD, vec![], Some(a.build));
-    assert!(denied(build.send(&raw, &meta.unwrap(), 1)));
+    assert!(denied(build.send(&raw, &meta.unwrap(), None, 1)));
     let (raw, _) = a.reply(BUILD, a.build, a.design, 6, vec![]);
     assert!(denied(a.person(JO).send(&raw, 1)));
     // A bot's reply is marked as one in the history people read.
@@ -567,6 +567,6 @@ fn storage_admission_counts_annotations_mentions_and_receipts() {
     // A bot reply also keeps a receipt that survives retention.
     let (reply, reply_meta) = a.reply(BUILD, a.build, a.general, 2, vec![]);
     let cost = 169 + reply.len() as u64 + 32 + reply_meta.len() as u64 + 80;
-    build.send(&reply, &reply_meta, 1).unwrap();
+    build.send(&reply, &reply_meta, None, 1).unwrap();
     assert_eq!(used(), annotated + cost);
 }

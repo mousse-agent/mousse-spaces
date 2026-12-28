@@ -391,6 +391,8 @@ pub(crate) struct Features {
     /// Resumable watch negotiation (optional cursors, revision/read baselines,
     /// `reset_required`, and channel visibility diffs).
     pub(crate) watch_resume: bool,
+    /// The client reads `allowed` (field 7) on bot mention rows.
+    pub(crate) roles: bool,
 }
 
 pub(crate) enum State {
@@ -818,6 +820,9 @@ impl Engine {
                         watch_resume: names
                             .iter()
                             .any(|n| matches!(n, Text(t) if t == wire::FEATURE_WATCH_RESUME)),
+                        roles: names
+                            .iter()
+                            .any(|n| matches!(n, Text(t) if t == wire::FEATURE_ROLES)),
                     },
                     _ => return Err(wire::Invalid.into()),
                 };
@@ -833,6 +838,7 @@ impl Engine {
                     Text(wire::FEATURE_READ_SYNC.into()),
                     Text(wire::FEATURE_LARGE_ROSTERS.into()),
                     Text(wire::FEATURE_LARGE_COMMANDS.into()),
+                    Text(wire::FEATURE_ROLES.into()),
                 ];
                 if features.live_reauth {
                     echoed.push(Text(wire::FEATURE_LIVE_REAUTH.into()));
@@ -1037,6 +1043,7 @@ impl Engine {
                                 r,
                                 now,
                                 features.floor,
+                                features.roles,
                             )?;
                             return Ok(("ok", body));
                         }
@@ -1045,8 +1052,14 @@ impl Engine {
                     (Backend::Standalone { store, .. }, None)
                         if matches!(proof.login(), Login::Bot) =>
                     {
-                        let body =
-                            crate::bot::respond(store.bot(proof)?, kind, r, now, features.floor)?;
+                        let body = crate::bot::respond(
+                            store.bot(proof)?,
+                            kind,
+                            r,
+                            now,
+                            features.floor,
+                            features.roles,
+                        )?;
                         return Ok(("ok", body));
                     }
                     (Backend::Standalone { store, creator, .. }, None) => {
@@ -1115,6 +1128,24 @@ impl Engine {
                             info.summary.max_read = None;
                         }
                         info.encode(lists)
+                    }
+                    "role.list" => {
+                        Fields::decode(&r.body)?.finish()?;
+                        let body = session.roles()?.encode();
+                        // Room for the reply's framing; a list too large for
+                        // one frame is refused rather than cut short.
+                        if body.len() > wire::FRAME - 1024 {
+                            return Err(spaces_core::Error::Limit.into());
+                        }
+                        body
+                    }
+                    "right.read" => {
+                        let bot = wire::roles::RightRead::target(&r.body)?;
+                        let body = session.answer_right(bot)?.encode();
+                        if body.len() > wire::FRAME - 1024 {
+                            return Err(spaces_core::Error::Limit.into());
+                        }
+                        body
                     }
                     "channel.roster" => {
                         let (channel, list, after, limit) = ChannelRoster::parse(&r.body)?;

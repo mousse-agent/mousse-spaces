@@ -27,6 +27,7 @@ pub(crate) fn respond(
     r: &Frame,
     now: u64,
     floor_ok: bool,
+    roles_ok: bool,
 ) -> Result<Vec<u8>> {
     Ok(match kind {
         "channel.list" => {
@@ -79,22 +80,27 @@ pub(crate) fn respond(
             let rows = rows
                 .into_iter()
                 .map(|m| {
-                    Map(vec![
+                    let mut row = vec![
                         (1, Uint(m.cursor)),
                         (2, bytes(&m.channel)),
                         (3, Uint(m.seq)),
                         (4, Uint(m.committed)),
                         (5, Bytes(m.signed)),
                         (6, Bytes(m.meta)),
-                    ])
+                    ];
+                    // Only for a client that reads it: older ones refuse unknown fields.
+                    if roles_ok {
+                        row.push((7, Uint(u64::from(m.allowed))));
+                    }
+                    Map(row)
                 })
                 .collect();
             result.push((1, Array(rows)));
             pack(result)
         }
         "send" => {
-            let (signed, meta) = send_body(&r.body)?;
-            let ack = session.send(&signed, &meta.ok_or(wire::Invalid)?, now)?;
+            let (signed, meta, reply_to) = bot_send_body(&r.body)?;
+            let ack = session.send(&signed, &meta.ok_or(wire::Invalid)?, reply_to, now)?;
             ack_body(&ack)
         }
         // Resolve a lost acknowledgement by message ID; never sends. An
@@ -131,6 +137,28 @@ fn ack_body(ack: &spaces_store::Ack) -> Vec<u8> {
 }
 
 /// A `send` body: the signed message and an optional signed annotation.
+/// A bot's `send`: the signed message, its annotation and, as field 3, the
+/// mention it answers.
+/// The signed message, its annotation and the mention it answers.
+type BotSend = (Vec<u8>, Option<Vec<u8>>, Option<spaces_core::Id>);
+
+fn bot_send_body(body: &[u8]) -> Result<BotSend> {
+    let mut f = Fields::decode(body)?;
+    let signed = f.bytes(1)?;
+    let meta = match f.optional(2) {
+        None => None,
+        Some(Bytes(raw)) => Some(raw),
+        Some(_) => return Err(wire::Invalid.into()),
+    };
+    let reply_to = match f.optional(3) {
+        None => None,
+        Some(Bytes(raw)) => Some(raw.try_into().map_err(|_| wire::Invalid)?),
+        Some(_) => return Err(wire::Invalid.into()),
+    };
+    f.finish()?;
+    Ok((signed, meta, reply_to))
+}
+
 pub(crate) fn send_body(body: &[u8]) -> Result<(Vec<u8>, Option<Vec<u8>>)> {
     let mut f = Fields::decode(body)?;
     let signed = f.bytes(1)?;
