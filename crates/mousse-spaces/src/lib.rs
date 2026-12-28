@@ -847,6 +847,8 @@ async fn session(
                     | "private.rekey"
                     | "private.devices"
                     | "private.enroll"
+                    | "bot.bind"
+                    | "bot.keys"
                     | "owner.load"
                     | "owner.append"
                     | "owner.current"

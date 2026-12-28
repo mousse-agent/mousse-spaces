@@ -1,6 +1,7 @@
 //! Headless native client. Provision trust and scoped signing keys out of band.
 //! Each connection is bound to one Group and one fresh authentication proof.
 mod bot;
+mod bot_keys;
 mod directory;
 mod genesis;
 mod log;
