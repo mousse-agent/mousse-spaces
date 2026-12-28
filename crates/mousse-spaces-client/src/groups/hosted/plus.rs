@@ -303,6 +303,10 @@ impl Profile {
                 | Operation::PrivateStatus
                 | Operation::PrivateDraftsList
                 | Operation::PrivateDraftsSave
+                | Operation::RequestsList
+                | Operation::RequestsCancel
+                | Operation::RequestsConfirm
+                | Operation::RequestsMine
                 | Operation::Open
                 | Operation::History
                 | Operation::Send
