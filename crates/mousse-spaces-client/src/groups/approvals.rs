@@ -909,7 +909,12 @@ impl<'p, P: Ports> Approvals<'p, P> {
     pub(crate) async fn list(&mut self) -> Result<Value> {
         let mut cards = Vec::new();
         for row in self.read().await? {
-            let row = self.refresh(row, false).await?;
+            // A card that can't be checked now (its asker left, its readers
+            // can't be compared) is not shown, and never costs the others
+            // their place: deciding on it refreshes it again and fails.
+            let Ok(row) = self.refresh(row, false).await else {
+                continue;
+            };
             let shown = matches!(
                 row.state,
                 State::Open | State::Nothing | State::Sending | State::Today
@@ -1914,6 +1919,35 @@ mod tests {
                 let refused = call(&mut f, "groups.approvals.list", "{}").await;
                 assert_eq!(refused.unwrap_err(), CHECK, "{bad}");
             }
+        });
+    }
+
+    #[test]
+    fn a_card_that_cannot_be_checked_is_left_out_not_the_whole_list() {
+        run(async {
+            let mut f = fake();
+            f.contexts.insert("r2".into(), context("r2"));
+            let first = open_card(&mut f).await;
+            let second = Approvals::new(&mut f).propose("r2").await.unwrap();
+            // r1's readers shrink with no new audience version: it can't be
+            // compared (an asker who left, say).
+            let c = f.contexts.get_mut("r1").unwrap();
+            c.stays.pop();
+            c.audience.readers.pop();
+            let (list, _) = call(&mut f, "groups.approvals.list", "{}").await.unwrap();
+            let cards = list["cards"].as_array().unwrap();
+            assert_eq!(cards.len(), 1, "{list}");
+            assert_eq!(cards[0]["approvalId"], second["approvalId"], "{list}");
+            assert_ne!(cards[0]["approvalId"], first["approvalId"]);
+            // Deciding the one left out still refuses.
+            let old = call(
+                &mut f,
+                "groups.approvals.decide",
+                &decide(&first, "op1", "once"),
+            )
+            .await;
+            assert!(old.is_err());
+            assert_eq!(f.publishes, 0);
         });
     }
 
