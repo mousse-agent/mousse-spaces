@@ -484,6 +484,21 @@ impl Profile {
         .unwrap_or(0)
     }
 
+    /// Announce again every draft job still waiting for this owner's desktop
+    /// (`groups.approvals.draft.needed`, with [`Profile::take_events`]), in
+    /// each Group this session reaches. The desktop runner calls it after
+    /// the first version 2 hello, so a restart needs no watch. Bounded: a
+    /// Group not read in time is announced by its next watch or list.
+    pub async fn announce_drafts(&mut self) {
+        let handles: Vec<String> = self.groups.iter().map(|g| g.handle.clone()).collect();
+        let all = async {
+            for handle in &handles {
+                let _ = Box::pin(groups::announce_drafts(self, handle)).await;
+            }
+        };
+        let _ = tokio::time::timeout(Duration::from_secs(20), all).await;
+    }
+
     /// Start a `groups.watch`: subscribe to channels of one Group from their
     /// current heads. Drive the returned [`Watch`] for `groups.changed` events.
     pub async fn watch(&mut self, input: &str) -> Result<(Value, Watch)> {

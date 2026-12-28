@@ -1182,6 +1182,12 @@ pub(crate) async fn raise_approvals(
     approval_trigger::raise(profile, group, only).await
 }
 
+/// Announce again the draft jobs still waiting in one Group
+/// (`approval_trigger::announce`).
+pub(crate) async fn announce_drafts(profile: &mut Profile, group: &str) -> Result<()> {
+    approval_trigger::announce(profile, group).await
+}
+
 pub(crate) async fn watch(profile: &mut Profile, input: &str) -> Result<(Value, Watch)> {
     let req: WatchRequest = object(input)?;
     let channels = req

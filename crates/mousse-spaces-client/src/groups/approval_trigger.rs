@@ -327,9 +327,27 @@ pub(crate) async fn raise(profile: &mut Profile, handle: &str, only: Option<Id>)
     Ok(cards)
 }
 
+/// Announce every draft job still pending in `handle` again, where this
+/// session may reach it (never a hosted Group on the phone).
+pub(crate) async fn announce(profile: &mut Profile, handle: &str) -> Result<()> {
+    let Some(entry) = profile.groups.iter().find(|g| g.handle == handle) else {
+        return Ok(());
+    };
+    let hosted = matches!(entry.home, Home::Plus(_));
+    if owner_ops::route(hosted, profile.hosted_visible).is_none() {
+        return Ok(());
+    }
+    resume(profile, handle).await
+}
+
 /// Announce every draft job still pending in `handle`, again: the owner's
 /// own stream only, no bot session and nothing written.
 async fn resume(profile: &mut Profile, handle: &str) -> Result<()> {
+    // Jobs exist only for a personal bot this profile runs: no network
+    // otherwise.
+    if !owner_ops::runs_personal(&profile.db, handle) {
+        return Ok(());
+    }
     let seal = private::seal_key(&profile.db, handle)?;
     let mut client = connect(&profile.groups, handle).await?;
     if !client.supports_private() {

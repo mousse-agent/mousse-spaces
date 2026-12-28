@@ -554,6 +554,7 @@ async fn serve(
         } else {
             Err(INVALID)
         };
+        let greeted = req.op == "hello" && result.is_ok();
         let g = dog.arm();
         reply(&mut writer, req.id, result, req.parts)?;
         dog.disarm(g);
@@ -561,6 +562,17 @@ async fn serve(
         // so they can never be read as the end of a later watch.
         for event in queue.take_watches(&std::mem::take(&mut unwatched)) {
             guarded(dog, &mut writer, &event)?;
+        }
+        // After the first version 2 hello (so after a restart): draft jobs
+        // still waiting for this owner's desktop are announced again, with
+        // no watch needed. After the reply, never part of it; bounded.
+        if greeted && version >= 2 {
+            if let Some(p) = profile.as_mut() {
+                p.announce_drafts().await;
+                for ev in p.take_events() {
+                    guarded(dog, &mut writer, &ev)?;
+                }
+            }
         }
         if profile.is_none() {
             break;
