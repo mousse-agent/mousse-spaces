@@ -208,3 +208,151 @@ async fn a_known_public_server_found_on_a_private_address_is_reached_there_after
     let _ = stop.send(());
     let _ = task.await;
 }
+
+/// The Group's row in this profile's list.
+async fn listed(p: &mut Profile, group: &Value) -> Value {
+    call(p, Operation::List, json!({})).await.unwrap()["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["groupId"] == *group)
+        .cloned()
+        .unwrap()
+}
+
+/// A member with no link reviews its Group's server by the Group itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_member_reconfirms_its_groups_server_by_the_group_while_it_is_blocked() {
+    let Some(ip) = lan_ip() else {
+        eprintln!("skipped: no non-loopback interface");
+        return;
+    };
+    let data = tempfile::tempdir().unwrap();
+    let mut store = Service::open(data.path()).unwrap();
+    let atlas = store.create(&key(3), [1; 16], "Atlas", "Mina").unwrap();
+    let (e, stop, task) = serve_lan(store, ip).await;
+    let (desk_dir, root) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut desk = Profile::open(
+        desk_dir.path(),
+        [1; 16],
+        e.clone(),
+        vec![Enrollment {
+            group: atlas.group,
+            signer: Box::new(key(3)),
+        }],
+    )
+    .unwrap();
+    let handle =
+        call(&mut desk, Operation::List, json!({})).await.unwrap()["groups"][0]["groupId"].clone();
+    let issue = json!({"groupId":handle,"opId":"invite-1","action":"invite.issue",
+        "purpose":"member","expires":now() + 3_600_000});
+    let invitation = call(&mut desk, Operation::Invite, issue).await.unwrap()["locator"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let host = "spaces.member-reconfirm.invalid";
+    spaces_client::resolve_name_for_tests(host, vec![ip]);
+    let link = renamed(&invitation, host, None);
+
+    // Joined by that name.
+    let mut phone = fresh(root.path());
+    let reviewed = review(&mut phone, &link).await.unwrap();
+    let fp = reviewed["fingerprint"].as_str().unwrap().to_owned();
+    trust(&mut phone, "trust-1", &reviewed, &fp).await.unwrap();
+    join(&mut phone, "join-1", &link).await.unwrap();
+    let request = call(&mut desk, Operation::PendingList, json!({"groupId":handle}))
+        .await
+        .unwrap()["requests"][0]
+        .clone();
+    let revision = call(&mut desk, Operation::Info, json!({"groupId":handle}))
+        .await
+        .unwrap()["revision"]
+        .clone();
+    call(
+        &mut desk,
+        Operation::PendingDecide,
+        json!({"groupId":handle,"opId":"decide-1","expectedRevision":revision,
+            "requestId":request["requestId"],"approve":true}),
+    )
+    .await
+    .unwrap();
+    let group = call(
+        &mut phone,
+        Operation::JoinStatus,
+        json!({"operationId":"join-1"}),
+    )
+    .await
+    .unwrap()["groupId"]
+        .clone();
+
+    // Kept as public; the name now gives the private address: blocked.
+    drop(phone);
+    rusqlite::Connection::open(root.path().join("client.sqlite"))
+        .unwrap()
+        .execute("UPDATE trusted_servers SET network='public'", [])
+        .unwrap();
+    let mut phone = fresh(root.path());
+    assert_eq!(
+        listed(&mut phone, &group).await["unreachable"],
+        "blocked_address"
+    );
+
+    // Exactly one of a link or a Group; one this profile keeps from a link.
+    for both_or_neither in [json!({}), json!({"locator":link,"groupId":group})] {
+        assert_eq!(
+            call(&mut phone, Operation::ServerReview, both_or_neither).await,
+            Err("invalid_request")
+        );
+    }
+    assert_eq!(
+        call(
+            &mut phone,
+            Operation::ServerReview,
+            json!({"groupId":"00".repeat(16)})
+        )
+        .await,
+        Err("not_available")
+    );
+    let by_group = call(
+        &mut phone,
+        Operation::ServerReview,
+        json!({ "groupId": group }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(by_group["network"], "private");
+    assert_eq!(by_group["fingerprint"], fp);
+    assert_eq!(by_group["host"], reviewed["host"]);
+    // Still blocked until the person trusts it.
+    assert_eq!(
+        listed(&mut phone, &group).await["unreachable"],
+        "blocked_address"
+    );
+    assert_eq!(
+        trust(&mut phone, "trust-2", &by_group, &fp).await.unwrap(),
+        json!({"state":"trusted"})
+    );
+    // Read in the same process, and again after a restart.
+    let row = listed(&mut phone, &group).await;
+    assert!(row.get("unreachable").is_none(), "{row}");
+    assert_eq!(row["name"], "Atlas");
+    drop(phone);
+    let mut phone = fresh(root.path());
+    let row = listed(&mut phone, &group).await;
+    assert!(row.get("unreachable").is_none(), "{row}");
+
+    // The desktop's own Group is on a server it was given, not one from a
+    // link: there is nothing to review that way.
+    assert_eq!(
+        call(
+            &mut desk,
+            Operation::ServerReview,
+            json!({ "groupId": handle })
+        )
+        .await,
+        Err("not_available")
+    );
+
+    let _ = stop.send(());
+    let _ = task.await;
+}

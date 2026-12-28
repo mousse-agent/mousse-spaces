@@ -154,10 +154,48 @@ async fn reach(c: &locator::Connection, dial: &[std::net::SocketAddr]) -> Result
     }
 }
 
+/// Exactly one: a link, or a Group whose server this profile keeps.
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Linked {
-    locator: String,
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct Review {
+    #[serde(default)]
+    locator: Option<String>,
+    #[serde(default)]
+    group_id: Option<String>,
+}
+
+/// The server of `group` as this profile keeps it from a link: origin, key
+/// and pin from its stored row, never from the caller. Opens no session, so
+/// it works while the Group is blocked. Hosted, configured or unknown:
+/// `not_available`.
+fn kept(profile: &Profile, group: &str) -> Result<locator::Connection> {
+    const NOT: Failure = Failure("not_available");
+    let binding = profile
+        .groups
+        .iter()
+        .find(|g| g.handle == group)
+        .ok_or(NOT)?;
+    let Home::Private(server) = &binding.home else {
+        return Err(NOT);
+    };
+    let origin = origin_of(server).ok_or(NOT)?;
+    let (origin, fingerprint, pin): (String, [u8; 32], Option<[u8; 32]>) = profile
+        .db
+        .query_row(
+            "SELECT origin,fingerprint,pin FROM trusted_servers WHERE origin=? AND fingerprint=?",
+            params![origin.https(), fingerprint_of(server)],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?
+        .ok_or(NOT)?;
+    Ok(locator::Connection {
+        origin: origin.parse().map_err(|_| STORAGE)?,
+        fingerprint,
+        trust: match pin {
+            Some(spki) => locator::Trust::Pinned(spki),
+            None => locator::Trust::Ca,
+        },
+    })
 }
 
 /// `groups.server.review {locator}`: reach the server a setup, Join or device
@@ -165,15 +203,20 @@ struct Linked {
 /// the link's fingerprint. Saves nothing; holds it briefly for
 /// `groups.server.trust`.
 pub(super) async fn review(profile: &mut Profile, input: &str) -> Result<Value> {
-    let req: Linked = object(input)?;
-    let c = connection(&req.locator)?;
+    let req: Review = object(input)?;
+    let (c, again) = match (req.locator, req.group_id) {
+        (Some(link), None) => (connection(&link)?, false),
+        (None, Some(group)) => (kept(profile, &group)?, true),
+        _ => return Err(INVALID),
+    };
     // Before anything is sent there.
     let (dial, private) = checked(&c.origin).await?;
     let reviewed = match known(profile, &c) {
         Known::Same(server) => {
-            // Kept as public but found on a private address: the server
-            // proves its key there before trust may allow that network.
-            if private && server.reach == (Reach::Checked { private: false }) {
+            // Reviewed for a Group, or kept as public but found on a private
+            // address: the server proves its key there again before trust
+            // may allow that network.
+            if again || (private && server.reach == (Reach::Checked { private: false })) {
                 reach(&c, &dial).await?;
             }
             server
