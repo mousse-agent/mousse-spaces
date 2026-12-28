@@ -5009,3 +5009,123 @@ async fn a_hosted_personal_add_fails_closed_without_verified_role_joins() {
     drop(p);
     let _ = stop_node.send(());
 }
+
+/// Desktop answers every `pass.needed`, then retries exactly once. So on a
+/// fresh process an approvals call asks for the member pass and each run
+/// bot's own `bot` pass together, before anything is opened or written;
+/// with both supplied, the one retry asks for nothing more. (It then ends
+/// at the approvals policy source, which does not verify yet.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cold_approvals_call_asks_for_member_and_bot_passes_together() {
+    let data = tempfile::tempdir().unwrap();
+    let profile = tempfile::tempdir().unwrap();
+    let dir = profile.path();
+    #[cfg(unix)]
+    protect(dir, 0o700);
+    #[cfg(unix)]
+    protect(data.path(), 0o700);
+    let (port, hosted_root, stop_node) = node(&data.path().join("managed")).await;
+    fs::write(dir.join("hosted.der"), hosted_root).unwrap();
+    let issuer = key(0x11);
+    let server_key = hex::encode(key(1).public_key().as_bytes());
+    let origin = format!("https://localhost:{port}");
+    fs::write(
+        dir.join("profile.json"),
+        serde_json::to_vec(&json!({
+            "version": 1,
+            "profileId": hex::encode([0x45; 16]),
+            "hostedRoots": "hosted.der",
+            "plusIssuers": [hex::encode(issuer.public_key().as_bytes())]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let supply = |purpose: &str, pass: &(String, u64), bot: Option<&str>| {
+        let mut input = json!({
+            "spaceId": hex::encode(SPACE),
+            "purpose": purpose,
+            "origin": origin,
+            "serverKey": server_key,
+            "pass": pass.0,
+            "expires": pass.1
+        });
+        if purpose == "initialize" {
+            input["creationOpId"] = json!(OP);
+        }
+        if let Some(bot) = bot {
+            input["botKeyHash"] = json!(bot);
+        }
+        input
+    };
+
+    // A hosted Group with a bot this profile runs.
+    let mut p = Pipe::start(dir);
+    p.call("hello", &json!({"version": 2}));
+    let create = json!({"target": "hosted", "opId": OP, "name": "Team", "displayName": "Ada"});
+    let (_, reply) = p.call("groups.create", &create);
+    let device = PublicKey::from_sec1(
+        &hex::decode(reply["result"]["devicePublicKey"].as_str().unwrap()).unwrap(),
+    )
+    .unwrap();
+    let init = pass(&issuer, &device, "initialize", 120_000);
+    p.call("groups.pass.supply", &supply("initialize", &init, None));
+    let created = p.call("groups.create", &create).1["result"].clone();
+    let group = created["groupId"].as_str().unwrap().to_owned();
+    let open = pass(&issuer, &device, "open", 120_000);
+    p.call("groups.pass.supply", &supply("open", &open, None));
+    let rev = p.call("groups.info", &json!({"groupId": group})).1["result"]["revision"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let reg = p.call(
+        "groups.bots.register",
+        &json!({"groupId": group, "opId": "reg-1", "expectedRevision": rev, "name": "Helper"}),
+    );
+    assert!(reg.1["result"]["botId"].is_string(), "{:?}", reg.1);
+    drop(p.0.stdin.take());
+    p.finish();
+
+    // A fresh process: no pass in memory.
+    let mut p = Pipe::start(dir);
+    p.call("hello", &json!({"version": 2}));
+    let (events, reply) = p.call("groups.approvals.list", &json!({}));
+    assert_eq!(reply["error"], "pass_required", "{reply}");
+    let purposes: Vec<&str> = events
+        .iter()
+        .filter(|e| e["ev"] == "pass.needed")
+        .map(|e| e["purpose"].as_str().unwrap())
+        .collect();
+    assert!(purposes.contains(&"open"), "{events:?}");
+    assert!(purposes.contains(&"bot"), "{events:?}");
+    let bot = events
+        .iter()
+        .find(|e| e["purpose"] == "bot")
+        .unwrap()
+        .clone();
+    assert_eq!(bot["groupId"], group);
+    let bot_hash = bot["botKeyHash"].as_str().unwrap().to_owned();
+    let bot_pub =
+        PublicKey::from_sec1(&hex::decode(bot["botPublicKey"].as_str().unwrap()).unwrap()).unwrap();
+
+    // Both supplied: the single retry asks for no pass at all.
+    let open = pass(&issuer, &device, "open", 120_000);
+    p.call("groups.pass.supply", &supply("open", &open, None));
+    let bot_pass = pass(&issuer, &bot_pub, "bot", 120_000);
+    assert_eq!(
+        p.call(
+            "groups.pass.supply",
+            &supply("bot", &bot_pass, Some(&bot_hash))
+        )
+        .1["result"],
+        json!({})
+    );
+    let (events, reply) = p.call("groups.approvals.list", &json!({}));
+    assert!(
+        events.iter().all(|e| e["ev"] != "pass.needed"),
+        "{events:?}"
+    );
+    assert_ne!(reply["error"], "pass_required", "{reply}");
+    drop(p.0.stdin.take());
+    p.finish();
+    let _ = stop_node.send(());
+}
