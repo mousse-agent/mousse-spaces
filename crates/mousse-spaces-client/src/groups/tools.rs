@@ -616,6 +616,11 @@ pub(crate) async fn read(profile: &mut Profile, input: &str) -> Result<Value> {
         strip(&mut rights);
         return Ok(rights);
     }
+    // A personal bot's pins are its sealed record's alone: the owner's read
+    // already carries them on each ability, exactly as stored.
+    if rights["personal"] == true {
+        return Ok(rights);
+    }
     let group = group_of(profile, &req.group_id)?;
     // An approval a stop left pending is finished or dropped first.
     if finish_pending(profile, &req.group_id, group).await? {
@@ -842,6 +847,17 @@ fn parse_plan(raw: &str) -> Result<Vec<Approved>> {
 /// the ability has no live approval for its current version: paused, never
 /// partial. Anything else is exactly `roles::save_rights`.
 pub(crate) async fn save(profile: &mut Profile, input: &str) -> Result<Value> {
+    // A personal bot's pins go into its sealed record with the rest of the
+    // change, untouched: no split, no tool journal, no pending row.
+    {
+        let raw: Value = object(input)?;
+        let (Some(group), Some(bot)) = (raw["groupId"].as_str(), raw["botId"].as_str()) else {
+            return Err(INVALID);
+        };
+        if roles::is_personal(profile, group, bot_id(bot)?).await? {
+            return roles::save_rights(profile, input).await;
+        }
+    }
     let mut change: Value = object(input)?;
     let request: [u8; 32] = Sha256::digest(change.to_string().as_bytes()).into();
     let ids: SaveIds = serde_json::from_value(change.clone()).map_err(|_| INVALID)?;
@@ -1131,6 +1147,15 @@ pub(crate) async fn observe(profile: &mut Profile, input: &str) -> Result<Value>
            installation=excluded.installation",
         params![scope, bot, req.ability_id, req.resource_id, digest, isolated, installation],
     )?;
+    // A personal bot: compared with its sealed record's pin, the only one.
+    // A pin that differs, is off or is gone counts as paused; the record
+    // changes only by its owner's save.
+    if super::personal::admitted(&profile.db, scope, &bot)? {
+        let pin =
+            super::personal_io::pin(profile, scope, bot, &req.ability_id, &req.resource_id).await?;
+        let paused = !matches!(pin, Some((d, true)) if d == hex::encode(digest));
+        return Ok(json!({ "paused": paused }));
+    }
     let (state, _) = journal(profile, scope, group).await?;
     let Some(s) = state_of(&state, &bot, &req.ability_id) else {
         return Ok(json!({ "paused": false }));

@@ -772,6 +772,11 @@ pub(super) async fn authorize(
     .map_err(|_| CANNOT_CHECK)
 }
 
+/// `about` at most, in UTF-16 code units (the desktop's own count).
+const MAX_ABOUT: usize = 2000;
+/// Skills chosen at most.
+const MAX_SKILLS: usize = 256;
+
 /// The contract's `BotRightsChange & Change` for a personal bot.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
@@ -797,7 +802,12 @@ struct OwnerSave {
 /// written.
 pub(super) async fn owner_save(profile: &mut Profile, input: &str) -> Result<Value> {
     let req: OwnerSave = object(input)?;
-    if !commands::token(&req.op_id) || req.about.len() > 4096 || req.skills.len() > 64 {
+    // The desktop's limits: `about` in UTF-16 code units, as its text field
+    // counts them, and the number of skills.
+    if !commands::token(&req.op_id)
+        || req.about.encode_utf16().count() > MAX_ABOUT
+        || req.skills.len() > MAX_SKILLS
+    {
         return Err(INVALID);
     }
     let id = super::fixed::<16>(&req.bot_id)?;
@@ -880,4 +890,29 @@ pub(super) async fn runner_read(profile: &mut Profile, group: &str, bot: &str) -
     read["runner"] = serde_json::json!({"mousseBotId": mousse_bot, "channelId": channel,
         "opId": op, "admission": body});
     Ok(read)
+}
+
+/// The sealed record's pin for one calendar of the owner's own personal bot:
+/// its digest and whether it is on. `None` when the ability or resource
+/// isn't there.
+pub(super) async fn pin(
+    profile: &mut Profile,
+    group: &str,
+    bot: Id,
+    ability: &str,
+    resource: &str,
+) -> Result<Option<(String, bool)>> {
+    let mut live = Live::open(profile, group).await?;
+    let (_, body) = live.rights(bot).await?;
+    Ok(body
+        .grants
+        .iter()
+        .find(|g| g.ability == ability)
+        .and_then(|g| {
+            let tool = g.tools.as_ref()?.iter().find(|t| t.id == resource)?;
+            Some((
+                tool.digest.clone(),
+                g.scope.iter().any(|s| s == resource) && !g.off.iter().any(|o| o == resource),
+            ))
+        }))
 }
