@@ -372,11 +372,11 @@ fn group_of(profile: &Profile, handle: &str) -> Result<Id> {
 // ——— Lookup ———
 
 /// Where the reply with message ID `id` is, if this reader reads it: its
-/// conversation and sequence. No server frame answers this yet (it needs
-/// `private.find`), so nothing can be said to be absent: this refuses, and
-/// lookup answers "unknown" and commit refuses. Never a guess.
-async fn locate(_client: &mut super::private::Session<'_>, _id: Id) -> Result<Option<(Id, u64)>> {
-    Err(Failure("cannot_check"))
+/// conversation and sequence, from `private.find`, which the server answers
+/// under the same release gate as `private.open`. `None` only when the
+/// server says no reply this reader reads carries that ID.
+async fn locate(client: &mut super::private::Session<'_>, id: Id) -> Result<Option<(Id, u64)>> {
+    Ok(client.private_find(id).await?)
 }
 
 /// The verified chain of a request up to `step`. The only `PolicySource`
