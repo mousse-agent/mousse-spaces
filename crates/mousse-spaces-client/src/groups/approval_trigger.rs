@@ -428,6 +428,7 @@ async fn scan(profile: &mut Profile, handle: &str, only: Option<Id>) -> Result<V
     let d = client.group_directory().await?;
     let me = d.my_member_id;
     let runs = run_bots(&profile.db, handle)?;
+    let bot_authors = bot_authors(&profile.db, handle)?;
     let mine: Vec<Id> = d
         .bots
         .iter()
@@ -467,8 +468,12 @@ async fn scan(profile: &mut Profile, handle: &str, only: Option<Id>) -> Result<V
         let alone = owner_alone(&c.readers, &c.bots, me, &mine);
         for r in replies {
             let request = hex::encode(r.message.id);
+            // A bot's published reply is signed by the bot's key under its
+            // owner's member ID (the wire does not name the bot): never the
+            // owner's own question.
+            let own = r.message.member == me && !bot_authors.contains(&r.message.author);
             let candidate = r.bot.is_none()
-                && (r.message.member != me || alone)
+                && (r.message.member != me || (alone && own))
                 && !raised(&profile.db, handle, &request)?;
             let carried = asks::decode(r.data.as_deref());
             let ask = (candidate && carried != Carried::Nothing).then(|| Ask {
@@ -503,6 +508,20 @@ async fn scan(profile: &mut Profile, handle: &str, only: Option<Id>) -> Result<V
 /// theirs that this profile runs: where their own reply may be owner-only.
 fn owner_alone(readers: &[Id], bots: &[Id], me: Id, mine: &[Id]) -> bool {
     readers == [me] && matches!(bots, [bot] if mine.contains(bot))
+}
+
+/// The public keys of every bot key this profile holds in `scope`: what its
+/// bots' published replies are signed with.
+fn bot_authors(db: &Connection, scope: &str) -> Result<Vec<spaces_core::PublicKey>> {
+    let mut q = db.prepare("SELECT secret FROM bot_keys WHERE scope=? AND secret IS NOT NULL")?;
+    let rows = q.query_map([scope], |r| r.get::<_, [u8; 32]>(0))?;
+    let mut keys = Vec::new();
+    for secret in rows {
+        if let Ok(key) = mousse_net_core::identity::SoftwareKey::from_secret_bytes(&secret?) {
+            keys.push(key.public_key());
+        }
+    }
+    Ok(keys)
 }
 
 /// The bots this profile runs in `scope`.
