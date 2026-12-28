@@ -459,6 +459,14 @@ async fn serve(
                                     | Operation::OwnerCommit
                                     | Operation::OwnerJournalRead
                                     | Operation::OwnerJournalAppend
+                                    | Operation::PersonalList
+                                    | Operation::PersonalAdd
+                                    | Operation::PersonalStatus
+                                    | Operation::PhonePersonalReserve
+                                    | Operation::PhonePersonalConfirm
+                                    | Operation::PhonePersonalEnd
+                                    | Operation::PhonePersonalStatus
+                                    | Operation::PhonePersonalRevoke
                             ) =>
                     {
                         p.request(op, input).await.map_err(|e| e.code())

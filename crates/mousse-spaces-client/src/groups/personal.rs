@@ -420,6 +420,8 @@ pub(super) enum Step<T> {
 /// The world the engine acts on. Every method is idempotent under its opId.
 #[allow(async_fn_in_trait)]
 pub(super) trait Ports {
+    /// This profile's admission journal.
+    fn db(&self) -> &Connection;
     /// The live signed roster, for this member only.
     async fn snapshot(&mut self) -> Result<Snapshot>;
     /// This member's own member ID.
@@ -592,7 +594,6 @@ fn terminal(reason: Option<&str>) -> Failure {
 
 /// Try to end a started admission on proof. `Ok(true)`: ended for good.
 async fn exclude_started<P: Ports>(
-    db: &Connection,
     ports: &mut P,
     scope: &str,
     r: &Row,
@@ -601,13 +602,13 @@ async fn exclude_started<P: Ports>(
     match (r.state.as_str(), r.bot) {
         ("registering", _) => {
             if ports.never_registered(&sub(scope, r, "register")).await? {
-                return end(db, scope, r, "registering", reason);
+                return end(ports.db(), scope, r, "registering", reason);
             }
             // It may have registered: resolve it, then withdraw.
             if let Step::Done(bot) = ports.register(&sub(scope, r, "register"), "").await {
-                if cas(db, scope, r, "registering", "recording", Some(bot))? {
-                    let now = row(db, scope, &r.origin, &r.op)?.ok_or(CANNOT_CHECK)?;
-                    return Box::pin(exclude_started(db, ports, scope, &now, reason)).await;
+                if cas(ports.db(), scope, r, "registering", "recording", Some(bot))? {
+                    let now = row(ports.db(), scope, &r.origin, &r.op)?.ok_or(CANNOT_CHECK)?;
+                    return Box::pin(exclude_started(ports, scope, &now, reason)).await;
                 }
             }
             Ok(false)
@@ -616,7 +617,7 @@ async fn exclude_started<P: Ports>(
         // that still holds, and then no approval can ever find it.
         (from @ ("recording" | "approving"), Some(bot)) => {
             match ports.withdraw(&sub(scope, r, "withdraw"), bot).await {
-                Step::Done(()) => end(db, scope, r, from, reason),
+                Step::Done(()) => end(ports.db(), scope, r, from, reason),
                 _ => Ok(false),
             }
         }
@@ -625,7 +626,7 @@ async fn exclude_started<P: Ports>(
 }
 
 /// Move one started admission forward as far as it can go now.
-async fn resume<P: Ports>(db: &Connection, ports: &mut P, scope: &str, mut r: Row) -> Result<Id> {
+async fn resume<P: Ports>(ports: &mut P, scope: &str, mut r: Row) -> Result<Id> {
     if r.state == "terminal" {
         return Err(terminal(r.reason.as_deref()));
     }
@@ -634,8 +635,8 @@ async fn resume<P: Ports>(db: &Connection, ports: &mut P, scope: &str, mut r: Ro
     }
     // A revoked caller's unfinished work never goes forward: it ends on
     // proof, or stays pending and inactive.
-    if r.state != "committed" && r.state != "granting" && revoked(db, &r.origin)? {
-        return if exclude_started(db, ports, scope, &r, "revoked").await? {
+    if r.state != "committed" && r.state != "granting" && revoked(ports.db(), &r.origin)? {
+        return if exclude_started(ports, scope, &r, "revoked").await? {
             Err(NOT_AVAILABLE)
         } else {
             Err(UNCERTAIN)
@@ -653,7 +654,7 @@ async fn resume<P: Ports>(db: &Connection, ports: &mut P, scope: &str, mut r: Ro
                 Step::Done(id) => ("recording", Some(id)),
                 Step::Uncertain | Step::Refused(_) => {
                     if ports.never_registered(&sub(scope, &r, "register")).await?
-                        && end(db, scope, &r, "registering", "abandoned")?
+                        && end(ports.db(), scope, &r, "registering", "abandoned")?
                     {
                         return Err(NOT_AVAILABLE);
                     }
@@ -707,14 +708,14 @@ async fn resume<P: Ports>(db: &Connection, ports: &mut P, scope: &str, mut r: Ro
             }
             _ => return Err(NOT_AVAILABLE),
         };
-        if !cas(db, scope, &r, &from, to, bot)? {
+        if !cas(ports.db(), scope, &r, &from, to, bot)? {
             // Moved by someone else meanwhile (an exclusion): read it again.
-            r = row(db, scope, &r.origin, &r.op)?.ok_or(CANNOT_CHECK)?;
-            return Box::pin(resume(db, ports, scope, r)).await;
+            r = row(ports.db(), scope, &r.origin, &r.op)?.ok_or(CANNOT_CHECK)?;
+            return Box::pin(resume(ports, scope, r)).await;
         }
         if to == "committed" {
             // Requests queued for this bot are closed, naming nobody.
-            db.execute(
+            ports.db().execute(
                 "UPDATE personal_admissions SET state='terminal', reason='stale'
                  WHERE scope=? AND mousse_bot=? AND state='reserved'",
                 params![scope, add.mousse_bot_id],
@@ -727,14 +728,9 @@ async fn resume<P: Ports>(db: &Connection, ports: &mut P, scope: &str, mut r: Ro
 
 /// Started admissions of `bot` by anyone: finish or, on proof, end each
 /// before another may start. Queued phone requests don't count.
-async fn settle_started<P: Ports>(
-    db: &Connection,
-    ports: &mut P,
-    scope: &str,
-    bot: &str,
-) -> Result<()> {
+async fn settle_started<P: Ports>(ports: &mut P, scope: &str, bot: &str) -> Result<()> {
     let started: Vec<(String, String)> = {
-        let mut q = db.prepare(&format!(
+        let mut q = ports.db().prepare(&format!(
             "SELECT origin,op_id FROM personal_admissions WHERE scope=? AND mousse_bot=?
              AND state IN {STARTED}"
         ))?;
@@ -742,21 +738,21 @@ async fn settle_started<P: Ports>(
         rows.collect::<std::result::Result<_, _>>()?
     };
     for (origin, op) in started {
-        let Some(r) = row(db, scope, &origin, &op)? else {
+        let Some(r) = row(ports.db(), scope, &origin, &op)? else {
             continue;
         };
-        match resume(db, ports, scope, r).await {
+        match resume(ports, scope, r).await {
             Ok(_) => return Err(NOT_AVAILABLE), // It joined: no second bot.
             Err(NOT_AVAILABLE) | Err(STALE) => continue,
             Err(_) => {
-                let r = row(db, scope, &origin, &op)?.ok_or(CANNOT_CHECK)?;
-                if !exclude_started(db, ports, scope, &r, "abandoned").await? {
+                let r = row(ports.db(), scope, &origin, &op)?.ok_or(CANNOT_CHECK)?;
+                if !exclude_started(ports, scope, &r, "abandoned").await? {
                     return Err(UNCERTAIN);
                 }
             }
         }
     }
-    let committed: bool = db.query_row(
+    let committed: bool = ports.db().query_row(
         "SELECT EXISTS(SELECT 1 FROM personal_admissions WHERE scope=? AND mousse_bot=?
          AND state='committed')",
         params![scope, bot],
@@ -770,14 +766,13 @@ async fn settle_started<P: Ports>(
 
 /// Check the live roster, then claim the one started slot for this bot.
 async fn start<P: Ports>(
-    db: &Connection,
     ports: &mut P,
     scope: &str,
     origin: &str,
     add: &AddInput,
     reserved: bool,
 ) -> Result<Id> {
-    settle_started(db, ports, scope, &add.mousse_bot_id).await?;
+    settle_started(ports, scope, &add.mousse_bot_id).await?;
     let live = ports.snapshot().await?;
     if live.id() != add.snapshot_id || live.roles_version != add.roles_version {
         return Err(STALE);
@@ -786,7 +781,7 @@ async fn start<P: Ports>(
     let request = serde_json::to_string(add).map_err(|_| INVALID)?;
     let intent = add.intent();
     let claimed = if reserved {
-        db.execute(
+        ports.db().execute(
             "UPDATE personal_admissions SET state='registering', intent=?, request=?
              WHERE scope=? AND origin=? AND op_id=? AND state='reserved' AND digest=?",
             params![
@@ -799,7 +794,7 @@ async fn start<P: Ports>(
             ],
         )
     } else {
-        db.execute(
+        ports.db().execute(
             "INSERT INTO personal_admissions(scope,origin,op_id,digest,intent,mousse_bot,request,state)
              VALUES(?,?,?,?,?,?,?,'registering')",
             params![scope, origin, add.op_id, add.digest, intent.as_slice(), add.mousse_bot_id, request],
@@ -809,8 +804,8 @@ async fn start<P: Ports>(
         Ok(1) => {}
         Ok(_) => {
             // Ended or claimed by another caller meanwhile.
-            let r = row(db, scope, origin, &add.op_id)?.ok_or(NOT_AVAILABLE)?;
-            return Box::pin(resume(db, ports, scope, r)).await;
+            let r = row(ports.db(), scope, origin, &add.op_id)?.ok_or(NOT_AVAILABLE)?;
+            return Box::pin(resume(ports, scope, r)).await;
         }
         Err(rusqlite::Error::SqliteFailure(e, _))
             if e.code == rusqlite::ErrorCode::ConstraintViolation =>
@@ -819,52 +814,47 @@ async fn start<P: Ports>(
         }
         Err(e) => return Err(e.into()),
     }
-    let r = row(db, scope, origin, &add.op_id)?.ok_or(CANNOT_CHECK)?;
-    resume(db, ports, scope, r).await
+    let r = row(ports.db(), scope, origin, &add.op_id)?.ok_or(CANNOT_CHECK)?;
+    resume(ports, scope, r).await
 }
 
 /// `groups.personal.add` from the owner's own window.
-pub(super) async fn add<P: Ports>(
-    db: &Connection,
-    ports: &mut P,
-    scope: &str,
-    add: AddInput,
-) -> Result<Id> {
-    tables(db)?;
+pub(super) async fn add<P: Ports>(ports: &mut P, scope: &str, add: AddInput) -> Result<Id> {
+    tables(ports.db())?;
     if add.group_id != scope || !add.well_formed() {
         return Err(INVALID);
     }
     let origin = Origin::Local.key();
-    if let Some(r) = row(db, scope, &origin, &add.op_id)? {
+    let found = row(ports.db(), scope, &origin, &add.op_id)?;
+
+    if let Some(r) = found {
         if r.intent.as_deref() != Some(add.intent().as_slice()) {
             return Err(CONFLICT);
         }
-        return resume(db, ports, scope, r).await;
+        return resume(ports, scope, r).await;
     }
-    start(db, ports, scope, &origin, &add, false).await
+    start(ports, scope, &origin, &add, false).await
 }
 
 /// `groups.personal.status` for the owner's own window: reconcile, then report.
-pub(super) async fn status<P: Ports>(
-    db: &Connection,
-    ports: &mut P,
-    scope: &str,
-    q: StatusInput,
-) -> Result<Value> {
-    tables(db)?;
+pub(super) async fn status<P: Ports>(ports: &mut P, scope: &str, q: StatusInput) -> Result<Value> {
+    tables(ports.db())?;
     if q.group_id != scope || !token(&q.op_id) || !hex64(&q.digest) {
         return Err(INVALID);
     }
     let origin = Origin::Local.key();
-    let Some(r) = row(db, scope, &origin, &q.op_id)? else {
+    let Some(r) = row(ports.db(), scope, &origin, &q.op_id)? else {
         return Ok(json!({"state": "absent"}));
     };
     if r.digest != q.digest {
         return Ok(json!({"state": "conflict"}));
     }
-    match resume(db, ports, scope, r).await {
+    match resume(ports, scope, r).await {
         Ok(bot) => Ok(json!({"state": "committed", "botId": hex::encode(bot)})),
-        Err(e) => match row(db, scope, &origin, &q.op_id)?.map(|r| r.state) {
+        Err(e) => match {
+            let found = row(ports.db(), scope, &origin, &q.op_id)?;
+            found.map(|r| r.state)
+        } {
             // Ended on proof: nothing under this opId is unresolved. Its
             // terminal row still refuses every later add under it.
             Some(s) if s == "terminal" => Ok(json!({"state": "absent"})),
@@ -884,27 +874,25 @@ fn phone(origin: &Origin) -> Result<String> {
 }
 
 /// What the phone may learn of one of its own requests.
-async fn phone_state<P: Ports>(
-    db: &Connection,
-    ports: &mut P,
-    scope: &str,
-    r: Row,
-    now: u64,
-) -> Result<Value> {
+async fn phone_state<P: Ports>(ports: &mut P, scope: &str, r: Row, now: u64) -> Result<Value> {
     let (origin, op) = (r.origin.clone(), r.op.clone());
     if r.state == "reserved" {
-        if r.deadline.is_some_and(|d| now >= d) && end(db, scope, &r, "reserved", "expired")? {
+        if r.deadline.is_some_and(|d| now >= d)
+            && end(ports.db(), scope, &r, "reserved", "expired")?
+        {
             return Ok(json!({"state": "refused", "reason": "expired"}));
         }
-        if let Some(now) = row(db, scope, &origin, &op)? {
+        let found = row(ports.db(), scope, &origin, &op)?;
+
+        if let Some(now) = found {
             if now.state == "reserved" {
                 return Ok(json!({"state": "confirm_on_computer"}));
             }
-            return Box::pin(phone_state(db, ports, scope, now, 0)).await;
+            return Box::pin(phone_state(ports, scope, now, 0)).await;
         }
     }
-    let result = resume(db, ports, scope, r).await;
-    let now = row(db, scope, &origin, &op)?.ok_or(CANNOT_CHECK)?;
+    let result = resume(ports, scope, r).await;
+    let now = row(ports.db(), scope, &origin, &op)?.ok_or(CANNOT_CHECK)?;
     Ok(match (result, now.state.as_str()) {
         (Ok(bot), _) => json!({"state": "added", "botId": hex::encode(bot)}),
         (_, "terminal") => json!({"state": "refused", "reason": now.reason}),
@@ -918,7 +906,6 @@ async fn phone_state<P: Ports>(
 /// retry reports the current state and never extends the deadline.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn phone_reserve<P: Ports>(
-    db: &Connection,
     ports: &mut P,
     scope: &str,
     caller: &Origin,
@@ -927,21 +914,24 @@ pub(super) async fn phone_reserve<P: Ports>(
     bot: &str,
     now: u64,
 ) -> Result<Value> {
-    tables(db)?;
+    tables(ports.db())?;
     let origin = phone(caller)?;
     if !token(op) || !token(bot) || !hex64(digest) {
         return Err(INVALID);
     }
-    if revoked(db, &origin)? {
+    if revoked(ports.db(), &origin)? {
         return Err(NOT_AVAILABLE);
     }
-    if let Some(r) = row(db, scope, &origin, op)? {
+    let found = row(ports.db(), scope, &origin, op)?;
+
+    if let Some(r) = found {
         if r.digest != digest {
             return Err(CONFLICT);
         }
-        return phone_state(db, ports, scope, r, now).await;
+        return phone_state(ports, scope, r, now).await;
     }
-    let tx = rusqlite::Transaction::new_unchecked(db, rusqlite::TransactionBehavior::Immediate)?;
+    let tx =
+        rusqlite::Transaction::new_unchecked(ports.db(), rusqlite::TransactionBehavior::Immediate)?;
     let (mine_for_bot, mine, joined): (i64, i64, bool) = tx.query_row(
         "SELECT
            (SELECT count(*) FROM personal_admissions WHERE origin=?1 AND scope=?2 AND mousse_bot=?3 AND state!='terminal' AND state!='committed'),
@@ -975,40 +965,39 @@ pub(super) async fn phone_reserve<P: Ports>(
 /// The owner confirmed a phone's request on this computer: admit it, from
 /// exactly the reserved digest. Late, ended, expired or revoked: refused.
 pub(super) async fn phone_confirm<P: Ports>(
-    db: &Connection,
     ports: &mut P,
     scope: &str,
     caller: &Origin,
     add: AddInput,
     now: u64,
 ) -> Result<Id> {
-    tables(db)?;
+    tables(ports.db())?;
     let origin = phone(caller)?;
     if add.group_id != scope || !add.well_formed() {
         return Err(INVALID);
     }
     // Absence proves nothing, and nothing is admitted without a reservation.
-    let r = row(db, scope, &origin, &add.op_id)?.ok_or(NOT_AVAILABLE)?;
+    let r = row(ports.db(), scope, &origin, &add.op_id)?.ok_or(NOT_AVAILABLE)?;
     if r.digest != add.digest {
         return Err(CONFLICT);
     }
     match r.state.as_str() {
         "reserved" => {
-            if revoked(db, &origin)? {
-                end(db, scope, &r, "reserved", "revoked")?;
+            if revoked(ports.db(), &origin)? {
+                end(ports.db(), scope, &r, "reserved", "revoked")?;
                 return Err(NOT_AVAILABLE);
             }
             if r.deadline.is_some_and(|d| now >= d) {
-                end(db, scope, &r, "reserved", "expired")?;
+                end(ports.db(), scope, &r, "reserved", "expired")?;
                 return Err(NOT_AVAILABLE);
             }
-            start(db, ports, scope, &origin, &add, true).await
+            start(ports, scope, &origin, &add, true).await
         }
         _ => {
             if r.intent.is_some() && r.intent.as_deref() != Some(add.intent().as_slice()) {
                 return Err(CONFLICT);
             }
-            resume(db, ports, scope, r).await
+            resume(ports, scope, r).await
         }
     }
 }
@@ -1017,7 +1006,6 @@ pub(super) async fn phone_confirm<P: Ports>(
 /// choices, a lost sheet, expiry. Reserved: ended at once, for good. Started:
 /// ended only on proof; otherwise it stays pending and inactive (`unknown`).
 pub(super) async fn phone_exclude<P: Ports>(
-    db: &Connection,
     ports: &mut P,
     scope: &str,
     caller: &Origin,
@@ -1025,39 +1013,38 @@ pub(super) async fn phone_exclude<P: Ports>(
     reason: &str,
     now: u64,
 ) -> Result<Value> {
-    tables(db)?;
+    tables(ports.db())?;
     let origin = phone(caller)?;
-    let Some(r) = row(db, scope, &origin, op)? else {
+    let Some(r) = row(ports.db(), scope, &origin, op)? else {
         return Ok(json!({"state": "absent"}));
     };
-    if r.state == "reserved" && end(db, scope, &r, "reserved", reason)? {
+    if r.state == "reserved" && end(ports.db(), scope, &r, "reserved", reason)? {
         return Ok(json!({"state": "refused", "reason": reason}));
     }
-    let r = row(db, scope, &origin, op)?.ok_or(CANNOT_CHECK)?;
+    let r = row(ports.db(), scope, &origin, op)?.ok_or(CANNOT_CHECK)?;
     if STARTED.contains(&format!("'{}'", r.state)) {
-        exclude_started(db, ports, scope, &r, reason).await?;
+        exclude_started(ports, scope, &r, reason).await?;
     }
-    let r = row(db, scope, &origin, op)?.ok_or(CANNOT_CHECK)?;
-    phone_state(db, ports, scope, r, now).await
+    let r = row(ports.db(), scope, &origin, op)?.ok_or(CANNOT_CHECK)?;
+    phone_state(ports, scope, r, now).await
 }
 
 /// Full revocation of a phone's access: every request it has is ended (on
 /// proof where it started), and the binding stays revoked, so its pending
 /// confirmations never come back, even after reauthorization.
 pub(super) async fn phone_revoke<P: Ports>(
-    db: &Connection,
     ports: &mut P,
     caller: &Origin,
     now: u64,
 ) -> Result<usize> {
-    tables(db)?;
+    tables(ports.db())?;
     let origin = phone(caller)?;
-    db.execute(
+    ports.db().execute(
         "INSERT OR IGNORE INTO personal_revoked VALUES(?)",
         [&origin],
     )?;
     let open: Vec<(String, String)> = {
-        let mut q = db.prepare(
+        let mut q = ports.db().prepare(
             "SELECT scope,op_id FROM personal_admissions WHERE origin=?
              AND state NOT IN ('terminal','committed')",
         )?;
@@ -1066,7 +1053,7 @@ pub(super) async fn phone_revoke<P: Ports>(
     };
     let mut unresolved = 0;
     for (scope, op) in open {
-        let v = phone_exclude(db, ports, &scope, caller, &op, "revoked", now).await?;
+        let v = phone_exclude(ports, &scope, caller, &op, "revoked", now).await?;
         if v["state"] != "refused" {
             unresolved += 1;
         }
@@ -1076,18 +1063,19 @@ pub(super) async fn phone_revoke<P: Ports>(
 
 /// `groups.phone.personal.status`, scoped to the caller.
 pub(super) async fn phone_status<P: Ports>(
-    db: &Connection,
     ports: &mut P,
     scope: &str,
     caller: &Origin,
     op: &str,
     now: u64,
 ) -> Result<Value> {
-    tables(db)?;
+    tables(ports.db())?;
     let origin = phone(caller)?;
-    match row(db, scope, &origin, op)? {
+    let found = row(ports.db(), scope, &origin, op)?;
+
+    match found {
         None => Ok(json!({"state": "absent"})),
-        Some(r) => phone_state(db, ports, scope, r, now).await,
+        Some(r) => phone_state(ports, scope, r, now).await,
     }
 }
 

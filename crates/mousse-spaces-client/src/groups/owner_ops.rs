@@ -153,7 +153,9 @@ fn personal_keys(
         .collect()
 }
 
-async fn general(client: &mut spaces_client::Client<'_, crate::profile::Binding>) -> Result<Id> {
+pub(super) async fn general(
+    client: &mut spaces_client::Client<'_, crate::profile::Binding>,
+) -> Result<Id> {
     let d = client.group_directory().await?;
     d.channels
         .iter()

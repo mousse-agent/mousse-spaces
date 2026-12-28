@@ -61,7 +61,32 @@ fn h(id: &Id) -> String {
     hex::encode(id)
 }
 
-impl Ports for &mut World {
+/// The engine's view: the world, and the profile's journal connection.
+struct Fake<'a> {
+    w: &'a mut World,
+    db: &'a Connection,
+}
+
+impl std::ops::Deref for Fake<'_> {
+    type Target = World;
+    fn deref(&self) -> &World {
+        self.w
+    }
+}
+impl std::ops::DerefMut for Fake<'_> {
+    fn deref_mut(&mut self) -> &mut World {
+        self.w
+    }
+}
+
+fn fake<'a>(db: &'a Connection, w: &'a mut World) -> Fake<'a> {
+    Fake { w, db }
+}
+
+impl Ports for Fake<'_> {
+    fn db(&self) -> &Connection {
+        self.db
+    }
     async fn snapshot(&mut self) -> Result<Snapshot> {
         if self.departed {
             return Err(ACCESS_DENIED);
@@ -182,7 +207,8 @@ fn block<T>(f: impl std::future::Future<Output = T>) -> T {
 /// What the desktop sends after the owner reviewed `snapshot`: Design may
 /// ask, as its members were shown.
 fn consent(world: &mut World, op: &str) -> AddInput {
-    let snap = block(async { (&mut *world).snapshot().await }).unwrap();
+    let scratch = Connection::open_in_memory().unwrap();
+    let snap = block(async { fake(&scratch, world).snapshot().await }).unwrap();
     let agreed = snap.roles[0].joins.clone();
     AddInput {
         group_id: GROUP.into(),
@@ -212,13 +238,12 @@ fn consent(world: &mut World, op: &str) -> AddInput {
 }
 
 fn run(db: &Connection, world: &mut World, input: AddInput) -> Result<Id> {
-    block(add(db, &mut &mut *world, GROUP, input))
+    block(add(&mut fake(db, world), GROUP, input))
 }
 
 fn lookup(db: &Connection, world: &mut World, op: &str, digest: &str) -> Value {
     block(status(
-        db,
-        &mut &mut *world,
+        &mut fake(db, world),
         GROUP,
         StatusInput {
             group_id: GROUP.into(),
@@ -426,8 +451,7 @@ fn reserve(
     now: u64,
 ) -> Result<Value> {
     block(phone_reserve(
-        db,
-        &mut &mut *w,
+        &mut fake(db, w),
         GROUP,
         who,
         &input.op_id,
@@ -438,15 +462,15 @@ fn reserve(
 }
 
 fn confirm(db: &Connection, w: &mut World, who: &Origin, input: AddInput, now: u64) -> Result<Id> {
-    block(phone_confirm(db, &mut &mut *w, GROUP, who, input, now))
+    block(phone_confirm(&mut fake(db, w), GROUP, who, input, now))
 }
 
 fn exclude(db: &Connection, w: &mut World, who: &Origin, op: &str, reason: &str) -> Value {
-    block(phone_exclude(db, &mut &mut *w, GROUP, who, op, reason, T0)).unwrap()
+    block(phone_exclude(&mut fake(db, w), GROUP, who, op, reason, T0)).unwrap()
 }
 
 fn pstatus(db: &Connection, w: &mut World, who: &Origin, op: &str, now: u64) -> Value {
-    block(phone_status(db, &mut &mut *w, GROUP, who, op, now)).unwrap()
+    block(phone_status(&mut fake(db, w), GROUP, who, op, now)).unwrap()
 }
 
 /// A profile file two connections (two processes) open.
@@ -541,7 +565,7 @@ fn revoking_a_phone_ends_its_pending_requests_for_good() {
     let queued = consent(&mut w, "op1");
     reserve(&db, &mut w, &phone(1), &queued, T0).unwrap();
     assert_eq!(
-        block(phone_revoke(&db, &mut &mut w, &phone(1), T0)).unwrap(),
+        block(phone_revoke(&mut fake(&db, &mut w), &phone(1), T0)).unwrap(),
         0
     );
     assert_eq!(
@@ -571,7 +595,7 @@ fn revoking_a_phone_ends_its_pending_requests_for_good() {
         confirm(&db, &mut w, &phone(2), input.clone(), T0),
         Err(UNCERTAIN)
     );
-    block(phone_revoke(&db, &mut &mut w, &phone(2), T0)).unwrap();
+    block(phone_revoke(&mut fake(&db, &mut w), &phone(2), T0)).unwrap();
     w.record_down = false;
     assert_eq!(
         confirm(&db, &mut w, &phone(2), input, T0),
