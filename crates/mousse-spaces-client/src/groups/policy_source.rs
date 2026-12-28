@@ -125,18 +125,56 @@ fn stay(id: &[u8; 16]) -> String {
     hex::encode(id)
 }
 
-/// The log keeps a role's version and members, not each addition: this ID
-/// names the role version that includes the stay, so an agreement bound
-/// to it lapses on any change to the role (fails closed).
-fn join_id(role: &[u8; 16], version: u32, member: &[u8; 16]) -> String {
-    hex::encode(
-        Sha256::new()
-            .chain_update(b"mousse role join v1")
-            .chain_update(role)
-            .chain_update(version.to_be_bytes())
-            .chain_update(member)
-            .finalize(),
-    )
+/// A role join's identity, exactly as personal admission defines it
+/// (`personal.rs` `join_id`, `mousse-groups-role-join-v0`): Group, role,
+/// member and where that member was last added to the role. Kept across
+/// edits that keep them in it; new after they leave the role and return.
+pub fn join_id(group: &[u8; 16], role: &[u8; 16], member: &[u8; 16], joined: u64) -> String {
+    let mut h = Sha256::new();
+    for part in [
+        b"mousse-groups-role-join-v0".as_slice(),
+        group,
+        role,
+        member,
+        &joined.to_be_bytes(),
+    ] {
+        h.update((part.len() as u64).to_be_bytes());
+        h.update(part);
+    }
+    hex::encode(h.finalize())
+}
+
+/// Where each current role member was last added: the confirmed position
+/// of the entry that put them in. Replayed from the anchor over the same
+/// entries [`confirmed`] checked; a membership end, a removal from the role
+/// or the role's removal drops it, so coming back is a new join.
+pub fn role_joins(
+    genesis: &GenesisRecord,
+    entries: &[(Entry, Receipt)],
+) -> Result<BTreeMap<([u8; 16], [u8; 16]), u64>> {
+    let mut state = AccessState::genesis(
+        genesis.group,
+        &genesis.owner_device,
+        genesis.owner_stay,
+        genesis.writer,
+    );
+    let mut joins = BTreeMap::new();
+    for (e, r) in entries {
+        let next = state.apply(e).map_err(|_| CANNOT_CHECK)?;
+        ensure(next.head == r.head && next.position == r.position)?;
+        joins.retain(|(role, s), _| {
+            next.roles
+                .get(role)
+                .is_some_and(|(_, held)| held.contains(s))
+        });
+        for (role, (_, held)) in &next.roles {
+            for s in held {
+                joins.entry((*role, *s)).or_insert(r.position);
+            }
+        }
+        state = next;
+    }
+    Ok(joins)
 }
 
 /// Where each present member's current membership started: the owner's at
@@ -163,14 +201,18 @@ fn catalogued(ability: &str) -> Option<&'static Spec> {
 
 /// Map folded state to [`Access`] for this reader. `device` is the
 /// fingerprint of the key this session authenticated with.
+/// `entries` are the confirmed history `state` was folded from.
 pub fn access(
     state: &AccessState,
     genesis: &GenesisRecord,
+    entries: &[(Entry, Receipt)],
     last: &Receipt,
     reader: Actor,
     device: &DeviceId,
 ) -> Result<Access> {
     ensure(state.group == genesis.group && state.members.contains(&genesis.owner_stay))?;
+    ensure(entries.last().map(|(_, r)| r) == Some(last) && last.head == state.head)?;
+    let joins = role_joins(genesis, entries)?;
     let editor = *device == state.owner || state.admins.contains(device);
     let members = state
         .members
@@ -184,12 +226,13 @@ pub fn access(
         })
         .collect();
     let mut roles = Vec::new();
-    for (role, (version, held)) in &state.roles {
+    for (role, (_, held)) in &state.roles {
         for s in held {
+            let joined = *joins.get(&(*role, *s)).ok_or(CANNOT_CHECK)?;
             roles.push(RoleMembership {
                 role: hex::encode(role),
                 stay: stay(s),
-                join_id: join_id(role, *version, s),
+                join_id: join_id(&state.group, role, s, joined),
             });
         }
     }
@@ -537,7 +580,7 @@ impl PolicySource for NativeSource<'_> {
             member_id: me.clone(),
             stay: me,
         };
-        let mut a = access(&state, &genesis.record, &last, reader, &device)?;
+        let mut a = access(&state, &genesis.record, &entries, &last, reader, &device)?;
         a.since = tenures(&genesis.record.owner_stay, &entries);
         a.group = handle.to_owned();
         Ok(a)
@@ -695,12 +738,13 @@ mod tests {
     }
 
     fn state_for(reader: [u8; 16], device: DeviceId) -> Result<PolicyState> {
-        let (state, last, _) = World::new().check(None)?;
+        let w = World::new();
+        let (state, last, _) = w.check(None)?;
         let actor = Actor {
             member_id: hex::encode(reader),
             stay: hex::encode(reader),
         };
-        let a = access(&state, &genesis(), &last, actor, &device)?;
+        let a = access(&state, &genesis(), &w.all(), &last, actor, &device)?;
         build(&hex::encode(G), &a, &group_view(), 10)
     }
 
@@ -950,7 +994,7 @@ mod tests {
             member_id: hex::encode(reader),
             stay: hex::encode(reader),
         };
-        let mut a = access(&state, &genesis(), &last, actor, &[device; 32])?;
+        let mut a = access(&state, &genesis(), &w.all(), &last, actor, &[device; 32])?;
         a.since = tenures(&OWNER, &w.all());
         let p = build(&hex::encode(G), &a, &receipt_view(bot_owner), 10)?;
         super::super::receipts::project("p1", &hex::encode(BOT), &p, &a)
@@ -1006,7 +1050,7 @@ mod tests {
             member_id: hex::encode(BOB),
             stay: hex::encode(BOB),
         };
-        let mut a = access(&state, &genesis(), &last, actor, &[2; 32]).unwrap();
+        let mut a = access(&state, &genesis(), &w.all(), &last, actor, &[2; 32]).unwrap();
         a.since = tenures(&OWNER, &w.all());
         let p = build(&hex::encode(G), &a, &receipt_view(BOB), 10).unwrap();
         let other = hex::encode([8; 16]);
@@ -1024,7 +1068,7 @@ mod tests {
             member_id: hex::encode(BOB),
             stay: hex::encode(BOB),
         };
-        let a = access(&state, &genesis(), &last, actor, &[2; 32]).unwrap();
+        let a = access(&state, &genesis(), &w.all(), &last, actor, &[2; 32]).unwrap();
         // Tenures never filled in: unknown, not "from the start".
         let p = build(&hex::encode(G), &a, &receipt_view(BOB), 10).unwrap();
         assert_eq!(
@@ -1059,5 +1103,140 @@ mod tests {
         let again = receipt_access(&w, BOB, 2, BOB).unwrap();
         assert_eq!(again["botOwnerSince"], 5);
         assert_ne!(again["epoch"], first["epoch"]);
+    }
+
+    const DESIGN: [u8; 16] = [40; 16];
+
+    fn role(version: u32, members: &[[u8; 16]]) -> Change {
+        Change::Role {
+            role: DESIGN,
+            version,
+            members: members.to_vec(),
+        }
+    }
+
+    /// Bob's (Sam's) join ID in Design as the policy source gives it now.
+    fn joins_of(w: &World) -> BTreeMap<String, String> {
+        let (state, last, _) = w.check(None).unwrap();
+        let actor = Actor {
+            member_id: hex::encode(OWNER),
+            stay: hex::encode(OWNER),
+        };
+        let device = key(1).public_key().fingerprint();
+        let a = access(&state, &genesis(), &w.all(), &last, actor, &device).unwrap();
+        a.roles.into_iter().map(|r| (r.stay, r.join_id)).collect()
+    }
+
+    fn bob(w: &World) -> Result<String> {
+        let (state, last, _) = w.check(None)?;
+        joins_from(&state, &last, &w.all())
+    }
+
+    fn joins_from(
+        state: &AccessState,
+        last: &Receipt,
+        entries: &[(Entry, Receipt)],
+    ) -> Result<String> {
+        let actor = Actor {
+            member_id: hex::encode(OWNER),
+            stay: hex::encode(OWNER),
+        };
+        let device = key(1).public_key().fingerprint();
+        let a = access(state, &genesis(), entries, last, actor, &device)?;
+        a.roles
+            .into_iter()
+            .find(|r| r.stay == hex::encode(BOB))
+            .map(|r| r.join_id)
+            .ok_or(CANNOT_CHECK)
+    }
+
+    /// Bob (Sam) in Design from the fourth confirmed entry.
+    fn design() -> World {
+        let mut w = World::new();
+        w.change(role(1, &[BOB]));
+        w
+    }
+
+    #[test]
+    fn a_join_is_where_the_member_was_last_added() {
+        let mut w = design();
+        assert_eq!(bob(&w).unwrap(), join_id(&G, &DESIGN, &BOB, 4));
+        // Adding Kim keeps Bob's join and starts Kim's.
+        w.change(role(2, &[BOB, KIM]));
+        assert_eq!(bob(&w).unwrap(), join_id(&G, &DESIGN, &BOB, 4));
+        assert_eq!(
+            joins_of(&w)[&hex::encode(KIM)],
+            join_id(&G, &DESIGN, &KIM, 5)
+        );
+    }
+
+    #[test]
+    fn a_an_unrelated_edit_keeps_the_join() {
+        let mut w = design();
+        let first = bob(&w).unwrap();
+        w.change(member([11; 16]));
+        w.change(Change::Right(LogRight {
+            id: [6; 16],
+            version: 1,
+            bot: BOT,
+            ability: "answer".into(),
+            to: vec![LogSubject::Everyone],
+        }));
+        assert_eq!(bob(&w).unwrap(), first);
+    }
+
+    #[test]
+    fn b_leaving_the_role_and_coming_back_is_a_new_join() {
+        let mut w = design();
+        let first = bob(&w).unwrap();
+        w.change(role(2, &[KIM]));
+        assert_eq!(bob(&w).err(), NO);
+        w.change(role(3, &[BOB, KIM]));
+        let again = bob(&w).unwrap();
+        assert_ne!(again, first);
+        assert_eq!(again, join_id(&G, &DESIGN, &BOB, 6));
+    }
+
+    #[test]
+    fn c_a_stale_restore_is_cannot_check_never_an_old_join() {
+        let mut w = design();
+        w.change(role(2, &[KIM]));
+        w.change(role(3, &[BOB, KIM]));
+        let (state, last, floor) = w.check(None).unwrap();
+        // Keeper and witness restored to when Bob's first join was current:
+        // the floor refuses it, so the old join never comes back.
+        assert_eq!(design().check(Some(&floor)).err(), NO);
+        // Current state with history replayed only up to an older head.
+        let all = w.all();
+        let older = &all[..4];
+        assert_eq!(joins_from(&state, &last, older).err(), NO);
+        let (_, old_last) = older.last().unwrap().clone();
+        assert_eq!(joins_from(&state, &old_last, older).err(), NO);
+    }
+
+    #[test]
+    fn d_an_ordinary_member_without_the_log_is_cannot_check() {
+        let w = design();
+        let (state, last, _) = w.check(None).unwrap();
+        // log.since/log.head are editor-only: an ordinary member gets no
+        // entries, and no join is inferred from the roster or role version.
+        assert_eq!(joins_from(&state, &last, &[]).err(), NO);
+        let (k, v) = (w.keeper.head(K).unwrap(), w.witness.head(W).unwrap());
+        let ev = Evidence {
+            keeper: (&k, &K),
+            witness: (&v, &W),
+        };
+        assert_eq!(confirmed(&genesis(), &[], &ev, None).err(), NO);
+    }
+
+    #[test]
+    fn a_join_id_is_the_personal_admission_definition() {
+        // Computed independently from personal.rs `join_id`: SHA-256 over
+        // length-prefixed (u64 big-endian) parts: domain, Group, role,
+        // member, joined (u64 big-endian).
+        assert_eq!(
+            join_id(&G, &DESIGN, &BOB, 4),
+            "80c3346f14a4c03f7961bbfae72fffda91ec52fec54e6ae94c7b75d13868dc7b"
+        );
     }
 }
