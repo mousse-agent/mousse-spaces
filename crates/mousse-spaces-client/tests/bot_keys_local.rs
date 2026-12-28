@@ -87,7 +87,8 @@ async fn book(endpoint: &spaces_client::Endpoint, n: u8, group: Id) -> Book {
     Book { devices, bots }
 }
 
-/// The key a profile keeps for the bot it registered.
+/// The key a profile keeps for the bot it registered. Read only while that
+/// profile is closed: an open one holds its database exclusively.
 fn bot_key(root: &std::path::Path, bot: Id) -> SoftwareKey {
     let db = rusqlite::Connection::open(root.join("client.sqlite")).unwrap();
     let secret: [u8; 32] = db
@@ -100,7 +101,9 @@ fn bot_key(root: &std::path::Path, bot: Id) -> SoftwareKey {
     SoftwareKey::from_secret_bytes(&secret).unwrap()
 }
 
-async fn register(p: &mut Profile, handle: &Value, op: &str, name: &str) -> Id {
+async fn register(person: &mut Person, op: &str, name: &str) -> Id {
+    let handle = person.handle.clone();
+    let p = person.p();
     let info = call(p, "groups.info", json!({"groupId":handle}))
         .await
         .unwrap();
@@ -117,10 +120,51 @@ async fn register(p: &mut Profile, handle: &Value, op: &str, name: &str) -> Id {
 /// One member's client: its folder, profile, Group handle and member ID.
 struct Person {
     root: tempfile::TempDir,
-    p: Profile,
+    /// `None` only while closed for a read of its database.
+    p: Option<Profile>,
     handle: Value,
     member: Id,
-    _watch: mousse_spaces_client::Watch,
+    profile: Id,
+    n: u8,
+    group: Id,
+    _watch: Option<mousse_spaces_client::Watch>,
+}
+
+fn enrolled(group: Id, n: u8) -> Vec<Enrollment> {
+    vec![Enrollment {
+        group,
+        signer: Box::new(key(n)),
+    }]
+}
+
+impl Person {
+    fn p(&mut self) -> &mut Profile {
+        self.p.as_mut().unwrap()
+    }
+    /// Close this member's client (it holds its database exclusively), run
+    /// `f` on its folder, and open it again, as after a restart.
+    fn offline<T>(
+        &mut self,
+        endpoint: &spaces_client::Endpoint,
+        f: impl FnOnce(&std::path::Path) -> T,
+    ) -> T {
+        self._watch = None;
+        self.p = None;
+        let out = f(self.root.path());
+        self.p = Some(
+            Profile::open(
+                self.root.path(),
+                self.profile,
+                endpoint.clone(),
+                enrolled(self.group, self.n),
+            )
+            .unwrap(),
+        );
+        out
+    }
+    fn bot_key(&mut self, endpoint: &spaces_client::Endpoint, bot: Id) -> SoftwareKey {
+        self.offline(endpoint, |root| bot_key(root, bot))
+    }
 }
 
 /// A local-authority Group on a loopback server: Mina (owner, who sent the
@@ -179,12 +223,7 @@ async fn world() -> World {
         .await;
     let endpoint = running.0.clone();
     let addr = endpoint.address.loopback().unwrap();
-    let enrolled = |n: u8| {
-        vec![Enrollment {
-            group: g.group,
-            signer: Box::new(key(n)),
-        }]
-    };
+    let enrolled = |n: u8| enrolled(g.group, n);
     let general = hex::encode(g.general);
 
     // Mina's first list sends the Group's local genesis.
@@ -207,10 +246,13 @@ async fn world() -> World {
         assert_eq!(watching["private"], true, "{watching}");
         people.push(Person {
             root,
-            p,
+            p: Some(p),
             handle,
             member: id(&row["myMemberId"]),
-            _watch: watch,
+            profile,
+            n,
+            group: g.group,
+            _watch: Some(watch),
         });
     }
     let kim = people.pop().unwrap();
@@ -270,14 +312,14 @@ impl World {
 
 async fn remove(person: &mut Person, op: &str, bot: Id) {
     let info = call(
-        &mut person.p,
+        person.p.as_mut().unwrap(),
         "groups.info",
         json!({"groupId":person.handle}),
     )
     .await
     .unwrap();
     call(
-        &mut person.p,
+        person.p.as_mut().unwrap(),
         "groups.bots.remove",
         json!({"groupId":person.handle,"opId":op,"expectedRevision":info["revision"],
             "botId":hex::encode(bot)}),
@@ -289,9 +331,10 @@ async fn remove(person: &mut Person, op: &str, bot: Id) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_pass_between_two_members_bots_verifies_both_ways_and_after_a_restart() {
     let mut w = world().await;
-    let jo_bot = register(&mut w.jo.p, &w.jo.handle, "bot-1", "Bot Jo").await;
-    let kim_bot = register(&mut w.kim.p, &w.kim.handle, "bot-1", "Bot Kim").await;
-    let jo_bot_key = bot_key(w.jo.root.path(), jo_bot);
+    let jo_bot = register(&mut w.jo, "bot-1", "Bot Jo").await;
+    let kim_bot = register(&mut w.kim, "bot-1", "Bot Kim").await;
+    let e = w.endpoint().clone();
+    let jo_bot_key = w.jo.bot_key(&e, jo_bot);
 
     // Jo asks Jo's bot; it passes to Kim's bot.
     let slip = Slip {
@@ -343,7 +386,7 @@ async fn a_pass_between_two_members_bots_verifies_both_ways_and_after_a_restart(
     let at_jo = w.book(JO).await;
     assert_eq!(
         at_jo.bot(kim_bot),
-        Some(bot_key(w.kim.root.path(), kim_bot).public_key())
+        Some(w.kim.bot_key(&e, kim_bot).public_key())
     );
     let mine = verify_chain(&slip, &steps, &at_jo).unwrap();
     assert_eq!(back.step, mine.head());
@@ -364,7 +407,7 @@ async fn a_pass_between_two_members_bots_verifies_both_ways_and_after_a_restart(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_binding_lost_before_a_restart_is_caught_up_when_the_bot_polls() {
     let mut w = world().await;
-    let kim_bot = register(&mut w.kim.p, &w.kim.handle, "bot-1", "Bot Kim").await;
+    let kim_bot = register(&mut w.kim, "bot-1", "Bot Kim").await;
     assert!(w.book(JO).await.bot(kim_bot).is_some());
 
     // As if the bind never reached the server: neither side has it, and
@@ -380,15 +423,18 @@ async fn a_binding_lost_before_a_restart_is_caught_up_when_the_bot_polls() {
         db.execute("DELETE FROM bot_key_proofs", []).unwrap();
     })
     .await;
-    rusqlite::Connection::open(w.kim.root.path().join("client.sqlite"))
-        .unwrap()
-        .execute("DELETE FROM bot_key_binds", [])
-        .unwrap();
+    let e = w.endpoint().clone();
+    w.kim.offline(&e, |root| {
+        rusqlite::Connection::open(root.join("client.sqlite"))
+            .unwrap()
+            .execute("DELETE FROM bot_key_binds", [])
+            .unwrap()
+    });
     assert_eq!(w.book(JO).await.bot(kim_bot), None, "lost");
 
     // The bot's next poll binds it again.
     call(
-        &mut w.kim.p,
+        w.kim.p.as_mut().unwrap(),
         "groups.bots.mentions",
         json!({"groupId":w.kim.handle,"botId":hex::encode(kim_bot)}),
     )
@@ -396,7 +442,7 @@ async fn a_binding_lost_before_a_restart_is_caught_up_when_the_bot_polls() {
     .unwrap();
     assert_eq!(
         w.book(JO).await.bot(kim_bot),
-        Some(bot_key(w.kim.root.path(), kim_bot).public_key())
+        Some(w.kim.bot_key(&e, kim_bot).public_key())
     );
     w.finish().await;
 }
@@ -406,21 +452,26 @@ async fn a_personal_bots_key_is_readable_once_admitted_and_gone_once_removed() {
     let mut w = world().await;
     let general = hex::encode(w.general);
     let at = json!({"groupId": w.kim.handle});
-    let roster = call(&mut w.kim.p, "groups.personal.list", at.clone())
-        .await
-        .unwrap();
+    let roster = call(
+        w.kim.p.as_mut().unwrap(),
+        "groups.personal.list",
+        at.clone(),
+    )
+    .await
+    .unwrap();
     let add = json!({"groupId": w.kim.handle, "channelId": general, "mousseBotId": "bot-notes",
         "opId": "add-1", "snapshotId": roster["snapshotId"], "rolesVersion": roster["rolesVersion"],
         "digest": "d".repeat(64),
         "admission": {"owner": hex::encode(w.kim.member), "name": "Notes", "about": "",
             "skills": [], "grants": []}});
-    let added = call(&mut w.kim.p, "groups.personal.add", add)
+    let added = call(w.kim.p.as_mut().unwrap(), "groups.personal.add", add)
         .await
         .unwrap();
     let bot = id(&added["botId"]);
 
     // Admitted: Jo's client reads its key, bound by Kim's device.
-    let notes_key = bot_key(w.kim.root.path(), bot).public_key();
+    let e = w.endpoint().clone();
+    let notes_key = w.kim.bot_key(&e, bot).public_key();
     assert_eq!(w.book(JO).await.bot(bot), Some(notes_key));
 
     // Removed: gone.
