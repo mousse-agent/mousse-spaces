@@ -77,6 +77,29 @@ fn open_pass(h: &Hosted) -> Value {
     supplied(h.port, "open", 7, &h.device, json!({}))
 }
 
+/// The owner's child, naming on stderr the step and server code of a
+/// failure (`MOUSSE_SPACES_DIAG`, debug builds).
+fn start_diag(dir: &Path) -> Pipe {
+    let child = std::process::Command::new(env!("CARGO_BIN_EXE_mousse-spaces-client"))
+        .arg("stdio")
+        .current_dir(dir)
+        .env("MOUSSE_SPACES_DIAG", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    Pipe(child, 0)
+}
+
+/// Ends a child and returns what it wrote on stderr.
+fn stderr_of(p: Pipe) -> String {
+    let mut child = p.0;
+    let _ = child.kill();
+    let out = child.wait_with_output().unwrap();
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
 /// Ends a child that may still have watch events to write.
 fn kill(p: Pipe) {
     let mut child = p.0;
@@ -121,7 +144,7 @@ async fn hosted() -> Hosted {
     let (port, root, stop) = node(&data.path().join("managed")).await;
     let dir = tempfile::tempdir().unwrap();
     write_profile(dir.path(), &root, 9);
-    let mut p = Pipe::start(dir.path());
+    let mut p = start_diag(dir.path());
     p.call("hello", &json!({"version":2}));
     let create = json!({"target":"hosted","opId":OP,"name":"Team","displayName":"Ada"});
     let (_, reserving) = p.call("groups.create", &create);
@@ -318,6 +341,10 @@ async fn hosted_private_conversations_refuse_non_readers_and_removed_readers() {
     let drop_jo = json!({"groupId":group,"conversationId":conversation,"memberIds":[],
         "botIds":[],"opId":"drop-jo","audienceVersion":1});
     let (_, dropped) = h.p.call("groups.private.people", &drop_jo);
+    if dropped.get("result").is_none() {
+        let owner = std::mem::replace(&mut h.p, Pipe::start(h.dir.path()));
+        panic!("{dropped}; owner stderr: {}", stderr_of(owner));
+    }
     assert_eq!(
         dropped["result"]["conversationId"], conversation,
         "{dropped}"
