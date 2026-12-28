@@ -1005,3 +1005,31 @@ fn a_key_record_is_sealed_to_exactly_the_readers_enrolled_unrevoked_devices() {
     // The same record again is the same store.
     a.person(JO).private_rekey(conv, 2, &to(&[2, 3])).unwrap();
 }
+
+#[test]
+fn a_reply_is_found_only_by_someone_who_reads_it_from_where_they_read() {
+    let a = atlas();
+    a.parent(a.general, 1);
+    let conv = [57; 16];
+    a.start(JO, a.jo, conv, a.general, &[], &[]).unwrap();
+    // The first reply carries the conversation's ID as its message ID.
+    let first = conv;
+    assert_eq!(a.person(JO).private_find(first).unwrap(), Some((conv, 1)));
+    // An unknown ID and a reply Kim does not read answer the same.
+    assert_eq!(a.person(KIM).private_find(first).unwrap(), None);
+    assert_eq!(a.person(KIM).private_find([99; 16]).unwrap(), None);
+    // Added later, Kim still does not find what came before.
+    a.person(JO).private_add(conv, a.kim).unwrap();
+    a.person(JO)
+        .private_rekey(conv, 2, &a.sealed_now(conv, a.general, 2))
+        .unwrap();
+    assert_eq!(a.person(KIM).private_find(first).unwrap(), None);
+    a.person(JO)
+        .private_send(conv, 2, &a.reply(JO, a.jo, conv, 2), Some(&mut Keeper))
+        .unwrap();
+    assert_eq!(a.person(KIM).private_find([2; 16]).unwrap(), Some((conv, 2)));
+    // Removed, Kim finds nothing of it again.
+    a.person(JO).private_remove(conv, a.kim).unwrap();
+    assert_eq!(a.person(KIM).private_find([2; 16]).unwrap(), None);
+    assert_eq!(a.person(JO).private_find([2; 16]).unwrap(), Some((conv, 2)));
+}

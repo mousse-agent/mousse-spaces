@@ -1023,6 +1023,43 @@ impl Session<'_> {
     /// the current epoch and the key records the caller may use: those of
     /// the epochs of the replies it reads and of the current epoch, each
     /// only if it was sealed for the caller.
+    /// Where the reply with message ID `message` is, if the caller reads
+    /// it: its conversation and seq. `None` both when no reply has that ID
+    /// and when it is in a conversation the caller does not read, or before
+    /// where they read or at or below the retention floor: a non-reader
+    /// learns nothing, not even that it exists.
+    pub fn private_find(&self, message: Id) -> Result<Option<(Id, u64)>> {
+        self.private_find_at(message, crate::retention::now())
+    }
+
+    /// [`Self::private_find`] as of `now`.
+    pub fn private_find_at(&self, message: Id, now: u64) -> Result<Option<(Id, u64)>> {
+        self.transaction(Deferred, |db, actor| {
+            if !exists(db)? {
+                return Ok(None);
+            }
+            let row: Option<(Id, i64)> = db
+                .query_row(
+                    "SELECT conversation,seq FROM private_messages WHERE id=?",
+                    [message],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            let Some((conversation, seq)) = row else {
+                return Ok(None);
+            };
+            let seq = counter(seq)?;
+            let Some(from) = reads_from(db, &actor, conversation)? else {
+                return Ok(None);
+            };
+            let floor = retention_floor(db, conversation, now)?;
+            if seq < from || seq <= floor {
+                return Ok(None);
+            }
+            Ok(Some((conversation, seq)))
+        })
+    }
+
     pub fn private_open(&self, id: Id, after: u64) -> Result<PrivateOpen> {
         self.private_open_at(id, after, crate::retention::now())
     }
