@@ -446,6 +446,46 @@ mod tests {
     }
 
     #[test]
+    fn only_an_empty_initial_grants_list_gets_answer_at_only_me() {
+        use super::super::personal::only_me;
+        let shown = live(&[]);
+        // No grants at all: ordinary `answer` v1 at Only me, nothing else.
+        let mut fresh = admitted();
+        only_me(&mut fresh, &shown);
+        assert_eq!(fresh.grants.len(), 1, "{:?}", fresh.grants);
+        let g = &fresh.grants[0];
+        assert_eq!((g.ability.as_str(), g.ability_version), ("answer", 1));
+        assert!(g.to.is_empty() && g.agreed.is_empty() && g.scope.is_empty());
+        assert_eq!(g.group_owner, shown.group_owner);
+        assert!(!g.alone && g.tools.is_none() && g.off.is_empty());
+        assert!(!fresh.grants.iter().any(|g| g.ability == "private_answers"));
+        // Applied again (a replay): unchanged.
+        let again = fresh.clone();
+        only_me(&mut fresh, &shown);
+        assert_eq!(
+            serde_json::to_value(&fresh.grants).unwrap(),
+            serde_json::to_value(&again.grants).unwrap()
+        );
+        // Any other initial list is kept exactly as given, even without
+        // `answer`: nothing is made up for it.
+        let mut other = admitted();
+        other.grants = vec![Grant {
+            ability: "free_busy".into(),
+            ability_version: 1,
+            scope: vec![],
+            to: vec![],
+            agreed: vec![],
+            group_owner: h(2),
+            alone: false,
+            tools: None,
+            off: vec![],
+        }];
+        let given = serde_json::to_value(&other.grants).unwrap();
+        only_me(&mut other, &shown);
+        assert_eq!(serde_json::to_value(&other.grants).unwrap(), given);
+    }
+
+    #[test]
     fn the_owner_is_answered_only_by_an_unpaused_bot_with_an_answer_right() {
         let shown = live(&[]);
         // "Only me": an answer ability given to nobody else.

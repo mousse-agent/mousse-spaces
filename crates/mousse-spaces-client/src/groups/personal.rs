@@ -342,13 +342,14 @@ fn subject(v: &Value) -> Result<Subject> {
     }
 }
 
-/// The approved default for a new personal bot: an admission with no
-/// `answer` grant gets the answer ability at Only me (`to: []`, nobody but
-/// its owner), for the Group owner of `live`. One that has an answer grant
-/// is left exactly as given. Only at creation: a later save that drops the
-/// ability removes it, and nothing infers it from a missing grant.
+/// The approved default for a new personal bot: an admission whose initial
+/// grants list is empty gets the ordinary `answer` ability (version 1) at
+/// Only me (`to: []`, nobody but its owner), for the Group owner of `live`.
+/// Any other admission is left exactly as given, and `private_answers` is
+/// never made up. Only at creation: a later save that drops the ability
+/// removes it, and nothing infers it from a missing grant.
 pub(super) fn only_me(a: &mut Admission, live: &Snapshot) {
-    if a.grants.iter().any(|g| g.ability == "answer") {
+    if !a.grants.is_empty() {
         return;
     }
     a.grants.insert(
@@ -987,11 +988,13 @@ async fn start<P: Ports>(
         return Err(STALE);
     }
     check(&add.admission, &live)?;
-    // Every new ability starts at Only me: an admission that never set
-    // `answer` gets it at Only me in its first sealed record, written from
-    // the roster just checked. One that carries an answer grant is kept as
-    // given. The consent intent stays the request as sent, so a retry of
-    // the same request still matches; the kept request is what is sealed.
+    // Every new ability starts at Only me: an admission with no grants at
+    // all gets `answer` at Only me in its first sealed record, written from
+    // the roster just checked; any other is kept as given. Only here, when
+    // the admission is first started: a replay of the same opId resumes the
+    // kept request, so the first record is the same bytes. The consent
+    // intent stays the request as sent, so digests and id_conflict are as
+    // before.
     let mut kept = add.clone();
     only_me(&mut kept.admission, &live);
     check(&kept.admission, &live)?;
