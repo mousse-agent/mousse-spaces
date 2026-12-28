@@ -1275,9 +1275,9 @@ pub(crate) fn with_step(s: &Stored, raw: &[u8], keys: &dyn requests::Keys) -> Re
 }
 
 /// Keys this profile can check itself: this member's own enrolled devices
-/// (each bound by its device's enrollment proof) and the bots it runs. No
-/// frame serves other members' device keys or other people's bot keys yet,
-/// so a chain naming anyone else does not verify (`cannot_check`).
+/// (each bound by its device's enrollment proof) and the bots it runs. A
+/// chain naming anyone else does not verify with these (`cannot_check`);
+/// local mode reads others' keys into [`VerifiedKeys`].
 pub(crate) struct LocalKeys {
     pub me: Id,
     pub devices: Vec<spaces_core::PublicKey>,
@@ -1298,9 +1298,11 @@ impl requests::Keys for LocalKeys {
 }
 
 /// Keys from the Group's verified state in local mode: every current
-/// member's devices whose binding proof holds (`private.devices`, live), and
-/// the bots this profile runs. Other people's bots have no key source yet, so
-/// a pass they signed does not verify (`cannot_check`).
+/// member's devices whose binding proof holds (`private.devices`, live), the
+/// bots this profile runs, and other people's live bots whose runner-signed
+/// binding checks against their owner's devices (`bot.keys`, see
+/// `bot_binds`). A bot without one, e.g. bound by nobody yet, has no key, so
+/// a pass it signed does not verify (`cannot_check`).
 pub(crate) struct VerifiedKeys {
     pub devices: Vec<(Id, spaces_core::PublicKey)>,
     pub bots: Vec<(Id, spaces_core::PublicKey)>,
@@ -1489,7 +1491,10 @@ async fn receive_step(
 }
 
 /// The bots this profile runs in `scope`, with their public keys.
-fn local_bots(db: &rusqlite::Connection, scope: &str) -> Result<Vec<(Id, spaces_core::PublicKey)>> {
+pub(super) fn local_bots(
+    db: &rusqlite::Connection,
+    scope: &str,
+) -> Result<Vec<(Id, spaces_core::PublicKey)>> {
     let mut q = db.prepare(
         "SELECT bot,secret FROM bot_keys WHERE scope=? AND bot IS NOT NULL AND removed=0 AND secret IS NOT NULL",
     )?;
@@ -1544,6 +1549,13 @@ pub(crate) async fn local_chain(
         .member_device_keys(&members, general)
         .await
         .map_err(|_| CANNOT_CHECK)?;
+    // Catch up on this device's own bindings, so others can check its bots.
+    super::bot_binds::bind_unbound(&profile.db, &mut client, group).await?;
+    let mut bots = bots;
+    let others = super::bot_binds::others(&mut client, &directory, general, &bots, &devices)
+        .await
+        .map_err(|_| CANNOT_CHECK)?;
+    bots.extend(others);
     let mut io = super::owner_stream::OwnerIo::new(
         &mut client,
         group.to_owned(),

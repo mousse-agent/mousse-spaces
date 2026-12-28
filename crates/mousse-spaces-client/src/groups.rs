@@ -8,6 +8,7 @@ mod drafts;
 mod private;
 mod roles;
 pub use roles::METHODS as PERMISSION_METHODS;
+mod bot_binds;
 mod bots;
 mod commands;
 mod creation;
