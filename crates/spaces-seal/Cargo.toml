@@ -1,0 +1,32 @@
+[package]
+name = "spaces-seal"
+description = "Private conversation keys for Groups: RFC 9180 HPKE to each reader device, a signed key record, and message encryption. Draft, not used by the server or clients yet."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+# Every dependency but aes-gcm is already in Cargo.lock through
+# mousse-net-core, at the versions and features it pins. p256 has no `ecdh`
+# feature enabled there; Diffie-Hellman is done with p256 arithmetic, as
+# mousse-net-core's account.rs does.
+[dependencies]
+mousse-net-core.workspace = true
+spaces-core.workspace = true
+p256 = { version = "=0.14.0", default-features = false, features = ["ecdsa", "alloc"] }
+hkdf = { version = "=0.13.0", default-features = false }
+chacha20poly1305 = { version = "=0.11.0", default-features = false, features = ["alloc"] }
+# AES-256-GCM, the default suite (plan §11.4). NOT in Cargo.lock yet: resolved
+# at combined verification, per the Rust lead. 0.10 uses aead 0.5 and
+# generic-array; 0.11 would share aead 0.6 with chacha20poly1305 above.
+aes-gcm = { version = "0.10", default-features = false, features = ["aes", "alloc"] }
+sha2.workspace = true
+zeroize.workspace = true
+getrandom.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+hex.workspace = true
