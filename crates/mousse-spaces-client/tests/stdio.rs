@@ -7805,6 +7805,17 @@ async fn an_owner_change_asks_for_the_new_term_and_refuses_an_earlier_one() {
     );
     let agreement = before["agreements"][0].clone();
     assert!(agreement.is_object(), "{before}");
+    // Mina also lets Kim ask her bot by name, in her own term.
+    let to = json!([{"kind":"role","roleId":hex::encode(role)},
+        {"kind":"person","memberId":hex::encode(kim)}]);
+    let granted = ask(
+        &mut m,
+        "groups.rights.save",
+        &json!({"groupId":mh,"opId":"grant-kim","expectedVersion":before["version"],
+            "botId":hex::encode(bot),"rolesVersion":before["rolesVersion"],
+            "abilities":[{"abilityId":"answer","version":1,"to":to}]}),
+    );
+    assert!(granted["result"].is_object(), "{granted}");
 
     // Mina hands the Group to Kim.
     let revision = ask(&mut m, "groups.info", &json!({"groupId":mh}))["result"]["revision"].clone();
@@ -7826,7 +7837,34 @@ async fn an_owner_change_asks_for_the_new_term_and_refuses_an_earlier_one() {
         &json!({"groupId":mh,"opId":"x1"}),
     );
     assert_eq!(status["result"]["state"], "committed", "{status}");
-    close(k);
+    // Kim asks Mina's bot by mention; her bot answers through the owner's
+    // authorization (personal_io::authorize) on its own socket.
+    let general = hex::encode(g.general);
+    let kim_asks = |k: &mut Pipe, op: &str| -> Value {
+        let sent = ask(
+            k,
+            "groups.send",
+            &json!({"groupId":kh,"channelId":general,"clientMessageId":op,
+                "text":"Notes, a summary please","mentions":[hex::encode(bot)]}),
+        );
+        let id = sent["result"]["messageId"].clone();
+        assert!(id.is_string(), "{sent}");
+        id
+    };
+    let reply = |op: &str, to: &Value| {
+        json!({"groupId":mh,"botId":hex::encode(bot),"opId":op,"channelId":general,
+            "text":"Here it is","replyTo":to})
+    };
+    let reply_status = |op: &str| json!({"groupId":mh,"botId":hex::encode(bot),"opId":op});
+    // Kim's grant is of Mina's term: until Mina agrees to Kim's, it holds
+    // nothing. The reply is refused and nothing of it is kept.
+    let first = kim_asks(&mut k, "kim-ask-1");
+    let refused = ask(&mut m, "groups.bots.reply", &reply("rep-1", &first));
+    assert_eq!(refused["error"], "access_denied", "{refused}");
+    assert_eq!(
+        ask(&mut m, "groups.bots.reply.status", &reply_status("rep-1"))["error"],
+        "unknown_operation"
+    );
 
     // The earlier term's agreement decides nothing now.
     let decide = json!({"groupId":mh,"opId":"late","expectedVersion":before["version"],
@@ -7859,6 +7897,13 @@ async fn an_owner_change_asks_for_the_new_term_and_refuses_an_earlier_one() {
         "botId":hex::encode(bot),"agreementId":office["agreementId"],"yes":true});
     let decided = ask(&mut m, "groups.rights.agree", &yes);
     assert!(decided.get("result").is_some(), "{decided}");
+    // Agreed: Kim's ask is answered now, and the reply is kept.
+    let answered = ask(&mut m, "groups.bots.reply", &reply("rep-2", &first));
+    assert!(answered["result"]["sequence"].is_string(), "{answered}");
+    assert_eq!(
+        ask(&mut m, "groups.bots.reply.status", &reply_status("rep-2"))["result"]["state"],
+        "committed"
+    );
     // Agreed: it no longer waits.
     let after = ask(&mut m, "groups.rights.read", &at)["result"].clone();
     assert!(
@@ -7886,6 +7931,10 @@ async fn an_owner_change_asks_for_the_new_term_and_refuses_an_earlier_one() {
         !waits.iter().any(|x| x["kind"] == "new_group_owner"),
         "{kept}"
     );
+    // Kim may still ask after the restart.
+    let later = kim_asks(&mut k, "kim-ask-2");
+    let again = ask(&mut m, "groups.bots.reply", &reply("rep-3", &later));
+    assert!(again["result"]["sequence"].is_string(), "{again}");
     let replay = ask(&mut m, "groups.rights.agree", &yes);
     assert!(replay["result"].is_object(), "{replay}");
     assert!(
@@ -7896,6 +7945,7 @@ async fn an_owner_change_asks_for_the_new_term_and_refuses_an_earlier_one() {
             .any(|x| x["kind"] == "new_group_owner"),
         "{replay}"
     );
+    close(k);
     close(m);
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
