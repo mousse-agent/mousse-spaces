@@ -1210,6 +1210,44 @@ async fn hosted_bot_lifecycle_and_reauth() {
     assert!(events.is_empty(), "unexpected events: {events:?}");
     assert_eq!(reply["result"]["mentions"], json!([]), "{reply}");
 
+    // A reply where nobody asked is denied, as is one before any right.
+    let unasked = json!({
+        "groupId": group,
+        "botId": bot_id,
+        "opId": "rep-unasked",
+        "channelId": channel,
+        "text": "nobody asked"
+    });
+    assert_eq!(
+        p.call("groups.bots.reply", &unasked).1["error"],
+        "access_denied"
+    );
+    // The owner lets everyone ask the bot, through the signed setting.
+    let (_, info) = p.call("groups.info", &json!({"groupId": group}));
+    let version: u64 = info["result"]["revision"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let (_, granted) = p.call(
+        "groups.rights.save",
+        &json!({
+            "groupId": group,
+            "opId": "grant-1",
+            "expectedVersion": version,
+            "botId": bot_id,
+            "abilities": [{"abilityId": "answer", "version": 1, "to": [{"kind": "everyone"}]}]
+        }),
+    );
+    assert!(granted["result"].is_object(), "{granted}");
+    // Ada asks the bot; it answers that mention.
+    let (_, asked) = p.call(
+        "groups.send",
+        &json!({"groupId": group, "channelId": channel, "clientMessageId": "ask-1",
+            "text": "Helper, hello", "mentions": [bot_id]}),
+    );
+    let ask_id = asked["result"]["messageId"].as_str().unwrap().to_owned();
+    assert_eq!(asked["result"]["sequence"], "1", "{asked}");
     // Post a bot reply and check its status.
     let (_, replied) = p.call(
         "groups.bots.reply",
@@ -1218,10 +1256,11 @@ async fn hosted_bot_lifecycle_and_reauth() {
             "botId": bot_id,
             "opId": "rep-1",
             "channelId": channel,
-            "text": "hi from hosted bot"
+            "text": "hi from hosted bot",
+            "replyTo": ask_id
         }),
     );
-    assert_eq!(replied["result"]["sequence"], "1", "{replied}");
+    assert_eq!(replied["result"]["sequence"], "2", "{replied}");
     let (_, status) = p.call(
         "groups.bots.reply.status",
         &json!({"groupId": group, "botId": bot_id, "opId": "rep-1"}),
@@ -1231,10 +1270,13 @@ async fn hosted_bot_lifecycle_and_reauth() {
         "groups.open",
         &json!({"groupId": group, "channelId": channel}),
     );
-    assert_eq!(
-        opened["result"]["messages"][0]["text"],
-        "hi from hosted bot"
-    );
+    let texts: Vec<&str> = opened["result"]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["text"].as_str().unwrap())
+        .collect();
+    assert!(texts.contains(&"hi from hosted bot"), "{opened}");
 
     // R2: posting in an admins-only channel returns access_denied (not pass_required),
     // leaves the valid bot pass intact, and cleans up the refused draft.
@@ -1261,7 +1303,8 @@ async fn hosted_bot_lifecycle_and_reauth() {
             "botId": bot_id,
             "opId": "rep-denied",
             "channelId": channel,
-            "text": "should be denied"
+            "text": "should be denied",
+            "replyTo": ask_id
         }),
     );
     assert_eq!(denied_reply["error"], "access_denied", "{denied_reply}");
