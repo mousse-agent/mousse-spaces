@@ -75,7 +75,7 @@ pub(crate) fn entry_expect(
         content: commit_content(group, owner, stream, intent, sealed, true),
         readers: vec![owner],
         bots: Vec::new(),
-        epoch: None,
+        epoch: 0,
     }
 }
 
@@ -88,7 +88,7 @@ pub(crate) fn publication_expect(group: Id, p: &Publication) -> super::authority
         content: p.intent(),
         readers: p.readers.clone(),
         bots: vec![p.bot],
-        epoch: Some(p.epoch),
+        epoch: p.epoch,
     }
 }
 
@@ -730,7 +730,7 @@ mod tests {
     #[test]
     fn a_local_mode_yes_and_publication_count_with_the_writers_local_receipt() {
         let server = key(30);
-        let local_mode = Authority::Local(server.public_key());
+        let local_mode = Authority::Local(server.public_key().fingerprint());
         let stream = named_stream(G, APPROVALS);
         let entry = entry_expect(G, OWNER, stream, &[8; 32], b"sealed");
         assert!(confirms(&local_mode, &local(&server, &entry, 0), &entry));

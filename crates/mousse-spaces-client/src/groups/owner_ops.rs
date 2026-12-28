@@ -8,8 +8,8 @@
 //! a self-hosted Group. What the profile cannot give yet fails closed with
 //! `cannot_check`, for that Group only:
 //! - who confirms effects: from the verified genesis (`authority.rs`), the
-//!   keeper or, in a Group without keepers, the genesis writer; without a
-//!   verified genesis no effect is counted or written;
+//!   keeper, or the genesis writer where the owner signed local authority;
+//!   with neither (or no verified genesis) no effect is counted or written;
 //! - the policy source (`approvals::Ports::current`, `agreements`) and the
 //!   draft run.
 //!
