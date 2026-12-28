@@ -49,45 +49,10 @@ struct Atlas {
     notes: Id,
 }
 
-/// The server's gate double: every right the store allows is confirmed at
-/// its verified head. Tests of the store's own rule use it; the gate's rule
-/// is tested in mousse-spaces (`gate.rs`) and recovery_sim (S7, S8).
-struct Confirmed;
-impl spaces_store::Answers for Confirmed {
-    fn may_ask(&mut self, _: Id, _: Id) -> Result<(), spaces_store::Refused> {
-        Ok(())
-    }
-}
-
-/// Mina's signed genesis for `group`, naming a keeper and witness: the
-/// Group's rights have a confirmed source.
-fn name_keepers(store: &Service, group: Id, owner: Id) {
-    use spaces_core::wire::genesis::{GenesisRecord, Keepers};
-    let signed = GenesisRecord {
-        group,
-        owner_device: key(MINA).public_key(),
-        owner_stay: owner,
-        writer: key(60).public_key().fingerprint(),
-        created_at: 1,
-        keepers: Some(Keepers {
-            keeper: key(99).public_key(),
-            witness: key(97).public_key(),
-        }),
-    }
-    .signed_with(&key(MINA))
-    .unwrap();
-    store
-        .session(group, &key(MINA))
-        .unwrap()
-        .submit_genesis(&signed)
-        .unwrap();
-}
-
 fn atlas() -> Atlas {
     let root = tempfile::tempdir().unwrap();
     let mut store = Service::open(root.path()).unwrap();
     let g = store.create(&key(MINA), [1; 16], "Atlas", "Mina").unwrap();
-    name_keepers(&store, g.group, g.owner);
     let mina = store.session(g.group, &key(MINA)).unwrap();
     let jo = mina
         .apply(
@@ -201,7 +166,7 @@ fn post(
     bot: &spaces_store::BotSession<'_>,
     (raw, meta): (Vec<u8>, Vec<u8>),
 ) -> spaces_store::Result<spaces_store::Ack> {
-    bot.send_answered(&raw, &meta, None, Some(&mut Confirmed), 1)
+    bot.send(&raw, &meta, None, 1)
 }
 
 /// A bot's reply answering the mention in message `to`, as every bot reply
@@ -211,7 +176,7 @@ fn answer(
     (raw, meta): (Vec<u8>, Vec<u8>),
     to: u8,
 ) -> spaces_store::Result<spaces_store::Ack> {
-    bot.send_answered(&raw, &meta, Some([to; 16]), Some(&mut Confirmed), 1)
+    bot.send(&raw, &meta, Some([to; 16]), 1)
 }
 
 impl Atlas {
@@ -300,13 +265,7 @@ fn a_bot_reads_and_posts_only_in_its_channels() {
         ..a.message(BUILD, a.design, 5)
     };
     let (raw, meta) = a.signed(forged, BUILD, vec![], Some(a.build));
-    assert!(denied(build.send_answered(
-        &raw,
-        &meta.unwrap(),
-        Some([9; 16]),
-        Some(&mut Confirmed),
-        1
-    )));
+    assert!(denied(build.send(&raw, &meta.unwrap(), Some([9; 16]), 1)));
     let (raw, _) = a.reply(BUILD, a.build, a.design, 6, vec![]);
     assert!(denied(a.person(JO).send(&raw, 1)));
     // A bot's reply is marked as one in the history people read.
@@ -663,9 +622,7 @@ fn storage_admission_counts_annotations_mentions_and_receipts() {
     // A bot reply also keeps a receipt that survives retention.
     let (reply, reply_meta) = a.reply(BUILD, a.build, a.general, 2, vec![]);
     let cost = 169 + reply.len() as u64 + 32 + reply_meta.len() as u64 + 80;
-    build
-        .send_answered(&reply, &reply_meta, Some([1; 16]), Some(&mut Confirmed), 1)
-        .unwrap();
+    build.send(&reply, &reply_meta, Some([1; 16]), 1).unwrap();
     assert_eq!(used(), annotated + cost);
 }
 
@@ -716,20 +673,8 @@ fn with_no_right_saved_a_bot_answers_nobody_until_an_editor_grants_it() {
     // commits, named or not.
     assert!(!a.allowed(&build, 1));
     let (raw, meta) = a.reply(BUILD, a.build, a.design, 2, vec![]);
-    assert!(denied(build.send_answered(
-        &raw,
-        &meta,
-        None,
-        Some(&mut Confirmed),
-        1
-    )));
-    assert!(denied(build.send_answered(
-        &raw,
-        &meta,
-        Some([1; 16]),
-        Some(&mut Confirmed),
-        1
-    )));
+    assert!(denied(build.send(&raw, &meta, None, 1)));
+    assert!(denied(build.send(&raw, &meta, Some([1; 16]), 1)));
     assert!(a
         .person(MINA)
         .answer_right(a.build)
@@ -744,9 +689,7 @@ fn with_no_right_saved_a_bot_answers_nobody_until_an_editor_grants_it() {
     // The owner grants it through the normal setting; then it answers.
     a.by(MINA, 20, a.right(a.build, false, vec![], vec![a.jo]))
         .unwrap();
-    build
-        .send_answered(&raw, &meta, Some([1; 16]), Some(&mut Confirmed), 1)
-        .unwrap();
+    build.send(&raw, &meta, Some([1; 16]), 1).unwrap();
 }
 
 #[test]
@@ -772,32 +715,12 @@ fn a_saved_right_decides_whom_the_bot_answers_at_commit() {
     assert!(a.allowed(&build, 2));
     let (raw, meta) = a.reply(BUILD, a.build, a.design, 3, vec![]);
     // Answering Jo, or naming nothing, is refused; answering Mina commits.
-    assert!(denied(build.send_answered(
-        &raw,
-        &meta,
-        Some([1; 16]),
-        Some(&mut Confirmed),
-        1
-    )));
-    assert!(denied(build.send_answered(
-        &raw,
-        &meta,
-        None,
-        Some(&mut Confirmed),
-        1
-    )));
+    assert!(denied(build.send(&raw, &meta, Some([1; 16]), 1)));
+    assert!(denied(build.send(&raw, &meta, None, 1)));
     // A message that doesn't mention this bot can't stand in.
     a.says(MINA, a.design, 4, vec![]).unwrap();
-    assert!(denied(build.send_answered(
-        &raw,
-        &meta,
-        Some([4; 16]),
-        Some(&mut Confirmed),
-        1
-    )));
-    build
-        .send_answered(&raw, &meta, Some([2; 16]), Some(&mut Confirmed), 1)
-        .unwrap();
+    assert!(denied(build.send(&raw, &meta, Some([4; 16]), 1)));
+    build.send(&raw, &meta, Some([2; 16]), 1).unwrap();
 }
 
 #[test]
@@ -831,13 +754,7 @@ fn a_right_through_a_role_follows_the_role_and_stops_an_answer_in_progress() {
         },
     )
     .unwrap();
-    assert!(denied(build.send_answered(
-        &raw,
-        &meta,
-        Some([1; 16]),
-        Some(&mut Confirmed),
-        1
-    )));
+    assert!(denied(build.send(&raw, &meta, Some([1; 16]), 1)));
     // Back in the role, the same reply commits: the right as it is now.
     a.by(
         MINA,
@@ -849,21 +766,13 @@ fn a_right_through_a_role_follows_the_role_and_stops_an_answer_in_progress() {
         },
     )
     .unwrap();
-    build
-        .send_answered(&raw, &meta, Some([1; 16]), Some(&mut Confirmed), 1)
-        .unwrap();
+    build.send(&raw, &meta, Some([1; 16]), 1).unwrap();
     // Removing the role takes it out of the right, which stays saved.
     a.by(MINA, 25, RemoveRole(ops)).unwrap();
     let read = a.person(JO).answer_right(a.build).unwrap();
     assert_eq!(read.right, Some(AnswerRight::default()));
     let (raw, meta) = a.reply(BUILD, a.build, a.design, 3, vec![]);
-    assert!(denied(build.send_answered(
-        &raw,
-        &meta,
-        Some([1; 16]),
-        Some(&mut Confirmed),
-        1
-    )));
+    assert!(denied(build.send(&raw, &meta, Some([1; 16]), 1)));
 }
 
 #[test]
@@ -875,18 +784,10 @@ fn an_explicitly_empty_right_answers_nobody_and_everyone_answers_all() {
     a.says(MINA, a.design, 1, vec![a.build]).unwrap();
     assert!(!a.allowed(&build, 1));
     let (raw, meta) = a.reply(BUILD, a.build, a.design, 2, vec![]);
-    assert!(denied(build.send_answered(
-        &raw,
-        &meta,
-        Some([1; 16]),
-        Some(&mut Confirmed),
-        1
-    )));
+    assert!(denied(build.send(&raw, &meta, Some([1; 16]), 1)));
     a.by(MINA, 21, a.right(a.build, true, vec![], vec![]))
         .unwrap();
-    build
-        .send_answered(&raw, &meta, Some([1; 16]), Some(&mut Confirmed), 1)
-        .unwrap();
+    build.send(&raw, &meta, Some([1; 16]), 1).unwrap();
 }
 
 #[test]
@@ -1073,110 +974,4 @@ fn a_non_editor_runner_and_a_demoted_editor_see_no_holders() {
     let demoted = a.person(JO).answer_right(a.build).unwrap();
     assert_eq!(demoted.right, Some(AnswerRight::default()));
     assert_eq!(demoted.allowed, Some(true));
-}
-
-#[test]
-fn a_bot_answers_only_on_a_right_confirmed_at_the_head() {
-    let a = atlas();
-    let build = a.bot(BUILD);
-    a.by(MINA, 50, a.right(a.build, true, vec![], vec![]))
-        .unwrap();
-    a.says(JO, a.general, 1, vec![a.build]).unwrap();
-    let unconfirmed = |r: spaces_store::Result<spaces_store::Ack>| {
-        matches!(r, Err(spaces_store::Error::Unconfirmed))
-    };
-    let (raw, meta) = a.reply(BUILD, a.build, a.general, 2, vec![]);
-    // The store allows it, but no gate was asked: cannot_check.
-    assert!(unconfirmed(build.send(&raw, &meta, Some([1; 16]), 1)));
-    // A gate that cannot confirm it now, or that refuses Jo: nothing commits.
-    struct Says(spaces_store::Refused);
-    impl spaces_store::Answers for Says {
-        fn may_ask(&mut self, _: Id, _: Id) -> Result<(), spaces_store::Refused> {
-            Err(self.0)
-        }
-    }
-    let mut unsure = Says(spaces_store::Refused::Unconfirmed);
-    assert!(unconfirmed(build.send_answered(
-        &raw,
-        &meta,
-        Some([1; 16]),
-        Some(&mut unsure),
-        1
-    )));
-    let mut gone = Says(spaces_store::Refused::Denied);
-    assert!(denied(build.send_answered(
-        &raw,
-        &meta,
-        Some([1; 16]),
-        Some(&mut gone),
-        1
-    )));
-    // Confirmed: it commits.
-    build
-        .send_answered(&raw, &meta, Some([1; 16]), Some(&mut Confirmed), 1)
-        .unwrap();
-}
-
-#[test]
-fn without_a_verified_keeper_no_bot_answer_is_confirmed() {
-    // A Group whose genesis names no keeper (or that has none): its rights
-    // have no confirmed source, so even a saved right and a confirming gate
-    // commit nothing.
-    let root = tempfile::tempdir().unwrap();
-    let mut store = Service::open(root.path()).unwrap();
-    let g = store.create(&key(MINA), [1; 16], "Atlas", "Mina").unwrap();
-    let mina = store.session(g.group, &key(MINA)).unwrap();
-    let bot = mina
-        .apply(
-            [2; 16],
-            1,
-            RegisterBot {
-                name: "Build".into(),
-                key: key(BUILD).public_key(),
-            },
-        )
-        .unwrap()
-        .id;
-    mina.apply(
-        [3; 16],
-        2,
-        SetAnswerRight {
-            bot,
-            right: AnswerRight {
-                everyone: true,
-                roles: vec![],
-                people: vec![],
-            },
-        },
-    )
-    .unwrap();
-    let say = |n: u8, id: u8, mentions: Vec<Id>, bot_id: Option<Id>| {
-        let raw = Message {
-            group: g.group,
-            channel: g.general,
-            id: [id; 16],
-            member: g.owner,
-            author: key(n).public_key(),
-            created: 1,
-            text: format!("Message {id}"),
-        }
-        .signed(&key(n))
-        .unwrap();
-        let meta = Meta::for_message(&raw, mentions, bot_id)
-            .unwrap()
-            .signed_with(&key(n))
-            .unwrap();
-        (raw, meta)
-    };
-    let (ask, ask_meta) = say(MINA, 1, vec![bot], None);
-    mina.send_with(&ask, Some(&ask_meta), 1).unwrap();
-    let build = store.bot(&proof(g.group, &key(BUILD), Login::Bot)).unwrap();
-    let (reply, reply_meta) = say(BUILD, 2, vec![], Some(bot));
-    for answers in [None, Some(&mut Confirmed as &mut dyn spaces_store::Answers)] {
-        assert!(matches!(
-            build.send_answered(&reply, &reply_meta, Some([1; 16]), answers, 1),
-            Err(spaces_store::Error::Unconfirmed)
-        ));
-    }
-    assert_eq!(mina.history(g.general, None, 12).unwrap().rows.len(), 1);
 }
