@@ -16,11 +16,12 @@
 //!   key and data folder, over TLS WebSocket on 127.0.0.1.
 //! - **Server**: in this test process: `groups_log::gate::ServerGate` with
 //!   `RemoteKeeper` and `RemoteWitness`, driven by a copy of the open and
-//!   catch-up loop of `mousse-spaces` `gate::open` (crate-private there). Its
+//!   catch-up loop of `mousse-spaces` `gate::open` (crate-private there),
+//!   including its delivery of keeper entries to a lagging witness. Its
 //!   "stored state" is the `AccessState` it last folded, kept in memory; a
 //!   restart builds a new gate from a stored copy. The server appends as the
-//!   writer and then acknowledges to the witness, as the `mousse-spaces` gate
-//!   tests do: no product path forwards entries to the witness yet.
+//!   writer and then acknowledges to the witness; a crash between the two is
+//!   repaired by the open loop (S2).
 //!
 //! Restores copy whole data folders (SQLite file, WAL and SHM) while the
 //! process is stopped.
@@ -386,10 +387,49 @@ impl Srv {
         )
     }
 
-    /// `mousse-spaces` `gate::open`: start, and on `Behind` catch up from the
-    /// keeper (or the witness, when only it is ahead), up to four rounds.
+    /// `mousse-spaces` `gate::open`'s witness step: when the witness's
+    /// genuine proof is behind the keeper's, hand it the keeper's entries it
+    /// lacks, receipts checked, before anything is counted as confirmed.
+    fn bring_up_witness(&mut self, run: &str) -> Result<bool, Closed> {
+        let n = nonce();
+        let (Ok(kp), Ok(wp)) = (self.keeper.head(n), self.witness.head(n)) else {
+            return Ok(false);
+        };
+        if wp.position >= kp.position {
+            return Ok(false);
+        }
+        let confirmed = self
+            .keeper
+            .since(wp.position)
+            .map_err(|_| Closed::Unconfirmed)?;
+        for (entry, receipt) in &confirmed {
+            if receipt.verify(&self.keeper_pub).is_err() || receipt.entry != entry.hash() {
+                return Err(Closed::Unconfirmed);
+            }
+            self.witness
+                .acknowledge(entry, receipt)
+                .map_err(|_| Closed::NoWitness)?;
+        }
+        log(
+            run,
+            format!(
+                "  witness@{} behind keeper@{}: delivered {} entries",
+                wp.position,
+                kp.position,
+                confirmed.len()
+            ),
+        );
+        Ok(true)
+    }
+
+    /// `mousse-spaces` `gate::open`: bring a lagging witness up, start, and
+    /// on `Behind` catch up from the keeper (or the witness, when only it is
+    /// ahead), up to four rounds.
     fn open(&mut self, run: &str) -> Result<(), Closed> {
         for _ in 0..4 {
+            if self.bring_up_witness(run)? {
+                continue;
+            }
             match self.start_once(run) {
                 Err(Closed::Behind) => {
                     log(run, "  -> Behind: catching up");
@@ -623,10 +663,6 @@ fn s1_r2_pre_removal_restore_keeper_current_stays_closed() {
         run,
         "after catch-up: open at 3; Bob refused (NotAllowed), Priya served",
     );
-    log(
-        run,
-        "GAP: no Device change exists in groups-log on stage4-fix; device revocation not simulated",
-    );
     env.evidence(run, &srv);
 }
 
@@ -659,13 +695,13 @@ fn s2_r1_lost_confirmation_recovers_without_double_apply() {
     let opened = srv.open(run);
     log(
         run,
-        format!("plain open loop (as mousse-spaces gate::open): {opened:?}"),
+        format!("open loop (as mousse-spaces gate::open): {opened:?}"),
     );
-    assert_eq!(opened, Err(Closed::Unconfirmed));
+    assert_eq!(opened, Ok(()));
     assert_eq!(srv.gate.state().position, 3, "caught up from the keeper");
+    assert_eq!(srv.witness.since(0).unwrap().len(), 3, "witness brought up");
     assert!(!srv.gate.state().members.contains(&BOB));
-    assert!(!srv.gate.is_open());
-    log(run, "FINDING: the server caught up from the keeper but the witness lags at 2; the gate stays closed until something re-drives the witness");
+    log(run, "RESOLVED: the open loop handed the lost entry to the witness first, then opened at 3 with Bob out");
 
     // Recovery: resubmit the same op. The keeper answers with the first receipt.
     let again = srv.keeper.append(&removal, 1).unwrap();
@@ -684,11 +720,11 @@ fn s2_r1_lost_confirmation_recovers_without_double_apply() {
     );
     assert_eq!(srv.keeper.append(&changed, 1), Err(KeeperError::Conflict));
     log(run, "same op, other change: Conflict");
-    srv.witness.acknowledge(&removal, &first).unwrap();
     let twice = srv.witness.acknowledge(&removal, &first);
+    assert_eq!(twice, Ok(()));
     log(
         run,
-        format!("witness acknowledged the receipt; acknowledging it again: {twice:?}"),
+        format!("witness asked again for an entry it holds: {twice:?} (idempotent)"),
     );
     assert_eq!(srv.open(run), Ok(()));
     assert_eq!(srv.gate.state().position, 3);
@@ -803,6 +839,7 @@ fn s4_r3_joint_rollback_with_current_witness_stays_closed() {
     drop((srv, srv2));
 
     env.keeper.restore(&keeper_copy);
+    let before_again = before.clone();
     let mut srv = Srv::boot(&env, before);
     assert_eq!(srv.keeper.head(nonce()).unwrap().position, 2);
     log(
@@ -817,10 +854,52 @@ fn s4_r3_joint_rollback_with_current_witness_stays_closed() {
         run,
         format!("closed ({opened:?}): the witness disagrees; nothing released"),
     );
+    drop(srv);
+
+    // The operator step: keeper stopped, a copy of the witness's file, import.
+    env.keeper.kill();
+    let copy = env.path("witness-copy");
+    env.witness.snapshot(&copy);
+    let witness_file = copy.join(format!("{}.witness", hex::encode(G)));
+    let import = |file: &Path| {
+        Command::new(env!("CARGO_BIN_EXE_mousse-keeper"))
+            .arg("import")
+            .arg(&env.keeper.data)
+            .arg(env.keeper.etc.join("keeper.key"))
+            .arg(file)
+            .output()
+            .unwrap()
+    };
+    let out = import(&witness_file);
+    let said = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        said.contains("imported 1 entries; keeper holds 3"),
+        "{said}"
+    );
+    log(
+        run,
+        format!("operator: mousse-keeper import: {}", said.trim()),
+    );
+    let again = import(&witness_file);
+    assert!(String::from_utf8_lossy(&again.stdout).contains("imported 0 entries"));
+    log(run, "import again: nothing more to take");
+    env.keeper.start();
+    let mut srv = Srv::boot(&env, before_again);
+    assert_eq!(srv.open(run), Ok(()));
+    assert_eq!(srv.gate.state().position, 3);
+    assert!(!srv.gate.state().members.contains(&BOB));
+    assert_eq!(srv.release(&m0, &BOB), Err(Error::NotAllowed));
+    log(run, "keeper restarted: open at 3, Bob refused (NotAllowed)");
     env.evidence(run, &srv);
 }
 
-/// Scenario 5: no current witness. Down, then stale; next to the allowed case.
+/// Scenario 5: no witness, closed; a stale witness of the same history is
+/// brought up from the keeper's checked entries, then open.
 #[test]
 fn s5_without_a_current_witness_stays_closed() {
     let run = "S5";
@@ -853,12 +932,105 @@ fn s5_without_a_current_witness_stays_closed() {
     env.witness.restore(&witness_old);
     let mut srv = Srv::boot(&env, at3.clone());
     let opened = srv.open(run);
-    assert_eq!(opened, Err(Closed::Unconfirmed));
-    log(run, "witness restored to position 2 (stale): Unconfirmed");
+    assert_eq!(opened, Ok(()));
+    assert_eq!(srv.witness.since(0).unwrap().len(), 3);
+    log(
+        run,
+        "witness restored to position 2 (stale, same history): brought up from the keeper's checked entries, then open",
+    );
     env.witness.restore(&witness_now);
     let mut srv = Srv::boot(&env, at3);
     assert_eq!(srv.open(run), Ok(()));
     log(run, "allowed case: current witness, open at 3");
+    env.evidence(run, &srv);
+}
+
+/// Whether the server would serve `device` of `stay` now, as `mousse-spaces`
+/// `check_release` decides: open gate, fresh keeper proof matching its
+/// state, and the device among the stay's confirmed devices.
+fn serves_device(srv: &Srv, stay: &Stay, device: &[u8; 32]) -> Result<(), Error> {
+    if !srv.gate.is_open() {
+        return Err(Error::Unconfirmed);
+    }
+    let n = nonce();
+    let proof = srv.keeper.head(n).map_err(|_| Error::Unconfirmed)?;
+    let state = srv.gate.state();
+    fresh(
+        state,
+        &Check {
+            proof: &proof,
+            nonce: &n,
+            keeper: &srv.keeper_pub,
+            witness: &Seen {
+                position: state.position,
+            },
+        },
+    )?;
+    if !state.device_present(stay, device) {
+        return Err(Error::NotAllowed);
+    }
+    Ok(())
+}
+
+/// Scenario 6 (R2, devices): the server's state is restored from before a
+/// device revocation, peers offline, keeper and witness current.
+#[test]
+fn s6_r2_pre_revocation_restore_refuses_that_device() {
+    let run = "S6/R2";
+    log(
+        run,
+        "SIMULATION (single machine, synthetic): server restored from before a device revocation",
+    );
+    let env = Env::new();
+    let mut srv = three_members(run, &env);
+    let lost = key(21).public_key().fingerprint();
+    let kept = key(22).public_key().fingerprint();
+    for (op, device) in [(0x14, lost), (0x15, kept)] {
+        srv.confirm(
+            run,
+            op,
+            Change::Device {
+                stay: PRIYA,
+                device,
+                present: true,
+            },
+        );
+    }
+    assert_eq!(serves_device(&srv, &PRIYA, &lost), Ok(()));
+    let before = srv.stored();
+    srv.confirm(
+        run,
+        0x16,
+        Change::Device {
+            stay: PRIYA,
+            device: lost,
+            present: false,
+        },
+    );
+    log(
+        run,
+        "Priya's lost device revoked, confirmed at keeper and witness (position 5)",
+    );
+    assert_eq!(serves_device(&srv, &PRIYA, &lost), Err(Error::NotAllowed));
+    drop(srv);
+
+    log(
+        run,
+        "server restored to position 4 (the device still Priya's), no device online",
+    );
+    let mut srv = Srv::boot(&env, before);
+    assert!(srv.gate.state().device_present(&PRIYA, &lost));
+    assert_eq!(srv.start_once(run), Err(Closed::Behind));
+    assert_eq!(serves_device(&srv, &PRIYA, &lost), Err(Error::Unconfirmed));
+    log(run, "closed (Behind): the revoked device gets nothing");
+    assert_eq!(srv.open(run), Ok(()));
+    assert_eq!(srv.gate.state().position, 5);
+    assert_eq!(serves_device(&srv, &PRIYA, &lost), Err(Error::NotAllowed));
+    assert_eq!(serves_device(&srv, &PRIYA, &kept), Ok(()));
+    log(
+        run,
+        "after catch-up: open at 5; the revoked device refused (NotAllowed), her other device served",
+    );
     env.evidence(run, &srv);
 }
 
