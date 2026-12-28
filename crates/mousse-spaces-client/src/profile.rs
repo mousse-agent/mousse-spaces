@@ -59,7 +59,7 @@ impl Binding {
         self.group == space && self.hosted().is_some()
     }
     /// Whether this is on the private server with this signing key.
-    fn on(&self, server: &PublicKey) -> bool {
+    pub(crate) fn on(&self, server: &PublicKey) -> bool {
         matches!(&self.home, Home::Private(e) if e.server == *server)
     }
 }
@@ -439,6 +439,8 @@ pub struct Profile {
     /// One-use protected inputs. Never written to disk or logged.
     pub(crate) secrets: Vec<(String, zeroize::Zeroizing<String>)>,
     pub(crate) candidates: Vec<Candidate>,
+    /// Servers previewed from links (`groups.servers.preview`), memory only.
+    pub(crate) server_candidates: Vec<ServerCandidate>,
     /// The servers that did not answer the current listing in time.
     pub(crate) silent: Vec<Address>,
     /// `groups.changed` notices raised by the last request, written before its reply.
@@ -469,6 +471,79 @@ pub(crate) fn destination(endpoint: &spaces_client::Endpoint) -> Result<String> 
         origin.https(),
         hex::encode(fingerprint)
     ))
+}
+
+/// A server a link names, held until the person confirms it (or not).
+#[derive(Clone)]
+pub(crate) struct ServerCandidate {
+    pub id: String,
+    pub origin: spaces_client::locator::Origin,
+    pub fingerprint: [u8; 32],
+    pub pin: Option<[u8; 32]>,
+}
+
+/// How to reach a server a link names: its TLS leaf pin, or the public CA
+/// roots for a host name. `None` for a bare address without a pin, which
+/// nothing could vouch for.
+pub(crate) fn link_trust(
+    origin: &spaces_client::locator::Origin,
+    pin: Option<[u8; 32]>,
+) -> Option<(Address, Trust)> {
+    let host = origin.host();
+    let ip = host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .parse::<std::net::IpAddr>()
+        .ok();
+    let address = match ip {
+        Some(ip) => Address::Socket(std::net::SocketAddr::new(ip, origin.port())),
+        None => Address::Name {
+            host: host.to_owned(),
+            port: origin.port(),
+        },
+    };
+    let trust = match (pin, ip) {
+        (Some(spki), _) => Trust::Pinned {
+            ca: Vec::new(),
+            spki,
+        },
+        (None, None) => Trust::WebPki {
+            spki: None,
+            roots: None,
+        },
+        (None, Some(_)) => return None,
+    };
+    Some((address, trust))
+}
+
+/// Add the servers a person confirmed (`groups.servers.trust`) to the
+/// provisioned ones. One the host also provisions is there already.
+fn load_trusted(db: &Connection, servers: &mut Vec<Arc<Endpoint>>) -> Result<()> {
+    let rows = db
+        .prepare("SELECT origin,pin,server FROM trusted_servers ORDER BY added,origin")?
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Option<[u8; 32]>>(1)?,
+                r.get::<_, Vec<u8>>(2)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (origin, pin, server) in rows {
+        let origin: spaces_client::locator::Origin = origin.parse().map_err(|_| STORAGE)?;
+        let server = PublicKey::from_sec1(&server).map_err(|_| STORAGE)?;
+        let (address, trust) = link_trust(&origin, pin).ok_or(STORAGE)?;
+        if servers.iter().any(|s| s.server == server) {
+            continue;
+        }
+        servers.push(Arc::new(Endpoint {
+            address,
+            trust,
+            server,
+            declare_features: true,
+        }));
+    }
+    Ok(())
 }
 
 fn reviewed_server<'a>(servers: &'a [Arc<Endpoint>], reviewed: &str) -> Option<&'a Arc<Endpoint>> {
@@ -968,6 +1043,13 @@ impl Profile {
             ) STRICT;
             CREATE TABLE IF NOT EXISTS baselines (scope TEXT PRIMARY KEY) STRICT;
             CREATE TABLE IF NOT EXISTS names (scope TEXT PRIMARY KEY, name TEXT NOT NULL) STRICT;
+            CREATE TABLE IF NOT EXISTS trusted_servers (
+                origin TEXT PRIMARY KEY,
+                fingerprint BLOB NOT NULL CHECK(length(fingerprint)=32),
+                pin BLOB CHECK(pin IS NULL OR length(pin)=32),
+                server BLOB NOT NULL CHECK(length(server)=65),
+                added INTEGER NOT NULL
+            ) STRICT;
             CREATE TABLE IF NOT EXISTS discovered_hosted (
                 space BLOB PRIMARY KEY CHECK(length(space)=16),
                 state TEXT NOT NULL,
@@ -994,6 +1076,8 @@ impl Profile {
             )?;
         }
         crate::scrub::remove_text(&mut db)?;
+        // Servers a person added from a link, before the Groups bound to them.
+        load_trusted(&db, &mut servers)?;
         // A Group left or deleted here stays retired, whichever key it had. It
         // is passed over before anything else, so the key of a later join of
         // the same Group finds its place free.
@@ -1070,6 +1154,7 @@ impl Profile {
             hosted_key_store: None,
             secrets: Vec::new(),
             candidates: Vec::new(),
+            server_candidates: Vec::new(),
             silent: Vec::new(),
             permission_events: Vec::new(),
             login_epoch: spaces_client::random::<32>()?,
