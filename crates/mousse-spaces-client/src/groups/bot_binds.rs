@@ -51,6 +51,30 @@ pub(super) async fn bind_unbound<K: SpaceSigner + ?Sized>(
     Ok(())
 }
 
+/// Whether a bot this profile runs in `scope` has no binding the server took.
+fn any_unbound(db: &Connection, scope: &str) -> Result<bool> {
+    table(db)?;
+    for (bot, key) in super::requests::local_bots(db, scope)? {
+        let done: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM bot_key_binds WHERE scope=? AND bot=? AND key=?)",
+            params![scope, bot, key.as_bytes().as_slice()],
+            |r| r.get(0),
+        )?;
+        if !done {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The runner's catch-up as its bot polls (after a restart, or a bind that
+/// failed when it committed): connects only when something is unbound.
+pub(super) async fn catch_up(profile: &super::Profile, scope: &str) {
+    if any_unbound(&profile.db, scope).unwrap_or(false) {
+        after_commit(profile, scope).await;
+    }
+}
+
 /// [`bind_unbound`] on a fresh connection, after a registration or approval
 /// settled. Its failure never fails the command that committed.
 pub(super) async fn after_commit(profile: &super::Profile, scope: &str) {
