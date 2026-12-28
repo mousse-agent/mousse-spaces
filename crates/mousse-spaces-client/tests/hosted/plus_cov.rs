@@ -645,11 +645,11 @@ async fn hosted_personal_bot_replies_on_the_owners_authorization_until_rights_na
     let _ = h.stop.send(());
 }
 
-/// Approvals on a Plus-hosted Group, once their native Context lands: the
-/// owner's list spans the Group and starts empty, a member sees none of the
-/// owner's cards.
+/// Approvals on a Plus-hosted Group, from each Group's verified policy: the
+/// owner, who runs a personal bot there, is asked for that bot's own pass
+/// (never the member pass instead) and then lists nothing waiting; a list
+/// naming a Group is refused; a member with no bot sees no card.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "approvals are off (owner_ops::APPROVALS_SUPPORTED = false) until the native approvals Context lands (Requests worker)"]
 async fn hosted_approvals_are_offered_to_the_owner_and_list_nothing_for_a_member() {
     let mut h = hosted().await;
     let mut jo = join(&mut h, 0x21, "Jo");
@@ -664,7 +664,33 @@ async fn hosted_approvals_are_offered_to_the_owner_and_list_nothing_for_a_member
     ] {
         assert!(has(&offered, m), "{m}: {offered:?}");
     }
-    let (_, listed) = h.p.call("groups.approvals.list", &json!({}));
+    let (events, first) = h.p.call("groups.approvals.list", &json!({}));
+    let listed = if first["error"] == "pass_required" {
+        let asked = needs(&events);
+        assert!(!asked.is_empty(), "{events:?}");
+        assert!(asked.iter().all(|e| e["purpose"] == "bot"), "{events:?}");
+        for need in asked {
+            let bot_key =
+                PublicKey::from_sec1(&hex::decode(need["botPublicKey"].as_str().unwrap()).unwrap())
+                    .unwrap();
+            let bot_pass = supplied(
+                h.port,
+                "bot",
+                7,
+                &bot_key,
+                json!({"botKeyHash":need["botKeyHash"]}),
+            );
+            assert_eq!(
+                h.p.call("groups.pass.supply", &bot_pass).1["result"],
+                json!({})
+            );
+        }
+        let (events, again) = h.p.call("groups.approvals.list", &json!({}));
+        assert!(needs(&events).is_empty(), "one retry: {events:?}");
+        again
+    } else {
+        first
+    };
     assert_eq!(
         listed["result"],
         json!({"cards":[],"agreements":[]}),
