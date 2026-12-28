@@ -277,6 +277,15 @@ impl Profile {
                 | Operation::RolesRemove
                 | Operation::RightsRead
                 | Operation::RightsSave
+                | Operation::PrivateChannels
+                | Operation::PrivateList
+                | Operation::PrivateStart
+                | Operation::PrivateOpen
+                | Operation::PrivateHistory
+                | Operation::PrivateSend
+                | Operation::PrivatePeople
+                | Operation::PrivatePreview
+                | Operation::PrivateStatus
                 | Operation::Open
                 | Operation::History
                 | Operation::Send

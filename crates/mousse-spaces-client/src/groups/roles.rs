@@ -290,13 +290,22 @@ pub(super) async fn save_rights(profile: &mut Profile, input: &str) -> Result<Va
 }
 
 /// The permission methods this client implements at all.
-pub const METHODS: [&str; 6] = [
+pub const METHODS: [&str; 15] = [
     "groups.features",
     "groups.roles.list",
     "groups.roles.save",
     "groups.roles.remove",
     "groups.rights.read",
     "groups.rights.save",
+    "groups.private.channels",
+    "groups.private.list",
+    "groups.private.start",
+    "groups.private.open",
+    "groups.private.history",
+    "groups.private.send",
+    "groups.private.people",
+    "groups.private.preview",
+    "groups.private.status",
 ];
 
 /// `groups.features`: what works in this Group for this person now. Only
@@ -315,5 +324,7 @@ pub(super) async fn features(profile: &mut Profile, input: &str) -> Result<Value
             ]);
         }
     }
+    // Only when this Group's server echoed `private-v0`.
+    methods.extend(super::private::features(&client));
     Ok(json!({ "methods": methods }))
 }
