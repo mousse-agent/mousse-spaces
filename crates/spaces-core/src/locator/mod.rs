@@ -70,15 +70,18 @@ pub enum Locator {
         invite: Id,
         expires: u64,
     },
+    /// Shown by a device of `member` to a new device of the same person,
+    /// which asks to join that member with its own key. The member's
+    /// approval of the comparison code decides; the link grants nothing.
     AddDevice {
         connection: Connection,
         group: Id,
-        request: Id,
+        member: Id,
         expires: u64,
     },
 }
 
-/// Deliberately omits Group, invitation and request identifiers.
+/// Deliberately omits Group, invitation and member identifiers.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Preview {
     pub action: Action,
@@ -149,10 +152,10 @@ impl Locator {
             Self::AddDevice {
                 connection,
                 group,
-                request,
+                member,
                 expires,
             } => {
-                validate_request(group, request, *expires, now, 300_000)?;
+                validate_request(group, member, *expires, now, 300_000)?;
                 connection
             }
         };
