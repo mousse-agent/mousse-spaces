@@ -46,15 +46,14 @@ fn open_gate() -> Result<()> {
 }
 
 /// The gate clears the caller on `device` for `group` now.
-fn cleared(session: &RemoteSession<'_>, device: groups_log::DeviceId) -> Result<()> {
-    let (group, member) = session.private_reader()?;
-    crate::gate::private_allowed(group, member, device).map_err(|e| {
-        let refused: spaces_store::Error = match e {
-            groups_log::Error::NotAllowed => spaces_core::Error::Denied.into(),
-            _ => spaces_store::Error::Unconfirmed,
-        };
-        refused.into()
-    })
+/// The gate for this caller's device, asked by the store inside the
+/// transaction that serves anything (D5: no check-then-release window).
+fn gate_for(
+    session: &RemoteSession<'_>,
+    device: groups_log::DeviceId,
+) -> Result<crate::gate::GateReader> {
+    let (group, _) = session.private_reader()?;
+    Ok(crate::gate::GateReader { group, device })
 }
 
 fn fits(body: Vec<u8>) -> Result<Vec<u8>> {
@@ -87,9 +86,9 @@ pub(crate) fn list(
 ) -> Result<Vec<u8>> {
     open_gate()?;
     let r = List::decode(body)?;
-    cleared(session, device)?;
+    let mut gate = gate_for(session, device)?;
     let conversations = session
-        .private_list(r.channel)?
+        .private_list(r.channel, Some(&mut gate))?
         .into_iter()
         .map(|row| Conversation {
             id: row.id,
@@ -158,8 +157,8 @@ pub(crate) fn open(
 ) -> Result<Vec<u8>> {
     open_gate()?;
     let r = Open::decode(body)?;
-    cleared(session, device)?;
-    let page = session.private_open(r.id, r.after)?;
+    let mut gate = gate_for(session, device)?;
+    let page = session.private_open(r.id, r.after, Some(&mut gate))?;
     let mut opened = Opened {
         entries: page
             .entries
