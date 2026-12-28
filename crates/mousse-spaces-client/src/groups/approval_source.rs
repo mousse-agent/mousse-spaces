@@ -43,8 +43,21 @@ pub(crate) fn can_today(state: &PolicyState, bot: &str, asker: &str) -> bool {
 
 /// Whether `asker` may ask this bot at all now (its `answer` right). A
 /// request whose asker lost it gets no card, however it arrived.
+///
+/// The bot's owner is never a literal holder of its `answer` right ("Only
+/// me" is `to: []`): they may ask while the verified state names them as
+/// its owner, it is not paused, and an `answer` right exists. Everyone else
+/// must hold it (named, an agreed role membership, or everyone).
 pub(crate) fn may_ask(state: &PolicyState, bot: &str, asker: &str) -> bool {
-    holds(state, bot, "answer", asker)
+    let owner = state
+        .bots
+        .iter()
+        .any(|b| b.id == bot && b.owner.as_deref() == Some(asker) && !b.paused);
+    let answer = state
+        .rights
+        .iter()
+        .any(|r| r.bot == bot && r.ability == "answer");
+    (owner && answer) || holds(state, bot, "answer", asker)
 }
 
 /// Whether `asker` holds `ability` of this bot: a right naming them
@@ -497,6 +510,89 @@ mod tests {
             release_now(&implicit, &alone, "o", "b", "o"),
             Release::Approval
         );
+    }
+
+    #[test]
+    fn the_owner_asks_under_an_only_me_answer_right_and_others_must_hold_it() {
+        let only_me = |ability: &str, to: Vec<Subject>| {
+            let mut r = right(to, None);
+            r.ability = ability.into();
+            r
+        };
+        let bot = |paused: bool| super::super::policy::Bot {
+            id: "b".into(),
+            owner: Some("o".into()),
+            operators: None,
+            paused,
+        };
+        let state = |rights: Vec<Right>, bots| PolicyState {
+            current: true,
+            group: "g".into(),
+            group_owner: "g-owner".into(),
+            group_owner_term: None,
+            members: vec![],
+            roles: vec![],
+            places: vec![],
+            bots,
+            abilities: vec![],
+            rights,
+            rights_version: "rv".into(),
+            source_version: "sv".into(),
+            now: 1,
+        };
+        let me = || Subject::Person {
+            person: "m".into(),
+            stay: "o".into(),
+        };
+        let alone = audience(&["o"], &["b"]);
+        // "Only me": answer to nobody, private answers to the owner by name.
+        let ok = state(
+            vec![
+                only_me("answer", vec![]),
+                only_me("private_answers", vec![me()]),
+            ],
+            vec![bot(false)],
+        );
+        assert!(may_ask(&ok, "b", "o"));
+        assert_eq!(release_now(&ok, &alone, "o", "b", "o"), Release::OwnerOnly);
+        // A member is no holder of an empty right.
+        assert!(!may_ask(&ok, "b", "a"));
+        // Private answers to nobody: she may ask, but no release.
+        let none = state(
+            vec![
+                only_me("answer", vec![]),
+                only_me("private_answers", vec![]),
+            ],
+            vec![bot(false)],
+        );
+        assert!(may_ask(&none, "b", "o"));
+        assert!(!can_today(&none, "b", "o"));
+        assert_eq!(release_now(&none, &alone, "o", "b", "o"), Release::Approval);
+        // Paused, or no answer right at all: nothing.
+        let paused = state(
+            vec![
+                only_me("answer", vec![]),
+                only_me("private_answers", vec![me()]),
+            ],
+            vec![bot(true)],
+        );
+        assert!(!may_ask(&paused, "b", "o"));
+        assert_eq!(
+            release_now(&paused, &alone, "o", "b", "o"),
+            Release::Approval
+        );
+        let no_answer = state(
+            vec![only_me("private_answers", vec![me()])],
+            vec![bot(false)],
+        );
+        assert!(!may_ask(&no_answer, "b", "o"));
+        assert_eq!(
+            release_now(&no_answer, &alone, "o", "b", "o"),
+            Release::Approval
+        );
+        // Not the owner per the state (none recorded): must hold it.
+        let unowned = state(vec![only_me("answer", vec![])], vec![]);
+        assert!(!may_ask(&unowned, "b", "o"));
     }
 
     #[test]
