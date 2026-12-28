@@ -8158,3 +8158,88 @@ async fn a_personal_bots_calendar_pins_stay_in_its_sealed_record() {
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
 }
+
+/// groups.owner.tools.observe on a personal bot compares with its sealed
+/// pin alone: the same digest isn't paused; a changed digest, a calendar
+/// turned off, and a calendar gone are each paused; and observing never
+/// changes the record (its version and pins stay as the owner saved them).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn observing_a_personal_bots_calendar_compares_with_its_sealed_pin_only() {
+    use sha2::{Digest, Sha256};
+    let root = Box::leak(Box::new(tempfile::tempdir().unwrap()));
+    let mut store = Service::open(root.path()).unwrap();
+    let g = store.create(&key(3), [1; 16], "Atlas", "Mina").unwrap();
+    local_genesis(&store, g.group, g.owner, 3);
+    let (e, stop, task) = serve(store).await;
+    let profile = tempfile::tempdir().unwrap();
+    let dir = profile.path();
+    #[cfg(unix)]
+    protect(dir, 0o700);
+    provision(dir, &e, 9, &[(g.group, 3)]);
+    let mut p = Pipe::start(dir);
+    p.hello();
+    let handle = p.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
+    let group = json!({"groupId":handle});
+    let me = p.call("groups.info", &group)["result"]["myMemberId"].clone();
+    let roster = p.call("groups.personal.list", &group)["result"].clone();
+    // The desktop's calendar resource ID (`tools::resource_id`).
+    let (iso, inst, provider) = ("iso-1", "inst-1", "cal-1");
+    let canonical = json!(["group-calendar-v1", iso, inst, provider]).to_string();
+    let cal = hex::encode(Sha256::digest(canonical.as_bytes()));
+    let pin = "a".repeat(64);
+    let add = json!({"groupId":handle,"channelId":hex::encode(g.general),"mousseBotId":"bot-obs",
+        "opId":"add-obs","snapshotId":roster["snapshotId"],"rolesVersion":roster["rolesVersion"],
+        "digest":"d".repeat(64),
+        "admission":{"owner":me,"name":"Calendar","about":"","skills":[],"grants":[
+            {"ability":"free_busy","abilityVersion":1,"scope":[cal],"to":[],"agreed":[],
+             "groupOwner":me,"alone":false,"tools":[{"id":cal,"digest":pin}]}]}});
+    let added = p.call("groups.personal.add", &add);
+    let bot = added["result"]["botId"].clone();
+    assert!(bot.is_string(), "{added}");
+    let observe = |p: &mut Pipe, digest: &str| {
+        let r = p.call(
+            "groups.owner.tools.observe",
+            &json!({"groupId":handle,"botId":bot,"abilityId":"free_busy","resourceId":cal,
+                "digest":digest,"isolatedProfileId":iso,"installationId":inst,
+                "providerCalendarId":provider}),
+        );
+        assert!(r["result"].is_object(), "{r}");
+        r["result"]["paused"].clone()
+    };
+    let at = json!({"groupId":handle,"botId":bot});
+    let before = p.call("groups.rights.read", &at)["result"].clone();
+    // The same pin: not paused.
+    assert_eq!(observe(&mut p, &pin), json!(false));
+    // A changed digest: paused, and the record is untouched.
+    assert_eq!(observe(&mut p, &"b".repeat(64)), json!(true));
+    let after = p.call("groups.rights.read", &at)["result"].clone();
+    assert_eq!(after["version"], before["version"]);
+    assert_eq!(after["abilities"], before["abilities"]);
+    // Turned off by the owner's save (the pin left out): paused.
+    let save = |p: &mut Pipe, op: &str, r: &Value, abilities: Value| {
+        let saved = p.call(
+            "groups.rights.save",
+            &json!({"groupId":handle,"opId":op,"expectedVersion":r["version"],"botId":bot,
+                "rolesVersion":r["rolesVersion"],"about":"","skills":[],"abilities":abilities}),
+        );
+        assert!(saved["result"].is_object(), "{saved}");
+        saved["result"].clone()
+    };
+    let off = save(
+        &mut p,
+        "obs-off",
+        &after,
+        json!([{"abilityId":"free_busy","version":1,"to":[],"scope":[cal]}]),
+    );
+    assert_eq!(observe(&mut p, &pin), json!(true));
+    // Gone from the record altogether: paused.
+    let gone = save(&mut p, "obs-gone", &off, json!([]));
+    assert_eq!(observe(&mut p, &pin), json!(true));
+    // Observing wrote nothing: the record is still the owner's last save.
+    let last = p.call("groups.rights.read", &at)["result"].clone();
+    assert_eq!(last["version"], gone["version"]);
+    assert_eq!(last["abilities"], gone["abilities"]);
+    close(p);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
