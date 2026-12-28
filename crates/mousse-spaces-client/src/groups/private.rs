@@ -1,0 +1,1204 @@
+//! Private conversations (permissions plan, stage 4): the raw shapes the
+//! desktop runtime (`src/mms/groups/runtime/private.ts`) and the phone read.
+//!
+//! Only for Groups whose server echoes `private-v0`. Words are sealed on this
+//! device before anything is sent, and opened here: the server holds
+//! ciphertext. The seal key of this device stays in the profile database and
+//! is never part of a reply.
+//!
+//! Every change (start, send, people) is journaled under its opId before the
+//! first transmission, with the exact signed bytes, so a retry after a lost
+//! reply sends the same thing and `groups.private.status` can say what became
+//! of it. Versions are the conversation's epoch, as a JSON number.
+
+use super::{commands, connect, fixed, object, Profile};
+use crate::{Failure, Result, FULL, INVALID, STORAGE};
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use spaces_client::{
+    private::{Conversation, ConversationKey, KeyRecord},
+    Client, Error, GroupDirectory,
+};
+use spaces_core::Id;
+use std::collections::BTreeMap;
+
+type Session<'a> = Client<'a, crate::profile::Binding>;
+
+/// JSON numbers are exact up to here.
+const SAFE: u64 = (1 << 53) - 1;
+const UNSUPPORTED: Failure = Failure("unsupported");
+const READERS_CHANGED: Failure = Failure("readers_changed");
+const CONFLICT: Failure = Failure("id_conflict");
+/// Messages on one page, as for channels.
+const PAGE: u64 = 12;
+/// The most replies one explicit continuation returns.
+const CONTINUATION: u64 = 64;
+/// Attempts at one send when the readers changed under it but not from what
+/// the person saw.
+const ATTEMPTS: usize = 3;
+
+/// The methods this client implements, offered only when the server has them.
+pub const METHODS: [&str; 9] = [
+    "groups.private.channels",
+    "groups.private.list",
+    "groups.private.start",
+    "groups.private.open",
+    "groups.private.history",
+    "groups.private.send",
+    "groups.private.people",
+    "groups.private.preview",
+    "groups.private.status",
+];
+
+/// What `groups.features` adds for this Group.
+pub(super) fn features(client: &Session<'_>) -> &'static [&'static str] {
+    if client.supports_private() {
+        &METHODS
+    } else {
+        &[]
+    }
+}
+
+fn tables(db: &Connection) -> Result<()> {
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS private_seal (
+            scope TEXT PRIMARY KEY,
+            secret BLOB NOT NULL CHECK(length(secret)=32)
+         ) STRICT;
+         CREATE TABLE IF NOT EXISTS private_ops (
+            scope TEXT NOT NULL,
+            op_id TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            input TEXT NOT NULL,
+            conversation BLOB NOT NULL,
+            channel BLOB NOT NULL,
+            message BLOB,
+            epoch INTEGER,
+            signed BLOB,
+            record BLOB,
+            seq INTEGER,
+            done INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY(scope, op_id)
+         ) STRICT;
+         CREATE TABLE IF NOT EXISTS private_read (
+            scope TEXT NOT NULL,
+            conversation BLOB NOT NULL,
+            seq INTEGER NOT NULL,
+            PRIMARY KEY(scope, conversation)
+         ) STRICT;",
+    )?;
+    Ok(())
+}
+
+/// This device's seal key for one Group, made on first use.
+fn seal_key(db: &Connection, scope: &str) -> Result<mousse_net_core::identity::SoftwareKey> {
+    tables(db)?;
+    let saved: Option<zeroize::Zeroizing<Vec<u8>>> = db
+        .query_row(
+            "SELECT secret FROM private_seal WHERE scope=?",
+            [scope],
+            |r| r.get::<_, Vec<u8>>(0),
+        )
+        .optional()?
+        .map(zeroize::Zeroizing::new);
+    if let Some(secret) = saved {
+        let bytes: &[u8; 32] = secret.as_slice().try_into().map_err(|_| STORAGE)?;
+        return mousse_net_core::identity::SoftwareKey::from_secret_bytes(bytes)
+            .map_err(|_| STORAGE);
+    }
+    let key = spaces_client::private::seal_key()?;
+    db.execute(
+        "INSERT INTO private_seal VALUES(?,?)",
+        params![scope, key.secret_bytes().as_slice()],
+    )?;
+    Ok(key)
+}
+
+fn derived(label: &[u8], scope: &str, op: &str) -> Id {
+    let digest = Sha256::new()
+        .chain_update(label)
+        .chain_update(scope.as_bytes())
+        .chain_update([0])
+        .chain_update(op.as_bytes())
+        .finalize();
+    digest[..16].try_into().unwrap_or([0; 16])
+}
+
+fn number(n: u64) -> Result<Value> {
+    if n > SAFE {
+        return Err(INVALID);
+    }
+    Ok(json!(n))
+}
+
+fn sequence(s: &str) -> Result<u64> {
+    let ok = s == "0" || (!s.starts_with('0') && (1..=19).contains(&s.len()));
+    let n: u64 = s.parse().map_err(|_| INVALID)?;
+    if !ok || n > spaces_core::wire::MAX {
+        return Err(INVALID);
+    }
+    Ok(n)
+}
+
+fn ids(list: &[String]) -> Result<Vec<Id>> {
+    let mut out = list
+        .iter()
+        .map(|s| fixed::<16>(s))
+        .collect::<Result<Vec<Id>>>()?;
+    out.sort_unstable();
+    if out.windows(2).any(|w| w[0] == w[1]) {
+        return Err(INVALID);
+    }
+    Ok(out)
+}
+
+async fn session<'a>(groups: &'a [crate::profile::Binding], group: &str) -> Result<Session<'a>> {
+    let client = connect(groups, group).await?;
+    if !client.supports_private() {
+        return Err(UNSUPPORTED);
+    }
+    Ok(client)
+}
+
+fn owner(d: &GroupDirectory) -> Result<Id> {
+    d.members
+        .iter()
+        .find(|m| m.role == "owner")
+        .map(|m| m.id)
+        .ok_or(INVALID)
+}
+
+/// Who reads, and why, as the contract's `GroupAudience`. The first reason
+/// that holds is given. Somebody both chosen and owning a bot shows as the
+/// bot's owner: the server keeps no separate list of who was chosen.
+fn audience(
+    d: &GroupDirectory,
+    version: u64,
+    starter: Id,
+    readers: &[Id],
+    bots: &[Id],
+) -> Result<Value> {
+    let me = d.my_member_id;
+    let group_owner = owner(d)?;
+    let mut owners: BTreeMap<Id, Id> = BTreeMap::new();
+    let mut bot_rows = Vec::with_capacity(bots.len());
+    for id in bots {
+        let bot = d.bots.iter().find(|b| b.id == *id).ok_or(INVALID)?;
+        owners.entry(bot.owner_member_id).or_insert(bot.id);
+        bot_rows.push(json!({"botId":hex::encode(bot.id),"name":bot.name}));
+    }
+    let mut rows = Vec::with_capacity(readers.len());
+    for id in readers {
+        let m = d.members.iter().find(|m| m.id == *id).ok_or(INVALID)?;
+        let mut row = json!({"memberId":hex::encode(id),"name":m.name});
+        let why = if *id == me {
+            "you"
+        } else if *id == starter {
+            "started"
+        } else if let Some(bot) = owners.get(id) {
+            row["botId"] = json!(hex::encode(bot));
+            "bot_owner"
+        } else if *id == group_owner {
+            "group_owner"
+        } else {
+            "chosen"
+        };
+        row["why"] = json!(why);
+        rows.push(row);
+    }
+    // The contract requires the asker and the Group owner among the readers.
+    if readers.binary_search(&me).is_err() || readers.binary_search(&group_owner).is_err() {
+        return Err(INVALID);
+    }
+    Ok(
+        json!({"version":number(version)?,"everyone":false,"readers":rows,
+        "bots":bot_rows,"laterReadEarlier":false}),
+    )
+}
+
+fn read_position(db: &Connection, scope: &str, conversation: Id) -> Result<u64> {
+    tables(db)?;
+    let seq: Option<i64> = db
+        .query_row(
+            "SELECT seq FROM private_read WHERE scope=? AND conversation=?",
+            params![scope, conversation],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(seq.map_or(0, |n| n.max(0) as u64))
+}
+
+fn mark_read(db: &Connection, scope: &str, conversation: Id, seq: u64) -> Result<()> {
+    let seq = i64::try_from(seq).map_err(|_| INVALID)?;
+    db.execute(
+        "INSERT INTO private_read VALUES(?,?,?)
+         ON CONFLICT(scope,conversation) DO UPDATE SET seq=max(seq,excluded.seq)",
+        params![scope, conversation, seq],
+    )?;
+    Ok(())
+}
+
+/// The last sequence this reader cannot see: everything before they joined.
+fn excluded(c: &Conversation) -> u64 {
+    c.reads_from.saturating_sub(1)
+}
+
+fn row(db: &Connection, scope: &str, d: &GroupDirectory, c: &Conversation) -> Result<Value> {
+    let floor = excluded(c);
+    let read = read_position(db, scope, c.id)?.max(floor);
+    let unread = c.head.saturating_sub(read).min(c.count);
+    let repliers: Vec<Value> = c
+        .repliers
+        .iter()
+        .map(|r| match r.bot {
+            Some(bot) => json!({"memberId":hex::encode(r.member),"botId":hex::encode(bot)}),
+            None => json!({"memberId":hex::encode(r.member)}),
+        })
+        .collect();
+    let mut out = json!({
+        "groupId":scope,"channelId":hex::encode(c.channel),"conversationId":hex::encode(c.id),
+        "startedBy":hex::encode(c.starter),"head":c.head.to_string(),"count":number(c.count)?,
+        "unread":number(unread)?,"repliers":repliers,
+        "audience":audience(d, c.epoch, c.starter, &c.readers, &c.bots)?,
+    });
+    if let Some(under) = c.under {
+        out["under"] = json!(hex::encode(under));
+    }
+    if floor > 0 {
+        out["floor"] = json!(floor.to_string());
+        out["readsFrom"] = json!({"reason":"added","at":c.reads_from.to_string()});
+    }
+    Ok(out)
+}
+
+/// The conversation with this ID that this member reads, in any channel.
+async fn find(client: &mut Session<'_>, d: &GroupDirectory, id: Id) -> Result<Conversation> {
+    for channel in &d.channels {
+        if let Some(c) = client
+            .private_list(channel.id)
+            .await?
+            .into_iter()
+            .find(|c| c.id == id)
+        {
+            return Ok(c);
+        }
+    }
+    Err(Failure("not_available"))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct Group {
+    group_id: String,
+}
+
+/// `groups.private.channels`: who this member is, who owns the Group, and
+/// the channels they may hold private conversations in. Announces this
+/// device's seal key, so others can seal to it from now on.
+pub(super) async fn channels(profile: &mut Profile, input: &str) -> Result<Value> {
+    let req: Group = object(input)?;
+    let seal = seal_key(&profile.db, &req.group_id)?;
+    let mut client = session(&profile.groups, &req.group_id).await?;
+    client.private_enroll(&seal).await?;
+    let d = client.group_directory().await?;
+    let channel_ids: Vec<String> = d.channels.iter().map(|c| hex::encode(c.id)).collect();
+    Ok(
+        json!({"groupId":req.group_id,"memberId":hex::encode(d.my_member_id),
+        "ownerId":hex::encode(owner(&d)?),"channelIds":channel_ids}),
+    )
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct ListReq {
+    group_id: String,
+    #[serde(default)]
+    channel_id: Option<String>,
+}
+
+/// `groups.private.list`: those of one channel, or of every channel.
+pub(super) async fn list(profile: &mut Profile, input: &str) -> Result<Value> {
+    let req: ListReq = object(input)?;
+    let wanted = req.channel_id.as_deref().map(fixed::<16>).transpose()?;
+    let mut client = session(&profile.groups, &req.group_id).await?;
+    let d = client.group_directory().await?;
+    let channels: Vec<Id> = match wanted {
+        Some(id) if d.channels.iter().any(|c| c.id == id) => vec![id],
+        Some(_) => return Err(Failure("not_available")),
+        None => d.channels.iter().map(|c| c.id).collect(),
+    };
+    let mut rows = Vec::new();
+    for channel in channels {
+        for c in client.private_list(channel).await? {
+            rows.push(row(&profile.db, &req.group_id, &d, &c)?);
+        }
+    }
+    Ok(json!({ "conversations": rows }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct PreviewReq {
+    group_id: String,
+    channel_id: String,
+    member_ids: Vec<String>,
+    bot_ids: Vec<String>,
+    #[serde(default)]
+    under: Option<String>,
+}
+
+async fn read_channel(
+    client: &mut Session<'_>,
+    channel: Id,
+) -> spaces_client::Result<(GroupDirectory, spaces_client::ChannelInfo)> {
+    let d = client.group_directory().await?;
+    let info = client.channel_info(channel).await?;
+    Ok((d, info))
+}
+
+/// Readers and bots of a new conversation, checked against the channel.
+async fn proposed(
+    client: &mut Session<'_>,
+    channel: Id,
+    with: &[Id],
+    bots: &[Id],
+) -> Result<(GroupDirectory, Vec<Id>)> {
+    // The channel is read on the session that read the directory, so a change
+    // between the two is `Stale`. Try once more, then report it.
+    let (d, info) = match read_channel(client, channel).await {
+        Err(Error::Stale) => read_channel(client, channel).await?,
+        other => other?,
+    };
+    if info.revision != d.settings.revision
+        || with.iter().any(|m| !info.member_ids.contains(m))
+        || bots.iter().any(|b| !info.bot_ids.contains(b))
+    {
+        return Err(Failure("not_available"));
+    }
+    let mut readers = with.to_vec();
+    readers.push(d.my_member_id);
+    readers.push(owner(&d)?);
+    for id in bots {
+        let bot = d.bots.iter().find(|b| b.id == *id).ok_or(INVALID)?;
+        if bot.inactive {
+            return Err(Failure("not_available"));
+        }
+        readers.push(bot.owner_member_id);
+    }
+    readers.sort_unstable();
+    readers.dedup();
+    Ok((d, readers))
+}
+
+/// `groups.private.preview`: who would read a new one, before a word of it.
+pub(super) async fn preview(profile: &mut Profile, input: &str) -> Result<Value> {
+    let req: PreviewReq = object(input)?;
+    let channel = fixed::<16>(&req.channel_id)?;
+    req.under.as_deref().map(fixed::<16>).transpose()?;
+    let (with, bots) = (ids(&req.member_ids)?, ids(&req.bot_ids)?);
+    let mut client = session(&profile.groups, &req.group_id).await?;
+    let (d, readers) = proposed(&mut client, channel, &with, &bots).await?;
+    audience(&d, 1, d.my_member_id, &readers, &bots)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct OpenReq {
+    group_id: String,
+    conversation_id: String,
+    #[serde(default)]
+    after: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct HistoryReq {
+    group_id: String,
+    conversation_id: String,
+    before: String,
+}
+
+/// One page of replies, `{conversationId, audienceVersion, excludedThrough, page}`.
+fn page(
+    db: &Connection,
+    scope: &str,
+    c: &Conversation,
+    opened: &spaces_client::private::Opened,
+    before: Option<u64>,
+) -> Result<Value> {
+    let mut sent = db
+        .prepare("SELECT op_id FROM private_ops WHERE scope=? AND message=? AND seq IS NOT NULL")?;
+    let mut messages = Vec::new();
+    for r in opened
+        .replies
+        .iter()
+        .filter(|r| before.is_none_or(|b| r.seq < b))
+    {
+        let mut m = json!({"messageId":hex::encode(r.message.id),"sequence":r.seq.to_string(),
+            "memberId":hex::encode(r.message.member),"text":r.text});
+        if let Some(bot) = r.bot {
+            m["botId"] = json!(hex::encode(bot));
+        }
+        if !r.mentions.is_empty() {
+            m["mentions"] = json!(r.mentions.iter().map(hex::encode).collect::<Vec<_>>());
+        }
+        if let Some(op) = sent
+            .query_row(params![scope, r.message.id], |row| row.get::<_, String>(0))
+            .optional()?
+        {
+            m["clientMessageId"] = json!(op);
+        }
+        messages.push(m);
+    }
+    if let Some(cap) = before.map(|_| PAGE as usize) {
+        let skip = messages.len().saturating_sub(cap);
+        messages.drain(..skip);
+    }
+    let floor = excluded(c);
+    let mut out = json!({"groupId":scope,"channelId":hex::encode(c.channel),
+        "head":opened.head.to_string(),"messages":messages});
+    if floor > 0 {
+        out["floor"] = json!(floor.to_string());
+    }
+    Ok(
+        json!({"conversationId":hex::encode(c.id),"audienceVersion":number(c.epoch)?,
+        "excludedThrough":floor.to_string(),"page":out}),
+    )
+}
+
+/// `groups.private.open`: the newest page, or every reply after `after`.
+/// Marks what it returns as read on this device.
+pub(super) async fn open(profile: &mut Profile, input: &str) -> Result<Value> {
+    let req: OpenReq = object(input)?;
+    let id = fixed::<16>(&req.conversation_id)?;
+    let after = req.after.as_deref().map(sequence).transpose()?;
+    let seal = seal_key(&profile.db, &req.group_id)?;
+    let mut client = session(&profile.groups, &req.group_id).await?;
+    let d = client.group_directory().await?;
+    let c = find(&mut client, &d, id).await?;
+    let from = match after {
+        Some(seq) if seq > c.head => return Err(INVALID),
+        Some(seq) if c.head - seq.max(excluded(&c)) > CONTINUATION => return Err(FULL),
+        Some(seq) => seq.max(excluded(&c)),
+        None => excluded(&c).max(c.head.saturating_sub(PAGE)),
+    };
+    let opened = client.private_open(id, from, &seal).await?;
+    if opened.head != c.head {
+        // The conversation moved between the two reads: read it again.
+        return Err(Failure("stale_revision"));
+    }
+    let result = page(&profile.db, &req.group_id, &c, &opened, None)?;
+    if serde_json::to_vec(&result).map_err(|_| FULL)?.len() + 64 > crate::FRAME {
+        return Err(FULL);
+    }
+    mark_read(&profile.db, &req.group_id, id, opened.head)?;
+    Ok(result)
+}
+
+/// `groups.private.history`: the page just before `before`. Read positions
+/// are unchanged.
+pub(super) async fn history(profile: &mut Profile, input: &str) -> Result<Value> {
+    let req: HistoryReq = object(input)?;
+    let id = fixed::<16>(&req.conversation_id)?;
+    let before = sequence(&req.before)?;
+    if before == 0 {
+        return Err(INVALID);
+    }
+    let seal = seal_key(&profile.db, &req.group_id)?;
+    let mut client = session(&profile.groups, &req.group_id).await?;
+    let d = client.group_directory().await?;
+    let c = find(&mut client, &d, id).await?;
+    if before - 1 > c.head {
+        return Err(INVALID);
+    }
+    let from = excluded(&c).max((before - 1).saturating_sub(PAGE));
+    // The wire has no upper bound: it reads to the head. Bounded by FRAME below.
+    let opened = client.private_open(id, from, &seal).await?;
+    let result = page(&profile.db, &req.group_id, &c, &opened, Some(before))?;
+    if serde_json::to_vec(&result).map_err(|_| FULL)?.len() + 64 > crate::FRAME {
+        return Err(FULL);
+    }
+    Ok(result)
+}
+
+// ——— Changes ———
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct StartReq {
+    group_id: String,
+    channel_id: String,
+    member_ids: Vec<String>,
+    bot_ids: Vec<String>,
+    client_message_id: String,
+    text: String,
+    mentions: Vec<String>,
+    audience_version: u64,
+    #[serde(default)]
+    under: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct SendReq {
+    group_id: String,
+    conversation_id: String,
+    client_message_id: String,
+    text: String,
+    mentions: Vec<String>,
+    audience_version: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct PeopleReq {
+    group_id: String,
+    conversation_id: String,
+    member_ids: Vec<String>,
+    bot_ids: Vec<String>,
+    op_id: String,
+    audience_version: u64,
+}
+
+/// One journaled change.
+struct Op {
+    kind: String,
+    input: Value,
+    conversation: Id,
+    channel: Id,
+    message: Option<Id>,
+    epoch: Option<u64>,
+    signed: Option<Vec<u8>>,
+    record: Option<Vec<u8>>,
+    seq: Option<u64>,
+    done: bool,
+}
+
+fn journaled(db: &Connection, scope: &str, op: &str) -> Result<Option<Op>> {
+    tables(db)?;
+    db.query_row(
+        "SELECT kind,input,conversation,channel,message,epoch,signed,record,seq,done
+         FROM private_ops WHERE scope=? AND op_id=?",
+        params![scope, op],
+        |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Id>(2)?,
+                r.get::<_, Id>(3)?,
+                r.get::<_, Option<Id>>(4)?,
+                r.get::<_, Option<i64>>(5)?,
+                r.get::<_, Option<Vec<u8>>>(6)?,
+                r.get::<_, Option<Vec<u8>>>(7)?,
+                r.get::<_, Option<i64>>(8)?,
+                r.get::<_, bool>(9)?,
+            ))
+        },
+    )
+    .optional()?
+    .map(
+        |(kind, input, conversation, channel, message, epoch, signed, record, seq, done)| {
+            Ok(Op {
+                kind,
+                input: serde_json::from_str(&input).map_err(|_| STORAGE)?,
+                conversation,
+                channel,
+                message,
+                epoch: epoch.map(|n| n as u64),
+                signed,
+                record,
+                seq: seq.map(|n| n as u64),
+                done,
+            })
+        },
+    )
+    .transpose()
+}
+
+/// The same opId with other input is another change.
+fn same(op: &Op, kind: &str, input: &Value) -> Result<()> {
+    if op.kind != kind || op.input != *input {
+        return Err(CONFLICT);
+    }
+    Ok(())
+}
+
+/// The contract's `ConfirmedChange` of a finished change.
+fn confirmed(scope: &str, op_id: &str, op: &Op) -> Result<Value> {
+    let mut out = json!({"intent":{"kind":op.kind,"input":op.input},
+        "conversationId":hex::encode(op.conversation)});
+    if op.kind != "people" {
+        let (Some(message), Some(seq)) = (op.message, op.seq) else {
+            return Err(STORAGE);
+        };
+        out["receipt"] = json!({"groupId":scope,"channelId":hex::encode(op.channel),
+            "clientMessageId":op_id,"messageId":hex::encode(message),"sequence":seq.to_string()});
+    }
+    Ok(out)
+}
+
+fn delete_op(db: &Connection, scope: &str, op: &str) -> Result<()> {
+    db.execute(
+        "DELETE FROM private_ops WHERE scope=? AND op_id=? AND seq IS NULL AND done=0",
+        params![scope, op],
+    )?;
+    Ok(())
+}
+
+fn finish_send(db: &Connection, scope: &str, op: &str, seq: u64) -> Result<()> {
+    let seq = i64::try_from(seq).map_err(|_| STORAGE)?;
+    if db.execute(
+        "UPDATE private_ops SET seq=?1, done=1 WHERE scope=?2 AND op_id=?3 AND (seq IS NULL OR seq=?1)",
+        params![seq, scope, op],
+    )? != 1
+    {
+        return Err(STORAGE);
+    }
+    Ok(())
+}
+
+fn check_text(text: &str, mentions: &[Id], bots: &[Id]) -> Result<()> {
+    if text.trim().is_empty() || mentions.iter().any(|m| bots.binary_search(m).is_err()) {
+        return Err(INVALID);
+    }
+    if text.len() > spaces_core::wire::MESSAGE {
+        return Err(FULL);
+    }
+    Ok(())
+}
+
+/// `groups.private.start`
+pub(super) async fn start(profile: &mut Profile, input: &str) -> Result<Value> {
+    let req: StartReq = object(input)?;
+    let raw: Value = serde_json::from_str(input).map_err(|_| INVALID)?;
+    let (scope, op_id) = (req.group_id.as_str(), req.client_message_id.as_str());
+    if !commands::token(op_id) {
+        return Err(INVALID);
+    }
+    let channel = fixed::<16>(&req.channel_id)?;
+    let under = req.under.as_deref().map(fixed::<16>).transpose()?;
+    let (with, bots, mentions) = (
+        ids(&req.member_ids)?,
+        ids(&req.bot_ids)?,
+        ids(&req.mentions)?,
+    );
+    check_text(&req.text, &mentions, &bots)?;
+    let seal = seal_key(&profile.db, scope)?;
+    if let Some(op) = journaled(&profile.db, scope, op_id)? {
+        same(&op, "start", &raw)?;
+        if op.seq.is_none() {
+            resume_start(profile, scope, op_id, &op, under, &with, &bots).await?;
+        }
+        let op = journaled(&profile.db, scope, op_id)?.ok_or(STORAGE)?;
+        return confirmed(scope, op_id, &op);
+    }
+    // A new conversation starts at epoch 1.
+    if req.audience_version != 1 {
+        return Err(READERS_CHANGED);
+    }
+    let mut client = session(&profile.groups, scope).await?;
+    client.private_enroll(&seal).await?;
+    let (_, readers) = proposed(&mut client, channel, &with, &bots).await?;
+    let conversation = derived(b"mousse private conversation v1", scope, op_id);
+    let message = derived(b"mousse private message v1", scope, op_id);
+    let (key, record) = client
+        .private_key(conversation, 1, &readers, &bots, &seal)
+        .await?;
+    let created = spaces_client::now()?;
+    let signed =
+        client.private_prepare(&key, conversation, 1, message, created, &req.text, mentions)?;
+    // Committed before the first transmission; never spans a network await.
+    profile.db.execute(
+        "INSERT INTO private_ops(scope,op_id,kind,input,conversation,channel,message,epoch,signed,record)
+         VALUES(?,?,'start',?,?,?,?,1,?,?)",
+        params![scope, op_id, raw.to_string(), conversation, channel, message, signed, record.encode()],
+    )?;
+    let outcome = client
+        .private_start(conversation, channel, under, &with, &bots, &signed, &record)
+        .await;
+    drop(client);
+    settle_send(&profile.db, scope, op_id, outcome)?;
+    let op = journaled(&profile.db, scope, op_id)?.ok_or(STORAGE)?;
+    confirmed(scope, op_id, &op)
+}
+
+/// Record a send's outcome. A refusal stored nothing: forget it, so the same
+/// opId is a definitive absence.
+fn settle_send(
+    db: &Connection,
+    scope: &str,
+    op_id: &str,
+    outcome: spaces_client::Result<u64>,
+) -> Result<()> {
+    match outcome {
+        Ok(seq) => finish_send(db, scope, op_id, seq),
+        Err(e @ (Error::Denied | Error::ReadersChanged)) => {
+            delete_op(db, scope, op_id)?;
+            Err(e.into())
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Send a journaled start again, byte for byte.
+async fn resume_start(
+    profile: &mut Profile,
+    scope: &str,
+    op_id: &str,
+    op: &Op,
+    under: Option<Id>,
+    with: &[Id],
+    bots: &[Id],
+) -> Result<()> {
+    let (Some(signed), Some(record)) = (&op.signed, &op.record) else {
+        return Err(STORAGE);
+    };
+    let record = KeyRecord::decode(record).map_err(|_| STORAGE)?;
+    let mut client = session(&profile.groups, scope).await?;
+    let outcome = client
+        .private_start(
+            op.conversation,
+            op.channel,
+            under,
+            with,
+            bots,
+            signed,
+            &record,
+        )
+        .await;
+    drop(client);
+    settle_send(&profile.db, scope, op_id, outcome)
+}
+
+/// The key of the conversation's current epoch, making and storing its
+/// record when no reader has yet.
+async fn current_key(
+    client: &mut Session<'_>,
+    c: &Conversation,
+    seal: &mousse_net_core::identity::SoftwareKey,
+) -> Result<ConversationKey> {
+    let mut keys = client.private_epoch_keys(c.id, seal).await?;
+    if let Some(key) = keys.remove(&c.epoch) {
+        return Ok(key);
+    }
+    let (key, record) = client
+        .private_key(c.id, c.epoch, &c.readers, &c.bots, seal)
+        .await?;
+    match client.private_rekey(c.id, &record).await {
+        Ok(()) => Ok(key),
+        // Another reader stored this epoch's record first: use theirs.
+        Err(Error::Conflict) => client
+            .private_epoch_keys(c.id, seal)
+            .await?
+            .remove(&c.epoch)
+            .ok_or(Failure("cannot_check")),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// `groups.private.send`
+pub(super) async fn send(profile: &mut Profile, input: &str) -> Result<Value> {
+    let req: SendReq = object(input)?;
+    let raw: Value = serde_json::from_str(input).map_err(|_| INVALID)?;
+    let (scope, op_id) = (req.group_id.as_str(), req.client_message_id.as_str());
+    if !commands::token(op_id) {
+        return Err(INVALID);
+    }
+    let id = fixed::<16>(&req.conversation_id)?;
+    let mentions = ids(&req.mentions)?;
+    let seal = seal_key(&profile.db, scope)?;
+    let prior = journaled(&profile.db, scope, op_id)?;
+    if let Some(op) = &prior {
+        same(op, "send", &raw)?;
+        if op.seq.is_some() {
+            return confirmed(scope, op_id, op);
+        }
+    }
+    let mut client = session(&profile.groups, scope).await?;
+    let d = client.group_directory().await?;
+    let message = derived(b"mousse private message v1", scope, op_id);
+    // A journaled send goes again as it was, until the server says it was
+    // sealed for readers that have changed.
+    let mut pending = prior.and_then(|op| Some((op.epoch?, op.signed?)));
+    for _ in 0..ATTEMPTS {
+        let (epoch, signed) = match pending.take() {
+            Some(p) => p,
+            None => {
+                let c = find(&mut client, &d, id).await?;
+                if c.epoch != req.audience_version {
+                    // Others read now than the person saw: nothing is sent.
+                    delete_op(&profile.db, scope, op_id)?;
+                    return Err(READERS_CHANGED);
+                }
+                check_text(&req.text, &mentions, &c.bots)?;
+                let key = current_key(&mut client, &c, &seal).await?;
+                let signed = client.private_prepare(
+                    &key,
+                    id,
+                    c.epoch,
+                    message,
+                    spaces_client::now()?,
+                    &req.text,
+                    mentions.clone(),
+                )?;
+                let epoch = i64::try_from(c.epoch).map_err(|_| INVALID)?;
+                profile.db.execute(
+                    "INSERT INTO private_ops(scope,op_id,kind,input,conversation,channel,message,epoch,signed)
+                     VALUES(?,?,'send',?,?,?,?,?,?)
+                     ON CONFLICT(scope,op_id) DO UPDATE SET epoch=excluded.epoch, signed=excluded.signed
+                     WHERE seq IS NULL",
+                    params![scope, op_id, raw.to_string(), id, c.channel, message, epoch, signed],
+                )?;
+                (c.epoch, signed)
+            }
+        };
+        match client.private_send(id, epoch, &signed).await {
+            Ok(seq) => {
+                finish_send(&profile.db, scope, op_id, seq)?;
+                let op = journaled(&profile.db, scope, op_id)?.ok_or(STORAGE)?;
+                return confirmed(scope, op_id, &op);
+            }
+            // Nothing was stored: reseal for the readers there are now, if
+            // they are still those the person saw.
+            Err(Error::ReadersChanged) => continue,
+            Err(Error::Denied) => {
+                delete_op(&profile.db, scope, op_id)?;
+                return Err(Error::Denied.into());
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Err(Failure("busy"))
+}
+
+/// `groups.private.people`: the chosen people become exactly `memberIds`.
+/// The asker, the starter, the Group owner and the bots' owners always read.
+/// Bots cannot change yet.
+pub(super) async fn people(profile: &mut Profile, input: &str) -> Result<Value> {
+    let req: PeopleReq = object(input)?;
+    let raw: Value = serde_json::from_str(input).map_err(|_| INVALID)?;
+    let (scope, op_id) = (req.group_id.as_str(), req.op_id.as_str());
+    if !commands::token(op_id) {
+        return Err(INVALID);
+    }
+    let id = fixed::<16>(&req.conversation_id)?;
+    let (chosen, bots) = (ids(&req.member_ids)?, ids(&req.bot_ids)?);
+    let seal = seal_key(&profile.db, scope)?;
+    let prior = journaled(&profile.db, scope, op_id)?;
+    if let Some(op) = &prior {
+        same(op, "people", &raw)?;
+        if op.done {
+            return confirmed(scope, op_id, op);
+        }
+    }
+    let mut client = session(&profile.groups, scope).await?;
+    let d = client.group_directory().await?;
+    let c = find(&mut client, &d, id).await?;
+    if bots != c.bots {
+        return Err(UNSUPPORTED);
+    }
+    // A change already begun goes on from where it is, whatever the epoch.
+    if prior.is_none() {
+        if c.epoch != req.audience_version {
+            return Err(READERS_CHANGED);
+        }
+        profile.db.execute(
+            "INSERT INTO private_ops(scope,op_id,kind,input,conversation,channel) VALUES(?,?,'people',?,?,?)",
+            params![scope, op_id, raw.to_string(), id, c.channel],
+        )?;
+    }
+    let mut fixed_readers = vec![d.my_member_id, c.starter, owner(&d)?];
+    for bot in &c.bots {
+        let b = d.bots.iter().find(|x| x.id == *bot).ok_or(INVALID)?;
+        fixed_readers.push(b.owner_member_id);
+    }
+    let mut changed = false;
+    for member in chosen
+        .iter()
+        .filter(|m| c.readers.binary_search(m).is_err())
+    {
+        client.private_add(id, *member).await?;
+        changed = true;
+    }
+    for member in c
+        .readers
+        .iter()
+        .filter(|m| chosen.binary_search(m).is_err() && !fixed_readers.contains(m))
+    {
+        client.private_remove(id, *member).await?;
+        changed = true;
+    }
+    if changed || prior.is_some() {
+        // The new epoch needs a key that only the readers now can open.
+        let now = find(&mut client, &d, id).await?;
+        current_key(&mut client, &now, &seal).await?;
+    }
+    drop(client);
+    profile.db.execute(
+        "UPDATE private_ops SET done=1 WHERE scope=? AND op_id=?",
+        params![scope, op_id],
+    )?;
+    let op = journaled(&profile.db, scope, op_id)?.ok_or(STORAGE)?;
+    confirmed(scope, op_id, &op)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct StatusReq {
+    group_id: String,
+    op_id: String,
+}
+
+/// `groups.private.status`: the `ConfirmedChange` of an opId, or `null` only
+/// when nothing was ever stored under it. A send whose outcome is unknown is
+/// sent again byte for byte, which the server answers with the same receipt.
+pub(super) async fn status(profile: &mut Profile, input: &str) -> Result<Value> {
+    let req: StatusReq = object(input)?;
+    let (scope, op_id) = (req.group_id.as_str(), req.op_id.as_str());
+    if !commands::token(op_id) {
+        return Err(INVALID);
+    }
+    let Some(op) = journaled(&profile.db, scope, op_id)? else {
+        return Ok(Value::Null);
+    };
+    if op.done {
+        return confirmed(scope, op_id, &op);
+    }
+    match op.kind.as_str() {
+        "start" => {
+            let input = op.input.to_string();
+            let req: StartReq = object(&input).map_err(|_| STORAGE)?;
+            let under = req.under.as_deref().map(fixed::<16>).transpose()?;
+            let (with, bots) = (ids(&req.member_ids)?, ids(&req.bot_ids)?);
+            match resume_start(profile, scope, op_id, &op, under, &with, &bots).await {
+                Err(f) if f == READERS_CHANGED || f == crate::DENIED => return Ok(Value::Null),
+                other => other?,
+            }
+        }
+        "send" => {
+            let (Some(epoch), Some(signed)) = (op.epoch, &op.signed) else {
+                return Err(STORAGE);
+            };
+            let mut client = session(&profile.groups, scope).await?;
+            let outcome = client.private_send(op.conversation, epoch, signed).await;
+            drop(client);
+            match settle_send(&profile.db, scope, op_id, outcome) {
+                Err(f) if f == READERS_CHANGED || f == crate::DENIED => return Ok(Value::Null),
+                other => other?,
+            }
+        }
+        // A change of people still under way is not finished yet.
+        _ => return Err(Failure("unavailable")),
+    }
+    let op = journaled(&profile.db, scope, op_id)?.ok_or(STORAGE)?;
+    confirmed(scope, op_id, &op)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use spaces_client::{private::Replier, Bot, GroupInfo, Member};
+
+    fn directory() -> GroupDirectory {
+        let member = |n: u8, role: &str| Member {
+            id: [n; 16],
+            name: format!("m{n}"),
+            role: role.into(),
+        };
+        GroupDirectory {
+            group_id: [9; 16],
+            my_member_id: [2; 16],
+            role: "member".into(),
+            settings: GroupInfo {
+                name: "Atlas".into(),
+                revision: 3,
+                retention_days: 0,
+                members_can_add_channels: true,
+                members_can_invite: false,
+            },
+            channels: vec![],
+            members: vec![
+                member(1, "owner"),
+                member(2, "member"),
+                member(3, "member"),
+                member(4, "member"),
+            ],
+            bots: vec![Bot {
+                id: [20; 16],
+                name: "b20".into(),
+                owner_member_id: [4; 16],
+                online: true,
+                look: None,
+                inactive: false,
+            }],
+        }
+    }
+
+    fn whys(v: &Value) -> Vec<(String, String)> {
+        v["readers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| {
+                (
+                    r["name"].as_str().unwrap().into(),
+                    r["why"].as_str().unwrap().into(),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn audience_gives_the_first_reason_that_holds() {
+        let d = directory();
+        let readers = [[1; 16], [2; 16], [3; 16], [4; 16]];
+        let v = audience(&d, 7, [3; 16], &readers, &[[20; 16]]).unwrap();
+        assert_eq!(v["version"], 7);
+        assert_eq!(v["everyone"], false);
+        assert_eq!(v["laterReadEarlier"], false);
+        assert_eq!(
+            whys(&v),
+            vec![
+                ("m1".into(), "group_owner".into()),
+                ("m2".into(), "you".into()),
+                ("m3".into(), "started".into()),
+                ("m4".into(), "bot_owner".into()),
+            ]
+        );
+        assert_eq!(v["readers"][3]["botId"], hex::encode([20u8; 16]));
+        assert_eq!(
+            v["bots"],
+            json!([{"botId":hex::encode([20u8;16]),"name":"b20"}])
+        );
+    }
+
+    #[test]
+    fn audience_without_the_asker_or_owner_or_with_strangers_is_refused() {
+        let d = directory();
+        assert_eq!(audience(&d, 1, [2; 16], &[[2; 16]], &[]), Err(INVALID));
+        assert_eq!(audience(&d, 1, [2; 16], &[[1; 16]], &[]), Err(INVALID));
+        assert_eq!(
+            audience(&d, 1, [2; 16], &[[1; 16], [2; 16], [8; 16]], &[]),
+            Err(INVALID)
+        );
+        assert_eq!(
+            audience(&d, SAFE + 1, [2; 16], &[[1; 16], [2; 16]], &[]),
+            Err(INVALID)
+        );
+    }
+
+    fn conversation(head: u64, reads_from: u64) -> Conversation {
+        Conversation {
+            id: [5; 16],
+            channel: [6; 16],
+            under: Some([7; 16]),
+            starter: [2; 16],
+            head,
+            count: head.saturating_sub(reads_from - 1),
+            repliers: vec![
+                Replier {
+                    member: [2; 16],
+                    bot: None,
+                },
+                Replier {
+                    member: [4; 16],
+                    bot: Some([20; 16]),
+                },
+            ],
+            reads_from,
+            readers: vec![[1; 16], [2; 16], [4; 16]],
+            bots: vec![[20; 16]],
+            epoch: 2,
+        }
+    }
+
+    #[test]
+    fn a_row_counts_unread_from_this_device_and_says_where_a_late_reader_starts() {
+        let db = Connection::open_in_memory().unwrap();
+        tables(&db).unwrap();
+        let d = directory();
+        let v = row(&db, "g", &d, &conversation(9, 4)).unwrap();
+        assert_eq!(v["head"], "9");
+        assert_eq!(v["count"], 6);
+        assert_eq!(v["unread"], 6);
+        assert_eq!(v["floor"], "3");
+        assert_eq!(v["readsFrom"], json!({"reason":"added","at":"4"}));
+        assert_eq!(v["under"], hex::encode([7u8; 16]));
+        assert_eq!(
+            v["repliers"],
+            json!([{"memberId":hex::encode([2u8;16])},
+                {"memberId":hex::encode([4u8;16]),"botId":hex::encode([20u8;16])}])
+        );
+        mark_read(&db, "g", [5; 16], 7).unwrap();
+        // Never backwards.
+        mark_read(&db, "g", [5; 16], 5).unwrap();
+        let v = row(&db, "g", &d, &conversation(9, 4)).unwrap();
+        assert_eq!(v["unread"], 2);
+        let v = row(&db, "g", &d, &conversation(9, 1)).unwrap();
+        assert!(v.get("floor").is_none() && v.get("readsFrom").is_none());
+    }
+
+    #[test]
+    fn the_same_op_id_with_other_input_conflicts_and_refusals_forget_it() {
+        let db = Connection::open_in_memory().unwrap();
+        tables(&db).unwrap();
+        let input = json!({"groupId":"g","conversationId":"c","clientMessageId":"op1"});
+        db.execute(
+            "INSERT INTO private_ops(scope,op_id,kind,input,conversation,channel,message,epoch,signed)
+             VALUES('g','op1','send',?,?,?,?,2,x'01')",
+            params![input.to_string(), [5u8; 16], [6u8; 16], [8u8; 16]],
+        )
+        .unwrap();
+        let op = journaled(&db, "g", "op1").unwrap().unwrap();
+        assert_eq!(same(&op, "send", &input), Ok(()));
+        let mut other = input.clone();
+        other["text"] = json!("else");
+        assert_eq!(same(&op, "send", &other), Err(CONFLICT));
+        assert_eq!(same(&op, "start", &input), Err(CONFLICT));
+        // Unfinished: no receipt to give.
+        assert_eq!(confirmed("g", "op1", &op), Err(STORAGE));
+        assert_eq!(
+            settle_send(&db, "g", "op1", Err(Error::ReadersChanged)),
+            Err(READERS_CHANGED)
+        );
+        assert!(journaled(&db, "g", "op1").unwrap().is_none());
+    }
+
+    #[test]
+    fn a_finished_send_answers_with_its_receipt_again() {
+        let db = Connection::open_in_memory().unwrap();
+        tables(&db).unwrap();
+        let input = json!({"groupId":"g","conversationId":"c","clientMessageId":"op2"});
+        db.execute(
+            "INSERT INTO private_ops(scope,op_id,kind,input,conversation,channel,message,epoch,signed)
+             VALUES('g','op2','send',?,?,?,?,2,x'01')",
+            params![input.to_string(), [5u8; 16], [6u8; 16], [8u8; 16]],
+        )
+        .unwrap();
+        settle_send(&db, "g", "op2", Ok(11)).unwrap();
+        // The same sequence again is fine; another is not.
+        finish_send(&db, "g", "op2", 11).unwrap();
+        assert_eq!(finish_send(&db, "g", "op2", 12), Err(STORAGE));
+        let op = journaled(&db, "g", "op2").unwrap().unwrap();
+        assert_eq!(
+            confirmed("g", "op2", &op).unwrap(),
+            json!({"intent":{"kind":"send","input":input},"conversationId":hex::encode([5u8;16]),
+                "receipt":{"groupId":"g","channelId":hex::encode([6u8;16]),"clientMessageId":"op2",
+                "messageId":hex::encode([8u8;16]),"sequence":"11"}})
+        );
+        // A refusal never forgets a finished send.
+        delete_op(&db, "g", "op2").unwrap();
+        assert!(journaled(&db, "g", "op2").unwrap().is_some());
+    }
+
+    #[test]
+    fn sequences_are_canonical_decimal() {
+        assert_eq!(sequence("0"), Ok(0));
+        assert_eq!(sequence("42"), Ok(42));
+        assert_eq!(sequence("042"), Err(INVALID));
+        assert_eq!(sequence("-1"), Err(INVALID));
+        assert_eq!(sequence("9223372036854775808"), Err(INVALID));
+    }
+}

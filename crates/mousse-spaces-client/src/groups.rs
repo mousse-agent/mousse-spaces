@@ -1,4 +1,5 @@
 mod audience;
+mod private;
 mod roles;
 pub use roles::METHODS as PERMISSION_METHODS;
 mod bots;
