@@ -112,13 +112,11 @@ fn server_id(e: &Endpoint) -> Result<String> {
 }
 
 /// Where the link's server may be reached, by the address rules of
-/// spec/locators.md: every address a host name has is checked. Answers
-/// whether any of them is private.
-///
-/// Adjacent defect, recorded: the transport resolves the name again when it
-/// connects, so a DNS change between this check and that connection is not
-/// seen here.
-async fn checked(origin: &Origin) -> Result<bool> {
+/// spec/locators.md: every address a host name has is checked, and these
+/// are the only addresses `reach` dials, so a name server answering
+/// otherwise later gets nothing past the rules. Also answers whether any
+/// of them is private.
+async fn checked(origin: &Origin) -> Result<(Vec<std::net::SocketAddr>, bool)> {
     // An address literal is the one address; a host name has its own.
     let ips: Vec<std::net::IpAddr> = match link_trust(origin, Some([0; 32])) {
         Some((Address::Socket(a), _)) => vec![a.ip()],
@@ -132,20 +130,23 @@ async fn checked(origin: &Origin) -> Result<bool> {
         return Err(Failure("unavailable"));
     }
     let mut private = false;
+    let mut dial = Vec::with_capacity(ips.len());
     for ip in ips {
         match origin.check_resolved(ip).map_err(|_| BLOCKED)? {
             AddressPolicy::ConfirmPrivate | AddressPolicy::SameMachine => private = true,
             AddressPolicy::Public | AddressPolicy::Resolve => {}
         }
+        dial.push(std::net::SocketAddr::new(ip, origin.port()));
     }
-    Ok(private)
+    Ok((dial, private))
 }
 
-/// Reach a new server and prove its key; nothing is stored.
-async fn reach(c: &locator::Connection) -> Result<Endpoint> {
+/// Reach a new server at exactly the `dial` addresses `checked` allowed,
+/// and prove its key; nothing is stored.
+async fn reach(c: &locator::Connection, dial: &[std::net::SocketAddr]) -> Result<Endpoint> {
     let pin = link_pin(&c.trust);
     let (address, trust) = link_trust(&c.origin, pin).ok_or(TRUST_FAILED)?;
-    match Endpoint::discover(address, trust, c.fingerprint).await {
+    match Endpoint::discover(address, trust, c.fingerprint, Some(dial)).await {
         Ok(server) => Ok(server),
         Err(spaces_client::Error::Trust) => Err(TRUST_FAILED),
         Err(_) => Err(Failure("unavailable")),
@@ -166,11 +167,11 @@ pub(super) async fn review(profile: &mut Profile, input: &str) -> Result<Value> 
     let req: Linked = object(input)?;
     let c = connection(&req.locator)?;
     // Before anything is sent there.
-    let private = checked(&c.origin).await?;
+    let (dial, private) = checked(&c.origin).await?;
     let reviewed = match known(profile, &c) {
         Known::Same(server) => server,
         Known::Changed => return Err(CHANGED),
-        Known::New => Arc::new(reach(&c).await?),
+        Known::New => Arc::new(reach(&c, &dial).await?),
     };
     let id = hex::encode(spaces_client::random::<16>()?);
     let expires = spaces_client::now()?.saturating_add(REVIEWED_MS);
