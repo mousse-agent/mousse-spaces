@@ -8,10 +8,10 @@
 //! answer can't be replayed and a removal or fence the keeper confirmed in
 //! the meantime stops the check until the server catches up.
 //!
-//! The Group's genesis (owner key, owner membership, first writer) can't be
-//! read from the store: it holds no memberships or writer devices of the
-//! confirmed log. Whoever installs the gate passes it in; see
-//! [`PrivateGate::configure`].
+//! A Group's gate starts from its verified genesis (owner key, owner
+//! membership, first writer): the signed record stored at creation, checked
+//! by [`crate::genesis::gate_genesis`] and nothing inferred. `gate_config`
+//! configures each Group from it lazily; see [`PrivateGate::open_new`].
 
 // Called by the private frame handlers, which land separately.
 #![cfg_attr(not(test), allow(dead_code))]
@@ -80,7 +80,12 @@ pub(crate) fn readiness(group: Id) -> Readiness {
 /// [`readiness`] as an admin socket reply: `{1: "private_gate", 2: group,
 /// 3: state}`, with `4: position, 5: generation` when `ready`.
 pub(crate) fn readiness_reply(group: Id) -> Value {
-    let state = match readiness(group) {
+    reply(group, readiness(group))
+}
+
+/// The admin socket reply for a readiness already found.
+pub(crate) fn reply(group: Id, readiness: Readiness) -> Value {
+    let state = match readiness {
         Readiness::Off => "off",
         Readiness::NotConfigured => "not_configured",
         Readiness::Closed(Closed::Unconfirmed) => "unconfirmed",

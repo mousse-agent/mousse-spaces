@@ -77,7 +77,7 @@ pub struct StoredGenesis {
     pub owner_unchanged: bool,
 }
 
-fn stored(db: &Connection) -> Result<Option<StoredGenesis>> {
+pub(crate) fn stored(db: &Connection) -> Result<Option<StoredGenesis>> {
     if !crate::bots::has_table(db, "genesis")? {
         return Ok(None);
     }

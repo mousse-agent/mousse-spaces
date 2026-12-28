@@ -299,6 +299,45 @@ pub(crate) fn ensure(session: &RemoteSession<'_>, group: Id) {
     );
 }
 
+/// The admin socket's readiness of `group`: [`ensure`] it first from
+/// `genesis`, as a client's first private request would, then report. A
+/// Group another call is opening right now is reported closed, without
+/// waiting for it. No shared lock is held while a keeper is asked.
+pub(crate) fn readiness(
+    group: Id,
+    genesis: impl FnOnce() -> Option<(AccessState, Genesis)>,
+) -> gate::Readiness {
+    match (LAUNCH.get(), gate::installed()) {
+        (Some(launch), Some(gate)) => {
+            readiness_with(gate, &launch.groups, group, Instant::now(), genesis, |g| {
+                launch.remotes(g)
+            })
+        }
+        _ => gate::readiness(group),
+    }
+}
+
+fn readiness_with(
+    gate: &PrivateGate,
+    groups: &Groups,
+    group: Id,
+    now: Instant,
+    genesis: impl FnOnce() -> Option<(AccessState, Genesis)>,
+    remotes: impl FnOnce(&Genesis) -> Option<Remotes>,
+) -> gate::Readiness {
+    run(gate, groups, group, now, genesis, remotes);
+    let readiness = gate.readiness(group);
+    let opening = matches!(
+        groups.lock().unwrap_or_else(|e| e.into_inner()).get(&group),
+        Some(Started::Opening)
+    );
+    if opening && readiness == gate::Readiness::NotConfigured {
+        gate::Readiness::Closed(Closed::Unconfirmed)
+    } else {
+        readiness
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -541,6 +580,33 @@ mod tests {
             keeper(|k| k.down = true);
             run(&gate, &groups, G, t0 + RETRY * 100, verified, remotes);
             assert_eq!(at(&groups), Some("fenced"));
+        }
+
+        #[test]
+        fn the_admin_readiness_call_opens_a_verified_group_on_its_own() {
+            use super::super::readiness_with;
+            doubles();
+            let (gate, groups) = (PrivateGate::new(ME), Groups::default());
+            let t0 = Instant::now();
+            // No client request came first.
+            assert_eq!(
+                readiness_with(&gate, &groups, G, t0, verified, remotes),
+                Readiness::Ready {
+                    position: 0,
+                    generation: 1
+                }
+            );
+            // No genesis: not_configured, as before.
+            assert_eq!(
+                readiness_with(&gate, &groups, [7; 16], t0, || None, remotes),
+                Readiness::NotConfigured
+            );
+            // Being opened by another call: closed, at once.
+            groups.lock().unwrap().insert([8; 16], Started::Opening);
+            assert_eq!(
+                readiness_with(&gate, &groups, [8; 16], t0, verified, remotes),
+                Readiness::Closed(Closed::Unconfirmed)
+            );
         }
 
         #[test]
