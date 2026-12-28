@@ -42,6 +42,7 @@ const UNKNOWN: &str = "unknown";
 const ABSENT: &str = "absent";
 const STALE: &str = "stale";
 const CONFLICT: Failure = Failure("id_conflict");
+const NOT_AVAILABLE: Failure = Failure("not_available");
 /// Version of the sealed envelope.
 const ENVELOPE: u64 = 1;
 
@@ -370,6 +371,31 @@ fn group_of(profile: &Profile, handle: &str) -> Result<Id> {
     Ok(b.group)
 }
 
+/// The bot holding the request at step `at` (0 = the slip): the last bot
+/// passed to before that step, else the bot the slip asked. A publication
+/// at that step is that bot's, so only its owner may make it.
+fn holder_at(chain: &spaces_core::wire::requests::Chain, at: usize) -> Id {
+    use spaces_core::wire::requests::Move;
+    chain
+        .steps
+        .iter()
+        .take(at)
+        .rev()
+        .find_map(|s| match &s.action {
+            Move::Pass { to, .. } => Some(*to),
+            Move::Steer { .. } => None,
+        })
+        .unwrap_or(chain.slip.bot)
+}
+
+/// Whether the verified directory lists `bot` as this reader's own and
+/// active: not disabled, its runner device not revoked.
+fn owns(d: &spaces_client::GroupDirectory, bot: Id) -> bool {
+    d.bots
+        .iter()
+        .any(|b| b.id == bot && b.owner_member_id == d.my_member_id && !b.inactive)
+}
+
 // ——— Lookup ———
 
 /// Where the reply with message ID `id` is, if this reader reads it: its
@@ -540,6 +566,14 @@ pub(super) async fn commit(profile: &mut Profile, input: &str) -> Result<Value> 
     if route_ids(&fence.route) != Some((c.readers.clone(), c.bots.clone())) {
         return Ok(json!(STALE));
     }
+    // Only the owner of the bot holding the request at this step publishes
+    // for it, and only while that bot is live and reads the conversation:
+    // checked here against the verified directory, never left to what a
+    // Group advertises.
+    let holder = holder_at(&step.chain, step.at);
+    if !owns(&d, holder) || !c.bots.contains(&holder) {
+        return Err(NOT_AVAILABLE);
+    }
     // The authenticated owner, and the epoch of the verified key record the
     // reply is sealed under (`current_key` opens only verified records).
     let owner = authenticated_owner(&client, &d)?;
@@ -675,6 +709,42 @@ mod tests {
             Err(INVALID)
         );
         assert_eq!(kind(&json!({"kind":"reply","result":{}})), Err(INVALID));
+    }
+
+    #[test]
+    fn a_step_is_held_by_the_bot_last_passed_to_before_it() {
+        use spaces_core::wire::requests::{Chain, Move, Slip, Step};
+        let (asked, next, person) = ([1; 16], [2; 16], [3; 16]);
+        let step = |action| Step {
+            group: [9; 16],
+            request: [8; 16],
+            previous: [0; 32],
+            action,
+        };
+        let pass = Move::Pass {
+            from: asked,
+            to: next,
+            ability: "answer".into(),
+            resource: [0; 32],
+            input: [0; 32],
+        };
+        let chain = Chain {
+            slip: Slip {
+                group: [9; 16],
+                request: [8; 16],
+                asker: person,
+                bot: asked,
+                place: [7; 16],
+                question: [6; 16],
+                at: 0,
+            },
+            steps: vec![step(Move::Steer { by: person }), step(pass)],
+            links: vec![[0; 32]; 3],
+        };
+        // The slip and the steer: the bot asked; after the pass: the next.
+        assert_eq!(holder_at(&chain, 0), asked);
+        assert_eq!(holder_at(&chain, 1), asked);
+        assert_eq!(holder_at(&chain, 2), next);
     }
 
     #[test]
