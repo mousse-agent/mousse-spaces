@@ -2,12 +2,15 @@
 //!
 //! A [`ConversationKey`] is sealed to every reader device with RFC 9180 HPKE
 //! (base mode, DHKEM(P-256, HKDF-SHA256), HKDF-SHA256, ChaCha20-Poly1305)
-//! inside a [`KeyRecord`] the sender's device signs. Nothing here talks to a server,
+//! inside a [`KeyRecord`] the sender's device signs. Messages are encrypted
+//! under the key with ChaCha20-Poly1305. Nothing here talks to a server,
 //! stores anything, or decides who may read: callers check that the record's
 //! author and readers are allowed.
 
 use std::fmt;
 
+use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+use chacha20poly1305::{ChaCha20Poly1305, Nonce};
 use mousse_net_core::cbor::{self, Fields, Value};
 use mousse_net_core::identity::{PublicKey, RawSignature, SoftwareKey, RAW_SIGNATURE_LEN};
 use spaces_core::Id;
@@ -53,6 +56,8 @@ const RECORD_DOMAIN: &str = "mousse-groups-private-key-v0";
 const KEY_LEN: usize = 32;
 /// One sealed key: HPKE `enc || ct`, `ct` being the 32-byte key plus a tag.
 const SEALED_KEY_LEN: usize = hpke::N_ENC + KEY_LEN + hpke::N_T;
+/// ChaCha20-Poly1305 nonce, prefixed to every message ciphertext.
+const NONCE_LEN: usize = 12;
 
 /// A random symmetric key for one conversation epoch. Zeroized on drop.
 pub struct ConversationKey([u8; KEY_LEN]);
@@ -63,6 +68,10 @@ impl ConversationKey {
         let mut key = Self([0u8; KEY_LEN]);
         getrandom::fill(&mut key.0).map_err(|_| Error::Random)?;
         Ok(key)
+    }
+
+    fn cipher(&self) -> ChaCha20Poly1305 {
+        ChaCha20Poly1305::new((&self.0).into())
     }
 }
 
@@ -295,12 +304,73 @@ pub fn open(record: &KeyRecord, device: &SoftwareKey) -> Result<ConversationKey>
     Ok(key)
 }
 
+/// Content AAD = group || conversation || message id || epoch (8 bytes,
+/// big-endian).
+fn content_aad(group: Id, conversation: Id, message: Id, epoch: u64) -> [u8; 56] {
+    let mut aad = [0u8; 56];
+    aad[..16].copy_from_slice(&group);
+    aad[16..32].copy_from_slice(&conversation);
+    aad[32..48].copy_from_slice(&message);
+    aad[48..].copy_from_slice(&epoch.to_be_bytes());
+    aad
+}
+
+/// Encrypt a message: `nonce (12 random bytes) || ChaCha20-Poly1305 ct`,
+/// bound to its group, conversation, message id and epoch.
+pub fn encrypt(
+    key: &ConversationKey,
+    group: Id,
+    conversation: Id,
+    message: Id,
+    epoch: u64,
+    plain: &[u8],
+) -> Result<Vec<u8>> {
+    let mut nonce = [0u8; NONCE_LEN];
+    getrandom::fill(&mut nonce).map_err(|_| Error::Random)?;
+    let aad = content_aad(group, conversation, message, epoch);
+    let ct = key
+        .cipher()
+        .encrypt(
+            &Nonce::from(nonce),
+            Payload {
+                msg: plain,
+                aad: &aad,
+            },
+        )
+        .map_err(|_| Error::Open)?;
+    let mut out = Vec::with_capacity(NONCE_LEN + ct.len());
+    out.extend_from_slice(&nonce);
+    out.extend_from_slice(&ct);
+    Ok(out)
+}
+
+/// Decrypt what [`encrypt`] produced, with the same bindings.
+pub fn decrypt(
+    key: &ConversationKey,
+    group: Id,
+    conversation: Id,
+    message: Id,
+    epoch: u64,
+    sealed: &[u8],
+) -> Result<Vec<u8>> {
+    if sealed.len() < NONCE_LEN + hpke::N_T {
+        return Err(Error::Open);
+    }
+    let (nonce, ct) = sealed.split_at(NONCE_LEN);
+    let nonce: [u8; NONCE_LEN] = nonce.try_into().expect("split at NONCE_LEN");
+    let aad = content_aad(group, conversation, message, epoch);
+    key.cipher()
+        .decrypt(&Nonce::from(nonce), Payload { msg: ct, aad: &aad })
+        .map_err(|_| Error::Open)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     const GROUP: Id = [1; 16];
     const CONVERSATION: Id = [2; 16];
+    const MESSAGE: Id = [3; 16];
 
     fn device(seed: u8) -> SoftwareKey {
         SoftwareKey::from_secret_bytes(&[seed; 32]).expect("valid scalar")
@@ -469,5 +539,37 @@ mod tests {
         assert_eq!(KeyRecord::decode(&[]), Err(Error::Format));
         let other = cbor::encode(&Value::Map(vec![(1, Value::Text("other".into()))]));
         assert_eq!(KeyRecord::decode(&other), Err(Error::Format));
+    }
+
+    #[test]
+    fn encrypt_decrypt_round_trip_and_bindings() {
+        let key = ConversationKey::generate().unwrap();
+        let sealed = encrypt(&key, GROUP, CONVERSATION, MESSAGE, 4, b"hello").unwrap();
+        assert_eq!(
+            decrypt(&key, GROUP, CONVERSATION, MESSAGE, 4, &sealed).unwrap(),
+            b"hello"
+        );
+        let fails = |group, conversation, message, epoch, bytes: &[u8]| {
+            decrypt(&key, group, conversation, message, epoch, bytes) == Err(Error::Open)
+        };
+        assert!(fails(GROUP, CONVERSATION, [4; 16], 4, &sealed));
+        assert!(fails(GROUP, CONVERSATION, MESSAGE, 5, &sealed));
+        assert!(fails(GROUP, [5; 16], MESSAGE, 4, &sealed));
+        assert!(fails([5; 16], CONVERSATION, MESSAGE, 4, &sealed));
+        let mut flipped = sealed.clone();
+        flipped[NONCE_LEN] ^= 1;
+        assert!(fails(GROUP, CONVERSATION, MESSAGE, 4, &flipped));
+        assert!(fails(
+            GROUP,
+            CONVERSATION,
+            MESSAGE,
+            4,
+            &sealed[..NONCE_LEN + 15]
+        ));
+        let other = ConversationKey::generate().unwrap();
+        assert_eq!(
+            decrypt(&other, GROUP, CONVERSATION, MESSAGE, 4, &sealed),
+            Err(Error::Open)
+        );
     }
 }
