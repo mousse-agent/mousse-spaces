@@ -271,6 +271,12 @@ impl Profile {
                 | Operation::Info
                 | Operation::ChannelInfo
                 | Operation::Audience
+                | Operation::Features
+                | Operation::RolesList
+                | Operation::RolesSave
+                | Operation::RolesRemove
+                | Operation::RightsRead
+                | Operation::RightsSave
                 | Operation::Open
                 | Operation::History
                 | Operation::Send

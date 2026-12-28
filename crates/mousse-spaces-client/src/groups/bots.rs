@@ -652,6 +652,10 @@ struct Reply {
     op_id: String,
     channel_id: String,
     text: String,
+    /// The mention this reply answers. A server with roles commits it only
+    /// if that mention's author may ask the bot now.
+    #[serde(default)]
+    reply_to: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -880,9 +884,14 @@ pub(super) async fn mentions(profile: &mut Profile, input: &str) -> Result<Value
         .rows
         .iter()
         .map(|m| {
-            json!({"cursor":m.cursor.to_string(),"channelId":hex::encode(m.row.message.channel),
+            let mut row = json!({"cursor":m.cursor.to_string(),"channelId":hex::encode(m.row.message.channel),
                 "messageId":hex::encode(m.row.message.id),"memberId":hex::encode(m.row.message.member),
-                "sequence":m.row.seq.to_string(),"text":m.row.message.text})
+                "sequence":m.row.seq.to_string(),"text":m.row.message.text});
+            // From a server with roles: whether its author may ask this bot now.
+            if let Some(allowed) = m.allowed {
+                row["allowed"] = json!(allowed);
+            }
+            row
         })
         .collect();
     let page_of = |rows: &[Value]| {
@@ -948,6 +957,22 @@ struct Saved {
 fn digest(text: &str) -> [u8; 32] {
     use sha2::{Digest, Sha256};
     Sha256::digest(text.as_bytes()).into()
+}
+
+/// The digest a reply is kept under: its text, and the mention it answers,
+/// so a retry can't name a different one. Without one it is the text alone,
+/// as before.
+fn reply_digest(text: &str, reply_to: Option<&[u8; 16]>) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    match reply_to {
+        None => digest(text),
+        Some(id) => Sha256::new()
+            .chain_update(b"mousse reply to v1")
+            .chain_update(id)
+            .chain_update(text.as_bytes())
+            .finalize()
+            .into(),
+    }
 }
 
 fn saved(
@@ -1021,6 +1046,8 @@ pub(super) async fn reply(profile: &mut Profile, input: &str) -> Result<Value> {
     let req: Reply = object(input)?;
     let bot: [u8; 16] = fixed(&req.bot_id)?;
     let channel: [u8; 16] = fixed(&req.channel_id)?;
+    let reply_to: Option<[u8; 16]> = req.reply_to.as_deref().map(fixed).transpose()?;
+    let kept = reply_digest(&req.text, reply_to.as_ref());
     if !token(&req.op_id) || req.text.trim().is_empty() {
         return Err(INVALID);
     }
@@ -1031,7 +1058,7 @@ pub(super) async fn reply(profile: &mut Profile, input: &str) -> Result<Value> {
     let (db, groups) = (&mut profile.db, &profile.groups);
     let prior = saved(db, &req.group_id, &bot, &req.op_id)?;
     if let Some(p) = &prior {
-        if p.channel != channel || p.digest != digest(&req.text) {
+        if p.channel != channel || p.digest != kept {
             return Err(crate::Failure("id_conflict"));
         }
         if let Some(seq) = p.seq {
@@ -1080,7 +1107,7 @@ pub(super) async fn reply(profile: &mut Profile, input: &str) -> Result<Value> {
                     bot,
                     req.op_id,
                     channel,
-                    digest(&req.text),
+                    kept,
                     draft.id(),
                     draft.outline().encode(),
                     IN_FLIGHT
@@ -1092,7 +1119,7 @@ pub(super) async fn reply(profile: &mut Profile, input: &str) -> Result<Value> {
             draft
         }
     };
-    let outcome = match conn.client().transmit(&draft).await {
+    let outcome = match conn.client().transmit_reply(&draft, reply_to).await {
         Ok(in_flight) => in_flight.acknowledge().await,
         Err(e) => Err(e),
     };
