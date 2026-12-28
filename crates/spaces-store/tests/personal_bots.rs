@@ -199,7 +199,7 @@ fn walk(p: std::path::PathBuf) -> Vec<std::path::PathBuf> {
 }
 
 #[test]
-fn only_its_owner_reads_and_edits_a_personal_bots_holders() {
+fn the_server_keeps_no_holder_list_for_a_personal_bot() {
     let f = fixture();
     let mine = f.admitted(20, 10);
     // The Group owner and admins edit Group bots, never someone's personal bot.
@@ -211,7 +211,27 @@ fn only_its_owner_reads_and_edits_a_personal_bots_holders() {
         f.right(2, 13, mine, vec![f.admin]),
         Err(Policy(Denied))
     ));
-    f.right(3, 14, mine, vec![f.jo]).unwrap();
+    // D2/D3: not even its owner stores holders here; who may ask is the
+    // owner's private grant, carried per answer.
+    assert!(matches!(
+        f.right(3, 14, mine, vec![f.jo]),
+        Err(Policy(Denied))
+    ));
+    let everyone = f.store.session(f.group, &key(3)).unwrap().apply(
+        [15; 16],
+        f.revision(),
+        SetAnswerRight {
+            bot: mine,
+            right: AnswerRight {
+                everyone: true,
+                roles: vec![],
+                people: vec![],
+            },
+        },
+    );
+    assert!(matches!(everyone, Err(Policy(Denied))));
+    // Saving no holders at all is allowed: nothing is listed.
+    f.right(3, 16, mine, vec![]).unwrap();
 
     let read = |n| {
         f.store
@@ -222,7 +242,7 @@ fn only_its_owner_reads_and_edits_a_personal_bots_holders() {
     };
     let own = read(3);
     assert!(own.personal && own.allowed.is_none());
-    assert_eq!(own.right.unwrap().people, [f.jo]);
+    assert_eq!(own.right.unwrap(), AnswerRight::default());
     // Editors of the Group learn only whether they may ask.
     for n in [1, 2] {
         let other = read(n);
@@ -339,4 +359,288 @@ fn a_withdrawn_registration_can_never_be_approved() {
     assert!(f
         .run(3, f.jo, 19, Action::WithdrawPersonalBot(group_bot))
         .is_err());
+}
+
+// ---- D2/D3: answers on the owner's authorization, no server holder list ----
+
+use spaces_core::wire::{answer::AnswerAuthorization, Message, Meta};
+
+impl Fixture {
+    /// The owner (device `n`) raises `bot`'s rights version.
+    fn version(&self, n: u8, actor: Id, op: u8, bot: Id, version: u64) -> spaces_store::Result<Id> {
+        self.run(n, actor, op, Action::PersonalRightsVersion { bot, version })
+    }
+
+    /// Device `n` (member `member`) mentions `bot` in `channel` as message `id`.
+    fn mention(&self, n: u8, member: Id, channel: Id, id: u8, bot: Id) {
+        let raw = Message {
+            group: self.group,
+            channel,
+            id: [id; 16],
+            member,
+            author: key(n).public_key(),
+            created: 1,
+            text: format!("Message {id}"),
+        }
+        .signed(&key(n))
+        .unwrap();
+        let meta = Meta::for_message(&raw, vec![bot], None)
+            .unwrap()
+            .signed_with(&key(n))
+            .unwrap();
+        self.store
+            .session(self.group, &key(n))
+            .unwrap()
+            .send_with(&raw, Some(&meta), 1)
+            .unwrap();
+    }
+
+    /// Bot key `b` (Jo's bot `bot`) answers mention `to` in `channel` as
+    /// message `id`, carrying `authorization`.
+    fn answer(
+        &self,
+        b: u8,
+        bot: Id,
+        channel: Id,
+        id: u8,
+        to: u8,
+        authorization: Option<&[u8]>,
+        now: u64,
+    ) -> spaces_store::Result<spaces_store::Ack> {
+        let raw = Message {
+            group: self.group,
+            channel,
+            id: [id; 16],
+            member: self.jo,
+            author: key(b).public_key(),
+            created: 1,
+            text: format!("Answer {id}"),
+        }
+        .signed(&key(b))
+        .unwrap();
+        let meta = Meta::for_message(&raw, vec![], Some(bot))
+            .unwrap()
+            .signed_with(&key(b))
+            .unwrap();
+        self.store
+            .session(self.group, &key(b))
+            .unwrap()
+            .send_authorized(&raw, Some(&meta), Some([to; 16]), authorization, now)
+    }
+
+    fn general(&self) -> Id {
+        let s = self.store.session(self.group, &key(1)).unwrap();
+        s.view()
+            .unwrap()
+            .channels
+            .iter()
+            .find(|c| c.general)
+            .unwrap()
+            .id
+    }
+}
+
+/// Jo's authorization of `bot`'s answer to Mina's mention `mention`.
+fn grant(f: &Fixture, bot: Id, channel: Id, mention: u8, version: u64) -> AnswerAuthorization {
+    AnswerAuthorization {
+        group: f.group,
+        bot,
+        asker: f.owner,
+        channel,
+        mention: [mention; 16],
+        rights_version: version,
+        expires: 10_000,
+        device: key(3).public_key(),
+    }
+}
+
+#[test]
+fn only_its_owner_raises_a_personal_bots_rights_version() {
+    let f = fixture();
+    let mine = f.admitted(20, 10);
+    // Not the Group owner, not an admin: the bot's owner alone.
+    assert!(matches!(
+        f.version(1, f.owner, 12, mine, 1),
+        Err(Policy(Denied))
+    ));
+    assert!(matches!(
+        f.version(2, f.admin, 13, mine, 1),
+        Err(Policy(Denied))
+    ));
+    f.version(3, f.jo, 14, mine, 1).unwrap();
+    // It only moves up.
+    assert!(matches!(
+        f.version(3, f.jo, 15, mine, 1),
+        Err(Policy(Stale))
+    ));
+    f.version(3, f.jo, 16, mine, 5).unwrap();
+    assert!(matches!(
+        f.version(3, f.jo, 17, mine, 2),
+        Err(Policy(Stale))
+    ));
+    // A Group bot has no such version.
+    let shared = f
+        .run(
+            3,
+            f.jo,
+            18,
+            Action::RegisterBot {
+                name: "Shared".into(),
+                key: key(21).public_key(),
+                owner: f.jo,
+            },
+        )
+        .unwrap();
+    assert!(matches!(
+        f.version(3, f.jo, 19, shared, 1),
+        Err(Policy(Denied))
+    ));
+}
+
+#[test]
+fn a_personal_bot_answers_only_on_its_owners_current_authorization() {
+    let f = fixture();
+    let mine = f.admitted(20, 10);
+    let general = f.general();
+    f.version(3, f.jo, 12, mine, 1).unwrap();
+    f.mention(1, f.owner, general, 30, mine);
+    let denied = |r: spaces_store::Result<spaces_store::Ack>| matches!(r, Err(Policy(Denied)));
+    let signed = |a: &AnswerAuthorization, k: u8| a.signed_with(&key(k)).unwrap();
+
+    // No authorization, or one signed by another member's device.
+    assert!(denied(f.answer(20, mine, general, 40, 30, None, 1)));
+    let mut other = grant(&f, mine, general, 30, 1);
+    other.device = key(2).public_key();
+    assert!(denied(f.answer(
+        20,
+        mine,
+        general,
+        40,
+        30,
+        Some(&signed(&other, 2)),
+        1
+    )));
+    // The wrong mention, asker or channel.
+    let wrong_mention = grant(&f, mine, general, 31, 1);
+    assert!(denied(f.answer(
+        20,
+        mine,
+        general,
+        40,
+        30,
+        Some(&signed(&wrong_mention, 3)),
+        1
+    )));
+    let mut wrong_asker = grant(&f, mine, general, 30, 1);
+    wrong_asker.asker = f.admin;
+    assert!(denied(f.answer(
+        20,
+        mine,
+        general,
+        40,
+        30,
+        Some(&signed(&wrong_asker, 3)),
+        1
+    )));
+    let mut wrong_channel = grant(&f, mine, general, 30, 1);
+    wrong_channel.channel = [9; 16];
+    assert!(denied(f.answer(
+        20,
+        mine,
+        general,
+        40,
+        30,
+        Some(&signed(&wrong_channel, 3)),
+        1
+    )));
+    // Expired.
+    let valid = signed(&grant(&f, mine, general, 30, 1), 3);
+    assert!(denied(f.answer(
+        20,
+        mine,
+        general,
+        40,
+        30,
+        Some(&valid),
+        10_000
+    )));
+    // Valid: Jo's own device, this mention by Mina, the current version.
+    f.answer(20, mine, general, 40, 30, Some(&valid), 1)
+        .unwrap();
+
+    // Jo narrows the grant: every earlier authorization is dead at once.
+    f.version(3, f.jo, 13, mine, 2).unwrap();
+    f.mention(1, f.owner, general, 32, mine);
+    let stale = signed(&grant(&f, mine, general, 32, 1), 3);
+    assert!(denied(f.answer(20, mine, general, 41, 32, Some(&stale), 1)));
+    let fresh = signed(&grant(&f, mine, general, 32, 2), 3);
+    f.answer(20, mine, general, 41, 32, Some(&fresh), 1)
+        .unwrap();
+}
+
+#[test]
+fn an_asker_who_left_is_answered_no_more() {
+    let f = fixture();
+    let mine = f.admitted(20, 10);
+    let general = f.general();
+    f.version(3, f.jo, 12, mine, 1).unwrap();
+    // The admin asks twice; Jo authorizes both. The first is answered.
+    f.mention(2, f.admin, general, 29, mine);
+    f.mention(2, f.admin, general, 30, mine);
+    let mut first = grant(&f, mine, general, 29, 1);
+    first.asker = f.admin;
+    let first = first.signed_with(&key(3)).unwrap();
+    f.answer(20, mine, general, 39, 29, Some(&first), 1)
+        .unwrap();
+    let mut theirs = grant(&f, mine, general, 30, 1);
+    theirs.asker = f.admin;
+    let raw = theirs.signed_with(&key(3)).unwrap();
+    // Then the admin leaves the Group: the second is refused.
+    f.run(1, f.owner, 13, Action::RemoveMember(f.admin))
+        .unwrap();
+    assert!(matches!(
+        f.answer(20, mine, general, 40, 30, Some(&raw), 1),
+        Err(Policy(Denied))
+    ));
+}
+
+#[test]
+fn a_group_bot_still_answers_on_its_saved_right() {
+    let f = fixture();
+    let shared = f
+        .run(
+            1,
+            f.owner,
+            10,
+            Action::RegisterBot {
+                name: "Shared".into(),
+                key: key(21).public_key(),
+                owner: f.owner,
+            },
+        )
+        .unwrap();
+    let general = f.general();
+    f.right(1, 11, shared, vec![f.owner]).unwrap();
+    f.mention(1, f.owner, general, 30, shared);
+    // Answered under its owner Mina, with no authorization needed.
+    let raw = Message {
+        group: f.group,
+        channel: general,
+        id: [40; 16],
+        member: f.owner,
+        author: key(21).public_key(),
+        created: 1,
+        text: "Answer".into(),
+    }
+    .signed(&key(21))
+    .unwrap();
+    let meta = Meta::for_message(&raw, vec![], Some(shared))
+        .unwrap()
+        .signed_with(&key(21))
+        .unwrap();
+    f.store
+        .session(f.group, &key(21))
+        .unwrap()
+        .send_authorized(&raw, Some(&meta), Some([30; 16]), None, 1)
+        .unwrap();
 }
