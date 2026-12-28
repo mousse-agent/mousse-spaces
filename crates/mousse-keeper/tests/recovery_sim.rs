@@ -1138,7 +1138,6 @@ impl StoreSide {
             )
             .unwrap()
             .id;
-        drop((mina, as_jo));
         Self {
             root,
             store: Some(store),
