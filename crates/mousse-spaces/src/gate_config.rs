@@ -312,6 +312,23 @@ pub(crate) fn ensure(session: &RemoteSession<'_>, group: Id) {
     );
 }
 
+/// [`ensure`] for a bot socket, from the Group's stored genesis read through
+/// its own session: a bot reply in a keeper-named Group needs the gate.
+pub(crate) fn ensure_bot(session: &spaces_store::BotSession<'_>) {
+    let (Some(launch), Some(gate)) = (LAUNCH.get(), gate::installed()) else {
+        return;
+    };
+    let group = session.group();
+    run(
+        gate,
+        &launch.groups,
+        group,
+        Instant::now(),
+        || crate::genesis::gate_genesis_stored(group, session.genesis().ok()?),
+        |genesis, named| launch.remotes(genesis, named),
+    );
+}
+
 /// The admin socket's readiness of `group`: [`ensure`] it first from
 /// `genesis`, as a client's first private request would, then report. A
 /// Group another call is opening right now is reported closed, without

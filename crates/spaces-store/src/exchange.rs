@@ -1080,14 +1080,30 @@ impl Session<'_> {
         self.send_reply(signed, meta, None, now)
     }
 
-    /// Send, naming the mention a bot's reply answers. When the bot has an
-    /// `answer` right saved, the reply commits only if that mention's author
-    /// may ask it now, checked in the committing transaction.
+    /// Send, naming the mention a bot's reply answers. A bot's reply commits
+    /// only if that mention's author may ask it now, checked in the
+    /// committing transaction; a missing right denies. In a Group whose
+    /// genesis names a keeper, that right must also be confirmed at the
+    /// server's verified head, and with no [`crate::Answers`] it is not
+    /// (see [`Self::send_reply_answered`]).
     pub fn send_reply(
         &self,
         signed: &[u8],
         meta: Option<&[u8]>,
         reply_to: Option<Id>,
+        now: u64,
+    ) -> Result<Ack> {
+        self.send_reply_answered(signed, meta, reply_to, None, now)
+    }
+
+    /// [`Self::send_reply`], with the server's confirmed rights (its gate)
+    /// asked inside the committing transaction.
+    pub fn send_reply_answered(
+        &self,
+        signed: &[u8],
+        meta: Option<&[u8]>,
+        reply_to: Option<Id>,
+        answers: Option<&mut dyn crate::Answers>,
         now: u64,
     ) -> Result<Ack> {
         let (m, digest) = Message::verify(signed).map_err(|_| Denied)?;
@@ -1156,7 +1172,7 @@ impl Session<'_> {
             // Bots never post in an admins-only channel.
             crate::channel_prefs::check_post(db, &actor, m.channel)?;
             if let Principal::Bot(me) = actor {
-                crate::rights::check_reply(db, me, m.channel, reply_to)?;
+                crate::rights::check_reply(db, me, m.channel, reply_to, answers)?;
             }
             if let Some(a) = &annotation {
                 crate::bots::check_mentions(db, m.channel, &a.mentions)?;

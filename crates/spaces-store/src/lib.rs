@@ -37,6 +37,7 @@ mod read_state;
 mod recovery;
 mod retention;
 mod rights;
+pub use rights::Answers;
 #[cfg(test)]
 mod side_by_side;
 pub use retention::MAX_DAYS as MAX_RETENTION_DAYS;

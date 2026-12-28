@@ -24,7 +24,7 @@ use groups_log::{DeviceId, Error, Stay};
 use mousse_net_core::cbor::Value;
 use mousse_net_core::identity::PublicKey;
 use spaces_core::Id;
-use spaces_store::{Authority, Commit, Confirm, ConfirmError, Refused, Release, Releaser};
+use spaces_store::{Answers, Authority, Commit, Confirm, ConfirmError, Refused, Release, Releaser};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -199,6 +199,23 @@ impl Authority for GateReader {
 /// pending is `NotAllowed`. Never a pass on the disk's word.
 pub(crate) fn may_ask_confirmed(group: Id, bot: Id, member: Id) -> Result<(), Error> {
     with_gate(|g| g.may_ask(group, bot, member))
+}
+
+/// A bot reply's right, confirmed at the gate's verified head: asked by the
+/// store inside the committing transaction for a Group whose genesis names a
+/// keeper. Anything the gate cannot confirm is cannot_check.
+pub(crate) struct GateAnswers {
+    pub group: Id,
+}
+
+impl Answers for GateAnswers {
+    fn may_ask(&mut self, bot: Id, member: Id) -> Result<(), Refused> {
+        match may_ask_confirmed(self.group, bot, member) {
+            Ok(()) => Ok(()),
+            Err(Error::NotAllowed) => Err(Refused::Denied),
+            Err(_) => Err(Refused::Unconfirmed),
+        }
+    }
 }
 
 /// Approval publications: released to every reader, never the owner alone.

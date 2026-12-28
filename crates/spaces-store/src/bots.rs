@@ -104,6 +104,29 @@ impl BotSession<'_> {
         self.0.send_reply(signed, Some(meta), reply_to, now)
     }
 
+    /// [`Self::send`], with the server's confirmed rights asked at commit.
+    pub fn send_answered(
+        &self,
+        signed: &[u8],
+        meta: &[u8],
+        reply_to: Option<Id>,
+        answers: Option<&mut dyn crate::Answers>,
+        now: u64,
+    ) -> Result<crate::Ack> {
+        self.0
+            .send_reply_answered(signed, Some(meta), reply_to, answers, now)
+    }
+
+    /// The Group's stored genesis, for the server's gate.
+    pub fn genesis(&self) -> Result<Option<crate::StoredGenesis>> {
+        self.0.genesis()
+    }
+
+    /// The Group this bot session is for.
+    pub fn group(&self) -> Id {
+        self.0.group
+    }
+
     /// A reply in a private conversation this bot is in, sealed under
     /// `epoch`, admitted only on the keeper's release (`releaser`).
     pub fn private_send(
