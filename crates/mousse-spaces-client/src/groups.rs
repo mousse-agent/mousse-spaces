@@ -427,6 +427,8 @@ async fn list(profile: &mut Profile, req: List) -> Result<Value> {
     if reached {
         let handle = entry.handle.clone();
         genesis::retry(profile, &handle).await;
+        // Asks lost after their send, checked afresh; never fails the list.
+        private::retry_asks(profile, &handle).await;
     }
     Ok(result)
 }
@@ -1214,6 +1216,8 @@ pub(crate) async fn watch(profile: &mut Profile, input: &str) -> Result<(Value, 
             None
         }
     };
+    // Asks lost after their send, checked afresh; never fails the watch.
+    private::retry_asks(profile, &req.group_id).await;
     let mut client = connect(&profile.groups, &req.group_id).await?;
     // Offered on this session and not fenced by an owner change. Settings that
     // cannot be read leave it unoffered: fail closed.
