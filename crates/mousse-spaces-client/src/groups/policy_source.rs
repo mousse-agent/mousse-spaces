@@ -38,7 +38,7 @@ use spaces_client::GroupDirectory;
 use spaces_core::wire::genesis::GenesisRecord;
 use spaces_core::wire::requests::{verify_chain, Keys};
 use spaces_core::PublicKey;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 const CANNOT_CHECK: Failure = Failure("cannot_check");
 
@@ -139,6 +139,24 @@ fn join_id(role: &[u8; 16], version: u32, member: &[u8; 16]) -> String {
     )
 }
 
+/// Where each present member's current membership started: the owner's at
+/// genesis (0), anyone else's at the confirmed position of the entry that
+/// last added them. An end removes the stay, so a rejoin starts afresh.
+/// `entries` are the confirmed log from genesis, as [`confirmed`] checked.
+pub fn tenures(owner: &[u8; 16], entries: &[(Entry, Receipt)]) -> BTreeMap<String, u64> {
+    let mut since = BTreeMap::from([(stay(owner), 0)]);
+    for (e, r) in entries {
+        if let groups_log::entry::Change::Member { stay: s, present } = &e.change {
+            if *present {
+                since.entry(stay(s)).or_insert(r.position);
+            } else {
+                since.remove(&stay(s));
+            }
+        }
+    }
+    since
+}
+
 fn catalogued(ability: &str) -> Option<&'static Spec> {
     ABILITIES.iter().find(|s| s.id == ability)
 }
@@ -216,6 +234,9 @@ pub fn access(
         position: state.position,
         head: hex::encode(state.head),
         receipt: Some((last.position, hex::encode(last.head))),
+        device: hex::encode(device),
+        // Filled from the entries by the caller ([`tenures`]).
+        since: BTreeMap::new(),
     })
 }
 
@@ -517,6 +538,7 @@ impl PolicySource for NativeSource<'_> {
             stay: me,
         };
         let mut a = access(&state, &genesis.record, &last, reader, &device)?;
+        a.since = tenures(&genesis.record.owner_stay, &entries);
         a.group = handle.to_owned();
         Ok(a)
     }
@@ -907,5 +929,135 @@ mod tests {
         assert_eq!(check(&slip(BOB, &key(1))).err(), NO);
         // No bot keys come from the log.
         assert_eq!(keys.bot(BOT), None);
+    }
+
+    // ——— Receipt access (receipts.rs) ———
+
+    fn receipt_view(owner: [u8; 16]) -> View {
+        let mut v = group_view();
+        v.bots[0].owner = Some(hex::encode(owner));
+        v
+    }
+
+    fn receipt_access(
+        w: &World,
+        reader: [u8; 16],
+        device: u8,
+        bot_owner: [u8; 16],
+    ) -> Result<Json> {
+        let (state, last, _) = w.check(None)?;
+        let actor = Actor {
+            member_id: hex::encode(reader),
+            stay: hex::encode(reader),
+        };
+        let mut a = access(&state, &genesis(), &last, actor, &[device; 32])?;
+        a.since = tenures(&OWNER, &w.all());
+        let p = build(&hex::encode(G), &a, &receipt_view(bot_owner), 10)?;
+        super::super::receipts::project("p1", &hex::encode(BOT), &p, &a)
+    }
+
+    use serde_json::Value as Json;
+
+    #[test]
+    fn tenures_start_at_the_last_addition_and_end_with_departure() {
+        let mut w = World::new();
+        let h = hex::encode;
+        assert_eq!(
+            tenures(&OWNER, &w.all()),
+            BTreeMap::from([(h(OWNER), 0), (h(BOB), 1), (h(KIM), 2)])
+        );
+        w.change(Change::Member {
+            stay: BOB,
+            present: false,
+        });
+        assert!(!tenures(&OWNER, &w.all()).contains_key(&h(BOB)));
+        w.change(member(BOB));
+        assert_eq!(tenures(&OWNER, &w.all())[&h(BOB)], 5);
+    }
+
+    #[test]
+    fn the_bots_owner_and_the_group_owner_get_their_tenures() {
+        let w = World::new();
+        let mine = receipt_access(&w, BOB, 2, BOB).unwrap();
+        assert_eq!(mine["viewer"], hex::encode(BOB));
+        assert_eq!(mine["profileId"], "p1");
+        assert_eq!(
+            (
+                mine["groupOwnerSince"].clone(),
+                mine["botOwnerSince"].clone()
+            ),
+            (0.into(), 1.into())
+        );
+        assert_eq!(mine["state"]["group"], hex::encode(G));
+        let office = receipt_access(&w, OWNER, 1, BOB).unwrap();
+        assert_eq!(office["viewer"], hex::encode(OWNER));
+        assert_ne!(office["epoch"], mine["epoch"]);
+    }
+
+    #[test]
+    fn anyone_else_or_an_unknown_bot_is_not_available() {
+        let w = World::new();
+        assert_eq!(
+            receipt_access(&w, KIM, 3, BOB),
+            Err(Failure("not_available"))
+        );
+        let (state, last, _) = w.check(None).unwrap();
+        let actor = Actor {
+            member_id: hex::encode(BOB),
+            stay: hex::encode(BOB),
+        };
+        let mut a = access(&state, &genesis(), &last, actor, &[2; 32]).unwrap();
+        a.since = tenures(&OWNER, &w.all());
+        let p = build(&hex::encode(G), &a, &receipt_view(BOB), 10).unwrap();
+        let other = hex::encode([8; 16]);
+        assert_eq!(
+            super::super::receipts::project("p1", &other, &p, &a),
+            Err(Failure("not_available"))
+        );
+    }
+
+    #[test]
+    fn an_unknown_tenure_or_old_state_holds() {
+        let w = World::new();
+        let (state, last, _) = w.check(None).unwrap();
+        let actor = Actor {
+            member_id: hex::encode(BOB),
+            stay: hex::encode(BOB),
+        };
+        let a = access(&state, &genesis(), &last, actor, &[2; 32]).unwrap();
+        // Tenures never filled in: unknown, not "from the start".
+        let p = build(&hex::encode(G), &a, &receipt_view(BOB), 10).unwrap();
+        assert_eq!(
+            super::super::receipts::project("p1", &hex::encode(BOT), &p, &a),
+            Err(CANNOT_CHECK)
+        );
+        let mut old = p.clone();
+        old.current = false;
+        let mut filled = a.clone();
+        filled.since = tenures(&OWNER, &w.all());
+        assert_eq!(
+            super::super::receipts::project("p1", &hex::encode(BOT), &old, &filled),
+            Err(CANNOT_CHECK)
+        );
+    }
+
+    #[test]
+    fn a_rejoin_a_new_device_or_another_profile_is_a_new_epoch() {
+        let mut w = World::new();
+        let first = receipt_access(&w, BOB, 2, BOB).unwrap();
+        assert_ne!(
+            receipt_access(&w, BOB, 9, BOB).unwrap()["epoch"],
+            first["epoch"]
+        );
+        w.change(Change::Member {
+            stay: BOB,
+            present: false,
+        });
+        // Departed: no tenure, no reader.
+        assert_eq!(receipt_access(&w, BOB, 2, BOB), Err(CANNOT_CHECK));
+        w.change(member(BOB));
+        let again = receipt_access(&w, BOB, 2, BOB).unwrap();
+        assert_eq!(again["botOwnerSince"], 5);
+        assert_ne!(again["epoch"], first["epoch"]);
     }
 }

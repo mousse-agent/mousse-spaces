@@ -1,3 +1,6 @@
+// Draft: registered once its record format passes architecture review.
+#[cfg_attr(not(test), allow(dead_code))]
+mod agreements;
 mod approvals;
 mod audience;
 mod drafts;
@@ -19,6 +22,9 @@ mod owner_stream;
 mod policy;
 mod policy_source;
 mod publication;
+// Draft: registered once receipts are written and readable natively.
+#[allow(dead_code)]
+mod receipts;
 mod requests;
 #[cfg(test)]
 mod tests;
