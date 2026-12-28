@@ -34,7 +34,16 @@ pub struct Keepers {
 
 /// Record fields: 1 domain, 2 group, 3 owner device key (SEC1), 4 owner
 /// member ID, 5 writer key fingerprint, 6 created at (Unix ms), and, only
-/// when [`Keepers`] are named, 7 keeper key and 8 witness key (SEC1).
+/// when [`Keepers`] are named, 7 keeper key and 8 witness key (SEC1); or,
+/// only for a local-authority Group, 9 local = 1.
+///
+/// PENDING independent review (new field): field 9 is the owner's explicit
+/// choice of local authority: this server decides releases and
+/// confirmations from live state and signs local receipts
+/// (`wire::local`) with the writer key field 5 names. Never together with
+/// keepers. A record with neither is [`Authority::Unspecified`]: not local,
+/// whatever a server asserts, so an older or partial record never becomes
+/// local by omission.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GenesisRecord {
     pub group: Id,
@@ -45,9 +54,22 @@ pub struct GenesisRecord {
     /// SHA-256 of the server's signing key, the log's first writer.
     pub writer: [u8; 32],
     pub created_at: u64,
-    /// The owner-named keeper and witness. `None`: no keeper, so private
-    /// conversations stay off for this Group.
+    /// The owner-named keeper and witness. `None`: no keeper.
     pub keepers: Option<Keepers>,
+    /// The owner chose local authority (field 9). Never with `keepers`.
+    pub local: bool,
+}
+
+/// Who vouches for a Group's releases and confirmations, as its owner signed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Authority {
+    /// Neither keepers nor local: an older or partial record. Nothing
+    /// private runs on it, local or keeper.
+    Unspecified,
+    /// This server, from live state, signing as the named writer.
+    Local,
+    /// The owner-named keeper and witness.
+    Keepers(Keepers),
 }
 
 impl GenesisRecord {
@@ -64,7 +86,19 @@ impl GenesisRecord {
             fields.push((7, key(k.keeper)));
             fields.push((8, key(k.witness)));
         }
+        if self.local {
+            fields.push((9, Uint(1)));
+        }
         pack(fields)
+    }
+
+    /// The authority the owner signed for this Group.
+    pub fn authority(&self) -> Authority {
+        match (self.keepers, self.local) {
+            (Some(k), false) => Authority::Keepers(k),
+            (None, true) => Authority::Local,
+            _ => Authority::Unspecified,
+        }
     }
 
     /// Sign with the owner's device. Refused unless `k` is `owner_device`.
@@ -73,6 +107,7 @@ impl GenesisRecord {
     pub fn signed_with(&self, k: &(impl SpaceSigner + ?Sized)) -> Result<Vec<u8>> {
         ensure(k.public_key() == self.owner_device)?;
         ensure(self.keepers_apart())?;
+        ensure(!(self.local && self.keepers.is_some()))?;
         signer::envelope(
             k,
             self.owner_device,
@@ -98,9 +133,15 @@ impl GenesisRecord {
                 (None, None) => None,
                 _ => return Err(Invalid),
             },
+            local: match f.optional(9) {
+                None => false,
+                Some(Uint(1)) => true,
+                Some(_) => return Err(Invalid),
+            },
         };
         f.finish()?;
         ensure(g.owner_device == device && g.keepers_apart())?;
+        ensure(!(g.local && g.keepers.is_some()))?;
         Ok(g)
     }
 
@@ -156,6 +197,7 @@ mod tests {
             writer: k(9).public_key().fingerprint(),
             created_at: 1_700_000_000_000,
             keepers: None,
+            local: false,
         }
     }
 
@@ -171,6 +213,7 @@ mod tests {
         let owner = k(1);
         let g = GenesisRecord {
             keepers: Some(keepers()),
+            local: false,
             ..record(&owner)
         };
         let signed = g.signed_with(&owner).unwrap();
@@ -188,6 +231,7 @@ mod tests {
                 keeper: k(12).public_key(),
                 ..keepers()
             }),
+            local: false,
             ..record(&owner)
         };
         let mut forged = SignedEnvelope::decode(&signed).unwrap();
@@ -242,6 +286,7 @@ mod tests {
                 keeper: k(10).public_key(),
                 witness: k(10).public_key(),
             }),
+            local: false,
             ..base.clone()
         };
         assert!(same.signed_with(&owner).is_err());
@@ -303,5 +348,38 @@ mod tests {
     fn request_round_trips() {
         assert_eq!(target(&request(b"abc")).unwrap(), b"abc");
         assert!(target(&reply()).is_err());
+    }
+
+    #[test]
+    fn local_authority_is_explicit_signed_and_never_with_keepers() {
+        let owner = k(1);
+        let mut g = GenesisRecord {
+            group: [1; 16],
+            owner_device: owner.public_key(),
+            owner_stay: [2; 16],
+            writer: k(9).public_key().fingerprint(),
+            created_at: 5,
+            keepers: None,
+            local: true,
+        };
+        let raw = g.signed_with(&owner).unwrap();
+        let back = GenesisRecord::verify(&raw, owner.public_key()).unwrap();
+        assert_eq!(back.authority(), Authority::Local);
+        // Without the marker: unspecified, not local.
+        g.local = false;
+        let raw = g.signed_with(&owner).unwrap();
+        assert_eq!(
+            GenesisRecord::verify(&raw, owner.public_key())
+                .unwrap()
+                .authority(),
+            Authority::Unspecified
+        );
+        // Local and keepers together: refused.
+        g.local = true;
+        g.keepers = Some(Keepers {
+            keeper: k(3).public_key(),
+            witness: k(4).public_key(),
+        });
+        assert!(g.signed_with(&owner).is_err());
     }
 }
