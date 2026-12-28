@@ -506,6 +506,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "groups-log"
+version = "0.1.0"
+dependencies = [
+ "groups-log",
+ "mousse-net-core",
+ "rusqlite",
+ "sha2",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
 name = "hashbrown"
 version = "0.16.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
