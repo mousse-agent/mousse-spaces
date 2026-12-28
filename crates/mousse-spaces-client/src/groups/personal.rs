@@ -342,6 +342,31 @@ fn subject(v: &Value) -> Result<Subject> {
     }
 }
 
+/// The approved default for a new personal bot: an admission with no
+/// `answer` grant gets the answer ability at Only me (`to: []`, nobody but
+/// its owner), for the Group owner of `live`. One that has an answer grant
+/// is left exactly as given. Only at creation: a later save that drops the
+/// ability removes it, and nothing infers it from a missing grant.
+pub(super) fn only_me(a: &mut Admission, live: &Snapshot) {
+    if a.grants.iter().any(|g| g.ability == "answer") {
+        return;
+    }
+    a.grants.insert(
+        0,
+        Grant {
+            ability: "answer".into(),
+            ability_version: 1,
+            scope: Vec::new(),
+            to: Vec::new(),
+            agreed: Vec::new(),
+            group_owner: live.group_owner.clone(),
+            alone: false,
+            tools: None,
+            off: Vec::new(),
+        },
+    );
+}
+
 /// Check the admission against the live roster it was built on. Anything
 /// that names a person, role, join or office not exactly as it is now is
 /// stale: the owner reviews it again.
@@ -962,7 +987,15 @@ async fn start<P: Ports>(
         return Err(STALE);
     }
     check(&add.admission, &live)?;
-    let request = serde_json::to_string(add).map_err(|_| INVALID)?;
+    // Every new ability starts at Only me: an admission that never set
+    // `answer` gets it at Only me in its first sealed record, written from
+    // the roster just checked. One that carries an answer grant is kept as
+    // given. The consent intent stays the request as sent, so a retry of
+    // the same request still matches; the kept request is what is sealed.
+    let mut kept = add.clone();
+    only_me(&mut kept.admission, &live);
+    check(&kept.admission, &live)?;
+    let request = serde_json::to_string(&kept).map_err(|_| INVALID)?;
     let intent = add.intent();
     let claimed = if reserved {
         ports.db().execute(

@@ -629,6 +629,76 @@ mod tests {
         );
     }
 
+    /// The owner's view of the roster for the reply path (`may_answer`).
+    fn shown() -> super::super::personal::Snapshot {
+        super::super::personal::Snapshot {
+            group_id: "h".into(),
+            roles_version: 5,
+            owner: hexs(&OWNER),
+            group_owner: hexs(&OWNER),
+            members: [OWNER, ADMIN, SAM, KIM]
+                .iter()
+                .map(|m| super::super::personal::Member {
+                    member_id: hexs(m),
+                    admin: *m == ADMIN,
+                })
+                .collect(),
+            roles: vec![],
+        }
+    }
+
+    /// The owner's personal bot as created from an admission that never set
+    /// `answer`: its first sealed record, with the Only-me default written.
+    fn created() -> LocalRead {
+        let mut r = personal(Some(1), Some((1, vec![])));
+        let admission = &mut r.sealed[0].1.as_mut().unwrap().1;
+        admission.grants.clear();
+        super::super::personal::only_me(admission, &shown());
+        r
+    }
+
+    fn sealed_of(r: &LocalRead) -> super::super::personal::Admission {
+        r.sealed[0].1.as_ref().unwrap().1.clone()
+    }
+
+    #[test]
+    fn a_fresh_personal_bot_answers_its_owner_until_removed_or_paused() {
+        use super::super::approval_source::may_ask;
+        use super::super::personal_rights::may_answer;
+        let (owner, bot, sam) = (hexs(&OWNER), hexs(&BOT), hexs(&SAM));
+        // Fresh: Only me, written at creation. The owner can ask and is
+        // answered; nobody else.
+        let fresh = created();
+        let s = state(&fresh).unwrap();
+        assert_eq!(s.rights.len(), 1, "{:?}", s.rights);
+        assert!(s.rights[0].to.is_empty());
+        assert!(may_ask(&s, &bot, &owner));
+        assert!(may_answer(&sealed_of(&fresh), &shown(), &owner, false));
+        assert!(!may_ask(&s, &bot, &sam));
+        assert!(!may_answer(&sealed_of(&fresh), &shown(), &sam, false));
+
+        // The answer ability removed by a later save (version 2): the owner
+        // can neither ask nor be answered. Nothing brings it back.
+        let mut removed = personal(Some(2), Some((2, vec![])));
+        removed.sealed[0].1.as_mut().unwrap().1.grants.clear();
+        let s = state(&removed).unwrap();
+        assert!(s.rights.is_empty(), "{:?}", s.rights);
+        assert!(!may_ask(&s, &bot, &owner));
+        assert!(!may_answer(&sealed_of(&removed), &shown(), &owner, false));
+
+        // Paused (inactive): neither. Its rights are not its owner's to use,
+        // and the reply path refuses it too.
+        let mut paused = created();
+        paused.directory.bots[0].inactive = true;
+        assert!(state(&paused).map_or(true, |s| !may_ask(&s, &bot, &owner)));
+        assert!(!may_answer(&sealed_of(&paused), &shown(), &owner, true));
+
+        // A stale record is still cannot_check, never permission.
+        let mut stale = created();
+        stale.rights[0].1.personal_version = Some(2);
+        assert_eq!(state(&stale).err(), NO);
+    }
+
     #[test]
     fn a_stale_or_missing_sealed_record_is_cannot_check() {
         // The server moved to 3; the record read is still 2.

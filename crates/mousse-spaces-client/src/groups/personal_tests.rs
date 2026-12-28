@@ -467,15 +467,46 @@ fn a_committed_bot_is_not_returned_to_someone_who_left() {
 fn every_new_ability_starts_at_only_me() {
     let (db, mut w) = (db(), World::new());
     let mut input = consent(&mut w, "op1");
-    // "Only me": the answer ability, given to nobody else (`to: []`).
-    input.admission.grants[0].to.clear();
-    input.admission.grants[0].agreed.clear();
-    run(&db, &mut w, input.clone()).unwrap();
+    input.admission.grants.clear();
+    let bot = run(&db, &mut w, input.clone()).unwrap();
     let now = live_of(&mut w);
-    assert!(may_answer(&input.admission, &now, &h(&ME), false));
+    // A fresh add that never set `answer`: its first sealed record carries
+    // the answer ability at Only me, so its owner is answered.
+    let plains: Vec<Vec<u8>> = w.records.values().cloned().collect();
+    let (version, sealed) = super::super::personal_rights::latest(&plains, &h(&bot))
+        .unwrap()
+        .unwrap();
+    assert_eq!(version, 1);
+    let answer: Vec<_> = sealed
+        .grants
+        .iter()
+        .filter(|g| g.ability == "answer")
+        .collect();
+    assert_eq!(answer.len(), 1, "{:?}", sealed.grants);
+    assert!(answer[0].to.is_empty() && answer[0].agreed.is_empty());
+    assert_eq!(answer[0].group_owner, now.group_owner);
+    assert!(may_answer(&sealed, &now, &h(&ME), false));
     for other in [OWNER, ANA, KIM] {
-        assert!(!may_answer(&input.admission, &now, &h(&other), false));
+        assert!(!may_answer(&sealed, &now, &h(&other), false));
     }
+    // The same request again: the same bot, nothing recorded twice.
+    assert_eq!(run(&db, &mut w, input).unwrap(), bot);
+    assert_eq!(w.records.len(), 1);
+}
+
+#[test]
+fn an_answer_grant_given_at_admission_is_sealed_as_given() {
+    let (db, mut w) = (db(), World::new());
+    let input = consent(&mut w, "op1");
+    let bot = run(&db, &mut w, input.clone()).unwrap();
+    let plains: Vec<Vec<u8>> = w.records.values().cloned().collect();
+    let (_, sealed) = super::super::personal_rights::latest(&plains, &h(&bot))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(&sealed.grants).unwrap(),
+        serde_json::to_value(&input.admission.grants).unwrap()
+    );
 }
 
 // ---- The paired phone's route. ----
