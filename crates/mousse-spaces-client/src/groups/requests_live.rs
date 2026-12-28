@@ -278,7 +278,8 @@ async fn requests_work_on_one_server_with_local_receipts() {
     assert_eq!(state("mine-1"), Some(json!("waiting")));
     assert_eq!(state("hidden"), None);
 
-    // The Group offers requests: verified genesis, owner stream, private.
+    // The Group offers requests: verified genesis, owner stream, private,
+    // and approvals, its policy verifying.
     let features = call(&mut p, Operation::Features, json!({"groupId": handle}))
         .await
         .unwrap();
@@ -287,8 +288,10 @@ async fn requests_work_on_one_server_with_local_receipts() {
         methods.contains(&json!("groups.requests.confirm")),
         "{features}"
     );
+    // The Group's policy verifies (local authority), so approvals are
+    // offered too (`owner_ops::request_features`).
     assert!(
-        !methods.contains(&json!("groups.approvals.list")),
+        methods.contains(&json!("groups.approvals.list")),
         "{features}"
     );
 
