@@ -369,3 +369,178 @@ async fn hosted_private_conversations_refuse_non_readers_and_removed_readers() {
     }
     let _ = h.stop.send(());
 }
+
+/// Admits a personal bot of the owner's through the owner's computer into
+/// general: exactly one visible bot, the same on a retry.
+fn personal_bot(h: &mut Hosted) -> Value {
+    let at = json!({"groupId":h.group});
+    let me = h.p.call("groups.info", &at).1["result"]["myMemberId"].clone();
+    let (_, listed) = h.p.call("groups.personal.list", &at);
+    let roster = listed["result"].clone();
+    assert!(roster["snapshotId"].is_string(), "{listed}");
+    let add = json!({"groupId":h.group,"channelId":h.channel,"mousseBotId":"bot-notes",
+        "opId":"add-1","snapshotId":roster["snapshotId"],"rolesVersion":roster["rolesVersion"],
+        "digest":"d".repeat(64),
+        "admission":{"owner":me,"name":"Notes","about":"","skills":[],"grants":[]}});
+    let (_, added) = h.p.call("groups.personal.add", &add);
+    let bot = added["result"]["botId"].clone();
+    assert!(bot.is_string(), "{added}");
+    assert_eq!(
+        h.p.call("groups.personal.add", &add).1["result"]["botId"],
+        bot
+    );
+    let (_, info) = h.p.call("groups.info", &at);
+    let bots = info["result"]["bots"].as_array().unwrap().clone();
+    assert_eq!(bots.len(), 1, "{info}");
+    assert_eq!(bots[0]["botId"], bot, "{info}");
+    bot
+}
+
+/// The rights version of `bot`, as the owner reads it now.
+fn rights_version(p: &mut Pipe, group: &str, bot: &Value) -> Value {
+    let (_, rights) = p.call("groups.rights.read", &json!({"groupId":group,"botId":bot}));
+    assert_eq!(rights["result"]["personal"], true, "{rights}");
+    rights["result"]["version"].clone()
+}
+
+fn answer_to(h: &mut Hosted, bot: &Value, op: &str, to: Value) -> Value {
+    let version = rights_version(&mut h.p, &h.group, bot);
+    let save = json!({"groupId":h.group,"opId":op,"expectedVersion":version,"botId":bot,
+        "abilities":[{"abilityId":"answer","version":1,"to":to}]});
+    let (_, saved) = h.p.call("groups.rights.save", &save);
+    assert!(saved["result"].is_object(), "{saved}");
+    assert_ne!(
+        saved["result"]["version"], version,
+        "a save bumps the version"
+    );
+    saved["result"].clone()
+}
+
+/// Agreements (`groups.rights.agree`) and receipts on a Plus-hosted Group:
+/// the owner decides once, a stale version and a non-owner decide nothing,
+/// a non-owner reads no receipts, the self-hosted-only owner methods stay
+/// off, and after an owner change the earlier term decides nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_agreements_and_receipts_are_the_owners_and_end_with_an_owner_change() {
+    let mut h = hosted().await;
+    let mut jo = join(&mut h, 0x21, "Jo");
+    let mut sam = join(&mut h, 0x22, "Sam");
+    let group = h.group.clone();
+    let bot = personal_bot(&mut h);
+    let at = json!({"groupId":group});
+    let v0 = h.p.call("groups.roles.list", &at).1["result"]["version"].clone();
+    let role = json!({"groupId":group,"opId":"role-1","expectedVersion":v0,"name":"Design",
+        "memberIds":[jo.id,sam.id]});
+    let (_, saved) = h.p.call("groups.roles.save", &role);
+    let role_id = saved["result"]["roles"][0]["roleId"].clone();
+    assert!(role_id.is_string(), "{saved}");
+    answer_to(
+        &mut h,
+        &bot,
+        "grant-design",
+        json!([{"kind":"role","roleId":role_id}]),
+    );
+
+    let offered = methods(&mut h.p, &group);
+    for m in ["groups.rights.agree", "groups.receipts.list"] {
+        assert!(has(&offered, m), "{m}: {offered:?}");
+    }
+    // Receipts are written and read for who may read on self-hosted Groups
+    // only.
+    for m in ["groups.owner.access", "groups.owner.receipt"] {
+        assert!(!has(&offered, m), "{m}: {offered:?}");
+    }
+
+    let bot_at = json!({"groupId":group,"botId":bot});
+    let (_, rights) = h.p.call("groups.rights.read", &bot_at);
+    let waiting = rights["result"]["agreements"].as_array().unwrap().clone();
+    assert_eq!(waiting.len(), 2, "{rights}");
+    let of = |m: &Value| {
+        waiting
+            .iter()
+            .find(|a| a["memberId"] == *m)
+            .unwrap_or_else(|| panic!("{waiting:?}"))
+            .clone()
+    };
+    let (for_jo, for_sam) = (of(&jo.id), of(&sam.id));
+    assert_eq!(for_jo["kind"], "joined_role");
+    let version = rights["result"]["version"].clone();
+    let decide = |group: &str, op: &str, a: &Value, yes: bool, v: &Value| {
+        json!({"groupId":group,"opId":op,"expectedVersion":v,"botId":bot,
+            "agreementId":a["agreementId"],"yes":yes})
+    };
+
+    // A stale version decides nothing.
+    let older = json!(version.as_u64().unwrap() - 1);
+    let (_, stale) = h.p.call(
+        "groups.rights.agree",
+        &decide(&group, "a0", &for_jo, true, &older),
+    );
+    assert_eq!(stale["error"], "stale_revision", "{stale}");
+    // Jo is not the bot's owner: no decision and no receipts.
+    let (_, refused) = jo.p.call(
+        "groups.rights.agree",
+        &decide(&jo.group, "j0", &for_jo, true, &version),
+    );
+    assert!(refused.get("result").is_none(), "{refused}");
+    let (_, refused) = jo.p.call(
+        "groups.receipts.list",
+        &json!({"groupId":jo.group,"botId":bot}),
+    );
+    assert_eq!(refused["error"], "not_available", "{refused}");
+
+    // The owner agrees for Jo, once.
+    let yes = decide(&group, "a1", &for_jo, true, &version);
+    let (_, agreed) = h.p.call("groups.rights.agree", &yes);
+    let left = agreed["result"]["agreements"].as_array().unwrap().clone();
+    assert_eq!(left.len(), 1, "{agreed}");
+    assert_eq!(left[0]["memberId"], sam.id);
+    assert_eq!(
+        h.p.call("groups.rights.agree", &yes).1["result"]["agreements"],
+        agreed["result"]["agreements"]
+    );
+    assert_eq!(
+        h.p.call(
+            "groups.rights.agree",
+            &decide(&group, "a1", &for_jo, false, &version)
+        )
+        .1["error"],
+        "id_conflict"
+    );
+    let (_, receipts) = h.p.call("groups.receipts.list", &bot_at);
+    assert!(receipts["result"]["receipts"].is_array(), "{receipts}");
+
+    // The owner hands the Group to Jo. Sam's agreement, waiting from the
+    // earlier term, decides nothing now and agree is no longer offered.
+    let revision = h.p.call("groups.info", &at).1["result"]["revision"].clone();
+    let offer = json!({"groupId":group,"opId":"x1","expectedRevision":revision,
+        "successorMemberId":jo.id});
+    let (_, offer) = h.p.call("groups.transfer.offer", &offer);
+    assert!(offer["result"]["transferId"].is_string(), "{offer}");
+    let accept = json!({"groupId":jo.group,"opId":"t1","transferId":offer["result"]["transferId"],
+        "expectedRevision":revision});
+    let (_, accepted) = jo.p.call("groups.transfer.accept", &accept);
+    assert_eq!(accepted["result"]["state"], "accepted", "{accepted}");
+    let (_, status) = h.p.call(
+        "groups.transfer.status",
+        &json!({"groupId":group,"opId":"x1"}),
+    );
+    assert_eq!(status["result"]["state"], "committed", "{status}");
+    let now_version = agreed["result"]["version"].clone();
+    let (_, late) = h.p.call(
+        "groups.rights.agree",
+        &decide(&group, "late", &for_sam, true, &now_version),
+    );
+    assert!(late.get("result").is_none(), "{late}");
+    assert!(
+        ["cannot_check", "stale_revision", "owner_changed"]
+            .contains(&late["error"].as_str().unwrap()),
+        "{late}"
+    );
+    let offered = methods(&mut h.p, &group);
+    assert!(!has(&offered, "groups.rights.agree"), "{offered:?}");
+    for m in [jo.p, sam.p, h.p] {
+        kill(m);
+    }
+    let _ = h.stop.send(());
+}
