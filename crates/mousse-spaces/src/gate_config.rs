@@ -13,7 +13,9 @@
 //! verified genesis ([`crate::genesis::gate_genesis`], the same record and
 //! checks on standalone and managed servers) and nothing else, and its gate
 //! is started then. A Group without one stays `not_configured`, so its
-//! private requests are denied.
+//! private requests are denied. So does a Group whose owner named another
+//! keeper or witness in its genesis than the ones configured here: the
+//! server never opens a Group on a keeper its owner didn't sign for.
 //!
 //! No keeper or witness is asked while a lock shared by Groups is held: the
 //! launch lock only records what each Group is doing, and the gate adds a
@@ -23,12 +25,13 @@
 //! thread, never inside an async task.
 
 use crate::gate::{self, PrivateGate};
-use groups_log::fold::AccessState;
+use crate::genesis::Verified;
 use groups_log::gate::Closed;
 use groups_log::keeper::Keeper;
 use groups_log::net::{Endpoint, Genesis, RemoteKeeper, RemoteWitness};
 use groups_log::witness::Witness;
 use mousse_net_core::identity::{PublicKey, SoftwareKey};
+use spaces_core::wire::genesis::Keepers;
 use spaces_core::Id;
 use spaces_store::RemoteSession;
 use std::collections::HashMap;
@@ -98,8 +101,12 @@ struct Launch {
 type Remotes = (PublicKey, Box<dyn Keeper + Send>, Box<dyn Witness + Send>);
 
 impl Launch {
-    /// The remotes of one Group. Nothing is dialed until they are asked.
-    fn remotes(&self, genesis: &Genesis) -> Option<Remotes> {
+    /// The remotes of one Group, only when they are the keeper and witness
+    /// its owner named. Nothing is dialed until they are asked.
+    fn remotes(&self, genesis: &Genesis, named: &Keepers) -> Option<Remotes> {
+        if !owner_named(&self.keeper, &self.witness, named) {
+            return None;
+        }
         let keeper = RemoteKeeper::new(
             self.keeper.endpoint.clone(),
             self.keeper.key,
@@ -120,6 +127,12 @@ impl Launch {
         let witness: Box<dyn Witness + Send> = Box::new(witness);
         Some((self.keeper.key, keeper, witness))
     }
+}
+
+/// Whether the configured keeper and witness are the ones the Group's owner
+/// named in its genesis. Anything else is refused: closed.
+fn owner_named(keeper: &Remote, witness: &Remote, named: &Keepers) -> bool {
+    keeper.key == named.keeper && witness.key == named.witness
 }
 
 static LAUNCH: OnceLock<Launch> = OnceLock::new();
@@ -261,20 +274,20 @@ fn settle(groups: &Groups, group: Id, result: Option<Result<(), Closed>>, now: I
 }
 
 /// [`ensure`] against a given gate, launch record, clock, genesis and
-/// remotes.
+/// remotes. `remotes` gives none for keepers the owner didn't name.
 fn run(
     gate: &PrivateGate,
     groups: &Groups,
     group: Id,
     now: Instant,
-    genesis: impl FnOnce() -> Option<(AccessState, Genesis)>,
-    remotes: impl FnOnce(&Genesis) -> Option<Remotes>,
+    genesis: impl FnOnce() -> Option<Verified>,
+    remotes: impl FnOnce(&Genesis, &Keepers) -> Option<Remotes>,
 ) {
     let result = match step(groups, group, now) {
         Step::Wait => return,
         Step::Restart => Some(gate.start(group)),
-        Step::Configure => genesis().and_then(|(state, genesis)| {
-            let (key, keeper, witness) = remotes(&genesis)?;
+        Step::Configure => genesis().and_then(|(state, genesis, named)| {
+            let (key, keeper, witness) = remotes(&genesis, &named)?;
             Some(gate.open_new(state, key, keeper, witness))
         }),
     };
@@ -295,7 +308,7 @@ pub(crate) fn ensure(session: &RemoteSession<'_>, group: Id) {
         group,
         Instant::now(),
         || crate::genesis::gate_genesis(session, group),
-        |genesis| launch.remotes(genesis),
+        |genesis, named| launch.remotes(genesis, named),
     );
 }
 
@@ -303,16 +316,16 @@ pub(crate) fn ensure(session: &RemoteSession<'_>, group: Id) {
 /// `genesis`, as a client's first private request would, then report. A
 /// Group another call is opening right now is reported closed, without
 /// waiting for it. No shared lock is held while a keeper is asked.
-pub(crate) fn readiness(
-    group: Id,
-    genesis: impl FnOnce() -> Option<(AccessState, Genesis)>,
-) -> gate::Readiness {
+pub(crate) fn readiness(group: Id, genesis: impl FnOnce() -> Option<Verified>) -> gate::Readiness {
     match (LAUNCH.get(), gate::installed()) {
-        (Some(launch), Some(gate)) => {
-            readiness_with(gate, &launch.groups, group, Instant::now(), genesis, |g| {
-                launch.remotes(g)
-            })
-        }
+        (Some(launch), Some(gate)) => readiness_with(
+            gate,
+            &launch.groups,
+            group,
+            Instant::now(),
+            genesis,
+            |g, k| launch.remotes(g, k),
+        ),
         _ => gate::readiness(group),
     }
 }
@@ -322,8 +335,8 @@ fn readiness_with(
     groups: &Groups,
     group: Id,
     now: Instant,
-    genesis: impl FnOnce() -> Option<(AccessState, Genesis)>,
-    remotes: impl FnOnce(&Genesis) -> Option<Remotes>,
+    genesis: impl FnOnce() -> Option<Verified>,
+    remotes: impl FnOnce(&Genesis, &Keepers) -> Option<Remotes>,
 ) -> gate::Readiness {
     run(gate, groups, group, now, genesis, remotes);
     let readiness = gate.readiness(group);
@@ -462,15 +475,16 @@ mod tests {
             confirm, doubles, genesis, keeper, key, member, G, K, ME, OTHER, W,
         };
         use crate::gate::{PrivateGate, Readiness};
+        use crate::genesis::Verified;
         use groups_log::entry::Change;
-        use groups_log::fold::AccessState;
         use groups_log::gate::Closed;
         use groups_log::keeper::Keeper;
         use groups_log::net::Genesis;
         use groups_log::witness::Witness;
+        use spaces_core::wire::genesis::Keepers;
         use std::time::{Duration, Instant};
 
-        fn verified() -> Option<(AccessState, Genesis)> {
+        fn verified() -> Option<Verified> {
             Some((
                 genesis(),
                 Genesis {
@@ -479,10 +493,14 @@ mod tests {
                     owner_stay: crate::gate::tests::ANA,
                     writer: ME,
                 },
+                Keepers {
+                    keeper: key(99).public_key(),
+                    witness: key(97).public_key(),
+                },
             ))
         }
 
-        fn remotes(_: &Genesis) -> Option<Remotes> {
+        fn remotes(_: &Genesis, _: &Keepers) -> Option<Remotes> {
             let keeper: Box<dyn Keeper + Send> = Box::new(K);
             let witness: Box<dyn Witness + Send> = Box::new(W);
             Some((key(99).public_key(), keeper, witness))
@@ -514,6 +532,35 @@ mod tests {
                     generation: 1
                 }
             );
+        }
+
+        #[test]
+        fn a_keeper_the_owner_did_not_name_is_never_opened() {
+            use super::super::{owner_named, Remote};
+            use groups_log::net::Endpoint;
+            let remote = |n: u8| Remote {
+                endpoint: Endpoint {
+                    host: "k.example".into(),
+                    port: 1,
+                    ca: vec![],
+                    spki: [0; 32],
+                },
+                key: key(n).public_key(),
+            };
+            let named = verified().unwrap().2;
+            assert!(owner_named(&remote(99), &remote(97), &named));
+            assert!(!owner_named(&remote(98), &remote(97), &named));
+            assert!(!owner_named(&remote(99), &remote(96), &named));
+            // Swapped roles are not the owner's choice either.
+            assert!(!owner_named(&remote(97), &remote(99), &named));
+
+            // With no remotes for it, the Group stays not_configured, and is
+            // looked at again on its next request.
+            doubles();
+            let (gate, groups) = (PrivateGate::new(ME), Groups::default());
+            run(&gate, &groups, G, Instant::now(), verified, |_, _| None);
+            assert_eq!(gate.readiness(G), Readiness::NotConfigured);
+            assert_eq!(at(&groups), None);
         }
 
         #[test]
