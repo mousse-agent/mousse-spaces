@@ -442,10 +442,13 @@ pub(super) async fn state<S: PolicySource>(
     Ok((state, access))
 }
 
-/// Errors a reader may see; anything else is `cannot_check`.
+/// Errors a reader may see; anything else is `cannot_check`. A hosted
+/// Group's member challenge stays explicit: `pass_required` (raised with
+/// `pass.needed` before anything is read) passes through, so the desktop
+/// supplies the pass and retries instead of seeing an unknown state.
 pub(super) fn outward<T>(r: Result<T>) -> Result<T> {
     r.map_err(|e| {
-        if e == INVALID || e == NOT_AVAILABLE {
+        if e == INVALID || e == NOT_AVAILABLE || e == crate::profile::PASS_REQUIRED {
             e
         } else {
             CANNOT_CHECK
@@ -706,4 +709,24 @@ pub fn unchecked() -> Status {
     Status::Bare(Bare {
         notice: BareNotice::CannotCheck,
     })
+}
+
+#[cfg(test)]
+mod outward_tests {
+    use super::*;
+
+    #[test]
+    fn a_reader_sees_invalid_not_available_and_a_pass_challenge_and_nothing_else() {
+        for kept in [INVALID, NOT_AVAILABLE, crate::profile::PASS_REQUIRED] {
+            assert_eq!(outward::<()>(Err(kept)), Err(kept), "{}", kept.code());
+        }
+        for closed in ["unavailable", "access_denied", "stale_revision", "busy"] {
+            assert_eq!(
+                outward::<()>(Err(Failure(closed))),
+                Err(CANNOT_CHECK),
+                "{closed}"
+            );
+        }
+        assert_eq!(outward(Ok(1)), Ok(1));
+    }
 }
