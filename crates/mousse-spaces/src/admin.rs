@@ -753,6 +753,14 @@ fn respond(engine: &Engine, body: &[u8], clock: &dyn Fn() -> u64) -> Value {
             };
             finish_stage(&m.store, request, until, clock)
         }
+        // Whether this Space's private gate is open on verified keeper and
+        // witness proofs. Owner-only, host-local: this socket. Never enables.
+        "private_gate" => {
+            if f.finish().is_err() {
+                return error("invalid_request");
+            }
+            crate::gate::readiness_reply(space)
+        }
         _ => error("invalid_request"),
     }
 }
