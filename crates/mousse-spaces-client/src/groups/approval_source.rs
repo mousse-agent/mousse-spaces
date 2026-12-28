@@ -67,7 +67,7 @@ fn holds(state: &PolicyState, bot: &str, ability: &str, asker: &str) -> bool {
     state
         .rights
         .iter()
-        .filter(|r| r.bot == bot && r.ability == ability)
+        .filter(|r| r.bot == bot && r.ability == ability && in_term(state, r))
         .any(|r| {
             r.to.iter().any(|s| match s {
                 Subject::Everyone => true,
@@ -77,6 +77,21 @@ fn holds(state: &PolicyState, bot: &str, ability: &str, asker: &str) -> bool {
                 }),
             })
         })
+}
+
+/// Whether a right counts in the owner term the state is judged in
+/// (`agree::in_term`): open to everyone, or agreed in exactly this term for
+/// exactly this Group owner. A grant from an earlier term holds nothing
+/// until the bot's owner agrees to the new owner's term (`new_group_owner`);
+/// it is never silently reused. A state judged in no term (`None`) has no
+/// owner term to hold a grant to.
+pub(crate) fn in_term(state: &PolicyState, r: &super::policy::Right) -> bool {
+    let Some(term) = state.group_owner_term else {
+        return true;
+    };
+    r.to.contains(&Subject::Everyone)
+        || (r.group_owner.as_deref() == Some(state.group_owner.as_str())
+            && r.group_owner_term == Some(term))
 }
 
 /// Whether a right of `ability` names `asker` directly (not everyone, not a
@@ -335,6 +350,136 @@ mod tests {
             group_owner_term: None,
             alone: None,
         }
+    }
+
+    /// Mina's bot `b`, its answer right naming Jo, saved in Mina's term;
+    /// the Group owned by `owner` and judged in `term` (`agree::in_term`),
+    /// with the bot owner's committed term answers `decided` applied.
+    fn owned_state(
+        owner: &str,
+        term: u64,
+        decided: &[super::super::agreements::Settled],
+    ) -> PolicyState {
+        use super::super::policy::{Bot, Member};
+        let member = |stay: &str| Member {
+            member_id: format!("m-{stay}"),
+            stay: stay.into(),
+            guest: None,
+            admin: None,
+        };
+        let mut answer = right(
+            vec![Subject::Person {
+                person: "m-jo".into(),
+                stay: "jo".into(),
+            }],
+            None,
+        );
+        answer.ability = "answer".into();
+        answer.group_owner = Some("mina".into());
+        let mut s = PolicyState {
+            current: true,
+            group: "g".into(),
+            group_owner: owner.into(),
+            group_owner_term: None,
+            members: vec![member("mina"), member("kim"), member("jo")],
+            roles: vec![],
+            places: vec![],
+            bots: vec![Bot {
+                id: "b".into(),
+                owner: Some("mina".into()),
+                operators: None,
+                paused: false,
+            }],
+            abilities: vec![],
+            rights: vec![answer],
+            rights_version: "rv".into(),
+            source_version: "sv".into(),
+            now: 1,
+        };
+        super::super::agree::in_term(&mut s, term);
+        super::super::agreements::settle(&mut s, "mina", decided).unwrap();
+        s
+    }
+
+    /// The bot owner's answer to the one term agreement waiting in `s`.
+    fn term_answer(s: &PolicyState, yes: bool) -> (String, super::super::agreements::Settled) {
+        use super::super::agreements::{decide, pending, Decision, Kind, Outcome, Settled};
+        let versions = [("b".to_owned(), 1)].into();
+        let waiting = pending(s, "mina", &versions, &[]).unwrap();
+        assert_eq!(waiting.len(), 1, "{waiting:?}");
+        let p = &waiting[0];
+        assert_eq!(p.kind, Kind::NewGroupOwner);
+        assert_eq!(p.member_id, format!("m-{}", s.group_owner));
+        let d = Decision {
+            group_id: "g".into(),
+            op_id: "op".into(),
+            expected_version: 1,
+            bot_id: "b".into(),
+            agreement_id: p.agreement_id.clone(),
+            yes,
+        };
+        let out = decide(s, "mina", 1, &d, None).unwrap();
+        assert_eq!(matches!(out, Outcome::Agreed(_)), yes, "{out:?}");
+        let settled = Settled {
+            bot_id: "b".into(),
+            kind: Kind::NewGroupOwner,
+            stay: s.group_owner.clone(),
+            member_id: p.member_id.clone(),
+            role_id: None,
+            join_id: None,
+            term: s.group_owner_term,
+            ability_ids: p.ability_ids.clone(),
+            yes,
+        };
+        (p.agreement_id.clone(), settled)
+    }
+
+    #[test]
+    fn each_new_owner_term_needs_a_fresh_agreement_and_an_earlier_one_holds_nothing() {
+        use super::super::agreements::{decide, pending, Decision};
+        let versions = [("b".to_owned(), 1)].into();
+        // The original term: Mina's grant holds, nothing waits.
+        let first = owned_state("mina", 0, &[]);
+        assert!(may_ask(&first, "b", "jo"));
+        assert!(pending(&first, "mina", &versions, &[]).unwrap().is_empty());
+
+        // (b) Handed to Kim (term 1): the earlier grant holds nothing yet.
+        let handed = owned_state("kim", 1, &[]);
+        assert!(!may_ask(&handed, "b", "jo"));
+        // (a) Kim's term is listed for Mina and decided yes.
+        let (kim_term, yes_kim) = term_answer(&handed, true);
+        // Committed, then read back on a fresh state: the grant applies.
+        let agreed = owned_state("kim", 1, std::slice::from_ref(&yes_kim));
+        assert!(may_ask(&agreed, "b", "jo"));
+        assert!(pending(&agreed, "mina", &versions, &[kim_term.clone()])
+            .unwrap()
+            .is_empty());
+        // A no leaves it holding nothing, and it never waits again.
+        let (_, no_kim) = term_answer(&handed, false);
+        let declined = owned_state("kim", 1, &[no_kim]);
+        assert!(!may_ask(&declined, "b", "jo"));
+        assert!(pending(&declined, "mina", &versions, &[kim_term.clone()])
+            .unwrap()
+            .is_empty());
+
+        // (c) Back to Mina (term 2): Kim's yes is not reused.
+        let returned = owned_state("mina", 2, std::slice::from_ref(&yes_kim));
+        assert!(!may_ask(&returned, "b", "jo"));
+        // The term-1 agreement decides nothing in term 2.
+        let late = Decision {
+            group_id: "g".into(),
+            op_id: "late".into(),
+            expected_version: 1,
+            bot_id: "b".into(),
+            agreement_id: kim_term.clone(),
+            yes: true,
+        };
+        assert!(decide(&returned, "mina", 1, &late, None).is_err());
+        // Mina's own new term is a fresh agreement, with its own ID.
+        let (mina_term, yes_mina) = term_answer(&returned, true);
+        assert_ne!(mina_term, kim_term);
+        let back = owned_state("mina", 2, &[yes_kim, yes_mina]);
+        assert!(may_ask(&back, "b", "jo"));
     }
 
     #[test]
