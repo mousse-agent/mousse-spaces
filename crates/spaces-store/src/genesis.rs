@@ -76,8 +76,11 @@ fn owner(db: &Connection) -> Result<Id> {
 pub struct StoredGenesis {
     /// The signed record, as the creating device sent it.
     pub signed: Vec<u8>,
-    /// The owner is still the member the record names, and the device that
-    /// signed it is still theirs and not revoked.
+    /// The Group is still in its original owner term: no ownership transfer
+    /// was ever recorded (owner term 0, no `owner_transfers` row), the owner
+    /// is still the member the record names, and the device that signed it
+    /// is still theirs and not revoked. A return to the original owner is
+    /// not unchanged: any later term needs the transfer chain ([`attested`]).
     pub owner_unchanged: bool,
 }
 
@@ -101,9 +104,12 @@ pub(crate) fn stored(db: &Connection) -> Result<Option<StoredGenesis>> {
     let Some((stay, device, signed)) = row else {
         return Ok(None);
     };
+    // The original term only: any recorded transfer or later term, even a
+    // return to the founder, is a change (spec/local-owner-transfer.md).
+    let original = owner_term(db)? == 0 && transfers(db)?.is_empty();
     Ok(Some(StoredGenesis {
         signed,
-        owner_unchanged: owner_unchanged(db, stay, &device)?,
+        owner_unchanged: original && owner_unchanged(db, stay, &device)?,
     }))
 }
 
@@ -930,5 +936,121 @@ mod tests {
         // Decided before the transfer: refused now; in the new term: counts.
         assert!(!vouched(&early));
         assert!(vouched(&receipt(term)));
+    }
+
+    // ——— A return to the founder, and the founder's device ———
+
+    #[test]
+    fn an_intact_return_holds_local_only_through_the_full_chain() {
+        let (_tmp, service, owner, created, ada) = local_group();
+        transfer(&service, &created, &owner, ada, &key(2), [3; 16]).unwrap();
+        transfer(&service, &created, &key(2), created.owner, &owner, [4; 16]).unwrap();
+        // Back with the founder, the founder's device active: still not the
+        // original term, so not "unchanged"; the chain carries authority.
+        let stored = service.genesis(created.group).unwrap().unwrap();
+        assert!(!stored.owner_unchanged);
+        assert_eq!(
+            authority_of(&service, &created, &owner),
+            Authority::Local { writer: writer() }
+        );
+    }
+
+    #[test]
+    fn a_return_with_incomplete_history_has_no_authority() {
+        let (_tmp, service, owner, created, ada) = local_group();
+        transfer(&service, &created, &owner, ada, &key(2), [3; 16]).unwrap();
+        transfer(&service, &created, &key(2), created.owner, &owner, [4; 16]).unwrap();
+        // The first transfer's record is gone: the founder is owner again,
+        // device active, yet nothing proves how ownership got back.
+        service
+            .with(created.group, |db| {
+                db.execute(
+                    "DELETE FROM owner_transfers WHERE revision=(SELECT MIN(revision) FROM owner_transfers)",
+                    [],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        assert!(
+            !service
+                .genesis(created.group)
+                .unwrap()
+                .unwrap()
+                .owner_unchanged
+        );
+        assert_eq!(
+            authority_of(&service, &created, &owner),
+            Authority::Unspecified
+        );
+    }
+
+    #[test]
+    fn a_later_term_without_any_recorded_transfer_has_no_authority() {
+        let (_tmp, service, owner, created, _ada) = local_group();
+        // A term set (an attempted or unrecorded transfer), owner unchanged.
+        service
+            .with(created.group, |db| set_owner_term(db, 3))
+            .unwrap();
+        assert!(
+            !service
+                .genesis(created.group)
+                .unwrap()
+                .unwrap()
+                .owner_unchanged
+        );
+        assert_eq!(
+            authority_of(&service, &created, &owner),
+            Authority::Unspecified
+        );
+    }
+
+    #[test]
+    fn a_keeper_group_stays_fenced_after_a_return() {
+        let (_tmp, service, owner, created) = setup();
+        let mut kept = record(&created, &owner);
+        kept.keepers = Some(spaces_core::wire::genesis::Keepers {
+            keeper: key(10).public_key(),
+            witness: key(11).public_key(),
+        });
+        service
+            .session(created.group, &owner)
+            .unwrap()
+            .submit_genesis(&kept.signed_with(&owner).unwrap())
+            .unwrap();
+        let ada = admit(&service, &created, &owner, 2, [2; 16]);
+        transfer(&service, &created, &owner, ada, &key(2), [3; 16]).unwrap();
+        transfer(&service, &created, &key(2), created.owner, &owner, [4; 16]).unwrap();
+        assert!(
+            !service
+                .genesis(created.group)
+                .unwrap()
+                .unwrap()
+                .owner_unchanged
+        );
+        assert_eq!(
+            authority_of(&service, &created, &owner),
+            Authority::Unspecified
+        );
+    }
+
+    #[test]
+    fn after_a_transfer_the_founders_device_no_longer_matters() {
+        let (_tmp, service, owner, created, ada) = local_group();
+        transfer(&service, &created, &owner, ada, &key(2), [3; 16]).unwrap();
+        // The founder's creating device is revoked: the chain, not that
+        // device, carries authority after term 0.
+        service
+            .with(created.group, |db| {
+                db.execute(
+                    "UPDATE devices SET revoked=1 WHERE pub=?",
+                    [owner.public_key().as_bytes().as_slice()],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            authority_of(&service, &created, &key(2)),
+            Authority::Local { writer: writer() }
+        );
     }
 }
