@@ -798,6 +798,8 @@ dependencies = [
  "mousse-net-core",
  "rcgen",
  "sha2",
+ "spaces-core",
+ "spaces-store",
  "tempfile",
  "tokio",
  "tokio-rustls",

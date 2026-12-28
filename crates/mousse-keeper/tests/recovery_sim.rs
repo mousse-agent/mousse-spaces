@@ -1086,3 +1086,278 @@ fn r4_all_three_restored_opens_on_old_state_expected_failure() {
     log(run, format!("a device holding a proof of position {device_saw} refuses the restored keeper's proof: {device:?}"));
     env.evidence(run, &srv);
 }
+
+// ---------------------------------------------------------------- S7: rights
+
+/// The server's `spaces-store`: a real Group store in its own folder, holding
+/// the rights rows the current server reads (`bot_rights`, `bot_right_roles`,
+/// `role_members`). Mina owns it; Jo (log stay PRIYA) is a member; Jo's bot
+/// Build answers.
+struct StoreSide {
+    root: PathBuf,
+    store: Option<spaces_store::Service>,
+    group: spaces_core::Id,
+    jo: spaces_core::Id,
+    build: spaces_core::Id,
+}
+
+const MINA: u8 = 31;
+const JO: u8 = 32;
+const BUILD: u8 = 33;
+const OPS: [u8; 16] = [0x0b; 16];
+const ANSWER_RIGHT: [u8; 16] = [0x0c; 16];
+
+impl StoreSide {
+    fn new(root: PathBuf) -> Self {
+        use spaces_core::Command::{Admit, RegisterBot};
+        std::fs::create_dir_all(&root).unwrap();
+        let mut store = spaces_store::Service::open(&root).unwrap();
+        let g = store.create(&key(MINA), [1; 16], "Atlas", "Mina").unwrap();
+        let mina = store.session(g.group, &key(MINA)).unwrap();
+        let jo = mina
+            .apply(
+                [2; 16],
+                1,
+                Admit {
+                    display: "Jo".into(),
+                    key: key(JO).public_key(),
+                    admin: false,
+                },
+            )
+            .unwrap()
+            .id;
+        let as_jo = store.session(g.group, &key(JO)).unwrap();
+        let build = as_jo
+            .apply(
+                [3; 16],
+                2,
+                RegisterBot {
+                    name: "Build".into(),
+                    key: key(BUILD).public_key(),
+                },
+            )
+            .unwrap()
+            .id;
+        drop((mina, as_jo));
+        Self {
+            root,
+            store: Some(store),
+            group: g.group,
+            jo,
+            build,
+        }
+    }
+
+    fn store(&self) -> &spaces_store::Service {
+        self.store.as_ref().unwrap()
+    }
+
+    fn owner_does(&self, op: u8, command: spaces_core::Command) {
+        let s = self.store().session(self.group, &key(MINA)).unwrap();
+        let rev = s.view().unwrap().revision;
+        s.apply([op; 16], rev, command).unwrap();
+    }
+
+    fn answer_right(&self, roles: Vec<spaces_core::Id>) -> spaces_core::Command {
+        spaces_core::Command::SetAnswerRight {
+            bot: self.build,
+            right: spaces_core::rights::AnswerRight {
+                everyone: false,
+                roles,
+                people: vec![],
+            },
+        }
+    }
+
+    /// What the current server says Jo may do with Build, from its own disk:
+    /// `spaces_store::rights::may_ask` behind `Session::answer_right`, the
+    /// same predicate as `check_reply` (bot reply commit), `bots::mentions`
+    /// (`allowed`) and the request chain check (`requests.rs`).
+    fn jo_may_ask(&self) -> Option<bool> {
+        let s = self.store().session(self.group, &key(JO)).unwrap();
+        s.answer_right(self.build).unwrap().allowed
+    }
+
+    fn snapshot(&mut self, into: &Path) {
+        self.store = None;
+        copy_tree(&self.root, into);
+        self.store = Some(spaces_store::Service::open(&self.root).unwrap());
+    }
+
+    fn restore(&mut self, from: &Path) {
+        self.store = None;
+        std::fs::remove_dir_all(&self.root).unwrap();
+        copy_tree(from, &self.root);
+        self.store = Some(spaces_store::Service::open(&self.root).unwrap());
+    }
+}
+
+fn copy_tree(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for e in std::fs::read_dir(from).unwrap().flatten() {
+        let target = to.join(e.file_name());
+        if e.file_type().unwrap().is_dir() {
+            copy_tree(&e.path(), &target);
+        } else {
+            std::fs::copy(e.path(), target).unwrap();
+        }
+    }
+}
+
+/// The D5 rule (store-only rights never count), as `stage4-d5` a2a90fa
+/// writes `PrivateGate::may_ask`: an open gate whose state a fresh keeper
+/// proof confirms, the member present, and a confirmed `answer` right for
+/// the bot that holds the member. `Unconfirmed` is cannot_check. A model of
+/// that commit's predicate, run here on the simulated server's gate.
+fn confirmed_may_ask(srv: &Srv, bot: &[u8; 16], stay: &Stay) -> Result<(), Error> {
+    if !srv.gate.is_open() {
+        return Err(Error::Unconfirmed);
+    }
+    let n = nonce();
+    let proof = srv.keeper.head(n).map_err(|_| Error::Unconfirmed)?;
+    let state = srv.gate.state();
+    fresh(
+        state,
+        &Check {
+            proof: &proof,
+            nonce: &n,
+            keeper: &srv.keeper_pub,
+            witness: &Seen {
+                position: state.position,
+            },
+        },
+    )?;
+    if !state.members.contains(stay) {
+        return Err(Error::NotAllowed);
+    }
+    let held = state
+        .rights
+        .values()
+        .any(|r| r.bot == *bot && r.ability == "answer" && state.holds(&r.id, stay));
+    held.then_some(()).ok_or(Error::Unconfirmed)
+}
+
+/// Scenario 7 (R2, rights): a right granted through a role is revoked and
+/// confirmed by the keeper and witness processes; the server's store and
+/// state are restored from before the revocation, honest peers offline.
+#[test]
+fn s7_r2_restored_revoked_right() {
+    use groups_log::entry::{Right, Subject};
+    let run = "S7/R2";
+    log(
+        run,
+        "SIMULATION (single machine, synthetic): server store restored from before a right revocation",
+    );
+    let env = Env::new();
+    log(
+        run,
+        format!(
+            "keeper pid={} witness pid={} (independent processes, own folders)",
+            env.keeper.child.as_ref().unwrap().id(),
+            env.witness.child.as_ref().unwrap().id()
+        ),
+    );
+    let mut srv = three_members(run, &env);
+    let mut store = StoreSide::new(env.path("server-store"));
+    let bot: [u8; 16] = store.build;
+
+    // Grant through a role, at the keeper and witness and in the store.
+    srv.confirm(
+        run,
+        0x21,
+        Change::Role {
+            role: OPS,
+            version: 1,
+            members: vec![PRIYA],
+        },
+    );
+    srv.confirm(
+        run,
+        0x22,
+        Change::Right(Right {
+            id: ANSWER_RIGHT,
+            version: 1,
+            bot,
+            ability: "answer".into(),
+            to: vec![Subject::Role(OPS)],
+        }),
+    );
+    store.owner_does(
+        0x21,
+        spaces_core::Command::SaveRole {
+            role: OPS,
+            name: "Ops".into(),
+            members: vec![store.jo],
+        },
+    );
+    store.owner_does(0x22, store.answer_right(vec![OPS]));
+    assert_eq!(confirmed_may_ask(&srv, &bot, &PRIYA), Ok(()));
+    assert_eq!(store.jo_may_ask(), Some(true));
+    log(
+        run,
+        "granted through role Ops (position 4): confirmed rule Ok, store allowed=Some(true)",
+    );
+
+    let before = srv.stored();
+    store.snapshot(&env.path("server-store-at-4"));
+
+    srv.confirm(
+        run,
+        0x23,
+        Change::RightRevoked {
+            right: ANSWER_RIGHT,
+            version: 2,
+        },
+    );
+    store.owner_does(0x23, store.answer_right(vec![]));
+    assert_eq!(
+        confirmed_may_ask(&srv, &bot, &PRIYA),
+        Err(Error::Unconfirmed)
+    );
+    assert_eq!(store.jo_may_ask(), Some(false));
+    log(run, "revoked, confirmed at keeper and witness (position 5): confirmed rule Unconfirmed, store allowed=Some(false)");
+    drop(srv);
+
+    log(
+        run,
+        "server store and state restored to position 4, no device online",
+    );
+    store.restore(&env.path("server-store-at-4"));
+    let mut srv = Srv::boot(&env, before);
+
+    // Before any access: closed, and the confirmed rule can't check.
+    assert_eq!(srv.start_once(run), Err(Closed::Behind));
+    let gate_before = confirmed_may_ask(&srv, &bot, &PRIYA);
+    assert_eq!(gate_before, Err(Error::Unconfirmed));
+    log(
+        run,
+        format!("before catch-up, confirmed rule (D5): {gate_before:?} = cannot_check"),
+    );
+    let disk_before = store.jo_may_ask();
+    log(
+        run,
+        format!("before catch-up, store rule (this revision's server): allowed={disk_before:?}"),
+    );
+
+    assert_eq!(srv.open(run), Ok(()));
+    assert_eq!(srv.gate.state().position, 5);
+    assert!(!srv.gate.state().rights.contains_key(&ANSWER_RIGHT));
+    let gate_after = confirmed_may_ask(&srv, &bot, &PRIYA);
+    assert_eq!(gate_after, Err(Error::Unconfirmed));
+    log(run, format!("after catch-up (open at 5): right absent from confirmed state; confirmed rule {gate_after:?}"));
+    let disk_after = store.jo_may_ask();
+    log(
+        run,
+        format!("after catch-up, store rule: allowed={disk_after:?}"),
+    );
+
+    // The store-only rule revives the right: the expected failure until D5.
+    assert_eq!(disk_before, Some(true));
+    assert_eq!(disk_after, Some(true));
+    log(
+        run,
+        "EXPECTED FAILURE UNTIL D5: the restored store revives the right (allowed=Some(true)) before and after the gate catches up; \
+         decided by spaces-store rights::may_ask from bot_rights/bot_right_roles/role_members, with no gate check",
+    );
+    env.evidence(run, &srv);
+}
