@@ -230,7 +230,10 @@ fn tables(db: &Connection) -> Result<()> {
 }
 
 /// This device's seal key for one Group, made on first use.
-fn seal_key(db: &Connection, scope: &str) -> Result<mousse_net_core::identity::SoftwareKey> {
+pub(super) fn seal_key(
+    db: &Connection,
+    scope: &str,
+) -> Result<mousse_net_core::identity::SoftwareKey> {
     tables(db)?;
     let saved: Option<zeroize::Zeroizing<Vec<u8>>> = db
         .query_row(
