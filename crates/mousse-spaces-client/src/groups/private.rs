@@ -974,6 +974,9 @@ pub(super) async fn current_key(
 ) -> Result<(ConversationKey, Vec<Skipped>)> {
     let mut keys = client.private_epoch_keys(c.id, seal).await?;
     if let Some(key) = keys.remove(&c.epoch) {
+        // Never send under a record sealed to a device that is not exactly
+        // the readers' current ones.
+        client.private_check_sealed(c.id, c.epoch).await?;
         return Ok((key, Vec::new()));
     }
     let new = client

@@ -337,6 +337,17 @@ impl KeyRecord {
             .verify(&self.signed_bytes(), &self.signature)
             .map_err(|_| Error::Signature)
     }
+
+    /// Whether this record is sealed to exactly `devices`: none missing,
+    /// none extra. `devices` may be in any order; repeats count once.
+    pub fn sealed_to_exactly(&self, devices: &[PublicKey]) -> bool {
+        let mut want = devices.to_vec();
+        want.sort();
+        want.dedup();
+        let mut have: Vec<&PublicKey> = self.sealed.iter().map(|(d, _)| d).collect();
+        have.sort();
+        have.len() == want.len() && have.iter().zip(&want).all(|(h, w)| *h == w)
+    }
 }
 
 /// Seal `key` to every device in `devices` for `epoch` and sign the record
@@ -486,6 +497,21 @@ mod tests {
             signer,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn sealed_to_exactly_names_every_device_and_no_other() {
+        let key = ConversationKey::generate().unwrap();
+        let (sender, a, b, c) = (device(1), device(2), device(3), device(4));
+        let r = record(&key, &sender, &[a.public_key(), b.public_key()]);
+        assert!(r.sealed_to_exactly(&[b.public_key(), a.public_key()]));
+        assert!(r.sealed_to_exactly(&[a.public_key(), b.public_key(), a.public_key()]));
+        assert!(!r.sealed_to_exactly(&[a.public_key()]), "one missing");
+        assert!(
+            !r.sealed_to_exactly(&[a.public_key(), b.public_key(), c.public_key()]),
+            "one extra"
+        );
+        assert!(!r.sealed_to_exactly(&[a.public_key(), c.public_key()]));
     }
 
     fn same(a: &ConversationKey, b: &ConversationKey) -> bool {

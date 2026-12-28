@@ -284,6 +284,54 @@ mod tests {
         assert_eq!(context.base_nonce.to_vec(), h(BASE_NONCE));
     }
 
+    /// The default suite, DHKEM(P-256, HKDF-SHA256), HKDF-SHA256,
+    /// AES-256-GCM (aead_id 0x0002), base mode: the CFRG HPKE test vector
+    /// (draft-irtf-cfrg-hpke `test-vectors.json`, mode 0, kem 16, kdf 1,
+    /// aead 2; RFC 9180's appendix has no vector for this exact suite) and
+    /// its first encryption.
+    #[test]
+    fn cfrg_p256_sha256_aes256gcm_base_vector() {
+        let aes = Aead::Aes256Gcm;
+        let info = h("4f6465206f6e2061204772656369616e2055726e");
+        let ikm_e = h("a90d3417c3da9cb6c6ae19b4b5dd6cc9529a4cc24efb7ae0ace1f31887a8cd6c");
+        let pk_em = h("04c06b4f6bebc7bb495cb797ab753f911aff80aefb86fd8b6fcc35525f3ab5f03e0b21bd31a86c6048af3cb2d98e0d3bf01da5cc4c39ff5370d331a4f1f7d5a4e0");
+        let ikm_r = h("a0ce15d49e28bd47a18a97e147582d814b08cbe00109fed5ec27d1b4e9f6f5e3");
+        let pk_rm = h("04abc7e49a4c6b3566d77d0304addc6ed0e98512ffccf505e6a8e3eb25c685136f853148544876de76c0f2ef99cdc3a05ccf5ded7860c7c021238f9e2073d2356c");
+        let sk_rm = h("317f915db7bc629c48fe765587897e01e282d3e8445f79f27f65d031a88082b2");
+        let pt = h("4265617574792069732074727574682c20747275746820626561757479");
+        let aad = h("436f756e742d30");
+        let ct = h("58c61a45059d0c5704560e9d88b564a8b63f1364b8d1fcb3c4c6ddc1d291742465e902cd216f8908da49f8f96f");
+
+        let e = derive_key_pair(&ikm_e).unwrap();
+        assert_eq!(
+            e.secret_bytes().to_vec(),
+            h("90345e3a1d116c1dd39ae76d95ab858c142223a63e44f8f85318cfa91a84858e")
+        );
+        assert_eq!(e.public_key().as_bytes().to_vec(), pk_em);
+        let r = derive_key_pair(&ikm_r).unwrap();
+        assert_eq!(r.secret_bytes().to_vec(), sk_rm);
+        assert_eq!(r.public_key().as_bytes().to_vec(), pk_rm);
+
+        let (enc, shared) = encap_with_ikm(&r.public_key(), &ikm_e).unwrap();
+        assert_eq!(enc.to_vec(), pk_em);
+        assert_eq!(
+            shared.to_vec(),
+            h("48893fecd82f7c3456af6a42d8f56325d21e08c10fa81299986aaff54cde7b49")
+        );
+        let context = key_schedule(aes, &shared, &info);
+        assert_eq!(
+            context.key.to_vec(),
+            h("ee16802a936d5f544771131900ee6973d0551de9e852ece2ef34bf0d5f9e1d1d")
+        );
+        assert_eq!(context.base_nonce.to_vec(), h("9bc50980832a7b4b58c40161"));
+
+        let sealed = seal_with_ikm(aes, &r.public_key(), &ikm_e, &info, &aad, &pt).unwrap();
+        let mut expected = pk_em.clone();
+        expected.extend_from_slice(&ct);
+        assert_eq!(sealed, expected);
+        assert_eq!(open(aes, &r, &info, &aad, &sealed).unwrap().to_vec(), pt);
+    }
+
     #[test]
     fn rfc9180_a51_single_shot_seal_and_open() {
         let r = derive_key_pair(&h(IKM_R)).unwrap();
