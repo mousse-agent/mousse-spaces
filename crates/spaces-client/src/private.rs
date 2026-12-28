@@ -55,6 +55,8 @@ pub struct Reply {
     pub bot: Option<Id>,
     pub text: String,
     pub mentions: Vec<Id>,
+    /// Structured data sealed with the words, when the writer put any.
+    pub data: Option<Vec<u8>>,
 }
 
 /// A device whose seal key was not sealed to, because its proof failed.
@@ -75,6 +77,8 @@ pub struct NewKey {
 pub struct Opened {
     pub head: u64,
     pub replies: Vec<Reply>,
+    /// The readers and bots of each epoch's verified key record, by epoch.
+    pub readers: BTreeMap<u64, (Vec<Id>, Vec<Id>)>,
 }
 
 fn sealing(_: spaces_seal::Error) -> Error {
@@ -82,21 +86,32 @@ fn sealing(_: spaces_seal::Error) -> Error {
 }
 
 /// What is sealed: the words and the bots they mention.
-pub(crate) fn payload(text: &str, mut mentions: Vec<Id>) -> Result<Vec<u8>> {
+pub(crate) fn payload(text: &str, mentions: Vec<Id>) -> Result<Vec<u8>> {
+    payload_with(text, mentions, None)
+}
+
+/// The same with optional structured data (field 3), sealed with the words.
+fn payload_with(text: &str, mut mentions: Vec<Id>, data: Option<&[u8]>) -> Result<Vec<u8>> {
     mentions.sort_unstable();
     mentions.dedup();
     if text.trim().is_empty() || mentions.len() > MENTIONS {
         return Err(Error::Invalid);
     }
     let ids = mentions.iter().map(|id| Bytes(id.to_vec())).collect();
-    let body = pack(vec![(1, Text(text.into())), (2, Array(ids))]);
+    let mut fields = vec![(1, Text(text.into())), (2, Array(ids))];
+    if let Some(data) = data {
+        fields.push((3, Bytes(data.to_vec())));
+    }
+    let body = pack(fields);
     if body.len() > PAYLOAD {
         return Err(Error::Limit);
     }
     Ok(body)
 }
 
-fn unpayload(body: &[u8]) -> Result<(String, Vec<Id>)> {
+type Unsealed = (String, Vec<Id>, Option<Vec<u8>>);
+
+fn unpayload(body: &[u8]) -> Result<Unsealed> {
     let mut f = Fields::decode(body)?;
     let text = f.text(1)?;
     let mut mentions = Vec::new();
@@ -106,11 +121,16 @@ fn unpayload(body: &[u8]) -> Result<(String, Vec<Id>)> {
         };
         mentions.push(Id::try_from(raw.as_slice()).map_err(|_| Error::Invalid)?);
     }
+    let data = match f.optional(3) {
+        None => None,
+        Some(Bytes(raw)) => Some(raw),
+        Some(_) => return Err(Error::Invalid),
+    };
     f.finish()?;
     if mentions.len() > MENTIONS || mentions.windows(2).any(|w| w[0] >= w[1]) {
         return Err(Error::Invalid);
     }
-    Ok((text, mentions))
+    Ok((text, mentions, data))
 }
 
 impl<K: SpaceSigner + ?Sized> Client<'_, K> {
@@ -265,7 +285,23 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
         text: &str,
         mentions: Vec<Id>,
     ) -> Result<Vec<u8>> {
-        let body = payload(text, mentions)?;
+        self.private_prepare_with(key, conversation, epoch, id, created, text, mentions, None)
+    }
+
+    /// [`Client::private_prepare`] with structured data sealed with the words.
+    #[allow(clippy::too_many_arguments)]
+    pub fn private_prepare_with(
+        &self,
+        key: &ConversationKey,
+        conversation: Id,
+        epoch: u64,
+        id: Id,
+        created: u64,
+        text: &str,
+        mentions: Vec<Id>,
+        data: Option<&[u8]>,
+    ) -> Result<Vec<u8>> {
+        let body = payload_with(text, mentions, data)?;
         let sealed = spaces_seal::encrypt(key, self.group, conversation, id, epoch, &body)
             .map_err(sealing)?;
         let message = Message {
@@ -366,20 +402,32 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
         Ok(wp::Opened::decode(f)?)
     }
 
-    /// The keys this device can open, by epoch, from the records it may use.
+    /// The keys this device can open, by epoch, from the records it may use,
+    /// and the readers and bots each verified record names.
+    #[allow(clippy::type_complexity)]
     fn private_keys(
         &self,
         id: Id,
         records: &[Vec<u8>],
         seal: &SoftwareKey,
-    ) -> Result<BTreeMap<u64, ConversationKey>> {
+    ) -> Result<(
+        BTreeMap<u64, ConversationKey>,
+        BTreeMap<u64, (Vec<Id>, Vec<Id>)>,
+    )> {
         let mut keys = BTreeMap::new();
+        let mut readers = BTreeMap::new();
         for raw in records {
             let record = KeyRecord::decode(raw).map_err(sealing)?;
             record.verify().map_err(sealing)?;
             if record.group != self.group
                 || record.conversation != id
                 || record.readers.binary_search(&self.member).is_err()
+            {
+                return Err(Error::Invalid);
+            }
+            if readers
+                .insert(record.epoch, (record.readers.clone(), record.bots.clone()))
+                .is_some()
             {
                 return Err(Error::Invalid);
             }
@@ -390,7 +438,7 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
                 }
             }
         }
-        Ok(keys)
+        Ok((keys, readers))
     }
 
     /// The key of every epoch this device can open, without any reply.
@@ -404,7 +452,7 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
         if !opened.entries.is_empty() {
             return Err(Error::Invalid);
         }
-        self.private_keys(id, &opened.records, seal)
+        Ok(self.private_keys(id, &opened.records, seal)?.0)
     }
 
     /// Replies after `after` this member may read, opened, oldest first.
@@ -412,7 +460,7 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
     /// below `head`, ask again after it. Opening marks nothing read.
     pub async fn private_open(&mut self, id: Id, after: u64, seal: &SoftwareKey) -> Result<Opened> {
         let opened = self.private_read(id, after).await?;
-        let keys = self.private_keys(id, &opened.records, seal)?;
+        let (keys, readers) = self.private_keys(id, &opened.records, seal)?;
         let mut replies = Vec::with_capacity(opened.entries.len());
         let mut expected = after.saturating_add(1);
         for entry in opened.entries {
@@ -433,7 +481,7 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
                 .map_err(|_| Error::Invalid)?;
             let body = spaces_seal::decrypt(key, self.group, id, message.id, entry.epoch, &sealed)
                 .map_err(sealing)?;
-            let (text, mentions) = unpayload(&body)?;
+            let (text, mentions, data) = unpayload(&body)?;
             replies.push(Reply {
                 seq: entry.seq,
                 epoch: entry.epoch,
@@ -442,12 +490,14 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
                 bot: None,
                 text,
                 mentions,
+                data,
             });
         }
 
         Ok(Opened {
             head: opened.head,
             replies,
+            readers,
         })
     }
 }
@@ -461,7 +511,16 @@ mod tests {
         let body = payload("hello", vec![[3; 16], [1; 16], [3; 16]]).unwrap();
         assert_eq!(
             unpayload(&body).unwrap(),
-            ("hello".into(), vec![[1; 16], [3; 16]])
+            ("hello".into(), vec![[1; 16], [3; 16]], None)
+        );
+    }
+
+    #[test]
+    fn structured_data_is_sealed_with_the_words() {
+        let body = payload_with("done", vec![], Some(b"{}")).unwrap();
+        assert_eq!(
+            unpayload(&body).unwrap(),
+            ("done".into(), vec![], Some(b"{}".to_vec()))
         );
     }
 
