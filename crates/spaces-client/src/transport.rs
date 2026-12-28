@@ -887,6 +887,17 @@ pub(crate) mod legacy {
     }
 }
 
+/// Debug builds only, and only with `MOUSSE_SPACES_DIAG` set: name each
+/// server error code on stderr, as codes this client does not know all read
+/// as `Invalid`.
+fn diag(code: String) -> String {
+    #[cfg(debug_assertions)]
+    if std::env::var_os("MOUSSE_SPACES_DIAG").is_some() {
+        eprintln!("mousse-spaces diag: server error {code}");
+    }
+    code
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -986,15 +997,4 @@ mod tests {
         drop(ws);
         server.await.unwrap();
     }
-}
-
-/// Debug builds only, and only with `MOUSSE_SPACES_DIAG` set: name each
-/// server error code on stderr, as codes this client does not know all read
-/// as `Invalid`.
-fn diag(code: String) -> String {
-    #[cfg(debug_assertions)]
-    if std::env::var_os("MOUSSE_SPACES_DIAG").is_some() {
-        eprintln!("mousse-spaces diag: server error {code}");
-    }
-    code
 }

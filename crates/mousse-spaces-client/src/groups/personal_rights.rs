@@ -14,7 +14,6 @@
 //! the owner never chose here, an unknown ability) is refused, never
 //! dropped. Non-owners never see holders.
 use super::personal::{check, Admission, Grant, Join, Skill, Snapshot, Tool, CANNOT_CHECK, STALE};
-use super::policy::{Right, RoleMembership, Subject};
 use crate::{Result, INVALID};
 use serde::Deserialize;
 use serde_json::{json, Value};
