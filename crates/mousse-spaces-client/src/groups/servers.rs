@@ -6,7 +6,7 @@
 //! another identity is never replaced, and there is no trusting it anyway.
 use super::{commands::token, join, object, Profile};
 use crate::{
-    profile::{destination, fixed, link_reach, link_trust, ServerCandidate},
+    profile::{destination, fixed, link_reach, link_trust, Home, ServerCandidate},
     Endpoint, Failure, Result, INVALID, STORAGE,
 };
 use rusqlite::{params, OptionalExtension};
@@ -15,7 +15,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use spaces_client::{
     locator::{self, AddressPolicy, Context, Origin},
-    Address,
+    Address, Reach,
 };
 use std::sync::Arc;
 
@@ -120,9 +120,10 @@ async fn checked(origin: &Origin) -> Result<(Vec<std::net::SocketAddr>, bool)> {
     // An address literal is the one address; a host name has its own.
     let ips: Vec<std::net::IpAddr> = match link_trust(origin, Some([0; 32])) {
         Some((Address::Socket(a), _)) => vec![a.ip()],
-        _ => tokio::net::lookup_host((origin.host(), origin.port()))
+        _ => spaces_client::resolve_host(origin.host(), origin.port())
             .await
             .map_err(|_| Failure("unavailable"))?
+            .into_iter()
             .map(|a| a.ip())
             .collect(),
     };
@@ -169,7 +170,14 @@ pub(super) async fn review(profile: &mut Profile, input: &str) -> Result<Value> 
     // Before anything is sent there.
     let (dial, private) = checked(&c.origin).await?;
     let reviewed = match known(profile, &c) {
-        Known::Same(server) => server,
+        Known::Same(server) => {
+            // Kept as public but found on a private address: the server
+            // proves its key there before trust may allow that network.
+            if private && server.reach == (Reach::Checked { private: false }) {
+                reach(&c, &dial).await?;
+            }
+            server
+        }
         Known::Changed => return Err(CHANGED),
         Known::New => {
             let found = reach(&c, &dial).await?;
@@ -260,10 +268,17 @@ pub(super) fn trust(profile: &mut Profile, input: &str) -> Result<Value> {
             None => locator::Trust::Ca,
         },
     };
-    let new = match known(profile, &link) {
-        Known::Same(_) => false,
+    // A known server now reached on a private address, kept as public:
+    // the person's yes here, after review found it there, allows that
+    // network too (spec/locators.md asks for a fresh confirmation). The
+    // other way needs none: public only is stricter.
+    let (new, widened) = match known(profile, &link) {
+        Known::Same(server) => {
+            let public = server.reach == Reach::Checked { private: false };
+            (false, (c.private && public).then_some(server))
+        }
         Known::Changed => return Err(CHANGED),
-        Known::New => true,
+        Known::New => (true, None),
     };
     let tx = profile.db.unchecked_transaction()?;
     if new {
@@ -280,6 +295,12 @@ pub(super) fn trust(profile: &mut Profile, input: &str) -> Result<Value> {
             ],
         )?;
     }
+    if widened.is_some() {
+        tx.execute(
+            "UPDATE trusted_servers SET network='private' WHERE origin=? AND fingerprint=?",
+            params![c.origin.https(), c.fingerprint],
+        )?;
+    }
     tx.execute(
         "INSERT INTO server_trusts(op_id,origin,fingerprint) VALUES(?,?,?)",
         params![req.operation_id, c.origin.https(), c.fingerprint],
@@ -288,7 +309,30 @@ pub(super) fn trust(profile: &mut Profile, input: &str) -> Result<Value> {
     if new {
         profile.servers.push(reviewed);
     }
+    if let Some(old) = widened {
+        widen(profile, &old);
+    }
     Ok(json!({"state":"trusted"}))
+}
+
+/// From now on reach `old` on a private address too: the profile's server
+/// and every Group bound to it.
+fn widen(profile: &mut Profile, old: &Endpoint) {
+    let wider = Arc::new(Endpoint {
+        reach: Reach::Checked { private: true },
+        ..old.clone()
+    });
+    let same = |e: &Endpoint| e.server == old.server && e.address == old.address;
+    for s in profile.servers.iter_mut().filter(|s| same(s)) {
+        *s = wider.clone();
+    }
+    for g in &mut profile.groups {
+        if let Home::Private(e) = &mut g.home {
+            if same(e) {
+                *e = wider.clone();
+            }
+        }
+    }
 }
 
 #[derive(Deserialize)]
