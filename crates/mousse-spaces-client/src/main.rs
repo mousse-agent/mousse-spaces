@@ -459,6 +459,11 @@ async fn serve(
                                     | Operation::OwnerCommit
                                     | Operation::OwnerJournalRead
                                     | Operation::OwnerJournalAppend
+                                    | Operation::OwnerPublicationLookup
+                                    | Operation::OwnerPublicationCommit
+                                    | Operation::OwnerCurrent
+                                    | Operation::OwnerVerified
+                                    | Operation::WakeTake
                             ) =>
                     {
                         p.request(op, input).await.map_err(|e| e.code())

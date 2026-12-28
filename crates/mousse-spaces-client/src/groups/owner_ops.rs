@@ -439,4 +439,36 @@ mod tests {
             tokio::time::timeout(std::time::Duration::from_millis(50), quiet.changed()).await;
         assert!(other.is_err());
     }
+
+    /// None of these has verified support yet, so none is advertised, and
+    /// none is ever a phone permission method.
+    #[test]
+    fn unverified_owner_operations_are_never_advertised() {
+        for name in [
+            "groups.owner.requests",
+            "groups.owner.commit",
+            "groups.owner.journal.read",
+            "groups.owner.journal.append",
+            "groups.owner.publication.lookup",
+            "groups.owner.publication.commit",
+            "groups.owner.current",
+            "groups.owner.verified",
+            "groups.wake.take",
+            "groups.requests.list",
+            "groups.approvals.list",
+        ] {
+            assert!(!crate::CAPABILITIES.contains(&name), "{name} advertised");
+            assert!(!crate::CAPABILITIES_V1.contains(&name), "{name} in v1");
+            assert!(
+                !super::super::PERMISSION_METHODS.contains(&name),
+                "{name} on the phone"
+            );
+            // Each is a desktop operation the engine knows by name.
+            let op = serde::de::value::StrDeserializer::<serde::de::value::Error>::new(name);
+            assert!(
+                <Operation as serde::Deserialize>::deserialize(op).is_ok(),
+                "{name}"
+            );
+        }
+    }
 }

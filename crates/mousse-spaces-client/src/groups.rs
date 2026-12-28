@@ -13,6 +13,7 @@ mod hosted;
 mod join;
 pub use join::preview_hosted_join;
 mod outbox;
+mod owner;
 mod owner_ops;
 mod owner_stream;
 mod policy;
@@ -21,7 +22,9 @@ mod publication;
 mod requests;
 #[cfg(test)]
 mod tests;
+mod tools;
 mod transfer;
+mod wake;
 
 use crate::{
     object,
@@ -688,6 +691,18 @@ pub(crate) async fn dispatch(profile: &mut Profile, op: Operation, input: &str) 
         | Operation::OwnerCommit
         | Operation::OwnerJournalRead
         | Operation::OwnerJournalAppend => Box::pin(owner_ops::requests(profile, op, input)).await,
+        Operation::OwnerPublicationLookup => Box::pin(publication::lookup(profile, input)).await,
+        Operation::OwnerPublicationCommit => Box::pin(publication::commit(profile, input)).await,
+        Operation::OwnerCurrent | Operation::OwnerVerified => {
+            let now = spaces_client::now()?;
+            let mut source = policy_source::NativeSource { profile, now };
+            if op == Operation::OwnerCurrent {
+                Box::pin(policy::current(&mut source, input)).await
+            } else {
+                Box::pin(policy::verified(&mut source, input)).await
+            }
+        }
+        Operation::WakeTake => Box::pin(wake::take(profile, input)).await,
         Operation::PrivateDraftsList => Box::pin(drafts::list(profile, input)).await,
         Operation::PrivateDraftsSave => Box::pin(drafts::save(profile, input)).await,
         Operation::Open => open(profile, object(input)?).await,
