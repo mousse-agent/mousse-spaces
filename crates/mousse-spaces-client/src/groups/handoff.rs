@@ -75,10 +75,10 @@ pub(crate) fn step_ids(chain: &Chain) -> Vec<String> {
     ids
 }
 
-/// The pass a chain ends with, to `bot`: its predecessor link and fields.
 /// The last pass of a chain: its link, ability, resource, input and target bot.
 pub(crate) type LastPass = (Hash, String, Hash, Hash, Id);
 
+/// The pass a chain ends with, to `bot`: its predecessor link and fields.
 pub(crate) fn last_pass(chain: &Chain, bot: Id) -> Option<LastPass> {
     let step = chain.steps.last()?;
     match &step.action {
