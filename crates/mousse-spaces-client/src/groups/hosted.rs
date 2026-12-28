@@ -281,7 +281,9 @@ pub(super) async fn create(profile: &mut Profile, input: &str) -> Result<Value> 
     )?;
     profile.sort();
     let done = row(profile, op)?.ok_or(STORAGE)?;
-    result(profile, &req.op_id, &done)
+    let created = result(profile, &req.op_id, &done)?;
+    super::genesis::submit_after_create(profile, &created).await;
+    Ok(created)
 }
 
 /// Ask for an `initialize` pass, or, once an initialize was sent, for an

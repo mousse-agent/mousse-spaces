@@ -1192,6 +1192,12 @@ impl Engine {
                                 .map(|c| c as &mut dyn spaces_store::Confirm),
                         )?
                     }
+                    "group.genesis" => crate::genesis::submit(
+                        &session,
+                        proof.actor(),
+                        self.signing.public_key(),
+                        &r.body,
+                    )?,
                     "channel.roster" => {
                         let (channel, list, after, limit) = ChannelRoster::parse(&r.body)?;
                         session
@@ -1211,13 +1217,15 @@ impl Engine {
                         Fields::decode(&r.body)?.finish()?;
                         let view = session.view()?;
                         let people = view.people.ok_or(wire::Invalid)?;
-                        pack(vec![
+                        let mut info = vec![
                             (1, Text(people.name)),
                             (2, Uint(view.revision)),
                             (3, Uint(session.retention_days()?)),
                             (4, Uint(u64::from(people.members_can_add_channels))),
                             (5, Uint(u64::from(people.members_can_invite))),
-                        ])
+                        ];
+                        info.extend(crate::genesis::info_field(&session)?);
+                        pack(info)
                     }
                     "command.part" => {
                         let room = || {

@@ -4,6 +4,7 @@ mod admin;
 mod bot;
 mod dispatch;
 mod gate;
+mod genesis;
 mod hooks;
 mod owner;
 mod pairing;
@@ -813,6 +814,7 @@ async fn session(
                     | "channel.info"
                     | "role.list"
                     | "right.read"
+                    | "group.genesis"
                     | "channel.roster"
                     | "pending.list"
                     | "device.list"

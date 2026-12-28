@@ -15,9 +15,11 @@ pub use departure::Departed;
 mod channel_prefs;
 mod exchange;
 mod files;
+mod genesis;
 mod limits;
 mod managed;
 pub use exchange::{Ack, Entry, Lookup, Page, RemoteSession};
+pub use genesis::StoredGenesis;
 pub use limits::{GroupLimits, GroupUsage};
 pub use managed::{
     Initialization, ManagedGrant, ManagedRoster, ManagedStore, RevokeEndpointOutcome, Settlement,
@@ -171,6 +173,7 @@ fn seed(
         "INSERT INTO receipts VALUES(?,?,?,?,1)",
         params![actor, op, hash, general],
     )?;
+    genesis::allow(tx)?;
     Ok(Created {
         group,
         owner,

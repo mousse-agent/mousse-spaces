@@ -2,6 +2,8 @@
 //! Each connection is bound to one Group and one fresh authentication proof.
 mod bot;
 mod directory;
+mod genesis;
+pub use genesis::GenesisStatus;
 mod outline;
 mod pairing;
 mod renew;
