@@ -445,6 +445,90 @@ pub(crate) async fn across<P: Ports>(
     out
 }
 
+/// Whether any hosted Group this call reaches lacks its member pass or a
+/// `bot` pass for a bot this profile runs there. Each missing pass is asked
+/// for (`pass.needed`, raised with the reply) in the same call.
+fn hosted_passes_missing(profile: &Profile, groups: &[(String, Id, Route)]) -> Result<bool> {
+    let mut missing = false;
+    for (handle, _, r) in groups {
+        if *r != Route::Hosted {
+            continue;
+        }
+        let Some(hosted) = profile
+            .groups
+            .iter()
+            .find(|g| g.handle == *handle)
+            .and_then(|g| g.hosted())
+        else {
+            continue;
+        };
+        if hosted.usable().is_err() {
+            missing = true;
+        }
+        for (_, secret) in bot_keys(&profile.db, handle)? {
+            let Ok(key) = SoftwareKey::from_secret_bytes(&secret) else {
+                continue;
+            };
+            let public = key.public_key();
+            if hosted.bot_usable(public.fingerprint(), public).is_err() {
+                missing = true;
+            }
+        }
+    }
+    Ok(missing)
+}
+
+/// The personal bots this profile runs in a hosted Group, each opened with
+/// its OWN `bot` pass (never the member pass). A pass the node refuses is
+/// dropped and asked for again: `pass_required`, before any write.
+async fn hosted_seats(profile: &Profile, handle: &str, group: Id) -> Result<Vec<BotSeat>> {
+    let Some(hosted) = profile
+        .groups
+        .iter()
+        .find(|g| g.handle == handle)
+        .and_then(|g| g.hosted())
+    else {
+        return Ok(Vec::new());
+    };
+    let held = bot_keys(&profile.db, handle)?;
+    let secrets = match connect(&profile.groups, handle).await {
+        Ok(mut c) => {
+            let negotiated = c.supports_personal();
+            match c.group_directory().await {
+                Ok(d) => personal_keys(&d, negotiated, held),
+                Err(_) => Vec::new(),
+            }
+        }
+        Err(_) => Vec::new(),
+    };
+    let mut seats = Vec::new();
+    for secret in secrets {
+        let (Ok(key), Ok(owned)) = (
+            SoftwareKey::from_secret_bytes(&secret),
+            SoftwareKey::from_secret_bytes(&secret),
+        ) else {
+            continue;
+        };
+        let public = key.public_key();
+        let hash = public.fingerprint();
+        let supplied = hosted.bot_usable(hash, public)?;
+        match supplied
+            .endpoint
+            .open_managed_bot_owned(owned, group, supplied.pass.clone())
+            .await
+        {
+            Ok(client) => seats.push(BotSeat { key, client }),
+            Err(spaces_client::Error::Denied) => {
+                hosted.bot_reject(hash, public);
+                return Err(crate::profile::PASS_REQUIRED);
+            }
+            // Not reachable now: that bot is simply not seated.
+            Err(_) => {}
+        }
+    }
+    Ok(seats)
+}
+
 /// `groups.approvals.*`: profile-routed, with no `groupId`. Each Group the
 /// session may see gets its own engine seat (its owner member differs per
 /// Group); a call about one card goes to the Group that card names.
@@ -472,6 +556,13 @@ pub(super) async fn approvals(profile: &mut Profile, op: Operation, input: &str)
         })
         .collect();
     let handles: Vec<String> = groups.iter().map(|g| g.0.clone()).collect();
+    // Hosted Groups: every pass this call needs is checked first, the member
+    // pass and each bot's own `bot` pass, before anything is opened or
+    // written. Any missing one asks for all of them together (the parent
+    // answers every `pass.needed`, then retries once) and nothing happens.
+    if hosted_passes_missing(profile, &groups)? {
+        return Err(crate::profile::PASS_REQUIRED);
+    }
     // Bot seats and seal keys first (they need the database), then sessions.
     let mut prepared = Vec::with_capacity(groups.len());
     for (handle, group, r) in &groups {
@@ -507,8 +598,9 @@ pub(super) async fn approvals(profile: &mut Profile, op: Operation, input: &str)
                 }
             }
         }
-        // Hosted bots need a pass of their own: none are seated, so a hosted
-        // card cannot be published from here (`cannot_check`).
+        if *r == Route::Hosted {
+            bots = hosted_seats(profile, handle, *group).await?;
+        }
         prepared.push((handle.clone(), seal, bots));
     }
     let mut clients = Vec::with_capacity(prepared.len());
