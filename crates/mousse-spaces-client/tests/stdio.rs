@@ -7092,6 +7092,10 @@ async fn a_demoted_admin_gets_no_holder_list_after_the_change() {
     let text = after.to_string();
     assert!(!text.contains(&hex::encode(jo)), "no holder named: {text}");
     p.finish();
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
 /// D7 against a real server: without the keeper log's confirmed role joins
 /// (the verified policy source), the roster can't be shown for consent, so
 /// list and add fail closed and nothing is registered. Version 2 only.
@@ -7107,20 +7111,29 @@ async fn a_personal_add_fails_closed_without_verified_role_joins() {
     v1.call("hello", &json!({"version":1}));
     let handle = v1.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
     let group = json!({"groupId":handle});
-    assert_eq!(v1.call("groups.personal.list", &group)["error"], "unsupported");
+    assert_eq!(
+        v1.call("groups.personal.list", &group)["error"],
+        "unsupported"
+    );
     v1.0.stdin.take();
     v1.finish();
 
     let mut p = Pipe::start(dir);
     p.hello();
     let me = p.call("groups.info", &group)["result"]["myMemberId"].clone();
-    assert_eq!(p.call("groups.personal.list", &group)["error"], "cannot_check");
+    assert_eq!(
+        p.call("groups.personal.list", &group)["error"],
+        "cannot_check"
+    );
     let add = json!({"groupId":handle,"channelId":"05".repeat(16),"mousseBotId":"bot-notes",
         "opId":"add-1","snapshotId":"0".repeat(64),"rolesVersion":1,"digest":"d".repeat(64),
         "admission":{"owner":me,"name":"Notes","about":"","skills":[],"grants":[]}});
     assert_eq!(p.call("groups.personal.add", &add)["error"], "cannot_check");
     let status = json!({"groupId":handle,"opId":"add-1","digest":"d".repeat(64)});
-    assert_eq!(p.call("groups.personal.status", &status)["result"]["state"], "absent");
+    assert_eq!(
+        p.call("groups.personal.status", &status)["result"]["state"],
+        "absent"
+    );
     assert_eq!(p.call("groups.info", &group)["result"]["bots"], json!([]));
     close(p);
     assert_eq!(count(dir, "SELECT count(*) FROM bot_keys"), 0);
@@ -7158,11 +7171,17 @@ async fn an_ordinary_member_cannot_add_a_personal_bot_yet() {
     let group = json!({"groupId":handle});
     let info = jo.call("groups.info", &group)["result"].clone();
     assert_eq!(info["role"], "member", "{info}");
-    assert_eq!(jo.call("groups.personal.list", &group)["error"], "cannot_check");
+    assert_eq!(
+        jo.call("groups.personal.list", &group)["error"],
+        "cannot_check"
+    );
     let add = json!({"groupId":handle,"channelId":"05".repeat(16),"mousseBotId":"bot-notes",
         "opId":"add-1","snapshotId":"0".repeat(64),"rolesVersion":1,"digest":"d".repeat(64),
         "admission":{"owner":info["myMemberId"],"name":"Notes","about":"","skills":[],"grants":[]}});
-    assert_eq!(jo.call("groups.personal.add", &add)["error"], "cannot_check");
+    assert_eq!(
+        jo.call("groups.personal.add", &add)["error"],
+        "cannot_check"
+    );
     close(jo);
     assert_eq!(count(dir, "SELECT count(*) FROM bot_keys"), 0);
     stop.send(()).unwrap();

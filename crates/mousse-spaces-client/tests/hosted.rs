@@ -4992,13 +4992,19 @@ async fn a_hosted_personal_add_fails_closed_without_verified_role_joins() {
 
     let at = json!({"groupId": group});
     // No verified role joins on this node (no keeper log): fail closed.
-    assert_eq!(p.call("groups.personal.list", &at).1["error"], "cannot_check");
+    assert_eq!(
+        p.call("groups.personal.list", &at).1["error"],
+        "cannot_check"
+    );
     let me = p.call("groups.info", &at).1["result"]["myMemberId"].clone();
     let add = json!({"groupId": group, "channelId": "05".repeat(16), "mousseBotId": "bot-notes",
         "opId": "add-1", "snapshotId": "0".repeat(64), "rolesVersion": 1,
         "digest": "d".repeat(64),
         "admission": {"owner": me, "name": "Notes", "about": "", "skills": [], "grants": []}});
-    assert_eq!(p.call("groups.personal.add", &add).1["error"], "cannot_check");
+    assert_eq!(
+        p.call("groups.personal.add", &add).1["error"],
+        "cannot_check"
+    );
     assert_eq!(p.call("groups.info", &at).1["result"]["bots"], json!([]));
     drop(p);
     let _ = stop_node.send(());
