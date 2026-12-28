@@ -164,6 +164,7 @@ mod tests {
             writer: key(9).public_key().fingerprint(),
             created_at: 1,
             keepers: Some(keepers()),
+            local: false,
         };
         let raw = record.signed_with(owner).unwrap();
         (record, raw)
@@ -240,6 +241,7 @@ mod tests {
         let owner = key(1);
         let record = GenesisRecord {
             keepers: None,
+            local: false,
             ..signed(&owner, [1; 16]).0
         };
         let stored = StoredGenesis {

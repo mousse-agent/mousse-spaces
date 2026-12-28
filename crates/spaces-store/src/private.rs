@@ -26,7 +26,7 @@ use crate::owner::ConfirmError;
 use crate::{Connection, Id, Principal, Result, Session};
 use rusqlite::{params, OptionalExtension, TransactionBehavior::*};
 use spaces_core::{
-    wire::{approvals::files_digest, owner::KeeperReceipt, Hash, Message},
+    wire::{approvals::files_digest, Hash, Message},
     Error::*,
 };
 
@@ -617,11 +617,6 @@ fn send_content(signed: &[u8], epoch: u64, readers: &[Id], bots: &[Id]) -> Hash 
 }
 
 /// The receipt is the keeper's commit of this message to exactly `readers`.
-fn names(receipt: &[u8], group: Id, message: Id, readers: &[Id]) -> Option<KeeperReceipt> {
-    KeeperReceipt::decode(receipt)
-        .ok()
-        .filter(|k| k.group == group && k.message == message && k.readers == readers)
-}
 
 /// The readers and bots the epoch's key record was sealed for.
 fn sealed_to(db: &Connection, id: Id, epoch: u64) -> Result<Option<(Vec<Id>, Vec<Id>)>> {
@@ -736,21 +731,41 @@ fn append(
                 content: send_content(signed, epoch, &readers, &bots),
                 epoch,
                 readers: readers.clone(),
+                bots: bots.clone(),
+                revision: crate::view::revision(db)?,
             };
             let receipt = match keeper.release(&release) {
                 Ok(r) => r,
                 Err(ConfirmError::Unavailable) => return Err(crate::Error::Unconfirmed),
                 Err(ConfirmError::Conflict) => return Err(Conflict.into()),
             };
-            if names(&receipt, session.group, m.id, &readers)
-                .is_none_or(|k| k.content != release.content)
-            {
+            let ours = crate::genesis::vouches(
+                db,
+                session.group,
+                &receipt,
+                m.id,
+                Some(&release.content),
+                &readers,
+                &bots,
+                epoch,
+            )?;
+            if !ours {
                 return Err(crate::Error::ReadersChanged);
             }
             receipt
         }
     };
-    if names(&receipt, session.group, m.id, &readers).is_none() {
+    let vouched = crate::genesis::vouches(
+        db,
+        session.group,
+        &receipt,
+        m.id,
+        None,
+        &readers,
+        &bots,
+        epoch,
+    )?;
+    if !vouched {
         // Fewer or other readers (an owner's journal receipt among them).
         return Err(crate::Error::ReadersChanged);
     }
@@ -1537,7 +1552,7 @@ pub(crate) struct Released;
 
 #[cfg(test)]
 pub(crate) fn test_receipt(r: &Release, readers: Vec<Id>) -> Vec<u8> {
-    KeeperReceipt {
+    spaces_core::wire::owner::KeeperReceipt {
         group: r.group,
         message: r.message,
         content: r.content,
@@ -1561,6 +1576,7 @@ impl Releaser for Released {
 mod tests {
     use super::*;
     use crate::{Service, SoftwareKey};
+    use spaces_core::wire::owner::KeeperReceipt;
 
     fn key(n: u8) -> SoftwareKey {
         SoftwareKey::from_secret_bytes(&[n; 32]).unwrap()

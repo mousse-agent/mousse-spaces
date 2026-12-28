@@ -103,6 +103,113 @@ pub(crate) fn stored(db: &Connection) -> Result<Option<StoredGenesis>> {
     }))
 }
 
+/// The store revision at which the current owner's term began: the last
+/// ownership transfer, or 0 for the creating owner.
+pub(crate) fn owner_term(db: &Connection) -> Result<u64> {
+    if !crate::bots::has_table(db, "owner_term")? {
+        return Ok(0);
+    }
+    let term: i64 = db.query_row(
+        "SELECT revision FROM owner_term WHERE singleton=1",
+        [],
+        |r| r.get(0),
+    )?;
+    u64::try_from(term).map_err(|_| crate::Error::Invalid)
+}
+
+pub(crate) fn set_owner_term(db: &Connection, revision: u64) -> Result<()> {
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS owner_term (
+            singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+            revision INTEGER NOT NULL CHECK(revision>=0)
+         ) STRICT;",
+    )?;
+    let revision = i64::try_from(revision).map_err(|_| Limit)?;
+    db.execute(
+        "INSERT INTO owner_term VALUES(1,?) ON CONFLICT(singleton) DO UPDATE SET revision=excluded.revision",
+        [revision],
+    )?;
+    Ok(())
+}
+
+/// Who vouches for a Group's releases and confirmations, from its stored
+/// genesis as the owner signed it. Anything short of a verified record for
+/// this Group, its owner and creating device unchanged, is `Unspecified`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Authority {
+    /// No usable genesis, or one that names neither (older or partial).
+    Unspecified,
+    /// Local authority: this server, signing as `writer` (the key whose
+    /// fingerprint the genesis names).
+    Local { writer: [u8; 32] },
+    /// The owner-named keeper and witness.
+    Keepers,
+}
+
+/// The Group's [`Authority`], read in the caller's transaction.
+pub(crate) fn authority(db: &Connection, group: Id) -> Result<Authority> {
+    use spaces_core::wire::genesis::Authority as Signed;
+    let Some(stored) = stored(db)?.filter(|s| s.owner_unchanged) else {
+        return Ok(Authority::Unspecified);
+    };
+    let Ok(record) = GenesisRecord::verify_stored(&stored.signed) else {
+        return Ok(Authority::Unspecified);
+    };
+    if record.group != group {
+        return Ok(Authority::Unspecified);
+    }
+    Ok(match record.authority() {
+        Signed::Local => Authority::Local {
+            writer: record.writer,
+        },
+        Signed::Keepers(_) => Authority::Keepers,
+        Signed::Unspecified => Authority::Unspecified,
+    })
+}
+
+/// Whether `receipt` vouches for `message` with `content` to exactly
+/// `readers` (and, locally, exactly `bots` at `epoch`) in `group`, by the
+/// Group's own authority: a local receipt signed by the genesis writer in a
+/// local Group, decided no later than now; a keeper receipt otherwise. A
+/// local receipt is never accepted where a keeper is, nor the other way.
+/// `content: None` skips the content (a publication's receipt, admitted
+/// again with its reply).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn vouches(
+    db: &Connection,
+    group: Id,
+    receipt: &[u8],
+    message: Id,
+    content: Option<&spaces_core::wire::Hash>,
+    readers: &[Id],
+    bots: &[Id],
+    epoch: u64,
+) -> Result<bool> {
+    use spaces_core::wire::{local::LocalReceipt, owner::KeeperReceipt};
+    Ok(match authority(db, group)? {
+        Authority::Local { writer } => {
+            let revision = crate::view::revision(db)?;
+            LocalReceipt::open(receipt, &writer).is_ok_and(|l| {
+                l.group == group
+                    && l.message == message
+                    && content.is_none_or(|c| l.content == *c)
+                    && l.readers == readers
+                    && l.bots == bots
+                    && l.epoch == epoch
+                    && l.revision <= revision
+            })
+        }
+        Authority::Keepers | Authority::Unspecified => {
+            KeeperReceipt::decode(receipt).is_ok_and(|k| {
+                k.group == group
+                    && k.message == message
+                    && content.is_none_or(|c| k.content == *c)
+                    && k.readers == readers
+            })
+        }
+    })
+}
+
 /// Whether the active owner is still `stay` and `device` is still one of
 /// their devices, not revoked.
 pub(crate) fn owner_unchanged(db: &Connection, stay: Id, device: &[u8]) -> Result<bool> {
@@ -155,6 +262,20 @@ impl Session<'_> {
     pub fn genesis(&self) -> Result<Option<StoredGenesis>> {
         self.transaction(Deferred, |db, _| stored(db))
     }
+
+    /// The store revision the current owner's term began at (0: the
+    /// creating owner), for any member: agreements bind to it.
+    pub fn owner_term(&self) -> Result<u64> {
+        self.transaction(Deferred, |db, _| owner_term(db))
+    }
+
+    /// The Group's [`Authority`] now, with its store revision.
+    pub fn authority(&self) -> Result<(Authority, u64)> {
+        let group = self.group;
+        self.transaction(Deferred, |db, _| {
+            Ok((authority(db, group)?, crate::view::revision(db)?))
+        })
+    }
 }
 
 impl RemoteSession<'_> {
@@ -166,6 +287,16 @@ impl RemoteSession<'_> {
     /// See [`Session::genesis`].
     pub fn genesis(&self) -> Result<Option<StoredGenesis>> {
         self.0.genesis()
+    }
+
+    /// See [`Session::authority`].
+    pub fn authority(&self) -> Result<(Authority, u64)> {
+        self.0.authority()
+    }
+
+    /// See [`Session::owner_term`].
+    pub fn owner_term(&self) -> Result<u64> {
+        self.0.owner_term()
     }
 }
 
@@ -203,6 +334,7 @@ mod tests {
             writer: key(9).public_key().fingerprint(),
             created_at: 1,
             keepers: None,
+            local: false,
         }
     }
 

@@ -2,6 +2,7 @@
 pub mod approvals;
 pub mod directory;
 pub mod genesis;
+pub mod local;
 pub mod owner;
 pub mod private;
 pub mod requests;

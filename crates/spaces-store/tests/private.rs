@@ -209,6 +209,20 @@ impl Atlas {
         with: &[Id],
         bots: &[Id],
     ) -> spaces_store::Result<u64> {
+        self.start_by(n, member, conv, channel, with, bots, &mut Keeper)
+    }
+    /// [`Self::start`], released by `releaser`.
+    #[allow(clippy::too_many_arguments)]
+    fn start_by(
+        &self,
+        n: u8,
+        member: Id,
+        conv: Id,
+        channel: Id,
+        with: &[Id],
+        bots: &[Id],
+        releaser: &mut dyn Releaser,
+    ) -> spaces_store::Result<u64> {
         let mut readers = with.to_vec();
         readers.extend([member, self.owner]);
         if !bots.is_empty() {
@@ -231,7 +245,7 @@ impl Atlas {
             with,
             &self.reply(n, member, conv, conv[0]),
             &key,
-            Some(&mut Keeper),
+            Some(releaser),
         )
     }
     /// The enrolled seal keys of `whose` at `place`, as `n` is given them.
@@ -1285,4 +1299,203 @@ fn a_reply_is_found_only_by_someone_who_reads_it_from_where_they_read() {
     a.person(JO).private_remove(conv, a.kim).unwrap();
     assert_eq!(a.person(KIM).private_find([2; 16]).unwrap(), None);
     assert_eq!(a.person(JO).private_find([2; 16]).unwrap(), Some((conv, 2)));
+}
+
+// ---- Local authority mode ------------------------------------------------
+
+/// The server's signing key, the writer a local genesis names.
+const SERVER: u8 = 60;
+
+/// Signs a local receipt for exactly what the store asked, as the server's
+/// `LocalAuthority` does, with key `n`.
+struct Local(u8);
+impl Releaser for Local {
+    fn release(&mut self, r: &Release) -> Result<Vec<u8>, ConfirmError> {
+        spaces_core::wire::local::LocalReceipt {
+            group: r.group,
+            message: r.message,
+            content: r.content,
+            readers: r.readers.clone(),
+            bots: r.bots.clone(),
+            epoch: r.epoch,
+            revision: r.revision,
+            writer: key(self.0).public_key(),
+        }
+        .sign(&key(self.0))
+        .map_err(|_| ConfirmError::Unavailable)
+    }
+}
+
+/// Mina's genesis for Atlas: local authority, or the given keepers.
+fn genesis(a: &Atlas, local: bool, keepers: bool) {
+    use spaces_core::wire::genesis::{GenesisRecord, Keepers};
+    let signed = GenesisRecord {
+        group: a.group,
+        owner_device: key(MINA).public_key(),
+        owner_stay: a.owner,
+        writer: key(SERVER).public_key().fingerprint(),
+        created_at: 1,
+        keepers: keepers.then(|| Keepers {
+            keeper: key(99).public_key(),
+            witness: key(97).public_key(),
+        }),
+        local,
+    }
+    .signed_with(&key(MINA))
+    .unwrap();
+    a.person(MINA).submit_genesis(&signed).unwrap();
+}
+
+#[test]
+fn a_local_group_sends_on_the_servers_local_receipt_alone() {
+    let a = atlas();
+    genesis(&a, true, false);
+    assert!(matches!(
+        a.person(MINA).authority().unwrap().0,
+        spaces_store::Authority::Local { .. }
+    ));
+    a.parent(a.general, 1);
+    let conv = [50; 16];
+    assert_eq!(
+        a.start_by(JO, a.jo, conv, a.general, &[], &[], &mut Local(SERVER))
+            .unwrap(),
+        1
+    );
+    let reply = a.reply(JO, a.jo, conv, 2);
+    assert_eq!(
+        a.person(JO)
+            .private_send(conv, 1, &reply, Some(&mut Local(SERVER)))
+            .unwrap(),
+        2
+    );
+    // The same reply again: the same answer, nothing stored twice.
+    assert_eq!(
+        a.person(JO)
+            .private_send(conv, 1, &reply, Some(&mut Local(SERVER)))
+            .unwrap(),
+        2
+    );
+    // A keeper's receipt is no confirmation here, nor one signed by a key
+    // the genesis doesn't name as writer; nothing is stored.
+    let other = a.reply(JO, a.jo, conv, 3);
+    assert!(readers_changed(a.person(JO).private_send(
+        conv,
+        1,
+        &other,
+        Some(&mut Keeper)
+    )));
+    assert!(readers_changed(a.person(JO).private_send(
+        conv,
+        1,
+        &other,
+        Some(&mut Local(61))
+    )));
+    // No releaser at all: unconfirmed.
+    assert!(matches!(
+        a.person(JO).private_send(conv, 1, &other, None),
+        Err(StoreError::Unconfirmed)
+    ));
+    assert_eq!(a.seqs(MINA, conv), vec![(1, 1), (2, 1)]);
+}
+
+#[test]
+fn a_local_receipt_counts_nowhere_a_keeper_is_named_or_no_genesis_is() {
+    for keepers in [false, true] {
+        let a = atlas();
+        if keepers {
+            genesis(&a, false, true);
+            assert_eq!(
+                a.person(MINA).authority().unwrap().0,
+                spaces_store::Authority::Keepers
+            );
+        } else {
+            assert_eq!(
+                a.person(MINA).authority().unwrap().0,
+                spaces_store::Authority::Unspecified
+            );
+        }
+        a.parent(a.general, 1);
+        let conv = [51; 16];
+        assert!(readers_changed(a.start_by(
+            JO,
+            a.jo,
+            conv,
+            a.general,
+            &[],
+            &[],
+            &mut Local(SERVER)
+        )));
+        // The keeper's receipt still works where a keeper is named.
+        if keepers {
+            assert_eq!(a.start(JO, a.jo, conv, a.general, &[], &[]).unwrap(), 1);
+        }
+    }
+}
+
+#[test]
+fn the_creating_owners_term_starts_at_zero_for_every_member() {
+    let a = atlas();
+    for n in [MINA, JO, KIM] {
+        assert_eq!(a.person(n).owner_term().unwrap(), 0);
+    }
+}
+
+#[test]
+fn an_older_genesis_without_the_local_marker_is_not_local() {
+    let a = atlas();
+    genesis(&a, false, false);
+    assert_eq!(
+        a.person(MINA).authority().unwrap().0,
+        spaces_store::Authority::Unspecified
+    );
+    a.parent(a.general, 1);
+    assert!(readers_changed(a.start_by(
+        JO,
+        a.jo,
+        [52; 16],
+        a.general,
+        &[],
+        &[],
+        &mut Local(SERVER)
+    )));
+}
+
+#[test]
+fn in_a_local_group_a_stale_epoch_or_a_removed_member_or_device_is_refused_at_commit() {
+    let a = atlas();
+    genesis(&a, true, false);
+    a.parent(a.general, 1);
+    let conv = [53; 16];
+    a.start_by(JO, a.jo, conv, a.general, &[a.kim], &[], &mut Local(SERVER))
+        .unwrap();
+    // Readers changed: Kim removed from the conversation, epoch 2.
+    a.person(JO).private_remove(conv, a.kim).unwrap();
+    let stale = a.reply(JO, a.jo, conv, 2);
+    assert!(readers_changed(a.person(JO).private_send(
+        conv,
+        1,
+        &stale,
+        Some(&mut Local(SERVER))
+    )));
+    // Re-sealed: Jo sends under epoch 2.
+    a.person(JO)
+        .private_rekey(conv, 2, &a.sealed_now(conv, a.general, 2))
+        .unwrap();
+    let now = a.reply(JO, a.jo, conv, 3);
+    assert_eq!(
+        a.person(JO)
+            .private_send(conv, 2, &now, Some(&mut Local(SERVER)))
+            .unwrap(),
+        2
+    );
+    // Jo's device revoked: nothing more from it.
+    let device = a.person(JO).devices(1, None, false).unwrap().devices[0].id;
+    a.apply(MINA, 40, RevokeDevice(device));
+    let after = a.reply(JO, a.jo, conv, 4);
+    let sent = a
+        .store
+        .session(a.group, &key(JO))
+        .and_then(|s| s.private_send(conv, 2, &after, Some(&mut Local(SERVER))));
+    assert!(sent.is_err(), "{sent:?}");
+    assert_eq!(a.seqs(MINA, conv), vec![(1, 1), (2, 2)]);
 }

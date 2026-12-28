@@ -23,7 +23,6 @@ use rusqlite::{params, OptionalExtension, TransactionBehavior::*};
 use spaces_core::{
     wire::{
         approvals::{Publication, Published, Sent, NO_FILES},
-        owner::KeeperReceipt,
         Hash, Message,
     },
     Error::*,
@@ -44,6 +43,11 @@ pub struct Release {
     pub epoch: u64,
     /// Member IDs, sorted: their memberships in the keeper's log.
     pub readers: Vec<Id>,
+    /// Bot IDs, sorted: the conversation's bots at `epoch`. A local
+    /// receipt names them; a keeper's doesn't.
+    pub bots: Vec<Id>,
+    /// The Group's store revision the release was decided at.
+    pub revision: u64,
 }
 
 /// Commits a [`Release`] with the keeper (`commit_send`), checked against
@@ -53,16 +57,29 @@ pub trait Releaser {
     fn release(&mut self, r: &Release) -> std::result::Result<Vec<u8>, ConfirmError>;
 }
 
-/// The receipt is a release of exactly this publication to exactly
-/// `readers`. Anything narrower, such as the owner's journal receipt,
-/// is not.
-fn binds(receipt: &[u8], r: &Release) -> bool {
-    KeeperReceipt::decode(receipt).is_ok_and(|k| {
-        k.group == r.group
-            && k.message == r.message
-            && k.content == r.content
-            && k.readers == r.readers
-    })
+/// The receipt is a release of exactly this publication to exactly its
+/// readers (and, locally, bots), by the Group's own authority. Anything
+/// narrower, such as the owner's journal receipt, is not.
+fn binds(db: &Connection, receipt: &[u8], r: &Release) -> Result<bool> {
+    crate::genesis::vouches(
+        db,
+        r.group,
+        receipt,
+        r.message,
+        Some(&r.content),
+        &r.readers,
+        &r.bots,
+        r.epoch,
+    )
+}
+
+/// The conversation's bots, sorted.
+fn bots_now(db: &Connection, conversation: Id) -> Result<Vec<Id>> {
+    let mut q = db.prepare("SELECT bot FROM private_bots WHERE conversation=? ORDER BY bot")?;
+    let bots = q
+        .query_map([conversation], |r| r.get::<_, Id>(0))?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok(bots)
 }
 
 fn tables(db: &Connection) -> Result<()> {
@@ -194,12 +211,16 @@ impl Session<'_> {
         now: u64,
     ) -> Result<Published> {
         let intent = p.intent();
-        let release = |readers: Vec<Id>| Release {
-            group: self.group,
-            message: p.id,
-            content: intent,
-            epoch: p.epoch,
-            readers,
+        let release = |db: &Connection, readers: Vec<Id>| -> Result<Release> {
+            Ok(Release {
+                group: self.group,
+                message: p.id,
+                content: intent,
+                epoch: p.epoch,
+                readers,
+                bots: bots_now(db, p.conversation)?,
+                revision: crate::view::revision(db)?,
+            })
         };
         let void = |db: &Connection| -> Result<()> {
             db.execute(
@@ -238,7 +259,11 @@ impl Session<'_> {
                     _ => {
                         // Released before: still to exactly the readers now?
                         let current = readers_now(db, p)?;
-                        if current.is_some_and(|r| binds(&receipt, &release(r))) {
+                        let still = match current {
+                            Some(r) => binds(db, &receipt, &release(db, r)?)?,
+                            None => false,
+                        };
+                        if still {
                             Step::Send(receipt)
                         } else {
                             void(db)?;
@@ -264,13 +289,13 @@ impl Session<'_> {
             let Some(releaser) = releaser else {
                 return Ok(Step::Done(Published::Unconfirmed));
             };
-            let wanted = release(readers);
+            let wanted = release(db, readers)?;
             let receipt = match releaser.release(&wanted) {
                 Ok(r) => r,
                 Err(ConfirmError::Unavailable) => return Ok(Step::Done(Published::Unconfirmed)),
                 Err(ConfirmError::Conflict) => return Err(Conflict.into()),
             };
-            if !binds(&receipt, &wanted) {
+            if !binds(db, &receipt, &wanted)? {
                 // A receipt for fewer or other readers releases nothing.
                 return Ok(Step::Refused);
             }
@@ -377,6 +402,7 @@ mod tests {
     use super::*;
     use crate::private::EpochKey;
     use crate::{Error, Service, SoftwareKey};
+    use spaces_core::wire::owner::KeeperReceipt;
     use spaces_core::wire::{approvals::DAY_MS, owner::Append};
     use spaces_core::Command;
 

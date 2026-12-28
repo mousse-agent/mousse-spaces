@@ -184,6 +184,7 @@ mod tests {
             intent,
             entry: entry_id(group, owner, stream, &intent),
             content: commit_content(group, owner, stream, &intent, sealed, true),
+            revision: 1,
         }
     }
 
