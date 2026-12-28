@@ -371,12 +371,15 @@ mod tests {
     #[test]
     fn the_payload_round_trips_and_other_data_is_not_taken_for_asks() {
         let slips = vec![slip(), slip_with(|s| s.bot = bot(2), 1)];
-        assert_eq!(decode(Some(&encode(&slips))), Carried::Asks(slips));
+        assert_eq!(
+            decode(Some(encode(&slips).as_slice())),
+            Carried::Asks(slips)
+        );
         assert_eq!(decode(None), Carried::Nothing);
-        assert_eq!(decode(Some(br#"{"v":1}"#)), Carried::Nothing);
+        assert_eq!(decode(Some(br#"{"v":1}"#.as_slice())), Carried::Nothing);
         let bad = pack(vec![(1, text(KIND)), (2, Value::Array(vec![text("x")]))]);
-        assert_eq!(decode(Some(&bad)), Carried::Malformed);
-        assert_eq!(decode(Some(&encode(&[]))), Carried::Malformed);
+        assert_eq!(decode(Some(bad.as_slice())), Carried::Malformed);
+        assert_eq!(decode(Some(encode(&[]).as_slice())), Carried::Malformed);
     }
 
     #[test]

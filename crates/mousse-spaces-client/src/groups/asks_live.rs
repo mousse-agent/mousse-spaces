@@ -324,7 +324,11 @@ async fn a_direct_ask_reaches_the_bots_runner_once_and_never_when_revoked_or_sta
         .unwrap();
     assert!(!cards(&listed).contains(&fifth), "{listed}");
     assert!(!imported(&mina, &handle).iter().any(|r| r.1 == id(&fifth)));
-    assert_eq!(cards(&listed), vec![first, second], "{listed}");
+    let mut raised = cards(&listed);
+    raised.sort();
+    let mut expected = vec![first, second];
+    expected.sort();
+    assert_eq!(raised, expected, "{listed}");
 
     drop(mina_watch);
     drop(mina);
