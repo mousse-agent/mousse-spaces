@@ -756,6 +756,7 @@ pub(crate) async fn dispatch(profile: &mut Profile, op: Operation, input: &str) 
         Operation::OwnerPublicationLookup => Box::pin(publication::lookup(profile, input)).await,
         Operation::OwnerPublicationCommit => Box::pin(publication::commit(profile, input)).await,
         Operation::OwnerCurrent | Operation::OwnerVerified => {
+            owner_ops::reachable(profile, &owner_ops::policy_group(input)?)?;
             let now = spaces_client::now()?;
             let mut source = policy_local::GroupSource {
                 profile,

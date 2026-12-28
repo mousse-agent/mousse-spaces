@@ -325,6 +325,8 @@ pub(crate) async fn take(profile: &mut Profile, input: &str) -> Result<Value> {
     let Some(wake) = live(&profile.db, &req.wake_id, now_ms()?)? else {
         return Err(NOT_AVAILABLE);
     };
+    // A hosted Group only where this session may reach it; the wake stays.
+    super::owner_ops::reachable(profile, &wake.scope)?;
     if !profile.groups.iter().any(|g| g.handle == wake.scope)
         || !runs_bot(&profile.db, &wake.scope, &wake.bot)?
     {
@@ -420,6 +422,7 @@ pub(crate) async fn verified(profile: &mut Profile, input: &str) -> Result<Value
     let req: Ask = object(input)?;
     let request = request_id(&req.request_id)?;
     let scope = req.group_id;
+    super::owner_ops::reachable(profile, &scope)?;
     if !profile.groups.iter().any(|g| g.handle == scope) {
         return Err(NOT_AVAILABLE);
     }
@@ -459,6 +462,7 @@ pub(crate) async fn open(profile: &mut Profile, input: &str) -> Result<Value> {
     let req: OpenReq = object(input)?;
     let request = request_id(&req.request_id)?;
     let scope = req.group_id;
+    super::owner_ops::reachable(profile, &scope)?;
     if !profile.groups.iter().any(|g| g.handle == scope)
         || req.fence["group"] != scope.as_str()
         || req.fence["requestId"] != req.request_id.as_str()

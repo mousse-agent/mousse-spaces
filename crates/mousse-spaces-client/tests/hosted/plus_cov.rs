@@ -830,6 +830,246 @@ async fn a_cold_hosted_process_asks_for_a_pass_before_any_write_and_one_retry_su
     let _ = h.stop.send(());
 }
 
+/// The `bot` pass requests among `events`.
+fn bot_needs(events: &[Value]) -> Vec<&Value> {
+    needs(events)
+        .into_iter()
+        .filter(|e| e["purpose"] == "bot")
+        .collect()
+}
+
+/// The approval cards waiting for the owner, by request message ID.
+fn card_ids(p: &mut Pipe) -> Vec<String> {
+    let (_, listed) = p.call("groups.approvals.list", &json!({}));
+    listed["result"]["cards"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{listed}"))
+        .iter()
+        .map(|c| c["messageId"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// A member asks `bot` in a new private conversation; the request's message
+/// ID, or `None` when the server refused the asker.
+fn ask_privately(m: &mut Member, bot: &Value, op: &str, text: &str) -> Option<String> {
+    let start = json!({"groupId":m.group,"channelId":m.channel,"memberIds":[],"botIds":[bot],
+        "clientMessageId":op,"text":text,"mentions":[bot],"audienceVersion":1});
+    let (_, started) = m.p.call("groups.private.start", &start);
+    match started.get("result") {
+        Some(r) => Some(
+            r["receipt"]["messageId"]
+                .as_str()
+                .unwrap_or_else(|| panic!("{started}"))
+                .to_owned(),
+        ),
+        None => {
+            assert_eq!(started["error"], "access_denied", "{started}");
+            None
+        }
+    }
+}
+
+/// Supplies the bot pass `need` asked for, signed by Plus for the owner.
+fn supply_bot(h: &mut Hosted, need: &Value) {
+    let bot_key =
+        PublicKey::from_sec1(&hex::decode(need["botPublicKey"].as_str().unwrap()).unwrap())
+            .unwrap();
+    let bot_pass = supplied(
+        h.port,
+        "bot",
+        7,
+        &bot_key,
+        json!({"botKeyHash":need["botKeyHash"]}),
+    );
+    assert_eq!(
+        h.p.call("groups.pass.supply", &bot_pass).1["result"],
+        json!({})
+    );
+}
+
+/// Policy reads and wakes on a Plus-hosted Group: offered with the Group's
+/// policy verified (publication and receipts are not); the owner's current
+/// state reads; a wake nobody raised, a step for no bot of this profile and
+/// a fence for another Group give nothing; and a cold process asks for the
+/// member pass first, changes nothing, and one retry reads the same state.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_policy_reads_and_wakes_are_offered_verified_and_fail_closed() {
+    let mut h = hosted().await;
+    let mut jo = join(&mut h, 0x21, "Jo");
+    let group = h.group.clone();
+    personal_bot(&mut h);
+    let offered = methods(&mut h.p, &group);
+    for m in [
+        "groups.owner.current",
+        "groups.owner.verified",
+        "groups.wake.take",
+        "groups.wake.verified",
+        "groups.wake.open",
+    ] {
+        assert!(has(&offered, m), "{m}: {offered:?}");
+    }
+    for m in [
+        "groups.owner.publication.lookup",
+        "groups.owner.publication.commit",
+        "groups.owner.receipts",
+        "groups.owner.receipts.record",
+    ] {
+        assert!(!has(&offered, m), "{m}: {offered:?}");
+    }
+
+    let at = json!({"groupId":group});
+    let (_, state) = h.p.call("groups.owner.current", &at);
+    assert_eq!(state["result"]["current"], true, "{state}");
+
+    // Nothing raised, nothing for this profile's bots, another Group's
+    // fence: nothing is given out.
+    let (_, none) =
+        h.p.call("groups.wake.take", &json!({"wakeId":"0".repeat(32)}));
+    assert_eq!(none["error"], "not_available", "{none}");
+    let step = json!({"groupId":group,"requestId":"1".repeat(32)});
+    let (_, none) = h.p.call("groups.wake.verified", &step);
+    assert!(none.get("result").is_none(), "{none}");
+    let fence = json!({"group":"another","requestId":"1".repeat(32),"step":"2".repeat(64)});
+    let (_, none) = h.p.call(
+        "groups.wake.open",
+        &json!({"groupId":group,"requestId":"1".repeat(32),"fence":fence}),
+    );
+    assert_eq!(none["error"], "not_available", "{none}");
+    // A member's wake for a bot it does not run: nothing either.
+    let theirs = json!({"groupId":jo.group,"requestId":"1".repeat(32)});
+    let (_, none) = jo.p.call("groups.wake.verified", &theirs);
+    assert!(none.get("result").is_none(), "{none}");
+
+    // Cold start: the member pass is asked for and nothing is read; one
+    // retry after the supply reads the same verified state.
+    kill(std::mem::replace(&mut h.p, Pipe::start(h.dir.path())));
+    h.p.call("hello", &json!({"version":2}));
+    let (events, cold) = h.p.call("groups.owner.current", &at);
+    assert_eq!(cold["error"], "pass_required", "{cold}");
+    let asked = needs(&events);
+    assert_eq!(asked.len(), 1, "{events:?}");
+    assert_eq!(asked[0]["purpose"], "open");
+    assert_eq!(asked[0]["groupId"], group);
+    let open = open_pass(&h);
+    assert_eq!(h.p.call("groups.pass.supply", &open).1["result"], json!({}));
+    let (events, again) = h.p.call("groups.owner.current", &at);
+    assert!(needs(&events).is_empty(), "one retry: {events:?}");
+    assert_eq!(again["result"]["current"], true, "{again}");
+    // The same state, read at another time (`now` differs).
+    for field in ["group", "groupOwner", "rightsVersion", "sourceVersion"] {
+        assert_eq!(again["result"][field], state["result"][field], "{field}");
+    }
+    kill(jo.p);
+    kill(h.p);
+    let _ = h.stop.send(());
+}
+
+/// The approval trigger on a Plus-hosted Group. With nothing to propose a
+/// scan asks for no bot pass. A request to the owner's personal bot, with
+/// the bot's own pass missing, asks for it (`pass.needed`, purpose `bot`,
+/// never the member pass instead) and settles nothing; once supplied, the
+/// next scan raises exactly one card, and scans after it, also after a cold
+/// restart, raise no second one. A request whose asker then loses the right
+/// to ask the bot raises none, for good.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_trigger_raises_one_card_after_the_bot_pass_and_none_once_revoked() {
+    let mut h = hosted().await;
+    let mut jo = join(&mut h, 0x21, "Jo");
+    let mut sam = join(&mut h, 0x22, "Sam");
+    let (group, channel) = (h.group.clone(), h.channel.clone());
+    let bot = personal_bot(&mut h);
+    answer_to(
+        &mut h,
+        &bot,
+        "grant-both",
+        json!([{"kind":"person","memberId":jo.id},{"kind":"person","memberId":sam.id}]),
+    );
+    // Nothing to propose: a scan asks for no bot pass.
+    let (events, _) = h.p.call(
+        "groups.watch",
+        &json!({"groupId":group,"channelIds":[channel]}),
+    );
+    assert!(bot_needs(&events).is_empty(), "{events:?}");
+
+    let first = ask_privately(&mut jo, &bot, "q-1", "When is the launch?").expect("Jo may ask");
+    // The scan the watch runs asks for the bot's own pass and settles
+    // nothing (the runner may also have scanned on the private change).
+    let (events, watched) = h.p.call(
+        "groups.watch",
+        &json!({"groupId":group,"channelIds":[channel]}),
+    );
+    assert!(watched["result"].is_object(), "{watched}");
+    let asked = bot_needs(&events);
+    assert!(!asked.is_empty(), "{events:?}");
+    // One bot: every request names the same one (the runner's own scan on
+    // the private change may have asked too).
+    assert!(asked
+        .iter()
+        .all(|e| e["botKeyHash"] == asked[0]["botKeyHash"]));
+    let need = asked[0].clone();
+    assert_eq!(need["groupId"], group);
+    assert_eq!(need["spaceId"], hex::encode(SPACE));
+    assert!(need["botKeyHash"].is_string() && need["botPublicKey"].is_string());
+    supply_bot(&mut h, &need);
+
+    // Recovery: the next scan raises the card, once.
+    let (events, _) = h.p.call(
+        "groups.watch",
+        &json!({"groupId":group,"channelIds":[channel]}),
+    );
+    assert!(bot_needs(&events).is_empty(), "{events:?}");
+    assert_eq!(card_ids(&mut h.p), vec![first.clone()]);
+    h.p.call(
+        "groups.watch",
+        &json!({"groupId":group,"channelIds":[channel]}),
+    );
+    assert_eq!(card_ids(&mut h.p), vec![first.clone()], "never twice");
+
+    // A cold restart: passes supplied again, scanned again, still one card.
+    kill(std::mem::replace(&mut h.p, Pipe::start(h.dir.path())));
+    h.p.call("hello", &json!({"version":2}));
+    let open = open_pass(&h);
+    assert_eq!(h.p.call("groups.pass.supply", &open).1["result"], json!({}));
+    supply_bot(&mut h, &need);
+    h.p.call("groups.list", &json!({}));
+    let (events, _) = h.p.call(
+        "groups.watch",
+        &json!({"groupId":group,"channelIds":[channel]}),
+    );
+    assert!(needs(&events).is_empty(), "{events:?}");
+    assert_eq!(card_ids(&mut h.p), vec![first.clone()], "after a restart");
+
+    // Sam asks, then loses the right to ask the bot before the scan: no
+    // card, and none on a later scan either.
+    let second = ask_privately(&mut sam, &bot, "q-2", "And the menu?");
+    answer_to(
+        &mut h,
+        &bot,
+        "narrow-to-jo",
+        json!([{"kind":"person","memberId":jo.id}]),
+    );
+    for _ in 0..2 {
+        h.p.call(
+            "groups.watch",
+            &json!({"groupId":group,"channelIds":[channel]}),
+        );
+        let cards = card_ids(&mut h.p);
+        assert_eq!(cards, vec![first.clone()], "{second:?}");
+    }
+    // Denied outright: once narrowed, Sam's next ask is refused or raises
+    // nothing.
+    let third = ask_privately(&mut sam, &bot, "q-3", "Is it open late?");
+    h.p.call(
+        "groups.watch",
+        &json!({"groupId":group,"channelIds":[channel]}),
+    );
+    assert_eq!(card_ids(&mut h.p), vec![first], "{third:?}");
+    kill(jo.p);
+    kill(sam.p);
+    kill(h.p);
+    let _ = h.stop.send(());
+}
+
 /// Keys as a reader's own client gets them: the members' vouched devices
 /// and the bots whose bindings verify.
 struct Book {
