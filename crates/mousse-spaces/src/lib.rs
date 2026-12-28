@@ -15,6 +15,7 @@ mod private;
 mod requests;
 pub use pairing::{CreatorCode, OnPaired};
 mod live;
+mod local;
 mod threads;
 mod turns;
 pub use admin::{call as admin_call, changes as admin_changes, Admin, AdminListener, Changes};

@@ -1214,6 +1214,7 @@ pub(crate) mod tests {
             intent,
             entry: entry_id(G, owner, stream, &intent),
             content: commit_content(G, owner, stream, &intent, b"sealed", true),
+            revision: 1,
         }
     }
 
@@ -1283,6 +1284,8 @@ pub(crate) mod tests {
             content: [message; 32],
             epoch: 1,
             readers,
+            bots: vec![],
+            revision: 1,
         }
     }
 

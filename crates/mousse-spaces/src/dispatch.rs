@@ -855,11 +855,13 @@ impl Engine {
                 if features.watch_resume {
                     echoed.push(Text(wire::FEATURE_WATCH_RESUME.into()));
                 }
-                // Never offered while the private gate is shut.
-                if crate::gate::enabled() {
-                    echoed.push(Text(wire::FEATURE_PRIVATE.into()));
-                    echoed.push(Text(wire::owner::FEATURE_OWNER_STREAM.into()));
-                }
+                // Offered by every server now: a Group whose owner chose
+                // local authority uses them on this server alone, and a
+                // keeper-named Group only through its open gate. Each request
+                // is still decided for its own Group; a Group without a
+                // verified genesis gets none of them.
+                echoed.push(Text(wire::FEATURE_PRIVATE.into()));
+                echoed.push(Text(wire::owner::FEATURE_OWNER_STREAM.into()));
                 let body = pack(vec![
                     (1, Bytes(c.signed(&self.signing))),
                     (2, Array(echoed)),
@@ -1110,10 +1112,13 @@ impl Engine {
                 // private is served, and nothing falls back to the channel.
                 // The owner stream is offered only behind the same open gate;
                 // the store itself admits only the owner's own devices.
-                if kind.starts_with("owner.") && !crate::gate::enabled() {
+                // Local authority for this Group, or the keeper gate.
+                let mode = crate::local::mode(&session, &self.signing);
+                let local = matches!(mode, crate::local::Mode::Local(_));
+                if kind.starts_with("owner.") && !local && !crate::gate::enabled() {
                     return Err(spaces_store::Error::from(spaces_core::Error::Denied).into());
                 }
-                if kind.starts_with("private.") {
+                if kind.starts_with("private.") && !local {
                     let group = proof.group().ok_or(wire::Invalid)?;
                     let me = session.view()?.people.ok_or(wire::Invalid)?.me;
                     // First use configures and starts the Group's gate from its
@@ -1181,29 +1186,29 @@ impl Engine {
                         body
                     }
                     "private.list" => {
-                        crate::private::list(&session, proof.actor().fingerprint(), &r.body)?
+                        crate::private::list(&session, mode, proof.actor().fingerprint(), &r.body)?
                     }
                     "private.start" => {
                         let group = proof.group().ok_or(wire::Invalid)?;
-                        crate::private::start(&session, group, &r.body)?
+                        crate::private::start(&session, mode, group, &r.body)?
                     }
-                    "private.send" => crate::private::send(&session, &r.body)?,
+                    "private.send" => crate::private::send(&session, mode, &r.body)?,
                     "private.open" => {
-                        crate::private::open(&session, proof.actor().fingerprint(), &r.body)?
+                        crate::private::open(&session, mode, proof.actor().fingerprint(), &r.body)?
                     }
                     "private.find" => {
-                        crate::private::find(&session, proof.actor().fingerprint(), &r.body)?
+                        crate::private::find(&session, mode, proof.actor().fingerprint(), &r.body)?
                     }
-                    "private.add" => crate::private::add(&session, &r.body)?,
-                    "private.remove" => crate::private::remove(&session, &r.body)?,
+                    "private.add" => crate::private::add(&session, mode, &r.body)?,
+                    "private.remove" => crate::private::remove(&session, mode, &r.body)?,
                     "private.rekey" => {
                         let group = proof.group().ok_or(wire::Invalid)?;
-                        crate::private::rekey(&session, group, &r.body)?
+                        crate::private::rekey(&session, mode, group, &r.body)?
                     }
-                    "private.devices" => crate::private::devices(&session, &r.body)?,
+                    "private.devices" => crate::private::devices(&session, mode, &r.body)?,
                     "private.enroll" => {
                         let group = proof.group().ok_or(wire::Invalid)?;
-                        crate::private::enroll(&session, group, proof.actor(), &r.body)?
+                        crate::private::enroll(&session, mode, group, proof.actor(), &r.body)?
                     }
                     // The keeper-confirmed log, relayed to current members
                     // only; the keeper calls block, as below.
@@ -1222,37 +1227,40 @@ impl Engine {
                     // answered unconfirmed and nothing is stored.
                     kind if crate::owner::KINDS.contains(&kind) => {
                         let group = proof.group().ok_or(wire::Invalid)?;
-                        let mut confirm = crate::gate::confirm_for(group);
-                        crate::owner::handle(
-                            &session,
-                            kind,
-                            &r.body,
-                            confirm
-                                .as_mut()
-                                .map(|c| c as &mut dyn spaces_store::Confirm),
-                        )?
+                        match mode {
+                            crate::local::Mode::Local(signing) => crate::owner::handle(
+                                &session,
+                                kind,
+                                &r.body,
+                                Some(&mut crate::local::LocalAuthority { signing }),
+                            )?,
+                            crate::local::Mode::Keeper => {
+                                let mut confirm = crate::gate::confirm_for(group);
+                                crate::owner::handle(
+                                    &session,
+                                    kind,
+                                    &r.body,
+                                    confirm
+                                        .as_mut()
+                                        .map(|c| c as &mut dyn spaces_store::Confirm),
+                                )?
+                            }
+                        }
                     }
                     // Without an open gate nothing is released: refused.
                     kind if crate::approvals::KINDS.contains(&kind) => {
-                        if !crate::gate::enabled() {
+                        if !local && !crate::gate::enabled() {
                             return Err(
                                 spaces_store::Error::from(spaces_core::Error::Denied).into()
                             );
                         }
                         let group = proof.group().ok_or(wire::Invalid)?;
-                        let mut release = crate::gate::confirm_for(group);
-                        crate::approvals::handle(
-                            &session,
-                            kind,
-                            &r.body,
-                            release
-                                .as_mut()
-                                .map(|c| c as &mut dyn spaces_store::Releaser),
-                            now,
-                        )?
+                        crate::private::releasing(mode, group, |releaser| {
+                            crate::approvals::handle(&session, kind, &r.body, releaser, now)
+                        })?
                     }
                     kind if crate::requests::KINDS.contains(&kind) => {
-                        if !crate::gate::enabled() {
+                        if !local && !crate::gate::enabled() {
                             return Err(
                                 spaces_store::Error::from(spaces_core::Error::Denied).into()
                             );

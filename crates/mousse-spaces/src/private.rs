@@ -10,6 +10,7 @@
 //! receipt with it. Without that it is `unconfirmed` and nothing is stored.
 //! Entries and rows are served only after the gate clears the caller's own
 //! membership on a fresh head proof (present, removal not pending).
+use crate::local::Mode;
 use spaces_core::{
     wire::{
         self,
@@ -37,17 +38,28 @@ impl std::fmt::Display for InvalidRecord {
 }
 impl std::error::Error for InvalidRecord {}
 
-fn open_gate() -> Result<()> {
-    if crate::gate::enabled() {
+/// Private work is open: in a local-authority Group always (the store
+/// checks everything live), elsewhere only through the open keeper gate.
+fn open_gate(mode: Mode<'_>) -> Result<()> {
+    if matches!(mode, Mode::Local(_)) || crate::gate::enabled() {
         Ok(())
     } else {
         Err(spaces_store::Error::from(spaces_core::Error::Denied).into())
     }
 }
 
-/// The gate clears the caller on `device` for `group` now.
-fn cleared(session: &RemoteSession<'_>, device: groups_log::DeviceId) -> Result<()> {
+/// The gate clears the caller on `device` for `group` now. In a
+/// local-authority Group the store's own live checks, in each request's
+/// transaction, are the authority.
+fn cleared(
+    session: &RemoteSession<'_>,
+    device: groups_log::DeviceId,
+    mode: Mode<'_>,
+) -> Result<()> {
     let (group, member) = session.private_reader()?;
+    if matches!(mode, Mode::Local(_)) {
+        return Ok(());
+    }
     crate::gate::private_allowed(group, member, device).map_err(|e| {
         let refused: spaces_store::Error = match e {
             groups_log::Error::NotAllowed => spaces_core::Error::Denied.into(),
@@ -55,6 +67,24 @@ fn cleared(session: &RemoteSession<'_>, device: groups_log::DeviceId) -> Result<
         };
         refused.into()
     })
+}
+
+/// Run `f` with the Group's releaser: this server's local authority, or
+/// the keeper gate's (none while it is shut).
+pub(crate) fn releasing<T>(
+    mode: Mode<'_>,
+    group: Id,
+    f: impl FnOnce(Option<&mut dyn spaces_store::Releaser>) -> T,
+) -> T {
+    match mode {
+        Mode::Local(signing) => f(Some(&mut crate::local::LocalAuthority { signing })),
+        Mode::Keeper => {
+            let mut keeper = crate::gate::confirm_for(group);
+            f(keeper
+                .as_mut()
+                .map(|k| k as &mut dyn spaces_store::Releaser))
+        }
+    }
 }
 
 fn fits(body: Vec<u8>) -> Result<Vec<u8>> {
@@ -88,12 +118,13 @@ fn sealed_for(group: Id, id: Id, epoch: u64, record: Vec<u8>) -> Result<EpochKey
 
 pub(crate) fn list(
     session: &RemoteSession<'_>,
+    mode: Mode<'_>,
     device: groups_log::DeviceId,
     body: &[u8],
 ) -> Result<Vec<u8>> {
-    open_gate()?;
+    open_gate(mode)?;
     let r = List::decode(body)?;
-    cleared(session, device)?;
+    cleared(session, device, mode)?;
     let conversations = session
         .private_list(r.channel)?
         .into_iter()
@@ -128,32 +159,34 @@ pub(crate) fn list(
     fits(Listing { conversations }.encode())
 }
 
-pub(crate) fn start(session: &RemoteSession<'_>, group: Id, body: &[u8]) -> Result<Vec<u8>> {
-    open_gate()?;
+pub(crate) fn start(
+    session: &RemoteSession<'_>,
+    mode: Mode<'_>,
+    group: Id,
+    body: &[u8],
+) -> Result<Vec<u8>> {
+    open_gate(mode)?;
     let r = Start::decode(body)?;
     let key = sealed_for(group, r.id, r.epoch, r.record)?;
     // The bots chosen are the bots the key was sealed for.
     if r.epoch != 1 || key.bots != r.bots {
         return Err(InvalidRecord.into());
     }
-    // Released by the keeper to every reader and bot, or nothing is stored.
-    let mut keeper = crate::gate::confirm_for(group);
-    let releaser = keeper
-        .as_mut()
-        .map(|k| k as &mut dyn spaces_store::Releaser);
-    let seq = session.private_start(r.id, r.channel, r.under, &r.with, &r.first, &key, releaser)?;
+    // Released to every reader and bot, by the keeper or locally, or
+    // nothing is stored.
+    let seq = releasing(mode, group, |releaser| {
+        session.private_start(r.id, r.channel, r.under, &r.with, &r.first, &key, releaser)
+    })?;
     Ok(Sent { seq }.encode())
 }
 
-pub(crate) fn send(session: &RemoteSession<'_>, body: &[u8]) -> Result<Vec<u8>> {
-    open_gate()?;
+pub(crate) fn send(session: &RemoteSession<'_>, mode: Mode<'_>, body: &[u8]) -> Result<Vec<u8>> {
+    open_gate(mode)?;
     let r = Reply::decode(body)?;
     let (group, _) = session.private_reader()?;
-    let mut keeper = crate::gate::confirm_for(group);
-    let releaser = keeper
-        .as_mut()
-        .map(|k| k as &mut dyn spaces_store::Releaser);
-    let seq = session.private_send(r.id, r.epoch, &r.signed, releaser)?;
+    let seq = releasing(mode, group, |releaser| {
+        session.private_send(r.id, r.epoch, &r.signed, releaser)
+    })?;
     Ok(Sent { seq }.encode())
 }
 
@@ -162,24 +195,26 @@ pub(crate) fn send(session: &RemoteSession<'_>, body: &[u8]) -> Result<Vec<u8>> 
 /// is allowed for this device now.
 pub(crate) fn find(
     session: &RemoteSession<'_>,
+    mode: Mode<'_>,
     device: groups_log::DeviceId,
     body: &[u8],
 ) -> Result<Vec<u8>> {
-    open_gate()?;
+    open_gate(mode)?;
     let r = wire::private::Find::decode(body)?;
-    cleared(session, device)?;
+    cleared(session, device, mode)?;
     let at = session.private_find(r.message)?;
     Ok(wire::private::Located { at }.encode())
 }
 
 pub(crate) fn open(
     session: &RemoteSession<'_>,
+    mode: Mode<'_>,
     device: groups_log::DeviceId,
     body: &[u8],
 ) -> Result<Vec<u8>> {
-    open_gate()?;
+    open_gate(mode)?;
     let r = Open::decode(body)?;
-    cleared(session, device)?;
+    cleared(session, device, mode)?;
     let page = session.private_open(r.id, r.after)?;
     let mut opened = Opened {
         entries: page
@@ -206,22 +241,27 @@ pub(crate) fn open(
     fits(body)
 }
 
-pub(crate) fn add(session: &RemoteSession<'_>, body: &[u8]) -> Result<Vec<u8>> {
-    open_gate()?;
+pub(crate) fn add(session: &RemoteSession<'_>, mode: Mode<'_>, body: &[u8]) -> Result<Vec<u8>> {
+    open_gate(mode)?;
     let r = Add::decode(body)?;
     let epoch = session.private_add(r.id, r.member)?;
     Ok(Changed { epoch }.encode())
 }
 
-pub(crate) fn remove(session: &RemoteSession<'_>, body: &[u8]) -> Result<Vec<u8>> {
-    open_gate()?;
+pub(crate) fn remove(session: &RemoteSession<'_>, mode: Mode<'_>, body: &[u8]) -> Result<Vec<u8>> {
+    open_gate(mode)?;
     let r = Remove::decode(body)?;
     let epoch = session.private_remove(r.id, r.member)?;
     Ok(Changed { epoch }.encode())
 }
 
-pub(crate) fn rekey(session: &RemoteSession<'_>, group: Id, body: &[u8]) -> Result<Vec<u8>> {
-    open_gate()?;
+pub(crate) fn rekey(
+    session: &RemoteSession<'_>,
+    mode: Mode<'_>,
+    group: Id,
+    body: &[u8],
+) -> Result<Vec<u8>> {
+    open_gate(mode)?;
     let r = Rekey::decode(body)?;
     let key = sealed_for(group, r.id, r.epoch, r.record)?;
     session.private_rekey(r.id, r.epoch, &key)?;
@@ -230,8 +270,8 @@ pub(crate) fn rekey(session: &RemoteSession<'_>, group: Id, body: &[u8]) -> Resu
 
 /// Device keys of the members named who may read `place` (a channel, or a
 /// conversation the caller reads); a bot resolves to its owner's devices.
-pub(crate) fn devices(session: &RemoteSession<'_>, body: &[u8]) -> Result<Vec<u8>> {
-    open_gate()?;
+pub(crate) fn devices(session: &RemoteSession<'_>, mode: Mode<'_>, body: &[u8]) -> Result<Vec<u8>> {
+    open_gate(mode)?;
     let r = Devices::decode(body)?;
     // The place is a conversation the caller reads, or else a channel.
     let listed = match session.private_devices(
@@ -263,11 +303,12 @@ pub(crate) fn devices(session: &RemoteSession<'_>, body: &[u8]) -> Result<Vec<u8
 /// named is the caller and the device is theirs and active.
 pub(crate) fn enroll(
     session: &RemoteSession<'_>,
+    mode: Mode<'_>,
     group: Id,
     device: PublicKey,
     body: &[u8],
 ) -> Result<Vec<u8>> {
-    open_gate()?;
+    open_gate(mode)?;
     let r = Enroll::decode(body)?;
     let member = wire::private::enrolled_member(&r.proof, group, device, r.key)
         .map_err(|_| spaces_store::Error::from(spaces_core::Error::Denied))?;

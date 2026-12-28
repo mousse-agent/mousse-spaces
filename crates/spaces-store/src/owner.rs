@@ -38,6 +38,8 @@ pub struct Commit {
     pub entry: Id,
     /// `wire::owner::commit_content`: what the keeper signs.
     pub content: Hash,
+    /// The Group's store revision the confirmation was decided at.
+    pub revision: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -229,12 +231,29 @@ impl Session<'_> {
                         &req.sealed,
                         req.effect,
                     ),
+                    revision: crate::view::revision(db)?,
                 };
-                match confirm.confirm(&commit) {
-                    Ok(receipt) => Some(receipt),
+                let receipt = match confirm.confirm(&commit) {
+                    Ok(receipt) => receipt,
                     Err(ConfirmError::Unavailable) => return Ok(Appended::Unconfirmed),
                     Err(ConfirmError::Conflict) => return Err(Conflict.into()),
+                };
+                // Vouched for by the Group's own authority, for exactly this
+                // owner: a keeper's receipt, or locally this server's.
+                let ours = crate::genesis::vouches(
+                    db,
+                    group,
+                    &receipt,
+                    commit.entry,
+                    Some(&commit.content),
+                    &[req.owner],
+                    &[],
+                    0,
+                )?;
+                if !ours {
+                    return Ok(Appended::Unconfirmed);
                 }
+                Some(receipt)
             } else {
                 None
             };
@@ -457,7 +476,17 @@ mod tests {
             if !self.up {
                 return Err(ConfirmError::Unavailable);
             }
-            Ok(c.content.to_vec())
+            Ok(spaces_core::wire::owner::KeeperReceipt {
+                group: c.group,
+                message: c.entry,
+                content: c.content,
+                readers: vec![c.owner],
+                head: [0; 32],
+                generation: 1,
+                position: 1,
+                signature: vec![0; 64],
+            }
+            .encode())
         }
     }
 
@@ -639,7 +668,10 @@ mod tests {
         else {
             panic!("{out:?}");
         };
-        assert_eq!(receipt.as_deref(), Some(content.as_slice()));
+        let stored =
+            spaces_core::wire::owner::KeeperReceipt::decode(receipt.as_deref().unwrap()).unwrap();
+        assert_eq!(stored.content.as_slice(), content.as_slice());
+        assert_eq!(stored.readers, vec![f.owner]);
         // A retry replays the stored receipt without asking the keeper again.
         let calls = keeper.calls;
         let Appended::Recorded {
