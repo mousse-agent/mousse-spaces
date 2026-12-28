@@ -1027,6 +1027,12 @@ pub(super) async fn start(profile: &mut Profile, input: &str) -> Result<Value> {
          VALUES(?,?,'start',?,?,?,?,1,?,?)",
         params![scope, op_id, raw.to_string(), conversation, channel, message, signed, record.encode()],
     )?;
+    // Checked again at commit: a device removed since sealing gets nothing.
+    if !client.private_recipients_current(&record, channel).await? {
+        drop(client);
+        delete_op(&profile.db, scope, op_id)?;
+        return Err(RECIPIENTS);
+    }
     let outcome = client
         .private_start(conversation, channel, under, &with, &bots, &signed, &record)
         .await;
@@ -1034,6 +1040,24 @@ pub(super) async fn start(profile: &mut Profile, input: &str) -> Result<Value> {
     settle_send(&profile.db, scope, op_id, outcome)?;
     let op = journaled(&profile.db, scope, op_id)?.ok_or(STORAGE)?;
     Ok(unsealed(confirmed(scope, op_id, &op)?, &skipped))
+}
+
+/// Nothing is sealed or sent under a key record unless the devices eligible
+/// now are exactly those it was sealed to (D8): a device removed since, or
+/// one added, refuses with `cannot_check` and no content reaches the old set.
+const RECIPIENTS: Failure = Failure("cannot_check");
+
+/// Whether the record of `epoch` is still sealed to exactly the eligible devices.
+async fn recipients_hold(
+    client: &mut Session<'_>,
+    conversation: Id,
+    place: Id,
+    epoch: u64,
+) -> Result<bool> {
+    let Some(record) = client.private_epoch_record(conversation, epoch).await? else {
+        return Ok(false);
+    };
+    Ok(client.private_recipients_current(&record, place).await?)
 }
 
 /// Record a send's outcome. A refusal stored nothing: forget it, so the same
@@ -1069,6 +1093,13 @@ async fn resume_start(
     };
     let record = KeyRecord::decode(record).map_err(|_| STORAGE)?;
     let (mut client, _) = session(&profile.groups, scope).await?;
+    // The same bytes go again only to exactly the devices they were sealed to.
+    if !client
+        .private_recipients_current(&record, op.channel)
+        .await?
+    {
+        return Err(RECIPIENTS);
+    }
     let outcome = client
         .private_start(
             op.conversation,
@@ -1136,6 +1167,7 @@ pub(super) async fn send(profile: &mut Profile, input: &str) -> Result<Value> {
     let mut pending = prior.and_then(|op| Some((op.epoch?, op.signed?)));
     let mut skipped = Vec::new();
     for _ in 0..ATTEMPTS {
+        let fresh = pending.is_none();
         let (epoch, signed) = match pending.take() {
             Some(p) => p,
             None => {
@@ -1148,6 +1180,11 @@ pub(super) async fn send(profile: &mut Profile, input: &str) -> Result<Value> {
                 check_text(&req.text, &mentions, &c.bots)?;
                 let (key, left_out) = current_key(&mut client, &c, &seal).await?;
                 skipped = left_out;
+                // Before sealing content: the epoch's record names exactly
+                // the devices eligible now.
+                if !recipients_hold(&mut client, id, c.channel, c.epoch).await? {
+                    return Err(RECIPIENTS);
+                }
                 let signed = client.private_prepare(
                     &key,
                     id,
@@ -1168,6 +1205,17 @@ pub(super) async fn send(profile: &mut Profile, input: &str) -> Result<Value> {
                 (c.epoch, signed)
             }
         };
+        // Again at commit. A journaled send whose outcome is unknown stays
+        // pending; a fresh one is forgotten, as it never left.
+        let place = journaled(&profile.db, scope, op_id)?
+            .map(|op| op.channel)
+            .ok_or(STORAGE)?;
+        if !recipients_hold(&mut client, id, place, epoch).await? {
+            if journaled(&profile.db, scope, op_id)?.is_some_and(|op| op.seq.is_none()) && fresh {
+                delete_op(&profile.db, scope, op_id)?;
+            }
+            return Err(RECIPIENTS);
+        }
         match client.private_send(id, epoch, &signed).await {
             Ok(seq) => {
                 finish_send(&profile.db, scope, op_id, seq)?;
@@ -1296,6 +1344,11 @@ pub(super) async fn status(profile: &mut Profile, input: &str) -> Result<Value> 
                 return Err(STORAGE);
             };
             let (mut client, _) = session(&profile.groups, scope).await?;
+            // Sent again only to exactly the devices it was sealed to; else
+            // its outcome stays unknown, never "absent".
+            if !recipients_hold(&mut client, op.conversation, op.channel, epoch).await? {
+                return Err(RECIPIENTS);
+            }
             let outcome = client.private_send(op.conversation, epoch, signed).await;
             drop(client);
             match settle_send(&profile.db, scope, op_id, outcome) {
