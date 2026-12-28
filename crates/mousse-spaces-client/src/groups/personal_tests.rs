@@ -52,6 +52,11 @@ impl World {
     }
 }
 
+/// The commands journal opId of a local add's registration.
+fn register_op(op: &str) -> String {
+    step_op(GROUP, &Origin::Local.key(), op, "register")
+}
+
 fn h(id: &Id) -> String {
     hex::encode(id)
 }
@@ -289,7 +294,7 @@ fn after_abandonment_a_replay_and_a_late_ack_never_turn_the_bot_on() {
     assert_eq!(run(&db, &mut w, input.clone()), Err(NOT_AVAILABLE));
     assert_eq!(lookup(&db, &mut w, "op1", &input.digest)["state"], "absent");
     // A late acknowledgement of that registration, then a replay after restart.
-    w.registered.insert("op1:register".into(), [0x7f; 16]);
+    w.registered.insert(register_op("op1"), [0x7f; 16]);
     w.pending.insert([0x7f; 16]);
     assert_eq!(run(&db, &mut w, input), Err(NOT_AVAILABLE));
     assert!(w.visible().is_empty());
@@ -367,7 +372,7 @@ fn a_newer_add_for_the_same_bot_first_ends_a_stuck_one_with_a_signed_withdrawal(
     let first = consent(&mut w, "op1");
     w.record_down = true;
     assert_eq!(run(&db, &mut w, first.clone()), Err(UNCERTAIN));
-    let stuck = w.registered["op1:register"];
+    let stuck = w.registered[&register_op("op1")];
     // The owner adds it again under a new opId.
     let second = consent(&mut w, "op2");
     let bot = run(&db, &mut w, second.clone());
@@ -403,4 +408,277 @@ fn every_new_ability_starts_at_only_me() {
             people: vec![ME],
         }
     );
+}
+
+// ---- The paired phone's route. ----
+
+const T0: u64 = 1_000_000;
+
+fn phone(n: u8) -> Origin {
+    Origin::Phone(vec![n; 8])
+}
+
+fn reserve(
+    db: &Connection,
+    w: &mut World,
+    who: &Origin,
+    input: &AddInput,
+    now: u64,
+) -> Result<Value> {
+    block(phone_reserve(
+        db,
+        &mut &mut *w,
+        GROUP,
+        who,
+        &input.op_id,
+        &input.digest,
+        &input.mousse_bot_id,
+        now,
+    ))
+}
+
+fn confirm(db: &Connection, w: &mut World, who: &Origin, input: AddInput, now: u64) -> Result<Id> {
+    block(phone_confirm(db, &mut &mut *w, GROUP, who, input, now))
+}
+
+fn exclude(db: &Connection, w: &mut World, who: &Origin, op: &str, reason: &str) -> Value {
+    block(phone_exclude(db, &mut &mut *w, GROUP, who, op, reason, T0)).unwrap()
+}
+
+fn pstatus(db: &Connection, w: &mut World, who: &Origin, op: &str, now: u64) -> Value {
+    block(phone_status(db, &mut &mut *w, GROUP, who, op, now)).unwrap()
+}
+
+/// A profile file two connections (two processes) open.
+fn file() -> (tempfile::TempDir, Connection, Connection) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("profile.sqlite");
+    let a = Connection::open(&path).unwrap();
+    let b = Connection::open(&path).unwrap();
+    a.busy_timeout(std::time::Duration::from_secs(5)).unwrap();
+    b.busy_timeout(std::time::Duration::from_secs(5)).unwrap();
+    (dir, a, b)
+}
+
+#[test]
+fn a_reserved_op_ended_before_submission_refuses_a_late_submit_after_restart() {
+    let (_dir, a, b) = file();
+    let mut w = World::new();
+    let input = consent(&mut w, "op1");
+    assert_eq!(
+        reserve(&a, &mut w, &phone(1), &input, T0).unwrap()["state"],
+        "confirm_on_computer"
+    );
+    // The owner declines on the computer, in another process.
+    let ended = exclude(&b, &mut w, &phone(1), "op1", "declined");
+    assert_eq!(
+        (ended["state"].clone(), ended["reason"].clone()),
+        (json!("refused"), json!("declined"))
+    );
+    // A delayed confirmation under that opId: refused, nothing registered.
+    assert_eq!(
+        confirm(&a, &mut w, &phone(1), input.clone(), T0),
+        Err(NOT_AVAILABLE)
+    );
+    assert!(w.registered.is_empty());
+    // Restart: the terminal state holds, and an identical re-reserve can't revive it.
+    drop((a, b));
+    let a = Connection::open(_dir.path().join("profile.sqlite")).unwrap();
+    assert_eq!(
+        pstatus(&a, &mut w, &phone(1), "op1", T0)["state"],
+        "refused"
+    );
+    assert_eq!(
+        reserve(&a, &mut w, &phone(1), &input, T0).unwrap()["state"],
+        "refused"
+    );
+    assert_eq!(
+        confirm(&a, &mut w, &phone(1), input, T0),
+        Err(NOT_AVAILABLE)
+    );
+}
+
+#[test]
+fn confirm_and_exclusion_racing_on_two_connections_end_exactly_one_way() {
+    // Exclusion first: the confirmation finds it ended.
+    let (_dir, a, b) = file();
+    let mut w = World::new();
+    let input = consent(&mut w, "op1");
+    reserve(&a, &mut w, &phone(1), &input, T0).unwrap();
+    exclude(&b, &mut w, &phone(1), "op1", "unconfirmed");
+    assert_eq!(
+        confirm(&a, &mut w, &phone(1), input, T0),
+        Err(NOT_AVAILABLE)
+    );
+    assert!(w.registered.is_empty());
+
+    // Confirmation first, stuck after registering: the exclusion can only
+    // end it with the signed withdrawal, and then nothing turns it on.
+    let (_dir, a, b) = file();
+    let mut w = World::new();
+    let input = consent(&mut w, "op1");
+    reserve(&a, &mut w, &phone(1), &input, T0).unwrap();
+    w.record_down = true;
+    assert_eq!(
+        confirm(&a, &mut w, &phone(1), input.clone(), T0),
+        Err(UNCERTAIN)
+    );
+    let ended = exclude(&b, &mut w, &phone(1), "op1", "lost");
+    assert_eq!(ended["state"], "refused");
+    w.record_down = false;
+    assert_eq!(
+        confirm(&a, &mut w, &phone(1), input, T0),
+        Err(NOT_AVAILABLE)
+    );
+    assert!(w.visible().is_empty());
+    assert_eq!(w.withdrawn.len(), 1);
+}
+
+#[test]
+fn revoking_a_phone_ends_its_pending_requests_for_good() {
+    let db = db();
+    let mut w = World::new();
+    let queued = consent(&mut w, "op1");
+    reserve(&db, &mut w, &phone(1), &queued, T0).unwrap();
+    assert_eq!(
+        block(phone_revoke(&db, &mut &mut w, &phone(1), T0)).unwrap(),
+        0
+    );
+    assert_eq!(
+        confirm(&db, &mut w, &phone(1), queued.clone(), T0),
+        Err(NOT_AVAILABLE)
+    );
+    assert_eq!(
+        pstatus(&db, &mut w, &phone(1), "op1", T0)["reason"],
+        "revoked"
+    );
+    // Even after reauthorization the binding's old requests never come back.
+    let mut again = queued.clone();
+    again.op_id = "op2".into();
+    assert_eq!(
+        reserve(&db, &mut w, &phone(1), &again, T0),
+        Err(NOT_AVAILABLE)
+    );
+    assert!(w.registered.is_empty());
+
+    // Revoked while a confirmed add is stuck before approval: withdrawn.
+    let db = Connection::open_in_memory().unwrap();
+    let mut w = World::new();
+    let input = consent(&mut w, "op1");
+    reserve(&db, &mut w, &phone(2), &input, T0).unwrap();
+    w.record_down = true;
+    assert_eq!(
+        confirm(&db, &mut w, &phone(2), input.clone(), T0),
+        Err(UNCERTAIN)
+    );
+    block(phone_revoke(&db, &mut &mut w, &phone(2), T0)).unwrap();
+    w.record_down = false;
+    assert_eq!(
+        confirm(&db, &mut w, &phone(2), input, T0),
+        Err(NOT_AVAILABLE)
+    );
+    assert!(w.visible().is_empty());
+}
+
+#[test]
+fn two_phones_queue_the_same_bot_and_only_one_is_admitted() {
+    let db = db();
+    let mut w = World::new();
+    let first = consent(&mut w, "same-op");
+    // Identical opIds from two phones are separate requests.
+    reserve(&db, &mut w, &phone(1), &first, T0).unwrap();
+    reserve(&db, &mut w, &phone(2), &first, T0).unwrap();
+    let bot = confirm(&db, &mut w, &phone(1), first.clone(), T0).unwrap();
+    // The other is closed as stale, naming nobody.
+    assert_eq!(confirm(&db, &mut w, &phone(2), first, T0), Err(STALE));
+    let other = pstatus(&db, &mut w, &phone(2), "same-op", T0);
+    assert_eq!(
+        (other["state"].clone(), other["reason"].clone()),
+        (json!("refused"), json!("stale"))
+    );
+    assert_eq!(
+        pstatus(&db, &mut w, &phone(1), "same-op", T0)["botId"],
+        json!(h(&bot))
+    );
+    assert_eq!((w.registered.len(), w.visible()), (1, vec![bot]));
+    // A guessed foreign ID is absent.
+    assert_eq!(
+        pstatus(&db, &mut w, &phone(3), "same-op", T0)["state"],
+        "absent"
+    );
+}
+
+#[test]
+fn a_local_add_closes_a_queued_phone_request_for_the_same_bot() {
+    let db = db();
+    let mut w = World::new();
+    let asked = consent(&mut w, "op1");
+    reserve(&db, &mut w, &phone(1), &asked, T0).unwrap();
+    let local = consent(&mut w, "op1");
+    let bot = run(&db, &mut w, local).unwrap();
+    assert_eq!(confirm(&db, &mut w, &phone(1), asked, T0), Err(STALE));
+    assert_eq!(w.visible(), [bot]);
+}
+
+#[test]
+fn a_phone_retry_after_a_restart_finds_its_original_bot() {
+    let (dir, a, _b) = file();
+    let mut w = World::new();
+    let input = consent(&mut w, "op1");
+    reserve(&a, &mut w, &phone(1), &input, T0).unwrap();
+    w.lose_register_ack = true;
+    assert_eq!(
+        confirm(&a, &mut w, &phone(1), input.clone(), T0),
+        Err(UNCERTAIN)
+    );
+    drop(a);
+    let a = Connection::open(dir.path().join("profile.sqlite")).unwrap();
+    let s = pstatus(&a, &mut w, &phone(1), "op1", T0 + 1);
+    assert_eq!(s["state"], "added");
+    assert_eq!(
+        confirm(&a, &mut w, &phone(1), input, T0 + 2).unwrap(),
+        w.visible()[0]
+    );
+    assert_eq!(w.registered.len(), 1);
+}
+
+#[test]
+fn phone_queues_are_bounded_and_reservations_expire_without_extension() {
+    let db = db();
+    let mut w = World::new();
+    let mut input = consent(&mut w, "op1");
+    reserve(&db, &mut w, &phone(1), &input, T0).unwrap();
+    // A second request for the same bot from the same phone.
+    input.op_id = "op2".into();
+    assert_eq!(
+        reserve(&db, &mut w, &phone(1), &input, T0),
+        Err(Failure("limit"))
+    );
+    for n in 2..=3 {
+        input.op_id = format!("op{}", n + 1);
+        input.mousse_bot_id = format!("bot-{n}");
+        reserve(&db, &mut w, &phone(1), &input, T0).unwrap();
+    }
+    input.op_id = "op9".into();
+    input.mousse_bot_id = "bot-9".into();
+    assert_eq!(
+        reserve(&db, &mut w, &phone(1), &input, T0),
+        Err(Failure("limit"))
+    );
+    // A changed digest under a reserved opId conflicts.
+    let mut changed = consent(&mut w, "op1");
+    changed.digest = "e".repeat(64);
+    assert_eq!(reserve(&db, &mut w, &phone(1), &changed, T0), Err(CONFLICT));
+    // An identical retry never extends the deadline; past it, refused.
+    let first = consent(&mut w, "op1");
+    reserve(&db, &mut w, &phone(1), &first, T0 + RESERVATION_MS - 1).unwrap();
+    assert_eq!(
+        confirm(&db, &mut w, &phone(1), first, T0 + RESERVATION_MS),
+        Err(NOT_AVAILABLE)
+    );
+    assert_eq!(
+        pstatus(&db, &mut w, &phone(1), "op1", T0)["reason"],
+        "expired"
+    );
+    assert!(w.registered.is_empty());
 }
