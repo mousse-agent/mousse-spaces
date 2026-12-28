@@ -486,6 +486,7 @@ mod tests {
             owner_stay: OWNER,
             writer: SERVER,
             created_at: 1,
+            keepers: None,
         }
     }
 
