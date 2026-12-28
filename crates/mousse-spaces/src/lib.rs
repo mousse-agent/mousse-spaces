@@ -3,6 +3,7 @@
 mod admin;
 mod bot;
 mod dispatch;
+mod gate;
 mod hooks;
 mod pairing;
 pub use pairing::{CreatorCode, OnPaired};

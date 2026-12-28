@@ -11,6 +11,8 @@ workspace = true
 [dependencies]
 spaces-store.workspace = true
 spaces-core.workspace = true
+# The confirmed access log behind private conversations (gate.rs).
+groups-log = { path = "../groups-log" }
 getrandom.workspace = true
 hex.workspace = true
 sha2.workspace = true
