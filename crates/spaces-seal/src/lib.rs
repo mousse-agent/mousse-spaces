@@ -1,15 +1,17 @@
 //! Private conversation keys for Groups (stage 4, draft).
 //!
 //! A [`ConversationKey`] is sealed to every reader device with RFC 9180 HPKE
-//! (base mode, DHKEM(P-256, HKDF-SHA256), HKDF-SHA256, ChaCha20-Poly1305)
+//! (base mode, DHKEM(P-256, HKDF-SHA256), HKDF-SHA256, and the key's [`Aead`])
 //! inside a [`KeyRecord`] the sender's device signs. Messages are encrypted
-//! under the key with ChaCha20-Poly1305. Nothing here talks to a server,
+//! under the key with the same AEAD. The AEAD is an explicit suite
+//! identifier, signed into the record and into the HPKE suite_id, so a record
+//! never opens under another suite. Nothing here talks to a server,
 //! stores anything, or decides who may read: callers check that the record's
 //! author and readers are allowed.
 
 use std::fmt;
 
-use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+use chacha20poly1305::aead::{Aead as _, KeyInit, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, Nonce};
 use mousse_net_core::cbor::{self, Fields, Value};
 use mousse_net_core::identity::{PublicKey, RawSignature, SoftwareKey, RAW_SIGNATURE_LEN};
@@ -43,6 +45,9 @@ pub enum Error {
     /// This device has no sealed key in the record.
     #[error("this device is not a recipient of the key record")]
     NotRecipient,
+    /// The suite's AEAD is reserved but not available in this build.
+    #[error("AEAD suite not available in this build (AES-256-GCM is reserved)")]
+    UnsupportedSuite,
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -56,34 +61,123 @@ const RECORD_DOMAIN: &str = "mousse-groups-private-key-v0";
 const KEY_LEN: usize = 32;
 /// One sealed key: HPKE `enc || ct`, `ct` being the 32-byte key plus a tag.
 const SEALED_KEY_LEN: usize = hpke::N_ENC + KEY_LEN + hpke::N_T;
-/// ChaCha20-Poly1305 nonce, prefixed to every message ciphertext.
+/// AEAD nonce, prefixed to every message ciphertext (Nn = 12 for both
+/// suites).
 const NONCE_LEN: usize = 12;
 
-/// A random symmetric key for one conversation epoch. Zeroized on drop.
-pub struct ConversationKey([u8; KEY_LEN]);
+/// The AEAD of a suite, by its RFC 9180 aead_id (§7.3). The KEM and KDF are
+/// fixed: DHKEM(P-256, HKDF-SHA256) and HKDF-SHA256.
+///
+/// Decision for the protocol reviewer: plan §11.4's candidate suite uses
+/// AES-256-GCM, but the aes-gcm crate is not in the lockfile and may not be
+/// added yet, so [`Aead::Aes256Gcm`] is reserved and refused with
+/// [`Error::UnsupportedSuite`] until it is. ChaCha20-Poly1305 is the only
+/// suite that seals or opens today.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(u16)]
+pub enum Aead {
+    /// AES-256-GCM, aead_id 0x0002. Reserved: refused at runtime.
+    Aes256Gcm = 0x0002,
+    /// ChaCha20-Poly1305, aead_id 0x0003.
+    ChaCha20Poly1305 = 0x0003,
+}
+
+impl Aead {
+    /// The suite [`ConversationKey::generate`] uses.
+    pub const DEFAULT: Self = Self::ChaCha20Poly1305;
+
+    /// The RFC 9180 aead_id.
+    pub const fn id(self) -> u16 {
+        self as u16
+    }
+
+    /// The suite with this aead_id, reserved ones included.
+    pub fn from_id(id: u64) -> Option<Self> {
+        match id {
+            0x0002 => Some(Self::Aes256Gcm),
+            0x0003 => Some(Self::ChaCha20Poly1305),
+            _ => None,
+        }
+    }
+
+    /// Refuse a reserved suite.
+    pub(crate) fn check(self) -> Result<()> {
+        match self {
+            Self::ChaCha20Poly1305 => Ok(()),
+            Self::Aes256Gcm => Err(Error::UnsupportedSuite),
+        }
+    }
+
+    pub(crate) fn seal(
+        self,
+        key: &[u8; KEY_LEN],
+        nonce: [u8; NONCE_LEN],
+        aad: &[u8],
+        plain: &[u8],
+    ) -> Result<Vec<u8>> {
+        match self {
+            Self::ChaCha20Poly1305 => ChaCha20Poly1305::new(key.into())
+                .encrypt(&Nonce::from(nonce), Payload { msg: plain, aad })
+                .map_err(|_| Error::Open),
+            Self::Aes256Gcm => Err(Error::UnsupportedSuite),
+        }
+    }
+
+    pub(crate) fn open(
+        self,
+        key: &[u8; KEY_LEN],
+        nonce: [u8; NONCE_LEN],
+        aad: &[u8],
+        sealed: &[u8],
+    ) -> Result<Vec<u8>> {
+        match self {
+            Self::ChaCha20Poly1305 => ChaCha20Poly1305::new(key.into())
+                .decrypt(&Nonce::from(nonce), Payload { msg: sealed, aad })
+                .map_err(|_| Error::Open),
+            Self::Aes256Gcm => Err(Error::UnsupportedSuite),
+        }
+    }
+}
+
+/// A random symmetric key for one conversation epoch, used only with its
+/// suite's AEAD. Zeroized on drop.
+pub struct ConversationKey {
+    aead: Aead,
+    key: [u8; KEY_LEN],
+}
 
 impl ConversationKey {
-    /// A fresh key from the system random source.
+    /// A fresh key for [`Aead::DEFAULT`] from the system random source.
     pub fn generate() -> Result<Self> {
-        let mut key = Self([0u8; KEY_LEN]);
-        getrandom::fill(&mut key.0).map_err(|_| Error::Random)?;
+        Self::generate_for(Aead::DEFAULT)
+    }
+
+    /// A fresh key for `aead`; a reserved suite is refused.
+    pub fn generate_for(aead: Aead) -> Result<Self> {
+        aead.check()?;
+        let mut key = Self {
+            aead,
+            key: [0u8; KEY_LEN],
+        };
+        getrandom::fill(&mut key.key).map_err(|_| Error::Random)?;
         Ok(key)
     }
 
-    fn cipher(&self) -> ChaCha20Poly1305 {
-        ChaCha20Poly1305::new((&self.0).into())
+    /// The suite this key belongs to.
+    pub fn aead(&self) -> Aead {
+        self.aead
     }
 }
 
 impl Drop for ConversationKey {
     fn drop(&mut self) {
-        self.0.zeroize();
+        self.key.zeroize();
     }
 }
 
 impl fmt::Debug for ConversationKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("ConversationKey(..)")
+        write!(f, "ConversationKey({:?}, ..)", self.aead)
     }
 }
 
@@ -92,6 +186,8 @@ impl fmt::Debug for ConversationKey {
 /// are the device keys in `sealed`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KeyRecord {
+    /// The suite the keys are sealed under and the conversation key is for.
+    pub aead: Aead,
     pub group: Id,
     pub conversation: Id,
     pub epoch: u64,
@@ -115,17 +211,18 @@ fn strictly_sorted<T: Ord>(list: &[T]) -> bool {
 
 impl KeyRecord {
     /// Every field but `sealed` and `signature`: the HPKE `info` each key is
-    /// sealed under, so a sealed key is bound to this group, conversation,
-    /// epoch, reader set and author.
+    /// sealed under, so a sealed key is bound to this suite, group,
+    /// conversation, epoch, reader set and author.
     fn header(&self) -> Vec<(u64, Value)> {
         vec![
             (1, Value::Text(RECORD_DOMAIN.into())),
-            (2, Value::Bytes(self.group.to_vec())),
-            (3, Value::Bytes(self.conversation.to_vec())),
-            (4, Value::Uint(self.epoch)),
-            (5, ids(&self.readers)),
-            (6, ids(&self.bots)),
-            (8, Value::Bytes(self.author.as_bytes().to_vec())),
+            (2, Value::Uint(self.aead.id().into())),
+            (3, Value::Bytes(self.group.to_vec())),
+            (4, Value::Bytes(self.conversation.to_vec())),
+            (5, Value::Uint(self.epoch)),
+            (6, ids(&self.readers)),
+            (7, ids(&self.bots)),
+            (9, Value::Bytes(self.author.as_bytes().to_vec())),
         ]
     }
 
@@ -146,7 +243,7 @@ impl KeyRecord {
                 ])
             })
             .collect();
-        body.insert(6, (7, Value::Array(sealed)));
+        body.insert(7, (8, Value::Array(sealed)));
         body
     }
 
@@ -157,7 +254,7 @@ impl KeyRecord {
     /// Canonical CBOR of the whole record.
     pub fn encode(&self) -> Vec<u8> {
         let mut map = self.body();
-        map.push((9, Value::Bytes(self.signature.as_bytes().to_vec())));
+        map.push((10, Value::Bytes(self.signature.as_bytes().to_vec())));
         cbor::encode(&Value::Map(map))
     }
 
@@ -189,30 +286,32 @@ impl KeyRecord {
             return Err(Error::Format);
         }
         let record = Self {
-            group: f.fixed::<16>(2).map_err(format)?,
-            conversation: f.fixed::<16>(3).map_err(format)?,
-            epoch: f.uint(4).map_err(format)?,
+            // A reserved suite decodes; `open` refuses it.
+            aead: Aead::from_id(f.uint(2).map_err(format)?).ok_or(Error::Format)?,
+            group: f.fixed::<16>(3).map_err(format)?,
+            conversation: f.fixed::<16>(4).map_err(format)?,
+            epoch: f.uint(5).map_err(format)?,
             readers: f
-                .array(5)
-                .map_err(format)?
-                .into_iter()
-                .map(id)
-                .collect::<Result<_>>()?,
-            bots: f
                 .array(6)
                 .map_err(format)?
                 .into_iter()
                 .map(id)
                 .collect::<Result<_>>()?,
-            sealed: f
+            bots: f
                 .array(7)
+                .map_err(format)?
+                .into_iter()
+                .map(id)
+                .collect::<Result<_>>()?,
+            sealed: f
+                .array(8)
                 .map_err(format)?
                 .into_iter()
                 .map(sealed_entry)
                 .collect::<Result<_>>()?,
-            author: PublicKey::from_sec1(&f.bytes(8).map_err(format)?)
+            author: PublicKey::from_sec1(&f.bytes(9).map_err(format)?)
                 .map_err(|_| Error::Format)?,
-            signature: RawSignature::from_slice(&f.fixed::<RAW_SIGNATURE_LEN>(9).map_err(format)?)
+            signature: RawSignature::from_slice(&f.fixed::<RAW_SIGNATURE_LEN>(10).map_err(format)?)
                 .map_err(|_| Error::Format)?,
         };
         f.finish().map_err(format)?;
@@ -242,7 +341,7 @@ impl KeyRecord {
 }
 
 /// Seal `key` to every device in `devices` for `epoch` and sign the record
-/// with `signer` (the sender's device). Readers, bots and devices are sorted
+/// with `signer` (the sender's device), under the key's suite. Readers, bots and devices are sorted
 /// and de-duplicated; there must be at least one reader and one device.
 #[allow(clippy::too_many_arguments)]
 pub fn seal(
@@ -268,6 +367,7 @@ pub fn seal(
         return Err(Error::Invalid);
     }
     let mut record = KeyRecord {
+        aead: key.aead,
         group,
         conversation,
         epoch,
@@ -280,14 +380,15 @@ pub fn seal(
     };
     let info = record.info();
     for device in devices {
-        let sealed = hpke::seal(&device, &info, b"", &key.0)?;
+        let sealed = hpke::seal(key.aead, &device, &info, b"", &key.key)?;
         record.sealed.push((device, sealed));
     }
     record.signature = signer.sign_raw(&record.signed_bytes());
     Ok(record)
 }
 
-/// Verify `record` and open the key sealed to `device`.
+/// Verify `record` and open the key sealed to `device`, under the record's
+/// suite (a reserved suite is refused with [`Error::UnsupportedSuite`]).
 pub fn open(record: &KeyRecord, device: &SoftwareKey) -> Result<ConversationKey> {
     record.verify()?;
     let public = device.public_key();
@@ -295,12 +396,21 @@ pub fn open(record: &KeyRecord, device: &SoftwareKey) -> Result<ConversationKey>
         .sealed
         .binary_search_by(|(key, _)| key.cmp(&public))
         .map_err(|_| Error::NotRecipient)?;
-    let plain = hpke::open(device, &record.info(), b"", &record.sealed[index].1)?;
+    let plain = hpke::open(
+        record.aead,
+        device,
+        &record.info(),
+        b"",
+        &record.sealed[index].1,
+    )?;
     if plain.len() != KEY_LEN {
         return Err(Error::Open);
     }
-    let mut key = ConversationKey([0u8; KEY_LEN]);
-    key.0.copy_from_slice(&plain);
+    let mut key = ConversationKey {
+        aead: record.aead,
+        key: [0u8; KEY_LEN],
+    };
+    key.key.copy_from_slice(&plain);
     Ok(key)
 }
 
@@ -315,8 +425,8 @@ fn content_aad(group: Id, conversation: Id, message: Id, epoch: u64) -> [u8; 56]
     aad
 }
 
-/// Encrypt a message: `nonce (12 random bytes) || ChaCha20-Poly1305 ct`,
-/// bound to its group, conversation, message id and epoch.
+/// Encrypt a message: `nonce (12 random bytes) || ct` under the key's
+/// suite AEAD, bound to its group, conversation, message id and epoch.
 pub fn encrypt(
     key: &ConversationKey,
     group: Id,
@@ -325,19 +435,11 @@ pub fn encrypt(
     epoch: u64,
     plain: &[u8],
 ) -> Result<Vec<u8>> {
+    key.aead.check()?;
     let mut nonce = [0u8; NONCE_LEN];
     getrandom::fill(&mut nonce).map_err(|_| Error::Random)?;
     let aad = content_aad(group, conversation, message, epoch);
-    let ct = key
-        .cipher()
-        .encrypt(
-            &Nonce::from(nonce),
-            Payload {
-                msg: plain,
-                aad: &aad,
-            },
-        )
-        .map_err(|_| Error::Open)?;
+    let ct = key.aead.seal(&key.key, nonce, &aad, plain)?;
     let mut out = Vec::with_capacity(NONCE_LEN + ct.len());
     out.extend_from_slice(&nonce);
     out.extend_from_slice(&ct);
@@ -353,15 +455,14 @@ pub fn decrypt(
     epoch: u64,
     sealed: &[u8],
 ) -> Result<Vec<u8>> {
+    key.aead.check()?;
     if sealed.len() < NONCE_LEN + hpke::N_T {
         return Err(Error::Open);
     }
     let (nonce, ct) = sealed.split_at(NONCE_LEN);
     let nonce: [u8; NONCE_LEN] = nonce.try_into().expect("split at NONCE_LEN");
     let aad = content_aad(group, conversation, message, epoch);
-    key.cipher()
-        .decrypt(&Nonce::from(nonce), Payload { msg: ct, aad: &aad })
-        .map_err(|_| Error::Open)
+    key.aead.open(&key.key, nonce, &aad, ct)
 }
 
 #[cfg(test)]
@@ -391,7 +492,7 @@ mod tests {
     }
 
     fn same(a: &ConversationKey, b: &ConversationKey) -> bool {
-        a.0 == b.0
+        a.aead == b.aead && a.key == b.key
     }
 
     #[test]
@@ -539,6 +640,53 @@ mod tests {
         assert_eq!(KeyRecord::decode(&[]), Err(Error::Format));
         let other = cbor::encode(&Value::Map(vec![(1, Value::Text("other".into()))]));
         assert_eq!(KeyRecord::decode(&other), Err(Error::Format));
+    }
+
+    #[test]
+    fn the_suite_is_signed_and_reserved_suites_are_refused() {
+        assert_eq!(
+            ConversationKey::generate_for(Aead::Aes256Gcm).unwrap_err(),
+            Error::UnsupportedSuite
+        );
+        let key = ConversationKey::generate().unwrap();
+        assert_eq!(key.aead(), Aead::ChaCha20Poly1305);
+        let (sender, a) = (device(1), device(2));
+        let r = record(&key, &sender, &[a.public_key()]);
+        assert_eq!(r.aead, Aead::ChaCha20Poly1305);
+        assert_eq!(KeyRecord::decode(&r.encode()).unwrap().aead, r.aead);
+
+        // Switching the suite breaks the signature...
+        let mut switched = r.clone();
+        switched.aead = Aead::Aes256Gcm;
+        assert_eq!(switched.verify(), Err(Error::Signature));
+        // ...and once re-signed, the reserved suite is refused, not opened.
+        switched.signature = sender.sign_raw(&switched.signed_bytes());
+        switched.verify().unwrap();
+        assert_eq!(open(&switched, &a).unwrap_err(), Error::UnsupportedSuite);
+
+        // An unknown aead_id does not decode.
+        let Ok(Value::Map(mut map)) = cbor::decode(&r.encode()) else {
+            panic!("a record is a map");
+        };
+        assert_eq!(map[1].0, 2);
+        map[1].1 = Value::Uint(0x0001);
+        assert_eq!(
+            KeyRecord::decode(&cbor::encode(&Value::Map(map))),
+            Err(Error::Format)
+        );
+
+        let reserved = ConversationKey {
+            aead: Aead::Aes256Gcm,
+            key: [7; KEY_LEN],
+        };
+        assert_eq!(
+            encrypt(&reserved, GROUP, CONVERSATION, MESSAGE, 1, b"x").unwrap_err(),
+            Error::UnsupportedSuite
+        );
+        assert_eq!(
+            decrypt(&reserved, GROUP, CONVERSATION, MESSAGE, 1, &[0; 64]).unwrap_err(),
+            Error::UnsupportedSuite
+        );
     }
 
     #[test]

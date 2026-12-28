@@ -1,19 +1,19 @@
-//! RFC 9180 HPKE, base mode, single-shot, for exactly one suite:
-//! DHKEM(P-256, HKDF-SHA256) (kem_id 0x0010), HKDF-SHA256 (kdf_id 0x0001),
-//! ChaCha20-Poly1305 (aead_id 0x0003).
+//! RFC 9180 HPKE, base mode, single-shot, with DHKEM(P-256, HKDF-SHA256)
+//! (kem_id 0x0010) and HKDF-SHA256 (kdf_id 0x0001). The AEAD is an explicit
+//! [`Aead`] whose aead_id goes into the key schedule's suite_id, so a sealed
+//! value never opens under another suite. Only ChaCha20-Poly1305 (0x0003) is
+//! implemented; AES-256-GCM (0x0002) is reserved and refused.
 //!
 //! Section numbers below are RFC 9180's. The exporter (§5.3) and the PSK and
 //! Auth modes are not implemented: nothing here needs them.
 
-use chacha20poly1305::aead::{Aead, KeyInit, Payload};
-use chacha20poly1305::{ChaCha20Poly1305, Nonce};
 use hkdf::Hkdf;
 use mousse_net_core::identity::{PublicKey, SoftwareKey, PUBLIC_KEY_LEN};
 use p256::elliptic_curve::point::AffineCoordinates;
 use sha2::Sha256;
 use zeroize::Zeroizing;
 
-use crate::Error;
+use crate::{Aead, Error};
 
 /// §7.1: Nenc for DHKEM(P-256): an uncompressed SEC1 point.
 pub(crate) const N_ENC: usize = PUBLIC_KEY_LEN;
@@ -22,7 +22,7 @@ const N_SECRET: usize = 32;
 const N_SK: usize = 32;
 /// §7.2: Nh for HKDF-SHA256.
 const N_H: usize = 32;
-/// §7.3: Nk, Nn and Nt for ChaCha20-Poly1305.
+/// §7.3: Nk, Nn and Nt, the same for ChaCha20-Poly1305 and AES-256-GCM.
 const N_K: usize = 32;
 const N_N: usize = 12;
 pub(crate) const N_T: usize = 16;
@@ -30,13 +30,18 @@ pub(crate) const N_T: usize = 16;
 /// §4.1: suite_id = concat("KEM", I2OSP(kem_id, 2)) for the KEM's own
 /// LabeledExtract/LabeledExpand calls.
 const KEM_SUITE_ID: &[u8] = b"KEM\x00\x10";
-/// §5.1: suite_id = concat("HPKE", I2OSP(kem_id, 2), I2OSP(kdf_id, 2),
-/// I2OSP(aead_id, 2)) for the key schedule.
-const HPKE_SUITE_ID: &[u8] = b"HPKE\x00\x10\x00\x01\x00\x03";
 /// §4: the version label every labeled KDF call carries.
 const HPKE_V1: &[u8] = b"HPKE-v1";
 /// §5.1, Table 1: mode_base.
 const MODE_BASE: u8 = 0x00;
+
+/// §5.1: suite_id = concat("HPKE", I2OSP(kem_id, 2), I2OSP(kdf_id, 2),
+/// I2OSP(aead_id, 2)) for the key schedule.
+fn hpke_suite_id(aead: Aead) -> [u8; 10] {
+    let mut suite = *b"HPKE\x00\x10\x00\x01\x00\x00";
+    suite[8..].copy_from_slice(&aead.id().to_be_bytes());
+    suite
+}
 
 /// §4: LabeledExtract(salt, label, ikm) =
 /// Extract(salt, concat("HPKE-v1", suite_id, label, ikm)).
@@ -162,44 +167,36 @@ struct Context {
 
 /// §5.1: KeySchedule(mode_base, shared_secret, info, psk = "", psk_id = "").
 /// The exporter secret is not derived.
-fn key_schedule(shared: &[u8; N_SECRET], info: &[u8]) -> Context {
-    let psk_id_hash = labeled_extract(HPKE_SUITE_ID, b"", b"psk_id_hash", b"");
-    let info_hash = labeled_extract(HPKE_SUITE_ID, b"", b"info_hash", info);
+fn key_schedule(aead: Aead, shared: &[u8; N_SECRET], info: &[u8]) -> Context {
+    let suite = hpke_suite_id(aead);
+    let psk_id_hash = labeled_extract(&suite, b"", b"psk_id_hash", b"");
+    let info_hash = labeled_extract(&suite, b"", b"info_hash", info);
     let mut context = [0u8; 1 + 2 * N_H];
     context[0] = MODE_BASE;
     context[1..1 + N_H].copy_from_slice(&psk_id_hash[..]);
     context[1 + N_H..].copy_from_slice(&info_hash[..]);
-    let secret = labeled_extract(HPKE_SUITE_ID, shared, b"secret", b"");
+    let secret = labeled_extract(&suite, shared, b"secret", b"");
     let mut key = Zeroizing::new([0u8; N_K]);
-    labeled_expand(HPKE_SUITE_ID, &secret, b"key", &context, &mut key[..]);
+    labeled_expand(&suite, &secret, b"key", &context, &mut key[..]);
     let mut base_nonce = [0u8; N_N];
-    labeled_expand(
-        HPKE_SUITE_ID,
-        &secret,
-        b"base_nonce",
-        &context,
-        &mut base_nonce,
-    );
+    labeled_expand(&suite, &secret, b"base_nonce", &context, &mut base_nonce);
     Context { key, base_nonce }
 }
 
 /// §6.1: Seal(pkR, info, aad, pt) = concat(enc, ct), single-shot. The one
 /// message is sequence number 0, so by §5.2 ComputeNonce(0) is base_nonce.
 fn seal_with_ikm(
+    aead: Aead,
     recipient: &PublicKey,
     ikm_e: &[u8],
     info: &[u8],
     aad: &[u8],
     plain: &[u8],
 ) -> Result<Vec<u8>, Error> {
+    aead.check()?;
     let (enc, shared) = encap_with_ikm(recipient, ikm_e)?;
-    let context = key_schedule(&shared, info);
-    let ct = ChaCha20Poly1305::new((&*context.key).into())
-        .encrypt(
-            &Nonce::from(context.base_nonce),
-            Payload { msg: plain, aad },
-        )
-        .map_err(|_| Error::Open)?;
+    let context = key_schedule(aead, &shared, info);
+    let ct = aead.seal(&context.key, context.base_nonce, aad, plain)?;
     let mut out = Vec::with_capacity(N_ENC + ct.len());
     out.extend_from_slice(&enc);
     out.extend_from_slice(&ct);
@@ -209,6 +206,7 @@ fn seal_with_ikm(
 /// §6.1 single-shot Seal to `recipient`, with a fresh ephemeral key
 /// (§4: GenerateKeyPair as DeriveKeyPair(random(Nsk))).
 pub(crate) fn seal(
+    aead: Aead,
     recipient: &PublicKey,
     info: &[u8],
     aad: &[u8],
@@ -216,32 +214,34 @@ pub(crate) fn seal(
 ) -> Result<Vec<u8>, Error> {
     let mut ikm_e = Zeroizing::new([0u8; N_SK]);
     getrandom::fill(&mut ikm_e[..]).map_err(|_| Error::Random)?;
-    seal_with_ikm(recipient, &ikm_e[..], info, aad, plain)
+    seal_with_ikm(aead, recipient, &ikm_e[..], info, aad, plain)
 }
 
 /// §6.1 single-shot Open(enc, skR, info, aad, ct), from `concat(enc, ct)`.
 pub(crate) fn open(
+    aead: Aead,
     recipient: &SoftwareKey,
     info: &[u8],
     aad: &[u8],
     sealed: &[u8],
 ) -> Result<Zeroizing<Vec<u8>>, Error> {
+    aead.check()?;
     if sealed.len() < N_ENC + N_T {
         return Err(Error::Open);
     }
     let (enc, ct) = sealed.split_at(N_ENC);
     let enc: &[u8; N_ENC] = enc.try_into().expect("split at N_ENC");
     let shared = decap(enc, recipient)?;
-    let context = key_schedule(&shared, info);
-    ChaCha20Poly1305::new((&*context.key).into())
-        .decrypt(&Nonce::from(context.base_nonce), Payload { msg: ct, aad })
+    let context = key_schedule(aead, &shared, info);
+    aead.open(&context.key, context.base_nonce, aad, ct)
         .map(Zeroizing::new)
-        .map_err(|_| Error::Open)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const C: Aead = Aead::ChaCha20Poly1305;
 
     fn h(s: &str) -> Vec<u8> {
         hex::decode(s).expect("test hex")
@@ -281,7 +281,7 @@ mod tests {
         assert_eq!(enc.to_vec(), h(PK_EM));
         assert_eq!(shared.to_vec(), h(SHARED_SECRET));
         assert_eq!(decap(&enc, &r).unwrap().to_vec(), h(SHARED_SECRET));
-        let context = key_schedule(&shared, &h(INFO));
+        let context = key_schedule(C, &shared, &h(INFO));
         assert_eq!(context.key.to_vec(), h(KEY));
         assert_eq!(context.base_nonce.to_vec(), h(BASE_NONCE));
     }
@@ -290,12 +290,12 @@ mod tests {
     fn rfc9180_a51_single_shot_seal_and_open() {
         let r = derive_key_pair(&h(IKM_R)).unwrap();
         let sealed =
-            seal_with_ikm(&r.public_key(), &h(IKM_E), &h(INFO), &h(AAD_0), &h(PT)).unwrap();
+            seal_with_ikm(C, &r.public_key(), &h(IKM_E), &h(INFO), &h(AAD_0), &h(PT)).unwrap();
         let mut expected = h(PK_EM);
         expected.extend_from_slice(&h(CT_0));
         assert_eq!(sealed, expected);
         assert_eq!(
-            open(&r, &h(INFO), &h(AAD_0), &sealed).unwrap().to_vec(),
+            open(C, &r, &h(INFO), &h(AAD_0), &sealed).unwrap().to_vec(),
             h(PT)
         );
     }
@@ -304,32 +304,64 @@ mod tests {
     fn open_rejects_wrong_info_aad_key_or_bytes() {
         let r = derive_key_pair(&h(IKM_R)).unwrap();
         let other = derive_key_pair(&h(IKM_E)).unwrap();
-        let sealed = seal(&r.public_key(), b"info", b"aad", b"secret").unwrap();
+        let sealed = seal(C, &r.public_key(), b"info", b"aad", b"secret").unwrap();
         assert_eq!(
-            open(&r, b"info", b"aad", &sealed).unwrap().to_vec(),
+            open(C, &r, b"info", b"aad", &sealed).unwrap().to_vec(),
             b"secret"
         );
         assert!(matches!(
-            open(&r, b"other", b"aad", &sealed),
+            open(C, &r, b"other", b"aad", &sealed),
             Err(Error::Open)
         ));
         assert!(matches!(
-            open(&r, b"info", b"other", &sealed),
+            open(C, &r, b"info", b"other", &sealed),
             Err(Error::Open)
         ));
         assert!(matches!(
-            open(&other, b"info", b"aad", &sealed),
+            open(C, &other, b"info", b"aad", &sealed),
             Err(Error::Open)
         ));
         let mut flipped = sealed.clone();
         *flipped.last_mut().unwrap() ^= 1;
         assert!(matches!(
-            open(&r, b"info", b"aad", &flipped),
+            open(C, &r, b"info", b"aad", &flipped),
             Err(Error::Open)
         ));
         assert!(matches!(
-            open(&r, b"info", b"aad", &sealed[..N_ENC + N_T - 1]),
+            open(C, &r, b"info", b"aad", &sealed[..N_ENC + N_T - 1]),
             Err(Error::Open)
+        ));
+    }
+
+    #[test]
+    fn suite_id_carries_the_aead() {
+        assert_eq!(&hpke_suite_id(C), b"HPKE\x00\x10\x00\x01\x00\x03");
+        assert_eq!(
+            &hpke_suite_id(Aead::Aes256Gcm),
+            b"HPKE\x00\x10\x00\x01\x00\x02"
+        );
+    }
+
+    #[test]
+    fn the_key_schedule_depends_on_the_suite() {
+        let shared = [5u8; N_SECRET];
+        let chacha = key_schedule(C, &shared, b"info");
+        let aes = key_schedule(Aead::Aes256Gcm, &shared, b"info");
+        assert_ne!(chacha.key.to_vec(), aes.key.to_vec());
+        assert_ne!(chacha.base_nonce, aes.base_nonce);
+    }
+
+    #[test]
+    fn reserved_aes_256_gcm_is_refused() {
+        let r = derive_key_pair(&h(IKM_R)).unwrap();
+        assert!(matches!(
+            seal(Aead::Aes256Gcm, &r.public_key(), b"info", b"aad", b"secret"),
+            Err(Error::UnsupportedSuite)
+        ));
+        let sealed = seal(C, &r.public_key(), b"info", b"aad", b"secret").unwrap();
+        assert!(matches!(
+            open(Aead::Aes256Gcm, &r, b"info", b"aad", &sealed),
+            Err(Error::UnsupportedSuite)
         ));
     }
 }
