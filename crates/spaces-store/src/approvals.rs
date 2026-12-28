@@ -304,7 +304,7 @@ impl Session<'_> {
                 Ok(())
             })
         };
-        match self.private_send_at(p.conversation, p.epoch, &p.signed, now) {
+        match self.private_send_released(p.conversation, p.epoch, &p.signed, &receipt, now) {
             Ok(seq) => {
                 settle(SENT, Some(integer(seq)?))?;
                 Ok(Published::Sent(Sent { seq, receipt }))
@@ -448,6 +448,7 @@ mod tests {
             &[bob],
             &msg(conv, 2),
             &sealed,
+            Some(&mut crate::private::Released),
         )
         .unwrap();
         drop(mina);

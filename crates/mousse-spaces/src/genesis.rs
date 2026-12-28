@@ -99,7 +99,7 @@ pub(crate) fn owner_changed(store: &Service, group: Id) -> bool {
 /// Whether the session's Group has a verified authority: a verified record
 /// for this Group is stored and its owner and creating device are unchanged.
 pub(crate) fn verified_authority(session: &RemoteSession<'_>, group: Id) -> bool {
-    matches!(session.genesis(), Ok(Some(stored)) if state(group, Some(stored)).is_some())
+    matches!(session.genesis(), Ok(Some(stored)) if state(group, Some(stored.clone())).is_some())
 }
 
 /// The one check before any private method, read or write: the Group has a

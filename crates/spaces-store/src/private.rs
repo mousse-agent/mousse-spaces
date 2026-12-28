@@ -11,12 +11,24 @@
 //! epoch; one under an old epoch, or before the current epoch has a key
 //! record, is refused with [`crate::Error::ReadersChanged`] and not stored.
 //!
+//! Every reply, the first one included, is admitted only on a keeper send
+//! receipt (S1): the keeper commits the exact signed bytes to every reader and
+//! bot of the epoch at its confirmed head, through [`Releaser`], and the
+//! receipt is stored with the reply in the same transaction. Without one
+//! nothing is stored ([`crate::Error::Unconfirmed`]); a receipt for fewer or
+//! other readers, such as an owner's own journal receipt, admits nothing.
+//!
 //! Readers are the people the starter chose, the starter, the Group owner and
 //! the owner of each bot in the conversation (permissions plan, section 3).
 //! Someone added later reads from the moment they were added.
+use crate::approvals::{Release, Releaser};
+use crate::owner::ConfirmError;
 use crate::{Connection, Id, Principal, Result, Session};
 use rusqlite::{params, OptionalExtension, TransactionBehavior::*};
-use spaces_core::{wire::Message, Error::*};
+use spaces_core::{
+    wire::{approvals::files_digest, owner::KeeperReceipt, Hash, Message},
+    Error::*,
+};
 
 /// Who wrote a reply: a person, or a bot (with the owner it posts under).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -67,6 +79,8 @@ pub struct PrivateRow {
     /// The channel message it is under; `None` when started from the
     /// message box rather than from a message.
     pub under: Option<Id>,
+    /// The member who started it.
+    pub starter: Id,
     /// Replies this reader can read: exactly those from `reads_from` on
     /// and above `floor`.
     pub count: u64,
@@ -89,6 +103,8 @@ pub struct PrivateRow {
     pub excluded_through: u64,
     /// The current epoch: it changes whenever the readers or bots do.
     pub audience_version: u64,
+    /// The key epoch a send names now (equal to `audience_version`).
+    pub epoch: u64,
     pub readers: Vec<Id>,
     pub bots: Vec<Id>,
 }
@@ -126,6 +142,10 @@ pub struct PrivateOpen {
     pub epoch: u64,
     pub entries: Vec<PrivateEntry>,
     pub keys: Vec<PrivateKey>,
+    /// The conversation's highest sequence, purged replies included.
+    pub head: u64,
+    /// The retention floor: nothing at or below it is returned.
+    pub floor: u64,
 }
 
 fn tables(db: &Connection) -> Result<()> {
@@ -176,6 +196,10 @@ fn tables(db: &Connection) -> Result<()> {
             seq INTEGER NOT NULL CHECK(seq>0),
             epoch INTEGER NOT NULL CHECK(epoch>0),
             digest BLOB NOT NULL CHECK(length(digest)=32)
+         ) STRICT;
+         CREATE TABLE IF NOT EXISTS private_receipts (
+            id BLOB PRIMARY KEY CHECK(length(id)=16),
+            receipt BLOB NOT NULL
          ) STRICT;
          CREATE TABLE IF NOT EXISTS private_keys (
             conversation BLOB NOT NULL CHECK(length(conversation)=16),
@@ -363,6 +387,13 @@ fn purge_conversation(db: &Connection, id: Id, cut: i64) -> Result<()> {
          WHERE conversation=? AND seq<=?",
         params![id, upto],
     )?;
+    if crate::bots::has_table(db, "private_receipts")? {
+        db.execute(
+            "DELETE FROM private_receipts WHERE id IN
+             (SELECT id FROM private_messages WHERE conversation=? AND seq<=?)",
+            params![id, upto],
+        )?;
+    }
     db.execute(
         "DELETE FROM private_messages WHERE conversation=? AND seq<=?",
         params![id, upto],
@@ -502,8 +533,59 @@ fn store_key(db: &Connection, id: Id, epoch: u64, key: &EpochKey) -> Result<()> 
     Ok(())
 }
 
+/// How a reply is admitted: released now by the keeper, or already released
+/// by an approval publication (its receipt names the same message and every
+/// reader of the epoch, checked here again).
+pub(crate) enum Admit<'a> {
+    Keeper(Option<&'a mut dyn Releaser>),
+    Released(&'a [u8]),
+}
+
+/// What the keeper commits for a reply: the exact signed bytes under the
+/// epoch, its readers and its bots.
+fn send_content(signed: &[u8], epoch: u64, readers: &[Id], bots: &[Id]) -> Hash {
+    let (readers, bots) = (readers.concat(), bots.concat());
+    files_digest(&[
+        ("mousse private send v1", signed),
+        ("epoch", &epoch.to_be_bytes()),
+        ("readers", &readers),
+        ("bots", &bots),
+    ])
+}
+
+/// The receipt is the keeper's commit of this message to exactly `readers`.
+fn names(receipt: &[u8], group: Id, message: Id, readers: &[Id]) -> Option<KeeperReceipt> {
+    KeeperReceipt::decode(receipt)
+        .ok()
+        .filter(|k| k.group == group && k.message == message && k.readers == readers)
+}
+
+/// The readers and bots the epoch's key record was sealed for.
+fn sealed_to(db: &Connection, id: Id, epoch: u64) -> Result<Option<(Vec<Id>, Vec<Id>)>> {
+    db.query_row(
+        "SELECT readers,bots FROM private_keys WHERE conversation=? AND epoch=?",
+        params![id, integer(epoch)?],
+        |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?)),
+    )
+    .optional()?
+    .map(|(r, b)| Ok((ids(&r)?, ids(&b)?)))
+    .transpose()
+}
+
+fn receipts_table(db: &Connection) -> Result<()> {
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS private_receipts (
+            id BLOB PRIMARY KEY CHECK(length(id)=16),
+            receipt BLOB NOT NULL
+         ) STRICT;",
+    )?;
+    Ok(())
+}
+
 /// Store a reply after checking it is the caller's own, for this
-/// conversation, sealed under the current epoch's key.
+/// conversation, sealed under the current epoch's key, and released by the
+/// keeper to every reader and bot of that epoch. The receipt goes in with it.
+#[allow(clippy::too_many_arguments)]
 fn append(
     session: &Session<'_>,
     db: &Connection,
@@ -512,6 +594,7 @@ fn append(
     epoch: u64,
     signed: &[u8],
     now: u64,
+    admit: Admit<'_>,
 ) -> Result<u64> {
     let (m, digest) = Message::verify(signed).map_err(|_| Denied)?;
     let (member, bot) = reader(db, actor)?;
@@ -537,6 +620,7 @@ fn append(
         )
         .optional()?
     {
+        // Only ever stored with its receipt; the exact retry answers alike.
         return if stored == signed && counter(at)? == epoch {
             counter(seq)
         } else {
@@ -566,12 +650,39 @@ fn append(
         };
     }
     let current = current_epoch(db, id)?;
-    let keyed: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM private_keys WHERE conversation=? AND epoch=?)",
-        params![id, integer(current)?],
-        |r| r.get(0),
-    )?;
-    if epoch != current || !keyed {
+    let Some((readers, bots)) = sealed_to(db, id, current)? else {
+        return Err(crate::Error::ReadersChanged);
+    };
+    if epoch != current || members(db, id)? != (readers.clone(), bots.clone()) {
+        return Err(crate::Error::ReadersChanged);
+    }
+    // Released to every reader of this epoch, or nothing is stored.
+    let receipt = match admit {
+        Admit::Released(receipt) => receipt.to_vec(),
+        Admit::Keeper(None) => return Err(crate::Error::Unconfirmed),
+        Admit::Keeper(Some(keeper)) => {
+            let release = Release {
+                group: session.group,
+                message: m.id,
+                content: send_content(signed, epoch, &readers, &bots),
+                epoch,
+                readers: readers.clone(),
+            };
+            let receipt = match keeper.release(&release) {
+                Ok(r) => r,
+                Err(ConfirmError::Unavailable) => return Err(crate::Error::Unconfirmed),
+                Err(ConfirmError::Conflict) => return Err(Conflict.into()),
+            };
+            if names(&receipt, session.group, m.id, &readers)
+                .is_none_or(|k| k.content != release.content)
+            {
+                return Err(crate::Error::ReadersChanged);
+            }
+            receipt
+        }
+    };
+    if names(&receipt, session.group, m.id, &readers).is_none() {
+        // Fewer or other readers (an owner's journal receipt among them).
         return Err(crate::Error::ReadersChanged);
     }
     purge_conversation(db, id, crate::retention::cutoff(db, now)?)?;
@@ -591,6 +702,11 @@ fn append(
             integer(now)?
         ],
     )?;
+    receipts_table(db)?;
+    db.execute(
+        "INSERT INTO private_receipts VALUES(?,?)",
+        params![m.id, receipt],
+    )?;
     Ok(seq)
 }
 
@@ -600,7 +716,9 @@ impl Session<'_> {
     /// people chosen and the bots `key` was sealed for, its epoch 1 key record
     /// and its first reply. Everyone chosen must be able to read the channel.
     /// The Group owner and the owners of the bots read it too, so `key` must
-    /// name them among its readers.
+    /// name them among its readers. The first reply is admitted only on the
+    /// keeper's release to all of them, or the whole start is undone.
+    #[allow(clippy::too_many_arguments)]
     pub fn private_start(
         &self,
         id: Id,
@@ -609,6 +727,7 @@ impl Session<'_> {
         with: &[Id],
         first: &[u8],
         key: &EpochKey,
+        releaser: Option<&mut dyn Releaser>,
     ) -> Result<u64> {
         self.transaction(Immediate, |db, actor| {
             let Principal::Person { id: me, .. } = &actor else {
@@ -659,7 +778,16 @@ impl Session<'_> {
                 if existing != (channel, under, me) || record.as_ref() != Some(&key.record) {
                     return Err(Conflict.into());
                 }
-                return append(self, db, &actor, id, 1, first, crate::retention::now());
+                return append(
+                    self,
+                    db,
+                    &actor,
+                    id,
+                    1,
+                    first,
+                    crate::retention::now(),
+                    Admit::Keeper(releaser),
+                );
             }
             db.execute(
                 "INSERT INTO private_conversations VALUES(?,?,?,?,1)",
@@ -680,21 +808,87 @@ impl Session<'_> {
                 db.execute("INSERT INTO private_readers VALUES(?,?,1)", params![id, m])?;
             }
             store_key(db, id, 1, key)?;
-            append(self, db, &actor, id, 1, first, crate::retention::now())
+            append(
+                self,
+                db,
+                &actor,
+                id,
+                1,
+                first,
+                crate::retention::now(),
+                Admit::Keeper(releaser),
+            )
         })
     }
 
     /// A reply in a conversation the caller reads, sealed under `epoch`.
     /// Refused with [`crate::Error::ReadersChanged`] unless `epoch` is the
-    /// current one and has a key record; nothing is stored then.
-    pub fn private_send(&self, id: Id, epoch: u64, signed: &[u8]) -> Result<u64> {
-        self.private_send_at(id, epoch, signed, crate::retention::now())
+    /// current one and has a key record, and with [`crate::Error::Unconfirmed`]
+    /// unless `releaser` (the keeper) releases it to every reader and bot of
+    /// that epoch; nothing is stored then. The exact bytes again answer with
+    /// the same sequence.
+    pub fn private_send(
+        &self,
+        id: Id,
+        epoch: u64,
+        signed: &[u8],
+        releaser: Option<&mut dyn Releaser>,
+    ) -> Result<u64> {
+        self.private_send_at(id, epoch, signed, releaser, crate::retention::now())
     }
 
     /// [`Self::private_send`] committed at `now`.
-    pub fn private_send_at(&self, id: Id, epoch: u64, signed: &[u8], now: u64) -> Result<u64> {
+    pub fn private_send_at(
+        &self,
+        id: Id,
+        epoch: u64,
+        signed: &[u8],
+        releaser: Option<&mut dyn Releaser>,
+        now: u64,
+    ) -> Result<u64> {
         self.transaction(Immediate, |db, actor| {
-            append(self, db, &actor, id, epoch, signed, now)
+            append(
+                self,
+                db,
+                &actor,
+                id,
+                epoch,
+                signed,
+                now,
+                Admit::Keeper(releaser),
+            )
+        })
+    }
+
+    /// An approval publication the keeper already released to every reader
+    /// (`approvals.rs` checked its receipt): stored with that receipt.
+    pub(crate) fn private_send_released(
+        &self,
+        id: Id,
+        epoch: u64,
+        signed: &[u8],
+        receipt: &[u8],
+        now: u64,
+    ) -> Result<u64> {
+        self.transaction(Immediate, |db, actor| {
+            append(
+                self,
+                db,
+                &actor,
+                id,
+                epoch,
+                signed,
+                now,
+                Admit::Released(receipt),
+            )
+        })
+    }
+
+    /// The Group and the member the caller reads as (a bot reads as its
+    /// owner): whom the server's gate must clear before any read.
+    pub fn private_reader(&self) -> Result<(Id, Id)> {
+        self.transaction(Deferred, |db, actor| {
+            Ok((self.group, reader(db, &actor)?.0))
         })
     }
 
@@ -801,9 +995,10 @@ impl Session<'_> {
     /// retention floor is returned.
     pub fn private_open_at(&self, id: Id, after: u64, now: u64) -> Result<PrivateOpen> {
         self.transaction(Deferred, |db, actor| {
+            let floor = retention_floor(db, id, now)?;
             let from = reads_from(db, &actor, id)?
                 .ok_or(Denied)?
-                .max(retention_floor(db, id, now)?.saturating_add(1));
+                .max(floor.saturating_add(1));
             let start = integer(from.max(after.saturating_add(1)))?;
             let mut q = db.prepare(
                 "SELECT seq,epoch,signed FROM private_messages
@@ -859,6 +1054,8 @@ impl Session<'_> {
                 epoch,
                 entries,
                 keys,
+                head: head(db, id)?,
+                floor,
             })
         })
     }
@@ -1003,10 +1200,10 @@ impl Session<'_> {
                 };
                 let floor = retention_floor(db, id, now)?;
                 let visible = from.max(floor.saturating_add(1));
-                let under: Option<Id> = db.query_row(
-                    "SELECT under FROM private_conversations WHERE id=?",
+                let (under, starter): (Option<Id>, Id) = db.query_row(
+                    "SELECT under,starter FROM private_conversations WHERE id=?",
                     [id],
-                    |r| r.get(0),
+                    |r| Ok((r.get(0)?, r.get(1)?)),
                 )?;
                 let mut q = db.prepare(
                     "SELECT seq,id,member,bot FROM private_messages
@@ -1057,6 +1254,8 @@ impl Session<'_> {
                     unread,
                     excluded_through,
                     audience_version: current_epoch(db, id)?,
+                    epoch: current_epoch(db, id)?,
+                    starter,
                     readers,
                     bots,
                 });
@@ -1118,6 +1317,33 @@ pub(crate) fn forget_bot(db: &Connection, bot: Id) -> Result<()> {
     Ok(())
 }
 
+/// A keeper double for tests: releases each send to exactly the readers
+/// asked, or (`owner_only`) to one reader alone, or not at all.
+#[cfg(test)]
+pub(crate) struct Released;
+
+#[cfg(test)]
+pub(crate) fn test_receipt(r: &Release, readers: Vec<Id>) -> Vec<u8> {
+    KeeperReceipt {
+        group: r.group,
+        message: r.message,
+        content: r.content,
+        readers,
+        head: [0; 32],
+        generation: 1,
+        position: 0,
+        signature: vec![0; 64],
+    }
+    .encode()
+}
+
+#[cfg(test)]
+impl Releaser for Released {
+    fn release(&mut self, r: &Release) -> std::result::Result<Vec<u8>, ConfirmError> {
+        Ok(test_receipt(r, r.readers.clone()))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1155,14 +1381,24 @@ mod tests {
             record: vec![1],
         };
         mina()
-            .private_start(conv, g.general, Some([1; 16]), &[], &msg(conv, 2), &sealed)
+            .private_start(
+                conv,
+                g.general,
+                Some([1; 16]),
+                &[],
+                &msg(conv, 2),
+                &sealed,
+                Some(&mut Released),
+            )
             .unwrap();
         let denied = |r: Result<()>| matches!(r, Err(crate::Error::Policy(Denied)));
 
         store.with(g.group, |db| mark_pending(db, g.owner)).unwrap();
         assert!(denied(mina().private_open(conv, 0).map(|_| ())));
         assert!(denied(
-            mina().private_send(conv, 1, &msg(conv, 3)).map(|_| ())
+            mina()
+                .private_send(conv, 1, &msg(conv, 3), Some(&mut Released))
+                .map(|_| ())
         ));
         assert!(denied(mina().private_rekey(conv, 1, &sealed)));
         assert!(mina().private_list(g.general).unwrap().is_empty());
@@ -1172,6 +1408,140 @@ mod tests {
             .with(g.group, |db| clear_pending(db, g.owner))
             .unwrap();
         assert_eq!(mina().private_open(conv, 0).unwrap().entries.len(), 1);
-        assert_eq!(mina().private_send(conv, 1, &msg(conv, 3)).unwrap(), 2);
+        assert_eq!(
+            mina()
+                .private_send(conv, 1, &msg(conv, 3), Some(&mut Released))
+                .unwrap(),
+            2
+        );
+    }
+
+    /// A keeper double answering with `f`.
+    struct Fake(fn(&Release) -> std::result::Result<Vec<u8>, ConfirmError>);
+    impl Releaser for Fake {
+        fn release(&mut self, r: &Release) -> std::result::Result<Vec<u8>, ConfirmError> {
+            (self.0)(r)
+        }
+    }
+
+    #[test]
+    fn a_reply_is_stored_only_with_a_release_to_every_reader() {
+        let root = tempfile::tempdir().unwrap();
+        let mut store = Service::open(root.path()).unwrap();
+        let g = store.create(&key(1), [1; 16], "Atlas", "Mina").unwrap();
+        let store = store;
+        let mina = || store.session(g.group, &key(1)).unwrap();
+        let bob = mina()
+            .apply(
+                [2; 16],
+                1,
+                spaces_core::Command::Admit {
+                    display: "Bob".into(),
+                    key: key(2).public_key(),
+                    admin: false,
+                },
+            )
+            .unwrap()
+            .id;
+        let msg = |channel: Id, id: u8, text: &str| {
+            Message {
+                group: g.group,
+                channel,
+                id: [id; 16],
+                member: g.owner,
+                author: key(1).public_key(),
+                created: 1,
+                text: text.into(),
+            }
+            .signed(&key(1))
+            .unwrap()
+        };
+        mina().send_with(&msg(g.general, 1, "hi"), None, 1).unwrap();
+        let conv = [9; 16];
+        let readers = sorted(&[g.owner, bob]);
+        let sealed = EpochKey {
+            readers: readers.clone(),
+            bots: vec![],
+            record: vec![1],
+        };
+        let first = msg(conv, 2, "sealed");
+        let start = |keeper: Option<&mut dyn Releaser>| {
+            mina().private_start(
+                conv,
+                g.general,
+                Some([1; 16]),
+                &[bob],
+                &first,
+                &sealed,
+                keeper,
+            )
+        };
+        // No keeper: the whole start is undone.
+        assert!(matches!(start(None), Err(crate::Error::Unconfirmed)));
+        assert!(mina().private_list(g.general).unwrap().is_empty());
+        assert_eq!(start(Some(&mut Released)).unwrap(), 1);
+
+        let reply = msg(conv, 3, "c2VhbGVk");
+        let send = |keeper: Option<&mut dyn Releaser>| mina().private_send(conv, 1, &reply, keeper);
+        // Unconfirmed, the owner's own receipt, a down keeper, a conflict:
+        // nothing is stored.
+        assert!(matches!(send(None), Err(crate::Error::Unconfirmed)));
+        let mut owner_only = Fake(|r| Ok(test_receipt(r, vec![r.readers[0]])));
+        assert!(matches!(
+            send(Some(&mut owner_only)),
+            Err(crate::Error::ReadersChanged)
+        ));
+        let mut other_bytes = Fake(|r| {
+            let mut wrong = r.clone();
+            wrong.content = [7; 32];
+            Ok(test_receipt(&wrong, r.readers.clone()))
+        });
+        assert!(matches!(
+            send(Some(&mut other_bytes)),
+            Err(crate::Error::ReadersChanged)
+        ));
+        let mut down = Fake(|_| Err(ConfirmError::Unavailable));
+        assert!(matches!(
+            send(Some(&mut down)),
+            Err(crate::Error::Unconfirmed)
+        ));
+        let mut conflict = Fake(|_| Err(ConfirmError::Conflict));
+        assert!(matches!(
+            send(Some(&mut conflict)),
+            Err(crate::Error::Policy(Conflict))
+        ));
+        assert_eq!(mina().private_open(conv, 0).unwrap().entries.len(), 1);
+
+        // Released to Mina and Bob: stored with its receipt.
+        assert_eq!(send(Some(&mut Released)).unwrap(), 2);
+        let stored: Vec<u8> = store
+            .with(g.group, |db| {
+                Ok(db.query_row(
+                    "SELECT receipt FROM private_receipts WHERE id=?",
+                    [[3u8; 16]],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap();
+        let k = KeeperReceipt::decode(&stored).unwrap();
+        assert_eq!((k.message, k.readers), ([3; 16], readers));
+        assert_eq!(
+            k.content,
+            send_content(&reply, 1, &sorted(&[g.owner, bob]), &[])
+        );
+        // The exact retry answers alike, with no keeper call; other bytes
+        // under the same ID conflict.
+        assert_eq!(send(None).unwrap(), 2);
+        let other = msg(conv, 3, "b3RoZXI=");
+        assert!(matches!(
+            mina().private_send(conv, 1, &other, Some(&mut Released)),
+            Err(crate::Error::Policy(Conflict))
+        ));
+        let receipts: i64 = store
+            .with(g.group, |db| {
+                Ok(db.query_row("SELECT count(*) FROM private_receipts", [], |r| r.get(0))?)
+            })
+            .unwrap();
+        assert_eq!(receipts, 2);
     }
 }

@@ -297,6 +297,9 @@ impl Session<'_> {
                     crate::read_state::clear(db, Some(target))?;
                     crate::rights::forget_member(db, target)?;
                     crate::private::forget_member(db, target)?;
+                    crate::requests::forget_member(db, target)?;
+                    crate::approvals::forget_member(db, target)?;
+                    crate::owner::forget_member(db, target)?;
                     target
                 }
                 RemoveBot(bot) => {
@@ -311,6 +314,7 @@ impl Session<'_> {
                     }
                     crate::rights::forget_bot(db, bot)?;
                     crate::private::forget_bot(db, bot)?;
+                    crate::requests::forget_bot(db, bot)?;
                     bot
                 }
                 SetBotLook { bot, look } => {
