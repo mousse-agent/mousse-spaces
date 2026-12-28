@@ -7089,6 +7089,10 @@ async fn a_demoted_admin_gets_no_holder_list_after_the_change() {
     let text = after.to_string();
     assert!(!text.contains(&hex::encode(jo)), "no holder named: {text}");
     p.finish();
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
 /// D7 against a real server: without the keeper log's confirmed role joins
 /// (the verified policy source), the roster can't be shown for consent, so
 /// list and add fail closed and nothing is registered. Version 2 only.
