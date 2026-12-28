@@ -1762,3 +1762,85 @@ async fn a_cold_hosted_process_writes_nothing_for_owner_writes_before_its_pass()
     kill(h.p);
     let _ = h.stop.send(());
 }
+
+/// The `groups.changed` approvals notices for `group` among `events`.
+fn approvals_changed<'a>(events: &'a [Value], group: &str) -> Vec<&'a Value> {
+    events
+        .iter()
+        .filter(|e| {
+            e["ev"] == "groups.changed" && e["what"] == "approvals" && e["groupId"] == group
+        })
+        .collect()
+}
+
+/// Supplying a `bot` pass rescans that Group's pending approvals at once. A
+/// request to the owner's personal bot waits while the bot has no pass; on a
+/// cold process with no watch, the approvals list asks for the bot's pass;
+/// the supply alone raises the card (no private change, no watch), exactly
+/// once: the same pass supplied again raises nothing more. A refused supply
+/// (a key this profile does not run) scans nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn supplying_a_bot_pass_raises_the_waiting_card_once_without_a_watch() {
+    let mut h = hosted().await;
+    let mut jo = join(&mut h, 0x21, "Jo");
+    let group = h.group.clone();
+    let bot = personal_bot(&mut h);
+    answer_to(
+        &mut h,
+        &bot,
+        "grant-jo",
+        json!([{"kind":"person","memberId":jo.id}]),
+    );
+    let first = ask_privately(&mut jo, &bot, "q-1", "When is the launch?").expect("Jo may ask");
+
+    // A cold process: no pass, no watch.
+    kill(std::mem::replace(&mut h.p, Pipe::start(h.dir.path())));
+    h.p.call("hello", &json!({"version":2}));
+    let open = open_pass(&h);
+    assert_eq!(h.p.call("groups.pass.supply", &open).1["result"], json!({}));
+    let (events, listed) = h.p.call("groups.approvals.list", &json!({}));
+    assert_eq!(listed["error"], "pass_required", "{listed}");
+    let asked = bot_needs(&events);
+    assert!(!asked.is_empty(), "{events:?}");
+    let need = asked[0].clone();
+    assert_eq!(need["groupId"], group);
+
+    // Refused: a pass for a key this profile does not run scans nothing.
+    let mut stranger = need.clone();
+    stranger["botKeyHash"] = json!("ee".repeat(32));
+    let bot_key =
+        PublicKey::from_sec1(&hex::decode(need["botPublicKey"].as_str().unwrap()).unwrap())
+            .unwrap();
+    let wrong = supplied(
+        h.port,
+        "bot",
+        7,
+        &bot_key,
+        json!({"botKeyHash":stranger["botKeyHash"]}),
+    );
+    let (events, refused) = h.p.call("groups.pass.supply", &wrong);
+    assert!(refused.get("result").is_none(), "{refused}");
+    assert!(approvals_changed(&events, &group).is_empty(), "{events:?}");
+
+    // Accepted: the supply alone raises the card.
+    let right = supplied(
+        h.port,
+        "bot",
+        7,
+        &bot_key,
+        json!({"botKeyHash":need["botKeyHash"]}),
+    );
+    let (events, ok) = h.p.call("groups.pass.supply", &right);
+    assert_eq!(ok["result"], json!({}), "{ok}");
+    assert_eq!(approvals_changed(&events, &group).len(), 1, "{events:?}");
+    assert_eq!(card_ids(&mut h.p), vec![first.clone()]);
+
+    // Again: nothing more is raised.
+    let (events, ok) = h.p.call("groups.pass.supply", &right);
+    assert_eq!(ok["result"], json!({}), "{ok}");
+    assert!(approvals_changed(&events, &group).is_empty(), "{events:?}");
+    assert_eq!(card_ids(&mut h.p), vec![first], "exactly once");
+    kill(jo.p);
+    kill(h.p);
+    let _ = h.stop.send(());
+}
