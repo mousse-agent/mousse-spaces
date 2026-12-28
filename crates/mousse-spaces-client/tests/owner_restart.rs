@@ -794,7 +794,8 @@ async fn a_lost_ask_of_a_removed_person_is_dropped_not_recorded() {
     assert!(pending(jo_dir.path(), "start-jo").is_some());
     p.kill();
     // Jo is removed while the app is closed.
-    let mut owner = e.open(&key(3), g.group).await.unwrap();
+    let owner_key = key(3);
+    let mut owner = e.open(&owner_key, g.group).await.unwrap();
     owner
         .command([9; 16], spaces_core::wire::Action::RemoveMember(jo))
         .await
