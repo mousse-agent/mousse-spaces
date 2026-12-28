@@ -427,9 +427,8 @@ fn row(scope: &str, d: &GroupDirectory, c: &Conversation) -> Result<Value> {
     if let Some(last) = last(c) {
         out["last"] = last;
     }
-    if floor > 0 {
-        out["floor"] = json!(floor.to_string());
-    }
+    // Always sent, "0" included: both apps read it as a decimal string.
+    out["floor"] = json!(floor.to_string());
     if c.reads_from > 1 {
         out["readsFrom"] = json!({"reason":"added","at":c.reads_from.to_string()});
     }
@@ -623,9 +622,8 @@ fn page(
     let floor = hidden(c);
     let mut out = json!({"groupId":scope,"channelId":hex::encode(c.channel),
         "head":opened.head.to_string(),"messages":messages});
-    if floor > 0 {
-        out["floor"] = json!(floor.to_string());
-    }
+    // Always sent, "0" included: both apps read it as a decimal string.
+    out["floor"] = json!(floor.to_string());
     Ok(
         json!({"conversationId":hex::encode(c.id),"audienceVersion":number(c.audience_version)?,
         "excludedThrough":floor.to_string(),"page":out}),
@@ -1328,7 +1326,8 @@ mod tests {
             json!({"memberId":hex::encode([4u8;16]),"botId":hex::encode([20u8;16])})
         );
         let v = row("g", &d, &conversation(9, 1)).unwrap();
-        assert!(v.get("floor").is_none() && v.get("readsFrom").is_none());
+        assert_eq!(v["floor"], "0");
+        assert!(v.get("readsFrom").is_none());
         // Started from the message box: no `under`.
         let mut c = conversation(9, 1);
         c.under = None;
