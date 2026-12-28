@@ -96,6 +96,20 @@ fn sealed_rights(
     for g in &admission.grants {
         let mut to = Vec::with_capacity(g.to.len());
         for s in &g.to {
+            // A person who left holds nothing: their membership ended, and
+            // rejoining never revives it. That is no reason to leave the
+            // whole Group unchecked.
+            if let Value::Object(m) = s {
+                if m.get("role").is_none() {
+                    let person = m
+                        .get("person")
+                        .and_then(Value::as_str)
+                        .ok_or(CANNOT_CHECK)?;
+                    if !members.iter().any(|x| hexs(&x.id) == person) {
+                        continue;
+                    }
+                }
+            }
             to.push(match s {
                 Value::String(e) if e == "everyone" => Subject::Everyone,
                 Value::Object(m) => {
@@ -725,5 +739,44 @@ mod tests {
         assert_ne!(again, first);
         // A join from the future of this read can't be checked.
         assert_eq!(state(&read(OWNER, 5, 6, true)).err(), NO);
+    }
+
+    /// A person named in the owner's sealed grant who has since left holds
+    /// nothing, and the rest of the grant still stands: the Group's state
+    /// is not left unchecked.
+    #[test]
+    fn a_departed_person_in_a_sealed_grant_holds_nothing() {
+        let jo = hexs(&[4; 16]);
+        let sam = hexs(&[5; 16]);
+        let admission: super::super::personal::Admission = serde_json::from_value(json!({
+            "owner": hexs(&[3; 16]), "name": "Notes", "about": "", "skills": [],
+            "grants": [{"ability": "answer", "abilityVersion": 1, "scope": [],
+                "to": [{"person": jo, "stay": jo}, {"person": sam, "stay": sam}],
+                "groupOwner": hexs(&[3; 16])}]
+        }))
+        .unwrap();
+        let member = |n: u8| spaces_client::Member {
+            id: [n; 16],
+            name: "x".into(),
+            role: "member".into(),
+        };
+        // Jo left: only Sam is a member now.
+        let members = vec![member(3), member(5)];
+        let rights = sealed_rights(
+            &[9; 16],
+            Some(1),
+            Some(&(1, admission)),
+            &members,
+            &BTreeSet::new(),
+        )
+        .unwrap();
+        assert_eq!(rights.len(), 1);
+        assert_eq!(
+            rights[0].to,
+            vec![Subject::Person {
+                person: sam.clone(),
+                stay: sam
+            }]
+        );
     }
 }
