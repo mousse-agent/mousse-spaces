@@ -19,6 +19,7 @@
 //!   `groups.wake.take`.
 
 use super::requests::{self, Dispatch, VerifiedStep};
+use super::tools;
 use crate::{object, profile::Profile, Failure, Result, STORAGE};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Deserialize;
@@ -306,7 +307,7 @@ fn signed(step: &VerifiedStep, group: &str) -> Option<Value> {
     Some(signed)
 }
 
-/// `groups.wake.take {wakeId}`: `{groupId, requestId, wakeId, signed}` once,
+/// `groups.wake.take {wakeId}`: `{groupId, requestId, wakeId, signed, selection}` once,
 /// `signed` as [`signed`] gives it.
 pub(crate) async fn take(profile: &mut Profile, input: &str) -> Result<Value> {
     let req: Take = object(input)?;
@@ -348,6 +349,20 @@ pub(crate) async fn take(profile: &mut Profile, input: &str) -> Result<Value> {
         revoke(&profile.db, &wake.scope, Some(&wake.request))?;
         return Err(NOT_AVAILABLE);
     };
+    // The owner's selection in force for this resource and bot, unpaused,
+    // for this ability and still granted. The isolated profile the desktop
+    // runs the tool in comes from here, never from the desktop source.
+    let resource = step.call["resource"].as_str().unwrap_or_default();
+    let ability = step.call["ability"].as_str().unwrap_or_default();
+    let selection =
+        match tools::for_dispatch(profile, &wake.scope, resource, wake.bot, ability).await {
+            Ok(selection) => selection,
+            Err(failure) if retryable(failure) => return Err(failure),
+            Err(_) => {
+                revoke(&profile.db, &wake.scope, Some(&wake.request))?;
+                return Err(NOT_AVAILABLE);
+            }
+        };
     if !spend(&profile.db, &req.wake_id)? {
         return Err(NOT_AVAILABLE);
     }
@@ -356,6 +371,7 @@ pub(crate) async fn take(profile: &mut Profile, input: &str) -> Result<Value> {
         "requestId": hex::encode(wake.request),
         "wakeId": req.wake_id,
         "signed": signed,
+        "selection": selection,
     }))
 }
 
