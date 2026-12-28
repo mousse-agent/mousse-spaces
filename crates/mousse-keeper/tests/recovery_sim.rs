@@ -1251,6 +1251,64 @@ impl StoreSide {
         (answer, keys)
     }
 
+    /// Store this Group's signed genesis naming `keeper` and `witness`: the
+    /// Group has a confirmed source for its rights from now on.
+    fn name_keepers(&self, keeper: PublicKey, witness: PublicKey) {
+        use spaces_core::wire::genesis::{GenesisRecord, Keepers};
+        let signed = GenesisRecord {
+            group: self.group,
+            owner_device: key(MINA).public_key(),
+            owner_stay: self.owner,
+            writer: key(SERVER).public_key().fingerprint(),
+            created_at: 1,
+            keepers: Some(Keepers { keeper, witness }),
+        }
+        .signed_with(&key(MINA))
+        .unwrap();
+        self.store()
+            .session(self.group, &key(MINA))
+            .unwrap()
+            .submit_genesis(&signed)
+            .unwrap();
+    }
+
+    /// An open-channel answer through the real store: Jo mentions Build in
+    /// General (message `n`), and Build replies naming that mention, as the
+    /// bot socket's `send` does (`BotSession::send`, `check_reply`).
+    fn channel_answer(&self, n: u8) -> spaces_store::Result<spaces_store::Ack> {
+        use spaces_core::wire::{Message, Meta};
+        let sign =
+            |author: u8, id: u8, mentions: Vec<spaces_core::Id>, bot: Option<spaces_core::Id>| {
+                let raw = Message {
+                    group: self.group,
+                    channel: self.general,
+                    id: [id; 16],
+                    member: self.jo,
+                    author: key(author).public_key(),
+                    created: 1,
+                    text: format!("Message {id}"),
+                }
+                .signed(&key(author))
+                .unwrap();
+                let meta = Meta::for_message(&raw, mentions, bot)
+                    .unwrap()
+                    .signed_with(&key(author))
+                    .unwrap();
+                (raw, meta)
+            };
+        let (ask, ask_meta) = sign(JO, n, vec![self.build], None);
+        self.store()
+            .session(self.group, &key(JO))
+            .unwrap()
+            .send_with(&ask, Some(&ask_meta), 1)
+            .unwrap();
+        let (reply, reply_meta) = sign(BUILD, n.wrapping_add(100), vec![], Some(self.build));
+        self.store()
+            .session(self.group, &key(BUILD))
+            .unwrap()
+            .send_reply(&reply, Some(&reply_meta), Some([n; 16]), 1)
+    }
+
     fn snapshot(&mut self, into: &Path) {
         self.store = None;
         copy_tree(&self.root, into);
@@ -1462,6 +1520,99 @@ fn s7_r2_restored_revoked_right() {
         run,
         "the restored store's allowed=Some(true) (spaces-store rights::may_ask) is display guidance only; \
          private answers and key release are refused on it before and after catch-up, and the confirmed rule keeps the right revoked",
+    );
+    env.evidence(run, &srv);
+}
+
+/// Scenario 8 (R2, rights, open channel): as S7, in a Group whose genesis
+/// names its keeper and witness, the server's store and state are restored
+/// from before a confirmed revocation of Build's answer right. An open-channel
+/// answer on that right must be refused (cannot_check) before catch-up and
+/// stay refused after: a confirmed revocation survives the restore.
+#[test]
+fn s8_r2_restored_revoked_right_open_channel_answer() {
+    use groups_log::entry::{Right, Subject};
+    let run = "S8/R2";
+    log(
+        run,
+        "SIMULATION (single machine, synthetic): open-channel answer on a right revoked before a store restore",
+    );
+    let env = Env::new();
+    let mut srv = three_members(run, &env);
+    let mut store = StoreSide::new(env.path("server-store"));
+    store.name_keepers(env.keeper_pub, key(WITNESS_KEY).public_key());
+    let bot: [u8; 16] = store.build;
+
+    srv.confirm(
+        run,
+        0x21,
+        Change::Role {
+            role: OPS,
+            version: 1,
+            members: vec![PRIYA],
+        },
+    );
+    srv.confirm(
+        run,
+        0x22,
+        Change::Right(Right {
+            id: ANSWER_RIGHT,
+            version: 1,
+            bot,
+            ability: "answer".into(),
+            to: vec![Subject::Role(OPS)],
+        }),
+    );
+    store.owner_does(
+        0x21,
+        spaces_core::Command::SaveRole {
+            role: OPS,
+            name: "Ops".into(),
+            members: vec![store.jo],
+        },
+    );
+    store.owner_does(0x22, store.answer_right(vec![OPS]));
+    assert_eq!(confirmed_may_ask(&srv, &bot, &PRIYA), Ok(()));
+    log(run, "granted through role Ops at keeper, witness and store");
+
+    let before = srv.stored();
+    store.snapshot(&env.path("server-store-at-4"));
+    srv.confirm(
+        run,
+        0x23,
+        Change::RightRevoked {
+            right: ANSWER_RIGHT,
+            version: 2,
+        },
+    );
+    store.owner_does(0x23, store.answer_right(vec![]));
+    log(run, "revoked, confirmed at keeper and witness");
+    drop(srv);
+
+    store.restore(&env.path("server-store-at-4"));
+    let mut srv = Srv::boot(&env, before);
+    assert_eq!(srv.start_once(run), Err(Closed::Behind));
+    assert_eq!(store.jo_may_ask(), Some(true));
+    let answered = store.channel_answer(0x51);
+    log(
+        run,
+        format!("before catch-up, open-channel answer: {answered:?}"),
+    );
+    assert!(
+        matches!(answered, Err(spaces_store::Error::Unconfirmed)),
+        "a restored store answered on a revoked right before catch-up: {answered:?}"
+    );
+
+    assert_eq!(srv.open(run), Ok(()));
+    assert!(!srv.gate.state().rights.contains_key(&ANSWER_RIGHT));
+    let answered = store.channel_answer(0x52);
+    log(
+        run,
+        format!("after catch-up, open-channel answer: {answered:?}"),
+    );
+    assert!(
+        matches!(answered, Err(spaces_store::Error::Unconfirmed)),
+        "a restored store answered on a revoked right after catch-up: {answered:?}"
     );
     env.evidence(run, &srv);
 }
