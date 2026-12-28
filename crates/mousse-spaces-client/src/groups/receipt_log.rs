@@ -330,12 +330,13 @@ macro_rules! with_io {
             return Err(CANNOT_CHECK);
         }
         let place = super::owner_ops::general(&mut client).await?;
+        let authority = super::authority::Authority::of_session(&mut client).await;
         let mut $io = super::owner_stream::OwnerIo::new(
             &mut client,
             $n.handle.clone(),
             seal,
             place,
-            super::owner_ops::keeper_key(),
+            authority,
         );
         $body
     }};

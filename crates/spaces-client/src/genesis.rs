@@ -15,20 +15,39 @@ pub struct GenesisStatus {
     pub owner_changed: bool,
 }
 
+/// A new Group's genesis: this server as writer and LOCAL authority, so a
+/// single-server Group gets private conversations, approvals, requests and
+/// personal bots with no keeper or witness. No keeper is configured here;
+/// a keeper-named Group needs its keepers signed in explicitly.
+pub fn new_record(
+    group: spaces_core::Id,
+    owner_device: spaces_core::PublicKey,
+    owner_stay: spaces_core::Id,
+    server: &spaces_core::PublicKey,
+    created_at: u64,
+) -> GenesisRecord {
+    GenesisRecord {
+        group,
+        owner_device,
+        owner_stay,
+        writer: server.fingerprint(),
+        created_at,
+        keepers: None,
+        local: true,
+    }
+}
+
 impl<K: SpaceSigner + ?Sized> Client<'_, K> {
     /// Sign this Group's genesis as this device and member, naming the
     /// server's pinned signing key as the log's writer.
     pub fn prepare_genesis(&self, created_at: u64) -> Result<Vec<u8>> {
-        let record = GenesisRecord {
-            group: self.group,
-            owner_device: self.device.public_key(),
-            owner_stay: self.member,
-            writer: self.server.fingerprint(),
+        let record = new_record(
+            self.group,
+            self.device.public_key(),
+            self.member,
+            &self.server,
             created_at,
-            // Naming the keeper and witness here is client work still to land.
-            keepers: None,
-            local: false,
-        };
+        );
         Ok(record.signed_with(self.device)?)
     }
 
@@ -66,5 +85,27 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
             record,
             owner_changed,
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mousse_net_core::identity::SoftwareKey;
+    use spaces_core::wire::genesis::Authority;
+
+    #[test]
+    fn a_new_groups_genesis_is_local_and_names_this_server() {
+        let device = SoftwareKey::from_secret_bytes(&[1; 32]).unwrap();
+        let server = SoftwareKey::from_secret_bytes(&[2; 32])
+            .unwrap()
+            .public_key();
+        let r = new_record([3; 16], device.public_key(), [4; 16], &server, 5);
+        assert_eq!(r.authority(), Authority::Local);
+        assert_eq!(r.writer, server.fingerprint());
+        // It signs and reads back as local.
+        let signed = r.signed_with(&device).unwrap();
+        let back = GenesisRecord::verify_stored(&signed).unwrap();
+        assert_eq!(back.authority(), Authority::Local);
     }
 }

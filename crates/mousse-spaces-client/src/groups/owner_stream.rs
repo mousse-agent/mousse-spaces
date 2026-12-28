@@ -7,8 +7,9 @@
 //! of this member's own enrolled seal keys (each bound to this member by
 //! its device's enrollment proof), name this Group, this stream, epoch 1
 //! and this member as the only reader, and open with this device's seal
-//! key. An effect entry counts only when its keeper receipt verifies
-//! against the keeper key the caller got from verified state, for exactly
+//! key. An effect entry counts only when the receipt the Group's authority
+//! gives verifies (`authority.rs`: the keeper, or the genesis writer in a
+//! Group without keepers), for exactly
 //! this entry; without that key or with a bad receipt it is not committed
 //! and is left out.
 //!
@@ -21,8 +22,7 @@
 //! the engines return only their filtered shapes.
 use super::requests::{Actor, Appended as Outcome, OwnerStreams};
 use crate::{Failure, Result};
-use groups_log::keeper::{SendIntent, SendReceipt};
-use mousse_net_core::identity::{PublicKey, RawSignature, SoftwareKey};
+use mousse_net_core::identity::{PublicKey, SoftwareKey};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use spaces_client::Client;
@@ -31,7 +31,7 @@ use spaces_core::{
         approvals::{repeat_of, Publication, Published, NO_FILES},
         owner::{
             commit_content, entry_hash, entry_id, named_stream, Append, Appended, Entry,
-            KeeperReceipt, SealedEntry, ENTRY,
+            SealedEntry, ENTRY,
         },
         Hash,
     },
@@ -51,13 +51,45 @@ pub(crate) struct OwnerIo<'a, 'b> {
     seal: SoftwareKey,
     /// A channel this member reads, to list their own seal keys.
     place: Id,
-    /// The Group's keeper key, from verified state. `None`: no effect
-    /// entry counts and none is written.
-    keeper: Option<PublicKey>,
+    /// Who confirms effects here, from the verified genesis: the keeper, the
+    /// genesis writer (local mode), or nobody (no effect counts or is written).
+    pub(crate) authority: super::authority::Authority,
     authors: Option<Vec<PublicKey>>,
     sealed: HashMap<Hash, Vec<u8>>,
     heads: HashMap<Id, Hash>,
     changed: bool,
+}
+
+/// What confirms one owner-stream effect entry: its entry ID and content,
+/// this owner alone, no bot and no epoch.
+pub(crate) fn entry_expect(
+    group: Id,
+    owner: Id,
+    stream: Id,
+    intent: &Hash,
+    sealed: &[u8],
+) -> super::authority::Expect {
+    super::authority::Expect {
+        group,
+        message: entry_id(group, owner, stream, intent),
+        content: commit_content(group, owner, stream, intent, sealed, true),
+        readers: vec![owner],
+        bots: Vec::new(),
+        epoch: 0,
+    }
+}
+
+/// What confirms one approval publication: its ID and intent, every reader
+/// it goes to, its bot and its epoch.
+pub(crate) fn publication_expect(group: Id, p: &Publication) -> super::authority::Expect {
+    super::authority::Expect {
+        group,
+        message: p.id,
+        content: p.intent(),
+        readers: p.readers.clone(),
+        bots: vec![p.bot],
+        epoch: p.epoch,
+    }
 }
 
 fn check<T, E>(r: std::result::Result<T, E>) -> Result<T> {
@@ -70,14 +102,14 @@ impl<'a, 'b> OwnerIo<'a, 'b> {
         handle: String,
         seal: SoftwareKey,
         place: Id,
-        keeper: Option<PublicKey>,
+        authority: super::authority::Authority,
     ) -> Self {
         Self {
             client,
             handle,
             seal,
             place,
-            keeper,
+            authority,
             authors: None,
             sealed: HashMap::new(),
             heads: HashMap::new(),
@@ -120,39 +152,10 @@ impl<'a, 'b> OwnerIo<'a, 'b> {
         Ok(keys)
     }
 
-    /// The keeper's receipt, for exactly this entry.
+    /// The receipt the Group's authority gives for exactly this entry.
     fn confirmed(&self, stream: Id, intent: &Hash, sealed: &[u8], receipt: &[u8]) -> bool {
-        let Some(keeper) = &self.keeper else {
-            return false;
-        };
-        let (group, owner) = (self.group(), self.owner());
-        let Ok(r) = KeeperReceipt::decode(receipt) else {
-            return false;
-        };
-        let Ok(signature) = RawSignature::from_slice(&r.signature) else {
-            return false;
-        };
-        if r.group != group
-            || r.message != entry_id(group, owner, stream, intent)
-            || r.content != commit_content(group, owner, stream, intent, sealed, true)
-            || r.readers != [owner]
-        {
-            return false;
-        }
-        SendReceipt {
-            intent: SendIntent {
-                group: r.group,
-                message: r.message,
-                content: r.content,
-                readers: r.readers,
-                head: r.head,
-                generation: r.generation,
-            },
-            position: r.position,
-            signature,
-        }
-        .verify(keeper)
-        .is_ok()
+        let expect = entry_expect(self.group(), self.owner(), stream, intent, sealed);
+        super::authority::confirms(&self.authority, receipt, &expect)
     }
 
     /// Open one entry. `None`: an effect that is not confirmed.
@@ -283,7 +286,7 @@ impl<'a, 'b> OwnerIo<'a, 'b> {
         plain: &[u8],
         effect: bool,
     ) -> Outcome {
-        if effect && self.keeper.is_none() {
+        if effect && !self.authority.known() {
             return Outcome::Unconfirmed;
         }
         let stream = named_stream(self.group(), name);
@@ -300,7 +303,7 @@ impl<'a, 'b> OwnerIo<'a, 'b> {
         plain: &[u8],
         effect: bool,
     ) -> Outcome {
-        if effect && self.keeper.is_none() {
+        if effect && !self.authority.known() {
             return Outcome::Unconfirmed;
         }
         let Ok(sealed) = self.seal(stream, intent, plain).await else {
@@ -512,38 +515,14 @@ impl<'a, 'b> ApprovalIo<'a, 'b> {
         check(hex::decode(s))?.try_into().map_err(|_| CHECK)
     }
 
-    /// The keeper's receipt for exactly this publication.
+    /// The receipt the Group's authority gives for exactly this
+    /// publication: every reader it goes to, its bot and its epoch.
     fn sent(&self, p: &Publication, receipt: &[u8]) -> bool {
-        let Some(keeper) = &self.io.keeper else {
-            return false;
-        };
-        let Ok(r) = KeeperReceipt::decode(receipt) else {
-            return false;
-        };
-        let Ok(signature) = RawSignature::from_slice(&r.signature) else {
-            return false;
-        };
-        if r.group != self.io.group()
-            || r.message != p.id
-            || r.content != p.intent()
-            || r.readers != [p.owner]
-        {
-            return false;
-        }
-        SendReceipt {
-            intent: SendIntent {
-                group: r.group,
-                message: r.message,
-                content: r.content,
-                readers: r.readers,
-                head: r.head,
-                generation: r.generation,
-            },
-            position: r.position,
-            signature,
-        }
-        .verify(keeper)
-        .is_ok()
+        super::authority::confirms(
+            &self.io.authority,
+            receipt,
+            &publication_expect(self.io.group(), p),
+        )
     }
 }
 
@@ -683,7 +662,7 @@ impl super::approvals::Ports for ApprovalIo<'_, '_> {
         let Some(sent) = check(self.io.client.approval_lookup(id16).await)? else {
             return Ok(super::approvals::Looked::Absent);
         };
-        // Sent only with the keeper's receipt for the exact publication,
+        // Sent only with the authority's receipt for the exact publication,
         // which this owner's own record holds.
         let rows = self
             .io
@@ -719,5 +698,56 @@ impl super::approvals::Ports for ApprovalIo<'_, '_> {
             Published::Stale => Ok(super::approvals::Delivered::Stale),
             Published::Expired => Err(Failure("expired")),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::authority::{
+        confirms,
+        tests::{key, local},
+        Authority,
+    };
+    use super::*;
+
+    const G: Id = [1; 16];
+    const OWNER: Id = [2; 16];
+
+    fn publication() -> Publication {
+        Publication {
+            id: [3; 16],
+            owner: OWNER,
+            bot: [4; 16],
+            conversation: [5; 16],
+            epoch: 2,
+            readers: vec![OWNER, [6; 16]],
+            signed: vec![1],
+            files: NO_FILES,
+            consent: [7; 32],
+            issued: 1,
+            expires: 2,
+            repeat: None,
+        }
+    }
+
+    #[test]
+    fn a_local_mode_yes_and_publication_count_with_the_writers_local_receipt() {
+        let server = key(30);
+        let local_mode = Authority::Local(server.public_key().fingerprint());
+        let stream = named_stream(G, APPROVALS);
+        let entry = entry_expect(G, OWNER, stream, &[8; 32], b"sealed");
+        assert!(confirms(&local_mode, &local(&server, &entry, 0), &entry));
+        let p = publication();
+        let sent = publication_expect(G, &p);
+        assert!(confirms(&local_mode, &local(&server, &sent, 2), &sent));
+        // A receipt for another entry's bytes, or the previous epoch: no.
+        let other = entry_expect(G, OWNER, stream, &[8; 32], b"other");
+        assert!(!confirms(&local_mode, &local(&server, &entry, 0), &other));
+        assert!(!confirms(&local_mode, &local(&server, &sent, 1), &sent));
+        // The same local receipt in a Group that names keepers: no.
+        let keeper_mode = Authority::Keeper(key(31).public_key());
+        assert!(!confirms(&keeper_mode, &local(&server, &entry, 0), &entry));
+        // Signed by a key that is not the genesis writer: no.
+        assert!(!confirms(&local_mode, &local(&key(32), &sent, 2), &sent));
     }
 }

@@ -14,6 +14,7 @@ mod genesis;
 mod hosted;
 mod join;
 pub use join::preview_hosted_join;
+mod authority;
 mod outbox;
 mod owner;
 mod owner_ops;
