@@ -335,13 +335,15 @@ fn a_keeper_restarted_after_the_witness_ack_but_before_its_commit_recovers_from_
     // Its next entry, made on its old head, is refused and not committed.
     let next = member(&k, 2, KIM, true);
     assert_eq!(k.append(&next, 1), Err(KeeperError::RolledBack));
-    // A retry of the lost op is refused the same way until it catches up.
-    assert_eq!(k.append(&lost, 1), Err(KeeperError::RolledBack));
-    assert!(k.since(0).unwrap().is_empty());
-    // It takes the lost entry back from the witness, with the receipt it
-    // signed before the crash, and the lost answer is found by its op.
-    k.catch_up_from(&open_witness(&wpath)).unwrap();
+    // A retry of the lost op: the witness already holds exactly this entry
+    // under this receipt, so it acknowledges again and the keeper commits
+    // it, with the receipt it signed before the crash.
     let held = open_witness(&wpath).since(0).unwrap();
+    assert_eq!(k.append(&lost, 1), Ok(held[0].1.clone()));
+    assert_eq!(k.since(0).unwrap(), held);
+    // Catching up from the witness then has nothing more to take, and the
+    // lost answer is found by its op.
+    k.catch_up_from(&open_witness(&wpath)).unwrap();
     assert_eq!(k.receipt(&lost.op), Ok(Some(held[0].1.clone())));
     assert_eq!(k.append(&lost, 1), Ok(held[0].1.clone()));
     let next = member(&k, 2, KIM, true);

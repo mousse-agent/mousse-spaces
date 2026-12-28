@@ -126,6 +126,21 @@ impl MemoryWitness {
     }
 }
 
+/// A receipt for a position the witness already holds. The same entry under
+/// the same receipt is acknowledged again: the first answer was lost, and
+/// the copy is the same. Anything else at that position means the keeper
+/// lost writes or was restored: `RolledBack`.
+pub(crate) fn held_again(
+    held: Option<&(Entry, Receipt)>,
+    entry: &Entry,
+    receipt: &Receipt,
+) -> Result<(), KeeperError> {
+    match held {
+        Some((e, r)) if e.hash() == entry.hash() && r == receipt => Ok(()),
+        _ => Err(KeeperError::RolledBack),
+    }
+}
+
 impl Witness for MemoryWitness {
     fn acknowledge(&mut self, entry: &Entry, receipt: &Receipt) -> Result<(), KeeperError> {
         if self.down {
@@ -136,7 +151,14 @@ impl Witness for MemoryWitness {
         if receipt.position > expected {
             return Err(KeeperError::Unavailable);
         }
-        if receipt.position < expected || receipt.prev != self.state.head {
+        if receipt.position < expected {
+            let held = usize::try_from(receipt.position)
+                .ok()
+                .and_then(|p| p.checked_sub(1))
+                .and_then(|i| self.log.get(i));
+            return held_again(held, entry, receipt);
+        }
+        if receipt.prev != self.state.head {
             return Err(KeeperError::RolledBack);
         }
         let next = fold(

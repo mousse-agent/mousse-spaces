@@ -80,6 +80,36 @@ struct Store {
     genesis: AccessState,
 }
 
+/// What a keeper's or witness's file was made for: its Group, owner key,
+/// owner membership and first writer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileGenesis {
+    pub group: crate::GroupId,
+    pub owner: PublicKey,
+    pub owner_stay: Stay,
+    pub writer: crate::DeviceId,
+}
+
+/// Read the genesis an existing keeper or witness file was made for, so an
+/// operator tool can open it the way the service does. Writes nothing.
+pub fn file_genesis(path: &Path) -> Result<FileGenesis, KeeperError> {
+    if !path.is_file() {
+        return Err(KeeperError::Unavailable);
+    }
+    let db = Connection::open(path).map_err(storage)?;
+    let (g, o, s, w): GenesisRow = db
+        .query_row("SELECT grp, owner, stay, writer FROM genesis", [], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })
+        .map_err(|_| damaged())?;
+    Ok(FileGenesis {
+        group: fixed(g)?,
+        owner: PublicKey::from_sec1(&o).map_err(|_| damaged())?,
+        owner_stay: fixed(s)?,
+        writer: fixed(w)?,
+    })
+}
+
 impl Store {
     /// Open or create the file of one Group. A file made for another Group
     /// or owner is refused.
@@ -183,6 +213,13 @@ impl Store {
             .collect::<Result<Vec<Row>, _>>()
             .map_err(storage)?;
         rows.into_iter().map(|r| self.entry_row(r)).collect()
+    }
+
+    /// The stored entry at `position`, unchecked.
+    fn at(&self, position: u64) -> Result<Option<(Entry, Receipt)>, KeeperError> {
+        Ok(self
+            .rows(&format!("{ROW} WHERE position = ?"), int(position)?)?
+            .pop())
     }
 
     /// Stored entries after `position`, unchecked.
@@ -637,8 +674,14 @@ impl SqliteWitness {
         if receipt.position > expected {
             return Err(KeeperError::Unavailable);
         }
-        // The keeper lost writes or was restored.
-        if receipt.position < expected || receipt.prev != self.state.head {
+        // Held already: the same entry again is a lost answer; another one
+        // means the keeper lost writes or was restored.
+        if receipt.position < expected {
+            let held = self.store.at(receipt.position)?;
+            crate::witness::held_again(held.as_ref(), entry, receipt)?;
+            return Ok(self.state.clone());
+        }
+        if receipt.prev != self.state.head {
             return Err(KeeperError::RolledBack);
         }
         let next = fold(
