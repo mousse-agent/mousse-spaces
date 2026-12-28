@@ -1420,3 +1420,258 @@ mod tests {
         assert_eq!(changed("g", "w1")["watchId"], "w1");
     }
 }
+
+/// The operations end to end over an in-memory owner stream with the same
+/// compare-and-set, intent and effect rules as `wire::owner`.
+#[cfg(test)]
+mod stream_tests {
+    use super::*;
+
+    #[derive(Default)]
+    struct Fake {
+        entries: Vec<(Hash, Vec<u8>, bool)>,
+        keeper: bool,
+        /// Store the next append but lose its answer.
+        lose: bool,
+        events: usize,
+        actor: Option<Actor>,
+    }
+
+    impl Fake {
+        fn head(&self) -> Hash {
+            let mut h = [0u8; 32];
+            h[..8].copy_from_slice(&(self.entries.len() as u64).to_be_bytes());
+            h
+        }
+        fn seed(&mut self, records: Vec<Stored>) {
+            let plain = serde_json::to_vec(&Entry {
+                write: None,
+                records,
+            })
+            .unwrap();
+            let intent = sha(&[&plain, &(self.entries.len() as u64).to_be_bytes()]);
+            self.entries.push((intent, plain, false));
+        }
+        fn writes(&self) -> usize {
+            self.entries
+                .iter()
+                .filter(|(_, p, _)| decode_entry(p).unwrap().write.is_some())
+                .count()
+        }
+    }
+
+    impl OwnerStreams for Fake {
+        async fn actor(&mut self, group: &str) -> Result<(Actor, Id)> {
+            assert_eq!(group, "g");
+            Ok((self.actor.clone().unwrap_or_else(me), [1; 16]))
+        }
+        async fn load(&mut self, _: &str, name: &str) -> Result<(Hash, Vec<Vec<u8>>)> {
+            assert_eq!(name, STREAM);
+            Ok((
+                self.head(),
+                self.entries.iter().map(|(_, p, _)| p.clone()).collect(),
+            ))
+        }
+        async fn lookup(&mut self, _: &str, intent: &Hash) -> Result<Option<Vec<u8>>> {
+            Ok(self
+                .entries
+                .iter()
+                .find(|(i, _, _)| i == intent)
+                .map(|(_, p, _)| p.clone()))
+        }
+        async fn append(
+            &mut self,
+            _: &str,
+            _: &str,
+            expected: &Hash,
+            intent: &Hash,
+            plain: &[u8],
+            effect: bool,
+        ) -> Appended {
+            if let Some((_, p, e)) = self.entries.iter().find(|(i, _, _)| i == intent) {
+                return if p == plain && *e == effect {
+                    Appended::Recorded
+                } else {
+                    Appended::Conflict
+                };
+            }
+            if *expected != self.head() {
+                return Appended::Stale;
+            }
+            if effect && !self.keeper {
+                return Appended::Unconfirmed;
+            }
+            self.entries.push((*intent, plain.to_vec(), effect));
+            if std::mem::take(&mut self.lose) {
+                return Appended::Unknown;
+            }
+            Appended::Recorded
+        }
+        fn changed(&mut self, _: &str) {
+            self.events += 1;
+        }
+    }
+
+    fn me() -> Actor {
+        Actor {
+            member_id: "m1".into(),
+            stay: "s1".into(),
+        }
+    }
+
+    fn waiting() -> Stored {
+        Stored {
+            record: RequestRecord {
+                group_id: "g".into(),
+                channel_id: "c".into(),
+                conversation_id: None,
+                request_id: "r".into(),
+                version: 1,
+                message_id: "msg".into(),
+                bot_id: "b".into(),
+                asker: me(),
+                answer_readers: vec!["s1".into()],
+                status: Status::Plain(Plain {
+                    state: StateKind::Waiting,
+                }),
+            },
+            step: None,
+            slip: None,
+        }
+    }
+
+    const CANCEL: &str = r#"{"groupId":"g","requestId":"r","opId":"op1"}"#;
+
+    #[tokio::test]
+    async fn a_moved_head_between_read_and_commit_is_stale_and_stores_nothing() {
+        let mut f = Fake::default();
+        f.seed(vec![waiting()]);
+        let (snap, id) = snapshot(&mut f, "g", None).await.unwrap();
+        let (row, decision) = decide(
+            &snap,
+            &Operation::Cancel(serde_json::from_str(CANCEL).unwrap()),
+            10,
+        )
+        .unwrap();
+        let write = RequestWrite {
+            actor: me(),
+            operation: Operation::Cancel(serde_json::from_str(CANCEL).unwrap()),
+            revision: snap.revision.clone(),
+            request_version: row.record.version,
+            decision,
+        };
+        // Another device writes first.
+        f.seed(vec![]);
+        assert_eq!(commit(&mut f, "g", id, &snap, &write, 10).await, Ok(None));
+        assert_eq!(f.writes(), 0);
+        assert_eq!(f.events, 0);
+    }
+
+    #[tokio::test]
+    async fn a_lost_answer_replays_by_op_id_and_other_input_conflicts() {
+        let mut f = Fake::default();
+        f.seed(vec![waiting()]);
+        f.lose = true;
+        assert_eq!(cancel(&mut f, CANCEL, 10).await, Err(CANNOT_CHECK));
+        assert_eq!(f.writes(), 1);
+        // The retry finds the committed identity: the first result.
+        assert_eq!(cancel(&mut f, CANCEL, 10).await, Ok(json!({})));
+        assert_eq!(f.writes(), 1);
+        // The same opId for another operation conflicts.
+        let mine = r#"{"groupId":"g","requestId":"r","opId":"op1"}"#;
+        assert_eq!(super::mine(&mut f, mine, 10).await, Err(ID_CONFLICT));
+        // And it is cancelled now: a new cancel is no longer offered.
+        let again = r#"{"groupId":"g","requestId":"r","opId":"op2"}"#;
+        assert_eq!(cancel(&mut f, again, 10).await, Err(NOT_AVAILABLE));
+        let listed = list(&mut f, r#"{"groupId":"g","channelId":"c"}"#, 10)
+            .await
+            .unwrap();
+        assert_eq!(listed["requests"][0]["state"], "cancelled");
+        assert_eq!(listed["requests"][0]["can"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn a_yes_without_the_keeper_fails_closed_and_a_no_is_stored() {
+        let mut f = Fake::default();
+        let mut s = waiting();
+        let mut prompt = Prompt {
+            digest: String::new(),
+            ability: "free_busy".into(),
+            input: vec![],
+            receivers: vec![],
+            to_bot_id: None,
+            expires: 1_000,
+            as_: As::Asker,
+        };
+        let step = "a".repeat(64);
+        prompt.digest = prompt_digest(
+            "g",
+            &s.record,
+            &step,
+            ConfirmNotice::ConfirmAction,
+            "s1",
+            &prompt,
+        );
+        let digest = prompt.digest.clone();
+        s.record.status = Status::Confirm(Confirm {
+            notice: ConfirmNotice::ConfirmAction,
+            approver: "s1".into(),
+            prompt,
+        });
+        s.step = Some(step);
+        f.seed(vec![s]);
+        let yes = format!(
+            r#"{{"groupId":"g","requestId":"r","opId":"y","digest":"{digest}","yes":true}}"#
+        );
+        assert_eq!(confirm(&mut f, &yes, 10).await, Err(CANNOT_CHECK));
+        assert_eq!(f.writes(), 0);
+        // A stale digest is stale_revision, before anything is written.
+        let old = format!(
+            r#"{{"groupId":"g","requestId":"r","opId":"o","digest":"{}","yes":true}}"#,
+            "f".repeat(64)
+        );
+        assert_eq!(confirm(&mut f, &old, 10).await, Err(STALE));
+        let no = format!(
+            r#"{{"groupId":"g","requestId":"r","opId":"n","digest":"{digest}","yes":false}}"#
+        );
+        assert_eq!(confirm(&mut f, &no, 10).await, Ok(json!({})));
+        assert_eq!(f.writes(), 1);
+        assert_eq!(f.events, 1);
+        // With the keeper confirming, a yes would be stored as an effect.
+        let mut k = Fake {
+            keeper: true,
+            ..Fake::default()
+        };
+        k.entries = f.entries[..1].to_vec();
+        assert_eq!(confirm(&mut k, &yes, 10).await, Ok(json!({})));
+        assert!(k.entries.last().unwrap().2);
+    }
+
+    #[tokio::test]
+    async fn a_reader_removed_or_another_member_is_not_offered_anything() {
+        let mut f = Fake::default();
+        let mut s = waiting();
+        // A permission change: this member no longer reads the answer.
+        s.record.answer_readers = vec!["s2".into()];
+        f.seed(vec![s]);
+        let listed = list(&mut f, r#"{"groupId":"g","channelId":"c"}"#, 10)
+            .await
+            .unwrap();
+        assert_eq!(listed["requests"], json!([]));
+        assert_eq!(cancel(&mut f, CANCEL, 10).await, Err(NOT_AVAILABLE));
+        // A reader who is not the asker may not cancel.
+        let mut g = Fake {
+            actor: Some(Actor {
+                member_id: "m2".into(),
+                stay: "s2".into(),
+            }),
+            ..Fake::default()
+        };
+        g.entries = f.entries.clone();
+        assert_eq!(cancel(&mut g, CANCEL, 10).await, Err(NOT_AVAILABLE));
+        assert_eq!(g.writes(), 0);
+        // The snapshot leaves the record out for the removed reader.
+        let out = owner_requests(&mut f, r#"{"groupId":"g"}"#).await.unwrap();
+        assert_eq!(out["records"], json!([]));
+    }
+}
