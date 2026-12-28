@@ -99,6 +99,10 @@ pub enum Operation {
     RightsRead,
     #[serde(rename = "groups.rights.save")]
     RightsSave,
+    #[serde(rename = "groups.rights.agree")]
+    RightsAgree,
+    #[serde(rename = "groups.receipts.list")]
+    ReceiptsList,
     #[serde(rename = "groups.private.channels")]
     PrivateChannels,
     #[serde(rename = "groups.private.list")]
@@ -156,6 +160,12 @@ pub enum Operation {
     OwnerToolsObserve,
     #[serde(rename = "groups.owner.session")]
     OwnerSession,
+    /// Desktop only (version 2): who may read a bot's receipts.
+    #[serde(rename = "groups.owner.access")]
+    OwnerAccess,
+    /// Desktop only (version 2): the trusted runtime records one receipt.
+    #[serde(rename = "groups.owner.receipt")]
+    OwnerReceipt,
     /// PENDING review (D7). Desktop only (version 2), self-hosted Groups.
     #[serde(rename = "groups.personal.list")]
     PersonalList,
@@ -284,17 +294,21 @@ pub const CAPABILITIES_V1: [&str; 5] = [
 
 /// Operations that go through one of the profile's private servers. A profile
 /// with only hosted Groups does not advertise them.
-pub const PRIVATE_ONLY: [&str; 6] = [
+pub const PRIVATE_ONLY: [&str; 8] = [
     "groups.protect",
     "groups.connect",
     "groups.confirm",
     "groups.status",
     "groups.bots.prepare",
     "groups.bots.approve",
+    // Offered only for self-hosted Groups (local-parity); the other owner
+    // methods left this list so hosted-only profiles list them (activate).
+    "groups.owner.access",
+    "groups.owner.receipt",
 ];
 
 /// Every operation, advertised by a version 2 `hello`.
-pub const CAPABILITIES: [&str; 90] = [
+pub const CAPABILITIES: [&str; 104] = [
     "groups.list",
     "groups.info",
     "groups.channels.info",
@@ -305,6 +319,18 @@ pub const CAPABILITIES: [&str; 90] = [
     "groups.roles.remove",
     "groups.rights.read",
     "groups.rights.save",
+    "groups.rights.agree",
+    "groups.receipts.list",
+    "groups.personal.list",
+    "groups.personal.add",
+    "groups.personal.status",
+    "groups.personal.phone.reserve",
+    "groups.personal.phone.confirm",
+    "groups.personal.phone.end",
+    "groups.personal.phone.expire",
+    "groups.personal.phone.status",
+    "groups.personal.phone.pending",
+    "groups.personal.phone.revoke",
     "groups.private.channels",
     "groups.private.list",
     "groups.private.start",
@@ -328,6 +354,8 @@ pub const CAPABILITIES: [&str; 90] = [
     "groups.owner.journal.append",
     "groups.owner.tools.observe",
     "groups.owner.session",
+    "groups.owner.access",
+    "groups.owner.receipt",
     "groups.roles",
     "groups.rights.answer",
     "groups.bots.reply.checked",

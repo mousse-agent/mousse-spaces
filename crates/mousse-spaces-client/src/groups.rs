@@ -1,5 +1,4 @@
-// Draft: registered once its record format passes architecture review.
-#[cfg_attr(not(test), allow(dead_code))]
+mod agree;
 mod agreements;
 mod approvals;
 mod audience;
@@ -26,8 +25,7 @@ mod policy;
 mod policy_local;
 mod policy_source;
 mod publication;
-// Draft: registered once receipts are written and readable natively.
-#[allow(dead_code)]
+mod receipt_log;
 mod receipts;
 mod requests;
 #[cfg(test)]
@@ -682,8 +680,20 @@ pub(crate) async fn dispatch(profile: &mut Profile, op: Operation, input: &str) 
         Operation::RolesRemove => Box::pin(roles::remove(profile, input)).await,
         // A personal bot's owner gets their tool approvals merged in; anyone
         // else, and every other bot, is exactly `roles::*` (tools.rs).
-        Operation::RightsRead => Box::pin(tools::read(profile, input)).await,
+        Operation::RightsRead => Box::pin(agree::read(profile, input)).await,
         Operation::RightsSave => Box::pin(tools::save(profile, input)).await,
+        Operation::RightsAgree => Box::pin(agree::run(profile, input)).await,
+        Operation::ReceiptsList => Box::pin(receipt_log::run_list(profile, input)).await,
+        Operation::OwnerReceipt => Box::pin(receipt_log::run_record(profile, input)).await,
+        Operation::OwnerAccess => {
+            let now = spaces_client::now()?;
+            let mut source = policy_local::GroupSource {
+                profile,
+                now,
+                found: None,
+            };
+            Box::pin(receipts::owner_access(&mut source, input)).await
+        }
         Operation::OwnerToolsObserve => Box::pin(tools::observe(profile, input)).await,
         Operation::OwnerSession => Box::pin(owner_ops::session(profile, input)).await,
         Operation::PrivateChannels => Box::pin(private::channels(profile, input)).await,

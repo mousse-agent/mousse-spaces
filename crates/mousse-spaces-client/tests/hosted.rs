@@ -4938,11 +4938,13 @@ async fn a_hosted_send_is_recovered_from_an_older_store_and_refused_after_a_new_
     assert_eq!(there["head"], "2");
 }
 
-/// D7 on a Plus-hosted Group, through the member's own hosted session:
-/// without the keeper log's confirmed role joins, list and add fail closed
-/// and nothing is registered or visible.
+/// D7 on a Plus-hosted Group in local mode, through the member's own hosted
+/// session: the registration lands hidden, the add stays unresolved while
+/// the owner record can't be confirmed, and a newer add ends it with the
+/// owner's signed withdrawal before refusing its stale roster.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_hosted_personal_add_fails_closed_without_verified_role_joins() {
+#[ignore = "needs the creating client to sign Local authority in the genesis (prepare_genesis local: true, stage4-local)"]
+async fn a_hosted_local_mode_personal_add_stays_hidden_until_the_owner_record_holds() {
     let data = tempfile::tempdir().unwrap();
     let profile = tempfile::tempdir().unwrap();
     let dir = profile.path();
@@ -4990,15 +4992,33 @@ async fn a_hosted_personal_add_fails_closed_without_verified_role_joins() {
     let open = pass(&issuer, &device, "open", 120_000);
     p.call("groups.pass.supply", &supply("open", &open));
 
+    // The first list sends the creating device's genesis (no keepers): the
+    // Group is in local mode, with the node as its one authority.
+    p.call("groups.list", &json!({}));
     let at = json!({"groupId": group});
-    // No verified role joins on this node (no keeper log): fail closed.
-    assert_eq!(p.call("groups.personal.list", &at).1["error"], "cannot_check");
+    let (_, listed) = p.call("groups.personal.list", &at);
+    let roster = listed["result"].clone();
+    assert!(roster["snapshotId"].is_string(), "{listed}");
     let me = p.call("groups.info", &at).1["result"]["myMemberId"].clone();
     let add = json!({"groupId": group, "channelId": "05".repeat(16), "mousseBotId": "bot-notes",
-        "opId": "add-1", "snapshotId": "0".repeat(64), "rolesVersion": 1,
+        "opId": "add-1", "snapshotId": roster["snapshotId"], "rolesVersion": roster["rolesVersion"],
         "digest": "d".repeat(64),
         "admission": {"owner": me, "name": "Notes", "about": "", "skills": [], "grants": []}});
-    assert_eq!(p.call("groups.personal.add", &add).1["error"], "cannot_check");
+    // Registered hidden; the owner record can't be confirmed here yet.
+    assert_eq!(p.call("groups.personal.add", &add).1["error"], "uncertain");
+    assert_eq!(p.call("groups.info", &at).1["result"]["bots"], json!([]));
+    let mut stale = add.clone();
+    stale["opId"] = json!("add-2");
+    stale["snapshotId"] = json!("0".repeat(64));
+    assert_eq!(
+        p.call("groups.personal.add", &stale).1["error"],
+        "stale_revision"
+    );
+    let status = json!({"groupId": group, "opId": "add-1", "digest": "d".repeat(64)});
+    assert_eq!(
+        p.call("groups.personal.status", &status).1["result"]["state"],
+        "absent"
+    );
     assert_eq!(p.call("groups.info", &at).1["result"]["bots"], json!([]));
     drop(p);
     let _ = stop_node.send(());

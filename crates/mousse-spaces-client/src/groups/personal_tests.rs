@@ -19,6 +19,9 @@ struct World {
     enabled: BTreeSet<Id>,
     withdrawn: BTreeSet<Id>,
     removed: BTreeSet<Id>,
+    /// Channel placements, as (bot, channel hex).
+    placed: Vec<(Id, String)>,
+    place_down: bool,
     rights: BTreeMap<Id, AnswerRight>,
     /// Owner stream entries by intent.
     records: BTreeMap<[u8; 32], Vec<u8>>,
@@ -189,6 +192,15 @@ impl Ports for Fake<'_> {
             return Step::Refused(CANNOT_CHECK);
         }
         self.withdrawn.insert(bot);
+        Step::Done(())
+    }
+    async fn place(&mut self, _op: &str, bot: Id, channel: &str) -> Step<()> {
+        if self.place_down {
+            return Step::Uncertain;
+        }
+        if !self.placed.contains(&(bot, channel.to_string())) {
+            self.placed.push((bot, channel.to_string()));
+        }
         Step::Done(())
     }
     async fn remove(&mut self, _op: &str, bot: Id) -> Step<()> {
@@ -1062,4 +1074,21 @@ fn an_unproven_approval_is_never_called_refused_while_unresolved() {
     w.remove_down = false;
     assert_eq!(pstatus(&db, &mut w, &old, "op1", T0)["state"], "refused");
     assert!(w.visible().is_empty());
+}
+
+#[test]
+fn an_admitted_bot_is_placed_in_its_channel_once_after_commit() {
+    let db = db();
+    let mut w = World::new();
+    let input = consent(&mut w, "op1");
+    w.place_down = true;
+    // Committed even while placement can't reach the server.
+    let bot = run(&db, &mut w, input.clone()).unwrap();
+    assert!(w.placed.is_empty());
+    w.place_down = false;
+    assert_eq!(run(&db, &mut w, input.clone()).unwrap(), bot);
+    assert_eq!(w.placed, [(bot, input.channel_id.clone())]);
+    // Placed once: a later retry doesn't place again.
+    assert_eq!(run(&db, &mut w, input).unwrap(), bot);
+    assert_eq!(w.placed.len(), 1);
 }

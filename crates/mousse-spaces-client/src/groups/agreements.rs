@@ -1,19 +1,18 @@
 //! A personal bot owner's yes or no to somebody who would come in through a
 //! role or an office (desktop `RightAgreement`, `PendingAgreement`,
-//! `groups.rights.agree`). Draft, not registered, not in
-//! `PERMISSION_METHODS`.
+//! `groups.rights.agree`).
 //!
 //! Semantics follow desktop `permissions/provenance.ts`: a personal bot's
 //! role grant counts for a stay only when the right's `agreed` names that
 //! exact role membership (`role`, `stay`, `joinId`), and a grant not to
-//! everyone is void while `right.groupOwner` is not the Group's current
-//! owner. [`pending`] lists what waits; [`decide`] checks one decision
-//! against the live state and returns the rights it would write.
-//!
-//! Not here (open for architecture review): where the decided `agreed`
-//! lists and the declined agreement IDs are kept (the owner's sealed
-//! stream, beside the personal rights record), and the signed entry that
-//! carries a decision. Nothing here writes.
+//! everyone is void unless it was agreed under the Group owner's current
+//! term of office (`PolicyState.group_owner_term`): the same person
+//! returning to the office is a new term and needs a new yes.
+//! [`pending`] lists what waits; [`decide`] checks one decision against the
+//! live state and returns the rights it would write; [`settle`] applies
+//! the decisions already committed; [`chosen`] names what one decision is
+//! about. Nothing here writes: `agree.rs` keeps decisions in the owner's
+//! sealed stream.
 use super::policy::{Member, PolicyState, Right, RoleMembership, Subject};
 use crate::{Failure, Result, INVALID};
 use serde::Serialize;
@@ -21,11 +20,12 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
 const STALE: Failure = Failure("stale_revision");
-const CONFLICT: Failure = Failure("conflict");
+/// As `requests.rs` and `personal.rs`: a changed intent under one opId.
+const CONFLICT: Failure = Failure("id_conflict");
 const NOT_AVAILABLE: Failure = Failure("not_available");
 const CANNOT_CHECK: Failure = Failure("cannot_check");
 
-#[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "snake_case")]
 pub enum Kind {
     JoinedRole,
@@ -55,6 +55,8 @@ struct About {
     role: Option<String>,
     /// The role membership's join ID, or the Group owner's stay.
     binding: String,
+    /// The office's term (`new_group_owner` only).
+    term: Option<u64>,
 }
 
 /// The agreement ID binds the Group, bot, kind, person, role, the exact
@@ -73,6 +75,10 @@ fn agreement_id(group: &str, bot: &str, about: &About, abilities: &[String]) -> 
         h.update(part.as_bytes());
     }
     h.update([about.kind as u8]);
+    match about.term {
+        Some(t) => h.update([[1].as_slice(), &t.to_be_bytes()].concat()),
+        None => h.update([0]),
+    }
     for a in abilities {
         h.update((a.len() as u64).to_be_bytes());
         h.update(a.as_bytes());
@@ -103,12 +109,16 @@ fn owned<'a>(state: &'a PolicyState, owner: &str, bot: &str) -> Option<Vec<&'a R
 fn waiting(state: &PolicyState, owner: &str, rights: &[&Right]) -> BTreeMap<About, Vec<String>> {
     let mut out: BTreeMap<About, Vec<String>> = BTreeMap::new();
     for r in rights {
-        if !everyone(r) && r.group_owner.as_deref() != Some(state.group_owner.as_str()) {
+        let office = r.group_owner.as_deref() == Some(state.group_owner.as_str())
+            && r.group_owner_term.is_some()
+            && r.group_owner_term == state.group_owner_term;
+        if !everyone(r) && !office {
             let about = About {
                 kind: Kind::NewGroupOwner,
                 stay: state.group_owner.clone(),
                 role: None,
                 binding: state.group_owner.clone(),
+                term: state.group_owner_term,
             };
             out.entry(about).or_default().push(r.ability.clone());
         }
@@ -128,6 +138,7 @@ fn waiting(state: &PolicyState, owner: &str, rights: &[&Right]) -> BTreeMap<Abou
                     stay: m.stay.clone(),
                     role: Some(role.clone()),
                     binding: m.join_id.clone(),
+                    term: None,
                 };
                 out.entry(about).or_default().push(r.ability.clone());
             }
@@ -149,7 +160,8 @@ pub fn pending(
     versions: &BTreeMap<String, u64>,
     declined: &[String],
 ) -> Result<Vec<Pending>> {
-    if !state.current || member(state, owner).is_none() {
+    // Without the current term no office grant can be judged.
+    if !state.current || member(state, owner).is_none() || state.group_owner_term.is_none() {
         return Err(CANNOT_CHECK);
     }
     let mut out = Vec::new();
@@ -236,7 +248,7 @@ pub struct Decided<'a> {
 /// current rights `version`.
 ///
 /// - An opId already decided with the same digest returns that first
-///   outcome, whatever changed since; with another digest, `conflict`.
+///   outcome, whatever changed since; with another digest, `id_conflict`.
 /// - A version other than `expected_version` is `stale_revision`.
 /// - The agreement must be waiting now, exactly: its ID binds the person,
 ///   role, membership and abilities, so a changed one is `stale_revision`.
@@ -257,7 +269,7 @@ pub fn decide(
     if input.group_id != state.group || input.op_id.is_empty() || input.agreement_id.is_empty() {
         return Err(INVALID);
     }
-    if !state.current || member(state, owner).is_none() {
+    if !state.current || member(state, owner).is_none() || state.group_owner_term.is_none() {
         return Err(CANNOT_CHECK);
     }
     let rights = owned(state, owner, &input.bot_id).ok_or(NOT_AVAILABLE)?;
@@ -278,9 +290,12 @@ pub fn decide(
         let mut next = r.clone();
         match about.kind {
             Kind::NewGroupOwner
-                if !everyone(r) && r.group_owner.as_deref() != Some(&about.binding) =>
+                if !everyone(r)
+                    && (r.group_owner.as_deref() != Some(&about.binding)
+                        || r.group_owner_term != about.term) =>
             {
                 next.group_owner = Some(about.binding.clone());
+                next.group_owner_term = about.term;
             }
             Kind::JoinedRole
                 if about
@@ -306,6 +321,136 @@ pub fn decide(
         out.push(next);
     }
     Ok(Outcome::Agreed(out))
+}
+
+/// What one committed decision was about, exactly as it was waiting: the
+/// sealed record keeps these fields, and its agreement ID is recomputed
+/// from them, never trusted.
+#[derive(Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct Settled {
+    pub bot_id: String,
+    pub kind: Kind,
+    /// The person's stay, and their member ID as shown.
+    pub stay: String,
+    pub member_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub join_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub term: Option<u64>,
+    pub ability_ids: Vec<String>,
+    pub yes: bool,
+}
+
+impl Settled {
+    fn about(&self) -> Result<About> {
+        let (binding, term) = match (self.kind, &self.join_id, self.term, &self.role_id) {
+            (Kind::JoinedRole, Some(j), None, Some(_)) => (j.clone(), None),
+            (Kind::NewGroupOwner, None, Some(t), None) => (self.stay.clone(), Some(t)),
+            _ => return Err(CANNOT_CHECK),
+        };
+        Ok(About {
+            kind: self.kind,
+            stay: self.stay.clone(),
+            role: self.role_id.clone(),
+            binding,
+            term,
+        })
+    }
+
+    /// The agreement this decided, recomputed.
+    pub fn agreement_id(&self, group: &str) -> Result<String> {
+        Ok(agreement_id(
+            group,
+            &self.bot_id,
+            &self.about()?,
+            &self.ability_ids,
+        ))
+    }
+}
+
+/// The agreement `agreement_id` of `owner`'s bot `bot`, exactly as it waits
+/// now, or `stale_revision`.
+pub fn chosen(state: &PolicyState, owner: &str, bot: &str, agreement: &str) -> Result<Settled> {
+    if !state.current || member(state, owner).is_none() || state.group_owner_term.is_none() {
+        return Err(CANNOT_CHECK);
+    }
+    let rights = owned(state, owner, bot).ok_or(NOT_AVAILABLE)?;
+    let (about, abilities) = waiting(state, owner, &rights)
+        .into_iter()
+        .find(|(about, abilities)| agreement_id(&state.group, bot, about, abilities) == agreement)
+        .ok_or(STALE)?;
+    Ok(Settled {
+        bot_id: bot.to_owned(),
+        kind: about.kind,
+        member_id: member(state, &about.stay)
+            .ok_or(CANNOT_CHECK)?
+            .member_id
+            .clone(),
+        stay: about.stay,
+        join_id: (about.kind == Kind::JoinedRole).then_some(about.binding),
+        role_id: about.role,
+        term: about.term,
+        ability_ids: abilities,
+        yes: false,
+    })
+}
+
+/// Apply `owner`'s committed decisions to `state`, oldest first, and return
+/// the agreement IDs they answered (yes or no): an answered agreement never
+/// waits again. A yes counts only while what it named still holds: its
+/// membership's join ID, or its term, is the live one, so a later join or
+/// term is a new agreement. A record that names another owner's bot, or
+/// isn't well formed, makes the state unknown.
+pub fn settle(state: &mut PolicyState, owner: &str, decided: &[Settled]) -> Result<Vec<String>> {
+    let mut answered = Vec::with_capacity(decided.len());
+    for d in decided {
+        if owned(state, owner, &d.bot_id).is_none() {
+            // The bot left or changed hands: its decisions no longer apply.
+            continue;
+        }
+        let about = d.about()?;
+        answered.push(agreement_id(
+            &state.group,
+            &d.bot_id,
+            &about,
+            &d.ability_ids,
+        ));
+        if !d.yes {
+            continue;
+        }
+        for r in state
+            .rights
+            .iter_mut()
+            .filter(|r| r.bot == d.bot_id && d.ability_ids.contains(&r.ability) && !everyone(r))
+        {
+            match d.kind {
+                Kind::NewGroupOwner => {
+                    r.group_owner = Some(d.stay.clone());
+                    r.group_owner_term = about.term;
+                }
+                Kind::JoinedRole => {
+                    let Some(role) = &d.role_id else { continue };
+                    if !r.to.contains(&Subject::Role { role: role.clone() }) {
+                        continue;
+                    }
+                    let m = RoleMembership {
+                        role: role.clone(),
+                        stay: d.stay.clone(),
+                        join_id: about.binding.clone(),
+                    };
+                    let agreed = r.agreed.get_or_insert_with(Vec::new);
+                    if !agreed.contains(&m) {
+                        agreed.push(m);
+                        agreed.sort();
+                    }
+                }
+            }
+        }
+    }
+    Ok(answered)
 }
 
 #[cfg(test)]
@@ -336,6 +481,7 @@ mod tests {
             to,
             agreed,
             group_owner: Some(OWNER.into()),
+            group_owner_term: Some(1),
             alone: None,
         }
     }
@@ -356,6 +502,7 @@ mod tests {
             current: true,
             group: G.into(),
             group_owner: OWNER.into(),
+            group_owner_term: Some(1),
             members: vec![m(OWNER), m("s-sam"), m("s-ada")],
             roles: vec![join("design", "s-sam", "j1"), join("design", "s-ada", "j2")],
             places: vec![],
@@ -439,6 +586,7 @@ mod tests {
     fn a_new_group_owner_waits_once_for_every_grant_not_to_everyone() {
         let mut s = state();
         s.group_owner = "s-ada".into();
+        s.group_owner_term = Some(2);
         s.rights.push(right("files", vec![Subject::Everyone], None));
         let list = pending(&s, OWNER, &versions(), &[]).unwrap();
         let office: Vec<_> = list
@@ -568,6 +716,103 @@ mod tests {
             yes: false,
             ..input.clone()
         };
-        assert_eq!(decide(&s, OWNER, 7, &changed, prior()), Err(CONFLICT));
+        assert_eq!(
+            decide(&s, OWNER, 7, &changed, prior()),
+            Err(Failure("id_conflict"))
+        );
+    }
+
+    fn office(s: &PolicyState) -> Vec<Pending> {
+        pending(s, OWNER, &versions(), &[])
+            .unwrap()
+            .into_iter()
+            .filter(|p| p.kind == Kind::NewGroupOwner)
+            .collect()
+    }
+
+    fn settled(s: &PolicyState, p: &Pending, yes: bool) -> Settled {
+        Settled {
+            yes,
+            ..chosen(s, OWNER, &p.bot_id, &p.agreement_id).unwrap()
+        }
+    }
+
+    #[test]
+    fn each_term_of_office_is_its_own_agreement_even_for_a_returning_owner() {
+        // Term 1: the bot's owner holds the office; nothing waits.
+        let mut s = state();
+        s.members.push(m("s-ben"));
+        assert!(office(&s).is_empty());
+        // Term 2: Ben. One agreement; a yes settles it.
+        s.group_owner = "s-ben".into();
+        s.group_owner_term = Some(2);
+        let ben = office(&s).remove(0);
+        let yes_ben = settled(&s, &ben, true);
+        let mut after = s.clone();
+        assert_eq!(
+            settle(&mut after, OWNER, &[yes_ben.clone()]).unwrap(),
+            vec![ben.agreement_id.clone()]
+        );
+        assert!(office(&after).is_empty());
+        // Term 3: the first owner again, without leaving. Ben's yes, and term 1, count for nothing.
+        let mut back = s.clone();
+        back.group_owner = OWNER.into();
+        back.group_owner_term = Some(3);
+        settle(&mut back, OWNER, &[yes_ben]).unwrap();
+        let again = office(&back);
+        assert_eq!(again.len(), 1);
+        assert_ne!(again[0].agreement_id, ben.agreement_id);
+        // A no to Ben's term never hides a later term's agreement.
+        let no_ben = settled(&s, &ben, false);
+        let mut later = s.clone();
+        later.group_owner_term = Some(4);
+        let answered = settle(&mut later, OWNER, &[no_ben]).unwrap();
+        let waiting = pending(&later, OWNER, &versions(), &answered).unwrap();
+        assert!(waiting.iter().any(|p| p.kind == Kind::NewGroupOwner));
+    }
+
+    #[test]
+    fn an_unknown_term_decides_nothing() {
+        let mut s = state();
+        s.group_owner_term = None;
+        assert_eq!(pending(&s, OWNER, &versions(), &[]), Err(CANNOT_CHECK));
+        assert_eq!(chosen(&s, OWNER, "b1", "x"), Err(CANNOT_CHECK));
+        let d = Decision {
+            group_id: G.into(),
+            op_id: "op".into(),
+            expected_version: 7,
+            bot_id: "b1".into(),
+            agreement_id: "x".into(),
+            yes: true,
+        };
+        assert_eq!(decide(&s, OWNER, 7, &d, None), Err(CANNOT_CHECK));
+    }
+
+    #[test]
+    fn a_settled_join_stops_waiting_and_a_rejoin_waits_again() {
+        let s = state();
+        let ada = pending(&s, OWNER, &versions(), &[]).unwrap().remove(0);
+        let yes = settled(&s, &ada, true);
+        assert_eq!(yes.agreement_id(G).unwrap(), ada.agreement_id);
+        let mut after = s.clone();
+        let answered = settle(&mut after, OWNER, &[yes.clone()]).unwrap();
+        let left = pending(&after, OWNER, &versions(), &answered).unwrap();
+        assert!(left.iter().all(|p| p.member_id != "m-s-ada"));
+        // Ada leaves the role and joins again: a new join ID, a new agreement.
+        let mut rejoined = s.clone();
+        rejoined.roles[1].join_id = "j9".into();
+        let answered = settle(&mut rejoined, OWNER, &[yes]).unwrap();
+        let left = pending(&rejoined, OWNER, &versions(), &answered).unwrap();
+        assert!(left.iter().any(|p| p.member_id == "m-s-ada"));
+    }
+
+    #[test]
+    fn a_malformed_record_makes_the_state_unknown() {
+        let s = state();
+        let ada = pending(&s, OWNER, &versions(), &[]).unwrap().remove(0);
+        let mut bad = settled(&s, &ada, true);
+        bad.term = Some(1); // a role join never names a term
+        let mut st = s.clone();
+        assert_eq!(settle(&mut st, OWNER, &[bad]), Err(CANNOT_CHECK));
     }
 }

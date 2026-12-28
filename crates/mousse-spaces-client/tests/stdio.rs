@@ -7125,6 +7125,10 @@ async fn a_demoted_admin_gets_no_holder_list_after_the_change() {
     let text = after.to_string();
     assert!(!text.contains(&hex::encode(jo)), "no holder named: {text}");
     p.finish();
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
 /// D7 against a real server: without the keeper log's confirmed role joins
 /// (the verified policy source), the roster can't be shown for consent, so
 /// list and add fail closed and nothing is registered. Version 2 only.
@@ -7140,20 +7144,29 @@ async fn a_personal_add_fails_closed_without_verified_role_joins() {
     v1.call("hello", &json!({"version":1}));
     let handle = v1.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
     let group = json!({"groupId":handle});
-    assert_eq!(v1.call("groups.personal.list", &group)["error"], "unsupported");
+    assert_eq!(
+        v1.call("groups.personal.list", &group)["error"],
+        "unsupported"
+    );
     v1.0.stdin.take();
     v1.finish();
 
     let mut p = Pipe::start(dir);
     p.hello();
     let me = p.call("groups.info", &group)["result"]["myMemberId"].clone();
-    assert_eq!(p.call("groups.personal.list", &group)["error"], "cannot_check");
+    assert_eq!(
+        p.call("groups.personal.list", &group)["error"],
+        "cannot_check"
+    );
     let add = json!({"groupId":handle,"channelId":"05".repeat(16),"mousseBotId":"bot-notes",
         "opId":"add-1","snapshotId":"0".repeat(64),"rolesVersion":1,"digest":"d".repeat(64),
         "admission":{"owner":me,"name":"Notes","about":"","skills":[],"grants":[]}});
     assert_eq!(p.call("groups.personal.add", &add)["error"], "cannot_check");
     let status = json!({"groupId":handle,"opId":"add-1","digest":"d".repeat(64)});
-    assert_eq!(p.call("groups.personal.status", &status)["result"]["state"], "absent");
+    assert_eq!(
+        p.call("groups.personal.status", &status)["result"]["state"],
+        "absent"
+    );
     assert_eq!(p.call("groups.info", &group)["result"]["bots"], json!([]));
     close(p);
     assert_eq!(count(dir, "SELECT count(*) FROM bot_keys"), 0);
@@ -7161,9 +7174,10 @@ async fn a_personal_add_fails_closed_without_verified_role_joins() {
     task.await.unwrap().unwrap();
 }
 
-/// RELEASE BLOCKER kept explicit: an ordinary member (not an editor) who
-/// owns a personal bot gets `cannot_check` for list and add, and nothing is
-/// registered, until a verified consent view for non-editors exists.
+/// A Group without a verified genesis has no authority to show a roster
+/// for consent: an ordinary member (as anyone) gets `cannot_check` for list
+/// and add, and nothing is registered. (In keeper mode non-editors stay
+/// refused until a verified consent view exists: release blocker.)
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_ordinary_member_cannot_add_a_personal_bot_yet() {
     let root = Box::leak(Box::new(tempfile::tempdir().unwrap()));
@@ -7191,13 +7205,541 @@ async fn an_ordinary_member_cannot_add_a_personal_bot_yet() {
     let group = json!({"groupId":handle});
     let info = jo.call("groups.info", &group)["result"].clone();
     assert_eq!(info["role"], "member", "{info}");
-    assert_eq!(jo.call("groups.personal.list", &group)["error"], "cannot_check");
+    assert_eq!(
+        jo.call("groups.personal.list", &group)["error"],
+        "cannot_check"
+    );
     let add = json!({"groupId":handle,"channelId":"05".repeat(16),"mousseBotId":"bot-notes",
         "opId":"add-1","snapshotId":"0".repeat(64),"rolesVersion":1,"digest":"d".repeat(64),
         "admission":{"owner":info["myMemberId"],"name":"Notes","about":"","skills":[],"grants":[]}});
-    assert_eq!(jo.call("groups.personal.add", &add)["error"], "cannot_check");
+    assert_eq!(
+        jo.call("groups.personal.add", &add)["error"],
+        "cannot_check"
+    );
     close(jo);
     assert_eq!(count(dir, "SELECT count(*) FROM bot_keys"), 0);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+/// Sign and store a genesis naming no keepers, as the creating device does:
+/// the Group is in local mode.
+fn local_genesis(store: &Service, group: [u8; 16], owner: [u8; 16], device: u8) {
+    let record = spaces_core::wire::genesis::GenesisRecord {
+        group,
+        owner_device: key(device).public_key(),
+        owner_stay: owner,
+        // The test server signs as key 1 (`common::Loopback`): a local
+        // receipt verifies only against the writer the genesis names.
+        writer: key(1).public_key().fingerprint(),
+        created_at: 1,
+        keepers: None,
+        local: true,
+    };
+    let signed = record.signed_with(&key(device)).unwrap();
+    store
+        .session(group, &key(device))
+        .unwrap()
+        .submit_genesis(&signed)
+        .unwrap();
+}
+
+/// D7 in local mode against a real server (a verified genesis with no
+/// keepers): the roster comes from the server, the registration lands
+/// hidden, and while the owner record can't be confirmed the add stays
+/// unresolved; a newer add ends it with the owner's signed withdrawal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_local_mode_personal_add_stays_hidden_until_the_owner_record_holds() {
+    let root = Box::leak(Box::new(tempfile::tempdir().unwrap()));
+    let mut store = Service::open(root.path()).unwrap();
+    let g = store.create(&key(3), [1; 16], "Atlas", "Mina").unwrap();
+    local_genesis(&store, g.group, g.owner, 3);
+    let (e, stop, task) = serve(store).await;
+    let profile = tempfile::tempdir().unwrap();
+    let dir = profile.path();
+    #[cfg(unix)]
+    protect(dir, 0o700);
+    provision(dir, &e, 9, &[(g.group, 3)]);
+    let mut p = Pipe::start(dir);
+    p.hello();
+    let handle = p.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
+    let group = json!({"groupId":handle});
+    let me = p.call("groups.info", &group)["result"]["myMemberId"].clone();
+    let listed = p.call("groups.personal.list", &group);
+    let roster = listed["result"].clone();
+    assert_eq!(roster["owner"], me, "{listed}");
+    let add = json!({"groupId":handle,"channelId":"05".repeat(16),"mousseBotId":"bot-notes",
+        "opId":"add-1","snapshotId":roster["snapshotId"],"rolesVersion":roster["rolesVersion"],
+        "digest":"d".repeat(64),
+        "admission":{"owner":me,"name":"Notes","about":"","skills":[],"grants":[]}});
+    let first = p.call("groups.personal.add", &add);
+    assert_eq!(first["error"], "uncertain", "{first}");
+    assert_eq!(p.call("groups.info", &group)["result"]["bots"], json!([]));
+    let mut stale = add.clone();
+    stale["opId"] = json!("add-2");
+    stale["snapshotId"] = json!("0".repeat(64));
+    assert_eq!(
+        p.call("groups.personal.add", &stale)["error"],
+        "stale_revision"
+    );
+    let status = json!({"groupId":handle,"opId":"add-1","digest":"d".repeat(64)});
+    assert_eq!(
+        p.call("groups.personal.status", &status)["result"]["state"],
+        "absent"
+    );
+    assert_eq!(p.call("groups.info", &group)["result"]["bots"], json!([]));
+    close(p);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+/// In local mode an ordinary member reads the roster for consent too: the
+/// server, the Group's one authority, shows role joins to every member.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_ordinary_member_reads_the_roster_in_local_mode() {
+    let root = Box::leak(Box::new(tempfile::tempdir().unwrap()));
+    let mut store = Service::open(root.path()).unwrap();
+    let g = store.create(&key(3), [1; 16], "Atlas", "Mina").unwrap();
+    local_genesis(&store, g.group, g.owner, 3);
+    let admit = Command::Admit {
+        display: "Jo".into(),
+        key: key(4).public_key(),
+        admin: false,
+    };
+    store
+        .session(g.group, &key(3))
+        .unwrap()
+        .apply([3; 16], 1, admit)
+        .unwrap();
+    let (e, stop, task) = serve(store).await;
+    let profile = tempfile::tempdir().unwrap();
+    let dir = profile.path();
+    #[cfg(unix)]
+    protect(dir, 0o700);
+    provision(dir, &e, 8, &[(g.group, 4)]);
+    let mut jo = Pipe::start(dir);
+    jo.hello();
+    let handle = jo.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
+    let group = json!({"groupId":handle});
+    let me = jo.call("groups.info", &group)["result"]["myMemberId"].clone();
+    let listed = jo.call("groups.personal.list", &group);
+    assert_eq!(listed["result"]["owner"], me, "{listed}");
+    close(jo);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+/// The owner directive's proof: a self-hosted Group in local mode admits a
+/// personal bot, with exactly one visible bot placed in its channel.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs the owner stream's local receipt without a keeper (stage4-local)"]
+async fn a_local_mode_personal_add_completes_with_one_visible_bot() {
+    let root = Box::leak(Box::new(tempfile::tempdir().unwrap()));
+    let mut store = Service::open(root.path()).unwrap();
+    let g = store.create(&key(3), [1; 16], "Atlas", "Mina").unwrap();
+    local_genesis(&store, g.group, g.owner, 3);
+    let (e, stop, task) = serve(store).await;
+    let profile = tempfile::tempdir().unwrap();
+    let dir = profile.path();
+    #[cfg(unix)]
+    protect(dir, 0o700);
+    provision(dir, &e, 9, &[(g.group, 3)]);
+    let mut p = Pipe::start(dir);
+    p.hello();
+    let handle = p.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
+    let group = json!({"groupId":handle});
+    let info = p.call("groups.info", &group)["result"].clone();
+    let me = info["myMemberId"].clone();
+    let general = hex::encode(g.general);
+    let roster = p.call("groups.personal.list", &group)["result"].clone();
+    let add = json!({"groupId":handle,"channelId":general,"mousseBotId":"bot-notes",
+        "opId":"add-1","snapshotId":roster["snapshotId"],"rolesVersion":roster["rolesVersion"],
+        "digest":"d".repeat(64),
+        "admission":{"owner":me,"name":"Notes","about":"","skills":[],"grants":[]}});
+    let added = p.call("groups.personal.add", &add);
+    let bot = added["result"]["botId"].clone();
+    assert!(bot.is_string(), "{added}");
+    let bots = p.call("groups.info", &group)["result"]["bots"].clone();
+    assert_eq!(bots.as_array().unwrap().len(), 1, "{bots}");
+    assert_eq!(bots[0]["botId"], bot);
+    assert_eq!(p.call("groups.personal.add", &add)["result"]["botId"], bot);
+    let rights =
+        p.call("groups.rights.read", &json!({"groupId":handle,"botId":bot}))["result"].clone();
+    assert_eq!(rights["personal"], true, "{rights}");
+    close(p);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+/// A local-mode Group with a personal bot of Mina's granted `answer` to the
+/// Design role (Kim and Lee): its store, Group, bot and the two members.
+fn agreement_group(
+    root: &Path,
+) -> (
+    Service,
+    spaces_store::Created,
+    [u8; 16],
+    [u8; 16],
+    [u8; 16],
+    [u8; 16],
+) {
+    use spaces_core::{rights::AnswerRight, wire::Mutation};
+    let mut store = Service::open(root).unwrap();
+    let g = store.create(&key(3), [1; 16], "Atlas", "Mina").unwrap();
+    local_genesis(&store, g.group, g.owner, 3);
+    let mina = store.session(g.group, &key(3)).unwrap();
+    let rev = |s: &spaces_store::Session<'_>| s.view().unwrap().revision;
+    let admit = |n: u8, op: u8| {
+        let r = rev(&mina);
+        mina.apply(
+            [op; 16],
+            r,
+            Command::Admit {
+                display: format!("P{n}"),
+                key: key(n).public_key(),
+                admin: false,
+            },
+        )
+        .unwrap()
+        .id
+    };
+    let kim = admit(4, 2);
+    let lee = admit(5, 3);
+    let role = [0xd5; 16];
+    mina.apply(
+        [4; 16],
+        rev(&mina),
+        Command::SaveRole {
+            role,
+            name: "Design".into(),
+            members: vec![kim, lee],
+        },
+    )
+    .unwrap();
+    let signed = |op: u8, action: Action| {
+        let raw = Mutation {
+            op: [op; 16],
+            revision: Some(rev(&mina)),
+            action,
+        }
+        .signed(&key(3), Some(g.group), Some(g.owner), 100);
+        mina.apply_signed(&raw, 1).unwrap().0.id
+    };
+    let bot = signed(
+        5,
+        Action::RegisterPersonalBot {
+            name: "Notes".into(),
+            key: key(20).public_key(),
+        },
+    );
+    signed(6, Action::ApproveBot(bot));
+    signed(
+        7,
+        Action::SetAnswerRight {
+            bot,
+            right: AnswerRight {
+                everyone: false,
+                roles: vec![role],
+                people: vec![],
+            },
+        },
+    );
+    drop(mina);
+    (store, g, bot, kim, lee, role)
+}
+
+/// One call while a watch may push events: the reply to this request,
+/// skipping any event before it.
+fn ask(p: &mut Pipe, op: &str, input: &Value) -> Value {
+    p.write(op, input);
+    loop {
+        let frame = p.next_frame();
+        if frame.get("re") == Some(&json!(p.1)) {
+            return frame;
+        }
+    }
+}
+
+/// groups.rights.agree and groups.receipts.list against a real server in
+/// local mode: what waits, yes and no each once, a retry, a changed intent,
+/// a stale version, receipts only to an eligible reader, and an owner change
+/// that leaves nothing decidable.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn local_mode_agreements_and_receipts_against_a_real_server() {
+    let root = Box::leak(Box::new(tempfile::tempdir().unwrap()));
+    let (store, g, bot, kim, lee, role) = agreement_group(root.path());
+    let (e, stop, task) = serve(store).await;
+    let profile = tempfile::tempdir().unwrap();
+    let dir = profile.path();
+    #[cfg(unix)]
+    protect(dir, 0o700);
+    provision(dir, &e, 9, &[(g.group, 3)]);
+    // Private and the owner stream need a running watch, as in the app.
+    let mut p = Pipe::start(dir);
+    p.hello();
+    let handle = p.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
+    let watched = p.call(
+        "groups.watch",
+        &json!({"groupId":handle,"channelIds":[hex::encode(g.general)]}),
+    );
+    assert!(watched["result"].is_object(), "{watched}");
+    // Offered on this verified local Group.
+    let methods =
+        ask(&mut p, "groups.features", &json!({"groupId":handle}))["result"]["methods"].clone();
+    for m in ["groups.rights.agree", "groups.receipts.list"] {
+        assert!(
+            methods.as_array().unwrap().iter().any(|x| x == m),
+            "{m}: {methods}"
+        );
+    }
+    let bot_hex = hex::encode(bot);
+    let at = json!({"groupId":handle,"botId":bot_hex});
+
+    // Two joins wait: Kim's and Lee's, for answer.
+    // As the app does on opening the Group: this device's seal key is
+    // announced, so its owner stream opens.
+    let enrolled = ask(
+        &mut p,
+        "groups.private.channels",
+        &json!({"groupId":handle}),
+    );
+    assert!(enrolled["result"].is_object(), "{enrolled}");
+    let rights = ask(&mut p, "groups.rights.read", &at)["result"].clone();
+    assert_eq!(rights["personal"], true, "{rights}");
+    let waiting = rights["agreements"].as_array().unwrap().clone();
+    assert_eq!(waiting.len(), 2, "{rights}");
+    let of = |m: [u8; 16]| {
+        waiting
+            .iter()
+            .find(|a| a["memberId"] == hex::encode(m))
+            .unwrap()
+            .clone()
+    };
+    let (for_kim, for_lee) = (of(kim), of(lee));
+    assert_eq!(for_kim["kind"], "joined_role");
+    assert_eq!(for_kim["roleId"], hex::encode(role));
+    assert_eq!(for_kim["abilityIds"], json!(["answer"]));
+    let version = rights["version"].clone();
+    let decide = |op: &str, a: &Value, yes: bool, v: &Value| {
+        json!({"groupId":handle,"opId":op,"expectedVersion":v,"botId":bot_hex,
+            "agreementId":a["agreementId"],"yes":yes})
+    };
+
+    // A stale version decides nothing.
+    let older = json!(version.as_u64().unwrap() - 1);
+    assert_eq!(
+        ask(
+            &mut p,
+            "groups.rights.agree",
+            &decide("a0", &for_kim, true, &older)
+        )["error"],
+        "stale_revision"
+    );
+
+    // Yes for Kim: the answer is the owner's rights now, Kim's agreement gone.
+    let yes = decide("a1", &for_kim, true, &version);
+    let first = ask(&mut p, "groups.rights.agree", &yes);
+    let after = first["result"].clone();
+    assert_eq!(after["personal"], true, "{first}");
+    let left = after["agreements"].as_array().unwrap();
+    assert_eq!(left.len(), 1, "{after}");
+    assert_eq!(left[0]["memberId"], hex::encode(lee));
+    // KNOWN GAP (personal rights.save, not this op): a personal bot's server
+    // right that names a role lets every member of it ask, agreed or not.
+    // Here the role covers Kim already, so the grant adds nobody.
+    let to = after["abilities"][0]["to"].to_string();
+    assert!(
+        to.contains(&hex::encode(role)) && !to.contains(&hex::encode(kim)),
+        "{to}"
+    );
+
+    // The same opId: the first decision, nothing new; other input conflicts.
+    let again = ask(&mut p, "groups.rights.agree", &yes)["result"].clone();
+    assert_eq!(again["agreements"], after["agreements"]);
+    assert_eq!(
+        ask(
+            &mut p,
+            "groups.rights.agree",
+            &decide("a1", &for_kim, false, &version)
+        )["error"],
+        "id_conflict"
+    );
+    // Consumed: a new decision on Kim's agreement is stale.
+    let now = after["version"].clone();
+    assert_eq!(
+        ask(
+            &mut p,
+            "groups.rights.agree",
+            &decide("a2", &for_kim, false, &now)
+        )["error"],
+        "stale_revision"
+    );
+
+    // No for Lee: consumed, and Lee gets nothing.
+    let no = ask(
+        &mut p,
+        "groups.rights.agree",
+        &decide("a3", &for_lee, false, &now),
+    )["result"]
+        .clone();
+    assert_eq!(no["agreements"], json!([]), "{no}");
+    // A no adds nobody (the role-wide gap above still lets Lee ask).
+    assert!(!no["abilities"][0]["to"]
+        .to_string()
+        .contains(&hex::encode(lee)));
+    assert_eq!(
+        ask(
+            &mut p,
+            "groups.rights.agree",
+            &decide("a4", &for_lee, true, &no["version"])
+        )["error"],
+        "stale_revision"
+    );
+
+    // Receipts: this profile runs the bot (its key kept as an admission does).
+    close(p);
+    rusqlite::Connection::open(dir.join("client.sqlite"))
+        .unwrap()
+        .execute(
+            "INSERT INTO bot_keys(scope,op_id,name,secret,bot,removed) VALUES(?,?,?,?,?,0)",
+            rusqlite::params![
+                handle.as_str().unwrap(),
+                "add-1",
+                "Notes",
+                vec![20u8; 32],
+                bot.to_vec()
+            ],
+        )
+        .unwrap();
+    let mut p = Pipe::start(dir);
+    p.hello();
+    p.call(
+        "groups.watch",
+        &json!({"groupId":handle,"channelIds":[hex::encode(g.general)]}),
+    );
+    ask(
+        &mut p,
+        "groups.private.channels",
+        &json!({"groupId":handle}),
+    );
+    let general = hex::encode(g.general);
+    let me = hex::encode(g.owner);
+    let receipt = |step: &str, readers: Vec<String>| {
+        json!({"groupId":handle,"requestId":"r1","step":step,"asker":hex::encode(kim),
+            "askerId":hex::encode(kim),"botIds":[bot_hex],"ability":"answer","result":"read",
+            "audienceVersion":1,"rightsVersion":"1","sourceVersion":"1","place":general,
+            "readers":readers,"visibility":"conversation"})
+    };
+    let both = vec![hex::encode(kim), me.clone()];
+    let ok = ask(&mut p, "groups.owner.receipt", &receipt("s1", both.clone()));
+    assert_eq!(ok["result"], json!({}), "{ok}");
+    // The same step again: the first; another outcome conflicts.
+    assert_eq!(
+        ask(&mut p, "groups.owner.receipt", &receipt("s1", both))["result"],
+        json!({})
+    );
+    // Not among its original readers: kept, never shown to this owner.
+    ask(
+        &mut p,
+        "groups.owner.receipt",
+        &receipt("s2", vec![hex::encode(kim)]),
+    );
+    let listed = ask(&mut p, "groups.receipts.list", &at);
+    let lines = listed["result"]["receipts"].as_array().unwrap().clone();
+    assert_eq!(lines.len(), 1, "{listed}");
+    assert_eq!(lines[0]["askerId"], hex::encode(kim));
+    assert_eq!(lines[0]["result"], "read");
+    let text = listed.to_string();
+    assert!(
+        !text.contains("r1") && !text.contains(&general),
+        "content-free: {text}"
+    );
+    close(p);
+
+    // Kim reads no receipts of a bot that isn't Kim's.
+    let kim_profile = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    protect(kim_profile.path(), 0o700);
+    provision(kim_profile.path(), &e, 10, &[(g.group, 4)]);
+    let mut k = Pipe::start(kim_profile.path());
+    k.hello();
+    let kh = k.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
+    let kim_read = k.call(
+        "groups.receipts.list",
+        &json!({"groupId":kh,"botId":bot_hex}),
+    );
+    assert_eq!(kim_read["error"], "not_available", "{kim_read}");
+    close(k);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+/// After the Group's owner changes, nothing that depends on the office is
+/// decided from an earlier term: agree is no longer offered or decided.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_owner_change_leaves_no_earlier_term_to_agree_under() {
+    let root = Box::leak(Box::new(tempfile::tempdir().unwrap()));
+    let (store, g, bot, kim, _lee, _role) = agreement_group(root.path());
+    let (e, stop, task) = serve(store).await;
+    let (mina_dir, kim_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    #[cfg(unix)]
+    {
+        protect(mina_dir.path(), 0o700);
+        protect(kim_dir.path(), 0o700);
+    }
+    provision(mina_dir.path(), &e, 11, &[(g.group, 3)]);
+    provision(kim_dir.path(), &e, 12, &[(g.group, 4)]);
+    let mut m = Pipe::start(mina_dir.path());
+    m.hello();
+    let mh = m.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
+    m.call(
+        "groups.watch",
+        &json!({"groupId":mh,"channelIds":[hex::encode(g.general)]}),
+    );
+    ask(&mut m, "groups.private.channels", &json!({"groupId":mh}));
+    let at = json!({"groupId":mh,"botId":hex::encode(bot)});
+    let before = ask(&mut m, "groups.rights.read", &at)["result"].clone();
+    let agreement = before["agreements"][0].clone();
+    assert!(agreement.is_object(), "{before}");
+
+    // Mina hands the Group to Kim.
+    let revision = ask(&mut m, "groups.info", &json!({"groupId":mh}))["result"]["revision"].clone();
+    let offer = json!({"groupId":mh,"opId":"x1","expectedRevision":revision,
+        "successorMemberId":hex::encode(kim)});
+    let offered = ask(&mut m, "groups.transfer.offer", &offer)["result"].clone();
+    let mut k = Pipe::start(kim_dir.path());
+    k.hello();
+    let kh = k.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
+    let accept = json!({"groupId":kh,"opId":"a1","transferId":offered["transferId"],
+        "expectedRevision":revision});
+    assert_eq!(
+        k.call("groups.transfer.accept", &accept)["result"]["state"],
+        "accepted"
+    );
+    let status = ask(
+        &mut m,
+        "groups.transfer.status",
+        &json!({"groupId":mh,"opId":"x1"}),
+    );
+    assert_eq!(status["result"]["state"], "committed", "{status}");
+    close(k);
+
+    // The earlier term's agreement decides nothing now.
+    let decide = json!({"groupId":mh,"opId":"late","expectedVersion":before["version"],
+        "botId":hex::encode(bot),"agreementId":agreement["agreementId"],"yes":true});
+    let late = ask(&mut m, "groups.rights.agree", &decide);
+    assert!(late.get("result").is_none(), "{late}");
+    assert!(
+        ["cannot_check", "stale_revision"].contains(&late["error"].as_str().unwrap()),
+        "{late}"
+    );
+    let methods =
+        ask(&mut m, "groups.features", &json!({"groupId":mh}))["result"]["methods"].clone();
+    assert!(
+        !methods.to_string().contains("groups.rights.agree"),
+        "{methods}"
+    );
+    close(m);
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
 }

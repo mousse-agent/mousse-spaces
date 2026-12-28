@@ -70,6 +70,9 @@ CREATE TABLE IF NOT EXISTS personal_admissions (
     bot BLOB CHECK(bot IS NULL OR length(bot)=16),
     -- The journal clock when this request's bot.approve was recorded.
     approved_at INTEGER,
+    -- After commit, the bot in its bound channel: 0 not yet, 1 placed,
+    -- 2 refused by the server (it can still be asked in general).
+    placed INTEGER NOT NULL DEFAULT 0 CHECK(placed IN (0,1,2)),
     PRIMARY KEY(scope, origin, op_id)
 ) STRICT;
 -- One started admission per bot at a time, whatever its origin, and one final.
@@ -444,6 +447,9 @@ pub(super) trait Ports {
     async fn record(&mut self, intent: &[u8; 32], plain: &[u8]) -> Step<()>;
     async fn approve(&mut self, op: &str, bot: Id) -> Step<()>;
     async fn withdraw(&mut self, op: &str, bot: Id) -> Step<()>;
+    /// Put the admitted bot in `channel` (hex) by the owner's own edit; the
+    /// general channel needs nothing.
+    async fn place(&mut self, op: &str, bot: Id, channel: &str) -> Step<()>;
     /// The owner's signed removal of their bot: final, never approved again.
     async fn remove(&mut self, op: &str, bot: Id) -> Step<()>;
     async fn grant(&mut self, op: &str, bot: Id, right: &AnswerRight) -> Step<()>;
@@ -508,6 +514,7 @@ struct Row {
     origin: String,
     binding: Option<String>,
     approved_at: Option<i64>,
+    placed: i64,
     op: String,
     digest: String,
     intent: Option<Vec<u8>>,
@@ -521,7 +528,7 @@ struct Row {
 fn row(db: &Connection, scope: &str, origin: &str, op: &str) -> Result<Option<Row>> {
     Ok(db
         .query_row(
-            "SELECT origin,op_id,digest,intent,request,state,reason,deadline,bot,binding,approved_at
+            "SELECT origin,op_id,digest,intent,request,state,reason,deadline,bot,binding,approved_at,placed
              FROM personal_admissions WHERE scope=? AND origin=? AND op_id=?",
             params![scope, origin, op],
             |r| {
@@ -537,6 +544,7 @@ fn row(db: &Connection, scope: &str, origin: &str, op: &str) -> Result<Option<Ro
                     bot: r.get(8)?,
                     binding: r.get(9)?,
                     approved_at: r.get(10)?,
+                    placed: r.get(11)?,
                 })
             },
         )
@@ -779,11 +787,28 @@ async fn resume<P: Ports>(ports: &mut P, scope: &str, mut r: Row) -> Result<Id> 
                 let id = r.bot.ok_or(CANNOT_CHECK)?;
                 // After current authorization: still this member's own.
                 ports.snapshot().await.map_err(|_| ACCESS_DENIED)?;
-                return if ports.mine(id).await? {
-                    Ok(id)
-                } else {
-                    Err(NOT_AVAILABLE)
-                };
+                if !ports.mine(id).await? {
+                    return Err(NOT_AVAILABLE);
+                }
+                // Only now, admitted, does it go into its bound channel, by
+                // the owner's own edit. Retried until the server answers.
+                if r.placed == 0 {
+                    let placed = match ports
+                        .place(&sub(scope, &r, "place"), id, &add.channel_id)
+                        .await
+                    {
+                        Step::Done(()) => Some(1),
+                        Step::Refused(_) => Some(2),
+                        Step::Uncertain => None,
+                    };
+                    if let Some(p) = placed {
+                        ports.db().execute(
+                            "UPDATE personal_admissions SET placed=? WHERE scope=? AND origin=? AND op_id=?",
+                            params![p, scope, r.origin, r.op],
+                        )?;
+                    }
+                }
+                return Ok(id);
             }
             _ => return Err(NOT_AVAILABLE),
         };

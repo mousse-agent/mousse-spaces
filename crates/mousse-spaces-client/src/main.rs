@@ -466,6 +466,8 @@ async fn serve(
                                     | Operation::WakeTake
                                     | Operation::OwnerToolsObserve
                                     | Operation::OwnerSession
+                                    | Operation::OwnerAccess
+                                    | Operation::OwnerReceipt
                                     | Operation::PersonalList
                                     | Operation::PersonalAdd
                                     | Operation::PersonalStatus

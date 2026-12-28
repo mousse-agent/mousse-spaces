@@ -169,6 +169,7 @@ pub fn local_access(r: &LocalRead, handle: &str, device: &DeviceId) -> Result<Ac
             to,
             agreed: None,
             group_owner: Some(hexs(&owner)),
+            group_owner_term: None,
             alone: None,
         });
     }
@@ -483,6 +484,7 @@ mod tests {
                 keeper: k(99),
                 witness: k(97),
             }),
+            local: !keepers,
         }
     }
 
