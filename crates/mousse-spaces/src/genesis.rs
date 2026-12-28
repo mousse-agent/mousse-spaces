@@ -58,6 +58,15 @@ fn state(group: Id, stored: Option<StoredGenesis>) -> Option<AccessState> {
     verified(group, stored).map(|(state, _)| state)
 }
 
+/// [`gate_genesis`] from a stored genesis the server read itself: the
+/// managed host's admin socket, which has no member session.
+pub(crate) fn gate_genesis_stored(
+    group: Id,
+    stored: Option<StoredGenesis>,
+) -> Option<(AccessState, Genesis)> {
+    verified(group, stored)
+}
+
 /// The verified genesis of the session's Group, for its private gate, on a
 /// standalone or a managed server alike: the same record and checks as
 /// [`access_state`], read through the session instead of the service, so it
