@@ -8,16 +8,13 @@
 //! Written without a local build (owner directive); CI runs it.
 use crate::{Enrollment, Operation, Profile};
 use common::{key, serve};
-use mousse_net_core::identity::SoftwareKey;
 use serde_json::{json, Value};
-use spaces_core::{rights::AnswerRight, wire::Action, Command, Id};
+use spaces_core::{wire::Action, Command, Id};
 use spaces_store::Service;
 
 #[path = "../../tests/common/mod.rs"]
 #[allow(clippy::duplicate_mod)]
 mod common;
-
-const BOT_SECRET: [u8; 32] = [23; 32];
 
 async fn call(p: &mut Profile, op: Operation, input: Value) -> Result<Value, &'static str> {
     p.request(op, &input.to_string())
@@ -130,36 +127,6 @@ async fn a_direct_ask_reaches_the_bots_runner_once_and_never_when_revoked_or_sta
     };
     let jo = admit(2, "Jo", 4);
     let sam = admit(3, "Sam", 5);
-    let bot_key = SoftwareKey::from_secret_bytes(&BOT_SECRET).unwrap();
-    let bot = mina_session
-        .apply(
-            [4; 16],
-            rev(&mina_session),
-            Command::RegisterPersonalBot {
-                name: "Notes".into(),
-                key: bot_key.public_key(),
-            },
-        )
-        .unwrap()
-        .id;
-    mina_session
-        .apply([5; 16], rev(&mina_session), Command::ApproveBot(bot))
-        .unwrap();
-    let both = AnswerRight {
-        everyone: false,
-        roles: vec![],
-        people: vec![jo, sam],
-    };
-    mina_session
-        .apply(
-            [6; 16],
-            rev(&mina_session),
-            Command::SetAnswerRight {
-                bot,
-                right: both.clone(),
-            },
-        )
-        .unwrap();
     drop(store);
     let (endpoint, stop, server) = serve(Service::open(data.path()).unwrap()).await;
 
@@ -182,21 +149,33 @@ async fn a_direct_ask_reaches_the_bots_runner_once_and_never_when_revoked_or_sta
     }
     let general = hex::encode(g.general);
 
+    // Mina admits her personal bot and lets Jo and Sam ask it, through her
+    // sealed rights record; then her profile stops.
+    let mut mina = open(roots[0].path(), 9, 3);
+    let handle = first_handle(&mut mina).await;
+    let watch = json!({"groupId": handle, "channelIds": [general]}).to_string();
+    let (_, mina_watch) = super::watch(&mut mina, &watch).await.unwrap();
+    call(
+        &mut mina,
+        Operation::PrivateChannels,
+        json!({"groupId": handle}),
+    )
+    .await
+    .unwrap();
+    let (bot, _) =
+        super::approvals_live::admit_personal(&mut mina, &handle, &general, "notes").await;
+    super::approvals_live::grant_answer(&mut mina, &handle, bot, "grant-1", &[jo, sam]).await;
+    drop(mina_watch);
+    drop(mina);
+
     // Offline: Jo asks Mina's bot while Mina's profile is not running.
     let mut jo_p = open(roots[1].path(), 8, 4);
     let jo_handle = first_handle(&mut jo_p).await;
     let first = ask(&mut jo_p, &general, bot, "q-1", "When is the launch?").await;
 
-    // Mina starts: the bot's key, the watch, and the startup scan.
+    // Mina starts again: the watch, and the startup scan.
     let mut mina = open(roots[0].path(), 9, 3);
-    let handle = first_handle(&mut mina).await;
-    mina.db
-        .execute(
-            "INSERT INTO bot_keys(scope,op_id,name,secret,bot,removed) VALUES(?,?,?,?,?,0)",
-            rusqlite::params![handle, "bot-1", "Notes", BOT_SECRET, bot],
-        )
-        .unwrap();
-    let watch = json!({"groupId": handle, "channelIds": [general]}).to_string();
+    assert_eq!(first_handle(&mut mina).await, handle);
     let (_, mina_watch) = super::watch(&mut mina, &watch).await.unwrap();
     call(
         &mut mina,
@@ -262,22 +241,8 @@ async fn a_direct_ask_reaches_the_bots_runner_once_and_never_when_revoked_or_sta
     // slip verifies, but `propose` finds no live right: no card, for good.
     let mut sam_p = open(roots[2].path(), 7, 5);
     let third = ask(&mut sam_p, &general, bot, "q-3", "Is it open late?").await;
-    let admin_key = key(3);
-    let mut admin = endpoint.open(&admin_key, g.group).await.unwrap();
-    admin
-        .command(
-            [7; 16],
-            Action::SetAnswerRight {
-                bot,
-                right: AnswerRight {
-                    everyone: false,
-                    roles: vec![],
-                    people: vec![jo],
-                },
-            },
-        )
-        .await
-        .unwrap();
+    // Mina saves her bot's rights again without Sam (her sealed record).
+    super::approvals_live::grant_answer(&mut mina, &handle, bot, "grant-2", &[jo]).await;
     assert_eq!(mina.raise_approvals(&handle, None).await, 0);
     assert_eq!(mina.raise_approvals(&handle, None).await, 0);
     let listed = call(&mut mina, Operation::ApprovalsList, json!({}))
@@ -290,6 +255,8 @@ async fn a_direct_ask_reaches_the_bots_runner_once_and_never_when_revoked_or_sta
     // nothing imported.
     let fourth = ask(&mut jo_p, &general, bot, "q-4", "Can I bring a friend?").await;
     let jo_device = endpoint.open(&key(4), g.group).await.unwrap().device_id();
+    let admin_key = key(3);
+    let mut admin = endpoint.open(&admin_key, g.group).await.unwrap();
     admin
         .command(
             [8; 16],
@@ -309,11 +276,8 @@ async fn a_direct_ask_reaches_the_bots_runner_once_and_never_when_revoked_or_sta
 
     // A bot no longer run here: Sam may ask again, but Mina's profile has
     // removed the bot. Nothing is imported or raised.
-    admin
-        .command([9; 16], Action::SetAnswerRight { bot, right: both })
-        .await
-        .unwrap();
     drop(admin);
+    super::approvals_live::grant_answer(&mut mina, &handle, bot, "grant-3", &[jo, sam]).await;
     let fifth = ask(&mut sam_p, &general, bot, "q-5", "Who bakes on Sunday?").await;
     mina.db
         .execute("UPDATE bot_keys SET removed=1 WHERE scope=?", [&handle])
