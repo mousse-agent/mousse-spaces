@@ -241,19 +241,24 @@ pub fn access(
     for r in state.rights.values() {
         // A right for an ability outside the catalogue can't be checked.
         let spec = catalogued(&r.ability).ok_or(CANNOT_CHECK)?;
+        // Every role it names exists now, held or empty. The log checks
+        // this when the right is set, but a later role removal leaves the
+        // right naming it: unknown, so `cannot_check` (`policy::build`
+        // checks only the ID's form, as local reads check existence too).
         let to =
             r.to.iter()
                 .map(|s| match s {
-                    LogSubject::Everyone => Subject::Everyone,
-                    LogSubject::Role(id) => Subject::Role {
+                    LogSubject::Everyone => Ok(Subject::Everyone),
+                    LogSubject::Role(id) if state.roles.contains_key(id) => Ok(Subject::Role {
                         role: hex::encode(id),
-                    },
-                    LogSubject::Person(s) => Subject::Person {
+                    }),
+                    LogSubject::Role(_) => Err(CANNOT_CHECK),
+                    LogSubject::Person(s) => Ok(Subject::Person {
                         person: stay(s),
                         stay: stay(s),
-                    },
+                    }),
                 })
-                .collect();
+                .collect::<Result<Vec<_>>>()?;
         rights.push(Right {
             id: hex::encode(r.id),
             version: u64::from(r.version),
@@ -1169,6 +1174,56 @@ mod tests {
         let mut w = World::new();
         w.change(role(1, &[BOB]));
         w
+    }
+
+    /// The owner's state over `w`, read on the owner's device.
+    fn owner_state(w: &World) -> Result<PolicyState> {
+        let (state, last, _) = w.check(None)?;
+        let actor = Actor {
+            member_id: hex::encode(OWNER),
+            stay: hex::encode(OWNER),
+        };
+        let device = key(1).public_key().fingerprint();
+        let a = access(&state, &genesis(), &w.all(), &last, actor, &device)?;
+        build(&hex::encode(G), &a, &group_view(), 10)
+    }
+
+    #[test]
+    fn a_right_to_an_empty_role_builds_and_one_to_a_removed_role_is_cannot_check() {
+        let mut w = World::new();
+        w.change(role(1, &[]));
+        w.change(Change::Right(LogRight {
+            id: [6; 16],
+            version: 1,
+            bot: BOT,
+            ability: "answer".into(),
+            to: vec![LogSubject::Role(DESIGN)],
+        }));
+        // Design exists with nobody in it: the state builds and the right
+        // covers nobody.
+        let s = owner_state(&w).unwrap();
+        assert!(s.current);
+        assert_eq!(s.rights.len(), 1, "{:?}", s.rights);
+        assert_eq!(
+            s.rights[0].to,
+            vec![Subject::Role {
+                role: hex::encode(DESIGN)
+            }]
+        );
+        assert!(s.roles.iter().all(|r| r.role != hex::encode(DESIGN)));
+        for who in [OWNER, BOB, KIM] {
+            assert!(!super::super::approval_source::may_ask(
+                &s,
+                &hex::encode(BOT),
+                &hex::encode(who)
+            ));
+        }
+        // Design is removed; the right still names it: unknown.
+        w.change(Change::RoleRemoved {
+            role: DESIGN,
+            version: 2,
+        });
+        assert_eq!(owner_state(&w).err(), NO);
     }
 
     #[test]
