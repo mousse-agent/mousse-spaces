@@ -397,3 +397,16 @@ pub(crate) fn bot_keys(
         .collect();
     fits(wire::bot_keys::BotKeys { bots }.encode())
 }
+
+#[cfg(test)]
+mod bot_key_tests {
+    use super::*;
+
+    #[test]
+    fn bot_keys_serve_local_authority_only_whatever_the_keeper_gate() {
+        let key = spaces_store::SoftwareKey::from_secret_bytes(&[1; 32]).unwrap();
+        assert!(local_only(Mode::Local(&key)).is_ok());
+        // A keeper-named Group is refused even where the keeper gate is open.
+        assert!(local_only(Mode::Keeper).is_err());
+    }
+}
