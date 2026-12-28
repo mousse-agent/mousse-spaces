@@ -114,8 +114,32 @@ async fn register(p: &mut Profile, handle: &Value, op: &str, name: &str) -> Id {
     id(&r["botId"])
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_pass_between_two_members_bots_verifies_both_ways_and_after_a_restart() {
+/// One member's client: its folder, profile, Group handle and member ID.
+struct Person {
+    root: tempfile::TempDir,
+    p: Profile,
+    handle: Value,
+    member: Id,
+    _watch: mousse_spaces_client::Watch,
+}
+
+/// A local-authority Group on a loopback server: Mina (owner, who sent the
+/// genesis), and Jo and Kim, whose devices enrolled. Mina also has a bot
+/// registered straight in the store, which no client ever bound.
+struct World {
+    data: tempfile::TempDir,
+    group: Id,
+    general: Id,
+    cert: Loopback,
+    running: Option<common::Running>,
+    addr: std::net::SocketAddr,
+    _mina: (tempfile::TempDir, Profile),
+    jo: Person,
+    kim: Person,
+    legacy: Id,
+}
+
+async fn world() -> World {
     let data = folder();
     let mut store = Service::open(data.path()).unwrap();
     let g = store.create(&key(MINA), [1; 16], "Atlas", "Mina").unwrap();
@@ -133,7 +157,6 @@ async fn a_pass_between_two_members_bots_verifies_both_ways_and_after_a_restart(
             )
             .unwrap();
     }
-    // A bot registered with no binding by any client (an older one's).
     let legacy = owner
         .apply(
             [4; 16],
@@ -147,13 +170,14 @@ async fn a_pass_between_two_members_bots_verifies_both_ways_and_after_a_restart(
         .id;
     drop(store);
     let cert = Loopback::new();
-    let (endpoint, stop, task) = cert
+    let running = cert
         .serve(
             "127.0.0.1:0".parse().unwrap(),
             Service::open(data.path()).unwrap(),
             key(2).public_key(),
         )
         .await;
+    let endpoint = running.0.clone();
     let addr = endpoint.address.loopback().unwrap();
     let enrolled = |n: u8| {
         vec![Enrollment {
@@ -169,8 +193,7 @@ async fn a_pass_between_two_members_bots_verifies_both_ways_and_after_a_restart(
         Profile::open(mina_root.path(), [7; 16], endpoint.clone(), enrolled(MINA)).unwrap();
     group(&mut mina).await;
 
-    // Jo and Kim run once (enrolling their devices), then each registers a
-    // bot, which their client binds.
+    // Jo and Kim run once: a list and a watch enroll their devices.
     let mut people = Vec::new();
     for (n, profile) in [(JO, [8; 16]), (KIM, [9; 16])] {
         let root = folder();
@@ -182,20 +205,101 @@ async fn a_pass_between_two_members_bots_verifies_both_ways_and_after_a_restart(
             .await
             .unwrap();
         assert_eq!(watching["private"], true, "{watching}");
-        let bot = register(&mut p, &handle, "bot-1", &format!("Bot {n}")).await;
-        people.push((root, p, handle, id(&row["myMemberId"]), bot, watch));
+        people.push(Person {
+            root,
+            p,
+            handle,
+            member: id(&row["myMemberId"]),
+            _watch: watch,
+        });
     }
-    let (jo_bot, kim_bot) = (people[0].4, people[1].4);
-    let jo_member = people[0].3;
-    let jo_bot_key = bot_key(people[0].0.path(), jo_bot);
+    let kim = people.pop().unwrap();
+    let jo = people.pop().unwrap();
+    World {
+        data,
+        group: g.group,
+        general: g.general,
+        cert,
+        running: Some(running),
+        addr,
+        _mina: (mina_root, mina),
+        jo,
+        kim,
+        legacy,
+    }
+}
+
+impl World {
+    fn endpoint(&self) -> &spaces_client::Endpoint {
+        &self.running.as_ref().unwrap().0
+    }
+    async fn book(&self, n: u8) -> Book {
+        book(self.endpoint(), n, self.group).await
+    }
+    /// Stop the server, run `offline` on its data, and serve it again at
+    /// the same address.
+    async fn restart(&mut self, offline: impl FnOnce(&std::path::Path)) {
+        let (_, stop, task) = self.running.take().unwrap();
+        stop.send(()).unwrap();
+        task.await.unwrap().unwrap();
+        offline(self.data.path());
+        self.running = Some(
+            self.cert
+                .serve(
+                    self.addr,
+                    Service::open(self.data.path()).unwrap(),
+                    key(2).public_key(),
+                )
+                .await,
+        );
+    }
+    async fn finish(self) {
+        let World {
+            running,
+            jo,
+            kim,
+            _mina,
+            ..
+        } = self;
+        drop((jo, kim, _mina));
+        let (_, stop, task) = running.unwrap();
+        stop.send(()).unwrap();
+        task.await.unwrap().unwrap();
+    }
+}
+
+async fn remove(person: &mut Person, op: &str, bot: Id) {
+    let info = call(
+        &mut person.p,
+        "groups.info",
+        json!({"groupId":person.handle}),
+    )
+    .await
+    .unwrap();
+    call(
+        &mut person.p,
+        "groups.bots.remove",
+        json!({"groupId":person.handle,"opId":op,"expectedRevision":info["revision"],
+            "botId":hex::encode(bot)}),
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pass_between_two_members_bots_verifies_both_ways_and_after_a_restart() {
+    let mut w = world().await;
+    let jo_bot = register(&mut w.jo.p, &w.jo.handle, "bot-1", "Bot Jo").await;
+    let kim_bot = register(&mut w.kim.p, &w.kim.handle, "bot-1", "Bot Kim").await;
+    let jo_bot_key = bot_key(w.jo.root.path(), jo_bot);
 
     // Jo asks Jo's bot; it passes to Kim's bot.
     let slip = Slip {
-        group: g.group,
+        group: w.group,
         request: REQUEST,
-        asker: jo_member,
+        asker: w.jo.member,
         bot: jo_bot,
-        place: g.general,
+        place: w.general,
         question: [6; 16],
         at: 1,
     }
@@ -203,7 +307,7 @@ async fn a_pass_between_two_members_bots_verifies_both_ways_and_after_a_restart(
     .unwrap();
     let res = resource("calendar");
     let pass = Step {
-        group: g.group,
+        group: w.group,
         request: REQUEST,
         previous: link(&slip),
         action: Move::Pass {
@@ -211,7 +315,7 @@ async fn a_pass_between_two_members_bots_verifies_both_ways_and_after_a_restart(
             to: kim_bot,
             ability: "free_busy".into(),
             resource: res,
-            input: Values::default().digest(g.group, REQUEST, "free_busy", &res),
+            input: Values::default().digest(w.group, REQUEST, "free_busy", &res),
         },
     }
     .signed_with(&jo_bot_key)
@@ -219,9 +323,9 @@ async fn a_pass_between_two_members_bots_verifies_both_ways_and_after_a_restart(
     let steps = vec![pass];
 
     // Kim's client checks Jo's bot's pass with the key Jo's client bound.
-    let at_kim = book(&endpoint, KIM, g.group).await;
+    let at_kim = w.book(KIM).await;
     assert_eq!(at_kim.bot(jo_bot), Some(jo_bot_key.public_key()));
-    assert_eq!(at_kim.bot(legacy), None, "nobody bound it");
+    assert_eq!(at_kim.bot(w.legacy), None, "nobody bound it");
     let chain = verify_chain(&slip, &steps, &at_kim).unwrap();
     assert_eq!(chain.current_bot(), kim_bot);
 
@@ -236,46 +340,91 @@ async fn a_pass_between_two_members_bots_verifies_both_ways_and_after_a_restart(
         .encode(),
     )
     .unwrap();
-    let at_jo = book(&endpoint, JO, g.group).await;
+    let at_jo = w.book(JO).await;
     assert_eq!(
         at_jo.bot(kim_bot),
-        Some(bot_key(people[1].0.path(), kim_bot).public_key())
+        Some(bot_key(w.kim.root.path(), kim_bot).public_key())
     );
     let mine = verify_chain(&slip, &steps, &at_jo).unwrap();
     assert_eq!(back.step, mine.head());
     assert_eq!(mine.current_bot(), kim_bot);
 
     // A server restart keeps the bindings.
-    stop.send(()).unwrap();
-    task.await.unwrap().unwrap();
-    let (endpoint, stop, task) = cert
-        .serve(
-            addr,
-            Service::open(data.path()).unwrap(),
-            key(2).public_key(),
-        )
-        .await;
-    let at_kim = book(&endpoint, KIM, g.group).await;
-    assert!(verify_chain(&slip, &steps, &at_kim).is_ok());
+    w.restart(|_| {}).await;
+    assert!(verify_chain(&slip, &steps, &w.book(KIM).await).is_ok());
 
     // Once Jo removes Jo's bot, its pass no longer verifies anywhere.
-    let (_, jo, jo_handle, ..) = &mut people[0];
-    let info = call(jo, "groups.info", json!({"groupId":jo_handle}))
-        .await
+    remove(&mut w.jo, "remove-1", jo_bot).await;
+    let at_kim = w.book(KIM).await;
+    assert_eq!(at_kim.bot(jo_bot), None);
+    assert!(verify_chain(&slip, &steps, &at_kim).is_err());
+    w.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_binding_lost_before_a_restart_is_caught_up_when_the_bot_polls() {
+    let mut w = world().await;
+    let kim_bot = register(&mut w.kim.p, &w.kim.handle, "bot-1", "Bot Kim").await;
+    assert!(w.book(JO).await.bot(kim_bot).is_some());
+
+    // As if the bind never reached the server: neither side has it, and
+    // Kim's client starts again.
+    let group = w.group;
+    w.restart(|data| {
+        let db = rusqlite::Connection::open(
+            data.join("spaces")
+                .join(hex::encode(group))
+                .join("space.sqlite"),
+        )
         .unwrap();
+        db.execute("DELETE FROM bot_key_proofs", []).unwrap();
+    })
+    .await;
+    rusqlite::Connection::open(w.kim.root.path().join("client.sqlite"))
+        .unwrap()
+        .execute("DELETE FROM bot_key_binds", [])
+        .unwrap();
+    assert_eq!(w.book(JO).await.bot(kim_bot), None, "lost");
+
+    // The bot's next poll binds it again.
     call(
-        jo,
-        "groups.bots.remove",
-        json!({"groupId":jo_handle,"opId":"remove-1","expectedRevision":info["revision"],
-            "botId":hex::encode(jo_bot)}),
+        &mut w.kim.p,
+        "groups.bots.mentions",
+        json!({"groupId":w.kim.handle,"botId":hex::encode(kim_bot)}),
     )
     .await
     .unwrap();
-    let at_kim = book(&endpoint, KIM, g.group).await;
-    assert_eq!(at_kim.bot(jo_bot), None);
-    assert!(verify_chain(&slip, &steps, &at_kim).is_err());
+    assert_eq!(
+        w.book(JO).await.bot(kim_bot),
+        Some(bot_key(w.kim.root.path(), kim_bot).public_key())
+    );
+    w.finish().await;
+}
 
-    drop((people, mina));
-    stop.send(()).unwrap();
-    task.await.unwrap().unwrap();
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_personal_bots_key_is_readable_once_admitted_and_gone_once_removed() {
+    let mut w = world().await;
+    let general = hex::encode(w.general);
+    let at = json!({"groupId": w.kim.handle});
+    let roster = call(&mut w.kim.p, "groups.personal.list", at.clone())
+        .await
+        .unwrap();
+    let add = json!({"groupId": w.kim.handle, "channelId": general, "mousseBotId": "bot-notes",
+        "opId": "add-1", "snapshotId": roster["snapshotId"], "rolesVersion": roster["rolesVersion"],
+        "digest": "d".repeat(64),
+        "admission": {"owner": hex::encode(w.kim.member), "name": "Notes", "about": "",
+            "skills": [], "grants": []}});
+    let added = call(&mut w.kim.p, "groups.personal.add", add)
+        .await
+        .unwrap();
+    let bot = id(&added["botId"]);
+
+    // Admitted: Jo's client reads its key, bound by Kim's device.
+    let notes_key = bot_key(w.kim.root.path(), bot).public_key();
+    assert_eq!(w.book(JO).await.bot(bot), Some(notes_key));
+
+    // Removed: gone.
+    remove(&mut w.kim, "remove-notes", bot).await;
+    assert_eq!(w.book(JO).await.bot(bot), None);
+    w.finish().await;
 }
