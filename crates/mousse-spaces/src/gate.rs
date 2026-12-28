@@ -148,12 +148,7 @@ impl Confirm for GateConfirm {
 /// Approval publications: released to every reader, never the owner alone.
 impl Releaser for GateConfirm {
     fn release(&mut self, r: &Release) -> Result<Vec<u8>, ConfirmError> {
-        let mut out = Err(ConfirmError::Unavailable);
-        let _ = with_gate(|g| {
-            out = g.release(self.group, r);
-            Ok(())
-        });
-        out
+        installed().map_or(Err(ConfirmError::Unavailable), |g| g.release(self.group, r))
     }
 }
 
@@ -397,36 +392,36 @@ impl PrivateGate {
     /// gate is open and the keeper confirms this server's state again, and
     /// only when every reader is a present member whose removal isn't
     /// pending. A member's `Stay` in the keeper's log is their member ID.
-    pub(crate) fn release(&mut self, group: Id, r: &Release) -> Result<Vec<u8>, ConfirmError> {
+    pub(crate) fn release(&self, group: Id, r: &Release) -> Result<Vec<u8>, ConfirmError> {
         if r.group != group {
             return Err(ConfirmError::Unavailable);
         }
-        let g = self
-            .groups
-            .get_mut(&group)
-            .ok_or(ConfirmError::Unavailable)?;
-        confirmed(g).map_err(|_| ConfirmError::Unavailable)?;
-        let readers: Vec<Stay> = r.readers.clone();
-        let members = &g.gate.state().members;
-        if readers
-            .iter()
-            .any(|s| !members.contains(s) || g.pending.contains(s))
-        {
-            return Err(ConfirmError::Unavailable);
-        }
-        let state = g.gate.state();
-        let at = (state.head, state.generation);
-        crate::owner::commit_send_at(
-            &mut *g.keeper,
-            &g.keeper_key,
-            at,
-            crate::owner::SendTo {
-                group,
-                message: r.message,
-                content: r.content,
-                readers,
-            },
-        )
+        // Under this Group's lock alone, like `confirm`.
+        self.with_group(group, |g| {
+            confirmed(g).map_err(|_| ConfirmError::Unavailable)?;
+            let readers: Vec<Stay> = r.readers.clone();
+            let members = &g.gate.state().members;
+            if readers
+                .iter()
+                .any(|s| !members.contains(s) || g.pending.contains(s))
+            {
+                return Err(ConfirmError::Unavailable);
+            }
+            let state = g.gate.state();
+            let at = (state.head, state.generation);
+            crate::owner::commit_send_at(
+                &mut *g.keeper,
+                &g.keeper_key,
+                at,
+                crate::owner::SendTo {
+                    group,
+                    message: r.message,
+                    content: r.content,
+                    readers,
+                },
+            )
+        })
+        .unwrap_or(Err(ConfirmError::Unavailable))
     }
 
     /// Confirm an `owner.*` effect entry with `group`'s keeper. Only while
@@ -880,7 +875,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_publication_is_released_to_every_reader_or_not_at_all() {
-        let mut gate = setup();
+        let gate = setup();
         confirm(1, member(PRIYA, true), true);
         assert_eq!(gate.start(G), Ok(()));
         let both = publication(9, vec![ANA, PRIYA]);
