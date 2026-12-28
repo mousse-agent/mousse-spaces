@@ -121,6 +121,14 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
         self.transport.server_private
     }
 
+    /// What this session's server answered about `private-v0`: `None` when
+    /// the session never asked, so nothing is known.
+    pub fn private_offer(&self) -> Option<bool> {
+        self.transport
+            .features_asked
+            .then_some(self.transport.server_private)
+    }
+
     async fn private_exchange(&mut self, kind: &str, body: Vec<u8>) -> Result<Fields> {
         if !self.transport.server_private {
             return Err(Error::UpdateRequired);

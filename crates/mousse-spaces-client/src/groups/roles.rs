@@ -324,7 +324,13 @@ pub(super) async fn features(profile: &mut Profile, input: &str) -> Result<Value
             ]);
         }
     }
-    // Only when this Group's server echoed `private-v0`.
-    methods.extend(super::private::features(&mut client, &req.group_id).await?);
-    Ok(json!({ "methods": methods }))
+    // Only when this Group's server echoed `private-v0`. `private` is for the
+    // handover warning only; it is left out when not known.
+    let (private, offer) = super::private::features(&mut client, &req.group_id).await?;
+    methods.extend(private);
+    let mut out = json!({ "methods": methods });
+    if let Some(offer) = offer {
+        out["private"] = json!(offer);
+    }
+    Ok(out)
 }

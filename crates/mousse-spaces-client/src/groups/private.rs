@@ -168,22 +168,39 @@ fn offered(handle: &str, echoes: bool, d: &GroupDirectory) -> Result<()> {
     Ok(())
 }
 
-/// What `groups.features` adds for this Group: all nine, only when its server
-/// echoed `private-v0` on this connection, a verified watch of it is running,
-/// and its owner has not changed since its genesis.
+/// What `groups.features` adds for this Group, and its `private` answer.
+///
+/// Methods: all nine, only when its server echoed `private-v0` on this
+/// session, a verified watch of it is running, and its owner has not changed
+/// since its genesis.
+///
+/// `private`, for the handover warning only and never for a decision: `true`
+/// when this session's server echoed `private-v0` and no owner change fences
+/// the Group, `false` only when it definitively did not or the Group is
+/// fenced, `None` when that is not known.
 pub(super) async fn features(
     client: &mut Session<'_>,
     handle: &str,
-) -> Result<&'static [&'static str]> {
-    let echoes = client.supports_private();
-    if !echoes && !verified(handle) {
-        return Ok(&[]);
+) -> Result<(&'static [&'static str], Option<bool>)> {
+    match client.private_offer() {
+        None => return Ok((&[], None)),
+        Some(false) => {
+            // No longer offered: the authority goes, and the watches are told.
+            if verified(handle) {
+                revoke(handle);
+            }
+            return Ok((&[], Some(false)));
+        }
+        Some(true) => {}
     }
-    let d = client.group_directory().await?;
-    Ok(match offered(handle, echoes, &d) {
+    let Ok(d) = client.group_directory().await else {
+        return Ok((&[], None));
+    };
+    let methods: &'static [&'static str] = match offered(handle, true, &d) {
         Ok(()) => &METHODS,
         Err(_) => &[],
-    })
+    };
+    Ok((methods, Some(!d.settings.owner_changed)))
 }
 
 fn tables(db: &Connection) -> Result<()> {

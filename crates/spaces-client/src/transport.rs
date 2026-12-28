@@ -44,6 +44,9 @@ pub(crate) struct Transport {
     pub(crate) server_roles: bool,
     /// The server keeps sealed private conversations (`private-v0`).
     pub(crate) server_private: bool,
+    /// This session asked the server which features it has: without that,
+    /// a missing feature says nothing.
+    pub(crate) features_asked: bool,
 }
 
 async fn connect(endpoint: &Endpoint) -> Result<Socket> {
@@ -386,6 +389,7 @@ impl Transport {
             server_watch_resume: false,
             server_roles: false,
             server_private: false,
+            features_asked: false,
         })
     }
 
@@ -404,6 +408,7 @@ impl Transport {
             server_watch_resume: false,
             server_roles: false,
             server_private: false,
+            features_asked: false,
         };
         let mut hello = vec![(1, bytes(&client)), (2, Array(vec![Uint(1)]))];
         if declare {
@@ -462,6 +467,9 @@ impl Transport {
         t.server_watch_resume = has_feature(spaces_core::wire::FEATURE_WATCH_RESUME);
         t.server_roles = has_feature(spaces_core::wire::FEATURE_ROLES);
         t.server_private = has_feature(spaces_core::wire::private::FEATURE_PRIVATE);
+        // A known-legacy server, or one that refused the feature list, has no
+        // private-v0: that is an answer too.
+        t.features_asked = endpoint.declare_features;
         t.large_rosters = has_feature(spaces_core::wire::FEATURE_LARGE_ROSTERS);
         t.large_commands = has_feature(spaces_core::wire::FEATURE_LARGE_COMMANDS);
         t.group = group;
