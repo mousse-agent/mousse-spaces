@@ -299,7 +299,7 @@ pub(super) async fn owns_personal(profile: &mut Profile, group: &str, bot: &str)
 }
 
 /// Whether `bot` is a personal bot at all, by the server's signed kind.
-async fn is_personal(profile: &mut Profile, group: &str, bot: Id) -> Result<bool> {
+pub(super) async fn is_personal(profile: &mut Profile, group: &str, bot: Id) -> Result<bool> {
     let mut client = connect(&profile.groups, group).await?;
     Ok(client.supports_personal() && client.answer_right(bot).await?.personal)
 }

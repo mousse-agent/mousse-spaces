@@ -881,3 +881,28 @@ pub(super) async fn runner_read(profile: &mut Profile, group: &str, bot: &str) -
         "opId": op, "admission": body});
     Ok(read)
 }
+
+/// The sealed record's pin for one calendar of the owner's own personal bot:
+/// its digest and whether it is on. `None` when the ability or resource
+/// isn't there.
+pub(super) async fn pin(
+    profile: &mut Profile,
+    group: &str,
+    bot: Id,
+    ability: &str,
+    resource: &str,
+) -> Result<Option<(String, bool)>> {
+    let mut live = Live::open(profile, group).await?;
+    let (_, body) = live.rights(bot).await?;
+    Ok(body
+        .grants
+        .iter()
+        .find(|g| g.ability == ability)
+        .and_then(|g| {
+            let tool = g.tools.as_ref()?.iter().find(|t| t.id == resource)?;
+            Some((
+                tool.digest.clone(),
+                g.scope.iter().any(|s| s == resource) && !g.off.iter().any(|o| o == resource),
+            ))
+        }))
+}
