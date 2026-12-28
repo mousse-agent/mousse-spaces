@@ -204,7 +204,9 @@ impl Ports for Live<'_> {
             .iter()
             .find(|m| m.role == "owner")
             .ok_or(CANNOT_CHECK)?;
-        if genesis.record.owner_stay != owner.id {
+        // The owner the verified genesis reaches: the creating owner in the
+        // original term, else the active owner after attested transfers.
+        if super::authority::active_owner(&genesis) != Some(owner.id) {
             return Err(CANNOT_CHECK);
         }
         use spaces_core::wire::genesis::Authority;

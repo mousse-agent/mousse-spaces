@@ -157,6 +157,34 @@ impl BotSession<'_> {
         self.0.group
     }
 
+    /// The Group's authority now, with its store revision: what decides who
+    /// releases this bot's approval publications.
+    pub fn authority(&self) -> Result<(crate::GroupAuthority, u64)> {
+        self.0.authority()
+    }
+
+    /// Publish the owner's allowed reply as this bot (see
+    /// [`Session::approval_publish`]): only the bot the publication names,
+    /// under its owner, released to every reader.
+    pub fn approval_publish(
+        &self,
+        p: &spaces_core::wire::approvals::Publication,
+        releaser: Option<&mut dyn crate::Releaser>,
+        now: u64,
+    ) -> Result<spaces_core::wire::approvals::Published> {
+        self.0.approval_publish(p, releaser, now)
+    }
+
+    /// Whether the owner's publication `id` went out (see
+    /// [`Session::approval_lookup`]): asked by one of the owner's bots.
+    pub fn approval_lookup(
+        &self,
+        id: Id,
+        owner: Id,
+    ) -> Result<Option<spaces_core::wire::approvals::Sent>> {
+        self.0.approval_lookup(id, owner)
+    }
+
     /// A reply in a private conversation this bot is in, sealed under
     /// `epoch`, admitted only on the keeper's release (`releaser`).
     pub fn private_send(

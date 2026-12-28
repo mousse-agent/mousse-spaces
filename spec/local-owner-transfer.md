@@ -99,6 +99,11 @@ they stay fenced.
   from an earlier term is refused at commit.
 - **Receipt readers:** they stay scoped. A receipt vouches only for its exact
   readers, bots and epoch.
+- **Stored receipt rows:** after an attested transfer the owner stream is not
+  fenced, so a bot's owner still reads the receipt rows they wrote, unchanged
+  and only to them (`groups.owner.receipts`). Reading a row is not vouching:
+  a new receipt for the earlier term is refused, and nothing decided in the
+  earlier term counts for a new effect.
 
 ## What clients check
 

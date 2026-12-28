@@ -456,15 +456,25 @@ async fn receipts_and_publications_survive_a_killed_client_and_end_with_the_owne
     later["opId"] = json!("receipt-after-owner");
     let refused = p.call("groups.owner.receipts.record", &later);
     assert!(refused.get("error").is_some(), "{refused}");
-    // The owner stream is fenced by the owner change on the server too
-    // (D8: no verified authority once ownership moved): the stored rows are
-    // not served now, never a different or empty list.
+    // An attested transfer keeps Local authority (Decision A), so the owner
+    // stream is not fenced: the bot's owner still reads exactly the rows
+    // they wrote, unchanged, and only they read them. Those rows vouch for
+    // nothing new: a receipt of the earlier term is refused, as above.
     let rows = p.call(
         "groups.owner.receipts",
         &json!({"groupId":handle,"botId":bot}),
     );
-    assert!(rows.get("result").is_none(), "{rows}");
-    assert_eq!(rows["error"], "cannot_check", "{rows}");
+    assert_eq!(rows["result"]["records"], json!([row]), "{rows}");
+    // Still refused on a retry, and the read is unchanged by it.
+    assert!(p
+        .call("groups.owner.receipts.record", &later)
+        .get("error")
+        .is_some());
+    let again = p.call(
+        "groups.owner.receipts",
+        &json!({"groupId":handle,"botId":bot}),
+    );
+    assert_eq!(again["result"], rows["result"], "{again}");
 
     p.kill();
     stop.send(()).ok();
