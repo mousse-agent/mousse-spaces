@@ -272,6 +272,29 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
         })
     }
 
+    /// Check, before sending under `epoch`, that its stored key record is
+    /// sealed to exactly the readers' current enrolled, unrevoked devices:
+    /// none missing, none extra, none revoked. Otherwise
+    /// [`Error::ReadersChanged`], and nothing should be sent under it.
+    pub async fn private_check_sealed(&mut self, id: Id, epoch: u64) -> Result<()> {
+        let opened = self.private_read(id, wire::MAX - 1).await?;
+        let mut current = None;
+        for raw in &opened.records {
+            let record = KeyRecord::decode(raw).map_err(sealing)?;
+            record.verify().map_err(sealing)?;
+            if record.group == self.group && record.conversation == id && record.epoch == epoch {
+                current = Some(record);
+            }
+        }
+        let record = current.ok_or(Error::ReadersChanged)?;
+        // The conversation's own readers, asked by one of them.
+        let (devices, skipped) = self.private_devices(&record.readers, id).await?;
+        if !skipped.is_empty() || !record.sealed_to_exactly(&devices) {
+            return Err(Error::ReadersChanged);
+        }
+        Ok(())
+    }
+
     /// Seal and sign one reply. Equal input is not equal output: keep the
     /// signed bytes of a send whose outcome is unknown and send those again.
     #[allow(clippy::too_many_arguments)]
