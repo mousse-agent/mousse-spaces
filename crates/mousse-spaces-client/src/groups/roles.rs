@@ -387,7 +387,7 @@ pub(super) async fn features(profile: &mut Profile, input: &str) -> Result<Value
     let private_offered = !private.is_empty();
     methods.extend(private);
     // Owner-stream methods: a version 2 desktop session (hosted Groups
-    // visible only there), never a hosted Group, and only with private and
+    // visible only there), self-hosted or hosted, and only with private and
     // the owner stream both offered on this Group's session.
     let hosted = profile
         .groups

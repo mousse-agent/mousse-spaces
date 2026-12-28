@@ -901,6 +901,31 @@ async fn hosted_only_profile_and_issuer_refresh() {
     let (events, watched) = p.call("groups.watch", &watch_req);
     assert!(events.is_empty(), "{events:?}");
     assert_eq!(watched["result"]["channels"][0]["head"], "1", "{watched}");
+    // A verified hosted Group (its local genesis sent by the list above, a
+    // live watch, the owner stream offered) offers requests and the owner
+    // methods with ownerTools, as a self-hosted one does.
+    assert!(
+        watcher_caps.contains(&"groups.owner.tools.observe"),
+        "{watcher_caps:?}"
+    );
+    let (_, features) = p.call("groups.features", &json!({"groupId":group}));
+    let methods: Vec<&str> = features["result"]["methods"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m.as_str().unwrap())
+        .collect();
+    for m in [
+        "groups.requests.list",
+        "groups.requests.confirm",
+        "groups.owner.requests",
+        "groups.owner.journal.read",
+        "groups.owner.tools.observe",
+    ] {
+        assert!(methods.contains(&m), "{m}: {features}");
+    }
+    assert_eq!(features["result"]["ownerTools"], true, "{features}");
+    assert!(!methods.contains(&"groups.approvals.list"), "{features}");
     let send2 = json!({"groupId":group,"channelId":channel,"clientMessageId":"m-2",
         "text":"live hosted","mentions":[]});
     let (events, sent2) = p.call("groups.send", &send2);

@@ -130,8 +130,8 @@ pub(super) async fn session(profile: &mut Profile, input: &str) -> Result<Value>
 // ——— What a Group's features list ———
 
 /// The owner-stream methods one Group's `groups.features` lists, and
-/// whether it lists `ownerTools`. Only to a version 2 desktop session, never
-/// for a hosted Group, and only when this Group's session offered both
+/// whether it lists `ownerTools`. Only to a version 2 desktop session, for a
+/// self-hosted or hosted Group alike, and only when its session offered both
 /// private conversations (verified, see `private::features`) and the owner
 /// stream. Publication, policy and wake methods have no verified support
 /// yet (keeper key, member-facing log, sealed handoff), so none is listed.
@@ -141,7 +141,10 @@ pub(crate) fn owner_features(
     private_offered: bool,
     owner_stream: bool,
 ) -> (Vec<&'static str>, bool) {
-    let supported = desktop_v2 && !hosted && private_offered && owner_stream;
+    // Hosted (Plus) Groups too: their session reaches the owner stream the
+    // same way, and the verified genesis decides who confirms there.
+    let _ = hosted;
+    let supported = desktop_v2 && private_offered && owner_stream;
     let methods = if supported {
         vec![
             "groups.owner.requests",
@@ -615,7 +618,8 @@ mod tests {
         }
         for name in owner {
             assert!(crate::CAPABILITIES.contains(&name), "{name}");
-            assert!(crate::PRIVATE_ONLY.contains(&name), "{name} for hosted");
+            // Hosted-only profiles list them too; a Group decides.
+            assert!(!crate::PRIVATE_ONLY.contains(&name), "{name} for hosted");
         }
         // Requests and approvals: implemented on every session and for the
         // phone; a Group offers them only with verified support.
@@ -657,11 +661,16 @@ mod tests {
         let (all, tools) = owner_features(true, false, true, true);
         assert_eq!(all, owner.to_vec());
         assert!(tools);
+        // A verified hosted Group gets the same, with ownerTools.
+        assert_eq!(
+            owner_features(true, true, true, true),
+            (owner.to_vec(), true)
+        );
         for (v2, hosted, private, stream) in [
             (false, false, true, true),
-            (true, true, true, true),
+            (false, true, true, true),
             (true, false, false, true),
-            (true, false, true, false),
+            (true, true, true, false),
         ] {
             assert_eq!(owner_features(v2, hosted, private, stream), (vec![], false));
         }
