@@ -5,14 +5,15 @@
 //! allowed: an owner-stream entry with an approval effect, confirmed by the
 //! keeper, whose intent is the publication's. The conversation must still be
 //! at the epoch and readers the owner saw, and the allowance unexpired. The
-//! keeper commits the send before anything is stored ([`Release`]); then the
+//! keeper commits the send before anything is stored (the owner-stream
+//! [`Confirm`] hook, `gate::confirm_for(group)`); then the
 //! reply goes in as an ordinary private reply under the publication's one ID,
 //! which the private store never takes twice. A lost answer is looked up by
 //! that ID.
 //!
 //! A publication is reserved (confirmed, not yet sent), sent, or void (the
 //! readers moved on between confirmation and sending: it never goes out).
-use crate::owner::ConfirmError;
+use crate::owner::{Commit, Confirm, ConfirmError};
 use crate::{Connection, Id, Principal, RemoteSession, Result, Session};
 use rusqlite::{params, OptionalExtension, TransactionBehavior::*};
 use spaces_core::{
@@ -27,16 +28,19 @@ const RESERVED: i64 = 0;
 const SENT: i64 = 1;
 const VOID: i64 = 2;
 
-/// Commits a publication with the keeper as a restricted send, before it is
-/// stored: `message` the publication's ID, content its intent, readers its
-/// readers. The same publication again must return the first receipt.
-pub trait Release {
-    /// The encoded `wire::owner::KeeperReceipt`, checked against the keeper's key.
-    fn commit(
-        &mut self,
-        publication: &Publication,
-        intent: &Hash,
-    ) -> std::result::Result<Vec<u8>, ConfirmError>;
+/// What the keeper commits for a publication, through the same hook as
+/// owner-stream effects: its ID as the entry (the keeper's message ID), its
+/// intent as content, the conversation as the stream. The same publication
+/// again returns the first receipt.
+fn commit_of(group: Id, p: &Publication, intent: Hash) -> Commit {
+    Commit {
+        group,
+        owner: p.owner,
+        stream: p.conversation,
+        intent,
+        entry: p.id,
+        content: intent,
+    }
 }
 
 fn tables(db: &Connection) -> Result<()> {
@@ -156,7 +160,7 @@ impl Session<'_> {
     pub fn approval_publish(
         &self,
         p: &Publication,
-        release: Option<&mut dyn Release>,
+        confirm: Option<&mut dyn Confirm>,
         now: u64,
     ) -> Result<Published> {
         let intent = p.intent();
@@ -203,10 +207,10 @@ impl Session<'_> {
             if !current(db, p)? {
                 return Ok(Step::Done(Published::Stale));
             }
-            let Some(release) = release else {
+            let Some(confirm) = confirm else {
                 return Ok(Step::Done(Published::Unconfirmed));
             };
-            let receipt = match release.commit(p, &intent) {
+            let receipt = match confirm.confirm(&commit_of(self.group, p, intent)) {
                 Ok(r) => r,
                 Err(ConfirmError::Unavailable) => return Ok(Step::Done(Published::Unconfirmed)),
                 Err(ConfirmError::Conflict) => return Err(Conflict.into()),
@@ -288,10 +292,10 @@ impl RemoteSession<'_> {
     pub fn approval_publish(
         &self,
         p: &Publication,
-        release: Option<&mut dyn Release>,
+        confirm: Option<&mut dyn Confirm>,
         now: u64,
     ) -> Result<Published> {
-        self.0.approval_publish(p, release, now)
+        self.0.approval_publish(p, confirm, now)
     }
     pub fn approval_lookup(&self, id: Id, owner: Id) -> Result<Option<Sent>> {
         self.0.approval_lookup(id, owner)
@@ -452,17 +456,15 @@ mod tests {
         up: bool,
     }
 
-    impl Release for Keeper {
-        fn commit(
-            &mut self,
-            _: &Publication,
-            intent: &Hash,
-        ) -> std::result::Result<Vec<u8>, ConfirmError> {
+    impl Confirm for Keeper {
+        fn confirm(&mut self, c: &Commit) -> std::result::Result<Vec<u8>, ConfirmError> {
             self.calls += 1;
             if !self.up {
                 return Err(ConfirmError::Unavailable);
             }
-            Ok(intent.to_vec())
+            // A publication is committed under its own ID, its intent as content.
+            assert_eq!(c.content, c.intent);
+            Ok(c.content.to_vec())
         }
     }
 
