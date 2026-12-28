@@ -2059,9 +2059,10 @@ async fn hosted_owner_session_asks_for_its_pass_cold_and_after_expiry() {
     let _ = h.stop.send(());
 }
 
-/// A member the owner removed: the node refuses the device, and once it has
-/// refused the fresh passes the client asks for (at most two), the session
-/// answers `cannot_check` with no `pass.needed`, never a session.
+/// A member the owner removed: the node refuses the device. The session asks
+/// for a pass twice (none held, then the first fresh one refused); from the
+/// third call, within the refusal window, it and the policy reads answer
+/// `cannot_check` with no `pass.needed`, never a session.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hosted_owner_session_of_a_removed_member_is_cannot_check() {
     let mut h = hosted().await;
@@ -2094,15 +2095,13 @@ async fn hosted_owner_session_of_a_removed_member_is_cannot_check() {
     kill(jp);
     let mut jp = Pipe::start(dir.path());
     jp.call("hello", &json!({"version":2}));
-    let mut last = None;
-    for _ in 0..3 {
+    // 1: no pass yet; 2: the node refused the first fresh pass, so one more
+    // is asked for; 3: it refused that one too, so the device is closed.
+    for call in 1..=2 {
         let (events, reply) = jp.call("groups.owner.session", &at);
-        if reply["error"] != "pass_required" {
-            last = Some((events, reply));
-            break;
-        }
+        assert_eq!(reply["error"], "pass_required", "call {call}: {reply}");
         let asked = needs(&events);
-        assert_eq!(asked.len(), 1, "{events:?}");
+        assert_eq!(asked.len(), 1, "call {call}: {events:?}");
         assert_eq!(asked[0]["purpose"], "open");
         let device = PublicKey::from_sec1(
             &hex::decode(asked[0]["devicePublicKey"].as_str().unwrap()).unwrap(),
@@ -2111,9 +2110,17 @@ async fn hosted_owner_session_of_a_removed_member_is_cannot_check() {
         let fresh = supplied(h.port, "open", 0x21, &device, json!({}));
         assert_eq!(jp.call("groups.pass.supply", &fresh).1["result"], json!({}));
     }
-    let (events, reply) = last.expect("refused within two fresh passes");
-    assert_eq!(reply["error"], "cannot_check", "{reply}");
-    assert!(needs(&events).is_empty(), "{events:?}");
+    // From the third call on, within the refusal window: closed, and no pass
+    // is asked for again, for the session and the policy reads alike.
+    for (call, op) in [
+        (3, "groups.owner.session"),
+        (4, "groups.owner.session"),
+        (5, "groups.owner.current"),
+    ] {
+        let (events, reply) = jp.call(op, &at);
+        assert_eq!(reply["error"], "cannot_check", "call {call} {op}: {reply}");
+        assert!(needs(&events).is_empty(), "call {call} {op}: {events:?}");
+    }
     kill(jp);
     kill(h.p);
     let _ = h.stop.send(());
