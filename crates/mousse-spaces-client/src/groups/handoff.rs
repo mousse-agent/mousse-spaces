@@ -42,7 +42,7 @@ use crate::{Failure, Result};
 use serde_json::{json, Value};
 use spaces_core::wire::requests as wire;
 use spaces_core::wire::requests::{Chain, Move};
-use spaces_core::Hash;
+use spaces_core::wire::Hash;
 use spaces_core::Id;
 
 const CANNOT_CHECK: Failure = Failure("cannot_check");
@@ -76,7 +76,10 @@ pub(crate) fn step_ids(chain: &Chain) -> Vec<String> {
 }
 
 /// The pass a chain ends with, to `bot`: its predecessor link and fields.
-pub(crate) fn last_pass(chain: &Chain, bot: Id) -> Option<(Hash, String, Hash, Hash, Id)> {
+/// The last pass of a chain: its link, ability, resource, input and target bot.
+pub(crate) type LastPass = (Hash, String, Hash, Hash, Id);
+
+pub(crate) fn last_pass(chain: &Chain, bot: Id) -> Option<LastPass> {
     let step = chain.steps.last()?;
     match &step.action {
         Move::Pass {

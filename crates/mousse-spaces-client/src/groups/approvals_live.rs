@@ -100,7 +100,6 @@ async fn an_approval_is_drawn_written_allowed_and_published_with_a_local_receipt
     mina_session
         .apply([4; 16], rev(&mina_session), Command::ApproveBot(bot))
         .unwrap();
-    drop(mina_session);
     drop(store);
     let (endpoint, stop, server) = serve(Service::open(data.path()).unwrap()).await;
 
