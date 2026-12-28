@@ -40,6 +40,8 @@ pub(crate) struct Transport {
     pub(crate) large_commands: bool,
     pub(crate) server_live_reauth: bool,
     pub(crate) server_watch_resume: bool,
+    /// The server keeps roles and answer rights (`roles-v1`).
+    pub(crate) server_roles: bool,
 }
 
 async fn connect(endpoint: &Endpoint) -> Result<Socket> {
@@ -380,6 +382,7 @@ impl Transport {
             large_commands: false,
             server_live_reauth: false,
             server_watch_resume: false,
+            server_roles: false,
         })
     }
 
@@ -396,6 +399,7 @@ impl Transport {
             large_commands: false,
             server_live_reauth: false,
             server_watch_resume: false,
+            server_roles: false,
         };
         let mut hello = vec![(1, bytes(&client)), (2, Array(vec![Uint(1)]))];
         if declare {
@@ -409,6 +413,7 @@ impl Transport {
                     Text(spaces_core::wire::FEATURE_INACTIVE_BOTS.into()),
                     Text(spaces_core::wire::FEATURE_LIVE_REAUTH.into()),
                     Text(spaces_core::wire::FEATURE_WATCH_RESUME.into()),
+                    Text(spaces_core::wire::FEATURE_ROLES.into()),
                 ]),
             ));
         }
@@ -450,6 +455,7 @@ impl Transport {
         t.server_read_sync = has_feature(spaces_core::wire::FEATURE_READ_SYNC);
         t.server_live_reauth = has_feature(spaces_core::wire::FEATURE_LIVE_REAUTH);
         t.server_watch_resume = has_feature(spaces_core::wire::FEATURE_WATCH_RESUME);
+        t.server_roles = has_feature(spaces_core::wire::FEATURE_ROLES);
         t.large_rosters = has_feature(spaces_core::wire::FEATURE_LARGE_ROSTERS);
         t.large_commands = has_feature(spaces_core::wire::FEATURE_LARGE_COMMANDS);
         t.group = group;
