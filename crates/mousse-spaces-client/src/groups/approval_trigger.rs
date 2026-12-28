@@ -415,10 +415,14 @@ async fn scan(profile: &mut Profile, handle: &str, only: Option<Id>) -> Result<V
         let opened = client.private_open(c.id, from, &seal).await?;
         let mut replies: Vec<_> = opened.replies.iter().filter(|r| r.seq > from).collect();
         replies.sort_by_key(|r| r.seq);
+        // The owner's own reply counts only where it may be owner-only:
+        // this conversation is exactly them and one personal bot of theirs
+        // run here. `propose` and the release rule still decide.
+        let alone = owner_alone(&c.readers, &c.bots, me, &mine);
         for r in replies {
             let request = hex::encode(r.message.id);
             let candidate = r.bot.is_none()
-                && r.message.member != me
+                && (r.message.member != me || alone)
                 && !raised(&profile.db, handle, &request)?;
             let carried = asks::decode(r.data.as_deref());
             let ask = (candidate && carried != Carried::Nothing).then(|| Ask {
@@ -449,6 +453,12 @@ async fn scan(profile: &mut Profile, handle: &str, only: Option<Id>) -> Result<V
     Ok(found)
 }
 
+/// A private conversation of exactly this member and one personal bot of
+/// theirs that this profile runs: where their own reply may be owner-only.
+fn owner_alone(readers: &[Id], bots: &[Id], me: Id, mine: &[Id]) -> bool {
+    readers == [me] && matches!(bots, [bot] if mine.contains(bot))
+}
+
 /// The bots this profile runs in `scope`.
 fn run_bots(db: &Connection, scope: &str) -> Result<Vec<Id>> {
     let mut q = db.prepare(
@@ -464,6 +474,19 @@ mod tests {
     use crate::Failure;
 
     const REQ: &str = "0102030405060708090a0b0c0d0e0f10";
+
+    #[test]
+    fn only_the_owner_alone_with_their_own_bot_lets_their_reply_through() {
+        let (me, jo, bot, other) = ([1; 16], [2; 16], [3; 16], [4; 16]);
+        assert!(owner_alone(&[me], &[bot], me, &[bot]));
+        // Another reader, another bot, a bot not run here, no bot.
+        assert!(!owner_alone(&[me, jo], &[bot], me, &[bot]));
+        assert!(!owner_alone(&[me], &[bot, other], me, &[bot, other]));
+        assert!(!owner_alone(&[me], &[other], me, &[bot]));
+        assert!(!owner_alone(&[me], &[], me, &[bot]));
+        // Someone else's conversation with the bot.
+        assert!(!owner_alone(&[jo], &[bot], me, &[bot]));
+    }
 
     #[test]
     fn a_request_settles_once_and_stays_settled_after_a_restart() {
