@@ -660,6 +660,83 @@ mod tests {
         );
     }
 
+    /// The Group passed to Kim (term 2): the bot's grant, agreed under the
+    /// earlier owner, waits for its owner's agreement to the new one.
+    fn handed_over(term: u64) -> PolicyState {
+        let mut s = state();
+        s.members.push(member("s-kim"));
+        s.group_owner = "s-kim".into();
+        s.group_owner_term = Some(term);
+        s
+    }
+
+    fn owner_agreement(s: &PolicyState) -> String {
+        agreements::pending(s, OWNER, &[("b1".to_string(), 7)].into(), &[])
+            .unwrap()
+            .into_iter()
+            .find(|p| p.kind == Kind::NewGroupOwner)
+            .expect("a new Group owner agreement waits")
+            .agreement_id
+    }
+
+    #[tokio::test]
+    async fn a_yes_to_a_new_group_owner_is_kept_across_a_restart_and_an_earlier_term_is_refused() {
+        let mut f = fake();
+        f.state = Some(handed_over(2));
+        let a = owner_agreement(f.state.as_ref().unwrap());
+        assert!(agree(&mut f, "m-s-owner", &input(&a, "op1", true, 7))
+            .await
+            .is_ok());
+        assert_eq!(f.entries.len(), 1);
+        let r: Record = serde_json::from_slice(&f.entries[0].1).unwrap();
+        assert_eq!(
+            (
+                r.settled.kind,
+                r.settled.stay.as_str(),
+                r.settled.term,
+                r.settled.yes
+            ),
+            (Kind::NewGroupOwner, "s-kim", Some(2), true)
+        );
+
+        // A restart: only the owner stream survives. Its decision still
+        // settles the agreement, which waits no more.
+        let mut after = fake();
+        after.entries = f.entries.clone();
+        after.state = Some(handed_over(2));
+        let (_, records) = after.load().await.unwrap();
+        let decided = settled(G, records).unwrap();
+        let mut live = handed_over(2);
+        let answered = agreements::settle(&mut live, OWNER, &decided).unwrap();
+        assert!(answered.contains(&a));
+        let still =
+            agreements::pending(&live, OWNER, &[("b1".to_string(), 7)].into(), &answered).unwrap();
+        assert!(
+            still.iter().all(|p| p.kind != Kind::NewGroupOwner),
+            "{still:?}"
+        );
+        assert!(live
+            .rights
+            .iter()
+            .all(|r| r.group_owner.as_deref() == Some("s-kim")));
+        // The same opId again returns the first result, nothing new stored.
+        assert!(agree(&mut after, "m-s-owner", &input(&a, "op1", true, 7))
+            .await
+            .is_ok());
+        assert_eq!(after.entries.len(), 1);
+
+        // Another owner since (term 3): the term-2 agreement decides nothing.
+        let mut later = fake();
+        let shown = handed_over(2);
+        let earlier = owner_agreement(&shown);
+        later.state = Some(handed_over(3));
+        assert_eq!(
+            agree(&mut later, "m-s-owner", &input(&earlier, "op2", true, 7)).await,
+            Err(STALE)
+        );
+        assert!(later.entries.is_empty());
+    }
+
     #[tokio::test]
     async fn a_no_is_consumed_once_and_a_later_yes_is_stale() {
         let mut f = fake();
