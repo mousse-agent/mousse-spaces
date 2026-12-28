@@ -15,11 +15,26 @@ sha2.workspace = true
 thiserror.workspace = true
 # The durable keeper. Same version as spaces-store, so nothing new to fetch.
 rusqlite = { version = "0.38", features = ["bundled"], optional = true }
+# A keeper or witness over the network: the transport Spaces already uses.
+tokio = { workspace = true, optional = true }
+tokio-rustls = { workspace = true, optional = true }
+tokio-tungstenite = { workspace = true, optional = true }
+futures-util = { workspace = true, optional = true }
+getrandom = { workspace = true, optional = true }
+rustls-webpki = { version = "0.103.17", optional = true }
 
 [features]
 sqlite = ["dep:rusqlite"]
+net = [
+    "dep:tokio",
+    "dep:tokio-rustls",
+    "dep:tokio-tungstenite",
+    "dep:futures-util",
+    "dep:getrandom",
+    "dep:rustls-webpki",
+]
 
 [dev-dependencies]
 tempfile.workspace = true
 # The durable keeper's tests run in the workspace test run too.
-groups-log = { path = ".", features = ["sqlite"] }
+groups-log = { path = ".", features = ["sqlite", "net"] }
