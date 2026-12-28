@@ -256,10 +256,13 @@ impl Session<'_> {
                     pending_table(db)?;
                     personal_column(db)?;
                     let bot = random_id()?;
+                    // Hidden and unable to sign in until its owner's own
+                    // `bot.approve`, sent once the sealed owner record holds.
                     db.execute(
-                        "INSERT INTO bots(id,name,pub,owner,runner,personal) VALUES(?,?,?,?,?,1)",
+                        "INSERT INTO bots(id,name,pub,owner,runner,enabled,personal) VALUES(?,?,?,?,?,0,1)",
                         params![bot, name, key.as_bytes().as_slice(), id, device],
                     )?;
+                    db.execute("INSERT INTO pending_bots VALUES(?)", [bot])?;
                     bot
                 }
                 ApproveBot(bot) => {
@@ -772,10 +775,15 @@ impl Session<'_> {
             if !tracked {
                 return Ok((Vec::new(), revision));
             }
-            let mut q = db.prepare(
+            // A personal bot waits for its own owner alone: never listed.
+            let sql = if crate::bots::has_column(db, "bots", "personal")? {
                 "SELECT b.id,b.name,b.owner FROM pending_bots p JOIN bots b ON b.id=p.bot
-                 WHERE b.id>ifnull(?1,x'') ORDER BY b.id LIMIT ?2",
-            )?;
+                 WHERE NOT b.personal AND b.id>ifnull(?1,x'') ORDER BY b.id LIMIT ?2"
+            } else {
+                "SELECT b.id,b.name,b.owner FROM pending_bots p JOIN bots b ON b.id=p.bot
+                 WHERE b.id>ifnull(?1,x'') ORDER BY b.id LIMIT ?2"
+            };
+            let mut q = db.prepare(sql)?;
             let rows = q.query_map(params![after, take as i64], |r| {
                 Ok(PendingBot {
                     id: r.get(0)?,

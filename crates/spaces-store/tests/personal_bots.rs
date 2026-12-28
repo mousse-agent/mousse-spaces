@@ -87,6 +87,15 @@ impl Fixture {
     }
 }
 
+impl Fixture {
+    /// Register Jo's personal bot and turn it on with Jo's own approval.
+    fn admitted(&self, n: u8, op: u8) -> Id {
+        let bot = self.run(3, self.jo, op, personal(n)).unwrap();
+        self.run(3, self.jo, op + 1, Action::ApproveBot(bot)).unwrap();
+        bot
+    }
+}
+
 fn personal(n: u8) -> Action {
     Action::RegisterPersonalBot {
         name: format!("Mine {n}"),
@@ -117,6 +126,14 @@ fn a_personal_kind_is_signed_by_its_owner_and_read_back_by_everyone() {
     .signed(&key(3), Some(f.group), Some(f.jo), 100);
     let jo = f.store.session(f.group, &key(3)).unwrap();
     let mine = jo.apply_signed(&raw, 1).unwrap().0.id;
+    // Registered, it is hidden from everyone until its owner turns it on.
+    for reader in [1, 2, 3] {
+        assert_eq!(f.directory(reader), [(group_bot, f.jo, false)]);
+    }
+    let pending = f.store.session(f.group, &key(1)).unwrap();
+    assert!(pending.pending_bots().unwrap().is_empty());
+    assert!(f.run(1, f.owner, 12, Action::ApproveBot(mine)).is_err());
+    f.run(3, f.jo, 13, Action::ApproveBot(mine)).unwrap();
     let mut expected = vec![(group_bot, f.jo, false), (mine, f.jo, true)];
     expected.sort();
     // Every member reads the same kind: it is server state, not local inference.
@@ -183,17 +200,17 @@ fn walk(p: std::path::PathBuf) -> Vec<std::path::PathBuf> {
 #[test]
 fn only_its_owner_reads_and_edits_a_personal_bots_holders() {
     let f = fixture();
-    let mine = f.run(3, f.jo, 10, personal(20)).unwrap();
+    let mine = f.admitted(20, 10);
     // The Group owner and admins edit Group bots, never someone's personal bot.
     assert!(matches!(
-        f.right(1, 11, mine, vec![f.owner]),
+        f.right(1, 12, mine, vec![f.owner]),
         Err(Policy(Denied))
     ));
     assert!(matches!(
-        f.right(2, 12, mine, vec![f.admin]),
+        f.right(2, 13, mine, vec![f.admin]),
         Err(Policy(Denied))
     ));
-    f.right(3, 13, mine, vec![f.jo]).unwrap();
+    f.right(3, 14, mine, vec![f.jo]).unwrap();
 
     let read = |n| {
         f.store
