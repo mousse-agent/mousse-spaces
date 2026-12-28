@@ -325,6 +325,6 @@ pub(super) async fn features(profile: &mut Profile, input: &str) -> Result<Value
         }
     }
     // Only when this Group's server echoed `private-v0`.
-    methods.extend(super::private::features(&client, &req.group_id));
+    methods.extend(super::private::features(&mut client, &req.group_id).await?);
     Ok(json!({ "methods": methods }))
 }

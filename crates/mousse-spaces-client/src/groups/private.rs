@@ -34,6 +34,9 @@ type Session<'a> = Client<'a, crate::profile::Binding>;
 const SAFE: u64 = (1 << 53) - 1;
 const UNSUPPORTED: Failure = Failure("unsupported");
 const READERS_CHANGED: Failure = Failure("readers_changed");
+/// The Group's owner changed since its genesis: private conversations are
+/// fenced. The app shows the handover text; nothing falls back to channels.
+const OWNER_CHANGED: Failure = Failure("owner_changed");
 const CONFLICT: Failure = Failure("id_conflict");
 /// Messages on one page, as for channels.
 const PAGE: u64 = 12;
@@ -91,13 +94,19 @@ fn verified(handle: &str) -> bool {
 }
 
 /// What `groups.features` adds for this Group: all nine, only when its server
-/// echoed `private-v0` and a verified watch of it is running.
-pub(super) fn features(client: &Session<'_>, handle: &str) -> &'static [&'static str] {
-    if client.supports_private() && verified(handle) {
-        &METHODS
-    } else {
-        &[]
+/// echoed `private-v0`, a verified watch of it is running, and its owner has
+/// not changed since its genesis.
+pub(super) async fn features(
+    client: &mut Session<'_>,
+    handle: &str,
+) -> Result<&'static [&'static str]> {
+    if !client.supports_private() || !verified(handle) {
+        return Ok(&[]);
     }
+    if client.group_directory().await?.settings.owner_changed {
+        return Ok(&[]);
+    }
+    Ok(&METHODS)
 }
 
 fn tables(db: &Connection) -> Result<()> {
@@ -188,15 +197,37 @@ fn ids(list: &[String]) -> Result<Vec<Id>> {
     Ok(out)
 }
 
-async fn session<'a>(groups: &'a [crate::profile::Binding], group: &str) -> Result<Session<'a>> {
+/// A session for private conversations, with the directory it read: only
+/// while a verified watch of the Group runs, on a server with `private-v0`,
+/// and never once the Group's owner has changed since its genesis.
+async fn session<'a>(
+    groups: &'a [crate::profile::Binding],
+    group: &str,
+) -> Result<(Session<'a>, GroupDirectory)> {
     if !verified(group) {
         return Err(UNSUPPORTED);
     }
-    let client = connect(groups, group).await?;
+    let mut client = connect(groups, group).await?;
     if !client.supports_private() {
         return Err(UNSUPPORTED);
     }
-    Ok(client)
+    let d = client.group_directory().await?;
+    fenced(&d)?;
+    Ok((client, d))
+}
+
+/// The ownership-change fence.
+fn fenced(d: &GroupDirectory) -> Result<()> {
+    if d.settings.owner_changed {
+        return Err(OWNER_CHANGED);
+    }
+    Ok(())
+}
+
+/// Whether private conversations may be used in this Group now, for drafts,
+/// which are otherwise local.
+pub(super) async fn fence(groups: &[crate::profile::Binding], group: &str) -> Result<()> {
+    session(groups, group).await.map(|_| ())
 }
 
 fn owner(d: &GroupDirectory) -> Result<Id> {
@@ -340,9 +371,8 @@ struct Group {
 pub(super) async fn channels(profile: &mut Profile, input: &str) -> Result<Value> {
     let req: Group = object(input)?;
     let seal = seal_key(&profile.db, &req.group_id)?;
-    let mut client = session(&profile.groups, &req.group_id).await?;
+    let (mut client, d) = session(&profile.groups, &req.group_id).await?;
     client.private_enroll(&seal).await?;
-    let d = client.group_directory().await?;
     let channel_ids: Vec<String> = d.channels.iter().map(|c| hex::encode(c.id)).collect();
     Ok(
         json!({"groupId":req.group_id,"memberId":hex::encode(d.my_member_id),
@@ -362,8 +392,11 @@ struct ListReq {
 pub(super) async fn list(profile: &mut Profile, input: &str) -> Result<Value> {
     let req: ListReq = object(input)?;
     let channel = fixed::<16>(&req.channel_id)?;
-    let mut client = session(&profile.groups, &req.group_id).await?;
-    let d = client.group_directory().await?;
+    let (mut client, d) = match session(&profile.groups, &req.group_id).await {
+        // Fenced after an ownership change: no rows at all, never some.
+        Err(OWNER_CHANGED) => return Ok(json!({ "conversations": [] })),
+        other => other?,
+    };
     if !d.channels.iter().any(|c| c.id == channel) {
         return Err(Failure("not_available"));
     }
@@ -409,6 +442,7 @@ async fn proposed(
         Err(Error::Stale) => read_channel(client, channel).await?,
         other => other?,
     };
+    fenced(&d)?;
     if info.revision != d.settings.revision
         || with.iter().any(|m| !info.member_ids.contains(m))
         || bots.iter().any(|b| !info.bot_ids.contains(b))
@@ -436,7 +470,7 @@ pub(super) async fn preview(profile: &mut Profile, input: &str) -> Result<Value>
     let channel = fixed::<16>(&req.channel_id)?;
     req.under.as_deref().map(fixed::<16>).transpose()?;
     let (with, bots) = (ids(&req.member_ids)?, ids(&req.bot_ids)?);
-    let mut client = session(&profile.groups, &req.group_id).await?;
+    let (mut client, _) = session(&profile.groups, &req.group_id).await?;
     let (d, readers) = proposed(&mut client, channel, &with, &bots).await?;
     audience(&d, 1, d.my_member_id, &readers, &bots)
 }
@@ -513,8 +547,7 @@ pub(super) async fn open(profile: &mut Profile, input: &str) -> Result<Value> {
     let id = fixed::<16>(&req.conversation_id)?;
     let after = req.after.as_deref().map(sequence).transpose()?;
     let seal = seal_key(&profile.db, &req.group_id)?;
-    let mut client = session(&profile.groups, &req.group_id).await?;
-    let d = client.group_directory().await?;
+    let (mut client, d) = session(&profile.groups, &req.group_id).await?;
     let c = find(&mut client, &d, id).await?;
     let from = match after {
         Some(seq) if seq > c.head => return Err(INVALID),
@@ -545,8 +578,7 @@ pub(super) async fn history(profile: &mut Profile, input: &str) -> Result<Value>
         return Err(INVALID);
     }
     let seal = seal_key(&profile.db, &req.group_id)?;
-    let mut client = session(&profile.groups, &req.group_id).await?;
-    let d = client.group_directory().await?;
+    let (mut client, d) = session(&profile.groups, &req.group_id).await?;
     let c = find(&mut client, &d, id).await?;
     if before - 1 > c.head {
         return Err(INVALID);
@@ -751,7 +783,7 @@ pub(super) async fn start(profile: &mut Profile, input: &str) -> Result<Value> {
     if req.audience_version != 1 {
         return Err(READERS_CHANGED);
     }
-    let mut client = session(&profile.groups, scope).await?;
+    let (mut client, _) = session(&profile.groups, scope).await?;
     client.private_enroll(&seal).await?;
     let (_, readers) = proposed(&mut client, channel, &with, &bots).await?;
     let conversation = derived(b"mousse private conversation v1", scope, op_id);
@@ -813,7 +845,7 @@ async fn resume_start(
         return Err(STORAGE);
     };
     let record = KeyRecord::decode(record).map_err(|_| STORAGE)?;
-    let mut client = session(&profile.groups, scope).await?;
+    let (mut client, _) = session(&profile.groups, scope).await?;
     let outcome = client
         .private_start(
             op.conversation,
@@ -874,8 +906,7 @@ pub(super) async fn send(profile: &mut Profile, input: &str) -> Result<Value> {
             return confirmed(scope, op_id, op);
         }
     }
-    let mut client = session(&profile.groups, scope).await?;
-    let d = client.group_directory().await?;
+    let (mut client, d) = session(&profile.groups, scope).await?;
     let message = derived(b"mousse private message v1", scope, op_id);
     // A journaled send goes again as it was, until the server says it was
     // sealed for readers that have changed.
@@ -953,8 +984,7 @@ pub(super) async fn people(profile: &mut Profile, input: &str) -> Result<Value> 
             return confirmed(scope, op_id, op);
         }
     }
-    let mut client = session(&profile.groups, scope).await?;
-    let d = client.group_directory().await?;
+    let (mut client, d) = session(&profile.groups, scope).await?;
     let c = find(&mut client, &d, id).await?;
     if bots != c.bots {
         return Err(UNSUPPORTED);
@@ -1042,7 +1072,7 @@ pub(super) async fn status(profile: &mut Profile, input: &str) -> Result<Value> 
             let (Some(epoch), Some(signed)) = (op.epoch, &op.signed) else {
                 return Err(STORAGE);
             };
-            let mut client = session(&profile.groups, scope).await?;
+            let (mut client, _) = session(&profile.groups, scope).await?;
             let outcome = client.private_send(op.conversation, epoch, signed).await;
             drop(client);
             match settle_send(&profile.db, scope, op_id, outcome) {
@@ -1078,6 +1108,7 @@ mod tests {
                 retention_days: 0,
                 members_can_add_channels: true,
                 members_can_invite: false,
+                owner_changed: false,
             },
             channels: vec![],
             members: vec![
@@ -1269,6 +1300,14 @@ mod tests {
             json!([{"memberId":hex::encode([4u8;16]),
                 "devicePublicKey":hex::encode(device.as_bytes())}])
         );
+    }
+
+    #[test]
+    fn an_ownership_change_fences_private() {
+        let mut d = directory();
+        assert_eq!(fenced(&d), Ok(()));
+        d.settings.owner_changed = true;
+        assert_eq!(fenced(&d), Err(OWNER_CHANGED));
     }
 
     #[test]
