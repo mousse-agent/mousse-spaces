@@ -25,6 +25,11 @@
 //! A reply with no payload is proposed as before; its live checks are
 //! `propose`'s.
 //!
+//! A scan of every conversation (a watch starting, so also after a restart)
+//! first announces again each draft job still waiting for the owner's
+//! desktop (`groups.approvals.draft.needed`), read from the owner's own
+//! stream where the job was stored before it was first announced.
+//!
 //! A Plus-hosted Group is scanned the same way, through its member session.
 //! Its bots act only with their own `bot` pass (never the member pass), and
 //! a card for an owner-only release is published as the bot. So once a scan
@@ -232,6 +237,11 @@ pub(crate) async fn raise(profile: &mut Profile, handle: &str, only: Option<Id>)
         return Ok(0);
     }
     let group = entry.group;
+    if only.is_none() {
+        // Its outcome never changes the scan's: a job not announced now is
+        // announced by the next watch.
+        let _ = resume(profile, handle).await;
+    }
     let now = spaces_client::now()?;
     // No verified policy state: nothing settles now.
     let Ok(policy) = owner_ops::group_policy(profile, handle, now).await else {
@@ -315,6 +325,28 @@ pub(crate) async fn raise(profile: &mut Profile, handle: &str, only: Option<Id>)
     drop(client);
     profile.permission_events.extend(events);
     Ok(cards)
+}
+
+/// Announce every draft job still pending in `handle`, again: the owner's
+/// own stream only, no bot session and nothing written.
+async fn resume(profile: &mut Profile, handle: &str) -> Result<()> {
+    let seal = private::seal_key(&profile.db, handle)?;
+    let mut client = connect(&profile.groups, handle).await?;
+    if !client.supports_private() {
+        return Ok(());
+    }
+    let authority = Authority::of_session(&mut client).await;
+    let general = owner_ops::general(&mut client).await?;
+    let io = OwnerIo::new(&mut client, handle.to_owned(), seal, general, authority);
+    let mut ports = ApprovalIo::new(io, Vec::new(), None, None);
+    let mut engine = Approvals::new(&mut ports);
+    engine.announce().await?;
+    let events = engine.events();
+    drop(engine);
+    drop(ports);
+    drop(client);
+    profile.permission_events.extend(events);
+    Ok(())
 }
 
 /// The replies after each conversation's cursor, oldest first per
