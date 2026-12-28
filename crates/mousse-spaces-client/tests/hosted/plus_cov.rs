@@ -554,9 +554,8 @@ async fn hosted_agreements_and_receipts_are_the_owners_and_end_with_an_owner_cha
     let (_, receipts) = h.p.call("groups.receipts.list", &bot_at);
     assert!(receipts["result"]["receipts"].is_array(), "{receipts}");
 
-    // The owner hands the Group to Jo. Sam's agreement, waiting from the
-    // earlier term, decides nothing now; agree stays offered, judged in
-    // Jo's term (a verified change: local authority, the term reported).
+    // The owner hands the Group to Jo: a verified change (local authority,
+    // the term reported), so agree stays offered, judged in Jo's term.
     let revision = h.p.call("groups.info", &at).1["result"]["revision"].clone();
     let offer = json!({"groupId":group,"opId":"x1","expectedRevision":revision,
         "successorMemberId":jo.id});
@@ -571,17 +570,23 @@ async fn hosted_agreements_and_receipts_are_the_owners_and_end_with_an_owner_cha
         &json!({"groupId":group,"opId":"x1"}),
     );
     assert_eq!(status["result"]["state"], "committed", "{status}");
+    // Sam's join, shown in the earlier term, is a decision made now in Jo's
+    // term: a join's agreement names no owner term, so it is the one still
+    // waiting. What waits after it is exactly Jo's term, for the bot's
+    // owner to agree to; until then the bot's grants hold nothing.
     let now_version = agreed["result"]["version"].clone();
     let (_, late) = h.p.call(
         "groups.rights.agree",
         &decide(&group, "late", &for_sam, true, &now_version),
     );
-    assert!(late.get("result").is_none(), "{late}");
-    assert!(
-        ["cannot_check", "stale_revision", "owner_changed"]
-            .contains(&late["error"].as_str().unwrap()),
-        "{late}"
-    );
+    let waits = late["result"]["agreements"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{late}"))
+        .clone();
+    assert_eq!(waits.len(), 1, "{late}");
+    assert_eq!(waits[0]["kind"], "new_group_owner", "{late}");
+    assert_eq!(waits[0]["memberId"], jo.id, "{late}");
+    assert_eq!(waits[0]["abilityIds"], json!(["answer"]), "{late}");
     let offered = methods(&mut h.p, &group);
     assert!(has(&offered, "groups.rights.agree"), "{offered:?}");
     for m in [jo.p, sam.p, h.p] {
