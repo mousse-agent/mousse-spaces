@@ -586,7 +586,10 @@ pub(crate) async fn across<P: Ports>(
 /// Whether any hosted Group this call reaches lacks its member pass or a
 /// `bot` pass for a bot this profile runs there. Each missing pass is asked
 /// for (`pass.needed`, raised with the reply) in the same call.
-fn hosted_passes_missing(profile: &Profile, groups: &[(String, Id, Route)]) -> Result<bool> {
+pub(crate) fn hosted_passes_missing(
+    profile: &Profile,
+    groups: &[(String, Id, Route)],
+) -> Result<bool> {
     let mut missing = false;
     for (handle, _, r) in groups {
         if *r != Route::Hosted {
@@ -658,7 +661,11 @@ pub(crate) async fn self_hosted_seats(
 /// The personal bots this profile runs in a hosted Group, each opened with
 /// its OWN `bot` pass (never the member pass). A pass the node refuses is
 /// dropped and asked for again: `pass_required`, before any write.
-async fn hosted_seats(profile: &mut Profile, handle: &str, group: Id) -> Result<Vec<BotSeat>> {
+pub(crate) async fn hosted_seats(
+    profile: &mut Profile,
+    handle: &str,
+    group: Id,
+) -> Result<Vec<BotSeat>> {
     let Some(hosted) = profile
         .groups
         .iter()

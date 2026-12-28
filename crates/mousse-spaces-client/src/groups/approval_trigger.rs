@@ -18,8 +18,16 @@
 //! now (no verified policy state, a server that does not answer) settles
 //! nothing, and the next scan tries again from the same place.
 //!
-//! Hosted Groups are not scanned here yet: their bots need their own pass,
-//! which a scan must not ask for on its own.
+//! A Plus-hosted Group is scanned the same way, through its member session.
+//! Its bots act only with their own `bot` pass (never the member pass), and
+//! a card for an owner-only release is published as the bot. So once a scan
+//! finds a reply to propose, and before anything is opened as a bot or
+//! written, every pass it needs is checked (the member pass and each run
+//! bot's own pass, as `groups.approvals.*` checks them). A missing or
+//! refused one is asked for with `pass.needed` (the runner emits it with
+//! the watch's events, to a version 2 parent only) and nothing settles: the
+//! cursor stays, and a later scan proposes from the same place. A scan with
+//! nothing to propose asks for no bot pass.
 use super::approvals::Approvals;
 use super::authority::Authority;
 use super::owner_stream::{ApprovalIo, OwnerIo};
@@ -136,7 +144,9 @@ pub(crate) async fn raise(profile: &mut Profile, handle: &str, only: Option<Id>)
     let Some(entry) = profile.groups.iter().find(|g| g.handle == handle) else {
         return Ok(0);
     };
-    if !matches!(entry.home, Home::Private(_)) {
+    let hosted = matches!(entry.home, Home::Plus(_));
+    // A hosted Group only where this session may reach it (never the phone).
+    if owner_ops::route(hosted, profile.hosted_visible).is_none() {
         return Ok(0);
     }
     let group = entry.group;
@@ -152,7 +162,21 @@ pub(crate) async fn raise(profile: &mut Profile, handle: &str, only: Option<Id>)
         }
         return Ok(0);
     }
-    let seats = owner_ops::self_hosted_seats(profile, handle, group).await;
+    let seats = if hosted {
+        // Every pass first, before any bot session or write: a missing one
+        // is asked for and nothing settles now.
+        let reach = [(handle.to_owned(), group, owner_ops::Route::Hosted)];
+        if owner_ops::hosted_passes_missing(profile, &reach)? {
+            return Ok(0);
+        }
+        match owner_ops::hosted_seats(profile, handle, group).await {
+            Ok(seats) => seats,
+            // The node refused a bot pass: dropped and asked for again.
+            Err(_) => return Ok(0),
+        }
+    } else {
+        owner_ops::self_hosted_seats(profile, handle, group).await
+    };
     let seal = private::seal_key(&profile.db, handle)?;
     let mut client = connect(&profile.groups, handle).await?;
     let authority = Authority::of_session(&mut client).await;
