@@ -1120,7 +1120,7 @@ impl Engine {
                     // verified genesis, read through this session on standalone
                     // and managed servers alike.
                     crate::gate_config::ensure(&session, group);
-                    crate::genesis::permit(&session, group, me)
+                    crate::genesis::permit(&session, group, me, proof.actor().fingerprint())
                         .map_err(|_| spaces_store::Error::from(spaces_core::Error::Denied))?;
                 }
                 let body = match kind {
@@ -1180,13 +1180,17 @@ impl Engine {
                         }
                         body
                     }
-                    "private.list" => crate::private::list(&session, &r.body)?,
+                    "private.list" => {
+                        crate::private::list(&session, proof.actor().fingerprint(), &r.body)?
+                    }
                     "private.start" => {
                         let group = proof.group().ok_or(wire::Invalid)?;
                         crate::private::start(&session, group, &r.body)?
                     }
                     "private.send" => crate::private::send(&session, &r.body)?,
-                    "private.open" => crate::private::open(&session, &r.body)?,
+                    "private.open" => {
+                        crate::private::open(&session, proof.actor().fingerprint(), &r.body)?
+                    }
                     "private.add" => crate::private::add(&session, &r.body)?,
                     "private.remove" => crate::private::remove(&session, &r.body)?,
                     "private.rekey" => {
@@ -1297,6 +1301,34 @@ impl Engine {
                         // private is released or confirmed for them meanwhile.
                         if let Action::RemoveMember(member) = &action {
                             crate::gate::removal_pending(receipt.group, *member);
+                        }
+                        // Device changes go to the keeper the same way: a
+                        // revoked device is refused at once, an admitted one
+                        // only once the keeper's head carries it.
+                        match &action {
+                            Action::Revoke { device, .. } => {
+                                // The device's own member and key, from the row
+                                // the revocation just marked. Not found: the
+                                // revocation changed nothing the gate serves.
+                                if let Some((member, key)) = session.device_key(*device)? {
+                                    crate::gate::device_pending(
+                                        receipt.group,
+                                        member,
+                                        key.fingerprint(),
+                                        false,
+                                    );
+                                }
+                            }
+                            Action::ApproveDevice { applicant, .. } => {
+                                let me = session.view()?.people.ok_or(wire::Invalid)?.me;
+                                crate::gate::device_pending(
+                                    receipt.group,
+                                    me,
+                                    applicant.fingerprint(),
+                                    true,
+                                );
+                            }
+                            _ => {}
                         }
                         if matches!(action, Action::DeleteGroup) {
                             let _ = self.closed.send(receipt.group);
