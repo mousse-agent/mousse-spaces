@@ -813,7 +813,7 @@ mod tests {
 
     #[test]
     fn a_term_alone_or_a_broken_chain_is_no_authority() {
-        let (_tmp, service, owner, created, ada) = local_group();
+        let (_tmp, service, _owner, created, ada) = local_group();
         // Ownership moved and a term set, with no transfer recorded.
         service
             .with(created.group, |db| {
