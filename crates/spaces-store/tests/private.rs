@@ -195,7 +195,7 @@ impl Atlas {
         self.person(n).private_start(
             conv,
             channel,
-            [1; 16],
+            Some([1; 16]),
             with,
             &self.reply(n, member, conv, conv[0]),
             &key,
@@ -320,7 +320,7 @@ fn a_key_record_is_stored_once_by_a_reader_and_only_for_the_current_readers() {
     assert!(denied(a.person(JO).private_start(
         conv,
         a.general,
-        [1; 16],
+        Some([1; 16]),
         &[],
         &first,
         &without_owner
@@ -580,7 +580,7 @@ fn only_people_who_read_the_channel_and_a_real_parent_make_a_private_conversatio
     assert!(denied(a.person(JO).private_start(
         conv,
         a.design,
-        [9; 16],
+        Some([9; 16]),
         &[],
         &first,
         &key
@@ -594,13 +594,13 @@ fn only_people_who_read_the_channel_and_a_real_parent_make_a_private_conversatio
     };
     assert!(matches!(
         a.person(JO)
-            .private_start(conv, a.design, [1; 16], &[], &first, &other),
+            .private_start(conv, a.design, Some([1; 16]), &[], &first, &other),
         Err(StoreError::Policy(Conflict))
     ));
     a.parent(a.design, 3);
     assert!(matches!(
         a.person(JO)
-            .private_start(conv, a.design, [3; 16], &[], &first, &key),
+            .private_start(conv, a.design, Some([3; 16]), &[], &first, &key),
         Err(StoreError::Policy(Conflict))
     ));
     // A reply signed for another conversation is refused here.
@@ -694,4 +694,105 @@ fn replies_at_or_below_the_retention_floor_never_count_and_are_never_returned() 
     a.person(JO).private_add(conv, a.kim).unwrap();
     let r = row(KIM, later);
     assert_eq!((r.head, r.floor, r.count, r.reads_from), (3, 2, 0, 4));
+}
+
+#[test]
+fn a_conversation_started_from_the_message_box_has_no_parent_message() {
+    let a = atlas();
+    let conv = [60; 16];
+    let first = a.reply(JO, a.jo, conv, conv[0]);
+    let key = EpochKey {
+        readers: sorted(vec![a.jo, a.owner]),
+        bots: vec![],
+        record: vec![1; 8],
+    };
+    let start = |under| {
+        a.person(JO)
+            .private_start(conv, a.general, under, &[], &first, &key)
+    };
+    assert_eq!(start(None).unwrap(), 1);
+    assert_eq!(start(None).unwrap(), 1);
+    let row = &a.person(MINA).private_list(a.general).unwrap()[0];
+    assert_eq!((row.under, row.count), (None, 1));
+    // A retry naming a parent is another start.
+    a.parent(a.general, 1);
+    assert!(matches!(
+        start(Some([1; 16])),
+        Err(StoreError::Policy(Conflict))
+    ));
+}
+
+#[test]
+fn last_and_unread_follow_each_readers_own_position() {
+    let a = atlas();
+    a.parent(a.general, 1);
+    let conv = [61; 16];
+    a.start(JO, a.jo, conv, a.general, &[], &[]).unwrap();
+    for id in [2, 3] {
+        a.person(MINA)
+            .private_send(conv, 1, &a.reply(MINA, a.owner, conv, id))
+            .unwrap();
+    }
+    let row = |n: u8| a.person(n).private_list(a.general).unwrap()[0].clone();
+    // Their own replies are never unread to them.
+    let (jo, mina) = (row(JO), row(MINA));
+    assert_eq!(
+        (jo.last, jo.unread, jo.audience_version),
+        (Some([3; 16]), 2, 1)
+    );
+    assert_eq!(mina.unread, 1);
+
+    // The position only moves forward and never past the head.
+    assert_eq!(a.person(JO).private_mark_read(conv, 2).unwrap(), 2);
+    assert_eq!(row(JO).unread, 1);
+    assert_eq!(a.person(JO).private_mark_read(conv, 1).unwrap(), 2);
+    assert_eq!(a.person(JO).private_mark_read(conv, 99).unwrap(), 3);
+    assert_eq!(row(JO).unread, 0);
+    assert_eq!(row(MINA).unread, 1);
+    assert!(denied(a.person(KIM).private_mark_read(conv, 1)));
+
+    // Kim, added later, has nothing to read yet, then just the new reply.
+    a.person(JO).private_add(conv, a.kim).unwrap();
+    let kim = row(KIM);
+    assert_eq!((kim.last, kim.unread, kim.audience_version), (None, 0, 2));
+    a.person(JO)
+        .private_rekey(conv, 2, &a.sealed_now(conv, a.general, 2))
+        .unwrap();
+    a.person(JO)
+        .private_send(conv, 2, &a.reply(JO, a.jo, conv, 4))
+        .unwrap();
+    let kim = row(KIM);
+    assert_eq!((kim.last, kim.unread), (Some([4; 16]), 1));
+    assert_eq!(row(JO).unread, 0);
+}
+
+#[test]
+fn devices_are_given_only_for_those_who_may_read() {
+    use spaces_store::PrivatePlace::{Channel, Conversation};
+    let a = atlas();
+    let devices = |n: u8, place, whose: &[Id]| a.person(n).private_devices(place, whose);
+    let jo_key = key(JO).public_key();
+    // A new conversation in Design: Jo and Build (Jo's devices), not Kim.
+    assert_eq!(
+        devices(MINA, Channel(a.design), &[a.jo, a.build]).unwrap(),
+        vec![(a.jo, jo_key)]
+    );
+    assert!(denied(devices(MINA, Channel(a.design), &[a.kim])));
+    assert!(denied(devices(KIM, Channel(a.design), &[a.jo])));
+
+    // An existing conversation: only its readers, asked by a reader.
+    a.parent(a.general, 1);
+    let conv = [62; 16];
+    a.start(JO, a.jo, conv, a.general, &[], &[]).unwrap();
+    let both = devices(JO, Conversation(conv), &[a.owner, a.jo]).unwrap();
+    let mut expected = vec![(a.owner, key(MINA).public_key()), (a.jo, jo_key)];
+    expected.sort_by_key(|(m, _)| *m);
+    assert_eq!(both, expected);
+    assert!(denied(devices(JO, Conversation(conv), &[a.kim])));
+    assert!(denied(devices(KIM, Conversation(conv), &[a.jo])));
+    a.person(JO).private_add(conv, a.kim).unwrap();
+    assert_eq!(
+        devices(JO, Conversation(conv), &[a.kim]).unwrap(),
+        vec![(a.kim, key(KIM).public_key())]
+    );
 }
