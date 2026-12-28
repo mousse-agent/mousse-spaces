@@ -1,5 +1,6 @@
 //! The only signing entry points accept typed Space records.
 pub mod directory;
+pub mod genesis;
 mod signer;
 pub use signer::{Purpose, SpaceRecord, SpaceSigner};
 
