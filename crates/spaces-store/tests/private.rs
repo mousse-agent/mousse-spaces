@@ -1185,7 +1185,10 @@ fn a_reply_is_found_only_by_someone_who_reads_it_from_where_they_read() {
     a.person(JO)
         .private_send(conv, 2, &a.reply(JO, a.jo, conv, 2), Some(&mut Keeper))
         .unwrap();
-    assert_eq!(a.person(KIM).private_find([2; 16]).unwrap(), Some((conv, 2)));
+    assert_eq!(
+        a.person(KIM).private_find([2; 16]).unwrap(),
+        Some((conv, 2))
+    );
     // Removed, Kim finds nothing of it again.
     a.person(JO).private_remove(conv, a.kim).unwrap();
     assert_eq!(a.person(KIM).private_find([2; 16]).unwrap(), None);
