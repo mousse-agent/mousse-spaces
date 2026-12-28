@@ -917,18 +917,6 @@ pub(super) async fn pin(
         }))
 }
 
-/// The owner's own personal bot's sealed rights and their version, checked
-/// against the server's version. The shared reader for agreements and the
-/// policy source.
-pub(crate) async fn sealed_rights(
-    profile: &mut Profile,
-    group: &str,
-    bot: Id,
-) -> Result<(u64, personal::Admission)> {
-    let mut live = Live::open(profile, group).await?;
-    live.rights(bot).await
-}
-
 /// The owner's yes to one role join for `bot`'s answer grant: that exact
 /// join joins `agreed` in the next sealed record, and the server's rights
 /// version moves to it. Idempotent: a join already agreed, or a record
