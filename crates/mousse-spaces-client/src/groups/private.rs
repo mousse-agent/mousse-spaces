@@ -1605,6 +1605,39 @@ mod tests {
     }
 
     #[test]
+    fn leaving_forgets_the_old_membership_and_revokes_its_authority() {
+        let db = Connection::open_in_memory().unwrap();
+        tables(&db).unwrap();
+        db.execute_batch(
+            "CREATE TABLE private_drafts(scope TEXT, op_id TEXT);
+             INSERT INTO private_seal_keys VALUES('left', zeroblob(32)), ('kept', zeroblob(32));
+             INSERT INTO private_ops(scope,op_id,kind,input,conversation,channel)
+               VALUES('left','o','send','{}',x'00',x'00'), ('kept','o','send','{}',x'00',x'00');
+             INSERT INTO private_drafts VALUES('left','d'), ('kept','d');",
+        )
+        .unwrap();
+        let w = Verified::new("left");
+        assert!(verified("left"));
+        forget(&db, "left").unwrap();
+        for table in ["private_seal_keys", "private_ops", "private_drafts"] {
+            let count = |scope: &str| -> i64 {
+                db.query_row(
+                    &format!("SELECT count(*) FROM {table} WHERE scope=?"),
+                    [scope],
+                    |r| r.get(0),
+                )
+                .unwrap()
+            };
+            assert_eq!((count("left"), count("kept")), (0, 1), "{table}");
+        }
+        // Private is not offered again until a fresh offer.
+        assert!(!verified("left"));
+        drop(w);
+        // A profile that never kept anything private forgets without error.
+        forget(&Connection::open_in_memory().unwrap(), "never").unwrap();
+    }
+
+    #[test]
     fn private_is_offered_only_while_a_verified_watch_runs() {
         let h = "h-test";
         assert!(!verified(h));
