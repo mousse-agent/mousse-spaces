@@ -1401,4 +1401,50 @@ pub(crate) mod tests {
             Err(Error::Unconfirmed)
         );
     }
+
+    /// The keeper double, except that appending an access change fails the
+    /// test: the server only commits sends, never log entries.
+    struct NoAppend;
+    impl Keeper for NoAppend {
+        fn append(&mut self, _: &Entry, _: u64) -> Result<Receipt, KeeperError> {
+            panic!("the server appended an access-log entry");
+        }
+        fn receipt(&self, op: &OpId) -> Result<Option<Receipt>, KeeperError> {
+            K.receipt(op)
+        }
+        fn head(&self, nonce: [u8; 32]) -> Result<HeadProof, KeeperError> {
+            K.head(nonce)
+        }
+        fn commit_send(&mut self, intent: &SendIntent) -> Result<SendReceipt, KeeperError> {
+            K.commit_send(intent)
+        }
+        fn sent(&self, message: &MessageId) -> Result<Option<SendReceipt>, KeeperError> {
+            K.sent(message)
+        }
+        fn since(&self, position: u64) -> Result<Vec<(Entry, Receipt)>, KeeperError> {
+            K.since(position)
+        }
+    }
+
+    #[test]
+    fn the_server_writes_no_access_log_entry_so_no_holder_list() {
+        doubles();
+        let gate = PrivateGate::new(ME);
+        gate.configure(
+            genesis(),
+            key(99).public_key(),
+            Box::new(NoAppend),
+            Box::new(W),
+        )
+        .unwrap();
+        confirm(1, member(PRIYA, true), true);
+        assert_eq!(gate.start(G), Ok(()));
+        let _ = gate.readiness(G);
+        let _ = gate.check_release(G, ANA, ana());
+        assert!(gate.confirm(G, &effect(ANA, 1)).is_ok());
+        assert!(gate.release(G, &publication(9, vec![ANA, PRIYA])).is_ok());
+        let _ = gate.read_log(G, ANA, ana(), Audience::Editor, |_, _, k| k.since(0));
+        // Everything in the log came from elsewhere: the owner's one entry.
+        assert_eq!(keeper(|k| k.state().position), 1);
+    }
 }
