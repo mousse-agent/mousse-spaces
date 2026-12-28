@@ -1236,6 +1236,8 @@ impl Engine {
                         crate::private::rekey(&session, mode, group, &r.body)?
                     }
                     "private.devices" => crate::private::devices(&session, mode, &r.body)?,
+                    "bot.bind" => crate::private::bot_bind(&session, mode, &r.body)?,
+                    "bot.keys" => crate::private::bot_keys(&session, mode, &r.body)?,
                     "private.enroll" => {
                         let group = proof.group().ok_or(wire::Invalid)?;
                         crate::private::enroll(&session, mode, group, proof.actor(), &r.body)?
