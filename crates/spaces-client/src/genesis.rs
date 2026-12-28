@@ -17,6 +17,26 @@ pub struct GenesisStatus {
     /// field 7, pending review): 0 for the creating owner, `None` when the
     /// server doesn't send it. Read from the same answer as the record.
     pub owner_term: Option<u64>,
+    /// The store's authenticated ownership transfers, oldest first
+    /// (field 6 key 3): what a client checks itself before it accepts a
+    /// Local Group's owner change (spec/local-owner-transfer.md).
+    pub transfers: Vec<OwnerTransfer>,
+    /// The active owner, as the server names it (field 6 key 4).
+    pub owner: Option<spaces_core::Id>,
+}
+
+/// One authenticated ownership transfer, as the store recorded it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OwnerTransfer {
+    /// The store revision it committed at: the new owner's term.
+    pub revision: u64,
+    pub op: spaces_core::Id,
+    pub previous: spaces_core::Id,
+    pub successor: spaces_core::Id,
+    /// The successor's signed `wire::Acceptance`.
+    pub acceptance: Vec<u8>,
+    /// The successor's device key (SEC1) that signed it.
+    pub accepting_device: Vec<u8>,
 }
 
 /// A new Group's genesis: this server as writer and LOCAL authority, so a
@@ -85,6 +105,30 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
         if record.group != self.group {
             return Err(Error::Invalid);
         }
+        let mut transfers = Vec::new();
+        match g.optional(3) {
+            None => {}
+            Some(Value::Array(items)) => {
+                for item in items {
+                    let mut t = Fields::from_value(item)?;
+                    transfers.push(OwnerTransfer {
+                        revision: t.uint(1)?,
+                        op: t.fixed(2)?,
+                        previous: t.fixed(3)?,
+                        successor: t.fixed(4)?,
+                        acceptance: t.bytes(5)?,
+                        accepting_device: t.bytes(6)?,
+                    });
+                    t.finish()?;
+                }
+            }
+            Some(_) => return Err(Error::Invalid),
+        }
+        let owner = match g.optional(4) {
+            None => None,
+            Some(Value::Bytes(b)) => Some(b.try_into().map_err(|_| Error::Invalid)?),
+            Some(_) => return Err(Error::Invalid),
+        };
         let owner_term = match f.optional(7) {
             None => None,
             Some(Value::Uint(n)) => Some(n),
@@ -94,6 +138,8 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
             record,
             owner_changed,
             owner_term,
+            transfers,
+            owner,
         }))
     }
 

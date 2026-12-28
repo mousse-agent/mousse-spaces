@@ -6,7 +6,7 @@ mod directory;
 mod genesis;
 mod log;
 mod member_keys;
-pub use genesis::GenesisStatus;
+pub use genesis::{GenesisStatus, OwnerTransfer};
 pub use log::LogPage;
 mod outline;
 pub mod owner;
