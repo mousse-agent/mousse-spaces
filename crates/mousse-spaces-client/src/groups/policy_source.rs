@@ -302,7 +302,7 @@ pub struct Spec {
 /// Fixed and local. `free_busy` returns fixed structured slots, so it may
 /// be passed on; `create_event` acts on its owner's calendar and invites
 /// outside recipients, so it needs the owner's consent and counts as a send.
-pub const ABILITIES: [Spec; 3] = [
+pub const ABILITIES: [Spec; 4] = [
     Spec {
         id: "answer",
         kind: AbilityKind::Answer,
@@ -326,6 +326,16 @@ pub const ABILITIES: [Spec; 3] = [
         passable: false,
         confirm_with_owner: true,
         external: Some(External::Send),
+    },
+    // A personal bot's private answers, repeated to an asker for today
+    // (`approval_source::can_today`): the owner's sealed grant.
+    Spec {
+        id: "private_answers",
+        kind: AbilityKind::PrivateAnswers,
+        version: 1,
+        passable: false,
+        confirm_with_owner: false,
+        external: None,
     },
 ];
 
