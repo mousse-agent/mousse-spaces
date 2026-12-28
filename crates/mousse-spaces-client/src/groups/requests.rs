@@ -1292,13 +1292,55 @@ pub(crate) async fn verified_step(
     {
         return Err(Failure("not_available"));
     }
-    // The chain verifies (local mode: members' live device keys). Still
-    // missing for a calendar job, so retryable `unavailable`, never a guess:
-    // - the exact call: a pass signs only the input's digest; its values
-    //   travel sealed from the passing bot, and no sealed handoff exists;
-    // - the fence's route and audience version: decided where the pass was
-    //   authorized, carried with that handoff, not derivable here.
-    Err(crate::UNAVAILABLE)
+    // The exact call and the route come sealed from the passing bot's
+    // runner (`handoff.rs`); none yet is retryable, a mismatch fails closed.
+    use super::policy::PolicySource;
+    let bot = addressed(&chain);
+    let Some((h, conversation)) = super::handoff::find(profile, group, &chain, bot).await? else {
+        return Err(crate::UNAVAILABLE);
+    };
+    // Sealed for exactly the readers who read the conversation now.
+    let audience = h.fence["audienceVersion"].as_u64().ok_or(CANNOT_CHECK)?;
+    let hexes = |v: &[Id]| v.iter().map(hex::encode).collect::<Vec<_>>();
+    if conversation.audience_version != audience
+        || conversation.epoch != h.epoch
+        || hexes(&conversation.readers) != h.readers
+        || hexes(&conversation.bots) != h.bots
+    {
+        return Err(Failure("not_available"));
+    }
+    // This reader's live authority, as the policy source reads it now.
+    let now = spaces_client::now()?;
+    let state = {
+        let mut source = super::policy_local::GroupSource {
+            profile: &mut *profile,
+            now,
+            found: None,
+        };
+        let a = source.access(group).await?;
+        let v = source.view(group).await?;
+        super::policy::build(group, &a, &v, now)?
+    };
+    let fence = super::handoff::fence_json(
+        &chain,
+        group,
+        &h,
+        (&state.rights_version, &state.source_version),
+    )?;
+    let expires = super::handoff::expires(&chain, &h)?;
+    if expires <= now {
+        return Err(Failure("not_available"));
+    }
+    Ok(VerifiedStep {
+        request_id: request,
+        step: chain.head(),
+        bot,
+        expires,
+        request: super::handoff::request_json(&chain, group, audience),
+        fence,
+        call: h.call,
+        kind: Dispatch::Run { to: None },
+    })
 }
 
 /// The bots this profile runs in `scope`, with their public keys.
@@ -1323,7 +1365,7 @@ fn local_bots(db: &rusqlite::Connection, scope: &str) -> Result<Vec<(Id, spaces_
 }
 
 /// The verified chain of `request` from this member's own owner stream.
-async fn local_chain(
+pub(crate) async fn local_chain(
     profile: &mut super::Profile,
     group: &str,
     request: Id,

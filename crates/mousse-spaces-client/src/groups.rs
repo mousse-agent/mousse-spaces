@@ -16,6 +16,7 @@ mod hosted;
 mod join;
 pub use join::preview_hosted_join;
 mod authority;
+mod handoff;
 mod outbox;
 mod owner;
 mod owner_ops;

@@ -315,7 +315,7 @@ fn signed(step: &VerifiedStep, group: &str) -> Option<Value> {
     Some(signed)
 }
 
-/// `groups.wake.take {wakeId}`: `{groupId, requestId, wakeId, signed, selection}` once,
+/// `groups.wake.take {wakeId}`: `{groupId, requestId, wakeId, expires, signed, selection}` once,
 /// `signed` as [`signed`] gives it.
 pub(crate) async fn take(profile: &mut Profile, input: &str) -> Result<Value> {
     let req: Take = object(input)?;
@@ -380,6 +380,8 @@ pub(crate) async fn take(profile: &mut Profile, input: &str) -> Result<Value> {
         "groupId": wake.scope,
         "requestId": hex::encode(wake.request),
         "wakeId": req.wake_id,
+        // Until when the step holds (Unix ms); the worker stops by then.
+        "expires": step.expires,
         "signed": signed,
         "selection": selection,
     }))
