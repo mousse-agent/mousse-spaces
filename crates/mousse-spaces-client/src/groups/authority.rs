@@ -48,6 +48,20 @@ pub(crate) fn owner_verified(g: &spaces_client::GenesisStatus) -> bool {
     original_term(g) || (matches!(g.record.authority(), Signed::Local) && transferred(g))
 }
 
+/// The Group's owner by its verified genesis: the creating owner in the
+/// original term; after a verified transfer ([`owner_verified`]), the
+/// active owner the chain reaches. `None` when neither holds. Callers still
+/// check their own directory names the same owner.
+pub(crate) fn active_owner(g: &spaces_client::GenesisStatus) -> Option<Id> {
+    if original_term(g) {
+        Some(g.record.owner_stay)
+    } else if owner_verified(g) {
+        g.owner
+    } else {
+        None
+    }
+}
+
 /// Whether the transfers in the same `group.info` answer carry ownership
 /// from the owner the genesis names to the active owner the server names:
 /// one unbroken chain, revisions rising, each with the successor's
@@ -321,6 +335,32 @@ pub(crate) mod tests {
             accepting_device: key(41).public_key().as_bytes().to_vec(),
         });
         g
+    }
+
+    #[test]
+    fn the_active_owner_is_the_founder_then_whoever_the_chain_reaches() {
+        let w = key(30).public_key().fingerprint();
+        let local = genesis(None, true, w);
+        assert_eq!(active_owner(&local), Some([4; 16]));
+        // Handed to [5]: the active owner is [5], never the genesis owner.
+        assert_eq!(active_owner(&handed(local.clone())), Some([5; 16]));
+        // Back to the founder through the whole chain.
+        assert_eq!(active_owner(&returned(local.clone())), Some([4; 16]));
+        // A broken chain, a term with no transfer, or a Keeper Group after a
+        // transfer: no owner.
+        let mut broken = handed(local.clone());
+        broken.transfers[0].previous = [7; 16];
+        assert_eq!(active_owner(&broken), None);
+        let mut bare = local.clone();
+        bare.owner_term = Some(3);
+        bare.owner = Some([5; 16]);
+        assert_eq!(active_owner(&bare), None);
+        let keepers = Keepers {
+            keeper: key(31).public_key(),
+            witness: key(32).public_key(),
+        };
+        let keeper = genesis(Some(keepers), false, w);
+        assert_eq!(active_owner(&handed(keeper)), None);
     }
 
     #[test]
