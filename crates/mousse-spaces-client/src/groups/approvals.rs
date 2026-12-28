@@ -43,6 +43,7 @@ const VOID: Failure = Failure("approval_void");
 const STALE: Failure = Failure("stale_revision");
 const EXPIRED: Failure = Failure("expired");
 const CONFLICT: Failure = Failure("id_conflict");
+const NOT_AVAILABLE: Failure = Failure("not_available");
 
 // ——— Records: the sealed plaintext of owner-stream entries (desktop `OwnerRecord`) ———
 
@@ -180,6 +181,29 @@ pub(crate) struct Pending {
     pub publication: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum JobState {
+    /// Waiting for the owner's desktop to supply the words.
+    Pending,
+    Supplied,
+    Failed,
+}
+
+/// The bot's draft, asked of the owner's desktop (`groups.approvals.draft.*`).
+/// While it is pending the card is not shown and nothing can be decided.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct DraftJob {
+    pub job: String,
+    pub issued: u64,
+    pub state: JobState,
+    /// Digest of the words supplied or refused: a retry with the same words
+    /// gets the same answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub words: Option<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Operation {
@@ -216,6 +240,8 @@ pub(crate) struct Record {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending: Option<Pending>,
     pub operations: Vec<Operation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft: Option<DraftJob>,
 }
 
 /// What Mousse, never the bot, says of a published reply.
@@ -282,12 +308,9 @@ pub(crate) trait Ports {
         selection: &Selection,
         repeat: Option<&str>,
     ) -> Result<Option<Context>>;
-    /// A tool-free draft from the owner's own notes; `None`: nothing found.
-    async fn draft(
-        &mut self,
-        context: &Context,
-        selection: &Selection,
-    ) -> Result<Option<(String, Vec<File>)>>;
+    /// The owner's personal bot `bot` as this device runs it, for a draft:
+    /// its Mousse bot, key and runner. `None`: not run here for this owner.
+    async fn runner(&mut self, bot: &str) -> Result<Option<Value>>;
     /// Seal the reply under the conversation's epoch key and sign it with the
     /// bot's key: the encoded `wire::approvals::Publication`.
     async fn prepare(&mut self, delivery: &Delivery) -> Result<Vec<u8>>;
@@ -713,6 +736,51 @@ pub(crate) struct Approvals<'p, P: Ports> {
     ports: &'p mut P,
     /// Groups whose cards changed, for `groups.changed`.
     touched: BTreeSet<String>,
+    /// Draft jobs written as pending, for `groups.approvals.draft.needed`:
+    /// (Group, job).
+    needed: BTreeSet<(String, String)>,
+}
+
+/// A draft job waits on the owner's desktop: the card is not shown yet.
+fn drafting(row: &Record) -> bool {
+    row.state == State::Nothing
+        && row
+            .draft
+            .as_ref()
+            .is_some_and(|d| d.state == JobState::Pending)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct JobInput {
+    job_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct Supply {
+    job_id: String,
+    text: String,
+    #[serde(default)]
+    files: Vec<File>,
+}
+
+#[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum Why {
+    NotFound,
+    Failed,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct Fail {
+    job_id: String,
+    reason: Why,
+}
+
+fn words_digest(text: &str, files: &[File]) -> Result<String> {
+    digest(&json!({"text": text, "files": files}))
 }
 
 #[derive(Deserialize)]
@@ -774,15 +842,21 @@ impl<'p, P: Ports> Approvals<'p, P> {
         Self {
             ports,
             touched: BTreeSet::new(),
+            needed: BTreeSet::new(),
         }
     }
 
-    /// `groups.changed` for each Group whose cards changed: no words.
+    /// `groups.changed` for each Group whose cards changed, and
+    /// `groups.approvals.draft.needed` for each pending draft job, already
+    /// stored: IDs only, never words.
     pub(crate) fn events(&self) -> Vec<Value> {
-        self.touched
-            .iter()
-            .map(|g| json!({"ev": "groups.changed", "groupId": g, "reason": "permissions", "what": "approvals"}))
-            .collect()
+        let changed = self.touched.iter().map(
+            |g| json!({"ev": "groups.changed", "groupId": g, "reason": "permissions", "what": "approvals"}),
+        );
+        let needed = self.needed.iter().map(
+            |(g, job)| json!({"ev": "groups.approvals.draft.needed", "groupId": g, "jobId": job}),
+        );
+        changed.chain(needed).collect()
     }
 
     fn time(&self, row: Option<&Record>) -> Result<u64> {
@@ -821,6 +895,11 @@ impl<'p, P: Ports> Approvals<'p, P> {
             return Err(STALE);
         }
         self.touched.insert(next.context.group_id.clone());
+        // Announced only once stored: a restart finds it again.
+        if let Some(d) = next.draft.as_ref().filter(|_| drafting(&next)) {
+            self.needed
+                .insert((next.context.group_id.clone(), d.job.clone()));
+        }
         Ok(next)
     }
 
@@ -848,15 +927,24 @@ impl<'p, P: Ports> Approvals<'p, P> {
         Ok(Some(c))
     }
 
-    async fn draft(&mut self, c: &Context, selection: &Selection) -> Answer {
+    /// Ask for the bot's draft: a new pending job, stored with the card and
+    /// announced after. Only for an asker the verified state lets have this
+    /// bot's private answers (`can_today`); otherwise nothing is offered and
+    /// no private memory is read. The card holds no words until supplied.
+    fn begin(&self, c: &Context) -> Result<(Answer, Option<DraftJob>)> {
         if c.release == Release::OthersSource {
-            return empty(Nothing::OthersSource);
+            return Ok((empty(Nothing::OthersSource), None));
         }
-        match self.ports.draft(c, selection).await {
-            Ok(None) => empty(Nothing::NotFound),
-            Ok(Some((text, files))) => answer_of(text, files),
-            Err(_) => empty(Nothing::Failed),
+        if !c.can_today {
+            return Ok((empty(Nothing::Failed), None));
         }
+        let job = DraftJob {
+            job: random_id()?,
+            issued: self.time(None)?,
+            state: JobState::Pending,
+            words: None,
+        };
+        Ok((empty(Nothing::Failed), Some(job)))
     }
 
     /// Internal: a card for a request that needs its owner. Never offered to
@@ -878,7 +966,7 @@ impl<'p, P: Ports> Approvals<'p, P> {
         if self.time(None)? >= c.started + DAY {
             return Err(EXPIRED);
         }
-        let answer = self.draft(&c, &Selection::default()).await;
+        let (answer, draft) = self.begin(&c)?;
         let mut row = Record {
             revision: 0,
             at: c.started,
@@ -894,6 +982,7 @@ impl<'p, P: Ports> Approvals<'p, P> {
             sent_as: None,
             pending: None,
             operations: Vec::new(),
+            draft,
         };
         proposal(&mut row, c, answer)?;
         let row = self.write(row, None).await?;
@@ -918,7 +1007,7 @@ impl<'p, P: Ports> Approvals<'p, P> {
             let shown = matches!(
                 row.state,
                 State::Open | State::Nothing | State::Sending | State::Today
-            );
+            ) && !drafting(&row);
             if shown && row.context.release != Release::OwnerOnly {
                 cards.push(card(&row)?);
             }
@@ -975,6 +1064,10 @@ impl<'p, P: Ports> Approvals<'p, P> {
             .into_iter()
             .find(|r| r.approval_id == approval)
             .ok_or(VOID)?;
+        // No words yet: nothing to decide on, and never seen by the owner.
+        if drafting(&row) {
+            return Err(VOID);
+        }
         if action != "end" && expected != Some(card_digest(&row)?.as_str()) {
             return Err(VOID);
         }
@@ -1109,10 +1202,10 @@ impl<'p, P: Ports> Approvals<'p, P> {
         if !without && changed.iter().any(|x| *x != Change::Readers) {
             return Err(VOID);
         }
-        let mut answer = if without {
-            self.draft(&c, &selection).await
+        let (mut answer, draft) = if without {
+            self.begin(&c)?
         } else {
-            row.answer.clone()
+            (row.answer.clone(), row.draft.clone())
         };
         if let Some(text) = r.text {
             if answer.nothing.is_some()
@@ -1128,6 +1221,7 @@ impl<'p, P: Ports> Approvals<'p, P> {
         let mut next = row;
         next.operations = operations;
         proposal(&mut next, c, answer)?;
+        next.draft = draft;
         next.changed = Some(changed);
         next.selection = selection;
         // The card's digest does not cover operations: it is the card stored.
@@ -1195,19 +1289,21 @@ impl<'p, P: Ports> Approvals<'p, P> {
         if row.sent_as.is_some() {
             return self.write(ended, None).await;
         }
-        // A new question or source needs a new draft; never one while a
-        // queued OK is being sent.
-        let answer = if changed.iter().any(|x| *x != Change::Readers) {
+        // A new question or source needs a new draft, and so does any
+        // change while one was asked for (that job ends unanswered); never
+        // one while a queued OK is being sent.
+        let (answer, draft) = if changed.iter().any(|x| *x != Change::Readers) || drafting(&row) {
             if row.pending.is_some() {
-                empty(Nothing::Failed)
+                (empty(Nothing::Failed), None)
             } else {
-                self.draft(&c, &row.selection).await
+                self.begin(&c)?
             }
         } else {
-            row.answer.clone()
+            (row.answer.clone(), row.draft.clone())
         };
         let mut next = ended;
         proposal(&mut next, c, answer)?;
+        next.draft = draft;
         next.changed = Some(changed);
         next.issued = None;
         next.until = None;
@@ -1433,6 +1529,154 @@ impl<'p, P: Ports> Approvals<'p, P> {
         sent(&result)
     }
 
+    /// The record holding draft job `job`: `not_available` when no card
+    /// holds it (never one, or redrawn since), `approval_void` when its card
+    /// was void, `expired` once its day is over.
+    async fn job_row(&mut self, job: &str) -> Result<Record> {
+        if !public(job) {
+            return Err(INVALID);
+        }
+        let row = self
+            .read()
+            .await?
+            .into_iter()
+            .find(|r| r.draft.as_ref().is_some_and(|d| d.job == job))
+            .ok_or(NOT_AVAILABLE)?;
+        if self.time(Some(&row))? >= row.context.started + DAY {
+            return Err(EXPIRED);
+        }
+        if row.state == State::Void {
+            return Err(VOID);
+        }
+        Ok(row)
+    }
+
+    /// A pending job checked again now: the signed request, its exact
+    /// question and version, the asker's rights (`answer` and
+    /// `private_answers`), the sources, the readers and the day. Anything
+    /// changed ends this job (the card is void, or redrawn with a new job);
+    /// what cannot be checked now leaves it pending.
+    /// Returns the record and the bot as this device runs it.
+    async fn live(&mut self, row: Record) -> Result<(Record, Value)> {
+        let job = row.draft.as_ref().map(|d| d.job.clone()).ok_or(CHECK)?;
+        let fresh = self.refresh(row, false).await?;
+        let same = fresh.draft.as_ref().is_some_and(|d| d.job == job);
+        if !same || !drafting(&fresh) || !fresh.context.can_today {
+            return Err(VOID);
+        }
+        // The bot must still be run here, for this owner.
+        let bot = self
+            .ports
+            .runner(&fresh.context.bot_id)
+            .await?
+            .ok_or(NOT_AVAILABLE)?;
+        Ok((fresh, bot))
+    }
+
+    /// `groups.approvals.draft.context`: what the bot drafts from, for the
+    /// owner's desktop only. Checked again now; never for an asker without
+    /// this bot's private answers.
+    pub(crate) async fn draft_context(&mut self, input: &Value) -> Result<Value> {
+        let j: JobInput = serde_json::from_value(input.clone()).map_err(|_| INVALID)?;
+        let row = self.job_row(&j.job_id).await?;
+        if !drafting(&row) {
+            return Err(NOT_AVAILABLE);
+        }
+        let (row, bot) = self.live(row).await?;
+        let d = row.draft.as_ref().ok_or(CHECK)?;
+        let c = &row.context;
+        let mut v = json!({
+            "jobId": d.job, "groupId": c.group_id, "bot": bot, "ownerId": c.owner_id,
+            "requestId": c.request_id, "messageId": c.message_id,
+            "question": c.question, "questionVersion": c.question_version,
+            "channelId": c.channel_id, "askerId": c.asker_id, "askerName": c.asker_name,
+            "audience": c.audience, "selection": row.selection,
+            "rightsVersion": c.rights_version, "sourceVersion": c.source_version,
+            "issued": d.issued, "expires": c.started + DAY,
+        });
+        if let Some(conv) = &c.conversation_id {
+            v["conversationId"] = json!(conv);
+        }
+        Ok(v)
+    }
+
+    /// `groups.approvals.draft.supply`: the bot's words for a pending job.
+    /// Checked again first. It only opens the card with these words: it
+    /// never sends anything, and the owner still decides. The same words
+    /// again answer `{}`; other words for a supplied job, `id_conflict`.
+    /// Words that cannot be offered (too long, hidden characters) leave the
+    /// card at nothing.
+    pub(crate) async fn supply(&mut self, input: &Value) -> Result<Value> {
+        let s: Supply = serde_json::from_value(input.clone()).map_err(|_| INVALID)?;
+        let words = words_digest(&s.text, &s.files)?;
+        let row = self.job_row(&s.job_id).await?;
+        let d = row.draft.clone().ok_or(CHECK)?;
+        match d.state {
+            JobState::Pending if row.state == State::Nothing => {}
+            JobState::Supplied | JobState::Failed if d.words.as_deref() == Some(words.as_str()) => {
+                return Ok(json!({}));
+            }
+            JobState::Supplied => return Err(CONFLICT),
+            _ => return Err(NOT_AVAILABLE),
+        }
+        let (row, _) = self.live(row).await?;
+        let answer = answer_of(s.text, s.files);
+        let mut next = row;
+        let failed = answer.nothing.is_some();
+        next.state = if failed { State::Nothing } else { State::Open };
+        next.answer = answer;
+        next.draft = Some(DraftJob {
+            state: if failed {
+                JobState::Failed
+            } else {
+                JobState::Supplied
+            },
+            words: Some(words),
+            ..d
+        });
+        self.write(next, None).await?;
+        Ok(json!({}))
+    }
+
+    /// `groups.approvals.draft.fail`: the bot has nothing to offer. The card
+    /// stays at nothing, silent and closeable; never retried.
+    pub(crate) async fn fail(&mut self, input: &Value) -> Result<Value> {
+        let f: Fail = serde_json::from_value(input.clone()).map_err(|_| INVALID)?;
+        let row = self.job_row(&f.job_id).await?;
+        let d = row.draft.clone().ok_or(CHECK)?;
+        match d.state {
+            JobState::Pending if row.state == State::Nothing => {}
+            JobState::Failed => return Ok(json!({})),
+            JobState::Supplied => return Err(CONFLICT),
+            JobState::Pending => return Err(NOT_AVAILABLE),
+        }
+        let mut next = row;
+        next.answer = empty(match f.reason {
+            Why::NotFound => Nothing::NotFound,
+            Why::Failed => Nothing::Failed,
+        });
+        next.draft = Some(DraftJob {
+            state: JobState::Failed,
+            ..d
+        });
+        self.write(next, None).await?;
+        Ok(json!({}))
+    }
+
+    /// After a restart: announce every draft job still pending, again.
+    pub(crate) async fn announce(&mut self) -> Result<()> {
+        let now = self.time(None)?;
+        for row in self.read().await? {
+            if let Some(d) = row.draft.as_ref().filter(|_| drafting(&row)) {
+                if now < row.context.started + DAY {
+                    self.needed
+                        .insert((row.context.group_id.clone(), d.job.clone()));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// After a restart: finish what was pending, and bring every card up to date.
     pub(crate) async fn recover(&mut self) -> Result<()> {
         let mut held = false;
@@ -1473,6 +1717,9 @@ pub(crate) async fn call<P: Ports>(
         "groups.approvals.decide" => engine.decide(&input).await,
         "groups.approvals.revise" => engine.revise(&input).await,
         "groups.approvals.end" => engine.end(&input).await,
+        "groups.approvals.draft.context" => engine.draft_context(&input).await,
+        "groups.approvals.draft.supply" => engine.supply(&input).await,
+        "groups.approvals.draft.fail" => engine.fail(&input).await,
         _ => Err(INVALID),
     };
     // Tell the owner's windows even when a refresh changed cards and the
@@ -1552,6 +1799,8 @@ mod tests {
         lose_sent_write: bool,
         /// What the profile holds as waiting agreements, if not the default.
         agreements: Option<Vec<Value>>,
+        /// Whether this device runs the bot for this owner.
+        runs: bool,
     }
 
     fn fake() -> Fake {
@@ -1559,6 +1808,7 @@ mod tests {
             owner: h(7),
             now: 2_000,
             midnight: 50_000,
+            runs: true,
             ..Fake::default()
         };
         f.contexts.insert("r1".into(), context("r1"));
@@ -1623,19 +1873,10 @@ mod tests {
             }
             Ok(self.contexts.get(request).cloned())
         }
-        async fn draft(
-            &mut self,
-            _: &Context,
-            _: &Selection,
-        ) -> Result<Option<(String, Vec<File>)>> {
-            Ok(Some((
-                WORDS.into(),
-                vec![File {
-                    name: "plan.txt".into(),
-                    base64: "cGxhbg==".into(),
-                    photo: false,
-                }],
-            )))
+        async fn runner(&mut self, bot: &str) -> Result<Option<Value>> {
+            Ok(self
+                .runs
+                .then(|| json!({"botId": bot, "mousseBotId": "mb-helper"})))
         }
         async fn prepare(&mut self, d: &Delivery) -> Result<Vec<u8>> {
             self.prepared.push(d.clone());
@@ -1660,8 +1901,51 @@ mod tests {
         }
     }
 
+    fn plan() -> Value {
+        json!([{"name": "plan.txt", "base64": "cGxhbg==", "photo": false}])
+    }
+
+    /// The pending draft job of `request`'s card.
+    fn job(f: &Fake, request: &str) -> String {
+        let row = &f.rows[request];
+        assert!(drafting(row), "no pending draft for {request}");
+        row.draft.as_ref().unwrap().job.clone()
+    }
+
+    fn needed(events: &[Value]) -> Vec<String> {
+        events
+            .iter()
+            .filter(|e| e["ev"] == "groups.approvals.draft.needed")
+            .map(|e| e["jobId"].as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    /// What the owner's desktop does: hear the event, read the context,
+    /// supply the words, through the engine's own calls.
+    async fn desktop_supplies(f: &mut Fake, request: &str, text: &str) -> Result<Value> {
+        let job = job(f, request);
+        let input = json!({"jobId": job}).to_string();
+        let (context, events) = call(&mut *f, "groups.approvals.draft.context", &input).await?;
+        assert!(events.is_empty());
+        assert_eq!(context["requestId"], request);
+        let input = json!({"jobId": job, "text": text, "files": plan()});
+        call(&mut *f, "groups.approvals.draft.supply", &input.to_string())
+            .await
+            .map(|(v, _)| v)
+    }
+
+    async fn open(f: &mut Fake, request: &str) -> Value {
+        let mut engine = Approvals::new(&mut *f);
+        let drawn = engine.propose(request).await.unwrap();
+        let events = engine.events();
+        assert_eq!(drawn["state"], "nothing");
+        assert_eq!(needed(&events).len(), 1);
+        desktop_supplies(f, request, WORDS).await.unwrap();
+        card(&f.rows[request]).unwrap()
+    }
+
     async fn open_card(f: &mut Fake) -> Value {
-        Approvals::new(f).propose("r1").await.unwrap()
+        open(f, "r1").await
     }
 
     fn decide(card: &Value, op: &str, decision: &str) -> String {
@@ -1928,7 +2212,7 @@ mod tests {
             let mut f = fake();
             f.contexts.insert("r2".into(), context("r2"));
             let first = open_card(&mut f).await;
-            let second = Approvals::new(&mut f).propose("r2").await.unwrap();
+            let second = open(&mut f, "r2").await;
             // r1's readers shrink with no new audience version: it can't be
             // compared (an asker who left, say).
             let c = f.contexts.get_mut("r1").unwrap();
@@ -1994,6 +2278,305 @@ mod tests {
                 Approvals::new(&mut f).propose("r1").await.unwrap_err(),
                 CHECK
             );
+        });
+    }
+    #[test]
+    fn a_card_waits_unseen_for_its_draft_and_the_event_has_no_words() {
+        run(async {
+            let mut f = fake();
+            let mut engine = Approvals::new(&mut f);
+            engine.propose("r1").await.unwrap();
+            let events = engine.events();
+            let jobs = needed(&events);
+            assert_eq!(jobs.len(), 1);
+            for e in &events {
+                let text = e.to_string();
+                assert!(
+                    !text.contains(QUESTION) && !text.contains("launch"),
+                    "{text}"
+                );
+                if e["ev"] == "groups.approvals.draft.needed" {
+                    let keys: BTreeSet<&str> =
+                        e.as_object().unwrap().keys().map(String::as_str).collect();
+                    assert_eq!(keys, BTreeSet::from(["ev", "groupId", "jobId"]));
+                    assert_eq!(e["groupId"], h(1));
+                }
+            }
+            // Stored before it was announced; not shown, nothing to decide.
+            assert_eq!(job(&f, "r1"), jobs[0]);
+            let (list, _) = call(&mut f, "groups.approvals.list", "{}").await.unwrap();
+            assert!(list["cards"].as_array().unwrap().is_empty());
+            let approval = f.rows["r1"].approval_id.clone();
+            let digest = card_digest(&f.rows["r1"]).unwrap();
+            let reject = json!({"approvalId": approval, "opId": "op1", "digest": digest, "decision": "reject"});
+            assert_eq!(
+                call(&mut f, "groups.approvals.decide", &reject.to_string())
+                    .await
+                    .unwrap_err(),
+                VOID
+            );
+        });
+    }
+
+    #[test]
+    fn a_supplied_draft_opens_the_card_and_sends_nothing() {
+        run(async {
+            let mut f = fake();
+            let card = open_card(&mut f).await;
+            assert_eq!(card["state"], "open");
+            assert_eq!(card["text"], WORDS);
+            assert_eq!(f.publishes, 0);
+            assert!(f.prepared.is_empty() && f.effects.is_empty());
+            let (list, _) = call(&mut f, "groups.approvals.list", "{}").await.unwrap();
+            assert_eq!(list["cards"][0]["approvalId"], card["approvalId"]);
+        });
+    }
+
+    #[test]
+    fn a_pending_draft_is_announced_again_after_a_restart() {
+        run(async {
+            let mut f = fake();
+            Approvals::new(&mut f).propose("r1").await.unwrap();
+            let pending = job(&f, "r1");
+            // A new process: nothing in memory, only the stored card.
+            let mut engine = Approvals::new(&mut f);
+            engine.announce().await.unwrap();
+            assert_eq!(needed(&engine.events()), vec![pending.clone()]);
+            drop(engine);
+            desktop_supplies(&mut f, "r1", WORDS).await.unwrap();
+            assert_eq!(f.rows["r1"].state, State::Open);
+            // Settled jobs are never announced again.
+            let mut engine = Approvals::new(&mut f);
+            engine.announce().await.unwrap();
+            assert!(needed(&engine.events()).is_empty());
+        });
+    }
+
+    #[test]
+    fn the_context_is_refused_once_the_asker_loses_private_answers() {
+        run(async {
+            let mut f = fake();
+            Approvals::new(&mut f).propose("r1").await.unwrap();
+            let old = job(&f, "r1");
+            let c = f.contexts.get_mut("r1").unwrap();
+            c.can_today = false;
+            c.rights_version = "r2".into();
+            let input = json!({"jobId": old}).to_string();
+            assert_eq!(
+                call(&mut f, "groups.approvals.draft.context", &input)
+                    .await
+                    .unwrap_err(),
+                VOID
+            );
+            // Redrawn with no draft asked: no private memory for this asker.
+            let row = &f.rows["r1"];
+            assert!(row.draft.is_none());
+            assert_eq!(row.state, State::Nothing);
+            assert_eq!(row.changed, Some(vec![Change::Rights]));
+            let supply = json!({"jobId": old, "text": WORDS}).to_string();
+            assert!(call(&mut f, "groups.approvals.draft.supply", &supply)
+                .await
+                .is_err());
+            assert_eq!(f.rows["r1"].answer.text, "");
+        });
+    }
+
+    #[test]
+    fn no_draft_is_asked_for_an_asker_without_private_answers() {
+        run(async {
+            let mut f = fake();
+            f.contexts.get_mut("r1").unwrap().can_today = false;
+            let mut engine = Approvals::new(&mut f);
+            let card = engine.propose("r1").await.unwrap();
+            assert!(needed(&engine.events()).is_empty());
+            assert_eq!(card["state"], "nothing");
+            assert!(f.rows["r1"].draft.is_none());
+        });
+    }
+
+    #[test]
+    fn the_context_is_refused_after_the_day_and_after_a_new_question() {
+        run(async {
+            let mut f = fake();
+            Approvals::new(&mut f).propose("r1").await.unwrap();
+            let first = job(&f, "r1");
+            f.contexts.get_mut("r1").unwrap().question_version = "q2".into();
+            assert_eq!(
+                call(
+                    &mut f,
+                    "groups.approvals.draft.context",
+                    &json!({"jobId": first}).to_string()
+                )
+                .await
+                .unwrap_err(),
+                VOID
+            );
+            // The card was redrawn with a new job; the old one is gone.
+            let second = job(&f, "r1");
+            assert_ne!(second, first);
+            assert_eq!(f.rows["r1"].changed, Some(vec![Change::Question]));
+            assert_eq!(
+                call(
+                    &mut f,
+                    "groups.approvals.draft.context",
+                    &json!({"jobId": first}).to_string()
+                )
+                .await
+                .unwrap_err(),
+                NOT_AVAILABLE
+            );
+            // A day after the question: expired, and never opened.
+            f.now = 1_000 + DAY;
+            assert_eq!(
+                call(
+                    &mut f,
+                    "groups.approvals.draft.context",
+                    &json!({"jobId": second}).to_string()
+                )
+                .await
+                .unwrap_err(),
+                EXPIRED
+            );
+            let late = json!({"jobId": second, "text": WORDS}).to_string();
+            assert_eq!(
+                call(&mut f, "groups.approvals.draft.supply", &late)
+                    .await
+                    .unwrap_err(),
+                EXPIRED
+            );
+            assert_ne!(f.rows["r1"].state, State::Open);
+        });
+    }
+
+    #[test]
+    fn a_stale_supply_is_refused_and_opens_nothing() {
+        run(async {
+            let mut f = fake();
+            Approvals::new(&mut f).propose("r1").await.unwrap();
+            let old = job(&f, "r1");
+            // The question changed after the context was read.
+            let c = f.contexts.get_mut("r1").unwrap();
+            c.question = "Is the launch off?".into();
+            c.question_version = "q2".into();
+            let supply = json!({"jobId": old, "text": WORDS}).to_string();
+            assert_eq!(
+                call(&mut f, "groups.approvals.draft.supply", &supply)
+                    .await
+                    .unwrap_err(),
+                VOID
+            );
+            assert!(drafting(&f.rows["r1"]));
+            assert_eq!(f.rows["r1"].answer.text, "");
+            let (list, _) = call(&mut f, "groups.approvals.list", "{}").await.unwrap();
+            assert!(list["cards"].as_array().unwrap().is_empty());
+            // A bot this device no longer runs: no context, no words.
+            f.runs = false;
+            let new = job(&f, "r1");
+            assert_eq!(
+                call(
+                    &mut f,
+                    "groups.approvals.draft.context",
+                    &json!({"jobId": new}).to_string()
+                )
+                .await
+                .unwrap_err(),
+                NOT_AVAILABLE
+            );
+        });
+    }
+
+    #[test]
+    fn a_supply_is_idempotent_by_job() {
+        run(async {
+            let mut f = fake();
+            Approvals::new(&mut f).propose("r1").await.unwrap();
+            let pending = job(&f, "r1");
+            desktop_supplies(&mut f, "r1", WORDS).await.unwrap();
+            let revision = f.rows["r1"].revision;
+            let again = json!({"jobId": pending, "text": WORDS, "files": plan()}).to_string();
+            let (out, events) = call(&mut f, "groups.approvals.draft.supply", &again)
+                .await
+                .unwrap();
+            assert_eq!(out, json!({}));
+            assert!(events.is_empty());
+            assert_eq!(f.rows["r1"].revision, revision);
+            let other = json!({"jobId": pending, "text": "Friday.", "files": plan()}).to_string();
+            assert_eq!(
+                call(&mut f, "groups.approvals.draft.supply", &other)
+                    .await
+                    .unwrap_err(),
+                CONFLICT
+            );
+            assert_eq!(f.rows["r1"].answer.text, WORDS);
+            let fail = json!({"jobId": pending, "reason": "failed"}).to_string();
+            assert_eq!(
+                call(&mut f, "groups.approvals.draft.fail", &fail)
+                    .await
+                    .unwrap_err(),
+                CONFLICT
+            );
+        });
+    }
+
+    #[test]
+    fn a_failed_draft_stays_nothing_and_closeable() {
+        run(async {
+            let mut f = fake();
+            Approvals::new(&mut f).propose("r1").await.unwrap();
+            let pending = job(&f, "r1");
+            let fail = json!({"jobId": pending, "reason": "failed"}).to_string();
+            assert_eq!(
+                call(&mut f, "groups.approvals.draft.fail", &fail)
+                    .await
+                    .unwrap()
+                    .0,
+                json!({})
+            );
+            assert_eq!(
+                call(&mut f, "groups.approvals.draft.fail", &fail)
+                    .await
+                    .unwrap()
+                    .0,
+                json!({})
+            );
+            let (list, _) = call(&mut f, "groups.approvals.list", "{}").await.unwrap();
+            let card = list["cards"][0].clone();
+            assert_eq!(card["state"], "nothing");
+            assert_eq!(card["nothing"], "failed");
+            // No late words, and no revise on nothing.
+            let late = json!({"jobId": pending, "text": WORDS}).to_string();
+            assert_eq!(
+                call(&mut f, "groups.approvals.draft.supply", &late)
+                    .await
+                    .unwrap_err(),
+                NOT_AVAILABLE
+            );
+            let revise = json!({"approvalId": card["approvalId"], "opId": "op1", "digest": card["digest"], "text": WORDS});
+            assert_eq!(
+                call(&mut f, "groups.approvals.revise", &revise.to_string())
+                    .await
+                    .unwrap_err(),
+                VOID
+            );
+            // Words that can't be offered fail the same way.
+            let mut g = fake();
+            Approvals::new(&mut g).propose("r1").await.unwrap();
+            let hidden = json!({"jobId": job(&g, "r1"), "text": "a\u{202E}b"}).to_string();
+            call(&mut g, "groups.approvals.draft.supply", &hidden)
+                .await
+                .unwrap();
+            assert_eq!(g.rows["r1"].state, State::Nothing);
+            assert_eq!(g.rows["r1"].answer.nothing, Some(Nothing::Failed));
+            // Closing it is the owner's choice alone.
+            let (out, _) = call(
+                &mut f,
+                "groups.approvals.decide",
+                &decide(&card, "op2", "reject"),
+            )
+            .await
+            .unwrap();
+            assert_eq!(out["state"], "rejected");
+            assert_eq!(f.publishes, 0);
         });
     }
 }

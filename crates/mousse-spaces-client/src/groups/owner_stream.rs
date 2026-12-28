@@ -486,9 +486,9 @@ pub(crate) struct BotSeat {
     pub client: spaces_client::BotClient<'static>,
 }
 
-/// `approvals::Ports` for one Group of this profile. Policy state
-/// (`current`, `agreements`) and the draft run are not here yet: they
-/// answer `cannot_check` until `groups/policy.rs` lands.
+/// `approvals::Ports` for one Group of this profile. The bot's draft is not
+/// made here: the engine asks the owner's desktop for it
+/// (`groups.approvals.draft.*`), and this says which bot this device runs.
 pub(crate) struct ApprovalIo<'a, 'b> {
     io: OwnerIo<'a, 'b>,
     owner_hex: String,
@@ -500,17 +500,15 @@ pub(crate) struct ApprovalIo<'a, 'b> {
     /// call. `None`: it could not be verified, so no card is drawn or
     /// refreshed and nothing waits (`cannot_check`).
     policy: Option<super::policy::PolicyState>,
-    /// Tests only: the owner's draft, standing in for the tool-free draft
-    /// run this device does not have (see `draft`).
-    #[cfg(test)]
-    draft_for_test: Option<String>,
+    /// This owner's committed personal admissions here: (bot ID hex, Mousse
+    /// bot ID), read from the admission journal before the call.
+    admitted: Vec<(String, String)>,
 }
 
 impl<'a, 'b> ApprovalIo<'a, 'b> {
-    /// Tests only: draw cards with this draft, as a working draft run would.
-    #[cfg(test)]
-    pub(crate) fn with_test_draft(mut self, text: &str) -> Self {
-        self.draft_for_test = Some(text.to_owned());
+    /// The personal bots this profile admitted, for a draft's runner.
+    pub(crate) fn with_admitted(mut self, admitted: Vec<(String, String)>) -> Self {
+        self.admitted = admitted;
         self
     }
 
@@ -527,8 +525,7 @@ impl<'a, 'b> ApprovalIo<'a, 'b> {
             bots,
             utc_offset_ms,
             policy,
-            #[cfg(test)]
-            draft_for_test: None,
+            admitted: Vec::new(),
         }
     }
     pub(crate) fn touched(&self) -> bool {
@@ -640,18 +637,27 @@ impl super::approvals::Ports for ApprovalIo<'_, '_> {
         }
         Ok(Some(context))
     }
-    async fn draft(
-        &mut self,
-        _context: &super::approvals::Context,
-        _selection: &super::approvals::Selection,
-    ) -> Result<Option<(String, Vec<super::approvals::File>)>> {
-        #[cfg(test)]
-        if let Some(text) = &self.draft_for_test {
-            return Ok(Some((text.clone(), Vec::new())));
-        }
-        // The tool-free draft run is not wired here: every card is drawn
-        // with nothing to offer (`nothing: failed`) until it is.
-        Err(CHECK)
+    async fn runner(&mut self, bot: &str) -> Result<Option<serde_json::Value>> {
+        let Ok(id) = Self::id16(bot) else {
+            return Ok(None);
+        };
+        // This owner's personal bot, its key held here, its session open as
+        // that bot for this owner, and admitted by this profile.
+        let Some(seat) = self
+            .bots
+            .iter()
+            .find(|s| s.client.bot() == id && s.client.owner() == self.io.owner())
+        else {
+            return Ok(None);
+        };
+        let Some((_, mousse)) = self.admitted.iter().find(|(b, _)| b == bot) else {
+            return Ok(None);
+        };
+        let key = hex::encode(Sha256::digest(seat.key.public_key().as_bytes()));
+        Ok(Some(serde_json::json!({
+            "botId": bot, "mousseBotId": mousse, "keyHash": key,
+            "runnerDeviceId": hex::encode(self.io.client.device_id()),
+        })))
     }
     async fn prepare(&mut self, d: &super::approvals::Delivery) -> Result<Vec<u8>> {
         let c = &d.context;
