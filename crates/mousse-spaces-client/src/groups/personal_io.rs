@@ -295,6 +295,10 @@ impl Ports for Live<'_> {
         if !client.supports_private() {
             return Step::Uncertain;
         }
+        // The owner stream takes only entries sealed by an announced seal
+        // key of this member: announce this device's, once (idempotent),
+        // as the private views do. Without it nothing could ever be written.
+        super::private::enroll(&self.profile.db, &self.scope, &mut client).await;
         let Ok(place) = super::owner_ops::general(&mut client).await else {
             return Step::Uncertain;
         };
@@ -665,6 +669,7 @@ impl Live<'_> {
         if !client.supports_private() {
             return Err(CANNOT_CHECK);
         }
+        super::private::enroll(&self.profile.db, &self.scope, &mut client).await;
         let place = super::owner_ops::general(&mut client).await?;
         // A read only: no authority confirms anything here.
         let mut io = OwnerIo::new(
