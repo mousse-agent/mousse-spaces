@@ -717,6 +717,50 @@ impl RemoteSession<'_> {
         self.0.roles()
     }
 
+    // Private conversations: the server's view of `Session`'s private_* calls.
+    pub fn private_list(&self, channel: Id) -> Result<Vec<crate::PrivateRow>> {
+        self.0.private_list(channel)
+    }
+    pub fn private_start(
+        &self,
+        id: Id,
+        channel: Id,
+        under: Option<Id>,
+        with: &[Id],
+        first: &[u8],
+        key: &crate::EpochKey,
+    ) -> Result<u64> {
+        self.0.private_start(id, channel, under, with, first, key)
+    }
+    pub fn private_send(&self, id: Id, epoch: u64, signed: &[u8]) -> Result<u64> {
+        self.0.private_send(id, epoch, signed)
+    }
+    pub fn private_open(&self, id: Id, after: u64) -> Result<crate::PrivateOpen> {
+        self.0.private_open(id, after)
+    }
+    pub fn private_add(&self, id: Id, member: Id) -> Result<u64> {
+        self.0.private_add(id, member)
+    }
+    pub fn private_remove(&self, id: Id, member: Id) -> Result<u64> {
+        self.0.private_remove(id, member)
+    }
+    pub fn private_rekey(&self, id: Id, epoch: u64, key: &crate::EpochKey) -> Result<()> {
+        self.0.private_rekey(id, epoch, key)
+    }
+    pub fn private_mark_read(&self, id: Id, seq: u64) -> Result<u64> {
+        self.0.private_mark_read(id, seq)
+    }
+    pub fn private_enroll(&self, seal_key: &[u8], proof: &[u8]) -> Result<()> {
+        self.0.private_enroll(seal_key, proof)
+    }
+    pub fn private_devices(
+        &self,
+        place: crate::PrivatePlace,
+        whose: &[Id],
+    ) -> Result<Vec<crate::SealDevice>> {
+        self.0.private_devices(place, whose)
+    }
+
     /// A bot's `answer` right at the current revision. Members only.
     pub fn answer_right(&self, bot: Id) -> Result<spaces_core::wire::roles::RightRead> {
         self.0.answer_right(bot)

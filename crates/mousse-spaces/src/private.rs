@@ -173,16 +173,23 @@ pub(crate) fn rekey(session: &RemoteSession<'_>, group: Id, body: &[u8]) -> Resu
 pub(crate) fn devices(session: &RemoteSession<'_>, body: &[u8]) -> Result<Vec<u8>> {
     open_gate()?;
     let r = Devices::decode(body)?;
-    let devices = session
-        .private_devices(r.place, &r.members)?
+    // The place is a conversation the caller reads, or else a channel.
+    let listed = match session.private_devices(spaces_store::PrivatePlace::Conversation(r.place), &r.members) {
+        Ok(listed) => listed,
+        Err(_) => session.private_devices(spaces_store::PrivatePlace::Channel(r.place), &r.members)?,
+    };
+    let devices = listed
         .into_iter()
-        .map(|(member, device, seal, proof)| DeviceKey {
-            member,
-            device,
-            seal,
-            proof,
+        .map(|d| {
+            let seal = PublicKey::from_sec1(&d.seal_key).map_err(|_| wire::Invalid)?;
+            Ok(DeviceKey {
+                member: d.member,
+                device: d.device,
+                seal,
+                proof: d.proof,
+            })
         })
-        .collect();
+        .collect::<Result<Vec<_>>>()?;
     fits(DeviceKeys { devices }.encode())
 }
 
@@ -199,6 +206,9 @@ pub(crate) fn enroll(
     let r = Enroll::decode(body)?;
     let member = wire::private::enrolled_member(&r.proof, group, device, r.key)
         .map_err(|_| spaces_store::Error::from(spaces_core::Error::Denied))?;
-    session.private_enroll(member, device, r.key, &r.proof)?;
+    // The proof names this caller's member; the store writes only the
+    // caller's own device row.
+    let _ = member;
+    session.private_enroll(r.key.as_bytes(), &r.proof)?;
     Ok(Enrolled.encode())
 }

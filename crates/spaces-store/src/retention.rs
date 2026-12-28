@@ -76,6 +76,8 @@ pub(crate) fn purge(db: &Connection, now: u64) -> Result<()> {
     if cut == 0 {
         return Ok(());
     }
+    // Private replies expire under the same retention.
+    crate::private::purge(db, now)?;
     db.execute_batch(
         "CREATE TABLE IF NOT EXISTS channel_floor (
             channel BLOB PRIMARY KEY REFERENCES channels(id),

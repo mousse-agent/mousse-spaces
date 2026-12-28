@@ -698,7 +698,8 @@ impl Session<'_> {
 
     /// Add a person who can read the channel. They read from now on, and
     /// the conversation moves to a new epoch that needs a new key record.
-    pub fn private_add(&self, id: Id, member: Id) -> Result<()> {
+    /// Returns the conversation's epoch afterwards.
+    pub fn private_add(&self, id: Id, member: Id) -> Result<u64> {
         self.transaction(Immediate, |db, actor| {
             if reads_from(db, &actor, id)?.is_none() || matches!(actor, Principal::Bot(_)) {
                 return Err(Denied.into());
@@ -721,7 +722,7 @@ impl Session<'_> {
             {
                 advance(db, id)?;
             }
-            Ok(())
+            current_epoch(db, id)
         })
     }
 
@@ -730,7 +731,8 @@ impl Session<'_> {
     /// removed. The removed reader gets nothing further, also of older
     /// replies, and the conversation moves to a new epoch. Removing someone
     /// who is not a reader changes nothing.
-    pub fn private_remove(&self, id: Id, member: Id) -> Result<()> {
+    /// Returns the conversation's epoch afterwards.
+    pub fn private_remove(&self, id: Id, member: Id) -> Result<u64> {
         self.transaction(Immediate, |db, actor| {
             let Principal::Person { id: me, .. } = &actor else {
                 return Err(Denied.into());
@@ -764,7 +766,7 @@ impl Session<'_> {
                 )?;
                 advance(db, id)?;
             }
-            Ok(())
+            current_epoch(db, id)
         })
     }
 
