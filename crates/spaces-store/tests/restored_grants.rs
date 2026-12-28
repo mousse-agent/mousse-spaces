@@ -136,7 +136,6 @@ impl Atlas {
             .unwrap();
             mina.submit_genesis(&signed).unwrap();
         }
-        drop(mina);
         Self {
             root,
             store: Some(store),

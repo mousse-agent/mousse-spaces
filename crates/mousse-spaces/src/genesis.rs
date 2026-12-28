@@ -81,6 +81,7 @@ pub(crate) fn gate_genesis(session: &RemoteSession<'_>, group: Id) -> Option<Ver
 
 /// The genesis access state of `group` on a standalone server, for the
 /// private gate (`PrivateGate::configure`). `None` keeps the gate off.
+#[allow(dead_code)] // kept for the keeper launch path and its tests
 pub(crate) fn access_state(store: &Service, group: Id) -> Option<AccessState> {
     state(group, store.genesis(group).ok()?)
 }
@@ -89,6 +90,7 @@ pub(crate) fn access_state(store: &Service, group: Id) -> Option<AccessState> {
 /// changed since it was signed. Fails closed: a store that can't answer
 /// counts as changed. A Group without a record has no verified authority
 /// ([`verified_authority`]), which denies private actions just the same.
+#[allow(dead_code)] // kept for the keeper launch path and its tests
 pub(crate) fn owner_changed(store: &Service, group: Id) -> bool {
     match store.genesis(group) {
         Ok(Some(stored)) => !stored.owner_unchanged,

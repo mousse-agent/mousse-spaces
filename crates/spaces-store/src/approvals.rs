@@ -157,7 +157,10 @@ fn readers_now(db: &Connection, p: &Publication) -> Result<Option<Vec<Id>>> {
     Ok(Some(readers))
 }
 
-fn stored(db: &Connection, id: Id) -> Result<Option<(Hash, i64, Option<i64>, Vec<u8>)>> {
+/// A stored publication: its intent, issued and expiry times, and its bytes.
+type Stored = (Hash, i64, Option<i64>, Vec<u8>);
+
+fn stored(db: &Connection, id: Id) -> Result<Option<Stored>> {
     if !exists(db)? {
         return Ok(None);
     }
@@ -452,7 +455,6 @@ mod tests {
             Some(&mut crate::private::Released),
         )
         .unwrap();
-        drop(mina);
         Fixture {
             _root: root,
             store,

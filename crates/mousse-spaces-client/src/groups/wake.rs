@@ -17,6 +17,7 @@
 //!   the phone: events leave only through [`Profile::take_wakes`], which the
 //!   desktop runner calls; the hosted `plus_request` allowlist does not list
 //!   `groups.wake.take`.
+#![allow(dead_code)] // parts are wired once single-server (local) mode lands
 
 use super::requests::{self, Dispatch, VerifiedStep};
 use super::tools;

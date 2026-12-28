@@ -23,6 +23,10 @@
 //!    carries no key: candidate keys must come from a key read (any source;
 //!    the log decides). No member-facing frame serves other members' keys.
 //! 3. The log names no bot keys, so a bot's pass can't be verified.
+#![allow(dead_code)] // parts are wired once single-server (local) mode lands
+/// Each (role, member) pair's confirmed join position.
+type Joins = BTreeMap<([u8; 16], [u8; 16]), u64>;
+
 use super::policy::{
     Ability, AbilityKind, Access, Bot, External, Member, Place, PlaceKind, PolicySource, Right,
     RoleMembership, Subject, VerifiedStep, View,
@@ -148,10 +152,7 @@ pub fn join_id(group: &[u8; 16], role: &[u8; 16], member: &[u8; 16], joined: u64
 /// of the entry that put them in. Replayed from the anchor over the same
 /// entries [`confirmed`] checked; a membership end, a removal from the role
 /// or the role's removal drops it, so coming back is a new join.
-pub fn role_joins(
-    genesis: &GenesisRecord,
-    entries: &[(Entry, Receipt)],
-) -> Result<BTreeMap<([u8; 16], [u8; 16]), u64>> {
+pub fn role_joins(genesis: &GenesisRecord, entries: &[(Entry, Receipt)]) -> Result<Joins> {
     let mut state = AccessState::genesis(
         genesis.group,
         &genesis.owner_device,

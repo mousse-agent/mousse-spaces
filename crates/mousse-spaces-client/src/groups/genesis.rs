@@ -21,6 +21,7 @@
 //! unchanged, by the server's word and by what this device sees. Once an
 //! owner change is seen it stays denied. There is no other state: a Group
 //! without a verified authority is simply denied, like any other.
+#![allow(dead_code)] // parts are wired once single-server (local) mode lands
 use super::{connect, Profile};
 use crate::{profile::Binding, Result};
 use rusqlite::{params, Connection, OptionalExtension};
@@ -141,7 +142,7 @@ pub(super) enum Seen {
     Unknown,
     /// No record: no verified authority.
     Absent,
-    Held(GenesisStatus),
+    Held(Box<GenesisStatus>),
 }
 
 /// Read the genesis status on a session about to read the directory.
@@ -154,7 +155,7 @@ pub(super) async fn status<'a>(
     };
     let seen = match client.genesis_status().await {
         Ok(None) => Seen::Absent,
-        Ok(Some(status)) => Seen::Held(status),
+        Ok(Some(status)) => Seen::Held(Box::new(status)),
         Err(_) => Seen::Unknown,
     };
     (Ok(client), seen)
@@ -253,7 +254,7 @@ mod tests {
 
     fn held(owner: u8, changed: bool) -> Seen {
         let key = mousse_net_core::identity::SoftwareKey::from_secret_bytes(&[1; 32]).unwrap();
-        Seen::Held(GenesisStatus {
+        Seen::Held(Box::new(GenesisStatus {
             record: GenesisRecord {
                 group: [1; 16],
                 owner_device: key.public_key(),
@@ -263,7 +264,7 @@ mod tests {
                 keepers: None,
             },
             owner_changed: changed,
-        })
+        }))
     }
 
     #[test]

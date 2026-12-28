@@ -28,6 +28,7 @@
 //! approver, request version, expiry, ability, target bot, every input in
 //! order (every Invite included) and every receiver in order. A record
 //! whose stored digest differs is refused.
+#![allow(dead_code)] // parts are wired once single-server (local) mode lands
 use crate::{Failure, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value as Json};
@@ -2247,7 +2248,7 @@ mod chain_tests {
     fn a_stored_chain_verifies_from_its_own_slip_and_steps() {
         let s = slip();
         let p1 = pass(&s, 1, 2);
-        let rec = stored(&s, &[p1.clone()]);
+        let rec = stored(&s, std::slice::from_ref(&p1));
         assert_eq!(request_of(&rec), Some(R));
         let chain = stored_chain(&rec, &keys()).unwrap();
         assert_eq!(addressed(&chain), bot(2));
@@ -2298,7 +2299,7 @@ mod chain_tests {
         );
         // A bot this profile does not run.
         let foreign = pass(&s, 1, 9);
-        let rec = stored(&s, &[foreign.clone()]);
+        let rec = stored(&s, std::slice::from_ref(&foreign));
         assert!(
             stored_chain(&rec, &keys()).is_ok(),
             "passing to it is signed by bot 1"

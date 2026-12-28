@@ -36,6 +36,12 @@
 //! The journal holds IDs and digests only. Tool names, accounts, MCP metadata
 //! and schemas are never stored here or sent to the Group server; the desktop
 //! fills names from its own configuration.
+#![allow(dead_code)] // parts are wired once single-server (local) mode lands
+
+/// A stored approval: ability, version and its (resource, digest, disabled) pins.
+type ApprovalRow = (String, u64, Vec<(String, String, bool)>);
+/// A stored pin: digest, installation and the optional profile and calendar.
+type PinRow = ([u8; 32], String, Option<String>, Option<String>);
 
 use super::{commands, owner, roles};
 use crate::{object, profile::Profile, Failure, Result, DENIED, INVALID};
@@ -800,8 +806,7 @@ fn encode_plan(plan: &[Approved]) -> String {
 }
 
 fn parse_plan(raw: &str) -> Result<Vec<Approved>> {
-    let rows: Vec<(String, u64, Vec<(String, String, bool)>)> =
-        serde_json::from_str(raw).map_err(|_| INVALID)?;
+    let rows: Vec<ApprovalRow> = serde_json::from_str(raw).map_err(|_| INVALID)?;
     rows.into_iter()
         .map(|(ability, version, tools)| {
             let tools = tools
@@ -848,7 +853,7 @@ pub(crate) async fn save(profile: &mut Profile, input: &str) -> Result<Value> {
     let scope = ids.group_id.clone();
     let bot = bot_id(&ids.bot_id)?;
     prepare(&profile.db)?;
-    let row: Option<([u8; 32], String, Option<String>, Option<String>)> = profile
+    let row: Option<PinRow> = profile
         .db
         .query_row(
             "SELECT request,plan,produced,result FROM tool_pending WHERE op_id=? AND scope=? AND bot=?",

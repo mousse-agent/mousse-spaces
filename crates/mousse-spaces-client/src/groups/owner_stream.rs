@@ -19,6 +19,7 @@
 //!
 //! Plaintext stays in this process: nothing here returns it to an app, and
 //! the engines return only their filtered shapes.
+#![allow(dead_code)] // parts are wired once single-server (local) mode lands
 use super::requests::{Actor, Appended as Outcome, OwnerStreams};
 use crate::{Failure, Result};
 use groups_log::keeper::{SendIntent, SendReceipt};

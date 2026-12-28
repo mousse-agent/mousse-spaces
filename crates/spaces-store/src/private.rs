@@ -483,7 +483,7 @@ fn sorted(ids: &[Id]) -> Vec<Id> {
 }
 
 fn ids(blob: &[u8]) -> Result<Vec<Id>> {
-    if blob.len() % 16 != 0 {
+    if !blob.len().is_multiple_of(16) {
         return Err(crate::Error::Invalid);
     }
     blob.chunks_exact(16)

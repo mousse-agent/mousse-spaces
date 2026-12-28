@@ -20,6 +20,7 @@
 //!
 //! Each change tells the owner's own windows `groups.changed` with
 //! `reason: "permissions"`, `what: "approvals"` and the Group: no words.
+#![allow(dead_code)] // parts are wired once single-server (local) mode lands
 use crate::{Failure, Result, INVALID};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};

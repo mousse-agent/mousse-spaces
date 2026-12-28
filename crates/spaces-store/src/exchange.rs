@@ -725,6 +725,7 @@ impl RemoteSession<'_> {
     ) -> Result<Vec<crate::PrivateRow>> {
         self.0.private_list(channel, authority)
     }
+    #[allow(clippy::too_many_arguments)]
     pub fn private_start(
         &self,
         id: Id,

@@ -128,8 +128,6 @@ fn atlas() -> Atlas {
         .unwrap()
         .id;
     let kim = admit(6, mina.view().unwrap().revision, KIM, "Kim");
-    drop(mina);
-    drop(as_jo);
     Atlas {
         _root: root,
         store,

@@ -114,6 +114,7 @@ pub(crate) fn reply(group: Id, readiness: Readiness) -> Value {
 
 /// Serve `stored.group` through the installed gate; see
 /// [`PrivateGate::configure`]. Refused when the gate is off.
+#[allow(dead_code)] // kept for the keeper launch path and its tests
 pub(crate) fn configure(
     stored: AccessState,
     keeper_key: PublicKey,
@@ -124,6 +125,7 @@ pub(crate) fn configure(
 }
 
 /// Open (or reopen) `group`'s gate against its keeper and witness.
+#[allow(dead_code)] // kept for the keeper launch path and its tests
 pub(crate) fn start(group: Id) -> Result<(), Closed> {
     installed().map_or(Err(Closed::Unconfirmed), |g| g.start(group))
 }
@@ -237,6 +239,7 @@ pub(crate) fn removal_pending(group: Id, member: Stay) {
 }
 
 /// The keeper refused that removal: the member is served again.
+#[allow(dead_code)] // kept for the keeper launch path and its tests
 pub(crate) fn removal_refused(group: Id, member: Stay) {
     if let Some(g) = installed() {
         g.removal_refused(group, member);
@@ -257,6 +260,7 @@ pub(crate) fn device_pending(group: Id, member: Stay, device: DeviceId, present:
 
 /// The keeper refused that revocation: the device is served again, as far
 /// as the confirmed state allows.
+#[allow(dead_code)] // kept for the keeper launch path and its tests
 pub(crate) fn device_refused(group: Id, member: Stay, device: DeviceId) {
     if let Some(g) = installed() {
         g.device_refused(group, member, device);
@@ -333,12 +337,7 @@ impl PrivateGate {
         keeper: Box<dyn Keeper + Send>,
         witness: Box<dyn Witness + Send>,
     ) -> GroupGate {
-        let gate = ServerGate::new(
-            keeper_key.clone(),
-            Some(witness.public_key()),
-            self.me,
-            stored,
-        );
+        let gate = ServerGate::new(keeper_key, Some(witness.public_key()), self.me, stored);
         GroupGate {
             gate,
             keeper_key,

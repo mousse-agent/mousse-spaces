@@ -22,6 +22,7 @@
 //! chain, the pending prompt, decisions, publication and effect receipts
 //! and terminal outcomes, never taken from a caller. The owner stream's
 //! compare-and-set in `requests.rs` stores what this derives.
+#![allow(dead_code)] // parts are wired once single-server (local) mode lands
 use super::requests::{
     Bare, BareNotice, Confirm, ConfirmNotice, EndNotice, Ended, MayHaveRun, Plain, Private,
     PrivateNotice, Prompt, RunNotice, StateKind, Status,
@@ -327,10 +328,10 @@ pub fn build(group: &str, access: &Access, view: &View, now: u64) -> Result<Poli
 
     let bots = unique(view.bots.iter().map(|b| b.id.as_str()))?;
     ensure(view.bots.iter().all(|b| {
-        b.owner.as_deref().map_or(true, |o| stays.contains(o))
+        b.owner.as_deref().is_none_or(|o| stays.contains(o))
             && b.operators
                 .as_ref()
-                .map_or(true, |ops| ops.iter().all(|o| stays.contains(o.as_str())))
+                .is_none_or(|ops| ops.iter().all(|o| stays.contains(o.as_str())))
     }))?;
 
     let mut catalogue = BTreeMap::new();
@@ -365,7 +366,7 @@ pub fn build(group: &str, access: &Access, view: &View, now: u64) -> Result<Poli
         ensure(
             r.group_owner
                 .as_deref()
-                .map_or(true, |o| o == access.group_owner),
+                .is_none_or(|o| o == access.group_owner),
         )?;
     }
     let rights: Vec<Right> = if access.editor {
@@ -509,7 +510,7 @@ pub async fn verified<S: PolicySource>(s: &mut S, input: &str) -> Result<Json> {
                     && v.source_version == state.source_version,
             )?;
             let step = hex::encode(v.chain.links.get(v.at).ok_or(CANNOT_CHECK)?);
-            ensure(input.step.as_deref().map_or(true, |t| t == step))?;
+            ensure(input.step.as_deref().is_none_or(|t| t == step))?;
             // The state after the request's own versions are re-read: one
             // that moved while the chain was checked is stale.
             let (again, _) = self::state(s, &input.group_id).await?;
@@ -595,7 +596,7 @@ pub struct Evidence<'a> {
 pub fn derive_status(chain: &Chain, ev: &Evidence, now: u64) -> Result<Status> {
     let links: BTreeSet<String> = chain.links.iter().map(hex::encode).collect();
     let head = hex::encode(chain.head());
-    ensure(ev.pending.map_or(true, |p| links.contains(&p.step)))?;
+    ensure(ev.pending.is_none_or(|p| links.contains(&p.step)))?;
     ensure(ev.publications.iter().all(|p| links.contains(&p.step)))?;
     ensure(ev.effects.iter().all(|e| links.contains(&e.step)))?;
     for d in ev.decisions {
