@@ -37,7 +37,13 @@ pub(crate) async fn load(profile: &mut Profile, scope: &str, stream: Id) -> Resu
     let seal = super::private::seal_key(&profile.db, scope)?;
     let mut client = connect(&profile.groups, scope).await?;
     let place = general(&mut client).await?;
-    let mut io = OwnerIo::new(&mut client, scope.to_owned(), seal, place, None);
+    let mut io = OwnerIo::new(
+        &mut client,
+        scope.to_owned(),
+        seal,
+        place,
+        super::authority::Authority::Unknown,
+    );
     let (head, entries) = io.read_stream(stream).await?;
     Ok(Journal {
         head,
@@ -62,7 +68,13 @@ pub(crate) async fn append(
     let seal = super::private::seal_key(&profile.db, scope)?;
     let mut client = connect(&profile.groups, scope).await?;
     let place = general(&mut client).await?;
-    let mut io = OwnerIo::new(&mut client, scope.to_owned(), seal, place, None);
+    let mut io = OwnerIo::new(
+        &mut client,
+        scope.to_owned(),
+        seal,
+        place,
+        super::authority::Authority::Unknown,
+    );
     match io.write_stream(stream, head, &intent, plain, false).await {
         Outcome::Recorded => Ok(Appended::Recorded {
             seq: 0,
