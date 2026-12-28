@@ -187,9 +187,20 @@ pub struct PolicyState {
 
 // ——— Verified native inputs ———
 
-/// The keeper-confirmed rights log for one Group, as this reader may hold it.
+/// Where a Group's access state is verified.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Authority {
+    /// The keeper-confirmed log, with both named authorities' proofs.
+    Keeper,
+    /// A Group whose verified genesis names no keepers: the server's own
+    /// reads at one store revision. Never a keeper receipt.
+    Server,
+}
+
+/// A Group's verified access state, as this reader may hold it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Access {
+    pub authority: Authority,
     pub group: String,
     /// The Group owner's stay.
     pub group_owner: String,
@@ -302,7 +313,12 @@ fn commitment(label: &[u8], value: &Json) -> String {
 /// Map verified inputs to a `PolicyState`, or `cannot_check`.
 pub fn build(group: &str, access: &Access, view: &View, now: u64) -> Result<PolicyState> {
     ensure(token(group) && access.group == group && view.group == group)?;
-    ensure(token(&access.head) && access.receipt == Some((access.position, access.head.clone())))?;
+    ensure(token(&access.head))?;
+    // A keeper receipt pins the log's head; server reads never carry one.
+    ensure(match access.authority {
+        Authority::Keeper => access.receipt == Some((access.position, access.head.clone())),
+        Authority::Server => access.receipt.is_none(),
+    })?;
     ensure(token(&access.reader.member_id) && token(&access.reader.stay))?;
 
     let stays = unique(access.members.iter().map(|m| m.stay.as_str()))?;
@@ -379,7 +395,10 @@ pub fn build(group: &str, access: &Access, view: &View, now: u64) -> Result<Poli
             .collect()
     };
 
-    let rights_version = format!("{}:{}", access.position, access.head);
+    let rights_version = match access.authority {
+        Authority::Keeper => format!("{}:{}", access.position, access.head),
+        Authority::Server => format!("server:{}:{}", access.position, access.head),
+    };
     let source = json!({"group":group,"revision":view.revision,"members":access.members,
         "places":view.places,"bots":view.bots,"abilities":view.abilities,"roles":roles});
     let source_version = format!(

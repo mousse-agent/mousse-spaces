@@ -56,4 +56,9 @@ pub struct Role {
     pub id: Id,
     pub name: String,
     pub members: Vec<Id>,
+    /// PENDING architecture review (D7). For each of `members`, in order,
+    /// the Group revision at which that member was last added to this role:
+    /// a later removal and re-addition gets a new one. Empty when not sent
+    /// (`role.list` key 4, only to sessions that declared `personal-v0`).
+    pub joined: Vec<u64>,
 }

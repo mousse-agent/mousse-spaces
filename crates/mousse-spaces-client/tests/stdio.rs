@@ -7015,8 +7015,10 @@ async fn roles_and_a_bots_answer_right_decide_whom_it_answers() {
         p.call("groups.rights.save", &deploy)["error"],
         "invalid_request"
     );
+    // `about` and `skills` belong to the contract's BotRightsChange; a
+    // field outside it is still refused.
     let mut extra = grant("right-5", version, json!([]));
-    extra["about"] = json!("words");
+    extra["unknown"] = json!("words");
     assert_eq!(
         p.call("groups.rights.save", &extra)["error"],
         "invalid_request"
@@ -7122,6 +7124,79 @@ async fn a_demoted_admin_gets_no_holder_list_after_the_change() {
     let text = after.to_string();
     assert!(!text.contains(&hex::encode(jo)), "no holder named: {text}");
     p.finish();
+/// D7 against a real server: without the keeper log's confirmed role joins
+/// (the verified policy source), the roster can't be shown for consent, so
+/// list and add fail closed and nothing is registered. Version 2 only.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_personal_add_fails_closed_without_verified_role_joins() {
+    let profile = tempfile::tempdir().unwrap();
+    let dir = profile.path();
+    #[cfg(unix)]
+    protect(dir, 0o700);
+    let (_e, stop, task, _group, _ids) = one_group(dir, 1).await;
+
+    let mut v1 = Pipe::start(dir);
+    v1.call("hello", &json!({"version":1}));
+    let handle = v1.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
+    let group = json!({"groupId":handle});
+    assert_eq!(v1.call("groups.personal.list", &group)["error"], "unsupported");
+    v1.0.stdin.take();
+    v1.finish();
+
+    let mut p = Pipe::start(dir);
+    p.hello();
+    let me = p.call("groups.info", &group)["result"]["myMemberId"].clone();
+    assert_eq!(p.call("groups.personal.list", &group)["error"], "cannot_check");
+    let add = json!({"groupId":handle,"channelId":"05".repeat(16),"mousseBotId":"bot-notes",
+        "opId":"add-1","snapshotId":"0".repeat(64),"rolesVersion":1,"digest":"d".repeat(64),
+        "admission":{"owner":me,"name":"Notes","about":"","skills":[],"grants":[]}});
+    assert_eq!(p.call("groups.personal.add", &add)["error"], "cannot_check");
+    let status = json!({"groupId":handle,"opId":"add-1","digest":"d".repeat(64)});
+    assert_eq!(p.call("groups.personal.status", &status)["result"]["state"], "absent");
+    assert_eq!(p.call("groups.info", &group)["result"]["bots"], json!([]));
+    close(p);
+    assert_eq!(count(dir, "SELECT count(*) FROM bot_keys"), 0);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+/// RELEASE BLOCKER kept explicit: an ordinary member (not an editor) who
+/// owns a personal bot gets `cannot_check` for list and add, and nothing is
+/// registered, until a verified consent view for non-editors exists.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_ordinary_member_cannot_add_a_personal_bot_yet() {
+    let root = Box::leak(Box::new(tempfile::tempdir().unwrap()));
+    let mut store = Service::open(root.path()).unwrap();
+    let g = store.create(&key(3), [1; 16], "Atlas", "Mina").unwrap();
+    let admit = Command::Admit {
+        display: "Jo".into(),
+        key: key(4).public_key(),
+        admin: false,
+    };
+    store
+        .session(g.group, &key(3))
+        .unwrap()
+        .apply([3; 16], 1, admit)
+        .unwrap();
+    let (e, stop, task) = serve(store).await;
+    let profile = tempfile::tempdir().unwrap();
+    let dir = profile.path();
+    #[cfg(unix)]
+    protect(dir, 0o700);
+    provision(dir, &e, 8, &[(g.group, 4)]);
+    let mut jo = Pipe::start(dir);
+    jo.hello();
+    let handle = jo.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
+    let group = json!({"groupId":handle});
+    let info = jo.call("groups.info", &group)["result"].clone();
+    assert_eq!(info["role"], "member", "{info}");
+    assert_eq!(jo.call("groups.personal.list", &group)["error"], "cannot_check");
+    let add = json!({"groupId":handle,"channelId":"05".repeat(16),"mousseBotId":"bot-notes",
+        "opId":"add-1","snapshotId":"0".repeat(64),"rolesVersion":1,"digest":"d".repeat(64),
+        "admission":{"owner":info["myMemberId"],"name":"Notes","about":"","skills":[],"grants":[]}});
+    assert_eq!(jo.call("groups.personal.add", &add)["error"], "cannot_check");
+    close(jo);
+    assert_eq!(count(dir, "SELECT count(*) FROM bot_keys"), 0);
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
 }
