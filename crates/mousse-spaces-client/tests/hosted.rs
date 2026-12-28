@@ -4942,12 +4942,11 @@ async fn a_hosted_send_is_recovered_from_an_older_store_and_refused_after_a_new_
 }
 
 /// D7 on a Plus-hosted Group in local mode, through the member's own hosted
-/// session: the registration lands hidden, the add stays unresolved while
-/// the owner record can't be confirmed, and a newer add ends it with the
-/// owner's signed withdrawal before refusing its stale roster.
+/// session: a stale roster is refused with nothing registered, then the add
+/// completes with one visible bot in its channel, and a lost reply's retry
+/// returns the same bot.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs the creating client to sign Local authority in the genesis (prepare_genesis local: true, stage4-local)"]
-async fn a_hosted_local_mode_personal_add_stays_hidden_until_the_owner_record_holds() {
+async fn a_hosted_local_mode_personal_add_completes_with_one_visible_bot() {
     let data = tempfile::tempdir().unwrap();
     let profile = tempfile::tempdir().unwrap();
     let dir = profile.path();
@@ -5003,26 +5002,34 @@ async fn a_hosted_local_mode_personal_add_stays_hidden_until_the_owner_record_ho
     let roster = listed["result"].clone();
     assert!(roster["snapshotId"].is_string(), "{listed}");
     let me = p.call("groups.info", &at).1["result"]["myMemberId"].clone();
-    let add = json!({"groupId": group, "channelId": "05".repeat(16), "mousseBotId": "bot-notes",
+    let general = created["channelId"].as_str().unwrap().to_owned();
+    let add = json!({"groupId": group, "channelId": general, "mousseBotId": "bot-notes",
         "opId": "add-1", "snapshotId": roster["snapshotId"], "rolesVersion": roster["rolesVersion"],
         "digest": "d".repeat(64),
         "admission": {"owner": me, "name": "Notes", "about": "", "skills": [], "grants": []}});
-    // Registered hidden; the owner record can't be confirmed here yet.
-    assert_eq!(p.call("groups.personal.add", &add).1["error"], "uncertain");
-    assert_eq!(p.call("groups.info", &at).1["result"]["bots"], json!([]));
     let mut stale = add.clone();
-    stale["opId"] = json!("add-2");
+    stale["opId"] = json!("add-0");
     stale["snapshotId"] = json!("0".repeat(64));
     assert_eq!(
         p.call("groups.personal.add", &stale).1["error"],
         "stale_revision"
     );
+    assert_eq!(p.call("groups.info", &at).1["result"]["bots"], json!([]));
+    let (_, added) = p.call("groups.personal.add", &add);
+    let bot = added["result"]["botId"].clone();
+    assert!(bot.is_string(), "{added}");
+    assert_eq!(added["result"]["placed"], true, "{added}");
+    let bots = p.call("groups.info", &at).1["result"]["bots"].clone();
+    assert_eq!(bots.as_array().unwrap().len(), 1, "{bots}");
+    assert_eq!(
+        p.call("groups.personal.add", &add).1["result"]["botId"],
+        bot
+    );
     let status = json!({"groupId": group, "opId": "add-1", "digest": "d".repeat(64)});
     assert_eq!(
         p.call("groups.personal.status", &status).1["result"]["state"],
-        "absent"
+        "committed"
     );
-    assert_eq!(p.call("groups.info", &at).1["result"]["bots"], json!([]));
     drop(p);
     let _ = stop_node.send(());
 }
