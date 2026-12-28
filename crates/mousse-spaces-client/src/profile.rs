@@ -439,7 +439,7 @@ pub struct Profile {
     /// One-use protected inputs. Never written to disk or logged.
     pub(crate) secrets: Vec<(String, zeroize::Zeroizing<String>)>,
     pub(crate) candidates: Vec<Candidate>,
-    /// Servers previewed from links (`groups.servers.preview`), memory only.
+    /// Servers reviewed from links (`groups.server.review`), memory only.
     pub(crate) server_candidates: Vec<ServerCandidate>,
     /// The servers that did not answer the current listing in time.
     pub(crate) silent: Vec<Address>,
@@ -520,7 +520,7 @@ pub(crate) fn link_trust(
     Some((address, trust))
 }
 
-/// Add the servers a person confirmed (`groups.servers.trust`) to the
+/// Add the servers a person confirmed (`groups.server.trust`) to the
 /// provisioned ones. One the host also provisions is there already.
 fn load_trusted(db: &Connection, servers: &mut Vec<Arc<Endpoint>>) -> Result<()> {
     let rows = db

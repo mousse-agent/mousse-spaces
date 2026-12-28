@@ -113,6 +113,7 @@ async fn a_new_device_adds_itself_to_its_member_from_a_link() {
     .await
     .unwrap();
     assert_eq!(preview["kind"], "device");
+    assert_eq!(preview["trust"], "known");
     assert_eq!(preview["host"], format!("https://{}", e.address));
     assert_eq!(preview["expires"], expires);
     assert_eq!(preview["fingerprint"].as_str().unwrap().len(), 64);
@@ -330,14 +331,16 @@ async fn an_expired_or_foreign_device_link_adds_nothing() {
     let other_store = tempfile::tempdir().unwrap();
     let (elsewhere, stop2, task2) = serve(Service::open(other_store.path()).unwrap()).await;
     let mut stranger = open(far.path(), 3, &elsewhere, vec![]);
+    // Its one server has the link's key at another address: changed.
     assert_eq!(
         call(
             &mut stranger,
             Operation::JoinPreview,
             json!({"locator":locator})
         )
-        .await,
-        Err("trust_failed")
+        .await
+        .unwrap()["trust"],
+        "changed"
     );
     assert_eq!(
         call(&mut stranger, Operation::Devices, add(&locator)).await,

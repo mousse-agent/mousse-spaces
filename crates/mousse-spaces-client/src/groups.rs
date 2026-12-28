@@ -615,12 +615,10 @@ async fn owned(profile: &mut Profile, op: Operation, input: &str) -> Result<Valu
     match op {
         Operation::Create => Box::pin(create(profile, input)).await,
         Operation::Devices => Box::pin(devices::devices(profile, input)).await,
-        Operation::ServersPreview => servers::preview(profile, input),
-        Operation::ServersTrust => Box::pin(servers::trust(profile, input)).await,
         Operation::ServersList => servers::list(profile, input),
         Operation::ServersRemove => servers::remove(profile, input),
         Operation::ServerReview => Box::pin(servers::review(profile, input)).await,
-        Operation::ServerTrust => servers::trust_reviewed(profile, input),
+        Operation::ServerTrust => servers::trust(profile, input),
         Operation::Protect => creation::protect(profile, input),
         Operation::Connect => creation::connect(profile, input),
         Operation::Confirm => Box::pin(creation::confirm(profile, input)).await,
@@ -835,8 +833,6 @@ pub(crate) async fn dispatch(profile: &mut Profile, op: Operation, input: &str) 
         // Kept out of this frame: the main thread's stack is small in debug builds.
         Operation::Create
         | Operation::Devices
-        | Operation::ServersPreview
-        | Operation::ServersTrust
         | Operation::ServersList
         | Operation::ServersRemove
         | Operation::ServerReview

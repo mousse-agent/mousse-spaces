@@ -507,8 +507,6 @@ async fn serve(
                                     | Operation::PhonePersonalStatus
                                     | Operation::PhonePersonalPending
                                     | Operation::PhonePersonalRevoke
-                                    | Operation::ServersPreview
-                                    | Operation::ServersTrust
                                     | Operation::ServersList
                                     | Operation::ServersRemove
                                     | Operation::ServerReview

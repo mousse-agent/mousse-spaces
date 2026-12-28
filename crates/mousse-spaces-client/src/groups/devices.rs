@@ -169,11 +169,12 @@ pub(super) async fn devices(profile: &mut Profile, input: &str) -> Result<Value>
             member_id,
             server,
         } => {
-            if profile.servers.is_empty() {
-                return Err(Failure("unsupported"));
-            }
             match (locator, group, member_id, server) {
+                // Without the link's server trusted here: trust_failed.
                 (Some(link), None, None, None) => add_linked(profile, &operation_id, &link).await,
+                (None, Some(_), Some(_), _) if profile.servers.is_empty() => {
+                    Err(Failure("unsupported"))
+                }
                 (None, Some(group), Some(member), server) => {
                     add_by_ids(profile, &operation_id, &group, &member, server.as_deref()).await
                 }

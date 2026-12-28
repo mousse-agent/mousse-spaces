@@ -427,7 +427,10 @@ pub(super) async fn save_rights(profile: &mut Profile, input: &str) -> Result<Va
 }
 
 /// The permission methods this client implements at all.
-pub const METHODS: [&str; 25] = [
+pub const METHODS: [&str; 27] = [
+    // A private server the person confirms from a link: no Group needed.
+    "groups.server.review",
+    "groups.server.trust",
     "groups.features",
     "groups.roles.list",
     "groups.roles.save",

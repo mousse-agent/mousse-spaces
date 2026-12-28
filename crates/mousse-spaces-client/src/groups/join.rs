@@ -53,8 +53,9 @@ pub fn preview_hosted_join(input: &str) -> Result<Value> {
 }
 
 fn invitation(profile: &Profile, link: locator::Locator) -> Result<Invitation> {
+    // Without the server's stored trust there is nothing to join.
     if profile.servers.is_empty() {
-        return Err(Failure("unsupported"));
+        return Err(Failure("trust_failed"));
     }
     let locator::Locator::Join {
         destination: locator::Destination::Standalone(c),
@@ -111,24 +112,28 @@ fn preview_for(profile: Option<&Profile>, input: &str) -> Result<Value> {
         }
         return Ok(json!({"kind":"managed","expires":expires}));
     }
-    // A device of a member adds this profile to that member (`groups.devices`).
-    if let locator::Locator::AddDevice {
-        connection,
-        expires,
-        ..
-    } = &link
-    {
-        let profile = profile.ok_or(Failure("unsupported"))?;
-        if profile.servers.is_empty() {
-            return Err(Failure("unsupported"));
-        }
-        profile.server_for(&reviewed(connection))?;
-        return Ok(json!({"kind":"device","host":connection.origin.https(),
-            "fingerprint":hex::encode(connection.fingerprint),"expires":expires}));
-    }
-    let i = invitation(profile.ok_or(Failure("unsupported"))?, link)?;
-    Ok(json!({"kind":"standalone","host":i.host,
-        "fingerprint":hex::encode(i.fingerprint),"expires":i.expires}))
+    let profile = profile.ok_or(Failure("unsupported"))?;
+    // An invitation, or a device of a member adding this profile to that
+    // member (`groups.devices`). Offline: how this profile knows the server
+    // is told, never decided here; `groups.server.review` and `trust` add
+    // a new one.
+    let (kind, c, expires) = match &link {
+        locator::Locator::Join {
+            destination: locator::Destination::Standalone(c),
+            expires,
+            ..
+        } => ("standalone", c, *expires),
+        locator::Locator::AddDevice {
+            connection,
+            expires,
+            ..
+        } => ("device", connection, *expires),
+        _ => return Err(Failure("unsupported")),
+    };
+    Ok(
+        json!({"kind":kind,"host":c.origin.https(),"fingerprint":hex::encode(c.fingerprint),
+        "expires":expires,"trust":super::servers::standing(profile, c)}),
+    )
 }
 
 #[derive(Deserialize)]
