@@ -356,6 +356,22 @@ fn node(profile: &Profile, origin: &str) -> Result<(String, u16)> {
 /// `groups.pass.supply`: a pass Plus issued for this profile's device, with
 /// the node that serves the Space (from `/v1/spaces/resolve` or `reserve`).
 /// Kept in memory only.
+/// The Group a `bot` pass supply is for: its hosted Group on that Space.
+/// Called only after [`supply`] accepted it, so the approval cards that
+/// waited for that bot's pass are raised at once (`groups.rs`).
+pub(super) fn bot_pass_group(profile: &Profile, input: &str) -> Option<String> {
+    let req: Supply = object(input).ok()?;
+    if req.purpose != "bot" || req.bot_key_hash.is_none() || req.join_op_id.is_some() {
+        return None;
+    }
+    let space: Id = fixed(&req.space_id).ok()?;
+    profile
+        .groups
+        .iter()
+        .find(|b| b.hosts(space))
+        .map(|b| b.handle.clone())
+}
+
 pub(super) fn supply(profile: &mut Profile, input: &str) -> Result<Value> {
     let req: Supply = object(input)?;
     let space: Id = fixed(&req.space_id)?;

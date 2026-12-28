@@ -1671,6 +1671,180 @@ async fn hosted_bot_keys_are_discovered_across_members_and_end_with_removal_or_r
     let _ = h.stop.send(());
 }
 
+/// Rows of `table` in the profile's `client.sqlite`; 0 when it was never
+/// made.
+fn rows(dir: &Path, table: &str) -> i64 {
+    let db = rusqlite::Connection::open(dir.join("client.sqlite")).unwrap();
+    let made: bool = db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?)",
+            [table],
+            |r| r.get(0),
+        )
+        .unwrap();
+    if !made {
+        return 0;
+    }
+    db.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
+        .unwrap()
+}
+
+/// A cold process on a Plus-hosted Group holds no pass. A new receipt, a new
+/// publication, a journal append and a wake open each answer
+/// `pass_required` with one `pass.needed` (purpose `open`) and write
+/// nothing: no receipt row, no publication, no journal record, no
+/// single-use open, no bot binding. With the pass supplied, the same
+/// receipt and publication go through once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cold_hosted_process_writes_nothing_for_owner_writes_before_its_pass() {
+    let mut h = hosted().await;
+    let group = h.group.clone();
+    let channel = h.channel.clone();
+    let bot = personal_bot(&mut h);
+    let a = ask(&mut h, &bot, "ask-cold", None);
+    let v = versions(&mut h.p, &group);
+    let record = record_of(&group, "receipt-cold", &a, &bot, &v);
+    let (commit, receipt) = commit_of(&group, &a, &bot, &v);
+    let lookup = json!({"groupId":group,"opId":receipt["opId"]});
+    let rows_at = json!({"groupId":group,"botId":bot});
+    let action = "ab".repeat(32);
+    let append = json!({"groupId":group,"id":action,
+        "next":{"digest":"d1","attempt":"a1"}});
+    let journal = json!({"groupId":group,"id":action});
+    let fence = json!({"group":group,"requestId":a.request,"step":a.request});
+    let open = json!({"groupId":group,"requestId":a.request,"fence":fence});
+    let binds = rows(h.dir.path(), "bot_key_binds");
+
+    kill(std::mem::replace(&mut h.p, Pipe::start(h.dir.path())));
+    h.p.call("hello", &json!({"version":2}));
+    for (op, input) in [
+        ("groups.owner.receipts.record", &record),
+        ("groups.owner.publication.commit", &commit),
+        ("groups.owner.journal.append", &append),
+        ("groups.wake.open", &open),
+    ] {
+        let (events, reply) = h.p.call(op, input);
+        assert_eq!(reply["error"], "pass_required", "{op}: {reply}");
+        let asked = needs(&events);
+        assert_eq!(asked.len(), 1, "{op}: {events:?}");
+        assert_eq!(asked[0]["purpose"], "open", "{op}");
+        assert_eq!(asked[0]["groupId"], group, "{op}");
+    }
+    assert_eq!(rows(h.dir.path(), "group_opens"), 0, "no open recorded");
+    assert_eq!(rows(h.dir.path(), "bot_key_binds"), binds, "no binding");
+
+    let pass = open_pass(&h);
+    assert_eq!(h.p.call("groups.pass.supply", &pass).1["result"], json!({}));
+    watch(&mut h.p, &group, &channel);
+    let (_, stored) = h.p.call("groups.owner.receipts", &rows_at);
+    assert_eq!(stored["result"]["records"], json!([]), "{stored}");
+    assert_eq!(
+        h.p.call("groups.owner.publication.lookup", &lookup).1["result"],
+        "absent"
+    );
+    assert_eq!(
+        h.p.call("groups.owner.journal.read", &journal).1["result"],
+        json!({})
+    );
+    // The retry: each stored once.
+    let (_, row) = h.p.call("groups.owner.receipts.record", &record);
+    assert_eq!(row["result"]["receipt"]["requestId"], a.request, "{row}");
+    let (_, stored) = h.p.call("groups.owner.receipts", &rows_at);
+    assert_eq!(stored["result"]["records"], json!([row["result"]]));
+    assert_eq!(
+        h.p.call("groups.owner.publication.commit", &commit).1["result"],
+        receipt
+    );
+    assert_eq!(
+        h.p.call("groups.owner.journal.append", &append).1["result"],
+        json!({"accepted":true})
+    );
+    kill(h.p);
+    let _ = h.stop.send(());
+}
+
+/// The `groups.changed` approvals notices for `group` among `events`.
+fn approvals_changed<'a>(events: &'a [Value], group: &str) -> Vec<&'a Value> {
+    events
+        .iter()
+        .filter(|e| {
+            e["ev"] == "groups.changed" && e["what"] == "approvals" && e["groupId"] == group
+        })
+        .collect()
+}
+
+/// Supplying a `bot` pass rescans that Group's pending approvals at once. A
+/// request to the owner's personal bot waits while the bot has no pass; on a
+/// cold process with no watch, the approvals list asks for the bot's pass;
+/// the supply alone raises the card (no private change, no watch), exactly
+/// once: the same pass supplied again raises nothing more. A refused supply
+/// (a key this profile does not run) scans nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn supplying_a_bot_pass_raises_the_waiting_card_once_without_a_watch() {
+    let mut h = hosted().await;
+    let mut jo = join(&mut h, 0x21, "Jo");
+    let group = h.group.clone();
+    let bot = personal_bot(&mut h);
+    answer_to(
+        &mut h,
+        &bot,
+        "grant-jo",
+        json!([{"kind":"person","memberId":jo.id}]),
+    );
+    let first = ask_privately(&mut jo, &bot, "q-1", "When is the launch?").expect("Jo may ask");
+
+    // A cold process: no pass, no watch.
+    kill(std::mem::replace(&mut h.p, Pipe::start(h.dir.path())));
+    h.p.call("hello", &json!({"version":2}));
+    let open = open_pass(&h);
+    assert_eq!(h.p.call("groups.pass.supply", &open).1["result"], json!({}));
+    let (events, listed) = h.p.call("groups.approvals.list", &json!({}));
+    assert_eq!(listed["error"], "pass_required", "{listed}");
+    let asked = bot_needs(&events);
+    assert!(!asked.is_empty(), "{events:?}");
+    let need = asked[0].clone();
+    assert_eq!(need["groupId"], group);
+
+    // Refused: a pass for a key this profile does not run scans nothing.
+    let mut stranger = need.clone();
+    stranger["botKeyHash"] = json!("ee".repeat(32));
+    let bot_key =
+        PublicKey::from_sec1(&hex::decode(need["botPublicKey"].as_str().unwrap()).unwrap())
+            .unwrap();
+    let wrong = supplied(
+        h.port,
+        "bot",
+        7,
+        &bot_key,
+        json!({"botKeyHash":stranger["botKeyHash"]}),
+    );
+    let (events, refused) = h.p.call("groups.pass.supply", &wrong);
+    assert!(refused.get("result").is_none(), "{refused}");
+    assert!(approvals_changed(&events, &group).is_empty(), "{events:?}");
+
+    // Accepted: the supply alone raises the card.
+    let right = supplied(
+        h.port,
+        "bot",
+        7,
+        &bot_key,
+        json!({"botKeyHash":need["botKeyHash"]}),
+    );
+    let (events, ok) = h.p.call("groups.pass.supply", &right);
+    assert_eq!(ok["result"], json!({}), "{ok}");
+    assert_eq!(approvals_changed(&events, &group).len(), 1, "{events:?}");
+    assert_eq!(card_ids(&mut h.p), vec![first.clone()]);
+
+    // Again: nothing more is raised.
+    let (events, ok) = h.p.call("groups.pass.supply", &right);
+    assert_eq!(ok["result"], json!({}), "{ok}");
+    assert!(approvals_changed(&events, &group).is_empty(), "{events:?}");
+    assert_eq!(card_ids(&mut h.p), vec![first], "exactly once");
+    kill(jo.p);
+    kill(h.p);
+    let _ = h.stop.send(());
+}
+
 /// The handlers themselves refuse a member for a bot they do not own, on a
 /// Plus-hosted Group where both methods are offered to every member: Jo,
 /// allowed to ask the owner's bot, asks it in a conversation of Jo's own

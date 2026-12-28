@@ -34,9 +34,11 @@ used in its place, and a `bot` pass is never used for the member.
 The approval scan (`groups.watch`, and private changes on a live watch) asks
 for a `bot` pass only once it has a request to propose. It asks before it
 opens any bot session or writes anything, and it settles nothing until the
-pass is there. The request is proposed on a later scan from the same place:
-the next private change, the next `groups.watch`, or a restart. Supplying the
-pass does not start a scan on its own.
+pass is there. The request is proposed on a later scan from the same place.
+An accepted `groups.pass.supply` of a `bot` pass runs that scan for its Group
+before replying, so the card's `groups.changed {what:"approvals"}` comes with
+the supply's reply, with no other private change or watch needed. A refused
+supply scans nothing, and a request is still proposed exactly once.
 
 ## Refused before any write: nothing written, safe to retry
 
