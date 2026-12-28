@@ -464,9 +464,12 @@ async fn hosted_agreements_and_receipts_are_the_owners_and_end_with_an_owner_cha
     let group = h.group.clone();
     let bot = personal_bot(&mut h);
     let at = json!({"groupId":group});
+    // A personal save consents to the role's members as shown, so Design is
+    // granted while empty; Jo and Sam join afterwards and each join waits
+    // for the owner's agreement.
     let v0 = h.p.call("groups.roles.list", &at).1["result"]["version"].clone();
     let role = json!({"groupId":group,"opId":"role-1","expectedVersion":v0,"name":"Design",
-        "memberIds":[jo.id,sam.id]});
+        "memberIds":[]});
     let (_, saved) = h.p.call("groups.roles.save", &role);
     let role_id = saved["result"]["roles"][0]["roleId"].clone();
     assert!(role_id.is_string(), "{saved}");
@@ -476,6 +479,11 @@ async fn hosted_agreements_and_receipts_are_the_owners_and_end_with_an_owner_cha
         "grant-design",
         json!([{"kind":"role","roleId":role_id}]),
     );
+    let v1 = h.p.call("groups.roles.list", &at).1["result"]["version"].clone();
+    let joined = json!({"groupId":group,"opId":"role-2","expectedVersion":v1,
+        "roleId":role_id,"name":"Design","memberIds":[jo.id,sam.id]});
+    let (_, saved) = h.p.call("groups.roles.save", &joined);
+    assert!(saved["result"].is_object(), "{saved}");
 
     let offered = methods(&mut h.p, &group);
     for m in ["groups.rights.agree", "groups.receipts.list"] {
