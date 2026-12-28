@@ -496,7 +496,13 @@ fn request_json(v: &VerifiedStep, access: &Access) -> Result<Json> {
         "place":hex::encode(c.slip.place),"question":hex::encode(c.slip.question)});
     let mut steps = Vec::with_capacity(v.at);
     for (i, step) in c.steps.iter().take(v.at).enumerate() {
-        let (id, previous) = (hex::encode(c.links[i + 1]), hex::encode(step.previous));
+        // Desktop step IDs: the first step's previous is `slip.id`.
+        let id = hex::encode(c.links[i + 1]);
+        let previous = if i == 0 {
+            hex::encode(c.slip.request)
+        } else {
+            hex::encode(c.links[i])
+        };
         ensure(step.previous == c.links[i])?;
         steps.push(match &step.action {
             Move::Steer { by } => json!({"id":id,"previous":previous,"kind":"steer",
