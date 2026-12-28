@@ -5,20 +5,25 @@
 //! allowed: an owner-stream entry with an approval effect, confirmed by the
 //! keeper, whose intent is the publication's. The conversation must still be
 //! at the epoch and readers the owner saw, and the allowance unexpired. The
-//! keeper commits the send before anything is stored (the owner-stream
-//! [`Confirm`] hook, `gate::confirm_for(group)`); then the
-//! reply goes in as an ordinary private reply under the publication's one ID,
-//! which the private store never takes twice. A lost answer is looked up by
-//! that ID.
+//! keeper then commits it as a restricted send to EVERY reader the
+//! conversation has at that epoch ([`Release`], `gate::confirm_for(group)`),
+//! and it is stored only when the receipt names exactly those readers. The
+//! owner's own journal receipt (readers: the owner alone) is consent, never
+//! a release: it does not count for a delivery to anyone else. Then the
+//! reply goes in as an ordinary private reply under the publication's one
+//! ID, which the private store never takes twice. A lost answer is looked
+//! up by that ID; the same bytes again answer with the first receipt.
 //!
-//! A publication is reserved (confirmed, not yet sent), sent, or void (the
-//! readers moved on between confirmation and sending: it never goes out).
-use crate::owner::{Commit, Confirm, ConfirmError};
+//! A publication is reserved (released, not yet sent), sent, or void (the
+//! readers moved on between release and sending: it never goes out, and
+//! asking again is `readers_changed`).
+use crate::owner::ConfirmError;
 use crate::{Connection, Id, Principal, RemoteSession, Result, Session};
 use rusqlite::{params, OptionalExtension, TransactionBehavior::*};
 use spaces_core::{
     wire::{
         approvals::{Publication, Published, Sent, NO_FILES},
+        owner::KeeperReceipt,
         Hash, Message,
     },
     Error::*,
@@ -28,19 +33,36 @@ const RESERVED: i64 = 0;
 const SENT: i64 = 1;
 const VOID: i64 = 2;
 
-/// What the keeper commits for a publication, through the same hook as
-/// owner-stream effects: its ID as the entry (the keeper's message ID), its
-/// intent as content, the conversation as the stream. The same publication
-/// again returns the first receipt.
-fn commit_of(group: Id, p: &Publication, intent: Hash) -> Commit {
-    Commit {
-        group,
-        owner: p.owner,
-        stream: p.conversation,
-        intent,
-        entry: p.id,
-        content: intent,
-    }
+/// What the keeper commits for a publication: a restricted send with its ID
+/// as the message, its intent (which binds the epoch, readers and bytes) as
+/// content, and every reader of the conversation at that epoch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Release {
+    pub group: Id,
+    pub message: Id,
+    pub content: Hash,
+    pub epoch: u64,
+    /// Member IDs, sorted: their memberships in the keeper's log.
+    pub readers: Vec<Id>,
+}
+
+/// Commits a [`Release`] with the keeper (`commit_send`), checked against
+/// the keeper's key. The same release again returns the first receipt.
+pub trait Releaser {
+    /// The encoded `wire::owner::KeeperReceipt`.
+    fn release(&mut self, r: &Release) -> std::result::Result<Vec<u8>, ConfirmError>;
+}
+
+/// The receipt is a release of exactly this publication to exactly
+/// `readers`. Anything narrower, such as the owner's journal receipt,
+/// is not.
+fn binds(receipt: &[u8], r: &Release) -> bool {
+    KeeperReceipt::decode(receipt).is_ok_and(|k| {
+        k.group == r.group
+            && k.message == r.message
+            && k.content == r.content
+            && k.readers == r.readers
+    })
 }
 
 fn tables(db: &Connection) -> Result<()> {
@@ -104,11 +126,10 @@ fn allowed(db: &Connection, owner: Id, intent: &Hash) -> Result<bool> {
     )?)
 }
 
-/// The conversation is at `epoch`, `bot` is in it and `readers` are exactly
-/// its readers now.
-fn current(db: &Connection, p: &Publication) -> Result<bool> {
+/// The conversation's readers now, if it is at `p.epoch` with `p.bot` in it.
+fn readers_now(db: &Connection, p: &Publication) -> Result<Option<Vec<Id>>> {
     if !crate::bots::has_table(db, "private_conversations")? {
-        return Ok(false);
+        return Ok(None);
     }
     let epoch: Option<i64> = db
         .query_row(
@@ -118,19 +139,22 @@ fn current(db: &Connection, p: &Publication) -> Result<bool> {
         )
         .optional()?;
     if epoch != Some(integer(p.epoch)?) {
-        return Ok(false);
+        return Ok(None);
     }
     let inside: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM private_bots WHERE conversation=? AND bot=?)",
         params![p.conversation, p.bot],
         |r| r.get(0),
     )?;
+    if !inside {
+        return Ok(None);
+    }
     let mut q =
         db.prepare("SELECT member FROM private_readers WHERE conversation=? ORDER BY member")?;
     let readers = q
         .query_map([p.conversation], |r| r.get::<_, Id>(0))?
         .collect::<std::result::Result<Vec<_>, _>>()?;
-    Ok(inside && readers == p.readers)
+    Ok(Some(readers))
 }
 
 fn stored(db: &Connection, id: Id) -> Result<Option<(Hash, i64, Option<i64>, Vec<u8>)>> {
@@ -149,21 +173,38 @@ fn stored(db: &Connection, id: Id) -> Result<Option<(Hash, i64, Option<i64>, Vec
 /// What the first step decided.
 enum Step {
     Done(Published),
-    /// Confirmed and reserved: send it now.
+    /// Released and reserved: send it now.
     Send(Vec<u8>),
+    /// Readers moved on: nothing goes out (`readers_changed`).
+    Refused,
 }
 
 impl Session<'_> {
     /// Publish an allowed reply under its one ID. Only the bot named, under
-    /// its owner. The same bytes again answer as the first time; other bytes
-    /// under the same ID conflict.
+    /// its owner, and only with a keeper receipt naming every reader the
+    /// conversation has at the publication's epoch. The same bytes again
+    /// answer as the first time; other bytes under the same ID conflict.
     pub fn approval_publish(
         &self,
         p: &Publication,
-        confirm: Option<&mut dyn Confirm>,
+        releaser: Option<&mut dyn Releaser>,
         now: u64,
     ) -> Result<Published> {
         let intent = p.intent();
+        let release = |readers: Vec<Id>| Release {
+            group: self.group,
+            message: p.id,
+            content: intent,
+            epoch: p.epoch,
+            readers,
+        };
+        let void = |db: &Connection| -> Result<()> {
+            db.execute(
+                "UPDATE approval_publications SET state=? WHERE id=? AND state=?",
+                params![VOID, p.id, RESERVED],
+            )?;
+            Ok(())
+        };
         let step = self.transaction(Immediate, |db, actor| {
             let Principal::Bot(bot) = actor else {
                 return Err(Denied.into());
@@ -189,9 +230,18 @@ impl Session<'_> {
                         seq: counter(seq.ok_or(crate::Error::Invalid)?)?,
                         receipt,
                     })),
-                    VOID => Step::Done(Published::Stale),
+                    VOID => Step::Refused,
                     _ if now >= p.expires => Step::Done(Published::Expired),
-                    _ => Step::Send(receipt),
+                    _ => {
+                        // Released before: still to exactly the readers now?
+                        let current = readers_now(db, p)?;
+                        if current.is_some_and(|r| binds(&receipt, &release(r))) {
+                            Step::Send(receipt)
+                        } else {
+                            void(db)?;
+                            Step::Refused
+                        }
+                    }
                 });
             }
             if now >= p.expires || now < p.issued {
@@ -204,17 +254,23 @@ impl Session<'_> {
             if !allowed(db, p.owner, &intent)? {
                 return Err(Denied.into());
             }
-            if !current(db, p)? {
-                return Ok(Step::Done(Published::Stale));
-            }
-            let Some(confirm) = confirm else {
+            // The readers the owner saw are the readers now, at this epoch.
+            let Some(readers) = readers_now(db, p)?.filter(|r| *r == p.readers) else {
+                return Ok(Step::Refused);
+            };
+            let Some(releaser) = releaser else {
                 return Ok(Step::Done(Published::Unconfirmed));
             };
-            let receipt = match confirm.confirm(&commit_of(self.group, p, intent)) {
+            let wanted = release(readers);
+            let receipt = match releaser.release(&wanted) {
                 Ok(r) => r,
                 Err(ConfirmError::Unavailable) => return Ok(Step::Done(Published::Unconfirmed)),
                 Err(ConfirmError::Conflict) => return Err(Conflict.into()),
             };
+            if !binds(&receipt, &wanted) {
+                // A receipt for fewer or other readers releases nothing.
+                return Ok(Step::Refused);
+            }
             tables(db)?;
             db.execute(
                 "INSERT INTO approval_publications VALUES(?,?,?,?,?,?,?,?,NULL)",
@@ -233,10 +289,12 @@ impl Session<'_> {
         })?;
         let receipt = match step {
             Step::Done(out) => return Ok(out),
+            Step::Refused => return Err(crate::Error::ReadersChanged),
             Step::Send(receipt) => receipt,
         };
         // Its own transaction: a private reply under the one ID, which the
-        // private store answers the same way when it already holds it.
+        // private store answers the same way when it already holds it, and
+        // refuses under an epoch that is no longer current.
         let settle = |state: i64, seq: Option<i64>| {
             self.transaction(Immediate, |db, _| {
                 db.execute(
@@ -253,7 +311,7 @@ impl Session<'_> {
             }
             Err(crate::Error::ReadersChanged) => {
                 settle(VOID, None)?;
-                Ok(Published::Stale)
+                Err(crate::Error::ReadersChanged)
             }
             // Still reserved: a retry sends the same bytes under the same ID.
             Err(e) => Err(e),
@@ -292,10 +350,10 @@ impl RemoteSession<'_> {
     pub fn approval_publish(
         &self,
         p: &Publication,
-        confirm: Option<&mut dyn Confirm>,
+        releaser: Option<&mut dyn Releaser>,
         now: u64,
     ) -> Result<Published> {
-        self.0.approval_publish(p, confirm, now)
+        self.0.approval_publish(p, releaser, now)
     }
     pub fn approval_lookup(&self, id: Id, owner: Id) -> Result<Option<Sent>> {
         self.0.approval_lookup(id, owner)
@@ -334,7 +392,7 @@ mod tests {
     }
 
     /// Mina owns the Group and a bot; Bob is a member. A private
-    /// conversation of Mina's with her bot, epoch 1.
+    /// conversation of Mina's with Bob and her bot, epoch 1.
     fn fixture() -> Fixture {
         let root = tempfile::tempdir().unwrap();
         let mut store = Service::open(root.path()).unwrap();
@@ -379,12 +437,19 @@ mod tests {
         mina.send_with(&msg(g.general, 1), None, 1).unwrap();
         let conv = [9; 16];
         let sealed = EpochKey {
-            readers: vec![g.owner],
+            readers: vec![g.owner, bob],
             bots: vec![bot],
             record: vec![1],
         };
-        mina.private_start(conv, g.general, Some([1; 16]), &[], &msg(conv, 2), &sealed)
-            .unwrap();
+        mina.private_start(
+            conv,
+            g.general,
+            Some([1; 16]),
+            &[bob],
+            &msg(conv, 2),
+            &sealed,
+        )
+        .unwrap();
         drop(mina);
         Fixture {
             _root: root,
@@ -398,6 +463,12 @@ mod tests {
     }
 
     impl Fixture {
+        fn readers(&self) -> Vec<Id> {
+            let mut r = vec![self.owner, self.bob];
+            r.sort_unstable();
+            r
+        }
+
         fn publication(&self, id: u8) -> Publication {
             let signed = Message {
                 group: self.group,
@@ -416,7 +487,7 @@ mod tests {
                 bot: self.bot,
                 conversation: self.conv,
                 epoch: 1,
-                readers: vec![self.owner],
+                readers: self.readers(),
                 signed,
                 files: NO_FILES,
                 consent: [5; 32],
@@ -426,15 +497,16 @@ mod tests {
             }
         }
 
-        /// Mina's device records the confirmed allowance of `p`.
+        /// Mina's device records the confirmed allowance of `p` in her own
+        /// journal: consent, with a receipt naming her alone.
         fn allow(&self, p: &Publication) {
-            struct Keeper;
-            impl crate::owner::Confirm for Keeper {
+            struct Journal;
+            impl crate::owner::Confirm for Journal {
                 fn confirm(
                     &mut self,
                     c: &crate::owner::Commit,
                 ) -> std::result::Result<Vec<u8>, ConfirmError> {
-                    Ok(c.content.to_vec())
+                    Ok(receipt(c.group, c.entry, c.content, vec![c.owner]))
                 }
             }
             let s = self.store.session(self.group, &key(1)).unwrap();
@@ -447,24 +519,49 @@ mod tests {
                 sealed: vec![1; 8],
                 effect: true,
             };
-            s.owner_append(&append, Some(&mut Keeper)).unwrap();
+            s.owner_append(&append, Some(&mut Journal)).unwrap();
         }
     }
 
+    fn receipt(group: Id, message: Id, content: Hash, readers: Vec<Id>) -> Vec<u8> {
+        KeeperReceipt {
+            group,
+            message,
+            content,
+            readers,
+            head: [0; 32],
+            generation: 1,
+            position: 0,
+            signature: vec![0; 64],
+        }
+        .encode()
+    }
+
+    /// A keeper double: up or down, and honest, or naming the owner alone.
     struct Keeper {
         calls: usize,
         up: bool,
+        owner_only: Option<Id>,
     }
 
-    impl Confirm for Keeper {
-        fn confirm(&mut self, c: &Commit) -> std::result::Result<Vec<u8>, ConfirmError> {
+    fn keeper() -> Keeper {
+        Keeper {
+            calls: 0,
+            up: true,
+            owner_only: None,
+        }
+    }
+
+    impl Releaser for Keeper {
+        fn release(&mut self, r: &Release) -> std::result::Result<Vec<u8>, ConfirmError> {
             self.calls += 1;
             if !self.up {
                 return Err(ConfirmError::Unavailable);
             }
-            // A publication is committed under its own ID, its intent as content.
-            assert_eq!(c.content, c.intent);
-            Ok(c.content.to_vec())
+            let readers = self
+                .owner_only
+                .map_or_else(|| r.readers.clone(), |o| vec![o]);
+            Ok(receipt(r.group, r.message, r.content, readers))
         }
     }
 
@@ -472,21 +569,28 @@ mod tests {
         assert!(matches!(r, Err(Error::Policy(Denied))), "{r:?}");
     }
 
+    fn readers_changed<T: std::fmt::Debug>(r: Result<T>) {
+        assert!(matches!(r, Err(Error::ReadersChanged)), "{r:?}");
+    }
+
     #[test]
-    fn a_retry_never_publishes_twice() {
+    fn the_receipt_names_every_reader_and_a_retry_never_publishes_twice() {
         let f = fixture();
         let bot = f.store.session(f.group, &key(9)).unwrap();
         let p = f.publication(20);
         f.allow(&p);
-        let mut keeper = Keeper { calls: 0, up: true };
-        let Published::Sent(first) = bot.approval_publish(&p, Some(&mut keeper), 2_000).unwrap()
-        else {
+        let mut k = keeper();
+        let Published::Sent(first) = bot.approval_publish(&p, Some(&mut k), 2_000).unwrap() else {
             panic!("not sent");
         };
+        assert_eq!(
+            KeeperReceipt::decode(&first.receipt).unwrap().readers,
+            f.readers()
+        );
         // The answer was lost: the same bytes again, and a lookup.
-        let again = bot.approval_publish(&p, Some(&mut keeper), 3_000).unwrap();
+        let again = bot.approval_publish(&p, Some(&mut k), 3_000).unwrap();
         assert_eq!(again, Published::Sent(first.clone()));
-        assert_eq!(keeper.calls, 1);
+        assert_eq!(k.calls, 1);
         let mina = f.store.session(f.group, &key(1)).unwrap();
         assert_eq!(mina.approval_lookup(p.id, f.owner).unwrap(), Some(first));
         let replies = mina.private_open(f.conv, 0).unwrap().entries;
@@ -495,24 +599,67 @@ mod tests {
         let mut other = f.publication(20);
         other.expires -= 1;
         assert!(matches!(
-            bot.approval_publish(&other, Some(&mut keeper), 3_000),
+            bot.approval_publish(&other, Some(&mut k), 3_000),
             Err(Error::Policy(Conflict))
         ));
     }
 
     #[test]
-    fn nothing_goes_out_unconfirmed_unallowed_stale_or_expired() {
+    fn an_owner_only_receipt_never_releases_a_wider_delivery() {
+        let f = fixture();
+        let bot = f.store.session(f.group, &key(9)).unwrap();
+        let p = f.publication(24);
+        f.allow(&p);
+        let mut narrow = Keeper {
+            owner_only: Some(f.owner),
+            ..keeper()
+        };
+        readers_changed(bot.approval_publish(&p, Some(&mut narrow), 2_000));
+        let mina = f.store.session(f.group, &key(1)).unwrap();
+        assert_eq!(mina.approval_lookup(p.id, f.owner).unwrap(), None);
+        let replies = mina.private_open(f.conv, 0).unwrap().entries;
+        assert!(replies.iter().all(|e| e.signed != p.signed));
+        // An honest keeper afterwards releases it to everyone, once.
+        let mut honest = keeper();
+        assert!(matches!(
+            bot.approval_publish(&p, Some(&mut honest), 2_000).unwrap(),
+            Published::Sent(_)
+        ));
+    }
+
+    #[test]
+    fn readers_other_than_now_send_nothing() {
+        let f = fixture();
+        let bot = f.store.session(f.group, &key(9)).unwrap();
+        let mina = f.store.session(f.group, &key(1)).unwrap();
+        // The owner allowed it for herself alone; Bob reads it too.
+        let mut narrower = f.publication(22);
+        narrower.readers = vec![f.owner];
+        f.allow(&narrower);
+        let mut k = keeper();
+        readers_changed(bot.approval_publish(&narrower, Some(&mut k), 2_000));
+        // Bob left the conversation after the owner allowed it: a new epoch.
+        let p = f.publication(25);
+        f.allow(&p);
+        mina.private_remove(f.conv, f.bob).unwrap();
+        readers_changed(bot.approval_publish(&p, Some(&mut k), 2_000));
+        assert_eq!(k.calls, 0);
+        assert_eq!(mina.approval_lookup(p.id, f.owner).unwrap(), None);
+    }
+
+    #[test]
+    fn nothing_goes_out_unconfirmed_unallowed_or_expired() {
         let f = fixture();
         let bot = f.store.session(f.group, &key(9)).unwrap();
         let mina = f.store.session(f.group, &key(1)).unwrap();
         let p = f.publication(21);
         // No allowance in the owner's stream.
-        denied(bot.approval_publish(&p, Some(&mut Keeper { calls: 0, up: true }), 2_000));
+        denied(bot.approval_publish(&p, Some(&mut keeper()), 2_000));
         f.allow(&p);
         // The keeper does not answer, or none is configured.
         let mut down = Keeper {
-            calls: 0,
             up: false,
+            ..keeper()
         };
         assert_eq!(
             bot.approval_publish(&p, Some(&mut down), 2_000).unwrap(),
@@ -523,19 +670,10 @@ mod tests {
             Published::Unconfirmed
         );
         // Past its expiry.
-        let mut up = Keeper { calls: 0, up: true };
+        let mut up = keeper();
         assert_eq!(
             bot.approval_publish(&p, Some(&mut up), p.expires).unwrap(),
             Published::Expired
-        );
-        // Readers the owner did not see.
-        let mut wider = f.publication(22);
-        wider.readers = vec![f.owner, f.bob];
-        wider.readers.sort_unstable();
-        f.allow(&wider);
-        assert_eq!(
-            bot.approval_publish(&wider, Some(&mut up), 2_000).unwrap(),
-            Published::Stale
         );
         assert_eq!(up.calls, 0);
         assert_eq!(mina.approval_lookup(p.id, f.owner).unwrap(), None);
@@ -546,17 +684,17 @@ mod tests {
         let f = fixture();
         let p = f.publication(23);
         f.allow(&p);
-        let mut keeper = Keeper { calls: 0, up: true };
+        let mut k = keeper();
         // The owner's own device is not the bot, and Bob is neither.
         let mina = f.store.session(f.group, &key(1)).unwrap();
         let bob = f.store.session(f.group, &key(2)).unwrap();
-        denied(mina.approval_publish(&p, Some(&mut keeper), 2_000));
-        denied(bob.approval_publish(&p, Some(&mut keeper), 2_000));
+        denied(mina.approval_publish(&p, Some(&mut k), 2_000));
+        denied(bob.approval_publish(&p, Some(&mut k), 2_000));
         denied(bob.approval_lookup(p.id, f.owner));
         // Asking under his own name tells Bob nothing of Mina's.
         let bot = f.store.session(f.group, &key(9)).unwrap();
-        bot.approval_publish(&p, Some(&mut keeper), 2_000).unwrap();
+        bot.approval_publish(&p, Some(&mut k), 2_000).unwrap();
         assert_eq!(bob.approval_lookup(p.id, f.bob).unwrap(), None);
-        assert_eq!(keeper.calls, 1);
+        assert_eq!(k.calls, 1);
     }
 }
