@@ -591,6 +591,9 @@ pub(crate) mod tests {
         fn acknowledge(&mut self, entry: &Entry, receipt: &Receipt) -> Result<(), KeeperError> {
             witness(|w| w.acknowledge(entry, receipt))
         }
+        fn acknowledge_send(&mut self, receipt: &SendReceipt) -> Result<(), KeeperError> {
+            witness(|w| w.acknowledge_send(receipt))
+        }
         fn head(&self, nonce: [u8; 32]) -> Result<HeadProof, KeeperError> {
             witness(|w| w.head(nonce))
         }
