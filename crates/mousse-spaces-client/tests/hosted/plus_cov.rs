@@ -396,17 +396,22 @@ fn personal_bot(h: &mut Hosted) -> Value {
     bot
 }
 
-/// The rights version of `bot`, as the owner reads it now.
-fn rights_version(p: &mut Pipe, group: &str, bot: &Value) -> Value {
+/// The rights version of `bot` and the live roles version, as the owner
+/// reads them now. A personal save must name both.
+fn rights_version(p: &mut Pipe, group: &str, bot: &Value) -> (Value, Value) {
     let (_, rights) = p.call("groups.rights.read", &json!({"groupId":group,"botId":bot}));
     assert_eq!(rights["result"]["personal"], true, "{rights}");
-    rights["result"]["version"].clone()
+    assert!(rights["result"]["rolesVersion"].is_u64(), "{rights}");
+    (
+        rights["result"]["version"].clone(),
+        rights["result"]["rolesVersion"].clone(),
+    )
 }
 
 fn answer_to(h: &mut Hosted, bot: &Value, op: &str, to: Value) -> Value {
-    let version = rights_version(&mut h.p, &h.group, bot);
+    let (version, roles) = rights_version(&mut h.p, &h.group, bot);
     let save = json!({"groupId":h.group,"opId":op,"expectedVersion":version,"botId":bot,
-        "abilities":[{"abilityId":"answer","version":1,"to":to}]});
+        "rolesVersion":roles,"abilities":[{"abilityId":"answer","version":1,"to":to}]});
     let (_, saved) = h.p.call("groups.rights.save", &save);
     assert!(saved["result"].is_object(), "{saved}");
     assert_ne!(
