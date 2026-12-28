@@ -80,6 +80,12 @@ impl Session<'_> {
                             |r| r.get::<_, bool>(0),
                         )?
                 }
+                // Only its owner, only while it waits: checked at the write.
+                WithdrawPersonalBot(bot) => db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM bots WHERE id=? AND owner=?)",
+                    params![bot, id],
+                    |r| r.get::<_, bool>(0),
+                )?,
                 SetBotLook { bot, .. } => db.query_row(
                     "SELECT EXISTS(SELECT 1 FROM bots WHERE id=? AND owner=?)",
                     params![bot, id],
@@ -189,7 +195,7 @@ impl Session<'_> {
 
             let invalidates_enrollment = matches!(
                 command,
-                Admit { .. } | RegisterBot { .. } | RegisterBotFor { .. } | RegisterPersonalBot { .. } | ApproveBot(_) | ApproveBotWithKey { .. } | RemoveMember(_) | RevokeDevice(_)
+                Admit { .. } | RegisterBot { .. } | RegisterBotFor { .. } | RegisterPersonalBot { .. } | WithdrawPersonalBot(_) | ApproveBot(_) | ApproveBotWithKey { .. } | RemoveMember(_) | RevokeDevice(_)
                     | ApproveDevice { .. }
                     | RevokeBound { .. } | SetAdmin { admin: false, .. } | Withdraw(_)
                     | Decide { approve: true, .. } | DeleteGroup
@@ -319,6 +325,24 @@ impl Session<'_> {
                     crate::approvals::forget_member(db, target)?;
                     crate::owner::forget_member(db, target)?;
                     target
+                }
+                WithdrawPersonalBot(bot) => {
+                    pending_table(db)?;
+                    personal_column(db)?;
+                    // Only a personal bot that was never turned on: once out
+                    // of `pending_bots` and disabled, no approval finds it.
+                    let waiting: bool = db.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM bots b JOIN pending_bots p ON p.bot=b.id
+                         WHERE b.id=? AND b.personal AND NOT b.enabled)",
+                        [bot],
+                        |r| r.get(0),
+                    )?;
+                    if !waiting {
+                        return Err(Denied.into());
+                    }
+                    db.execute("DELETE FROM pending_bots WHERE bot=?", [bot])?;
+                    crate::rights::forget_bot(db, bot)?;
+                    bot
                 }
                 RemoveBot(bot) => {
                     pending_table(db)?;

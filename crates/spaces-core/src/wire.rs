@@ -711,6 +711,10 @@ pub enum Action {
         name: String,
         key: PublicKey,
     },
+    /// PENDING architecture review (D7): `bot.withdraw`. Retires the
+    /// signer's own personal bot while it is still waiting for approval, so
+    /// it can never be approved. Its receipt proves it was never turned on.
+    WithdrawPersonalBot(Id),
     /// The owner's consent to a bot a moderator registered for them.
     ApproveBot(Id),
     ApproveBotWithKey {
@@ -854,6 +858,7 @@ impl Action {
                 ]),
             ),
             Self::ApproveBot(bot) => ("bot.approve", pack(vec![(1, bytes(bot))])),
+            Self::WithdrawPersonalBot(bot) => ("bot.withdraw", pack(vec![(1, bytes(bot))])),
             Self::ApproveBotWithKey { bot, key: k } => {
                 ("bot.approve", pack(vec![(1, bytes(bot)), (2, key(*k))]))
             }
@@ -1015,6 +1020,7 @@ impl Action {
                 }
             }
             "bot.remove" => Self::RemoveBot(p.fixed(1)?),
+            "bot.withdraw" => Self::WithdrawPersonalBot(p.fixed(1)?),
             "bot.look" => {
                 let bot = p.fixed(1)?;
                 let look = p.text(2)?;

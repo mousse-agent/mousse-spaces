@@ -1018,6 +1018,7 @@ impl Session<'_> {
                 key: *key,
             },
             Action::RemoveBot(bot) => Command::RemoveBot(*bot),
+            Action::WithdrawPersonalBot(bot) => Command::WithdrawPersonalBot(*bot),
             Action::SetBotLook { bot, look } => Command::SetBotLook {
                 bot: *bot,
                 look: look.clone(),

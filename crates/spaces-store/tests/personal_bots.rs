@@ -304,3 +304,39 @@ fn a_role_join_is_a_new_one_after_leaving_and_coming_back() {
     f.store.close(f.group);
     assert_eq!(joined(f.jo), Some(again));
 }
+
+#[test]
+fn a_withdrawn_registration_can_never_be_approved() {
+    let f = fixture();
+    let waiting = f.run(3, f.jo, 10, personal(20)).unwrap();
+    // Nobody else withdraws it; the owner does, once.
+    assert!(f
+        .run(1, f.owner, 11, Action::WithdrawPersonalBot(waiting))
+        .is_err());
+    f.run(3, f.jo, 12, Action::WithdrawPersonalBot(waiting))
+        .unwrap();
+    assert!(f.run(3, f.jo, 13, Action::ApproveBot(waiting)).is_err());
+    assert!(f
+        .run(3, f.jo, 14, Action::WithdrawPersonalBot(waiting))
+        .is_err());
+    assert!(f.directory(3).is_empty());
+    // A bot already turned on cannot be withdrawn: that receipt would lie.
+    let on = f.admitted(21, 15);
+    assert!(f.run(3, f.jo, 17, Action::WithdrawPersonalBot(on)).is_err());
+    // Nor can a Group bot.
+    let group_bot = f
+        .run(
+            3,
+            f.jo,
+            18,
+            Action::RegisterBot {
+                name: "Shared".into(),
+                key: key(22).public_key(),
+                owner: f.jo,
+            },
+        )
+        .unwrap();
+    assert!(f
+        .run(3, f.jo, 19, Action::WithdrawPersonalBot(group_bot))
+        .is_err());
+}
