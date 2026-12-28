@@ -1058,6 +1058,34 @@ pub async fn mine<S: OwnerStreams>(s: &mut S, input: &str, now: u64) -> Result<J
     change(s, Operation::Mine(crate::object(input)?), now).await
 }
 
+/// A delegated step as it stands now, for `publication.rs`: the versions
+/// it was checked against, until when it holds, and where its answer or
+/// returned result may go.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StepCheck {
+    pub audience_version: u64,
+    pub source_version: String,
+    pub rights_version: String,
+    pub expires: u64,
+    pub conversation_id: Option<String>,
+    pub return_to: Option<String>,
+}
+
+/// The signed chain up to `step`, verified now. Fails closed: the steps a
+/// bot signed are not kept anywhere this device can read and verify them,
+/// and the rights and source versions need the policy source
+/// (`policy.rs`), which has no implementation yet. Never `Ok(None)` for
+/// "absent": that would read as stale, not unknown.
+pub(crate) async fn verified_step(
+    _profile: &mut super::Profile,
+    _group: &str,
+    _request: &str,
+    _step: &str,
+    _now: u64,
+) -> Result<Option<StepCheck>> {
+    Err(CANNOT_CHECK)
+}
+
 /// `groups.owner.requests` (desktop only): `ListInput` or an operation's
 /// input. With an opId, the committed identity under it, if any.
 pub async fn owner_requests<S: OwnerStreams>(s: &mut S, input: &str) -> Result<Json> {
