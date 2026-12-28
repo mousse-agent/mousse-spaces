@@ -354,27 +354,25 @@ pub(super) async fn channels(profile: &mut Profile, input: &str) -> Result<Value
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct ListReq {
     group_id: String,
-    #[serde(default)]
-    channel_id: Option<String>,
+    channel_id: String,
 }
 
-/// `groups.private.list`: those of one channel, or of every channel.
+/// `groups.private.list`: those of one channel, whole (no paging). The app
+/// asks channel by channel, from `groups.private.channels`.
 pub(super) async fn list(profile: &mut Profile, input: &str) -> Result<Value> {
     let req: ListReq = object(input)?;
-    let wanted = req.channel_id.as_deref().map(fixed::<16>).transpose()?;
+    let channel = fixed::<16>(&req.channel_id)?;
     let mut client = session(&profile.groups, &req.group_id).await?;
     let d = client.group_directory().await?;
-    let channels: Vec<Id> = match wanted {
-        Some(id) if d.channels.iter().any(|c| c.id == id) => vec![id],
-        Some(_) => return Err(Failure("not_available")),
-        None => d.channels.iter().map(|c| c.id).collect(),
-    };
-    let mut rows = Vec::new();
-    for channel in channels {
-        for c in client.private_list(channel).await? {
-            rows.push(row(&req.group_id, &d, &c)?);
-        }
+    if !d.channels.iter().any(|c| c.id == channel) {
+        return Err(Failure("not_available"));
     }
+    let rows = client
+        .private_list(channel)
+        .await?
+        .iter()
+        .map(|c| row(&req.group_id, &d, c))
+        .collect::<Result<Vec<_>>>()?;
     Ok(json!({ "conversations": rows }))
 }
 
