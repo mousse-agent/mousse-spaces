@@ -846,6 +846,10 @@ impl Engine {
                 if features.watch_resume {
                     echoed.push(Text(wire::FEATURE_WATCH_RESUME.into()));
                 }
+                // Never offered while the private gate is shut.
+                if crate::gate::enabled() {
+                    echoed.push(Text(wire::FEATURE_PRIVATE.into()));
+                }
                 let body = pack(vec![
                     (1, Bytes(c.signed(&self.signing))),
                     (2, Array(echoed)),
