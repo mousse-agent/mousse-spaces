@@ -13,6 +13,8 @@ mod owner;
 mod pairing;
 mod private;
 mod requests;
+#[cfg(feature = "test-keeper")]
+pub mod test_keeper;
 pub use pairing::{CreatorCode, OnPaired};
 mod live;
 mod threads;
