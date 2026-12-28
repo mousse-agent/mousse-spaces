@@ -56,6 +56,19 @@ pub fn sign_binding(
     super::signer::envelope(signer, runner, group, Purpose::Command, record)
 }
 
+/// Check `proof` is `runner`'s signature over a binding in `group`, and
+/// return the owner, bot and bot key it names. The caller checks them.
+pub fn bound(proof: &[u8], group: Id, runner: PublicKey) -> Result<(Id, Id, PublicKey)> {
+    let record = super::checked(proof, runner)?;
+    let mut f = Fields::decode(&record)?;
+    ensure(f.text(1)? == BIND_DOMAIN)?;
+    let owner: Id = f.fixed(3)?;
+    let bot: Id = f.fixed(4)?;
+    let bot_key = public(&mut f, 5)?;
+    ensure(record == binding(group, owner, bot, bot_key, runner))?;
+    Ok((owner, bot, bot_key))
+}
+
 /// `bot.bind`: 1 bot, 2 proof (from [`sign_binding`], by the caller's
 /// device, which must be the bot's runner).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -119,8 +132,7 @@ impl BotKey {
     /// Whether `runner` signed exactly this binding in `group`. Who the
     /// runner is is checked by [`accept`].
     pub fn verify(&self, group: Id) -> Result<()> {
-        let record = super::checked(&self.proof, self.runner)?;
-        ensure(record == binding(group, self.owner, self.bot, self.key, self.runner))
+        ensure(bound(&self.proof, group, self.runner)? == (self.owner, self.bot, self.key))
     }
 }
 
