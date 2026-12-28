@@ -424,7 +424,7 @@ fn answer_to(h: &mut Hosted, bot: &Value, op: &str, to: Value) -> Value {
 async fn hosted_agreements_and_receipts_are_the_owners_and_end_with_an_owner_change() {
     let mut h = hosted().await;
     let mut jo = join(&mut h, 0x21, "Jo");
-    let mut sam = join(&mut h, 0x22, "Sam");
+    let sam = join(&mut h, 0x22, "Sam");
     let group = h.group.clone();
     let bot = personal_bot(&mut h);
     let at = json!({"groupId":group});
