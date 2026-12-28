@@ -7775,3 +7775,277 @@ async fn an_owner_change_leaves_no_earlier_term_to_agree_under() {
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
 }
+
+// ——— Adding a device by link (groups.devices link / add) ———
+
+/// A profile with no Groups yet, trusting `e`.
+fn fresh(e: &spaces_client::Endpoint, profile: u8) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    protect(dir.path(), 0o700);
+    provision(dir.path(), e, profile, &[]);
+    dir
+}
+
+fn member_of(store: &Service, group: [u8; 16], owner: u8, n: u8, op: u8) -> [u8; 16] {
+    let s = store.session(group, &key(owner)).unwrap();
+    let revision = s.view().unwrap().revision;
+    s.apply(
+        [op; 16],
+        revision,
+        Command::Admit {
+            display: format!("P{n}"),
+            key: key(n).public_key(),
+            admin: false,
+        },
+    )
+    .unwrap()
+    .id
+}
+
+fn approve(p: &mut Pipe, handle: &Value, op: &str, request: &Value) -> Value {
+    let revision = p.call("groups.info", &json!({"groupId":handle}))["result"]["revision"].clone();
+    p.call(
+        "groups.devices",
+        &json!({"action":"approve","groupId":handle,"opId":op,"expectedRevision":revision,
+            "requestId":request}),
+    )
+}
+
+/// The member's device shows a link; a fresh profile applies with it, the
+/// member approves the request whose comparison matches, and the same call
+/// again finishes: the new device reads the Group. A second add of a Group
+/// the profile has is `existing`; the same operationId with another link is
+/// `id_conflict`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_device_adds_itself_by_link_and_reads_the_group() {
+    let Some(ip) = lan_ip() else {
+        eprintln!("skipped: no non-loopback interface");
+        return;
+    };
+    let root = tempfile::tempdir().unwrap();
+    let mut store = Service::open(root.path()).unwrap();
+    let atlas = store.create(&key(3), [1; 16], "Atlas", "Mina").unwrap();
+    let (e, stop, task) = serve_lan(store, ip).await;
+    let a_dir = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    protect(a_dir.path(), 0o700);
+    provision(a_dir.path(), &e, 7, &[(atlas.group, 3)]);
+    let b_dir = fresh(&e, 8);
+
+    let mut a = Pipe::start(a_dir.path());
+    a.hello();
+    let handle = a.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
+    let before = now_ms();
+    let link =
+        a.call("groups.devices", &json!({"action":"link","groupId":handle}))["result"].clone();
+    assert_eq!(link["groupId"], handle, "{link}");
+    let locator = link["locator"].as_str().unwrap().to_owned();
+    assert!(
+        locator.starts_with("mousse://spaces/device#msd2_"),
+        "{locator}"
+    );
+    let expires = link["expires"].as_u64().unwrap();
+    assert!(expires > before && expires <= now_ms() + 300_000, "{link}");
+
+    let mut b = Pipe::start(b_dir.path());
+    b.hello();
+    let add = json!({"action":"add","operationId":"dev-1","locator":locator});
+    let pending = b.call("groups.devices", &add)["result"].clone();
+    assert_eq!(pending["state"], "pending", "{pending}");
+    assert_eq!(pending["operationId"], "dev-1");
+    assert!(pending["requestId"].is_string() && pending["comparison"].is_string());
+    assert!(pending["expires"].as_u64().unwrap() > now_ms());
+    // Repeating before approval: the same request, never a second one.
+    assert_eq!(b.call("groups.devices", &add)["result"], pending);
+    assert_eq!(
+        b.call("groups.list", &json!({}))["result"]["groups"],
+        json!([])
+    );
+
+    // The member sees exactly that request, with the same comparison.
+    let listed =
+        a.call("groups.devices", &json!({"action":"list","groupId":handle}))["result"].clone();
+    let requests = listed["requests"].as_array().unwrap().clone();
+    assert_eq!(requests.len(), 1, "{listed}");
+    assert_eq!(requests[0]["requestId"], pending["requestId"]);
+    assert_eq!(requests[0]["comparison"], pending["comparison"]);
+    let approved = approve(&mut a, &handle, "approve-1", &pending["requestId"]);
+    assert!(approved["result"]["revision"].is_string(), "{approved}");
+
+    // The same call again finishes, and only names the Group.
+    let added = b.call("groups.devices", &add)["result"].clone();
+    assert_eq!(added["state"], "added", "{added}");
+    assert_eq!(added["operationId"], "dev-1");
+    let new_handle = added["groupId"].clone();
+    assert!(new_handle.is_string());
+    assert_eq!(added.as_object().unwrap().len(), 3, "{added}");
+    // And again: the same answer, nothing new.
+    assert_eq!(b.call("groups.devices", &add)["result"], added);
+    let info = b.call("groups.info", &json!({"groupId":new_handle}))["result"].clone();
+    assert_eq!(info["name"], "Atlas", "{info}");
+    assert_eq!(info["myMemberId"], hex::encode(atlas.owner));
+    // The member now has two devices.
+    let listed =
+        a.call("groups.devices", &json!({"action":"list","groupId":handle}))["result"].clone();
+    assert_eq!(listed["devices"].as_array().unwrap().len(), 2, "{listed}");
+    assert_eq!(listed["requests"], json!([]));
+
+    // A Group this profile already has.
+    let again = json!({"action":"add","operationId":"dev-2","locator":locator});
+    assert_eq!(b.call("groups.devices", &again)["error"], "existing");
+    // The same operationId for another link.
+    let other = a.call("groups.devices", &json!({"action":"link","groupId":handle}))["result"]
+        ["locator"]
+        .clone();
+    if other != json!(locator) {
+        let changed = json!({"action":"add","operationId":"dev-1","locator":other});
+        assert_eq!(b.call("groups.devices", &changed)["error"], "id_conflict");
+    }
+    close(a);
+    close(b);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+/// An expired link applies for nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_expired_device_link_is_refused() {
+    use spaces_core::locator::{Context, Format, Locator};
+    let Some(ip) = lan_ip() else {
+        eprintln!("skipped: no non-loopback interface");
+        return;
+    };
+    let root = tempfile::tempdir().unwrap();
+    let mut store = Service::open(root.path()).unwrap();
+    let atlas = store.create(&key(3), [1; 16], "Atlas", "Mina").unwrap();
+    let (e, stop, task) = serve_lan(store, ip).await;
+    let a_dir = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    protect(a_dir.path(), 0o700);
+    provision(a_dir.path(), &e, 7, &[(atlas.group, 3)]);
+    let b_dir = fresh(&e, 8);
+    let mut a = Pipe::start(a_dir.path());
+    a.hello();
+    let handle = a.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
+    let link =
+        a.call("groups.devices", &json!({"action":"link","groupId":handle}))["result"].clone();
+    close(a);
+    // The same link, but ended a second ago (encoded as of before then).
+    let Locator::AddDevice {
+        connection,
+        group,
+        member,
+        ..
+    } = Locator::parse(link["locator"].as_str().unwrap(), now_ms(), Context::Remote).unwrap()
+    else {
+        unreachable!()
+    };
+    let ended = now_ms() - 1_000;
+    let expired = Locator::AddDevice {
+        connection,
+        group,
+        member,
+        expires: ended,
+    }
+    .encode(Format::AppUri, ended - 60_000, Context::Remote)
+    .unwrap();
+
+    let mut b = Pipe::start(b_dir.path());
+    b.hello();
+    let add = json!({"action":"add","operationId":"late-1","locator":expired.as_str()});
+    assert_eq!(b.call("groups.devices", &add)["error"], "expired");
+    // Nothing was applied for, and the operationId is still free.
+    assert_eq!(
+        b.call("groups.list", &json!({}))["result"]["groups"],
+        json!([])
+    );
+    close(b);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+/// A link names its member: another member's device can't approve the
+/// request (it isn't theirs to see), and once the named member leaves, a
+/// device of theirs, added or applying, is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_link_adds_only_the_member_it_names_and_not_after_they_leave() {
+    let Some(ip) = lan_ip() else {
+        eprintln!("skipped: no non-loopback interface");
+        return;
+    };
+    let root = tempfile::tempdir().unwrap();
+    let mut store = Service::open(root.path()).unwrap();
+    let atlas = store.create(&key(3), [1; 16], "Atlas", "Mina").unwrap();
+    let jo = member_of(&store, atlas.group, 3, 4, 2);
+    let (e, stop, task) = serve_lan(store, ip).await;
+    let (mina_dir, jo_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    #[cfg(unix)]
+    for d in [mina_dir.path(), jo_dir.path()] {
+        protect(d, 0o700);
+    }
+    provision(mina_dir.path(), &e, 7, &[(atlas.group, 3)]);
+    provision(jo_dir.path(), &e, 9, &[(atlas.group, 4)]);
+    let (b_dir, c_dir) = (fresh(&e, 8), fresh(&e, 10));
+
+    let mut mina = Pipe::start(mina_dir.path());
+    mina.hello();
+    let mh = mina.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
+    let mut jo_p = Pipe::start(jo_dir.path());
+    jo_p.hello();
+    let jh = jo_p.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
+    let link = jo_p.call("groups.devices", &json!({"action":"link","groupId":jh}))["result"]
+        ["locator"]
+        .clone();
+
+    let mut b = Pipe::start(b_dir.path());
+    b.hello();
+    let add = json!({"action":"add","operationId":"dev-1","locator":link});
+    let pending = b.call("groups.devices", &add)["result"].clone();
+    assert_eq!(pending["state"], "pending", "{pending}");
+
+    // Mina is not the member the link names: she doesn't see the request
+    // and can't approve it.
+    let minas =
+        mina.call("groups.devices", &json!({"action":"list","groupId":mh}))["result"].clone();
+    assert_eq!(minas["requests"], json!([]), "{minas}");
+    assert_eq!(
+        approve(&mut mina, &mh, "steal-1", &pending["requestId"])["error"],
+        "access_denied"
+    );
+    assert_eq!(b.call("groups.devices", &add)["result"], pending);
+
+    // Jo approves: B is Jo's device.
+    let jos = jo_p.call("groups.devices", &json!({"action":"list","groupId":jh}))["result"].clone();
+    assert_eq!(jos["requests"][0]["comparison"], pending["comparison"]);
+    assert!(approve(&mut jo_p, &jh, "approve-1", &pending["requestId"])["result"].is_object());
+    let added = b.call("groups.devices", &add)["result"].clone();
+    assert_eq!(added["state"], "added", "{added}");
+    let info = b.call("groups.info", &json!({"groupId":added["groupId"]}))["result"].clone();
+    assert_eq!(info["myMemberId"], hex::encode(jo));
+
+    // Jo leaves the Group.
+    let revision = jo_p.call("groups.info", &json!({"groupId":jh}))["result"]["revision"].clone();
+    let left = jo_p.call(
+        "groups.leave",
+        &json!({"groupId":jh,"opId":"leave-1","expectedRevision":revision}),
+    );
+    assert!(left["result"]["revision"].is_string(), "{left}");
+    // B, Jo's added device, is refused now, and finishing again says so.
+    assert_eq!(b.call("groups.devices", &add)["error"], "access_denied");
+    let gone = b.call("groups.info", &json!({"groupId":added["groupId"]}));
+    assert!(
+        gone.get("result").is_none() && gone["error"].is_string(),
+        "{gone}"
+    );
+    // A new device applying with Jo's old link is refused too.
+    let mut c = Pipe::start(c_dir.path());
+    c.hello();
+    let late = json!({"action":"add","operationId":"dev-9","locator":link});
+    assert_eq!(c.call("groups.devices", &late)["error"], "access_denied");
+    for p in [mina, jo_p, b, c] {
+        close(p);
+    }
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
