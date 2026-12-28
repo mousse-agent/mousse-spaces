@@ -451,16 +451,23 @@ mod tests {
         // Committed, then read back on a fresh state: the grant applies.
         let agreed = owned_state("kim", 1, std::slice::from_ref(&yes_kim));
         assert!(may_ask(&agreed, "b", "jo"));
-        assert!(pending(&agreed, "mina", &versions, &[kim_term.clone()])
-            .unwrap()
-            .is_empty());
+        assert!(
+            pending(&agreed, "mina", &versions, std::slice::from_ref(&kim_term))
+                .unwrap()
+                .is_empty()
+        );
         // A no leaves it holding nothing, and it never waits again.
         let (_, no_kim) = term_answer(&handed, false);
         let declined = owned_state("kim", 1, &[no_kim]);
         assert!(!may_ask(&declined, "b", "jo"));
-        assert!(pending(&declined, "mina", &versions, &[kim_term.clone()])
-            .unwrap()
-            .is_empty());
+        assert!(pending(
+            &declined,
+            "mina",
+            &versions,
+            std::slice::from_ref(&kim_term)
+        )
+        .unwrap()
+        .is_empty());
 
         // (c) Back to Mina (term 2): Kim's yes is not reused.
         let returned = owned_state("mina", 2, std::slice::from_ref(&yes_kim));
