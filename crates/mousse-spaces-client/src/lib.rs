@@ -156,6 +156,29 @@ pub enum Operation {
     OwnerToolsObserve,
     #[serde(rename = "groups.owner.session")]
     OwnerSession,
+    /// PENDING review (D7). Desktop only (version 2), self-hosted Groups.
+    #[serde(rename = "groups.personal.list")]
+    PersonalList,
+    #[serde(rename = "groups.personal.add")]
+    PersonalAdd,
+    #[serde(rename = "groups.personal.status")]
+    PersonalStatus,
+    /// PENDING review (mousse #4323): the desktop service's calls for a
+    /// paired phone's request, with its verified binding.
+    #[serde(rename = "groups.personal.phone.reserve")]
+    PhonePersonalReserve,
+    #[serde(rename = "groups.personal.phone.confirm")]
+    PhonePersonalConfirm,
+    #[serde(rename = "groups.personal.phone.end")]
+    PhonePersonalEnd,
+    #[serde(rename = "groups.personal.phone.expire")]
+    PhonePersonalExpire,
+    #[serde(rename = "groups.personal.phone.status")]
+    PhonePersonalStatus,
+    #[serde(rename = "groups.personal.phone.pending")]
+    PhonePersonalPending,
+    #[serde(rename = "groups.personal.phone.revoke")]
+    PhonePersonalRevoke,
     #[serde(rename = "groups.private.drafts.list")]
     PrivateDraftsList,
     #[serde(rename = "groups.private.drafts.save")]
