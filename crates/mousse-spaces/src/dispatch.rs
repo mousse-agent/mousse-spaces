@@ -1206,7 +1206,13 @@ impl Engine {
                     // only; the keeper calls block, as below.
                     kind if crate::log_relay::KINDS.contains(&kind) => {
                         let group = proof.group().ok_or(wire::Invalid)?;
-                        crate::log_relay::handle(&session, group, kind, &r.body)?
+                        crate::log_relay::handle(
+                            &session,
+                            group,
+                            proof.actor().fingerprint(),
+                            kind,
+                            &r.body,
+                        )?
                     }
                     // Runs on a blocking thread (`Engine::run`): the keeper
                     // calls block. Without an open gate an effect entry is
