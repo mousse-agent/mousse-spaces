@@ -932,3 +932,46 @@ fn a_group_with_rights_is_marked_so_an_older_build_cannot_open_it() {
         1
     );
 }
+
+#[test]
+fn a_non_editor_runner_and_a_demoted_editor_see_no_holders() {
+    let a = atlas();
+    // Jo owns and runs Build; only Jo may ask it.
+    a.by(MINA, 40, a.right(a.build, false, vec![], vec![a.jo]))
+        .unwrap();
+    // Running or owning a bot gives no holder list (D2): Jo is told only
+    // that Jo may ask.
+    let seen = a.person(JO).answer_right(a.build).unwrap();
+    assert_eq!(seen.right, Some(AnswerRight::default()));
+    assert_eq!(seen.allowed, Some(true));
+    // The bot itself reads neither rights nor roles.
+    let as_bot = a.store.session(a.group, &key(BUILD)).unwrap();
+    assert!(denied(as_bot.answer_right(a.build)));
+    assert!(denied(as_bot.roles()));
+    // As an admin Jo sees the holders; demoted, the very next read has none:
+    // no late list, nothing restored.
+    a.by(
+        MINA,
+        41,
+        SetAdmin {
+            member: a.jo,
+            admin: true,
+        },
+    )
+    .unwrap();
+    let editor = a.person(JO).answer_right(a.build).unwrap();
+    assert_eq!(editor.right.unwrap().people, vec![a.jo]);
+    assert_eq!(editor.allowed, None);
+    a.by(
+        MINA,
+        42,
+        SetAdmin {
+            member: a.jo,
+            admin: false,
+        },
+    )
+    .unwrap();
+    let demoted = a.person(JO).answer_right(a.build).unwrap();
+    assert_eq!(demoted.right, Some(AnswerRight::default()));
+    assert_eq!(demoted.allowed, Some(true));
+}
