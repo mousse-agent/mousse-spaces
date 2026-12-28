@@ -1,13 +1,11 @@
-//! D7 on a Plus-hosted Group with a keeper: a personal add that completes.
-//! Its own test binary, because the test keeper turns the private gate on
-//! for the whole process (`mousse_spaces::test_keeper`), which no other
-//! hosted test expects.
+//! D7 on a Plus-hosted Group in local mode (no keeper): a personal add that
+//! completes with one visible bot. Its own test binary.
 mod common;
 
 use common::key;
 #[cfg(unix)]
 use common::protect;
-use mousse_spaces::{test_keeper, Assignment, Assignments, Managed, Server};
+use mousse_spaces::{Assignment, Assignments, Managed, Server};
 use rcgen::{
     BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
     KeyUsagePurpose,
@@ -178,9 +176,8 @@ async fn node(root: &Path) -> (u16, Vec<u8>, tokio::sync::oneshot::Sender<()>) {
 /// sealed owner record holds, the owner's approval turns it on, and exactly
 /// one personal bot is visible, once, with the same receipt on retry.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs verified role joins: the policy source (stage4-policy5) and the witness's fresh head relay (D6 gap 1)"]
+#[ignore = "needs the owner stream's local receipt without a keeper (stage4-local)"]
 async fn a_hosted_personal_add_completes_with_one_visible_bot() {
-    test_keeper::enable();
     let data = tempfile::tempdir().unwrap();
     let profile = tempfile::tempdir().unwrap();
     let dir = profile.path();
@@ -233,12 +230,8 @@ async fn a_hosted_personal_add_completes_with_one_visible_bot() {
     );
     let at = json!({"groupId": group});
     let me = p.call("groups.info", &at)["result"]["myMemberId"].clone();
-    let me_id: Id = hex::decode(me.as_str().unwrap())
-        .unwrap()
-        .try_into()
-        .unwrap();
-    // The Group's keeper and witness, from the genesis of the hosted Space.
-    test_keeper::open(SPACE, &device, me_id);
+    // The first list sends the creating device's genesis: local mode.
+    p.call("groups.list", &json!({}));
 
     let listed = p.call("groups.personal.list", &at);
     let roster = listed["result"].clone();
