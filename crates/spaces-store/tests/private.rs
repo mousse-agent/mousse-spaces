@@ -1,0 +1,612 @@
+//! Private conversations under a channel message: who reads them, exact
+//! counts for each reader, and epochs. Every change of readers or bots moves
+//! a conversation to a new epoch; a send under an old one, or before the
+//! current one has a key record, is refused and stores nothing. Key records
+//! and replies are opaque bytes to the store.
+use spaces_core::{
+    wire::{Challenge, Frame, Login, Message, Proof},
+    Command::{self, *},
+    Error::*,
+    Id, Selection,
+};
+use spaces_store::{EpochKey, Error as StoreError, Replier, Service, SoftwareKey};
+
+fn key(b: u8) -> SoftwareKey {
+    SoftwareKey::from_secret_bytes(&[b; 32]).unwrap()
+}
+
+fn proof(group: Id, device: &SoftwareKey, login: Login) -> Proof {
+    let challenge = Challenge {
+        client: [1; 32],
+        nonce: [2; 32],
+        expires: 60_000,
+    };
+    let id = [3; 16];
+    let frame = Frame {
+        kind: login.request_kind().into(),
+        id,
+        group: Some(group),
+        body: login.body(&challenge, Some(group), id, device),
+    };
+    Proof::verify(&frame, challenge, 1).unwrap()
+}
+
+const MINA: u8 = 1;
+const JO: u8 = 2;
+const KIM: u8 = 4;
+const BUILD: u8 = 10;
+const NOTES: u8 = 11;
+
+/// Atlas: Mina (owner), Jo, Kim; Jo's bots Build and Notes. Design has
+/// Mina, Jo and Build.
+struct Atlas {
+    _root: tempfile::TempDir,
+    store: Service,
+    group: Id,
+    general: Id,
+    design: Id,
+    owner: Id,
+    jo: Id,
+    kim: Id,
+    build: Id,
+}
+
+fn atlas() -> Atlas {
+    let root = tempfile::tempdir().unwrap();
+    let mut store = Service::open(root.path()).unwrap();
+    let g = store.create(&key(MINA), [1; 16], "Atlas", "Mina").unwrap();
+    let mina = store.session(g.group, &key(MINA)).unwrap();
+    let admit = |op, rev, n: u8, name: &str| {
+        mina.apply(
+            [op; 16],
+            rev,
+            Admit {
+                display: name.into(),
+                key: key(n).public_key(),
+                admin: false,
+            },
+        )
+        .unwrap()
+        .id
+    };
+    let jo = admit(2, 1, JO, "Jo");
+    let as_jo = store.session(g.group, &key(JO)).unwrap();
+    let bot = |op, rev, n: u8, name: &str| {
+        as_jo
+            .apply(
+                [op; 16],
+                rev,
+                RegisterBot {
+                    name: name.into(),
+                    key: key(n).public_key(),
+                },
+            )
+            .unwrap()
+            .id
+    };
+    let build = bot(3, 2, BUILD, "Build");
+    bot(4, 3, NOTES, "Notes");
+    let design = mina
+        .apply(
+            [5; 16],
+            4,
+            Command::Create(Selection {
+                name: "Design".into(),
+                members: vec![g.owner, jo],
+                bots: vec![build],
+            }),
+        )
+        .unwrap()
+        .id;
+    let kim = admit(6, mina.view().unwrap().revision, KIM, "Kim");
+    drop(mina);
+    drop(as_jo);
+    Atlas {
+        _root: root,
+        store,
+        group: g.group,
+        general: g.general,
+        design,
+        owner: g.owner,
+        jo,
+        kim,
+        build,
+    }
+}
+
+fn denied<T>(r: spaces_store::Result<T>) -> bool {
+    matches!(r, Err(StoreError::Policy(Denied)))
+}
+
+fn readers_changed<T>(r: spaces_store::Result<T>) -> bool {
+    matches!(r, Err(StoreError::ReadersChanged))
+}
+
+fn sorted(mut ids: Vec<Id>) -> Vec<Id> {
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
+impl Atlas {
+    fn person(&self, n: u8) -> spaces_store::Session<'_> {
+        self.store.session(self.group, &key(n)).unwrap()
+    }
+    fn bot(&self, n: u8) -> spaces_store::BotSession<'_> {
+        self.store
+            .bot(&proof(self.group, &key(n), Login::Bot))
+            .unwrap()
+    }
+    fn apply(&self, n: u8, op: u8, command: Command) {
+        let rev = self.person(MINA).view().unwrap().revision;
+        self.person(n).apply([op; 16], rev, command).unwrap();
+    }
+    /// A channel message from Jo, to start conversations under.
+    fn parent(&self, channel: Id, id: u8) {
+        let raw = Message {
+            group: self.group,
+            channel,
+            id: [id; 16],
+            member: self.jo,
+            author: key(JO).public_key(),
+            created: 1,
+            text: format!("Message {id}"),
+        }
+        .signed(&key(JO))
+        .unwrap();
+        self.person(JO).send_with(&raw, None, 1).unwrap();
+    }
+    /// A reply signed by key `n` as `member`, bound to conversation `conv`.
+    /// Its text stands for ciphertext: the store never reads it.
+    fn reply(&self, n: u8, member: Id, conv: Id, id: u8) -> Vec<u8> {
+        Message {
+            group: self.group,
+            channel: conv,
+            id: [id; 16],
+            member,
+            author: key(n).public_key(),
+            created: 1,
+            text: format!("sealed {id}"),
+        }
+        .signed(&key(n))
+        .unwrap()
+    }
+    /// Start `conv` under message 1 of `channel` as `n` (`member`), sealing
+    /// epoch 1 for `with`, the starter, the Group owner and the bots' owner.
+    fn start(
+        &self,
+        n: u8,
+        member: Id,
+        conv: Id,
+        channel: Id,
+        with: &[Id],
+        bots: &[Id],
+    ) -> spaces_store::Result<u64> {
+        let mut readers = with.to_vec();
+        readers.extend([member, self.owner]);
+        if !bots.is_empty() {
+            readers.push(self.jo);
+        }
+        let key = EpochKey {
+            readers: sorted(readers),
+            bots: bots.to_vec(),
+            record: vec![1; 8],
+        };
+        self.person(n).private_start(
+            conv,
+            channel,
+            [1; 16],
+            with,
+            &self.reply(n, member, conv, conv[0]),
+            &key,
+        )
+    }
+    /// A record for exactly the current readers and bots of `conv`.
+    fn sealed_now(&self, conv: Id, channel: Id, tag: u8) -> EpochKey {
+        let rows = self.person(MINA).private_list(channel).unwrap();
+        let row = rows.iter().find(|r| r.id == conv).unwrap();
+        EpochKey {
+            readers: row.readers.clone(),
+            bots: row.bots.clone(),
+            record: vec![tag; 8],
+        }
+    }
+    fn epoch(&self, conv: Id) -> u64 {
+        self.person(MINA).private_open(conv, 0).unwrap().epoch
+    }
+    fn seqs(&self, n: u8, conv: Id) -> Vec<(u64, u64)> {
+        self.person(n)
+            .private_open(conv, 0)
+            .unwrap()
+            .entries
+            .iter()
+            .map(|e| (e.seq, e.epoch))
+            .collect()
+    }
+    fn key_epochs(&self, n: u8, conv: Id) -> Vec<u64> {
+        self.person(n)
+            .private_open(conv, 0)
+            .unwrap()
+            .keys
+            .iter()
+            .map(|k| k.epoch)
+            .collect()
+    }
+}
+
+#[test]
+fn a_send_under_an_old_epoch_or_without_a_key_record_is_refused_and_not_stored() {
+    let a = atlas();
+    a.parent(a.general, 1);
+    let conv = [50; 16];
+    assert_eq!(a.start(JO, a.jo, conv, a.general, &[], &[]).unwrap(), 1);
+    let late = a.reply(JO, a.jo, conv, 2);
+    assert_eq!(a.person(JO).private_send(conv, 1, &late).unwrap(), 2);
+
+    // Kim joins: epoch 2, which has no record yet.
+    a.person(JO).private_add(conv, a.kim).unwrap();
+    assert_eq!(a.epoch(conv), 2);
+    let stale = a.reply(JO, a.jo, conv, 3);
+    assert!(readers_changed(a.person(JO).private_send(conv, 1, &stale)));
+    assert!(readers_changed(a.person(JO).private_send(conv, 2, &stale)));
+    assert!(readers_changed(a.person(JO).private_send(conv, 3, &stale)));
+    assert_eq!(a.seqs(MINA, conv), vec![(1, 1), (2, 1)]);
+    assert_eq!(a.person(MINA).private_list(a.general).unwrap()[0].count, 2);
+
+    // Once re-sealed, the same message goes through under the new epoch:
+    // nothing of the refused sends was kept.
+    a.person(JO)
+        .private_rekey(conv, 2, &a.sealed_now(conv, a.general, 2))
+        .unwrap();
+    assert_eq!(a.person(JO).private_send(conv, 2, &stale).unwrap(), 3);
+    // A retry is the same reply; the same message under another epoch is not.
+    assert_eq!(a.person(JO).private_send(conv, 2, &stale).unwrap(), 3);
+    assert!(matches!(
+        a.person(JO).private_send(conv, 1, &stale),
+        Err(StoreError::Policy(Conflict))
+    ));
+    // A retry of a reply stored before the change still answers with it.
+    assert_eq!(a.person(JO).private_send(conv, 1, &late).unwrap(), 2);
+    assert_eq!(a.seqs(MINA, conv), vec![(1, 1), (2, 1), (3, 2)]);
+}
+
+#[test]
+fn adding_or_removing_a_reader_advances_the_epoch_once() {
+    let a = atlas();
+    a.parent(a.general, 1);
+    let conv = [51; 16];
+    a.start(JO, a.jo, conv, a.general, &[], &[]).unwrap();
+    assert_eq!(a.epoch(conv), 1);
+    a.person(JO).private_add(conv, a.kim).unwrap();
+    assert_eq!(a.epoch(conv), 2);
+    // Adding a reader again changes nothing.
+    a.person(JO).private_add(conv, a.kim).unwrap();
+    assert_eq!(a.epoch(conv), 2);
+
+    // Only the starter or the Group owner removes; never the Group owner.
+    assert!(denied(a.person(KIM).private_remove(conv, a.jo)));
+    assert!(denied(a.person(JO).private_remove(conv, a.owner)));
+    assert_eq!(a.epoch(conv), 2);
+    a.person(JO).private_remove(conv, a.kim).unwrap();
+    assert_eq!(a.epoch(conv), 3);
+    // Removing someone who isn't a reader changes nothing.
+    a.person(JO).private_remove(conv, a.kim).unwrap();
+    assert_eq!(a.epoch(conv), 3);
+    a.person(MINA).private_add(conv, a.kim).unwrap();
+    a.person(MINA).private_remove(conv, a.kim).unwrap();
+    assert_eq!(a.epoch(conv), 5);
+
+    // Leaving the Group takes a reader out and advances the epoch too.
+    a.person(MINA).private_add(conv, a.kim).unwrap();
+    assert_eq!(a.epoch(conv), 6);
+    a.apply(MINA, 41, RemoveMember(a.kim));
+    assert_eq!(a.epoch(conv), 7);
+    let row = &a.person(MINA).private_list(a.general).unwrap()[0];
+    assert_eq!(row.readers, sorted(vec![a.jo, a.owner]));
+}
+
+#[test]
+fn a_key_record_is_stored_once_by_a_reader_and_only_for_the_current_readers() {
+    let a = atlas();
+    a.parent(a.general, 1);
+    let conv = [52; 16];
+    // The first record must name every reader, the Group owner included.
+    let first = a.reply(JO, a.jo, conv, 2);
+    let without_owner = EpochKey {
+        readers: vec![a.jo],
+        bots: vec![],
+        record: vec![1; 8],
+    };
+    assert!(denied(a.person(JO).private_start(
+        conv,
+        a.general,
+        [1; 16],
+        &[],
+        &first,
+        &without_owner
+    )));
+    assert!(a.person(JO).private_list(a.general).unwrap().is_empty());
+    a.start(JO, a.jo, conv, a.general, &[], &[]).unwrap();
+
+    // Not a reader: no record.
+    assert!(denied(a.person(KIM).private_rekey(
+        conv,
+        1,
+        &a.sealed_now(conv, a.general, 9)
+    )));
+    let before = a.sealed_now(conv, a.general, 2);
+    a.person(JO).private_add(conv, a.kim).unwrap();
+    // An old epoch, or a record that leaves someone out or adds a bot, is refused.
+    assert!(readers_changed(a.person(JO).private_rekey(
+        conv,
+        1,
+        &a.sealed_now(conv, a.general, 2)
+    )));
+    assert!(denied(a.person(JO).private_rekey(conv, 2, &before)));
+    let with_bot = EpochKey {
+        bots: vec![a.build],
+        ..a.sealed_now(conv, a.general, 2)
+    };
+    assert!(denied(a.person(JO).private_rekey(conv, 2, &with_bot)));
+    // The new reader may seal it; once only, though a retry is the same.
+    let now = a.sealed_now(conv, a.general, 2);
+    a.person(KIM).private_rekey(conv, 2, &now).unwrap();
+    a.person(JO).private_rekey(conv, 2, &now).unwrap();
+    assert!(matches!(
+        a.person(JO)
+            .private_rekey(conv, 2, &a.sealed_now(conv, a.general, 3)),
+        Err(StoreError::Policy(Conflict))
+    ));
+    // Jo uses both records; Kim, who reads from epoch 2, only the new one.
+    let records = a.person(JO).private_open(conv, 0).unwrap().keys;
+    assert_eq!(
+        records
+            .iter()
+            .map(|k| (k.epoch, k.record.clone()))
+            .collect::<Vec<_>>(),
+        vec![(1, vec![1; 8]), (2, vec![2; 8])]
+    );
+    assert_eq!(a.key_epochs(KIM, conv), vec![2]);
+}
+
+#[test]
+fn a_removed_reader_gets_nothing_further_also_of_older_replies() {
+    let a = atlas();
+    a.parent(a.general, 1);
+    let conv = [53; 16];
+    a.start(JO, a.jo, conv, a.general, &[], &[]).unwrap();
+    a.person(JO).private_add(conv, a.kim).unwrap();
+    a.person(JO)
+        .private_rekey(conv, 2, &a.sealed_now(conv, a.general, 2))
+        .unwrap();
+    a.person(JO)
+        .private_send(conv, 2, &a.reply(JO, a.jo, conv, 2))
+        .unwrap();
+    assert_eq!(a.seqs(KIM, conv), vec![(2, 2)]);
+
+    a.person(JO).private_remove(conv, a.kim).unwrap();
+    assert!(denied(a.person(KIM).private_open(conv, 0)));
+    assert!(denied(a.person(KIM).private_open(conv, 1)));
+    assert!(a.person(KIM).private_list(a.general).unwrap().is_empty());
+    // Refused as not a reader, before any epoch is looked at.
+    assert!(denied(a.person(KIM).private_send(
+        conv,
+        1,
+        &a.reply(KIM, a.kim, conv, 3)
+    )));
+    assert!(denied(a.person(KIM).private_rekey(
+        conv,
+        3,
+        &a.sealed_now(conv, a.general, 3)
+    )));
+    a.person(JO)
+        .private_rekey(conv, 3, &a.sealed_now(conv, a.general, 3))
+        .unwrap();
+    a.person(JO)
+        .private_send(conv, 3, &a.reply(JO, a.jo, conv, 4))
+        .unwrap();
+
+    // Added again, Kim reads only from then on: no reply and no record from
+    // before, even those once sealed for Kim.
+    a.person(JO).private_add(conv, a.kim).unwrap();
+    a.person(JO)
+        .private_rekey(conv, 4, &a.sealed_now(conv, a.general, 4))
+        .unwrap();
+    assert!(a.seqs(KIM, conv).is_empty());
+    assert_eq!(a.key_epochs(KIM, conv), vec![4]);
+    let row = &a.person(KIM).private_list(a.general).unwrap()[0];
+    assert_eq!((row.count, row.reads_from), (0, 4));
+}
+
+#[test]
+fn counts_and_repliers_are_exact_for_each_reader_including_one_added_later() {
+    let a = atlas();
+    a.parent(a.general, 1);
+    let conv = [54; 16];
+    a.start(JO, a.jo, conv, a.general, &[], &[]).unwrap();
+    // Jo and Mina, the Group owner, read it; Kim sees nothing of it.
+    let jo = a.person(JO).private_list(a.general).unwrap();
+    assert_eq!(
+        (jo[0].count, jo[0].repliers.clone(), jo[0].readers.clone()),
+        (1, vec![Replier::Member(a.jo)], sorted(vec![a.jo, a.owner]))
+    );
+    assert!(a.person(KIM).private_list(a.general).unwrap().is_empty());
+    assert!(denied(a.person(KIM).private_open(conv, 0)));
+    // Replies count once each; repliers are distinct, in first-reply order.
+    a.person(MINA)
+        .private_send(conv, 1, &a.reply(MINA, a.owner, conv, 2))
+        .unwrap();
+    a.person(JO)
+        .private_send(conv, 1, &a.reply(JO, a.jo, conv, 3))
+        .unwrap();
+    let jo = a.person(JO).private_list(a.general).unwrap();
+    assert_eq!(
+        (jo[0].count, jo[0].repliers.clone()),
+        (3, vec![Replier::Member(a.jo), Replier::Member(a.owner)])
+    );
+
+    // Kim, added later, reads from then on: no earlier reply or author.
+    a.person(JO).private_add(conv, a.kim).unwrap();
+    let k = a.person(KIM).private_list(a.general).unwrap();
+    assert_eq!(
+        (k[0].count, k[0].repliers.clone(), k[0].reads_from),
+        (0, vec![], 4)
+    );
+    a.person(KIM)
+        .private_rekey(conv, 2, &a.sealed_now(conv, a.general, 2))
+        .unwrap();
+    a.person(JO)
+        .private_send(conv, 2, &a.reply(JO, a.jo, conv, 4))
+        .unwrap();
+    a.person(KIM)
+        .private_send(conv, 2, &a.reply(KIM, a.kim, conv, 5))
+        .unwrap();
+    let k = a.person(KIM).private_list(a.general).unwrap();
+    assert_eq!(
+        (k[0].count, k[0].repliers.clone()),
+        (2, vec![Replier::Member(a.jo), Replier::Member(a.kim)])
+    );
+    assert_eq!(a.seqs(KIM, conv), vec![(4, 2), (5, 2)]);
+    // Everyone else's view is unchanged by Kim's narrower one.
+    let m = a.person(MINA).private_list(a.general).unwrap();
+    assert_eq!(
+        (m[0].count, m[0].repliers.clone()),
+        (
+            5,
+            vec![
+                Replier::Member(a.jo),
+                Replier::Member(a.owner),
+                Replier::Member(a.kim)
+            ]
+        )
+    );
+}
+
+#[test]
+fn a_bot_replies_as_itself_under_the_current_epoch_and_leaves_with_its_removal() {
+    let a = atlas();
+    a.parent(a.general, 1);
+    let conv = [55; 16];
+    // Kim starts it with Build, Jo's bot: Jo reads it as Build's owner.
+    a.start(KIM, a.kim, conv, a.general, &[], &[a.build])
+        .unwrap();
+    let row = &a.person(JO).private_list(a.general).unwrap()[0];
+    assert_eq!(
+        (row.readers.clone(), row.bots.clone()),
+        (sorted(vec![a.kim, a.jo, a.owner]), vec![a.build])
+    );
+    // Build's owner can't be removed while Build is in it.
+    assert!(denied(a.person(KIM).private_remove(conv, a.jo)));
+    // Build reads with the record sealed for it and replies under Jo; it
+    // counts as Build, not as Jo.
+    let build = a.bot(BUILD);
+    let opened = build.private_open(conv, 0).unwrap();
+    assert_eq!(
+        (opened.epoch, opened.keys.len(), opened.entries.len()),
+        (1, 1, 1)
+    );
+    assert_eq!(
+        build
+            .private_send(conv, 1, &a.reply(BUILD, a.jo, conv, 2))
+            .unwrap(),
+        2
+    );
+    a.person(JO)
+        .private_send(conv, 1, &a.reply(JO, a.jo, conv, 3))
+        .unwrap();
+    let row = &a.person(KIM).private_list(a.general).unwrap()[0];
+    assert_eq!(row.count, 3);
+    assert_eq!(
+        row.repliers,
+        vec![
+            Replier::Member(a.kim),
+            Replier::Bot {
+                bot: a.build,
+                member: a.jo
+            },
+            Replier::Member(a.jo)
+        ]
+    );
+    // Notes, not in it, reads and writes nothing there.
+    let notes = a.bot(NOTES);
+    assert!(denied(notes.private_open(conv, 0)));
+    assert!(denied(notes.private_send(
+        conv,
+        1,
+        &a.reply(NOTES, a.jo, conv, 4)
+    )));
+    // Once Build is removed, it is out and the epoch has moved on.
+    a.apply(JO, 42, RemoveBot(a.build));
+    let row = &a.person(KIM).private_list(a.general).unwrap()[0];
+    assert!(row.bots.is_empty());
+    assert_eq!(a.epoch(conv), 2);
+    assert!(readers_changed(a.person(KIM).private_send(
+        conv,
+        1,
+        &a.reply(KIM, a.kim, conv, 5)
+    )));
+}
+
+#[test]
+fn a_member_who_leaves_takes_their_bots_out_of_private_conversations() {
+    let a = atlas();
+    a.parent(a.general, 1);
+    let conv = [56; 16];
+    a.start(KIM, a.kim, conv, a.general, &[], &[a.build])
+        .unwrap();
+    a.apply(MINA, 43, RemoveMember(a.jo));
+    let row = &a.person(KIM).private_list(a.general).unwrap()[0];
+    assert_eq!(
+        (row.readers.clone(), row.bots.clone()),
+        (sorted(vec![a.kim, a.owner]), vec![])
+    );
+    assert_eq!(a.epoch(conv), 2);
+}
+
+#[test]
+fn only_people_who_read_the_channel_and_a_real_parent_make_a_private_conversation() {
+    let a = atlas();
+    a.parent(a.design, 1);
+    let conv = [57; 16];
+    // Kim isn't in Design; the parent must be a message in that channel.
+    assert!(denied(a.start(JO, a.jo, conv, a.design, &[a.kim], &[])));
+    assert!(denied(a.start(KIM, a.kim, conv, a.design, &[], &[])));
+    let key = EpochKey {
+        readers: sorted(vec![a.jo, a.owner]),
+        bots: vec![],
+        record: vec![1; 8],
+    };
+    let first = a.reply(JO, a.jo, conv, conv[0]);
+    assert!(denied(a.person(JO).private_start(
+        conv,
+        a.design,
+        [9; 16],
+        &[],
+        &first,
+        &key
+    )));
+    // A retry of the same start is the same reply; a changed one conflicts.
+    assert_eq!(a.start(JO, a.jo, conv, a.design, &[], &[]).unwrap(), 1);
+    assert_eq!(a.start(JO, a.jo, conv, a.design, &[], &[]).unwrap(), 1);
+    let other = EpochKey {
+        record: vec![7; 8],
+        ..key.clone()
+    };
+    assert!(matches!(
+        a.person(JO)
+            .private_start(conv, a.design, [1; 16], &[], &first, &other),
+        Err(StoreError::Policy(Conflict))
+    ));
+    a.parent(a.design, 3);
+    assert!(matches!(
+        a.person(JO)
+            .private_start(conv, a.design, [3; 16], &[], &first, &key),
+        Err(StoreError::Policy(Conflict))
+    ));
+    // A reply signed for another conversation is refused here.
+    assert!(denied(a.person(JO).private_send(
+        conv,
+        1,
+        &a.reply(JO, a.jo, [58; 16], 4)
+    )));
+}
