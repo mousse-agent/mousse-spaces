@@ -34,7 +34,7 @@ const VOID: Failure = Failure("approval_void");
 
 /// The Group's keeper key from verified state. Genesis names only the
 /// server writer's fingerprint, never a keeper key, so there is none yet.
-fn keeper_key() -> Option<PublicKey> {
+pub(super) fn keeper_key() -> Option<PublicKey> {
     None
 }
 
@@ -233,7 +233,9 @@ fn bot_keys(db: &rusqlite::Connection, scope: &str) -> Result<Vec<Zeroizing<[u8;
     Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
 }
 
-async fn general(client: &mut spaces_client::Client<'_, crate::profile::Binding>) -> Result<Id> {
+pub(super) async fn general(
+    client: &mut spaces_client::Client<'_, crate::profile::Binding>,
+) -> Result<Id> {
     let d = client.group_directory().await?;
     d.channels
         .iter()

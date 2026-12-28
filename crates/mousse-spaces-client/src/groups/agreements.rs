@@ -151,7 +151,10 @@ fn waiting(state: &PolicyState, owner: &str, rights: &[&Right]) -> BTreeMap<Abou
     out
 }
 
-/// Every agreement waiting on `owner`, for the personal bots they own.
+/// Every agreement waiting on `owner`, for the personal bots they own. For
+/// `groups.rights.read` and the approvals list once personal bots are
+/// recorded natively (stage4-personal2); until then only tests call it.
+#[cfg_attr(not(test), allow(dead_code))]
 /// `versions` gives each bot's current rights version; `declined` holds
 /// agreement IDs already answered no. Unknown people make the list unknown.
 pub fn pending(
