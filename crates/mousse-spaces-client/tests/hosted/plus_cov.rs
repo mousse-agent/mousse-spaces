@@ -1703,6 +1703,18 @@ fn rows(dir: &Path, table: &str) -> i64 {
         .unwrap()
 }
 
+/// Stops `h`'s client (it holds `client.sqlite` exclusively while it runs),
+/// runs `f` on the closed profile folder, then starts a fresh, cold client
+/// (version 2 hello, no pass in memory) in its place.
+fn offline<T>(h: &mut Hosted, f: impl FnOnce(&Path) -> T) -> T {
+    let _ = h.p.0.kill();
+    let _ = h.p.0.wait();
+    let out = f(h.dir.path());
+    h.p = Pipe::start(h.dir.path());
+    h.p.call("hello", &json!({"version":2}));
+    out
+}
+
 /// A cold process on a Plus-hosted Group holds no pass. A new receipt, a new
 /// publication, a journal append and a wake open each answer
 /// `pass_required` with one `pass.needed` (purpose `open`) and write
@@ -1727,10 +1739,8 @@ async fn a_cold_hosted_process_writes_nothing_for_owner_writes_before_its_pass()
     let journal = json!({"groupId":group,"id":action});
     let fence = json!({"group":group,"requestId":a.request,"step":a.request});
     let open = json!({"groupId":group,"requestId":a.request,"fence":fence});
-    let binds = rows(h.dir.path(), "bot_key_binds");
-
-    kill(std::mem::replace(&mut h.p, Pipe::start(h.dir.path())));
-    h.p.call("hello", &json!({"version":2}));
+    // Read while the client is stopped; the client after it is cold.
+    let binds = offline(&mut h, |dir| rows(dir, "bot_key_binds"));
     for (op, input) in [
         ("groups.owner.receipts.record", &record),
         ("groups.owner.publication.commit", &commit),
@@ -1744,8 +1754,11 @@ async fn a_cold_hosted_process_writes_nothing_for_owner_writes_before_its_pass()
         assert_eq!(asked[0]["purpose"], "open", "{op}");
         assert_eq!(asked[0]["groupId"], group, "{op}");
     }
-    assert_eq!(rows(h.dir.path(), "group_opens"), 0, "no open recorded");
-    assert_eq!(rows(h.dir.path(), "bot_key_binds"), binds, "no binding");
+    let (opens, bound) = offline(&mut h, |dir| {
+        (rows(dir, "group_opens"), rows(dir, "bot_key_binds"))
+    });
+    assert_eq!(opens, 0, "no open recorded");
+    assert_eq!(bound, binds, "no binding");
 
     let pass = open_pass(&h);
     assert_eq!(h.p.call("groups.pass.supply", &pass).1["result"], json!({}));
@@ -2012,10 +2025,8 @@ async fn hosted_owner_session_asks_for_its_pass_cold_and_after_expiry() {
     let me = h.p.call("groups.info", &at).1["result"]["myMemberId"].clone();
     assert!(me.is_string());
 
-    // Cold: no pass, no watch.
-    kill(std::mem::replace(&mut h.p, Pipe::start(h.dir.path())));
-    h.p.call("hello", &json!({"version":2}));
-    let before = table_rows(h.dir.path());
+    // Cold: no pass, no watch. Rows are counted with the client stopped.
+    let before = offline(&mut h, table_rows);
     let (events, cold) = h.p.call("groups.owner.session", &at);
     assert_eq!(cold["error"], "pass_required", "{cold}");
     let asked = needs(&events);
@@ -2023,7 +2034,8 @@ async fn hosted_owner_session_asks_for_its_pass_cold_and_after_expiry() {
     assert_eq!(asked[0]["purpose"], "open");
     assert_eq!(asked[0]["groupId"], group);
     assert_eq!(asked[0]["spaceId"], hex::encode(SPACE));
-    assert_eq!(table_rows(h.dir.path()), before, "nothing written");
+    // Stopped again to count; the client after it is cold too.
+    assert_eq!(offline(&mut h, table_rows), before, "nothing written");
     // The profile-level session needs no Group and no pass.
     let (events, bare) = h.p.call("groups.owner.session", &json!({}));
     assert!(bare["result"]["ownerId"].is_string(), "{bare}");
