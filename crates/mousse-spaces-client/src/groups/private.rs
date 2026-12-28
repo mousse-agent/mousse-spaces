@@ -494,7 +494,7 @@ fn owner(d: &GroupDirectory) -> Result<Id> {
 /// Who reads, and why, as the contract's `GroupAudience`. The first reason
 /// that holds is given. Somebody both chosen and owning a bot shows as the
 /// bot's owner: the server keeps no separate list of who was chosen.
-fn audience(
+pub(super) fn audience(
     d: &GroupDirectory,
     version: u64,
     starter: Id,

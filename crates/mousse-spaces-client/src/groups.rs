@@ -1,5 +1,6 @@
 mod agree;
 mod agreements;
+mod approval_source;
 mod approvals;
 mod audience;
 mod drafts;
@@ -14,6 +15,8 @@ mod genesis;
 mod hosted;
 mod join;
 pub use join::preview_hosted_join;
+#[cfg(test)]
+mod approvals_live;
 mod authority;
 mod outbox;
 mod owner;

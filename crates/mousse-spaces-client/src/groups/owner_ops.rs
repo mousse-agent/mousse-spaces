@@ -168,13 +168,13 @@ pub(crate) fn owner_features(
 /// the owner stream offered, and a verified genesis whose authority (Local
 /// or Keepers) can confirm effects. Never for an Unspecified genesis.
 ///
-/// Approvals are not listed yet: every card is drawn and refreshed from
-/// the policy source (`approvals::Ports::current`, `agreements`), which
-/// has no verified implementation, so each call would be `cannot_check`.
+/// Approvals also need the Group's policy state to verify now
+/// (`GroupSource`): every card is drawn and refreshed from it.
 pub(crate) fn request_features(
     private_offered: bool,
     owner_stream: bool,
     authority_known: bool,
+    policy_verified: bool,
 ) -> Vec<&'static str> {
     if !(private_offered && owner_stream && authority_known) {
         return Vec::new();
@@ -185,7 +185,7 @@ pub(crate) fn request_features(
         "groups.requests.confirm",
         "groups.requests.mine",
     ];
-    if APPROVALS_SUPPORTED {
+    if policy_verified {
         methods.extend([
             "groups.approvals.list",
             "groups.approvals.decide",
@@ -195,9 +195,6 @@ pub(crate) fn request_features(
     }
     methods
 }
-
-/// Set once the approvals engine's policy source verifies (see above).
-const APPROVALS_SUPPORTED: bool = false;
 
 // ——— Request notices to the Group's watches ———
 
@@ -445,6 +442,107 @@ pub(crate) async fn across<P: Ports>(
     out
 }
 
+/// Whether any hosted Group this call reaches lacks its member pass or a
+/// `bot` pass for a bot this profile runs there. Each missing pass is asked
+/// for (`pass.needed`, raised with the reply) in the same call.
+fn hosted_passes_missing(profile: &Profile, groups: &[(String, Id, Route)]) -> Result<bool> {
+    let mut missing = false;
+    for (handle, _, r) in groups {
+        if *r != Route::Hosted {
+            continue;
+        }
+        let Some(hosted) = profile
+            .groups
+            .iter()
+            .find(|g| g.handle == *handle)
+            .and_then(|g| g.hosted())
+        else {
+            continue;
+        };
+        if hosted.usable().is_err() {
+            missing = true;
+        }
+        for (_, secret) in bot_keys(&profile.db, handle)? {
+            let Ok(key) = SoftwareKey::from_secret_bytes(&secret) else {
+                continue;
+            };
+            let public = key.public_key();
+            if hosted.bot_usable(public.fingerprint(), public).is_err() {
+                missing = true;
+            }
+        }
+    }
+    Ok(missing)
+}
+
+/// The personal bots this profile runs in a hosted Group, each opened with
+/// its OWN `bot` pass (never the member pass). A pass the node refuses is
+/// dropped and asked for again: `pass_required`, before any write.
+async fn hosted_seats(profile: &Profile, handle: &str, group: Id) -> Result<Vec<BotSeat>> {
+    let Some(hosted) = profile
+        .groups
+        .iter()
+        .find(|g| g.handle == handle)
+        .and_then(|g| g.hosted())
+    else {
+        return Ok(Vec::new());
+    };
+    let held = bot_keys(&profile.db, handle)?;
+    let secrets = match connect(&profile.groups, handle).await {
+        Ok(mut c) => {
+            let negotiated = c.supports_personal();
+            match c.group_directory().await {
+                Ok(d) => personal_keys(&d, negotiated, held),
+                Err(_) => Vec::new(),
+            }
+        }
+        Err(_) => Vec::new(),
+    };
+    let mut seats = Vec::new();
+    for secret in secrets {
+        let (Ok(key), Ok(owned)) = (
+            SoftwareKey::from_secret_bytes(&secret),
+            SoftwareKey::from_secret_bytes(&secret),
+        ) else {
+            continue;
+        };
+        let public = key.public_key();
+        let hash = public.fingerprint();
+        let supplied = hosted.bot_usable(hash, public)?;
+        match supplied
+            .endpoint
+            .open_managed_bot_owned(owned, group, supplied.pass.clone())
+            .await
+        {
+            Ok(client) => seats.push(BotSeat { key, client }),
+            Err(spaces_client::Error::Denied) => {
+                hosted.bot_reject(hash, public);
+                return Err(crate::profile::PASS_REQUIRED);
+            }
+            // Not reachable now: that bot is simply not seated.
+            Err(_) => {}
+        }
+    }
+    Ok(seats)
+}
+
+/// One Group's verified policy state now, from its `GroupSource`.
+pub(crate) async fn group_policy(
+    profile: &mut Profile,
+    handle: &str,
+    now: u64,
+) -> Result<super::policy::PolicyState> {
+    use super::policy::PolicySource;
+    let mut source = super::policy_local::GroupSource {
+        profile,
+        now,
+        found: None,
+    };
+    let access = source.access(handle).await?;
+    let view = source.view(handle).await?;
+    super::policy::build(handle, &access, &view, now)
+}
+
 /// `groups.approvals.*`: profile-routed, with no `groupId`. Each Group the
 /// session may see gets its own engine seat (its owner member differs per
 /// Group); a call about one card goes to the Group that card names.
@@ -472,6 +570,13 @@ pub(super) async fn approvals(profile: &mut Profile, op: Operation, input: &str)
         })
         .collect();
     let handles: Vec<String> = groups.iter().map(|g| g.0.clone()).collect();
+    // Hosted Groups: every pass this call needs is checked first, the member
+    // pass and each bot's own `bot` pass, before anything is opened or
+    // written. Any missing one asks for all of them together (the parent
+    // answers every `pass.needed`, then retries once) and nothing happens.
+    if hosted_passes_missing(profile, &groups)? {
+        return Err(crate::profile::PASS_REQUIRED);
+    }
     // Bot seats and seal keys first (they need the database), then sessions.
     let mut prepared = Vec::with_capacity(groups.len());
     for (handle, group, r) in &groups {
@@ -507,9 +612,18 @@ pub(super) async fn approvals(profile: &mut Profile, op: Operation, input: &str)
                 }
             }
         }
-        // Hosted bots need a pass of their own: none are seated, so a hosted
-        // card cannot be published from here (`cannot_check`).
+        if *r == Route::Hosted {
+            bots = hosted_seats(profile, handle, *group).await?;
+        }
         prepared.push((handle.clone(), seal, bots));
+    }
+    // Each Group's verified policy state, read once for this call: the
+    // keeper log, or live server reads for a local-authority Group. One that
+    // cannot be verified draws and refreshes no card (`cannot_check`).
+    let now = unix_ms()?;
+    let mut policies = Vec::with_capacity(prepared.len());
+    for (handle, _, _) in &prepared {
+        policies.push(group_policy(profile, handle, now).await.ok());
     }
     let mut clients = Vec::with_capacity(prepared.len());
     for (handle, _, _) in &prepared {
@@ -527,12 +641,13 @@ pub(super) async fn approvals(profile: &mut Profile, op: Operation, input: &str)
         clients.push(opened);
     }
     let mut seats: Vec<Result<ApprovalIo<'_, '_>>> = Vec::with_capacity(clients.len());
-    for (opened, (handle, seal, bots)) in clients.iter_mut().zip(prepared) {
+    for ((opened, (handle, seal, bots)), policy) in clients.iter_mut().zip(prepared).zip(policies) {
         seats.push(match (opened, seal) {
             (Ok((client, place, authority)), Ok(seal)) => Ok(ApprovalIo::new(
                 OwnerIo::new(client, handle, seal, *place, *authority),
                 bots,
                 offset,
+                policy,
             )),
             _ => Err(CANNOT_CHECK),
         });
@@ -716,7 +831,7 @@ mod tests {
             assert!(!crate::PRIVATE_ONLY.contains(&name), "{name}");
         }
         assert_eq!(
-            request_features(true, true, true),
+            request_features(true, true, true, false),
             vec![
                 "groups.requests.list",
                 "groups.requests.cancel",
@@ -724,6 +839,10 @@ mod tests {
                 "groups.requests.mine",
             ]
         );
+        // With the Group's policy state verified, approvals too.
+        let all = request_features(true, true, true, true);
+        assert_eq!(all.len(), 8);
+        assert!(all.contains(&"groups.approvals.decide"));
         // Not without private verified, the owner stream, or a genesis whose
         // authority can confirm (Unspecified, missing, fenced).
         for (private, stream, authority) in [
@@ -731,10 +850,10 @@ mod tests {
             (true, false, true),
             (true, true, false),
         ] {
-            assert!(request_features(private, stream, authority).is_empty());
+            assert!(request_features(private, stream, authority, true).is_empty());
         }
-        // Approvals wait for their policy source.
-        assert!(!request_features(true, true, true).contains(&"groups.approvals.list"));
+        // Without a verified policy state, no approvals.
+        assert!(!request_features(true, true, true, false).contains(&"groups.approvals.list"));
         // Per Group: everything verified, or nothing.
         let (all, tools) = owner_features(true, false, true, true);
         assert_eq!(all, owner.to_vec());

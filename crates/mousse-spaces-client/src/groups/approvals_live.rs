@@ -1,0 +1,282 @@
+//! Approvals against a real single-server Group (local authority): a member
+//! asks the owner's personal bot in a private conversation, the owner's
+//! card is drawn from verified reads, the owner writes the words and
+//! allows them once, and the bot's reply is published with the server's
+//! local receipt naming every reader, the bot and the epoch. A card whose
+//! asker left is void.
+//!
+//! Written without a local build (owner directive); CI runs it.
+use super::approvals::Approvals;
+use super::authority::Authority;
+use super::owner_stream::{ApprovalIo, BotSeat, OwnerIo};
+use super::{connect, owner_ops, private};
+use crate::{profile::Home, Enrollment, Operation, Profile};
+use common::{key, serve};
+use mousse_net_core::identity::SoftwareKey;
+use serde_json::{json, Value};
+use spaces_core::{Command, Id};
+use spaces_store::Service;
+
+#[path = "../../tests/common/mod.rs"]
+mod common;
+
+const BOT_SECRET: [u8; 32] = [20; 32];
+
+async fn call(p: &mut Profile, op: Operation, input: Value) -> Result<Value, &'static str> {
+    p.request(op, &input.to_string())
+        .await
+        .map_err(|e| e.code())
+}
+
+async fn first_handle(p: &mut Profile) -> String {
+    let listed = call(p, Operation::List, json!({})).await.unwrap();
+    listed["groups"][0]["groupId"].as_str().unwrap().to_owned()
+}
+
+/// Draw the card for `request` as the profile's engine does when a request
+/// needs its owner (the same ports `groups.approvals.*` use).
+async fn propose(p: &mut Profile, handle: &str, group: Id, request: &str) -> Value {
+    let now = spaces_client::now().unwrap();
+    let policy = owner_ops::group_policy(p, handle, now).await.ok();
+    assert!(policy.is_some(), "the Group's policy state verifies");
+    let seal = private::seal_key(&p.db, handle).unwrap();
+    let entry = p.groups.iter().find(|g| g.handle == handle).unwrap();
+    let Home::Private(server) = &entry.home else {
+        unreachable!()
+    };
+    let bot_client = server
+        .open_bot_owned(SoftwareKey::from_secret_bytes(&BOT_SECRET).unwrap(), group)
+        .await
+        .unwrap();
+    let seat = BotSeat {
+        key: SoftwareKey::from_secret_bytes(&BOT_SECRET).unwrap(),
+        client: bot_client,
+    };
+    let mut client = connect(&p.groups, handle).await.unwrap();
+    let authority = Authority::of_session(&mut client).await;
+    assert!(matches!(authority, Authority::Local(_)), "{authority:?}");
+    let general = owner_ops::general(&mut client).await.unwrap();
+    let io = OwnerIo::new(&mut client, handle.to_owned(), seal, general, authority);
+    let mut ports = ApprovalIo::new(io, vec![seat], Some(0), policy);
+    let mut engine = Approvals::new(&mut ports);
+    engine.propose(request).await.unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_approval_is_drawn_written_allowed_and_published_with_a_local_receipt() {
+    let data = tempfile::tempdir().unwrap();
+    let mut store = Service::open(data.path()).unwrap();
+    let g = store
+        .create(&key(3), [1; 16], "Harbour Bakery", "Mina")
+        .unwrap();
+    let mina_session = store.session(g.group, &key(3)).unwrap();
+    let rev = |s: &spaces_store::Session<'_>| s.view().unwrap().revision;
+    let jo = mina_session
+        .apply(
+            [2; 16],
+            rev(&mina_session),
+            Command::Admit {
+                display: "Jo".into(),
+                key: key(4).public_key(),
+                admin: false,
+            },
+        )
+        .unwrap()
+        .id;
+    let bot = mina_session
+        .apply(
+            [3; 16],
+            rev(&mina_session),
+            Command::RegisterPersonalBot {
+                name: "Notes".into(),
+                key: SoftwareKey::from_secret_bytes(&BOT_SECRET)
+                    .unwrap()
+                    .public_key(),
+            },
+        )
+        .unwrap()
+        .id;
+    mina_session
+        .apply([4; 16], rev(&mina_session), Command::ApproveBot(bot))
+        .unwrap();
+    drop(mina_session);
+    drop(store);
+    let (endpoint, stop, server) = serve(Service::open(data.path()).unwrap()).await;
+
+    let open = |root: &tempfile::TempDir, id: u8, signer: u8| {
+        #[cfg(unix)]
+        common::protect(root.path(), 0o700);
+        Profile::open(
+            root.path(),
+            [id; 16],
+            endpoint.clone(),
+            vec![Enrollment {
+                group: g.group,
+                signer: Box::new(key(signer)),
+            }],
+        )
+        .unwrap()
+    };
+    let (mina_root, jo_root) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut mina = open(&mina_root, 9, 3);
+    let mut jo_p = open(&jo_root, 8, 4);
+    let general = hex::encode(g.general);
+
+    // Mina: the local genesis, a live watch, her seal key, her bot's key.
+    let handle = first_handle(&mut mina).await;
+    mina.db
+        .execute(
+            "INSERT INTO bot_keys(scope,op_id,name,secret,bot,removed) VALUES(?,?,?,?,?,0)",
+            rusqlite::params![handle, "bot-1", "Notes", BOT_SECRET, bot],
+        )
+        .unwrap();
+    let watch = |h: &str| json!({"groupId": h, "channelIds": [general]}).to_string();
+    let (_, _mina_watch) = super::watch(&mut mina, &watch(&handle)).await.unwrap();
+    call(
+        &mut mina,
+        Operation::PrivateChannels,
+        json!({"groupId": handle}),
+    )
+    .await
+    .unwrap();
+    // Jo asks Mina's bot in a private conversation.
+    let jo_handle = first_handle(&mut jo_p).await;
+    let (_, _jo_watch) = super::watch(&mut jo_p, &watch(&jo_handle)).await.unwrap();
+    call(
+        &mut jo_p,
+        Operation::PrivateChannels,
+        json!({"groupId": jo_handle}),
+    )
+    .await
+    .unwrap();
+    let ask = |op: &str, text: &str| {
+        json!({"groupId": jo_handle, "channelId": general, "memberIds": [],
+            "botIds": [hex::encode(bot)], "clientMessageId": op, "text": text,
+            "mentions": [hex::encode(bot)], "audienceVersion": 1})
+    };
+    let started = call(
+        &mut jo_p,
+        Operation::PrivateStart,
+        ask("q-1", "When is the launch?"),
+    )
+    .await
+    .unwrap();
+    let request = started["receipt"]["messageId"].as_str().unwrap().to_owned();
+    let conversation = started["conversationId"].as_str().unwrap().to_owned();
+
+    // The card, from verified reads only.
+    let card = propose(&mut mina, &handle, g.group, &request).await;
+    assert_eq!(card["question"], "When is the launch?", "{card}");
+    assert_eq!(card["askerId"], hex::encode(jo), "{card}");
+    assert_eq!(card["botId"], hex::encode(bot), "{card}");
+    assert_eq!(card["conversationId"], conversation, "{card}");
+    let readers: Vec<&str> = card["audience"]["readers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["memberId"].as_str().unwrap())
+        .collect();
+    assert!(readers.contains(&hex::encode(jo).as_str()), "{card}");
+    assert!(readers.contains(&hex::encode(g.owner).as_str()), "{card}");
+
+    // The Group offers approvals now; the card is listed.
+    let features = call(&mut mina, Operation::Features, json!({"groupId": handle}))
+        .await
+        .unwrap();
+    assert!(
+        features["methods"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("groups.approvals.decide")),
+        "{features}"
+    );
+    let listed = call(&mut mina, Operation::ApprovalsList, json!({}))
+        .await
+        .unwrap();
+    let card = listed["cards"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["messageId"] == request.as_str())
+        .unwrap_or_else(|| panic!("{listed}"))
+        .clone();
+    let approval = card["approvalId"].as_str().unwrap().to_owned();
+
+    // The owner writes the words, then allows them once.
+    let revised = call(
+        &mut mina,
+        Operation::ApprovalsRevise,
+        json!({"approvalId": approval, "opId": "rev-1", "digest": card["digest"],
+            "text": "Thursday at nine."}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(revised["text"], "Thursday at nine.", "{revised}");
+    let decided = call(
+        &mut mina,
+        Operation::ApprovalsDecide,
+        json!({"approvalId": revised["approvalId"], "opId": "dec-1",
+            "digest": revised["digest"], "decision": "once"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(decided["state"], "sent", "{decided}");
+    // The same decision again: the first result, nothing published twice.
+    let again = call(
+        &mut mina,
+        Operation::ApprovalsDecide,
+        json!({"approvalId": revised["approvalId"], "opId": "dec-1",
+            "digest": revised["digest"], "decision": "once"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(again["state"], "sent", "{again}");
+
+    // Jo reads the bot's reply, exactly the allowed words.
+    let history = call(
+        &mut jo_p,
+        Operation::PrivateOpen,
+        json!({"groupId": jo_handle, "conversationId": conversation}),
+    )
+    .await
+    .unwrap();
+    assert!(
+        history.to_string().contains("Thursday at nine."),
+        "{history}"
+    );
+
+    // A second question; Jo then leaves the Group: that card is void.
+    let second = call(
+        &mut jo_p,
+        Operation::PrivateStart,
+        ask("q-2", "And the menu?"),
+    )
+    .await
+    .unwrap();
+    let request2 = second["receipt"]["messageId"].as_str().unwrap().to_owned();
+    let card2 = propose(&mut mina, &handle, g.group, &request2).await;
+    let revision = call(&mut jo_p, Operation::Info, json!({"groupId": jo_handle}))
+        .await
+        .unwrap()["revision"]
+        .clone();
+    call(
+        &mut jo_p,
+        Operation::Leave,
+        json!({"groupId": jo_handle, "opId": "leave-1", "expectedRevision": revision}),
+    )
+    .await
+    .unwrap();
+    let refused = call(
+        &mut mina,
+        Operation::ApprovalsDecide,
+        json!({"approvalId": card2["approvalId"], "opId": "dec-2",
+            "digest": card2["digest"], "decision": "once"}),
+    )
+    .await;
+    assert_eq!(refused, Err("approval_void"));
+
+    drop(mina);
+    drop(jo_p);
+    stop.send(()).unwrap();
+    server.await.unwrap().unwrap();
+}
