@@ -520,10 +520,12 @@ impl<'a, 'b> ApprovalIo<'a, 'b> {
         let Ok(signature) = RawSignature::from_slice(&r.signature) else {
             return false;
         };
+        // The server releases a publication as a send naming every reader
+        // it goes to (sorted), not the owner alone.
         if r.group != self.io.group()
             || r.message != p.id
             || r.content != p.intent()
-            || r.readers != [p.owner]
+            || r.readers != p.readers
         {
             return false;
         }
