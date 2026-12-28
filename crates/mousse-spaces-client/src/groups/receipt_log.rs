@@ -28,6 +28,7 @@
 //!   time the clock is this device's own.
 //! - The reader list is kept up to [`READERS`] people; a larger audience is
 //!   `limit`.
+use super::policy::{PlaceKind, PolicyState};
 use super::requests::Appended;
 use crate::{Failure, Result, INVALID};
 use serde::{Deserialize, Serialize};
@@ -156,6 +157,8 @@ pub(crate) trait Ports {
     async fn append(&mut self, expected: &Hash, intent: &Hash, row: &Row) -> Appended;
     /// Whether this profile runs `bot` in this Group.
     fn runs(&self, bot: &str) -> Result<bool>;
+    /// The verified current policy state for this reader, or `cannot_check`.
+    async fn current(&mut self) -> Result<PolicyState>;
     fn now(&self) -> Result<u64>;
 }
 
@@ -209,6 +212,33 @@ struct ListInput {
     bot_id: String,
     #[serde(default)]
     cursor: Option<String>,
+}
+
+/// Whether `viewer` reads place `place` now. The full audience also counts
+/// every bot's operators, which native state doesn't know; but it always
+/// contains the place's people, the Group owner and each bot's owner, so
+/// finding the viewer among those proves they read it. Anyone else, or a
+/// place that's gone, is not shown.
+fn reads_now(state: &PolicyState, place: &str, viewer: &str) -> bool {
+    let Some(p) = state.places.iter().find(|p| p.id == place) else {
+        return false;
+    };
+    let member = state.members.iter().find(|m| m.stay == viewer);
+    let Some(member) = member else {
+        return false;
+    };
+    let people = match p.kind {
+        PlaceKind::Open => member.guest != Some(true),
+        PlaceKind::Channel | PlaceKind::Private => p.members.iter().any(|m| m == viewer),
+    };
+    people
+        || state.group_owner == viewer
+        || p.bots.iter().any(|b| {
+            state
+                .bots
+                .iter()
+                .any(|x| &x.id == b && x.owner.as_deref() == Some(viewer))
+        })
 }
 
 /// Changes on every start of this process, so an old cursor is refused.
@@ -276,6 +306,15 @@ pub(crate) async fn list<P: Ports>(
         }
     };
     let now = p.now()?;
+    let state = p.current().await?;
+    // Still the bot's owner, in the verified state too.
+    let owned = state
+        .bots
+        .iter()
+        .any(|b| b.id == i.bot_id && b.owner.as_deref() == Some(me));
+    if !state.current || !owned {
+        return Err(NOT_AVAILABLE);
+    }
     let (_, rows) = p.load().await?;
     let mut previous = u64::MAX;
     let mut lines = Vec::new();
@@ -292,6 +331,9 @@ pub(crate) async fn list<P: Ports>(
             || !row.receipt.bot_ids.contains(&i.bot_id)
             || row.at > now
             || row.at + LIFETIME <= now
+            // In the original audience, and still reading the place now.
+            || !row.receipt.readers.iter().any(|r| r == me)
+            || !reads_now(&state, &row.receipt.place, me)
         {
             continue;
         }
@@ -314,6 +356,29 @@ pub(crate) async fn list<P: Ports>(
     }
     let page: Vec<Value> = lines.into_iter().map(|(_, l)| l).collect();
     Ok(json!({ "receipts": page }))
+}
+
+/// Which verified authority this Group's genesis names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Verified {
+    Local,
+    Keepers,
+}
+
+/// The Group's verified authority now: a stored genesis for this Group,
+/// its owner unchanged, naming Local or Keepers. Anything else is `None`.
+pub(crate) async fn authority(
+    client: &mut spaces_client::Client<'_, crate::profile::Binding>,
+) -> Option<Verified> {
+    use spaces_core::wire::genesis::Authority;
+    match client.genesis_status().await {
+        Ok(Some(g)) if !g.owner_changed => match g.record.authority() {
+            Authority::Local => Some(Verified::Local),
+            Authority::Keepers(_) => Some(Verified::Keepers),
+            Authority::Unspecified => None,
+        },
+        _ => None,
+    }
 }
 
 // ——— The native ports ———
@@ -377,6 +442,15 @@ impl Ports for Native<'_> {
     fn now(&self) -> Result<u64> {
         Ok(spaces_client::now()?)
     }
+    async fn current(&mut self) -> Result<PolicyState> {
+        let now = spaces_client::now()?;
+        let mut source = super::policy_local::GroupSource {
+            profile: &mut *self.profile,
+            now,
+            found: None,
+        };
+        Ok(super::policy::state(&mut source, &self.handle).await?.0)
+    }
 }
 
 impl Native<'_> {
@@ -434,6 +508,7 @@ mod tests {
     const BOT: &str = "b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0";
     const ME: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const KIM: &str = "cccccccccccccccccccccccccccccccc";
+    const OWNER: &str = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
     const DAY: u64 = 86_400_000;
 
     #[derive(Default)]
@@ -443,6 +518,52 @@ mod tests {
         refuse: Option<Appended>,
         lose: bool,
         not_mine: bool,
+        policy: Option<PolicyState>,
+    }
+
+    fn policy() -> PolicyState {
+        use super::super::policy::{Bot, Member, Place};
+        let m = |s: &str| Member {
+            member_id: s.into(),
+            stay: s.into(),
+            guest: None,
+            admin: None,
+        };
+        PolicyState {
+            current: true,
+            group: "g".into(),
+            group_owner: OWNER.into(),
+            group_owner_term: Some(0),
+            members: vec![m(ME), m(KIM), m(OWNER)],
+            roles: vec![],
+            places: vec![
+                Place {
+                    id: "p1".into(),
+                    kind: PlaceKind::Channel,
+                    version: 3,
+                    members: vec![ME.into(), KIM.into()],
+                    bots: vec![BOT.into()],
+                },
+                Place {
+                    id: "dm".into(),
+                    kind: PlaceKind::Private,
+                    version: 1,
+                    members: vec![KIM.into()],
+                    bots: vec![],
+                },
+            ],
+            bots: vec![Bot {
+                id: BOT.into(),
+                owner: Some(ME.into()),
+                operators: None,
+                paused: false,
+            }],
+            abilities: vec![],
+            rights: vec![],
+            rights_version: "1".into(),
+            source_version: "1".into(),
+            now: 1,
+        }
     }
 
     fn head(n: usize) -> Hash {
@@ -494,6 +615,9 @@ mod tests {
         }
         fn now(&self) -> Result<u64> {
             Ok(self.now)
+        }
+        async fn current(&mut self) -> Result<PolicyState> {
+            Ok(self.policy.clone().unwrap_or_else(policy))
         }
     }
 
@@ -649,5 +773,50 @@ mod tests {
         // Day 100: older than 90 days, not shown.
         f.now = 100 * DAY + 1;
         assert_eq!(page(&mut f, None).unwrap()["receipts"], json!([]));
+    }
+
+    #[test]
+    fn a_receipt_needs_the_reader_in_the_original_and_the_current_audience() {
+        let mut f = Fake {
+            now: 10 * DAY,
+            ..Fake::default()
+        };
+        futures_lite(record(&mut f, &receipt("s1", "read").to_string())).unwrap();
+        // Not among the original readers (owner-only rows still name them).
+        let mut not_original = receipt("s2", "read");
+        not_original["readers"] = json!([KIM]);
+        futures_lite(record(&mut f, &not_original.to_string())).unwrap();
+        // A private conversation the reader is not in now.
+        let mut private = receipt("s3", "read");
+        private["place"] = json!("dm");
+        futures_lite(record(&mut f, &private.to_string())).unwrap();
+        let lines = page(&mut f, None).unwrap()["receipts"]
+            .as_array()
+            .unwrap()
+            .len();
+        assert_eq!(lines, 1);
+        // Removed from the channel since: the first one goes too.
+        let mut moved = policy();
+        moved.places[0].members.retain(|m| m != ME);
+        moved.places[0].bots.clear();
+        f.policy = Some(moved);
+        assert_eq!(page(&mut f, None).unwrap()["receipts"], json!([]));
+    }
+
+    #[test]
+    fn a_bot_that_changed_hands_or_unknown_state_shows_nothing() {
+        let mut f = Fake {
+            now: 10 * DAY,
+            ..Fake::default()
+        };
+        futures_lite(record(&mut f, &receipt("s1", "read").to_string())).unwrap();
+        let mut other = policy();
+        other.bots[0].owner = Some(KIM.into());
+        f.policy = Some(other);
+        assert_eq!(page(&mut f, None), Err(NOT_AVAILABLE));
+        let mut old = policy();
+        old.current = false;
+        f.policy = Some(old);
+        assert_eq!(page(&mut f, None), Err(NOT_AVAILABLE));
     }
 }
