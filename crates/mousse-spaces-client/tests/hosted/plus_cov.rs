@@ -1068,6 +1068,9 @@ async fn hosted_trigger_raises_one_card_after_the_bot_pass_and_none_once_revoked
     kill(jo.p);
     kill(sam.p);
     kill(h.p);
+    let _ = h.stop.send(());
+}
+
 // ——— Publication and the owner's receipts on a Plus-hosted Group ———
 
 /// Desktop `stableStringify` (ASCII keys only here).
