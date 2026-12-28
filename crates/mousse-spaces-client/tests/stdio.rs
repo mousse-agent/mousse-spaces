@@ -7002,11 +7002,11 @@ async fn roles_and_a_bots_answer_right_decide_whom_it_answers() {
     task.await.unwrap().unwrap();
 }
 
-/// D7 against a real server whose owner stream is shut: the personal
-/// registration lands hidden, the add stays pending and unresolved, and
-/// nothing becomes visible. Version 2 only.
+/// D7 against a real server: without the keeper log's confirmed role joins
+/// (the verified policy source), the roster can't be shown for consent, so
+/// list and add fail closed and nothing is registered. Version 2 only.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_personal_add_stays_hidden_and_pending_until_the_owner_record_holds() {
+async fn a_personal_add_fails_closed_without_verified_role_joins() {
     let profile = tempfile::tempdir().unwrap();
     let dir = profile.path();
     #[cfg(unix)]
@@ -7017,75 +7017,23 @@ async fn a_personal_add_stays_hidden_and_pending_until_the_owner_record_holds() 
     v1.call("hello", &json!({"version":1}));
     let handle = v1.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
     let group = json!({"groupId":handle});
-    assert_eq!(
-        v1.call("groups.personal.list", &group)["error"],
-        "unsupported"
-    );
+    assert_eq!(v1.call("groups.personal.list", &group)["error"], "unsupported");
     v1.0.stdin.take();
     v1.finish();
 
     let mut p = Pipe::start(dir);
     p.hello();
     let me = p.call("groups.info", &group)["result"]["myMemberId"].clone();
-    let listed = p.call("groups.personal.list", &group);
-    let roster = listed["result"].clone();
-    assert!(roster.is_object(), "{listed}");
-    assert_eq!(roster["owner"], me, "{roster}");
-    assert_eq!(roster["snapshotId"].as_str().unwrap().len(), 64);
-    assert!(roster["rolesVersion"].is_u64());
-    assert_eq!(roster["joined"], json!([]));
-
+    assert_eq!(p.call("groups.personal.list", &group)["error"], "cannot_check");
     let add = json!({"groupId":handle,"channelId":"05".repeat(16),"mousseBotId":"bot-notes",
-        "opId":"add-1","snapshotId":roster["snapshotId"],"rolesVersion":roster["rolesVersion"],
-        "digest":"d".repeat(64),
+        "opId":"add-1","snapshotId":"0".repeat(64),"rolesVersion":1,"digest":"d".repeat(64),
         "admission":{"owner":me,"name":"Notes","about":"","skills":[],"grants":[]}});
-    // Registered, then the owner record can't be written: unresolved.
-    assert_eq!(p.call("groups.personal.add", &add)["error"], "uncertain");
-    let info = p.call("groups.info", &group)["result"].clone();
-    assert_eq!(info["bots"], json!([]), "{info}");
+    assert_eq!(p.call("groups.personal.add", &add)["error"], "cannot_check");
     let status = json!({"groupId":handle,"opId":"add-1","digest":"d".repeat(64)});
-    assert_eq!(
-        p.call("groups.personal.status", &status)["result"]["state"],
-        "pending"
-    );
-    // Changed intent under the same opId; a stale roster under a new one.
-    let mut changed = add.clone();
-    changed["digest"] = json!("e".repeat(64));
-    assert_eq!(
-        p.call("groups.personal.add", &changed)["error"],
-        "id_conflict"
-    );
-    let mut stale = add.clone();
-    stale["opId"] = json!("add-2");
-    stale["snapshotId"] = json!("0".repeat(64));
-    // The newer add first ends the stuck one with the owner's signed
-    // withdrawal, then refuses its own stale roster: nothing new registered.
-    assert_eq!(
-        p.call("groups.personal.add", &stale)["error"],
-        "stale_revision"
-    );
-    assert_eq!(
-        p.call("groups.personal.status", &status)["result"]["state"],
-        "absent"
-    );
-    assert_eq!(
-        p.call("groups.personal.add", &add)["error"],
-        "not_available"
-    );
+    assert_eq!(p.call("groups.personal.status", &status)["result"]["state"], "absent");
     assert_eq!(p.call("groups.info", &group)["result"]["bots"], json!([]));
     close(p);
-    // One key, held for the one registration, which was withdrawn.
-    assert_eq!(
-        count(dir, "SELECT count(*) FROM bot_keys WHERE bot IS NOT NULL"),
-        1
-    );
-    assert_eq!(
-        count(
-            dir,
-            "SELECT count(*) FROM personal_admissions WHERE state='terminal'"
-        ),
-        1
-    );
+    assert_eq!(count(dir, "SELECT count(*) FROM bot_keys"), 0);
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
 }

@@ -6,8 +6,7 @@ use super::{
     commands, connect,
     owner_stream::OwnerIo,
     personal::{
-        self, join_id, AddInput, Member, Origin, Ports, Role, Snapshot, StatusInput, Step,
-        CANNOT_CHECK,
+        self, AddInput, Member, Origin, Ports, Role, Snapshot, StatusInput, Step, CANNOT_CHECK,
     },
     Profile,
 };
@@ -98,6 +97,19 @@ fn definitive(f: Failure) -> bool {
     )
 }
 
+/// Every current role join, from the keeper log's confirmed history (D6):
+/// `joinId` is `personal::join_id` over the confirmed position of the entry
+/// that last added the member to the role. PENDING integration: on the
+/// branch that has the verified policy source (`stage4-policy5`
+/// `policy_source::NativeSource`), this is
+/// `NativeSource { profile, now }.access(scope).await?.roles`, mapped
+/// `RoleMembership { role, stay, join_id }` → `personal::Join`. That source
+/// fails closed without the witness's fresh head (its D6 gap 1). Here no
+/// verified log is available: `cannot_check`, never the server's revision.
+async fn verified_joins(_profile: &mut Profile, _scope: &str) -> Result<Vec<personal::Join>> {
+    Err(CANNOT_CHECK)
+}
+
 fn new_key() -> Result<SoftwareKey> {
     loop {
         let secret = Zeroizing::new(spaces_client::random::<32>()?);
@@ -129,25 +141,29 @@ impl Ports for Live<'_> {
             .iter()
             .find(|m| m.role == "owner")
             .ok_or(CANNOT_CHECK)?;
+        // Joins only from the keeper log's confirmed history, never from
+        // the server's revision. The server's roles must agree with it.
+        let verified = verified_joins(self.profile, &self.scope).await?;
         let mut roles = Vec::with_capacity(list.roles.len());
         for r in &list.roles {
-            // A server that keeps no joins can't show which ones were agreed.
-            if r.joined.len() != r.members.len() {
+            let id = hex::encode(r.id);
+            let joins: Vec<personal::Join> =
+                verified.iter().filter(|j| j.role == id).cloned().collect();
+            let mut shown: Vec<String> = r.members.iter().map(hex::encode).collect();
+            let mut confirmed: Vec<String> = joins.iter().map(|j| j.stay.clone()).collect();
+            shown.sort();
+            confirmed.sort();
+            if shown != confirmed {
                 return Err(CANNOT_CHECK);
             }
-            roles.push(Role {
-                id: hex::encode(r.id),
-                joins: r
-                    .members
-                    .iter()
-                    .zip(&r.joined)
-                    .map(|(m, at)| personal::Join {
-                        role: hex::encode(r.id),
-                        stay: hex::encode(m),
-                        join_id: join_id(&d.group_id, &r.id, m, *at),
-                    })
-                    .collect(),
-            });
+            roles.push(Role { id, joins });
+        }
+        // Nothing the log confirms may be missing from the server's roles.
+        if verified
+            .iter()
+            .any(|j| !roles.iter().any(|r| r.id == j.role))
+        {
+            return Err(CANNOT_CHECK);
         }
         Ok(Snapshot {
             group_id: self.scope.clone(),

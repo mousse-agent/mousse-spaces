@@ -124,6 +124,12 @@ it. If its revocation was recorded first, native never places it and retires it 
   opens only through the keeper configuration (`mousse-spaces/src/gate.rs`, crate-private). Neither the
   stdio nor the hosted client harness can open it, so a positive end-to-end admission (self-hosted or
   hosted) needs a keeper fixture in those harnesses first.
+- **Role join identity now comes from the keeper log** (decision: Option 1). Personal admission takes
+  `joinId` only from the confirmed log (`personal_io.rs` `verified_joins`, to be wired to
+  `stage4-policy5` `NativeSource::access().roles`). Until then, and wherever that source answers
+  `cannot_check` (no witness head relay, D6 gap 1; non-editors), list and add fail closed. The
+  server's `role_joins` table and `role.list` key 4 are no longer used for consent: **flagged for
+  removal.** Their lazy migration also stamps existing members with the migration-time revision.
 - **`tools.rs` is not compiled** (`groups.rs` has no `mod tools`). Paused tools aren't covered.
 
 ## 6. Proof tests

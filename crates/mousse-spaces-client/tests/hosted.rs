@@ -4913,12 +4913,11 @@ async fn a_hosted_send_is_recovered_from_an_older_store_and_refused_after_a_new_
     assert_eq!(there["head"], "2");
 }
 
-/// D7 on a Plus-hosted Group, through the member's own hosted session: the
-/// personal registration lands hidden, the add stays unresolved while the
-/// owner record can't be written, and the owner's signed withdrawal ends it
-/// before a stale roster is refused. Nothing ever becomes visible.
+/// D7 on a Plus-hosted Group, through the member's own hosted session:
+/// without the keeper log's confirmed role joins, list and add fail closed
+/// and nothing is registered or visible.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_hosted_personal_add_stays_hidden_and_is_withdrawn_on_proof() {
+async fn a_hosted_personal_add_fails_closed_without_verified_role_joins() {
     let data = tempfile::tempdir().unwrap();
     let profile = tempfile::tempdir().unwrap();
     let dir = profile.path();
@@ -4967,23 +4966,14 @@ async fn a_hosted_personal_add_stays_hidden_and_is_withdrawn_on_proof() {
     p.call("groups.pass.supply", &supply("open", &open));
 
     let at = json!({"groupId": group});
-    let (_, listed) = p.call("groups.personal.list", &at);
-    let roster = listed["result"].clone();
-    assert!(roster["snapshotId"].is_string(), "{listed}");
+    // No verified role joins on this node (no keeper log): fail closed.
+    assert_eq!(p.call("groups.personal.list", &at).1["error"], "cannot_check");
     let me = p.call("groups.info", &at).1["result"]["myMemberId"].clone();
-    assert_eq!(roster["owner"], me);
     let add = json!({"groupId": group, "channelId": "05".repeat(16), "mousseBotId": "bot-notes",
-        "opId": "add-1", "snapshotId": roster["snapshotId"], "rolesVersion": roster["rolesVersion"],
+        "opId": "add-1", "snapshotId": "0".repeat(64), "rolesVersion": 1,
         "digest": "d".repeat(64),
         "admission": {"owner": me, "name": "Notes", "about": "", "skills": [], "grants": []}});
-    assert_eq!(p.call("groups.personal.add", &add).1["error"], "uncertain");
-    assert_eq!(p.call("groups.info", &at).1["result"]["bots"], json!([]));
-    let mut stale = add.clone();
-    stale["opId"] = json!("add-2");
-    stale["snapshotId"] = json!("0".repeat(64));
-    assert_eq!(p.call("groups.personal.add", &stale).1["error"], "stale_revision");
-    let status = json!({"groupId": group, "opId": "add-1", "digest": "d".repeat(64)});
-    assert_eq!(p.call("groups.personal.status", &status).1["result"]["state"], "absent");
+    assert_eq!(p.call("groups.personal.add", &add).1["error"], "cannot_check");
     assert_eq!(p.call("groups.info", &at).1["result"]["bots"], json!([]));
     drop(p);
     let _ = stop_node.send(());

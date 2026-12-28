@@ -178,6 +178,7 @@ async fn node(root: &Path) -> (u16, Vec<u8>, tokio::sync::oneshot::Sender<()>) {
 /// sealed owner record holds, the owner's approval turns it on, and exactly
 /// one personal bot is visible, once, with the same receipt on retry.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs verified role joins: the policy source (stage4-policy5) and the witness's fresh head relay (D6 gap 1)"]
 async fn a_hosted_personal_add_completes_with_one_visible_bot() {
     test_keeper::enable();
     let data = tempfile::tempdir().unwrap();
