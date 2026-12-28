@@ -610,3 +610,88 @@ fn only_people_who_read_the_channel_and_a_real_parent_make_a_private_conversatio
         &a.reply(JO, a.jo, [58; 16], 4)
     )));
 }
+
+const DAY: u64 = 86_400_000;
+
+fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+}
+
+#[test]
+fn replies_at_or_below_the_retention_floor_never_count_and_are_never_returned() {
+    let a = atlas();
+    a.parent(a.general, 1);
+    let conv = [59; 16];
+    a.start(JO, a.jo, conv, a.general, &[], &[]).unwrap();
+    let now = now();
+    let second = a.reply(JO, a.jo, conv, 2);
+    a.person(JO).private_send_at(conv, 1, &second, now).unwrap();
+    a.apply(MINA, 44, SetRetention { days: 1, now });
+    let row = |n: u8, at: u64| a.person(n).private_list_at(a.general, at).unwrap()[0].clone();
+    let r = row(JO, now);
+    assert_eq!((r.head, r.floor, r.count), (2, 0, 2));
+
+    // Two days on, both replies are past retention: hidden before any purge.
+    let later = now + 2 * DAY;
+    let r = row(JO, later);
+    assert_eq!((r.head, r.floor, r.count, r.repliers), (2, 2, 0, vec![]));
+    assert!(a
+        .person(JO)
+        .private_open_at(conv, 0, later)
+        .unwrap()
+        .entries
+        .is_empty());
+
+    // The next reply purges them; their sequences are never reused.
+    let third = a.reply(MINA, a.owner, conv, 3);
+    assert_eq!(
+        a.person(MINA)
+            .private_send_at(conv, 1, &third, later)
+            .unwrap(),
+        3
+    );
+    let r = row(JO, later);
+    assert_eq!(
+        (r.head, r.floor, r.count, r.repliers),
+        (3, 2, 1, vec![Replier::Member(a.owner)])
+    );
+    for after in [0, 1, 2] {
+        let open = a.person(JO).private_open_at(conv, after, later).unwrap();
+        assert_eq!(
+            open.entries.iter().map(|e| e.seq).collect::<Vec<_>>(),
+            vec![3]
+        );
+    }
+    // A retry of a purged reply answers with its sequence and stores nothing;
+    // another message under its ID conflicts.
+    assert_eq!(
+        a.person(JO)
+            .private_send_at(conv, 1, &second, later)
+            .unwrap(),
+        2
+    );
+    let forged = Message {
+        group: a.group,
+        channel: conv,
+        id: [2; 16],
+        member: a.jo,
+        author: key(JO).public_key(),
+        created: 2,
+        text: "other".into(),
+    }
+    .signed(&key(JO))
+    .unwrap();
+    assert!(matches!(
+        a.person(JO).private_send_at(conv, 1, &forged, later),
+        Err(StoreError::Policy(Conflict))
+    ));
+    assert_eq!(row(JO, later).head, 3);
+
+    // Someone added now reads from after the head, with the same floor.
+    a.person(JO).private_add(conv, a.kim).unwrap();
+    let r = row(KIM, later);
+    assert_eq!((r.head, r.floor, r.count, r.reads_from), (3, 2, 0, 4));
+}
