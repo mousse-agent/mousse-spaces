@@ -282,10 +282,12 @@ fn keeper_named(db: &Connection) -> Result<bool> {
 }
 
 /// Every bot reply must name a mention of itself in `channel` whose author
-/// may ask it now. With no right saved, nobody may, so nothing commits. In a
-/// Group whose genesis names a keeper the right must also be confirmed at the
-/// server's verified head (`answers`): a right found only on this disk, as
-/// after a restore, is cannot_check, and so is a reply with no `answers`.
+/// may ask it now. With no right saved, nobody may, so nothing commits. The
+/// right must also be confirmed at the server's verified head (`answers`,
+/// its gate): a right found only on this disk, as after a restore, is
+/// cannot_check, and so is a reply with no `answers`. A Group whose genesis
+/// names no keeper has no confirmed source at all, so no answer grant is
+/// confirmed there: every bot answer is cannot_check (owner decision, D5).
 pub(crate) fn check_reply(
     db: &Connection,
     bot: Id,
@@ -312,8 +314,8 @@ pub(crate) fn check_reply(
         _ => return Err(Denied.into()),
     };
     if !keeper_named(db)? {
-        // No confirmed source for this Group's rights: the store decides.
-        return Ok(());
+        // No confirmed source for this Group's rights: nothing confirms a grant.
+        return Err(crate::Error::Unconfirmed);
     }
     match answers.map(|a| a.may_ask(bot, member)) {
         Some(Ok(())) => Ok(()),
