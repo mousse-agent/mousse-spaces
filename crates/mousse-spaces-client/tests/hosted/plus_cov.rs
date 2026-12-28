@@ -1386,20 +1386,16 @@ async fn hosted_receipts_and_publications_refuse_others_and_end_with_revoked_rig
     // refused; what was stored stays.
     let b = ask(&mut h, &bot, "ask-2", Some(&a.conversation));
     let at = json!({"groupId":group});
-    let v0 = h.p.call("groups.roles.list", &at).1["result"]["version"].clone();
-    // A personal save consents to the role's members as shown: an empty
-    // role narrows the answer to nobody yet.
-    let role = json!({"groupId":group,"opId":"role-1","expectedVersion":v0,"name":"Design",
-        "memberIds":[]});
-    let (_, saved) = h.p.call("groups.roles.save", &role);
-    let role_id = saved["result"]["roles"][0]["roleId"].clone();
-    assert!(role_id.is_string(), "{saved}");
+    // Narrowed to Jo alone: the owner may no longer ask, and the state
+    // still verifies, so the earlier fence is stale (not unverifiable).
     answer_to(
         &mut h,
         &bot,
         "narrow",
-        json!([{"kind":"role","roleId":role_id}]),
+        json!([{"kind":"person","memberId":jo.id}]),
     );
+    let now_v = versions(&mut h.p, &group);
+    assert_ne!(now_v.0, v.0, "narrowing moves the rights version");
     let (_, refused) = h.p.call(
         "groups.owner.receipts.record",
         &record_of(&group, "receipt-2", &b, &bot, &v),
@@ -1894,9 +1890,21 @@ async fn hosted_publication_and_receipts_refuse_a_member_for_a_bot_they_do_not_o
     let at = json!({"groupId":jo.group,"conversationId":conversation});
     let (_, opened) = jo.p.call("groups.private.open", &at);
     let audience = opened["result"]["audienceVersion"].clone();
-    let readers: Vec<Value> = opened["result"]["audience"]["readers"]
+    // Who reads it: the conversation's row in `groups.private.list`.
+    let (_, listed) = jo.p.call(
+        "groups.private.list",
+        &json!({"groupId":jo.group,"channelId":jo.channel}),
+    );
+    let row = listed["result"]["conversations"]
         .as_array()
-        .unwrap_or_else(|| panic!("{opened}"))
+        .unwrap_or_else(|| panic!("{listed}"))
+        .iter()
+        .find(|c| c["conversationId"] == conversation)
+        .unwrap_or_else(|| panic!("{listed}"))
+        .clone();
+    let readers: Vec<Value> = row["audience"]["readers"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{row}"))
         .iter()
         .map(|r| r["memberId"].clone())
         .collect();
