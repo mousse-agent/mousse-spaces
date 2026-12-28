@@ -10,6 +10,8 @@ workspace = true
 
 [dependencies]
 spaces-core.workspace = true
+# The confirmed access log a member reads through the server.
+groups-log = { path = "../groups-log" }
 mousse-net-core.workspace = true
 tokio.workspace = true
 tokio-rustls.workspace = true
