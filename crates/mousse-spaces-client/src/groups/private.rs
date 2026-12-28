@@ -52,9 +52,44 @@ pub const METHODS: [&str; 9] = [
     "groups.private.status",
 ];
 
-/// What `groups.features` adds for this Group.
-pub(super) fn features(client: &Session<'_>) -> &'static [&'static str] {
-    if client.supports_private() {
+/// Groups with an active, verified watch, by handle: private conversations
+/// are offered and served only while one runs (fail closed on its loss).
+static VERIFIED: std::sync::Mutex<BTreeMap<String, usize>> = std::sync::Mutex::new(BTreeMap::new());
+
+/// Held by a watch whose server echoed `private-v0`. Dropped when the watch
+/// ends or fails, and private is no longer offered until another verifies.
+pub(super) struct Verified(String);
+
+impl Verified {
+    pub(super) fn new(handle: &str) -> Self {
+        if let Ok(mut map) = VERIFIED.lock() {
+            *map.entry(handle.to_owned()).or_default() += 1;
+        }
+        Self(handle.to_owned())
+    }
+}
+
+impl Drop for Verified {
+    fn drop(&mut self) {
+        if let Ok(mut map) = VERIFIED.lock() {
+            if let Some(n) = map.get_mut(&self.0) {
+                *n -= 1;
+                if *n == 0 {
+                    map.remove(&self.0);
+                }
+            }
+        }
+    }
+}
+
+fn verified(handle: &str) -> bool {
+    VERIFIED.lock().is_ok_and(|map| map.contains_key(handle))
+}
+
+/// What `groups.features` adds for this Group: all nine, only when its server
+/// echoed `private-v0` and a verified watch of it is running.
+pub(super) fn features(client: &Session<'_>, handle: &str) -> &'static [&'static str] {
+    if client.supports_private() && verified(handle) {
         &METHODS
     } else {
         &[]
@@ -82,12 +117,7 @@ fn tables(db: &Connection) -> Result<()> {
             done INTEGER NOT NULL DEFAULT 0,
             PRIMARY KEY(scope, op_id)
          ) STRICT;
-         CREATE TABLE IF NOT EXISTS private_read (
-            scope TEXT NOT NULL,
-            conversation BLOB NOT NULL,
-            seq INTEGER NOT NULL,
-            PRIMARY KEY(scope, conversation)
-         ) STRICT;",
+",
     )?;
     Ok(())
 }
@@ -155,6 +185,9 @@ fn ids(list: &[String]) -> Result<Vec<Id>> {
 }
 
 async fn session<'a>(groups: &'a [crate::profile::Binding], group: &str) -> Result<Session<'a>> {
+    if !verified(group) {
+        return Err(UNSUPPORTED);
+    }
     let client = connect(groups, group).await?;
     if !client.supports_private() {
         return Err(UNSUPPORTED);
@@ -218,28 +251,6 @@ fn audience(
     )
 }
 
-fn read_position(db: &Connection, scope: &str, conversation: Id) -> Result<u64> {
-    tables(db)?;
-    let seq: Option<i64> = db
-        .query_row(
-            "SELECT seq FROM private_read WHERE scope=? AND conversation=?",
-            params![scope, conversation],
-            |r| r.get(0),
-        )
-        .optional()?;
-    Ok(seq.map_or(0, |n| n.max(0) as u64))
-}
-
-fn mark_read(db: &Connection, scope: &str, conversation: Id, seq: u64) -> Result<()> {
-    let seq = i64::try_from(seq).map_err(|_| INVALID)?;
-    db.execute(
-        "INSERT INTO private_read VALUES(?,?,?)
-         ON CONFLICT(scope,conversation) DO UPDATE SET seq=max(seq,excluded.seq)",
-        params![scope, conversation, seq],
-    )?;
-    Ok(())
-}
-
 /// The last sequence this reader cannot see: everything before they joined.
 fn excluded(c: &Conversation) -> u64 {
     c.reads_from.saturating_sub(1)
@@ -251,10 +262,24 @@ fn hidden(c: &Conversation) -> u64 {
     c.floor.max(excluded(c))
 }
 
-fn row(db: &Connection, scope: &str, d: &GroupDirectory, c: &Conversation) -> Result<Value> {
+/// Who wrote the last visible reply, when the repliers say it without doubt.
+/// The wire names only the member; one who also posts through a bot would be
+/// ambiguous, and then nothing is said.
+fn last(c: &Conversation) -> Option<Value> {
+    let member = c.last?;
+    let mut hits = c.repliers.iter().filter(|r| r.member == member);
+    let r = hits.next()?;
+    if hits.next().is_some() {
+        return None;
+    }
+    Some(match r.bot {
+        Some(bot) => json!({"memberId":hex::encode(member),"botId":hex::encode(bot)}),
+        None => json!({"memberId":hex::encode(member)}),
+    })
+}
+
+fn row(scope: &str, d: &GroupDirectory, c: &Conversation) -> Result<Value> {
     let floor = hidden(c);
-    let read = read_position(db, scope, c.id)?.max(floor);
-    let unread = c.head.saturating_sub(read).min(c.count);
     let repliers: Vec<Value> = c
         .repliers
         .iter()
@@ -266,11 +291,14 @@ fn row(db: &Connection, scope: &str, d: &GroupDirectory, c: &Conversation) -> Re
     let mut out = json!({
         "groupId":scope,"channelId":hex::encode(c.channel),"conversationId":hex::encode(c.id),
         "startedBy":hex::encode(c.starter),"head":c.head.to_string(),"count":number(c.count)?,
-        "unread":number(unread)?,"repliers":repliers,
-        "audience":audience(d, c.epoch, c.starter, &c.readers, &c.bots)?,
+        "unread":number(c.unread)?,"repliers":repliers,
+        "audience":audience(d, c.audience_version, c.starter, &c.readers, &c.bots)?,
     });
     if let Some(under) = c.under {
         out["under"] = json!(hex::encode(under));
+    }
+    if let Some(last) = last(c) {
+        out["last"] = last;
     }
     if floor > 0 {
         out["floor"] = json!(floor.to_string());
@@ -340,7 +368,7 @@ pub(super) async fn list(profile: &mut Profile, input: &str) -> Result<Value> {
     let mut rows = Vec::new();
     for channel in channels {
         for c in client.private_list(channel).await? {
-            rows.push(row(&profile.db, &req.group_id, &d, &c)?);
+            rows.push(row(&req.group_id, &d, &c)?);
         }
     }
     Ok(json!({ "conversations": rows }))
@@ -471,7 +499,7 @@ fn page(
         out["floor"] = json!(floor.to_string());
     }
     Ok(
-        json!({"conversationId":hex::encode(c.id),"audienceVersion":number(c.epoch)?,
+        json!({"conversationId":hex::encode(c.id),"audienceVersion":number(c.audience_version)?,
         "excludedThrough":excluded(c).to_string(),"page":out}),
     )
 }
@@ -492,7 +520,8 @@ pub(super) async fn open(profile: &mut Profile, input: &str) -> Result<Value> {
         Some(seq) => seq.max(hidden(&c)),
         None => hidden(&c).max(c.head.saturating_sub(PAGE)),
     };
-    let opened = client.private_open(id, from, &seal).await?;
+    // The server marks them read for every device of this member.
+    let opened = client.private_open(id, from, true, &seal).await?;
     if opened.head != c.head {
         // The conversation moved between the two reads: read it again.
         return Err(Failure("stale_revision"));
@@ -501,7 +530,6 @@ pub(super) async fn open(profile: &mut Profile, input: &str) -> Result<Value> {
     if serde_json::to_vec(&result).map_err(|_| FULL)?.len() + 64 > crate::FRAME {
         return Err(FULL);
     }
-    mark_read(&profile.db, &req.group_id, id, opened.head)?;
     Ok(result)
 }
 
@@ -523,7 +551,7 @@ pub(super) async fn history(profile: &mut Profile, input: &str) -> Result<Value>
     }
     let from = hidden(&c).max((before - 1).saturating_sub(PAGE));
     // The wire has no upper bound: it reads to the head. Bounded by FRAME below.
-    let opened = client.private_open(id, from, &seal).await?;
+    let opened = client.private_open(id, from, false, &seal).await?;
     let result = page(&profile.db, &req.group_id, &c, &opened, Some(before))?;
     if serde_json::to_vec(&result).map_err(|_| FULL)?.len() + 64 > crate::FRAME {
         return Err(FULL);
@@ -712,7 +740,7 @@ pub(super) async fn start(profile: &mut Profile, input: &str) -> Result<Value> {
     let conversation = derived(b"mousse private conversation v1", scope, op_id);
     let message = derived(b"mousse private message v1", scope, op_id);
     let (key, record) = client
-        .private_key(conversation, 1, &readers, &bots, &seal)
+        .private_key(channel, conversation, 1, &readers, &bots, &seal)
         .await?;
     let created = spaces_client::now()?;
     let signed =
@@ -792,7 +820,7 @@ async fn current_key(
         return Ok(key);
     }
     let (key, record) = client
-        .private_key(c.id, c.epoch, &c.readers, &c.bots, seal)
+        .private_key(c.channel, c.id, c.epoch, &c.readers, &c.bots, seal)
         .await?;
     match client.private_rekey(c.id, &record).await {
         Ok(()) => Ok(key),
@@ -835,7 +863,7 @@ pub(super) async fn send(profile: &mut Profile, input: &str) -> Result<Value> {
             Some(p) => p,
             None => {
                 let c = find(&mut client, &d, id).await?;
-                if c.epoch != req.audience_version {
+                if c.audience_version != req.audience_version {
                     // Others read now than the person saw: nothing is sent.
                     delete_op(&profile.db, scope, op_id)?;
                     return Err(READERS_CHANGED);
@@ -909,7 +937,7 @@ pub(super) async fn people(profile: &mut Profile, input: &str) -> Result<Value> 
     }
     // A change already begun goes on from where it is, whatever the epoch.
     if prior.is_none() {
-        if c.epoch != req.audience_version {
+        if c.audience_version != req.audience_version {
             return Err(READERS_CHANGED);
         }
         profile.db.execute(
@@ -1102,13 +1130,16 @@ mod tests {
     }
 
     fn purged(head: u64, reads_from: u64, floor: u64) -> Conversation {
+        let count = head.saturating_sub(floor.max(reads_from - 1));
         Conversation {
             id: [5; 16],
             channel: [6; 16],
             under: Some([7; 16]),
             starter: [2; 16],
             head,
-            count: head.saturating_sub(floor.max(reads_from - 1)),
+            count,
+            unread: count.min(2),
+            last: (count > 0).then_some([4; 16]),
             floor,
             repliers: vec![
                 Replier {
@@ -1124,18 +1155,18 @@ mod tests {
             readers: vec![[1; 16], [2; 16], [4; 16]],
             bots: vec![[20; 16]],
             epoch: 2,
+            audience_version: 5,
         }
     }
 
     #[test]
-    fn a_row_counts_unread_from_this_device_and_says_where_a_late_reader_starts() {
-        let db = Connection::open_in_memory().unwrap();
-        tables(&db).unwrap();
+    fn a_row_carries_the_server_summary_and_says_where_a_late_reader_starts() {
         let d = directory();
-        let v = row(&db, "g", &d, &conversation(9, 4)).unwrap();
+        let v = row("g", &d, &conversation(9, 4)).unwrap();
         assert_eq!(v["head"], "9");
         assert_eq!(v["count"], 6);
-        assert_eq!(v["unread"], 6);
+        assert_eq!(v["unread"], 2);
+        assert_eq!(v["audience"]["version"], 5);
         assert_eq!(v["floor"], "3");
         assert_eq!(v["readsFrom"], json!({"reason":"added","at":"4"}));
         assert_eq!(v["under"], hex::encode([7u8; 16]));
@@ -1144,13 +1175,31 @@ mod tests {
             json!([{"memberId":hex::encode([2u8;16])},
                 {"memberId":hex::encode([4u8;16]),"botId":hex::encode([20u8;16])}])
         );
-        mark_read(&db, "g", [5; 16], 7).unwrap();
-        // Never backwards.
-        mark_read(&db, "g", [5; 16], 5).unwrap();
-        let v = row(&db, "g", &d, &conversation(9, 4)).unwrap();
-        assert_eq!(v["unread"], 2);
-        let v = row(&db, "g", &d, &conversation(9, 1)).unwrap();
+        assert_eq!(
+            v["last"],
+            json!({"memberId":hex::encode([4u8;16]),"botId":hex::encode([20u8;16])})
+        );
+        let v = row("g", &d, &conversation(9, 1)).unwrap();
         assert!(v.get("floor").is_none() && v.get("readsFrom").is_none());
+        // Started from the message box: no `under`.
+        let mut c = conversation(9, 1);
+        c.under = None;
+        assert!(row("g", &d, &c).unwrap().get("under").is_none());
+    }
+
+    #[test]
+    fn last_is_said_only_without_doubt() {
+        let mut c = conversation(9, 1);
+        c.repliers.push(Replier {
+            member: [4; 16],
+            bot: None,
+        });
+        // Member 4 wrote both in person and through bot 20.
+        assert_eq!(last(&c), None);
+        c.last = Some([2; 16]);
+        assert_eq!(last(&c), Some(json!({"memberId":hex::encode([2u8;16])})));
+        c.last = None;
+        assert_eq!(last(&c), None);
     }
 
     #[test]
@@ -1158,11 +1207,8 @@ mod tests {
         let db = Connection::open_in_memory().unwrap();
         tables(&db).unwrap();
         let c = purged(9, 4, 6);
-        let v = row(&db, "g", &directory(), &c).unwrap();
-        assert_eq!(
-            (v["count"].clone(), v["unread"].clone()),
-            (json!(3), json!(3))
-        );
+        let v = row("g", &directory(), &c).unwrap();
+        assert_eq!(v["count"], 3);
         assert_eq!(v["floor"], "6");
         assert_eq!(v["readsFrom"], json!({"reason":"added","at":"4"}));
         let opened = spaces_client::private::Opened {
@@ -1172,11 +1218,23 @@ mod tests {
         let p = page(&db, "g", &c, &opened, None).unwrap();
         assert_eq!(p["excludedThrough"], "3");
         assert_eq!(p["page"]["floor"], "6");
-        assert_eq!(p["audienceVersion"], 2);
+        assert_eq!(p["audienceVersion"], 5);
         // Purged alone: a floor, but nobody joined late.
-        let v = row(&db, "g", &directory(), &purged(9, 1, 2)).unwrap();
+        let v = row("g", &directory(), &purged(9, 1, 2)).unwrap();
         assert_eq!(v["floor"], "2");
         assert!(v.get("readsFrom").is_none());
+    }
+
+    #[test]
+    fn private_is_offered_only_while_a_verified_watch_runs() {
+        assert!(!verified("h-test"));
+        let a = Verified::new("h-test");
+        let b = Verified::new("h-test");
+        assert!(verified("h-test"));
+        drop(a);
+        assert!(verified("h-test"));
+        drop(b);
+        assert!(!verified("h-test"));
     }
 
     #[test]

@@ -135,6 +135,8 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
                 || c.floor > c.head
                 || c.epoch == 0
                 || c.count != visible
+                || c.unread > c.count
+                || (c.last.is_some() && c.count == 0)
                 || c.repliers.len() as u64 > c.count
                 || c.readers.binary_search(&self.member).is_err()
             {
@@ -144,20 +146,24 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
         Ok(list.conversations)
     }
 
-    /// The seal keys of every active device of these members.
-    async fn private_devices(&mut self, members: &[Id]) -> Result<Vec<PublicKey>> {
+    /// The seal keys of every active device of these members, who must all
+    /// be able to read `place` (the channel).
+    async fn private_devices(&mut self, members: &[Id], place: Id) -> Result<Vec<PublicKey>> {
         let body = wp::Devices {
             members: members.to_vec(),
+            place,
         }
         .encode();
         let f = self.private_exchange("private.devices", body).await?;
-        Ok(wp::DeviceKeys::decode(f)?.keys)
+        Ok(wp::DeviceKeys::decode(f)?.devices)
     }
 
     /// A new key for `epoch` and its record, sealed to every device of every
     /// reader. A bot reads on its owner's devices, and its owner is a reader.
+    #[allow(clippy::too_many_arguments)]
     pub async fn private_key(
         &mut self,
+        place: Id,
         conversation: Id,
         epoch: u64,
         readers: &[Id],
@@ -167,7 +173,7 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
         if readers.binary_search(&self.member).is_err() {
             return Err(Error::Denied);
         }
-        let devices = self.private_devices(readers).await?;
+        let devices = self.private_devices(readers, place).await?;
         if !devices.contains(&seal.public_key()) {
             // Without its own key this device could not read what it sends.
             return Err(Error::Invalid);
@@ -293,9 +299,10 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
         Ok(())
     }
 
-    async fn private_read(&mut self, id: Id, after: u64) -> Result<wp::Opened> {
+    /// `read`: the server moves this member's read position to the head.
+    async fn private_read(&mut self, id: Id, after: u64, read: bool) -> Result<wp::Opened> {
         let f = self
-            .private_exchange("private.open", wp::Open { id, after }.encode())
+            .private_exchange("private.open", wp::Open { id, after, read }.encode())
             .await?;
         Ok(wp::Opened::decode(f)?)
     }
@@ -333,7 +340,7 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
         id: Id,
         seal: &SoftwareKey,
     ) -> Result<BTreeMap<u64, ConversationKey>> {
-        let opened = self.private_read(id, wire::MAX).await?;
+        let opened = self.private_read(id, wire::MAX, false).await?;
         if !opened.entries.is_empty() {
             return Err(Error::Invalid);
         }
@@ -341,8 +348,15 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
     }
 
     /// Replies after `after` this member may read, opened, oldest first.
-    pub async fn private_open(&mut self, id: Id, after: u64, seal: &SoftwareKey) -> Result<Opened> {
-        let opened = self.private_read(id, after).await?;
+    /// `read`: they are now read, for every device of this member.
+    pub async fn private_open(
+        &mut self,
+        id: Id,
+        after: u64,
+        read: bool,
+        seal: &SoftwareKey,
+    ) -> Result<Opened> {
+        let opened = self.private_read(id, after, read).await?;
         let keys = self.private_keys(id, &opened.records, seal)?;
         let mut replies = Vec::with_capacity(opened.entries.len());
         let mut expected = after.saturating_add(1);
