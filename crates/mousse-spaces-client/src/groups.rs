@@ -668,8 +668,11 @@ pub(crate) async fn dispatch(profile: &mut Profile, op: Operation, input: &str) 
         Operation::RolesList => Box::pin(roles::list(profile, input)).await,
         Operation::RolesSave => Box::pin(roles::save(profile, input)).await,
         Operation::RolesRemove => Box::pin(roles::remove(profile, input)).await,
-        Operation::RightsRead => Box::pin(roles::read(profile, input)).await,
-        Operation::RightsSave => Box::pin(roles::save_rights(profile, input)).await,
+        // A personal bot's owner gets their tool approvals merged in; anyone
+        // else, and every other bot, is exactly `roles::*` (tools.rs).
+        Operation::RightsRead => Box::pin(tools::read(profile, input)).await,
+        Operation::RightsSave => Box::pin(tools::save(profile, input)).await,
+        Operation::OwnerToolsObserve => Box::pin(tools::observe(profile, input)).await,
         Operation::PrivateChannels => Box::pin(private::channels(profile, input)).await,
         Operation::PrivateList => Box::pin(private::list(profile, input)).await,
         Operation::PrivateStart => Box::pin(private::start(profile, input)).await,
