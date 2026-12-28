@@ -465,6 +465,8 @@ async fn serve(
                                     | Operation::OwnerCommit
                                     | Operation::OwnerJournalRead
                                     | Operation::OwnerJournalAppend
+                                    | Operation::OwnerReceipts
+                                    | Operation::OwnerReceiptsRecord
                                     | Operation::OwnerPublicationLookup
                                     | Operation::OwnerPublicationCommit
                                     | Operation::OwnerCurrent

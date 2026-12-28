@@ -732,7 +732,9 @@ pub(crate) async fn dispatch(profile: &mut Profile, op: Operation, input: &str) 
         Operation::OwnerRequests
         | Operation::OwnerCommit
         | Operation::OwnerJournalRead
-        | Operation::OwnerJournalAppend => Box::pin(owner_ops::requests(profile, op, input)).await,
+        | Operation::OwnerJournalAppend
+        | Operation::OwnerReceipts => Box::pin(owner_ops::requests(profile, op, input)).await,
+        Operation::OwnerReceiptsRecord => Box::pin(owner_ops::record_receipt(profile, input)).await,
         Operation::OwnerPublicationLookup => Box::pin(publication::lookup(profile, input)).await,
         Operation::OwnerPublicationCommit => Box::pin(publication::commit(profile, input)).await,
         Operation::OwnerCurrent | Operation::OwnerVerified => {

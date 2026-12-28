@@ -689,6 +689,28 @@ mod tests {
         )
     }
 
+    /// Shared with desktop: the same call and hex there (`inputs.ts`
+    /// `digest(call)`, SHA-256 of `run/json.ts` `stableStringify`), computed
+    /// with that exact code. Non-ASCII text stays as is, as `JSON.stringify`
+    /// leaves it.
+    #[test]
+    fn pass_input_is_the_desktop_digest_of_the_call() {
+        let create = json!({"ability":"create_event","resource":"Work calendar",
+            "input":{"start":1767225600000u64,"end":1767229200000u64,
+                "title":"Plan \u{201c}Q1\u{201d} \u{2013} caf\u{e9}",
+                "invitees":["ana@example.test","kim@example.test"]}});
+        assert_eq!(
+            hex::encode(pass_input(&create).unwrap()),
+            "a0f160fa160bd4365b870d1dead25418a2e649cabb53b5a9e37c1c143d25534f"
+        );
+        let free = json!({"ability":"free_busy","resource":"Work calendar",
+            "input":{"start":1767225600000u64,"end":1767830400000u64}});
+        assert_eq!(
+            hex::encode(pass_input(&free).unwrap()),
+            "a72ae1672133ead091c0ca006a078c7d37edb9cb4f20c4f4ddd94de40e22298b"
+        );
+    }
+
     #[test]
     fn the_handoff_for_this_pass_binds_its_exact_call() {
         let input = pass_input(&call()).unwrap();
