@@ -465,6 +465,151 @@ async fn an_approval_is_drawn_written_allowed_and_published_with_a_local_receipt
         "{history}"
     );
 
+    // Owner-only: Mina asks her own bot, alone with it. With her answer and
+    // her own explicit private_answers grant, its supplied draft goes out
+    // once with no decision, and is never shown as a card.
+    grant(
+        &mut mina,
+        &handle,
+        bot,
+        "grant-2",
+        &[jo, g.owner],
+        &["answer", "private_answers"],
+    )
+    .await;
+    let mine = |op: &str, text: &str| {
+        json!({"groupId": handle, "channelId": general, "memberIds": [],
+            "botIds": [hex::encode(bot)], "clientMessageId": op, "text": text,
+            "mentions": [hex::encode(bot)], "audienceVersion": 1})
+    };
+    let replies_with = |opened: &Value, words: &str| {
+        opened["messages"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{opened}"))
+            .iter()
+            .filter(|m| m.to_string().contains(words))
+            .count()
+    };
+    let own = call(
+        &mut mina,
+        Operation::PrivateStart,
+        mine("q-own", "What is on my list?"),
+    )
+    .await
+    .unwrap();
+    let own_request = own["receipt"]["messageId"].as_str().unwrap().to_owned();
+    let own_conversation = own["conversationId"].as_str().unwrap().to_owned();
+    let own_job = propose(&mut mina, &handle, g.group, &own_request, secret).await;
+    // Supplied twice (desktop_drafts supplies again): published once.
+    desktop_drafts(&mut mina, &own_job, &own_request, bot, "Milk and eggs.").await;
+    let open_own = json!({"groupId": handle, "conversationId": own_conversation});
+    let opened = call(&mut mina, Operation::PrivateOpen, open_own.clone())
+        .await
+        .unwrap();
+    assert_eq!(replies_with(&opened, "Milk and eggs."), 1, "{opened}");
+    let listed = call(&mut mina, Operation::ApprovalsList, json!({}))
+        .await
+        .unwrap();
+    assert!(
+        !listed.to_string().contains(&own_request),
+        "never a card: {listed}"
+    );
+    let opened = call(&mut mina, Operation::PrivateOpen, open_own)
+        .await
+        .unwrap();
+    assert_eq!(replies_with(&opened, "Milk and eggs."), 1, "{opened}");
+
+    // A reader added before publication: no automatic release. Mina asks
+    // alone again, then adds Jo before the draft is supplied.
+    let alone = call(
+        &mut mina,
+        Operation::PrivateStart,
+        mine("q-own-2", "And for Sunday?"),
+    )
+    .await
+    .unwrap();
+    let alone_request = alone["receipt"]["messageId"].as_str().unwrap().to_owned();
+    let alone_conversation = alone["conversationId"].as_str().unwrap().to_owned();
+    let first_job = propose(&mut mina, &handle, g.group, &alone_request, secret).await;
+    let rows = call(
+        &mut mina,
+        Operation::PrivateList,
+        json!({"groupId": handle, "channelId": general}),
+    )
+    .await
+    .unwrap();
+    let version = rows["conversations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["conversationId"] == alone_conversation.as_str())
+        .unwrap_or_else(|| panic!("{rows}"))["audience"]["version"]
+        .clone();
+    let added = call(
+        &mut mina,
+        Operation::PrivatePeople,
+        json!({"groupId": handle, "conversationId": alone_conversation,
+            "memberIds": [hex::encode(jo)], "botIds": [hex::encode(bot)],
+            "opId": "people-1", "audienceVersion": version}),
+    )
+    .await;
+    assert!(added.is_ok(), "{added:?}");
+    // The old job is over; the card is drawn again as an ordinary one.
+    let stale = call(
+        &mut mina,
+        Operation::ApprovalsDraftSupply,
+        json!({"jobId": first_job, "text": "Pancakes."}),
+    )
+    .await;
+    assert!(stale.is_err(), "{stale:?}");
+    mina.take_events();
+    call(&mut mina, Operation::ApprovalsList, json!({}))
+        .await
+        .unwrap();
+    let redrawn: Vec<String> = mina
+        .take_events()
+        .into_iter()
+        .filter(|e| e["ev"] == "groups.approvals.draft.needed")
+        .map(|e| e["jobId"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(redrawn.len(), 1, "{redrawn:?}");
+    assert_ne!(redrawn[0], first_job);
+    desktop_drafts(&mut mina, &redrawn[0], &alone_request, bot, "Pancakes.").await;
+    let open_alone = json!({"groupId": handle, "conversationId": alone_conversation});
+    let opened = call(&mut mina, Operation::PrivateOpen, open_alone.clone())
+        .await
+        .unwrap();
+    assert_eq!(replies_with(&opened, "Pancakes."), 0, "{opened}");
+    let listed = call(&mut mina, Operation::ApprovalsList, json!({}))
+        .await
+        .unwrap();
+    let waiting = listed["cards"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["messageId"] == alone_request.as_str())
+        .unwrap_or_else(|| panic!("the owner decides: {listed}"))
+        .clone();
+    assert_eq!(waiting["state"], "open", "{waiting}");
+    assert_eq!(
+        waiting["audience"]["readers"].as_array().unwrap().len(),
+        2,
+        "{waiting}"
+    );
+    let decided = call(
+        &mut mina,
+        Operation::ApprovalsDecide,
+        json!({"approvalId": waiting["approvalId"], "opId": "dec-own",
+            "digest": waiting["digest"], "decision": "once"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(decided["state"], "sent", "{decided}");
+    let opened = call(&mut mina, Operation::PrivateOpen, open_alone)
+        .await
+        .unwrap();
+    assert_eq!(replies_with(&opened, "Pancakes."), 1, "{opened}");
+
     // A second question; Jo then leaves the Group: that card is void.
     let second = call(
         &mut jo_p,
