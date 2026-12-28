@@ -19,3 +19,9 @@ futures-util.workspace = true
 getrandom.workspace = true
 hex.workspace = true
 zeroize.workspace = true
+
+[dev-dependencies]
+# The synthetic single-machine recovery simulation (tests/recovery_sim.rs).
+rcgen = { version = "0.14", default-features = false, features = ["ring"] }
+sha2.workspace = true
+tempfile.workspace = true

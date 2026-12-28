@@ -1,0 +1,916 @@
+//! SYNTHETIC SINGLE-MACHINE RECOVERY SIMULATION of the keeper design
+//! (mousse `docs/plans/groups-keeper-interface.md` section 9).
+//!
+//! **This is not the two-machine recovery proof.** Everything runs on one
+//! machine, over localhost, from one build, with generated keys, made-up
+//! members and fresh temporary folders that are deleted at the end. It shows
+//! the ordering and refusal logic, not failure-domain independence.
+//!
+//! What runs where:
+//! - **Keeper**: the real `mousse-keeper` binary, a separate OS process with
+//!   its own data folder, served over TLS WebSocket on 127.0.0.1. Its key is
+//!   made with `mousse-keeper keygen`. Stopping it is a hard kill.
+//! - **Witness**: a second OS process (this test binary re-run as the ignored
+//!   test `witness_process`, because the keeper binary has no witness mode)
+//!   serving a `SqliteWitness` through `mousse_keeper::Server`, with its own
+//!   key and data folder, over TLS WebSocket on 127.0.0.1.
+//! - **Server**: in this test process: `groups_log::gate::ServerGate` with
+//!   `RemoteKeeper` and `RemoteWitness`, driven by a copy of the open and
+//!   catch-up loop of `mousse-spaces` `gate::open` (crate-private there). Its
+//!   "stored state" is the `AccessState` it last folded, kept in memory; a
+//!   restart builds a new gate from a stored copy. The server appends as the
+//!   writer and then acknowledges to the witness, as the `mousse-spaces` gate
+//!   tests do: no product path forwards entries to the witness yet.
+//!
+//! Restores copy whole data folders (SQLite file, WAL and SHM) while the
+//! process is stopped.
+//!
+//! Run: `cargo test -p mousse-keeper --test recovery_sim -- --nocapture --test-threads=1`
+
+use groups_log::entry::{Change, Entry};
+use groups_log::fold::AccessState;
+use groups_log::gate::{authorize_send, fresh, Answer, Check, Closed, ServerGate, Witness as Seen};
+use groups_log::keeper::{Keeper, KeeperError, SendReceipt};
+use groups_log::net::{Endpoint, Genesis, RemoteKeeper, RemoteWitness};
+use groups_log::witness::Witness;
+use groups_log::{Error, GroupId, Hash, MessageId, Stay};
+use mousse_keeper::{Held, Open, Server, Service};
+use mousse_net_core::identity::{PublicKey, SoftwareKey};
+use rcgen::{
+    BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
+    KeyUsagePurpose, PublicKeyData,
+};
+use sha2::{Digest, Sha256};
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+
+const G: GroupId = [9; 16];
+const ANA: Stay = [1; 16]; // the owner's membership
+const PRIYA: Stay = [2; 16];
+const BOB: Stay = [3; 16];
+const OWNER: u8 = 1;
+const SERVER: u8 = 60;
+const WITNESS_KEY: u8 = 97;
+
+fn key(n: u8) -> SoftwareKey {
+    SoftwareKey::from_secret_bytes(&[n; 32]).unwrap()
+}
+
+fn genesis() -> Genesis {
+    Genesis {
+        group: G,
+        owner: key(OWNER).public_key(),
+        owner_stay: ANA,
+        writer: key(SERVER).public_key().fingerprint(),
+    }
+}
+
+fn genesis_state() -> AccessState {
+    let g = genesis();
+    AccessState::genesis(g.group, &g.owner, g.owner_stay, g.writer)
+}
+
+fn nonce() -> [u8; 32] {
+    let mut n = [0; 32];
+    getrandom::fill(&mut n).unwrap();
+    n
+}
+
+fn log(run: &str, line: impl AsRef<str>) {
+    println!("[{run}] {}", line.as_ref());
+}
+
+// ---------------------------------------------------------------- TLS
+
+struct Tls {
+    ca: Vec<u8>,
+    /// Leaf, then CA: the keeper's CERT_DER file.
+    chain: Vec<u8>,
+    pkcs8: Vec<u8>,
+    spki: [u8; 32],
+}
+
+fn tls() -> Tls {
+    let mut ca = CertificateParams::new(Vec::<String>::new()).unwrap();
+    ca.distinguished_name
+        .push(DnType::CommonName, "Synthetic simulation CA");
+    ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    ca.key_usages.push(KeyUsagePurpose::KeyCertSign);
+    let authority = KeyPair::generate().unwrap();
+    let root = ca.self_signed(&authority).unwrap();
+    let issuer = Issuer::new(ca, authority);
+    let leaf_key = KeyPair::generate().unwrap();
+    let mut leaf = CertificateParams::new(vec!["127.0.0.1".to_owned()]).unwrap();
+    leaf.extended_key_usages
+        .push(ExtendedKeyUsagePurpose::ServerAuth);
+    let cert = leaf.signed_by(&leaf_key, &issuer).unwrap();
+    let mut chain = cert.der().to_vec();
+    chain.extend_from_slice(root.der());
+    Tls {
+        ca: root.der().to_vec(),
+        chain,
+        pkcs8: leaf_key.serialize_der(),
+        spki: Sha256::digest(leaf_key.subject_public_key_info()).into(),
+    }
+}
+
+// ---------------------------------------------------------------- processes
+
+/// A keeper or witness process with its own data folder.
+struct Proc {
+    role: &'static str,
+    /// Where its TLS files and key live (not restored).
+    etc: PathBuf,
+    /// Its data folder (restored by tests).
+    data: PathBuf,
+    tls: Tls,
+    child: Option<Child>,
+    port: u16,
+}
+
+impl Proc {
+    fn endpoint(&self) -> Endpoint {
+        Endpoint {
+            host: "127.0.0.1".into(),
+            port: self.port,
+            ca: self.tls.ca.clone(),
+            spki: self.tls.spki,
+        }
+    }
+
+    fn start(&mut self) {
+        assert!(self.child.is_none());
+        let mut command = match self.role {
+            "keeper" => {
+                let mut c = Command::new(env!("CARGO_BIN_EXE_mousse-keeper"));
+                c.arg("serve")
+                    .arg(&self.data)
+                    .arg("127.0.0.1:0")
+                    .arg(self.etc.join("cert.der"))
+                    .arg(self.etc.join("tls.pkcs8"))
+                    .arg(self.etc.join("keeper.key"))
+                    .arg(hex::encode(key(SERVER).public_key().as_bytes()));
+                c.stdout(Stdio::null()).stderr(Stdio::piped());
+                c
+            }
+            _ => {
+                let mut c = Command::new(std::env::current_exe().unwrap());
+                c.args([
+                    "witness_process",
+                    "--exact",
+                    "--ignored",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .env("SIM_WITNESS_ETC", &self.etc)
+                .env("SIM_WITNESS_DATA", &self.data);
+                c.stdout(Stdio::piped()).stderr(Stdio::null());
+                c
+            }
+        };
+        let mut child = command.spawn().unwrap();
+        let (marker, pipe): (&str, Box<dyn std::io::Read + Send>) = match self.role {
+            "keeper" => (
+                "mousse-keeper listening on ",
+                Box::new(child.stderr.take().unwrap()),
+            ),
+            _ => (
+                "SIM_WITNESS_LISTEN ",
+                Box::new(child.stdout.take().unwrap()),
+            ),
+        };
+        let mut lines = BufReader::new(pipe).lines();
+        let addr = loop {
+            let line = lines
+                .next()
+                .unwrap_or_else(|| panic!("{} exited before listening", self.role))
+                .unwrap();
+            if let Some(at) = line.find(marker) {
+                break line[at + marker.len()..].trim().to_owned();
+            }
+        };
+        // Keep draining so the child never blocks on a full pipe.
+        std::thread::spawn(move || for _ in lines {});
+        self.port = addr.rsplit_once(':').unwrap().1.parse().unwrap();
+        self.child = Some(child);
+    }
+
+    /// Hard stop: TerminateProcess / SIGKILL, then wait for it to exit.
+    fn kill(&mut self) {
+        if let Some(mut c) = self.child.take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+
+    fn snapshot(&mut self, into: &Path) {
+        let was = self.child.is_some();
+        self.kill();
+        copy_dir(&self.data, into);
+        if was {
+            self.start();
+        }
+    }
+
+    fn restore(&mut self, from: &Path) {
+        let was = self.child.is_some();
+        self.kill();
+        std::fs::remove_dir_all(&self.data).unwrap();
+        copy_dir(from, &self.data);
+        if was {
+            self.start();
+        }
+    }
+
+    fn files(&self) -> String {
+        let mut out: Vec<String> = std::fs::read_dir(&self.data)
+            .unwrap()
+            .flatten()
+            .map(|e| {
+                let name = e.file_name().to_string_lossy().into_owned();
+                let short = name
+                    .rsplit_once('.')
+                    .map_or(name.clone(), |(_, ext)| ext.to_owned());
+                format!("*.{short}={}B", e.metadata().unwrap().len())
+            })
+            .collect();
+        out.sort();
+        out.join(" ")
+    }
+}
+
+impl Drop for Proc {
+    fn drop(&mut self) {
+        self.kill();
+    }
+}
+
+fn copy_dir(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for e in std::fs::read_dir(from).unwrap().flatten() {
+        std::fs::copy(e.path(), to.join(e.file_name())).unwrap();
+    }
+}
+
+/// The witness process: `SqliteWitness` behind `mousse_keeper::Server`. Runs
+/// only when the simulation starts it; ignored otherwise.
+#[test]
+#[ignore = "started as a separate process by the recovery simulation"]
+fn witness_process() {
+    let (Ok(etc), Ok(data)) = (
+        std::env::var("SIM_WITNESS_ETC"),
+        std::env::var("SIM_WITNESS_DATA"),
+    ) else {
+        return;
+    };
+    let etc = PathBuf::from(etc);
+    let data = PathBuf::from(data);
+    let read = |n: &str| std::fs::read(etc.join(n)).unwrap();
+    let mut keeper_pub = [0; 65];
+    hex::decode_to_slice(read("keeper.pub").trim_ascii(), &mut keeper_pub).unwrap();
+    let keeper_pub = PublicKey::from_sec1(&keeper_pub).unwrap();
+    let signer = key(WITNESS_KEY);
+    let open_signer = signer.clone();
+    let open: Open = Arc::new(move |g: &Genesis| -> Result<Held, KeeperError> {
+        let w = groups_log::durable::SqliteWitness::open(
+            &data.join(format!("{}.witness", hex::encode(g.group))),
+            open_signer.clone(),
+            &keeper_pub,
+            &g.owner,
+            g.group,
+            g.owner_stay,
+            g.writer,
+        )?;
+        Ok(Held::Witness(Box::new(w)))
+    });
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let server = Server::bind(
+            "127.0.0.1:0".parse().unwrap(),
+            &read("cert.der"),
+            read("tls.pkcs8"),
+            Service::new(signer, key(SERVER).public_key(), open),
+        )
+        .await
+        .unwrap();
+        println!("SIM_WITNESS_LISTEN {}", server.address().unwrap());
+        std::io::stdout().flush().unwrap();
+        server.run(std::future::pending()).await.unwrap();
+    });
+}
+
+// ---------------------------------------------------------------- the server
+
+/// The simulated Spaces server: gate, remotes, stored state.
+struct Srv {
+    gate: ServerGate,
+    keeper: RemoteKeeper,
+    witness: RemoteWitness,
+    keeper_pub: PublicKey,
+}
+
+impl Srv {
+    fn me() -> [u8; 32] {
+        key(SERVER).public_key().fingerprint()
+    }
+
+    /// Boot from `stored`, closed until `open`.
+    fn boot(env: &Env, stored: AccessState) -> Self {
+        let keeper = RemoteKeeper::new(
+            env.keeper.endpoint(),
+            env.keeper_pub,
+            key(SERVER),
+            key(SERVER),
+            genesis(),
+        )
+        .unwrap();
+        let witness = RemoteWitness::new(
+            env.witness.endpoint(),
+            key(WITNESS_KEY).public_key(),
+            env.keeper_pub,
+            key(SERVER),
+            genesis(),
+        )
+        .unwrap();
+        Self {
+            gate: ServerGate::new(
+                env.keeper_pub,
+                Some(key(WITNESS_KEY).public_key()),
+                Self::me(),
+                stored,
+            ),
+            keeper,
+            witness,
+            keeper_pub: env.keeper_pub,
+        }
+    }
+
+    fn stored(&self) -> AccessState {
+        self.gate.state().clone()
+    }
+
+    /// One start: a fresh nonce to keeper and witness, no catch-up.
+    fn start_once(&mut self, run: &str) -> Result<(), Closed> {
+        let n = nonce();
+        self.gate.ask(n);
+        let kp = match self.keeper.head(n) {
+            Ok(p) => p,
+            Err(e) => {
+                log(run, format!("  keeper head: {e:?}"));
+                return Err(Closed::Unconfirmed);
+            }
+        };
+        let wp = self.witness.head(n);
+        log(
+            run,
+            format!(
+                "  start: server@{} keeper@{} witness@{}",
+                self.gate.state().position,
+                kp.position,
+                wp.as_ref()
+                    .map_or_else(|e| format!("{e:?}"), |p| p.position.to_string())
+            ),
+        );
+        let witness = wp.as_ref().ok().map(|proof| Answer { proof, nonce: &n });
+        self.gate.start(
+            Answer {
+                proof: &kp,
+                nonce: &n,
+            },
+            witness,
+        )
+    }
+
+    /// `mousse-spaces` `gate::open`: start, and on `Behind` catch up from the
+    /// keeper (or the witness, when only it is ahead), up to four rounds.
+    fn open(&mut self, run: &str) -> Result<(), Closed> {
+        for _ in 0..4 {
+            match self.start_once(run) {
+                Err(Closed::Behind) => {
+                    log(run, "  -> Behind: catching up");
+                    let at = self.gate.state().position;
+                    let mut confirmed = self.keeper.since(at).map_err(|_| Closed::Unconfirmed)?;
+                    if confirmed.is_empty() {
+                        confirmed = self.witness.since(at).map_err(|_| Closed::Unconfirmed)?;
+                        log(
+                            run,
+                            format!("  caught up {} from the witness", confirmed.len()),
+                        );
+                    } else {
+                        log(
+                            run,
+                            format!("  caught up {} from the keeper", confirmed.len()),
+                        );
+                    }
+                    self.gate
+                        .catch_up(&confirmed)
+                        .map_err(|_| Closed::Unconfirmed)?;
+                }
+                other => {
+                    log(run, format!("  -> {other:?}"));
+                    return other;
+                }
+            }
+        }
+        Err(Closed::Behind)
+    }
+
+    /// The owner signs `change` at the server's head.
+    fn entry(&self, op: u8, change: Change) -> Entry {
+        Entry::sign(&key(OWNER), G, [op; 16], self.gate.state().seen(), change)
+    }
+
+    /// Append at the keeper, acknowledge at the witness, fold, reopen.
+    fn confirm(&mut self, run: &str, op: u8, change: Change) {
+        let entry = self.entry(op, change);
+        let receipt = self
+            .keeper
+            .append(&entry, self.gate.state().generation)
+            .unwrap();
+        self.witness.acknowledge(&entry, &receipt).unwrap();
+        self.gate.catch_up(&[(entry, receipt)]).unwrap();
+        assert_eq!(self.open(run), Ok(()));
+    }
+
+    /// Authorize (fresh keeper proof), commit at the keeper, acknowledge at
+    /// the witness.
+    fn send(&mut self, message: u8, readers: &[Stay]) -> Result<SendReceipt, KeeperError> {
+        let intent = self
+            .authorize(message, readers)
+            .map_err(KeeperError::Refused)?;
+        let receipt = self.keeper.commit_send(&intent)?;
+        self.witness.acknowledge_send(&receipt)?;
+        Ok(receipt)
+    }
+
+    fn authorize(
+        &self,
+        message: u8,
+        readers: &[Stay],
+    ) -> Result<groups_log::keeper::SendIntent, Error> {
+        let n = nonce();
+        let proof = self.keeper.head(n).map_err(|_| Error::Unconfirmed)?;
+        let state = self.gate.state();
+        authorize_send(
+            state,
+            &Check {
+                proof: &proof,
+                nonce: &n,
+                keeper: &self.keeper_pub,
+                witness: &Seen {
+                    position: state.position,
+                },
+            },
+            [message; 16] as MessageId,
+            content(message),
+            readers,
+        )
+    }
+
+    /// Release `receipt`'s content to `reader` under a fresh keeper proof.
+    fn release(&mut self, receipt: &SendReceipt, reader: &Stay) -> Result<(), Error> {
+        let n = nonce();
+        self.gate.ask(n);
+        let kp = self.keeper.head(n).map_err(|_| Error::Unconfirmed)?;
+        self.gate.release(
+            receipt,
+            &receipt.intent.content,
+            reader,
+            Answer {
+                proof: &kp,
+                nonce: &n,
+            },
+        )
+    }
+}
+
+fn content(message: u8) -> Hash {
+    Sha256::digest([b'c', message]).into()
+}
+
+fn member(stay: Stay, present: bool) -> Change {
+    Change::Member { stay, present }
+}
+
+// ---------------------------------------------------------------- environment
+
+struct Env {
+    dir: tempfile::TempDir,
+    keeper: Proc,
+    witness: Proc,
+    keeper_pub: PublicKey,
+}
+
+impl Env {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let make = |role: &'static str| {
+            let etc = dir.path().join(format!("{role}-etc"));
+            let data = dir.path().join(format!("{role}-data"));
+            std::fs::create_dir_all(&etc).unwrap();
+            std::fs::create_dir_all(&data).unwrap();
+            let tls = tls();
+            std::fs::write(etc.join("cert.der"), &tls.chain).unwrap();
+            std::fs::write(etc.join("tls.pkcs8"), &tls.pkcs8).unwrap();
+            Proc {
+                role,
+                etc,
+                data,
+                tls,
+                child: None,
+                port: 0,
+            }
+        };
+        let mut keeper = make("keeper");
+        let mut witness = make("witness");
+        // A synthetic keeper key, made the way an operator would.
+        let out = Command::new(env!("CARGO_BIN_EXE_mousse-keeper"))
+            .arg("keygen")
+            .arg(keeper.etc.join("keeper.key"))
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let hex_pub = String::from_utf8(out.stdout).unwrap();
+        std::fs::write(witness.etc.join("keeper.pub"), hex_pub.trim()).unwrap();
+        let mut raw = [0; 65];
+        hex::decode_to_slice(hex_pub.trim(), &mut raw).unwrap();
+        let keeper_pub = PublicKey::from_sec1(&raw).unwrap();
+        keeper.start();
+        witness.start();
+        Self {
+            dir,
+            keeper,
+            witness,
+            keeper_pub,
+        }
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.dir.path().join(name)
+    }
+
+    fn evidence(&self, run: &str, srv: &Srv) {
+        let k = srv.keeper.since(0).map(|v| v.len());
+        let w = srv.witness.since(0).map(|v| v.len());
+        log(
+            run,
+            format!(
+                "  evidence: keeper entries={k:?} [{}]; witness entries={w:?} [{}]",
+                self.keeper.files(),
+                self.witness.files()
+            ),
+        );
+    }
+}
+
+/// Owner, Priya and Bob, confirmed at positions 1 and 2.
+fn three_members(run: &str, env: &Env) -> Srv {
+    let mut srv = Srv::boot(env, genesis_state());
+    assert_eq!(srv.open(run), Ok(()));
+    srv.confirm(run, 0x11, member(PRIYA, true));
+    srv.confirm(run, 0x12, member(BOB, true));
+    assert_eq!(srv.gate.state().position, 2);
+    srv
+}
+
+// ---------------------------------------------------------------- scenarios
+
+/// Scenario 1 (R2): the server's state is restored from before Bob's removal,
+/// peers offline, keeper current: closed (`Behind`) until it catches up.
+#[test]
+fn s1_r2_pre_removal_restore_keeper_current_stays_closed() {
+    let run = "S1/R2";
+    log(
+        run,
+        "SIMULATION (single machine, synthetic): server restored from before a removal",
+    );
+    let env = Env::new();
+    let mut srv = three_members(run, &env);
+    let m0 = srv.send(0xA0, &[ANA, PRIYA, BOB]).unwrap();
+    let before = srv.stored();
+    srv.confirm(run, 0x13, member(BOB, false));
+    log(
+        run,
+        "removal of Bob confirmed at keeper and witness (position 3)",
+    );
+    drop(srv);
+
+    log(
+        run,
+        "server restored to its state at position 2 (Bob still a member), no device online",
+    );
+    let mut srv = Srv::boot(&env, before);
+    assert_eq!(srv.start_once(run), Err(Closed::Behind));
+    assert!(!srv.gate.is_open());
+    assert_eq!(srv.release(&m0, &BOB), Err(Error::Unconfirmed));
+    assert_eq!(srv.release(&m0, &PRIYA), Err(Error::Unconfirmed));
+    log(
+        run,
+        "closed (Behind): nothing released to anyone, Bob included",
+    );
+
+    assert_eq!(srv.open(run), Ok(()));
+    assert_eq!(srv.gate.state().position, 3);
+    assert!(!srv.gate.state().members.contains(&BOB));
+    assert_eq!(srv.release(&m0, &BOB), Err(Error::NotAllowed));
+    assert_eq!(srv.release(&m0, &PRIYA), Ok(()));
+    log(
+        run,
+        "after catch-up: open at 3; Bob refused (NotAllowed), Priya served",
+    );
+    log(
+        run,
+        "GAP: no Device change exists in groups-log on stage4-fix; device revocation not simulated",
+    );
+    env.evidence(run, &srv);
+}
+
+/// Scenario 2 (R1, part of R7): the keeper commits Bob's removal, the server
+/// crashes before recording the receipt.
+#[test]
+fn s2_r1_lost_confirmation_recovers_without_double_apply() {
+    let run = "S2/R1";
+    log(
+        run,
+        "SIMULATION (single machine, synthetic): keeper commits, server crashes before recording",
+    );
+    let mut env = Env::new();
+    let srv = three_members(run, &env);
+    let before = srv.stored();
+    let removal = srv.entry(0x13, member(BOB, false));
+    let mut srv = srv;
+    let first = srv.keeper.append(&removal, 1).unwrap();
+    log(run, format!("keeper committed removal at position {}; server crashes now (no receipt stored, witness not told)", first.position));
+    drop(srv);
+
+    log(
+        run,
+        "keeper process killed and restarted from its own folder",
+    );
+    env.keeper.kill();
+    env.keeper.start();
+
+    let mut srv = Srv::boot(&env, before);
+    let opened = srv.open(run);
+    log(
+        run,
+        format!("plain open loop (as mousse-spaces gate::open): {opened:?}"),
+    );
+    assert_eq!(opened, Err(Closed::Unconfirmed));
+    assert_eq!(srv.gate.state().position, 3, "caught up from the keeper");
+    assert!(!srv.gate.state().members.contains(&BOB));
+    assert!(!srv.gate.is_open());
+    log(run, "FINDING: the server caught up from the keeper but the witness lags at 2; the gate stays closed until something re-drives the witness");
+
+    // Recovery: resubmit the same op. The keeper answers with the first receipt.
+    let again = srv.keeper.append(&removal, 1).unwrap();
+    assert_eq!(again, first);
+    assert_eq!(srv.keeper.since(0).unwrap().len(), 3);
+    log(
+        run,
+        "same op resubmitted: identical receipt, keeper still holds 3 entries (no double apply)",
+    );
+    let changed = Entry::sign(
+        &key(OWNER),
+        G,
+        [0x13; 16],
+        removal.seen,
+        member(PRIYA, false),
+    );
+    assert_eq!(srv.keeper.append(&changed, 1), Err(KeeperError::Conflict));
+    log(run, "same op, other change: Conflict");
+    srv.witness.acknowledge(&removal, &first).unwrap();
+    let twice = srv.witness.acknowledge(&removal, &first);
+    log(
+        run,
+        format!("witness acknowledged the receipt; acknowledging it again: {twice:?}"),
+    );
+    assert_eq!(srv.open(run), Ok(()));
+    assert_eq!(srv.gate.state().position, 3);
+    assert_eq!(srv.witness.since(0).unwrap().len(), 3);
+    log(
+        run,
+        "open at 3 with Bob out; keeper and witness each hold 3 entries",
+    );
+    env.evidence(run, &srv);
+}
+
+/// Scenario 3 (with R6): remaining readers keep access after a confirmed
+/// removal; the removed member gets nothing after it.
+#[test]
+fn s3_remaining_readers_keep_access_removed_member_gets_nothing() {
+    let run = "S3";
+    log(
+        run,
+        "SIMULATION (single machine, synthetic): readers after a removal",
+    );
+    let env = Env::new();
+    let mut srv = three_members(run, &env);
+    let m0 = srv.send(0xA0, &[ANA, PRIYA, BOB]).unwrap();
+    assert_eq!(srv.release(&m0, &BOB), Ok(()));
+    // Authorized now, committed after the removal (R6).
+    let late = srv.authorize(0xA1, &[ANA, PRIYA, BOB]).unwrap();
+
+    srv.gate.removal_pending(BOB);
+    assert_eq!(srv.release(&m0, &BOB), Err(Error::NotAllowed));
+    assert_eq!(srv.release(&m0, &PRIYA), Ok(()));
+    log(run, "removal pending: Bob refused at once, Priya served");
+
+    srv.confirm(run, 0x13, member(BOB, false));
+    log(run, "removal confirmed (position 3)");
+    assert_eq!(srv.release(&m0, &PRIYA), Ok(()));
+    assert_eq!(srv.release(&m0, &ANA), Ok(()));
+    assert_eq!(srv.release(&m0, &BOB), Err(Error::NotAllowed));
+    log(run, "older send: Ana and Priya served, Bob NotAllowed");
+
+    let stale = srv.keeper.commit_send(&late);
+    assert!(matches!(stale, Err(KeeperError::Stale { .. })), "{stale:?}");
+    log(
+        run,
+        format!("send authorized before the removal, committed after: {stale:?}"),
+    );
+    let m1 = srv.send(0xA1, &[ANA, PRIYA]).unwrap();
+    assert_eq!(m1.position, 3);
+    let replay = srv.keeper.commit_send(&m1.intent).unwrap();
+    assert_eq!(replay, m1);
+    log(
+        run,
+        "resealed without Bob, committed once at position 3; retry returns the same receipt",
+    );
+    assert_eq!(srv.release(&m1, &PRIYA), Ok(()));
+    assert_eq!(srv.release(&m1, &BOB), Err(Error::NotAllowed));
+    assert_eq!(srv.authorize(0xA2, &[ANA, BOB]), Err(Error::NotAllowed));
+    log(
+        run,
+        "new send: Priya served, Bob NotAllowed; a send naming Bob is not authorized",
+    );
+
+    // A stale response: an old proof, or one asked with another nonce.
+    let n = nonce();
+    let kp = srv.keeper.head(n).unwrap();
+    srv.gate.ask(n);
+    assert_eq!(
+        srv.gate.release(
+            &m1,
+            &m1.intent.content,
+            &PRIYA,
+            Answer {
+                proof: &kp,
+                nonce: &n
+            }
+        ),
+        Ok(())
+    );
+    assert_eq!(
+        srv.gate.release(
+            &m1,
+            &m1.intent.content,
+            &PRIYA,
+            Answer {
+                proof: &kp,
+                nonce: &n
+            }
+        ),
+        Err(Error::Unconfirmed)
+    );
+    log(run, "replayed proof (nonce already taken): Unconfirmed");
+    env.evidence(run, &srv);
+}
+
+/// Scenario 4 (R3): server and keeper restored together; witness current.
+#[test]
+fn s4_r3_joint_rollback_with_current_witness_stays_closed() {
+    let run = "S4/R3";
+    log(
+        run,
+        "SIMULATION (single machine, synthetic): server and keeper restored together",
+    );
+    let mut env = Env::new();
+    let mut srv = three_members(run, &env);
+    let m0 = srv.send(0xA0, &[ANA, PRIYA, BOB]).unwrap();
+    let before = srv.stored();
+    let keeper_copy = env.path("keeper-at-2");
+    env.keeper.snapshot(&keeper_copy);
+    let mut srv2 = Srv::boot(&env, before.clone());
+    assert_eq!(srv2.open(run), Ok(()));
+    srv2.confirm(run, 0x13, member(BOB, false));
+    log(run, "removal confirmed at keeper and witness (position 3)");
+    drop((srv, srv2));
+
+    env.keeper.restore(&keeper_copy);
+    let mut srv = Srv::boot(&env, before);
+    assert_eq!(srv.keeper.head(nonce()).unwrap().position, 2);
+    log(
+        run,
+        "keeper and server restored to position 2; witness still at 3",
+    );
+    let opened = srv.open(run);
+    assert!(opened.is_err(), "{opened:?}");
+    assert!(!srv.gate.is_open());
+    assert_eq!(srv.release(&m0, &BOB), Err(Error::Unconfirmed));
+    log(
+        run,
+        format!("closed ({opened:?}): the witness disagrees; nothing released"),
+    );
+    env.evidence(run, &srv);
+}
+
+/// Scenario 5: no current witness. Down, then stale; next to the allowed case.
+#[test]
+fn s5_without_a_current_witness_stays_closed() {
+    let run = "S5";
+    log(
+        run,
+        "SIMULATION (single machine, synthetic): witness down or stale",
+    );
+    let mut env = Env::new();
+    let srv = three_members(run, &env);
+    let at2 = srv.stored();
+    drop(srv);
+
+    env.witness.kill();
+    let mut srv = Srv::boot(&env, at2.clone());
+    assert_eq!(srv.open(run), Err(Closed::NoWitness));
+    log(run, "witness down: NoWitness");
+    env.witness.start();
+    let mut srv = Srv::boot(&env, at2);
+    assert_eq!(srv.open(run), Ok(()));
+    log(run, "allowed case: witness back, open");
+
+    let witness_old = env.path("witness-at-2");
+    env.witness.snapshot(&witness_old);
+    let mut srv = Srv::boot(&env, srv.stored());
+    assert_eq!(srv.open(run), Ok(()));
+    srv.confirm(run, 0x13, member(BOB, false));
+    let at3 = srv.stored();
+    let witness_now = env.path("witness-at-3");
+    env.witness.snapshot(&witness_now);
+    env.witness.restore(&witness_old);
+    let mut srv = Srv::boot(&env, at3.clone());
+    let opened = srv.open(run);
+    assert_eq!(opened, Err(Closed::Unconfirmed));
+    log(run, "witness restored to position 2 (stale): Unconfirmed");
+    env.witness.restore(&witness_now);
+    let mut srv = Srv::boot(&env, at3);
+    assert_eq!(srv.open(run), Ok(()));
+    log(run, "allowed case: current witness, open at 3");
+    env.evidence(run, &srv);
+}
+
+/// R4: all three restored from one old copy. The design's known limit: the
+/// server opens on old state. Recorded as an expected failure, not a pass.
+#[test]
+fn r4_all_three_restored_opens_on_old_state_expected_failure() {
+    let run = "R4";
+    log(run, "SIMULATION (single machine, synthetic): server, keeper and witness restored from one old copy");
+    let mut env = Env::new();
+    let mut srv = three_members(run, &env);
+    let m0 = srv.send(0xA0, &[ANA, PRIYA, BOB]).unwrap();
+    let before = srv.stored();
+    let (k_old, w_old) = (env.path("keeper-at-2"), env.path("witness-at-2"));
+    env.keeper.snapshot(&k_old);
+    env.witness.snapshot(&w_old);
+    let mut srv2 = Srv::boot(&env, before.clone());
+    assert_eq!(srv2.open(run), Ok(()));
+    srv2.confirm(run, 0x13, member(BOB, false));
+    log(
+        run,
+        "removal confirmed at position 3; a remaining member's device saw it",
+    );
+    let device_saw = srv2.stored().position;
+    drop((srv, srv2));
+
+    env.keeper.restore(&k_old);
+    env.witness.restore(&w_old);
+    let mut srv = Srv::boot(&env, before);
+    assert_eq!(srv.open(run), Ok(()));
+    assert!(srv.gate.state().members.contains(&BOB));
+    assert_eq!(srv.release(&m0, &BOB), Ok(()));
+    log(
+        run,
+        "EXPECTED FAILURE OF THE DESIGN: open at 2, Bob a member again, content released to Bob",
+    );
+
+    // What still catches it: a device that saw position 3 checks the proof.
+    let n = nonce();
+    let proof = srv.keeper.head(n).unwrap();
+    let device = fresh(
+        srv.gate.state(),
+        &Check {
+            proof: &proof,
+            nonce: &n,
+            keeper: &env.keeper_pub,
+            witness: &Seen {
+                position: device_saw,
+            },
+        },
+    );
+    assert_eq!(device, Err(Error::Unconfirmed));
+    log(run, format!("a device holding a proof of position {device_saw} refuses the restored keeper's proof: {device:?}"));
+    env.evidence(run, &srv);
+}
