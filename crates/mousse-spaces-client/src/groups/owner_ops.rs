@@ -108,6 +108,11 @@ pub(super) async fn session(profile: &mut Profile, input: &str) -> Result<Value>
         .ok_or(crate::DENIED)?;
     route(entry.hosted().is_some(), profile.hosted_visible).ok_or(crate::DENIED)?;
     let group = entry.group;
+    // A device the node refused moments ago is not logged in again and asks
+    // for no pass: closed, as the Group list treats it.
+    if refused_now(profile, handle) {
+        return Err(CANNOT_CHECK);
+    }
     // A hosted Group's member challenge stays explicit: a missing or
     // expiring pass answers `pass_required` (with `pass.needed`) before
     // anything is read or written, so the desktop can renew it. Every other
@@ -315,6 +320,22 @@ pub(crate) fn reachable(profile: &Profile, handle: &str) -> Result<()> {
             .ok_or(crate::DENIED),
         None => Ok(()),
     }
+}
+
+/// Whether the node refused this device's fresh passes for the hosted Group
+/// `handle` within the last minute (`Hosted::refused_recently`, which the
+/// Group list honours too). Such a Group is not logged in again and no pass
+/// is asked for: the owner and policy reads answer `cannot_check`.
+pub(crate) fn refused_now(profile: &Profile, handle: &str) -> bool {
+    let Ok(now) = spaces_client::now() else {
+        return false;
+    };
+    profile
+        .groups
+        .iter()
+        .find(|g| g.handle == handle)
+        .and_then(|g| g.hosted())
+        .is_some_and(|h| h.refused_recently(now))
 }
 
 /// `groupId` of a policy read's input, for [`reachable`] before it runs.

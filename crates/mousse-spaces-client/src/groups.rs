@@ -758,7 +758,12 @@ pub(crate) async fn dispatch(profile: &mut Profile, op: Operation, input: &str) 
         Operation::OwnerPublicationLookup => Box::pin(publication::lookup(profile, input)).await,
         Operation::OwnerPublicationCommit => Box::pin(publication::commit(profile, input)).await,
         Operation::OwnerCurrent | Operation::OwnerVerified => {
-            owner_ops::reachable(profile, &owner_ops::policy_group(input)?)?;
+            let handle = owner_ops::policy_group(input)?;
+            owner_ops::reachable(profile, &handle)?;
+            // Refused by the node moments ago: closed, and no pass asked for.
+            if owner_ops::refused_now(profile, &handle) {
+                return Err(crate::Failure("cannot_check"));
+            }
             let now = spaces_client::now()?;
             let mut source = policy_local::GroupSource {
                 profile,
