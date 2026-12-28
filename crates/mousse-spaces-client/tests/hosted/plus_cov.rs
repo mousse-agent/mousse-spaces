@@ -579,7 +579,14 @@ async fn hosted_agreements_and_receipts_are_the_owners_and_end_with_an_owner_cha
     // term: a join's agreement names no owner term, so it is the one still
     // waiting. What waits after it is exactly Jo's term, for the bot's
     // owner to agree to; until then the bot's grants hold nothing.
-    let now_version = agreed["result"]["version"].clone();
+    // The rights version now, read immediately before each decision.
+    let current = |p: &mut Pipe| -> Value {
+        let (_, read) = p.call("groups.rights.read", &bot_at);
+        let v = read["result"]["version"].clone();
+        assert!(v.is_u64(), "{read}");
+        v
+    };
+    let now_version = current(&mut h.p);
     let (_, late) = h.p.call(
         "groups.rights.agree",
         &decide(&group, "late", &for_sam, true, &now_version),
@@ -621,15 +628,10 @@ async fn hosted_agreements_and_receipts_are_the_owners_and_end_with_an_owner_cha
     let (_, refused) = sam_asks(&mut h.p, &mut sam, &group, &channel, &bot, "s2");
     assert_eq!(refused["error"], "access_denied", "{refused}");
     // Only the owner's agreement to Jo's term lets Sam be answered.
+    let v = current(&mut h.p);
     let (_, office) = h.p.call(
         "groups.rights.agree",
-        &decide(
-            &group,
-            "office-1",
-            &waits[0],
-            true,
-            &late["result"]["version"],
-        ),
+        &decide(&group, "office-1", &waits[0], true, &v),
     );
     assert_eq!(office["result"]["agreements"], json!([]), "{office}");
     let (_, answered) = sam_asks(&mut h.p, &mut sam, &group, &channel, &bot, "s3");
@@ -686,9 +688,10 @@ async fn hosted_agreements_and_receipts_are_the_owners_and_end_with_an_owner_cha
     assert_eq!(office_a2["memberId"], owner_id, "{a2}");
     assert_ne!(office_a2["agreementId"], waits[0]["agreementId"], "{a2}");
     // The join agreed in A2, alone: still no reply.
+    let v = current(&mut h.p);
     let (_, joined) = h.p.call(
         "groups.rights.agree",
-        &decide(&group, "join-a2", &join_a2, true, &a2["result"]["version"]),
+        &decide(&group, "join-a2", &join_a2, true, &v),
     );
     let left = joined["result"]["agreements"]
         .as_array()
@@ -699,15 +702,10 @@ async fn hosted_agreements_and_receipts_are_the_owners_and_end_with_an_owner_cha
     let (_, refused) = sam_asks(&mut h.p, &mut sam, &group, &channel, &bot, "s5");
     assert_eq!(refused["error"], "access_denied", "{refused}");
     // Only the owner's agreement to A2 lets Sam be answered.
+    let v = current(&mut h.p);
     let (_, office) = h.p.call(
         "groups.rights.agree",
-        &decide(
-            &group,
-            "office-a2",
-            &office_a2,
-            true,
-            &joined["result"]["version"],
-        ),
+        &decide(&group, "office-a2", &office_a2, true, &v),
     );
     assert_eq!(office["result"]["agreements"], json!([]), "{office}");
     let (_, answered) = sam_asks(&mut h.p, &mut sam, &group, &channel, &bot, "s6");
