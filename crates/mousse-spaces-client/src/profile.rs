@@ -1309,13 +1309,13 @@ impl Profile {
     }
 
     /// The capabilities a version 2 `hello` advertises for this profile:
-    /// a hosted-only profile omits private-server operations.
+    /// all of them. Any profile can trust a private server from a link at
+    /// any time, so the setup operations are there before the first trust,
+    /// and a session that cached its hello needs no restart after it. Each
+    /// call still needs explicit trust, and a Group's `groups.features`
+    /// decides what it offers.
     pub fn capabilities(&self) -> Vec<&'static str> {
-        crate::CAPABILITIES
-            .iter()
-            .copied()
-            .filter(|c| !self.servers.is_empty() || !crate::PRIVATE_ONLY.contains(c))
-            .collect()
+        crate::CAPABILITIES.to_vec()
     }
 
     /// Hide hosted Groups from every operation, as for a version 1 session.
