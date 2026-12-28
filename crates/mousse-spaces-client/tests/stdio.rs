@@ -7869,6 +7869,33 @@ async fn an_owner_change_asks_for_the_new_term_and_refuses_an_earlier_one() {
             .any(|x| x["kind"] == "new_group_owner"),
         "{after}"
     );
+    // Kept: after a restart, Mina's yes still answers Kim's term, and the
+    // same decision again changes nothing.
+    close(m);
+    let mut m = Pipe::start(mina_dir.path());
+    m.hello();
+    m.call(
+        "groups.watch",
+        &json!({"groupId":mh,"channelIds":[hex::encode(g.general)]}),
+    );
+    let kept = ask(&mut m, "groups.rights.read", &at)["result"].clone();
+    let waits = kept["agreements"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{kept}"));
+    assert!(
+        !waits.iter().any(|x| x["kind"] == "new_group_owner"),
+        "{kept}"
+    );
+    let replay = ask(&mut m, "groups.rights.agree", &yes);
+    assert!(replay["result"].is_object(), "{replay}");
+    assert!(
+        !replay["result"]["agreements"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{replay}"))
+            .iter()
+            .any(|x| x["kind"] == "new_group_owner"),
+        "{replay}"
+    );
     close(m);
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();

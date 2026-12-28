@@ -828,7 +828,7 @@ pub(crate) async fn group_policy(
     // The owner's term, read on both sides of the policy read, as agree does:
     // the agreements a card list carries are judged in it.
     let before = super::agree::term(&profile.groups, handle).await?;
-    let mut state = {
+    let (mut state, reader) = {
         let mut source = super::policy_local::GroupSource {
             profile: &mut *profile,
             now,
@@ -836,12 +836,16 @@ pub(crate) async fn group_policy(
         };
         let access = source.access(handle).await?;
         let view = source.view(handle).await?;
-        super::policy::build(handle, &access, &view, now)?
+        let state = super::policy::build(handle, &access, &view, now)?;
+        (state, access.reader.stay)
     };
     if super::agree::term(&profile.groups, handle).await? != before {
         return Err(CANNOT_CHECK);
     }
     super::agree::in_term(&mut state, before);
+    // After a transfer, a grant holds only once its owner agreed to the new
+    // owner's term: their committed answers count here as in agree.
+    super::agree::settle_terms(profile, handle, &mut state, &reader).await?;
     Ok(state)
 }
 

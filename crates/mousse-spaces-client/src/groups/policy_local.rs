@@ -222,6 +222,7 @@ pub fn local_access(r: &LocalRead, handle: &str, device: &DeviceId) -> Result<Ac
     let read: BTreeSet<Id> = r.rights.iter().map(|(b, _)| *b).collect();
     ensure(bots == read && read.len() == r.rights.len())?;
     let mut rights = Vec::new();
+    let mut own_bots = Vec::new();
     for (bot, x) in &r.rights {
         ensure(x.owner == owner)?;
         // The server's projection must agree with this reader's role now.
@@ -234,6 +235,7 @@ pub fn local_access(r: &LocalRead, handle: &str, device: &DeviceId) -> Result<Ac
             .any(|b| b.id == *bot && b.personal && !b.inactive && b.owner_member_id == r.me);
         if own {
             ensure(x.personal)?;
+            own_bots.push(hexs(bot));
             let sealed = r
                 .sealed
                 .iter()
@@ -306,6 +308,7 @@ pub fn local_access(r: &LocalRead, handle: &str, device: &DeviceId) -> Result<Ac
             stay: hexs(&r.me),
         },
         editor,
+        own: own_bots,
         members,
         roles,
         rights,
@@ -567,6 +570,63 @@ mod tests {
         assert_eq!(s.rights[0].version, 2);
         // Nothing saved yet (version 0, no record): only its owner.
         assert!(state(&personal(Some(0), None)).unwrap().rights.is_empty());
+    }
+
+    /// The owner's personal bot after the Group was handed to Kim: the
+    /// former owner is an ordinary member, and the sealed grant still names
+    /// them as the Group owner it was saved under.
+    fn handed(to: Vec<Value>) -> LocalRead {
+        let mut r = personal(Some(2), Some((2, to)));
+        for m in &mut r.directory.members {
+            if m.id == OWNER {
+                m.role = "member".into();
+            }
+            if m.id == KIM {
+                m.role = "owner".into();
+            }
+        }
+        r.rights[0].1.owner = KIM;
+        r
+    }
+
+    #[test]
+    fn after_a_transfer_the_new_owners_term_waits_on_the_bots_owner() {
+        use super::super::agreements::{self, Decision, Kind, Outcome};
+        let mut s = state(&handed(vec![json!({"role":hexs(&DESIGN)})])).unwrap();
+        assert_eq!(s.group_owner, hexs(&KIM));
+        // Their own bot's grant, whole: not cut to what they may ask.
+        assert_eq!(s.rights.len(), 1, "{:?}", s.rights);
+        assert_eq!(s.rights[0].to, vec![design()]);
+        // Judged in Kim's term: the grant of the earlier term is not marked.
+        super::super::agree::in_term(&mut s, 1);
+        assert_eq!(s.rights[0].group_owner_term, None);
+        let owner = hexs(&OWNER);
+        let versions = [(hexs(&BOT), 2)].into();
+        let waiting = agreements::pending(&s, &owner, &versions, &[]).unwrap();
+        let office = waiting
+            .iter()
+            .find(|p| p.kind == Kind::NewGroupOwner)
+            .unwrap_or_else(|| panic!("{waiting:?}"));
+        assert_eq!(office.member_id, hexs(&KIM));
+        // And decidable by the bot's owner.
+        let yes = Decision {
+            group_id: s.group.clone(),
+            op_id: "office".into(),
+            expected_version: 2,
+            bot_id: hexs(&BOT),
+            agreement_id: office.agreement_id.clone(),
+            yes: true,
+        };
+        let out = agreements::decide(&s, &owner, 2, &yes, None);
+        assert!(matches!(out, Ok(Outcome::Agreed(_))), "{out:?}");
+        // In the original term, with the same owner, nothing of the sort waits.
+        let mut first = state(&personal(Some(2), Some((2, vec![sam()])))).unwrap();
+        super::super::agree::in_term(&mut first, 0);
+        let none = agreements::pending(&first, &owner, &versions, &[]).unwrap();
+        assert!(
+            none.iter().all(|p| p.kind != Kind::NewGroupOwner),
+            "{none:?}"
+        );
     }
 
     #[test]

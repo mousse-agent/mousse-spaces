@@ -244,6 +244,58 @@ pub(crate) fn in_term(state: &mut super::policy::PolicyState, term: u64) {
     }
 }
 
+/// After an ownership transfer (owner term above 0): apply this owner's
+/// committed yes and no answers to the new owner's term (`new_group_owner`)
+/// to `state`, as agree and its list do, so an agreed term counts wherever
+/// the state is used (approval cards) and an unagreed one holds nothing.
+/// Only office decisions: role joins of a personal bot live in its sealed
+/// record already. In the original term nothing changes. An owner stream
+/// that can't be read leaves the state unknown.
+pub(crate) async fn settle_terms(
+    profile: &mut crate::Profile,
+    handle: &str,
+    state: &mut PolicyState,
+    owner: &str,
+) -> Result<()> {
+    if state.group_owner_term.unwrap_or(0) == 0 {
+        return Ok(());
+    }
+    let mut ports = Native {
+        profile,
+        handle: handle.to_owned(),
+    };
+    let (_, records) = ports.load().await?;
+    let decided: Vec<Settled> = settled(handle, records)?
+        .into_iter()
+        .filter(|d| d.kind == agreements::Kind::NewGroupOwner)
+        .collect();
+    agreements::settle(state, owner, &decided)?;
+    Ok(())
+}
+
+/// Whether `ability` of this owner's `bot` still waits on the new Group
+/// owner's term (`new_group_owner`): after a transfer, until its owner
+/// agrees, a grant of the earlier term holds nothing. Anything unverifiable
+/// is an error, never "nothing waits".
+pub(crate) async fn term_waits(
+    profile: &mut crate::Profile,
+    handle: &str,
+    bot: &str,
+    ability: &str,
+) -> Result<bool> {
+    let mut ports = Native {
+        profile,
+        handle: handle.to_owned(),
+    };
+    let waiting = ports.waiting(handle, bot).await?;
+    Ok(waiting.iter().any(|a| {
+        a["kind"] == "new_group_owner"
+            && a["abilityIds"]
+                .as_array()
+                .is_some_and(|ids| ids.iter().any(|x| x == ability))
+    }))
+}
+
 /// The ports on this device for Group `handle`. Every call opens its own
 /// session, so the policy read and the owner stream never share a borrow.
 pub(crate) struct Native<'p> {

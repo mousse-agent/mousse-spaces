@@ -775,6 +775,21 @@ pub(super) async fn authorize(
     if !super::personal_rights::may_answer(&body, &now, &hex::encode(asker)) {
         return Err(personal::ACCESS_DENIED);
     }
+    // After an ownership transfer, a grant of the earlier term holds nothing
+    // until the bot's owner agrees to the new owner's term: it is never
+    // silently reused. A grant to everyone needs no such agreement, and the
+    // bot's owner always reaches their own bot.
+    let open = body
+        .grants
+        .iter()
+        .any(|g| g.ability == "answer" && g.to.iter().any(|t| t == "everyone"));
+    if !open
+        && asker != live.me
+        && super::agree::term(&live.profile.groups, group).await? != 0
+        && super::agree::term_waits(&mut *live.profile, group, &hex::encode(bot), "answer").await?
+    {
+        return Err(personal::ACCESS_DENIED);
+    }
     let binding = live
         .profile
         .groups

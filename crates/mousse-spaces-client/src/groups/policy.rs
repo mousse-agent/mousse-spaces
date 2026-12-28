@@ -217,6 +217,11 @@ pub struct Access {
     pub reader: super::requests::Actor,
     /// Owner or admin: may see who holds a right.
     pub editor: bool,
+    /// Bots whose rights are this reader's own sealed grants (their
+    /// personal bots): theirs to see whole, editor or not, so they are never
+    /// projected. After a transfer the former owner is an ordinary member
+    /// and still answers for their own bot's grants.
+    pub own: Vec<String>,
     pub members: Vec<Member>,
     pub roles: Vec<RoleMembership>,
     pub rights: Vec<Right>,
@@ -392,21 +397,24 @@ pub fn build(group: &str, access: &Access, view: &View, now: u64) -> Result<Poli
                     .any(|m| m.member_id == *person && m.stay == *stay),
             }
         }))?;
-        ensure(
-            r.group_owner
-                .as_deref()
-                .is_none_or(|o| o == access.group_owner),
-        )?;
+        // A grant may name an earlier Group owner: one saved before an
+        // ownership transfer. That is no reason to leave the Group
+        // unchecked; it simply isn't in the current owner's term, so
+        // `agree::in_term` never marks it and it waits for the new owner's
+        // agreement (`new_group_owner`).
+        ensure(r.group_owner.as_deref().is_none_or(token))?;
     }
-    let rights: Vec<Right> = if access.editor {
-        access.rights.clone()
-    } else {
-        access
-            .rights
-            .iter()
-            .filter_map(|r| projected(r, access))
-            .collect()
-    };
+    let rights: Vec<Right> = access
+        .rights
+        .iter()
+        .filter_map(|r| {
+            if access.editor || access.own.contains(&r.bot) {
+                Some(r.clone())
+            } else {
+                projected(r, access)
+            }
+        })
+        .collect();
 
     let rights_version = match access.authority {
         Authority::Keeper => format!("{}:{}", access.position, access.head),
