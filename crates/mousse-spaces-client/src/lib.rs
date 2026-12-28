@@ -99,6 +99,10 @@ pub enum Operation {
     RightsRead,
     #[serde(rename = "groups.rights.save")]
     RightsSave,
+    #[serde(rename = "groups.rights.agree")]
+    RightsAgree,
+    #[serde(rename = "groups.receipts.list")]
+    ReceiptsList,
     #[serde(rename = "groups.private.channels")]
     PrivateChannels,
     #[serde(rename = "groups.private.list")]
@@ -156,6 +160,12 @@ pub enum Operation {
     OwnerToolsObserve,
     #[serde(rename = "groups.owner.session")]
     OwnerSession,
+    /// Desktop only (version 2): who may read a bot's receipts.
+    #[serde(rename = "groups.owner.access")]
+    OwnerAccess,
+    /// Desktop only (version 2): the trusted runtime records one receipt.
+    #[serde(rename = "groups.owner.receipt")]
+    OwnerReceipt,
     #[serde(rename = "groups.private.drafts.list")]
     PrivateDraftsList,
     #[serde(rename = "groups.private.drafts.save")]
@@ -261,7 +271,7 @@ pub const CAPABILITIES_V1: [&str; 5] = [
 
 /// Operations that go through one of the profile's private servers. A profile
 /// with only hosted Groups does not advertise them.
-pub const PRIVATE_ONLY: [&str; 11] = [
+pub const PRIVATE_ONLY: [&str; 13] = [
     "groups.protect",
     "groups.connect",
     "groups.confirm",
@@ -273,10 +283,12 @@ pub const PRIVATE_ONLY: [&str; 11] = [
     "groups.owner.journal.read",
     "groups.owner.journal.append",
     "groups.owner.tools.observe",
+    "groups.owner.access",
+    "groups.owner.receipt",
 ];
 
 /// Every operation, advertised by a version 2 `hello`.
-pub const CAPABILITIES: [&str; 82] = [
+pub const CAPABILITIES: [&str; 86] = [
     "groups.list",
     "groups.info",
     "groups.channels.info",
@@ -287,6 +299,8 @@ pub const CAPABILITIES: [&str; 82] = [
     "groups.roles.remove",
     "groups.rights.read",
     "groups.rights.save",
+    "groups.rights.agree",
+    "groups.receipts.list",
     "groups.private.channels",
     "groups.private.list",
     "groups.private.start",
@@ -302,6 +316,8 @@ pub const CAPABILITIES: [&str; 82] = [
     "groups.owner.journal.append",
     "groups.owner.tools.observe",
     "groups.owner.session",
+    "groups.owner.access",
+    "groups.owner.receipt",
     "groups.roles",
     "groups.rights.answer",
     "groups.bots.reply.checked",

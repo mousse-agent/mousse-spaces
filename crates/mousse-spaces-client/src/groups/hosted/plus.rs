@@ -292,6 +292,8 @@ impl Profile {
                 | Operation::RolesRemove
                 | Operation::RightsRead
                 | Operation::RightsSave
+                | Operation::RightsAgree
+                | Operation::ReceiptsList
                 | Operation::PrivateChannels
                 | Operation::PrivateList
                 | Operation::PrivateStart

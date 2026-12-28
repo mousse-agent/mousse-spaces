@@ -466,6 +466,8 @@ async fn serve(
                                     | Operation::WakeTake
                                     | Operation::OwnerToolsObserve
                                     | Operation::OwnerSession
+                                    | Operation::OwnerAccess
+                                    | Operation::OwnerReceipt
                             ) =>
                     {
                         p.request(op, input).await.map_err(|e| e.code())
