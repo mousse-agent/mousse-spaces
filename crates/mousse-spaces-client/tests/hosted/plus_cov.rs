@@ -888,7 +888,7 @@ fn supply_bot(h: &mut Hosted, need: &Value) {
 }
 
 /// Policy reads and wakes on a Plus-hosted Group: offered with the Group's
-/// policy verified (publication and receipts are not); the owner's current
+/// policy verified (publication and receipts too); the owner's current
 /// state reads; a wake nobody raised, a step for no bot of this profile and
 /// a fence for another Group give nothing; and a cold process asks for the
 /// member pass first, changes nothing, and one retry reads the same state.
@@ -914,7 +914,7 @@ async fn hosted_policy_reads_and_wakes_are_offered_verified_and_fail_closed() {
         "groups.owner.receipts",
         "groups.owner.receipts.record",
     ] {
-        assert!(!has(&offered, m), "{m}: {offered:?}");
+        assert!(has(&offered, m), "{m}: {offered:?}");
     }
 
     let at = json!({"groupId":group});
@@ -1067,6 +1067,368 @@ async fn hosted_trigger_raises_one_card_after_the_bot_pass_and_none_once_revoked
     kill(jo.p);
     kill(sam.p);
     kill(h.p);
+// ——— Publication and the owner's receipts on a Plus-hosted Group ———
+
+/// Desktop `stableStringify` (ASCII keys only here).
+fn stable(v: &Value) -> String {
+    match v {
+        Value::Object(m) => {
+            let mut keys: Vec<&String> = m.keys().collect();
+            keys.sort();
+            let fields: Vec<String> = keys
+                .into_iter()
+                .map(|k| format!("{}:{}", serde_json::to_string(k).unwrap(), stable(&m[k])))
+                .collect();
+            format!("{{{}}}", fields.join(","))
+        }
+        Value::Array(a) => format!("[{}]", a.iter().map(stable).collect::<Vec<_>>().join(",")),
+        other => serde_json::to_string(other).unwrap(),
+    }
+}
+
+/// Desktop `inputs.ts` `digest`.
+fn digest(v: &Value) -> String {
+    use sha2::Digest;
+    hex::encode(sha2::Sha256::digest(stable(v).as_bytes()))
+}
+
+/// The request a mention of `bot` in the send `op` makes (`private::request_id`).
+fn request_id(handle: &str, op: &str, bot: &Value) -> String {
+    use sha2::Digest;
+    let d = sha2::Sha256::new()
+        .chain_update(b"mousse request v1")
+        .chain_update(handle.as_bytes())
+        .chain_update([0])
+        .chain_update(format!("{op}:{}", bot.as_str().unwrap()).as_bytes())
+        .finalize();
+    hex::encode(&d[..16])
+}
+
+/// One ask of the owner's personal bot in a private conversation with it.
+struct Asked {
+    me: Value,
+    conversation: Value,
+    audience: Value,
+    request: String,
+}
+
+/// The owner starts a private conversation with `bot` (once) and asks it
+/// under `op`: the signed slip lands in the owner's own requests stream.
+fn ask(h: &mut Hosted, bot: &Value, op: &str, conversation: Option<&Value>) -> Asked {
+    let group = h.group.clone();
+    let me =
+        h.p.call("groups.private.channels", &json!({"groupId":group}))
+            .1["result"]["memberId"]
+            .clone();
+    assert!(me.is_string());
+    let conversation = match conversation {
+        Some(c) => c.clone(),
+        None => {
+            let (_, preview) = h.p.call(
+                "groups.private.preview",
+                &json!({"groupId":group,"channelId":h.channel,"memberIds":[],"botIds":[bot]}),
+            );
+            let (_, started) = h.p.call(
+                "groups.private.start",
+                &json!({"groupId":group,"channelId":h.channel,"memberIds":[],"botIds":[bot],
+                    "clientMessageId":format!("start-{op}"),"text":"Calendar","mentions":[],
+                    "audienceVersion":preview["result"]["version"]}),
+            );
+            let c = started["result"]["conversationId"].clone();
+            assert!(c.is_string(), "{started}");
+            c
+        }
+    };
+    let (_, opened) = h.p.call(
+        "groups.private.open",
+        &json!({"groupId":group,"conversationId":conversation}),
+    );
+    let audience = opened["result"]["audienceVersion"].clone();
+    let (_, asked) = h.p.call(
+        "groups.private.send",
+        &json!({"groupId":group,"conversationId":conversation,"clientMessageId":op,
+            "text":"Notes, am I free at three?","mentions":[bot],"audienceVersion":audience}),
+    );
+    assert!(asked["result"]["receipt"].is_object(), "{asked}");
+    Asked {
+        me,
+        conversation,
+        audience,
+        request: request_id(&group, op, bot),
+    }
+}
+
+/// The owner's live rights and source versions (`groups.owner.current`).
+fn versions(p: &mut Pipe, group: &str) -> (Value, Value) {
+    let (_, state) = p.call("groups.owner.current", &json!({"groupId":group}));
+    assert_eq!(state["result"]["current"], true, "{state}");
+    (
+        state["result"]["rightsVersion"].clone(),
+        state["result"]["sourceVersion"].clone(),
+    )
+}
+
+fn record_of(group: &str, op: &str, a: &Asked, bot: &Value, v: &(Value, Value)) -> Value {
+    json!({"groupId":group,"opId":op,"receipt":{
+        "group":group,"requestId":a.request,"step":a.request,"asker":a.me,"botIds":[bot],
+        "audienceVersion":a.audience,"rightsVersion":v.0,"sourceVersion":v.1,
+        "ability":"answer","result":"done"}})
+}
+
+/// The answer's commit for the ask `a`, fenced at the versions `v`.
+fn commit_of(group: &str, a: &Asked, bot: &Value, v: &(Value, Value)) -> (Value, Value) {
+    let fence = json!({"group":group,"requestId":a.request,"step":a.request,
+        "audienceVersion":a.audience,"sourceVersion":v.1,"rightsVersion":v.0,
+        "route":{"do":"go","place":a.conversation,"readers":[a.me],"botIds":[bot]}});
+    let message = json!({"kind":"answer","result":{"text":"Yes, free at three"}});
+    let op = digest(&json!([
+        "group-ability",
+        group,
+        a.request,
+        a.request,
+        "answer"
+    ]));
+    let legacy = digest(&json!([
+        "group-ability",
+        group,
+        a.request,
+        a.request,
+        "reply"
+    ]));
+    let commitment = digest(&json!({"fence":fence,"message":message}));
+    (
+        json!({"opId":op,"commitment":commitment,"fence":fence,"message":message,
+            "legacyOpId":legacy}),
+        json!({"opId":op,"commitment":commitment}),
+    )
+}
+
+const PUBLISHED: [&str; 4] = [
+    "groups.owner.publication.lookup",
+    "groups.owner.publication.commit",
+    "groups.owner.receipts",
+    "groups.owner.receipts.record",
+];
+
+/// Publication and the owner's receipts on a Plus-hosted Group, through the
+/// same native code as a self-hosted one: offered to the owner; a failed
+/// receipt or stale publication stores and sends nothing, and the recovery
+/// under the same opId is stored once, every retry giving the first result;
+/// a fresh process asks for its pass before any write and then reads both
+/// back unchanged.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_receipts_and_publications_are_stored_once_and_survive_a_restart() {
+    let mut h = hosted().await;
+    let group = h.group.clone();
+    let channel = h.channel.clone();
+    let bot = personal_bot(&mut h);
+    let offered = methods(&mut h.p, &group);
+    for m in PUBLISHED {
+        assert!(has(&offered, m), "{m}: {offered:?}");
+    }
+    let a = ask(&mut h, &bot, "ask-1", None);
+    let v = versions(&mut h.p, &group);
+    let rows_at = json!({"groupId":group,"botId":bot});
+
+    // A receipt at versions that moved fails and stores nothing.
+    let stale_v = (json!("0".repeat(64)), v.1.clone());
+    let (_, failed) = h.p.call(
+        "groups.owner.receipts.record",
+        &record_of(&group, "receipt-1", &a, &bot, &stale_v),
+    );
+    assert_eq!(failed["error"], "cannot_check", "{failed}");
+    let (_, rows) = h.p.call("groups.owner.receipts", &rows_at);
+    assert_eq!(rows["result"]["records"], json!([]), "{rows}");
+    // The recovery under the same opId: stored once; a retry (a lost
+    // reply) gives the first row.
+    let record = record_of(&group, "receipt-1", &a, &bot, &v);
+    let (_, row) = h.p.call("groups.owner.receipts.record", &record);
+    assert_eq!(row["result"]["botId"], bot, "{row}");
+    assert_eq!(row["result"]["receipt"]["requestId"], a.request);
+    let row = row["result"].clone();
+    assert_eq!(
+        h.p.call("groups.owner.receipts.record", &record).1["result"],
+        row
+    );
+    // Another receipt under that opId is a conflict, not a second row.
+    let mut other = record.clone();
+    other["receipt"]["result"] = json!("refused");
+    assert_eq!(
+        h.p.call("groups.owner.receipts.record", &other).1["error"],
+        "id_conflict"
+    );
+    let (_, rows) = h.p.call("groups.owner.receipts", &rows_at);
+    assert_eq!(rows["result"]["records"], json!([row.clone()]), "{rows}");
+
+    // A publication fenced at moved versions is stale and sends nothing.
+    let (commit, receipt) = commit_of(&group, &a, &bot, &v);
+    let lookup = json!({"groupId":group,"opId":receipt["opId"]});
+    assert_eq!(
+        h.p.call("groups.owner.publication.lookup", &lookup).1["result"],
+        "absent"
+    );
+    let (stale, _) = commit_of(&group, &a, &bot, &stale_v);
+    assert_eq!(
+        h.p.call("groups.owner.publication.commit", &stale).1["result"],
+        "stale"
+    );
+    assert_eq!(
+        h.p.call("groups.owner.publication.lookup", &lookup).1["result"],
+        "absent"
+    );
+    // The recovery publishes once; a retry gives the first receipt.
+    let (_, published) = h.p.call("groups.owner.publication.commit", &commit);
+    assert_eq!(published["result"], receipt, "{published}");
+    assert_eq!(
+        h.p.call("groups.owner.publication.commit", &commit).1["result"],
+        receipt
+    );
+    assert_eq!(
+        h.p.call("groups.owner.publication.lookup", &lookup).1["result"],
+        receipt
+    );
+    // The stale fence under the same opId now meets the stored one.
+    assert_eq!(
+        h.p.call("groups.owner.publication.commit", &stale).1["error"],
+        "id_conflict"
+    );
+    // Exactly one reply was sent into the conversation for that opId.
+    let (_, opened) = h.p.call(
+        "groups.private.open",
+        &json!({"groupId":group,"conversationId":a.conversation}),
+    );
+    let answers = opened["result"]["page"]["messages"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{opened}"))
+        .iter()
+        .filter(|m| m["text"] == "Yes, free at three")
+        .count();
+    assert_eq!(answers, 1, "{opened}");
+
+    // A fresh process: the pass first, before any write; then the same.
+    kill(std::mem::replace(&mut h.p, Pipe::start(h.dir.path())));
+    h.p.call("hello", &json!({"version":2}));
+    let (events, reply) = h.p.call("groups.owner.receipts.record", &record);
+    assert_eq!(reply["error"], "pass_required", "{reply}");
+    assert_eq!(needs(&events)[0]["purpose"], "open", "{events:?}");
+    let (events, reply) = h.p.call("groups.owner.publication.lookup", &lookup);
+    assert_eq!(reply["error"], "pass_required", "{reply}");
+    assert_eq!(needs(&events)[0]["purpose"], "open", "{events:?}");
+    let open = open_pass(&h);
+    assert_eq!(h.p.call("groups.pass.supply", &open).1["result"], json!({}));
+    watch(&mut h.p, &group, &channel);
+    let (_, rows) = h.p.call("groups.owner.receipts", &rows_at);
+    assert_eq!(rows["result"]["records"], json!([row.clone()]), "{rows}");
+    assert_eq!(
+        h.p.call("groups.owner.receipts.record", &record).1["result"],
+        row
+    );
+    assert_eq!(
+        h.p.call("groups.owner.publication.lookup", &lookup).1["result"],
+        receipt
+    );
+    assert_eq!(
+        h.p.call("groups.owner.publication.commit", &commit).1["result"],
+        receipt
+    );
+    kill(h.p);
+    let _ = h.stop.send(());
+}
+
+/// Who may write them on a Plus-hosted Group: a member who is not the bot's
+/// owner gets neither a receipt nor a publication of the owner's request,
+/// nor reads the owner's publication; once the bot's rights are narrowed a
+/// receipt or publication at the earlier versions is refused and what was
+/// stored stays; a member who left the Group writes nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_receipts_and_publications_refuse_others_and_end_with_revoked_rights() {
+    let mut h = hosted().await;
+    let mut jo = join(&mut h, 0x21, "Jo");
+    let group = h.group.clone();
+    let bot = personal_bot(&mut h);
+    let a = ask(&mut h, &bot, "ask-1", None);
+    let v = versions(&mut h.p, &group);
+    let record = record_of(&group, "receipt-1", &a, &bot, &v);
+    let (_, row) = h.p.call("groups.owner.receipts.record", &record);
+    assert_eq!(row["result"]["botId"], bot, "{row}");
+    let row = row["result"].clone();
+    let (commit, receipt) = commit_of(&group, &a, &bot, &v);
+    assert_eq!(
+        h.p.call("groups.owner.publication.commit", &commit).1["result"],
+        receipt
+    );
+
+    // Jo is a member but not the bot's owner and never asked: no receipt,
+    // no publication, and the owner's publication is not Jo's to read.
+    let theirs = record_of(&jo.group, "jo-receipt", &a, &bot, &v);
+    let (_, refused) = jo.p.call("groups.owner.receipts.record", &theirs);
+    assert!(refused.get("result").is_none(), "{refused}");
+    let (jo_commit, _) = commit_of(&jo.group, &a, &bot, &v);
+    let (_, refused) = jo.p.call("groups.owner.publication.commit", &jo_commit);
+    assert!(refused.get("result").is_none(), "{refused}");
+    let (_, unseen) = jo.p.call(
+        "groups.owner.publication.lookup",
+        &json!({"groupId":jo.group,"opId":receipt["opId"]}),
+    );
+    assert_ne!(unseen["result"], receipt, "{unseen}");
+    let (_, rows) = jo.p.call(
+        "groups.owner.receipts",
+        &json!({"groupId":jo.group,"botId":bot}),
+    );
+    assert_eq!(rows["result"]["records"], json!([]), "{rows}");
+
+    // The owner narrows the bot's rights: a new receipt or publication at
+    // the earlier versions is refused; what was stored stays.
+    let at = json!({"groupId":group});
+    let v0 = h.p.call("groups.roles.list", &at).1["result"]["version"].clone();
+    // A personal save consents to the role's members as shown: an empty
+    // role narrows the answer to nobody yet.
+    let role = json!({"groupId":group,"opId":"role-1","expectedVersion":v0,"name":"Design",
+        "memberIds":[]});
+    let (_, saved) = h.p.call("groups.roles.save", &role);
+    let role_id = saved["result"]["roles"][0]["roleId"].clone();
+    assert!(role_id.is_string(), "{saved}");
+    answer_to(
+        &mut h,
+        &bot,
+        "narrow",
+        json!([{"kind":"role","roleId":role_id}]),
+    );
+    let b = ask(&mut h, &bot, "ask-2", Some(&a.conversation));
+    let (_, refused) = h.p.call(
+        "groups.owner.receipts.record",
+        &record_of(&group, "receipt-2", &b, &bot, &v),
+    );
+    assert_eq!(refused["error"], "cannot_check", "{refused}");
+    let (late, _) = commit_of(&group, &b, &bot, &v);
+    assert_eq!(
+        h.p.call("groups.owner.publication.commit", &late).1["result"],
+        "stale"
+    );
+    let rows_at = json!({"groupId":group,"botId":bot});
+    let (_, rows) = h.p.call("groups.owner.receipts", &rows_at);
+    assert_eq!(rows["result"]["records"], json!([row.clone()]), "{rows}");
+    assert_eq!(
+        h.p.call("groups.owner.receipts.record", &record).1["result"],
+        row
+    );
+
+    // Jo leaves the Group: nothing of Jo's is written there any more.
+    let revision = h.p.call("groups.info", &at).1["result"]["revision"].clone();
+    let leave = json!({"groupId":jo.group,"opId":"leave-jo","expectedRevision":revision});
+    let (_, left) = jo.p.call("groups.leave", &leave);
+    assert!(left["result"]["revision"].is_string(), "{left}");
+    let (_, refused) = jo.p.call("groups.owner.receipts.record", &theirs);
+    assert!(refused.get("result").is_none(), "{refused}");
+    let (_, refused) = jo.p.call("groups.owner.publication.commit", &jo_commit);
+    assert!(refused.get("result").is_none(), "{refused}");
+    let offered = methods(&mut h.p, &group);
+    for m in PUBLISHED {
+        assert!(has(&offered, m), "{m}: {offered:?}");
+    }
+    for m in [jo.p, h.p] {
+        kill(m);
+    }
     let _ = h.stop.send(());
 }
 

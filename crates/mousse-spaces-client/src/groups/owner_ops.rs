@@ -199,13 +199,11 @@ pub(crate) fn request_features(
 /// Publication, receipts, policy and wake methods one Group's
 /// `groups.features` lists: a version 2 desktop session only (never the
 /// phone), with private conversations and the owner stream offered and a
-/// verified genesis whose authority can confirm effects. Policy reads and
-/// wakes also need the Group's policy state to verify now.
-///
-/// A Plus-hosted Group lists the policy reads and wakes only: they run on
-/// its member session (`connect`, the member pass) like a self-hosted
-/// Group's, behind the same route gate (`reachable`). Publication and
-/// receipts stay self-hosted only here.
+/// verified genesis whose authority can confirm effects. Self-hosted and
+/// Plus-hosted Groups alike: the same native code runs over the Group's own
+/// session, opened with its member pass, behind the same route gate
+/// (`reachable`). Policy reads and wakes also need the Group's policy state
+/// to verify now.
 pub(crate) fn policy_features(
     desktop_v2: bool,
     hosted: bool,
@@ -215,15 +213,13 @@ pub(crate) fn policy_features(
     if !desktop_v2 || !supported {
         return Vec::new();
     }
-    let mut methods = Vec::new();
-    if !hosted {
-        methods.extend([
-            "groups.owner.publication.lookup",
-            "groups.owner.publication.commit",
-            "groups.owner.receipts",
-            "groups.owner.receipts.record",
-        ]);
-    }
+    let _ = hosted;
+    let mut methods = vec![
+        "groups.owner.publication.lookup",
+        "groups.owner.publication.commit",
+        "groups.owner.receipts",
+        "groups.owner.receipts.record",
+    ];
     if policy_verified {
         methods.extend(POLICY_AND_WAKE);
     }
@@ -950,17 +946,20 @@ mod tests {
     /// is ever a phone permission method.
     #[test]
     fn advertisement_only_with_support() {
-        let unsupported = [
+        let published = [
             "groups.owner.publication.lookup",
             "groups.owner.publication.commit",
+            "groups.owner.receipts",
+            "groups.owner.receipts.record",
+        ];
+        let policy = [
             "groups.owner.current",
             "groups.owner.verified",
             "groups.wake.take",
-            "groups.owner.receipts",
-            "groups.owner.receipts.record",
             "groups.wake.verified",
             "groups.wake.open",
         ];
+        let unsupported: Vec<&str> = published.iter().chain(policy.iter()).copied().collect();
         let owner = [
             "groups.owner.requests",
             "groups.owner.commit",
@@ -981,15 +980,10 @@ mod tests {
             );
         }
         // Listed at a version 2 hello; a Group offers them only with
-        // verified support (`policy_features`). Publication and receipts are
-        // for self-hosted Groups only; policy reads and wakes for hosted too.
-        for name in unsupported {
-            assert!(crate::CAPABILITIES.contains(&name), "{name} not at hello");
-            assert_eq!(
-                crate::PRIVATE_ONLY.contains(&name),
-                !POLICY_AND_WAKE.contains(&name),
-                "{name} for hosted"
-            );
+        // verified support (`policy_features`), self-hosted or Plus-hosted.
+        for name in &unsupported {
+            assert!(crate::CAPABILITIES.contains(name), "{name} not at hello");
+            assert!(!crate::PRIVATE_ONLY.contains(name), "{name} not for hosted");
         }
         let all = policy_features(true, false, true, true);
         assert_eq!(all.len(), unsupported.len());
@@ -997,15 +991,12 @@ mod tests {
         // Without the policy state verified: publication and receipts only.
         assert_eq!(policy_features(true, false, true, false).len(), 4);
         assert!(!policy_features(true, false, true, false).contains(&"groups.wake.take"));
-        // A Plus-hosted Group: policy reads and wakes, with the policy
-        // state verified, and never publication or receipts.
-        assert_eq!(
-            policy_features(true, true, true, true),
-            POLICY_AND_WAKE.to_vec()
-        );
-        assert!(policy_features(true, true, true, false).is_empty());
+        // A Plus-hosted Group: the same, publication and receipts always,
+        // policy reads and wakes with the policy state verified.
+        assert_eq!(policy_features(true, true, true, true), all);
+        assert_eq!(policy_features(true, true, true, false), published.to_vec());
         // Never a version 1 or phone session, or without private, the owner
-        // stream and a confirming authority, self-hosted or hosted.
+        // stream and a confirming authority, hosted or not.
         for hosted in [false, true] {
             assert!(policy_features(false, hosted, true, true).is_empty());
             assert!(policy_features(true, hosted, false, true).is_empty());
