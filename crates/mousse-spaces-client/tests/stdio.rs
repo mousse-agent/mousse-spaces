@@ -7129,11 +7129,12 @@ async fn a_demoted_admin_gets_no_holder_list_after_the_change() {
     task.await.unwrap().unwrap();
 }
 
-/// D7 against a real server: without the keeper log's confirmed role joins
-/// (the verified policy source), the roster can't be shown for consent, so
-/// list and add fail closed and nothing is registered. Version 2 only.
+/// Personal bot admission is desktop (version 2) only. The owner's first
+/// list sends the creating device's Local genesis, so the Group is verified
+/// and the roster is shown. (A Group with no verified genesis fails closed:
+/// `an_ordinary_member_cannot_add_a_personal_bot_yet`.)
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_personal_add_fails_closed_without_verified_role_joins() {
+async fn personal_admission_is_version_2_only_and_verified_after_the_first_list() {
     let profile = tempfile::tempdir().unwrap();
     let dir = profile.path();
     #[cfg(unix)]
@@ -7153,23 +7154,12 @@ async fn a_personal_add_fails_closed_without_verified_role_joins() {
 
     let mut p = Pipe::start(dir);
     p.hello();
+    p.call("groups.list", &json!({}));
     let me = p.call("groups.info", &group)["result"]["myMemberId"].clone();
-    assert_eq!(
-        p.call("groups.personal.list", &group)["error"],
-        "cannot_check"
-    );
-    let add = json!({"groupId":handle,"channelId":"05".repeat(16),"mousseBotId":"bot-notes",
-        "opId":"add-1","snapshotId":"0".repeat(64),"rolesVersion":1,"digest":"d".repeat(64),
-        "admission":{"owner":me,"name":"Notes","about":"","skills":[],"grants":[]}});
-    assert_eq!(p.call("groups.personal.add", &add)["error"], "cannot_check");
-    let status = json!({"groupId":handle,"opId":"add-1","digest":"d".repeat(64)});
-    assert_eq!(
-        p.call("groups.personal.status", &status)["result"]["state"],
-        "absent"
-    );
-    assert_eq!(p.call("groups.info", &group)["result"]["bots"], json!([]));
+    let listed = p.call("groups.personal.list", &group);
+    assert_eq!(listed["result"]["owner"], me, "{listed}");
+    assert!(listed["result"]["snapshotId"].is_string(), "{listed}");
     close(p);
-    assert_eq!(count(dir, "SELECT count(*) FROM bot_keys"), 0);
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
 }
