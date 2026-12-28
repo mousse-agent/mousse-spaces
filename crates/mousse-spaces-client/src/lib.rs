@@ -117,6 +117,10 @@ pub enum Operation {
     PrivatePreview,
     #[serde(rename = "groups.private.status")]
     PrivateStatus,
+    #[serde(rename = "groups.private.drafts.list")]
+    PrivateDraftsList,
+    #[serde(rename = "groups.private.drafts.save")]
+    PrivateDraftsSave,
     #[serde(rename = "groups.open")]
     Open,
     #[serde(rename = "groups.send")]
@@ -228,7 +232,7 @@ pub const PRIVATE_ONLY: [&str; 6] = [
 ];
 
 /// Every operation, advertised by a version 2 `hello`.
-pub const CAPABILITIES: [&str; 76] = [
+pub const CAPABILITIES: [&str; 78] = [
     "groups.list",
     "groups.info",
     "groups.channels.info",
@@ -248,6 +252,8 @@ pub const CAPABILITIES: [&str; 76] = [
     "groups.private.people",
     "groups.private.preview",
     "groups.private.status",
+    "groups.private.drafts.list",
+    "groups.private.drafts.save",
     "groups.roles",
     "groups.rights.answer",
     "groups.bots.reply.checked",

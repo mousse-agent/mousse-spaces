@@ -286,6 +286,8 @@ impl Profile {
                 | Operation::PrivatePeople
                 | Operation::PrivatePreview
                 | Operation::PrivateStatus
+                | Operation::PrivateDraftsList
+                | Operation::PrivateDraftsSave
                 | Operation::Open
                 | Operation::History
                 | Operation::Send

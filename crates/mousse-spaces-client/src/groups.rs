@@ -1,4 +1,5 @@
 mod audience;
+mod drafts;
 mod private;
 mod roles;
 pub use roles::METHODS as PERMISSION_METHODS;
@@ -655,6 +656,8 @@ pub(crate) async fn dispatch(profile: &mut Profile, op: Operation, input: &str) 
         Operation::PrivatePeople => Box::pin(private::people(profile, input)).await,
         Operation::PrivatePreview => Box::pin(private::preview(profile, input)).await,
         Operation::PrivateStatus => Box::pin(private::status(profile, input)).await,
+        Operation::PrivateDraftsList => drafts::list(profile, input),
+        Operation::PrivateDraftsSave => drafts::save(profile, input),
         Operation::Open => open(profile, object(input)?).await,
         Operation::Send => outbox::send(profile, input).await,
         Operation::Invite => Box::pin(commands::invite(profile, input)).await,
