@@ -443,14 +443,24 @@ static ENROLLED: std::sync::Mutex<std::collections::BTreeSet<String>> =
 /// offers private conversations, once per process, so a member can be sealed
 /// to before anyone starts a conversation with them. Not fatal: every
 /// private operation enrolls again until it holds.
-pub(super) async fn enroll(db: &Connection, handle: &str, client: &mut Session<'_>) {
-    if !client.supports_private() || ENROLLED.lock().is_ok_and(|e| e.contains(handle)) {
-        return;
-    }
-    let Ok(seal) = seal_key(db, handle) else {
-        return;
+/// The database is read before the returned future starts, which holds no
+/// reference to it: callers' futures stay `Send` (a `&Connection` is not).
+pub(super) fn enroll<'a, 'c>(
+    db: &Connection,
+    handle: &'a str,
+    client: &'a mut Session<'c>,
+) -> impl std::future::Future<Output = ()> + use<'a, 'c> {
+    let wanted = client.supports_private() && !ENROLLED.lock().is_ok_and(|e| e.contains(handle));
+    let seal = if wanted {
+        seal_key(db, handle).ok()
+    } else {
+        None
     };
-    enroll_with(&seal, handle, client).await;
+    async move {
+        if let Some(seal) = seal {
+            enroll_with(&seal, handle, client).await;
+        }
+    }
 }
 
 /// [`enroll`] with the seal key already read, for callers that must stay `Send`.

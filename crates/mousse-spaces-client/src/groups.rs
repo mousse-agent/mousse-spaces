@@ -276,6 +276,7 @@ fn directory(
     Ok(output)
 }
 
+#[cfg(test)]
 async fn listed_directory(
     opened: spaces_client::Result<Client<'_, Binding>>,
 ) -> Result<Option<GroupDirectory>> {
