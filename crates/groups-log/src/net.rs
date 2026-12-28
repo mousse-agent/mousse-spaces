@@ -9,6 +9,11 @@
 //! one key the service allows gets in. Every request then names its Group;
 //! the first on each connection opens that Group's log with its genesis.
 //!
+//! **Only the writer submits.** Every append and send carries the writer's
+//! signature ([`Signed`]). The keeper takes it only if that key's
+//! fingerprint is the current `AccessState::writer`, and answers `Fenced`
+//! otherwise, so a fenced or impostor server holding a channel can't submit.
+//!
 //! **Nothing a remote says is taken on trust.** Every receipt and head proof
 //! is checked with the keeper's or witness's public key, against what was
 //! asked (Group, op, message, nonce, content, readers), and confirmed entries
@@ -46,6 +51,8 @@ pub const FRAME: usize = 4 * 1024 * 1024;
 /// Most confirmed entries in one answer.
 pub const PAGE: usize = 256;
 const HELLO: &[u8] = b"mousse keeper hello v0";
+const SUBMIT: &[u8] = b"mousse keeper submission v0";
+const SEND_ACK: &[u8] = b"mousse keeper send acknowledgement v0";
 
 // Handshake kinds.
 const CHALLENGE: u64 = 1;
@@ -62,6 +69,7 @@ const SINCE: u64 = 16;
 const ACKNOWLEDGE: u64 = 20;
 const WITNESS_HEAD: u64 = 21;
 const WITNESS_SINCE: u64 = 22;
+const ACKNOWLEDGE_SEND: u64 = 23;
 // Answer kinds.
 const OPENED: u64 = 50;
 const A_RECEIPT: u64 = 51;
@@ -71,6 +79,7 @@ const A_SEND: u64 = 54;
 const A_MAYBE_SEND: u64 = 55;
 const A_ENTRIES: u64 = 56;
 const A_ACKNOWLEDGED: u64 = 57;
+const A_SEND_ACKNOWLEDGED: u64 = 58;
 const A_FAILED: u64 = 59;
 
 /// What a Group's log starts from. The service opens or creates the log with
@@ -132,6 +141,91 @@ pub fn check_hello(
         .map_err(|_| Error::Invalid)
 }
 
+/// A submission signed by the writer that makes it. A keeper takes an
+/// append or a send only from the current writer: the key's fingerprint
+/// must be `AccessState::writer`. Holding an authenticated channel is not
+/// enough, so a fenced or impostor server can't submit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Signed {
+    pub writer: PublicKey,
+    pub signature: RawSignature,
+}
+
+fn append_bytes(entry: &Entry, generation: u64) -> Hash {
+    let mut b = APPEND.to_be_bytes().to_vec();
+    b.extend_from_slice(&entry.group);
+    b.extend_from_slice(&entry.op);
+    b.extend_from_slice(&entry.hash());
+    b.extend_from_slice(&generation.to_be_bytes());
+    digest(SUBMIT, &b)
+}
+
+fn send_bytes(intent: &SendIntent) -> Hash {
+    let mut b = COMMIT_SEND.to_be_bytes().to_vec();
+    b.extend_from_slice(&encode(&intent_value(intent)));
+    digest(SUBMIT, &b)
+}
+
+impl Signed {
+    pub fn append(writer: &SoftwareKey, entry: &Entry, generation: u64) -> Self {
+        Self {
+            writer: writer.public_key(),
+            signature: writer.sign_raw(&append_bytes(entry, generation)),
+        }
+    }
+
+    pub fn send(writer: &SoftwareKey, intent: &SendIntent) -> Self {
+        Self {
+            writer: writer.public_key(),
+            signature: writer.sign_raw(&send_bytes(intent)),
+        }
+    }
+
+    fn check(&self, bytes: &Hash) -> Result<DeviceId, Error> {
+        self.writer
+            .verify(bytes, &self.signature)
+            .map_err(|_| Error::Invalid)?;
+        Ok(self.writer.fingerprint())
+    }
+
+    /// The device that signed this append, if the signature holds.
+    pub fn check_append(&self, entry: &Entry, generation: u64) -> Result<DeviceId, Error> {
+        self.check(&append_bytes(entry, generation))
+    }
+
+    /// The device that signed this send, if the signature holds.
+    pub fn check_send(&self, intent: &SendIntent) -> Result<DeviceId, Error> {
+        self.check(&send_bytes(intent))
+    }
+}
+
+fn send_ack_bytes(receipt: &SendReceipt, nonce: &[u8; 32]) -> Hash {
+    let mut b = encode(&send_value(receipt));
+    b.extend_from_slice(nonce);
+    digest(SEND_ACK, &b)
+}
+
+/// A witness's confirmation that it durably holds `receipt`, bound to the
+/// asker's nonce, under the witness's own key.
+pub fn sign_send_ack(
+    witness: &SoftwareKey,
+    receipt: &SendReceipt,
+    nonce: &[u8; 32],
+) -> RawSignature {
+    witness.sign_raw(&send_ack_bytes(receipt, nonce))
+}
+
+pub fn check_send_ack(
+    witness: &PublicKey,
+    receipt: &SendReceipt,
+    nonce: &[u8; 32],
+    signature: &RawSignature,
+) -> Result<(), Error> {
+    witness
+        .verify(&send_ack_bytes(receipt, nonce), signature)
+        .map_err(|_| Error::Invalid)
+}
+
 /// A call to a keeper (`Open` to `Since`) or a witness (`Open`, then the rest).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Request {
@@ -139,6 +233,7 @@ pub enum Request {
     Append {
         entry: Entry,
         generation: u64,
+        by: Signed,
     },
     Receipt {
         group: GroupId,
@@ -148,7 +243,10 @@ pub enum Request {
         group: GroupId,
         nonce: [u8; 32],
     },
-    CommitSend(SendIntent),
+    CommitSend {
+        intent: SendIntent,
+        by: Signed,
+    },
     Sent {
         group: GroupId,
         message: MessageId,
@@ -171,6 +269,11 @@ pub enum Request {
         group: GroupId,
         position: u64,
     },
+    /// Hold a committed send, then sign it with `nonce`.
+    AcknowledgeSend {
+        receipt: SendReceipt,
+        nonce: [u8; 32],
+    },
 }
 
 impl Request {
@@ -178,8 +281,9 @@ impl Request {
         match self {
             Request::Open(g) => g.group,
             Request::Append { entry, .. } => entry.group,
-            Request::CommitSend(intent) => intent.group,
+            Request::CommitSend { intent, .. } => intent.group,
             Request::Acknowledge { receipt, .. } => receipt.group,
+            Request::AcknowledgeSend { receipt, .. } => receipt.intent.group,
             Request::Receipt { group, .. }
             | Request::Head { group, .. }
             | Request::Sent { group, .. }
@@ -206,6 +310,8 @@ pub enum Answer {
     },
     /// The witness's head proof right after it acknowledged.
     Acknowledged(HeadProof),
+    /// The witness's signature over the send receipt and the nonce.
+    SendAcknowledged(RawSignature),
     Failed(KeeperError),
 }
 
@@ -436,12 +542,29 @@ pub fn encode_request(id: u64, request: &Request) -> Vec<u8> {
             OPEN,
             vec![b(g.owner.as_bytes()), b(&g.owner_stay), b(&g.writer)],
         ),
-        Request::Append { entry, generation } => {
-            (APPEND, vec![b(&entry.encode()), Value::Uint(*generation)])
-        }
+        Request::Append {
+            entry,
+            generation,
+            by,
+        } => (
+            APPEND,
+            vec![
+                b(&entry.encode()),
+                Value::Uint(*generation),
+                b(by.writer.as_bytes()),
+                b(by.signature.as_bytes()),
+            ],
+        ),
         Request::Receipt { op, .. } => (RECEIPT, vec![b(op)]),
         Request::Head { nonce, .. } => (HEAD, vec![b(nonce)]),
-        Request::CommitSend(intent) => (COMMIT_SEND, vec![intent_value(intent)]),
+        Request::CommitSend { intent, by } => (
+            COMMIT_SEND,
+            vec![
+                intent_value(intent),
+                b(by.writer.as_bytes()),
+                b(by.signature.as_bytes()),
+            ],
+        ),
         Request::Sent { message, .. } => (SENT, vec![b(message)]),
         Request::Since { position, .. } => (SINCE, vec![Value::Uint(*position)]),
         Request::Acknowledge {
@@ -454,6 +577,9 @@ pub fn encode_request(id: u64, request: &Request) -> Vec<u8> {
         ),
         Request::WitnessHead { nonce, .. } => (WITNESS_HEAD, vec![b(nonce)]),
         Request::WitnessSince { position, .. } => (WITNESS_SINCE, vec![Value::Uint(*position)]),
+        Request::AcknowledgeSend { receipt, nonce } => {
+            (ACKNOWLEDGE_SEND, vec![send_value(receipt), b(nonce)])
+        }
     };
     let mut map = vec![
         (0, Value::Uint(kind)),
@@ -481,6 +607,10 @@ pub fn decode_request(raw: &[u8]) -> Result<(u64, Request), Error> {
         APPEND => Request::Append {
             entry: entry(&mut f, 3)?,
             generation: f.uint(4).map_err(invalid)?,
+            by: Signed {
+                writer: key(&mut f, 5)?,
+                signature: signature(&mut f, 6)?,
+            },
         },
         RECEIPT => Request::Receipt {
             group,
@@ -490,7 +620,13 @@ pub fn decode_request(raw: &[u8]) -> Result<(u64, Request), Error> {
             group,
             nonce: f.fixed(3).map_err(invalid)?,
         },
-        COMMIT_SEND => Request::CommitSend(intent_from(f.required(3).map_err(invalid)?)?),
+        COMMIT_SEND => Request::CommitSend {
+            intent: intent_from(f.required(3).map_err(invalid)?)?,
+            by: Signed {
+                writer: key(&mut f, 4)?,
+                signature: signature(&mut f, 5)?,
+            },
+        },
         SENT => Request::Sent {
             group,
             message: f.fixed(3).map_err(invalid)?,
@@ -518,6 +654,10 @@ pub fn decode_request(raw: &[u8]) -> Result<(u64, Request), Error> {
         WITNESS_SINCE => Request::WitnessSince {
             group,
             position: f.uint(3).map_err(invalid)?,
+        },
+        ACKNOWLEDGE_SEND => Request::AcknowledgeSend {
+            receipt: send_from(f.required(3).map_err(invalid)?)?,
+            nonce: f.fixed(4).map_err(invalid)?,
         },
         _ => return Err(Error::Invalid),
     };
@@ -562,6 +702,10 @@ pub fn encode_answer(id: u64, answer: &Answer) -> Vec<u8> {
             map.push((2, proof_value(p)));
             A_ACKNOWLEDGED
         }
+        Answer::SendAcknowledged(sig) => {
+            map.push((2, b(sig.as_bytes())));
+            A_SEND_ACKNOWLEDGED
+        }
         Answer::Failed(e) => {
             let code = match e {
                 KeeperError::Stale { head, generation } => {
@@ -605,6 +749,7 @@ pub fn decode_answer(raw: &[u8]) -> Result<(u64, Answer), Error> {
             more: flag(f.uint(3).map_err(invalid)?)?,
         },
         A_ACKNOWLEDGED => Answer::Acknowledged(proof_from(f.required(2).map_err(invalid)?)?),
+        A_SEND_ACKNOWLEDGED => Answer::SendAcknowledged(signature(&mut f, 2)?),
         A_FAILED => Answer::Failed(match f.uint(2).map_err(invalid)? {
             1 => KeeperError::Stale {
                 head: f.fixed(3).map_err(invalid)?,
@@ -1021,21 +1166,27 @@ pub struct RemoteKeeper {
     link: link::Link,
     keeper: PublicKey,
     group: GroupId,
+    /// Signs every append and send. Its fingerprint must be the current
+    /// writer, or the keeper answers `Fenced`.
+    writer: SoftwareKey,
 }
 
 impl RemoteKeeper {
     /// Nothing is dialed yet: the first call connects, authenticates as
-    /// `server` and opens the Group's log with `genesis`.
+    /// `server` and opens the Group's log with `genesis`. Appends and sends
+    /// are signed with `writer`, which may be the same key as `server`.
     pub fn new(
         endpoint: Endpoint,
         keeper: PublicKey,
         server: SoftwareKey,
+        writer: SoftwareKey,
         genesis: Genesis,
     ) -> std::io::Result<Self> {
         Ok(Self {
             link: link::Link::new(endpoint, keeper, server, genesis)?,
             keeper,
             group: genesis.group,
+            writer,
         })
     }
 
@@ -1050,6 +1201,7 @@ impl Keeper for RemoteKeeper {
         let request = Request::Append {
             entry: entry.clone(),
             generation,
+            by: Signed::append(&self.writer, entry, generation),
         };
         let Answer::Receipt(r) = self.link.call(&request)? else {
             return wrong();
@@ -1086,7 +1238,11 @@ impl Keeper for RemoteKeeper {
 
     fn commit_send(&mut self, intent: &SendIntent) -> Result<SendReceipt, KeeperError> {
         ensure(intent.group == self.group)?;
-        let Answer::Send(s) = self.link.call(&Request::CommitSend(intent.clone()))? else {
+        let request = Request::CommitSend {
+            intent: intent.clone(),
+            by: Signed::send(&self.writer, intent),
+        };
+        let Answer::Send(s) = self.link.call(&request)? else {
             return wrong();
         };
         check_send(&s, &self.keeper, &self.group, &intent.message)?;
@@ -1158,6 +1314,22 @@ impl Witness for RemoteWitness {
         };
         check_proof(&p, &self.witness, &self.group, &nonce)?;
         ensure(p.position == receipt.position && p.head == receipt.head)
+    }
+
+    /// Confirmed only by the witness's signature over this exact receipt
+    /// and a fresh nonce.
+    fn acknowledge_send(&mut self, receipt: &SendReceipt) -> Result<(), KeeperError> {
+        check_send(receipt, &self.keeper, &self.group, &receipt.intent.message)?;
+        let mut nonce = [0; 32];
+        getrandom::fill(&mut nonce).map_err(|_| KeeperError::Unavailable)?;
+        let request = Request::AcknowledgeSend {
+            receipt: receipt.clone(),
+            nonce,
+        };
+        let Answer::SendAcknowledged(signature) = self.link.call(&request)? else {
+            return wrong();
+        };
+        check_send_ack(&self.witness, receipt, &nonce, &signature).map_err(refuse)
     }
 
     fn head(&self, nonce: [u8; 32]) -> Result<HeadProof, KeeperError> {
@@ -1238,12 +1410,15 @@ mod tests {
     }
 
     fn requests() -> Vec<Request> {
-        let (keeper, entry, receipt) = confirmed();
+        let (mut keeper, entry, receipt) = confirmed();
+        let sending = intent(&keeper);
+        let send = keeper.commit_send(&sending).unwrap();
         vec![
             Request::Open(genesis()),
             Request::Append {
                 entry: entry.clone(),
                 generation: 3,
+                by: Signed::append(&key(60), &entry, 3),
             },
             Request::Receipt {
                 group: G,
@@ -1253,7 +1428,10 @@ mod tests {
                 group: G,
                 nonce: [4; 32],
             },
-            Request::CommitSend(intent(&keeper)),
+            Request::CommitSend {
+                by: Signed::send(&key(60), &sending),
+                intent: sending,
+            },
             Request::Sent {
                 group: G,
                 message: [5; 16],
@@ -1274,6 +1452,10 @@ mod tests {
             Request::WitnessSince {
                 group: G,
                 position: 0,
+            },
+            Request::AcknowledgeSend {
+                receipt: send,
+                nonce: [8; 32],
             },
         ]
     }
@@ -1300,6 +1482,7 @@ mod tests {
                 more: false,
             },
             Answer::Acknowledged(proof),
+            Answer::SendAcknowledged(key(70).sign_raw(&[1; 32])),
             Answer::Failed(KeeperError::Stale {
                 head: [3; 32],
                 generation: 2,
@@ -1355,9 +1538,14 @@ mod tests {
     #[test]
     fn a_request_naming_another_group_than_its_record_is_refused() {
         let (keeper, entry, _) = confirmed();
+        let sending = intent(&keeper);
         for request in [
-            Request::CommitSend(intent(&keeper)),
+            Request::CommitSend {
+                by: Signed::send(&key(60), &sending),
+                intent: sending,
+            },
             Request::Append {
+                by: Signed::append(&key(60), &entry, 0),
                 entry,
                 generation: 0,
             },
@@ -1371,6 +1559,42 @@ mod tests {
                 Err(Error::Invalid)
             );
         }
+    }
+
+    #[test]
+    fn a_submission_names_the_writer_only_for_what_it_signed() {
+        let (mut keeper, entry, _) = confirmed();
+        let writer = key(60).public_key().fingerprint();
+        let by = Signed::append(&key(60), &entry, 1);
+        assert_eq!(by.check_append(&entry, 1), Ok(writer));
+        // Another generation, or a signature moved to another key.
+        assert_eq!(by.check_append(&entry, 2), Err(Error::Invalid));
+        let moved = Signed {
+            writer: key(61).public_key(),
+            signature: by.signature,
+        };
+        assert_eq!(moved.check_append(&entry, 1), Err(Error::Invalid));
+
+        let sending = intent(&keeper);
+        let by = Signed::send(&key(60), &sending);
+        assert_eq!(by.check_send(&sending), Ok(writer));
+        let mut other = sending.clone();
+        other.readers = vec![ANA];
+        assert_eq!(by.check_send(&other), Err(Error::Invalid));
+
+        // A witness's send acknowledgement holds for one receipt and nonce.
+        let send = keeper.commit_send(&sending).unwrap();
+        let ack = sign_send_ack(&key(70), &send, &[3; 32]);
+        let witness = key(70).public_key();
+        assert_eq!(check_send_ack(&witness, &send, &[3; 32], &ack), Ok(()));
+        assert_eq!(
+            check_send_ack(&witness, &send, &[4; 32], &ack),
+            Err(Error::Invalid)
+        );
+        assert_eq!(
+            check_send_ack(&key(71).public_key(), &send, &[3; 32], &ack),
+            Err(Error::Invalid)
+        );
     }
 
     #[test]
