@@ -1550,7 +1550,7 @@ pub(crate) async fn local_chain(
         .await
         .map_err(|_| CANNOT_CHECK)?;
     // Catch up on this device's own bindings, so others can check its bots.
-    super::bot_binds::bind_unbound(&profile.db, &mut client, group).await?;
+    super::bot_binds::bind_unbound(&mut profile.db, &mut client, group).await?;
     let others = super::bot_binds::others(&mut client, &directory, general, &bots, &devices)
         .await
         .map_err(|_| CANNOT_CHECK)?;

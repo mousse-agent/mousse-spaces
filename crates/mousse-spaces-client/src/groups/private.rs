@@ -1185,7 +1185,7 @@ async fn start_asks(
     let seal = seal_key(&profile.db, scope)?;
     let (mut client, d) = session(&profile.groups, scope).await?;
     record_asks(
-        &profile.db,
+        &mut profile.db,
         &profile.groups,
         seal,
         &mut client,
@@ -1333,7 +1333,7 @@ pub(super) async fn send(profile: &mut Profile, input: &str) -> Result<Value> {
                 (ask_seal, session(&profile.groups, scope).await)
             {
                 let _ = record_asks(
-                    &profile.db,
+                    &mut profile.db,
                     &profile.groups,
                     ask_seal,
                     &mut client,
@@ -1423,7 +1423,7 @@ pub(super) async fn send(profile: &mut Profile, input: &str) -> Result<Value> {
                 let ask_seal = seal_key(&profile.db, scope);
                 if let Ok(ask_seal) = ask_seal {
                     let _ = record_asks(
-                        &profile.db,
+                        &mut profile.db,
                         &profile.groups,
                         ask_seal,
                         &mut client,
@@ -1543,7 +1543,7 @@ fn ask_data(
 /// whose server keeps no owner stream records nothing.
 #[allow(clippy::too_many_arguments)]
 async fn record_asks(
-    db: &Connection,
+    db: &mut Connection,
     groups: &[crate::profile::Binding],
     seal: mousse_net_core::identity::SoftwareKey,
     client: &mut Session<'_>,

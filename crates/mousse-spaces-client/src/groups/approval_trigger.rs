@@ -169,7 +169,7 @@ enum Gate {
 /// import them (persisted before any cursor moves).
 async fn gate(
     client: &mut private::Session<'_>,
-    db: &Connection,
+    db: &mut Connection,
     handle: &str,
     group: Id,
     conversation: Id,
@@ -244,7 +244,7 @@ pub(crate) async fn raise(profile: &mut Profile, handle: &str, only: Option<Id>)
             (Some(_), Some(ask)) => {
                 gate(
                     &mut client,
-                    &profile.db,
+                    &mut profile.db,
                     handle,
                     group,
                     f.conversation,

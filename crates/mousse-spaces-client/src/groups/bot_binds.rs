@@ -29,7 +29,7 @@ fn table(db: &Connection) -> Result<()> {
 /// Bind each bot this profile runs in `scope` that the server has not taken
 /// a binding for yet. Best effort: a refusal leaves it for the next call.
 pub(super) async fn bind_unbound<K: SpaceSigner + ?Sized>(
-    db: &Connection,
+    db: &mut Connection,
     client: &mut Client<'_, K>,
     scope: &str,
 ) -> Result<()> {
@@ -69,7 +69,7 @@ fn any_unbound(db: &Connection, scope: &str) -> Result<bool> {
 
 /// The runner's catch-up as its bot polls (after a restart, or a bind that
 /// failed when it committed): connects only when something is unbound.
-pub(super) async fn catch_up(profile: &super::Profile, scope: &str) {
+pub(super) async fn catch_up(profile: &mut super::Profile, scope: &str) {
     if any_unbound(&profile.db, scope).unwrap_or(false) {
         after_commit(profile, scope).await;
     }
@@ -77,9 +77,9 @@ pub(super) async fn catch_up(profile: &super::Profile, scope: &str) {
 
 /// [`bind_unbound`] on a fresh connection, after a registration or approval
 /// settled. Its failure never fails the command that committed.
-pub(super) async fn after_commit(profile: &super::Profile, scope: &str) {
+pub(super) async fn after_commit(profile: &mut super::Profile, scope: &str) {
     if let Ok(mut client) = super::connect(&profile.groups, scope).await {
-        let _ = bind_unbound(&profile.db, &mut client, scope).await;
+        let _ = bind_unbound(&mut profile.db, &mut client, scope).await;
     }
 }
 
