@@ -100,6 +100,21 @@ async fn an_approval_is_drawn_written_allowed_and_published_with_a_local_receipt
     mina_session
         .apply([4; 16], rev(&mina_session), Command::ApproveBot(bot))
         .unwrap();
+    // Jo may ask Mina's bot: a request needs the asker to hold its right.
+    mina_session
+        .apply(
+            [5; 16],
+            rev(&mina_session),
+            Command::SetAnswerRight {
+                bot,
+                right: spaces_core::rights::AnswerRight {
+                    everyone: false,
+                    roles: vec![],
+                    people: vec![jo],
+                },
+            },
+        )
+        .unwrap();
     drop(store);
     let (endpoint, stop, server) = serve(Service::open(data.path()).unwrap()).await;
 

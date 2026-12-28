@@ -36,14 +36,25 @@ fn id16(s: &str) -> Result<Id> {
         .ok_or(CHECK)
 }
 
-/// Whether `asker` may have this bot's private answers repeated today: a
-/// `private_answers` right for the bot naming them directly, everyone, or a
-/// role whose membership the right's owner agreed to.
+/// Whether `asker` may have this bot's private answers repeated today.
 pub(crate) fn can_today(state: &PolicyState, bot: &str, asker: &str) -> bool {
+    holds(state, bot, "private_answers", asker)
+}
+
+/// Whether `asker` may ask this bot at all now (its `answer` right). A
+/// request whose asker lost it gets no card, however it arrived.
+pub(crate) fn may_ask(state: &PolicyState, bot: &str, asker: &str) -> bool {
+    holds(state, bot, "answer", asker)
+}
+
+/// Whether `asker` holds `ability` of this bot: a right naming them
+/// directly, everyone, or a role whose membership the right's owner agreed
+/// to (a personal bot's role grant counts only when agreed).
+fn holds(state: &PolicyState, bot: &str, ability: &str, asker: &str) -> bool {
     state
         .rights
         .iter()
-        .filter(|r| r.bot == bot && r.ability == "private_answers")
+        .filter(|r| r.bot == bot && r.ability == ability)
         .any(|r| {
             r.to.iter().any(|s| match s {
                 Subject::Everyone => true,
@@ -161,9 +172,18 @@ pub(crate) async fn context(
         // The asker left: the card is void.
         return Ok(None);
     };
+    if !state.current {
+        return Err(CHECK);
+    }
+    let (owner, bot_hex, asker_hex) = (hex::encode(me), hex::encode(bot), hex::encode(asker));
+    // The asker must still be allowed to ask this bot, as the verified
+    // policy state says now: a permission change since the reply means no
+    // card.
+    if !may_ask(state, &bot_hex, &asker_hex) {
+        return Ok(None);
+    }
     let shaped = super::private::audience(&d, c.audience_version, c.starter, &c.readers, &c.bots)?;
     let audience: Audience = serde_json::from_value(shaped).map_err(|_| CHECK)?;
-    let (owner, bot_hex, asker_hex) = (hex::encode(me), hex::encode(bot), hex::encode(asker));
     let release = release(&audience, &owner, &bot_hex);
     // On this server a membership's stay is its member ID.
     let stays = audience
@@ -171,9 +191,6 @@ pub(crate) async fn context(
         .iter()
         .map(|r| r.member_id.clone())
         .collect();
-    if !state.current {
-        return Err(CHECK);
-    }
     Ok(Some(Context {
         group_id: handle.to_owned(),
         channel_id: hex::encode(c.channel),
@@ -262,6 +279,44 @@ mod tests {
             group_owner_term: None,
             alone: None,
         }
+    }
+
+    #[test]
+    fn asking_needs_the_bots_answer_right_now() {
+        let state = |rights: Vec<Right>| PolicyState {
+            current: true,
+            group: "g".into(),
+            group_owner: "o".into(),
+            group_owner_term: None,
+            members: vec![],
+            roles: vec![],
+            places: vec![],
+            bots: vec![],
+            abilities: vec![],
+            rights,
+            rights_version: "rv".into(),
+            source_version: "sv".into(),
+            now: 1,
+        };
+        let mut answer = right(
+            vec![Subject::Person {
+                person: "m".into(),
+                stay: "a".into(),
+            }],
+            None,
+        );
+        answer.ability = "answer".into();
+        assert!(may_ask(&state(vec![answer.clone()]), "b", "a"));
+        // The right changed since the reply: no longer named, or gone.
+        assert!(!may_ask(&state(vec![answer.clone()]), "b", "z"));
+        assert!(!may_ask(&state(vec![]), "b", "a"));
+        // Private answers alone never let anyone ask.
+        let only_private = right(vec![Subject::Everyone], None);
+        assert!(!may_ask(&state(vec![only_private]), "b", "a"));
+        // A personal bot's role grant counts only for an agreed membership.
+        let mut by_role = answer;
+        by_role.to = vec![Subject::Role { role: "r1".into() }];
+        assert!(!may_ask(&state(vec![by_role]), "b", "a"));
     }
 
     #[test]

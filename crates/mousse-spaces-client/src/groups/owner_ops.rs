@@ -554,6 +554,41 @@ fn hosted_passes_missing(profile: &Profile, groups: &[(String, Id, Route)]) -> R
     Ok(missing)
 }
 
+/// The personal bots this profile runs in a self-hosted Group, opened with
+/// their own keys: only bots the server's directory records as this
+/// member's personal bots. One the server no longer admits is not seated.
+pub(crate) async fn self_hosted_seats(profile: &Profile, handle: &str, group: Id) -> Vec<BotSeat> {
+    let mut bots = Vec::new();
+    let entry = profile.groups.iter().find(|g| g.handle == handle);
+    let (Some(Home::Private(server)), Ok(held)) =
+        (entry.map(|e| &e.home), bot_keys(&profile.db, handle))
+    else {
+        return bots;
+    };
+    let secrets = match connect(&profile.groups, handle).await {
+        Ok(mut c) => {
+            let negotiated = c.supports_personal();
+            match c.group_directory().await {
+                Ok(d) => personal_keys(&d, negotiated, held),
+                Err(_) => Vec::new(),
+            }
+        }
+        Err(_) => Vec::new(),
+    };
+    for secret in secrets {
+        let (Ok(key), Ok(owned)) = (
+            SoftwareKey::from_secret_bytes(&secret),
+            SoftwareKey::from_secret_bytes(&secret),
+        ) else {
+            continue;
+        };
+        if let Ok(client) = server.open_bot_owned(owned, group).await {
+            bots.push(BotSeat { key, client });
+        }
+    }
+    bots
+}
+
 /// The personal bots this profile runs in a hosted Group, each opened with
 /// its OWN `bot` pass (never the member pass). A pass the node refuses is
 /// dropped and asked for again: `pass_required`, before any write.
@@ -662,34 +697,7 @@ pub(super) async fn approvals(profile: &mut Profile, op: Operation, input: &str)
         let seal = super::private::seal_key(&profile.db, handle);
         let mut bots = Vec::new();
         if *r == Route::SelfHosted {
-            let entry = profile.groups.iter().find(|g| g.handle == *handle);
-            if let (Some(Home::Private(server)), Ok(held)) =
-                (entry.map(|e| &e.home), bot_keys(&profile.db, handle))
-            {
-                // Only bots the server says are this member's personal bots.
-                let secrets = match connect(&profile.groups, handle).await {
-                    Ok(mut c) => {
-                        let negotiated = c.supports_personal();
-                        match c.group_directory().await {
-                            Ok(d) => personal_keys(&d, negotiated, held),
-                            Err(_) => Vec::new(),
-                        }
-                    }
-                    Err(_) => Vec::new(),
-                };
-                for secret in secrets {
-                    let (Ok(key), Ok(owned)) = (
-                        SoftwareKey::from_secret_bytes(&secret),
-                        SoftwareKey::from_secret_bytes(&secret),
-                    ) else {
-                        continue;
-                    };
-                    // A bot this server no longer admits is simply not seated.
-                    if let Ok(client) = server.open_bot_owned(owned, *group).await {
-                        bots.push(BotSeat { key, client });
-                    }
-                }
-            }
+            bots = self_hosted_seats(profile, handle, *group).await;
         }
         if *r == Route::Hosted {
             bots = hosted_seats(profile, handle, *group).await?;
