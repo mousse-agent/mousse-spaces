@@ -115,6 +115,12 @@ pub enum Command {
         key: PublicKey,
         owner: Id,
     },
+    /// PENDING architecture review (D7): the signer's own personal bot
+    /// (`bot.register` key 4). Its kind is recorded once and never changes.
+    RegisterPersonalBot {
+        name: String,
+        key: PublicKey,
+    },
     /// The bot's owner consents to a bot registered for them by a moderator.
     ApproveBot(Id),
     ApproveBotWithKey {
@@ -286,6 +292,14 @@ impl Command {
                     Text(name.clone()),
                     bytes(key.as_bytes()),
                     bytes(owner),
+                ]
+            }
+            Self::RegisterPersonalBot { name, key } => {
+                *name = label(name)?;
+                vec![
+                    Text("bot.personal".into()),
+                    Text(name.clone()),
+                    bytes(key.as_bytes()),
                 ]
             }
             Self::ApproveBot(id) => vec![Text("bot.approve".into()), bytes(id)],

@@ -66,6 +66,11 @@ pub const FEATURE_ROLES: &str = "roles-v1";
 /// Echoed in `challenge` field 2 only by servers whose private conversations
 /// gate is open: the `private.*` frames of [`private`]. Draft.
 pub const FEATURE_PRIVATE: &str = "private-v0";
+/// PENDING architecture review (D7). Declared in `hello` field 3 by clients
+/// that read a bot's signed kind, and echoed in `challenge` field 2 by servers
+/// that record it: `bot.register` key 4 and `group.roster` bot key 7. Without
+/// the echo a client must refuse to register a personal bot.
+pub const FEATURE_PERSONAL: &str = "personal-v0";
 pub type Hash = [u8; 32];
 #[derive(Debug, thiserror::Error)]
 #[error("invalid_record")]
@@ -699,6 +704,13 @@ pub enum Action {
         key: PublicKey,
         owner: Id,
     },
+    /// PENDING architecture review (D7): `bot.register` with key 4 set to 1.
+    /// The signer's own personal bot; its kind is immutable. Key 3 must name
+    /// the signer's member, so nobody registers a personal bot for another.
+    RegisterPersonalBot {
+        name: String,
+        key: PublicKey,
+    },
     /// The owner's consent to a bot a moderator registered for them.
     ApproveBot(Id),
     ApproveBotWithKey {
@@ -831,6 +843,15 @@ impl Action {
             } => (
                 "bot.register",
                 pack(vec![(1, text(name)), (2, key(*k)), (3, bytes(owner))]),
+            ),
+            Self::RegisterPersonalBot { name, key: k } => (
+                "bot.register",
+                pack(vec![
+                    (1, text(name)),
+                    (2, key(*k)),
+                    (3, bytes(&actor)),
+                    (4, Uint(1)),
+                ]),
             ),
             Self::ApproveBot(bot) => ("bot.approve", pack(vec![(1, bytes(bot))])),
             Self::ApproveBotWithKey { bot, key: k } => {
@@ -972,11 +993,20 @@ impl Action {
             "group.rename" => Self::Rename(p.text(1)?),
             "group.channel_creation" => Self::AllowChannelCreation(flag(&mut p, 1)?),
             // The store validates the name after authorizing the mutation.
-            "bot.register" => Self::RegisterBot {
-                name: p.text(1)?,
-                key: public(&mut p, 2)?,
-                owner: p.fixed(3)?,
-            },
+            // Key 4 is the bot's signed, immutable kind: absent is a Group bot,
+            // 1 is the signer's personal bot, anything else is refused.
+            "bot.register" => {
+                let name = p.text(1)?;
+                let key = public(&mut p, 2)?;
+                let owner = p.fixed(3)?;
+                match p.optional(4) {
+                    None => Self::RegisterBot { name, key, owner },
+                    Some(Uint(1)) if member == Some(owner) => {
+                        Self::RegisterPersonalBot { name, key }
+                    }
+                    Some(_) => return Err(Invalid),
+                }
+            }
             "bot.approve" => {
                 let bot = p.fixed(1)?;
                 match optional_public(&mut p, 2)? {
@@ -1416,6 +1446,62 @@ mod tests {
     }
 
     #[test]
+    fn a_bots_kind_is_only_absent_or_the_signers_own_personal_bot() {
+        let device = SoftwareKey::from_secret_bytes(&[1; 32]).unwrap();
+        let actor = device.public_key();
+        let bot = SoftwareKey::from_secret_bytes(&[5; 32])
+            .unwrap()
+            .public_key();
+        let me = [2; 16];
+        let parse = |fields| Action::parse("bot.register", &pack(fields), [4; 16], actor, Some(me));
+        let base = |owner: Id| vec![(1, text("Mine")), (2, key(bot)), (3, bytes(&owner))];
+        assert!(matches!(parse(base(me)), Ok(Action::RegisterBot { .. })));
+        let with = |owner, kind| {
+            let mut f = base(owner);
+            f.push((4, kind));
+            f
+        };
+        assert!(matches!(
+            parse(with(me, Uint(1))),
+            Ok(Action::RegisterPersonalBot { .. })
+        ));
+        // A personal bot for someone else, an explicit 0, or an unknown kind.
+        assert!(parse(with([9; 16], Uint(1))).is_err());
+        assert!(parse(with(me, Uint(0))).is_err());
+        assert!(parse(with(me, Uint(2))).is_err());
+        assert!(parse(with(me, text("personal"))).is_err());
+        // The encoding round-trips through a signed command.
+        let signed = Mutation {
+            op: [4; 16],
+            revision: Some(1),
+            action: Action::RegisterPersonalBot {
+                name: "Mine".into(),
+                key: bot,
+            },
+        }
+        .signed(&device, Some([3; 16]), Some(me), 10);
+        let back = Mutation::verify(&signed, actor, Some([3; 16]), Some(me), 1).unwrap();
+        assert!(matches!(back.action, Action::RegisterPersonalBot { .. }));
+        // Verified as another member (a moderator's own device claiming Jo).
+        assert!(Mutation::verify(&signed, actor, Some([3; 16]), Some([9; 16]), 1).is_err());
+    }
+
+    #[test]
+    fn a_right_reads_kind_only_as_one() {
+        let read = roles::RightRead {
+            revision: 1,
+            right: None,
+            owner: [9; 16],
+            allowed: None,
+            personal: true,
+        };
+        let back = roles::RightRead::decode(Fields::decode(&read.encode()).unwrap()).unwrap();
+        assert!(back.personal);
+        let zero = pack(vec![(1, Uint(1)), (6, bytes(&[9; 16])), (8, Uint(0))]);
+        assert!(roles::RightRead::decode(Fields::decode(&zero).unwrap()).is_err());
+    }
+
+    #[test]
     fn channel_name_policy_does_not_relax_payload_shape() {
         let actor = SoftwareKey::from_secret_bytes(&[1; 32])
             .unwrap()
@@ -1625,6 +1711,9 @@ pub mod roles {
         pub owner: Id,
         /// Set for readers who may not edit: whether they may ask the bot.
         pub allowed: Option<bool>,
+        /// PENDING architecture review (D7): the bot's signed kind. Key 8,
+        /// sent only as 1. A personal bot's holders go to its owner alone.
+        pub personal: bool,
     }
 
     impl RightRead {
@@ -1652,6 +1741,9 @@ pub mod roles {
             }
             if let Some(allowed) = self.allowed {
                 fields.push((7, Uint(u64::from(allowed))));
+            }
+            if self.personal {
+                fields.push((8, Uint(1)));
             }
             fields.sort_by_key(|(k, _)| *k);
             pack(fields)
@@ -1682,12 +1774,18 @@ pub mod roles {
                 }),
             };
             let owner = f.fixed(6)?;
+            let personal = match f.optional(8) {
+                None => false,
+                Some(Uint(1)) => true,
+                Some(_) => return Err(Invalid),
+            };
             f.finish()?;
             Ok(Self {
                 revision,
                 right,
                 owner,
                 allowed,
+                personal,
             })
         }
     }
@@ -1722,6 +1820,7 @@ pub mod roles {
                     right,
                     owner: [9; 16],
                     allowed: None,
+                    personal: false,
                 };
                 assert_eq!(
                     RightRead::decode(Fields::decode(&read.encode()).unwrap()).unwrap(),
@@ -1739,6 +1838,7 @@ pub mod roles {
                 right: Some(full),
                 owner: [9; 16],
                 allowed: Some(true),
+                personal: false,
             };
             let back = RightRead::decode(Fields::decode(&projected.encode()).unwrap()).unwrap();
             assert_eq!(back.right, Some(AnswerRight::default()));
