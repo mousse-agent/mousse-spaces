@@ -5938,6 +5938,11 @@ async fn a_send_whose_answer_was_lost_is_named_once_and_only_on_its_own_device()
     assert_eq!(observer.history(g.general, None).await.unwrap().head, 2);
     p.finish();
     other.finish();
+    drop((observer, relay));
+    // Read every file once the server has closed them: Windows refuses
+    // reads of a file a running server holds locked.
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
     // The server never learned the local ID.
     let mut looked = 0;
     let mut folders = vec![root.path().to_owned()];
@@ -5955,9 +5960,6 @@ async fn a_send_whose_answer_was_lost_is_named_once_and_only_on_its_own_device()
         }
     }
     assert!(looked > 0);
-    drop((observer, relay));
-    stop.send(()).unwrap();
-    task.await.unwrap().unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
