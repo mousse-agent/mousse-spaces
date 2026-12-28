@@ -493,16 +493,26 @@ pub(crate) struct ApprovalIo<'a, 'b> {
     /// This device's offset from UTC now, in milliseconds, from the desktop.
     /// `None`: no local midnight, so no Today.
     utc_offset_ms: Option<i64>,
+    /// The Group's verified policy state (`GroupSource`), read for this
+    /// call. `None`: it could not be verified, so no card is drawn or
+    /// refreshed and nothing waits (`cannot_check`).
+    policy: Option<super::policy::PolicyState>,
 }
 
 impl<'a, 'b> ApprovalIo<'a, 'b> {
-    pub(crate) fn new(io: OwnerIo<'a, 'b>, bots: Vec<BotSeat>, utc_offset_ms: Option<i64>) -> Self {
+    pub(crate) fn new(
+        io: OwnerIo<'a, 'b>,
+        bots: Vec<BotSeat>,
+        utc_offset_ms: Option<i64>,
+        policy: Option<super::policy::PolicyState>,
+    ) -> Self {
         let owner_hex = hex::encode(io.owner());
         Self {
             io,
             owner_hex,
             bots,
             utc_offset_ms,
+            policy,
         }
     }
     pub(crate) fn touched(&self) -> bool {
@@ -570,17 +580,49 @@ impl super::approvals::Ports for ApprovalIo<'_, '_> {
             .await
     }
     async fn agreements(&mut self) -> Result<Vec<serde_json::Value>> {
-        // Needs the policy state (groups/policy.rs).
-        Err(CHECK)
+        let state = self.policy.as_ref().ok_or(CHECK)?;
+        super::approval_source::agreements(state, &self.owner_hex)
     }
     async fn current(
         &mut self,
-        _request: &str,
-        _selection: &super::approvals::Selection,
-        _repeat: Option<&str>,
+        request: &str,
+        selection: &super::approvals::Selection,
+        repeat: Option<&str>,
     ) -> Result<Option<super::approvals::Context>> {
-        // Needs the policy state (groups/policy.rs).
-        Err(CHECK)
+        let state = self.policy.clone().ok_or(CHECK)?;
+        let handle = self.io.handle.clone();
+        let io = &mut self.io;
+        let Some(context) =
+            super::approval_source::context(&mut *io.client, &io.seal, &handle, &state, request)
+                .await?
+        else {
+            return Ok(None);
+        };
+        // A narrower set of readers would need another conversation; the
+        // readers of this one cannot be chosen here.
+        if let Some(chosen) = &selection.member_ids {
+            let mut chosen = chosen.clone();
+            chosen.sort();
+            let mut now = context.stays.clone();
+            now.sort();
+            if chosen != now {
+                return Err(CHECK);
+            }
+        }
+        // A repeat: the new request must ask the same bot in the same place
+        // now; the original binding is what is returned.
+        if let Some(new) = repeat {
+            let Some(again) =
+                super::approval_source::context(&mut *io.client, &io.seal, &handle, &state, new)
+                    .await?
+            else {
+                return Ok(None);
+            };
+            if again.conversation_id != context.conversation_id || again.bot_id != context.bot_id {
+                return Ok(None);
+            }
+        }
+        Ok(Some(context))
     }
     async fn draft(
         &mut self,

@@ -447,6 +447,12 @@ pub const METHODS: [&str; 23] = [
 /// what this Group's own server has; edits only for the owner and admins.
 pub(super) async fn features(profile: &mut Profile, input: &str) -> Result<Value> {
     let req: Group = object(input)?;
+    // Approvals need the Group's policy state to verify now; read it before
+    // this Group's session holds the profile.
+    let now = spaces_client::now()?;
+    let policy_verified = super::owner_ops::group_policy(profile, &req.group_id, now)
+        .await
+        .is_ok();
     let mut client = connect(&profile.groups, &req.group_id).await?;
     let mut methods = vec!["groups.features", "groups.audience"];
     if client.supports_roles() {
@@ -485,6 +491,7 @@ pub(super) async fn features(profile: &mut Profile, input: &str) -> Result<Value
         private_offered,
         client.supports_owner_stream(),
         authority.known(),
+        policy_verified,
     ));
     let mut out = json!({ "methods": methods });
     if owner_tools {
