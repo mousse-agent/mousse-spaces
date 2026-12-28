@@ -1538,9 +1538,42 @@ async fn watch_pushes_changes_only_to_a_version_2_parent() {
     protect(dir, 0o700);
     let mut store = Service::open(root.path()).unwrap();
     let g = store.create(&key(3), [1; 16], "Atlas", "Mina").unwrap();
+    store
+        .session(g.group, &key(3))
+        .unwrap()
+        .apply(
+            [2; 16],
+            1,
+            spaces_core::Command::Admit {
+                display: "Jo".into(),
+                key: key(4).public_key(),
+                admin: false,
+            },
+        )
+        .unwrap();
     let (e, stop, task) = serve(store).await;
     provision(dir, &e, 9, &[(g.group, 3)]);
     let general = hex::encode(g.general);
+
+    // Before the owner's first list there is no signed genesis: a member's
+    // watch names no private support (the field is absent, not false).
+    let jo_profile = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    protect(jo_profile.path(), 0o700);
+    provision(jo_profile.path(), &e, 10, &[(g.group, 4)]);
+    let mut jo = Pipe::start(jo_profile.path());
+    jo.hello();
+    let jo_handle = jo.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
+    let jo_watch = jo.call(
+        "groups.watch",
+        &json!({"groupId":jo_handle,"channelIds":[general]}),
+    );
+    assert_eq!(
+        jo_watch["result"],
+        json!({"groupId":jo_handle,"channels":[{"channelId":general,"head":"0"}],"watchId":"1"})
+    );
+    jo.0.stdin.take();
+    jo.finish();
 
     // Version 1 never sees the op or an event.
     let mut v1 = Pipe::start(dir);
@@ -1556,7 +1589,9 @@ async fn watch_pushes_changes_only_to_a_version_2_parent() {
     let started = p.call("groups.watch", &watch);
     assert_eq!(
         started["result"],
-        json!({"groupId":handle,"channels":[{"channelId":general,"head":"0"}],"watchId":"1"})
+        // The owner's first list (above, on version 1) sent the Group's
+        // signed local genesis, so its server now offers private support.
+        json!({"groupId":handle,"channels":[{"channelId":general,"head":"0"}],"private":true,"watchId":"1"})
     );
     // A message from another session arrives unsolicited.
     let owner = key(3);
