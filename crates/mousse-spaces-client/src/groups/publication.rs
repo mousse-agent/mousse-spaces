@@ -379,15 +379,43 @@ async fn locate(client: &mut super::private::Session<'_>, id: Id) -> Result<Opti
     Ok(client.private_find(id).await?)
 }
 
-/// The verified chain of a request up to `step`. The only `PolicySource`
-/// (`policy_source::Unavailable`) cannot check one until its blockers land,
-/// so this refuses: nothing is published without a verified chain.
+/// The verified chain of a request up to `step`, with this reader's live
+/// rights and source versions (`policy_local::GroupSource`) and the request
+/// conversation's live audience version. Anything unverifiable fails closed.
 async fn verified_step(
-    _group: &str,
-    _request: &str,
-    _step: &str,
+    profile: &mut Profile,
+    handle: &str,
+    request: &str,
+    step: &str,
 ) -> Result<super::policy::VerifiedStep> {
-    Err(Failure("cannot_check"))
+    use super::policy::PolicySource;
+    let id = fixed::<16>(request).map_err(|_| Failure("cannot_check"))?;
+    let chain = super::requests::local_chain(profile, handle, id).await?;
+    let at = chain
+        .links
+        .iter()
+        .position(|l| hex::encode(l) == step)
+        .ok_or(Failure("cannot_check"))?;
+    let now = spaces_client::now()?;
+    let state = {
+        let mut source = super::policy_local::GroupSource {
+            profile: &mut *profile,
+            now,
+            found: None,
+        };
+        let a = source.access(handle).await?;
+        let v = source.view(handle).await?;
+        super::policy::build(handle, &a, &v, now)?
+    };
+    let (mut client, d) = super::private::session(&profile.groups, handle).await?;
+    let c = super::private::find(&mut client, &d, chain.slip.place).await?;
+    Ok(super::policy::VerifiedStep {
+        chain,
+        at,
+        rights_version: state.rights_version,
+        source_version: state.source_version,
+        audience_version: c.audience_version,
+    })
 }
 
 /// Where a publication is, read under verified authority: `Ok(None)` only
@@ -486,7 +514,7 @@ pub(super) async fn commit(profile: &mut Profile, input: &str) -> Result<Value> 
     // The signed chain and versions, as they are now. The chain carries no
     // expiry: the fence's versions and the live readers bound it instead.
     let now = spaces_client::now()?;
-    let step = verified_step(&handle, &fence.request_id, &fence.step).await?;
+    let step = verified_step(profile, &handle, &fence.request_id, &fence.step).await?;
     if step.audience_version != fence.audience_version
         || step.source_version != fence.source_version
         || step.rights_version != fence.rights_version

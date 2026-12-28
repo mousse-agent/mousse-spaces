@@ -18,6 +18,7 @@ pub use join::preview_hosted_join;
 #[cfg(test)]
 mod approvals_live;
 mod authority;
+mod handoff;
 mod outbox;
 mod owner;
 mod owner_ops;
@@ -741,6 +742,8 @@ pub(crate) async fn dispatch(profile: &mut Profile, op: Operation, input: &str) 
             }
         }
         Operation::WakeTake => Box::pin(wake::take(profile, input)).await,
+        Operation::WakeVerified => Box::pin(wake::verified(profile, input)).await,
+        Operation::WakeOpen => Box::pin(wake::open(profile, input)).await,
         Operation::PersonalList => Box::pin(personal_io::list(profile, input)).await,
         Operation::PersonalAdd => Box::pin(personal_io::add(profile, input)).await,
         Operation::PersonalStatus => Box::pin(personal_io::status(profile, input)).await,

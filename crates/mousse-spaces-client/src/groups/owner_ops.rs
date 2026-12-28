@@ -786,6 +786,8 @@ mod tests {
             "groups.owner.current",
             "groups.owner.verified",
             "groups.wake.take",
+            "groups.wake.verified",
+            "groups.wake.open",
         ];
         let owner = [
             "groups.owner.requests",

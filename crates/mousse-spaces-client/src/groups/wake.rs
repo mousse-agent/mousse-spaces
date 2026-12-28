@@ -315,7 +315,7 @@ fn signed(step: &VerifiedStep, group: &str) -> Option<Value> {
     Some(signed)
 }
 
-/// `groups.wake.take {wakeId}`: `{groupId, requestId, wakeId, signed, selection}` once,
+/// `groups.wake.take {wakeId}`: `{groupId, requestId, wakeId, expires, signed, selection}` once,
 /// `signed` as [`signed`] gives it.
 pub(crate) async fn take(profile: &mut Profile, input: &str) -> Result<Value> {
     let req: Take = object(input)?;
@@ -380,9 +380,117 @@ pub(crate) async fn take(profile: &mut Profile, input: &str) -> Result<Value> {
         "groupId": wake.scope,
         "requestId": hex::encode(wake.request),
         "wakeId": req.wake_id,
+        // Until when the step holds (Unix ms); the worker stops by then.
+        "expires": step.expires,
         "signed": signed,
         "selection": selection,
     }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct Ask {
+    group_id: String,
+    request_id: String,
+}
+
+fn request_id(s: &str) -> Result<Id> {
+    let raw = hex::decode(s).map_err(|_| crate::INVALID)?;
+    raw.try_into().map_err(|_| crate::INVALID)
+}
+
+/// `groups.wake.verified {groupId, requestId}`: the step `take` would give,
+/// verified now, without claiming or spending any wake. `signed` and
+/// `selection` are made by the same functions as `take`'s.
+pub(crate) async fn verified(profile: &mut Profile, input: &str) -> Result<Value> {
+    let req: Ask = object(input)?;
+    let request = request_id(&req.request_id)?;
+    let scope = req.group_id;
+    if !profile.groups.iter().any(|g| g.handle == scope) {
+        return Err(NOT_AVAILABLE);
+    }
+    let step = requests::verified_step(profile, &scope, request).await?;
+    if step.request_id != request
+        || step.expires <= now_ms()?
+        || !runs_bot(&profile.db, &scope, &step.bot)?
+    {
+        return Err(NOT_AVAILABLE);
+    }
+    let signed = signed(&step, &scope).ok_or(NOT_AVAILABLE)?;
+    let resource = step.call["resource"].as_str().unwrap_or_default();
+    let ability = step.call["ability"].as_str().unwrap_or_default();
+    let selection = tools::for_dispatch(profile, &scope, resource, step.bot, ability).await?;
+    Ok(json!({
+        "groupId": scope,
+        "requestId": req.request_id,
+        "expires": step.expires,
+        "signed": signed,
+        "selection": selection,
+        "snapshot": {
+            "state": step.state,
+            "request": step.request,
+            "localBot": hex::encode(step.bot),
+        },
+        "confirmations": step.confirmations,
+    }))
+}
+
+const OPENS: &str = "CREATE TABLE IF NOT EXISTS group_opens (
+    scope TEXT NOT NULL,
+    request BLOB NOT NULL CHECK(length(request)=16),
+    step BLOB NOT NULL CHECK(length(step)=32),
+    PRIMARY KEY(scope, request, step)
+) STRICT;";
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct OpenReq {
+    group_id: String,
+    request_id: String,
+    fence: Value,
+}
+
+/// `groups.wake.open {groupId, requestId, fence}` → `{data, item}`: the
+/// structured result the bot this profile's bot passed to returned, opened
+/// from its sealed reply once per step (`handoff::open_result`).
+pub(crate) async fn open(profile: &mut Profile, input: &str) -> Result<Value> {
+    let req: OpenReq = object(input)?;
+    let request = request_id(&req.request_id)?;
+    let scope = req.group_id;
+    if !profile.groups.iter().any(|g| g.handle == scope)
+        || req.fence["group"] != scope.as_str()
+        || req.fence["requestId"] != req.request_id.as_str()
+    {
+        return Err(NOT_AVAILABLE);
+    }
+    let step: [u8; 32] = req.fence["step"]
+        .as_str()
+        .and_then(|s| hex::decode(s).ok())
+        .and_then(|b| b.try_into().ok())
+        .ok_or(crate::INVALID)?;
+    profile.db.execute_batch(OPENS)?;
+    let spent = profile
+        .db
+        .query_row(
+            "SELECT 1 FROM group_opens WHERE scope=? AND request=? AND step=?",
+            params![scope, request, step],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some();
+    if spent {
+        return Err(NOT_AVAILABLE);
+    }
+    let result = super::handoff::open_result(profile, &scope, request, &step, &req.fence).await?;
+    // Single use: the first open records it; a second gets nothing.
+    let n = profile.db.execute(
+        "INSERT OR IGNORE INTO group_opens VALUES(?,?,?)",
+        params![scope, request, step],
+    )?;
+    if n == 0 {
+        return Err(NOT_AVAILABLE);
+    }
+    Ok(result)
 }
 
 #[cfg(test)]
@@ -523,6 +631,8 @@ mod tests {
                 "route":{"do":"go","place":"p1","readers":["m1"],"botIds":[hex::encode([8u8;16])]}}),
             call,
             kind,
+            state: json!({"current":true}),
+            confirmations: json!([]),
         }
     }
 

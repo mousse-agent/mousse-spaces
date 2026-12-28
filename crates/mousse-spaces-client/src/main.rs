@@ -470,6 +470,8 @@ async fn serve(
                                     | Operation::OwnerCurrent
                                     | Operation::OwnerVerified
                                     | Operation::WakeTake
+                                    | Operation::WakeVerified
+                                    | Operation::WakeOpen
                                     | Operation::OwnerToolsObserve
                                     | Operation::OwnerSession
                                     | Operation::OwnerAccess
