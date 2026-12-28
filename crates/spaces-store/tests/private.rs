@@ -637,7 +637,11 @@ fn replies_at_or_below_the_retention_floor_never_count_and_are_never_returned() 
     // Two days on, both replies are past retention: hidden before any purge.
     let later = now + 2 * DAY;
     let r = row(JO, later);
-    assert_eq!((r.head, r.floor, r.count, r.repliers), (2, 2, 0, vec![]));
+    assert_eq!(
+        (r.head, r.floor, r.excluded_through, r.count, r.unread),
+        (2, 2, 2, 0, 0)
+    );
+    assert!(r.repliers.is_empty());
     assert!(a
         .person(JO)
         .private_open_at(conv, 0, later)
@@ -693,7 +697,10 @@ fn replies_at_or_below_the_retention_floor_never_count_and_are_never_returned() 
     // Someone added now reads from after the head, with the same floor.
     a.person(JO).private_add(conv, a.kim).unwrap();
     let r = row(KIM, later);
-    assert_eq!((r.head, r.floor, r.count, r.reads_from), (3, 2, 0, 4));
+    assert_eq!(
+        (r.head, r.floor, r.count, r.reads_from, r.excluded_through),
+        (3, 2, 0, 4, 3)
+    );
 }
 
 #[test]
@@ -723,7 +730,7 @@ fn a_conversation_started_from_the_message_box_has_no_parent_message() {
 }
 
 #[test]
-fn last_and_unread_follow_each_readers_own_position() {
+fn unread_counts_visible_replies_past_each_readers_position_and_floor() {
     let a = atlas();
     a.parent(a.general, 1);
     let conv = [61; 16];
@@ -734,13 +741,13 @@ fn last_and_unread_follow_each_readers_own_position() {
             .unwrap();
     }
     let row = |n: u8| a.person(n).private_list(a.general).unwrap()[0].clone();
-    // Their own replies are never unread to them.
+    // Nothing is read yet: every visible reply is unread, whoever wrote it.
     let (jo, mina) = (row(JO), row(MINA));
     assert_eq!(
-        (jo.last, jo.unread, jo.audience_version),
-        (Some([3; 16]), 2, 1)
+        (jo.last, jo.unread, jo.excluded_through, jo.audience_version),
+        (Some([3; 16]), 3, 0, 1)
     );
-    assert_eq!(mina.unread, 1);
+    assert_eq!(mina.unread, 3);
 
     // The position only moves forward and never past the head.
     assert_eq!(a.person(JO).private_mark_read(conv, 2).unwrap(), 2);
@@ -748,13 +755,21 @@ fn last_and_unread_follow_each_readers_own_position() {
     assert_eq!(a.person(JO).private_mark_read(conv, 1).unwrap(), 2);
     assert_eq!(a.person(JO).private_mark_read(conv, 99).unwrap(), 3);
     assert_eq!(row(JO).unread, 0);
-    assert_eq!(row(MINA).unread, 1);
+    assert_eq!(row(MINA).unread, 3);
     assert!(denied(a.person(KIM).private_mark_read(conv, 1)));
 
     // Kim, added later, has nothing to read yet, then just the new reply.
     a.person(JO).private_add(conv, a.kim).unwrap();
     let kim = row(KIM);
-    assert_eq!((kim.last, kim.unread, kim.audience_version), (None, 0, 2));
+    assert_eq!(
+        (
+            kim.last,
+            kim.unread,
+            kim.excluded_through,
+            kim.audience_version
+        ),
+        (None, 0, 3, 2)
+    );
     a.person(JO)
         .private_rekey(conv, 2, &a.sealed_now(conv, a.general, 2))
         .unwrap();
@@ -763,7 +778,9 @@ fn last_and_unread_follow_each_readers_own_position() {
         .unwrap();
     let kim = row(KIM);
     assert_eq!((kim.last, kim.unread), (Some([4; 16]), 1));
-    assert_eq!(row(JO).unread, 0);
+    assert_eq!(row(JO).unread, 1);
+    assert_eq!(a.person(KIM).private_mark_read(conv, 4).unwrap(), 4);
+    assert_eq!(row(KIM).unread, 0);
 }
 
 #[test]

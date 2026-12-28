@@ -81,9 +81,12 @@ pub struct PrivateRow {
     pub floor: u64,
     /// The last reply this reader can read, if any.
     pub last: Option<Id>,
-    /// Replies this reader can read after their read position, their own
-    /// excluded.
+    /// How many visible replies are unread now: those above
+    /// `excluded_through` and the reader's read position.
     pub unread: u64,
+    /// The last sequence this reader can never read: the higher of `floor`
+    /// and `reads_from - 1`.
+    pub excluded_through: u64,
     /// The current epoch: it changes whenever the readers or bots do.
     pub audience_version: u64,
     pub readers: Vec<Id>,
@@ -1015,15 +1018,11 @@ impl Session<'_> {
                         ))
                     })?
                     .collect::<std::result::Result<Vec<_>, _>>()?;
-                let me = whom(&actor);
-                let read = read_position(db, id, me)?;
+                let excluded_through = visible - 1;
+                let read = read_position(db, id, whom(&actor))?.max(excluded_through);
                 let mut unread = 0;
-                for (seq, _, member, bot) in &replies {
-                    let own = match bot {
-                        Some(bot) => *bot == me,
-                        None => *member == me,
-                    };
-                    if !own && counter(*seq)? > read {
+                for (seq, ..) in &replies {
+                    if counter(*seq)? > read {
                         unread += 1;
                     }
                 }
@@ -1052,6 +1051,7 @@ impl Session<'_> {
                     floor,
                     last: replies.last().map(|r| r.1),
                     unread,
+                    excluded_through,
                     audience_version: current_epoch(db, id)?,
                     readers,
                     bots,
