@@ -1,4 +1,5 @@
 //! The only signing entry points accept typed Space records.
+pub mod approvals;
 pub mod directory;
 pub mod genesis;
 pub mod owner;
