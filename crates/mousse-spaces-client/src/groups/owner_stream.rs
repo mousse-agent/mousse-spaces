@@ -500,9 +500,20 @@ pub(crate) struct ApprovalIo<'a, 'b> {
     /// call. `None`: it could not be verified, so no card is drawn or
     /// refreshed and nothing waits (`cannot_check`).
     policy: Option<super::policy::PolicyState>,
+    /// Tests only: the owner's draft, standing in for the tool-free draft
+    /// run this device does not have (see `draft`).
+    #[cfg(test)]
+    draft_for_test: Option<String>,
 }
 
 impl<'a, 'b> ApprovalIo<'a, 'b> {
+    /// Tests only: draw cards with this draft, as a working draft run would.
+    #[cfg(test)]
+    pub(crate) fn with_test_draft(mut self, text: &str) -> Self {
+        self.draft_for_test = Some(text.to_owned());
+        self
+    }
+
     pub(crate) fn new(
         io: OwnerIo<'a, 'b>,
         bots: Vec<BotSeat>,
@@ -516,6 +527,8 @@ impl<'a, 'b> ApprovalIo<'a, 'b> {
             bots,
             utc_offset_ms,
             policy,
+            #[cfg(test)]
+            draft_for_test: None,
         }
     }
     pub(crate) fn touched(&self) -> bool {
@@ -632,7 +645,12 @@ impl super::approvals::Ports for ApprovalIo<'_, '_> {
         _context: &super::approvals::Context,
         _selection: &super::approvals::Selection,
     ) -> Result<Option<(String, Vec<super::approvals::File>)>> {
-        // The tool-free draft run is not wired here.
+        #[cfg(test)]
+        if let Some(text) = &self.draft_for_test {
+            return Ok(Some((text.clone(), Vec::new())));
+        }
+        // The tool-free draft run is not wired here: every card is drawn
+        // with nothing to offer (`nothing: failed`) until it is.
         Err(CHECK)
     }
     async fn prepare(&mut self, d: &super::approvals::Delivery) -> Result<Vec<u8>> {
