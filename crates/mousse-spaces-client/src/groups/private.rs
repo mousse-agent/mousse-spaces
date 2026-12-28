@@ -1095,8 +1095,15 @@ pub(super) async fn start(profile: &mut Profile, input: &str) -> Result<Value> {
         .private_key(channel, conversation, 1, &readers, &bots, &seal)
         .await?;
     let created = spaces_client::now()?;
-    let signed =
-        client.private_prepare(&key, conversation, 1, message, created, &req.text, mentions)?;
+    let signed = client.private_prepare(
+        &key,
+        conversation,
+        1,
+        message,
+        created,
+        &req.text,
+        mentions.clone(),
+    )?;
     // Committed before the first transmission; never spans a network await.
     profile.db.execute(
         "INSERT INTO private_ops(scope,op_id,kind,input,conversation,channel,message,epoch,signed,record)
