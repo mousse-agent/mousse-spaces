@@ -21,6 +21,7 @@ use groups_log::gate::{fresh, Answer, Check, Closed, ServerGate, Witness as Seen
 use groups_log::keeper::Keeper;
 use groups_log::witness::Witness;
 use groups_log::{DeviceId, Error, Stay};
+use mousse_net_core::cbor::Value;
 use mousse_net_core::identity::PublicKey;
 use spaces_core::Id;
 use std::collections::{BTreeMap, BTreeSet};
@@ -67,6 +68,44 @@ pub(crate) fn private_allowed(group: Id, reader: Id) -> Result<(), Error> {
     with_gate(|g| g.check_release(group, reader))
 }
 
+/// The readiness of `group`'s gate, for the managed host only: answer it on
+/// the owner-only admin socket (`admin.rs`), never on the client wire.
+/// `ready` only while the gate opened on keeper and independent witness
+/// proofs for this Group and the keeper confirms the same state now.
+pub(crate) fn readiness(group: Id) -> Readiness {
+    with_gate(|g| Ok(g.readiness(group))).unwrap_or(Readiness::Off)
+}
+
+/// [`readiness`] as an admin socket reply: `{1: "private_gate", 2: group,
+/// 3: state}`, with `4: position, 5: generation` when `ready`.
+pub(crate) fn readiness_reply(group: Id) -> Value {
+    let state = match readiness(group) {
+        Readiness::Off => "off",
+        Readiness::NotConfigured => "not_configured",
+        Readiness::Closed(Closed::Unconfirmed) => "unconfirmed",
+        Readiness::Closed(Closed::NoWitness) => "no_witness",
+        Readiness::Closed(Closed::Behind) => "behind",
+        Readiness::Closed(Closed::Fenced) => "fenced",
+        Readiness::Ready {
+            position,
+            generation,
+        } => {
+            return Value::Map(vec![
+                (1, Value::Text("private_gate".into())),
+                (2, Value::Bytes(group.to_vec())),
+                (3, Value::Text("ready".into())),
+                (4, Value::Uint(position)),
+                (5, Value::Uint(generation)),
+            ])
+        }
+    };
+    Value::Map(vec![
+        (1, Value::Text("private_gate".into())),
+        (2, Value::Bytes(group.to_vec())),
+        (3, Value::Text(state.into())),
+    ])
+}
+
 /// Open (or reopen) `group`'s gate against its keeper and witness.
 pub(crate) fn start(group: Id) -> Result<(), Closed> {
     let mut result = Err(Closed::Unconfirmed);
@@ -77,6 +116,11 @@ pub(crate) fn start(group: Id) -> Result<(), Closed> {
     result
 }
 
+/// The server recorded the removal of `member` from `group` and sent it to
+/// the keeper: refuse them private content at once, before the keeper
+/// confirms. Call this for Group membership removals, which go through the
+/// keeper. It is cleared when the server catches up past the confirmed
+/// removal, or by [`removal_refused`].
 pub(crate) fn removal_pending(group: Id, member: Stay) {
     let _ = with_gate(|g| {
         g.removal_pending(group, member);
@@ -84,6 +128,7 @@ pub(crate) fn removal_pending(group: Id, member: Stay) {
     });
 }
 
+/// The keeper refused that removal: the member is served again.
 pub(crate) fn removal_refused(group: Id, member: Stay) {
     let _ = with_gate(|g| {
         g.removal_refused(group, member);
@@ -99,6 +144,8 @@ struct GroupGate {
     /// Mirrors the gate's own pending removals: its release needs a send
     /// receipt, and this check runs before one exists.
     pending: BTreeSet<Stay>,
+    /// Why the last start didn't open, for the readiness report.
+    last: Option<Closed>,
 }
 
 /// One [`ServerGate`] per Group, with that Group's keeper and witness.
@@ -153,6 +200,7 @@ impl PrivateGate {
                 keeper,
                 witness,
                 pending: BTreeSet::new(),
+                last: None,
             },
         );
         Ok(())
@@ -169,41 +217,29 @@ impl PrivateGate {
     pub(crate) fn start(&mut self, group: Id) -> Result<(), Closed> {
         let me = self.me;
         let g = self.groups.get_mut(&group).ok_or(Closed::Unconfirmed)?;
-        for _ in 0..CATCH_UP_ROUNDS {
-            if g.gate.state().writer != me {
-                return Err(Closed::Fenced);
-            }
-            let nonce = nonce().ok_or(Closed::Unconfirmed)?;
-            g.gate.ask(nonce);
-            let kp = g.keeper.head(nonce).map_err(|_| Closed::Unconfirmed)?;
-            let wp = g.witness.head(nonce).ok();
-            let keeper = Answer {
-                proof: &kp,
-                nonce: &nonce,
-            };
-            let witness = wp.as_ref().map(|proof| Answer {
-                proof,
-                nonce: &nonce,
-            });
-            match g.gate.start(keeper, witness) {
-                Err(Closed::Behind) => {
-                    let at = g.gate.state().position;
-                    let mut confirmed = g.keeper.since(at).map_err(|_| Closed::Unconfirmed)?;
-                    if confirmed.is_empty() {
-                        // Only the witness is ahead. Its entries carry the
-                        // keeper's receipts and are checked the same way.
-                        confirmed = g.witness.since(at).map_err(|_| Closed::Unconfirmed)?;
-                    }
-                    g.gate
-                        .catch_up(&confirmed)
-                        .map_err(|_| Closed::Unconfirmed)?;
-                    let members = &g.gate.state().members;
-                    g.pending.retain(|m| members.contains(m));
-                }
-                other => return other,
-            }
+        let opened = open(me, g);
+        g.last = opened.err();
+        opened
+    }
+
+    /// Whether the managed host may count on private conversations of
+    /// `group`: the gate opened on keeper and witness proofs for it, and the
+    /// keeper confirms the same state again now.
+    pub(crate) fn readiness(&self, group: Id) -> Readiness {
+        let Some(g) = self.groups.get(&group) else {
+            return Readiness::NotConfigured;
+        };
+        if g.gate.state().writer != self.me {
+            return Readiness::Closed(Closed::Fenced);
         }
-        Err(Closed::Behind)
+        if confirmed(g).is_ok() {
+            let s = g.gate.state();
+            return Readiness::Ready {
+                position: s.position,
+                generation: s.generation,
+            };
+        }
+        Readiness::Closed(g.last.unwrap_or(Closed::Unconfirmed))
     }
 
     /// Whether `reader` may be served `group`'s private content now: the
@@ -211,25 +247,10 @@ impl PrivateGate {
     /// new nonce, and the reader is a member whose removal isn't pending.
     /// A keeper that moved ahead refuses everyone until [`Self::start`]
     /// catches up.
-    pub(crate) fn check_release(&mut self, group: Id, reader: Id) -> Result<(), Error> {
-        let g = self.groups.get_mut(&group).ok_or(Error::Unconfirmed)?;
-        if !g.gate.is_open() {
-            return Err(Error::Unconfirmed);
-        }
-        let nonce = nonce().ok_or(Error::Unconfirmed)?;
-        let proof = g.keeper.head(nonce).map_err(|_| Error::Unconfirmed)?;
+    pub(crate) fn check_release(&self, group: Id, reader: Id) -> Result<(), Error> {
+        let g = self.groups.get(&group).ok_or(Error::Unconfirmed)?;
+        confirmed(g)?;
         let state = g.gate.state();
-        fresh(
-            state,
-            &Check {
-                proof: &proof,
-                nonce: &nonce,
-                keeper: &g.keeper_key,
-                witness: &Seen {
-                    position: state.position,
-                },
-            },
-        )?;
         if !state.members.contains(&reader) || g.pending.contains(&reader) {
             return Err(Error::NotAllowed);
         }
@@ -251,6 +272,78 @@ impl PrivateGate {
             g.pending.remove(&member);
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Readiness {
+    /// `MOUSSE_SPACES_PRIVATE` isn't `1`, or no gate is installed.
+    Off,
+    NotConfigured,
+    Closed(Closed),
+    Ready {
+        position: u64,
+        generation: u64,
+    },
+}
+
+fn open(me: DeviceId, g: &mut GroupGate) -> Result<(), Closed> {
+    for _ in 0..CATCH_UP_ROUNDS {
+        if g.gate.state().writer != me {
+            return Err(Closed::Fenced);
+        }
+        let nonce = nonce().ok_or(Closed::Unconfirmed)?;
+        g.gate.ask(nonce);
+        let kp = g.keeper.head(nonce).map_err(|_| Closed::Unconfirmed)?;
+        let wp = g.witness.head(nonce).ok();
+        let keeper = Answer {
+            proof: &kp,
+            nonce: &nonce,
+        };
+        let witness = wp.as_ref().map(|proof| Answer {
+            proof,
+            nonce: &nonce,
+        });
+        match g.gate.start(keeper, witness) {
+            Err(Closed::Behind) => {
+                let at = g.gate.state().position;
+                let mut confirmed = g.keeper.since(at).map_err(|_| Closed::Unconfirmed)?;
+                if confirmed.is_empty() {
+                    // Only the witness is ahead. Its entries carry the
+                    // keeper's receipts and are checked the same way.
+                    confirmed = g.witness.since(at).map_err(|_| Closed::Unconfirmed)?;
+                }
+                g.gate
+                    .catch_up(&confirmed)
+                    .map_err(|_| Closed::Unconfirmed)?;
+                let members = &g.gate.state().members;
+                g.pending.retain(|m| members.contains(m));
+            }
+            other => return other,
+        }
+    }
+    Err(Closed::Behind)
+}
+
+/// The gate opened on keeper and witness proofs, and the keeper confirms the
+/// same state again now, under a nonce used once.
+fn confirmed(g: &GroupGate) -> Result<(), Error> {
+    if !g.gate.is_open() {
+        return Err(Error::Unconfirmed);
+    }
+    let nonce = nonce().ok_or(Error::Unconfirmed)?;
+    let proof = g.keeper.head(nonce).map_err(|_| Error::Unconfirmed)?;
+    let state = g.gate.state();
+    fresh(
+        state,
+        &Check {
+            proof: &proof,
+            nonce: &nonce,
+            keeper: &g.keeper_key,
+            witness: &Seen {
+                position: state.position,
+            },
+        },
+    )
 }
 
 #[cfg(test)]
@@ -369,11 +462,46 @@ mod tests {
         // Nothing in the tests installs the process gate.
         assert!(!enabled());
         assert_eq!(private_allowed(G, ANA), Err(Error::Unconfirmed));
-        let mut gate = setup();
+        assert_eq!(readiness(G), Readiness::Off);
+        assert_eq!(
+            readiness_reply(G),
+            Value::Map(vec![
+                (1, Value::Text("private_gate".into())),
+                (2, Value::Bytes(G.to_vec())),
+                (3, Value::Text("off".into())),
+            ])
+        );
+        let gate = setup();
         assert!(!gate.any_open());
         // Configured but never started: closed.
         assert_eq!(gate.check_release(G, ANA), Err(Error::Unconfirmed));
         assert_eq!(gate.check_release([7; 16], ANA), Err(Error::Unconfirmed));
+        assert_eq!(gate.readiness(G), Readiness::Closed(Closed::Unconfirmed));
+        assert_eq!(gate.readiness([7; 16]), Readiness::NotConfigured);
+    }
+
+    #[test]
+    fn ready_only_while_keeper_and_witness_confirm_it() {
+        let mut gate = setup();
+        witness(|w| w.down = true);
+        assert_eq!(gate.start(G), Err(Closed::NoWitness));
+        assert_eq!(gate.readiness(G), Readiness::Closed(Closed::NoWitness));
+        witness(|w| w.down = false);
+        assert_eq!(gate.start(G), Ok(()));
+        assert_eq!(
+            gate.readiness(G),
+            Readiness::Ready {
+                position: 0,
+                generation: 1
+            }
+        );
+        // Opened once is not enough: a keeper that moved on, or one that
+        // doesn't answer, makes it not ready until the server starts again.
+        confirm(1, member(PRIYA, true), true);
+        assert_eq!(gate.readiness(G), Readiness::Closed(Closed::Unconfirmed));
+        assert_eq!(gate.start(G), Ok(()));
+        keeper(|k| k.down = true);
+        assert_eq!(gate.readiness(G), Readiness::Closed(Closed::Unconfirmed));
     }
 
     #[test]
@@ -410,6 +538,8 @@ mod tests {
         gate.configure(genesis(), key(99).public_key(), Box::new(K), Box::new(W))
             .unwrap();
         assert_eq!(gate.start(G), Err(Closed::NoWitness));
+        assert!(!gate.any_open());
+        assert_eq!(gate.readiness(G), Readiness::Closed(Closed::NoWitness));
     }
 
     #[test]
@@ -446,6 +576,7 @@ mod tests {
         assert!(!gate.any_open());
         assert_eq!(gate.start(G), Err(Closed::Fenced));
         assert_eq!(gate.check_release(G, ANA), Err(Error::Unconfirmed));
+        assert_eq!(gate.readiness(G), Readiness::Closed(Closed::Fenced));
     }
 
     #[test]
