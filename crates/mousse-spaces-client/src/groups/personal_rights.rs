@@ -14,6 +14,7 @@
 //! the owner never chose here, an unknown ability) is refused, never
 //! dropped. Non-owners never see holders.
 use super::personal::{check, Admission, Grant, Join, Skill, Snapshot, Tool, CANNOT_CHECK, STALE};
+use super::policy::{Right, RoleMembership, Subject};
 use crate::{Result, INVALID};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -46,6 +47,60 @@ pub(super) fn latest(plains: &[Vec<u8>], bot: &str) -> Result<Option<(u64, Admis
         }
     }
     Ok(best.map(|(v, a, _)| (v, a)))
+}
+
+/// The sealed record as the policy state's rights for `bot`: one right per
+/// grant, holders and the exact agreed joins as the owner sealed them, each
+/// at the rights `version`. The one reader of a personal bot's grants that
+/// agreements and the policy source share.
+pub(crate) fn policy_rights(bot: &str, version: u64, a: &Admission) -> Result<Vec<Right>> {
+    a.grants
+        .iter()
+        .map(|g| {
+            let to =
+                g.to.iter()
+                    .map(|s| match s {
+                        Value::String(e) if e == "everyone" => Ok(Subject::Everyone),
+                        Value::Object(m) => match (m.get("role"), m.get("person"), m.get("stay")) {
+                            (Some(Value::String(r)), None, None) => {
+                                Ok(Subject::Role { role: r.clone() })
+                            }
+                            (None, Some(Value::String(p)), Some(Value::String(st))) => {
+                                Ok(Subject::Person {
+                                    person: p.clone(),
+                                    stay: st.clone(),
+                                })
+                            }
+                            _ => Err(CANNOT_CHECK),
+                        },
+                        _ => Err(CANNOT_CHECK),
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+            Ok(Right {
+                id: format!("{bot}:{}", g.ability),
+                version,
+                bot: bot.into(),
+                ability: g.ability.clone(),
+                ability_version: g.ability_version,
+                scope: g.scope.clone(),
+                to,
+                agreed: Some(
+                    g.agreed
+                        .iter()
+                        .map(|j| RoleMembership {
+                            role: j.role.clone(),
+                            stay: j.stay.clone(),
+                            join_id: j.join_id.clone(),
+                        })
+                        .collect(),
+                ),
+                group_owner: Some(g.group_owner.clone()),
+                group_owner_term: None,
+                alone: matches!(g.ability.as_str(), "free_busy" | "create_event")
+                    .then_some(g.alone),
+            })
+        })
+        .collect()
 }
 
 /// One save's sealed plaintext.
