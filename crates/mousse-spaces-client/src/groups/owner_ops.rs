@@ -684,14 +684,24 @@ pub(crate) async fn group_policy(
     now: u64,
 ) -> Result<super::policy::PolicyState> {
     use super::policy::PolicySource;
-    let mut source = super::policy_local::GroupSource {
-        profile,
-        now,
-        found: None,
+    // The owner's term, read on both sides of the policy read, as agree does:
+    // the agreements a card list carries are judged in it.
+    let before = super::agree::term(&profile.groups, handle).await?;
+    let mut state = {
+        let mut source = super::policy_local::GroupSource {
+            profile: &mut *profile,
+            now,
+            found: None,
+        };
+        let access = source.access(handle).await?;
+        let view = source.view(handle).await?;
+        super::policy::build(handle, &access, &view, now)?
     };
-    let access = source.access(handle).await?;
-    let view = source.view(handle).await?;
-    super::policy::build(handle, &access, &view, now)
+    if super::agree::term(&profile.groups, handle).await? != before {
+        return Err(CANNOT_CHECK);
+    }
+    super::agree::in_term(&mut state, before);
+    Ok(state)
 }
 
 /// `groups.approvals.*`: profile-routed, with no `groupId`. Each Group the
