@@ -7,11 +7,11 @@ use spaces_core::{
     wire::{
         self,
         private::{
-            Add, Changed, Conversation, DeviceKeys, Devices, Entry, List, Listing, Open, Opened,
-            Rekey, Remove, Replier, Send as Reply, Sent, Start,
+            Add, Changed, Conversation, DeviceKey, DeviceKeys, Devices, Enroll, Enrolled, Entry,
+            List, Listing, Open, Opened, Rekey, Remove, Replier, Send as Reply, Sent, Start,
         },
     },
-    Id,
+    Id, PublicKey,
 };
 use spaces_store::{EpochKey, RemoteSession};
 
@@ -173,6 +173,32 @@ pub(crate) fn rekey(session: &RemoteSession<'_>, group: Id, body: &[u8]) -> Resu
 pub(crate) fn devices(session: &RemoteSession<'_>, body: &[u8]) -> Result<Vec<u8>> {
     open_gate()?;
     let r = Devices::decode(body)?;
-    let devices = session.private_devices(r.place, &r.members)?;
+    let devices = session
+        .private_devices(r.place, &r.members)?
+        .into_iter()
+        .map(|(member, device, seal, proof)| DeviceKey {
+            member,
+            device,
+            seal,
+            proof,
+        })
+        .collect();
     fits(DeviceKeys { devices }.encode())
+}
+
+/// Keep the caller device's seal key once its proof checks: signed by this
+/// device, for this Group, naming this seal key. The store checks the member
+/// named is the caller and the device is theirs and active.
+pub(crate) fn enroll(
+    session: &RemoteSession<'_>,
+    group: Id,
+    device: PublicKey,
+    body: &[u8],
+) -> Result<Vec<u8>> {
+    open_gate()?;
+    let r = Enroll::decode(body)?;
+    let member = wire::private::enrolled_member(&r.proof, group, device, r.key)
+        .map_err(|_| spaces_store::Error::from(spaces_core::Error::Denied))?;
+    session.private_enroll(member, device, r.key, &r.proof)?;
+    Ok(Enrolled.encode())
 }

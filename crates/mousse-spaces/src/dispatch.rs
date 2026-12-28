@@ -1172,6 +1172,10 @@ impl Engine {
                         crate::private::rekey(&session, group, &r.body)?
                     }
                     "private.devices" => crate::private::devices(&session, &r.body)?,
+                    "private.enroll" => {
+                        let group = proof.group().ok_or(wire::Invalid)?;
+                        crate::private::enroll(&session, group, proof.actor(), &r.body)?
+                    }
                     "channel.roster" => {
                         let (channel, list, after, limit) = ChannelRoster::parse(&r.body)?;
                         session

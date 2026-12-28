@@ -834,6 +834,7 @@ async fn session(
                     | "private.remove"
                     | "private.rekey"
                     | "private.devices"
+                    | "private.enroll"
             )
         }) else {
             let _ = timeout(
