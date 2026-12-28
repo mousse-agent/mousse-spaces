@@ -123,6 +123,14 @@ impl Endpoint {
 }
 
 impl BotClient<'_> {
+    /// Publish an approved card's reply through this bot's own session.
+    pub async fn approval_publish(
+        &mut self,
+        p: &spaces_core::wire::approvals::Publication,
+    ) -> Result<spaces_core::wire::approvals::Published> {
+        crate::owner::approval_publish(&mut self.transport, self.bot, self.owner, p).await
+    }
+
     pub fn bot(&self) -> Id {
         self.bot
     }

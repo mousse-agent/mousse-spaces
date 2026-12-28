@@ -5,6 +5,7 @@ mod directory;
 mod genesis;
 pub use genesis::GenesisStatus;
 mod outline;
+pub mod owner;
 mod pairing;
 pub mod private;
 mod renew;

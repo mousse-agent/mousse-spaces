@@ -84,7 +84,7 @@ fn sealing(_: spaces_seal::Error) -> Error {
 }
 
 /// What is sealed: the words and the bots they mention.
-fn payload(text: &str, mut mentions: Vec<Id>) -> Result<Vec<u8>> {
+pub(crate) fn payload(text: &str, mut mentions: Vec<Id>) -> Result<Vec<u8>> {
     mentions.sort_unstable();
     mentions.dedup();
     if text.trim().is_empty() || mentions.len() > MENTIONS {
