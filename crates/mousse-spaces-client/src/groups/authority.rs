@@ -30,6 +30,15 @@ use spaces_core::{
     Id,
 };
 
+/// Whether the Group's owner is one its verified genesis allows: the
+/// creating owner, or, under local authority only, a later owner whose term
+/// the server reports in the same `group.info` answer (field 7, above 0).
+/// Keeper Groups and changes without a reported term stay fenced.
+pub(crate) fn owner_verified(g: &spaces_client::GenesisStatus) -> bool {
+    !g.owner_changed
+        || (matches!(g.record.authority(), Signed::Local) && g.owner_term.is_some_and(|t| t > 0))
+}
+
 /// Who confirms effects in one Group, from its verified genesis.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Authority {
@@ -51,7 +60,7 @@ impl Authority {
         let Some(g) = genesis else {
             return Self::Unknown;
         };
-        if g.owner_changed || g.record.group != group {
+        if !owner_verified(g) || g.record.group != group {
             return Self::Unknown;
         }
         match g.record.authority() {
@@ -213,6 +222,7 @@ pub(crate) mod tests {
                 local,
             },
             owner_changed: false,
+            owner_term: Some(0),
         }
     }
 
@@ -258,6 +268,46 @@ pub(crate) mod tests {
             Authority::of(Some(&local), [1; 16], &other),
             Authority::Unknown
         );
+    }
+
+    #[test]
+    fn a_verified_owner_change_keeps_local_authority_and_nothing_else_does() {
+        let server = key(30).public_key();
+        let w = server.fingerprint();
+        // Handed over: the server reports the new owner's term.
+        let mut handed = genesis(None, true, w);
+        handed.owner_changed = true;
+        handed.owner_term = Some(7);
+        assert!(owner_verified(&handed));
+        assert_eq!(
+            Authority::of(Some(&handed), [1; 16], &server),
+            Authority::Local(w)
+        );
+        // A change with no reported term, or term 0: not verifiable.
+        for term in [None, Some(0)] {
+            let mut g = handed.clone();
+            g.owner_term = term;
+            assert!(!owner_verified(&g));
+            assert_eq!(
+                Authority::of(Some(&g), [1; 16], &server),
+                Authority::Unknown
+            );
+        }
+        // Keeper Groups stay fenced on any owner change.
+        let keepers = Keepers {
+            keeper: key(31).public_key(),
+            witness: key(32).public_key(),
+        };
+        let mut kept = genesis(Some(keepers), false, w);
+        kept.owner_changed = true;
+        kept.owner_term = Some(7);
+        assert!(!owner_verified(&kept));
+        assert_eq!(
+            Authority::of(Some(&kept), [1; 16], &server),
+            Authority::Unknown
+        );
+        // No change: verified whatever the term says.
+        assert!(owner_verified(&genesis(None, true, w)));
     }
 
     #[test]

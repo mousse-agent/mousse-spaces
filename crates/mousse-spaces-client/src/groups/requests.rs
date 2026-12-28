@@ -1522,7 +1522,9 @@ pub(crate) async fn local_chain(
     let status = client.genesis_status().await?;
     let mode = super::policy_local::mode(
         status.as_ref().map(|s| &s.record),
-        status.as_ref().is_some_and(|s| s.owner_changed),
+        status
+            .as_ref()
+            .is_some_and(|s| !super::authority::owner_verified(s)),
         client_group(&profile.groups, group)?,
     )?;
     if mode != super::policy_local::Mode::Local {

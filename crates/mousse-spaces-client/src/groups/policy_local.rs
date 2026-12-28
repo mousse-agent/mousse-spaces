@@ -50,9 +50,11 @@ pub enum Mode {
 }
 
 /// From the Group's verified genesis (`group.info` field 6) only.
-pub fn mode(genesis: Option<&GenesisRecord>, owner_changed: bool, group: Id) -> Result<Mode> {
+/// `owner_fenced`: the owner changed in a way that can't be verified
+/// (`authority::owner_verified`); a verified change is no fence.
+pub fn mode(genesis: Option<&GenesisRecord>, owner_fenced: bool, group: Id) -> Result<Mode> {
     let g = genesis.ok_or(CANNOT_CHECK)?;
-    ensure(!owner_changed && g.group == group)?;
+    ensure(!owner_fenced && g.group == group)?;
     Ok(match g.keepers {
         Some(_) => Mode::Keeper,
         None => Mode::Local,
@@ -377,7 +379,9 @@ impl PolicySource for GroupSource<'_> {
             .await?;
         let found = mode(
             status.as_ref().map(|s| &s.record),
-            status.as_ref().is_some_and(|s| s.owner_changed),
+            status
+                .as_ref()
+                .is_some_and(|s| !super::authority::owner_verified(s)),
             group,
         )?;
         match found {

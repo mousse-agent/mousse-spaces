@@ -203,7 +203,15 @@ pub(super) fn observe(db: &Connection, handle: &str, d: &GroupDirectory, seen: &
         Seen::Absent => (false, false),
         Seen::Held(s) => {
             let mine = d.my_member_id == s.record.owner_stay;
-            (true, s.owner_changed || (d.role == "owner") != mine)
+            // A verified owner change (`authority::owner_verified`) is no
+            // fence; any other change, or a directory that disagrees with
+            // the creating owner while none is reported, is.
+            let changed = if s.owner_changed {
+                !super::authority::owner_verified(s)
+            } else {
+                (d.role == "owner") != mine
+            };
+            (true, changed)
         }
     };
     let _ = fence_table(db).and_then(|()| {
@@ -286,6 +294,7 @@ mod tests {
                 local: false,
             },
             owner_changed: changed,
+            owner_term: None,
         }))
     }
 
@@ -320,6 +329,32 @@ mod tests {
         // Another member, the owner unchanged.
         observe(&db, "c", &dir(4, "member"), &held(2, false));
         assert!(!private_fenced(&db, "c"));
+    }
+
+    #[test]
+    fn a_verified_owner_change_is_no_fence_and_an_unverified_one_is() {
+        let handed = |term: Option<u64>| {
+            let Seen::Held(mut s) = held(2, true) else {
+                unreachable!()
+            };
+            s.record.local = true;
+            s.owner_term = term;
+            Seen::Held(s)
+        };
+        let db = Connection::open_in_memory().unwrap();
+        // Local authority, the new owner's term reported: the former owner
+        // (now a member) and the new owner both keep private work.
+        observe(&db, "a", &dir(2, "member"), &handed(Some(9)));
+        assert!(!private_fenced(&db, "a") && !owner_changed(&db, "a"));
+        observe(&db, "b", &dir(3, "owner"), &handed(Some(9)));
+        assert!(!private_fenced(&db, "b"));
+        // No term reported, or a non-local record: fenced, for good.
+        observe(&db, "c", &dir(2, "member"), &handed(None));
+        assert!(private_fenced(&db, "c") && owner_changed(&db, "c"));
+        observe(&db, "c", &dir(2, "member"), &handed(Some(9)));
+        assert!(private_fenced(&db, "c"));
+        observe(&db, "d", &dir(2, "member"), &held(2, true));
+        assert!(private_fenced(&db, "d"));
     }
 
     fn journaled(db: &Connection, handle: &str) -> bool {

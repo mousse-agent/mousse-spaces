@@ -372,7 +372,7 @@ pub(crate) async fn authority(
 ) -> Option<Verified> {
     use spaces_core::wire::genesis::Authority;
     match client.genesis_status().await {
-        Ok(Some(g)) if !g.owner_changed => match g.record.authority() {
+        Ok(Some(g)) if super::authority::owner_verified(&g) => match g.record.authority() {
             Authority::Local => Some(Verified::Local),
             Authority::Keepers(_) => Some(Verified::Keepers),
             Authority::Unspecified => None,

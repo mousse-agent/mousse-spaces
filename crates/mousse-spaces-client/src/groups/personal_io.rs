@@ -195,7 +195,7 @@ impl Ports for Live<'_> {
         // The verified genesis decides the mode. None, or one the owner or
         // creating device has moved away from: no verified authority.
         let genesis = client.genesis_status().await?.ok_or(CANNOT_CHECK)?;
-        if genesis.owner_changed {
+        if !super::authority::owner_verified(&genesis) {
             return Err(CANNOT_CHECK);
         }
         let list = client.roles().await?;
@@ -624,7 +624,7 @@ pub(super) async fn offered(
         return false;
     }
     match client.genesis_status().await {
-        Ok(Some(g)) if !g.owner_changed => match g.record.authority() {
+        Ok(Some(g)) if super::authority::owner_verified(&g) => match g.record.authority() {
             Authority::Local => true,
             Authority::Keepers(_) => editor,
             Authority::Unspecified => false,
