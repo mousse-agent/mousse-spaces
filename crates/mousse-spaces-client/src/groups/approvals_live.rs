@@ -1,7 +1,9 @@
 //! Approvals against a real single-server Group (local authority): a member
 //! asks the owner's personal bot in a private conversation, the owner's
-//! card is drawn from verified reads, the owner writes the words and
-//! allows them once, and the bot's reply is published with the server's
+//! card is drawn from verified reads, the bot's draft is asked of the
+//! owner's desktop (this test plays it: it hears the event, reads the
+//! context and supplies the words through the real calls), the owner
+//! changes the words and allows them once, and the bot's reply is published with the server's
 //! local receipt naming every reader, the bot and the epoch. A card whose
 //! asker left is void.
 //!
@@ -33,7 +35,8 @@ async fn first_handle(p: &mut Profile) -> String {
 }
 
 /// Draw the card for `request` as the profile's engine does when a request
-/// needs its owner (the same ports `groups.approvals.*` use).
+/// needs its owner (the same ports `groups.approvals.*` use). Returns the
+/// draft job it announced: the card waits, unseen, for its words.
 async fn propose(
     p: &mut Profile,
     handle: &str,
@@ -62,12 +65,70 @@ async fn propose(
     assert!(matches!(authority, Authority::Local(_)), "{authority:?}");
     let general = owner_ops::general(&mut client).await.unwrap();
     let io = OwnerIo::new(&mut client, handle.to_owned(), seal, general, authority);
-    // The owner's draft stands in for the tool-free draft run, which this
-    // device does not have: without one every card is drawn as nothing.
-    let mut ports =
-        ApprovalIo::new(io, vec![seat], Some(0), policy).with_test_draft("We launch soon.");
+    let mut ports = ApprovalIo::new(io, vec![seat], Some(0), policy);
     let mut engine = Approvals::new(&mut ports);
-    engine.propose(request).await.unwrap()
+    let drawn = engine.propose(request).await.unwrap();
+    assert_eq!(drawn["state"], "nothing", "{drawn}");
+    let events = engine.events();
+    let needed: Vec<&Value> = events
+        .iter()
+        .filter(|e| e["ev"] == "groups.approvals.draft.needed")
+        .collect();
+    assert_eq!(needed.len(), 1, "{events:?}");
+    // IDs only: never the question or any words.
+    let keys: Vec<&String> = needed[0].as_object().unwrap().keys().collect();
+    assert_eq!(keys.len(), 3, "{}", needed[0]);
+    assert_eq!(needed[0]["groupId"], handle);
+    for e in &events {
+        assert!(
+            !e.to_string().contains("launch") && !e.to_string().contains("menu"),
+            "{e}"
+        );
+    }
+    needed[0]["jobId"].as_str().unwrap().to_owned()
+}
+
+/// What the owner's desktop does for a draft job: read its context, and
+/// supply the bot's words. Both through the profile's own calls.
+async fn desktop_drafts(p: &mut Profile, job: &str, request: &str, bot: Id, text: &str) -> Value {
+    let context = call(p, Operation::ApprovalsDraftContext, json!({"jobId": job}))
+        .await
+        .unwrap();
+    assert_eq!(context["jobId"], job, "{context}");
+    assert_eq!(context["requestId"], request, "{context}");
+    assert_eq!(context["messageId"], request, "{context}");
+    assert_eq!(context["bot"]["botId"], hex::encode(bot), "{context}");
+    assert_eq!(context["bot"]["mousseBotId"], "bot-notes", "{context}");
+    assert_eq!(
+        context["bot"]["keyHash"].as_str().unwrap().len(),
+        64,
+        "{context}"
+    );
+    for k in [
+        "questionVersion",
+        "rightsVersion",
+        "sourceVersion",
+        "expires",
+        "issued",
+    ] {
+        assert!(context.get(k).is_some(), "{k}: {context}");
+    }
+    let supplied = call(
+        p,
+        Operation::ApprovalsDraftSupply,
+        json!({"jobId": job, "text": text}),
+    )
+    .await;
+    assert_eq!(supplied, Ok(json!({})));
+    // Supplied twice, the same answer, and nothing more.
+    let again = call(
+        p,
+        Operation::ApprovalsDraftSupply,
+        json!({"jobId": job, "text": text}),
+    )
+    .await;
+    assert_eq!(again, Ok(json!({})));
+    context
 }
 
 /// The owner admits a personal bot of theirs (`groups.personal.add`): its
@@ -114,6 +175,18 @@ pub(super) async fn admit_personal(
 /// The owner lets exactly `people` ask their personal bot, through
 /// `groups.rights.save`: the next sealed record and rights version.
 pub(super) async fn grant_answer(p: &mut Profile, handle: &str, bot: Id, op: &str, people: &[Id]) {
+    grant(p, handle, bot, op, people, &["answer"]).await;
+}
+
+/// The owner gives exactly `people` these abilities of their personal bot.
+pub(super) async fn grant(
+    p: &mut Profile,
+    handle: &str,
+    bot: Id,
+    op: &str,
+    people: &[Id],
+    abilities: &[&str],
+) {
     let read = call(
         p,
         Operation::RightsRead,
@@ -130,7 +203,9 @@ pub(super) async fn grant_answer(p: &mut Profile, handle: &str, bot: Id, op: &st
         Operation::RightsSave,
         json!({"groupId": handle, "opId": op, "expectedVersion": read["version"],
             "botId": hex::encode(bot), "rolesVersion": read["rolesVersion"],
-            "abilities": [{"abilityId": "answer", "version": 1, "to": to}]}),
+            "abilities": abilities.iter()
+                .map(|a| json!({"abilityId": a, "version": 1, "to": to}))
+                .collect::<Vec<_>>()}),
     )
     .await;
     assert!(saved.is_ok(), "{saved:?} {read}");
@@ -190,9 +265,18 @@ async fn an_approval_is_drawn_written_allowed_and_published_with_a_local_receipt
     )
     .await
     .unwrap();
-    // Her personal bot, admitted; Jo may ask it by her sealed grant.
+    // Her personal bot, admitted; Jo may ask it, and have its private
+    // answers, by her sealed grant.
     let (bot, secret) = admit_personal(&mut mina, &handle, &general, "notes").await;
-    grant_answer(&mut mina, &handle, bot, "grant-1", &[jo]).await;
+    grant(
+        &mut mina,
+        &handle,
+        bot,
+        "grant-1",
+        &[jo],
+        &["answer", "private_answers"],
+    )
+    .await;
     // Jo asks Mina's bot in a private conversation.
     let jo_handle = first_handle(&mut jo_p).await;
     let (_, _jo_watch) = super::watch(&mut jo_p, &watch(&jo_handle)).await.unwrap();
@@ -218,8 +302,36 @@ async fn an_approval_is_drawn_written_allowed_and_published_with_a_local_receipt
     let request = started["receipt"]["messageId"].as_str().unwrap().to_owned();
     let conversation = started["conversationId"].as_str().unwrap().to_owned();
 
-    // The card, from verified reads only.
-    let card = propose(&mut mina, &handle, g.group, &request, secret).await;
+    // The card, from verified reads only, waits unseen for its draft.
+    let job = propose(&mut mina, &handle, g.group, &request, secret).await;
+    let waiting = call(&mut mina, Operation::ApprovalsList, json!({}))
+        .await
+        .unwrap();
+    assert!(waiting["cards"].as_array().unwrap().is_empty(), "{waiting}");
+    // A restart's scan announces the same job again.
+    mina.take_events();
+    mina.raise_approvals(&handle, None).await;
+    let again: Vec<Value> = mina
+        .take_events()
+        .into_iter()
+        .filter(|e| e["ev"] == "groups.approvals.draft.needed")
+        .collect();
+    assert_eq!(
+        again,
+        vec![json!({"ev": "groups.approvals.draft.needed", "groupId": handle, "jobId": job})]
+    );
+    // The desktop drafts; the card opens with those words, and nothing is sent.
+    desktop_drafts(&mut mina, &job, &request, bot, "We launch soon.").await;
+    let listed = call(&mut mina, Operation::ApprovalsList, json!({}))
+        .await
+        .unwrap();
+    let card = listed["cards"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["messageId"] == request.as_str())
+        .unwrap_or_else(|| panic!("{listed}"))
+        .clone();
     let drawn = card.clone();
     assert_eq!(card["state"], "open", "{card}");
     assert_eq!(card["text"], "We launch soon.", "{card}");
@@ -324,7 +436,19 @@ async fn an_approval_is_drawn_written_allowed_and_published_with_a_local_receipt
     .await
     .unwrap();
     let request2 = second["receipt"]["messageId"].as_str().unwrap().to_owned();
-    let card2 = propose(&mut mina, &handle, g.group, &request2, secret).await;
+    let job2 = propose(&mut mina, &handle, g.group, &request2, secret).await;
+    desktop_drafts(&mut mina, &job2, &request2, bot, "Soup.").await;
+    let listed2 = call(&mut mina, Operation::ApprovalsList, json!({}))
+        .await
+        .unwrap();
+    let card2 = listed2["cards"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["messageId"] == request2.as_str())
+        .unwrap_or_else(|| panic!("{listed2}"))
+        .clone();
+    assert_eq!(card2["state"], "open", "{card2}");
     let revision = call(&mut jo_p, Operation::Info, json!({"groupId": jo_handle}))
         .await
         .unwrap()["revision"]
@@ -344,6 +468,14 @@ async fn an_approval_is_drawn_written_allowed_and_published_with_a_local_receipt
     )
     .await;
     assert_eq!(refused, Err("approval_void"));
+    // The asker gone, no draft context is given for that card any more.
+    let gone = call(
+        &mut mina,
+        Operation::ApprovalsDraftContext,
+        json!({"jobId": job2}),
+    )
+    .await;
+    assert!(gone.is_err(), "{gone:?}");
 
     drop(mina);
     drop(jo_p);
