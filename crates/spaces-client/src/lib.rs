@@ -2,6 +2,7 @@
 //! Each connection is bound to one Group and one fresh authentication proof.
 mod bot;
 mod directory;
+mod genesis;
 mod outline;
 mod pairing;
 mod renew;
