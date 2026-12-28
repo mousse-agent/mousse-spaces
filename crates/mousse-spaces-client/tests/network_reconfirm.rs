@@ -4,8 +4,8 @@
 //! changed key is never trusted this way.
 mod common;
 
-use common::{key, lan_ip, serve_lan};
-use mousse_spaces_client::{Enrollment, Operation, Profile};
+use common::{key, lan_ip, serve_named};
+use mousse_spaces_client::{Address, Endpoint, Enrollment, Operation, Profile};
 use serde_json::{json, Value};
 use spaces_client::locator::{Connection, Context, Destination, Format, Locator, Origin};
 use spaces_store::Service;
@@ -22,7 +22,30 @@ fn now() -> u64 {
 }
 
 fn fresh(root: &Path) -> Profile {
+    private(root);
     Profile::open_servers(root, [2; 16], vec![]).unwrap()
+}
+
+/// A profile folder only its owner may enter, as the profile requires.
+fn private(root: &Path) {
+    #[cfg(unix)]
+    common::protect(root, 0o700);
+    #[cfg(not(unix))]
+    let _ = root;
+}
+
+/// The test server `e` dialed by `host`, as it expects.
+fn by_name(e: &Endpoint, host: &str) -> Endpoint {
+    let Address::Socket(at) = e.address else {
+        panic!("a test server on an address")
+    };
+    Endpoint {
+        address: Address::Name {
+            host: host.into(),
+            port: at.port(),
+        },
+        ..e.clone()
+    }
 }
 
 /// `link` with its server named `host` instead, and `fingerprint` if given.
@@ -98,8 +121,14 @@ async fn a_known_public_server_found_on_a_private_address_is_reached_there_after
     let data = tempfile::tempdir().unwrap();
     let mut store = Service::open(data.path()).unwrap();
     let atlas = store.create(&key(3), [1; 16], "Atlas", "Mina").unwrap();
-    let (e, stop, task) = serve_lan(store, ip).await;
+    // The server by a host name, which resolves to its private address;
+    // the desktop dials it by that name too.
+    let host = "spaces.reconfirm.invalid";
+    spaces_client::resolve_name_for_tests(host, vec![ip]);
+    let (e, stop, task) = serve_named(store, ip, host).await;
+    let e = by_name(&e, host);
     let (desk_dir, root) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    private(desk_dir.path());
     let mut desk = Profile::open(
         desk_dir.path(),
         [1; 16],
@@ -118,9 +147,6 @@ async fn a_known_public_server_found_on_a_private_address_is_reached_there_after
         .as_str()
         .unwrap()
         .to_owned();
-    // The server by a host name, which resolves to its private address.
-    let host = "spaces.reconfirm.invalid";
-    spaces_client::resolve_name_for_tests(host, vec![ip]);
     let link = renamed(&invitation, host, None);
     let mut phone = fresh(root.path());
     let reviewed = review(&mut phone, &link).await.unwrap();
@@ -230,8 +256,14 @@ async fn a_member_reconfirms_its_groups_server_by_the_group_while_it_is_blocked(
     let data = tempfile::tempdir().unwrap();
     let mut store = Service::open(data.path()).unwrap();
     let atlas = store.create(&key(3), [1; 16], "Atlas", "Mina").unwrap();
-    let (e, stop, task) = serve_lan(store, ip).await;
+    // The server by a host name, which resolves to its private address;
+    // the desktop dials it by that name too.
+    let host = "spaces.member-reconfirm.invalid";
+    spaces_client::resolve_name_for_tests(host, vec![ip]);
+    let (e, stop, task) = serve_named(store, ip, host).await;
+    let e = by_name(&e, host);
     let (desk_dir, root) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    private(desk_dir.path());
     let mut desk = Profile::open(
         desk_dir.path(),
         [1; 16],
@@ -250,8 +282,6 @@ async fn a_member_reconfirms_its_groups_server_by_the_group_while_it_is_blocked(
         .as_str()
         .unwrap()
         .to_owned();
-    let host = "spaces.member-reconfirm.invalid";
-    spaces_client::resolve_name_for_tests(host, vec![ip]);
     let link = renamed(&invitation, host, None);
 
     // Joined by that name.
