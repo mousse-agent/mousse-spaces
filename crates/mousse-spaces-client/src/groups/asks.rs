@@ -53,7 +53,7 @@ pub(crate) fn encode(slips: &[Vec<u8>]) -> Vec<u8> {
 }
 
 /// What a reply's structured data carries.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Carried {
     /// No asks payload (none, or another kind of payload).
     Nothing,
