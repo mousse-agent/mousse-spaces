@@ -16,6 +16,7 @@ mod outbox;
 mod owner_ops;
 mod owner_stream;
 mod policy;
+mod policy_source;
 mod publication;
 mod requests;
 #[cfg(test)]
