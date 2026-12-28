@@ -7546,3 +7546,62 @@ async fn local_mode_agreements_and_receipts_against_a_real_server() {
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
 }
+
+/// After the Group's owner changes, nothing that depends on the office is
+/// decided from an earlier term: agree is no longer offered or decided.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_owner_change_leaves_no_earlier_term_to_agree_under() {
+    let root = Box::leak(Box::new(tempfile::tempdir().unwrap()));
+    let (store, g, bot, kim, _lee, _role) = agreement_group(root.path());
+    let (e, stop, task) = serve(store).await;
+    let (mina_dir, kim_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    #[cfg(unix)]
+    {
+        protect(mina_dir.path(), 0o700);
+        protect(kim_dir.path(), 0o700);
+    }
+    provision(mina_dir.path(), &e, 11, &[(g.group, 3)]);
+    provision(kim_dir.path(), &e, 12, &[(g.group, 4)]);
+    let mut m = Pipe::start(mina_dir.path());
+    m.hello();
+    let mh = m.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
+    m.call(
+        "groups.watch",
+        &json!({"groupId":mh,"channelIds":[hex::encode(g.general)]}),
+    );
+    ask(&mut m, "groups.private.channels", &json!({"groupId":mh}));
+    let at = json!({"groupId":mh,"botId":hex::encode(bot)});
+    let before = ask(&mut m, "groups.rights.read", &at)["result"].clone();
+    let agreement = before["agreements"][0].clone();
+    assert!(agreement.is_object(), "{before}");
+
+    // Mina hands the Group to Kim.
+    let revision = ask(&mut m, "groups.info", &json!({"groupId":mh}))["result"]["revision"].clone();
+    let offer = json!({"groupId":mh,"opId":"x1","expectedRevision":revision,
+        "successorMemberId":hex::encode(kim)});
+    let offered = ask(&mut m, "groups.transfer.offer", &offer)["result"].clone();
+    let mut k = Pipe::start(kim_dir.path());
+    k.hello();
+    let kh = k.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
+    let accept = json!({"groupId":kh,"opId":"a1","transferId":offered["transferId"],
+        "expectedRevision":revision});
+    assert_eq!(k.call("groups.transfer.accept", &accept)["result"]["state"], "accepted");
+    let status = ask(&mut m, "groups.transfer.status", &json!({"groupId":mh,"opId":"x1"}));
+    assert_eq!(status["result"]["state"], "committed", "{status}");
+    close(k);
+
+    // The earlier term's agreement decides nothing now.
+    let decide = json!({"groupId":mh,"opId":"late","expectedVersion":before["version"],
+        "botId":hex::encode(bot),"agreementId":agreement["agreementId"],"yes":true});
+    let late = ask(&mut m, "groups.rights.agree", &decide);
+    assert!(late.get("result").is_none(), "{late}");
+    assert!(
+        ["cannot_check", "stale_revision"].contains(&late["error"].as_str().unwrap()),
+        "{late}"
+    );
+    let methods = ask(&mut m, "groups.features", &json!({"groupId":mh}))["result"]["methods"].clone();
+    assert!(!methods.to_string().contains("groups.rights.agree"), "{methods}");
+    close(m);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
