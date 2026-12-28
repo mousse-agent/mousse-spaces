@@ -373,7 +373,8 @@ async fn creations_and_new_devices_go_to_the_server_they_name() {
     )
     .await
     .unwrap();
-    assert_eq!(c["trust"], "mismatch");
+    // Not a saved server: new, and confirming it still claims nothing.
+    assert_eq!(c["trust"], "new");
     let confirm = json!({"operationId":"pair-3","decision":"connect",
         "candidateId":c["candidateId"]});
     assert_eq!(
