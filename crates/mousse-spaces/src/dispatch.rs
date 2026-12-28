@@ -617,7 +617,6 @@ fn failure(
         // A lookup must never read a storage fault as proof of absence.
         _ if !established && !find => ("access_denied", 0),
         Some(Error::Busy) => ("busy", 1),
-        Some(Error::ReadersChanged) => ("readers_changed", 0),
         Some(Error::Storage(_) | Error::Io(_) | Error::Invalid | Error::Random) => {
             ("storage_unavailable", 1)
         }
