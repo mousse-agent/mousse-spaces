@@ -7037,3 +7037,44 @@ async fn a_personal_add_fails_closed_without_verified_role_joins() {
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
 }
+
+/// RELEASE BLOCKER kept explicit: an ordinary member (not an editor) who
+/// owns a personal bot gets `cannot_check` for list and add, and nothing is
+/// registered, until a verified consent view for non-editors exists.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_ordinary_member_cannot_add_a_personal_bot_yet() {
+    let root = Box::leak(Box::new(tempfile::tempdir().unwrap()));
+    let mut store = Service::open(root.path()).unwrap();
+    let g = store.create(&key(3), [1; 16], "Atlas", "Mina").unwrap();
+    let admit = Command::Admit {
+        display: "Jo".into(),
+        key: key(4).public_key(),
+        admin: false,
+    };
+    store
+        .session(g.group, &key(3))
+        .unwrap()
+        .apply([3; 16], 1, admit)
+        .unwrap();
+    let (e, stop, task) = serve(store).await;
+    let profile = tempfile::tempdir().unwrap();
+    let dir = profile.path();
+    #[cfg(unix)]
+    protect(dir, 0o700);
+    provision(dir, &e, 8, &[(g.group, 4)]);
+    let mut jo = Pipe::start(dir);
+    jo.hello();
+    let handle = jo.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
+    let group = json!({"groupId":handle});
+    let info = jo.call("groups.info", &group)["result"].clone();
+    assert_eq!(info["role"], "member", "{info}");
+    assert_eq!(jo.call("groups.personal.list", &group)["error"], "cannot_check");
+    let add = json!({"groupId":handle,"channelId":"05".repeat(16),"mousseBotId":"bot-notes",
+        "opId":"add-1","snapshotId":"0".repeat(64),"rolesVersion":1,"digest":"d".repeat(64),
+        "admission":{"owner":info["myMemberId"],"name":"Notes","about":"","skills":[],"grants":[]}});
+    assert_eq!(jo.call("groups.personal.add", &add)["error"], "cannot_check");
+    close(jo);
+    assert_eq!(count(dir, "SELECT count(*) FROM bot_keys"), 0);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}

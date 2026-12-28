@@ -135,6 +135,13 @@ impl Ports for Live<'_> {
         if d.my_member_id != self.me {
             return Err(personal::ACCESS_DENIED);
         }
+        // RELEASE BLOCKER, not a scope decision: an ordinary member who owns
+        // a personal bot has no verified view of role joins to consent to.
+        // The fix belongs to the limited-disclosure review (a verified
+        // consent view for non-editors). Until then: cannot_check.
+        if !matches!(d.role.as_str(), "owner" | "admin") {
+            return Err(CANNOT_CHECK);
+        }
         let list = client.roles().await?;
         let owner = d
             .members
