@@ -224,6 +224,24 @@ pub(crate) async fn term(groups: &[crate::profile::Binding], handle: &str) -> Re
     client.owner_term().await?.ok_or(CANNOT_CHECK)
 }
 
+/// Judge `state` in the Group owner's current term (`term`, read around the
+/// policy read). The policy source refuses any Group whose owner changed, so
+/// a state it gives is in the creating owner's term (0), and every grant
+/// naming that owner was made in it. No grant records its own term yet: in
+/// any later term nothing is marked, and each grant needs the new owner's
+/// agreement. Shared by agree and the approvals' agreements list.
+pub(crate) fn in_term(state: &mut super::policy::PolicyState, term: u64) {
+    state.group_owner_term = Some(term);
+    if term == 0 {
+        let owner = state.group_owner.clone();
+        for r in &mut state.rights {
+            if r.group_owner.as_deref() == Some(owner.as_str()) {
+                r.group_owner_term = Some(0);
+            }
+        }
+    }
+}
+
 /// The ports on this device for Group `handle`. Every call opens its own
 /// session, so the policy read and the owner stream never share a borrow.
 pub(crate) struct Native<'p> {
@@ -289,20 +307,7 @@ impl Ports for Native<'_> {
         if term(&self.profile.groups, group).await? != before {
             return Err(CANNOT_CHECK);
         }
-        state.group_owner_term = Some(before);
-        // The policy source refuses any Group whose owner changed, so a
-        // state it gives is in the creating owner's term (0), and every
-        // grant naming that owner was made in it. No grant records its own
-        // term yet: in any later term nothing is marked, and each grant
-        // needs the new owner's agreement.
-        if before == 0 {
-            let owner = state.group_owner.clone();
-            for r in &mut state.rights {
-                if r.group_owner.as_deref() == Some(owner.as_str()) {
-                    r.group_owner_term = Some(0);
-                }
-            }
-        }
+        in_term(&mut state, before);
         let read = serde_json::json!({"groupId": group, "botId": bot}).to_string();
         let rights = super::roles::read(self.profile, &read).await?;
         let version = rights["version"].as_u64().ok_or(CANNOT_CHECK)?;
