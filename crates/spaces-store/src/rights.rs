@@ -261,13 +261,37 @@ pub(crate) fn may_ask(db: &Connection, bot: Id, member: Id) -> Result<bool> {
     )?)
 }
 
+/// The server's rights confirmed at its verified head (its gate), asked
+/// inside the transaction that commits a bot's reply.
+pub trait Answers {
+    /// `member` may ask `bot` for an answer by a right confirmed now.
+    fn may_ask(&mut self, bot: Id, member: Id) -> std::result::Result<(), crate::Refused>;
+}
+
+/// Whether this Group's stored genesis names a keeper: then its rights have
+/// a confirmed source and the serving disk alone decides nothing (D5). A
+/// stored record that does not verify counts as naming one (fails closed).
+fn keeper_named(db: &Connection) -> Result<bool> {
+    let Some(stored) = crate::genesis::stored(db)? else {
+        return Ok(false);
+    };
+    Ok(
+        spaces_core::wire::genesis::GenesisRecord::verify_stored(&stored.signed)
+            .map_or(true, |r| r.keepers.is_some()),
+    )
+}
+
 /// Every bot reply must name a mention of itself in `channel` whose author
-/// may ask it now. With no right saved, nobody may, so nothing commits.
+/// may ask it now. With no right saved, nobody may, so nothing commits. In a
+/// Group whose genesis names a keeper the right must also be confirmed at the
+/// server's verified head (`answers`): a right found only on this disk, as
+/// after a restore, is cannot_check, and so is a reply with no `answers`.
 pub(crate) fn check_reply(
     db: &Connection,
     bot: Id,
     channel: Id,
     reply_to: Option<Id>,
+    answers: Option<&mut dyn Answers>,
 ) -> Result<()> {
     let Some(message) = reply_to else {
         return Err(Denied.into());
@@ -283,9 +307,18 @@ pub(crate) fn check_reply(
     } else {
         None
     };
-    match author {
-        Some(member) if may_ask(db, bot, member)? => Ok(()),
-        _ => Err(Denied.into()),
+    let member = match author {
+        Some(member) if may_ask(db, bot, member)? => member,
+        _ => return Err(Denied.into()),
+    };
+    if !keeper_named(db)? {
+        // No confirmed source for this Group's rights: the store decides.
+        return Ok(());
+    }
+    match answers.map(|a| a.may_ask(bot, member)) {
+        Some(Ok(())) => Ok(()),
+        Some(Err(crate::Refused::Denied)) => Err(Denied.into()),
+        Some(Err(crate::Refused::Unconfirmed)) | None => Err(crate::Error::Unconfirmed),
     }
 }
 

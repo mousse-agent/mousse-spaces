@@ -24,7 +24,7 @@ use groups_log::{DeviceId, Error, Stay};
 use mousse_net_core::cbor::Value;
 use mousse_net_core::identity::PublicKey;
 use spaces_core::Id;
-use spaces_store::{Commit, Confirm, ConfirmError, Release, Releaser};
+use spaces_store::{Answers, Authority, Commit, Confirm, ConfirmError, Refused, Release, Releaser};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -171,6 +171,50 @@ pub(crate) fn confirm_for(group: Id) -> Option<GateConfirm> {
 impl Confirm for GateConfirm {
     fn confirm(&mut self, c: &Commit) -> Result<Vec<u8>, ConfirmError> {
         installed().map_or(Err(ConfirmError::Unavailable), |g| g.confirm(self.group, c))
+    }
+}
+
+/// The gate's answer for one reader's device, asked by the store inside the
+/// transaction that serves restricted content (keys, entries, rows), so a
+/// revocation never falls between the check and the release.
+pub(crate) struct GateReader {
+    pub group: Id,
+    pub device: DeviceId,
+}
+
+impl Authority for GateReader {
+    fn reader(&mut self, member: Id) -> Result<(), Refused> {
+        match private_allowed(self.group, member, self.device) {
+            Ok(()) => Ok(()),
+            Err(Error::NotAllowed) => Err(Refused::Denied),
+            Err(_) => Err(Refused::Unconfirmed),
+        }
+    }
+}
+
+/// Whether `member` may ask `bot` for an answer by a right confirmed at the
+/// gate's fresh head (D5). Rights found only on the serving disk never
+/// count: with no confirmed `answer` right for the bot holding the member,
+/// it is `Unconfirmed` (cannot_check); a member absent or with a removal
+/// pending is `NotAllowed`. Never a pass on the disk's word.
+pub(crate) fn may_ask_confirmed(group: Id, bot: Id, member: Id) -> Result<(), Error> {
+    with_gate(|g| g.may_ask(group, bot, member))
+}
+
+/// A bot reply's right, confirmed at the gate's verified head: asked by the
+/// store inside the committing transaction for a Group whose genesis names a
+/// keeper. Anything the gate cannot confirm is cannot_check.
+pub(crate) struct GateAnswers {
+    pub group: Id,
+}
+
+impl Answers for GateAnswers {
+    fn may_ask(&mut self, bot: Id, member: Id) -> Result<(), Refused> {
+        match may_ask_confirmed(self.group, bot, member) {
+            Ok(()) => Ok(()),
+            Err(Error::NotAllowed) => Err(Refused::Denied),
+            Err(_) => Err(Refused::Unconfirmed),
+        }
     }
 }
 
@@ -489,6 +533,27 @@ impl PrivateGate {
             g.gate.removal_refused(member);
             g.pending.remove(&member);
         });
+    }
+
+    /// See [`may_ask_confirmed`].
+    pub(crate) fn may_ask(&self, group: Id, bot: Id, member: Id) -> Result<(), Error> {
+        self.with_group(group, |g| {
+            confirmed(g)?;
+            let state = g.gate.state();
+            if !state.members.contains(&member) || g.pending.contains(&member) {
+                return Err(Error::NotAllowed);
+            }
+            let held = state
+                .rights
+                .values()
+                .any(|r| r.bot == bot && r.ability == "answer" && state.holds(&r.id, &member));
+            if held {
+                Ok(())
+            } else {
+                Err(Error::Unconfirmed)
+            }
+        })
+        .unwrap_or(Err(Error::Unconfirmed))
     }
 
     /// Release an approval publication with `group`'s keeper: a restricted
@@ -1321,6 +1386,56 @@ pub(crate) mod tests {
             gate.release(G, &publication(12, vec![ANA, PRIYA])),
             Err(ConfirmError::Unavailable)
         );
+    }
+
+    fn answer(id: u8, version: u32, bot: [u8; 16], to: Vec<groups_log::entry::Subject>) -> Change {
+        Change::Right(groups_log::entry::Right {
+            id: [id; 16],
+            version,
+            bot,
+            ability: "answer".into(),
+            to,
+        })
+    }
+
+    #[test]
+    fn may_ask_counts_only_rights_confirmed_at_the_head() {
+        use groups_log::entry::Subject;
+        const BOT: [u8; 16] = [70; 16];
+        let gate = setup();
+        priya_joins(1);
+        assert_eq!(gate.start(G), Ok(()));
+        // Whatever the serving disk says, no confirmed right: cannot_check.
+        assert_eq!(gate.may_ask(G, BOT, PRIYA), Err(Error::Unconfirmed));
+        // Confirmed for Priya at the keeper and witness: she may ask.
+        confirm(3, answer(80, 1, BOT, vec![Subject::Person(PRIYA)]), true);
+        // Not yet folded here: the keeper is ahead, nothing passes.
+        assert_eq!(gate.may_ask(G, BOT, PRIYA), Err(Error::Unconfirmed));
+        assert_eq!(gate.start(G), Ok(()));
+        assert_eq!(gate.may_ask(G, BOT, PRIYA), Ok(()));
+        assert_eq!(gate.may_ask(G, BOT, ANA), Err(Error::Unconfirmed));
+        assert_eq!(gate.may_ask(G, [71; 16], PRIYA), Err(Error::Unconfirmed));
+        // A pending removal stops it at once, before the keeper confirms.
+        gate.removal_pending(G, PRIYA);
+        assert_eq!(gate.may_ask(G, BOT, PRIYA), Err(Error::NotAllowed));
+        gate.removal_refused(G, PRIYA);
+        assert_eq!(gate.may_ask(G, BOT, PRIYA), Ok(()));
+        // Revoked at the keeper: refused before and after this server folds it.
+        confirm(
+            4,
+            Change::RightRevoked {
+                right: [80; 16],
+                version: 2,
+            },
+            true,
+        );
+        assert_eq!(gate.may_ask(G, BOT, PRIYA), Err(Error::Unconfirmed));
+        assert_eq!(gate.start(G), Ok(()));
+        assert_eq!(gate.may_ask(G, BOT, PRIYA), Err(Error::Unconfirmed));
+        // Rejoining later is a new membership period: no grant comes back.
+        confirm(5, member(PRIYA, false), true);
+        assert_eq!(gate.start(G), Ok(()));
+        assert_eq!(gate.may_ask(G, BOT, PRIYA), Err(Error::NotAllowed));
     }
 
     #[test]

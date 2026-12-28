@@ -12,7 +12,8 @@ pub use devices::{Device, Devices};
 mod bots;
 pub use bots::{BotIdentity, BotSession, Mention, Sent};
 pub use private::{
-    EpochKey, PrivateEntry, PrivateKey, PrivateOpen, PrivatePlace, PrivateRow, Replier, SealDevice,
+    Authority, EpochKey, PrivateEntry, PrivateKey, PrivateOpen, PrivatePlace, PrivateRow, Refused,
+    Replier, SealDevice,
 };
 mod departure;
 pub use departure::Departed;
@@ -36,6 +37,7 @@ mod read_state;
 mod recovery;
 mod retention;
 mod rights;
+pub use rights::Answers;
 #[cfg(test)]
 mod side_by_side;
 pub use retention::MAX_DAYS as MAX_RETENTION_DAYS;

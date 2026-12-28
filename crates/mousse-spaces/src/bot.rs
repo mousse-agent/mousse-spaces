@@ -100,7 +100,19 @@ pub(crate) fn respond(
         }
         "send" => {
             let (signed, meta, reply_to) = bot_send_body(&r.body)?;
-            let ack = session.send(&signed, &meta.ok_or(wire::Invalid)?, reply_to, now)?;
+            // In a keeper-named Group the reply's right counts only as
+            // confirmed at the gate's verified head (D5), asked at commit.
+            crate::gate_config::ensure_bot(&session);
+            let mut answers = crate::gate::GateAnswers {
+                group: session.group(),
+            };
+            let ack = session.send_answered(
+                &signed,
+                &meta.ok_or(wire::Invalid)?,
+                reply_to,
+                Some(&mut answers),
+                now,
+            )?;
             ack_body(&ack)
         }
         // Resolve a lost acknowledgement by message ID; never sends. An

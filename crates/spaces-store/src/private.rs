@@ -570,6 +570,32 @@ fn store_key(db: &Connection, id: Id, epoch: u64, key: &EpochKey) -> Result<()> 
     Ok(())
 }
 
+/// Why the server's authority refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refused {
+    /// Not a reader now: removed, removal pending, or a device revoked.
+    Denied,
+    /// Current authority could not be established (no fresh head proof).
+    Unconfirmed,
+}
+
+/// The server's confirmed authority (its gate at a fresh keeper and witness
+/// head), asked inside the transaction that serves restricted content, so a
+/// revocation cannot fall between the check and the release (D5). What the
+/// serving disk alone says is never enough.
+pub trait Authority {
+    /// The caller, reading as `member`, may be served restricted content now.
+    fn reader(&mut self, member: Id) -> std::result::Result<(), Refused>;
+}
+
+fn cleared(authority: Option<&mut dyn Authority>, member: Id) -> Result<()> {
+    match authority.map(|a| a.reader(member)) {
+        Some(Ok(())) => Ok(()),
+        Some(Err(Refused::Denied)) => Err(Denied.into()),
+        Some(Err(Refused::Unconfirmed)) | None => Err(crate::Error::Unconfirmed),
+    }
+}
+
 /// How a reply is admitted: released now by the keeper, or already released
 /// by an approval publication (its receipt names the same message and every
 /// reader of the epoch, checked here again).
@@ -692,6 +718,12 @@ fn append(
     };
     if epoch != current || members(db, id)? != (readers.clone(), bots.clone()) {
         return Err(crate::Error::ReadersChanged);
+    }
+    // A bot's private answer needs an asker whose right is confirmed at the
+    // gate's head (D5); a private send names none, so only an approval
+    // publication, released with the owner's confirmed consent, gets in.
+    if matches!(actor, Principal::Bot(_)) && matches!(admit, Admit::Keeper(_)) {
+        return Err(crate::Error::Unconfirmed);
     }
     // Released to every reader of this epoch, or nothing is stored.
     let receipt = match admit {
@@ -1061,14 +1093,27 @@ impl Session<'_> {
         })
     }
 
-    pub fn private_open(&self, id: Id, after: u64) -> Result<PrivateOpen> {
-        self.private_open_at(id, after, crate::retention::now())
+    /// Only once `authority` clears the caller, in the same transaction.
+    pub fn private_open(
+        &self,
+        id: Id,
+        after: u64,
+        authority: Option<&mut dyn Authority>,
+    ) -> Result<PrivateOpen> {
+        self.private_open_at(id, after, authority, crate::retention::now())
     }
 
     /// [`Self::private_open`] as of `now`: nothing at or below the
     /// retention floor is returned.
-    pub fn private_open_at(&self, id: Id, after: u64, now: u64) -> Result<PrivateOpen> {
+    pub fn private_open_at(
+        &self,
+        id: Id,
+        after: u64,
+        authority: Option<&mut dyn Authority>,
+        now: u64,
+    ) -> Result<PrivateOpen> {
         self.transaction(Deferred, |db, actor| {
+            cleared(authority, reader(db, &actor)?.0)?;
             let floor = retention_floor(db, id, now)?;
             let from = reads_from(db, &actor, id)?
                 .ok_or(Denied)?
@@ -1261,14 +1306,25 @@ impl Session<'_> {
 
     /// The private conversations in `channel` the caller reads, each with
     /// its exact count and repliers as this caller sees them.
-    pub fn private_list(&self, channel: Id) -> Result<Vec<PrivateRow>> {
-        self.private_list_at(channel, crate::retention::now())
+    /// Only once `authority` clears the caller, in the same transaction.
+    pub fn private_list(
+        &self,
+        channel: Id,
+        authority: Option<&mut dyn Authority>,
+    ) -> Result<Vec<PrivateRow>> {
+        self.private_list_at(channel, authority, crate::retention::now())
     }
 
     /// [`Self::private_list`] as of `now`: replies at or below the retention
     /// floor never count.
-    pub fn private_list_at(&self, channel: Id, now: u64) -> Result<Vec<PrivateRow>> {
+    pub fn private_list_at(
+        &self,
+        channel: Id,
+        authority: Option<&mut dyn Authority>,
+        now: u64,
+    ) -> Result<Vec<PrivateRow>> {
         self.transaction(Deferred, |db, actor| {
+            cleared(authority, reader(db, &actor)?.0)?;
             actor.channel(db, channel)?;
             if !exists(db)? {
                 return Ok(Vec::new());
@@ -1463,6 +1519,17 @@ pub(crate) fn forget_bot(db: &Connection, bot: Id) -> Result<()> {
     Ok(())
 }
 
+/// The gate double for tests: every reader is cleared.
+#[cfg(test)]
+pub(crate) struct Cleared;
+
+#[cfg(test)]
+impl Authority for Cleared {
+    fn reader(&mut self, _: Id) -> std::result::Result<(), Refused> {
+        Ok(())
+    }
+}
+
 /// A keeper double for tests: releases each send to exactly the readers
 /// asked, or (`owner_only`) to one reader alone, or not at all.
 #[cfg(test)]
@@ -1541,20 +1608,34 @@ mod tests {
         let denied = |r: Result<()>| matches!(r, Err(crate::Error::Policy(Denied)));
 
         store.with(g.group, |db| mark_pending(db, g.owner)).unwrap();
-        assert!(denied(mina().private_open(conv, 0).map(|_| ())));
+        assert!(denied(
+            mina()
+                .private_open(conv, 0, Some(&mut crate::private::Cleared))
+                .map(|_| ())
+        ));
         assert!(denied(
             mina()
                 .private_send(conv, 1, &msg(conv, 3), Some(&mut Released))
                 .map(|_| ())
         ));
         assert!(denied(mina().private_rekey(conv, 1, &sealed)));
-        assert!(mina().private_list(g.general).unwrap().is_empty());
+        assert!(mina()
+            .private_list(g.general, Some(&mut crate::private::Cleared))
+            .unwrap()
+            .is_empty());
 
         // The keeper refused the removal: everything is as before.
         store
             .with(g.group, |db| clear_pending(db, g.owner))
             .unwrap();
-        assert_eq!(mina().private_open(conv, 0).unwrap().entries.len(), 1);
+        assert_eq!(
+            mina()
+                .private_open(conv, 0, Some(&mut crate::private::Cleared))
+                .unwrap()
+                .entries
+                .len(),
+            1
+        );
         assert_eq!(
             mina()
                 .private_send(conv, 1, &msg(conv, 3), Some(&mut Released))
@@ -1626,7 +1707,10 @@ mod tests {
         };
         // No keeper: the whole start is undone.
         assert!(matches!(start(None), Err(crate::Error::Unconfirmed)));
-        assert!(mina().private_list(g.general).unwrap().is_empty());
+        assert!(mina()
+            .private_list(g.general, Some(&mut crate::private::Cleared))
+            .unwrap()
+            .is_empty());
         assert_eq!(start(Some(&mut Released)).unwrap(), 1);
 
         let reply = msg(conv, 3, "c2VhbGVk");
@@ -1658,7 +1742,14 @@ mod tests {
             send(Some(&mut conflict)),
             Err(crate::Error::Policy(Conflict))
         ));
-        assert_eq!(mina().private_open(conv, 0).unwrap().entries.len(), 1);
+        assert_eq!(
+            mina()
+                .private_open(conv, 0, Some(&mut crate::private::Cleared))
+                .unwrap()
+                .entries
+                .len(),
+            1
+        );
 
         // Released to Mina and Bob: stored with its receipt.
         assert_eq!(send(Some(&mut Released)).unwrap(), 2);
@@ -1691,5 +1782,214 @@ mod tests {
             })
             .unwrap();
         assert_eq!(receipts, 2);
+    }
+
+    /// A gate double: refuses as told, and remembers whom it was asked.
+    struct Gate {
+        refuse: Option<Refused>,
+        asked: Vec<Id>,
+    }
+    impl Authority for Gate {
+        fn reader(&mut self, member: Id) -> std::result::Result<(), Refused> {
+            self.asked.push(member);
+            self.refuse.map_or(Ok(()), Err)
+        }
+    }
+
+    #[test]
+    fn restricted_reads_are_cleared_by_the_gate_inside_the_read() {
+        let root = tempfile::tempdir().unwrap();
+        let mut store = Service::open(root.path()).unwrap();
+        let g = store.create(&key(1), [1; 16], "Atlas", "Mina").unwrap();
+        let mina = || store.session(g.group, &key(1)).unwrap();
+        let admit = |op: u8, rev: u64, n: u8| {
+            mina()
+                .apply(
+                    [op; 16],
+                    rev,
+                    spaces_core::Command::Admit {
+                        display: "Bob".into(),
+                        key: key(n).public_key(),
+                        admin: false,
+                    },
+                )
+                .unwrap()
+                .id
+        };
+        let bob = admit(2, 1, 2);
+        let msg = |channel: Id, id: u8| {
+            Message {
+                group: g.group,
+                channel,
+                id: [id; 16],
+                member: g.owner,
+                author: key(1).public_key(),
+                created: 1,
+                text: "c2VhbGVk".into(),
+            }
+            .signed(&key(1))
+            .unwrap()
+        };
+        mina().send_with(&msg(g.general, 1), None, 1).unwrap();
+        let conv = [9; 16];
+        let sealed = EpochKey {
+            readers: sorted(&[g.owner, bob]),
+            bots: vec![],
+            devices: vec![],
+            record: vec![1],
+        };
+        mina()
+            .private_start(
+                conv,
+                g.general,
+                Some([1; 16]),
+                &[bob],
+                &msg(conv, 2),
+                &sealed,
+                Some(&mut Released),
+            )
+            .unwrap();
+        mina()
+            .private_send(conv, 1, &msg(conv, 3), Some(&mut Released))
+            .unwrap();
+        let as_bob = || store.session(g.group, &key(2)).unwrap();
+
+        // Rights and readers found only on this disk are not enough: no gate,
+        // or a gate that cannot confirm now, is cannot_check (D5).
+        assert!(matches!(
+            as_bob().private_open(conv, 0, None),
+            Err(crate::Error::Unconfirmed)
+        ));
+        assert!(matches!(
+            as_bob().private_list(g.general, None),
+            Err(crate::Error::Unconfirmed)
+        ));
+        let mut unsure = Gate {
+            refuse: Some(Refused::Unconfirmed),
+            asked: vec![],
+        };
+        assert!(matches!(
+            as_bob().private_open(conv, 0, Some(&mut unsure)),
+            Err(crate::Error::Unconfirmed)
+        ));
+        // The gate is asked about the caller's own membership.
+        assert_eq!(unsure.asked, [bob]);
+        let mut gone = Gate {
+            refuse: Some(Refused::Denied),
+            asked: vec![],
+        };
+        assert!(matches!(
+            as_bob().private_list(g.general, Some(&mut gone)),
+            Err(crate::Error::Policy(Denied))
+        ));
+
+        // Cleared: Bob reads the first page.
+        let mut ok = Gate {
+            refuse: None,
+            asked: vec![],
+        };
+        assert_eq!(
+            as_bob()
+                .private_open(conv, 0, Some(&mut ok))
+                .unwrap()
+                .entries
+                .len(),
+            2
+        );
+        // Removed between pages: the next page gives him nothing, gate or not.
+        mina().private_remove(conv, bob).unwrap();
+        assert!(matches!(
+            as_bob().private_open(conv, 1, Some(&mut ok)),
+            Err(crate::Error::Policy(Denied))
+        ));
+        assert!(as_bob()
+            .private_list(g.general, Some(&mut ok))
+            .unwrap()
+            .is_empty());
+
+        // He leaves the Group and comes back: a new membership period, and
+        // nothing of before comes back with it.
+        let rev = mina().view().unwrap().revision;
+        mina()
+            .apply([3; 16], rev, spaces_core::Command::RemoveMember(bob))
+            .unwrap();
+        let rev = mina().view().unwrap().revision;
+        let again = admit(4, rev, 5);
+        assert_ne!(again, bob);
+        let as_again = store.session(g.group, &key(5)).unwrap();
+        assert!(matches!(
+            as_again.private_open(conv, 0, Some(&mut ok)),
+            Err(crate::Error::Policy(Denied))
+        ));
+        assert!(as_again
+            .private_list(g.general, Some(&mut ok))
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn a_bot_answers_privately_only_through_an_approval_release() {
+        let root = tempfile::tempdir().unwrap();
+        let mut store = Service::open(root.path()).unwrap();
+        let g = store.create(&key(1), [1; 16], "Atlas", "Mina").unwrap();
+        let mina = || store.session(g.group, &key(1)).unwrap();
+        let bot = mina()
+            .apply(
+                [2; 16],
+                1,
+                spaces_core::Command::RegisterBot {
+                    name: "Helper".into(),
+                    key: key(9).public_key(),
+                },
+            )
+            .unwrap()
+            .id;
+        let msg = |channel: Id, id: u8, author: u8| {
+            Message {
+                group: g.group,
+                channel,
+                id: [id; 16],
+                member: g.owner,
+                author: key(author).public_key(),
+                created: 1,
+                text: "c2VhbGVk".into(),
+            }
+            .signed(&key(author))
+            .unwrap()
+        };
+        mina().send_with(&msg(g.general, 1, 1), None, 1).unwrap();
+        let conv = [9; 16];
+        let sealed = EpochKey {
+            readers: vec![g.owner],
+            bots: vec![bot],
+            devices: vec![],
+            record: vec![1],
+        };
+        mina()
+            .private_start(
+                conv,
+                g.general,
+                Some([1; 16]),
+                &[],
+                &msg(conv, 2, 1),
+                &sealed,
+                Some(&mut Released),
+            )
+            .unwrap();
+        // A bot's private send names no asker whose right the gate could
+        // confirm: cannot_check, even with the keeper releasing it.
+        let as_bot = store.session(g.group, &key(9)).unwrap();
+        assert!(matches!(
+            as_bot.private_send(conv, 1, &msg(conv, 3, 9), Some(&mut Released)),
+            Err(crate::Error::Unconfirmed)
+        ));
+        assert_eq!(
+            mina()
+                .private_open(conv, 0, Some(&mut Cleared))
+                .unwrap()
+                .entries
+                .len(),
+            1
+        );
     }
 }
