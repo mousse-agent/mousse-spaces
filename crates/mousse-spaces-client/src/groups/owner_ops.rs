@@ -631,6 +631,8 @@ mod tests {
             "groups.owner.current",
             "groups.owner.verified",
             "groups.wake.take",
+            "groups.wake.verified",
+            "groups.wake.open",
             "groups.requests.list",
             "groups.approvals.list",
         ];

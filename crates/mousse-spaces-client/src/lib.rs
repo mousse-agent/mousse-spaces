@@ -152,6 +152,10 @@ pub enum Operation {
     OwnerVerified,
     #[serde(rename = "groups.wake.take")]
     WakeTake,
+    #[serde(rename = "groups.wake.verified")]
+    WakeVerified,
+    #[serde(rename = "groups.wake.open")]
+    WakeOpen,
     #[serde(rename = "groups.owner.tools.observe")]
     OwnerToolsObserve,
     #[serde(rename = "groups.owner.session")]

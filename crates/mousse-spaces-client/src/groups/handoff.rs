@@ -171,7 +171,9 @@ pub(crate) fn expires(chain: &Chain, h: &Handoff) -> Result<u64> {
 
 /// The desktop `PolicyRequest` of a verified chain, under this profile's
 /// handle for the Group. People are their member IDs (stays).
-pub(crate) fn request_json(chain: &Chain, handle: &str, audience: u64) -> Value {
+/// `read` is the one item the request read: the asker's signed question,
+/// read by the request conversation's live verified readers.
+pub(crate) fn request_json(chain: &Chain, handle: &str, audience: u64, readers: &[Id]) -> Value {
     let s = &chain.slip;
     let steps: Vec<Value> = chain
         .steps
@@ -197,7 +199,11 @@ pub(crate) fn request_json(chain: &Chain, handle: &str, audience: u64) -> Value 
     json!({"verified":true,"session":"group",
         "slip":{"id":hex::encode(s.request),"group":handle,"asker":hex::encode(s.asker),
             "bot":hex::encode(s.bot),"place":hex::encode(s.place),"question":hex::encode(s.question)},
-        "steps":steps,"read":[],"audienceVersion":audience})
+        "steps":steps,
+        "read":[{"id":hex::encode(s.question),"group":handle,"place":hex::encode(s.place),
+            "readers":readers.iter().map(hex::encode).collect::<Vec<_>>(),"from":[],
+            "wordsBy":hex::encode(s.asker)}],
+        "audienceVersion":audience})
 }
 
 /// The receiver's fence: its handle, the pass's own link, its live versions,
@@ -276,6 +282,142 @@ pub(crate) async fn find(
         ensure(read <= MAX_READ)?;
     }
     Ok(found.map(|h| (h, now)))
+}
+
+// ——— Receive: the returned result ———
+
+/// One sealed reply's envelope checked as the `result` for this request and
+/// step (the pass from this profile's bot). `Ok(None)`: not it. `Err`: it
+/// claims to be and doesn't bind. `to_owner` owns the bot passed to;
+/// `fence` is the caller's, whose route and audience must be the sealed ones.
+pub(crate) fn check_result(
+    data: &[u8],
+    author: Id,
+    to_owner: Id,
+    request: Id,
+    step: &wire::Hash,
+    fence: &Value,
+) -> Result<Option<(Value, u64, Vec<String>, Vec<String>)>> {
+    let Ok(env) = serde_json::from_slice::<Value>(data) else {
+        return Ok(None);
+    };
+    let (sealed, message) = (&env["fence"], &env["message"]);
+    let mine = env["v"] == ENVELOPE
+        && message["kind"] == "result"
+        && sealed["requestId"] == hex::encode(request)
+        && sealed["step"] == hex::encode(step);
+    if !mine {
+        return Ok(None);
+    }
+    let m = message.as_object().ok_or(CANNOT_CHECK)?;
+    ensure(m.len() == 3 && m.contains_key("data") && m.contains_key("item"))?;
+    ensure(env["commitment"] == digest(&json!({"fence": sealed, "message": message}))?)?;
+    let op = digest(&json!([
+        "group-ability",
+        sealed["group"],
+        sealed["requestId"],
+        sealed["step"],
+        "result"
+    ]))?;
+    ensure(env["opId"] == op)?;
+    ensure(author == to_owner && env["owner"] == hex::encode(author))?;
+    ensure(
+        sealed["route"] == fence["route"] && sealed["audienceVersion"] == fence["audienceVersion"],
+    )?;
+    let ids = |v: &Value| -> Result<Vec<String>> {
+        let mut out = v
+            .as_array()
+            .ok_or(CANNOT_CHECK)?
+            .iter()
+            .map(|x| x.as_str().map(str::to_owned).ok_or(CANNOT_CHECK))
+            .collect::<Result<Vec<_>>>()?;
+        out.sort();
+        Ok(out)
+    };
+    let (readers, bots) = (ids(&env["readers"])?, ids(&env["bots"])?);
+    ensure(
+        sealed["route"]["do"] == "go"
+            && ids(&sealed["route"]["readers"])? == readers
+            && ids(&sealed["route"]["botIds"])? == bots,
+    )?;
+    let epoch = env["epoch"].as_u64().ok_or(CANNOT_CHECK)?;
+    Ok(Some((
+        json!({"data": message["data"], "item": message["item"]}),
+        epoch,
+        readers,
+        bots,
+    )))
+}
+
+/// Open the result for `step` of `request`: the step must be a verified
+/// pass from a bot of this member's to another member's bot, and the
+/// result that bot's owner sealed back to exactly the conversation's live
+/// readers. Not published yet is `unavailable`.
+pub(crate) async fn open_result(
+    profile: &mut super::Profile,
+    handle: &str,
+    request: Id,
+    step: &wire::Hash,
+    fence: &Value,
+) -> Result<Value> {
+    let chain = super::requests::local_chain(profile, handle, request).await?;
+    let at = chain
+        .links
+        .iter()
+        .position(|l| l == step)
+        .ok_or(CANNOT_CHECK)?;
+    let pass = at
+        .checked_sub(1)
+        .and_then(|i| chain.steps.get(i))
+        .ok_or(CANNOT_CHECK)?;
+    let Move::Pass { from, to, .. } = &pass.action else {
+        return Err(CANNOT_CHECK);
+    };
+    let seal = super::private::seal_key(&profile.db, handle)?;
+    let (mut client, d) = super::private::session(&profile.groups, handle).await?;
+    let owner = |bot: &Id| {
+        d.bots
+            .iter()
+            .find(|b| b.id == *bot)
+            .map(|b| b.owner_member_id)
+    };
+    ensure(owner(from) == Some(client.member()))?;
+    let to_owner = owner(to).ok_or(CANNOT_CHECK)?;
+    let conversation = chain.slip.place;
+    let now = super::private::find(&mut client, &d, conversation).await?;
+    let hexes = |v: &[Id]| {
+        let mut out = v.iter().map(hex::encode).collect::<Vec<_>>();
+        out.sort();
+        out
+    };
+    let (mut after, mut read, mut found) = (0, 0usize, None::<Value>);
+    loop {
+        let opened = client.private_open(conversation, after, &seal).await?;
+        if opened.replies.is_empty() {
+            break;
+        }
+        for r in &opened.replies {
+            after = after.max(r.seq);
+            read += 1;
+            let Some(data) = r.data.as_deref() else {
+                continue;
+            };
+            if let Some((out, epoch, readers, bots)) =
+                check_result(data, r.message.member, to_owner, request, step, fence)?
+            {
+                let (kr, kb) = opened.readers.get(&r.epoch).ok_or(CANNOT_CHECK)?;
+                ensure(epoch == r.epoch && readers == hexes(kr) && bots == hexes(kb))?;
+                // Still exactly who reads the conversation now.
+                ensure(readers == hexes(&now.readers) && bots == hexes(&now.bots))?;
+                if found.as_ref().is_some_and(|f| *f != out) {
+                    return Err(CANNOT_CHECK);
+                }
+                found = Some(out);
+            }
+        }
+        ensure(read <= MAX_READ)?;
+    }
+    found.ok_or(crate::UNAVAILABLE)
 }
 
 #[cfg(test)]
@@ -395,6 +537,73 @@ mod tests {
         assert_eq!(
             check(b"not json", ANA, ANA, REQUEST, &PREV, BOT, pass),
             Ok(None)
+        );
+    }
+
+    fn result_envelope(author: Id, route_readers: &[Id], readers: &[Id]) -> (Vec<u8>, Value) {
+        let hexes = |v: &[Id]| v.iter().map(hex::encode).collect::<Vec<_>>();
+        let route = json!({"do":"go","place":hex::encode([5u8; 16]),
+            "readers":hexes(route_readers),"botIds":[hex::encode(BOT)]});
+        let fence = json!({"group":"kim-handle","requestId":hex::encode(REQUEST),
+            "step":hex::encode(PREV),"audienceVersion":4,"sourceVersion":"s",
+            "rightsVersion":"r","route":route});
+        let message = json!({"kind":"result","data":{"slots":[]},"item":{"id":"i1"}});
+        let commitment = digest(&json!({"fence":fence,"message":message})).unwrap();
+        let op = digest(&json!([
+            "group-ability",
+            "kim-handle",
+            hex::encode(REQUEST),
+            hex::encode(PREV),
+            "result"
+        ]))
+        .unwrap();
+        let env = json!({"v":1,"opId":op,"commitment":commitment,"fence":fence,
+            "message":message,"epoch":2,"readers":hexes(readers),
+            "bots":[hex::encode(BOT)],"owner":hex::encode(author)});
+        // The caller's own fence: its handle and versions, the same route.
+        let mine = json!({"group":"ana-handle","requestId":hex::encode(REQUEST),
+            "step":hex::encode(PREV),"audienceVersion":4,"route":route});
+        (serde_json::to_vec(&env).unwrap(), mine)
+    }
+
+    #[test]
+    fn a_returned_result_opens_only_from_the_bot_passed_to() {
+        let (data, fence) = result_envelope(KIM, &[ANA, KIM], &[ANA, KIM]);
+        let (out, epoch, _, _) = check_result(&data, KIM, KIM, REQUEST, &PREV, &fence)
+            .unwrap()
+            .expect("the result");
+        assert_eq!(out, json!({"data":{"slots":[]},"item":{"id":"i1"}}));
+        assert_eq!(epoch, 2);
+        // Written by someone else than the owner of the bot passed to.
+        assert_eq!(
+            check_result(&data, ANA, KIM, REQUEST, &PREV, &fence).err(),
+            Some(CANNOT_CHECK)
+        );
+        // Sealed to readers the route didn't name.
+        let (data, fence) = result_envelope(KIM, &[ANA], &[ANA, KIM]);
+        assert_eq!(
+            check_result(&data, KIM, KIM, REQUEST, &PREV, &fence).err(),
+            Some(CANNOT_CHECK)
+        );
+    }
+
+    #[test]
+    fn a_result_for_another_route_or_step_is_not_opened() {
+        let (data, mut fence) = result_envelope(KIM, &[ANA, KIM], &[ANA, KIM]);
+        // Another step or request: not this result at all.
+        assert_eq!(
+            check_result(&data, KIM, KIM, REQUEST, &[1; 32], &fence),
+            Ok(None)
+        );
+        assert_eq!(
+            check_result(&data, KIM, KIM, [8; 16], &PREV, &fence),
+            Ok(None)
+        );
+        // The caller's fence moved on (another audience): it doesn't bind.
+        fence["audienceVersion"] = json!(5);
+        assert_eq!(
+            check_result(&data, KIM, KIM, REQUEST, &PREV, &fence).err(),
+            Some(CANNOT_CHECK)
         );
     }
 }

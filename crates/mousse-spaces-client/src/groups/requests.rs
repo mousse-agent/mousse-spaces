@@ -1178,6 +1178,10 @@ pub(crate) struct VerifiedStep {
     pub fence: Json,
     pub call: Json,
     pub kind: Dispatch,
+    /// This reader's live `PolicyState` (GroupSource), never the fence's.
+    pub state: Json,
+    /// The confirmations the sealed handoff carried, as desktop `Confirmation[]`.
+    pub confirmations: Json,
 }
 
 // ——— The signed chain a record keeps ———
@@ -1336,10 +1340,12 @@ pub(crate) async fn verified_step(
         step: chain.head(),
         bot,
         expires,
-        request: super::handoff::request_json(&chain, group, audience),
+        request: super::handoff::request_json(&chain, group, audience, &conversation.readers),
         fence,
         call: h.call,
         kind: Dispatch::Run { to: None },
+        state: serde_json::to_value(&state).map_err(|_| CANNOT_CHECK)?,
+        confirmations: h.confirmed,
     })
 }
 
