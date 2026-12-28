@@ -1,0 +1,327 @@
+//! Raise an approval card when a private-conversation request reaches this
+//! owner's personal bot, exactly once per request.
+//!
+//! The trigger is the watch: when a Group's watch reports a private change
+//! (`groups.changed`, `what: "private"`, with the conversation), the
+//! desktop runner calls [`raise`] for that conversation; when a watch
+//! starts, for every conversation, so replies that arrived while this
+//! profile was not running are raised after a restart.
+//!
+//! A scan reads each conversation that holds one of this member's personal
+//! bots (that this profile runs) from its durable cursor. Every new reply
+//! written by another person is a candidate; the engine's `propose` decides
+//! (its context comes only from verified reads: a channel request, another
+//! owner's bot, an asker who left or may no longer ask the bot, all give no
+//! card). A request is written to the durable `approval_raised` table once
+//! it settled, with a card or void, and never proposed again; the cursor
+//! moves past a reply only once it settled. Anything that cannot be checked
+//! now (no verified policy state, a server that does not answer) settles
+//! nothing, and the next scan tries again from the same place.
+//!
+//! Hosted Groups are not scanned here yet: their bots need their own pass,
+//! which a scan must not ask for on its own.
+use super::approvals::Approvals;
+use super::authority::Authority;
+use super::owner_stream::{ApprovalIo, OwnerIo};
+use super::{connect, owner_ops, private, Profile};
+use crate::{profile::Home, Result};
+use rusqlite::{params, Connection, OptionalExtension};
+use serde_json::Value;
+use spaces_core::Id;
+
+fn tables(db: &Connection) -> Result<()> {
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS approval_raise_cursors (
+            scope TEXT NOT NULL,
+            conversation BLOB NOT NULL CHECK(length(conversation)=16),
+            seq INTEGER NOT NULL CHECK(seq>=0),
+            PRIMARY KEY(scope,conversation)
+         ) STRICT;
+         CREATE TABLE IF NOT EXISTS approval_raised (
+            scope TEXT NOT NULL,
+            request TEXT NOT NULL CHECK(length(request)=32),
+            outcome TEXT NOT NULL CHECK(outcome IN ('card','void')),
+            PRIMARY KEY(scope,request)
+         ) STRICT;",
+    )?;
+    Ok(())
+}
+
+/// Whether `request` already settled in this Group.
+pub(crate) fn raised(db: &Connection, scope: &str, request: &str) -> Result<bool> {
+    tables(db)?;
+    Ok(db
+        .query_row(
+            "SELECT 1 FROM approval_raised WHERE scope=? AND request=?",
+            params![scope, request],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some())
+}
+
+/// Record that `request` settled; the first outcome stands.
+pub(crate) fn mark(db: &Connection, scope: &str, request: &str, outcome: Settled) -> Result<()> {
+    let outcome = match outcome {
+        Settled::Card => "card",
+        Settled::Void => "void",
+        Settled::Retry => return Ok(()),
+    };
+    tables(db)?;
+    db.execute(
+        "INSERT OR IGNORE INTO approval_raised(scope,request,outcome) VALUES(?,?,?)",
+        params![scope, request, outcome],
+    )?;
+    Ok(())
+}
+
+/// The last sequence of `conversation` that settled.
+pub(crate) fn cursor(db: &Connection, scope: &str, conversation: &Id) -> Result<u64> {
+    tables(db)?;
+    let at: Option<i64> = db
+        .query_row(
+            "SELECT seq FROM approval_raise_cursors WHERE scope=? AND conversation=?",
+            params![scope, conversation],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(at.and_then(|n| u64::try_from(n).ok()).unwrap_or(0))
+}
+
+/// Move the cursor forward to `seq`; never back.
+pub(crate) fn advance(db: &Connection, scope: &str, conversation: &Id, seq: u64) -> Result<()> {
+    tables(db)?;
+    let seq = i64::try_from(seq).map_err(|_| crate::STORAGE)?;
+    db.execute(
+        "INSERT INTO approval_raise_cursors(scope,conversation,seq) VALUES(?1,?2,?3)
+         ON CONFLICT(scope,conversation) DO UPDATE SET seq=max(seq, excluded.seq)",
+        params![scope, conversation, seq],
+    )?;
+    Ok(())
+}
+
+/// What one `propose` came to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Settled {
+    /// A card is there (new, or the one the engine already held).
+    Card,
+    /// Not a request this owner decides, or no longer one: never again.
+    Void,
+    /// Could not be checked now: try again from the same place.
+    Retry,
+}
+
+pub(crate) fn settle(result: &Result<Value>) -> Settled {
+    match result {
+        Ok(_) => Settled::Card,
+        Err(e) if matches!(e.code(), "approval_void" | "expired") => Settled::Void,
+        Err(_) => Settled::Retry,
+    }
+}
+
+/// One reply a scan found: its conversation and sequence, and its request
+/// ID when it is another person's reply not yet settled.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Found {
+    conversation: Id,
+    seq: u64,
+    request: Option<String>,
+}
+
+/// Raise cards for new requests in `handle`'s private conversations (only
+/// `only`, or all), and return how many settled with a card. The
+/// `groups.changed` notices for cards it drew go out with the profile's
+/// events.
+pub(crate) async fn raise(profile: &mut Profile, handle: &str, only: Option<Id>) -> Result<usize> {
+    let Some(entry) = profile.groups.iter().find(|g| g.handle == handle) else {
+        return Ok(0);
+    };
+    if !matches!(entry.home, Home::Private(_)) {
+        return Ok(0);
+    }
+    let group = entry.group;
+    let now = spaces_client::now()?;
+    // No verified policy state: nothing settles now.
+    let Ok(policy) = owner_ops::group_policy(profile, handle, now).await else {
+        return Ok(0);
+    };
+    let found = scan(profile, handle, only).await?;
+    if found.iter().all(|f| f.request.is_none()) {
+        for f in &found {
+            advance(&profile.db, handle, &f.conversation, f.seq)?;
+        }
+        return Ok(0);
+    }
+    let seats = owner_ops::self_hosted_seats(profile, handle, group).await;
+    let seal = private::seal_key(&profile.db, handle)?;
+    let mut client = connect(&profile.groups, handle).await?;
+    let authority = Authority::of_session(&mut client).await;
+    let general = owner_ops::general(&mut client).await?;
+    let io = OwnerIo::new(&mut client, handle.to_owned(), seal, general, authority);
+    let mut ports = ApprovalIo::new(io, seats, None, Some(policy));
+    let mut engine = Approvals::new(&mut ports);
+    let mut cards = 0;
+    let mut stuck: Vec<Id> = Vec::new();
+    for f in &found {
+        if stuck.contains(&f.conversation) {
+            continue;
+        }
+        if let Some(request) = &f.request {
+            let outcome = settle(&engine.propose(request).await);
+            if outcome == Settled::Retry {
+                // Keep this conversation's cursor before this reply.
+                stuck.push(f.conversation);
+                continue;
+            }
+            if outcome == Settled::Card {
+                cards += 1;
+            }
+            mark(&profile.db, handle, request, outcome)?;
+        }
+        advance(&profile.db, handle, &f.conversation, f.seq)?;
+    }
+    let events = engine.events();
+    drop(engine);
+    drop(ports);
+    drop(client);
+    profile.permission_events.extend(events);
+    Ok(cards)
+}
+
+/// The replies after each conversation's cursor, oldest first per
+/// conversation, in conversations holding one of this member's personal
+/// bots that this profile runs.
+async fn scan(profile: &Profile, handle: &str, only: Option<Id>) -> Result<Vec<Found>> {
+    let seal = private::seal_key(&profile.db, handle)?;
+    let mut client = connect(&profile.groups, handle).await?;
+    if !client.supports_private() {
+        return Ok(Vec::new());
+    }
+    let d = client.group_directory().await?;
+    let me = d.my_member_id;
+    let runs = run_bots(&profile.db, handle)?;
+    let mine: Vec<Id> = d
+        .bots
+        .iter()
+        .filter(|b| b.personal && b.owner_member_id == me && runs.contains(&b.id))
+        .map(|b| b.id)
+        .collect();
+    if mine.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut conversations = Vec::new();
+    match only {
+        Some(id) => match private::find(&mut client, &d, id).await {
+            Ok(c) => conversations.push(c),
+            Err(_) => return Ok(Vec::new()),
+        },
+        None => {
+            for channel in &d.channels {
+                conversations.extend(client.private_list(channel.id).await?);
+            }
+        }
+    }
+    let mut found = Vec::new();
+    for c in conversations {
+        if !c.bots.iter().any(|b| mine.contains(b)) {
+            continue;
+        }
+        let from = cursor(&profile.db, handle, &c.id)?;
+        if c.head <= from {
+            continue;
+        }
+        let opened = client.private_open(c.id, from, &seal).await?;
+        let mut replies: Vec<_> = opened.replies.iter().filter(|r| r.seq > from).collect();
+        replies.sort_by_key(|r| r.seq);
+        for r in replies {
+            let request = hex::encode(r.message.id);
+            let candidate = r.bot.is_none()
+                && r.message.member != me
+                && !raised(&profile.db, handle, &request)?;
+            found.push(Found {
+                conversation: c.id,
+                seq: r.seq,
+                request: candidate.then_some(request),
+            });
+        }
+    }
+    Ok(found)
+}
+
+/// The bots this profile runs in `scope`.
+fn run_bots(db: &Connection, scope: &str) -> Result<Vec<Id>> {
+    let mut q = db.prepare(
+        "SELECT bot FROM bot_keys WHERE scope=? AND bot IS NOT NULL AND removed=0 AND secret IS NOT NULL",
+    )?;
+    let rows = q.query_map([scope], |r| r.get::<_, Id>(0))?;
+    Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Failure;
+
+    const REQ: &str = "0102030405060708090a0b0c0d0e0f10";
+
+    #[test]
+    fn a_request_settles_once_and_stays_settled_after_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("client.sqlite");
+        {
+            let db = Connection::open(&path).unwrap();
+            assert!(!raised(&db, "g", REQ).unwrap());
+            mark(&db, "g", REQ, Settled::Card).unwrap();
+            // The first outcome stands; a later one changes nothing.
+            mark(&db, "g", REQ, Settled::Void).unwrap();
+            assert!(raised(&db, "g", REQ).unwrap());
+            // Another Group's request of the same ID is its own.
+            assert!(!raised(&db, "other", REQ).unwrap());
+        }
+        // A restart: the same file, a new connection.
+        let db = Connection::open(&path).unwrap();
+        assert!(raised(&db, "g", REQ).unwrap());
+        let outcome: String = db
+            .query_row(
+                "SELECT outcome FROM approval_raised WHERE scope='g' AND request=?",
+                [REQ],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(outcome, "card");
+    }
+
+    #[test]
+    fn a_retry_settles_nothing() {
+        let db = Connection::open_in_memory().unwrap();
+        mark(&db, "g", REQ, Settled::Retry).unwrap();
+        assert!(!raised(&db, "g", REQ).unwrap());
+    }
+
+    #[test]
+    fn the_cursor_only_moves_forward_and_survives_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("client.sqlite");
+        let c = [7; 16];
+        {
+            let db = Connection::open(&path).unwrap();
+            assert_eq!(cursor(&db, "g", &c).unwrap(), 0);
+            advance(&db, "g", &c, 5).unwrap();
+            advance(&db, "g", &c, 3).unwrap();
+            assert_eq!(cursor(&db, "g", &c).unwrap(), 5);
+        }
+        let db = Connection::open(&path).unwrap();
+        assert_eq!(cursor(&db, "g", &c).unwrap(), 5);
+        assert_eq!(cursor(&db, "g", &[8; 16]).unwrap(), 0);
+    }
+
+    #[test]
+    fn void_and_expired_settle_for_good_anything_else_retries() {
+        assert_eq!(settle(&Ok(Value::Null)), Settled::Card);
+        assert_eq!(settle(&Err(Failure("approval_void"))), Settled::Void);
+        assert_eq!(settle(&Err(Failure("expired"))), Settled::Void);
+        for code in ["cannot_check", "unavailable", "busy", "stale_revision"] {
+            assert_eq!(settle(&Err(Failure(code))), Settled::Retry, "{code}");
+        }
+    }
+}
