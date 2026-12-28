@@ -270,19 +270,21 @@ pub(super) fn next(prev: &Admission, c: &Change, live: &Snapshot) -> Result<Admi
 }
 
 /// Whether `asker` may ask the bot for an answer now, by the sealed record:
-/// the owner always; everyone; by name; or through a role only on a join the
-/// owner agreed to that still holds now (leaving and coming back is a new
-/// join, and somebody added later has none).
-pub(super) fn may_answer(a: &Admission, live: &Snapshot, asker: &str) -> bool {
+/// its owner while the bot is not `paused` and an `answer` grant exists
+/// ("Only me" is `to: []`), as `approval_source::may_ask`; everyone; by
+/// name; or through a role only on a join the owner agreed to that still
+/// holds now (leaving and coming back is a new join, and somebody added
+/// later has none).
+pub(super) fn may_answer(a: &Admission, live: &Snapshot, asker: &str, paused: bool) -> bool {
+    let Some(g) = a.grants.iter().find(|g| g.ability == "answer") else {
+        return false;
+    };
     if asker == a.owner {
-        return true;
+        return !paused;
     }
     if !live.members.iter().any(|m| m.member_id == asker) {
         return false;
     }
-    let Some(g) = a.grants.iter().find(|g| g.ability == "answer") else {
-        return false;
-    };
     g.to.iter().any(|s| match s {
         Value::String(e) => e == "everyone",
         Value::Object(m) => {
@@ -444,6 +446,74 @@ mod tests {
     }
 
     #[test]
+    fn only_an_empty_initial_grants_list_gets_answer_at_only_me() {
+        use super::super::personal::only_me;
+        let shown = live(&[]);
+        // No grants at all: ordinary `answer` v1 at Only me, nothing else.
+        let mut fresh = admitted();
+        only_me(&mut fresh, &shown);
+        assert_eq!(fresh.grants.len(), 1, "{:?}", fresh.grants);
+        let g = &fresh.grants[0];
+        assert_eq!((g.ability.as_str(), g.ability_version), ("answer", 1));
+        assert!(g.to.is_empty() && g.agreed.is_empty() && g.scope.is_empty());
+        assert_eq!(g.group_owner, shown.group_owner);
+        assert!(!g.alone && g.tools.is_none() && g.off.is_empty());
+        assert!(!fresh.grants.iter().any(|g| g.ability == "private_answers"));
+        // Applied again (a replay): unchanged.
+        let again = fresh.clone();
+        only_me(&mut fresh, &shown);
+        assert_eq!(
+            serde_json::to_value(&fresh.grants).unwrap(),
+            serde_json::to_value(&again.grants).unwrap()
+        );
+        // Any other initial list is kept exactly as given, even without
+        // `answer`: nothing is made up for it.
+        let mut other = admitted();
+        other.grants = vec![Grant {
+            ability: "free_busy".into(),
+            ability_version: 1,
+            scope: vec![],
+            to: vec![],
+            agreed: vec![],
+            group_owner: h(2),
+            alone: false,
+            tools: None,
+            off: vec![],
+        }];
+        let given = serde_json::to_value(&other.grants).unwrap();
+        only_me(&mut other, &shown);
+        assert_eq!(serde_json::to_value(&other.grants).unwrap(), given);
+    }
+
+    #[test]
+    fn the_owner_is_answered_only_by_an_unpaused_bot_with_an_answer_right() {
+        let shown = live(&[]);
+        // "Only me": an answer ability given to nobody else.
+        let mut only_me = admitted();
+        only_me.grants = vec![Grant {
+            ability: "answer".into(),
+            ability_version: 1,
+            scope: vec![],
+            to: vec![],
+            agreed: vec![],
+            group_owner: h(2),
+            alone: false,
+            tools: None,
+            off: vec![],
+        }];
+        assert!(may_answer(&only_me, &shown, &h(1), false));
+        // Nobody else, member or not.
+        assert!(!may_answer(&only_me, &shown, &h(3), false));
+        // Paused: not even its owner.
+        assert!(!may_answer(&only_me, &shown, &h(1), true));
+        // No answer right at all: nobody, its owner included.
+        let none = admitted();
+        assert!(none.grants.is_empty());
+        assert!(!may_answer(&none, &shown, &h(1), false));
+        assert!(!may_answer(&none, &shown, &h(3), false));
+    }
+
+    #[test]
     fn a_reply_is_authorized_only_on_an_agreed_join_that_still_holds() {
         let shown = live(&[(3, 2)]);
         let abilities = design();
@@ -454,18 +524,18 @@ mod tests {
             private_answers: None,
         };
         let body = next(&admitted(), &change, &shown).unwrap();
-        assert!(may_answer(&body, &shown, &h(1)));
-        assert!(may_answer(&body, &shown, &h(3)));
+        assert!(may_answer(&body, &shown, &h(1), false));
+        assert!(may_answer(&body, &shown, &h(3), false));
         // Kim added to Design afterwards: no agreed join.
         let later = live(&[(3, 2), (4, 6)]);
-        assert!(!may_answer(&body, &later, &h(4)));
+        assert!(!may_answer(&body, &later, &h(4), false));
         // Ana left Design and came back: a new join, not the agreed one.
         let rejoined = live(&[(3, 8)]);
-        assert!(!may_answer(&body, &rejoined, &h(3)));
+        assert!(!may_answer(&body, &rejoined, &h(3), false));
         // Not in the Group any more.
         let mut gone = shown.clone();
         gone.members.retain(|m| m.member_id != h(3));
-        assert!(!may_answer(&body, &gone, &h(3)));
+        assert!(!may_answer(&body, &gone, &h(3), false));
     }
 
     #[test]

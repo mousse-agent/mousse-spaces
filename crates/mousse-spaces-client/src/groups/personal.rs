@@ -342,6 +342,32 @@ fn subject(v: &Value) -> Result<Subject> {
     }
 }
 
+/// The approved default for a new personal bot: an admission whose initial
+/// grants list is empty gets the ordinary `answer` ability (version 1) at
+/// Only me (`to: []`, nobody but its owner), for the Group owner of `live`.
+/// Any other admission is left exactly as given, and `private_answers` is
+/// never made up. Only at creation: a later save that drops the ability
+/// removes it, and nothing infers it from a missing grant.
+pub(super) fn only_me(a: &mut Admission, live: &Snapshot) {
+    if !a.grants.is_empty() {
+        return;
+    }
+    a.grants.insert(
+        0,
+        Grant {
+            ability: "answer".into(),
+            ability_version: 1,
+            scope: Vec::new(),
+            to: Vec::new(),
+            agreed: Vec::new(),
+            group_owner: live.group_owner.clone(),
+            alone: false,
+            tools: None,
+            off: Vec::new(),
+        },
+    );
+}
+
 /// Check the admission against the live roster it was built on. Anything
 /// that names a person, role, join or office not exactly as it is now is
 /// stale: the owner reviews it again.
@@ -962,7 +988,17 @@ async fn start<P: Ports>(
         return Err(STALE);
     }
     check(&add.admission, &live)?;
-    let request = serde_json::to_string(add).map_err(|_| INVALID)?;
+    // Every new ability starts at Only me: an admission with no grants at
+    // all gets `answer` at Only me in its first sealed record, written from
+    // the roster just checked; any other is kept as given. Only here, when
+    // the admission is first started: a replay of the same opId resumes the
+    // kept request, so the first record is the same bytes. The consent
+    // intent stays the request as sent, so digests and id_conflict are as
+    // before.
+    let mut kept = add.clone();
+    only_me(&mut kept.admission, &live);
+    check(&kept.admission, &live)?;
+    let request = serde_json::to_string(&kept).map_err(|_| INVALID)?;
     let intent = add.intent();
     let claimed = if reserved {
         ports.db().execute(

@@ -902,7 +902,8 @@ pub(super) async fn mentions(profile: &mut Profile, input: &str) -> Result<Value
             match &personal {
                 Some(Some((body, live))) => {
                     let asker = hex::encode(m.row.message.member);
-                    let ok = super::personal_rights::may_answer(body, live, &asker);
+                    // `allowance` reads only an active bot (`Live::rights`).
+                    let ok = super::personal_rights::may_answer(body, live, &asker, false);
                     row["allowed"] = json!(ok);
                 }
                 Some(None) => {}
