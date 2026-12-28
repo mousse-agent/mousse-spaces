@@ -11,6 +11,8 @@ workspace = true
 [dependencies]
 spaces-client = { path = "../spaces-client" }
 spaces-core.workspace = true
+# The confirmed access log, folded and checked on this device.
+groups-log = { path = "../groups-log" }
 mousse-net-core.workspace = true
 hex.workspace = true
 sha2.workspace = true
