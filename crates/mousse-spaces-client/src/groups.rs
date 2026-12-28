@@ -1236,7 +1236,18 @@ pub(crate) async fn watch(profile: &mut Profile, input: &str) -> Result<(Value, 
             None
         }
     };
-    let mut client = connect(&profile.groups, &req.group_id).await?;
+    let connected = connect(&profile.groups, &req.group_id).await;
+    let mut client = match connected {
+        Ok(client) => client,
+        Err(f) => {
+            // Refused for good (removed): asks lost after their send are
+            // dropped, never recorded (`retry_asks` finds the same refusal).
+            if private::asks_gone(f) {
+                private::retry_asks(profile, &req.group_id).await;
+            }
+            return Err(f);
+        }
+    };
     // Offered on this session and not fenced by an owner change. Settings that
     // cannot be read leave it unoffered: fail closed.
     let has_private = client.supports_private()
