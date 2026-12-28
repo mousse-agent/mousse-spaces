@@ -164,6 +164,10 @@ pub(super) fn forget(db: &Connection, scope: &str) -> Result<()> {
         }
     }
     revoke(scope);
+    // A rejoin makes and enrolls a new seal key.
+    if let Ok(mut e) = ENROLLED.lock() {
+        e.remove(scope);
+    }
     Ok(())
 }
 
@@ -431,6 +435,28 @@ fn ids(list: &[String]) -> Result<Vec<Id>> {
 /// A session for private conversations, with the directory it read: only
 /// while a verified watch of the Group runs, on a server with `private-v0`,
 /// and never once the Group's owner has changed since its genesis.
+/// Groups whose seal key this process has enrolled, by handle.
+static ENROLLED: std::sync::Mutex<std::collections::BTreeSet<String>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+/// Enroll this device's seal key for the Group on a session whose server
+/// offers private conversations, once per process, so a member can be sealed
+/// to before anyone starts a conversation with them. Not fatal: every
+/// private operation enrolls again until it holds.
+pub(super) async fn enroll(db: &Connection, handle: &str, client: &mut Session<'_>) {
+    if !client.supports_private() || ENROLLED.lock().is_ok_and(|e| e.contains(handle)) {
+        return;
+    }
+    let Ok(seal) = seal_key(db, handle) else {
+        return;
+    };
+    if client.private_enroll(&seal).await.is_ok() {
+        if let Ok(mut e) = ENROLLED.lock() {
+            e.insert(handle.to_owned());
+        }
+    }
+}
+
 pub(super) async fn session<'a>(
     groups: &'a [crate::profile::Binding],
     group: &str,
@@ -627,6 +653,7 @@ pub(super) async fn list(profile: &mut Profile, input: &str) -> Result<Value> {
         Err(OWNER_CHANGED) => return Ok(json!({ "conversations": [] })),
         other => other?,
     };
+    enroll(&profile.db, &req.group_id, &mut client).await;
     if !d.channels.iter().any(|c| c.id == channel) {
         return Err(Failure("not_available"));
     }
@@ -757,7 +784,25 @@ fn page(
         let skip = messages.len().saturating_sub(cap);
         messages.drain(..skip);
     }
-    let floor = hidden(c);
+    // Replies sealed before this device was enrolled (or to other devices
+    // only) are never opened here. They come before everything it can read,
+    // so they move the page's floor, as an entry after them would: the app
+    // shows "earlier messages were sealed before this device could read
+    // them", never their words. One after a readable reply cannot happen for
+    // a device still enrolled: refuse rather than show a gap.
+    let readable_from = opened.replies.first().map(|r| r.seq);
+    let mut device_floor = 0;
+    for seq in opened
+        .unreadable
+        .iter()
+        .filter(|seq| before.is_none_or(|b| **seq < b))
+    {
+        if readable_from.is_some_and(|from| *seq > from) {
+            return Err(Failure("cannot_check"));
+        }
+        device_floor = device_floor.max(*seq);
+    }
+    let floor = hidden(c).max(device_floor);
     let mut out = json!({"groupId":scope,"channelId":hex::encode(c.channel),
         "head":opened.head.to_string(),"messages":messages});
     // Always sent, "0" included: both apps read it as a decimal string.
@@ -776,6 +821,7 @@ pub(super) async fn open(profile: &mut Profile, input: &str) -> Result<Value> {
     let after = req.after.as_deref().map(sequence).transpose()?;
     let seal = seal_key(&profile.db, &req.group_id)?;
     let (mut client, d) = session(&profile.groups, &req.group_id).await?;
+    enroll(&profile.db, &req.group_id, &mut client).await;
     let c = find(&mut client, &d, id).await?;
     let from = match after {
         Some(seq) if seq > c.head => return Err(INVALID),
@@ -1555,6 +1601,7 @@ mod tests {
             head: 9,
             replies: vec![],
             readers: Default::default(),
+            unreadable: vec![],
         };
         let p = page(&db, "g", &c, &opened, None).unwrap();
         assert_eq!(p["excludedThrough"], "6");
