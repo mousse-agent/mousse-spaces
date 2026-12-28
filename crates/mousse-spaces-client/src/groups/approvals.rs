@@ -624,6 +624,51 @@ fn card(row: &Record) -> Result<Value> {
     Ok(v)
 }
 
+/// Exactly a desktop `PendingAgreement`, and nothing else of what the
+/// profile holds.
+fn agreement(raw: &Value) -> Result<Value> {
+    let text = |k: &str| raw.get(k).and_then(Value::as_str).filter(|s| !s.is_empty());
+    let kind = text("kind").filter(|k| matches!(*k, "joined_role" | "new_group_owner"));
+    let abilities = raw.get("abilityIds").and_then(Value::as_array);
+    let version = raw.get("expectedVersion").and_then(Value::as_u64);
+    let (
+        Some(group),
+        Some(id),
+        Some(kind),
+        Some(member),
+        Some(bot),
+        Some(abilities),
+        Some(version),
+    ) = (
+        text("groupId"),
+        text("agreementId"),
+        kind,
+        text("memberId"),
+        text("botId"),
+        abilities,
+        version,
+    )
+    else {
+        return Err(CHECK);
+    };
+    if !abilities
+        .iter()
+        .all(|a| a.as_str().is_some_and(|s| !s.is_empty()))
+    {
+        return Err(CHECK);
+    }
+    let mut v = json!({
+        "groupId": group, "agreementId": id, "kind": kind, "memberId": member,
+        "abilityIds": abilities, "botId": bot, "expectedVersion": version,
+    });
+    match raw.get("roleId") {
+        None => {}
+        Some(Value::String(role)) if !role.is_empty() => v["roleId"] = json!(role),
+        Some(_) => return Err(CHECK),
+    }
+    Ok(v)
+}
+
 // ——— The engine ———
 
 pub(crate) struct Approvals<'p, P: Ports> {
@@ -835,7 +880,13 @@ impl<'p, P: Ports> Approvals<'p, P> {
                 cards.push(card(&row)?);
             }
         }
-        let agreements = self.ports.agreements().await?;
+        let agreements = self
+            .ports
+            .agreements()
+            .await?
+            .iter()
+            .map(agreement)
+            .collect::<Result<Vec<_>>>()?;
         Ok(json!({"cards": cards, "agreements": agreements}))
     }
 
@@ -1485,7 +1536,11 @@ mod tests {
             Ok(true)
         }
         async fn agreements(&mut self) -> Result<Vec<Value>> {
-            Ok(Vec::new())
+            Ok(vec![json!({
+                "groupId": "g1", "agreementId": "ag1", "kind": "joined_role", "memberId": "ada",
+                "roleId": "role1", "abilityIds": ["answer"], "botId": "bot", "expectedVersion": 3,
+                "stays": ["st-ada"], "note": "never shown"
+            })])
         }
         async fn current(
             &mut self,
@@ -1587,8 +1642,23 @@ mod tests {
             .await;
             assert_eq!(old.unwrap_err(), VOID);
             assert_eq!(f.publishes, 0);
-            // Apps get cards, never a record.
-            assert!(cards[0].get("operations").is_none() && cards[0].get("consent").is_none());
+            // Apps get cards and agreements, never a record.
+            for field in [
+                "context",
+                "answer",
+                "operations",
+                "selection",
+                "pending",
+                "consent",
+                "stays",
+            ] {
+                assert!(cards[0].get(field).is_none(), "{field}");
+            }
+            assert_eq!(
+                list["agreements"],
+                json!([{"groupId": "g1", "agreementId": "ag1", "kind": "joined_role", "memberId": "ada",
+                    "roleId": "role1", "abilityIds": ["answer"], "botId": "bot", "expectedVersion": 3}])
+            );
         });
     }
 
