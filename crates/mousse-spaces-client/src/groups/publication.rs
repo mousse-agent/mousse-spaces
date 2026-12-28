@@ -1,0 +1,509 @@
+//! The sealed transport for structured ability publications: desktop
+//! `src/mms/groups/abilities/publication.ts` (`AbilityTransport`). Desktop
+//! only (hello version 2): never on the hosted allowlist, never on the phone.
+//!
+//! - `groups.owner.publication.lookup {groupId, opId}` → `{opId, commitment}`
+//!   | `"absent"` | `"unknown"`.
+//! - `groups.owner.publication.commit {opId, commitment, fence, message,
+//!   legacyOpId?}` → `{opId, commitment}` | `"stale"`.
+//!
+//! Nothing here touches a public Group log. A publication is one sealed
+//! private reply whose structured payload is the canonical envelope
+//! `{commitment, fence, message, opId, v}`, readable only by the readers of
+//! the conversation it is sealed to. Its message ID is derived from the
+//! Group and the opId alone, and the opId from `(group, requestId, step,
+//! kind)`, so the store's unique message ID admits at most one publication
+//! per step and kind across all of this person's devices. A second device's
+//! attempt is refused as a conflict and resolved by opening the one that
+//! is there and comparing its commitment.
+//!
+//! `"absent"` is said only when the server, under verified authority, says
+//! no message carries the derived ID for this reader; anything that cannot
+//! be checked is `"unknown"`, never a guess.
+//!
+//! The commitment is recomputed here exactly as desktop `inputs.ts`
+//! `digest({fence, message})`: SHA-256, lowercase hex, of `stableStringify`
+//! (`src/mms/run/json.ts`), reproduced in [`stable`]: object keys sorted by
+//! UTF-16 code units, no whitespace, strings escaped as `JSON.stringify`
+//! does, numbers formatted as JavaScript's `Number.prototype.toString`.
+
+use super::{fixed, object, Profile};
+use crate::{Failure, Result, DENIED, INVALID};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use spaces_client::Error;
+use spaces_core::Id;
+
+const UNKNOWN: &str = "unknown";
+const ABSENT: &str = "absent";
+const STALE: &str = "stale";
+const CONFLICT: Failure = Failure("id_conflict");
+/// Version of the sealed envelope.
+const ENVELOPE: u64 = 1;
+
+// ——— Canonical encoding (desktop `stableStringify`) and digest ———
+
+/// `JSON.stringify` of a string.
+fn string(s: &str, out: &mut String) {
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{8}' => out.push_str("\\b"),
+            '\u{c}' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+/// JavaScript's `Number.prototype.toString` for a finite double.
+fn number(n: &serde_json::Number, out: &mut String) -> Result<()> {
+    if let Some(i) = n.as_i64() {
+        // Beyond 2^53 a JavaScript reader already holds another number.
+        if i.unsigned_abs() > (1 << 53) {
+            return Err(INVALID);
+        }
+        out.push_str(&i.to_string());
+        return Ok(());
+    }
+    if n.as_u64().is_some() {
+        return Err(INVALID);
+    }
+    let f = n.as_f64().filter(|f| f.is_finite()).ok_or(INVALID)?;
+    if f == 0.0 {
+        out.push('0');
+        return Ok(());
+    }
+    // Shortest round-trip digits and exponent, as `d.ddde±x`.
+    let sci = format!("{:e}", f.abs());
+    let (mantissa, exp) = sci.split_once('e').ok_or(INVALID)?;
+    let exp: i64 = exp.parse().map_err(|_| INVALID)?;
+    let digits: String = mantissa.chars().filter(|c| *c != '.').collect();
+    let k = digits.len() as i64;
+    let n = exp + 1;
+    if f < 0.0 {
+        out.push('-');
+    }
+    if k <= n && n <= 21 {
+        out.push_str(&digits);
+        out.extend(std::iter::repeat_n('0', (n - k) as usize));
+    } else if 0 < n && n <= 21 {
+        out.push_str(&digits[..n as usize]);
+        out.push('.');
+        out.push_str(&digits[n as usize..]);
+    } else if -6 < n && n <= 0 {
+        out.push_str("0.");
+        out.extend(std::iter::repeat_n('0', (-n) as usize));
+        out.push_str(&digits);
+    } else {
+        out.push_str(&digits[..1]);
+        if k > 1 {
+            out.push('.');
+            out.push_str(&digits[1..]);
+        }
+        out.push('e');
+        out.push(if n - 1 >= 0 { '+' } else { '-' });
+        out.push_str(&(n - 1).abs().to_string());
+    }
+    Ok(())
+}
+
+/// Desktop `stableStringify` of a JSON value.
+pub(super) fn stable(v: &Value, out: &mut String) -> Result<()> {
+    match v {
+        Value::Null => out.push_str("null"),
+        Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        Value::Number(n) => number(n, out)?,
+        Value::String(s) => string(s, out),
+        Value::Array(items) => {
+            out.push('[');
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                stable(item, out)?;
+            }
+            out.push(']');
+        }
+        Value::Object(map) => {
+            // `Object.keys(value).sort()`: UTF-16 code unit order.
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
+            out.push('{');
+            for (i, key) in keys.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                string(key, out);
+                out.push(':');
+                stable(&map[key.as_str()], out)?;
+            }
+            out.push('}');
+        }
+    }
+    Ok(())
+}
+
+/// Desktop `digest(value)`.
+pub(super) fn digest(v: &Value) -> Result<String> {
+    let mut s = String::new();
+    stable(v, &mut s)?;
+    Ok(hex::encode(Sha256::digest(s.as_bytes())))
+}
+
+/// The opId of one step and kind: `digest(['group-ability', group, requestId, step, kind])`.
+fn op_id(fence: &Fence, kind: &str) -> Result<String> {
+    digest(&json!([
+        "group-ability",
+        fence.group,
+        fence.request_id,
+        fence.step,
+        kind
+    ]))
+}
+
+/// The message ID of a publication: the same on every device of this person.
+fn message_id(group: Id, op: &str) -> Id {
+    let d = Sha256::new()
+        .chain_update(b"mousse group publication v1")
+        .chain_update(group)
+        .chain_update(op.as_bytes())
+        .finalize();
+    d[..16].try_into().unwrap_or([0; 16])
+}
+
+// ——— Inputs ———
+
+/// Desktop `execute.ts` `Fence`. `route` is carried as given.
+#[derive(Deserialize, Clone)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct Fence {
+    group: String,
+    request_id: String,
+    step: String,
+    audience_version: u64,
+    source_version: String,
+    rights_version: String,
+    #[allow(dead_code)]
+    route: Value,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct LookupReq {
+    group_id: String,
+    op_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct CommitReq {
+    op_id: String,
+    commitment: String,
+    fence: Value,
+    message: Value,
+    #[serde(default)]
+    legacy_op_id: Option<String>,
+}
+
+/// The message's kind, with exactly the fields that kind has.
+fn kind(message: &Value) -> Result<&'static str> {
+    let m = message.as_object().ok_or(INVALID)?;
+    let (kind, fields): (&'static str, &[&str]) = match m.get("kind").and_then(Value::as_str) {
+        Some("answer") => ("answer", &["kind", "result"]),
+        Some("pass") => ("pass", &["kind", "to", "call", "confirmed"]),
+        Some("result") => ("result", &["kind", "data", "item"]),
+        _ => return Err(INVALID),
+    };
+    if m.len() != fields.len() || !fields.iter().all(|f| m.contains_key(*f)) {
+        return Err(INVALID);
+    }
+    Ok(kind)
+}
+
+/// The words a reader's window shows for a publication. The structure is in
+/// the sealed payload; the window decides how to show it.
+fn words(message: &Value, kind: &str) -> String {
+    match message["result"]["text"].as_str() {
+        Some(t) if kind == "answer" && !t.trim().is_empty() => t.to_owned(),
+        _ => kind.to_owned(),
+    }
+}
+
+fn hex64(s: &str) -> Result<()> {
+    if s.len() == 64
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        Ok(())
+    } else {
+        Err(INVALID)
+    }
+}
+
+/// The receipt in a sealed envelope, when it is this opId's.
+fn receipt_of(data: &[u8], op: &str) -> Option<Value> {
+    let env: Value = serde_json::from_slice(data).ok()?;
+    if env["v"] != ENVELOPE || env["opId"] != op {
+        return None;
+    }
+    Some(json!({"opId":op,"commitment":env["commitment"].as_str()?}))
+}
+
+/// The Group's ID, for a private (never hosted) Group of this profile.
+fn group_of(profile: &Profile, handle: &str) -> Result<Id> {
+    let b = profile
+        .groups
+        .iter()
+        .find(|g| g.handle == handle)
+        .ok_or(DENIED)?;
+    if b.hosted().is_some() {
+        return Err(DENIED);
+    }
+    Ok(b.group)
+}
+
+// ——— Lookup ———
+
+/// Where a publication is, read under verified authority: `Ok(None)` only
+/// when the server says no reply carries its ID for this reader.
+async fn found(profile: &Profile, handle: &str, group: Id, op: &str) -> Result<Option<Value>> {
+    let seal = super::private::seal_key(&profile.db, handle)?;
+    let (mut client, _) = super::private::session(&profile.groups, handle).await?;
+    let id = message_id(group, op);
+    let Some((conversation, seq)) = client.private_find(id).await? else {
+        return Ok(None);
+    };
+    let opened = client
+        .private_open(conversation, seq.saturating_sub(1), false, &seal)
+        .await?;
+    let reply = opened
+        .replies
+        .iter()
+        .find(|r| r.message.id == id)
+        .ok_or(Failure("cannot_check"))?;
+    let data = reply.data.as_deref().ok_or(Failure("cannot_check"))?;
+    receipt_of(data, op)
+        .map(Some)
+        .ok_or(Failure("cannot_check"))
+}
+
+/// `groups.owner.publication.lookup`
+pub(super) async fn lookup(profile: &mut Profile, input: &str) -> Result<Value> {
+    let req: LookupReq = object(input)?;
+    hex64(&req.op_id)?;
+    let group = group_of(profile, &req.group_id)?;
+    Ok(
+        match found(profile, &req.group_id, group, &req.op_id).await {
+            Ok(Some(receipt)) => receipt,
+            Ok(None) => json!(ABSENT),
+            // Authority could not be checked: never a guess.
+            Err(_) => json!(UNKNOWN),
+        },
+    )
+}
+
+// ——— Commit ———
+
+/// `groups.owner.publication.commit`
+pub(super) async fn commit(profile: &mut Profile, input: &str) -> Result<Value> {
+    let req: CommitReq = object(input)?;
+    let fence: Fence = serde_json::from_value(req.fence.clone()).map_err(|_| INVALID)?;
+    let kind = kind(&req.message)?;
+    hex64(&req.op_id)?;
+    hex64(&req.commitment)?;
+    // The opId names this step and kind; the legacy opId its old reply.
+    if req.op_id != op_id(&fence, kind)? {
+        return Err(INVALID);
+    }
+    match (&req.legacy_op_id, kind) {
+        (None, "pass") => {}
+        (Some(legacy), "answer" | "result") if *legacy == op_id(&fence, "reply")? => {}
+        _ => return Err(INVALID),
+    }
+    // Recomputed from exactly what was sent.
+    let commitment = digest(&json!({"fence":req.fence,"message":req.message}))?;
+    if commitment != req.commitment {
+        return Err(CONFLICT);
+    }
+    let handle = fence.group.clone();
+    let group = group_of(profile, &handle)?;
+    let receipt = json!({"opId":req.op_id,"commitment":commitment});
+
+    // Already there (this device or another): the same commitment or nothing.
+    match found(profile, &handle, group, &req.op_id).await? {
+        Some(r) if r == receipt => return Ok(receipt),
+        Some(_) => return Err(CONFLICT),
+        None => {}
+    }
+    if let Some(legacy) = &req.legacy_op_id {
+        if found(profile, &handle, group, legacy).await?.is_some() {
+            return Ok(json!(STALE));
+        }
+    }
+
+    // The signed chain, readers, versions and expiry, as they are now.
+    let now = spaces_client::now()?;
+    let Some(step) =
+        super::requests::verified_step(profile, &handle, &fence.request_id, &fence.step, now)
+            .await?
+    else {
+        return Ok(json!(STALE));
+    };
+    if step.audience_version != fence.audience_version
+        || step.source_version != fence.source_version
+        || step.rights_version != fence.rights_version
+        || now >= step.expires
+    {
+        return Ok(json!(STALE));
+    }
+    // A passed result goes back only to its predecessor's conversation.
+    let target = match kind {
+        "result" => step.return_to.as_deref(),
+        _ => step.conversation_id.as_deref(),
+    }
+    .ok_or(Failure("not_available"))?;
+    let conversation = fixed::<16>(target)?;
+
+    let envelope = {
+        let mut s = String::new();
+        stable(
+            &json!({"v":ENVELOPE,"opId":req.op_id,"commitment":commitment,
+                "fence":req.fence,"message":req.message}),
+            &mut s,
+        )?;
+        s.into_bytes()
+    };
+    let seal = super::private::seal_key(&profile.db, &handle)?;
+    let (mut client, d) = super::private::session(&profile.groups, &handle).await?;
+    let c = super::private::find(&mut client, &d, conversation).await?;
+    // Sealed for exactly the readers the fence was made for.
+    if c.audience_version != fence.audience_version {
+        return Ok(json!(STALE));
+    }
+    let (key, _) = super::private::current_key(&mut client, &c, &seal).await?;
+    let id = message_id(group, &req.op_id);
+    let signed = client.private_prepare_with(
+        &key,
+        conversation,
+        c.epoch,
+        id,
+        now,
+        &words(&req.message, kind),
+        Vec::new(),
+        Some(&envelope),
+    )?;
+    match client.private_send(conversation, c.epoch, &signed).await {
+        // Stored once the keeper confirmed it (the gate's private.send).
+        Ok(_) => Ok(receipt),
+        Err(Error::ReadersChanged) => Ok(json!(STALE)),
+        // Another device was first under this opId: theirs stands if it is
+        // the same commitment.
+        Err(Error::Conflict) => {
+            drop(client);
+            match found(profile, &handle, group, &req.op_id).await? {
+                Some(r) if r == receipt => Ok(receipt),
+                _ => Err(CONFLICT),
+            }
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn s(v: Value) -> String {
+        let mut out = String::new();
+        stable(&v, &mut out).unwrap();
+        out
+    }
+
+    #[test]
+    fn stable_matches_desktop_stringify() {
+        assert_eq!(
+            s(json!({"b":1,"a":[true,null,"x\n\"y\u{1}"],"é":{}})),
+            r#"{"a":[true,null,"x\n\"y\u0001"],"b":1,"é":{}}"#
+        );
+        // Non-ASCII and `/` stay as they are.
+        assert_eq!(s(json!("a/ü😀")), "\"a/ü😀\"");
+    }
+
+    #[test]
+    fn keys_sort_by_utf16_code_units() {
+        // U+1F600 (a surrogate pair, 0xD83D…) sorts before U+FF5E in UTF-16,
+        // though after it in UTF-8.
+        assert_eq!(s(json!({"～":2,"😀":1})), "{\"😀\":1,\"～\":2}");
+    }
+
+    #[test]
+    fn numbers_print_as_javascript_does() {
+        for (n, js) in [
+            (json!(0), "0"),
+            (json!(-0.0), "0"),
+            (json!(5.0), "5"),
+            (json!(1.5), "1.5"),
+            (json!(0.000001), "0.000001"),
+            (json!(0.0000001), "1e-7"),
+            (json!(1e21), "1e+21"),
+            (json!(123456789012345680000.0), "123456789012345680000"),
+            (json!(-2.5e-8), "-2.5e-8"),
+            (json!(9007199254740992_i64), "9007199254740992"),
+        ] {
+            assert_eq!(s(n), js);
+        }
+        assert!(stable(&json!(9007199254740993_i64), &mut String::new()).is_err());
+    }
+
+    #[test]
+    fn the_digest_is_sha256_hex_of_the_stable_string() {
+        assert_eq!(
+            digest(&json!([])).unwrap(),
+            hex::encode(Sha256::digest(b"[]"))
+        );
+    }
+
+    #[test]
+    fn a_message_has_exactly_its_kind_fields() {
+        assert_eq!(kind(&json!({"kind":"answer","result":{}})), Ok("answer"));
+        assert_eq!(
+            kind(&json!({"kind":"pass","to":"b","call":{},"confirmed":true})),
+            Ok("pass")
+        );
+        assert_eq!(
+            kind(&json!({"kind":"result","data":1,"item":2})),
+            Ok("result")
+        );
+        assert_eq!(
+            kind(&json!({"kind":"answer","result":{},"x":1})),
+            Err(INVALID)
+        );
+        assert_eq!(kind(&json!({"kind":"reply","result":{}})), Err(INVALID));
+    }
+
+    #[test]
+    fn the_message_id_depends_on_group_and_op_only() {
+        assert_eq!(message_id([1; 16], "a"), message_id([1; 16], "a"));
+        assert_ne!(message_id([1; 16], "a"), message_id([2; 16], "a"));
+        assert_ne!(message_id([1; 16], "a"), message_id([1; 16], "b"));
+    }
+
+    #[test]
+    fn an_envelope_gives_its_receipt_only_for_its_op() {
+        let env = br#"{"commitment":"c","fence":{},"message":{},"opId":"o","v":1}"#;
+        assert_eq!(
+            receipt_of(env, "o"),
+            Some(json!({"opId":"o","commitment":"c"}))
+        );
+        assert_eq!(receipt_of(env, "p"), None);
+        assert_eq!(receipt_of(b"{}", "o"), None);
+    }
+}
