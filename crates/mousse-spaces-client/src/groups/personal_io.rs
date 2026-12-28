@@ -412,11 +412,27 @@ impl Ports for Live<'_> {
         }
     }
 
-    /// PENDING the Owner stream worker's server branch
-    /// (`stage4-personal-auth-srv`, `personal.rights.version`): not on this
-    /// branch, so the bump can't be sent and the step stays pending.
-    async fn publish(&mut self, _op: &str, _bot: Id, _expected: u64) -> Step<()> {
-        Step::Uncertain
+    /// The owner's signed `personal.rights.version`: the server's rights
+    /// version of this bot moves from `expected` to the next. The only
+    /// rights state the server keeps for a personal bot.
+    async fn publish(&mut self, op: &str, bot: Id, expected: u64) -> Step<()> {
+        let version = expected + 1;
+        let request = serde_json::json!({"kind":"personal.rights.version","opId":op,
+            "botId":hex::encode(bot),"version":version})
+        .to_string();
+        match self
+            .run(
+                op,
+                request,
+                || Action::PersonalRightsVersion { bot, version },
+                None,
+            )
+            .await
+        {
+            Step::Done(_) => Step::Done(()),
+            Step::Uncertain => Step::Uncertain,
+            Step::Refused(f) => Step::Refused(f),
+        }
     }
 
     async fn mine(&mut self, bot: Id) -> Result<bool> {
@@ -618,11 +634,15 @@ pub const PERSONAL_METHODS: [&str; 10] = [
 
 // ---- A personal bot's rights, from and to the sealed record (D2/D3). ----
 
-/// PENDING the Owner stream worker's server branch: the server's rights
-/// version of a personal bot (`personal.rights.version`). Not on this
-/// branch: `cannot_check`, never a guess.
-async fn rights_version(_live: &mut Live<'_>, _bot: Id) -> Result<u64> {
-    Err(CANNOT_CHECK)
+/// The server's current rights version of a personal bot (`right.read`
+/// key 9). None yet: `cannot_check`, never a guess.
+async fn rights_version(live: &mut Live<'_>, bot: Id) -> Result<u64> {
+    let mut client = connect(&live.profile.groups, &live.scope).await?;
+    let read = client.answer_right(bot).await?;
+    if !read.personal {
+        return Err(CANNOT_CHECK);
+    }
+    read.personal_version.ok_or(CANNOT_CHECK)
 }
 
 impl Live<'_> {
@@ -660,7 +680,71 @@ pub(super) async fn owner_read(profile: &mut Profile, group: &str, bot: &str) ->
     let id = super::fixed::<16>(bot)?;
     let mut live = Live::open(profile, group).await?;
     let (version, body) = live.rights(id).await?;
-    super::personal_rights::project(group, bot, version, &body)
+    // The live role revision, so the desktop sees a concurrent edit
+    // before it saves.
+    let roles_version = live.snapshot().await?.roles_version;
+    let mut read = super::personal_rights::project(group, bot, version, &body)?;
+    read["rolesVersion"] = serde_json::json!(roles_version);
+    Ok(read)
+}
+
+/// How far back a reply's mention is looked for in its channel.
+const MENTION_PAGES: usize = 20;
+
+/// The owner's answer authorization for one reply of their personal bot
+/// (`spaces_core::wire::answer`): the mention's author must be allowed by
+/// the sealed record at the server's current rights version. Signed by the
+/// owner's device, valid for five minutes.
+pub(super) async fn authorize(
+    profile: &mut Profile,
+    group: &str,
+    bot: Id,
+    channel: Id,
+    mention: Id,
+) -> Result<Vec<u8>> {
+    use spaces_core::wire::SpaceSigner;
+    let mut live = Live::open(profile, group).await?;
+    let (version, body) = live.rights(bot).await?;
+    let now = live.snapshot().await?;
+    let asker = {
+        let mut client = connect(&live.profile.groups, group).await?;
+        let mut before = None;
+        let mut found = None;
+        for _ in 0..MENTION_PAGES {
+            let page = client.history(channel, before).await?;
+            if let Some(row) = page.rows.iter().find(|r| r.message.id == mention) {
+                found = Some(row.message.member);
+                break;
+            }
+            match page.rows.iter().map(|r| r.seq).min() {
+                Some(oldest) if oldest > 1 => before = Some(oldest),
+                _ => break,
+            }
+        }
+        found.ok_or(personal::NOT_AVAILABLE)?
+    };
+    if !super::personal_rights::may_answer(&body, &now, &hex::encode(asker)) {
+        return Err(personal::ACCESS_DENIED);
+    }
+    let binding = live
+        .profile
+        .groups
+        .iter()
+        .find(|g| g.handle == group)
+        .ok_or(CANNOT_CHECK)?;
+    let group_id = binding.group;
+    spaces_core::wire::answer::AnswerAuthorization {
+        group: group_id,
+        bot,
+        asker,
+        channel,
+        mention,
+        rights_version: version,
+        expires: spaces_client::now()? + 5 * 60 * 1000,
+        device: binding.public_key(),
+    }
+    .signed_with(binding)
+    .map_err(|_| CANNOT_CHECK)
 }
 
 /// The contract's `BotRightsChange & Change` for a personal bot.

@@ -251,7 +251,7 @@ pub(super) async fn read(profile: &mut Profile, input: &str) -> Result<Value> {
 
 /// Whether `bot` is this member's own personal bot, by the server's signed
 /// kind and owner.
-async fn owns_personal(profile: &mut Profile, group: &str, bot: &str) -> Result<bool> {
+pub(super) async fn owns_personal(profile: &mut Profile, group: &str, bot: &str) -> Result<bool> {
     let id = fixed::<16>(bot)?;
     let mut client = connect(&profile.groups, group).await?;
     if !client.supports_personal() {

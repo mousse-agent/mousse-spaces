@@ -971,9 +971,13 @@ fn same_binding(r: &Row, binding: &str) -> Result<()> {
     if r.binding.as_deref() == Some(binding) {
         Ok(())
     } else {
-        Err(NOT_AVAILABLE)
+        Err(EARLIER_ACCESS)
     }
 }
+
+/// The same phone and opId under an earlier binding: nonterminal, never
+/// the old result.
+pub(super) const EARLIER_ACCESS: Failure = Failure("earlier_access");
 
 /// What the phone may learn of one of its own requests.
 async fn phone_state<P: Ports>(ports: &mut P, scope: &str, r: Row, now: u64) -> Result<Value> {

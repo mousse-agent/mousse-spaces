@@ -842,8 +842,8 @@ fn a_regranted_phone_gets_no_old_answer_before_or_after_commit_or_restart() {
     let call = |db: &Connection, w: &mut World| {
         block(phone_status(&mut fake(db, w), GROUP, &again, "op1", T0))
     };
-    assert_eq!(call(&a, &mut w), Err(NOT_AVAILABLE));
-    assert_eq!(reserve(&a, &mut w, &again, &input, T0), Err(NOT_AVAILABLE));
+    assert_eq!(call(&a, &mut w), Err(EARLIER_ACCESS));
+    assert_eq!(reserve(&a, &mut w, &again, &input, T0), Err(EARLIER_ACCESS));
     assert_eq!(
         block(phone_expire(
             &mut fake(&a, &mut w),
@@ -852,12 +852,12 @@ fn a_regranted_phone_gets_no_old_answer_before_or_after_commit_or_restart() {
             "op1",
             T0
         )),
-        Err(NOT_AVAILABLE)
+        Err(EARLIER_ACCESS)
     );
     // ...and after a restart.
     drop(a);
     let a = Connection::open(dir.path().join("profile.sqlite")).unwrap();
-    assert_eq!(call(&a, &mut w), Err(NOT_AVAILABLE));
+    assert_eq!(call(&a, &mut w), Err(EARLIER_ACCESS));
     // A new opId under the new binding is fine.
     let mut fresh = consent(&mut w, "op2");
     fresh.mousse_bot_id = "bot-other".into();
@@ -879,7 +879,7 @@ fn a_regranted_phone_gets_no_old_answer_before_or_after_commit_or_restart() {
         "op1",
         T0,
     ));
-    assert_eq!(status, Err(NOT_AVAILABLE));
+    assert_eq!(status, Err(EARLIER_ACCESS));
     // A different phone with the same opId is independent.
     assert_eq!(
         pstatus(&db, &mut w, &granted(3, 0), "op1", T0)["state"],
@@ -1026,7 +1026,7 @@ fn only_an_approval_journaled_before_the_revocation_survives_it_and_stays_privat
             let survived = matches!(point, Point::AfterApprove) && !lost;
             // The regranted phone never learns the old result, either way.
             let asked = block(phone_status(&mut fake(&db, &mut w), GROUP, &new, "op1", T0));
-            assert_eq!(asked, Err(NOT_AVAILABLE), "{label}");
+            assert_eq!(asked, Err(EARLIER_ACCESS), "{label}");
             if survived {
                 // Approved under the original binding before the revocation:
                 // finished, once, and it stays that binding's.
