@@ -101,6 +101,10 @@ pub struct Right {
     pub agreed: Option<Vec<RoleMembership>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub group_owner: Option<String>,
+    /// The Group owner's term this grant was agreed under. Native only,
+    /// never sent: `agreements.rs` compares it with the live term.
+    #[serde(skip)]
+    pub group_owner_term: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub alone: Option<bool>,
 }
@@ -173,6 +177,11 @@ pub struct PolicyState {
     pub current: bool,
     pub group: String,
     pub group_owner: String,
+    /// The Group owner's current term of office: in local mode the server
+    /// revision of the last owner change. Native only, never sent. `None`:
+    /// unknown, and nothing that depends on the office is decided.
+    #[serde(skip)]
+    pub group_owner_term: Option<u64>,
     pub members: Vec<Member>,
     pub roles: Vec<RoleMembership>,
     pub places: Vec<Place>,
@@ -390,6 +399,7 @@ pub fn build(group: &str, access: &Access, view: &View, now: u64) -> Result<Poli
         current: true,
         group: group.to_owned(),
         group_owner: access.group_owner.clone(),
+        group_owner_term: None,
         members: access.members.clone(),
         roles,
         places: view.places.clone(),

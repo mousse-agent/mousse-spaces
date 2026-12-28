@@ -263,6 +263,7 @@ pub fn access(
             to,
             agreed: None,
             group_owner: Some(stay(&genesis.owner_stay)),
+            group_owner_term: None,
             alone: None,
         });
     }
