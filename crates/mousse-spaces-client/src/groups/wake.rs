@@ -1,0 +1,410 @@
+//! The native wake for Group delegation (stage 4, draft; not registered yet).
+//!
+//! When a bot this profile runs receives a verified request step addressed to
+//! it, the client records a random local wake ID for that step and raises
+//! `{ev:"groups.wake", groupId, requestId, wakeId}` to the desktop parent. The
+//! parent's trusted worker then calls `groups.wake.take {wakeId}` once to get
+//! the step's structured input, re-verified at that moment.
+//!
+//! - A wake is single use, one per step, and expires with its request.
+//! - Only the request ID, step hash, bot and expiry are stored here, never
+//!   the input: `take` reads the step again through the requests worker.
+//! - Neither the event nor the op carries free text, and neither reaches the
+//!   phone: events leave only through [`Profile::take_wakes`], which the
+//!   desktop runner calls; the hosted `plus_request` allowlist does not list
+//!   `groups.wake.take`.
+
+use super::requests;
+use crate::{object, profile::Profile, Failure, Result, STORAGE};
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use spaces_core::Id;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub(crate) const EVENT: &str = "groups.wake";
+/// The step is gone for this caller: expired, already taken, or revoked.
+pub(crate) const NOT_AVAILABLE: Failure = Failure("not_available");
+
+const TABLE: &str = "CREATE TABLE IF NOT EXISTS group_wakes (
+    wake_id TEXT PRIMARY KEY CHECK(length(wake_id)=32),
+    scope TEXT NOT NULL,
+    request BLOB NOT NULL CHECK(length(request)=16),
+    step BLOB NOT NULL CHECK(length(step)=32),
+    bot BLOB NOT NULL CHECK(length(bot)=16),
+    expires INTEGER NOT NULL CHECK(expires>0),
+    announced INTEGER NOT NULL DEFAULT 0 CHECK(announced IN (0,1)),
+    spent INTEGER NOT NULL DEFAULT 0 CHECK(spent IN (0,1)),
+    UNIQUE(scope, request, step)
+) STRICT;";
+
+fn now_ms() -> Result<u64> {
+    let since = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| STORAGE)?;
+    u64::try_from(since.as_millis()).map_err(|_| STORAGE)
+}
+
+/// Create the table if needed and forget wakes whose request has expired.
+/// A row stays until then even once spent, so a step delivered again is
+/// never woken twice.
+fn prepare(db: &Connection, now: u64) -> Result<()> {
+    db.execute_batch(TABLE)?;
+    db.execute("DELETE FROM group_wakes WHERE expires<=?", [now])?;
+    Ok(())
+}
+
+/// Whether this profile runs `bot` in the Group `scope`: it holds the bot's
+/// key and has not removed it.
+fn runs_bot(db: &Connection, scope: &str, bot: &Id) -> Result<bool> {
+    Ok(db
+        .query_row(
+            "SELECT 1 FROM bot_keys WHERE scope=? AND bot=? AND removed=0 AND secret IS NOT NULL",
+            params![scope, bot],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some())
+}
+
+/// Record a wake for one verified step. Returns the new wake ID, or `None`
+/// when this step already has one (also spent), or it has expired.
+fn record(
+    db: &Connection,
+    scope: &str,
+    request: &Id,
+    step: &[u8; 32],
+    bot: &Id,
+    expires: u64,
+    now: u64,
+) -> Result<Option<String>> {
+    prepare(db, now)?;
+    if expires <= now {
+        return Ok(None);
+    }
+    let wake_id = hex::encode(spaces_client::random::<16>()?);
+    let added = db.execute(
+        "INSERT OR IGNORE INTO group_wakes (wake_id,scope,request,step,bot,expires)
+         VALUES (?,?,?,?,?,?)",
+        params![wake_id, scope, request, step, bot, expires],
+    )?;
+    Ok((added == 1).then_some(wake_id))
+}
+
+/// Events for wakes not yet announced, oldest request expiry first. Each is
+/// announced once: the parent gets it with the next reply it reads.
+fn announce(db: &Connection, now: u64) -> Result<Vec<Value>> {
+    prepare(db, now)?;
+    let tx = db.unchecked_transaction()?;
+    let events = {
+        let mut query = tx.prepare(
+            "SELECT wake_id,scope,request FROM group_wakes
+             WHERE announced=0 AND spent=0 ORDER BY expires,wake_id",
+        )?;
+        let rows = query.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Id>(2)?,
+            ))
+        })?;
+        let mut events = Vec::new();
+        for row in rows {
+            let (wake_id, scope, request) = row?;
+            events.push(json!({
+                "ev": EVENT,
+                "groupId": scope,
+                "requestId": hex::encode(request),
+                "wakeId": wake_id,
+            }));
+        }
+        events
+    };
+    tx.execute(
+        "UPDATE group_wakes SET announced=1 WHERE announced=0 AND spent=0",
+        [],
+    )?;
+    tx.commit()?;
+    Ok(events)
+}
+
+/// A live wake: not spent and not expired.
+struct Live {
+    scope: String,
+    request: Id,
+    step: [u8; 32],
+    bot: Id,
+}
+
+fn live(db: &Connection, wake_id: &str, now: u64) -> Result<Option<Live>> {
+    prepare(db, now)?;
+    Ok(db
+        .query_row(
+            "SELECT scope,request,step,bot FROM group_wakes
+             WHERE wake_id=? AND spent=0 AND expires>?",
+            params![wake_id, now],
+            |row| {
+                Ok(Live {
+                    scope: row.get(0)?,
+                    request: row.get(1)?,
+                    step: row.get(2)?,
+                    bot: row.get(3)?,
+                })
+            },
+        )
+        .optional()?)
+}
+
+/// Spend a wake. True for exactly one caller.
+fn spend(db: &Connection, wake_id: &str) -> Result<bool> {
+    Ok(db.execute(
+        "UPDATE group_wakes SET spent=1 WHERE wake_id=? AND spent=0",
+        [wake_id],
+    )? == 1)
+}
+
+/// Revoke the wakes of one request, or of every request in the Group when
+/// `request` is `None` (leaving, losing the bot, a revoked device). Later
+/// takes answer `not_available`.
+pub(crate) fn revoke(db: &Connection, scope: &str, request: Option<&Id>) -> Result<()> {
+    prepare(db, now_ms()?)?;
+    match request {
+        Some(request) => db.execute(
+            "UPDATE group_wakes SET spent=1 WHERE scope=? AND request=?",
+            params![scope, request],
+        )?,
+        None => db.execute("UPDATE group_wakes SET spent=1 WHERE scope=?", [scope])?,
+    };
+    Ok(())
+}
+
+/// Called by the requests worker when this profile receives a request step
+/// in the Group `group`. Wakes only for a verified step addressed to a bot
+/// this profile runs; anything else is ignored, never woken.
+pub(crate) async fn on_step(profile: &mut Profile, group: &str, request: Id) -> Result<()> {
+    let step = requests::verified_step(profile, group, request).await?;
+    if step.request != request || !runs_bot(&profile.db, group, &step.bot)? {
+        return Ok(());
+    }
+    record(
+        &profile.db,
+        group,
+        &step.request,
+        &step.step,
+        &step.bot,
+        step.expires,
+        now_ms()?,
+    )?;
+    Ok(())
+}
+
+impl Profile {
+    /// `groups.wake` events not yet given to the parent. Only the desktop
+    /// runner calls this, so a wake never reaches the phone. A storage
+    /// failure yields nothing now; the wakes stay for the next call.
+    pub fn take_wakes(&mut self) -> Vec<Value> {
+        now_ms()
+            .and_then(|now| announce(&self.db, now))
+            .unwrap_or_default()
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct Take {
+    wake_id: String,
+}
+
+/// Whether a failure of the requests worker means the step is gone for good
+/// (revoked), rather than not reachable right now.
+fn retryable(failure: Failure) -> bool {
+    matches!(
+        failure.code(),
+        "unavailable" | "storage_unavailable" | "busy" | "pass_required"
+    )
+}
+
+/// `groups.wake.take {wakeId}`: the verified step's structured input, once.
+pub(crate) async fn take(profile: &mut Profile, input: &str) -> Result<Value> {
+    let req: Take = object(input)?;
+    if req.wake_id.len() != 32 || hex::decode(&req.wake_id).is_err() {
+        return Err(NOT_AVAILABLE);
+    }
+    let Some(wake) = live(&profile.db, &req.wake_id, now_ms()?)? else {
+        return Err(NOT_AVAILABLE);
+    };
+    if !profile.groups.iter().any(|g| g.handle == wake.scope)
+        || !runs_bot(&profile.db, &wake.scope, &wake.bot)?
+    {
+        revoke(&profile.db, &wake.scope, Some(&wake.request))?;
+        return Err(NOT_AVAILABLE);
+    }
+    // Read the step again now: membership, consent or the request itself may
+    // have changed since the wake.
+    let step = match requests::verified_step(profile, &wake.scope, wake.request).await {
+        Ok(step) => step,
+        Err(failure) if retryable(failure) => return Err(failure),
+        // Anything else (access_denied, not_available, a step that no longer
+        // verifies) ends the wake: it fails closed, never falls back.
+        Err(_) => {
+            revoke(&profile.db, &wake.scope, Some(&wake.request))?;
+            return Err(NOT_AVAILABLE);
+        }
+    };
+    let now = now_ms()?;
+    if step.request != wake.request
+        || step.step != wake.step
+        || step.bot != wake.bot
+        || step.expires <= now
+    {
+        // A later step replaced this one, or the request has expired.
+        revoke(&profile.db, &wake.scope, Some(&wake.request))?;
+        return Err(NOT_AVAILABLE);
+    }
+    if !spend(&profile.db, &req.wake_id)? {
+        return Err(NOT_AVAILABLE);
+    }
+    Ok(json!({
+        "groupId": wake.scope,
+        "requestId": hex::encode(wake.request),
+        "stepHash": hex::encode(wake.step),
+        "botId": hex::encode(wake.bot),
+        "input": step.input,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NOW: u64 = 1_000_000;
+    const LATER: u64 = NOW + 60_000;
+    const SCOPE: &str = "g1";
+    const REQUEST: Id = [1; 16];
+    const STEP: [u8; 32] = [2; 32];
+    const BOT: Id = [3; 16];
+
+    fn db() -> Connection {
+        let db = Connection::open_in_memory().unwrap();
+        // The columns of profile.rs's bot_keys that `runs_bot` reads.
+        db.execute_batch(
+            "CREATE TABLE bot_keys (
+                scope TEXT NOT NULL, op_id TEXT NOT NULL, name TEXT NOT NULL,
+                secret BLOB CHECK(length(secret)=32),
+                bot BLOB CHECK(length(bot)=16),
+                removed INTEGER NOT NULL DEFAULT 0 CHECK(removed IN (0,1)),
+                PRIMARY KEY(scope,op_id)
+            ) STRICT;",
+        )
+        .unwrap();
+        db
+    }
+
+    fn wake(db: &Connection) -> String {
+        record(db, SCOPE, &REQUEST, &STEP, &BOT, LATER, NOW)
+            .unwrap()
+            .expect("a new wake")
+    }
+
+    #[test]
+    fn one_wake_per_step_even_when_delivered_again() {
+        let db = db();
+        let id = wake(&db);
+        assert_eq!(id.len(), 32);
+        assert_eq!(
+            record(&db, SCOPE, &REQUEST, &STEP, &BOT, LATER, NOW).unwrap(),
+            None
+        );
+        assert!(spend(&db, &id).unwrap());
+        assert_eq!(
+            record(&db, SCOPE, &REQUEST, &STEP, &BOT, LATER, NOW).unwrap(),
+            None,
+            "a spent step is not woken again"
+        );
+        let next = record(&db, SCOPE, &REQUEST, &[4; 32], &BOT, LATER, NOW).unwrap();
+        assert!(next.is_some(), "a later step of the request wakes again");
+    }
+
+    #[test]
+    fn an_expired_step_is_not_woken() {
+        let db = db();
+        assert_eq!(
+            record(&db, SCOPE, &REQUEST, &STEP, &BOT, NOW, NOW).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn the_event_names_ids_only_and_is_announced_once() {
+        let db = db();
+        let id = wake(&db);
+        let events = announce(&db, NOW).unwrap();
+        assert_eq!(
+            events,
+            vec![json!({"ev":"groups.wake","groupId":SCOPE,
+                "requestId":hex::encode(REQUEST),"wakeId":id})]
+        );
+        assert!(announce(&db, NOW).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_wake_is_live_once_and_expires_with_its_request() {
+        let db = db();
+        let id = wake(&db);
+        let found = live(&db, &id, NOW).unwrap().expect("live");
+        assert_eq!(
+            (found.scope.as_str(), found.request, found.step, found.bot),
+            (SCOPE, REQUEST, STEP, BOT)
+        );
+        assert!(spend(&db, &id).unwrap());
+        assert!(!spend(&db, &id).unwrap(), "single use");
+        assert!(live(&db, &id, NOW).unwrap().is_none());
+
+        let other = record(&db, SCOPE, &[9; 16], &STEP, &BOT, LATER, NOW)
+            .unwrap()
+            .unwrap();
+        assert!(live(&db, &other, LATER).unwrap().is_none(), "expired");
+        assert!(
+            announce(&db, LATER).unwrap().is_empty(),
+            "an expired wake is never announced"
+        );
+    }
+
+    #[test]
+    fn revoked_wakes_are_gone() {
+        let db = db();
+        let id = wake(&db);
+        revoke(&db, SCOPE, Some(&REQUEST)).unwrap();
+        assert!(live(&db, &id, NOW).unwrap().is_none());
+        assert!(announce(&db, NOW).unwrap().is_empty());
+
+        let a = record(&db, SCOPE, &[5; 16], &STEP, &BOT, LATER, NOW)
+            .unwrap()
+            .unwrap();
+        let b = record(&db, "g2", &[5; 16], &STEP, &BOT, LATER, NOW)
+            .unwrap()
+            .unwrap();
+        revoke(&db, SCOPE, None).unwrap();
+        assert!(live(&db, &a, NOW).unwrap().is_none());
+        assert!(
+            live(&db, &b, NOW).unwrap().is_some(),
+            "other Groups keep theirs"
+        );
+    }
+
+    #[test]
+    fn only_bots_this_profile_runs() {
+        let db = db();
+        assert!(!runs_bot(&db, SCOPE, &BOT).unwrap());
+        db.execute(
+            "INSERT INTO bot_keys (scope,op_id,name,secret,bot) VALUES (?,?,?,?,?)",
+            params![SCOPE, "op", "bot", [7u8; 32], BOT],
+        )
+        .unwrap();
+        assert!(runs_bot(&db, SCOPE, &BOT).unwrap());
+        assert!(!runs_bot(&db, "g2", &BOT).unwrap());
+        db.execute("UPDATE bot_keys SET removed=1, secret=NULL", [])
+            .unwrap();
+        assert!(!runs_bot(&db, SCOPE, &BOT).unwrap());
+    }
+}
