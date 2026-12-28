@@ -187,6 +187,19 @@ pub(super) async fn grant(
     people: &[Id],
     abilities: &[&str],
 ) {
+    let each: Vec<(&str, &[Id])> = abilities.iter().map(|a| (*a, people)).collect();
+    grant_each(p, handle, bot, op, &each).await;
+}
+
+/// The owner saves their bot's rights, each ability to its own people
+/// (`[]`: nobody named; the owner, "Only me", is never named for `answer`).
+pub(super) async fn grant_each(
+    p: &mut Profile,
+    handle: &str,
+    bot: Id,
+    op: &str,
+    abilities: &[(&str, &[Id])],
+) {
     let read = call(
         p,
         Operation::RightsRead,
@@ -194,17 +207,19 @@ pub(super) async fn grant(
     )
     .await
     .unwrap();
-    let to: Vec<Value> = people
-        .iter()
-        .map(|m| json!({"kind": "person", "memberId": hex::encode(m)}))
-        .collect();
+    let to = |people: &[Id]| -> Vec<Value> {
+        people
+            .iter()
+            .map(|m| json!({"kind": "person", "memberId": hex::encode(m)}))
+            .collect()
+    };
     let saved = call(
         p,
         Operation::RightsSave,
         json!({"groupId": handle, "opId": op, "expectedVersion": read["version"],
             "botId": hex::encode(bot), "rolesVersion": read["rolesVersion"],
             "abilities": abilities.iter()
-                .map(|a| json!({"abilityId": a, "version": 1, "to": to}))
+                .map(|(a, people)| json!({"abilityId": a, "version": 1, "to": to(people)}))
                 .collect::<Vec<_>>()}),
     )
     .await;
@@ -468,13 +483,17 @@ async fn an_approval_is_drawn_written_allowed_and_published_with_a_local_receipt
     // Owner-only: Mina asks her own bot, alone with it. With her answer and
     // her own explicit private_answers grant, its supplied draft goes out
     // once with no decision, and is never shown as a card.
-    grant(
+    grant_each(
         &mut mina,
         &handle,
         bot,
         "grant-2",
-        &[jo, g.owner],
-        &["answer", "private_answers"],
+        // As desktop saves "Only me": the owner is never named for answer,
+        // and named explicitly for private answers.
+        &[
+            ("answer", &[jo][..]),
+            ("private_answers", &[jo, g.owner][..]),
+        ],
     )
     .await;
     let mine = |op: &str, text: &str| {

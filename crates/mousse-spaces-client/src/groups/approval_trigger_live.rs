@@ -245,14 +245,17 @@ async fn the_owner_asking_their_bot_alone_is_raised_by_the_trigger_and_published
     .unwrap();
     let (bot, _) =
         super::approvals_live::admit_personal(&mut mina, &handle, &general, "notes").await;
-    // Mina may ask her own bot and have its private answers, by name.
-    super::approvals_live::grant(
+    // As desktop saves "Only me": answer to nobody (the owner is implicit),
+    // private answers to the owner by name.
+    super::approvals_live::grant_each(
         &mut mina,
         &handle,
         bot,
         "grant-1",
-        &[g.owner],
-        &["answer", "private_answers"],
+        &[
+            ("answer", &[] as &[Id]),
+            ("private_answers", &[g.owner][..]),
+        ],
     )
     .await;
     let start = |op: &str, text: &str, members: Vec<String>| {
@@ -365,6 +368,48 @@ async fn the_owner_asking_their_bot_alone_is_raised_by_the_trigger_and_published
     assert!(sent.is_ok(), "{sent:?}");
     assert_eq!(mina.raise_approvals(&handle, None).await, 0);
     assert!(jobs(&mut mina).is_empty());
+
+    // Private answers to nobody: she may still ask, but no draft is asked
+    // and nothing goes out without her decision.
+    super::approvals_live::grant_each(
+        &mut mina,
+        &handle,
+        bot,
+        "grant-2",
+        &[("answer", &[] as &[Id]), ("private_answers", &[] as &[Id])],
+    )
+    .await;
+    let quiet = call(
+        &mut mina,
+        Operation::PrivateStart,
+        start("q-quiet", "Anything for Monday?", vec![]),
+    )
+    .await
+    .unwrap();
+    let quiet_request = quiet["receipt"]["messageId"].as_str().unwrap().to_owned();
+    let quiet_conversation = quiet["conversationId"].as_str().unwrap().to_owned();
+    jobs(&mut mina);
+    assert_eq!(mina.raise_approvals(&handle, None).await, 1);
+    assert!(jobs(&mut mina).is_empty());
+    let listed = call(&mut mina, Operation::ApprovalsList, json!({}))
+        .await
+        .unwrap();
+    let card = listed["cards"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["messageId"] == quiet_request.as_str())
+        .unwrap_or_else(|| panic!("{listed}"))
+        .clone();
+    assert_eq!(card["state"], "nothing", "{card}");
+    let opened = call(
+        &mut mina,
+        Operation::PrivateOpen,
+        json!({"groupId": handle, "conversationId": quiet_conversation}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(opened["messages"].as_array().unwrap().len(), 1, "{opened}");
 
     drop(mina);
     drop(jo_p);
