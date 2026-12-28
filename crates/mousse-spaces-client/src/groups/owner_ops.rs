@@ -462,6 +462,24 @@ pub(super) async fn record_receipt(profile: &mut Profile, input: &str) -> Result
         .find(|g| g.handle == handle)
         .ok_or(crate::DENIED)?;
     route(entry.hosted().is_some(), profile.hosted_visible).ok_or(crate::DENIED)?;
+    // A retry of a receipt already stored gives the first row, before any
+    // re-check against versions that may have moved since (the member pass
+    // is still needed to read this member's own stream).
+    {
+        let seal = super::private::seal_key(&profile.db, &handle)?;
+        let mut client = connect(&profile.groups, &handle).await?;
+        if !client.supports_private() {
+            return Err(CANNOT_CHECK);
+        }
+        let place = general(&mut client).await?;
+        let authority = super::authority::Authority::of_session(&mut client).await;
+        let mut io = OwnerIo::new(&mut client, handle.clone(), seal, place, authority);
+        if let Some(row) =
+            super::receipts::replay(&mut io, &handle, &req.op_id, &req.receipt).await?
+        {
+            return Ok(row);
+        }
+    }
     let request: Id = hex::decode(&req.receipt.request_id)
         .ok()
         .and_then(|b| b.try_into().ok())
