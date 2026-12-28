@@ -1960,3 +1960,162 @@ async fn hosted_publication_and_receipts_refuse_a_member_for_a_bot_they_do_not_o
     }
     let _ = h.stop.send(());
 }
+
+/// Row counts of every table in the profile's `client.sqlite`, to show a
+/// call wrote nothing.
+fn table_rows(dir: &Path) -> Vec<(String, i64)> {
+    let db = rusqlite::Connection::open(dir.join("client.sqlite")).unwrap();
+    let names: Vec<String> = db
+        .prepare("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    names
+        .into_iter()
+        .map(|n| {
+            let c = db
+                .query_row(&format!("SELECT count(*) FROM \"{n}\""), [], |r| r.get(0))
+                .unwrap();
+            (n, c)
+        })
+        .collect()
+}
+
+/// An owner `open` pass for `h`'s device that lives `lifetime` ms.
+fn open_pass_for(h: &Hosted, lifetime: u64) -> Value {
+    let (bytes, expires) = pass(&issuer(), &h.device, "open", lifetime);
+    json!({"spaceId":hex::encode(SPACE),"purpose":"open",
+        "origin":format!("https://localhost:{}",h.port),
+        "serverKey":hex::encode(key(1).public_key().as_bytes()),"pass":bytes,"expires":expires})
+}
+
+/// `groups.owner.session {groupId}` on a Plus-hosted Group keeps the member
+/// challenge explicit. A cold process answers `pass_required` with exactly
+/// one `pass.needed` (purpose `open`) and writes nothing; one retry after the
+/// supply answers the session. Once the pass is too close to expiry, the
+/// next call answers `pass_required` again (never `cannot_check`), and the
+/// renewal's one retry answers it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_owner_session_asks_for_its_pass_cold_and_after_expiry() {
+    let mut h = hosted().await;
+    let group = h.group.clone();
+    let at = json!({"groupId":group});
+    let me = h.p.call("groups.info", &at).1["result"]["myMemberId"].clone();
+    assert!(me.is_string());
+
+    // Cold: no pass, no watch.
+    kill(std::mem::replace(&mut h.p, Pipe::start(h.dir.path())));
+    h.p.call("hello", &json!({"version":2}));
+    let before = table_rows(h.dir.path());
+    let (events, cold) = h.p.call("groups.owner.session", &at);
+    assert_eq!(cold["error"], "pass_required", "{cold}");
+    let asked = needs(&events);
+    assert_eq!(asked.len(), 1, "{events:?}");
+    assert_eq!(asked[0]["purpose"], "open");
+    assert_eq!(asked[0]["groupId"], group);
+    assert_eq!(asked[0]["spaceId"], hex::encode(SPACE));
+    assert_eq!(table_rows(h.dir.path()), before, "nothing written");
+    // The profile-level session needs no Group and no pass.
+    let (events, bare) = h.p.call("groups.owner.session", &json!({}));
+    assert!(bare["result"]["ownerId"].is_string(), "{bare}");
+    assert!(needs(&events).is_empty(), "{events:?}");
+
+    let open = open_pass(&h);
+    assert_eq!(h.p.call("groups.pass.supply", &open).1["result"], json!({}));
+    let (events, session) = h.p.call("groups.owner.session", &at);
+    assert!(needs(&events).is_empty(), "one retry: {events:?}");
+    assert_eq!(session["result"]["groupId"], group, "{session}");
+    assert_eq!(session["result"]["actor"]["memberId"], me, "{session}");
+    assert_ne!(session["result"]["epoch"], bare["result"]["epoch"]);
+
+    // Expiry: a pass that lives 9s works now (and asks for its renewal),
+    // and is no longer used once less than the 5s margin is left.
+    let short = open_pass_for(&h, 9_000);
+    assert_eq!(
+        h.p.call("groups.pass.supply", &short).1["result"],
+        json!({})
+    );
+    let (_, live) = h.p.call("groups.owner.session", &at);
+    assert_eq!(live["result"]["groupId"], group, "{live}");
+    tokio::time::sleep(std::time::Duration::from_millis(4_500)).await;
+    let (events, expired) = h.p.call("groups.owner.session", &at);
+    assert_eq!(expired["error"], "pass_required", "{expired}");
+    let asked = needs(&events);
+    assert_eq!(asked.len(), 1, "{events:?}");
+    assert_eq!(asked[0]["purpose"], "open");
+    let renewed = open_pass(&h);
+    assert_eq!(
+        h.p.call("groups.pass.supply", &renewed).1["result"],
+        json!({})
+    );
+    let (events, again) = h.p.call("groups.owner.session", &at);
+    assert!(needs(&events).is_empty(), "{events:?}");
+    assert_eq!(
+        again["result"]["epoch"], session["result"]["epoch"],
+        "same device"
+    );
+    kill(h.p);
+    let _ = h.stop.send(());
+}
+
+/// A member the owner removed: the node refuses the device, and once it has
+/// refused the fresh passes the client asks for (at most two), the session
+/// answers `cannot_check` with no `pass.needed`, never a session.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_owner_session_of_a_removed_member_is_cannot_check() {
+    let mut h = hosted().await;
+    let jo = join(&mut h, 0x21, "Jo");
+    let at = json!({"groupId":jo.group});
+    let Member {
+        dir, id: jo_id, p, ..
+    } = jo;
+    let mut jp = p;
+    let (_, mine) = jp.call("groups.owner.session", &at);
+    assert_eq!(mine["result"]["actor"]["memberId"], jo_id, "{mine}");
+
+    // The owner removes Jo, straight on the node.
+    let owner = owner_device(&h);
+    let ca = fs::read(h.dir.path().join("hosted.der")).unwrap();
+    let (bytes, _) = pass(&issuer(), &owner.public_key(), "open", 120_000);
+    let mut c = managed_endpoint(h.port, &ca)
+        .open_managed(&owner, SPACE, hex::decode(bytes).unwrap())
+        .await
+        .unwrap();
+    c.command(
+        [0x7d; 16],
+        spaces_core::wire::Action::RemoveMember(hex_id(&jo_id)),
+    )
+    .await
+    .unwrap();
+    drop(c);
+
+    // Jo's cold process (no watch to renew on its own).
+    kill(jp);
+    let mut jp = Pipe::start(dir.path());
+    jp.call("hello", &json!({"version":2}));
+    let mut last = None;
+    for _ in 0..3 {
+        let (events, reply) = jp.call("groups.owner.session", &at);
+        if reply["error"] != "pass_required" {
+            last = Some((events, reply));
+            break;
+        }
+        let asked = needs(&events);
+        assert_eq!(asked.len(), 1, "{events:?}");
+        assert_eq!(asked[0]["purpose"], "open");
+        let device = PublicKey::from_sec1(
+            &hex::decode(asked[0]["devicePublicKey"].as_str().unwrap()).unwrap(),
+        )
+        .unwrap();
+        let fresh = supplied(h.port, "open", 0x21, &device, json!({}));
+        assert_eq!(jp.call("groups.pass.supply", &fresh).1["result"], json!({}));
+    }
+    let (events, reply) = last.expect("refused within two fresh passes");
+    assert_eq!(reply["error"], "cannot_check", "{reply}");
+    assert!(needs(&events).is_empty(), "{events:?}");
+    kill(jp);
+    kill(h.p);
+    let _ = h.stop.send(());
+}
