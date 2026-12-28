@@ -24,7 +24,7 @@ use groups_log::{DeviceId, Error, Stay};
 use mousse_net_core::cbor::Value;
 use mousse_net_core::identity::PublicKey;
 use spaces_core::Id;
-use spaces_store::{Commit, Confirm, ConfirmError};
+use spaces_store::{Commit, Confirm, ConfirmError, Release, Releaser};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Mutex, OnceLock};
 
@@ -149,6 +149,18 @@ impl Confirm for GateConfirm {
         let mut out = Err(ConfirmError::Unavailable);
         let _ = with_gate(|g| {
             out = g.confirm(self.group, c);
+            Ok(())
+        });
+        out
+    }
+}
+
+/// Approval publications: released to every reader, never the owner alone.
+impl Releaser for GateConfirm {
+    fn release(&mut self, r: &Release) -> Result<Vec<u8>, ConfirmError> {
+        let mut out = Err(ConfirmError::Unavailable);
+        let _ = with_gate(|g| {
+            out = g.release(self.group, r);
             Ok(())
         });
         out
@@ -310,6 +322,43 @@ impl PrivateGate {
             g.gate.removal_refused(member);
             g.pending.remove(&member);
         }
+    }
+
+    /// Release an approval publication with `group`'s keeper: a restricted
+    /// send to every reader named, as for any private send. Only while the
+    /// gate is open and the keeper confirms this server's state again, and
+    /// only when every reader is a present member whose removal isn't
+    /// pending. A member's `Stay` in the keeper's log is their member ID.
+    pub(crate) fn release(&mut self, group: Id, r: &Release) -> Result<Vec<u8>, ConfirmError> {
+        if r.group != group {
+            return Err(ConfirmError::Unavailable);
+        }
+        let g = self
+            .groups
+            .get_mut(&group)
+            .ok_or(ConfirmError::Unavailable)?;
+        confirmed(g).map_err(|_| ConfirmError::Unavailable)?;
+        let readers: Vec<Stay> = r.readers.clone();
+        let members = &g.gate.state().members;
+        if readers
+            .iter()
+            .any(|s| !members.contains(s) || g.pending.contains(s))
+        {
+            return Err(ConfirmError::Unavailable);
+        }
+        let state = g.gate.state();
+        let at = (state.head, state.generation);
+        crate::owner::commit_send_at(
+            &mut *g.keeper,
+            &g.keeper_key,
+            at,
+            crate::owner::SendTo {
+                group,
+                message: r.message,
+                content: r.content,
+                readers,
+            },
+        )
     }
 
     /// Confirm an `owner.*` effect entry with `group`'s keeper. Only while
@@ -742,6 +791,53 @@ mod tests {
         assert_eq!(gate.start(G), Err(Closed::Fenced));
         assert_eq!(
             gate.confirm(G, &effect(ANA, 2)),
+            Err(ConfirmError::Unavailable)
+        );
+    }
+
+    fn publication(message: u8, readers: Vec<Stay>) -> Release {
+        Release {
+            group: G,
+            message: [message; 16],
+            content: [message; 32],
+            epoch: 1,
+            readers,
+        }
+    }
+
+    #[test]
+    fn a_publication_is_released_to_every_reader_or_not_at_all() {
+        let mut gate = setup();
+        confirm(1, member(PRIYA, true), true);
+        assert_eq!(gate.start(G), Ok(()));
+        let both = publication(9, vec![ANA, PRIYA]);
+        let first = gate.release(G, &both).unwrap();
+        let r = spaces_core::wire::owner::KeeperReceipt::decode(&first).unwrap();
+        assert_eq!(r.readers, vec![ANA, PRIYA]);
+        // The same release again: the first receipt.
+        assert_eq!(gate.release(G, &both), Ok(first));
+        // The owner's journal receipt names her alone: never a release.
+        let journal = gate.confirm(G, &effect(ANA, 5)).unwrap();
+        let j = spaces_core::wire::owner::KeeperReceipt::decode(&journal).unwrap();
+        assert_ne!(j.readers, r.readers);
+        // Other readers under the same message conflict.
+        assert_eq!(
+            gate.release(G, &publication(9, vec![ANA])),
+            Err(ConfirmError::Conflict)
+        );
+        // A reader who is not a member, or unsorted readers: nothing.
+        assert_eq!(
+            gate.release(G, &publication(10, vec![ANA, [4; 16]])),
+            Err(ConfirmError::Unavailable)
+        );
+        assert_eq!(
+            gate.release(G, &publication(11, vec![PRIYA, ANA])),
+            Err(ConfirmError::Unavailable)
+        );
+        // A reader whose removal is pending: nothing for anyone.
+        gate.removal_pending(G, PRIYA);
+        assert_eq!(
+            gate.release(G, &publication(12, vec![ANA, PRIYA])),
             Err(ConfirmError::Unavailable)
         );
     }
