@@ -837,6 +837,8 @@ pub struct Watch {
     pending: std::collections::VecDeque<Value>,
     /// Held while this watch verifies private conversations for its Group.
     private: Option<private::Verified>,
+    /// Committed changes to the Group's requests on this device.
+    requests: owner_ops::Notices,
 }
 
 /// Until the Group's native authority is revoked; never without one.
@@ -911,6 +913,7 @@ impl Watch {
                         }
                     } => Step::RenewDue,
                     () = revocation(&mut self.private) => Step::Revoked,
+                    () = self.requests.changed() => return Ok(permissions(&self.handle, "requests")),
                 };
                 match step {
                     Step::Event(ev) => ev?,
@@ -942,6 +945,7 @@ impl Watch {
                     () = revocation(&mut self.private) => {
                         return Ok(permissions(&self.handle, "rights"));
                     }
+                    () = self.requests.changed() => return Ok(permissions(&self.handle, "requests")),
                 }
             };
             match event {
@@ -1159,6 +1163,7 @@ pub(crate) async fn watch(profile: &mut Profile, input: &str) -> Result<(Value, 
     Ok((
         reply,
         Watch {
+            requests: owner_ops::Notices::new(&req.group_id),
             handle: req.group_id,
             subscription,
             mentions: req.mentions,

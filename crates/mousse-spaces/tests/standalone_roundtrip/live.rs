@@ -438,6 +438,23 @@ async fn live_annotations_reach_declared_clients_and_leave_older_clients_unchang
         .command([31; 16], Action::ApproveBot(bot))
         .await
         .unwrap();
+    // Everyone may ask Build: the signed setting an editor saves, at the
+    // revision after Jo's approval.
+    owner.group_info().await.unwrap();
+    owner
+        .command(
+            [32; 16],
+            Action::SetAnswerRight {
+                bot,
+                right: spaces_core::rights::AnswerRight {
+                    everyone: true,
+                    roles: vec![],
+                    people: vec![],
+                },
+            },
+        )
+        .await
+        .unwrap();
 
     // New client declares live-annotations; older client declares no features.
     let (mut current, _) = e
@@ -474,7 +491,7 @@ async fn live_annotations_reach_declared_clients_and_leave_older_clients_unchang
     let mut runner = e.open_bot(&bot_key, group).await.unwrap();
     let reply = runner.prepare_reply(general, "Checked", vec![]).unwrap();
     runner
-        .transmit(&reply)
+        .transmit_reply(&reply, Some(ask.id()))
         .await
         .unwrap()
         .acknowledge()

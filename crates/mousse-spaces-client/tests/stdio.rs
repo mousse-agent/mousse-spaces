@@ -2327,6 +2327,7 @@ async fn a_bot_reads_live_mentions_from_its_start_and_replies_once_per_op() {
         .unwrap()
         .try_into()
         .unwrap();
+    answer_everyone(&mut p, &handle, &bot);
 
     // A person mentions the bot before it ever ran: context, never an invocation.
     let owner = key(3);
@@ -2391,7 +2392,7 @@ async fn a_bot_reads_live_mentions_from_its_start_and_replies_once_per_op() {
 
     // A reply is journaled under its opId: a retry reads its status and never sends twice.
     let reply = json!({"groupId":handle,"botId":bot,"opId":"reply-1","channelId":general,
-        "text":"On it"});
+        "text":"On it","replyTo":hex::encode(ask.id())});
     let sent = p.call("groups.bots.reply", &reply)["result"].clone();
     assert_eq!(sent["messageId"].as_str().unwrap().len(), 32);
     assert_eq!(p.call("groups.bots.reply", &reply)["result"], sent);
@@ -2469,6 +2470,40 @@ async fn bot_group(
     (e, stop, task, group, ids, p, handle, bot, registered)
 }
 
+/// Let every member ask `bot` for answers. A bot's reply commits only when
+/// it names a mention of the bot whose author may ask it now, and nobody may
+/// until an editor grants the answer right.
+fn answer_everyone(p: &mut Pipe, handle: &Value, bot: &Value) {
+    let at = json!({"groupId":handle,"botId":bot});
+    let read = p.call("groups.rights.read", &at)["result"].clone();
+    let save = json!({"groupId":handle,"opId":format!("answer-{}", bot.as_str().unwrap()),
+        "expectedVersion":read["version"],"botId":bot,
+        "abilities":[{"abilityId":"answer","version":1,"to":[{"kind":"everyone"}]}]});
+    let saved = p.call("groups.rights.save", &save)["result"].clone();
+    assert_eq!(saved["set"], true, "{saved}");
+}
+
+/// This profile's member mentions `bot` in `channel`: what a reply may answer.
+fn mention(p: &mut Pipe, handle: &Value, channel: &str, bot: &Value, op: &str) -> Value {
+    let send = json!({"groupId":handle,"channelId":channel,"clientMessageId":op,
+        "text":"Helper, a moment?","mentions":[bot]});
+    let id = p.call("groups.send", &send)["result"]["messageId"].clone();
+    assert!(id.is_string(), "{id}");
+    id
+}
+
+/// The same, as a signed command of the Group's owner.
+async fn grant_everyone(writer: &mut spaces_client::Client<'_>, op: [u8; 16], bot: [u8; 16]) {
+    let right = spaces_core::rights::AnswerRight {
+        everyone: true,
+        ..Default::default()
+    };
+    writer
+        .command(op, spaces_core::wire::Action::SetAnswerRight { bot, right })
+        .await
+        .unwrap();
+}
+
 fn count(dir: &Path, sql: &str) -> i64 {
     rusqlite::Connection::open(dir.join("client.sqlite"))
         .unwrap()
@@ -2539,11 +2574,15 @@ async fn removing_a_bot_forgets_its_start_and_replies_also_through_status() {
     let dir = profile.path();
     #[cfg(unix)]
     protect(dir, 0o700);
-    let (_e, stop, task, _group, ids, mut p, handle, bot, registered) = bot_group(dir).await;
+    let (_e, stop, task, _group, ids, mut p, handle, bot, _) = bot_group(dir).await;
+    answer_everyone(&mut p, &handle, &bot);
+    let asked = mention(&mut p, &handle, &hex::encode(ids[0]), &bot, "ask-1");
     let reply = json!({"groupId":handle,"botId":bot,"opId":"reply-1",
-        "channelId":hex::encode(ids[0]),"text":"On it"});
+        "channelId":hex::encode(ids[0]),"text":"On it","replyTo":asked});
     assert!(p.call("groups.bots.reply", &reply)["result"].is_object());
-    let remove = json!({"groupId":handle,"opId":"bot-2","expectedRevision":registered["revision"],
+    // The grant moved the revision on from the registration's.
+    let info = p.call("groups.info", &json!({"groupId":handle}))["result"].clone();
+    let remove = json!({"groupId":handle,"opId":"bot-2","expectedRevision":info["revision"],
         "botId":bot});
     assert!(p.call("groups.bots.remove", &remove)["result"].is_object());
     close(p);
@@ -2580,8 +2619,10 @@ async fn the_reply_journal_keeps_only_small_receipts_and_never_fills_up() {
     protect(dir, 0o700);
     let (_e, stop, task, _group, ids, mut p, handle, bot, _) = bot_group(dir).await;
     let channel = hex::encode(ids[0]);
+    answer_everyone(&mut p, &handle, &bot);
+    let asked = mention(&mut p, &handle, &channel, &bot, "ask-1");
     let reply = json!({"groupId":handle,"botId":bot,"opId":"reply-1","channelId":channel,
-        "text":"On it"});
+        "text":"On it","replyTo":asked});
     assert!(p.call("groups.bots.reply", &reply)["result"].is_object());
     close(p);
     // Once committed, only a receipt is kept: no signed draft.
@@ -3340,6 +3381,7 @@ async fn watch_passes_live_mentions_only_when_present() {
         .unwrap()
         .unwrap();
     let bot_hex = hex::encode(bot);
+    grant_everyone(&mut writer, [13; 16], bot).await;
 
     let mut p = Pipe::start(dir);
     p.hello();
@@ -3405,11 +3447,11 @@ async fn watch_passes_live_mentions_only_when_present() {
             "messageId":hex::encode(mentioned.id()),"watchId":"2"})
     );
 
-    // 3. Bot reply with no mentions: mentions field is omitted.
+    // 3. Bot reply with no mentions, answering the one above: mentions field is omitted.
     let mut runner = e.open_bot(&bot_key, g.group).await.unwrap();
     let reply = runner.prepare_reply(g.general, "All good", vec![]).unwrap();
     runner
-        .transmit(&reply)
+        .transmit_reply(&reply, Some(mentioned.id()))
         .await
         .unwrap()
         .acknowledge()
@@ -3458,6 +3500,7 @@ async fn bot_looks_and_message_meta_are_opt_in() {
         .unwrap()
         .unwrap();
     let bot_hex = hex::encode(bot);
+    grant_everyone(&mut writer, [13; 16], bot).await;
     let mentioned = writer
         .prepare_mentioning(g.general, "Helper ping", vec![bot])
         .unwrap();
@@ -3471,7 +3514,7 @@ async fn bot_looks_and_message_meta_are_opt_in() {
     let mut runner = e.open_bot(&bot_key, g.group).await.unwrap();
     let reply = runner.prepare_reply(g.general, "Ready", vec![]).unwrap();
     runner
-        .transmit(&reply)
+        .transmit_reply(&reply, Some(mentioned.id()))
         .await
         .unwrap()
         .acknowledge()
@@ -3500,12 +3543,12 @@ async fn bot_looks_and_message_meta_are_opt_in() {
         &json!({
             "groupId": handle,
             "opId": "look-1",
-            "expectedRevision": "2",
+            "expectedRevision": "3",
             "botId": bot_hex,
             "look": look
         }),
     );
-    assert_eq!(set["result"]["revision"], "3");
+    assert_eq!(set["result"]["revision"], "4");
     // Without includeLook, groups.info keeps the original shape.
     let plain_info = p.call("groups.info", &json!({"groupId": handle}));
     assert!(plain_info["result"]["bots"][0].get("look").is_none());
@@ -3791,11 +3834,14 @@ async fn moderator_registers_a_members_bot_and_the_owner_approves_and_runs_it() 
         &json!({"groupId":ada_handle,"botId":bot_id})
     )["result"]["start"]
         .is_string());
-    assert!(ada
-        .call(
-            "groups.bots.reply",
-            &json!({"groupId":ada_handle,"botId":bot_id,"opId":"rep-1","channelId":general,"text":"Hello from AdaBot"})
-        )["result"]["messageId"]
+    // Mina, the owner, lets everyone ask it; Ada asks, and the bot answers that.
+    answer_everyone(&mut mina, &mina_handle, &json!(bot_id));
+    let asked = mention(&mut ada, &ada_handle, &general, &json!(bot_id), "ask-1");
+    assert!(ada.call(
+        "groups.bots.reply",
+        &json!({"groupId":ada_handle,"botId":bot_id,"opId":"rep-1","channelId":general,
+                "text":"Hello from AdaBot","replyTo":asked})
+    )["result"]["messageId"]
         .is_string());
     assert_eq!(
         mina.call(
@@ -4141,6 +4187,7 @@ async fn sent_text_never_reaches_the_disk_and_a_killed_client_still_retries_once
         .unwrap()
         .try_into()
         .unwrap();
+    answer_everyone(&mut p, &handle, &bot);
     close(p);
     // The acknowledgement cannot be saved: both messages commit, and their outcome stays unknown here.
     database(dir)
@@ -4153,9 +4200,20 @@ async fn sent_text_never_reaches_the_disk_and_a_killed_client_still_retries_once
     p.hello();
     let send = json!({"groupId":handle,"channelId":hex::encode(ids[0]),"clientMessageId":"m-1",
         "text":format!("{SENT} \u{1F600}\nline"),"mentions":[hex::encode(bot_id)]});
-    let reply = json!({"groupId":handle,"botId":bot,"opId":"r-1","channelId":hex::encode(ids[0]),
-        "text":REPLY});
     assert_eq!(p.call("groups.send", &send)["error"], "storage_unavailable");
+    // The message committed: the reply answers it.
+    let asked = e
+        .open(&key(3), group)
+        .await
+        .unwrap()
+        .history(ids[0], None)
+        .await
+        .unwrap()
+        .rows[0]
+        .message
+        .id;
+    let reply = json!({"groupId":handle,"botId":bot,"opId":"r-1","channelId":hex::encode(ids[0]),
+        "text":REPLY,"replyTo":hex::encode(asked)});
     assert_eq!(
         p.call("groups.bots.reply", &reply)["error"],
         "storage_unavailable"
@@ -4213,7 +4271,8 @@ async fn text_stored_by_an_earlier_version_is_wiped_and_every_message_still_retr
     let dir = profile.path();
     #[cfg(unix)]
     protect(dir, 0o700);
-    let (e, stop, task, group, ids, p, handle, bot, _) = bot_group(dir).await;
+    let (e, stop, task, group, ids, mut p, handle, bot, _) = bot_group(dir).await;
+    answer_everyone(&mut p, &handle, &bot);
     close(p);
     let scope = handle.as_str().unwrap();
     let bot_id: [u8; 16] = hex::decode(bot.as_str().unwrap())
@@ -4252,8 +4311,9 @@ async fn text_stored_by_an_earlier_version_is_wiped_and_every_message_still_retr
         runner.prepare_reply(ids[0], REPLY, vec![]).unwrap(),
         runner.prepare_reply(ids[0], REPLY, vec![]).unwrap(),
     ];
+    // Both answer the acknowledged mention.
     runner
-        .transmit(&replies[0])
+        .transmit_reply(&replies[0], Some(acked.id()))
         .await
         .unwrap()
         .acknowledge()
@@ -4307,7 +4367,13 @@ async fn text_stored_by_an_earlier_version_is_wiped_and_every_message_still_retr
                 bot_id,
                 op,
                 ids[0],
-                sha2::Sha256::digest(REPLY).to_vec(),
+                // As kept for a reply naming the mention it answers.
+                sha2::Sha256::new()
+                    .chain_update(b"mousse reply to v1")
+                    .chain_update(acked.id())
+                    .chain_update(REPLY)
+                    .finalize()
+                    .to_vec(),
                 draft.id(),
                 draft.record(),
                 REPLY
@@ -4392,7 +4458,7 @@ async fn text_stored_by_an_earlier_version_is_wiped_and_every_message_still_retr
             let sent = p.call(
                 "groups.bots.reply",
                 &json!({"groupId":handle,"botId":bot,"opId":op,"channelId":hex::encode(ids[0]),
-                    "text":REPLY}),
+                    "text":REPLY,"replyTo":hex::encode(acked.id())}),
             )["result"]
                 .clone();
             assert_eq!(sent["messageId"], hex::encode(draft.id()), "{op}");
@@ -5517,19 +5583,24 @@ async fn a_wiped_profile_is_not_written_again_by_an_open_or_by_what_this_version
     let dir = profile.path();
     #[cfg(unix)]
     protect(dir, 0o700);
-    let (_e, stop, task, _group, ids, p, handle, bot, _) = bot_group(dir).await;
+    let (_e, stop, task, _group, ids, mut p, handle, bot, _) = bot_group(dir).await;
+    answer_everyone(&mut p, &handle, &bot);
     close(p);
     assert!(!open_writes(dir));
     let channel = hex::encode(ids[0]);
     let mut p = Pipe::start(dir);
     p.hello();
     // Outlines of both lengths, a reply, and an edit.
+    let mut asked = Value::Null;
     for (id, mentions) in [("plain", json!([])), ("mentioning", json!([bot]))] {
         let send = json!({"groupId":handle,"channelId":channel,"clientMessageId":id,
             "text":SENT,"mentions":mentions});
-        assert!(p.call("groups.send", &send)["result"].is_object());
+        let sent = p.call("groups.send", &send)["result"].clone();
+        assert!(sent.is_object());
+        asked = sent["messageId"].clone();
     }
-    let reply = json!({"groupId":handle,"botId":bot,"opId":"r-1","channelId":channel,"text":REPLY});
+    let reply = json!({"groupId":handle,"botId":bot,"opId":"r-1","channelId":channel,"text":REPLY,
+        "replyTo":asked});
     assert!(p.call("groups.bots.reply", &reply)["result"].is_object());
     let mute = json!({"groupId":handle,"opId":"mute","channelId":channel,"muted":true});
     assert!(p.call("groups.channels.mute", &mute)["result"].is_object());
@@ -6084,9 +6155,11 @@ async fn a_record_that_disagrees_with_the_message_names_nothing() {
     send["clientMessageId"] = json!("real");
     send["text"] = json!("Helper, are you there?");
     send["mentions"] = json!([hex::encode(bot)]);
-    assert_eq!(p.call("groups.send", &send)["result"]["sequence"], "1");
+    answer_everyone(&mut p, &handle, &json!(hex::encode(bot)));
+    let asked = p.call("groups.send", &send)["result"].clone();
+    assert_eq!(asked["sequence"], "1");
     let reply = json!({"groupId":handle,"botId":hex::encode(bot),"opId":"r-1",
-        "channelId":hex::encode(general),"text":"Yes"});
+        "channelId":hex::encode(general),"text":"Yes","replyTo":asked["messageId"]});
     assert_eq!(
         p.call("groups.bots.reply", &reply)["result"]["sequence"],
         "2"

@@ -18,7 +18,7 @@
 
 use groups_log::fold::AccessState;
 use groups_log::gate::{fresh, Answer, Check, Closed, ServerGate, Witness as Seen};
-use groups_log::keeper::Keeper;
+use groups_log::keeper::{HeadProof, Keeper};
 use groups_log::witness::Witness;
 use groups_log::{DeviceId, Error, Stay};
 use mousse_net_core::cbor::Value;
@@ -543,6 +543,15 @@ fn open(me: DeviceId, g: &mut GroupGate) -> Result<(), Closed> {
         g.gate.ask(nonce);
         let kp = g.keeper.head(nonce).map_err(|_| Closed::Unconfirmed)?;
         let wp = g.witness.head(nonce).ok();
+        // The witness holds less than the keeper confirmed: hand it the
+        // keeper's entries first, then ask both again. Nothing the witness
+        // hasn't acknowledged counts as confirmed here.
+        if let Some(wp) = &wp {
+            if lags(g, &kp, wp, &nonce) {
+                bring_up(g, wp.position)?;
+                continue;
+            }
+        }
         let keeper = Answer {
             proof: &kp,
             nonce: &nonce,
@@ -573,6 +582,41 @@ fn open(me: DeviceId, g: &mut GroupGate) -> Result<(), Closed> {
         }
     }
     Err(Closed::Behind)
+}
+
+/// Both proofs are genuine answers to `nonce` for this Group, and the
+/// witness's position is below the keeper's.
+fn lags(g: &GroupGate, kp: &HeadProof, wp: &HeadProof, nonce: &[u8; 32]) -> bool {
+    let group = g.gate.state().group;
+    let genuine = |p: &HeadProof, key: &PublicKey| {
+        p.verify(key).is_ok() && p.nonce == *nonce && p.group == group
+    };
+    genuine(kp, &g.keeper_key) && genuine(wp, &g.witness.public_key()) && wp.position < kp.position
+}
+
+/// Deliver to the witness, in order, every entry the keeper confirmed after
+/// `from`, each with the keeper's receipt checked first. One the witness
+/// already holds is acknowledged again; one it refuses (another history at
+/// that position) keeps the gate closed.
+fn bring_up(g: &mut GroupGate, from: u64) -> Result<(), Closed> {
+    let confirmed = g.keeper.since(from).map_err(|_| Closed::Unconfirmed)?;
+    let mut prev = None;
+    for (n, (entry, receipt)) in (1u64..).zip(&confirmed) {
+        let follows = receipt.position == from.saturating_add(n)
+            && receipt.group == g.gate.state().group
+            && receipt.entry == entry.hash()
+            && receipt.op == entry.op
+            && prev.is_none_or(|p| receipt.prev == p)
+            && receipt.verify(&g.keeper_key).is_ok();
+        if !follows {
+            return Err(Closed::Unconfirmed);
+        }
+        g.witness
+            .acknowledge(entry, receipt)
+            .map_err(|_| Closed::NoWitness)?;
+        prev = Some(receipt.head);
+    }
+    Ok(())
 }
 
 /// The gate opened on keeper and witness proofs, and the keeper confirms the
@@ -735,6 +779,12 @@ pub(crate) mod tests {
         }
     }
 
+    /// Priya joins with her first device, confirmed at the keeper only.
+    fn priya_joins_keeper_only(op: u8) {
+        confirm(op, member(PRIYA, true), false);
+        confirm(op + 1, device(PRIYA, priya(), true), false);
+    }
+
     /// Priya joins with her first device, confirmed at keeper and witness.
     fn priya_joins(op: u8) {
         confirm(op, member(PRIYA, true), true);
@@ -841,11 +891,56 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_witness_that_lags_the_keeper_keeps_it_closed() {
+    fn a_lagging_witness_is_brought_up_before_it_opens() {
         let gate = setup();
-        confirm(1, member(PRIYA, true), false);
-        assert_eq!(gate.start(G), Err(Closed::Unconfirmed));
+        // The keeper confirmed two entries the witness never got.
+        priya_joins_keeper_only(1);
+        assert_eq!(witness(|w| w.state().position), 0);
+        assert_eq!(gate.start(G), Ok(()));
+        // The witness now holds them, and only then did the gate fold them.
+        assert_eq!(witness(|w| w.state().position), 2);
+        assert_eq!(gate.check_release(G, PRIYA, priya()), Ok(()));
+    }
+
+    #[test]
+    fn never_open_on_the_keeper_alone() {
+        let gate = setup();
+        priya_joins_keeper_only(1);
+        witness(|w| w.down = true);
+        assert_eq!(gate.start(G), Err(Closed::NoWitness));
         assert!(!gate.any_open());
+        assert_eq!(
+            gate.check_release(G, PRIYA, priya()),
+            Err(Error::Unconfirmed)
+        );
+    }
+
+    #[test]
+    fn a_witness_that_refuses_the_keepers_entries_keeps_it_closed() {
+        // The witness holds another entry at position 2; the keeper's
+        // entries 2 and 3 don't follow it.
+        doubles();
+        confirm(1, member(PRIYA, true), true);
+        let at = keeper(|k| k.state().seen());
+        let theirs = Entry::sign(&key(1), G, [9; 16], at, member(PRIYA, false));
+        let mut fork = MemoryKeeper::new(key(99), genesis());
+        fork.catch_up(keeper(|k| k.since(0).unwrap())).unwrap();
+        let receipt = fork.append(&theirs, 1).unwrap();
+        witness(|w| w.acknowledge(&theirs, &receipt)).unwrap();
+        confirm(2, device(PRIYA, priya(), true), false);
+        confirm(
+            3,
+            device(PRIYA, key(3).public_key().fingerprint(), true),
+            false,
+        );
+        let gate = PrivateGate::new(ME);
+        gate.configure(genesis(), key(99).public_key(), Box::new(K), Box::new(W))
+            .unwrap();
+        assert_eq!(gate.start(G), Err(Closed::NoWitness));
+        assert!(!gate.any_open());
+        // Nothing the witness refused was folded as confirmed.
+        assert_eq!(witness(|w| w.state().position), 2);
+        assert_eq!(gate.check_release(G, ANA, ana()), Err(Error::Unconfirmed));
     }
 
     #[test]
@@ -1003,21 +1098,32 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_restored_server_without_the_witness_stays_closed() {
-        // The keeper carries the revocation but the witness doesn't: they
-        // disagree, and the history isn't guessed.
+    fn a_restored_server_brings_the_witness_up_and_still_refuses_the_device() {
+        // The keeper carries the revocation but the witness never got it.
+        // The server hands it over first; the confirmed state then refuses
+        // the device, whatever the restored store says.
         doubles();
         priya_joins(1);
         confirm(3, device(PRIYA, priya(), false), false);
         let gate = PrivateGate::new(ME);
         gate.configure(genesis(), key(99).public_key(), Box::new(K), Box::new(W))
             .unwrap();
-        assert_eq!(gate.start(G), Err(Closed::Unconfirmed));
-        assert!(!gate.any_open());
+        assert_eq!(gate.start(G), Ok(()));
+        assert_eq!(witness(|w| w.state().position), 3);
         assert_eq!(
             gate.check_release(G, PRIYA, priya()),
-            Err(Error::Unconfirmed)
+            Err(Error::NotAllowed)
         );
+        assert_eq!(gate.check_release(G, ANA, ana()), Ok(()));
+        // With the witness unreachable instead, it stays closed.
+        doubles();
+        priya_joins(1);
+        confirm(3, device(PRIYA, priya(), false), false);
+        witness(|w| w.down = true);
+        let gate = PrivateGate::new(ME);
+        gate.configure(genesis(), key(99).public_key(), Box::new(K), Box::new(W))
+            .unwrap();
+        assert_eq!(gate.start(G), Err(Closed::NoWitness));
         assert_eq!(gate.check_release(G, ANA, ana()), Err(Error::Unconfirmed));
     }
 

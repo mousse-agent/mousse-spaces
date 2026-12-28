@@ -66,11 +66,8 @@ static NOTICES: std::sync::Mutex<BTreeMap<String, tokio::sync::watch::Sender<u64
     std::sync::Mutex::new(BTreeMap::new());
 
 /// A watch's subscription to its Group's committed request changes.
-// Held by `Watch` once its hook lands (lines reported to the lead).
-#[allow(dead_code)]
 pub(crate) struct Notices(tokio::sync::watch::Receiver<u64>);
 
-#[allow(dead_code)]
 impl Notices {
     pub(crate) fn new(handle: &str) -> Self {
         let rx = NOTICES
