@@ -1077,6 +1077,8 @@ fn outward<T>(r: Result<T>) -> Result<T> {
             ID_CONFLICT,
             APPROVAL_VOID,
             crate::INVALID,
+            // Only this owner's own streams are full: nothing about anyone else.
+            Failure("limit"),
         ]
         .contains(&e)
         {

@@ -484,6 +484,7 @@ mod tests {
                 keeper: k(99),
                 witness: k(97),
             }),
+            local: !keepers,
         }
     }
 

@@ -215,12 +215,13 @@ pub(crate) async fn agree<P: Ports>(p: &mut P, me: &str, input: &str) -> Result<
 
 // ——— The native ports ———
 
-/// The Group owner's current term of office. In local mode it is the server
-/// revision of the last owner change. No verified source serves it yet:
-/// the local policy source is to supply it. Until then nothing that
-/// depends on the office is decided (`cannot_check`).
-pub(crate) fn term(_profile: &crate::Profile, _handle: &str) -> Result<u64> {
-    Err(CANNOT_CHECK)
+/// The Group owner's current term of office: the store revision of the
+/// last owner change (0 for the creating owner), from `group.info` field 7.
+/// A server that doesn't send it can't have an office judged
+/// (`cannot_check`).
+pub(crate) async fn term(profile: &crate::Profile, handle: &str) -> Result<u64> {
+    let mut client = super::connect(&profile.groups, handle).await?;
+    client.owner_term().await?.ok_or(CANNOT_CHECK)
 }
 
 /// The ports on this device for Group `handle`. Every call opens its own
@@ -261,6 +262,9 @@ impl Ports for Native<'_> {
             return Err(CANNOT_CHECK);
         }
         let now = spaces_client::now()?;
+        // The term is read on both sides of the policy read: one that moved
+        // in between is not the live term.
+        let before = term(self.profile, group).await?;
         let (mut state, access) = {
             let mut source = super::policy_local::GroupSource {
                 profile: &mut *self.profile,
@@ -269,7 +273,10 @@ impl Ports for Native<'_> {
             };
             super::policy::state(&mut source, group).await?
         };
-        state.group_owner_term = Some(term(self.profile, group)?);
+        if term(self.profile, group).await? != before {
+            return Err(CANNOT_CHECK);
+        }
+        state.group_owner_term = Some(before);
         let read = serde_json::json!({"groupId": group, "botId": bot}).to_string();
         let rights = super::roles::read(self.profile, &read).await?;
         let version = rights["version"].as_u64().ok_or(CANNOT_CHECK)?;

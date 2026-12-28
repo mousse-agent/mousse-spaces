@@ -324,6 +324,8 @@ impl Ports for Live<'_> {
                 Appended::Recorded => return Step::Done(()),
                 // Moved, or written by an earlier attempt: look again.
                 Appended::Stale | Appended::Conflict => continue,
+                // The owner's streams are full: nothing was stored.
+                Appended::Limit => return Step::Refused(crate::Failure("limit")),
                 Appended::Unconfirmed | Appended::Unknown => return Step::Uncertain,
             }
         }

@@ -168,7 +168,8 @@ pub(crate) async fn record<P: Ports>(p: &mut P, input: &str) -> Result<Value> {
         return Err(NOT_AVAILABLE);
     }
     let key = intent(&r.group_id, &r.request_id, &r.step);
-    let same = |row: &Row| row.receipt == r;
+    let want = r.clone();
+    let same = |row: &Row| row.receipt == want;
     if let Some(row) = p.find(&key).await? {
         return if same(&row) {
             Ok(json!({}))
