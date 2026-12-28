@@ -410,12 +410,7 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
     /// Replies after `after` this member may read, opened, oldest first.
     /// The server cuts a long page to one frame: while the last sequence is
     /// below `head`, ask again after it. Opening marks nothing read.
-    pub async fn private_open(
-        &mut self,
-        id: Id,
-        after: u64,
-        seal: &SoftwareKey,
-    ) -> Result<Opened> {
+    pub async fn private_open(&mut self, id: Id, after: u64, seal: &SoftwareKey) -> Result<Opened> {
         let opened = self.private_read(id, after).await?;
         let keys = self.private_keys(id, &opened.records, seal)?;
         let mut replies = Vec::with_capacity(opened.entries.len());
