@@ -143,7 +143,7 @@ async fn only_a_conversations_readers_are_told_it_changed_also_after_a_resume() 
         .clone();
     let reply = |id: &str| {
         json!({"groupId":jo_handle,"conversationId":conversation,"clientMessageId":id,
-            "text":"Yes","mentions":[],"audienceVersion":row["audienceVersion"]})
+            "text":"Yes","mentions":[],"audienceVersion":row["audience"]["version"]})
     };
     call(&mut jo, "groups.private.send", reply("reply-1"))
         .await
