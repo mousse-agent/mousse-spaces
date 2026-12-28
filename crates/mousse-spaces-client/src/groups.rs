@@ -22,6 +22,7 @@ mod owner_stream;
 mod personal;
 mod personal_io;
 mod policy;
+mod policy_local;
 mod policy_source;
 mod publication;
 // Draft: registered once receipts are written and readable natively.
@@ -707,7 +708,11 @@ pub(crate) async fn dispatch(profile: &mut Profile, op: Operation, input: &str) 
         Operation::OwnerPublicationCommit => Box::pin(publication::commit(profile, input)).await,
         Operation::OwnerCurrent | Operation::OwnerVerified => {
             let now = spaces_client::now()?;
-            let mut source = policy_source::NativeSource { profile, now };
+            let mut source = policy_local::GroupSource {
+                profile,
+                now,
+                found: None,
+            };
             if op == Operation::OwnerCurrent {
                 Box::pin(policy::current(&mut source, input)).await
             } else {
