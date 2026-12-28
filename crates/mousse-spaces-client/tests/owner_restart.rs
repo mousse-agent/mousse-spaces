@@ -553,7 +553,7 @@ async fn a_start_that_asks_its_bot_records_one_request_once() {
     let not_a_bot = json!({"groupId":handle,"channelId":general,"memberIds":[],"botIds":[bot],
         "clientMessageId":"start-0","text":"Hello","mentions":[me],"audienceVersion":1});
     let refused = p.call("groups.private.start", &not_a_bot);
-    assert_eq!(refused["error"], "invalid", "{refused}");
+    assert_eq!(refused["error"], "invalid_request", "{refused}");
     assert_eq!(requests(&mut p, &handle), (vec![], head));
 
     // The first message asks the bot: exactly one request, waiting.
