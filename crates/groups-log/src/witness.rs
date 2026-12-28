@@ -22,6 +22,11 @@
 //!   reopened from an older copy is caught by devices' witnesses, as a keeper
 //!   would be ([`crate::gate::Witness`]).
 //!
+//! - **Sends.** A committed send is acknowledged the same way before the
+//!   keeper records it: only at the witness's own head and generation, once
+//!   per message. The same send again is acknowledged again; another send
+//!   under the same message ID conflicts.
+//!
 //! Removed members stay out on catch-up because catching up folds the same
 //! confirmed entries, removal included, through the same rules.
 //!
@@ -31,18 +36,53 @@
 
 use crate::entry::Entry;
 use crate::fold::{fold, AccessState};
-use crate::keeper::{sign_proof, HeadProof, KeeperError, Receipt};
-use crate::Error;
+use crate::keeper::{same_send, sign_proof, HeadProof, KeeperError, Receipt, SendReceipt};
+use crate::{Error, MessageId};
 use mousse_net_core::identity::{PublicKey, SoftwareKey};
+use std::collections::BTreeMap;
 
 pub trait Witness {
     /// Durably hold `entry` at the receipt's position, or say why not.
     fn acknowledge(&mut self, entry: &Entry, receipt: &Receipt) -> Result<(), KeeperError>;
+    /// Durably hold a committed send made at the witness's own head, or say
+    /// why not. The same send again succeeds; another under its message ID
+    /// conflicts.
+    fn acknowledge_send(&mut self, receipt: &SendReceipt) -> Result<(), KeeperError>;
     /// A head proof under the witness's own key, bound to the asker's nonce.
     fn head(&self, nonce: [u8; 32]) -> Result<HeadProof, KeeperError>;
     fn public_key(&self) -> PublicKey;
     /// Its confirmed entries after `position`, for a keeper that fell behind.
     fn since(&self, position: u64) -> Result<Vec<(Entry, Receipt)>, KeeperError>;
+}
+
+/// Whether a send the keeper signed was made at `state`, the witness's head,
+/// for readers present there. Its signature is checked by the caller.
+pub(crate) fn check_send(state: &AccessState, receipt: &SendReceipt) -> Result<(), KeeperError> {
+    let intent = &receipt.intent;
+    if intent.group != state.group {
+        return Err(KeeperError::Refused(Error::Invalid));
+    }
+    // It missed entries: hold until it catches up from the keeper.
+    if receipt.position > state.position {
+        return Err(KeeperError::Unavailable);
+    }
+    // The keeper lost writes or was restored.
+    if receipt.position < state.position || intent.head != state.head {
+        return Err(KeeperError::RolledBack);
+    }
+    if intent.generation != state.generation {
+        return Err(KeeperError::Fenced {
+            generation: state.generation,
+        });
+    }
+    let sorted = intent.readers.windows(2).all(|w| w[0] < w[1]);
+    if !sorted || intent.readers.is_empty() {
+        return Err(KeeperError::Refused(Error::Invalid));
+    }
+    if intent.readers.iter().any(|r| !state.members.contains(r)) {
+        return Err(KeeperError::Refused(Error::NotAllowed));
+    }
+    Ok(())
 }
 
 /// An in-memory witness for tests.
@@ -51,6 +91,7 @@ pub struct MemoryWitness {
     keeper: PublicKey,
     state: AccessState,
     log: Vec<(Entry, Receipt)>,
+    sends: BTreeMap<MessageId, SendReceipt>,
     /// Set by tests: the witness does not answer.
     pub down: bool,
 }
@@ -62,12 +103,18 @@ impl MemoryWitness {
             keeper,
             state: genesis,
             log: Vec::new(),
+            sends: BTreeMap::new(),
             down: false,
         }
     }
 
     pub fn state(&self) -> &AccessState {
         &self.state
+    }
+
+    /// The send it holds under `message`.
+    pub fn sent(&self, message: &MessageId) -> Option<&SendReceipt> {
+        self.sends.get(message)
     }
 
     /// Take confirmed entries it missed, checked the same way.
@@ -103,6 +150,23 @@ impl Witness for MemoryWitness {
         })?;
         self.log.push((entry.clone(), receipt.clone()));
         self.state = next;
+        Ok(())
+    }
+
+    fn acknowledge_send(&mut self, receipt: &SendReceipt) -> Result<(), KeeperError> {
+        if self.down {
+            return Err(KeeperError::Unavailable);
+        }
+        receipt.verify(&self.keeper).map_err(KeeperError::Refused)?;
+        if let Some(first) = self.sends.get(&receipt.intent.message) {
+            return if same_send(&first.intent, &receipt.intent) {
+                Ok(())
+            } else {
+                Err(KeeperError::Conflict)
+            };
+        }
+        check_send(&self.state, receipt)?;
+        self.sends.insert(receipt.intent.message, receipt.clone());
         Ok(())
     }
 

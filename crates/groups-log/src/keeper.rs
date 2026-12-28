@@ -404,6 +404,10 @@ impl Keeper for MemoryKeeper {
         match self.prepare_send(intent)? {
             Prepared::Replay(receipt) => Ok(receipt),
             Prepared::New(receipt) => {
+                // The witness holds the send before it is committed here.
+                if let Some(w) = self.witness.as_mut() {
+                    w.acknowledge_send(&receipt)?;
+                }
                 self.record_send(receipt.clone());
                 Ok(receipt)
             }

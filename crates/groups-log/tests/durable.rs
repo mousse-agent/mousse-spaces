@@ -8,8 +8,10 @@ use groups_log::durable::{SqliteKeeper, SqliteWitness};
 use groups_log::entry::{Change, Entry};
 use groups_log::fold::{fold, AccessState};
 use groups_log::gate::{authorize_send, fresh, Check, Witness};
-use groups_log::keeper::{HeadProof, Keeper, KeeperError, MemoryKeeper, Receipt};
-use groups_log::witness::Witness as _;
+use groups_log::keeper::{
+    HeadProof, Keeper, KeeperError, MemoryKeeper, Receipt, SendIntent, SendReceipt,
+};
+use groups_log::witness::{MemoryWitness, Witness as _};
 use groups_log::{Error, Stay};
 use mousse_net_core::identity::{PublicKey, SoftwareKey};
 use std::cell::Cell;
@@ -257,6 +259,12 @@ impl groups_log::witness::Witness for Probe {
         }
         Ok(())
     }
+    fn acknowledge_send(&mut self, receipt: &SendReceipt) -> Result<(), KeeperError> {
+        if self.down.get() {
+            return Err(KeeperError::Unavailable);
+        }
+        self.witness.acknowledge_send(receipt)
+    }
     fn head(&self, nonce: [u8; 32]) -> Result<HeadProof, KeeperError> {
         self.witness.head(nonce)
     }
@@ -447,4 +455,99 @@ fn a_reopened_witness_keeps_its_head_and_refuses_another_keepers_file() {
         ),
         Err(KeeperError::Refused(Error::Invalid))
     ));
+}
+
+/// A send to `readers`, checked at the keeper's current head.
+fn intent(
+    state: &AccessState,
+    proof: &HeadProof,
+    nonce: u8,
+    content: u8,
+    readers: &[Stay],
+) -> SendIntent {
+    let check = Check {
+        proof,
+        nonce: &[nonce; 32],
+        keeper: &key(99).public_key(),
+        witness: &Witness::default(),
+    };
+    authorize_send(state, &check, [70; 16], [content; 32], readers).unwrap()
+}
+
+#[test]
+fn with_the_witness_down_a_send_is_not_committed() {
+    let dir = tempfile::tempdir().unwrap();
+    let kpath = dir.path().join("keeper.sqlite");
+    let wpath = dir.path().join("witness.sqlite");
+    let probe = Probe::new(&wpath);
+    let down = probe.down.clone();
+    let mut k = open(&kpath).with_witness(Box::new(probe));
+    let e = member(&k, 1, PRIYA, true);
+    k.append(&e, 1).unwrap();
+    let send = intent(&state(&k), &k.head([1; 32]).unwrap(), 1, 71, &[PRIYA]);
+    down.set(true);
+    assert_eq!(k.commit_send(&send), Err(KeeperError::Unavailable));
+    assert_eq!(k.sent(&send.message), Ok(None));
+    drop(k);
+    // Neither file holds it, also after a restart.
+    assert_eq!(open(&kpath).sent(&send.message), Ok(None));
+    assert_eq!(open_witness(&wpath).sent(&send.message), Ok(None));
+    // Once the witness answers, the same send is committed and held by both.
+    let mut k = open(&kpath).with_witness(Box::new(Probe::new(&wpath)));
+    let first = k.commit_send(&send).unwrap();
+    assert_eq!(open_witness(&wpath).sent(&send.message), Ok(Some(first)));
+}
+
+#[test]
+fn the_witness_holds_a_committed_send_after_the_keeper_restarts() {
+    let dir = tempfile::tempdir().unwrap();
+    let kpath = dir.path().join("keeper.sqlite");
+    let wpath = dir.path().join("witness.sqlite");
+    let mut k = open(&kpath).with_witness(Box::new(Probe::new(&wpath)));
+    let e = member(&k, 1, PRIYA, true);
+    k.append(&e, 1).unwrap();
+    let send = intent(&state(&k), &k.head([1; 32]).unwrap(), 1, 71, &[PRIYA]);
+    let first = k.commit_send(&send).unwrap();
+    drop(k);
+    let w = open_witness(&wpath);
+    assert_eq!(w.sent(&send.message), Ok(Some(first.clone())));
+    drop(w);
+    // After the restart, the same send is the first receipt, with the witness
+    // down: a replay needs no new acknowledgement.
+    let probe = Probe::new(&wpath);
+    probe.down.set(true);
+    let mut k = open(&kpath).with_witness(Box::new(probe));
+    assert_eq!(k.commit_send(&send), Ok(first.clone()));
+    // Another send under the same message ID conflicts, at both.
+    let mut other = send.clone();
+    other.content = [72; 32];
+    assert_eq!(k.commit_send(&other), Err(KeeperError::Conflict));
+    let mut w = open_witness(&wpath);
+    assert_eq!(w.acknowledge_send(&first), Ok(()));
+    drop(k);
+    assert_eq!(open_witness(&wpath).sent(&send.message), Ok(Some(first)));
+}
+
+#[test]
+fn a_memory_keeper_commits_a_send_only_once_its_witness_holds_it() {
+    let mut w = MemoryWitness::new(key(97), key(99).public_key(), genesis());
+    let mut k = MemoryKeeper::new(key(99), genesis());
+    let e = Entry::sign(
+        &key(1),
+        G,
+        [1; 16],
+        genesis().seen(),
+        Change::Member {
+            stay: PRIYA,
+            present: true,
+        },
+    );
+    let receipt = k.append(&e, 1).unwrap();
+    w.acknowledge(&e, &receipt).unwrap();
+    w.down = true;
+    let mut k = MemoryKeeper::new(key(99), genesis()).with_witness(Box::new(w));
+    k.catch_up(vec![(e, receipt)]).unwrap();
+    let send = intent(k.state(), &k.head([1; 32]).unwrap(), 1, 71, &[PRIYA]);
+    assert_eq!(k.commit_send(&send), Err(KeeperError::Unavailable));
+    assert_eq!(k.sent(&send.message), Ok(None));
 }

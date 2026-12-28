@@ -18,7 +18,7 @@ use crate::keeper::{
     same_send, sign_proof, HeadProof, Keeper, KeeperError, MemoryKeeper, Prepared, Receipt,
     SendIntent, SendReceipt,
 };
-use crate::witness::Witness;
+use crate::witness::{check_send, Witness};
 use crate::{Error, MessageId, OpId, Stay};
 use mousse_net_core::identity::{PublicKey, RawSignature, SoftwareKey};
 use rusqlite::{params, Connection, OptionalExtension};
@@ -223,6 +223,67 @@ impl Store {
         Ok(())
     }
 
+    /// The stored send of `message`, checked against `keeper`'s signature.
+    fn send(
+        &self,
+        message: &MessageId,
+        keeper: &PublicKey,
+    ) -> Result<Option<SendReceipt>, KeeperError> {
+        let row: Option<SendRow> = self
+            .db
+            .query_row(
+                "SELECT content, readers, head, generation, position, sig FROM sends WHERE message=?",
+                [message.as_slice()],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+            )
+            .optional()
+            .map_err(storage)?;
+        let Some((content, readers, head, generation, position, s)) = row else {
+            return Ok(None);
+        };
+        if readers.len() % 16 != 0 {
+            return Err(damaged());
+        }
+        let readers = readers
+            .chunks(16)
+            .map(|c| fixed(c.to_vec()))
+            .collect::<Result<Vec<Stay>, _>>()?;
+        let receipt = SendReceipt {
+            intent: SendIntent {
+                group: self.genesis.group,
+                message: *message,
+                content: fixed(content)?,
+                readers,
+                head: fixed(head)?,
+                generation: count(generation)?,
+            },
+            position: count(position)?,
+            signature: sig(&s)?,
+        };
+        receipt.verify(keeper).map_err(KeeperError::Refused)?;
+        Ok(Some(receipt))
+    }
+
+    fn insert_send(&self, receipt: &SendReceipt) -> Result<(), KeeperError> {
+        let intent = &receipt.intent;
+        let readers: Vec<u8> = intent.readers.concat();
+        self.db
+            .execute(
+                "INSERT INTO sends VALUES(?,?,?,?,?,?,?)",
+                params![
+                    intent.message.as_slice(),
+                    intent.content.as_slice(),
+                    readers,
+                    intent.head.as_slice(),
+                    int(intent.generation)?,
+                    int(receipt.position)?,
+                    receipt.signature.as_bytes().as_slice()
+                ],
+            )
+            .map_err(storage)?;
+        Ok(())
+    }
+
     fn begin(&self) -> Result<(), KeeperError> {
         self.db.execute_batch("BEGIN IMMEDIATE").map_err(storage)
     }
@@ -367,42 +428,7 @@ impl SqliteKeeper {
     }
 
     fn stored_send(&self, message: &MessageId) -> Result<Option<SendReceipt>, KeeperError> {
-        let row: Option<SendRow> = self
-            .store
-            .db
-            .query_row(
-                "SELECT content, readers, head, generation, position, sig FROM sends WHERE message=?",
-                [message.as_slice()],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
-            )
-            .optional()
-            .map_err(storage)?;
-        let Some((content, readers, head, generation, position, s)) = row else {
-            return Ok(None);
-        };
-        if readers.len() % 16 != 0 {
-            return Err(damaged());
-        }
-        let readers = readers
-            .chunks(16)
-            .map(|c| fixed(c.to_vec()))
-            .collect::<Result<Vec<Stay>, _>>()?;
-        let receipt = SendReceipt {
-            intent: SendIntent {
-                group: self.store.genesis.group,
-                message: *message,
-                content: fixed(content)?,
-                readers,
-                head: fixed(head)?,
-                generation: count(generation)?,
-            },
-            position: count(position)?,
-            signature: sig(&s)?,
-        };
-        receipt
-            .verify(&self.mem.public_key())
-            .map_err(KeeperError::Refused)?;
-        Ok(Some(receipt))
+        self.store.send(message, &self.mem.public_key())
     }
 
     fn send_locked(&mut self, intent: &SendIntent) -> Result<(SendReceipt, bool), KeeperError> {
@@ -418,22 +444,12 @@ impl SqliteKeeper {
         match self.mem.prepare_send(intent)? {
             Prepared::Replay(first) => Ok((first, false)),
             Prepared::New(receipt) => {
-                let readers: Vec<u8> = receipt.intent.readers.concat();
-                self.store
-                    .db
-                    .execute(
-                        "INSERT INTO sends VALUES(?,?,?,?,?,?,?)",
-                        params![
-                            intent.message.as_slice(),
-                            intent.content.as_slice(),
-                            readers,
-                            intent.head.as_slice(),
-                            int(intent.generation)?,
-                            int(receipt.position)?,
-                            receipt.signature.as_bytes().as_slice()
-                        ],
-                    )
-                    .map_err(storage)?;
+                self.store.insert_send(&receipt)?;
+                // The witness holds the send before this commits. If it
+                // refuses, the caller rolls back.
+                if let Some(w) = self.witness.as_mut() {
+                    w.acknowledge_send(&receipt)?;
+                }
                 Ok((receipt, true))
             }
         }
@@ -565,6 +581,24 @@ impl SqliteWitness {
         &self.state
     }
 
+    /// The send it holds under `message`.
+    pub fn sent(&self, message: &MessageId) -> Result<Option<SendReceipt>, KeeperError> {
+        self.store.send(message, &self.keeper)
+    }
+
+    fn acknowledge_send_locked(&mut self, receipt: &SendReceipt) -> Result<(), KeeperError> {
+        self.sync()?;
+        if let Some(first) = self.store.send(&receipt.intent.message, &self.keeper)? {
+            return if same_send(&first.intent, &receipt.intent) {
+                Ok(())
+            } else {
+                Err(KeeperError::Conflict)
+            };
+        }
+        check_send(&self.state, receipt)?;
+        self.store.insert_send(receipt)
+    }
+
     /// Take confirmed entries it missed, from the keeper, checked the same
     /// way, and commit them.
     pub fn catch_up(&mut self, confirmed: &[(Entry, Receipt)]) -> Result<(), KeeperError> {
@@ -629,6 +663,14 @@ impl Witness for SqliteWitness {
         let out = self.acknowledge_locked(entry, receipt);
         self.state = self.store.finish(out)?;
         Ok(())
+    }
+
+    /// Answers only once its own commit is durable.
+    fn acknowledge_send(&mut self, receipt: &SendReceipt) -> Result<(), KeeperError> {
+        receipt.verify(&self.keeper).map_err(KeeperError::Refused)?;
+        self.store.begin()?;
+        let out = self.acknowledge_send_locked(receipt);
+        self.store.finish(out)
     }
 
     /// Never answers from a stale handle: what the file holds is folded first.
