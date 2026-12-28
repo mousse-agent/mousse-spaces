@@ -603,29 +603,8 @@ async fn hosted_agreements_and_receipts_are_the_owners_and_end_with_an_owner_cha
     assert!(has(&offered, "groups.rights.agree"), "{offered:?}");
 
     // The join alone activates nothing: Sam's ask gets no reply (the
-    // node may refuse the mention itself, or the reply is refused). First
-    // the bot's own pass, asked for once.
-    let (events, first) = sam_asks(&mut h.p, &mut sam, &group, &channel, &bot, "s1");
-    if first["error"] == "pass_required" {
-        let asked_for = needs(&events);
-        assert!(!asked_for.is_empty(), "{events:?}");
-        let bot_key = PublicKey::from_sec1(
-            &hex::decode(asked_for[0]["botPublicKey"].as_str().unwrap()).unwrap(),
-        )
-        .unwrap();
-        let bot_pass = supplied(
-            h.port,
-            "bot",
-            7,
-            &bot_key,
-            json!({"botKeyHash":asked_for[0]["botKeyHash"]}),
-        );
-        assert_eq!(
-            h.p.call("groups.pass.supply", &bot_pass).1["result"],
-            json!({})
-        );
-    }
-    let (_, refused) = sam_asks(&mut h.p, &mut sam, &group, &channel, &bot, "s2");
+    // node may refuse the mention itself, or the reply is refused).
+    let refused = sam_asks(&mut h.p, &mut sam, h.port, &group, &channel, &bot, "s2");
     assert_eq!(refused["error"], "access_denied", "{refused}");
     // Only the owner's agreement to Jo's term lets Sam be answered.
     let v = current(&mut h.p);
@@ -634,7 +613,7 @@ async fn hosted_agreements_and_receipts_are_the_owners_and_end_with_an_owner_cha
         &decide(&group, "office-1", &waits[0], true, &v),
     );
     assert_eq!(office["result"]["agreements"], json!([]), "{office}");
-    let (_, answered) = sam_asks(&mut h.p, &mut sam, &group, &channel, &bot, "s3");
+    let answered = sam_asks(&mut h.p, &mut sam, h.port, &group, &channel, &bot, "s3");
     assert!(answered["result"]["sequence"].is_string(), "{answered}");
 
     // A→B→A: Jo hands the Group back. The owner's new term (A2) needs its
@@ -658,7 +637,7 @@ async fn hosted_agreements_and_receipts_are_the_owners_and_end_with_an_owner_cha
         &json!({"groupId":jo.group,"opId":"x2"}),
     );
     assert_eq!(returned["result"]["state"], "committed", "{returned}");
-    let (_, refused) = sam_asks(&mut h.p, &mut sam, &group, &channel, &bot, "s4");
+    let refused = sam_asks(&mut h.p, &mut sam, h.port, &group, &channel, &bot, "s4");
     assert_eq!(refused["error"], "access_denied", "{refused}");
     // Sam leaves Design and joins again in A2: a new join, which waits.
     for (op, members) in [
@@ -699,7 +678,7 @@ async fn hosted_agreements_and_receipts_are_the_owners_and_end_with_an_owner_cha
         .clone();
     assert_eq!(left.len(), 1, "{joined}");
     assert_eq!(left[0]["agreementId"], office_a2["agreementId"], "{joined}");
-    let (_, refused) = sam_asks(&mut h.p, &mut sam, &group, &channel, &bot, "s5");
+    let refused = sam_asks(&mut h.p, &mut sam, h.port, &group, &channel, &bot, "s5");
     assert_eq!(refused["error"], "access_denied", "{refused}");
     // Only the owner's agreement to A2 lets Sam be answered.
     let v = current(&mut h.p);
@@ -708,7 +687,7 @@ async fn hosted_agreements_and_receipts_are_the_owners_and_end_with_an_owner_cha
         &decide(&group, "office-a2", &office_a2, true, &v),
     );
     assert_eq!(office["result"]["agreements"], json!([]), "{office}");
-    let (_, answered) = sam_asks(&mut h.p, &mut sam, &group, &channel, &bot, "s6");
+    let answered = sam_asks(&mut h.p, &mut sam, h.port, &group, &channel, &bot, "s6");
     assert!(answered["result"]["sequence"].is_string(), "{answered}");
     for m in [jo.p, sam.p, h.p] {
         kill(m);
@@ -718,24 +697,48 @@ async fn hosted_agreements_and_receipts_are_the_owners_and_end_with_an_owner_cha
 
 /// Sam asks the owner's personal bot by mention and the owner's computer
 /// replies to it: the reply's answer, or the node's refusal of the mention
-/// itself (it never reaches the bot). With the events of the last call.
+/// itself (it never reaches the bot).
 fn sam_asks(
     owner: &mut Pipe,
     sam: &mut Member,
+    port: u16,
     group: &str,
     channel: &str,
     bot: &Value,
     op: &str,
-) -> (Vec<Value>, Value) {
+) -> Value {
     let send = json!({"groupId":sam.group,"channelId":sam.channel,"clientMessageId":op,
         "text":"Notes, a summary please","mentions":[bot]});
-    let (events, asked) = sam.p.call("groups.send", &send);
+    let (_, asked) = sam.p.call("groups.send", &send);
     let Some(mention) = asked["result"]["messageId"].as_str() else {
-        return (events, asked);
+        return asked;
     };
     let reply = json!({"groupId":group,"botId":bot,"opId":format!("rep-{op}"),
         "channelId":channel,"text":"Here it is","replyTo":mention});
-    owner.call("groups.bots.reply", &reply)
+    let (events, out) = owner.call("groups.bots.reply", &reply);
+    if out["error"] != "pass_required" {
+        return out;
+    }
+    // An authorized reply opens the bot's own session: its `bot` pass,
+    // asked for exactly once (never the member pass), then the same reply.
+    let asked_for = needs(&events);
+    assert_eq!(asked_for.len(), 1, "{events:?}");
+    assert_eq!(asked_for[0]["purpose"], "bot", "{events:?}");
+    let bot_key =
+        PublicKey::from_sec1(&hex::decode(asked_for[0]["botPublicKey"].as_str().unwrap()).unwrap())
+            .unwrap();
+    let bot_pass = supplied(
+        port,
+        "bot",
+        7,
+        &bot_key,
+        json!({"botKeyHash":asked_for[0]["botKeyHash"]}),
+    );
+    assert_eq!(
+        owner.call("groups.pass.supply", &bot_pass).1["result"],
+        json!({})
+    );
+    owner.call("groups.bots.reply", &reply).1
 }
 
 /// A personal bot on a Plus-hosted Group: admitted through the owner's
