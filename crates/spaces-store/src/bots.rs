@@ -104,13 +104,14 @@ impl BotSession<'_> {
         self.0.send_reply(signed, Some(meta), reply_to, now)
     }
 
-    /// A reply in a private conversation this bot is in.
-    pub fn private_send(&self, conversation: Id, signed: &[u8]) -> Result<u64> {
-        self.0.private_send(conversation, signed)
+    /// A reply in a private conversation this bot is in, sealed under `epoch`.
+    pub fn private_send(&self, conversation: Id, epoch: u64, signed: &[u8]) -> Result<u64> {
+        self.0.private_send(conversation, epoch, signed)
     }
 
-    /// Replies in a private conversation this bot is in.
-    pub fn private_open(&self, conversation: Id, after: u64) -> Result<Vec<crate::PrivateEntry>> {
+    /// Replies in a private conversation this bot is in, with the key
+    /// records it may use.
+    pub fn private_open(&self, conversation: Id, after: u64) -> Result<crate::PrivateOpen> {
         self.0.private_open(conversation, after)
     }
 

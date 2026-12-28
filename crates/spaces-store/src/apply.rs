@@ -404,6 +404,7 @@ impl Session<'_> {
                     // A revocation invalidates every outstanding approval for that member.
                     crate::devices::drop_requests_of(db, target)?;
                     crate::managed::record_device_revoked(db, target)?;
+                    crate::private::forget_device(db, target)?;
                     target
                 }
                 SetAdmin { member, admin } => {

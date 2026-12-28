@@ -7,7 +7,9 @@ mod opened;
 pub use devices::{Device, Devices};
 mod bots;
 pub use bots::{BotIdentity, BotSession, Mention, Sent};
-pub use private::{PrivateEntry, PrivateRow, Replier};
+pub use private::{
+    EpochKey, PrivateEntry, PrivateKey, PrivateOpen, PrivatePlace, PrivateRow, Replier, SealDevice,
+};
 mod departure;
 pub use departure::Departed;
 mod channel_prefs;
@@ -58,6 +60,10 @@ pub enum Error {
     Invalid,
     #[error("randomness_unavailable")]
     Random,
+    /// A private send or key record named an epoch that is no longer
+    /// current, or the current epoch has no key record yet.
+    #[error("readers_changed")]
+    ReadersChanged,
 }
 pub type Result<T> = std::result::Result<T, Error>;
 
