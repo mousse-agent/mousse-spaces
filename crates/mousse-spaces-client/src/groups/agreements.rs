@@ -21,7 +21,8 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
 const STALE: Failure = Failure("stale_revision");
-const CONFLICT: Failure = Failure("conflict");
+/// As `requests.rs` and `personal.rs`: a changed intent under one opId.
+const CONFLICT: Failure = Failure("id_conflict");
 const NOT_AVAILABLE: Failure = Failure("not_available");
 const CANNOT_CHECK: Failure = Failure("cannot_check");
 
@@ -236,7 +237,7 @@ pub struct Decided<'a> {
 /// current rights `version`.
 ///
 /// - An opId already decided with the same digest returns that first
-///   outcome, whatever changed since; with another digest, `conflict`.
+///   outcome, whatever changed since; with another digest, `id_conflict`.
 /// - A version other than `expected_version` is `stale_revision`.
 /// - The agreement must be waiting now, exactly: its ID binds the person,
 ///   role, membership and abilities, so a changed one is `stale_revision`.
@@ -568,6 +569,9 @@ mod tests {
             yes: false,
             ..input.clone()
         };
-        assert_eq!(decide(&s, OWNER, 7, &changed, prior()), Err(CONFLICT));
+        assert_eq!(
+            decide(&s, OWNER, 7, &changed, prior()),
+            Err(Failure("id_conflict"))
+        );
     }
 }
