@@ -844,14 +844,16 @@ pub struct Watch {
     requests: owner_ops::Notices,
 }
 
-/// Until the Group's native authority is revoked; never without one.
-async fn revocation(private: &mut Option<private::Verified>) {
+/// Until the Group's native authority is revoked (`rights`) or its private
+/// availability flips (`features`); never without a verified watch.
+async fn revocation(private: &mut Option<private::Verified>) -> &'static str {
     if let Some(v) = private {
-        if v.revoked.changed().await.is_ok() {
-            return;
+        tokio::select! {
+            r = v.revoked.changed() => if r.is_ok() { return "rights" },
+            r = v.features.changed() => if r.is_ok() { return "features" },
         }
     }
-    std::future::pending::<()>().await
+    std::future::pending::<&'static str>().await
 }
 
 /// A `permissions` notice. It says what to read again, never what changed.
@@ -898,7 +900,7 @@ impl Watch {
                     Event(spaces_client::Result<spaces_client::LiveEvent>),
                     PassSupplied,
                     RenewDue,
-                    Revoked,
+                    Revoked(&'static str),
                 }
                 let step = tokio::select! {
                     ev = self.subscription.next_live() => Step::Event(ev),
@@ -915,12 +917,12 @@ impl Watch {
                             None => std::future::pending().await,
                         }
                     } => Step::RenewDue,
-                    () = revocation(&mut self.private) => Step::Revoked,
+                    what = revocation(&mut self.private) => Step::Revoked(what),
                     () = self.requests.changed() => return Ok(permissions(&self.handle, "requests")),
                 };
                 match step {
                     Step::Event(ev) => ev?,
-                    Step::Revoked => return Ok(permissions(&self.handle, "rights")),
+                    Step::Revoked(what) => return Ok(permissions(&self.handle, what)),
                     Step::PassSupplied => {
                         if let Some(pass) = renewal.newer_pass(current_expires) {
                             let refused = renewal.admission.refused();
@@ -945,8 +947,8 @@ impl Watch {
                     ev = self.subscription.next_live() => ev?,
                     // Revoked elsewhere (a feature no longer offered, an owner
                     // change): already invalidated, now told.
-                    () = revocation(&mut self.private) => {
-                        return Ok(permissions(&self.handle, "rights"));
+                    what = revocation(&mut self.private) => {
+                        return Ok(permissions(&self.handle, what));
                     }
                     () = self.requests.changed() => return Ok(permissions(&self.handle, "requests")),
                 }
@@ -979,6 +981,8 @@ impl Watch {
                     channels_added,
                     channels_removed,
                 } => {
+                    // Older reads of who holds what are late from now on.
+                    roles::saw_change(&self.handle, revision);
                     // A revision may change roles, rights, members or the
                     // owner, and it does not say which: invalidate first, then
                     // tell, after the revision itself. This watch has already
