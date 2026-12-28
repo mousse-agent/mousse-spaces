@@ -456,6 +456,8 @@ pub(super) fn supply(profile: &mut Profile, input: &str) -> Result<Value> {
             server,
             // This client reads pages that start after a retention floor.
             declare_features: true,
+            // A hosted node: named by Plus, not by a link.
+            reach: spaces_client::Reach::Any,
         },
         pass,
         expires: req.expires,

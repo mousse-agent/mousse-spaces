@@ -25,6 +25,10 @@ data-encoding = "2"
 rustls-webpki = "0.103.17"
 webpki-roots = "1"
 
+[features]
+# Tests of dependents only: name what a host name resolves to.
+test-names = []
+
 [dev-dependencies]
 data-encoding = "2"
 tokio = { workspace = true, features = ["test-util"] }

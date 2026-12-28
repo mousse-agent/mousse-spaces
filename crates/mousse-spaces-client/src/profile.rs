@@ -482,6 +482,8 @@ pub(crate) struct ServerCandidate {
     pub pin: Option<[u8; 32]>,
     /// The server as `groups.server.review` reached it, key proven.
     pub reviewed: Option<Arc<Endpoint>>,
+    /// Whether review reached it on a private address.
+    pub private: bool,
     /// Unix ms after which a reviewed candidate is no longer trusted.
     pub expires: u64,
 }
@@ -520,31 +522,44 @@ pub(crate) fn link_trust(
     Some((address, trust))
 }
 
+/// A server trusted from a link: a host name is checked against the link
+/// address rules at every connection, with the network it was reviewed on;
+/// an address literal is the address itself.
+pub(crate) fn link_reach(address: &Address, private: bool) -> spaces_client::Reach {
+    match address {
+        Address::Name { .. } => spaces_client::Reach::Checked { private },
+        Address::Socket(_) => spaces_client::Reach::Any,
+    }
+}
+
 /// Add the servers a person confirmed (`groups.server.trust`) to the
 /// provisioned ones. One the host also provisions is there already.
 fn load_trusted(db: &Connection, servers: &mut Vec<Arc<Endpoint>>) -> Result<()> {
     let rows = db
-        .prepare("SELECT origin,pin,server FROM trusted_servers ORDER BY added,origin")?
+        .prepare("SELECT origin,pin,server,network FROM trusted_servers ORDER BY added,origin")?
         .query_map([], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, Option<[u8; 32]>>(1)?,
                 r.get::<_, Vec<u8>>(2)?,
+                r.get::<_, String>(3)?,
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    for (origin, pin, server) in rows {
+    for (origin, pin, server, network) in rows {
         let origin: spaces_client::locator::Origin = origin.parse().map_err(|_| STORAGE)?;
         let server = PublicKey::from_sec1(&server).map_err(|_| STORAGE)?;
         let (address, trust) = link_trust(&origin, pin).ok_or(STORAGE)?;
         if servers.iter().any(|s| s.server == server) {
             continue;
         }
+        let reach = link_reach(&address, network == "private");
         servers.push(Arc::new(Endpoint {
             address,
             trust,
             server,
             declare_features: true,
+            reach,
         }));
     }
     Ok(())
@@ -1057,7 +1072,8 @@ impl Profile {
                 fingerprint BLOB NOT NULL CHECK(length(fingerprint)=32),
                 pin BLOB CHECK(pin IS NULL OR length(pin)=32),
                 server BLOB NOT NULL CHECK(length(server)=65),
-                added INTEGER NOT NULL
+                added INTEGER NOT NULL,
+                network TEXT NOT NULL DEFAULT 'public' CHECK(network IN ('public','private'))
             ) STRICT;
             CREATE TABLE IF NOT EXISTS discovered_hosted (
                 space BLOB PRIMARY KEY CHECK(length(space)=16),
@@ -1085,6 +1101,17 @@ impl Profile {
             )?;
         }
         crate::scrub::remove_text(&mut db)?;
+        // Rows kept before the review's network was: the stricter public.
+        let has_network: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('trusted_servers') WHERE name='network')",
+            [],
+            |r| r.get(0),
+        )?;
+        if !has_network {
+            db.execute_batch(
+                "ALTER TABLE trusted_servers ADD COLUMN network TEXT NOT NULL DEFAULT 'public' CHECK(network IN ('public','private'));",
+            )?;
+        }
         // Servers a person added from a link, before the Groups bound to them.
         load_trusted(&db, &mut servers)?;
         // A Group left or deleted here stays retired, whichever key it had. It
