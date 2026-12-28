@@ -41,6 +41,12 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 pub use transport::pin;
+
+/// Every address a host name has, as a connection resolves it: callers that
+/// check addresses before connecting see what the connection will.
+pub async fn resolve_host(host: &str, port: u16) -> Result<Vec<SocketAddr>> {
+    transport::resolve(host, port).await
+}
 #[cfg(feature = "test-names")]
 pub use transport::resolve_name_for_tests;
 use transport::Transport;
