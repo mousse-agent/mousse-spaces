@@ -1227,6 +1227,7 @@ mod tests {
                 online: true,
                 look: None,
                 inactive: false,
+                personal: false,
             }],
         }
     }

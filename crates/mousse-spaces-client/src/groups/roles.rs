@@ -203,7 +203,9 @@ async fn rights_of(profile: &mut Profile, group: &str, bot_hex: &str) -> Result<
     project(group, bot_hex, &read)
 }
 
-/// The contract's `BotRights` for one server read. `set` is true exactly
+/// The contract's `BotRights` for one server read. `personal` is the bot's
+/// signed kind from the server (`personal-v0`), never local inference: a
+/// server without it has only Group bots. `set` is true exactly
 /// when the server has a committed right for the bot, also an empty one
 /// (granted to nobody). Without one, `set` is false and nobody holds
 /// anything: the same as granted to nobody, and no other list stands in.
@@ -221,7 +223,7 @@ fn project(group: &str, bot_hex: &str, read: &RightRead) -> Result<Value> {
     };
     Ok(
         json!({"groupId":group,"botId":bot_hex,"version":version(read.revision)?,
-        "personal":false,"set":read.right.is_some(),"abilities":abilities,
+        "personal":read.personal,"set":read.right.is_some(),"abilities":abilities,
         "groupOwner":hex::encode(read.owner),"canEdit":can_edit}),
     )
 }
@@ -371,6 +373,7 @@ mod tests {
             right,
             owner: [1; 16],
             allowed,
+            personal: false,
         }
     }
 
@@ -414,5 +417,21 @@ mod tests {
         let unset = project("g1", BOT, &read(None, None)).unwrap();
         assert_eq!(confirmed(unset), Err(STALE));
         assert_eq!(confirmed(json!({})), Err(STALE));
+    }
+
+    #[test]
+    fn personal_comes_only_from_the_servers_signed_kind() {
+        let v = project("g1", BOT, &read(None, None)).unwrap();
+        assert_eq!(v["personal"], false);
+        let mut mine = read(Some(AnswerRight::default()), None);
+        mine.personal = true;
+        let v = project("g1", BOT, &mine).unwrap();
+        assert_eq!(v["personal"], true);
+        assert_eq!(v["canEdit"], true);
+        // An editor of the Group reading someone's personal bot: no holders.
+        let mut theirs = read(Some(AnswerRight::default()), Some(false));
+        theirs.personal = true;
+        let v = project("g1", BOT, &theirs).unwrap();
+        assert_eq!((v["personal"].clone(), v["canEdit"].clone()), (json!(true), json!(false)));
     }
 }
