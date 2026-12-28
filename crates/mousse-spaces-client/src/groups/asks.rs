@@ -483,15 +483,18 @@ mod tests {
         let first = received(&slip());
         {
             let db = Connection::open(&path).unwrap();
-            assert_eq!(import(&db, "g", &[first.clone()]).unwrap(), Imported::New);
             assert_eq!(
-                import(&db, "g", &[first.clone()]).unwrap(),
+                import(&db, "g", std::slice::from_ref(&first)).unwrap(),
+                Imported::New
+            );
+            assert_eq!(
+                import(&db, "g", std::slice::from_ref(&first)).unwrap(),
                 Imported::Replay
             );
         }
         let db = Connection::open(&path).unwrap();
         assert_eq!(
-            import(&db, "g", &[first.clone()]).unwrap(),
+            import(&db, "g", std::slice::from_ref(&first)).unwrap(),
             Imported::Replay
         );
         // Another slip under the same request: a conflict, nothing stored.

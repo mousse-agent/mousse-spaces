@@ -296,7 +296,7 @@ mod tests {
         assert!(accept(
             [7; 16],
             &[BOT],
-            &[w.entry.clone()],
+            std::slice::from_ref(&w.entry),
             &[(BOT, OWNER)],
             &[(OWNER, w.runner.public_key())]
         )
@@ -321,7 +321,7 @@ mod tests {
         assert!(accept(
             G,
             &[[5; 16]],
-            &[w.entry.clone()],
+            std::slice::from_ref(&w.entry),
             &[(BOT, OWNER)],
             &[(OWNER, w.runner.public_key())]
         )
@@ -384,7 +384,7 @@ mod tests {
         assert!(accept(
             G,
             &[BOT],
-            &[w.entry.clone()],
+            std::slice::from_ref(&w.entry),
             &[(BOT, OWNER)],
             &[(OWNER, other.public_key())]
         )
@@ -393,7 +393,7 @@ mod tests {
         assert!(accept(
             G,
             &[BOT],
-            &[w.entry.clone()],
+            std::slice::from_ref(&w.entry),
             &[],
             &[(OWNER, w.runner.public_key())]
         )
