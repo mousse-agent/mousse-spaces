@@ -10,7 +10,11 @@
 //!
 //! [`StoredGenesis::owner_unchanged`] is the fence: once ownership moved or
 //! the creating device was revoked, the record no longer describes the
-//! Group and nothing should be built from it.
+//! Group and nothing should be built from it. One exception, for signed
+//! Local authority only (spec/local-owner-transfer.md): ownership that
+//! moved only through this store's own authenticated transfers
+//! ([`Transfer`], recorded by `apply` in the same transaction as the owner
+//! term) keeps the Group's Local authority ([`attested`]).
 use crate::{Connection, Id, Principal, RemoteSession, Result, Service, Session};
 use rusqlite::{params, OptionalExtension, TransactionBehavior::*};
 use spaces_core::{wire::genesis::GenesisRecord, Error::*};
@@ -132,6 +136,151 @@ pub(crate) fn set_owner_term(db: &Connection, revision: u64) -> Result<()> {
     Ok(())
 }
 
+/// One authenticated ownership transfer, as `apply` committed it: the
+/// owner's `TransferOwner` (its device is that revision's receipt actor) and
+/// the successor's own signed acceptance.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Transfer {
+    /// The store revision the transfer committed at: the new owner's term.
+    pub revision: u64,
+    pub op: Id,
+    pub previous: Id,
+    /// The authorizing owner's device key (SEC1), the receipt's actor.
+    pub owner_device: Vec<u8>,
+    pub successor: Id,
+    /// The successor's signed `wire::Acceptance`.
+    pub acceptance: Vec<u8>,
+    /// The successor's device key (SEC1) that signed it.
+    pub accepting_device: Vec<u8>,
+}
+
+fn transfer_table(db: &Connection) -> Result<()> {
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS owner_transfers (
+            revision INTEGER PRIMARY KEY CHECK(revision>0),
+            op BLOB NOT NULL CHECK(length(op)=16),
+            previous BLOB NOT NULL CHECK(length(previous)=16),
+            owner_device BLOB NOT NULL,
+            successor BLOB NOT NULL CHECK(length(successor)=16),
+            acceptance BLOB NOT NULL,
+            accepting_device BLOB NOT NULL
+         ) STRICT;",
+    )?;
+    Ok(())
+}
+
+/// Record a transfer, in the committing transaction of its `TransferOwner`.
+pub(crate) fn record_transfer(db: &Connection, t: &Transfer) -> Result<()> {
+    transfer_table(db)?;
+    let revision = i64::try_from(t.revision).map_err(|_| Limit)?;
+    db.execute(
+        "INSERT INTO owner_transfers VALUES(?,?,?,?,?,?,?)",
+        params![
+            revision,
+            t.op,
+            t.previous,
+            t.owner_device,
+            t.successor,
+            t.acceptance,
+            t.accepting_device
+        ],
+    )?;
+    Ok(())
+}
+
+/// Every recorded transfer, oldest first.
+pub(crate) fn transfers(db: &Connection) -> Result<Vec<Transfer>> {
+    if !crate::bots::has_table(db, "owner_transfers")? {
+        return Ok(Vec::new());
+    }
+    let mut q = db.prepare(
+        "SELECT revision,op,previous,owner_device,successor,acceptance,accepting_device
+         FROM owner_transfers ORDER BY revision",
+    )?;
+    let rows = q.query_map([], |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, Id>(1)?,
+            r.get::<_, Id>(2)?,
+            r.get::<_, Vec<u8>>(3)?,
+            r.get::<_, Id>(4)?,
+            r.get::<_, Vec<u8>>(5)?,
+            r.get::<_, Vec<u8>>(6)?,
+        ))
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (revision, op, previous, owner_device, successor, acceptance, accepting_device) = row?;
+        out.push(Transfer {
+            revision: u64::try_from(revision).map_err(|_| crate::Error::Invalid)?,
+            op,
+            previous,
+            owner_device,
+            successor,
+            acceptance,
+            accepting_device,
+        });
+    }
+    Ok(out)
+}
+
+/// Whether ownership reached the current active owner from the owner the
+/// genesis names only through this store's own authenticated transfers:
+/// each one the receipt of an owner's `TransferOwner` at its revision, with
+/// the successor's acceptance for this Group, that op and the revision
+/// before it, signed by a device of the successor's; one unbroken chain
+/// from the genesis owner to the active owner; the last at exactly the
+/// owner term, within the current revision. A term alone, a changed owner
+/// alone or a broken chain is not: no Local authority from it.
+pub(crate) fn attested(db: &Connection, group: Id, record: &GenesisRecord) -> Result<bool> {
+    let chain = transfers(db)?;
+    let Some(last) = chain.last() else {
+        return Ok(false);
+    };
+    if owner_term(db)? != last.revision || last.revision > crate::view::revision(db)? {
+        return Ok(false);
+    }
+    let Ok(current) = owner(db) else {
+        return Ok(false);
+    };
+    let mut holder = record.owner_stay;
+    for t in &chain {
+        if t.previous != holder {
+            return Ok(false);
+        }
+        let receipt: Option<(Vec<u8>, Id)> = db
+            .query_row(
+                "SELECT actor,op FROM receipts WHERE revision=?",
+                [i64::try_from(t.revision).map_err(|_| Limit)?],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        if receipt != Some((t.owner_device.clone(), t.op)) {
+            return Ok(false);
+        }
+        let successors_device: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM devices WHERE pub=? AND member_id=?)",
+            params![t.accepting_device, t.successor],
+            |r| r.get(0),
+        )?;
+        let accepted = successors_device
+            && spaces_core::PublicKey::from_sec1(&t.accepting_device)
+                .ok()
+                .and_then(|k| spaces_core::wire::Acceptance::verify(&t.acceptance, k).ok())
+                .is_some_and(|a| {
+                    a.group == group
+                        && a.op == t.op
+                        && a.successor == t.successor
+                        && a.revision.checked_add(1) == Some(t.revision)
+                });
+        if !accepted {
+            return Ok(false);
+        }
+        holder = t.successor;
+    }
+    Ok(holder == current)
+}
+
 /// Who vouches for a Group's releases and confirmations, from its stored
 /// genesis as the owner signed it. Anything short of a verified record for
 /// this Group, its owner and creating device unchanged, is `Unspecified`.
@@ -149,7 +298,7 @@ pub enum Authority {
 /// The Group's [`Authority`], read in the caller's transaction.
 pub(crate) fn authority(db: &Connection, group: Id) -> Result<Authority> {
     use spaces_core::wire::genesis::Authority as Signed;
-    let Some(stored) = stored(db)?.filter(|s| s.owner_unchanged) else {
+    let Some(stored) = stored(db)? else {
         return Ok(Authority::Unspecified);
     };
     let Ok(record) = GenesisRecord::verify_stored(&stored.signed) else {
@@ -159,11 +308,16 @@ pub(crate) fn authority(db: &Connection, group: Id) -> Result<Authority> {
         return Ok(Authority::Unspecified);
     }
     Ok(match record.authority() {
-        Signed::Local => Authority::Local {
-            writer: record.writer,
-        },
-        Signed::Keepers(_) => Authority::Keepers,
-        Signed::Unspecified => Authority::Unspecified,
+        // Signed Local authority survives an owner change only through this
+        // store's authenticated transfers; the writer is the genesis's own.
+        Signed::Local if stored.owner_unchanged || attested(db, group, &record)? => {
+            Authority::Local {
+                writer: record.writer,
+            }
+        }
+        // Keepers: any owner change fences, as before.
+        Signed::Keepers(_) if stored.owner_unchanged => Authority::Keepers,
+        Signed::Local | Signed::Keepers(_) | Signed::Unspecified => Authority::Unspecified,
     })
 }
 
@@ -189,6 +343,7 @@ pub(crate) fn vouches(
     Ok(match authority(db, group)? {
         Authority::Local { writer } => {
             let revision = crate::view::revision(db)?;
+            let term = owner_term(db)?;
             LocalReceipt::open(receipt, &writer).is_ok_and(|l| {
                 l.group == group
                     && l.message == message
@@ -197,6 +352,9 @@ pub(crate) fn vouches(
                     && l.bots == bots
                     && l.epoch == epoch
                     && l.revision <= revision
+                    // Decided in the current owner's term: an earlier
+                    // term's approval or release is stale after a transfer.
+                    && l.revision >= term
             })
         }
         Authority::Keepers | Authority::Unspecified => {
@@ -269,6 +427,13 @@ impl Session<'_> {
         self.transaction(Deferred, |db, _| owner_term(db))
     }
 
+    /// The recorded ownership transfers, oldest first, and the active owner:
+    /// what a client checks for itself before it accepts a Local Group's
+    /// owner change (`group.info` field 6, key 3).
+    pub fn owner_transfers(&self) -> Result<(Vec<Transfer>, Option<Id>)> {
+        self.transaction(Deferred, |db, _| Ok((transfers(db)?, owner(db).ok())))
+    }
+
     /// The Group's [`Authority`] now, with its store revision.
     pub fn authority(&self) -> Result<(Authority, u64)> {
         let group = self.group;
@@ -297,6 +462,11 @@ impl RemoteSession<'_> {
     /// See [`Session::owner_term`].
     pub fn owner_term(&self) -> Result<u64> {
         self.0.owner_term()
+    }
+
+    /// See [`Session::owner_transfers`].
+    pub fn owner_transfers(&self) -> Result<(Vec<Transfer>, Option<Id>)> {
+        self.0.owner_transfers()
     }
 }
 
@@ -459,5 +629,306 @@ mod tests {
                 .unwrap()
                 .owner_unchanged
         );
+    }
+
+    // ——— Local authority across an authenticated transfer ———
+
+    const NOW: u64 = 1_000_000;
+
+    fn local(created: &crate::Created, device: &SoftwareKey) -> GenesisRecord {
+        GenesisRecord {
+            local: true,
+            ..record(created, device)
+        }
+    }
+
+    /// A Local Group with Ada (key 2) admitted, its genesis stored.
+    fn local_group() -> (tempfile::TempDir, Service, SoftwareKey, crate::Created, Id) {
+        let (tmp, service, owner, created) = setup();
+        let signed = local(&created, &owner).signed_with(&owner).unwrap();
+        let session = service.session(created.group, &owner).unwrap();
+        session.submit_genesis(&signed).unwrap();
+        let ada = admit(&service, &created, &owner, 2, [2; 16]);
+        (tmp, service, owner, created, ada)
+    }
+
+    fn admit(service: &Service, created: &crate::Created, by: &SoftwareKey, n: u8, op: Id) -> Id {
+        let session = service.session(created.group, by).unwrap();
+        let revision = session.view().unwrap().revision;
+        session
+            .apply(
+                op,
+                revision,
+                spaces_core::Command::Admit {
+                    display: format!("P{n}"),
+                    key: key(n).public_key(),
+                    admin: false,
+                },
+            )
+            .unwrap()
+            .id
+    }
+
+    /// `from` hands the Group to `successor`, who accepts with `signer`.
+    fn transfer(
+        service: &Service,
+        created: &crate::Created,
+        from: &SoftwareKey,
+        successor: Id,
+        signer: &SoftwareKey,
+        op: Id,
+    ) -> Result<crate::Receipt> {
+        let session = service.session(created.group, from).unwrap();
+        let expected = session.view().unwrap().revision;
+        let acceptance = spaces_core::wire::Acceptance {
+            group: created.group,
+            op,
+            successor,
+            revision: expected,
+            expires: NOW + 60_000,
+        }
+        .signed(signer);
+        session.apply(
+            op,
+            expected,
+            spaces_core::Command::TransferOwner {
+                successor,
+                acceptance,
+                now: NOW,
+            },
+        )
+    }
+
+    fn authority_of(
+        service: &Service,
+        created: &crate::Created,
+        as_key: &SoftwareKey,
+    ) -> Authority {
+        service
+            .session(created.group, as_key)
+            .unwrap()
+            .authority()
+            .unwrap()
+            .0
+    }
+
+    fn writer() -> [u8; 32] {
+        key(9).public_key().fingerprint()
+    }
+
+    #[test]
+    fn an_authenticated_transfer_keeps_local_authority() {
+        let (_tmp, service, owner, created, ada) = local_group();
+        transfer(&service, &created, &owner, ada, &key(2), [3; 16]).unwrap();
+        // The record no longer names the owner, yet the transfer attests it.
+        assert!(
+            !service
+                .genesis(created.group)
+                .unwrap()
+                .unwrap()
+                .owner_unchanged
+        );
+        assert_eq!(
+            authority_of(&service, &created, &key(2)),
+            Authority::Local { writer: writer() }
+        );
+        let (chain, active) = service
+            .session(created.group, &key(2))
+            .unwrap()
+            .owner_transfers()
+            .unwrap();
+        assert_eq!(chain.len(), 1);
+        assert_eq!(
+            (chain[0].previous, chain[0].successor),
+            (created.owner, ada)
+        );
+        assert_eq!(active, Some(ada));
+        let term = service
+            .session(created.group, &key(2))
+            .unwrap()
+            .owner_term()
+            .unwrap();
+        assert_eq!(term, chain[0].revision);
+        // And back again: still Local, with a new term.
+        transfer(&service, &created, &key(2), created.owner, &owner, [4; 16]).unwrap();
+        assert_eq!(
+            authority_of(&service, &created, &owner),
+            Authority::Local { writer: writer() }
+        );
+        let later = service
+            .session(created.group, &owner)
+            .unwrap()
+            .owner_term()
+            .unwrap();
+        assert!(later > term);
+    }
+
+    #[test]
+    fn a_refused_transfer_changes_nothing() {
+        let (_tmp, service, owner, created, ada) = local_group();
+        // Not the owner.
+        assert!(transfer(&service, &created, &key(2), ada, &key(2), [3; 16]).is_err());
+        // An acceptance the successor's devices didn't sign.
+        assert!(transfer(&service, &created, &owner, ada, &key(8), [4; 16]).is_err());
+        // An inactive successor.
+        let session = service.session(created.group, &owner).unwrap();
+        let revision = session.view().unwrap().revision;
+        session
+            .apply([5; 16], revision, spaces_core::Command::RemoveMember(ada))
+            .unwrap();
+        assert!(transfer(&service, &created, &owner, ada, &key(2), [6; 16]).is_err());
+        // Nothing recorded; the creating owner keeps Local authority.
+        assert!(service
+            .session(created.group, &owner)
+            .unwrap()
+            .owner_transfers()
+            .unwrap()
+            .0
+            .is_empty());
+        assert_eq!(
+            authority_of(&service, &created, &owner),
+            Authority::Local { writer: writer() }
+        );
+    }
+
+    #[test]
+    fn a_term_alone_or_a_broken_chain_is_no_authority() {
+        let (_tmp, service, owner, created, ada) = local_group();
+        // Ownership moved and a term set, with no transfer recorded.
+        service
+            .with(created.group, |db| {
+                db.execute(
+                    "UPDATE members SET role='member' WHERE id=?",
+                    [created.owner],
+                )?;
+                db.execute("UPDATE members SET role='owner' WHERE id=?", [ada])?;
+                set_owner_term(db, 3)?;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            authority_of(&service, &created, &key(2)),
+            Authority::Unspecified
+        );
+
+        // A real transfer whose record is then tampered with.
+        let (_tmp, service, owner, created, ada) = local_group();
+        transfer(&service, &created, &owner, ada, &key(2), [3; 16]).unwrap();
+        service
+            .with(created.group, |db| {
+                db.execute("UPDATE owner_transfers SET acceptance=x'00'", [])?;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            authority_of(&service, &created, &key(2)),
+            Authority::Unspecified
+        );
+        let _ = owner;
+    }
+
+    #[test]
+    fn a_revoked_creating_device_alone_revives_nothing() {
+        let (_tmp, service, owner, created, _ada) = local_group();
+        service
+            .with(created.group, |db| {
+                db.execute(
+                    "UPDATE devices SET revoked=1 WHERE pub=?",
+                    [owner.public_key().as_bytes().as_slice()],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let authority = service
+            .with(created.group, |db| authority(db, created.group))
+            .unwrap();
+        assert_eq!(authority, Authority::Unspecified);
+    }
+
+    #[test]
+    fn a_transfer_keeps_local_authority_after_a_restart() {
+        let (tmp, service, owner, created, ada) = local_group();
+        transfer(&service, &created, &owner, ada, &key(2), [3; 16]).unwrap();
+        drop(service);
+        let service = Service::open(tmp.path()).unwrap();
+        assert_eq!(
+            authority_of(&service, &created, &key(2)),
+            Authority::Local { writer: writer() }
+        );
+    }
+
+    #[test]
+    fn keeper_groups_stay_fenced_after_a_transfer() {
+        let (_tmp, service, owner, created) = setup();
+        let mut kept = record(&created, &owner);
+        kept.keepers = Some(spaces_core::wire::genesis::Keepers {
+            keeper: key(10).public_key(),
+            witness: key(11).public_key(),
+        });
+        let signed = kept.signed_with(&owner).unwrap();
+        service
+            .session(created.group, &owner)
+            .unwrap()
+            .submit_genesis(&signed)
+            .unwrap();
+        assert_eq!(authority_of(&service, &created, &owner), Authority::Keepers);
+        let ada = admit(&service, &created, &owner, 2, [2; 16]);
+        transfer(&service, &created, &owner, ada, &key(2), [3; 16]).unwrap();
+        assert_eq!(
+            authority_of(&service, &created, &key(2)),
+            Authority::Unspecified
+        );
+    }
+
+    #[test]
+    fn an_earlier_terms_local_receipt_is_stale_after_a_transfer() {
+        let (_tmp, service, owner, created, ada) = local_group();
+        let receipt = |revision: u64| {
+            spaces_core::wire::local::LocalReceipt {
+                group: created.group,
+                message: [6; 16],
+                content: [7; 32],
+                readers: vec![created.owner],
+                bots: vec![],
+                epoch: 1,
+                revision,
+                writer: key(9).public_key(),
+            }
+            .sign(&key(9))
+            .unwrap()
+        };
+        let vouched = |raw: &[u8]| {
+            service
+                .with(created.group, |db| {
+                    vouches(
+                        db,
+                        created.group,
+                        raw,
+                        [6; 16],
+                        Some(&[7; 32]),
+                        &[created.owner],
+                        &[],
+                        1,
+                    )
+                })
+                .unwrap()
+        };
+        let before = service
+            .session(created.group, &owner)
+            .unwrap()
+            .view()
+            .unwrap()
+            .revision;
+        let early = receipt(before);
+        assert!(vouched(&early));
+        transfer(&service, &created, &owner, ada, &key(2), [3; 16]).unwrap();
+        let term = service
+            .session(created.group, &key(2))
+            .unwrap()
+            .owner_term()
+            .unwrap();
+        // Decided before the transfer: refused now; in the new term: counts.
+        assert!(!vouched(&early));
+        assert!(vouched(&receipt(term)));
     }
 }

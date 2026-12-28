@@ -205,8 +205,10 @@ impl Session<'_> {
                     | RevokeBound { .. } | SetAdmin { admin: false, .. } | Withdraw(_)
                     | Decide { approve: true, .. } | DeleteGroup
             );
-            // Ownership moves: the owner's term starts at this revision.
+            // Ownership moves: the owner's term starts at this revision, and
+            // the authenticated transfer is recorded with it (`genesis`).
             let owner_moved = matches!(command, TransferOwner { .. });
+            let mut transfer: Option<(Id, Id, Vec<u8>, Vec<u8>)> = None;
             let result = match command {
                 Admit {
                     display,
@@ -487,7 +489,9 @@ impl Session<'_> {
                     self.group
                 }
                 TransferOwner { successor, acceptance, now } => {
-                    accept_owner(db, self.group, op, expected, successor, &acceptance, now)?;
+                    let accepting =
+                        accept_owner(db, self.group, op, expected, successor, &acceptance, now)?;
+                    transfer = Some((id, successor, acceptance.clone(), accepting));
                     db.execute("UPDATE members SET role='admin' WHERE id=? AND role='owner'", [id])?;
                     changed(db.execute(
                         "UPDATE members SET role='owner' WHERE id=? AND active",
@@ -565,6 +569,19 @@ impl Session<'_> {
             db.execute("UPDATE space SET revision=?", [stored_revision])?;
             if owner_moved {
                 crate::genesis::set_owner_term(db, next)?;
+                let (previous, successor, acceptance, accepting) = transfer.ok_or(Denied)?;
+                crate::genesis::record_transfer(
+                    db,
+                    &crate::genesis::Transfer {
+                        revision: next,
+                        op,
+                        previous,
+                        owner_device: self.key.as_bytes().to_vec(),
+                        successor,
+                        acceptance,
+                        accepting_device: accepting,
+                    },
+                )?;
             }
             db.execute(
                 "INSERT INTO receipts VALUES(?,?,?,?,?)",
@@ -615,7 +632,8 @@ fn own_device(db: &Connection, member: Id, device: Id) -> Result<bool> {
     )?)
 }
 
-/// Require a fresh acceptance signed by one of the successor's active devices.
+/// Require a fresh acceptance signed by one of the successor's active
+/// devices; return that device's key.
 fn accept_owner(
     db: &Connection,
     group: Id,
@@ -624,7 +642,7 @@ fn accept_owner(
     successor: Id,
     raw: &[u8],
     now: u64,
-) -> Result<()> {
+) -> Result<Vec<u8>> {
     let mut q = db.prepare(
         "SELECT d.pub FROM devices d JOIN members m ON m.id=d.member_id
          WHERE m.id=? AND m.active AND NOT d.revoked",
@@ -632,7 +650,7 @@ fn accept_owner(
     let keys = q
         .query_map([successor], |r| r.get::<_, Vec<u8>>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    let accepted = keys.iter().any(|k| {
+    let accepted = keys.iter().find(|k| {
         PublicKey::from_sec1(k)
             .ok()
             .and_then(|k| spaces_core::wire::Acceptance::verify(raw, k).ok())
@@ -645,10 +663,7 @@ fn accept_owner(
                     && a.expires <= now.saturating_add(300_000)
             })
     });
-    if !accepted {
-        return Err(Denied.into());
-    }
-    Ok(())
+    accepted.cloned().ok_or_else(|| Denied.into())
 }
 
 fn changed(count: usize) -> Result<()> {
