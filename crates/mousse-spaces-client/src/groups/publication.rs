@@ -9,8 +9,11 @@
 //!
 //! Nothing here touches a public Group log. A publication is one sealed
 //! private reply whose structured payload is the canonical envelope
-//! `{commitment, fence, message, opId, v}`, readable only by the readers of
-//! the conversation it is sealed to. Its message ID is derived from the
+//! `{bots, commitment, epoch, fence, message, opId, readers, v}`, readable
+//! only by the readers of the conversation it is sealed to. The envelope
+//! binds the exact readers and epoch it was sealed to, and a receipt counts
+//! only while they are those of the verified key record it was sealed under
+//! and the conversation's readers now. Its message ID is derived from the
 //! Group and the opId alone, and the opId from `(group, requestId, step,
 //! kind)`, so the store's unique message ID admits at most one publication
 //! per step and kind across all of this person's devices. A second device's
@@ -249,12 +252,64 @@ fn hex64(s: &str) -> Result<()> {
 }
 
 /// The receipt in a sealed envelope, when it is this opId's.
-fn receipt_of(data: &[u8], op: &str) -> Option<Value> {
+fn receipt_of(data: &[u8], op: &str) -> Option<Sealed> {
     let env: Value = serde_json::from_slice(data).ok()?;
     if env["v"] != ENVELOPE || env["opId"] != op {
         return None;
     }
-    Some(json!({"opId":op,"commitment":env["commitment"].as_str()?}))
+    let ids = |v: &Value| -> Option<Vec<String>> {
+        v.as_array()?
+            .iter()
+            .map(|x| x.as_str().map(str::to_owned))
+            .collect()
+    };
+    Some(Sealed {
+        receipt: json!({"opId":op,"commitment":env["commitment"].as_str()?}),
+        epoch: env["epoch"].as_u64()?,
+        readers: ids(&env["readers"])?,
+        bots: ids(&env["bots"])?,
+    })
+}
+
+/// What a sealed publication says of itself: its receipt, and the exact
+/// readers and epoch it was sealed to.
+#[derive(Debug, PartialEq)]
+struct Sealed {
+    receipt: Value,
+    epoch: u64,
+    readers: Vec<String>,
+    bots: Vec<String>,
+}
+
+fn hexes(ids: &[Id]) -> Vec<String> {
+    ids.iter().map(hex::encode).collect()
+}
+
+/// A receipt counts only for the readers it was delivered to: the readers
+/// and bots its own envelope names must be those of the verified key
+/// record it was sealed under, and the conversation's readers now. A
+/// receipt for any other reader set is not a match (`cannot_check`, which
+/// lookup answers as "unknown"). An owner-only journal receipt never stands
+/// in for a delivery.
+fn bound(
+    sealed: Sealed,
+    reply_epoch: u64,
+    record: Option<&(Vec<Id>, Vec<Id>)>,
+    now: &spaces_client::private::Conversation,
+) -> Result<Value> {
+    let Some((readers, bots)) = record else {
+        return Err(Failure("cannot_check"));
+    };
+    let same = sealed.epoch == reply_epoch
+        && sealed.readers == hexes(readers)
+        && sealed.bots == hexes(bots)
+        && now.epoch == reply_epoch
+        && now.readers == *readers
+        && now.bots == *bots;
+    if !same {
+        return Err(Failure("cannot_check"));
+    }
+    Ok(sealed.receipt)
 }
 
 /// The Group's ID, for a private (never hosted) Group of this profile.
@@ -276,7 +331,7 @@ fn group_of(profile: &Profile, handle: &str) -> Result<Id> {
 /// when the server says no reply carries its ID for this reader.
 async fn found(profile: &Profile, handle: &str, group: Id, op: &str) -> Result<Option<Value>> {
     let seal = super::private::seal_key(&profile.db, handle)?;
-    let (mut client, _) = super::private::session(&profile.groups, handle).await?;
+    let (mut client, d) = super::private::session(&profile.groups, handle).await?;
     let id = message_id(group, op);
     let Some((conversation, seq)) = client.private_find(id).await? else {
         return Ok(None);
@@ -290,9 +345,9 @@ async fn found(profile: &Profile, handle: &str, group: Id, op: &str) -> Result<O
         .find(|r| r.message.id == id)
         .ok_or(Failure("cannot_check"))?;
     let data = reply.data.as_deref().ok_or(Failure("cannot_check"))?;
-    receipt_of(data, op)
-        .map(Some)
-        .ok_or(Failure("cannot_check"))
+    let sealed = receipt_of(data, op).ok_or(Failure("cannot_check"))?;
+    let now = super::private::find(&mut client, &d, conversation).await?;
+    bound(sealed, reply.epoch, opened.readers.get(&reply.epoch), &now).map(Some)
 }
 
 /// `groups.owner.publication.lookup`
@@ -372,15 +427,6 @@ pub(super) async fn commit(profile: &mut Profile, input: &str) -> Result<Value> 
     .ok_or(Failure("not_available"))?;
     let conversation = fixed::<16>(target)?;
 
-    let envelope = {
-        let mut s = String::new();
-        stable(
-            &json!({"v":ENVELOPE,"opId":req.op_id,"commitment":commitment,
-                "fence":req.fence,"message":req.message}),
-            &mut s,
-        )?;
-        s.into_bytes()
-    };
     let seal = super::private::seal_key(&profile.db, &handle)?;
     let (mut client, d) = super::private::session(&profile.groups, &handle).await?;
     let c = super::private::find(&mut client, &d, conversation).await?;
@@ -388,6 +434,17 @@ pub(super) async fn commit(profile: &mut Profile, input: &str) -> Result<Value> 
     if c.audience_version != fence.audience_version {
         return Ok(json!(STALE));
     }
+    let envelope = {
+        let mut s = String::new();
+        stable(
+            &json!({"v":ENVELOPE,"opId":req.op_id,"commitment":commitment,
+                "fence":req.fence,"message":req.message,
+                // The receipt binds every reader it is delivered to.
+                "epoch":c.epoch,"readers":hexes(&c.readers),"bots":hexes(&c.bots)}),
+            &mut s,
+        )?;
+        s.into_bytes()
+    };
     let (key, _) = super::private::current_key(&mut client, &c, &seal).await?;
     let id = message_id(group, &req.op_id);
     let signed = client.private_prepare_with(
@@ -498,12 +555,66 @@ mod tests {
 
     #[test]
     fn an_envelope_gives_its_receipt_only_for_its_op() {
-        let env = br#"{"commitment":"c","fence":{},"message":{},"opId":"o","v":1}"#;
+        let env = br#"{"bots":[],"commitment":"c","epoch":3,"fence":{},"message":{},"opId":"o","readers":["aa"],"v":1}"#;
         assert_eq!(
             receipt_of(env, "o"),
-            Some(json!({"opId":"o","commitment":"c"}))
+            Some(Sealed {
+                receipt: json!({"opId":"o","commitment":"c"}),
+                epoch: 3,
+                readers: vec!["aa".into()],
+                bots: vec![],
+            })
         );
         assert_eq!(receipt_of(env, "p"), None);
-        assert_eq!(receipt_of(b"{}", "o"), None);
+        // An envelope that names no readers binds nothing.
+        assert_eq!(
+            receipt_of(br#"{"commitment":"c","opId":"o","v":1}"#, "o"),
+            None
+        );
+    }
+
+    fn conversation(epoch: u64, readers: Vec<Id>) -> spaces_client::private::Conversation {
+        spaces_client::private::Conversation {
+            id: [5; 16],
+            channel: [6; 16],
+            under: None,
+            starter: [1; 16],
+            head: 1,
+            count: 1,
+            unread: 0,
+            last: None,
+            floor: 0,
+            repliers: vec![],
+            reads_from: 1,
+            readers,
+            bots: vec![],
+            epoch,
+            audience_version: epoch,
+        }
+    }
+
+    #[test]
+    fn a_receipt_matches_only_the_reader_set_it_was_sealed_to() {
+        let readers = vec![[1u8; 16], [2u8; 16]];
+        let sealed = || Sealed {
+            receipt: json!({"opId":"o","commitment":"c"}),
+            epoch: 3,
+            readers: hexes(&readers),
+            bots: vec![],
+        };
+        let record = (readers.clone(), vec![]);
+        let now = conversation(3, readers.clone());
+        assert_eq!(
+            bound(sealed(), 3, Some(&record), &now),
+            Ok(json!({"opId":"o","commitment":"c"}))
+        );
+        // No verified key record for its epoch.
+        assert!(bound(sealed(), 3, None, &now).is_err());
+        // Sealed to other readers than the record says.
+        let other = (vec![[1u8; 16]], vec![]);
+        assert!(bound(sealed(), 3, Some(&other), &now).is_err());
+        // The conversation's readers changed since.
+        let later = conversation(4, vec![[1u8; 16], [2u8; 16], [3u8; 16]]);
+        assert!(bound(sealed(), 3, Some(&record), &later).is_err());
     }
 }
