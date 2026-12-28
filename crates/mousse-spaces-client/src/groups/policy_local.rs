@@ -401,6 +401,7 @@ mod tests {
                     owner: OWNER,
                     allowed,
                     personal: false,
+                    personal_version: None,
                 },
             )],
         }

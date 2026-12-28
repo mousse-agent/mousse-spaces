@@ -424,6 +424,7 @@ pub(super) trait Ports {
     /// The live signed roster, for this member only.
     async fn snapshot(&mut self) -> Result<Snapshot>;
     /// This member's own member ID.
+    #[allow(dead_code)]
     fn me(&self) -> Id;
     /// Register the personal bot under `op`, or resolve the registration
     /// already journaled under it.
