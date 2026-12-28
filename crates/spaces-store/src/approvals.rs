@@ -594,7 +594,10 @@ mod tests {
         assert_eq!(k.calls, 1);
         let mina = f.store.session(f.group, &key(1)).unwrap();
         assert_eq!(mina.approval_lookup(p.id, f.owner).unwrap(), Some(first));
-        let replies = mina.private_open(f.conv, 0).unwrap().entries;
+        let replies = mina
+            .private_open(f.conv, 0, Some(&mut crate::private::Cleared))
+            .unwrap()
+            .entries;
         assert_eq!(replies.iter().filter(|e| e.signed == p.signed).count(), 1);
         // Other bytes under the same ID conflict.
         let mut other = f.publication(20);
@@ -618,7 +621,10 @@ mod tests {
         readers_changed(bot.approval_publish(&p, Some(&mut narrow), 2_000));
         let mina = f.store.session(f.group, &key(1)).unwrap();
         assert_eq!(mina.approval_lookup(p.id, f.owner).unwrap(), None);
-        let replies = mina.private_open(f.conv, 0).unwrap().entries;
+        let replies = mina
+            .private_open(f.conv, 0, Some(&mut crate::private::Cleared))
+            .unwrap()
+            .entries;
         assert!(replies.iter().all(|e| e.signed != p.signed));
         // An honest keeper afterwards releases it to everyone, once.
         let mut honest = keeper();

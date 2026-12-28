@@ -14,6 +14,14 @@ use spaces_store::{
     ConfirmError, EpochKey, Error as StoreError, Release, Releaser, Replier, Service, SoftwareKey,
 };
 
+/// The server's gate double: every reader is cleared.
+struct Cleared;
+impl spaces_store::Authority for Cleared {
+    fn reader(&mut self, _: Id) -> Result<(), spaces_store::Refused> {
+        Ok(())
+    }
+}
+
 /// A keeper double that releases each send to exactly the readers asked.
 struct Keeper;
 impl Releaser for Keeper {
@@ -225,7 +233,10 @@ impl Atlas {
     }
     /// A record for exactly the current readers and bots of `conv`.
     fn sealed_now(&self, conv: Id, channel: Id, tag: u8) -> EpochKey {
-        let rows = self.person(MINA).private_list(channel).unwrap();
+        let rows = self
+            .person(MINA)
+            .private_list(channel, Some(&mut Cleared))
+            .unwrap();
         let row = rows.iter().find(|r| r.id == conv).unwrap();
         EpochKey {
             readers: row.readers.clone(),
@@ -234,11 +245,14 @@ impl Atlas {
         }
     }
     fn epoch(&self, conv: Id) -> u64 {
-        self.person(MINA).private_open(conv, 0).unwrap().epoch
+        self.person(MINA)
+            .private_open(conv, 0, Some(&mut Cleared))
+            .unwrap()
+            .epoch
     }
     fn seqs(&self, n: u8, conv: Id) -> Vec<(u64, u64)> {
         self.person(n)
-            .private_open(conv, 0)
+            .private_open(conv, 0, Some(&mut Cleared))
             .unwrap()
             .entries
             .iter()
@@ -247,7 +261,7 @@ impl Atlas {
     }
     fn key_epochs(&self, n: u8, conv: Id) -> Vec<u64> {
         self.person(n)
-            .private_open(conv, 0)
+            .private_open(conv, 0, Some(&mut Cleared))
             .unwrap()
             .keys
             .iter()
@@ -293,7 +307,13 @@ fn a_send_under_an_old_epoch_or_without_a_key_record_is_refused_and_not_stored()
         Some(&mut Keeper)
     )));
     assert_eq!(a.seqs(MINA, conv), vec![(1, 1), (2, 1)]);
-    assert_eq!(a.person(MINA).private_list(a.general).unwrap()[0].count, 2);
+    assert_eq!(
+        a.person(MINA)
+            .private_list(a.general, Some(&mut Cleared))
+            .unwrap()[0]
+            .count,
+        2
+    );
 
     // Once re-sealed, the same message goes through under the new epoch:
     // nothing of the refused sends was kept.
@@ -359,7 +379,10 @@ fn adding_or_removing_a_reader_advances_the_epoch_once() {
     assert_eq!(a.epoch(conv), 6);
     a.apply(MINA, 41, RemoveMember(a.kim));
     assert_eq!(a.epoch(conv), 7);
-    let row = &a.person(MINA).private_list(a.general).unwrap()[0];
+    let row = &a
+        .person(MINA)
+        .private_list(a.general, Some(&mut Cleared))
+        .unwrap()[0];
     assert_eq!(row.readers, sorted(vec![a.jo, a.owner]));
 }
 
@@ -384,7 +407,11 @@ fn a_key_record_is_stored_once_by_a_reader_and_only_for_the_current_readers() {
         &without_owner,
         Some(&mut Keeper)
     )));
-    assert!(a.person(JO).private_list(a.general).unwrap().is_empty());
+    assert!(a
+        .person(JO)
+        .private_list(a.general, Some(&mut Cleared))
+        .unwrap()
+        .is_empty());
     a.start(JO, a.jo, conv, a.general, &[], &[]).unwrap();
 
     // Not a reader: no record.
@@ -417,7 +444,11 @@ fn a_key_record_is_stored_once_by_a_reader_and_only_for_the_current_readers() {
         Err(StoreError::Policy(Conflict))
     ));
     // Jo uses both records; Kim, who reads from epoch 2, only the new one.
-    let records = a.person(JO).private_open(conv, 0).unwrap().keys;
+    let records = a
+        .person(JO)
+        .private_open(conv, 0, Some(&mut Cleared))
+        .unwrap()
+        .keys;
     assert_eq!(
         records
             .iter()
@@ -444,9 +475,21 @@ fn a_removed_reader_gets_nothing_further_also_of_older_replies() {
     assert_eq!(a.seqs(KIM, conv), vec![(2, 2)]);
 
     a.person(JO).private_remove(conv, a.kim).unwrap();
-    assert!(denied(a.person(KIM).private_open(conv, 0)));
-    assert!(denied(a.person(KIM).private_open(conv, 1)));
-    assert!(a.person(KIM).private_list(a.general).unwrap().is_empty());
+    assert!(denied(a.person(KIM).private_open(
+        conv,
+        0,
+        Some(&mut Cleared)
+    )));
+    assert!(denied(a.person(KIM).private_open(
+        conv,
+        1,
+        Some(&mut Cleared)
+    )));
+    assert!(a
+        .person(KIM)
+        .private_list(a.general, Some(&mut Cleared))
+        .unwrap()
+        .is_empty());
     // Refused as not a reader, before any epoch is looked at.
     assert!(denied(a.person(KIM).private_send(
         conv,
@@ -474,7 +517,10 @@ fn a_removed_reader_gets_nothing_further_also_of_older_replies() {
         .unwrap();
     assert!(a.seqs(KIM, conv).is_empty());
     assert_eq!(a.key_epochs(KIM, conv), vec![4]);
-    let row = &a.person(KIM).private_list(a.general).unwrap()[0];
+    let row = &a
+        .person(KIM)
+        .private_list(a.general, Some(&mut Cleared))
+        .unwrap()[0];
     assert_eq!((row.count, row.reads_from), (0, 4));
 }
 
@@ -485,13 +531,24 @@ fn counts_and_repliers_are_exact_for_each_reader_including_one_added_later() {
     let conv = [54; 16];
     a.start(JO, a.jo, conv, a.general, &[], &[]).unwrap();
     // Jo and Mina, the Group owner, read it; Kim sees nothing of it.
-    let jo = a.person(JO).private_list(a.general).unwrap();
+    let jo = a
+        .person(JO)
+        .private_list(a.general, Some(&mut Cleared))
+        .unwrap();
     assert_eq!(
         (jo[0].count, jo[0].repliers.clone(), jo[0].readers.clone()),
         (1, vec![Replier::Member(a.jo)], sorted(vec![a.jo, a.owner]))
     );
-    assert!(a.person(KIM).private_list(a.general).unwrap().is_empty());
-    assert!(denied(a.person(KIM).private_open(conv, 0)));
+    assert!(a
+        .person(KIM)
+        .private_list(a.general, Some(&mut Cleared))
+        .unwrap()
+        .is_empty());
+    assert!(denied(a.person(KIM).private_open(
+        conv,
+        0,
+        Some(&mut Cleared)
+    )));
     // Replies count once each; repliers are distinct, in first-reply order.
     a.person(MINA)
         .private_send(conv, 1, &a.reply(MINA, a.owner, conv, 2), Some(&mut Keeper))
@@ -499,7 +556,10 @@ fn counts_and_repliers_are_exact_for_each_reader_including_one_added_later() {
     a.person(JO)
         .private_send(conv, 1, &a.reply(JO, a.jo, conv, 3), Some(&mut Keeper))
         .unwrap();
-    let jo = a.person(JO).private_list(a.general).unwrap();
+    let jo = a
+        .person(JO)
+        .private_list(a.general, Some(&mut Cleared))
+        .unwrap();
     assert_eq!(
         (jo[0].count, jo[0].repliers.clone()),
         (3, vec![Replier::Member(a.jo), Replier::Member(a.owner)])
@@ -507,7 +567,10 @@ fn counts_and_repliers_are_exact_for_each_reader_including_one_added_later() {
 
     // Kim, added later, reads from then on: no earlier reply or author.
     a.person(JO).private_add(conv, a.kim).unwrap();
-    let k = a.person(KIM).private_list(a.general).unwrap();
+    let k = a
+        .person(KIM)
+        .private_list(a.general, Some(&mut Cleared))
+        .unwrap();
     assert_eq!(
         (k[0].count, k[0].repliers.clone(), k[0].reads_from),
         (0, vec![], 4)
@@ -521,14 +584,20 @@ fn counts_and_repliers_are_exact_for_each_reader_including_one_added_later() {
     a.person(KIM)
         .private_send(conv, 2, &a.reply(KIM, a.kim, conv, 5), Some(&mut Keeper))
         .unwrap();
-    let k = a.person(KIM).private_list(a.general).unwrap();
+    let k = a
+        .person(KIM)
+        .private_list(a.general, Some(&mut Cleared))
+        .unwrap();
     assert_eq!(
         (k[0].count, k[0].repliers.clone()),
         (2, vec![Replier::Member(a.jo), Replier::Member(a.kim)])
     );
     assert_eq!(a.seqs(KIM, conv), vec![(4, 2), (5, 2)]);
     // Everyone else's view is unchanged by Kim's narrower one.
-    let m = a.person(MINA).private_list(a.general).unwrap();
+    let m = a
+        .person(MINA)
+        .private_list(a.general, Some(&mut Cleared))
+        .unwrap();
     assert_eq!(
         (m[0].count, m[0].repliers.clone()),
         (
@@ -550,7 +619,10 @@ fn a_bot_replies_as_itself_under_the_current_epoch_and_leaves_with_its_removal()
     // Kim starts it with Build, Jo's bot: Jo reads it as Build's owner.
     a.start(KIM, a.kim, conv, a.general, &[], &[a.build])
         .unwrap();
-    let row = &a.person(JO).private_list(a.general).unwrap()[0];
+    let row = &a
+        .person(JO)
+        .private_list(a.general, Some(&mut Cleared))
+        .unwrap()[0];
     assert_eq!(
         (row.readers.clone(), row.bots.clone()),
         (sorted(vec![a.kim, a.jo, a.owner]), vec![a.build])
@@ -560,7 +632,7 @@ fn a_bot_replies_as_itself_under_the_current_epoch_and_leaves_with_its_removal()
     // Build reads with the record sealed for it and replies under Jo; it
     // counts as Build, not as Jo.
     let build = a.bot(BUILD);
-    let opened = build.private_open(conv, 0).unwrap();
+    let opened = build.private_open(conv, 0, Some(&mut Cleared)).unwrap();
     assert_eq!(
         (opened.epoch, opened.keys.len(), opened.entries.len()),
         (1, 1, 1)
@@ -574,7 +646,10 @@ fn a_bot_replies_as_itself_under_the_current_epoch_and_leaves_with_its_removal()
     a.person(JO)
         .private_send(conv, 1, &a.reply(JO, a.jo, conv, 3), Some(&mut Keeper))
         .unwrap();
-    let row = &a.person(KIM).private_list(a.general).unwrap()[0];
+    let row = &a
+        .person(KIM)
+        .private_list(a.general, Some(&mut Cleared))
+        .unwrap()[0];
     assert_eq!(row.count, 3);
     assert_eq!(
         row.repliers,
@@ -589,7 +664,7 @@ fn a_bot_replies_as_itself_under_the_current_epoch_and_leaves_with_its_removal()
     );
     // Notes, not in it, reads and writes nothing there.
     let notes = a.bot(NOTES);
-    assert!(denied(notes.private_open(conv, 0)));
+    assert!(denied(notes.private_open(conv, 0, Some(&mut Cleared))));
     assert!(denied(notes.private_send(
         conv,
         1,
@@ -598,7 +673,10 @@ fn a_bot_replies_as_itself_under_the_current_epoch_and_leaves_with_its_removal()
     )));
     // Once Build is removed, it is out and the epoch has moved on.
     a.apply(JO, 42, RemoveBot(a.build));
-    let row = &a.person(KIM).private_list(a.general).unwrap()[0];
+    let row = &a
+        .person(KIM)
+        .private_list(a.general, Some(&mut Cleared))
+        .unwrap()[0];
     assert!(row.bots.is_empty());
     assert_eq!(a.epoch(conv), 2);
     assert!(readers_changed(a.person(KIM).private_send(
@@ -617,7 +695,10 @@ fn a_member_who_leaves_takes_their_bots_out_of_private_conversations() {
     a.start(KIM, a.kim, conv, a.general, &[], &[a.build])
         .unwrap();
     a.apply(MINA, 43, RemoveMember(a.jo));
-    let row = &a.person(KIM).private_list(a.general).unwrap()[0];
+    let row = &a
+        .person(KIM)
+        .private_list(a.general, Some(&mut Cleared))
+        .unwrap()[0];
     assert_eq!(
         (row.readers.clone(), row.bots.clone()),
         (sorted(vec![a.kim, a.owner]), vec![])
@@ -710,7 +791,12 @@ fn replies_at_or_below_the_retention_floor_never_count_and_are_never_returned() 
         .private_send_at(conv, 1, &second, Some(&mut Keeper), now)
         .unwrap();
     a.apply(MINA, 44, SetRetention { days: 1, now });
-    let row = |n: u8, at: u64| a.person(n).private_list_at(a.general, at).unwrap()[0].clone();
+    let row = |n: u8, at: u64| {
+        a.person(n)
+            .private_list_at(a.general, Some(&mut Cleared), at)
+            .unwrap()[0]
+            .clone()
+    };
     let r = row(JO, now);
     assert_eq!((r.head, r.floor, r.count), (2, 0, 2));
 
@@ -724,7 +810,7 @@ fn replies_at_or_below_the_retention_floor_never_count_and_are_never_returned() 
     assert!(r.repliers.is_empty());
     assert!(a
         .person(JO)
-        .private_open_at(conv, 0, later)
+        .private_open_at(conv, 0, Some(&mut Cleared), later)
         .unwrap()
         .entries
         .is_empty());
@@ -743,7 +829,10 @@ fn replies_at_or_below_the_retention_floor_never_count_and_are_never_returned() 
         (3, 2, 1, vec![Replier::Member(a.owner)])
     );
     for after in [0, 1, 2] {
-        let open = a.person(JO).private_open_at(conv, after, later).unwrap();
+        let open = a
+            .person(JO)
+            .private_open_at(conv, after, Some(&mut Cleared), later)
+            .unwrap();
         assert_eq!(
             open.entries.iter().map(|e| e.seq).collect::<Vec<_>>(),
             vec![3]
@@ -800,7 +889,10 @@ fn a_conversation_started_from_the_message_box_has_no_parent_message() {
     };
     assert_eq!(start(None).unwrap(), 1);
     assert_eq!(start(None).unwrap(), 1);
-    let row = &a.person(MINA).private_list(a.general).unwrap()[0];
+    let row = &a
+        .person(MINA)
+        .private_list(a.general, Some(&mut Cleared))
+        .unwrap()[0];
     assert_eq!((row.under, row.count), (None, 1));
     // A retry naming a parent is another start.
     a.parent(a.general, 1);
@@ -826,7 +918,12 @@ fn unread_counts_visible_replies_past_each_readers_position_and_floor() {
             )
             .unwrap();
     }
-    let row = |n: u8| a.person(n).private_list(a.general).unwrap()[0].clone();
+    let row = |n: u8| {
+        a.person(n)
+            .private_list(a.general, Some(&mut Cleared))
+            .unwrap()[0]
+            .clone()
+    };
     // Nothing is read yet: every visible reply is unread, whoever wrote it.
     let (jo, mina) = (row(JO), row(MINA));
     assert_eq!(

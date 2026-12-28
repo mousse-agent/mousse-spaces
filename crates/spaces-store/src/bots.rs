@@ -118,8 +118,13 @@ impl BotSession<'_> {
 
     /// Replies in a private conversation this bot is in, with the key
     /// records it may use.
-    pub fn private_open(&self, conversation: Id, after: u64) -> Result<crate::PrivateOpen> {
-        self.0.private_open(conversation, after)
+    pub fn private_open(
+        &self,
+        conversation: Id,
+        after: u64,
+        authority: Option<&mut dyn crate::Authority>,
+    ) -> Result<crate::PrivateOpen> {
+        self.0.private_open(conversation, after, authority)
     }
 
     /// Look up a reply this bot already sent, by ID. Never sends. A reply

@@ -718,8 +718,12 @@ impl RemoteSession<'_> {
     }
 
     // Private conversations: the server's view of `Session`'s private_* calls.
-    pub fn private_list(&self, channel: Id) -> Result<Vec<crate::PrivateRow>> {
-        self.0.private_list(channel)
+    pub fn private_list(
+        &self,
+        channel: Id,
+        authority: Option<&mut dyn crate::Authority>,
+    ) -> Result<Vec<crate::PrivateRow>> {
+        self.0.private_list(channel, authority)
     }
     pub fn private_start(
         &self,
@@ -746,8 +750,13 @@ impl RemoteSession<'_> {
     pub fn private_reader(&self) -> Result<(Id, Id)> {
         self.0.private_reader()
     }
-    pub fn private_open(&self, id: Id, after: u64) -> Result<crate::PrivateOpen> {
-        self.0.private_open(id, after)
+    pub fn private_open(
+        &self,
+        id: Id,
+        after: u64,
+        authority: Option<&mut dyn crate::Authority>,
+    ) -> Result<crate::PrivateOpen> {
+        self.0.private_open(id, after, authority)
     }
     pub fn private_add(&self, id: Id, member: Id) -> Result<u64> {
         self.0.private_add(id, member)
