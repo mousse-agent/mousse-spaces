@@ -307,9 +307,9 @@ fn one_visible_bot_only_after_every_step_and_an_identical_retry_returns_it() {
     // lets me and the agreed Design join (Ana) ask, nobody else.
     assert!(w.published.contains(&bot));
     let now = live_of(&mut w);
-    assert!(may_answer(&input.admission, &now, &h(&ME)));
-    assert!(may_answer(&input.admission, &now, &h(&ANA)));
-    assert!(!may_answer(&input.admission, &now, &h(&KIM)));
+    assert!(may_answer(&input.admission, &now, &h(&ME), false));
+    assert!(may_answer(&input.admission, &now, &h(&ANA), false));
+    assert!(!may_answer(&input.admission, &now, &h(&KIM), false));
     assert_eq!(run(&db, &mut w, input.clone()).unwrap(), bot);
     assert_eq!(w.registered.len(), 1);
     let s = lookup(&db, &mut w, "op1", &input.digest);
@@ -385,7 +385,7 @@ fn kim_added_to_design_after_consent_gets_nothing_without_fresh_consent() {
     run(&db, &mut w, input.clone()).unwrap();
     w.design.push((KIM, 9));
     let now = live_of(&mut w);
-    assert!(!may_answer(&input.admission, &now, &h(&KIM)));
+    assert!(!may_answer(&input.admission, &now, &h(&KIM), false));
 }
 
 #[test]
@@ -467,12 +467,14 @@ fn a_committed_bot_is_not_returned_to_someone_who_left() {
 fn every_new_ability_starts_at_only_me() {
     let (db, mut w) = (db(), World::new());
     let mut input = consent(&mut w, "op1");
-    input.admission.grants.clear();
+    // "Only me": the answer ability, given to nobody else (`to: []`).
+    input.admission.grants[0].to.clear();
+    input.admission.grants[0].agreed.clear();
     run(&db, &mut w, input.clone()).unwrap();
     let now = live_of(&mut w);
-    assert!(may_answer(&input.admission, &now, &h(&ME)));
+    assert!(may_answer(&input.admission, &now, &h(&ME), false));
     for other in [OWNER, ANA, KIM] {
-        assert!(!may_answer(&input.admission, &now, &h(&other)));
+        assert!(!may_answer(&input.admission, &now, &h(&other), false));
     }
 }
 

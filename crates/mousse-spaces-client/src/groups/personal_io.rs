@@ -772,7 +772,9 @@ pub(super) async fn authorize(
         }
         found.ok_or(personal::NOT_AVAILABLE)?
     };
-    if !super::personal_rights::may_answer(&body, &now, &hex::encode(asker)) {
+    // `rights` read this bot as the owner's own and active (`mine`): never
+    // a paused (inactive) bot.
+    if !super::personal_rights::may_answer(&body, &now, &hex::encode(asker), false) {
         return Err(personal::ACCESS_DENIED);
     }
     // After an ownership transfer, a grant of the earlier term holds nothing
