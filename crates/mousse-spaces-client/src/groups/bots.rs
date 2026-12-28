@@ -830,19 +830,6 @@ pub(super) async fn mentions(profile: &mut Profile, input: &str) -> Result<Value
     let bot: [u8; 16] = fixed(&req.bot_id)?;
     let after = req.after.as_deref().map(counter).transpose()?;
     let key = run_key(profile, &req.group_id, &bot)?;
-    // A personal bot answers only on its owner's authorization, checked
-    // against the sealed record now and signed by the owner's device.
-    let authorization = match reply_to {
-        Some(mention)
-            if super::roles::owns_personal(profile, &req.group_id, &req.bot_id).await? =>
-        {
-            Some(
-                super::personal_io::authorize(profile, &req.group_id, bot, channel, mention)
-                    .await?,
-            )
-        }
-        _ => None,
-    };
     let (db, groups) = (&mut profile.db, &profile.groups);
     let start: Option<i64> = db
         .query_row(
@@ -1068,6 +1055,19 @@ pub(super) async fn reply(profile: &mut Profile, input: &str) -> Result<Value> {
         return Err(crate::FULL);
     }
     let key = run_key(profile, &req.group_id, &bot)?;
+    // A personal bot answers only on its owner's authorization, checked
+    // against the sealed record now and signed by the owner's device.
+    let authorization = match reply_to {
+        Some(mention)
+            if super::roles::owns_personal(profile, &req.group_id, &req.bot_id).await? =>
+        {
+            Some(
+                super::personal_io::authorize(profile, &req.group_id, bot, channel, mention)
+                    .await?,
+            )
+        }
+        _ => None,
+    };
     let (db, groups) = (&mut profile.db, &profile.groups);
     let prior = saved(db, &req.group_id, &bot, &req.op_id)?;
     if let Some(p) = &prior {

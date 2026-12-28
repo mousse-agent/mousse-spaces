@@ -208,10 +208,6 @@ impl Keepers {
         gate::start(self.group).expect("test gate catches up");
     }
 
-    /// The server's gate as the store asks it when a bot reply commits.
-    pub fn answers(&self) -> impl spaces_store::Answers {
-        gate::GateAnswers { group: self.group }
-    }
 
     /// `member` joins the confirmed log.
     pub fn member(&self, member: Id) {

@@ -830,6 +830,7 @@ dependencies = [
  "hex",
  "libc",
  "mousse-net-core",
+ "mousse-spaces",
  "rcgen",
  "rusqlite",
  "rustls-webpki",
