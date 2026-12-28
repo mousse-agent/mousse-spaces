@@ -629,20 +629,20 @@ fn a_bot_replies_as_itself_under_the_current_epoch_and_leaves_with_its_removal()
     );
     // Build's owner can't be removed while Build is in it.
     assert!(denied(a.person(KIM).private_remove(conv, a.jo)));
-    // Build reads with the record sealed for it and replies under Jo; it
-    // counts as Build, not as Jo.
+    // Build reads with the record sealed for it. Its own private reply
+    // names no asker whose right is confirmed at the gate's head, so it is
+    // cannot_check and nothing is stored (D5); only an approval
+    // publication gets a bot's words in.
     let build = a.bot(BUILD);
     let opened = build.private_open(conv, 0, Some(&mut Cleared)).unwrap();
     assert_eq!(
         (opened.epoch, opened.keys.len(), opened.entries.len()),
         (1, 1, 1)
     );
-    assert_eq!(
-        build
-            .private_send(conv, 1, &a.reply(BUILD, a.jo, conv, 2), Some(&mut Keeper))
-            .unwrap(),
-        2
-    );
+    assert!(matches!(
+        build.private_send(conv, 1, &a.reply(BUILD, a.jo, conv, 2), Some(&mut Keeper)),
+        Err(StoreError::Unconfirmed)
+    ));
     a.person(JO)
         .private_send(conv, 1, &a.reply(JO, a.jo, conv, 3), Some(&mut Keeper))
         .unwrap();
@@ -650,17 +650,10 @@ fn a_bot_replies_as_itself_under_the_current_epoch_and_leaves_with_its_removal()
         .person(KIM)
         .private_list(a.general, Some(&mut Cleared))
         .unwrap()[0];
-    assert_eq!(row.count, 3);
+    assert_eq!(row.count, 2);
     assert_eq!(
         row.repliers,
-        vec![
-            Replier::Member(a.kim),
-            Replier::Bot {
-                bot: a.build,
-                member: a.jo
-            },
-            Replier::Member(a.jo)
-        ]
+        vec![Replier::Member(a.kim), Replier::Member(a.jo)]
     );
     // Notes, not in it, reads and writes nothing there.
     let notes = a.bot(NOTES);
