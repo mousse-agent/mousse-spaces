@@ -783,6 +783,17 @@ pub struct Watch {
     read_sync: bool,
     resumable: bool,
     hosted_renewal: Option<HostedRenewal>,
+    /// Notices already decided, written before reading the socket again.
+    pending: std::collections::VecDeque<Value>,
+    /// The roles and rights versions last told, from the subscription's
+    /// revision on: anything newer changed while this watch ran.
+    roles: u64,
+    rights: u64,
+}
+
+/// A `permissions` notice. It says what to read again, never what changed.
+fn permissions(handle: &str, what: &str) -> Value {
+    json!({"ev":"groups.changed","reason":"permissions","what":what,"groupId":handle})
 }
 
 impl Watch {
@@ -790,6 +801,9 @@ impl Watch {
     /// renewal) event. An error ends the watch.
     pub async fn next(&mut self) -> Result<Value> {
         loop {
+            if let Some(event) = self.pending.pop_front() {
+                return Ok(event);
+            }
             let can_reauth = self.subscription.can_reauth();
             let current_expires = self.subscription.pass_expires();
             let renew_at = self.subscription.renew_at();
@@ -879,7 +893,19 @@ impl Watch {
                     revision,
                     channels_added,
                     channels_removed,
+                    roles,
+                    rights,
                 } => {
+                    // Only servers that say when roles and rights last changed
+                    // raise these; the server sends a member only what they may see.
+                    if let Some(at) = roles.filter(|at| *at > self.roles) {
+                        self.roles = at;
+                        self.pending.push_back(permissions(&self.handle, "roles"));
+                    }
+                    if let Some(at) = rights.filter(|at| *at > self.rights) {
+                        self.rights = at;
+                        self.pending.push_back(permissions(&self.handle, "rights"));
+                    }
                     let mut event = json!({
                         "ev":"groups.changed","groupId":self.handle,
                         "reason":"revision","revision":revision.to_string()
@@ -894,6 +920,13 @@ impl Watch {
                                 json!(channels_removed.iter().map(hex::encode).collect::<Vec<_>>());
                         }
                     }
+                    return Ok(event);
+                }
+                spaces_client::LiveEvent::Private { channel } => {
+                    // Sent only to readers, and only for a reply or a list
+                    // change they can see. The channel only, never which one.
+                    let mut event = permissions(&self.handle, "private");
+                    event["channelId"] = json!(hex::encode(channel));
                     return Ok(event);
                 }
                 spaces_client::LiveEvent::Read { channel, max_read } => {
@@ -1030,6 +1063,9 @@ pub(crate) async fn watch(profile: &mut Profile, input: &str) -> Result<(Value, 
             read_sync: req.read_sync,
             resumable,
             hosted_renewal,
+            pending: std::collections::VecDeque::new(),
+            roles: ack.revision,
+            rights: ack.revision,
         },
     ))
 }

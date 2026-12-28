@@ -82,6 +82,17 @@ pub enum LiveEvent {
         revision: u64,
         channels_added: Vec<Id>,
         channels_removed: Vec<Id>,
+        /// The Group revision at which roles last changed, from servers that
+        /// say so (`roles-v1`). Absent from older servers.
+        roles: Option<u64>,
+        /// The same for bots' answer rights.
+        rights: Option<u64>,
+    },
+    /// Something in a private conversation in `channel` that this reader can
+    /// see changed: a reply, or the list. Only servers with `private-v0` send
+    /// it, and only to readers. Never carries words.
+    Private {
+        channel: Id,
     },
     Read {
         channel: Id,
@@ -356,7 +367,7 @@ impl Subscription {
     pub async fn next(&mut self) -> Result<Event> {
         loop {
             match self.next_live().await? {
-                LiveEvent::Floor { .. } => continue,
+                LiveEvent::Floor { .. } | LiveEvent::Private { .. } => continue,
                 LiveEvent::Message {
                     channel,
                     seq,
@@ -440,6 +451,13 @@ impl Subscription {
                 };
                 let channels_added = parse_ids(f.optional(7))?;
                 let channels_removed = parse_ids(f.optional(8))?;
+                let version = |v: Option<spaces_core::wire::Value>| match v {
+                    None => Ok(None),
+                    Some(Uint(n)) if n <= revision => Ok(Some(n)),
+                    Some(_) => Err(Error::Invalid),
+                };
+                let roles = version(f.optional(9))?;
+                let rights = version(f.optional(10))?;
                 f.finish()?;
                 if revision == self.revision {
                     return Err(Error::Invalid);
@@ -453,7 +471,14 @@ impl Subscription {
                     revision,
                     channels_added,
                     channels_removed,
+                    roles,
+                    rights,
                 })
+            }
+            "private" => {
+                let channel: Id = f.fixed(2)?;
+                f.finish()?;
+                Ok(LiveEvent::Private { channel })
             }
             "read" => {
                 let channel: Id = f.fixed(2)?;
