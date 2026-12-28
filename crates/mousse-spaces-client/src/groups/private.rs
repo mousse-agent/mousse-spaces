@@ -2000,7 +2000,11 @@ mod tests {
              INSERT INTO private_seal_keys VALUES('left', zeroblob(32)), ('kept', zeroblob(32));
              INSERT INTO private_ops(scope,op_id,kind,input,conversation,channel)
                VALUES('left','o','send','{}',x'00',x'00'), ('kept','o','send','{}',x'00',x'00');
-             INSERT INTO private_drafts VALUES('left','d'), ('kept','d');",
+             INSERT INTO private_drafts VALUES('left','d'), ('kept','d');
+             INSERT INTO private_asks VALUES
+               ('left','o',zeroblob(16),x'01'), ('kept','o',zeroblob(16),x'01');
+             CREATE TABLE group_asks_received(scope TEXT, request BLOB);
+             INSERT INTO group_asks_received VALUES('left',x'00'), ('kept',x'00');",
         )
         .unwrap();
         let w = Verified::new("left");
