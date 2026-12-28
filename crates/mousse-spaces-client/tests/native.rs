@@ -23,6 +23,9 @@ struct Calls {
     /// Commands: only the Group's genesis, which its owner's first list
     /// signs once for a Group made without this client.
     commands: AtomicUsize,
+    /// Seal-key enrollment: a list enrolls this device once it sees the
+    /// Group's verified genesis (`groups::look`), as intended.
+    enrolls: AtomicUsize,
 }
 
 // Simulate a device that returns DER and never exports its private key.
@@ -43,7 +46,7 @@ impl SpaceSigner for Device {
             Purpose::Open => &self.calls.opens,
             Purpose::Message => &self.calls.messages,
             Purpose::Command => &self.calls.commands,
-            Purpose::Enroll => panic!("this test enrolls no seal key"),
+            Purpose::Enroll => &self.calls.enrolls,
         };
         count.fetch_add(1, SeqCst);
         let der = self.key.sign_raw(record.as_bytes()).to_der();
