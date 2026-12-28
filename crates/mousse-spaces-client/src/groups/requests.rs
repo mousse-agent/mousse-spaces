@@ -1294,42 +1294,77 @@ pub(crate) async fn verified_step(
     request: Id,
 ) -> Result<VerifiedStep> {
     let chain = local_chain(profile, group, request).await?;
-    // Only a step that is with one of this profile's bots wakes anything.
-    if !local_bots(&profile.db, group)?
-        .iter()
-        .any(|(id, _)| *id == addressed(&chain))
+    let mine = local_bots(&profile.db, group)?;
+    let runs = |bot: Id| mine.iter().any(|(id, _)| *id == bot);
+    // With one of this profile's bots now: run the pass it was handed. Asked
+    // of one and passed on from it: receive what came back. Otherwise none.
+    if runs(addressed(&chain)) {
+        run_step(profile, group, request, chain).await
+    } else if runs(chain.slip.bot) {
+        receive_step(profile, group, request, chain).await
+    } else {
+        Err(Failure("not_available"))
+    }
+}
+
+/// This reader's live `PolicyState`, from `GroupSource` (never the fence).
+async fn live_state(
+    profile: &mut super::Profile,
+    group: &str,
+    now: u64,
+) -> Result<super::policy::PolicyState> {
+    use super::policy::PolicySource;
+    let mut source = super::policy_local::GroupSource {
+        profile,
+        now,
+        found: None,
+    };
+    let a = source.access(group).await?;
+    let v = source.view(group).await?;
+    super::policy::build(group, &a, &v, now)
+}
+
+/// The sealed audience a handoff was made for must be who reads the
+/// conversation now; otherwise the step is stale.
+fn same_audience(
+    conversation: &spaces_client::private::Conversation,
+    h: &super::handoff::Handoff,
+) -> Result<u64> {
+    let audience = h.fence["audienceVersion"].as_u64().ok_or(CANNOT_CHECK)?;
+    let hexes = |v: &[Id]| {
+        let mut out = v.iter().map(hex::encode).collect::<Vec<_>>();
+        out.sort();
+        out
+    };
+    let (mut readers, mut bots) = (h.readers.clone(), h.bots.clone());
+    readers.sort();
+    bots.sort();
+    if conversation.audience_version != audience
+        || conversation.epoch != h.epoch
+        || hexes(&conversation.readers) != readers
+        || hexes(&conversation.bots) != bots
     {
         return Err(Failure("not_available"));
     }
+    Ok(audience)
+}
+
+/// The pass handed to this profile's bot, with its sealed call and route.
+async fn run_step(
+    profile: &mut super::Profile,
+    group: &str,
+    request: Id,
+    chain: requests::Chain,
+) -> Result<VerifiedStep> {
+    let bot = addressed(&chain);
     // The exact call and the route come sealed from the passing bot's
     // runner (`handoff.rs`); none yet is retryable, a mismatch fails closed.
-    use super::policy::PolicySource;
-    let bot = addressed(&chain);
     let Some((h, conversation)) = super::handoff::find(profile, group, &chain, bot).await? else {
         return Err(crate::UNAVAILABLE);
     };
-    // Sealed for exactly the readers who read the conversation now.
-    let audience = h.fence["audienceVersion"].as_u64().ok_or(CANNOT_CHECK)?;
-    let hexes = |v: &[Id]| v.iter().map(hex::encode).collect::<Vec<_>>();
-    if conversation.audience_version != audience
-        || conversation.epoch != h.epoch
-        || hexes(&conversation.readers) != h.readers
-        || hexes(&conversation.bots) != h.bots
-    {
-        return Err(Failure("not_available"));
-    }
-    // This reader's live authority, as the policy source reads it now.
+    let audience = same_audience(&conversation, &h)?;
     let now = spaces_client::now()?;
-    let state = {
-        let mut source = super::policy_local::GroupSource {
-            profile: &mut *profile,
-            now,
-            found: None,
-        };
-        let a = source.access(group).await?;
-        let v = source.view(group).await?;
-        super::policy::build(group, &a, &v, now)?
-    };
+    let state = live_state(profile, group, now).await?;
     let fence = super::handoff::fence_json(
         &chain,
         group,
@@ -1340,17 +1375,72 @@ pub(crate) async fn verified_step(
     if expires <= now {
         return Err(Failure("not_available"));
     }
+    let last = chain.steps.len() - 1;
+    let request_json = super::handoff::request_json(
+        &chain,
+        group,
+        audience,
+        &conversation.readers,
+        chain.steps.len(),
+        &[(last, &h)],
+    )?;
     Ok(VerifiedStep {
         request_id: request,
         step: chain.head(),
         bot,
         expires,
-        request: super::handoff::request_json(&chain, group, audience, &conversation.readers),
+        request: request_json,
         fence,
         call: h.call,
         kind: Dispatch::Run { to: None },
         state: serde_json::to_value(&state).map_err(|_| CANNOT_CHECK)?,
         confirmations: h.confirmed,
+    })
+}
+
+/// Back with the asked bot: the request as it stood when that bot passed it
+/// on (before the pass), the fence it passed under (its own handoff's), and
+/// the desktop `ReturnedAbility.verified` header of the result.
+async fn receive_step(
+    profile: &mut super::Profile,
+    group: &str,
+    request: Id,
+    chain: requests::Chain,
+) -> Result<VerifiedStep> {
+    let bot = chain.slip.bot;
+    let Some((r, conversation)) =
+        super::handoff::find_returned(profile, group, &chain, bot).await?
+    else {
+        return Err(crate::UNAVAILABLE);
+    };
+    let audience = same_audience(&conversation, &r.mine)?;
+    // Its own fence, under this profile's handle, back to the slip's place.
+    if r.mine.fence["group"] != group
+        || r.mine.fence["route"]["place"] != hex::encode(chain.slip.place)
+    {
+        return Err(CANNOT_CHECK);
+    }
+    let now = spaces_client::now()?;
+    let state = live_state(profile, group, now).await?;
+    let expires = super::handoff::expires(&chain, &r.mine)?;
+    if expires <= now {
+        return Err(Failure("not_available"));
+    }
+    let before = chain.steps.len() - 1;
+    let request_json =
+        super::handoff::request_json(&chain, group, audience, &conversation.readers, before, &[])?;
+    let header = super::handoff::header_json(&chain, &r)?;
+    Ok(VerifiedStep {
+        request_id: request,
+        step: chain.head(),
+        bot,
+        expires,
+        request: request_json,
+        fence: r.mine.fence.clone(),
+        call: r.mine.call.clone(),
+        kind: Dispatch::Receive { header },
+        state: serde_json::to_value(&state).map_err(|_| CANNOT_CHECK)?,
+        confirmations: r.mine.confirmed,
     })
 }
 

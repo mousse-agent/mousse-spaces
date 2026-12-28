@@ -12,16 +12,26 @@
 //!
 //! The receiving bot's runner ([`find`]) reads the conversation and takes
 //! the one envelope for this request and pass ([`check`]):
-//! - `fence.requestId` is the request, `fence.step` the pass's predecessor
-//!   link (the step the pass was decided at), `message.to` this bot;
+//! - `fence.requestId` is the request, `fence.step` the desktop ID of the
+//!   step the pass was decided at (the previous step's ID, or `slip.id` for a
+//!   first pass), `message.to` this bot;
 //! - its commitment and opId recompute from what it carries;
 //! - it was written by the member whose bot signed the pass (the reply's
 //!   signed author), and that member is its `owner`;
 //! - the call is the pass's ability, `resource(call.resource)` is the pass's
 //!   resource, and **the pass's signed input digest is SHA-256 of the
 //!   canonical call** (desktop `inputs.ts` `digest(call)`; `Values` has no
-//!   text, so it can't carry a title or invitees). Any mismatch for this
-//!   pass is `cannot_check`; no envelope yet is `unavailable` (retry).
+//!   text, so it can't carry a title or invitees). Every confirmation it
+//!   carries names this request, step, bot, ability, exact resource and
+//!   input. Any mismatch for this pass is `cannot_check`; no envelope yet is
+//!   `unavailable` (retry).
+//!
+//! Step IDs are the desktop's (`policyTypes.ts` `Step`): `slip.id` is the
+//! request ID, each step's ID is its signed link, and each step's `previous`
+//! is the ID before it (`slip.id` first). A pass step carries the exact
+//! `call.resource`, `input: digest(call)` and its `confirmed` array, so it
+//! needs its handoff: a chain with a pass whose handoff isn't known here is
+//! `cannot_check`.
 //!
 //! What the receiver dispatches is re-made with its own Group handle, the
 //! pass's own link as the step and its own live rights and source versions;
@@ -54,6 +64,14 @@ fn ensure(ok: bool) -> Result<()> {
 pub(crate) fn pass_input(call: &Value) -> Result<wire::Hash> {
     let d = hex::decode(digest(call)?).map_err(|_| CANNOT_CHECK)?;
     d.try_into().map_err(|_| CANNOT_CHECK)
+}
+
+/// The desktop IDs of a chain: `[slip.id, step 0, step 1, ...]`. Step `i`'s
+/// `previous` is `ids[i]` and its own ID `ids[i + 1]`.
+pub(crate) fn step_ids(chain: &Chain) -> Vec<String> {
+    let mut ids = vec![hex::encode(chain.slip.request)];
+    ids.extend(chain.links.iter().skip(1).map(hex::encode));
+    ids
 }
 
 /// The pass a chain ends with, to `bot`: its predecessor link and fields.
@@ -94,7 +112,7 @@ pub(crate) fn check(
     author: Id,
     from_owner: Id,
     request: Id,
-    previous: &wire::Hash,
+    previous: &str,
     bot: Id,
     pass: (&str, &wire::Hash, &wire::Hash),
 ) -> Result<Option<Handoff>> {
@@ -105,7 +123,7 @@ pub(crate) fn check(
     let mine = env["v"] == ENVELOPE
         && message["kind"] == "pass"
         && fence["requestId"] == hex::encode(request)
-        && fence["step"] == hex::encode(previous)
+        && fence["step"] == previous
         && message["to"] == hex::encode(bot);
     if !mine {
         return Ok(None);
@@ -130,6 +148,19 @@ pub(crate) fn check(
     let name = call["resource"].as_str().ok_or(CANNOT_CHECK)?;
     ensure(wire::resource(name) == *resource)?;
     ensure(pass_input(call)? == *input)?;
+    // Each confirmation is the asker's yes to exactly this pass.
+    let input = digest(call)?;
+    for c in message["confirmed"].as_array().ok_or(CANNOT_CHECK)? {
+        ensure(
+            c["do"] == "pass"
+                && c["request"] == hex::encode(request)
+                && c["step"] == previous
+                && c["bot"] == hex::encode(bot)
+                && c["ability"] == ability
+                && c["resource"] == name
+                && c["input"] == input.as_str(),
+        )?;
+    }
     let ids = |v: &Value| -> Result<Vec<String>> {
         v.as_array()
             .ok_or(CANNOT_CHECK)?
@@ -169,41 +200,54 @@ pub(crate) fn expires(chain: &Chain, h: &Handoff) -> Result<u64> {
     Ok(at)
 }
 
-/// The desktop `PolicyRequest` of a verified chain, under this profile's
-/// handle for the Group. People are their member IDs (stays).
-/// `read` is the one item the request read: the asker's signed question,
-/// read by the request conversation's live verified readers.
-pub(crate) fn request_json(chain: &Chain, handle: &str, audience: u64, readers: &[Id]) -> Value {
-    let s = &chain.slip;
-    let steps: Vec<Value> = chain
-        .steps
-        .iter()
-        .enumerate()
-        .map(|(i, step)| {
-            let id = hex::encode(chain.links[i + 1]);
-            let previous = hex::encode(step.previous);
-            match &step.action {
-                Move::Steer { by } => json!({"id":id,"previous":previous,"kind":"steer",
-                    "by":hex::encode(by)}),
-                Move::Pass {
-                    to,
-                    ability,
-                    resource,
-                    input,
-                    ..
-                } => json!({"id":id,"previous":previous,"kind":"pass","to":hex::encode(to),
-                    "ability":ability,"resource":hex::encode(resource),"input":hex::encode(input)}),
+/// The desktop `Step`s of a chain's first `upto` steps. A pass needs its
+/// handoff (`calls`, by step index) for its exact resource, input digest and
+/// confirmations; without it, `cannot_check`.
+pub(crate) fn steps_json(
+    chain: &Chain,
+    upto: usize,
+    calls: &[(usize, &Handoff)],
+) -> Result<Vec<Value>> {
+    let ids = step_ids(chain);
+    let mut out = Vec::with_capacity(upto);
+    for (i, step) in chain.steps.iter().take(upto).enumerate() {
+        let (id, previous) = (&ids[i + 1], &ids[i]);
+        out.push(match &step.action {
+            Move::Steer { by } => json!({"id":id,"previous":previous,"kind":"steer",
+                "by":hex::encode(by)}),
+            Move::Pass { to, ability, .. } => {
+                let (_, h) = calls.iter().find(|(at, _)| *at == i).ok_or(CANNOT_CHECK)?;
+                ensure(h.call["ability"] == ability.as_str())?;
+                json!({"id":id,"previous":previous,"kind":"pass","to":hex::encode(to),
+                    "ability":ability,"resource":h.call["resource"],"input":digest(&h.call)?,
+                    "confirmed":h.confirmed})
             }
-        })
-        .collect();
-    json!({"verified":true,"session":"group",
+        });
+    }
+    Ok(out)
+}
+
+/// The desktop `PolicyRequest` of a verified chain's first `upto` steps,
+/// under this profile's handle for the Group. People are their member IDs
+/// (stays). `read` is the one item the request read: the asker's signed
+/// question, read by the request conversation's live verified readers.
+pub(crate) fn request_json(
+    chain: &Chain,
+    handle: &str,
+    audience: u64,
+    readers: &[Id],
+    upto: usize,
+    calls: &[(usize, &Handoff)],
+) -> Result<Value> {
+    let s = &chain.slip;
+    Ok(json!({"verified":true,"session":"group",
         "slip":{"id":hex::encode(s.request),"group":handle,"asker":hex::encode(s.asker),
             "bot":hex::encode(s.bot),"place":hex::encode(s.place),"question":hex::encode(s.question)},
-        "steps":steps,
+        "steps":steps_json(chain, upto, calls)?,
         "read":[{"id":hex::encode(s.question),"group":handle,"place":hex::encode(s.place),
             "readers":readers.iter().map(hex::encode).collect::<Vec<_>>(),"from":[],
             "wordsBy":hex::encode(s.asker)}],
-        "audienceVersion":audience})
+        "audienceVersion":audience}))
 }
 
 /// The receiver's fence: its handle, the pass's own link, its live versions,
@@ -232,8 +276,9 @@ pub(crate) async fn find(
     chain: &Chain,
     bot: Id,
 ) -> Result<Option<(Handoff, spaces_client::private::Conversation)>> {
-    let (previous, ability, resource, input, from) =
+    let (_, ability, resource, input, from) =
         last_pass(chain, bot).ok_or(Failure("not_available"))?;
+    let previous = step_ids(chain)[chain.steps.len() - 1].clone();
     let seal = super::private::seal_key(&profile.db, handle)?;
     let (mut client, d) = super::private::session(&profile.groups, handle).await?;
     let from_owner = d
@@ -298,6 +343,28 @@ pub(crate) fn check_result(
     step: &wire::Hash,
     fence: &Value,
 ) -> Result<Option<(Value, u64, Vec<String>, Vec<String>)>> {
+    let Some((sealed, out, epoch, readers, bots)) =
+        parse_result(data, author, to_owner, request, step)?
+    else {
+        return Ok(None);
+    };
+    ensure(
+        sealed["route"] == fence["route"] && sealed["audienceVersion"] == fence["audienceVersion"],
+    )?;
+    Ok(Some((out, epoch, readers, bots)))
+}
+
+/// The `result` envelope for this request and step, bound to its author,
+/// commitment, opId and route: `(sealed fence, {data, item}, epoch, readers,
+/// bots)`. `Ok(None)`: not it.
+#[allow(clippy::type_complexity)]
+pub(crate) fn parse_result(
+    data: &[u8],
+    author: Id,
+    to_owner: Id,
+    request: Id,
+    step: &wire::Hash,
+) -> Result<Option<(Value, Value, u64, Vec<String>, Vec<String>)>> {
     let Ok(env) = serde_json::from_slice::<Value>(data) else {
         return Ok(None);
     };
@@ -321,9 +388,6 @@ pub(crate) fn check_result(
     ]))?;
     ensure(env["opId"] == op)?;
     ensure(author == to_owner && env["owner"] == hex::encode(author))?;
-    ensure(
-        sealed["route"] == fence["route"] && sealed["audienceVersion"] == fence["audienceVersion"],
-    )?;
     let ids = |v: &Value| -> Result<Vec<String>> {
         let mut out = v
             .as_array()
@@ -342,10 +406,143 @@ pub(crate) fn check_result(
     )?;
     let epoch = env["epoch"].as_u64().ok_or(CANNOT_CHECK)?;
     Ok(Some((
+        sealed.clone(),
         json!({"data": message["data"], "item": message["item"]}),
         epoch,
         readers,
         bots,
+    )))
+}
+
+/// What the original bot's runner receives back: its own pass handoff (the
+/// call and the fence it passed under), and the result's item and content
+/// (`digest(data)`), the data itself opened only by `groups.wake.open`.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Returned {
+    pub mine: Handoff,
+    pub item: Value,
+    pub content: String,
+}
+
+/// The desktop `ReturnedAbility.verified` header: every step, the call
+/// passed, the returned item and the content digest.
+pub(crate) fn header_json(chain: &Chain, r: &Returned) -> Result<Value> {
+    let last = chain.steps.len().checked_sub(1).ok_or(CANNOT_CHECK)?;
+    Ok(
+        json!({"steps":steps_json(chain, chain.steps.len(), &[(last, &r.mine)])?,
+        "call":r.mine.call,"item":r.item,"content":r.content}),
+    )
+}
+
+/// For a chain asked of `bot` (this profile's) that `bot` then passed on:
+/// this member's own pass handoff and the result the bot passed to sealed
+/// back to the conversation's live readers. `Ok(None)`: no result yet.
+pub(crate) async fn find_returned(
+    profile: &mut super::Profile,
+    handle: &str,
+    chain: &Chain,
+    bot: Id,
+) -> Result<Option<(Returned, spaces_client::private::Conversation)>> {
+    let last = chain
+        .steps
+        .len()
+        .checked_sub(1)
+        .ok_or(Failure("not_available"))?;
+    let step = &chain.steps[last];
+    let Move::Pass {
+        from,
+        to,
+        ability,
+        resource,
+        input,
+    } = &step.action
+    else {
+        return Err(Failure("not_available"));
+    };
+    // Only the one pass from the asked bot; before it, steering only.
+    ensure(chain.slip.bot == bot && *from == bot)?;
+    ensure(
+        chain.steps[..last]
+            .iter()
+            .all(|s| matches!(s.action, Move::Steer { .. })),
+    )?;
+    let previous = step_ids(chain)[last].clone();
+    let link = chain.head();
+    let seal = super::private::seal_key(&profile.db, handle)?;
+    let (mut client, d) = super::private::session(&profile.groups, handle).await?;
+    let me = client.member();
+    let to_owner = d
+        .bots
+        .iter()
+        .find(|b| b.id == *to)
+        .map(|b| b.owner_member_id)
+        .ok_or(CANNOT_CHECK)?;
+    let conversation = chain.slip.place;
+    let now = super::private::find(&mut client, &d, conversation).await?;
+    let hexes = |v: &[Id]| {
+        let mut out = v.iter().map(hex::encode).collect::<Vec<_>>();
+        out.sort();
+        out
+    };
+    let (mut after, mut read) = (0, 0usize);
+    let (mut mine, mut result) = (None::<Handoff>, None::<Value>);
+    loop {
+        let opened = client.private_open(conversation, after, &seal).await?;
+        if opened.replies.is_empty() {
+            break;
+        }
+        for r in &opened.replies {
+            after = after.max(r.seq);
+            read += 1;
+            let Some(data) = r.data.as_deref() else {
+                continue;
+            };
+            let (kr, kb) = match opened.readers.get(&r.epoch) {
+                Some(k) => (hexes(&k.0), hexes(&k.1)),
+                None => continue,
+            };
+            let pass = (ability.as_str(), resource, input);
+            if let Some(h) = check(
+                data,
+                r.message.member,
+                me,
+                chain.slip.request,
+                &previous,
+                *to,
+                pass,
+            )? {
+                let (mut hr, mut hb) = (h.readers.clone(), h.bots.clone());
+                hr.sort();
+                hb.sort();
+                ensure(h.epoch == r.epoch && hr == kr && hb == kb)?;
+                if mine.as_ref().is_some_and(|m| *m != h) {
+                    return Err(CANNOT_CHECK);
+                }
+                mine = Some(h);
+            }
+            if let Some((_, out, epoch, readers, bots)) =
+                parse_result(data, r.message.member, to_owner, chain.slip.request, &link)?
+            {
+                ensure(epoch == r.epoch && readers == kr && bots == kb)?;
+                ensure(readers == hexes(&now.readers) && bots == hexes(&now.bots))?;
+                if result.as_ref().is_some_and(|x| *x != out) {
+                    return Err(CANNOT_CHECK);
+                }
+                result = Some(out);
+            }
+        }
+        ensure(read <= MAX_READ)?;
+    }
+    let (Some(mine), Some(out)) = (mine, result) else {
+        return Ok(None);
+    };
+    Ok(Some((
+        Returned {
+            mine,
+            item: out["item"].clone(),
+            content: digest(&out["data"])?,
+        },
+        now,
     )))
 }
 
@@ -436,19 +633,34 @@ mod tests {
     }
 
     /// The envelope `publication.commit` seals for a pass, as Ana sends it.
+    /// A first pass is decided at the slip: its step is `slip.id`.
+    fn prev() -> String {
+        hex::encode(REQUEST)
+    }
+
     fn envelope(call: Value, readers: &[Id], route_readers: &[Id]) -> Vec<u8> {
+        envelope_with(call, readers, route_readers, json!([]))
+    }
+
+    fn envelope_with(
+        call: Value,
+        readers: &[Id],
+        route_readers: &[Id],
+        confirmed: Value,
+    ) -> Vec<u8> {
         let hexes = |v: &[Id]| v.iter().map(hex::encode).collect::<Vec<_>>();
         let fence = json!({"group":"ana-handle","requestId":hex::encode(REQUEST),
-            "step":hex::encode(PREV),"audienceVersion":4,"sourceVersion":"s",
+            "step":prev(),"audienceVersion":4,"sourceVersion":"s",
             "rightsVersion":"r","route":{"do":"go","place":hex::encode([5u8; 16]),
             "readers":hexes(route_readers),"botIds":[hex::encode(BOT)]}});
-        let message = json!({"kind":"pass","to":hex::encode(BOT),"call":call,"confirmed":[]});
+        let message =
+            json!({"kind":"pass","to":hex::encode(BOT),"call":call,"confirmed":confirmed});
         let commitment = digest(&json!({"fence":fence,"message":message})).unwrap();
         let op = digest(&json!([
             "group-ability",
             "ana-handle",
             hex::encode(REQUEST),
-            hex::encode(PREV),
+            prev(),
             "pass"
         ]))
         .unwrap();
@@ -467,7 +679,7 @@ mod tests {
             author,
             ANA,
             REQUEST,
-            &PREV,
+            &prev(),
             BOT,
             ("create_event", &res, input),
         )
@@ -525,19 +737,123 @@ mod tests {
         let data = envelope(call(), &[ANA], &[ANA]);
         let res = wire::resource("work");
         let pass = ("create_event", &res, &input);
-        assert_eq!(check(&data, ANA, ANA, [8; 16], &PREV, BOT, pass), Ok(None));
         assert_eq!(
-            check(&data, ANA, ANA, REQUEST, &[1; 32], BOT, pass),
+            check(&data, ANA, ANA, [8; 16], &prev(), BOT, pass),
+            Ok(None)
+        );
+        assert_eq!(check(&data, ANA, ANA, REQUEST, "0000", BOT, pass), Ok(None));
+        assert_eq!(
+            check(&data, ANA, ANA, REQUEST, &prev(), [6; 16], pass),
             Ok(None)
         );
         assert_eq!(
-            check(&data, ANA, ANA, REQUEST, &PREV, [6; 16], pass),
+            check(b"not json", ANA, ANA, REQUEST, &prev(), BOT, pass),
             Ok(None)
         );
+    }
+
+    fn confirmation(input: &str) -> Value {
+        json!({"by":hex::encode(ANA),"request":hex::encode(REQUEST),"step":prev(),
+            "do":"pass","bot":hex::encode(BOT),"ability":"create_event","resource":"work",
+            "input":input,"receivers":[hex::encode(ANA)],"audienceVersion":4,
+            "rightsVersion":"r","sourceVersion":"s","expires":99})
+    }
+
+    #[test]
+    fn each_confirmation_names_exactly_this_pass() {
+        let input = pass_input(&call()).unwrap();
+        let good = confirmation(&digest(&call()).unwrap());
+        let data = envelope_with(call(), &[ANA], &[ANA], json!([good]));
+        let h = checked(&data, ANA, &input).unwrap().expect("binds");
+        assert_eq!(h.confirmed, json!([good]));
+        // A confirmation of another input (or step) doesn't carry over.
+        let data = envelope_with(call(), &[ANA], &[ANA], json!([confirmation("00")]));
+        assert_eq!(checked(&data, ANA, &input).err(), Some(CANNOT_CHECK));
+        let mut other = good.clone();
+        other["step"] = json!("ff");
+        let data = envelope_with(call(), &[ANA], &[ANA], json!([other]));
+        assert_eq!(checked(&data, ANA, &input).err(), Some(CANNOT_CHECK));
+    }
+
+    fn chain() -> Chain {
+        let res = wire::resource("work");
+        Chain {
+            slip: wire::Slip {
+                group: [4; 16],
+                request: REQUEST,
+                asker: ANA,
+                bot: [6; 16],
+                place: [5; 16],
+                question: [8; 16],
+                at: 1,
+            },
+            steps: vec![wire::Step {
+                group: [4; 16],
+                request: REQUEST,
+                previous: [1; 32],
+                action: Move::Pass {
+                    from: [6; 16],
+                    to: BOT,
+                    ability: "create_event".into(),
+                    resource: res,
+                    input: pass_input(&call()).unwrap(),
+                },
+            }],
+            links: vec![[1; 32], [2; 32]],
+        }
+    }
+
+    fn handoff(confirmed: Value) -> Handoff {
+        Handoff {
+            fence: json!({}),
+            call: call(),
+            confirmed,
+            epoch: 2,
+            readers: vec![],
+            bots: vec![],
+        }
+    }
+
+    #[test]
+    fn steps_have_the_desktop_ids_resource_input_and_confirmations() {
+        let c = chain();
+        let h = handoff(json!([confirmation("x")]));
+        let steps = steps_json(&c, 1, &[(0, &h)]).unwrap();
         assert_eq!(
-            check(b"not json", ANA, ANA, REQUEST, &PREV, BOT, pass),
-            Ok(None)
+            steps,
+            vec![
+                json!({"id":hex::encode([2u8; 32]),"previous":hex::encode(REQUEST),
+                "kind":"pass","to":hex::encode(BOT),"ability":"create_event",
+                "resource":"work","input":digest(&call()).unwrap(),
+                "confirmed":[confirmation("x")]})
+            ]
         );
+        // A pass whose handoff isn't known here can't be projected.
+        assert_eq!(steps_json(&c, 1, &[]).err(), Some(CANNOT_CHECK));
+        // Before the pass: no steps, nothing needed.
+        assert_eq!(steps_json(&c, 0, &[]).unwrap(), Vec::<Value>::new());
+    }
+
+    #[test]
+    fn the_receive_header_carries_every_step_the_call_item_and_content() {
+        let c = chain();
+        let r = Returned {
+            mine: handoff(json!([])),
+            item: json!({"id":"i1"}),
+            content: "c1".into(),
+        };
+        let header = header_json(&c, &r).unwrap();
+        assert_eq!(
+            header["steps"],
+            json!(steps_json(&c, 1, &[(0, &r.mine)]).unwrap())
+        );
+        assert_eq!(header["call"], call());
+        assert_eq!(header["item"], json!({"id":"i1"}));
+        assert_eq!(header["content"], "c1");
+        let request = request_json(&c, "h", 4, &[ANA], 0, &[]).unwrap();
+        assert_eq!(request["steps"], json!([]));
+        assert_eq!(request["slip"]["id"], hex::encode(REQUEST));
+        assert_eq!(request["read"][0]["wordsBy"], hex::encode(ANA));
     }
 
     fn result_envelope(author: Id, route_readers: &[Id], readers: &[Id]) -> (Vec<u8>, Value) {
