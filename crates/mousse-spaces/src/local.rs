@@ -18,6 +18,7 @@
 //! configuration. A Group without a verified genesis, or with one that
 //! names neither, gets neither.
 
+use mousse_net_core::cbor::Value;
 use spaces_core::wire::local::LocalReceipt;
 use spaces_store::{
     Authority, Commit, Confirm, ConfirmError, Release, Releaser, RemoteSession, SoftwareKey,
@@ -42,6 +43,17 @@ pub(crate) fn mode<'a>(session: &RemoteSession<'_>, signing: &'a SoftwareKey) ->
         }
         _ => Mode::Keeper,
     }
+}
+
+/// The admin socket's `private_gate` answer for a local-authority Space:
+/// `{1: "private_gate", 2: space, 3: "local", 4: store revision}`.
+pub(crate) fn readiness_reply(space: spaces_core::Id, revision: u64) -> Value {
+    Value::Map(vec![
+        (1, Value::Text("private_gate".into())),
+        (2, Value::Bytes(space.to_vec())),
+        (3, Value::Text("local".into())),
+        (4, Value::Uint(revision)),
+    ])
 }
 
 /// Signs local receipts for what the store decided inside its transaction.
@@ -102,5 +114,68 @@ impl Confirm for LocalAuthority<'_> {
             0,
             c.revision,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key(n: u8) -> SoftwareKey {
+        SoftwareKey::from_secret_bytes(&[n; 32]).unwrap()
+    }
+
+    #[test]
+    fn the_local_readiness_names_the_space_and_its_revision() {
+        assert_eq!(
+            readiness_reply([4; 16], 17),
+            Value::Map(vec![
+                (1, Value::Text("private_gate".into())),
+                (2, Value::Bytes(vec![4; 16])),
+                (3, Value::Text("local".into())),
+                (4, Value::Uint(17)),
+            ])
+        );
+    }
+
+    #[test]
+    fn local_receipts_open_only_under_this_servers_key() {
+        let server = key(60);
+        let mut authority = LocalAuthority { signing: &server };
+        let raw = authority
+            .release(&Release {
+                group: [1; 16],
+                message: [2; 16],
+                content: [3; 32],
+                epoch: 2,
+                readers: vec![[4; 16]],
+                bots: vec![[5; 16]],
+                revision: 9,
+            })
+            .unwrap();
+        let open = LocalReceipt::open(&raw, &server.public_key().fingerprint()).unwrap();
+        assert_eq!(
+            (open.epoch, open.revision, open.bots),
+            (2, 9, vec![[5; 16]])
+        );
+        assert!(LocalReceipt::open(&raw, &key(61).public_key().fingerprint()).is_err());
+        assert!(spaces_core::wire::owner::KeeperReceipt::decode(&raw).is_err());
+        // An owner confirmation names exactly the owner, no bots, epoch 0.
+        let raw = authority
+            .confirm(&Commit {
+                group: [1; 16],
+                owner: [6; 16],
+                stream: [7; 16],
+                intent: [8; 32],
+                entry: [9; 16],
+                content: [10; 32],
+                revision: 3,
+            })
+            .unwrap();
+        let open = LocalReceipt::open(&raw, &server.public_key().fingerprint()).unwrap();
+        assert_eq!(
+            (open.message, open.readers, open.bots, open.epoch),
+            ([9; 16], vec![[6; 16]], vec![], 0)
+        );
     }
 }

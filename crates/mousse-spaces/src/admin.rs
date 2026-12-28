@@ -762,6 +762,17 @@ fn respond(engine: &Engine, body: &[u8], clock: &dyn Fn() -> u64) -> Value {
             if f.finish().is_err() {
                 return error("invalid_request");
             }
+            // A Space whose owner chose local authority, naming this
+            // server's key: its own state, bound to the Space and its store
+            // revision. A keeper-named Space never reads as local, whatever
+            // the keeper configuration.
+            if let Ok(Some((spaces_store::Authority::Local { writer }, revision))) =
+                m.store.authority(space)
+            {
+                if writer == engine.signing.public_key().fingerprint() {
+                    return crate::local::readiness_reply(space, revision);
+                }
+            }
             let readiness = crate::gate_config::readiness(space, || {
                 crate::genesis::gate_genesis_stored(space, m.store.genesis(space).ok()?)
             });
