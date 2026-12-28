@@ -1,3 +1,4 @@
+mod approvals;
 mod audience;
 mod drafts;
 mod private;
@@ -12,6 +13,10 @@ mod hosted;
 mod join;
 pub use join::preview_hosted_join;
 mod outbox;
+mod owner_stream;
+mod policy;
+mod publication;
+mod requests;
 #[cfg(test)]
 mod tests;
 mod transfer;

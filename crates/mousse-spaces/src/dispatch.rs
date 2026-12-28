@@ -1212,6 +1212,33 @@ impl Engine {
                                 .map(|c| c as &mut dyn spaces_store::Confirm),
                         )?
                     }
+                    // Without an open gate nothing is released: refused.
+                    kind if crate::approvals::KINDS.contains(&kind) => {
+                        if !crate::gate::enabled() {
+                            return Err(
+                                spaces_store::Error::from(spaces_core::Error::Denied).into()
+                            );
+                        }
+                        let group = proof.group().ok_or(wire::Invalid)?;
+                        let mut release = crate::gate::confirm_for(group);
+                        crate::approvals::handle(
+                            &session,
+                            kind,
+                            &r.body,
+                            release
+                                .as_mut()
+                                .map(|c| c as &mut dyn spaces_store::Releaser),
+                            now,
+                        )?
+                    }
+                    kind if crate::requests::KINDS.contains(&kind) => {
+                        if !crate::gate::enabled() {
+                            return Err(
+                                spaces_store::Error::from(spaces_core::Error::Denied).into()
+                            );
+                        }
+                        crate::requests::handle(&session, kind, &r.body)?
+                    }
                     "group.genesis" => crate::genesis::submit(
                         &session,
                         proof.actor(),

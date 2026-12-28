@@ -2,6 +2,10 @@
 //! A local session requires a private key. Remote sessions require a verified
 //! socket proof and current membership in the selected Group.
 mod apply;
+mod approvals;
+pub use approvals::{Release, Releaser};
+mod requests;
+pub use requests::{AbilityRight, Refusal};
 mod devices;
 mod opened;
 pub use devices::{Device, Devices};

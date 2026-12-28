@@ -1,8 +1,10 @@
 //! The only signing entry points accept typed Space records.
+pub mod approvals;
 pub mod directory;
 pub mod genesis;
 pub mod owner;
 pub mod private;
+pub mod requests;
 mod signer;
 pub use signer::{Purpose, SpaceRecord, SpaceSigner};
 

@@ -1,6 +1,7 @@
 //! Bounded native TLS listener. Loopback by default; a public bind is explicit.
 //! No cleartext upgrade or browser endpoint.
 mod admin;
+mod approvals;
 mod bot;
 mod dispatch;
 mod gate;
@@ -10,6 +11,7 @@ mod hooks;
 mod owner;
 mod pairing;
 mod private;
+mod requests;
 pub use pairing::{CreatorCode, OnPaired};
 mod live;
 mod threads;
@@ -844,6 +846,9 @@ async fn session(
                     | "owner.append"
                     | "owner.current"
                     | "owner.lookup"
+                    | "approval.publish"
+                    | "approval.lookup"
+                    | "requests.check"
             )
         }) else {
             let _ = timeout(
