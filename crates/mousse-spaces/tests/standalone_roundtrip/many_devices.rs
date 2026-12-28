@@ -161,7 +161,20 @@ async fn a_dozen_bots_are_asked_and_everyone_live_hears_each_answer() {
         };
         let mut op = [6; 16];
         op[0] = n as u8;
-        bots.push(writer.command(op, register).await.unwrap().unwrap());
+        let bot = writer.command(op, register).await.unwrap().unwrap();
+        // Everyone may ask it: the signed setting an editor saves.
+        let grant = Action::SetAnswerRight {
+            bot,
+            right: spaces_core::rights::AnswerRight {
+                everyone: true,
+                roles: vec![],
+                people: vec![],
+            },
+        };
+        let mut op = [7; 16];
+        op[0] = n as u8;
+        writer.command(op, grant).await.unwrap();
+        bots.push(bot);
     }
     let mut subs = Vec::new();
     for n in 1..=20 {
@@ -186,7 +199,10 @@ async fn a_dozen_bots_are_asked_and_everyone_live_hears_each_answer() {
         let answer = runner
             .prepare_reply(crowd.general, &format!("Bot {n} here"), vec![])
             .unwrap();
-        let sent = runner.transmit(&answer).await.unwrap();
+        let sent = runner
+            .transmit_reply(&answer, Some(ask.id()))
+            .await
+            .unwrap();
         sent.acknowledge().await.unwrap();
     }
     for sub in &mut subs {

@@ -1,6 +1,18 @@
 use super::*;
 use spaces_client::ReplyStatus;
-use spaces_core::Selection;
+use spaces_core::{rights::AnswerRight, Selection};
+
+/// Let everyone ask `bot`: the signed `bot.right` setting an editor saves.
+fn everyone(bot: Id) -> Action {
+    Action::SetAnswerRight {
+        bot,
+        right: AnswerRight {
+            everyone: true,
+            roles: vec![],
+            people: vec![],
+        },
+    }
+}
 
 #[tokio::test]
 async fn a_bot_logs_in_reads_mentions_and_replies() {
@@ -70,6 +82,8 @@ async fn a_bot_logs_in_reads_mentions_and_replies() {
         .unwrap()
         .unwrap();
 
+    // Every bot reply answers someone who may ask: here, anyone.
+    owner.command([9; 16], everyone(build)).await.unwrap();
     let mut bot = e.open_bot(&build_key, g.group).await.unwrap();
     assert_eq!((bot.bot(), bot.owner()), (build, jo_id));
     let channels = bot.channel_list(None, 24).await.unwrap();
@@ -84,7 +98,7 @@ async fn a_bot_logs_in_reads_mentions_and_replies() {
     // A fresh runner reads the head first; only later mentions are live.
     let start = bot.mention_head().await.unwrap();
     let ask = person
-        .prepare_mentioning(design, "Build, please run", vec![build])
+        .prepare_mentioning(g.general, "Build, please run", vec![build])
         .unwrap();
     person
         .transmit(&ask)
@@ -98,9 +112,17 @@ async fn a_bot_logs_in_reads_mentions_and_replies() {
     assert!(seen[0].cursor > start);
     assert_eq!(seen[0].row.message.id, ask.id());
 
+    // A reply where nobody asked is denied, even with the right saved.
+    let unasked = bot.prepare_reply(design, "Unasked", vec![]).unwrap();
+    assert!(matches!(
+        bot.transmit(&unasked).await.unwrap().acknowledge().await,
+        Err(Error::Denied)
+    ));
+    // A refused send ends that socket; the runner logs in again.
+    let mut bot = e.open_bot(&build_key, g.group).await.unwrap();
     // The bot's reply mentions Notes, which must not invoke it.
     let reply = bot.prepare_reply(g.general, "Done", vec![notes]).unwrap();
-    bot.transmit(&reply)
+    bot.transmit_reply(&reply, Some(ask.id()))
         .await
         .unwrap()
         .acknowledge()
@@ -117,7 +139,7 @@ async fn a_bot_logs_in_reads_mentions_and_replies() {
     // A lost acknowledgement is resolved by ID before any retry.
     let lost = bot.prepare_reply(g.general, "Again", vec![]).unwrap();
     // Send without reading the acknowledgement, as if it were lost.
-    let _ = bot.transmit(&lost).await.unwrap();
+    let _ = bot.transmit_reply(&lost, Some(ask.id())).await.unwrap();
     let unsent = bot.prepare_reply(g.general, "Never sent", vec![]).unwrap();
     drop(bot);
     let mut bot = e.open_bot(&build_key, g.group).await.unwrap();
@@ -198,6 +220,7 @@ async fn deleting_a_group_clears_its_bots_and_their_accounting() {
         )
         .await
         .unwrap();
+    owner.command([6; 16], everyone(build)).await.unwrap();
     let ask = owner
         .prepare_mentioning(g.general, "Build, please run", vec![build])
         .unwrap();
@@ -210,7 +233,7 @@ async fn deleting_a_group_clears_its_bots_and_their_accounting() {
         .unwrap();
     let mut bot = e.open_bot(&build_key, g.group).await.unwrap();
     let reply = bot.prepare_reply(g.general, "Done", vec![]).unwrap();
-    bot.transmit(&reply)
+    bot.transmit_reply(&reply, Some(ask.id()))
         .await
         .unwrap()
         .acknowledge()
@@ -344,6 +367,24 @@ async fn a_purged_bot_reply_retried_exactly_returns_its_receipt() {
     let (group, general, owner, bot, now) = retained_group(root.path(), &mina, &bot_key);
     let old = now - 3 * 86_400_000;
     let store = Service::open(root.path()).unwrap();
+    // Mina lets everyone ask the bot and asks it; the bot answers her.
+    let local = store.session(group, &mina).unwrap();
+    local
+        .apply(
+            [4; 16],
+            3,
+            Command::SetAnswerRight {
+                bot,
+                right: AnswerRight {
+                    everyone: true,
+                    roles: vec![],
+                    people: vec![],
+                },
+            },
+        )
+        .unwrap();
+    let (ask, ask_meta) = signed_at(&mina, (group, general, owner), 10, old, (vec![bot], None));
+    local.send_with(&ask, ask_meta.as_deref(), old).unwrap();
     let as_bot = store.session(group, &bot_key).unwrap();
     let (signed, meta) = signed_at(
         &bot_key,
@@ -352,13 +393,16 @@ async fn a_purged_bot_reply_retried_exactly_returns_its_receipt() {
         old,
         (vec![], Some(bot)),
     );
-    let first = as_bot.send_with(&signed, meta.as_deref(), old).unwrap();
-    // A later message purges the bot's reply and its annotation.
-    let local = store.session(group, &mina).unwrap();
+    let first = as_bot
+        .send_reply(&signed, meta.as_deref(), Some([10; 16]), old)
+        .unwrap();
+    // A later message purges the bot's reply, its annotation and the ask.
     let (fresh, _) = signed_at(&mina, (group, general, owner), 12, now, (vec![], None));
     local.send_with(&fresh, None, now).unwrap();
-    assert_eq!(local.history(general, None, 12).unwrap().floor, 1);
+    assert_eq!(local.history(general, None, 12).unwrap().floor, 2);
     // The exact retry is answered from the preserved receipt.
-    let again = as_bot.send_with(&signed, meta.as_deref(), now).unwrap();
+    let again = as_bot
+        .send_reply(&signed, meta.as_deref(), Some([10; 16]), now)
+        .unwrap();
     assert_eq!((again.seq, again.committed), (first.seq, first.committed));
 }
