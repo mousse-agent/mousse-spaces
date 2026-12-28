@@ -240,6 +240,31 @@ pub(crate) fn answer_right(db: &Connection, bot: Id) -> Result<Option<AnswerRigh
     }))
 }
 
+/// PENDING architecture review (D7). Whether `bot` was registered as its
+/// owner's personal bot. Rows from before the kind existed are Group bots.
+pub(crate) fn personal(db: &Connection, bot: Id) -> Result<bool> {
+    if !crate::bots::has_column(db, "bots", "personal")? {
+        return Ok(false);
+    }
+    Ok(db
+        .query_row("SELECT personal FROM bots WHERE id=?", [bot], |r| r.get(0))
+        .optional()?
+        .unwrap_or(false))
+}
+
+/// Who may edit `bot`'s rights: its owner for a personal bot, else the
+/// Group's owner and admins.
+pub(crate) fn may_edit(db: &Connection, bot: Id, member: Id, moderator: bool) -> Result<bool> {
+    if !personal(db, bot)? {
+        return Ok(moderator);
+    }
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM bots WHERE id=? AND owner=?)",
+        params![bot, member],
+        |r| r.get(0),
+    )?)
+}
+
 /// Whether `member` may ask `bot` for an answer now: through Everyone, by
 /// name, or through a role as it is now. With no right saved, nobody may:
 /// a missing permission denies until an editor grants it.
@@ -311,8 +336,8 @@ impl crate::Session<'_> {
             let crate::Principal::Person { id: me, role, .. } = &actor else {
                 return Err(Denied.into());
             };
-            let editor = role == "owner" || role == "admin";
             let me = *me;
+            let editor = may_edit(db, bot, me, role == "owner" || role == "admin")?;
             let known: bool = db.query_row(
                 "SELECT EXISTS(SELECT 1 FROM active_bots WHERE id=?)",
                 [bot],
@@ -327,7 +352,8 @@ impl crate::Session<'_> {
                 |r| r.get(0),
             )?;
             let saved = answer_right(db, bot)?;
-            // Holders leave the store only for the owner and admins.
+            // Holders leave the store only for the owner and admins, or for
+            // a personal bot only for its own owner.
             let (right, allowed) = if editor {
                 (saved, None)
             } else {
@@ -339,6 +365,7 @@ impl crate::Session<'_> {
                 right,
                 owner,
                 allowed,
+                personal: personal(db, bot)?,
             })
         })
     }

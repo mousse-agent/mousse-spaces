@@ -1008,6 +1008,10 @@ impl Session<'_> {
                 key: *key,
                 owner: *owner,
             },
+            Action::RegisterPersonalBot { name, key } => Command::RegisterPersonalBot {
+                name: name.clone(),
+                key: *key,
+            },
             Action::ApproveBot(bot) => Command::ApproveBot(*bot),
             Action::ApproveBotWithKey { bot, key } => Command::ApproveBotWithKey {
                 bot: *bot,

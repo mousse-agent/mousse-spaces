@@ -263,7 +263,7 @@ impl Session<'_> {
                       AND b.id>ifnull(?1,x'') ORDER BY b.id LIMIT ?2"
                 }
             };
-            rows(db, sql, params![after, take as i64], |r| {
+            let mut page = rows(db, sql, params![after, take as i64], |r| {
                 Ok(Bot {
                     id: r.get(0)?,
                     name: r.get(1)?,
@@ -271,8 +271,13 @@ impl Session<'_> {
                     online: false, // No standalone runner connections yet.
                     look: r.get(3)?,
                     inactive: r.get(4)?,
+                    personal: false,
                 })
-            })
+            })?;
+            for bot in &mut page {
+                bot.personal = crate::rights::personal(db, bot.id)?;
+            }
+            Ok(page)
         })
     }
 }

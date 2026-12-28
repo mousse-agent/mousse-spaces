@@ -63,6 +63,8 @@ impl Session<'_> {
                 RegisterBot { .. } => true,
                 // A moderator may register for any member; a member only for themselves.
                 RegisterBotFor { owner: target, .. } => moderator || *target == id,
+                // A personal bot is always the signer's own: no consent path.
+                RegisterPersonalBot { .. } => true,
                 // Only the owner consents, from one of their own devices.
                 ApproveBot(bot) | ApproveBotWithKey { bot, .. } => db.query_row(
                     "SELECT EXISTS(SELECT 1 FROM bots WHERE id=? AND owner=?)",
@@ -110,7 +112,9 @@ impl Session<'_> {
                 // Mutes are personal and never use Group receipts.
                 Mute { .. } => false,
                 // Roles and Group bots' rights: the owner and admins.
-                SaveRole { .. } | RemoveRole(_) | SetAnswerRight { .. } => moderator,
+                SaveRole { .. } | RemoveRole(_) => moderator,
+                // A personal bot's rights: its owner alone.
+                SetAnswerRight { bot, .. } => crate::rights::may_edit(db, *bot, id, moderator)?,
             };
             if !authorized {
                 return Err(Denied.into());
@@ -185,7 +189,7 @@ impl Session<'_> {
 
             let invalidates_enrollment = matches!(
                 command,
-                Admit { .. } | RegisterBot { .. } | RegisterBotFor { .. } | ApproveBot(_) | ApproveBotWithKey { .. } | RemoveMember(_) | RevokeDevice(_)
+                Admit { .. } | RegisterBot { .. } | RegisterBotFor { .. } | RegisterPersonalBot { .. } | ApproveBot(_) | ApproveBotWithKey { .. } | RemoveMember(_) | RevokeDevice(_)
                     | ApproveDevice { .. }
                     | RevokeBound { .. } | SetAdmin { admin: false, .. } | Withdraw(_)
                     | Decide { approve: true, .. } | DeleteGroup
@@ -245,6 +249,17 @@ impl Session<'_> {
                     if !consented {
                         db.execute("INSERT INTO pending_bots VALUES(?)", [bot])?;
                     }
+                    bot
+                }
+                RegisterPersonalBot { name, key } => {
+                    new_key(db, key)?;
+                    pending_table(db)?;
+                    personal_column(db)?;
+                    let bot = random_id()?;
+                    db.execute(
+                        "INSERT INTO bots(id,name,pub,owner,runner,personal) VALUES(?,?,?,?,?,1)",
+                        params![bot, name, key.as_bytes().as_slice(), id, device],
+                    )?;
                     bot
                 }
                 ApproveBot(bot) => {
@@ -696,6 +711,22 @@ fn pending_table(db: &Connection) -> Result<()> {
             bot BLOB PRIMARY KEY REFERENCES bots(id)
          ) STRICT;",
     )?;
+    Ok(())
+}
+
+/// PENDING architecture review (D7). A bot's signed kind, added lazily: rows
+/// from before it are verified legacy Group bots and read as 0. Set only by
+/// `bot.register` and never changed afterwards.
+pub(crate) fn personal_column(db: &Connection) -> Result<()> {
+    if !crate::bots::has_column(db, "bots", "personal")? {
+        db.execute_batch(
+            "ALTER TABLE bots ADD COLUMN personal INTEGER NOT NULL DEFAULT 0
+                 CHECK(personal IN (0,1));
+             CREATE TRIGGER IF NOT EXISTS bots_personal_immutable
+             BEFORE UPDATE OF personal ON bots WHEN OLD.personal IS NOT NEW.personal
+             BEGIN SELECT RAISE(ABORT,'bot kind is immutable'); END;",
+        )?;
+    }
     Ok(())
 }
 
