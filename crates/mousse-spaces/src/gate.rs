@@ -128,11 +128,28 @@ pub(crate) fn start(group: Id) -> Result<(), Closed> {
     installed().map_or(Err(Closed::Unconfirmed), |g| g.start(group))
 }
 
-/// Run `f` with `group`'s configured keeper, under that Group's lock alone,
-/// for the member-facing log relay (`log_relay.rs`). `None` while the gate
+/// Who reads a Group's confirmed log through the relay (`log_relay.rs`),
+/// least first. Decided per request, at the confirmed head, under the
+/// Group's lock: see [`PrivateGate::read_log`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Audience {
+    Guest,
+    Member,
+    /// The owner's device or a confirmed admin device, that the store also
+    /// knows as the owner or an admin.
+    Editor,
+}
+
+/// [`PrivateGate::read_log`] on the installed gate. Refused while the gate
 /// is off or the Group has no keeper configured.
-pub(crate) fn with_keeper<T>(group: Id, f: impl FnOnce(&dyn Keeper) -> T) -> Option<T> {
-    installed()?.with_keeper(group, f)
+pub(crate) fn read_log<T>(
+    group: Id,
+    reader: Stay,
+    device: DeviceId,
+    store: Audience,
+    f: impl FnOnce(Audience, u64, &dyn Keeper) -> T,
+) -> Result<T, Error> {
+    with_gate(|g| g.read_log(group, reader, device, store, f))
 }
 
 /// Confirms `group`'s `owner.*` effect entries with its installed keeper.
@@ -341,9 +358,38 @@ impl PrivateGate {
         opened
     }
 
-    /// See [`with_keeper`].
-    pub(crate) fn with_keeper<T>(&self, group: Id, f: impl FnOnce(&dyn Keeper) -> T) -> Option<T> {
-        self.with_group(group, |g| f(&*g.keeper))
+    /// Run `f` with `group`'s keeper for `reader` on `device`, under that
+    /// Group's lock alone, only after the same authoritative check as a
+    /// release ([`Self::check_release`]): the keeper confirms this server's
+    /// state under a new nonce now, `reader` is a present member whose
+    /// removal isn't pending, and `device` is one of their confirmed devices,
+    /// its revocation not pending. `f` gets the reader's [`Audience`] at that
+    /// confirmed head and the head's position, and runs before the lock is
+    /// let go, so a demotion confirmed meanwhile applies to the next request.
+    ///
+    /// Editor only when the confirmed state names `device` as the owner's
+    /// or an admin's **and** the store says owner or admin (`store`): the
+    /// lesser of the two counts. The owner's later devices are not editors
+    /// here: fail closed.
+    pub(crate) fn read_log<T>(
+        &self,
+        group: Id,
+        reader: Stay,
+        device: DeviceId,
+        store: Audience,
+        f: impl FnOnce(Audience, u64, &dyn Keeper) -> T,
+    ) -> Result<T, Error> {
+        self.with_group(group, |g| {
+            admitted(g, reader, device)?;
+            let state = g.gate.state();
+            let logged = if device == state.owner || state.admins.contains(&device) {
+                Audience::Editor
+            } else {
+                Audience::Member
+            };
+            Ok(f(logged.min(store), state.position, &*g.keeper))
+        })
+        .unwrap_or(Err(Error::Unconfirmed))
     }
 
     fn any_open(&self) -> bool {
@@ -408,19 +454,8 @@ impl PrivateGate {
         reader: Id,
         device: DeviceId,
     ) -> Result<(), Error> {
-        self.with_group(group, |g| {
-            confirmed(g)?;
-            let state = g.gate.state();
-            if !state.members.contains(&reader)
-                || g.pending.contains(&reader)
-                || !state.device_present(&reader, &device)
-                || g.revoking.contains(&(reader, device))
-            {
-                return Err(Error::NotAllowed);
-            }
-            Ok(())
-        })
-        .unwrap_or(Err(Error::Unconfirmed))
+        self.with_group(group, |g| admitted(g, reader, device))
+            .unwrap_or(Err(Error::Unconfirmed))
     }
 
     pub(crate) fn device_pending(&self, group: Id, member: Stay, device: DeviceId, present: bool) {
@@ -621,6 +656,21 @@ fn bring_up(g: &mut GroupGate, from: u64) -> Result<(), Closed> {
 
 /// The gate opened on keeper and witness proofs, and the keeper confirms the
 /// same state again now, under a nonce used once.
+/// [`confirmed`], and `reader` on `device` is served at that head: see
+/// [`PrivateGate::check_release`].
+fn admitted(g: &GroupGate, reader: Stay, device: DeviceId) -> Result<(), Error> {
+    confirmed(g)?;
+    let state = g.gate.state();
+    if !state.members.contains(&reader)
+        || g.pending.contains(&reader)
+        || !state.device_present(&reader, &device)
+        || g.revoking.contains(&(reader, device))
+    {
+        return Err(Error::NotAllowed);
+    }
+    Ok(())
+}
+
 fn confirmed(g: &GroupGate) -> Result<(), Error> {
     if !g.gate.is_open() {
         return Err(Error::Unconfirmed);
@@ -655,7 +705,7 @@ pub(crate) mod tests {
 
     pub(crate) const G: Id = [9; 16];
     pub(crate) const ANA: Stay = [1; 16];
-    const PRIYA: Stay = [2; 16];
+    pub(crate) const PRIYA: Stay = [2; 16];
     pub(crate) const ME: DeviceId = [60; 32];
     pub(crate) const OTHER: DeviceId = [61; 32];
 
@@ -736,7 +786,7 @@ pub(crate) mod tests {
     }
 
     /// A gate for G over [`doubles`].
-    fn setup() -> PrivateGate {
+    pub(crate) fn setup() -> PrivateGate {
         doubles();
         let gate = PrivateGate::new(ME);
         gate.configure(genesis(), key(99).public_key(), Box::new(K), Box::new(W))
@@ -762,16 +812,16 @@ pub(crate) mod tests {
     }
 
     /// Ana's device: the owner's creating device.
-    fn ana() -> DeviceId {
+    pub(crate) fn ana() -> DeviceId {
         key(1).public_key().fingerprint()
     }
 
     /// Priya's first device.
-    fn priya() -> DeviceId {
+    pub(crate) fn priya() -> DeviceId {
         key(2).public_key().fingerprint()
     }
 
-    fn device(stay: Stay, device: DeviceId, present: bool) -> Change {
+    pub(crate) fn device(stay: Stay, device: DeviceId, present: bool) -> Change {
         Change::Device {
             stay,
             device,
@@ -1270,6 +1320,85 @@ pub(crate) mod tests {
         assert_eq!(
             gate.release(G, &publication(12, vec![ANA, PRIYA])),
             Err(ConfirmError::Unavailable)
+        );
+    }
+
+    #[test]
+    fn the_log_reader_is_decided_at_the_confirmed_head() {
+        let gate = setup();
+        assert_eq!(gate.start(G), Ok(()));
+        let read = |stay: Stay, dev: DeviceId, store: Audience| {
+            gate.read_log(G, stay, dev, store, |audience, head, _| (audience, head))
+        };
+        // The owner's creating device, owner in the store too: an editor.
+        assert_eq!(
+            read(ANA, ana(), Audience::Editor),
+            Ok((Audience::Editor, 0))
+        );
+        // The store already says less: the lesser of the two counts.
+        assert_eq!(
+            read(ANA, ana(), Audience::Member),
+            Ok((Audience::Member, 0))
+        );
+        assert_eq!(read(ANA, ana(), Audience::Guest), Ok((Audience::Guest, 0)));
+        // Not a member, or not one of the member's confirmed devices.
+        assert_eq!(
+            read(PRIYA, priya(), Audience::Editor),
+            Err(Error::NotAllowed)
+        );
+        assert_eq!(read(ANA, priya(), Audience::Editor), Err(Error::NotAllowed));
+        // Priya joins on a device: a member, even if the store says admin.
+        confirm(1, member(PRIYA, true), true);
+        confirm(2, device(PRIYA, priya(), true), true);
+        // The keeper moved on: nobody is served until the server catches up.
+        assert_eq!(read(ANA, ana(), Audience::Editor), Err(Error::Unconfirmed));
+        assert_eq!(gate.start(G), Ok(()));
+        assert_eq!(
+            read(PRIYA, priya(), Audience::Editor),
+            Ok((Audience::Member, 2))
+        );
+        // Made an admin by the owner: an editor at the new head.
+        confirm(
+            3,
+            Change::Admin {
+                device: priya(),
+                present: true,
+            },
+            true,
+        );
+        assert_eq!(gate.start(G), Ok(()));
+        assert_eq!(
+            read(PRIYA, priya(), Audience::Editor),
+            Ok((Audience::Editor, 3))
+        );
+        // Demoted: refused until caught up, then a member.
+        confirm(
+            4,
+            Change::Admin {
+                device: priya(),
+                present: false,
+            },
+            true,
+        );
+        assert_eq!(
+            read(PRIYA, priya(), Audience::Editor),
+            Err(Error::Unconfirmed)
+        );
+        assert_eq!(gate.start(G), Ok(()));
+        assert_eq!(
+            read(PRIYA, priya(), Audience::Editor),
+            Ok((Audience::Member, 4))
+        );
+        // A removal pending at the keeper refuses her at once.
+        gate.removal_pending(G, PRIYA);
+        assert_eq!(
+            read(PRIYA, priya(), Audience::Editor),
+            Err(Error::NotAllowed)
+        );
+        // No Group, no keeper lent.
+        assert_eq!(
+            gate.read_log([7; 16], ANA, ana(), Audience::Editor, |_, _, _| ()),
+            Err(Error::Unconfirmed)
         );
     }
 }
