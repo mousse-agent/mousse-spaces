@@ -7,7 +7,9 @@ mod opened;
 pub use devices::{Device, Devices};
 mod bots;
 pub use bots::{BotIdentity, BotSession, Mention, Sent};
-pub use private::{EpochKey, PrivateEntry, PrivateKey, PrivateOpen, PrivateRow, Replier};
+pub use private::{
+    EpochKey, PrivateEntry, PrivateKey, PrivateOpen, PrivatePlace, PrivateRow, Replier,
+};
 mod departure;
 pub use departure::Departed;
 mod channel_prefs;

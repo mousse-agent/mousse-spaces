@@ -25,13 +25,22 @@ pub enum Replier {
     Bot { bot: Id, member: Id },
 }
 
+/// Where devices are asked for: the channel of a conversation about to
+/// start, or an existing conversation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PrivatePlace {
+    Channel(Id),
+    Conversation(Id),
+}
+
 /// One private conversation as one reader sees it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PrivateRow {
     pub id: Id,
     pub channel: Id,
-    /// The channel message it is under.
-    pub under: Id,
+    /// The channel message it is under; `None` when started from the
+    /// message box rather than from a message.
+    pub under: Option<Id>,
     /// Replies this reader can read: exactly those from `reads_from` on
     /// and above `floor`.
     pub count: u64,
@@ -44,6 +53,13 @@ pub struct PrivateRow {
     /// The retention floor: replies at or below it are purged or hidden by
     /// retention, never counted and never returned.
     pub floor: u64,
+    /// The last reply this reader can read, if any.
+    pub last: Option<Id>,
+    /// Replies this reader can read after their read position, their own
+    /// excluded.
+    pub unread: u64,
+    /// The current epoch: it changes whenever the readers or bots do.
+    pub audience_version: u64,
     pub readers: Vec<Id>,
     pub bots: Vec<Id>,
 }
@@ -88,7 +104,7 @@ fn tables(db: &Connection) -> Result<()> {
         "CREATE TABLE IF NOT EXISTS private_conversations (
             id BLOB PRIMARY KEY CHECK(length(id)=16),
             channel BLOB NOT NULL CHECK(length(channel)=16),
-            under BLOB NOT NULL CHECK(length(under)=16),
+            under BLOB CHECK(under IS NULL OR length(under)=16),
             starter BLOB NOT NULL CHECK(length(starter)=16),
             epoch INTEGER NOT NULL CHECK(epoch>0)
          ) STRICT;
@@ -114,6 +130,12 @@ fn tables(db: &Connection) -> Result<()> {
             digest BLOB NOT NULL CHECK(length(digest)=32),
             committed INTEGER NOT NULL,
             PRIMARY KEY(conversation,seq)
+         ) STRICT;
+         CREATE TABLE IF NOT EXISTS private_reads (
+            conversation BLOB NOT NULL CHECK(length(conversation)=16),
+            member BLOB NOT NULL CHECK(length(member)=16),
+            seq INTEGER NOT NULL CHECK(seq>=0),
+            PRIMARY KEY(conversation,member)
          ) STRICT;
          CREATE TABLE IF NOT EXISTS private_floor (
             conversation BLOB PRIMARY KEY CHECK(length(conversation)=16),
@@ -222,6 +244,27 @@ fn reads_from(db: &Connection, actor: &Principal, id: Id) -> Result<Option<u64>>
             }
         }
     }
+}
+
+/// Whose read position and own replies: a person's member ID, or a bot's
+/// own ID (not its owner's).
+fn whom(actor: &Principal) -> Id {
+    match actor {
+        Principal::Person { id, .. } => *id,
+        Principal::Bot(bot) => *bot,
+    }
+}
+
+fn read_position(db: &Connection, id: Id, who: Id) -> Result<u64> {
+    counter(
+        db.query_row(
+            "SELECT seq FROM private_reads WHERE conversation=? AND member=?",
+            params![id, who],
+            |r| r.get(0),
+        )
+        .optional()?
+        .unwrap_or(0),
+    )
 }
 
 fn stored_floor(db: &Connection, id: Id) -> Result<u64> {
@@ -521,7 +564,8 @@ fn append(
 }
 
 impl Session<'_> {
-    /// Start a private conversation under `under` in `channel`, with the
+    /// Start a private conversation in `channel`, under the message `under`
+    /// or, with `None`, from the message box. Started with the
     /// people chosen and the bots `key` was sealed for, its epoch 1 key record
     /// and its first reply. Everyone chosen must be able to read the channel.
     /// The Group owner and the owners of the bots read it too, so `key` must
@@ -530,7 +574,7 @@ impl Session<'_> {
         &self,
         id: Id,
         channel: Id,
-        under: Id,
+        under: Option<Id>,
         with: &[Id],
         first: &[u8],
         key: &EpochKey,
@@ -542,13 +586,15 @@ impl Session<'_> {
             let me = *me;
             let bots = sorted(&key.bots);
             let place = actor.channel(db, channel)?;
-            let parent: bool = db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM messages WHERE id=? AND channel=?)",
-                params![under, channel],
-                |r| r.get(0),
-            )?;
-            if !parent {
-                return Err(Denied.into());
+            if let Some(under) = under {
+                let parent: bool = db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM messages WHERE id=? AND channel=?)",
+                    params![under, channel],
+                    |r| r.get(0),
+                )?;
+                if !parent {
+                    return Err(Denied.into());
+                }
             }
             let (members, channel_bots) = crate::view::selection(db, &actor, &place)?;
             if with.iter().any(|m| members.binary_search(m).is_err())
@@ -561,7 +607,13 @@ impl Session<'_> {
                 .query_row(
                     "SELECT channel,under,starter FROM private_conversations WHERE id=?",
                     [id],
-                    |r| Ok((r.get::<_, Id>(0)?, r.get::<_, Id>(1)?, r.get::<_, Id>(2)?)),
+                    |r| {
+                        Ok((
+                            r.get::<_, Id>(0)?,
+                            r.get::<_, Option<Id>>(1)?,
+                            r.get::<_, Id>(2)?,
+                        ))
+                    },
                 )
                 .optional()?
             {
@@ -677,6 +729,10 @@ impl Session<'_> {
                 params![id, member],
             )? == 1
             {
+                db.execute(
+                    "DELETE FROM private_reads WHERE conversation=? AND member=?",
+                    params![id, member],
+                )?;
                 advance(db, id)?;
             }
             Ok(())
@@ -774,6 +830,78 @@ impl Session<'_> {
         })
     }
 
+    /// Move the caller's read position in conversation `id` forward to
+    /// `seq`, never beyond its head and never back. Returns the position.
+    pub fn private_mark_read(&self, id: Id, seq: u64) -> Result<u64> {
+        self.transaction(Immediate, |db, actor| {
+            reads_from(db, &actor, id)?.ok_or(Denied)?;
+            let seq = integer(seq.min(head(db, id)?))?;
+            db.execute(
+                "INSERT INTO private_reads VALUES(?1,?2,?3)
+                 ON CONFLICT(conversation,member) DO UPDATE SET seq=max(seq,excluded.seq)",
+                params![id, whom(&actor), seq],
+            )?;
+            read_position(db, id, whom(&actor))
+        })
+    }
+
+    /// The public keys of the active devices of `whose`, to seal a key
+    /// record for them, as `(member, key)` sorted by member then device. A
+    /// bot resolves to its owner's devices. For a conversation about to
+    /// start each must be able to read the channel (the caller too); for an
+    /// existing one each must read it now (the caller too). Anyone else, or
+    /// anyone whose removal is pending, refuses the whole request.
+    pub fn private_devices(
+        &self,
+        place: PrivatePlace,
+        whose: &[Id],
+    ) -> Result<Vec<(Id, spaces_core::PublicKey)>> {
+        self.transaction(Deferred, |db, actor| {
+            let (people, bots): (Vec<Id>, Vec<Id>) = match place {
+                PrivatePlace::Channel(channel) => {
+                    let place = actor.channel(db, channel)?;
+                    crate::view::selection(db, &actor, &place)?
+                }
+                PrivatePlace::Conversation(id) => {
+                    reads_from(db, &actor, id)?.ok_or(Denied)?;
+                    members(db, id)?
+                }
+            };
+            let mut owners = Vec::new();
+            for m in whose {
+                if people.binary_search(m).is_ok() {
+                    owners.push(*m);
+                } else if bots.binary_search(m).is_ok() {
+                    owners.push(db.query_row(
+                        "SELECT owner FROM active_bots WHERE id=?",
+                        [m],
+                        |r| r.get::<_, Id>(0),
+                    )?);
+                } else {
+                    return Err(Denied.into());
+                }
+            }
+            let mut out = Vec::new();
+            for owner in sorted(&owners) {
+                if pending(db, owner)? {
+                    return Err(Denied.into());
+                }
+                let mut q = db.prepare(
+                    "SELECT pub FROM devices WHERE member_id=? AND NOT revoked ORDER BY id",
+                )?;
+                let keys = q
+                    .query_map([owner], |r| r.get::<_, Vec<u8>>(0))?
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                for key in keys {
+                    let key = spaces_core::PublicKey::from_sec1(&key)
+                        .map_err(|_| crate::Error::Invalid)?;
+                    out.push((owner, key));
+                }
+            }
+            Ok(out)
+        })
+    }
+
     /// The private conversations in `channel` the caller reads, each with
     /// its exact count and repliers as this caller sees them.
     pub fn private_list(&self, channel: Id) -> Result<Vec<PrivateRow>> {
@@ -789,7 +917,8 @@ impl Session<'_> {
                 return Ok(Vec::new());
             }
             let ids: Vec<Id> = {
-                let mut q = db.prepare("SELECT id FROM private_conversations WHERE channel=? ORDER BY id")?;
+                let mut q =
+                    db.prepare("SELECT id FROM private_conversations WHERE channel=? ORDER BY id")?;
                 let rows = q.query_map([channel], |r| r.get::<_, Id>(0))?;
                 rows.collect::<std::result::Result<_, _>>()?
             };
@@ -800,23 +929,44 @@ impl Session<'_> {
                 };
                 let floor = retention_floor(db, id, now)?;
                 let visible = from.max(floor.saturating_add(1));
-                let under: Id = db.query_row(
+                let under: Option<Id> = db.query_row(
                     "SELECT under FROM private_conversations WHERE id=?",
                     [id],
                     |r| r.get(0),
                 )?;
                 let mut q = db.prepare(
-                    "SELECT member,bot FROM private_messages WHERE conversation=? AND seq>=? ORDER BY seq",
+                    "SELECT seq,id,member,bot FROM private_messages
+                     WHERE conversation=? AND seq>=? ORDER BY seq",
                 )?;
-                let authors = q
+                let replies = q
                     .query_map(params![id, integer(visible)?], |r| {
-                        Ok((r.get::<_, Id>(0)?, r.get::<_, Option<Id>>(1)?))
+                        Ok((
+                            r.get::<_, i64>(0)?,
+                            r.get::<_, Id>(1)?,
+                            r.get::<_, Id>(2)?,
+                            r.get::<_, Option<Id>>(3)?,
+                        ))
                     })?
                     .collect::<std::result::Result<Vec<_>, _>>()?;
+                let me = whom(&actor);
+                let read = read_position(db, id, me)?;
+                let mut unread = 0;
+                for (seq, _, member, bot) in &replies {
+                    let own = match bot {
+                        Some(bot) => *bot == me,
+                        None => *member == me,
+                    };
+                    if !own && counter(*seq)? > read {
+                        unread += 1;
+                    }
+                }
                 let mut repliers: Vec<Replier> = Vec::new();
-                for (member, bot) in &authors {
+                for (_, _, member, bot) in &replies {
                     let who = match bot {
-                        Some(bot) => Replier::Bot { bot: *bot, member: *member },
+                        Some(bot) => Replier::Bot {
+                            bot: *bot,
+                            member: *member,
+                        },
                         None => Replier::Member(*member),
                     };
                     if !repliers.contains(&who) {
@@ -828,11 +978,14 @@ impl Session<'_> {
                     id,
                     channel,
                     under,
-                    count: authors.len() as u64,
+                    count: replies.len() as u64,
                     repliers,
                     reads_from: from,
                     head: head(db, id)?,
                     floor,
+                    last: replies.last().map(|r| r.1),
+                    unread,
+                    audience_version: current_epoch(db, id)?,
                     readers,
                     bots,
                 });
@@ -843,8 +996,8 @@ impl Session<'_> {
 }
 
 /// A member left the Group: they read no private conversation any more, nor
-/// do their bots, and their removal is no longer pending. Each conversation they or their bots were in moves to a
-/// new epoch.
+/// do their bots, and their removal is no longer pending. Each conversation
+/// they or their bots were in moves to a new epoch.
 pub(crate) fn forget_member(db: &Connection, member: Id) -> Result<()> {
     if exists(db)? {
         db.execute(
@@ -856,6 +1009,11 @@ pub(crate) fn forget_member(db: &Connection, member: Id) -> Result<()> {
         )?;
         db.execute(
             "DELETE FROM private_bots WHERE bot IN (SELECT id FROM bots WHERE owner=?)",
+            [member],
+        )?;
+        db.execute(
+            "DELETE FROM private_reads WHERE member=?1
+             OR member IN (SELECT id FROM bots WHERE owner=?1)",
             [member],
         )?;
         db.execute("DELETE FROM private_readers WHERE member=?", [member])?;
@@ -873,6 +1031,7 @@ pub(crate) fn forget_bot(db: &Connection, bot: Id) -> Result<()> {
             [bot],
         )?;
         db.execute("DELETE FROM private_bots WHERE bot=?", [bot])?;
+        db.execute("DELETE FROM private_reads WHERE member=?", [bot])?;
     }
     Ok(())
 }
@@ -914,7 +1073,7 @@ mod tests {
             record: vec![1],
         };
         mina()
-            .private_start(conv, g.general, [1; 16], &[], &msg(conv, 2), &sealed)
+            .private_start(conv, g.general, Some([1; 16]), &[], &msg(conv, 2), &sealed)
             .unwrap();
         let denied = |r: Result<()>| matches!(r, Err(crate::Error::Policy(Denied)));
 
