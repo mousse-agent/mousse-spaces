@@ -832,7 +832,7 @@ pub(super) async fn mentions(profile: &mut Profile, input: &str) -> Result<Value
     let key = run_key(profile, &req.group_id, &bot)?;
     // A personal bot's `allowed` is the sealed record's answer, for its own
     // owner; the server keeps no holders for it. Unknown: left out.
-    let personal = if super::roles::owns_personal(profile, &req.group_id, &req.bot_id).await? {
+    let personal = if super::personal::admitted(&profile.db, &req.group_id, &bot)? {
         Some(super::personal_io::allowance(profile, &req.group_id, bot).await)
     } else {
         None
@@ -1073,10 +1073,13 @@ pub(super) async fn reply(profile: &mut Profile, input: &str) -> Result<Value> {
     }
     let key = run_key(profile, &req.group_id, &bot)?;
     // A personal bot answers only on its owner's authorization, checked
-    // against the sealed record now and signed by the owner's device.
+    // against the sealed record now and signed by the owner's device. A
+    // retry answered from its kept receipt needs none (and no server).
+    let answered =
+        saved(&profile.db, &req.group_id, &bot, &req.op_id)?.is_some_and(|p| p.seq.is_some());
     let authorization = match reply_to {
         Some(mention)
-            if super::roles::owns_personal(profile, &req.group_id, &req.bot_id).await? =>
+            if !answered && super::personal::admitted(&profile.db, &req.group_id, &bot)? =>
         {
             Some(
                 super::personal_io::authorize(profile, &req.group_id, bot, channel, mention)

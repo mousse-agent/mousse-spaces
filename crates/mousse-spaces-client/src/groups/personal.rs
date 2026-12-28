@@ -584,6 +584,17 @@ fn tick(db: &Connection) -> Result<i64> {
     Ok(db.last_insert_rowid())
 }
 
+/// Whether this profile admitted `bot` as its own personal bot in `scope`:
+/// read from the admission journal, with no network.
+pub(super) fn admitted(db: &Connection, scope: &str, bot: &Id) -> Result<bool> {
+    tables(db)?;
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM personal_admissions WHERE scope=? AND bot=? AND state='committed')",
+        params![scope, bot],
+        |r| r.get(0),
+    )?)
+}
+
 /// The mousseBotIds this owner already admitted in `scope`.
 pub(super) fn joined(db: &Connection, scope: &str) -> Result<Vec<String>> {
     tables(db)?;
