@@ -448,12 +448,15 @@ async fn receipts_and_publications_survive_a_killed_client_and_end_with_the_owne
     later["opId"] = json!("receipt-after-owner");
     let refused = p.call("groups.owner.receipts.record", &later);
     assert!(refused.get("error").is_some(), "{refused}");
-    // What was stored stays as it was.
+    // The owner stream is fenced by the owner change on the server too
+    // (D8: no verified authority once ownership moved): the stored rows are
+    // not served now, never a different or empty list.
     let rows = p.call(
         "groups.owner.receipts",
         &json!({"groupId":handle,"botId":bot}),
     );
-    assert_eq!(rows["result"]["records"], json!([row]), "{rows}");
+    assert!(rows.get("result").is_none(), "{rows}");
+    assert_eq!(rows["error"], "cannot_check", "{rows}");
 
     p.kill();
     stop.send(()).ok();
