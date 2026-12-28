@@ -254,14 +254,28 @@ pub(crate) fn attested(db: &Connection, group: Id, record: &GenesisRecord) -> Re
         if t.previous != holder {
             return Ok(false);
         }
-        let receipt: Option<(Vec<u8>, Id)> = db
+        // The receipt of the owner's TransferOwner at exactly this revision
+        // (the term), in this Group's own store: its actor is the recorded
+        // authorizing device, its op the transfer's, and its result the
+        // successor the command named. A receipt that differs in any of
+        // them is no evidence.
+        let receipt: Option<(Vec<u8>, Id, Vec<u8>)> = db
             .query_row(
-                "SELECT actor,op FROM receipts WHERE revision=?",
+                "SELECT actor,op,result FROM receipts WHERE revision=?",
                 [i64::try_from(t.revision).map_err(|_| Limit)?],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()?;
-        if receipt != Some((t.owner_device.clone(), t.op)) {
+        if receipt != Some((t.owner_device.clone(), t.op, t.successor.to_vec())) {
+            return Ok(false);
+        }
+        // That device was the previous owner's own.
+        let owners_device: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM devices WHERE pub=? AND member_id=?)",
+            params![t.owner_device, t.previous],
+            |r| r.get(0),
+        )?;
+        if !owners_device {
             return Ok(false);
         }
         let successors_device: bool = db.query_row(
@@ -1052,5 +1066,35 @@ mod tests {
             authority_of(&service, &created, &key(2)),
             Authority::Local { writer: writer() }
         );
+    }
+
+    #[test]
+    fn a_mismatched_transfer_receipt_is_no_evidence() {
+        // The receipt at the transfer's revision names another successor,
+        // another op, or another device than the previous owner's.
+        let tampers = [
+            "UPDATE receipts SET result=x'09090909090909090909090909090909' WHERE revision=(SELECT revision FROM owner_transfers)",
+            "UPDATE receipts SET op=x'08080808080808080808080808080808' WHERE revision=(SELECT revision FROM owner_transfers)",
+            "UPDATE owner_transfers SET owner_device=(SELECT pub FROM devices WHERE member_id=owner_transfers.successor LIMIT 1)",
+        ];
+        for sql in tampers {
+            let (_tmp, service, owner, created, ada) = local_group();
+            transfer(&service, &created, &owner, ada, &key(2), [3; 16]).unwrap();
+            assert_eq!(
+                authority_of(&service, &created, &key(2)),
+                Authority::Local { writer: writer() }
+            );
+            service
+                .with(created.group, |db| {
+                    db.execute(sql, [])?;
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(
+                authority_of(&service, &created, &key(2)),
+                Authority::Unspecified,
+                "{sql}"
+            );
+        }
     }
 }
