@@ -12,7 +12,7 @@ pub fn key(n: u8) -> SoftwareKey {
     SoftwareKey::from_secret_bytes(&[n; 32]).unwrap()
 }
 
-type Running = (
+pub type Running = (
     Endpoint,
     oneshot::Sender<()>,
     tokio::task::JoinHandle<std::io::Result<()>>,

@@ -470,6 +470,7 @@ pub(super) async fn register(profile: &mut Profile, input: &str) -> Result<Value
         &request,
         &receipt,
     )?;
+    super::bot_binds::after_commit(profile, &req.group_id).await;
     commands::output(profile, &req.group_id, &request, &receipt)
 }
 
@@ -537,6 +538,7 @@ pub(super) async fn approve(profile: &mut Profile, input: &str) -> Result<Value>
         &request,
         &receipt,
     )?;
+    super::bot_binds::after_commit(profile, &req.group_id).await;
     commands::output(profile, &req.group_id, &request, &receipt)
 }
 
@@ -830,6 +832,8 @@ pub(super) async fn mentions(profile: &mut Profile, input: &str) -> Result<Value
     let bot: [u8; 16] = fixed(&req.bot_id)?;
     let after = req.after.as_deref().map(counter).transpose()?;
     let key = run_key(profile, &req.group_id, &bot)?;
+    // Other members check what this bot signs only once its key is bound.
+    super::bot_binds::catch_up(profile, &req.group_id).await;
     // A personal bot's `allowed` is the sealed record's answer, for its own
     // owner; the server keeps no holders for it. Unknown: left out.
     let personal = if super::personal::admitted(&profile.db, &req.group_id, &bot)? {
