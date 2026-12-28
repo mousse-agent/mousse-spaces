@@ -792,6 +792,10 @@ pub struct Watch {
     /// revision on: anything newer changed while this watch ran.
     roles: u64,
     rights: u64,
+    /// Held while this watch verifies private conversations for its Group.
+    private: Option<private::Verified>,
+    /// The error that ended the watch, after its final invalidation.
+    ended: Option<Failure>,
 }
 
 /// A `permissions` notice. It says what to read again, never what changed.
@@ -803,6 +807,21 @@ impl Watch {
     /// The next `groups.changed` (or `pass.needed` for hosted credential
     /// renewal) event. An error ends the watch.
     pub async fn next(&mut self) -> Result<Value> {
+        if let Some(error) = self.ended.take() {
+            return Err(error);
+        }
+        match self.next_event().await {
+            // Fail closed: private is no longer offered, and the windows are
+            // told to read again, before the watch ends.
+            Err(error) if self.private.take().is_some() => {
+                self.ended = Some(error);
+                Ok(permissions(&self.handle, "private"))
+            }
+            other => other,
+        }
+    }
+
+    async fn next_event(&mut self) -> Result<Value> {
         loop {
             if let Some(event) = self.pending.pop_front() {
                 return Ok(event);
@@ -925,12 +944,21 @@ impl Watch {
                     }
                     return Ok(event);
                 }
-                spaces_client::LiveEvent::Private { channel } => {
-                    // Sent only to readers, and only for a reply or a list
-                    // change they can see. The channel only, never which one.
-                    let mut event = permissions(&self.handle, "private");
-                    event["channelId"] = json!(hex::encode(channel));
-                    return Ok(event);
+                spaces_client::LiveEvent::Private {
+                    channel,
+                    conversation,
+                } => {
+                    // Only a watch that verified private on this server.
+                    if self.private.is_some() {
+                        let mut event = permissions(&self.handle, "private");
+                        if let Some(channel) = channel {
+                            event["channelId"] = json!(hex::encode(channel));
+                        }
+                        if let Some(conversation) = conversation {
+                            event["conversationId"] = json!(hex::encode(conversation));
+                        }
+                        return Ok(event);
+                    }
                 }
                 spaces_client::LiveEvent::Read { channel, max_read } => {
                     if self.read_sync {
@@ -1017,6 +1045,7 @@ pub(crate) async fn watch(profile: &mut Profile, input: &str) -> Result<(Value, 
         }
     };
     let client = connect(&profile.groups, &req.group_id).await?;
+    let has_private = client.supports_private();
     let opts_channels: Vec<(Id, Option<u64>)> = channels
         .iter()
         .map(|id| {
@@ -1057,6 +1086,8 @@ pub(crate) async fn watch(profile: &mut Profile, input: &str) -> Result<(Value, 
             reply["notLive"] = json!({"channelIds":ids,"reason":"server_update"});
         }
     }
+    // Verified once subscribed on a server that echoed `private-v0`.
+    let verified = has_private.then(|| private::Verified::new(&req.group_id));
     Ok((
         reply,
         Watch {
@@ -1069,6 +1100,8 @@ pub(crate) async fn watch(profile: &mut Profile, input: &str) -> Result<(Value, 
             pending: std::collections::VecDeque::new(),
             roles: ack.revision,
             rights: ack.revision,
+            private: verified,
+            ended: None,
         },
     ))
 }

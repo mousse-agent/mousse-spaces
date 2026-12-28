@@ -88,11 +88,13 @@ pub enum LiveEvent {
         /// The same for bots' answer rights.
         rights: Option<u64>,
     },
-    /// Something in a private conversation in `channel` that this reader can
-    /// see changed: a reply, or the list. Only servers with `private-v0` send
-    /// it, and only to readers. Never carries words.
+    /// Something private this reader can see changed. Only servers with
+    /// `private-v0` send it, and never with words: a new reply names its
+    /// channel and conversation (sent to that conversation's readers only), a
+    /// read advance names only the channel, and a general invalidation neither.
     Private {
-        channel: Id,
+        channel: Option<Id>,
+        conversation: Option<Id>,
     },
     Read {
         channel: Id,
@@ -476,9 +478,16 @@ impl Subscription {
                 })
             }
             "private" => {
-                let channel: Id = f.fixed(2)?;
+                let channel = spaces_core::wire::optional_id(&mut f, 2)?;
+                let conversation = spaces_core::wire::optional_id(&mut f, 3)?;
                 f.finish()?;
-                Ok(LiveEvent::Private { channel })
+                if conversation.is_some() && channel.is_none() {
+                    return Err(Error::Invalid);
+                }
+                Ok(LiveEvent::Private {
+                    channel,
+                    conversation,
+                })
             }
             "read" => {
                 let channel: Id = f.fixed(2)?;
