@@ -646,7 +646,8 @@ fn card(row: &Record) -> Result<Value> {
     if let Some(s) = &row.sent_as {
         set(&mut v, "sentAs", json!(s));
     }
-    if let Some(u) = row.until {
+    // A void card has no time left; its stored end stays for a queued send.
+    if let Some(u) = row.until.filter(|_| row.state != State::Void) {
         set(&mut v, "until", json!(u));
     }
     if let Some(n) = row.answer.nothing {
