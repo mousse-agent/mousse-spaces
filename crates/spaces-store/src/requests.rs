@@ -49,6 +49,8 @@ pub enum Refusal {
     Unavailable,
 }
 
+// Used by the ability-right editor, which is not wired to an op yet.
+#[cfg_attr(not(test), allow(dead_code))]
 fn tables(db: &Connection) -> Result<()> {
     db.execute_batch(
         "CREATE TABLE IF NOT EXISTS request_ability_rights (
@@ -94,6 +96,7 @@ fn active_bot(db: &Connection, bot: Id) -> Result<bool> {
     )?)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 /// Save an ability right of an active bot. Every person in it must be an
 /// active member. The caller decides who may save it.
 pub(crate) fn set_ability_right(

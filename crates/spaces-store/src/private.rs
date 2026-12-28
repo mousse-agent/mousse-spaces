@@ -79,6 +79,8 @@ pub struct PrivateRow {
     /// The channel message it is under; `None` when started from the
     /// message box rather than from a message.
     pub under: Option<Id>,
+    /// The member who started it.
+    pub starter: Id,
     /// Replies this reader can read: exactly those from `reads_from` on
     /// and above `floor`.
     pub count: u64,
@@ -101,6 +103,8 @@ pub struct PrivateRow {
     pub excluded_through: u64,
     /// The current epoch: it changes whenever the readers or bots do.
     pub audience_version: u64,
+    /// The key epoch a send names now (equal to `audience_version`).
+    pub epoch: u64,
     pub readers: Vec<Id>,
     pub bots: Vec<Id>,
 }
@@ -138,6 +142,10 @@ pub struct PrivateOpen {
     pub epoch: u64,
     pub entries: Vec<PrivateEntry>,
     pub keys: Vec<PrivateKey>,
+    /// The conversation's highest sequence, purged replies included.
+    pub head: u64,
+    /// The retention floor: nothing at or below it is returned.
+    pub floor: u64,
 }
 
 fn tables(db: &Connection) -> Result<()> {
@@ -987,9 +995,10 @@ impl Session<'_> {
     /// retention floor is returned.
     pub fn private_open_at(&self, id: Id, after: u64, now: u64) -> Result<PrivateOpen> {
         self.transaction(Deferred, |db, actor| {
+            let floor = retention_floor(db, id, now)?;
             let from = reads_from(db, &actor, id)?
                 .ok_or(Denied)?
-                .max(retention_floor(db, id, now)?.saturating_add(1));
+                .max(floor.saturating_add(1));
             let start = integer(from.max(after.saturating_add(1)))?;
             let mut q = db.prepare(
                 "SELECT seq,epoch,signed FROM private_messages
@@ -1045,6 +1054,8 @@ impl Session<'_> {
                 epoch,
                 entries,
                 keys,
+                head: head(db, id)?,
+                floor,
             })
         })
     }
@@ -1189,10 +1200,10 @@ impl Session<'_> {
                 };
                 let floor = retention_floor(db, id, now)?;
                 let visible = from.max(floor.saturating_add(1));
-                let under: Option<Id> = db.query_row(
-                    "SELECT under FROM private_conversations WHERE id=?",
+                let (under, starter): (Option<Id>, Id) = db.query_row(
+                    "SELECT under,starter FROM private_conversations WHERE id=?",
                     [id],
-                    |r| r.get(0),
+                    |r| Ok((r.get(0)?, r.get(1)?)),
                 )?;
                 let mut q = db.prepare(
                     "SELECT seq,id,member,bot FROM private_messages
@@ -1243,6 +1254,8 @@ impl Session<'_> {
                     unread,
                     excluded_through,
                     audience_version: current_epoch(db, id)?,
+                    epoch: current_epoch(db, id)?,
+                    starter,
                     readers,
                     bots,
                 });

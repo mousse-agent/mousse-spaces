@@ -29,8 +29,6 @@ pub use managed::{
     Initialization, ManagedGrant, ManagedRoster, ManagedStore, RevokeEndpointOutcome, Settlement,
     StageReceipt, StageRequest,
 };
-mod approvals;
-pub use approvals::{Release, Releaser};
 mod owner;
 pub use owner::{Commit, Confirm, ConfirmError};
 mod private;
