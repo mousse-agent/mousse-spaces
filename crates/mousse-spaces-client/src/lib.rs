@@ -147,6 +147,10 @@ pub enum Operation {
     OwnerJournalRead,
     #[serde(rename = "groups.owner.journal.append")]
     OwnerJournalAppend,
+    #[serde(rename = "groups.owner.receipts")]
+    OwnerReceipts,
+    #[serde(rename = "groups.owner.receipts.record")]
+    OwnerReceiptsRecord,
     #[serde(rename = "groups.owner.publication.lookup")]
     OwnerPublicationLookup,
     #[serde(rename = "groups.owner.publication.commit")]

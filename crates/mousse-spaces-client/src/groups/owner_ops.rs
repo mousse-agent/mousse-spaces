@@ -341,6 +341,7 @@ pub(super) async fn requests(profile: &mut Profile, op: Operation, input: &str) 
         Operation::OwnerCommit => requests::owner_commit(&mut io, input, now).await,
         Operation::OwnerJournalRead => requests::journal_read(&mut io, input).await,
         Operation::OwnerJournalAppend => requests::journal_append(&mut io, input).await,
+        Operation::OwnerReceipts => super::receipts::list(&mut io, input).await,
         _ => Err(INVALID),
     };
     // After the append committed, whatever the reply: a stale or refused
@@ -349,6 +350,84 @@ pub(super) async fn requests(profile: &mut Profile, op: Operation, input: &str) 
         requests_changed(&handle);
     }
     out
+}
+
+// ——— The owner's receipts ———
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct RecordReq {
+    group_id: String,
+    op_id: String,
+    receipt: super::receipts::AbilityReceipt,
+}
+
+/// `groups.owner.receipts.record {groupId, opId, receipt}` → the stored
+/// row. Every verified field comes from the verified chain, this reader's
+/// live policy state and the request conversation now (`receipts::row`).
+pub(super) async fn record_receipt(profile: &mut Profile, input: &str) -> Result<Value> {
+    use super::policy::PolicySource;
+    let req: RecordReq = crate::object(input)?;
+    let handle = req.group_id.clone();
+    let entry = profile
+        .groups
+        .iter()
+        .find(|g| g.handle == handle)
+        .ok_or(crate::DENIED)?;
+    route(entry.hosted().is_some(), profile.hosted_visible).ok_or(crate::DENIED)?;
+    let request: Id = hex::decode(&req.receipt.request_id)
+        .ok()
+        .and_then(|b| b.try_into().ok())
+        .ok_or(INVALID)?;
+    let chain = requests::local_chain(profile, &handle, request).await?;
+    let now = unix_ms()?;
+    let (state, position) = {
+        let mut source = super::policy_local::GroupSource {
+            profile: &mut *profile,
+            now,
+            found: None,
+        };
+        let a = source.access(&handle).await?;
+        let v = source.view(&handle).await?;
+        (super::policy::build(&handle, &a, &v, now)?, a.position)
+    };
+    let (owner_unchanged, readers, me) = {
+        let (mut client, d) = super::private::session(&profile.groups, &handle).await?;
+        let unchanged = super::private::owner_unchanged(&mut client, &d).await;
+        let c = super::private::find(&mut client, &d, chain.slip.place).await?;
+        let readers: Vec<String> = c.readers.iter().map(hex::encode).collect();
+        (unchanged, readers, hex::encode(client.member()))
+    };
+    let bots = bot_keys(&profile.db, &handle)?
+        .into_iter()
+        .map(|(id, _)| hex::encode(id))
+        .collect();
+    let ctx = super::receipts::Context {
+        group: handle.clone(),
+        me,
+        bots,
+        group_owner: state.group_owner.clone(),
+        owner_unchanged,
+        request: hex::encode(request),
+        steps: super::handoff::step_ids(&chain),
+        asker: hex::encode(chain.slip.asker),
+        place: hex::encode(chain.slip.place),
+        readers,
+        rights_version: state.rights_version.clone(),
+        source_version: state.source_version.clone(),
+        position,
+        now,
+    };
+    let row = super::receipts::row(&ctx, &req.op_id, &req.receipt)?;
+    let seal = super::private::seal_key(&profile.db, &handle)?;
+    let mut client = connect(&profile.groups, &handle).await?;
+    if !client.supports_private() {
+        return Err(CANNOT_CHECK);
+    }
+    let place = general(&mut client).await?;
+    let authority = super::authority::Authority::of_session(&mut client).await;
+    let mut io = OwnerIo::new(&mut client, handle.clone(), seal, place, authority);
+    super::receipts::write(&mut io, &handle, &req.op_id, row).await
 }
 
 // ——— Approvals across the profile's Groups ———
@@ -786,6 +865,8 @@ mod tests {
             "groups.owner.current",
             "groups.owner.verified",
             "groups.wake.take",
+            "groups.owner.receipts",
+            "groups.owner.receipts.record",
             "groups.wake.verified",
             "groups.wake.open",
         ];
