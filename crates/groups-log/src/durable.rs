@@ -80,6 +80,36 @@ struct Store {
     genesis: AccessState,
 }
 
+/// What a keeper's or witness's file was made for: its Group, owner key,
+/// owner membership and first writer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileGenesis {
+    pub group: crate::GroupId,
+    pub owner: PublicKey,
+    pub owner_stay: Stay,
+    pub writer: crate::DeviceId,
+}
+
+/// Read the genesis an existing keeper or witness file was made for, so an
+/// operator tool can open it the way the service does. Writes nothing.
+pub fn file_genesis(path: &Path) -> Result<FileGenesis, KeeperError> {
+    if !path.is_file() {
+        return Err(KeeperError::Unavailable);
+    }
+    let db = Connection::open(path).map_err(storage)?;
+    let (g, o, s, w): GenesisRow = db
+        .query_row("SELECT grp, owner, stay, writer FROM genesis", [], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })
+        .map_err(|_| damaged())?;
+    Ok(FileGenesis {
+        group: fixed(g)?,
+        owner: PublicKey::from_sec1(&o).map_err(|_| damaged())?,
+        owner_stay: fixed(s)?,
+        writer: fixed(w)?,
+    })
+}
+
 impl Store {
     /// Open or create the file of one Group. A file made for another Group
     /// or owner is refused.
