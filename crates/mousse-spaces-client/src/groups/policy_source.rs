@@ -268,6 +268,7 @@ pub fn access(
         });
     }
     Ok(Access {
+        authority: super::policy::Authority::Keeper,
         group: hex::encode(state.group),
         group_owner: stay(&genesis.owner_stay),
         reader,

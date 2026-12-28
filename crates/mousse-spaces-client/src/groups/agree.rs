@@ -262,9 +262,10 @@ impl Ports for Native<'_> {
         }
         let now = spaces_client::now()?;
         let (mut state, access) = {
-            let mut source = super::policy_source::NativeSource {
+            let mut source = super::policy_local::GroupSource {
                 profile: &mut *self.profile,
                 now,
+                found: None,
             };
             super::policy::state(&mut source, group).await?
         };

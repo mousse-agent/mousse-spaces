@@ -22,6 +22,7 @@ mod owner_stream;
 mod personal;
 mod personal_io;
 mod policy;
+mod policy_local;
 mod policy_source;
 mod publication;
 mod receipt_log;
@@ -684,7 +685,11 @@ pub(crate) async fn dispatch(profile: &mut Profile, op: Operation, input: &str) 
         Operation::OwnerReceipt => Box::pin(receipt_log::run_record(profile, input)).await,
         Operation::OwnerAccess => {
             let now = spaces_client::now()?;
-            let mut source = policy_source::NativeSource { profile, now };
+            let mut source = policy_local::GroupSource {
+                profile,
+                now,
+                found: None,
+            };
             Box::pin(receipts::owner_access(&mut source, input)).await
         }
         Operation::OwnerToolsObserve => Box::pin(tools::observe(profile, input)).await,
@@ -714,7 +719,11 @@ pub(crate) async fn dispatch(profile: &mut Profile, op: Operation, input: &str) 
         Operation::OwnerPublicationCommit => Box::pin(publication::commit(profile, input)).await,
         Operation::OwnerCurrent | Operation::OwnerVerified => {
             let now = spaces_client::now()?;
-            let mut source = policy_source::NativeSource { profile, now };
+            let mut source = policy_local::GroupSource {
+                profile,
+                now,
+                found: None,
+            };
             if op == Operation::OwnerCurrent {
                 Box::pin(policy::current(&mut source, input)).await
             } else {
@@ -732,11 +741,15 @@ pub(crate) async fn dispatch(profile: &mut Profile, op: Operation, input: &str) 
             Box::pin(personal_io::phone(profile, "confirm", input)).await
         }
         Operation::PhonePersonalEnd => Box::pin(personal_io::phone(profile, "end", input)).await,
-        Operation::PhonePersonalExpire => Box::pin(personal_io::phone(profile, "expire", input)).await,
+        Operation::PhonePersonalExpire => {
+            Box::pin(personal_io::phone(profile, "expire", input)).await
+        }
         Operation::PhonePersonalStatus => {
             Box::pin(personal_io::phone(profile, "status", input)).await
         }
-        Operation::PhonePersonalPending => Box::pin(personal_io::phone_pending(profile, input)).await,
+        Operation::PhonePersonalPending => {
+            Box::pin(personal_io::phone_pending(profile, input)).await
+        }
         Operation::PhonePersonalRevoke => Box::pin(personal_io::phone_revoke(profile, input)).await,
         Operation::PrivateDraftsList => Box::pin(drafts::list(profile, input)).await,
         Operation::PrivateDraftsSave => Box::pin(drafts::save(profile, input)).await,
