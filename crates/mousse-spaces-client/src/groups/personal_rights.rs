@@ -99,7 +99,7 @@ pub(super) fn project(
             ability["scope"] = json!(g
                 .scope
                 .iter()
-                .map(|id| json!({"id": id, "on": true}))
+                .map(|id| json!({"id": id, "on": !g.off.contains(id)}))
                 .collect::<Vec<_>>());
         }
         if let Some(tools) = &g.tools {
