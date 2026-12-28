@@ -63,6 +63,8 @@ impl Session<'_> {
                 RegisterBot { .. } => true,
                 // A moderator may register for any member; a member only for themselves.
                 RegisterBotFor { owner: target, .. } => moderator || *target == id,
+                // A personal bot is always the signer's own: no consent path.
+                RegisterPersonalBot { .. } => true,
                 // Only the owner consents, from one of their own devices.
                 ApproveBot(bot) | ApproveBotWithKey { bot, .. } => db.query_row(
                     "SELECT EXISTS(SELECT 1 FROM bots WHERE id=? AND owner=?)",
@@ -78,6 +80,12 @@ impl Session<'_> {
                             |r| r.get::<_, bool>(0),
                         )?
                 }
+                // Only its owner, only while it waits: checked at the write.
+                WithdrawPersonalBot(bot) => db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM bots WHERE id=? AND owner=?)",
+                    params![bot, id],
+                    |r| r.get::<_, bool>(0),
+                )?,
                 SetBotLook { bot, .. } => db.query_row(
                     "SELECT EXISTS(SELECT 1 FROM bots WHERE id=? AND owner=?)",
                     params![bot, id],
@@ -110,7 +118,14 @@ impl Session<'_> {
                 // Mutes are personal and never use Group receipts.
                 Mute { .. } => false,
                 // Roles and Group bots' rights: the owner and admins.
-                SaveRole { .. } | RemoveRole(_) | SetAnswerRight { .. } => moderator,
+                SaveRole { .. } | RemoveRole(_) => moderator,
+                // A personal bot's rights: its owner alone.
+                SetAnswerRight { bot, .. } => crate::rights::may_edit(db, *bot, id, moderator)?,
+                // Only a personal bot's own owner raises its rights version.
+                PersonalRightsVersion { bot, .. } => {
+                    crate::rights::personal(db, *bot)?
+                        && crate::rights::may_edit(db, *bot, id, false)?
+                }
             };
             if !authorized {
                 return Err(Denied.into());
@@ -185,7 +200,7 @@ impl Session<'_> {
 
             let invalidates_enrollment = matches!(
                 command,
-                Admit { .. } | RegisterBot { .. } | RegisterBotFor { .. } | ApproveBot(_) | ApproveBotWithKey { .. } | RemoveMember(_) | RevokeDevice(_)
+                Admit { .. } | RegisterBot { .. } | RegisterBotFor { .. } | RegisterPersonalBot { .. } | WithdrawPersonalBot(_) | ApproveBot(_) | ApproveBotWithKey { .. } | RemoveMember(_) | RevokeDevice(_)
                     | ApproveDevice { .. }
                     | RevokeBound { .. } | SetAdmin { admin: false, .. } | Withdraw(_)
                     | Decide { approve: true, .. } | DeleteGroup
@@ -249,6 +264,20 @@ impl Session<'_> {
                     }
                     bot
                 }
+                RegisterPersonalBot { name, key } => {
+                    new_key(db, key)?;
+                    pending_table(db)?;
+                    personal_column(db)?;
+                    let bot = random_id()?;
+                    // Hidden and unable to sign in until its owner's own
+                    // `bot.approve`, sent once the sealed owner record holds.
+                    db.execute(
+                        "INSERT INTO bots(id,name,pub,owner,runner,enabled,personal) VALUES(?,?,?,?,?,0,1)",
+                        params![bot, name, key.as_bytes().as_slice(), id, device],
+                    )?;
+                    db.execute("INSERT INTO pending_bots VALUES(?)", [bot])?;
+                    bot
+                }
                 ApproveBot(bot) => {
                     pending_table(db)?;
                     changed(db.execute("DELETE FROM pending_bots WHERE bot=?", [bot])?)?;
@@ -303,6 +332,24 @@ impl Session<'_> {
                     crate::approvals::forget_member(db, target)?;
                     crate::owner::forget_member(db, target)?;
                     target
+                }
+                WithdrawPersonalBot(bot) => {
+                    pending_table(db)?;
+                    personal_column(db)?;
+                    // Only a personal bot that was never turned on: once out
+                    // of `pending_bots` and disabled, no approval finds it.
+                    let waiting: bool = db.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM bots b JOIN pending_bots p ON p.bot=b.id
+                         WHERE b.id=? AND b.personal AND NOT b.enabled)",
+                        [bot],
+                        |r| r.get(0),
+                    )?;
+                    if !waiting {
+                        return Err(Denied.into());
+                    }
+                    db.execute("DELETE FROM pending_bots WHERE bot=?", [bot])?;
+                    crate::rights::forget_bot(db, bot)?;
+                    bot
                 }
                 RemoveBot(bot) => {
                     pending_table(db)?;
@@ -502,6 +549,10 @@ impl Session<'_> {
                 }
                 SetAnswerRight { bot, right } => {
                     crate::rights::set_answer_right(db, bot, &right)?;
+                    bot
+                }
+                PersonalRightsVersion { bot, version } => {
+                    crate::rights::set_personal_version(db, bot, version)?;
                     bot
                 }
                 Create(spec) => save_channel(db, id, None, spec)?,
@@ -704,6 +755,22 @@ fn pending_table(db: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// PENDING architecture review (D7). A bot's signed kind, added lazily: rows
+/// from before it are verified legacy Group bots and read as 0. Set only by
+/// `bot.register` and never changed afterwards.
+pub(crate) fn personal_column(db: &Connection) -> Result<()> {
+    if !crate::bots::has_column(db, "bots", "personal")? {
+        db.execute_batch(
+            "ALTER TABLE bots ADD COLUMN personal INTEGER NOT NULL DEFAULT 0
+                 CHECK(personal IN (0,1));
+             CREATE TRIGGER IF NOT EXISTS bots_personal_immutable
+             BEFORE UPDATE OF personal ON bots WHEN OLD.personal IS NOT NEW.personal
+             BEGIN SELECT RAISE(ABORT,'bot kind is immutable'); END;",
+        )?;
+    }
+    Ok(())
+}
+
 /// Shared bot appearance tokens (`v1|...`). Added lazily so existing Groups need no migration.
 fn bot_looks_table(db: &Connection) -> Result<()> {
     db.execute_batch(
@@ -746,10 +813,15 @@ impl Session<'_> {
             if !tracked {
                 return Ok((Vec::new(), revision));
             }
-            let mut q = db.prepare(
+            // A personal bot waits for its own owner alone: never listed.
+            let sql = if crate::bots::has_column(db, "bots", "personal")? {
                 "SELECT b.id,b.name,b.owner FROM pending_bots p JOIN bots b ON b.id=p.bot
-                 WHERE b.id>ifnull(?1,x'') ORDER BY b.id LIMIT ?2",
-            )?;
+                 WHERE NOT b.personal AND b.id>ifnull(?1,x'') ORDER BY b.id LIMIT ?2"
+            } else {
+                "SELECT b.id,b.name,b.owner FROM pending_bots p JOIN bots b ON b.id=p.bot
+                 WHERE b.id>ifnull(?1,x'') ORDER BY b.id LIMIT ?2"
+            };
+            let mut q = db.prepare(sql)?;
             let rows = q.query_map(params![after, take as i64], |r| {
                 Ok(PendingBot {
                     id: r.get(0)?,

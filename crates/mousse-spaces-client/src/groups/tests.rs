@@ -203,6 +203,7 @@ fn directory_json_omits_inactive_key_for_active_bots() {
                 online: false,
                 look: None,
                 inactive: false,
+                personal: false,
             },
             Bot {
                 id: [5; 16],
@@ -211,6 +212,7 @@ fn directory_json_omits_inactive_key_for_active_bots() {
                 online: true,
                 look: None,
                 inactive: true,
+                personal: false,
             },
         ],
     };

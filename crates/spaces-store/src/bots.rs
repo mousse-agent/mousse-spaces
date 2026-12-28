@@ -117,6 +117,36 @@ impl BotSession<'_> {
             .send_reply_answered(signed, Some(meta), reply_to, answers, now)
     }
 
+    /// [`Self::send`] with the bot owner's answer authorization, which a
+    /// personal bot's reply needs (`wire::answer`, PENDING REVIEW).
+    pub fn send_authorized(
+        &self,
+        signed: &[u8],
+        meta: &[u8],
+        reply_to: Option<Id>,
+        authorization: Option<&[u8]>,
+        now: u64,
+    ) -> Result<crate::Ack> {
+        self.0
+            .send_authorized(signed, Some(meta), reply_to, authorization, now)
+    }
+
+    /// [`Self::send`] with both: the server's confirmed rights for a Group
+    /// bot and its owner's authorization for a personal bot. The bot socket
+    /// uses this one.
+    pub fn send_full(
+        &self,
+        signed: &[u8],
+        meta: &[u8],
+        reply_to: Option<Id>,
+        answers: Option<&mut dyn crate::Answers>,
+        authorization: Option<&[u8]>,
+        now: u64,
+    ) -> Result<crate::Ack> {
+        self.0
+            .send_reply_full(signed, Some(meta), reply_to, answers, authorization, now)
+    }
+
     /// The Group's stored genesis, for the server's gate.
     pub fn genesis(&self) -> Result<Option<crate::StoredGenesis>> {
         self.0.genesis()
@@ -238,6 +268,14 @@ impl BotSession<'_> {
 
 fn counter(n: i64) -> Result<u64> {
     u64::try_from(n).map_err(|_| Error::Invalid)
+}
+
+pub(crate) fn has_column(db: &Connection, table: &str, column: &str) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name=?2)",
+        rusqlite::params![table, column],
+        |r| r.get(0),
+    )?)
 }
 
 pub(crate) fn has_table(db: &Connection, name: &str) -> Result<bool> {

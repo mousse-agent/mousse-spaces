@@ -81,6 +81,26 @@ fn role_exists(db: &Connection, role: &Id) -> Result<bool> {
     )?)
 }
 
+/// PENDING architecture review (D7). The Group revision at which each role
+/// member was last added: kept across saves that keep them, dropped when
+/// they leave the role, set anew when they come back. Added lazily; members
+/// already in a role then are recorded at the revision it was added.
+fn ensure_joins(db: &Connection) -> Result<()> {
+    if crate::bots::has_table(db, "role_joins")? {
+        return Ok(());
+    }
+    db.execute_batch(
+        "CREATE TABLE role_joins (
+            role BLOB NOT NULL CHECK(length(role)=16),
+            member BLOB NOT NULL CHECK(length(member)=16),
+            joined INTEGER NOT NULL CHECK(joined>=0),
+            PRIMARY KEY(role,member)
+         ) STRICT;
+         INSERT INTO role_joins SELECT role,member,(SELECT revision FROM space) FROM role_members;",
+    )?;
+    Ok(())
+}
+
 /// Create or replace a role. Names are unique, ignoring case.
 pub(crate) fn save_role(db: &Connection, role: Id, name: &str, members: &[Id]) -> Result<()> {
     for m in members {
@@ -107,10 +127,22 @@ pub(crate) fn save_role(db: &Connection, role: Id, name: &str, members: &[Id]) -
         "INSERT INTO roles(id,name) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name",
         params![role, name],
     )?;
+    ensure_joins(db)?;
     db.execute("DELETE FROM role_members WHERE role=?", [role])?;
     for m in members {
         db.execute("INSERT INTO role_members VALUES(?,?)", params![role, m])?;
     }
+    // This save commits at the next revision: a new member joins at it.
+    db.execute(
+        "DELETE FROM role_joins WHERE role=?1 AND member NOT IN
+         (SELECT member FROM role_members WHERE role=?1)",
+        [role],
+    )?;
+    db.execute(
+        "INSERT OR IGNORE INTO role_joins SELECT role,member,(SELECT revision FROM space)+1
+         FROM role_members WHERE role=?",
+        [role],
+    )?;
     Ok(())
 }
 
@@ -120,6 +152,9 @@ pub(crate) fn remove_role(db: &Connection, role: Id) -> Result<()> {
         return Err(Denied.into());
     }
     db.execute("DELETE FROM role_members WHERE role=?", [role])?;
+    if crate::bots::has_table(db, "role_joins")? {
+        db.execute("DELETE FROM role_joins WHERE role=?", [role])?;
+    }
     db.execute("DELETE FROM bot_right_roles WHERE role=?", [role])?;
     db.execute("DELETE FROM roles WHERE id=?", [role])?;
     Ok(())
@@ -134,6 +169,13 @@ pub(crate) fn set_answer_right(db: &Connection, bot: Id, right: &AnswerRight) ->
         |r| r.get(0),
     )?;
     if !active {
+        return Err(Denied.into());
+    }
+    // D2/D3: the server keeps no holder list for a personal bot. Who may
+    // ask it is its owner's private grant, carried per answer instead
+    // (`wire::answer`).
+    let holders = right.everyone || !right.roles.is_empty() || !right.people.is_empty();
+    if holders && personal(db, bot)? {
         return Err(Denied.into());
     }
     for m in &right.people {
@@ -169,6 +211,9 @@ pub(crate) fn set_answer_right(db: &Connection, bot: Id, right: &AnswerRight) ->
 pub(crate) fn forget_member(db: &Connection, member: Id) -> Result<()> {
     if marked(db)? {
         db.execute("DELETE FROM role_members WHERE member=?", [member])?;
+        if crate::bots::has_table(db, "role_joins")? {
+            db.execute("DELETE FROM role_joins WHERE member=?", [member])?;
+        }
         db.execute("DELETE FROM bot_right_people WHERE member=?", [member])?;
     }
     Ok(())
@@ -207,7 +252,29 @@ pub(crate) fn roles(db: &Connection) -> Result<Vec<Role>> {
                 "SELECT member FROM role_members WHERE role=? ORDER BY member",
                 &id,
             )?;
-            Ok(Role { id, name, members })
+            // Read-only: a file without joins yet reports none.
+            let joined = if crate::bots::has_table(db, "role_joins")? {
+                let mut q = db.prepare(
+                    "SELECT j.joined FROM role_members m JOIN role_joins j
+                     ON j.role=m.role AND j.member=m.member WHERE m.role=? ORDER BY m.member",
+                )?;
+                let revs = q
+                    .query_map([id], |r| r.get::<_, i64>(0))?
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                if revs.len() == members.len() {
+                    revs.into_iter().map(|r| r as u64).collect()
+                } else {
+                    Vec::new()
+                }
+            } else {
+                Vec::new()
+            };
+            Ok(Role {
+                id,
+                name,
+                members,
+                joined,
+            })
         })
         .collect()
 }
@@ -238,6 +305,82 @@ pub(crate) fn answer_right(db: &Connection, bot: Id) -> Result<Option<AnswerRigh
             &bot,
         )?,
     }))
+}
+
+/// PENDING architecture review (D7). Whether `bot` was registered as its
+/// owner's personal bot. Rows from before the kind existed are Group bots.
+pub(crate) fn personal(db: &Connection, bot: Id) -> Result<bool> {
+    if !crate::bots::has_column(db, "bots", "personal")? {
+        return Ok(false);
+    }
+    Ok(db
+        .query_row("SELECT personal FROM bots WHERE id=?", [bot], |r| r.get(0))
+        .optional()?
+        .unwrap_or(false))
+}
+
+fn versions_table(db: &Connection) -> Result<()> {
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS personal_rights_versions (
+            bot BLOB PRIMARY KEY CHECK(length(bot)=16),
+            version INTEGER NOT NULL CHECK(version>0)
+         ) STRICT;",
+    )?;
+    Ok(())
+}
+
+/// The personal bot's current rights version; 0 before its owner set one.
+pub(crate) fn personal_version(db: &Connection, bot: Id) -> Result<u64> {
+    if !crate::bots::has_table(db, "personal_rights_versions")? {
+        return Ok(0);
+    }
+    let v: Option<i64> = db
+        .query_row(
+            "SELECT version FROM personal_rights_versions WHERE bot=?",
+            [bot],
+            |r| r.get(0),
+        )
+        .optional()?;
+    u64::try_from(v.unwrap_or(0)).map_err(|_| crate::Error::Invalid)
+}
+
+/// The owner raises their personal bot's rights version. It only moves up:
+/// the same or an older version is stale, so an authorization made under a
+/// version the owner has moved past never counts again.
+pub(crate) fn set_personal_version(db: &Connection, bot: Id, version: u64) -> Result<()> {
+    let active: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM active_bots WHERE id=?)",
+        [bot],
+        |r| r.get(0),
+    )?;
+    if !active || !personal(db, bot)? {
+        return Err(Denied.into());
+    }
+    if version <= personal_version(db, bot)? {
+        return Err(spaces_core::Error::Stale.into());
+    }
+    let stored =
+        i64::try_from(version).map_err(|_| crate::Error::from(spaces_core::Error::Limit))?;
+    versions_table(db)?;
+    db.execute(
+        "INSERT INTO personal_rights_versions VALUES(?,?)
+         ON CONFLICT(bot) DO UPDATE SET version=excluded.version",
+        params![bot, stored],
+    )?;
+    Ok(())
+}
+
+/// Who may edit `bot`'s rights: its owner for a personal bot, else the
+/// Group's owner and admins.
+pub(crate) fn may_edit(db: &Connection, bot: Id, member: Id, moderator: bool) -> Result<bool> {
+    if !personal(db, bot)? {
+        return Ok(moderator);
+    }
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM bots WHERE id=? AND owner=?)",
+        params![bot, member],
+        |r| r.get(0),
+    )?)
 }
 
 /// Whether `member` may ask `bot` for an answer now: through Everyone, by
@@ -281,17 +424,80 @@ fn keeper_named(db: &Connection) -> Result<bool> {
     )
 }
 
+/// Whether `member` is an active member who reads `channel`: the general
+/// channel, or one they are in.
+fn reads_channel(db: &Connection, member: Id, channel: Id) -> Result<bool> {
+    Ok(active_member(db, &member)?
+        && db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM channels c WHERE c.id=?1 AND (c.is_general
+               OR EXISTS(SELECT 1 FROM channel_members m WHERE m.channel_id=?1 AND m.member_id=?2)))",
+            params![channel, member],
+            |r| r.get(0),
+        )?)
+}
+
+/// D2/D3: a personal bot's answer counts only on its owner's own
+/// authorization for this asker and mention, checked here in the committing
+/// transaction: signed by an active device of the bot's owner, at the bot's
+/// current rights version, unexpired, for a mention in this channel by an
+/// asker who reads it now. Anything else is denied.
+#[allow(clippy::too_many_arguments)]
+fn check_personal(
+    db: &Connection,
+    group: Id,
+    bot: Id,
+    channel: Id,
+    mention: Id,
+    asker: Id,
+    authorization: Option<&[u8]>,
+    now: u64,
+) -> Result<()> {
+    use spaces_core::wire::answer::AnswerAuthorization;
+    let raw = authorization.ok_or(Denied)?;
+    let a = AnswerAuthorization::verify(raw).map_err(|_| Denied)?;
+    if a.group != group
+        || a.bot != bot
+        || a.channel != channel
+        || a.mention != mention
+        || a.asker != asker
+        || now >= a.expires
+    {
+        return Err(Denied.into());
+    }
+    let current = personal_version(db, bot)?;
+    if current == 0 || a.rights_version != current {
+        return Err(Denied.into());
+    }
+    let owners_device: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM bots b JOIN devices d ON d.member_id=b.owner
+           JOIN members m ON m.id=b.owner
+         WHERE b.id=? AND d.pub=? AND NOT d.revoked AND m.active)",
+        params![bot, a.device.as_bytes().as_slice()],
+        |r| r.get(0),
+    )?;
+    if !owners_device || !reads_channel(db, asker, channel)? {
+        return Err(Denied.into());
+    }
+    Ok(())
+}
+
 /// Every bot reply must name a mention of itself in `channel` whose author
-/// may ask it now. With no right saved, nobody may, so nothing commits. In a
-/// Group whose genesis names a keeper the right must also be confirmed at the
+/// may ask it now. With no right saved, nobody may, so nothing commits. A
+/// personal bot's reply carries its owner's authorization instead
+/// ([`check_personal`]). A Group bot's follows its saved right; in a Group
+/// whose genesis names a keeper that right must also be confirmed at the
 /// server's verified head (`answers`): a right found only on this disk, as
 /// after a restore, is cannot_check, and so is a reply with no `answers`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn check_reply(
     db: &Connection,
+    group: Id,
     bot: Id,
     channel: Id,
     reply_to: Option<Id>,
     answers: Option<&mut dyn Answers>,
+    authorization: Option<&[u8]>,
+    now: u64,
 ) -> Result<()> {
     let Some(message) = reply_to else {
         return Err(Denied.into());
@@ -307,6 +513,12 @@ pub(crate) fn check_reply(
     } else {
         None
     };
+    if personal(db, bot)? {
+        let Some(asker) = author else {
+            return Err(Denied.into());
+        };
+        return check_personal(db, group, bot, channel, message, asker, authorization, now);
+    }
     let member = match author {
         Some(member) if may_ask(db, bot, member)? => member,
         _ => return Err(Denied.into()),
@@ -344,8 +556,8 @@ impl crate::Session<'_> {
             let crate::Principal::Person { id: me, role, .. } = &actor else {
                 return Err(Denied.into());
             };
-            let editor = role == "owner" || role == "admin";
             let me = *me;
+            let editor = may_edit(db, bot, me, role == "owner" || role == "admin")?;
             let known: bool = db.query_row(
                 "SELECT EXISTS(SELECT 1 FROM active_bots WHERE id=?)",
                 [bot],
@@ -360,7 +572,8 @@ impl crate::Session<'_> {
                 |r| r.get(0),
             )?;
             let saved = answer_right(db, bot)?;
-            // Holders leave the store only for the owner and admins.
+            // Holders leave the store only for the owner and admins, or for
+            // a personal bot only for its own owner.
             let (right, allowed) = if editor {
                 (saved, None)
             } else {
@@ -372,6 +585,12 @@ impl crate::Session<'_> {
                 right,
                 owner,
                 allowed,
+                personal: personal(db, bot)?,
+                personal_version: if personal(db, bot)? {
+                    Some(personal_version(db, bot)?)
+                } else {
+                    None
+                },
             })
         })
     }

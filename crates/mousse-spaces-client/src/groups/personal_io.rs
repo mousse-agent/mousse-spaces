@@ -1,0 +1,839 @@
+//! D7: the admission engine's ports on this profile (`personal.rs`).
+//! PENDING architecture review. Self-hosted and Plus-hosted Groups: every
+//! step is the owner member's own command or owner-stream entry.
+use super::object;
+use super::{
+    commands, connect,
+    owner_stream::OwnerIo,
+    personal::{
+        self, AddInput, Member, Origin, Ports, Role, Snapshot, StatusInput, Step, CANNOT_CHECK,
+    },
+    Profile,
+};
+use crate::{Failure, Result, INVALID};
+use mousse_net_core::identity::SoftwareKey;
+use rusqlite::params;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use spaces_core::{wire::Action, Id};
+use zeroize::Zeroizing;
+
+pub(super) struct Live<'p> {
+    pub profile: &'p mut Profile,
+    pub scope: String,
+    pub me: Id,
+}
+
+impl<'p> Live<'p> {
+    /// Bound to this member of a self-hosted Group that records bot kinds.
+    pub(super) async fn open(profile: &'p mut Profile, scope: &str) -> Result<Self> {
+        let entry = profile
+            .groups
+            .iter()
+            .find(|g| g.handle == scope)
+            .ok_or(personal::NOT_AVAILABLE)?;
+        // Plus-hosted Groups too, through the member's own hosted session,
+        // and only where a version 2 parent sees them. Admission needs no
+        // bot pass; running the bot afterwards does (`bots.rs` BotConn).
+        if entry.hosted().is_some() && !profile.hosted_visible {
+            return Err(personal::NOT_AVAILABLE);
+        }
+        let me = {
+            let mut client = connect(&profile.groups, scope).await?;
+            if !client.supports_personal() || !client.supports_roles() {
+                return Err(Failure("update_required"));
+            }
+            client.group_directory().await?.my_member_id
+        };
+        personal::tables(&profile.db)?;
+        Ok(Self {
+            profile,
+            scope: scope.into(),
+            me,
+        })
+    }
+
+    async fn run(
+        &mut self,
+        op: &str,
+        request: String,
+        action: impl Fn() -> Action,
+        key: Option<(&str, &[u8; 32])>,
+    ) -> Step<Option<Id>> {
+        let p = &mut *self.profile;
+        for _ in 0..3 {
+            let sent = commands::execute_with(
+                &mut p.db,
+                &p.groups,
+                &self.scope,
+                op,
+                &request,
+                None,
+                Some(action()),
+                key.map(|(name, secret)| commands::BotKey { name, secret }),
+            )
+            .await;
+            match sent {
+                Ok(receipt) => return Step::Done(receipt.id),
+                // Refused before it ran: sign afresh at today's revision.
+                Err(f) if f.code() == "stale_revision" => {
+                    if commands::forget_refused(&mut p.db, &self.scope, op).is_err() {
+                        return Step::Uncertain;
+                    }
+                }
+                Err(f) if definitive(f) => return Step::Refused(f),
+                Err(_) => return Step::Uncertain,
+            }
+        }
+        Step::Uncertain
+    }
+}
+
+/// Refusals that prove the command did not run.
+fn definitive(f: Failure) -> bool {
+    matches!(
+        f.code(),
+        "access_denied" | "invalid_request" | "update_required" | "limit" | "id_conflict"
+    )
+}
+
+/// Local mode: each role member's join from the server's own record of the
+/// revision at which they were last added. A server without it can't show
+/// which joins were agreed: `cannot_check`.
+fn local_joins(group: &Id, list: &spaces_core::wire::roles::RoleList) -> Result<Vec<Role>> {
+    list.roles
+        .iter()
+        .map(|r| {
+            if r.joined.len() != r.members.len() {
+                return Err(CANNOT_CHECK);
+            }
+            let id = hex::encode(r.id);
+            Ok(Role {
+                joins: r
+                    .members
+                    .iter()
+                    .zip(&r.joined)
+                    .map(|(m, at)| personal::Join {
+                        role: id.clone(),
+                        stay: hex::encode(m),
+                        join_id: personal::join_id(group, &r.id, m, *at),
+                    })
+                    .collect(),
+                id,
+            })
+        })
+        .collect()
+}
+
+/// Keeper mode: the log's confirmed joins, which must agree with the
+/// server's roles exactly.
+fn confirmed_joins(
+    list: &spaces_core::wire::roles::RoleList,
+    verified: &[personal::Join],
+) -> Result<Vec<Role>> {
+    let mut roles = Vec::with_capacity(list.roles.len());
+    for r in &list.roles {
+        let id = hex::encode(r.id);
+        let joins: Vec<personal::Join> =
+            verified.iter().filter(|j| j.role == id).cloned().collect();
+        let mut shown: Vec<String> = r.members.iter().map(hex::encode).collect();
+        let mut confirmed: Vec<String> = joins.iter().map(|j| j.stay.clone()).collect();
+        shown.sort();
+        confirmed.sort();
+        if shown != confirmed {
+            return Err(CANNOT_CHECK);
+        }
+        roles.push(Role { id, joins });
+    }
+    if verified
+        .iter()
+        .any(|j| !roles.iter().any(|r| r.id == j.role))
+    {
+        return Err(CANNOT_CHECK);
+    }
+    Ok(roles)
+}
+
+/// Every current role join, from the keeper log's confirmed history (D6):
+/// `joinId` is `personal::join_id` over the confirmed position of the entry
+/// that last added the member to the role. PENDING integration: on the
+/// branch that has the verified policy source (`stage4-policy5`
+/// `policy_source::NativeSource`), this is
+/// `NativeSource { profile, now }.access(scope).await?.roles`, mapped
+/// `RoleMembership { role, stay, join_id }` → `personal::Join`. That source
+/// fails closed without the witness's fresh head (its D6 gap 1). Here no
+/// verified log is available: `cannot_check`, never the server's revision.
+async fn verified_joins(_profile: &mut Profile, _scope: &str) -> Result<Vec<personal::Join>> {
+    Err(CANNOT_CHECK)
+}
+
+fn new_key() -> Result<SoftwareKey> {
+    loop {
+        let secret = Zeroizing::new(spaces_client::random::<32>()?);
+        if let Ok(key) = SoftwareKey::from_secret_bytes(&secret) {
+            return Ok(key);
+        }
+    }
+}
+
+impl Ports for Live<'_> {
+    /// The profile's own database. It is opened exclusively by one process
+    /// and requests run one at a time, so the engine's compare-and-set
+    /// decisions never race another writer here.
+    fn db(&self) -> &rusqlite::Connection {
+        &self.profile.db
+    }
+    async fn snapshot(&mut self) -> Result<Snapshot> {
+        let mut client = connect(&self.profile.groups, &self.scope).await?;
+        if !client.supports_personal() || !client.supports_roles() {
+            return Err(CANNOT_CHECK);
+        }
+        let d = client.group_directory().await?;
+        if d.my_member_id != self.me {
+            return Err(personal::ACCESS_DENIED);
+        }
+        // The verified genesis decides the mode. None, or one the owner or
+        // creating device has moved away from: no verified authority.
+        let genesis = client.genesis_status().await?.ok_or(CANNOT_CHECK)?;
+        if genesis.owner_changed {
+            return Err(CANNOT_CHECK);
+        }
+        let list = client.roles().await?;
+        let owner = d
+            .members
+            .iter()
+            .find(|m| m.role == "owner")
+            .ok_or(CANNOT_CHECK)?;
+        if genesis.record.owner_stay != owner.id {
+            return Err(CANNOT_CHECK);
+        }
+        use spaces_core::wire::genesis::Authority;
+        let roles = match genesis.record.authority() {
+            // An older or partial record: neither mode, nothing runs.
+            Authority::Unspecified => return Err(CANNOT_CHECK),
+            // Local mode, as the owner signed it: the Group's one server is
+            // its authority. A join is the server revision at which the
+            // member was last added to the role (`role.list` key 4),
+            // readable by every member.
+            Authority::Local => local_joins(&d.group_id, &list)?,
+            // Keeper mode: only the keeper log's confirmed history, never
+            // the server's revision.
+            Authority::Keepers(_) => {
+                // RELEASE BLOCKER, not a scope decision: an ordinary member
+                // has no verified view of the log's role joins to consent
+                // to (limited-disclosure review). Until then: cannot_check.
+                if !matches!(d.role.as_str(), "owner" | "admin") {
+                    return Err(CANNOT_CHECK);
+                }
+                let verified = verified_joins(self.profile, &self.scope).await?;
+                confirmed_joins(&list, &verified)?
+            }
+        };
+        Ok(Snapshot {
+            group_id: self.scope.clone(),
+            roles_version: list.revision,
+            owner: hex::encode(self.me),
+            group_owner: hex::encode(owner.id),
+            members: d
+                .members
+                .iter()
+                .map(|m| Member {
+                    member_id: hex::encode(m.id),
+                    admin: m.role == "admin",
+                })
+                .collect(),
+            roles,
+        })
+    }
+
+    fn me(&self) -> Id {
+        self.me
+    }
+
+    async fn register(&mut self, op: &str, name: &str) -> Step<Id> {
+        let Ok(key) = new_key() else {
+            return Step::Uncertain;
+        };
+        let secret = Zeroizing::new(*key.secret_bytes());
+        let request =
+            serde_json::json!({"kind":"personal.register","opId":op,"name":name}).to_string();
+        let public = key.public_key();
+        let action = || Action::RegisterPersonalBot {
+            name: name.into(),
+            key: public,
+        };
+        match self.run(op, request, action, Some((name, &secret))).await {
+            Step::Done(Some(bot)) => {
+                // The key this profile holds is now that bot's.
+                let set = self.profile.db.execute(
+                    "UPDATE bot_keys SET bot=? WHERE scope=? AND op_id=? AND removed=0",
+                    params![bot, self.scope, op],
+                );
+                if set.is_err() {
+                    return Step::Uncertain;
+                }
+                Step::Done(bot)
+            }
+            Step::Done(None) => Step::Uncertain,
+            Step::Uncertain => Step::Uncertain,
+            Step::Refused(f) => Step::Refused(f),
+        }
+    }
+
+    async fn never_registered(&mut self, op: &str) -> Result<bool> {
+        let p = &mut *self.profile;
+        commands::proven_absent(&mut p.db, &p.groups, &self.scope, op).await
+    }
+
+    async fn record(&mut self, intent: &[u8; 32], plain: &[u8]) -> Step<()> {
+        let Ok(seal) = super::private::seal_key(&self.profile.db, &self.scope) else {
+            return Step::Uncertain;
+        };
+        let Ok(mut client) = connect(&self.profile.groups, &self.scope).await else {
+            return Step::Uncertain;
+        };
+        if !client.supports_private() {
+            return Step::Uncertain;
+        }
+        let Ok(place) = super::owner_ops::general(&mut client).await else {
+            return Step::Uncertain;
+        };
+        let mut io = OwnerIo::new(&mut client, self.scope.clone(), seal, place, None);
+        for _ in 0..3 {
+            match io.find(intent).await {
+                Ok(Some(found)) if found == plain => return Step::Done(()),
+                Ok(Some(_)) => return Step::Refused(CANNOT_CHECK),
+                Ok(None) => {}
+                Err(_) => return Step::Uncertain,
+            }
+            let Ok((head, _)) = io.read(personal::STREAM).await else {
+                return Step::Uncertain;
+            };
+            use super::requests::Appended;
+            match io
+                .write(personal::STREAM, &head, intent, plain, false)
+                .await
+            {
+                Appended::Recorded => return Step::Done(()),
+                // Moved, or written by an earlier attempt: look again.
+                Appended::Stale | Appended::Conflict => continue,
+                Appended::Unconfirmed | Appended::Unknown => return Step::Uncertain,
+            }
+        }
+        Step::Uncertain
+    }
+
+    async fn approve(&mut self, op: &str, bot: Id) -> Step<()> {
+        let request =
+            serde_json::json!({"kind":"personal.approve","opId":op,"botId":hex::encode(bot)})
+                .to_string();
+        match self
+            .run(op, request, || Action::ApproveBot(bot), None)
+            .await
+        {
+            Step::Done(_) => Step::Done(()),
+            Step::Uncertain => Step::Uncertain,
+            Step::Refused(f) => Step::Refused(f),
+        }
+    }
+
+    async fn withdraw(&mut self, op: &str, bot: Id) -> Step<()> {
+        let request =
+            serde_json::json!({"kind":"personal.withdraw","opId":op,"botId":hex::encode(bot)})
+                .to_string();
+        match self
+            .run(op, request, || Action::WithdrawPersonalBot(bot), None)
+            .await
+        {
+            Step::Done(_) => Step::Done(()),
+            Step::Uncertain => Step::Uncertain,
+            Step::Refused(f) => Step::Refused(f),
+        }
+    }
+
+    async fn place(&mut self, op: &str, bot: Id, channel: &str) -> Step<()> {
+        let Ok(channel) = super::fixed::<16>(channel) else {
+            return Step::Refused(INVALID);
+        };
+        let Ok(mut client) = connect(&self.profile.groups, &self.scope).await else {
+            return Step::Uncertain;
+        };
+        let Ok(d) = client.group_directory().await else {
+            return Step::Uncertain;
+        };
+        if d.channels.iter().any(|c| c.id == channel && c.is_general) {
+            return Step::Done(());
+        }
+        let info = match client.channel_info(channel).await {
+            Ok(info) => info,
+            Err(spaces_client::Error::Denied) => return Step::Refused(personal::ACCESS_DENIED),
+            Err(_) => return Step::Uncertain,
+        };
+        if info.bot_ids.contains(&bot) {
+            return Step::Done(());
+        }
+        let mut bots = info.bot_ids.clone();
+        bots.push(bot);
+        bots.sort_unstable();
+        let selection = spaces_core::Selection {
+            name: info.summary.name.clone(),
+            members: info.member_ids.clone(),
+            bots,
+        };
+        drop(client);
+        let request = serde_json::json!({"kind":"personal.place","opId":op,
+            "botId":hex::encode(bot),"channelId":hex::encode(channel)})
+        .to_string();
+        let make = || {
+            Action::UpdateChannel(
+                channel,
+                spaces_core::Selection {
+                    name: selection.name.clone(),
+                    members: selection.members.clone(),
+                    bots: selection.bots.clone(),
+                },
+            )
+        };
+        match self.run(op, request, make, None).await {
+            Step::Done(_) => Step::Done(()),
+            Step::Uncertain => Step::Uncertain,
+            Step::Refused(f) => Step::Refused(f),
+        }
+    }
+
+    async fn remove(&mut self, op: &str, bot: Id) -> Step<()> {
+        let request =
+            serde_json::json!({"kind":"personal.remove","opId":op,"botId":hex::encode(bot)})
+                .to_string();
+        match self.run(op, request, || Action::RemoveBot(bot), None).await {
+            Step::Done(_) => Step::Done(()),
+            Step::Uncertain => Step::Uncertain,
+            Step::Refused(f) => Step::Refused(f),
+        }
+    }
+
+    /// The owner's signed `personal.rights.version`: the server's rights
+    /// version of this bot moves from `expected` to the next. The only
+    /// rights state the server keeps for a personal bot.
+    async fn publish(&mut self, op: &str, bot: Id, expected: u64) -> Step<()> {
+        let version = expected + 1;
+        let request = serde_json::json!({"kind":"personal.rights.version","opId":op,
+            "botId":hex::encode(bot),"version":version})
+        .to_string();
+        match self
+            .run(
+                op,
+                request,
+                || Action::PersonalRightsVersion { bot, version },
+                None,
+            )
+            .await
+        {
+            Step::Done(_) => Step::Done(()),
+            Step::Uncertain => Step::Uncertain,
+            Step::Refused(f) => Step::Refused(f),
+        }
+    }
+
+    async fn mine(&mut self, bot: Id) -> Result<bool> {
+        let mut client = connect(&self.profile.groups, &self.scope).await?;
+        let d = client.group_directory().await?;
+        Ok(d.bots
+            .iter()
+            .any(|b| b.id == bot && b.personal && !b.inactive && b.owner_member_id == self.me))
+    }
+}
+
+// ---- Operations. ----
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct Group {
+    group_id: String,
+}
+
+/// `groups.personal.list`
+pub(super) async fn list(profile: &mut Profile, input: &str) -> Result<Value> {
+    let req: Group = object(input)?;
+    let mut live = Live::open(profile, &req.group_id).await?;
+    let joined = personal::joined(&live.profile.db, &req.group_id)?;
+    Ok(live.snapshot().await?.json(&joined))
+}
+
+/// `groups.personal.add`
+pub(super) async fn add(profile: &mut Profile, input: &str) -> Result<Value> {
+    let req: AddInput = object(input)?;
+    let scope = req.group_id.clone();
+    let mut live = Live::open(profile, &scope).await?;
+    let bot = personal::add(&mut live, &scope, req).await?;
+    Ok(json!({"botId": hex::encode(bot)}))
+}
+
+/// `groups.personal.status`
+pub(super) async fn status(profile: &mut Profile, input: &str) -> Result<Value> {
+    let req: StatusInput = object(input)?;
+    let scope = req.group_id.clone();
+    let mut live = Live::open(profile, &scope).await?;
+    personal::status(&mut live, &scope, req).await
+}
+
+/// PENDING review: the desktop service's calls for a paired phone's request
+/// (`groups.phone.personal.*`, mousse #4323). `binding` is the verified
+/// phone authorization binding the service checked, hex; native keeps only
+/// its digest and never trusts a member ID as evidence.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct PhoneCall {
+    phone_identity: String,
+    binding: String,
+    group_id: String,
+    op_id: String,
+    #[serde(default)]
+    digest: Option<String>,
+    #[serde(default)]
+    mousse_bot_id: Option<String>,
+    #[serde(default)]
+    reason: Option<String>,
+    #[serde(default)]
+    add: Option<AddInput>,
+}
+
+/// The verified phone, from the desktop service's own records: `identity`
+/// and `binding` as hex of the bytes it built (each at most 1024 bytes).
+fn caller(identity: &str, binding: &str) -> Result<Origin> {
+    let bytes = |h: &str| -> Result<Vec<u8>> {
+        let raw = hex::decode(h).map_err(|_| INVALID)?;
+        if raw.is_empty() || raw.len() > 1024 {
+            return Err(INVALID);
+        }
+        Ok(raw)
+    };
+    Ok(Origin::Phone {
+        identity: bytes(identity)?,
+        binding: bytes(binding)?,
+    })
+}
+
+fn now_ms() -> Result<u64> {
+    Ok(spaces_client::now()?)
+}
+
+const REASONS: [&str; 5] = ["declined", "unconfirmed", "stale", "lost", "expired"];
+
+/// `groups.personal.phone.reserve|confirm|end|expire|status`
+pub(super) async fn phone(profile: &mut Profile, verb: &str, input: &str) -> Result<Value> {
+    let req: PhoneCall = object(input)?;
+    let who = caller(&req.phone_identity, &req.binding)?;
+    let scope = req.group_id.clone();
+    let mut live = Live::open(profile, &scope).await?;
+    let now = now_ms()?;
+    match verb {
+        "reserve" => {
+            let (Some(digest), Some(bot)) = (&req.digest, &req.mousse_bot_id) else {
+                return Err(INVALID);
+            };
+            personal::phone_reserve(&mut live, &scope, &who, &req.op_id, digest, bot, now).await
+        }
+        "confirm" => {
+            let add = req.add.ok_or(INVALID)?;
+            if add.op_id != req.op_id {
+                return Err(INVALID);
+            }
+            let bot = personal::phone_confirm(&mut live, &scope, &who, add, now).await?;
+            Ok(json!({"state": "added", "botId": hex::encode(bot)}))
+        }
+        "end" => {
+            let reason = req
+                .reason
+                .as_deref()
+                .filter(|r| REASONS.contains(r))
+                .ok_or(INVALID)?;
+            personal::phone_exclude(&mut live, &scope, &who, &req.op_id, reason, now).await
+        }
+        "expire" => personal::phone_expire(&mut live, &scope, &who, &req.op_id, now).await,
+        "status" => personal::phone_status(&mut live, &scope, &who, &req.op_id, now).await,
+        _ => Err(INVALID),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct Revoke {
+    phone_identity: String,
+    binding: String,
+    /// Groups this phone's requests may be in: each is reconciled there.
+    group_ids: Vec<String>,
+}
+
+/// `groups.personal.phone.revoke`: full revocation of one phone's access.
+pub(super) async fn phone_revoke(profile: &mut Profile, input: &str) -> Result<Value> {
+    let req: Revoke = object(input)?;
+    let who = caller(&req.phone_identity, &req.binding)?;
+    let now = now_ms()?;
+    let mut unresolved = 0;
+    for scope in &req.group_ids {
+        let mut live = Live::open(profile, scope).await?;
+        unresolved += personal::phone_revoke(&mut live, &who, now).await?;
+    }
+    Ok(json!({"unresolved": unresolved}))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct PendingCall {
+    phone_identity: String,
+    binding: String,
+    group_id: String,
+}
+
+/// `groups.personal.phone.pending`: this binding's unresolved requests in
+/// one Group, as recorded. No status is made up and nothing expires here.
+pub(super) async fn phone_pending(profile: &mut Profile, input: &str) -> Result<Value> {
+    let req: PendingCall = object(input)?;
+    let who = caller(&req.phone_identity, &req.binding)?;
+    let live = Live::open(profile, &req.group_id).await?;
+    Ok(json!({"pending": personal::phone_pending(&live.profile.db, &req.group_id, &who)?}))
+}
+
+/// Whether `groups.personal.*` may be offered for this Group to this member:
+/// a server that records bot kinds and keeps roles, and a verified genesis
+/// whose owner signed Local or Keepers (never Unspecified). In keeper mode
+/// only editors, until a verified consent view exists for anyone else.
+pub(super) async fn offered(
+    client: &mut spaces_client::Client<'_, crate::profile::Binding>,
+    editor: bool,
+) -> bool {
+    use spaces_core::wire::genesis::Authority;
+    if !client.supports_personal() || !client.supports_roles() {
+        return false;
+    }
+    match client.genesis_status().await {
+        Ok(Some(g)) if !g.owner_changed => match g.record.authority() {
+            Authority::Local => true,
+            Authority::Keepers(_) => editor,
+            Authority::Unspecified => false,
+        },
+        _ => false,
+    }
+}
+
+/// The personal bot methods, as `groups.features` and a version 2 `hello`
+/// list them. PENDING review.
+pub const PERSONAL_METHODS: [&str; 10] = [
+    "groups.personal.list",
+    "groups.personal.add",
+    "groups.personal.status",
+    "groups.personal.phone.reserve",
+    "groups.personal.phone.confirm",
+    "groups.personal.phone.end",
+    "groups.personal.phone.expire",
+    "groups.personal.phone.status",
+    "groups.personal.phone.pending",
+    "groups.personal.phone.revoke",
+];
+
+// ---- A personal bot's rights, from and to the sealed record (D2/D3). ----
+
+/// The server's current rights version of a personal bot (`right.read`
+/// key 9). None yet: `cannot_check`, never a guess.
+async fn rights_version(live: &mut Live<'_>, bot: Id) -> Result<u64> {
+    let mut client = connect(&live.profile.groups, &live.scope).await?;
+    let read = client.answer_right(bot).await?;
+    if !read.personal {
+        return Err(CANNOT_CHECK);
+    }
+    read.personal_version.ok_or(CANNOT_CHECK)
+}
+
+impl Live<'_> {
+    /// The verified plaintexts of the owner stream "personal".
+    async fn sealed(&mut self) -> Result<Vec<Vec<u8>>> {
+        let seal = super::private::seal_key(&self.profile.db, &self.scope)?;
+        let mut client = connect(&self.profile.groups, &self.scope).await?;
+        if !client.supports_private() {
+            return Err(CANNOT_CHECK);
+        }
+        let place = super::owner_ops::general(&mut client).await?;
+        let mut io = OwnerIo::new(&mut client, self.scope.clone(), seal, place, None);
+        Ok(io.read(personal::STREAM).await?.1)
+    }
+
+    /// The owner's own personal bot: its rights version and sealed body.
+    async fn rights(&mut self, bot: Id) -> Result<(u64, personal::Admission)> {
+        if !self.mine(bot).await? {
+            return Err(personal::ACCESS_DENIED);
+        }
+        let plains = self.sealed().await?;
+        let (version, body) =
+            super::personal_rights::latest(&plains, &hex::encode(bot))?.ok_or(CANNOT_CHECK)?;
+        // The sealed record and the server's version must be the same one.
+        if rights_version(self, bot).await? != version {
+            return Err(CANNOT_CHECK);
+        }
+        Ok((version, body))
+    }
+}
+
+/// `groups.rights.read` of the owner's own personal bot: the owner
+/// projection of the verified sealed record. Never a server holder list.
+pub(super) async fn owner_read(profile: &mut Profile, group: &str, bot: &str) -> Result<Value> {
+    let id = super::fixed::<16>(bot)?;
+    let mut live = Live::open(profile, group).await?;
+    let (version, body) = live.rights(id).await?;
+    // The live role revision, so the desktop sees a concurrent edit
+    // before it saves.
+    let roles_version = live.snapshot().await?.roles_version;
+    let mut read = super::personal_rights::project(group, bot, version, &body)?;
+    read["rolesVersion"] = serde_json::json!(roles_version);
+    Ok(read)
+}
+
+/// How far back a reply's mention is looked for in its channel.
+const MENTION_PAGES: usize = 20;
+
+/// The owner's answer authorization for one reply of their personal bot
+/// (`spaces_core::wire::answer`): the mention's author must be allowed by
+/// the sealed record at the server's current rights version. Signed by the
+/// owner's device, valid for five minutes.
+pub(super) async fn authorize(
+    profile: &mut Profile,
+    group: &str,
+    bot: Id,
+    channel: Id,
+    mention: Id,
+) -> Result<Vec<u8>> {
+    use spaces_core::wire::SpaceSigner;
+    let mut live = Live::open(profile, group).await?;
+    let (version, body) = live.rights(bot).await?;
+    let now = live.snapshot().await?;
+    let asker = {
+        let mut client = connect(&live.profile.groups, group).await?;
+        let mut before = None;
+        let mut found = None;
+        for _ in 0..MENTION_PAGES {
+            let page = client.history(channel, before).await?;
+            if let Some(row) = page.rows.iter().find(|r| r.message.id == mention) {
+                found = Some(row.message.member);
+                break;
+            }
+            match page.rows.iter().map(|r| r.seq).min() {
+                Some(oldest) if oldest > 1 => before = Some(oldest),
+                _ => break,
+            }
+        }
+        found.ok_or(personal::NOT_AVAILABLE)?
+    };
+    if !super::personal_rights::may_answer(&body, &now, &hex::encode(asker)) {
+        return Err(personal::ACCESS_DENIED);
+    }
+    let binding = live
+        .profile
+        .groups
+        .iter()
+        .find(|g| g.handle == group)
+        .ok_or(CANNOT_CHECK)?;
+    let group_id = binding.group;
+    spaces_core::wire::answer::AnswerAuthorization {
+        group: group_id,
+        bot,
+        asker,
+        channel,
+        mention,
+        rights_version: version,
+        expires: spaces_client::now()? + 5 * 60 * 1000,
+        device: binding.public_key(),
+    }
+    .signed_with(binding)
+    .map_err(|_| CANNOT_CHECK)
+}
+
+/// The contract's `BotRightsChange & Change` for a personal bot.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct OwnerSave {
+    group_id: String,
+    op_id: String,
+    expected_version: u64,
+    bot_id: String,
+    abilities: Vec<super::personal_rights::Ability>,
+    roles_version: Option<u64>,
+    #[serde(default)]
+    about: String,
+    #[serde(default)]
+    skills: Vec<String>,
+    #[serde(default)]
+    private_answers: Option<Vec<Value>>,
+}
+
+/// `groups.rights.save` of the owner's own personal bot: the new sealed
+/// record (an effect entry under its receipt), then the server's rights
+/// version moves from `expectedVersion`. Confirmed by both, never by a
+/// holder readback; a moved roles or rights version is stale, nothing
+/// written.
+pub(super) async fn owner_save(profile: &mut Profile, input: &str) -> Result<Value> {
+    let req: OwnerSave = object(input)?;
+    if !commands::token(&req.op_id) || req.about.len() > 4096 || req.skills.len() > 64 {
+        return Err(INVALID);
+    }
+    let id = super::fixed::<16>(&req.bot_id)?;
+    let (group, bot) = (req.group_id.clone(), req.bot_id.clone());
+    let mut live = Live::open(profile, &group).await?;
+    let now = live.snapshot().await?;
+    if req.roles_version.ok_or(INVALID)? != now.roles_version {
+        return Err(personal::STALE);
+    }
+    let (version, prev) = live.rights(id).await?;
+    if version != req.expected_version {
+        return Err(personal::STALE);
+    }
+    let change = super::personal_rights::Change {
+        about: &req.about,
+        skills: &req.skills,
+        abilities: &req.abilities,
+        private_answers: req.private_answers.as_deref(),
+    };
+    let body = super::personal_rights::next(&prev, &change, &now)?;
+    let plain = super::personal_rights::record(&group, &bot, &req.op_id, version + 1, &body);
+    // One intent per save opId: the same opId with other choices conflicts
+    // in the owner stream; an exact retry replays.
+    let intent: [u8; 32] = {
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        for part in [
+            b"mousse-groups-personal-rights-v0".as_slice(),
+            group.as_bytes(),
+            &id,
+            req.op_id.as_bytes(),
+        ] {
+            h.update((part.len() as u64).to_be_bytes());
+            h.update(part);
+        }
+        h.finalize().into()
+    };
+    match live.record(&intent, &plain).await {
+        Step::Done(()) => {}
+        Step::Uncertain => return Err(personal::UNCERTAIN),
+        Step::Refused(_) => return Err(personal::CONFLICT),
+    }
+    let op = format!("pr-{}", hex::encode(&intent[..16]));
+    match live.publish(&op, id, version).await {
+        Step::Done(()) => {}
+        Step::Uncertain => return Err(personal::UNCERTAIN),
+        Step::Refused(f) => return Err(f),
+    }
+    owner_read(profile, &group, &bot).await
+}
+
+/// The sealed record and live roster to answer `allowed` for the owner's own
+/// personal bot's mentions. `None` when the record can't be read or its
+/// version isn't the server's: `allowed` is then unknown, never a guess.
+pub(super) async fn allowance(
+    profile: &mut Profile,
+    group: &str,
+    bot: Id,
+) -> Option<(personal::Admission, Snapshot)> {
+    let mut live = Live::open(profile, group).await.ok()?;
+    let (_, body) = live.rights(bot).await.ok()?;
+    let now = live.snapshot().await.ok()?;
+    Some((body, now))
+}

@@ -156,6 +156,29 @@ pub enum Operation {
     OwnerToolsObserve,
     #[serde(rename = "groups.owner.session")]
     OwnerSession,
+    /// PENDING review (D7). Desktop only (version 2), self-hosted Groups.
+    #[serde(rename = "groups.personal.list")]
+    PersonalList,
+    #[serde(rename = "groups.personal.add")]
+    PersonalAdd,
+    #[serde(rename = "groups.personal.status")]
+    PersonalStatus,
+    /// PENDING review (mousse #4323): the desktop service's calls for a
+    /// paired phone's request, with its verified binding.
+    #[serde(rename = "groups.personal.phone.reserve")]
+    PhonePersonalReserve,
+    #[serde(rename = "groups.personal.phone.confirm")]
+    PhonePersonalConfirm,
+    #[serde(rename = "groups.personal.phone.end")]
+    PhonePersonalEnd,
+    #[serde(rename = "groups.personal.phone.expire")]
+    PhonePersonalExpire,
+    #[serde(rename = "groups.personal.phone.status")]
+    PhonePersonalStatus,
+    #[serde(rename = "groups.personal.phone.pending")]
+    PhonePersonalPending,
+    #[serde(rename = "groups.personal.phone.revoke")]
+    PhonePersonalRevoke,
     #[serde(rename = "groups.private.drafts.list")]
     PrivateDraftsList,
     #[serde(rename = "groups.private.drafts.save")]
@@ -276,7 +299,7 @@ pub const PRIVATE_ONLY: [&str; 11] = [
 ];
 
 /// Every operation, advertised by a version 2 `hello`.
-pub const CAPABILITIES: [&str; 82] = [
+pub const CAPABILITIES: [&str; 92] = [
     "groups.list",
     "groups.info",
     "groups.channels.info",
@@ -287,6 +310,16 @@ pub const CAPABILITIES: [&str; 82] = [
     "groups.roles.remove",
     "groups.rights.read",
     "groups.rights.save",
+    "groups.personal.list",
+    "groups.personal.add",
+    "groups.personal.status",
+    "groups.personal.phone.reserve",
+    "groups.personal.phone.confirm",
+    "groups.personal.phone.end",
+    "groups.personal.phone.expire",
+    "groups.personal.phone.status",
+    "groups.personal.phone.pending",
+    "groups.personal.phone.revoke",
     "groups.private.channels",
     "groups.private.list",
     "groups.private.start",

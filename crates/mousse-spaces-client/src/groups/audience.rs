@@ -92,6 +92,7 @@ mod tests {
             online: true,
             look: None,
             inactive,
+            personal: false,
         }
     }
 
