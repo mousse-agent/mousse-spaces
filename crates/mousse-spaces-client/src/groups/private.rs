@@ -502,7 +502,7 @@ fn page(
     }
     Ok(
         json!({"conversationId":hex::encode(c.id),"audienceVersion":number(c.audience_version)?,
-        "excludedThrough":excluded(c).to_string(),"page":out}),
+        "excludedThrough":floor.to_string(),"page":out}),
     )
 }
 
@@ -1228,7 +1228,7 @@ mod tests {
     }
 
     #[test]
-    fn a_row_and_a_page_start_after_retention_but_name_only_the_join_as_excluded() {
+    fn a_row_and_a_page_exclude_through_the_later_of_retention_and_the_join() {
         let db = Connection::open_in_memory().unwrap();
         tables(&db).unwrap();
         let c = purged(9, 4, 6);
@@ -1241,7 +1241,7 @@ mod tests {
             replies: vec![],
         };
         let p = page(&db, "g", &c, &opened, None).unwrap();
-        assert_eq!(p["excludedThrough"], "3");
+        assert_eq!(p["excludedThrough"], "6");
         assert_eq!(p["page"]["floor"], "6");
         assert_eq!(p["audienceVersion"], 5);
         // Purged alone: a floor, but nobody joined late.
