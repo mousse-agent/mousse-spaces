@@ -241,11 +241,11 @@ pub(crate) fn answer_right(db: &Connection, bot: Id) -> Result<Option<AnswerRigh
 }
 
 /// Whether `member` may ask `bot` for an answer now: through Everyone, by
-/// name, or through a role as it is now. With no right saved, anyone the
-/// channel lets post may (the runner's own list still applies).
+/// name, or through a role as it is now. With no right saved, nobody may:
+/// a missing permission denies until an editor grants it.
 pub(crate) fn may_ask(db: &Connection, bot: Id, member: Id) -> Result<bool> {
     let Some(right) = answer_right(db, bot)? else {
-        return Ok(true);
+        return Ok(false);
     };
     if !active_member(db, &member)? {
         return Ok(false);
@@ -261,17 +261,14 @@ pub(crate) fn may_ask(db: &Connection, bot: Id, member: Id) -> Result<bool> {
     )?)
 }
 
-/// A checked reply: when the bot has a right saved, it must name a mention
-/// of itself in `channel` whose author may ask it now.
+/// Every bot reply must name a mention of itself in `channel` whose author
+/// may ask it now. With no right saved, nobody may, so nothing commits.
 pub(crate) fn check_reply(
     db: &Connection,
     bot: Id,
     channel: Id,
     reply_to: Option<Id>,
 ) -> Result<()> {
-    if answer_right(db, bot)?.is_none() {
-        return Ok(());
-    }
     let Some(message) = reply_to else {
         return Err(Denied.into());
     };

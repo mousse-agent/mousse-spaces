@@ -201,9 +201,10 @@ async fn rights_of(profile: &mut Profile, group: &str, bot_hex: &str) -> Result<
         // An editor sees who holds it.
         (Some(r), None) => vec![answer(holders(r))],
         (None, None) => vec![answer(vec![])],
-        // Anyone else sees only what they can use, without holders.
-        (None, Some(_)) | (Some(_), Some(true)) => vec![answer(vec![])],
-        (Some(_), Some(false)) => vec![],
+        // Anyone else sees only what they can use, without holders. With no
+        // right saved nobody may ask, so there is nothing to show.
+        (Some(_), Some(true)) => vec![answer(vec![])],
+        (None, Some(_)) | (Some(_), Some(false)) => vec![],
     };
     Ok(
         json!({"groupId":group,"botId":bot_hex,"version":version(read.revision)?,

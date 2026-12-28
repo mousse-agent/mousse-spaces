@@ -610,26 +610,22 @@ impl Atlas {
 }
 
 #[test]
-fn with_no_right_saved_a_bot_answers_as_before() {
+fn with_no_right_saved_a_bot_answers_nobody_until_an_editor_grants_it() {
     let a = atlas();
     let build = a.bot(BUILD);
     a.says(JO, a.design, 1, vec![a.build]).unwrap();
-    assert!(a.allowed(&build, 1));
-    // Without a right, no mention needs naming: today's behaviour.
-    build
-        .send(
-            &a.reply(BUILD, a.build, a.design, 2, vec![]).0,
-            &a.reply(BUILD, a.build, a.design, 2, vec![]).1,
-            None,
-            1,
-        )
-        .unwrap();
-    assert!(a
-        .person(MINA)
-        .answer_right(a.build)
-        .unwrap()
-        .right
-        .is_none());
+    // A missing permission denies: the mention is not allowed, and no reply
+    // commits, named or not.
+    assert!(!a.allowed(&build, 1));
+    let (raw, meta) = a.reply(BUILD, a.build, a.design, 2, vec![]);
+    assert!(denied(build.send(&raw, &meta, None, 1)));
+    assert!(denied(build.send(&raw, &meta, Some([1; 16]), 1)));
+    assert!(a.person(MINA).answer_right(a.build).unwrap().right.is_none());
+    // A member who may not edit is told only that they may not ask.
+    assert_eq!(a.person(JO).answer_right(a.build).unwrap().allowed, Some(false));
+    // The owner grants it through the normal setting; then it answers.
+    a.by(MINA, 20, a.right(a.build, false, vec![], vec![a.jo])).unwrap();
+    build.send(&raw, &meta, Some([1; 16]), 1).unwrap();
 }
 
 #[test]
