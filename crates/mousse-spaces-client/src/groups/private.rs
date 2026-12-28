@@ -230,7 +230,10 @@ fn tables(db: &Connection) -> Result<()> {
 }
 
 /// This device's seal key for one Group, made on first use.
-fn seal_key(db: &Connection, scope: &str) -> Result<mousse_net_core::identity::SoftwareKey> {
+pub(super) fn seal_key(
+    db: &Connection,
+    scope: &str,
+) -> Result<mousse_net_core::identity::SoftwareKey> {
     tables(db)?;
     let saved: Option<zeroize::Zeroizing<Vec<u8>>> = db
         .query_row(
@@ -294,7 +297,7 @@ fn ids(list: &[String]) -> Result<Vec<Id>> {
 /// A session for private conversations, with the directory it read: only
 /// while a verified watch of the Group runs, on a server with `private-v0`,
 /// and never once the Group's owner has changed since its genesis.
-async fn session<'a>(
+pub(super) async fn session<'a>(
     groups: &'a [crate::profile::Binding],
     group: &str,
 ) -> Result<(Session<'a>, GroupDirectory)> {
@@ -436,7 +439,11 @@ fn row(scope: &str, d: &GroupDirectory, c: &Conversation) -> Result<Value> {
 }
 
 /// The conversation with this ID that this member reads, in any channel.
-async fn find(client: &mut Session<'_>, d: &GroupDirectory, id: Id) -> Result<Conversation> {
+pub(super) async fn find(
+    client: &mut Session<'_>,
+    d: &GroupDirectory,
+    id: Id,
+) -> Result<Conversation> {
     for channel in &d.channels {
         if let Some(c) = client
             .private_list(channel.id)
@@ -953,7 +960,7 @@ async fn resume_start(
 
 /// The key of the conversation's current epoch, making and storing its
 /// record when no reader has yet, with any devices left out of a new one.
-async fn current_key(
+pub(super) async fn current_key(
     client: &mut Session<'_>,
     c: &Conversation,
     seal: &mousse_net_core::identity::SoftwareKey,
