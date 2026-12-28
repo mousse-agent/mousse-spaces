@@ -1737,7 +1737,9 @@ async fn a_cold_hosted_process_writes_nothing_for_owner_writes_before_its_pass()
     let append = json!({"groupId":group,"id":action,
         "next":{"digest":"d1","attempt":"a1"}});
     let journal = json!({"groupId":group,"id":action});
-    let fence = json!({"group":group,"requestId":a.request,"step":a.request});
+    // A well-formed fence (its step a 32-byte hash): wake.open checks the
+    // input's shape first, then asks for the pass before reading the step.
+    let fence = json!({"group":group,"requestId":a.request,"step":"5".repeat(64)});
     let open = json!({"groupId":group,"requestId":a.request,"fence":fence});
     // Read while the client is stopped; the client after it is cold.
     let binds = offline(&mut h, |dir| rows(dir, "bot_key_binds"));
