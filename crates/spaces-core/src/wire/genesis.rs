@@ -11,8 +11,8 @@
 //! like an owner acceptance: no command, acceptance or message decoder takes
 //! these bytes, and these bytes take no other record.
 use super::{
-    bytes, checked, count, ensure, key, pack, public, signer, text, Fields, Purpose, Result,
-    SpaceSigner, Value, Value::*,
+    bytes, checked, count, ensure, key, pack, public, signer, text, Fields, Invalid, Purpose,
+    Result, SignedEnvelope, SpaceSigner, Value, Value::*,
 };
 use crate::{Id, PublicKey};
 
@@ -72,6 +72,15 @@ impl GenesisRecord {
         ensure(g.owner_device == device)?;
         Ok(g)
     }
+
+    /// Verify a stored record against the owner device key it names itself.
+    /// Only for bytes a caller already accepted through [`Self::verify`]:
+    /// this proves integrity, not who sent them.
+    pub fn verify_stored(raw: &[u8]) -> Result<Self> {
+        let env = SignedEnvelope::decode(raw).map_err(|_| Invalid)?;
+        let device = public(&mut Fields::decode(&env.record)?, 3)?;
+        Self::verify(raw, device)
+    }
 }
 
 /// `group.genesis` request: field 1 is the signed record. The reply is an
@@ -124,6 +133,7 @@ mod tests {
         assert!(GenesisRecord::verify(&signed, k(2).public_key()).is_err());
         // Another device can't sign it in the owner's name.
         assert!(g.signed_with(&k(2)).is_err());
+        assert_eq!(GenesisRecord::verify_stored(&signed).unwrap(), g);
     }
 
     #[test]
