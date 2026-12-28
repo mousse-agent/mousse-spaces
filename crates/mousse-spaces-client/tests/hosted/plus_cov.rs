@@ -17,6 +17,8 @@ struct Hosted {
     channel: String,
     p: Pipe,
     stop: tokio::sync::oneshot::Sender<()>,
+    /// Ends once the node has stopped and let go of its store.
+    node: tokio::task::JoinHandle<()>,
 }
 
 /// One person in the Group, on a profile of their own.
@@ -141,7 +143,8 @@ async fn hosted() -> Hosted {
     let data = tempfile::tempdir().unwrap();
     #[cfg(unix)]
     protect(data.path(), 0o700);
-    let (port, root, stop) = node(&data.path().join("managed")).await;
+    stage_node(&data.path().join("managed"), SPACE);
+    let (port, root, stop, node) = serve_node(&data.path().join("managed"), SPACE, false).await;
     let dir = tempfile::tempdir().unwrap();
     write_profile(dir.path(), &root, 9);
     let mut p = start_diag(dir.path());
@@ -167,6 +170,7 @@ async fn hosted() -> Hosted {
         channel,
         p,
         stop,
+        node,
     };
     let open = open_pass(&h);
     assert_eq!(h.p.call("groups.pass.supply", &open).1["result"], json!({}));
