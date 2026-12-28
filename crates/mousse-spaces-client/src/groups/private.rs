@@ -9,7 +9,11 @@
 //! Every change (start, send, people) is journaled under its opId before the
 //! first transmission, with the exact signed bytes, so a retry after a lost
 //! reply sends the same thing and `groups.private.status` can say what became
-//! of it. Versions are the conversation's epoch, as a JSON number.
+//! of it. Versions are the conversation's audience version, a JSON number.
+//!
+//! Seal keys are sealed to only when the device's proof holds; any left out
+//! are named in `unsealedDevices`. REVIEW ITEM (key distribution): which
+//! devices a member has is still the server's word.
 
 use super::{commands, connect, fixed, object, Profile};
 use crate::{Failure, Result, FULL, INVALID, STORAGE};
@@ -18,7 +22,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use spaces_client::{
-    private::{Conversation, ConversationKey, KeyRecord},
+    private::{Conversation, ConversationKey, KeyRecord, Skipped},
     Client, Error, GroupDirectory,
 };
 use spaces_core::Id;
@@ -98,7 +102,7 @@ pub(super) fn features(client: &Session<'_>, handle: &str) -> &'static [&'static
 
 fn tables(db: &Connection) -> Result<()> {
     db.execute_batch(
-        "CREATE TABLE IF NOT EXISTS private_seal (
+        "CREATE TABLE IF NOT EXISTS private_seal_keys (
             scope TEXT PRIMARY KEY,
             secret BLOB NOT NULL CHECK(length(secret)=32)
          ) STRICT;
@@ -127,7 +131,7 @@ fn seal_key(db: &Connection, scope: &str) -> Result<mousse_net_core::identity::S
     tables(db)?;
     let saved: Option<zeroize::Zeroizing<Vec<u8>>> = db
         .query_row(
-            "SELECT secret FROM private_seal WHERE scope=?",
+            "SELECT secret FROM private_seal_keys WHERE scope=?",
             [scope],
             |r| r.get::<_, Vec<u8>>(0),
         )
@@ -140,7 +144,7 @@ fn seal_key(db: &Connection, scope: &str) -> Result<mousse_net_core::identity::S
     }
     let key = spaces_client::private::seal_key()?;
     db.execute(
-        "INSERT INTO private_seal VALUES(?,?)",
+        "INSERT INTO private_seal_keys VALUES(?,?)",
         params![scope, key.secret_bytes().as_slice()],
     )?;
     Ok(key)
@@ -675,6 +679,21 @@ fn confirmed(scope: &str, op_id: &str, op: &Op) -> Result<Value> {
     Ok(out)
 }
 
+/// Name the devices left out of a new key because their seal-key proof
+/// failed, so the person can be told who may not be able to read. Which
+/// devices a member has is still the server's word (key distribution, a
+/// review item).
+fn unsealed(mut out: Value, skipped: &[Skipped]) -> Value {
+    if !skipped.is_empty() {
+        out["unsealedDevices"] = json!(skipped
+            .iter()
+            .map(|d| json!({"memberId":hex::encode(d.member),
+                "devicePublicKey":hex::encode(d.device.as_bytes())}))
+            .collect::<Vec<_>>());
+    }
+    out
+}
+
 fn delete_op(db: &Connection, scope: &str, op: &str) -> Result<()> {
     db.execute(
         "DELETE FROM private_ops WHERE scope=? AND op_id=? AND seq IS NULL AND done=0",
@@ -739,7 +758,11 @@ pub(super) async fn start(profile: &mut Profile, input: &str) -> Result<Value> {
     let (_, readers) = proposed(&mut client, channel, &with, &bots).await?;
     let conversation = derived(b"mousse private conversation v1", scope, op_id);
     let message = derived(b"mousse private message v1", scope, op_id);
-    let (key, record) = client
+    let spaces_client::private::NewKey {
+        key,
+        record,
+        skipped,
+    } = client
         .private_key(channel, conversation, 1, &readers, &bots, &seal)
         .await?;
     let created = spaces_client::now()?;
@@ -757,7 +780,7 @@ pub(super) async fn start(profile: &mut Profile, input: &str) -> Result<Value> {
     drop(client);
     settle_send(&profile.db, scope, op_id, outcome)?;
     let op = journaled(&profile.db, scope, op_id)?.ok_or(STORAGE)?;
-    confirmed(scope, op_id, &op)
+    Ok(unsealed(confirmed(scope, op_id, &op)?, &skipped))
 }
 
 /// Record a send's outcome. A refusal stored nothing: forget it, so the same
@@ -809,26 +832,27 @@ async fn resume_start(
 }
 
 /// The key of the conversation's current epoch, making and storing its
-/// record when no reader has yet.
+/// record when no reader has yet, with any devices left out of a new one.
 async fn current_key(
     client: &mut Session<'_>,
     c: &Conversation,
     seal: &mousse_net_core::identity::SoftwareKey,
-) -> Result<ConversationKey> {
+) -> Result<(ConversationKey, Vec<Skipped>)> {
     let mut keys = client.private_epoch_keys(c.id, seal).await?;
     if let Some(key) = keys.remove(&c.epoch) {
-        return Ok(key);
+        return Ok((key, Vec::new()));
     }
-    let (key, record) = client
+    let new = client
         .private_key(c.channel, c.id, c.epoch, &c.readers, &c.bots, seal)
         .await?;
-    match client.private_rekey(c.id, &record).await {
-        Ok(()) => Ok(key),
+    match client.private_rekey(c.id, &new.record).await {
+        Ok(()) => Ok((new.key, new.skipped)),
         // Another reader stored this epoch's record first: use theirs.
         Err(Error::Conflict) => client
             .private_epoch_keys(c.id, seal)
             .await?
             .remove(&c.epoch)
+            .map(|key| (key, Vec::new()))
             .ok_or(Failure("cannot_check")),
         Err(e) => Err(e.into()),
     }
@@ -858,6 +882,7 @@ pub(super) async fn send(profile: &mut Profile, input: &str) -> Result<Value> {
     // A journaled send goes again as it was, until the server says it was
     // sealed for readers that have changed.
     let mut pending = prior.and_then(|op| Some((op.epoch?, op.signed?)));
+    let mut skipped = Vec::new();
     for _ in 0..ATTEMPTS {
         let (epoch, signed) = match pending.take() {
             Some(p) => p,
@@ -869,7 +894,8 @@ pub(super) async fn send(profile: &mut Profile, input: &str) -> Result<Value> {
                     return Err(READERS_CHANGED);
                 }
                 check_text(&req.text, &mentions, &c.bots)?;
-                let key = current_key(&mut client, &c, &seal).await?;
+                let (key, left_out) = current_key(&mut client, &c, &seal).await?;
+                skipped = left_out;
                 let signed = client.private_prepare(
                     &key,
                     id,
@@ -894,7 +920,7 @@ pub(super) async fn send(profile: &mut Profile, input: &str) -> Result<Value> {
             Ok(seq) => {
                 finish_send(&profile.db, scope, op_id, seq)?;
                 let op = journaled(&profile.db, scope, op_id)?.ok_or(STORAGE)?;
-                return confirmed(scope, op_id, &op);
+                return Ok(unsealed(confirmed(scope, op_id, &op)?, &skipped));
             }
             // Nothing was stored: reseal for the readers there are now, if
             // they are still those the person saw.
@@ -966,10 +992,11 @@ pub(super) async fn people(profile: &mut Profile, input: &str) -> Result<Value> 
         client.private_remove(id, *member).await?;
         changed = true;
     }
+    let mut skipped = Vec::new();
     if changed || prior.is_some() {
         // The new epoch needs a key that only the readers now can open.
         let now = find(&mut client, &d, id).await?;
-        current_key(&mut client, &now, &seal).await?;
+        skipped = current_key(&mut client, &now, &seal).await?.1;
     }
     drop(client);
     profile.db.execute(
@@ -977,7 +1004,7 @@ pub(super) async fn people(profile: &mut Profile, input: &str) -> Result<Value> 
         params![scope, op_id],
     )?;
     let op = journaled(&profile.db, scope, op_id)?.ok_or(STORAGE)?;
-    confirmed(scope, op_id, &op)
+    Ok(unsealed(confirmed(scope, op_id, &op)?, &skipped))
 }
 
 #[derive(Deserialize)]
@@ -1223,6 +1250,27 @@ mod tests {
         let v = row("g", &directory(), &purged(9, 1, 2)).unwrap();
         assert_eq!(v["floor"], "2");
         assert!(v.get("readsFrom").is_none());
+    }
+
+    #[test]
+    fn devices_whose_proof_failed_are_named_and_none_means_no_field() {
+        let device = mousse_net_core::identity::SoftwareKey::from_secret_bytes(&[1; 32])
+            .unwrap()
+            .public_key();
+        let out = unsealed(json!({"conversationId":"c"}), &[]);
+        assert!(out.get("unsealedDevices").is_none());
+        let out = unsealed(
+            json!({"conversationId":"c"}),
+            &[Skipped {
+                member: [4; 16],
+                device,
+            }],
+        );
+        assert_eq!(
+            out["unsealedDevices"],
+            json!([{"memberId":hex::encode([4u8;16]),
+                "devicePublicKey":hex::encode(device.as_bytes())}])
+        );
     }
 
     #[test]

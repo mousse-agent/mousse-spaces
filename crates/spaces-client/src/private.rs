@@ -7,8 +7,16 @@
 //! numbers and who reads.
 //!
 //! A device's seal key is separate from its signing key, which may be held in
-//! hardware and can only sign. It is announced once per session that needs it
-//! with [`Client::private_enroll`].
+//! hardware and can only sign. It is announced with [`Client::private_enroll`]
+//! together with a proof: the device's own signature binding the seal key to
+//! that device, its Group and its member. Every proof is checked here before
+//! anything is sealed to that key.
+//!
+//! REVIEW ITEM (key distribution): clients still trust the server for WHICH
+//! devices a member has. A proof shows that a seal key belongs to a device
+//! the server named, not that the server named all of the member's devices
+//! or only theirs: a server could add a device it controls to a member, or
+//! leave one out. Closing this needs member-signed device lists.
 use crate::{random, Client, Error, Result};
 use data_encoding::BASE64;
 use mousse_net_core::identity::SoftwareKey;
@@ -48,6 +56,20 @@ pub struct Reply {
     pub bot: Option<Id>,
     pub text: String,
     pub mentions: Vec<Id>,
+}
+
+/// A device whose seal key was not sealed to, because its proof failed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Skipped {
+    pub member: Id,
+    pub device: PublicKey,
+}
+
+/// A new conversation key, its record, and the devices left out of it.
+pub struct NewKey {
+    pub key: ConversationKey,
+    pub record: KeyRecord,
+    pub skipped: Vec<Skipped>,
 }
 
 /// Replies after a position, opened, and the conversation's head.
@@ -106,11 +128,18 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
         self.ready().await?.exchange(kind, body, "ok").await
     }
 
-    /// Announce this device's seal key, so readers can seal keys to it. The
-    /// same key again changes nothing.
+    /// Announce this device's seal key with its proof, so readers can seal
+    /// keys to it. The same key again changes nothing.
     pub async fn private_enroll(&mut self, seal: &SoftwareKey) -> Result<()> {
+        let binding = wp::SealBinding {
+            group: self.group,
+            member: self.member,
+            device: self.device.public_key(),
+            seal: seal.public_key(),
+        };
         let body = wp::Enroll {
             key: seal.public_key(),
+            proof: binding.signed_with(self.device)?,
         }
         .encode();
         self.private_exchange("private.enroll", body)
@@ -148,14 +177,46 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
 
     /// The seal keys of every active device of these members, who must all
     /// be able to read `place` (the channel).
-    async fn private_devices(&mut self, members: &[Id], place: Id) -> Result<Vec<PublicKey>> {
+    ///
+    /// Returns the seal keys whose proof holds, and the devices skipped
+    /// because theirs did not. Which devices each member has is still the
+    /// server's word (see the module's review item).
+    async fn private_devices(
+        &mut self,
+        members: &[Id],
+        place: Id,
+    ) -> Result<(Vec<PublicKey>, Vec<Skipped>)> {
         let body = wp::Devices {
             members: members.to_vec(),
             place,
         }
         .encode();
         let f = self.private_exchange("private.devices", body).await?;
-        Ok(wp::DeviceKeys::decode(f)?.devices)
+        let mut seals = Vec::new();
+        let mut skipped = Vec::new();
+        for d in wp::DeviceKeys::decode(f)?.devices {
+            // A device of somebody not asked about is never sealed to.
+            if members.binary_search(&d.member).is_err() {
+                return Err(Error::Invalid);
+            }
+            let binding = wp::SealBinding {
+                group: self.group,
+                member: d.member,
+                device: d.device,
+                seal: d.seal,
+            };
+            if binding.verify(&d.proof).is_ok() {
+                if !seals.contains(&d.seal) {
+                    seals.push(d.seal);
+                }
+            } else {
+                skipped.push(Skipped {
+                    member: d.member,
+                    device: d.device,
+                });
+            }
+        }
+        Ok((seals, skipped))
     }
 
     /// A new key for `epoch` and its record, sealed to every device of every
@@ -169,11 +230,11 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
         readers: &[Id],
         bots: &[Id],
         seal: &SoftwareKey,
-    ) -> Result<(ConversationKey, KeyRecord)> {
+    ) -> Result<NewKey> {
         if readers.binary_search(&self.member).is_err() {
             return Err(Error::Denied);
         }
-        let devices = self.private_devices(readers, place).await?;
+        let (devices, skipped) = self.private_devices(readers, place).await?;
         if !devices.contains(&seal.public_key()) {
             // Without its own key this device could not read what it sends.
             return Err(Error::Invalid);
@@ -190,7 +251,11 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
             seal,
         )
         .map_err(sealing)?;
-        Ok((key, record))
+        Ok(NewKey {
+            key,
+            record,
+            skipped,
+        })
     }
 
     /// Seal and sign one reply. Equal input is not equal output: keep the
