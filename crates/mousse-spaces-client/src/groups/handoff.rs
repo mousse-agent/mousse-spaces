@@ -332,6 +332,9 @@ pub(crate) async fn find(
 
 // ——— Receive: the returned result ———
 
+/// A checked result: its output, epoch, readers and bots.
+pub(crate) type CheckedResult = (Value, u64, Vec<String>, Vec<String>);
+
 /// One sealed reply's envelope checked as the `result` for this request and
 /// step (the pass from this profile's bot). `Ok(None)`: not it. `Err`: it
 /// claims to be and doesn't bind. `to_owner` owns the bot passed to;
@@ -343,7 +346,7 @@ pub(crate) fn check_result(
     request: Id,
     step: &Hash,
     fence: &Value,
-) -> Result<Option<(Value, u64, Vec<String>, Vec<String>)>> {
+) -> Result<Option<CheckedResult>> {
     let Some((sealed, out, epoch, readers, bots)) =
         parse_result(data, author, to_owner, request, step)?
     else {
