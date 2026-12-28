@@ -468,6 +468,16 @@ async fn serve(
                                     | Operation::OwnerSession
                                     | Operation::OwnerAccess
                                     | Operation::OwnerReceipt
+                                    | Operation::PersonalList
+                                    | Operation::PersonalAdd
+                                    | Operation::PersonalStatus
+                                    | Operation::PhonePersonalReserve
+                                    | Operation::PhonePersonalConfirm
+                                    | Operation::PhonePersonalEnd
+                                    | Operation::PhonePersonalExpire
+                                    | Operation::PhonePersonalStatus
+                                    | Operation::PhonePersonalPending
+                                    | Operation::PhonePersonalRevoke
                             ) =>
                     {
                         p.request(op, input).await.map_err(|e| e.code())

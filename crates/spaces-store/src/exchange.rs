@@ -1011,12 +1011,17 @@ impl Session<'_> {
                 key: *key,
                 owner: *owner,
             },
+            Action::RegisterPersonalBot { name, key } => Command::RegisterPersonalBot {
+                name: name.clone(),
+                key: *key,
+            },
             Action::ApproveBot(bot) => Command::ApproveBot(*bot),
             Action::ApproveBotWithKey { bot, key } => Command::ApproveBotWithKey {
                 bot: *bot,
                 key: *key,
             },
             Action::RemoveBot(bot) => Command::RemoveBot(*bot),
+            Action::WithdrawPersonalBot(bot) => Command::WithdrawPersonalBot(*bot),
             Action::SetBotLook { bot, look } => Command::SetBotLook {
                 bot: *bot,
                 look: look.clone(),

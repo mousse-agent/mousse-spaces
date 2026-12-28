@@ -81,6 +81,26 @@ fn role_exists(db: &Connection, role: &Id) -> Result<bool> {
     )?)
 }
 
+/// PENDING architecture review (D7). The Group revision at which each role
+/// member was last added: kept across saves that keep them, dropped when
+/// they leave the role, set anew when they come back. Added lazily; members
+/// already in a role then are recorded at the revision it was added.
+fn ensure_joins(db: &Connection) -> Result<()> {
+    if crate::bots::has_table(db, "role_joins")? {
+        return Ok(());
+    }
+    db.execute_batch(
+        "CREATE TABLE role_joins (
+            role BLOB NOT NULL CHECK(length(role)=16),
+            member BLOB NOT NULL CHECK(length(member)=16),
+            joined INTEGER NOT NULL CHECK(joined>=0),
+            PRIMARY KEY(role,member)
+         ) STRICT;
+         INSERT INTO role_joins SELECT role,member,(SELECT revision FROM space) FROM role_members;",
+    )?;
+    Ok(())
+}
+
 /// Create or replace a role. Names are unique, ignoring case.
 pub(crate) fn save_role(db: &Connection, role: Id, name: &str, members: &[Id]) -> Result<()> {
     for m in members {
@@ -107,10 +127,22 @@ pub(crate) fn save_role(db: &Connection, role: Id, name: &str, members: &[Id]) -
         "INSERT INTO roles(id,name) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name",
         params![role, name],
     )?;
+    ensure_joins(db)?;
     db.execute("DELETE FROM role_members WHERE role=?", [role])?;
     for m in members {
         db.execute("INSERT INTO role_members VALUES(?,?)", params![role, m])?;
     }
+    // This save commits at the next revision: a new member joins at it.
+    db.execute(
+        "DELETE FROM role_joins WHERE role=?1 AND member NOT IN
+         (SELECT member FROM role_members WHERE role=?1)",
+        [role],
+    )?;
+    db.execute(
+        "INSERT OR IGNORE INTO role_joins SELECT role,member,(SELECT revision FROM space)+1
+         FROM role_members WHERE role=?",
+        [role],
+    )?;
     Ok(())
 }
 
@@ -120,6 +152,9 @@ pub(crate) fn remove_role(db: &Connection, role: Id) -> Result<()> {
         return Err(Denied.into());
     }
     db.execute("DELETE FROM role_members WHERE role=?", [role])?;
+    if crate::bots::has_table(db, "role_joins")? {
+        db.execute("DELETE FROM role_joins WHERE role=?", [role])?;
+    }
     db.execute("DELETE FROM bot_right_roles WHERE role=?", [role])?;
     db.execute("DELETE FROM roles WHERE id=?", [role])?;
     Ok(())
@@ -169,6 +204,9 @@ pub(crate) fn set_answer_right(db: &Connection, bot: Id, right: &AnswerRight) ->
 pub(crate) fn forget_member(db: &Connection, member: Id) -> Result<()> {
     if marked(db)? {
         db.execute("DELETE FROM role_members WHERE member=?", [member])?;
+        if crate::bots::has_table(db, "role_joins")? {
+            db.execute("DELETE FROM role_joins WHERE member=?", [member])?;
+        }
         db.execute("DELETE FROM bot_right_people WHERE member=?", [member])?;
     }
     Ok(())
@@ -207,7 +245,29 @@ pub(crate) fn roles(db: &Connection) -> Result<Vec<Role>> {
                 "SELECT member FROM role_members WHERE role=? ORDER BY member",
                 &id,
             )?;
-            Ok(Role { id, name, members })
+            // Read-only: a file without joins yet reports none.
+            let joined = if crate::bots::has_table(db, "role_joins")? {
+                let mut q = db.prepare(
+                    "SELECT j.joined FROM role_members m JOIN role_joins j
+                     ON j.role=m.role AND j.member=m.member WHERE m.role=? ORDER BY m.member",
+                )?;
+                let revs = q
+                    .query_map([id], |r| r.get::<_, i64>(0))?
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                if revs.len() == members.len() {
+                    revs.into_iter().map(|r| r as u64).collect()
+                } else {
+                    Vec::new()
+                }
+            } else {
+                Vec::new()
+            };
+            Ok(Role {
+                id,
+                name,
+                members,
+                joined,
+            })
         })
         .collect()
 }
@@ -238,6 +298,31 @@ pub(crate) fn answer_right(db: &Connection, bot: Id) -> Result<Option<AnswerRigh
             &bot,
         )?,
     }))
+}
+
+/// PENDING architecture review (D7). Whether `bot` was registered as its
+/// owner's personal bot. Rows from before the kind existed are Group bots.
+pub(crate) fn personal(db: &Connection, bot: Id) -> Result<bool> {
+    if !crate::bots::has_column(db, "bots", "personal")? {
+        return Ok(false);
+    }
+    Ok(db
+        .query_row("SELECT personal FROM bots WHERE id=?", [bot], |r| r.get(0))
+        .optional()?
+        .unwrap_or(false))
+}
+
+/// Who may edit `bot`'s rights: its owner for a personal bot, else the
+/// Group's owner and admins.
+pub(crate) fn may_edit(db: &Connection, bot: Id, member: Id, moderator: bool) -> Result<bool> {
+    if !personal(db, bot)? {
+        return Ok(moderator);
+    }
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM bots WHERE id=? AND owner=?)",
+        params![bot, member],
+        |r| r.get(0),
+    )?)
 }
 
 /// Whether `member` may ask `bot` for an answer now: through Everyone, by
@@ -311,8 +396,8 @@ impl crate::Session<'_> {
             let crate::Principal::Person { id: me, role, .. } = &actor else {
                 return Err(Denied.into());
             };
-            let editor = role == "owner" || role == "admin";
             let me = *me;
+            let editor = may_edit(db, bot, me, role == "owner" || role == "admin")?;
             let known: bool = db.query_row(
                 "SELECT EXISTS(SELECT 1 FROM active_bots WHERE id=?)",
                 [bot],
@@ -327,7 +412,8 @@ impl crate::Session<'_> {
                 |r| r.get(0),
             )?;
             let saved = answer_right(db, bot)?;
-            // Holders leave the store only for the owner and admins.
+            // Holders leave the store only for the owner and admins, or for
+            // a personal bot only for its own owner.
             let (right, allowed) = if editor {
                 (saved, None)
             } else {
@@ -339,6 +425,7 @@ impl crate::Session<'_> {
                 right,
                 owner,
                 allowed,
+                personal: personal(db, bot)?,
             })
         })
     }

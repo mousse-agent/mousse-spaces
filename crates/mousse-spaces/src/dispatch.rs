@@ -393,6 +393,9 @@ pub(crate) struct Features {
     pub(crate) watch_resume: bool,
     /// The client reads `allowed` (field 7) on bot mention rows.
     pub(crate) roles: bool,
+    /// PENDING architecture review (D7): the client reads a bot's signed
+    /// kind (roster bot key 7, `right.read` key 8).
+    pub(crate) personal: bool,
 }
 
 pub(crate) enum State {
@@ -832,6 +835,9 @@ impl Engine {
                         roles: names
                             .iter()
                             .any(|n| matches!(n, Text(t) if t == wire::FEATURE_ROLES)),
+                        personal: names
+                            .iter()
+                            .any(|n| matches!(n, Text(t) if t == wire::FEATURE_PERSONAL)),
                     },
                     _ => return Err(wire::Invalid.into()),
                 };
@@ -848,6 +854,7 @@ impl Engine {
                     Text(wire::FEATURE_LARGE_ROSTERS.into()),
                     Text(wire::FEATURE_LARGE_COMMANDS.into()),
                     Text(wire::FEATURE_ROLES.into()),
+                    Text(wire::FEATURE_PERSONAL.into()),
                 ];
                 if features.live_reauth {
                     echoed.push(Text(wire::FEATURE_LIVE_REAUTH.into()));
@@ -1150,9 +1157,20 @@ impl Engine {
                                 page.encode()
                             }
                             List::Members => session.members(after, limit)?.encode(),
-                            List::Bots => session
-                                .bots_with_inactive(after, limit, features.inactive_bots)?
-                                .encode(),
+                            List::Bots => {
+                                let mut page = session.bots_with_inactive(
+                                    after,
+                                    limit,
+                                    features.inactive_bots,
+                                )?;
+                                // An older client refuses a key it does not know.
+                                if !features.personal {
+                                    for bot in &mut page.items {
+                                        bot.personal = false;
+                                    }
+                                }
+                                page.encode()
+                            }
                         }
                     }
                     "channel.info" => {
@@ -1169,7 +1187,14 @@ impl Engine {
                     }
                     "role.list" => {
                         Fields::decode(&r.body)?.finish()?;
-                        let body = session.roles()?.encode();
+                        let mut list = session.roles()?;
+                        // An older client refuses key 4.
+                        if !features.personal {
+                            for role in &mut list.roles {
+                                role.joined.clear();
+                            }
+                        }
+                        let body = list.encode();
                         // Room for the reply's framing; a list too large for
                         // one frame is refused rather than cut short.
                         if body.len() > wire::FRAME - 1024 {
@@ -1179,7 +1204,9 @@ impl Engine {
                     }
                     "right.read" => {
                         let bot = wire::roles::RightRead::target(&r.body)?;
-                        let body = session.answer_right(bot)?.encode();
+                        let mut read = session.answer_right(bot)?;
+                        read.personal &= features.personal;
+                        let body = read.encode();
                         if body.len() > wire::FRAME - 1024 {
                             return Err(spaces_core::Error::Limit.into());
                         }
@@ -1370,7 +1397,8 @@ impl Engine {
                             | Action::Private(_)
                             | Action::CreateChannel(_)
                             | Action::UpdateChannel(..)
-                            | Action::RegisterBot { .. } => {
+                            | Action::RegisterBot { .. }
+                            | Action::RegisterPersonalBot { .. } => {
                                 pack(vec![(1, rev), (2, bytes(&receipt.id))])
                             }
                             _ => pack(vec![(1, rev)]),
