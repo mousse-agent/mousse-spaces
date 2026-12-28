@@ -18,6 +18,7 @@ use spaces_core::{Command, Id};
 use spaces_store::Service;
 
 #[path = "../../tests/common/mod.rs"]
+#[allow(clippy::duplicate_mod)]
 mod common;
 
 const BOT_SECRET: [u8; 32] = [20; 32];

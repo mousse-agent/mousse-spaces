@@ -259,6 +259,7 @@ mod tests {
             to,
             agreed,
             group_owner: None,
+            group_owner_term: None,
             alone: None,
         }
     }
@@ -269,6 +270,7 @@ mod tests {
             current: true,
             group: "g".into(),
             group_owner: "o".into(),
+            group_owner_term: None,
             members: vec![],
             roles: vec![],
             places: vec![],

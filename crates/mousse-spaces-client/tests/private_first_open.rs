@@ -56,7 +56,6 @@ async fn a_member_opens_what_the_owner_started_and_an_unenrolled_one_is_not_a_re
         admitted.push(member);
     }
     let sam_member = json!(hex::encode(admitted[1]));
-    drop(owner);
     drop(store);
     let cert = Loopback::new();
     let (endpoint, stop, task) = cert

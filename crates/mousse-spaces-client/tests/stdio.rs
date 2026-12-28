@@ -7444,7 +7444,6 @@ fn agreement_group(
             },
         },
     );
-    drop(mina);
     (store, g, bot, kim, lee, role)
 }
 
