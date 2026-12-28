@@ -359,7 +359,16 @@ impl Ports for Native<'_> {
     }
     async fn view(&mut self, group: &str, bot: &str) -> Result<Value> {
         let read = serde_json::json!({"groupId": group, "botId": bot}).to_string();
-        let mut rights = super::tools::read(self.profile, &read).await?;
+        let rights = super::tools::read(self.profile, &read).await?;
+        Ok(self.with_agreements(group, bot, rights).await)
+    }
+}
+
+impl Native<'_> {
+    /// `rights` as read, with this owner's waiting agreements added for a
+    /// personal bot. Nothing else of the read changes (an owner-only
+    /// `runner`, for one, stays).
+    async fn with_agreements(&mut self, group: &str, bot: &str, mut rights: Value) -> Value {
         if rights["personal"] == true {
             let waiting = if rights["canEdit"] == true {
                 // Shown only when it can be checked: an agreement not shown
@@ -370,11 +379,9 @@ impl Ports for Native<'_> {
             };
             rights["agreements"] = Value::Array(waiting);
         }
-        Ok(rights)
+        rights
     }
-}
 
-impl Native<'_> {
     /// What still waits on this owner for `bot`, after every committed
     /// decision: desktop `RightAgreement`s.
     async fn waiting(&mut self, group: &str, bot: &str) -> Result<Vec<Value>> {
@@ -409,12 +416,14 @@ pub(crate) async fn read(profile: &mut crate::Profile, input: &str) -> Result<Va
     if rights["personal"] != true {
         return Ok(rights);
     }
-    Native {
+    // Add to the read already made: reading again would rebuild the input
+    // and drop what it asked for (`includeRunner`).
+    Ok(Native {
         profile,
         handle: handle.clone(),
     }
-    .view(&handle, &bot)
-    .await
+    .with_agreements(&handle, &bot, rights)
+    .await)
 }
 
 /// `groups.rights.agree` on this device.
