@@ -219,8 +219,8 @@ pub(crate) async fn agree<P: Ports>(p: &mut P, me: &str, input: &str) -> Result<
 /// last owner change (0 for the creating owner), from `group.info` field 7.
 /// A server that doesn't send it can't have an office judged
 /// (`cannot_check`).
-pub(crate) async fn term(profile: &crate::Profile, handle: &str) -> Result<u64> {
-    let mut client = super::connect(&profile.groups, handle).await?;
+pub(crate) async fn term(groups: &[crate::profile::Binding], handle: &str) -> Result<u64> {
+    let mut client = super::connect(groups, handle).await?;
     client.owner_term().await?.ok_or(CANNOT_CHECK)
 }
 
@@ -264,7 +264,7 @@ impl Ports for Native<'_> {
         let now = spaces_client::now()?;
         // The term is read on both sides of the policy read: one that moved
         // in between is not the live term.
-        let before = term(self.profile, group).await?;
+        let before = term(&self.profile.groups, group).await?;
         let (mut state, access) = {
             let mut source = super::policy_local::GroupSource {
                 profile: &mut *self.profile,
@@ -273,7 +273,7 @@ impl Ports for Native<'_> {
             };
             super::policy::state(&mut source, group).await?
         };
-        if term(self.profile, group).await? != before {
+        if term(&self.profile.groups, group).await? != before {
             return Err(CANNOT_CHECK);
         }
         state.group_owner_term = Some(before);

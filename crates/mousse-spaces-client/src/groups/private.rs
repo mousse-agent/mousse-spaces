@@ -1074,7 +1074,8 @@ pub(super) async fn start(profile: &mut Profile, input: &str) -> Result<Value> {
         }
         let op = journaled(&profile.db, scope, op_id)?.ok_or(STORAGE)?;
         // Its first message's asks, if a lost write missed them (idempotent).
-        start_asks(profile, scope, op_id, &op, &mentions).await?;
+        // Never fails a stored start: a later retry records what is missing.
+        let _ = start_asks(profile, scope, op_id, &op, &mentions).await;
         return confirmed(scope, op_id, &op);
     }
     // A new conversation starts at epoch 1.
@@ -1115,14 +1116,15 @@ pub(super) async fn start(profile: &mut Profile, input: &str) -> Result<Value> {
     settle_send(&profile.db, scope, op_id, outcome)?;
     let op = journaled(&profile.db, scope, op_id)?.ok_or(STORAGE)?;
     // A retry with this clientMessageId records them if this fails.
-    start_asks(profile, scope, op_id, &op, &mentions).await?;
+    // Never fails a stored start: a retry records what is missing.
+    let _ = start_asks(profile, scope, op_id, &op, &mentions).await;
     Ok(unsealed(confirmed(scope, op_id, &op)?, &skipped))
 }
 
 /// The asks of a started conversation's first message, once it is stored:
 /// the same `record_asks` as a send, for the bots its text mentioned.
 async fn start_asks(
-    profile: &Profile,
+    profile: &mut Profile,
     scope: &str,
     op_id: &str,
     op: &Op,
@@ -1132,9 +1134,11 @@ async fn start_asks(
         return Ok(());
     }
     let message = op.message.ok_or(STORAGE)?;
+    let seal = seal_key(&profile.db, scope)?;
     let (mut client, d) = session(&profile.groups, scope).await?;
     record_asks(
-        profile,
+        &profile.groups,
+        seal,
         &mut client,
         &d,
         scope,
@@ -1266,18 +1270,24 @@ pub(super) async fn send(profile: &mut Profile, input: &str) -> Result<Value> {
         same(op, "send", &raw)?;
         if op.seq.is_some() {
             // Sent before; its requests may not have been recorded yet.
-            let (mut client, d) = session(&profile.groups, scope).await?;
-            record_asks(
-                profile,
-                &mut client,
-                &d,
-                scope,
-                op_id,
-                id,
-                message,
-                &mentions,
-            )
-            .await?;
+            // Never fails the stored send.
+            let ask_seal = seal_key(&profile.db, scope);
+            if let (Ok(ask_seal), Ok((mut client, d))) =
+                (ask_seal, session(&profile.groups, scope).await)
+            {
+                let _ = record_asks(
+                    &profile.groups,
+                    ask_seal,
+                    &mut client,
+                    &d,
+                    scope,
+                    op_id,
+                    id,
+                    message,
+                    &mentions,
+                )
+                .await;
+            }
             return confirmed(scope, op_id, op);
         }
     }
@@ -1339,18 +1349,23 @@ pub(super) async fn send(profile: &mut Profile, input: &str) -> Result<Value> {
         match client.private_send(id, epoch, &signed).await {
             Ok(seq) => {
                 finish_send(&profile.db, scope, op_id, seq)?;
-                // A retry with this clientMessageId records them if this fails.
-                record_asks(
-                    profile,
-                    &mut client,
-                    &d,
-                    scope,
-                    op_id,
-                    id,
-                    message,
-                    &mentions,
-                )
-                .await?;
+                // The message is stored: recording its asks never fails the
+                // send. A retry with this clientMessageId records what is missing.
+                let ask_seal = seal_key(&profile.db, scope);
+                if let Ok(ask_seal) = ask_seal {
+                    let _ = record_asks(
+                        &profile.groups,
+                        ask_seal,
+                        &mut client,
+                        &d,
+                        scope,
+                        op_id,
+                        id,
+                        message,
+                        &mentions,
+                    )
+                    .await;
+                }
                 let op = journaled(&profile.db, scope, op_id)?.ok_or(STORAGE)?;
                 return Ok(unsealed(confirmed(scope, op_id, &op)?, &skipped));
             }
@@ -1383,7 +1398,8 @@ pub(super) fn request_id(scope: &str, op_id: &str, bot: &Id) -> Id {
 /// whose server keeps no owner stream records nothing.
 #[allow(clippy::too_many_arguments)]
 async fn record_asks(
-    profile: &Profile,
+    groups: &[crate::profile::Binding],
+    seal: mousse_net_core::identity::SoftwareKey,
     client: &mut Session<'_>,
     d: &GroupDirectory,
     scope: &str,
@@ -1396,8 +1412,7 @@ async fn record_asks(
     if mentions.is_empty() || !client.supports_owner_stream() {
         return Ok(());
     }
-    let binding = profile
-        .groups
+    let binding = groups
         .iter()
         .find(|g| g.handle == scope)
         .ok_or(crate::DENIED)?;
@@ -1447,7 +1462,6 @@ async fn record_asks(
             steps: Vec::new(),
         });
     }
-    let seal = seal_key(&profile.db, scope)?;
     let authority = super::authority::Authority::of_session(client).await;
     let mut io =
         super::owner_stream::OwnerIo::new(client, scope.to_owned(), seal, general, authority);

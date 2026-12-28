@@ -191,7 +191,7 @@ pub(crate) async fn raise(profile: &mut Profile, handle: &str, only: Option<Id>)
 /// The replies after each conversation's cursor, oldest first per
 /// conversation, in conversations holding one of this member's personal
 /// bots that this profile runs.
-async fn scan(profile: &Profile, handle: &str, only: Option<Id>) -> Result<Vec<Found>> {
+async fn scan(profile: &mut Profile, handle: &str, only: Option<Id>) -> Result<Vec<Found>> {
     let seal = private::seal_key(&profile.db, handle)?;
     let mut client = connect(&profile.groups, handle).await?;
     if !client.supports_private() {

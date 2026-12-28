@@ -590,7 +590,11 @@ fn hosted_passes_missing(profile: &Profile, groups: &[(String, Id, Route)]) -> R
 /// The personal bots this profile runs in a self-hosted Group, opened with
 /// their own keys: only bots the server's directory records as this
 /// member's personal bots. One the server no longer admits is not seated.
-pub(crate) async fn self_hosted_seats(profile: &Profile, handle: &str, group: Id) -> Vec<BotSeat> {
+pub(crate) async fn self_hosted_seats(
+    profile: &mut Profile,
+    handle: &str,
+    group: Id,
+) -> Vec<BotSeat> {
     let mut bots = Vec::new();
     let entry = profile.groups.iter().find(|g| g.handle == handle);
     let (Some(Home::Private(server)), Ok(held)) =
@@ -625,7 +629,7 @@ pub(crate) async fn self_hosted_seats(profile: &Profile, handle: &str, group: Id
 /// The personal bots this profile runs in a hosted Group, each opened with
 /// its OWN `bot` pass (never the member pass). A pass the node refuses is
 /// dropped and asked for again: `pass_required`, before any write.
-async fn hosted_seats(profile: &Profile, handle: &str, group: Id) -> Result<Vec<BotSeat>> {
+async fn hosted_seats(profile: &mut Profile, handle: &str, group: Id) -> Result<Vec<BotSeat>> {
     let Some(hosted) = profile
         .groups
         .iter()
