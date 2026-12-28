@@ -1456,7 +1456,8 @@ impl spaces_core::wire::requests::Keys for Book {
     }
 }
 
-/// A 32-byte secret a profile keeps in `client.sqlite`.
+/// A 32-byte secret a profile keeps in `client.sqlite`. Read only once its
+/// client has stopped: a running one holds the database exclusively.
 fn secret(dir: &Path, query: &str, arg: Option<Id>) -> SoftwareKey {
     let db = rusqlite::Connection::open(dir.join("client.sqlite")).unwrap();
     let raw: [u8; 32] = match arg {
@@ -1467,10 +1468,10 @@ fn secret(dir: &Path, query: &str, arg: Option<Id>) -> SoftwareKey {
     SoftwareKey::from_secret_bytes(&raw).unwrap()
 }
 
-/// The owner's device, read from its profile.
-fn owner_device(h: &Hosted) -> SoftwareKey {
+/// The owner's device, read from its profile once its client has stopped.
+fn owner_device(dir: &Path) -> SoftwareKey {
     secret(
-        h.dir.path(),
+        dir,
         "SELECT secret FROM hosted WHERE secret IS NOT NULL",
         None,
     )
@@ -1574,17 +1575,26 @@ async fn hosted_bot_keys_are_discovered_across_members_and_end_with_removal_or_r
             .unwrap_or_else(|| panic!("{devices}"))["deviceId"],
     );
 
+    // The clients hold their profiles' databases exclusively: stop them,
+    // then read the keys this test signs with. From here on the test acts
+    // through sessions of its own, as those devices.
+    kill(h.p);
+    kill(jo.p);
+    let owner = owner_device(h.dir.path());
+    let jo_key = secret(
+        jo.dir.path(),
+        "SELECT secret FROM joins WHERE secret IS NOT NULL",
+        None,
+    );
+    let first_key = bot_secret(jo.dir.path(), first);
+    let second_key = bot_secret(jo.dir.path(), second);
+
     // Discovery: the owner's device reads both of Jo's bots, bound by Jo's
     // runner device and checked against Jo's vouched devices.
-    let owner = owner_device(&h);
     let ca = fs::read(h.dir.path().join("hosted.der")).unwrap();
     let (before, me) = owner_book(&owner, h.port, &ca).await;
-    let first_key = bot_secret(jo.dir.path(), first);
     assert_eq!(before.bot(first), Some(first_key.public_key()));
-    assert_eq!(
-        before.bot(second),
-        Some(bot_secret(jo.dir.path(), second).public_key())
-    );
+    assert_eq!(before.bot(second), Some(second_key.public_key()));
     assert!(!before.person(jo_member).is_empty());
 
     // A chain the first bot signed: the owner asked it; it passed on.
@@ -1618,14 +1628,29 @@ async fn hosted_bot_keys_are_discovered_across_members_and_end_with_removal_or_r
 
     // Jo removes the first bot: a fresh read has no key for it, so the
     // chain the earlier (now stale) read accepted no longer verifies.
-    let revision =
-        jo.p.call("groups.info", &json!({"groupId":jo.group})).1["result"]["revision"].clone();
-    let (_, removed) = jo.p.call(
-        "groups.bots.remove",
-        &json!({"groupId":jo.group,"opId":"remove-1","expectedRevision":revision,
-            "botId":hex::encode(first)}),
+    let mut claim = claims(
+        &issuer(),
+        &key(1).public_key(),
+        1,
+        &jo_key.public_key(),
+        "open",
+        120_000,
     );
-    assert!(removed["result"].is_object(), "{removed}");
+    claim.person_ref = [0x21; 32];
+    claim.endpoint_ref = [0x21; 32];
+    let mut as_jo = managed_endpoint(h.port, &ca)
+        .open_managed(
+            &jo_key,
+            SPACE,
+            hex::decode(sign(&issuer(), claim).0).unwrap(),
+        )
+        .await
+        .unwrap();
+    as_jo
+        .command([0x7d; 16], spaces_core::wire::Action::RemoveBot(first))
+        .await
+        .unwrap();
+    drop(as_jo);
     let (after, _) = owner_book(&owner, h.port, &ca).await;
     assert_eq!(after.bot(first), None);
     assert!(after.bot(second).is_some());
@@ -1639,10 +1664,7 @@ async fn hosted_bot_keys_are_discovered_across_members_and_end_with_removal_or_r
     h.stop = stop;
     h.node = node;
     let (restarted, _) = owner_book(&owner, port, &ca).await;
-    assert_eq!(
-        restarted.bot(second),
-        Some(bot_secret(jo.dir.path(), second).public_key())
-    );
+    assert_eq!(restarted.bot(second), Some(second_key.public_key()));
     assert_eq!(restarted.bot(first), None);
 
     // The owner revokes Jo's runner device: its bot has no key any more.
@@ -1665,9 +1687,6 @@ async fn hosted_bot_keys_are_discovered_across_members_and_end_with_removal_or_r
     assert_eq!(revoked.bot(second), None);
     assert!(revoked.person(jo_member).is_empty());
 
-    for m in [jo.p, h.p] {
-        kill(m);
-    }
     let _ = h.stop.send(());
 }
 

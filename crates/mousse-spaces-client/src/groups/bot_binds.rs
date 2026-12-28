@@ -67,10 +67,32 @@ fn any_unbound(db: &Connection, scope: &str) -> Result<bool> {
     Ok(false)
 }
 
+/// Whether this opened profile has not tried a catch-up in `scope` yet; the
+/// try is recorded. A temporary table: a restart tries again.
+fn first_try(db: &Connection, scope: &str) -> Result<bool> {
+    db.execute_batch("CREATE TEMP TABLE IF NOT EXISTS bot_bind_tried (scope TEXT PRIMARY KEY);")?;
+    Ok(db.execute(
+        "INSERT OR IGNORE INTO temp.bot_bind_tried VALUES(?)",
+        [scope],
+    )? == 1)
+}
+
 /// The runner's catch-up as its bot polls (after a restart, or a bind that
-/// failed when it committed): connects only when something is unbound.
+/// failed when it committed): connects only when something is unbound, once
+/// per opened profile and Group, so a Group that refuses the bind (not
+/// local) is not asked again on every poll. Only for a Group on a private
+/// server: on Plus the member session it needs could ask the app for a
+/// pass, which a bot's poll never does; there the bind after a commit and
+/// the chain check's catch-up cover it.
 pub(super) async fn catch_up(profile: &mut super::Profile, scope: &str) {
-    if any_unbound(&profile.db, scope).unwrap_or(false) {
+    let private = profile
+        .groups
+        .iter()
+        .any(|g| g.handle == scope && matches!(g.home, crate::profile::Home::Private(_)));
+    if private
+        && any_unbound(&profile.db, scope).unwrap_or(false)
+        && first_try(&profile.db, scope).unwrap_or(false)
+    {
         after_commit(profile, scope).await;
     }
 }
@@ -111,4 +133,23 @@ pub(super) async fn others<K: SpaceSigner + ?Sized>(
         out.extend(client.bot_keys(chunk, place, &live, devices).await?);
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_catch_up_is_tried_once_per_opened_profile_and_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("client.sqlite");
+        let db = Connection::open(&path).unwrap();
+        assert!(first_try(&db, "a").unwrap());
+        assert!(!first_try(&db, "a").unwrap(), "not again on the next poll");
+        assert!(first_try(&db, "b").unwrap(), "another Group is its own");
+        drop(db);
+        // Opened again, as after a restart: tried again.
+        let db = Connection::open(&path).unwrap();
+        assert!(first_try(&db, "a").unwrap());
+    }
 }
