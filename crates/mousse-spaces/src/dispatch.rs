@@ -1177,6 +1177,21 @@ impl Engine {
                         let group = proof.group().ok_or(wire::Invalid)?;
                         crate::private::enroll(&session, group, proof.actor(), &r.body)?
                     }
+                    // Runs on a blocking thread (`Engine::run`): the keeper
+                    // calls block. Without an open gate an effect entry is
+                    // answered unconfirmed and nothing is stored.
+                    kind if crate::owner::KINDS.contains(&kind) => {
+                        let group = proof.group().ok_or(wire::Invalid)?;
+                        let mut confirm = crate::gate::confirm_for(group);
+                        crate::owner::handle(
+                            &session,
+                            kind,
+                            &r.body,
+                            confirm
+                                .as_mut()
+                                .map(|c| c as &mut dyn spaces_store::Confirm),
+                        )?
+                    }
                     "channel.roster" => {
                         let (channel, list, after, limit) = ChannelRoster::parse(&r.body)?;
                         session
