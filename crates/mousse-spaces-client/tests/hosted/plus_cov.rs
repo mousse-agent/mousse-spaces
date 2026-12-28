@@ -1052,3 +1052,98 @@ async fn hosted_receipts_and_publications_are_stored_once_and_survive_a_restart(
     kill(h.p);
     let _ = h.stop.send(());
 }
+
+/// Who may write them on a Plus-hosted Group: a member who is not the bot's
+/// owner gets neither a receipt nor a publication of the owner's request,
+/// nor reads the owner's publication; once the bot's rights are narrowed a
+/// receipt or publication at the earlier versions is refused and what was
+/// stored stays; a member who left the Group writes nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_receipts_and_publications_refuse_others_and_end_with_revoked_rights() {
+    let mut h = hosted().await;
+    let mut jo = join(&mut h, 0x21, "Jo");
+    let group = h.group.clone();
+    let bot = personal_bot(&mut h);
+    let a = ask(&mut h, &bot, "ask-1", None);
+    let v = versions(&mut h.p, &group);
+    let record = record_of(&group, "receipt-1", &a, &bot, &v);
+    let (_, row) = h.p.call("groups.owner.receipts.record", &record);
+    assert_eq!(row["result"]["botId"], bot, "{row}");
+    let row = row["result"].clone();
+    let (commit, receipt) = commit_of(&group, &a, &bot, &v);
+    assert_eq!(
+        h.p.call("groups.owner.publication.commit", &commit).1["result"],
+        receipt
+    );
+
+    // Jo is a member but not the bot's owner and never asked: no receipt,
+    // no publication, and the owner's publication is not Jo's to read.
+    let theirs = record_of(&jo.group, "jo-receipt", &a, &bot, &v);
+    let (_, refused) = jo.p.call("groups.owner.receipts.record", &theirs);
+    assert!(refused.get("result").is_none(), "{refused}");
+    let (jo_commit, _) = commit_of(&jo.group, &a, &bot, &v);
+    let (_, refused) = jo.p.call("groups.owner.publication.commit", &jo_commit);
+    assert!(refused.get("result").is_none(), "{refused}");
+    let (_, unseen) = jo.p.call(
+        "groups.owner.publication.lookup",
+        &json!({"groupId":jo.group,"opId":receipt["opId"]}),
+    );
+    assert_ne!(unseen["result"], receipt, "{unseen}");
+    let (_, rows) = jo.p.call(
+        "groups.owner.receipts",
+        &json!({"groupId":jo.group,"botId":bot}),
+    );
+    assert_eq!(rows["result"]["records"], json!([]), "{rows}");
+
+    // The owner narrows the bot's rights: a new receipt or publication at
+    // the earlier versions is refused; what was stored stays.
+    let at = json!({"groupId":group});
+    let v0 = h.p.call("groups.roles.list", &at).1["result"]["version"].clone();
+    let role = json!({"groupId":group,"opId":"role-1","expectedVersion":v0,"name":"Design",
+        "memberIds":[jo.id]});
+    let (_, saved) = h.p.call("groups.roles.save", &role);
+    let role_id = saved["result"]["roles"][0]["roleId"].clone();
+    assert!(role_id.is_string(), "{saved}");
+    answer_to(
+        &mut h,
+        &bot,
+        "narrow",
+        json!([{"kind":"role","roleId":role_id}]),
+    );
+    let b = ask(&mut h, &bot, "ask-2", Some(&a.conversation));
+    let (_, refused) = h.p.call(
+        "groups.owner.receipts.record",
+        &record_of(&group, "receipt-2", &b, &bot, &v),
+    );
+    assert_eq!(refused["error"], "cannot_check", "{refused}");
+    let (late, _) = commit_of(&group, &b, &bot, &v);
+    assert_eq!(
+        h.p.call("groups.owner.publication.commit", &late).1["result"],
+        "stale"
+    );
+    let rows_at = json!({"groupId":group,"botId":bot});
+    let (_, rows) = h.p.call("groups.owner.receipts", &rows_at);
+    assert_eq!(rows["result"]["records"], json!([row.clone()]), "{rows}");
+    assert_eq!(
+        h.p.call("groups.owner.receipts.record", &record).1["result"],
+        row
+    );
+
+    // Jo leaves the Group: nothing of Jo's is written there any more.
+    let revision = h.p.call("groups.info", &at).1["result"]["revision"].clone();
+    let leave = json!({"groupId":jo.group,"opId":"leave-jo","expectedRevision":revision});
+    let (_, left) = jo.p.call("groups.leave", &leave);
+    assert!(left["result"]["revision"].is_string(), "{left}");
+    let (_, refused) = jo.p.call("groups.owner.receipts.record", &theirs);
+    assert!(refused.get("result").is_none(), "{refused}");
+    let (_, refused) = jo.p.call("groups.owner.publication.commit", &jo_commit);
+    assert!(refused.get("result").is_none(), "{refused}");
+    let offered = methods(&mut h.p, &group);
+    for m in PUBLISHED {
+        assert!(has(&offered, m), "{m}: {offered:?}");
+    }
+    for m in [jo.p, h.p] {
+        kill(m);
+    }
+    let _ = h.stop.send(());
+}
