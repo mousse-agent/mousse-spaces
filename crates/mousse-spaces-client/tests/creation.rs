@@ -514,7 +514,6 @@ async fn a_profile_without_a_private_server_can_begin_setup() {
             Operation::Confirm,
             json!({"operationId":"p","decision":"connect"}),
         ),
-        (Operation::Status, json!({"operationId":"c"})),
     ] {
         // They reach their own checks: nothing is refused as unsupported,
         // and nothing unknown is accepted.
@@ -522,6 +521,10 @@ async fn a_profile_without_a_private_server_can_begin_setup() {
         assert!(answer.is_err(), "{op:?} accepted {answer:?}");
         assert_ne!(answer, Err("unsupported"), "{op:?}");
     }
+    // Status of an operation never started is not refused either: it says
+    // to retry, and creates nothing.
+    let status = call(&mut p, Operation::Status, json!({"operationId":"c"})).await;
+    assert_ne!(status, Err("unsupported"));
     // Bot setup still needs a private server.
     assert_eq!(
         call(&mut p, Operation::BotsPrepare, json!({"groupId":"x"})).await,

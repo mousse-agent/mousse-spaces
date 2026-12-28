@@ -224,6 +224,24 @@ pub(crate) async fn term(groups: &[crate::profile::Binding], handle: &str) -> Re
     client.owner_term().await?.ok_or(CANNOT_CHECK)
 }
 
+/// Judge `state` in the Group owner's current term (`term`, read around the
+/// policy read). The policy source refuses any Group whose owner changed, so
+/// a state it gives is in the creating owner's term (0), and every grant
+/// naming that owner was made in it. No grant records its own term yet: in
+/// any later term nothing is marked, and each grant needs the new owner's
+/// agreement. Shared by agree and the approvals' agreements list.
+pub(crate) fn in_term(state: &mut super::policy::PolicyState, term: u64) {
+    state.group_owner_term = Some(term);
+    if term == 0 {
+        let owner = state.group_owner.clone();
+        for r in &mut state.rights {
+            if r.group_owner.as_deref() == Some(owner.as_str()) {
+                r.group_owner_term = Some(0);
+            }
+        }
+    }
+}
+
 /// The ports on this device for Group `handle`. Every call opens its own
 /// session, so the policy read and the owner stream never share a borrow.
 pub(crate) struct Native<'p> {
@@ -284,23 +302,12 @@ impl Ports for Native<'_> {
             };
             super::policy::state(&mut source, group).await?
         };
+        // A personal bot's rights in this state are its owner's sealed grants,
+        // merged by the policy source (`policy_local`, one shared reader).
         if term(&self.profile.groups, group).await? != before {
             return Err(CANNOT_CHECK);
         }
-        state.group_owner_term = Some(before);
-        // The policy source refuses any Group whose owner changed, so a
-        // state it gives is in the creating owner's term (0), and every
-        // grant naming that owner was made in it. No grant records its own
-        // term yet: in any later term nothing is marked, and each grant
-        // needs the new owner's agreement.
-        if before == 0 {
-            let owner = state.group_owner.clone();
-            for r in &mut state.rights {
-                if r.group_owner.as_deref() == Some(owner.as_str()) {
-                    r.group_owner_term = Some(0);
-                }
-            }
-        }
+        in_term(&mut state, before);
         let read = serde_json::json!({"groupId": group, "botId": bot}).to_string();
         let rights = super::roles::read(self.profile, &read).await?;
         let version = rights["version"].as_u64().ok_or(CANNOT_CHECK)?;
@@ -336,6 +343,22 @@ impl Ports for Native<'_> {
             return Ok(());
         };
         let bot = super::fixed::<16>(&s.bot_id)?;
+        // A personal bot: the yes goes into its sealed record, at the next
+        // rights version. The server keeps no holders for it.
+        if super::personal::admitted(&self.profile.db, &self.handle, &bot)? {
+            let (Some(role), Some(join)) = (&s.role_id, &s.join_id) else {
+                return Err(CANNOT_CHECK);
+            };
+            return super::personal_io::agree_join(
+                self.profile,
+                &self.handle,
+                bot,
+                role,
+                &s.stay,
+                join,
+            )
+            .await;
+        }
         let person = super::fixed::<16>(&s.member_id)?;
         let role = super::fixed::<16>(s.role_id.as_deref().unwrap_or_default())?;
         let mut client = super::connect(&self.profile.groups, &self.handle).await?;
@@ -640,6 +663,83 @@ mod tests {
             agree(&mut f, "m-s-owner", &input(&a, "op1", false, 7)).await,
             Err(ID_CONFLICT)
         );
+    }
+
+    /// The Group passed to Kim (term 2): the bot's grant, agreed under the
+    /// earlier owner, waits for its owner's agreement to the new one.
+    fn handed_over(term: u64) -> PolicyState {
+        let mut s = state();
+        s.members.push(member("s-kim"));
+        s.group_owner = "s-kim".into();
+        s.group_owner_term = Some(term);
+        s
+    }
+
+    fn owner_agreement(s: &PolicyState) -> String {
+        agreements::pending(s, OWNER, &[("b1".to_string(), 7)].into(), &[])
+            .unwrap()
+            .into_iter()
+            .find(|p| p.kind == Kind::NewGroupOwner)
+            .expect("a new Group owner agreement waits")
+            .agreement_id
+    }
+
+    #[tokio::test]
+    async fn a_yes_to_a_new_group_owner_is_kept_across_a_restart_and_an_earlier_term_is_refused() {
+        let mut f = fake();
+        f.state = Some(handed_over(2));
+        let a = owner_agreement(f.state.as_ref().unwrap());
+        assert!(agree(&mut f, "m-s-owner", &input(&a, "op1", true, 7))
+            .await
+            .is_ok());
+        assert_eq!(f.entries.len(), 1);
+        let r: Record = serde_json::from_slice(&f.entries[0].1).unwrap();
+        assert_eq!(
+            (
+                r.settled.kind,
+                r.settled.stay.as_str(),
+                r.settled.term,
+                r.settled.yes
+            ),
+            (Kind::NewGroupOwner, "s-kim", Some(2), true)
+        );
+
+        // A restart: only the owner stream survives. Its decision still
+        // settles the agreement, which waits no more.
+        let mut after = fake();
+        after.entries = f.entries.clone();
+        after.state = Some(handed_over(2));
+        let (_, records) = after.load().await.unwrap();
+        let decided = settled(G, records).unwrap();
+        let mut live = handed_over(2);
+        let answered = agreements::settle(&mut live, OWNER, &decided).unwrap();
+        assert!(answered.contains(&a));
+        let still =
+            agreements::pending(&live, OWNER, &[("b1".to_string(), 7)].into(), &answered).unwrap();
+        assert!(
+            still.iter().all(|p| p.kind != Kind::NewGroupOwner),
+            "{still:?}"
+        );
+        assert!(live
+            .rights
+            .iter()
+            .all(|r| r.group_owner.as_deref() == Some("s-kim")));
+        // The same opId again returns the first result, nothing new stored.
+        assert!(agree(&mut after, "m-s-owner", &input(&a, "op1", true, 7))
+            .await
+            .is_ok());
+        assert_eq!(after.entries.len(), 1);
+
+        // Another owner since (term 3): the term-2 agreement decides nothing.
+        let mut later = fake();
+        let shown = handed_over(2);
+        let earlier = owner_agreement(&shown);
+        later.state = Some(handed_over(3));
+        assert_eq!(
+            agree(&mut later, "m-s-owner", &input(&earlier, "op2", true, 7)).await,
+            Err(STALE)
+        );
+        assert!(later.entries.is_empty());
     }
 
     #[tokio::test]

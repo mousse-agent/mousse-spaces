@@ -690,6 +690,11 @@ pub struct Page {
 pub struct RemoteSession<'a>(pub(crate) Session<'a>);
 
 impl RemoteSession<'_> {
+    /// See [`Session::private_marks`].
+    pub fn private_marks(&self) -> Result<Vec<crate::PrivateMark>> {
+        self.0.private_marks()
+    }
+
     pub fn channel_list(
         &self,
         after: Option<Id>,
@@ -783,6 +788,12 @@ impl RemoteSession<'_> {
         whose: &[Id],
     ) -> Result<Vec<crate::SealDevice>> {
         self.0.private_devices(place, whose)
+    }
+    pub fn bot_bind(&self, bot: Id, proof: &[u8]) -> Result<()> {
+        self.0.bot_bind(bot, proof)
+    }
+    pub fn bot_keys(&self, channel: Id, bots: &[Id]) -> Result<Vec<crate::BoundBot>> {
+        self.0.bot_keys(channel, bots)
     }
 
     /// A bot's `answer` right at the current revision. Members only.

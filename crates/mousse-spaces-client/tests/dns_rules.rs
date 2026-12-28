@@ -4,7 +4,7 @@
 //! unaffected.
 mod common;
 
-use common::{key, lan_ip, serve, serve_lan};
+use common::{key, lan_ip, serve, serve_named};
 use mousse_spaces_client::{Address, Endpoint, Reach, Trust};
 use spaces_client::Error;
 use spaces_store::Service;
@@ -44,10 +44,13 @@ async fn a_trusted_name_is_reached_only_at_allowed_addresses() {
         return;
     };
     let data = tempfile::tempdir().unwrap();
-    let (e, stop, task) = serve_lan(Service::open(data.path()).unwrap(), ip).await;
+    // The server expects to be dialed by this name; what it resolves to
+    // changes below.
+    let name = "spaces.dns-rules.invalid";
+    let (e, stop, task) = serve_named(Service::open(data.path()).unwrap(), ip, name).await;
 
     // It resolves to an allowed address: the server is reached there.
-    let good = "spaces.dns-rules-good.invalid";
+    let good = name;
     spaces_client::resolve_name_for_tests(good, vec![ip]);
     assert_eq!(
         connects(&named(&e, good, Reach::Checked { private: true })).await,
@@ -60,7 +63,7 @@ async fn a_trusted_name_is_reached_only_at_allowed_addresses() {
     );
 
     // Later it resolves to a blocked address: refused before dialing.
-    let turned = "spaces.dns-rules-turned.invalid";
+    let turned = name;
     for blocked in ["127.0.0.1", "169.254.169.254"] {
         spaces_client::resolve_name_for_tests(turned, vec![blocked.parse().unwrap()]);
         assert_eq!(

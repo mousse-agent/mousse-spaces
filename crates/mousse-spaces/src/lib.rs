@@ -847,6 +847,8 @@ async fn session(
                     | "private.rekey"
                     | "private.devices"
                     | "private.enroll"
+                    | "bot.bind"
+                    | "bot.keys"
                     | "owner.load"
                     | "owner.append"
                     | "owner.current"
@@ -953,7 +955,20 @@ async fn session(
             }
             return;
         }
-        let write = matches!(frame.kind.as_str(), "send" | "command");
+        // Writes whose subscribers must poll: channel messages, commands, and
+        // the private writes that start a conversation, add a reply or change
+        // its readers or keys (the `private` live event follows them).
+        let write = matches!(
+            frame.kind.as_str(),
+            "send"
+                | "command"
+                | "private.start"
+                | "private.send"
+                | "private.add"
+                | "private.remove"
+                | "private.rekey"
+                | "private.enroll"
+        );
         let kind = frame.kind.clone();
         let reply_limit = Frame::reply_limit(&frame.kind);
         // Serialize response release with mutations. No successful revocation
@@ -1739,5 +1754,145 @@ mod tests {
         );
         drop(client);
         server_task.await.unwrap();
+    }
+
+    /// A session authenticated on `engine` as `owner`, declaring
+    /// `private-v0` in hello or not.
+    fn private_session(
+        engine: &Engine,
+        owner: &SoftwareKey,
+        group: spaces_core::Id,
+        declare_private: bool,
+    ) -> State {
+        use spaces_core::wire::{bytes, pack, Value};
+        let client_id = [9u8; 32];
+        let mut hello = vec![
+            (1, bytes(&client_id)),
+            (2, Value::Array(vec![Value::Uint(1)])),
+        ];
+        if declare_private {
+            hello.push((
+                3,
+                Value::Array(vec![Value::Text(spaces_core::wire::FEATURE_PRIVATE.into())]),
+            ));
+        }
+        let mut state = State::New;
+        let reply = engine.respond(
+            &mut state,
+            Frame {
+                id: [1; 16],
+                group: None,
+                kind: "hello".into(),
+                body: pack(hello),
+            },
+        );
+        assert_eq!(reply.kind, "challenge");
+        let signed = spaces_core::wire::Fields::decode(&reply.body)
+            .unwrap()
+            .bytes(1)
+            .unwrap();
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let ch = spaces_core::wire::Challenge::verify(
+            &signed,
+            engine.signing.public_key(),
+            client_id,
+            now_ms,
+        )
+        .unwrap();
+        let auth = engine.respond(
+            &mut state,
+            Frame {
+                id: [2; 16],
+                group: Some(group),
+                kind: "auth".into(),
+                body: spaces_core::wire::Login::open_body(&ch, group, [2; 16], owner).unwrap(),
+            },
+        );
+        assert_eq!(auth.kind, "ok");
+        state
+    }
+
+    /// Private frames and bot keys are served only to a session that
+    /// declared `private-v0`; any other gets the unknown-frame refusal.
+    #[test]
+    fn private_frames_and_bot_keys_need_a_session_that_declared_private() {
+        use spaces_core::wire::{bot_keys::Lookup, genesis::GenesisRecord, private::List};
+        let dir = tempfile::tempdir().unwrap();
+        let owner = SoftwareKey::from_secret_bytes(&[2; 32]).unwrap();
+        let signing = SoftwareKey::from_secret_bytes(&[1; 32]).unwrap();
+        let mut store = Service::open(dir.path()).unwrap();
+        let created = store.create(&owner, [1; 16], "Atlas", "Mina").unwrap();
+        // Local authority, with this server as the writer: private is served.
+        let genesis = GenesisRecord {
+            group: created.group,
+            owner_device: owner.public_key(),
+            owner_stay: created.owner,
+            writer: signing.public_key().fingerprint(),
+            created_at: 1,
+            keepers: None,
+            local: true,
+        }
+        .signed_with(&owner)
+        .unwrap();
+        store
+            .session(created.group, &owner)
+            .unwrap()
+            .submit_genesis(&genesis)
+            .unwrap();
+        drop(store);
+        let engine = Engine {
+            backend: Backend::standalone(Service::open(dir.path()).unwrap(), None),
+            signing,
+            closed: tokio::sync::broadcast::channel(4).0,
+            hooks: Default::default(),
+            turns: Default::default(),
+            work: Default::default(),
+        };
+        let ask = |state: &mut State, n: u8, kind: &str, body: Vec<u8>| {
+            engine.respond(
+                state,
+                Frame {
+                    id: [n; 16],
+                    group: Some(created.group),
+                    kind: kind.into(),
+                    body,
+                },
+            )
+        };
+        let list = List {
+            channel: created.general,
+        }
+        .encode();
+        let keys = Lookup {
+            place: created.general,
+            bots: vec![[7; 16]],
+        }
+        .encode();
+
+        // An error closes the session, so each refusal gets a session of its own.
+        let unknown = ask(
+            &mut private_session(&engine, &owner, created.group, false),
+            3,
+            "nothing.here",
+            vec![],
+        );
+        assert_eq!(unknown.kind, "error");
+        for (n, kind, body) in [(4, "private.list", &list), (5, "bot.keys", &keys)] {
+            let mut older = private_session(&engine, &owner, created.group, false);
+            let refused = ask(&mut older, n, kind, body.clone());
+            assert_eq!(
+                (refused.kind.as_str(), refused.body.as_slice()),
+                ("error", unknown.body.as_slice()),
+                "{kind}"
+            );
+            assert!(matches!(older, State::Closed), "{kind}");
+        }
+
+        let mut current = private_session(&engine, &owner, created.group, true);
+        assert_eq!(ask(&mut current, 6, "private.list", list).kind, "ok");
+        assert_eq!(ask(&mut current, 7, "bot.keys", keys).kind, "ok");
     }
 }

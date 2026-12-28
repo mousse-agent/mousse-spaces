@@ -71,6 +71,21 @@ fn seal_table(db: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// Where one private conversation stands for one of its current readers:
+/// what a live watch compares to tell that reader, and no one else, that it
+/// changed. It carries no words.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PrivateMark {
+    pub conversation: Id,
+    pub channel: Id,
+    /// Moves with every change of readers, bots or keys.
+    pub epoch: u64,
+    /// The highest reply sequence kept.
+    pub head: u64,
+    /// The reader's own read position.
+    pub read: u64,
+}
+
 /// One private conversation as one reader sees it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PrivateRow {
@@ -963,6 +978,50 @@ impl Session<'_> {
                 now,
                 Admit::Released(receipt),
             )
+        })
+    }
+
+    /// The private conversations the caller reads now, each with where it
+    /// stands. A removed reader, a bot, a member not yet admitted or anyone
+    /// outside a conversation gets nothing for it.
+    pub fn private_marks(&self) -> Result<Vec<PrivateMark>> {
+        self.transaction(Deferred, |db, actor| {
+            let Principal::Person { id: me, .. } = &actor else {
+                return Ok(Vec::new());
+            };
+            if !exists(db)? || pending(db, *me)? {
+                return Ok(Vec::new());
+            }
+            let mut q = db.prepare(
+                "SELECT c.id,c.channel,c.epoch,
+                    COALESCE((SELECT MAX(seq) FROM private_messages m WHERE m.conversation=c.id),0),
+                    COALESCE((SELECT seq FROM private_reads d
+                              WHERE d.conversation=c.id AND d.member=r.member),0)
+                 FROM private_conversations c
+                 JOIN private_readers r ON r.conversation=c.id
+                 WHERE r.member=? ORDER BY c.id",
+            )?;
+            let rows = q.query_map([me], |r| {
+                Ok((
+                    r.get::<_, Id>(0)?,
+                    r.get::<_, Id>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, i64>(4)?,
+                ))
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                let (conversation, channel, epoch, head, read) = row?;
+                out.push(PrivateMark {
+                    conversation,
+                    channel,
+                    epoch: counter(epoch)?,
+                    head: counter(head)?,
+                    read: counter(read)?,
+                });
+            }
+            Ok(out)
         })
     }
 

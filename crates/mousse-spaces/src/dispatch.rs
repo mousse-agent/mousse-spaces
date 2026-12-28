@@ -396,6 +396,8 @@ pub(crate) struct Features {
     /// PENDING architecture review (D7): the client reads a bot's signed
     /// kind (roster bot key 7, `right.read` key 8).
     pub(crate) personal: bool,
+    /// The client reads the `private` live event (`private-v0`).
+    pub(crate) private: bool,
 }
 
 pub(crate) enum State {
@@ -583,6 +585,11 @@ impl std::fmt::Display for UpdateRequired {
     }
 }
 impl std::error::Error for UpdateRequired {}
+
+/// The frames served only to a session that declared `private-v0`.
+fn private_kind(kind: &str) -> bool {
+    kind.starts_with("private.") || matches!(kind, "bot.bind" | "bot.keys")
+}
 
 fn single(body: &[u8]) -> Result<Vec<u8>> {
     let mut f = Fields::decode(body)?;
@@ -838,6 +845,9 @@ impl Engine {
                         personal: names
                             .iter()
                             .any(|n| matches!(n, Text(t) if t == wire::FEATURE_PERSONAL)),
+                        private: names
+                            .iter()
+                            .any(|n| matches!(n, Text(t) if t == wire::FEATURE_PRIVATE)),
                     },
                     _ => return Err(wire::Invalid.into()),
                 };
@@ -1045,6 +1055,12 @@ impl Engine {
                     upload,
                 },
             ) if proof.group() == r.group => {
+                // Private frames, and the bot keys that rest on them, exist
+                // only for a session that declared `private-v0`; any other
+                // is refused as for a frame this server does not know.
+                if !features.private && private_kind(kind) {
+                    return Err(wire::Invalid.into());
+                }
                 let session = match (&self.backend, grant.as_deref().copied()) {
                     (Backend::Managed(m), Some(live)) => {
                         ensure(!m.denials.denied_since(&live.endpoint_ref, live.denial_seq))?;
@@ -1236,6 +1252,8 @@ impl Engine {
                         crate::private::rekey(&session, mode, group, &r.body)?
                     }
                     "private.devices" => crate::private::devices(&session, mode, &r.body)?,
+                    "bot.bind" => crate::private::bot_bind(&session, mode, &r.body)?,
+                    "bot.keys" => crate::private::bot_keys(&session, mode, &r.body)?,
                     "private.enroll" => {
                         let group = proof.group().ok_or(wire::Invalid)?;
                         crate::private::enroll(&session, mode, group, proof.actor(), &r.body)?

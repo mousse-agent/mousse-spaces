@@ -18,17 +18,25 @@
 //! now (no verified policy state, a server that does not answer) settles
 //! nothing, and the next scan tries again from the same place.
 //!
+//! A reply that carries signed asks (`asks.rs`) is verified, and its asks
+//! imported, before it is proposed and before the cursor moves past it: a
+//! payload that does not verify settles void (no card, ever), one that
+//! cannot be checked now (the asker's devices not readable) settles nothing.
+//! A reply with no payload is proposed as before; its live checks are
+//! `propose`'s.
+//!
 //! A Plus-hosted Group is scanned the same way, through its member session.
 //! Its bots act only with their own `bot` pass (never the member pass), and
 //! a card for an owner-only release is published as the bot. So once a scan
-//! finds a reply to propose, and before anything is opened as a bot or
-//! written, every pass it needs is checked (the member pass and each run
+//! finds a reply to propose, and before anything is opened as a bot,
+//! imported or written, every pass it needs is checked (the member pass and each run
 //! bot's own pass, as `groups.approvals.*` checks them). A missing or
 //! refused one is asked for with `pass.needed` (the runner emits it with
 //! the watch's events, to a version 2 parent only) and nothing settles: the
 //! cursor stays, and a later scan proposes from the same place. A scan with
 //! nothing to propose asks for no bot pass.
 use super::approvals::Approvals;
+use super::asks::{self, Carried};
 use super::authority::Authority;
 use super::owner_stream::{ApprovalIo, OwnerIo};
 use super::{connect, owner_ops, private, Profile};
@@ -134,6 +142,80 @@ struct Found {
     conversation: Id,
     seq: u64,
     request: Option<String>,
+    /// The signed asks such a reply carries, with what they are checked against.
+    ask: Option<Ask>,
+}
+
+/// A candidate reply's carried asks and the reply as it was opened.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Ask {
+    carried: Carried,
+    member: Id,
+    author: spaces_core::PublicKey,
+    message: Id,
+    created: u64,
+    bot: Option<Id>,
+    mentions: Vec<Id>,
+    channel: Id,
+    /// The readers of the epoch it was sealed in (its verified key record).
+    sealed: Option<Vec<Id>>,
+    readers: Vec<Id>,
+    bots: Vec<Id>,
+    /// This member's personal bots this profile runs.
+    mine: Vec<Id>,
+}
+
+/// Whether a reply's carried asks let it go on to `propose`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Gate {
+    Go,
+    Void,
+    Retry,
+}
+
+/// Verify a reply's carried asks against the asker's devices now, and
+/// import them (persisted before any cursor moves).
+async fn gate(
+    client: &mut private::Session<'_>,
+    db: &mut Connection,
+    handle: &str,
+    group: Id,
+    conversation: Id,
+    ask: &Ask,
+    now: u64,
+) -> Gate {
+    let slips = match &ask.carried {
+        Carried::Nothing => return Gate::Go,
+        Carried::Malformed => return Gate::Void,
+        Carried::Asks(slips) => slips,
+    };
+    let devices = match client.member_device_keys(&[ask.member], ask.channel).await {
+        Ok(devices) => devices,
+        Err(spaces_client::Error::Denied | spaces_client::Error::Invalid) => return Gate::Void,
+        Err(_) => return Gate::Retry,
+    };
+    let delivered = asks::Delivered {
+        group,
+        conversation,
+        member: ask.member,
+        author: ask.author,
+        message: ask.message,
+        created: ask.created,
+        bot: ask.bot,
+        mentions: &ask.mentions,
+        sealed_readers: ask.sealed.as_deref(),
+        readers: &ask.readers,
+        bots: &ask.bots,
+        mine: &ask.mine,
+        now,
+    };
+    let verdict = asks::verify(&delivered, slips, &devices)
+        .and_then(|received| asks::import(db, handle, &received));
+    match verdict {
+        Ok(_) => Gate::Go,
+        Err(e) if matches!(e.code(), "approval_void" | "expired") => Gate::Void,
+        Err(_) => Gate::Retry,
+    }
 }
 
 /// Raise cards for new requests in `handle`'s private conversations (only
@@ -179,6 +261,25 @@ pub(crate) async fn raise(profile: &mut Profile, handle: &str, only: Option<Id>)
     };
     let seal = private::seal_key(&profile.db, handle)?;
     let mut client = connect(&profile.groups, handle).await?;
+    // Carried asks first, each verified and imported once.
+    let mut gates = Vec::with_capacity(found.len());
+    for f in &found {
+        gates.push(match (&f.request, &f.ask) {
+            (Some(_), Some(ask)) => {
+                gate(
+                    &mut client,
+                    &mut profile.db,
+                    handle,
+                    group,
+                    f.conversation,
+                    ask,
+                    now,
+                )
+                .await
+            }
+            _ => Gate::Go,
+        });
+    }
     let authority = Authority::of_session(&mut client).await;
     let general = owner_ops::general(&mut client).await?;
     let io = OwnerIo::new(&mut client, handle.to_owned(), seal, general, authority);
@@ -186,12 +287,16 @@ pub(crate) async fn raise(profile: &mut Profile, handle: &str, only: Option<Id>)
     let mut engine = Approvals::new(&mut ports);
     let mut cards = 0;
     let mut stuck: Vec<Id> = Vec::new();
-    for f in &found {
+    for (f, checked) in found.iter().zip(&gates) {
         if stuck.contains(&f.conversation) {
             continue;
         }
         if let Some(request) = &f.request {
-            let outcome = settle(&engine.propose(request).await);
+            let outcome = match checked {
+                Gate::Go => settle(&engine.propose(request).await),
+                Gate::Void => Settled::Void,
+                Gate::Retry => Settled::Retry,
+            };
             if outcome == Settled::Retry {
                 // Keep this conversation's cursor before this reply.
                 stuck.push(f.conversation);
@@ -262,10 +367,29 @@ async fn scan(profile: &mut Profile, handle: &str, only: Option<Id>) -> Result<V
             let candidate = r.bot.is_none()
                 && r.message.member != me
                 && !raised(&profile.db, handle, &request)?;
+            let carried = asks::decode(r.data.as_deref());
+            let ask = (candidate && carried != Carried::Nothing).then(|| Ask {
+                carried,
+                member: r.message.member,
+                author: r.message.author,
+                message: r.message.id,
+                created: r.message.created,
+                bot: r.bot,
+                mentions: r.mentions.clone(),
+                channel: c.channel,
+                sealed: opened
+                    .readers
+                    .get(&r.epoch)
+                    .map(|(readers, _)| readers.clone()),
+                readers: c.readers.clone(),
+                bots: c.bots.clone(),
+                mine: mine.clone(),
+            });
             found.push(Found {
                 conversation: c.id,
                 seq: r.seq,
                 request: candidate.then_some(request),
+                ask,
             });
         }
     }
