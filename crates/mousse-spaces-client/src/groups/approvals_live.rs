@@ -213,16 +213,18 @@ pub(super) async fn grant_each(
             .map(|m| json!({"kind": "person", "memberId": hex::encode(m)}))
             .collect()
     };
-    let saved = call(
-        p,
-        Operation::RightsSave,
-        json!({"groupId": handle, "opId": op, "expectedVersion": read["version"],
-            "botId": hex::encode(bot), "rolesVersion": read["rolesVersion"],
-            "abilities": abilities.iter()
-                .map(|(a, people)| json!({"abilityId": a, "version": 1, "to": to(people)}))
-                .collect::<Vec<_>>()}),
-    )
-    .await;
+    // A personal bot's private answers are their own field (its holders),
+    // never one of its abilities.
+    let mut input = json!({"groupId": handle, "opId": op, "expectedVersion": read["version"],
+        "botId": hex::encode(bot), "rolesVersion": read["rolesVersion"],
+        "abilities": abilities.iter()
+            .filter(|(a, _)| *a != "private_answers")
+            .map(|(a, people)| json!({"abilityId": a, "version": 1, "to": to(people)}))
+            .collect::<Vec<_>>()});
+    if let Some((_, people)) = abilities.iter().find(|(a, _)| *a == "private_answers") {
+        input["privateAnswers"] = json!(to(people));
+    }
+    let saved = call(p, Operation::RightsSave, input).await;
     assert!(saved.is_ok(), "{saved:?} {read}");
 }
 
