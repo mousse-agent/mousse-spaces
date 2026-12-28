@@ -239,6 +239,47 @@ pub(crate) fn policy_features(
     methods
 }
 
+/// The bot's draft for a card, asked of the owner's desktop.
+pub(crate) const DRAFT_METHODS: [&str; 3] = [
+    "groups.approvals.draft.context",
+    "groups.approvals.draft.supply",
+    "groups.approvals.draft.fail",
+];
+
+/// The draft calls one Group's `groups.features` lists: a version 2 desktop
+/// session only, where this Group offers approvals (verified policy state),
+/// personal bots, and this profile runs a personal bot it admitted there.
+pub(crate) fn draft_features(
+    desktop_v2: bool,
+    approvals: bool,
+    personal: bool,
+    runs: bool,
+) -> Vec<&'static str> {
+    if desktop_v2 && approvals && personal && runs {
+        DRAFT_METHODS.to_vec()
+    } else {
+        Vec::new()
+    }
+}
+
+/// Whether this profile runs a personal bot it admitted in `scope`: committed
+/// in its admission journal, with the bot's key held here. No network.
+pub(crate) fn runs_personal(db: &rusqlite::Connection, scope: &str) -> bool {
+    let Ok(admitted) = super::personal::admitted_bots(db, scope) else {
+        return false;
+    };
+    admitted.iter().any(|(bot, _)| {
+        hex::decode(bot).is_ok_and(|id| {
+            db.query_row(
+                "SELECT 1 FROM bot_keys WHERE scope=? AND bot=? AND removed=0 AND secret IS NOT NULL",
+                rusqlite::params![scope, id],
+                |_| Ok(()),
+            )
+            .is_ok()
+        })
+    })
+}
+
 /// The policy reads and wakes, for self-hosted and Plus-hosted Groups alike.
 pub(crate) const POLICY_AND_WAKE: [&str; 5] = [
     "groups.owner.current",
@@ -953,8 +994,22 @@ mod tests {
                 !super::super::PERMISSION_METHODS.contains(&name),
                 "{name} on the phone"
             );
-            // Never offered by a Group to its members.
+            // Never among the requests and approvals every session gets.
             assert!(!request_features(true, true, true, true).contains(&name));
+        }
+        // Per Group: only on a version 2 desktop, with approvals and
+        // personal bots offered, and a personal bot run here.
+        assert_eq!(
+            draft_features(true, true, true, true),
+            DRAFT_METHODS.to_vec()
+        );
+        for (v2, approvals, personal, runs) in [
+            (false, true, true, true),
+            (true, false, true, true),
+            (true, true, false, true),
+            (true, true, true, false),
+        ] {
+            assert!(draft_features(v2, approvals, personal, runs).is_empty());
         }
     }
 
