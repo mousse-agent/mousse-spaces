@@ -364,6 +364,16 @@ fn tables(db: &Connection) -> Result<()> {
          ) STRICT;
 ",
     )?;
+    // The bots a stored message mentioned whose asks aren't recorded yet
+    // (a JSON array of hex IDs); added to journals made before it.
+    let has_asks: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('private_ops') WHERE name='asks')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !has_asks {
+        db.execute_batch("ALTER TABLE private_ops ADD COLUMN asks TEXT")?;
+    }
     Ok(())
 }
 
@@ -1028,10 +1038,17 @@ fn delete_op(db: &Connection, scope: &str, op: &str) -> Result<()> {
     Ok(())
 }
 
+/// Mark a message stored. In the same write, the bots its journaled input
+/// mentioned become pending asks (only when it first becomes stored), so an
+/// ask lost after the send is recorded later ([`retry_asks`]).
 fn finish_send(db: &Connection, scope: &str, op: &str, seq: u64) -> Result<()> {
     let seq = i64::try_from(seq).map_err(|_| STORAGE)?;
     if db.execute(
-        "UPDATE private_ops SET seq=?1, done=1 WHERE scope=?2 AND op_id=?3 AND (seq IS NULL OR seq=?1)",
+        "UPDATE private_ops SET seq=?1, done=1,
+            asks = CASE WHEN seq IS NULL
+                AND json_array_length(json_extract(input,'$.mentions')) > 0
+                THEN json_extract(input,'$.mentions') ELSE asks END
+         WHERE scope=?2 AND op_id=?3 AND (seq IS NULL OR seq=?1)",
         params![seq, scope, op],
     )? != 1
     {
@@ -1075,7 +1092,7 @@ pub(super) async fn start(profile: &mut Profile, input: &str) -> Result<Value> {
         let op = journaled(&profile.db, scope, op_id)?.ok_or(STORAGE)?;
         // Its first message's asks, if a lost write missed them (idempotent).
         // Never fails a stored start: a later retry records what is missing.
-        let _ = start_asks(profile, scope, op_id, &op, &mentions).await;
+        let _ = start_asks(profile, scope, op_id, &op, &mentions, false).await;
         return confirmed(scope, op_id, &op);
     }
     // A new conversation starts at epoch 1.
@@ -1124,7 +1141,7 @@ pub(super) async fn start(profile: &mut Profile, input: &str) -> Result<Value> {
     let op = journaled(&profile.db, scope, op_id)?.ok_or(STORAGE)?;
     // A retry with this clientMessageId records them if this fails.
     // Never fails a stored start: a retry records what is missing.
-    let _ = start_asks(profile, scope, op_id, &op, &mentions).await;
+    let _ = start_asks(profile, scope, op_id, &op, &mentions, true).await;
     Ok(unsealed(confirmed(scope, op_id, &op)?, &skipped))
 }
 
@@ -1136,6 +1153,7 @@ async fn start_asks(
     op_id: &str,
     op: &Op,
     mentions: &[Id],
+    fresh: bool,
 ) -> Result<()> {
     if mentions.is_empty() || op.seq.is_none() {
         return Ok(());
@@ -1153,8 +1171,10 @@ async fn start_asks(
         op.conversation,
         message,
         mentions,
+        if fresh { asks_at_once() } else { None },
     )
-    .await
+    .await?;
+    clear_asks(&profile.db, scope, op_id)
 }
 
 /// Nothing is sealed or sent under a key record unless the devices eligible
@@ -1282,7 +1302,7 @@ pub(super) async fn send(profile: &mut Profile, input: &str) -> Result<Value> {
             if let (Ok(ask_seal), Ok((mut client, d))) =
                 (ask_seal, session(&profile.groups, scope).await)
             {
-                let _ = record_asks(
+                let recorded = record_asks(
                     &profile.groups,
                     ask_seal,
                     &mut client,
@@ -1292,8 +1312,12 @@ pub(super) async fn send(profile: &mut Profile, input: &str) -> Result<Value> {
                     id,
                     message,
                     &mentions,
+                    None,
                 )
                 .await;
+                if recorded.is_ok() {
+                    let _ = clear_asks(&profile.db, scope, op_id);
+                }
             }
             return confirmed(scope, op_id, op);
         }
@@ -1360,7 +1384,7 @@ pub(super) async fn send(profile: &mut Profile, input: &str) -> Result<Value> {
                 // send. A retry with this clientMessageId records what is missing.
                 let ask_seal = seal_key(&profile.db, scope);
                 if let Ok(ask_seal) = ask_seal {
-                    let _ = record_asks(
+                    let recorded = record_asks(
                         &profile.groups,
                         ask_seal,
                         &mut client,
@@ -1370,8 +1394,13 @@ pub(super) async fn send(profile: &mut Profile, input: &str) -> Result<Value> {
                         id,
                         message,
                         &mentions,
+                        asks_at_once(),
                     )
                     .await;
+                    // Recorded now, or pending for the next list or watch.
+                    if recorded.is_ok() {
+                        let _ = clear_asks(&profile.db, scope, op_id);
+                    }
                 }
                 let op = journaled(&profile.db, scope, op_id)?.ok_or(STORAGE)?;
                 return Ok(unsealed(confirmed(scope, op_id, &op)?, &skipped));
@@ -1387,6 +1416,122 @@ pub(super) async fn send(profile: &mut Profile, input: &str) -> Result<Value> {
         }
     }
     Err(Failure("busy"))
+}
+
+/// Every ask of this message is recorded (or can no longer be): not pending.
+fn clear_asks(db: &Connection, scope: &str, op: &str) -> Result<()> {
+    db.execute(
+        "UPDATE private_ops SET asks=NULL WHERE scope=? AND op_id=?",
+        params![scope, op],
+    )?;
+    Ok(())
+}
+
+/// A stored message whose asks are still pending.
+struct PendingAsks {
+    op: String,
+    conversation: Id,
+    message: Id,
+    bots: Vec<Id>,
+}
+
+fn pending_asks(db: &Connection, scope: &str) -> Result<Vec<PendingAsks>> {
+    tables(db)?;
+    let mut q = db.prepare(
+        "SELECT op_id, conversation, message, asks FROM private_ops
+         WHERE scope=? AND asks IS NOT NULL AND seq IS NOT NULL AND message IS NOT NULL",
+    )?;
+    let rows = q.query_map([scope], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, Id>(1)?,
+            r.get::<_, Id>(2)?,
+            r.get::<_, String>(3)?,
+        ))
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (op, conversation, message, asks) = row?;
+        let hexes: Vec<String> = serde_json::from_str(&asks).unwrap_or_default();
+        let Ok(bots) = ids(&hexes) else {
+            // Unreadable: nothing can be asked from it.
+            clear_asks(db, scope, &op)?;
+            continue;
+        };
+        out.push(PendingAsks {
+            op,
+            conversation,
+            message,
+            bots,
+        });
+    }
+    Ok(out)
+}
+
+/// Whether a failure means the asks can never be recorded from here: this
+/// person or device was removed, or the conversation isn't theirs any more.
+fn asks_gone(f: Failure) -> bool {
+    f == crate::DENIED || f.code() == "not_available"
+}
+
+/// Record the asks still pending in `scope` (lost after their send), checked
+/// afresh: removed from the Group or the conversation, nothing is recorded
+/// and the mark is dropped; a bot no longer in the conversation is skipped.
+/// Repeats are harmless (derived request IDs). Never fails its caller.
+pub(super) async fn retry_asks(profile: &mut Profile, scope: &str) {
+    let _ = try_retry_asks(profile, scope).await;
+}
+
+async fn try_retry_asks(profile: &mut Profile, scope: &str) -> Result<()> {
+    let rows = pending_asks(&profile.db, scope)?;
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let (mut client, d) = match session(&profile.groups, scope).await {
+        Ok(opened) => opened,
+        Err(f) if asks_gone(f) => {
+            for r in &rows {
+                clear_asks(&profile.db, scope, &r.op)?;
+            }
+            return Ok(());
+        }
+        Err(f) => return Err(f),
+    };
+    for r in rows {
+        let seal = seal_key(&profile.db, scope)?;
+        let recorded = record_asks(
+            &profile.groups,
+            seal,
+            &mut client,
+            &d,
+            scope,
+            &r.op,
+            r.conversation,
+            r.message,
+            &r.bots,
+            None,
+        )
+        .await;
+        match recorded {
+            Ok(()) => clear_asks(&profile.db, scope, &r.op)?,
+            Err(f) if asks_gone(f) => clear_asks(&profile.db, scope, &r.op)?,
+            // Not reachable now: still pending for the next list or watch.
+            Err(_) => {}
+        }
+    }
+    Ok(())
+}
+
+/// Tests only (debug builds): how many asks a send or start records at once
+/// before it fails as if the connection was lost.
+fn asks_at_once() -> Option<usize> {
+    if !cfg!(debug_assertions) {
+        return None;
+    }
+    std::env::var("MOUSSE_SPACES_TEST_ASKS_AT_ONCE")
+        .ok()?
+        .parse()
+        .ok()
 }
 
 /// The request a mention of `bot` in this send makes: the same on every
@@ -1414,6 +1559,7 @@ async fn record_asks(
     conversation: Id,
     message: Id,
     mentions: &[Id],
+    at_once: Option<usize>,
 ) -> Result<()> {
     use super::requests::{Actor, Plain, RequestRecord, StateKind, Status, Stored};
     if mentions.is_empty() || !client.supports_owner_stream() {
@@ -1433,7 +1579,8 @@ async fn record_asks(
         .ok_or(Failure("cannot_check"))?;
     let readers: Vec<String> = c.readers.iter().map(hex::encode).collect();
     let mut asks = Vec::with_capacity(mentions.len());
-    for bot in mentions {
+    // Only bots still in the conversation are asked.
+    for bot in mentions.iter().filter(|b| c.bots.contains(b)) {
         let request = request_id(scope, op_id, bot);
         let slip = spaces_core::wire::requests::Slip {
             group: binding.group,
@@ -1472,11 +1619,17 @@ async fn record_asks(
     let authority = super::authority::Authority::of_session(client).await;
     let mut io =
         super::owner_stream::OwnerIo::new(client, scope.to_owned(), seal, general, authority);
-    for stored in asks {
+    for (n, stored) in asks.into_iter().enumerate() {
+        if at_once.is_some_and(|limit| n >= limit) {
+            return Err(UNAVAILABLE_ASKS);
+        }
         super::requests::record_asked(&mut io, scope, stored).await?;
     }
     Ok(())
 }
+
+/// What a lost recording looks like to its caller: retried later.
+const UNAVAILABLE_ASKS: Failure = Failure("unavailable");
 
 /// `groups.private.people`: the chosen people become exactly `memberIds`.
 /// The asker, the starter, the Group owner and the bots' owners always read.
@@ -1963,6 +2116,58 @@ mod tests {
             Err(READERS_CHANGED)
         );
         assert!(journaled(&db, "g", "op1").unwrap().is_none());
+    }
+
+    #[test]
+    fn a_stored_send_marks_its_asks_pending_in_the_same_write() {
+        let db = Connection::open_in_memory().unwrap();
+        tables(&db).unwrap();
+        let bot = |n: u8| hex::encode([n; 16]);
+        let insert = |op: &str, mentions: Value| {
+            let input = json!({"groupId":"g","conversationId":"c","clientMessageId":op,
+                "mentions":mentions});
+            db.execute(
+                "INSERT INTO private_ops(scope,op_id,kind,input,conversation,channel,message,epoch,signed)
+                 VALUES('g',?,'send',?,?,?,?,2,x'01')",
+                params![op, input.to_string(), [5u8; 16], [6u8; 16], [8u8; 16]],
+            )
+            .unwrap();
+        };
+        insert("asks", json!([bot(1), bot(2)]));
+        insert("plain", json!([]));
+        // Not stored yet: nothing pending.
+        assert!(pending_asks(&db, "g").unwrap().is_empty());
+        settle_send(&db, "g", "asks", Ok(3)).unwrap();
+        settle_send(&db, "g", "plain", Ok(4)).unwrap();
+        let pending = pending_asks(&db, "g").unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].op, "asks");
+        assert_eq!(pending[0].bots, vec![[1; 16], [2; 16]]);
+        assert_eq!(
+            (pending[0].conversation, pending[0].message),
+            ([5; 16], [8; 16])
+        );
+        // Recorded: cleared, and the same stored send again doesn't revive it.
+        clear_asks(&db, "g", "asks").unwrap();
+        finish_send(&db, "g", "asks", 3).unwrap();
+        assert!(pending_asks(&db, "g").unwrap().is_empty());
+        // Another Group's pending asks are its own.
+        assert!(pending_asks(&db, "other").unwrap().is_empty());
+    }
+
+    #[test]
+    fn an_old_journal_gains_the_pending_asks_column() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE private_ops (scope TEXT NOT NULL, op_id TEXT NOT NULL, kind TEXT NOT NULL,
+                input TEXT NOT NULL, conversation BLOB NOT NULL, channel BLOB NOT NULL,
+                message BLOB, epoch INTEGER, signed BLOB, record BLOB, seq INTEGER,
+                done INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(scope, op_id)) STRICT;",
+        )
+        .unwrap();
+        tables(&db).unwrap();
+        tables(&db).unwrap();
+        assert!(pending_asks(&db, "g").unwrap().is_empty());
     }
 
     #[test]
