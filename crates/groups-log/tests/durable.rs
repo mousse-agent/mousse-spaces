@@ -13,6 +13,7 @@ use std::path::Path;
 
 const G: [u8; 16] = [9; 16];
 const ANA: Stay = [1; 16];
+const SERVER: [u8; 32] = [60; 32];
 const PRIYA: Stay = [2; 16];
 const KIM: Stay = [3; 16];
 
@@ -21,11 +22,11 @@ fn key(n: u8) -> SoftwareKey {
 }
 
 fn open(path: &Path) -> SqliteKeeper {
-    SqliteKeeper::open(path, key(99), &key(1).public_key(), G, ANA).unwrap()
+    SqliteKeeper::open(path, key(99), &key(1).public_key(), G, ANA, SERVER).unwrap()
 }
 
 fn genesis() -> AccessState {
-    AccessState::genesis(G, &key(1).public_key(), ANA)
+    AccessState::genesis(G, &key(1).public_key(), ANA, SERVER)
 }
 
 fn state(k: &SqliteKeeper) -> AccessState {
@@ -37,7 +38,7 @@ fn member(k: &SqliteKeeper, op: u8, stay: Stay, present: bool) -> Entry {
         &key(1),
         G,
         [op; 16],
-        state(k).head,
+        state(k).seen(),
         Change::Member { stay, present },
     )
 }
@@ -169,14 +170,14 @@ fn a_damaged_or_foreign_file_is_refused() {
     drop(k);
     // Another Group's keeper can't open this file.
     assert!(matches!(
-        SqliteKeeper::open(&path, key(99), &key(1).public_key(), [8; 16], ANA),
+        SqliteKeeper::open(&path, key(99), &key(1).public_key(), [8; 16], ANA, SERVER),
         Err(KeeperError::Refused(Error::Invalid))
     ));
     // A changed byte in a stored entry stops the keeper from opening.
     let db = rusqlite_free_patch(&path);
     assert!(db);
     assert!(matches!(
-        SqliteKeeper::open(&path, key(99), &key(1).public_key(), G, ANA),
+        SqliteKeeper::open(&path, key(99), &key(1).public_key(), G, ANA, SERVER),
         Err(KeeperError::Refused(_))
     ));
 }

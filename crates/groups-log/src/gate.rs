@@ -1,12 +1,13 @@
 //! What a sender and a server check before restricted content goes anywhere.
 //!
 //! Both fail closed: without a fresh head proof from the keeper that matches
-//! their folded state, nothing restricted is sealed or released.
+//! their folded state, nothing restricted is sealed or released. A server
+//! also needs an independent witness to open, and must be the named writer.
 
 use crate::entry::Entry;
 use crate::fold::{fold, AccessState};
 use crate::keeper::{HeadProof, Receipt, SendIntent, SendReceipt};
-use crate::{Error, Hash, MessageId, Stay};
+use crate::{DeviceId, Error, Hash, MessageId, Stay};
 use mousse_net_core::identity::PublicKey;
 
 /// The newest confirmed position this device has seen, from any source. A
@@ -75,29 +76,72 @@ pub fn authorize_send(
 pub enum Closed {
     /// No fresh proof yet, or it didn't match.
     Unconfirmed,
-    /// The keeper is ahead: fold what it confirmed, then start again.
+    /// No independent witness agreed. A server and keeper restored together
+    /// from one old copy agree with each other, so their word alone isn't enough.
+    NoWitness,
+    /// The keeper or witness is ahead: fold what it confirmed, then start again.
     Behind,
     /// Another writer took over. This one never opens again.
     Fenced,
 }
 
-/// A server's view of one Group. It opens only after a fresh proof, on every
-/// start, and serves restricted content only with a keeper send receipt.
+/// A head proof and the nonce it was asked with.
+#[derive(Clone, Copy)]
+pub struct Answer<'a> {
+    pub proof: &'a HeadProof,
+    pub nonce: &'a [u8; 32],
+}
+
+impl Answer<'_> {
+    fn check(&self, key: &PublicKey, state: &AccessState) -> bool {
+        self.proof.verify(key).is_ok()
+            && self.proof.nonce == *self.nonce
+            && self.proof.group == state.group
+    }
+}
+
+fn matches(proof: &HeadProof, state: &AccessState) -> bool {
+    proof.position == state.position
+        && proof.head == state.head
+        && proof.generation == state.generation
+}
+
+/// A server's view of one Group, as the writer `me`. It opens only on every
+/// start after a fresh keeper proof and an independent witness agree with its
+/// state, and it releases restricted content only with a keeper send receipt
+/// and another fresh proof.
 pub struct ServerGate {
     keeper: PublicKey,
+    /// An independent copy that signs head proofs over the same log, such as
+    /// a second keeper in another failure domain. Without one the server
+    /// never opens.
+    witness: Option<PublicKey>,
+    me: DeviceId,
     state: AccessState,
     open: bool,
     fenced: bool,
+    /// The nonce this gate last asked with. Each answer is taken once.
+    asked: Option<[u8; 32]>,
 }
 
 impl ServerGate {
     /// A server starting from its stored state: closed until [`Self::start`].
-    pub fn new(keeper: PublicKey, stored: AccessState) -> Self {
+    pub fn new(
+        keeper: PublicKey,
+        witness: Option<PublicKey>,
+        me: DeviceId,
+        stored: AccessState,
+    ) -> Self {
+        // A witness with the keeper's own key is the same copy, not a second one.
+        let witness = witness.filter(|w| *w != keeper);
         Self {
             keeper,
+            witness,
+            me,
             state: stored,
             open: false,
             fenced: false,
+            asked: None,
         }
     }
 
@@ -109,58 +153,81 @@ impl ServerGate {
         self.open
     }
 
-    /// Open only when the keeper's fresh proof equals the stored state.
-    pub fn start(&mut self, proof: &HeadProof, nonce: &[u8; 32]) -> Result<(), Closed> {
-        self.open = false;
+    /// Record the nonce about to be sent to the keeper (and witness). The
+    /// caller draws it from a secure random source. The next `start` or
+    /// `release` accepts only proofs for this nonce, and only once, so a
+    /// recorded old proof can't be replayed.
+    pub fn ask(&mut self, nonce: [u8; 32]) {
+        self.asked = Some(nonce);
+    }
+
+    fn take(&mut self, nonce: &[u8; 32]) -> bool {
+        self.asked.take().is_some_and(|asked| asked == *nonce)
+    }
+
+    fn writer_check(&mut self) -> Result<(), Closed> {
+        if self.state.writer != self.me {
+            self.fenced = true;
+        }
         if self.fenced {
+            self.open = false;
             return Err(Closed::Fenced);
         }
-        if proof.verify(&self.keeper).is_err()
-            || proof.nonce != *nonce
-            || proof.group != self.state.group
-        {
+        Ok(())
+    }
+
+    /// Open only when this device is the current writer, and a fresh keeper
+    /// proof and a fresh proof from the independent witness both equal the
+    /// stored state.
+    pub fn start(&mut self, keeper: Answer, witness: Option<Answer>) -> Result<(), Closed> {
+        self.open = false;
+        let asked = self.take(keeper.nonce);
+        self.writer_check()?;
+        if !asked || !keeper.check(&self.keeper, &self.state) {
             return Err(Closed::Unconfirmed);
         }
-        if proof.position > self.state.position {
+        let (Some(key), Some(witness)) = (self.witness, witness) else {
+            return Err(Closed::NoWitness);
+        };
+        if witness.nonce != keeper.nonce || !witness.check(&key, &self.state) {
+            return Err(Closed::NoWitness);
+        }
+        if keeper.proof.position.max(witness.proof.position) > self.state.position {
             return Err(Closed::Behind);
         }
-        if proof.position < self.state.position
-            || proof.head != self.state.head
-            || proof.generation != self.state.generation
-        {
+        if !matches(keeper.proof, &self.state) || !matches(witness.proof, &self.state) {
             return Err(Closed::Unconfirmed);
         }
         self.open = true;
         Ok(())
     }
 
-    /// Take confirmed entries from the keeper. A fence moves the generation
-    /// past this server's, which then stays closed; `successor` is how the new
-    /// writer, which made the fence, says so.
-    pub fn catch_up(
-        &mut self,
-        confirmed: &[(Entry, Receipt)],
-        successor: bool,
-    ) -> Result<(), Error> {
-        let before = self.state.generation;
+    /// Take confirmed entries from the keeper. A fence that names another
+    /// writer closes this server for good; it can't say otherwise.
+    pub fn catch_up(&mut self, confirmed: &[(Entry, Receipt)]) -> Result<(), Error> {
         let next = fold(&self.state, confirmed, &self.keeper)?;
         self.open = false;
-        if next.generation != before && !successor {
-            self.fenced = true;
-        }
         self.state = next;
+        let _ = self.writer_check();
         Ok(())
     }
 
-    /// Whether to hand `content` to `reader`. Only with a keeper receipt for
-    /// exactly this content, naming this reader, at a head this server has.
+    /// Whether to hand `content` to `reader`, now. Needs a keeper receipt for
+    /// exactly this content naming this reader, and a fresh keeper proof that
+    /// nothing was confirmed since this server's state: a removal or a fence
+    /// confirmed meanwhile stops the release until the server catches up.
     pub fn release(
-        &self,
+        &mut self,
         receipt: &SendReceipt,
         content: &Hash,
         reader: &Stay,
+        now: Answer,
     ) -> Result<(), Error> {
-        if !self.open {
+        let asked = self.take(now.nonce);
+        if !self.open || self.fenced || self.state.writer != self.me {
+            return Err(Error::Unconfirmed);
+        }
+        if !asked || !now.check(&self.keeper, &self.state) || !matches(now.proof, &self.state) {
             return Err(Error::Unconfirmed);
         }
         receipt.verify(&self.keeper)?;

@@ -54,10 +54,25 @@ pub enum Change {
         right: RightId,
         version: u32,
     },
-    /// The next writer generation. Appends under the old one fail after it.
+    /// The next writer generation, and the one device that writes under it.
+    /// Appends under the old generation fail after it, and a server whose
+    /// device isn't `writer` never opens again.
     Fence {
         generation: u64,
+        writer: DeviceId,
     },
+}
+
+/// The confirmed position and head an author saw. Both are signed, so an
+/// entry can't be moved to another place in the log.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Seen {
+    pub position: u64,
+    pub head: Hash,
+}
+
+fn seen_value(s: &Seen) -> Value {
+    Value::Array(vec![Value::Uint(s.position), b(&s.head)])
 }
 
 /// One signed change, made against the head its author saw.
@@ -65,8 +80,8 @@ pub enum Change {
 pub struct Entry {
     pub group: GroupId,
     pub op: OpId,
-    /// The confirmed head the author saw. The keeper appends it only there.
-    pub seen: Hash,
+    /// Where the author saw the log. The keeper appends it only there.
+    pub seen: Seen,
     pub author: PublicKey,
     pub change: Change,
     pub signature: RawSignature,
@@ -128,7 +143,9 @@ fn change(c: &Change) -> Value {
         Change::RightRevoked { right, version } => {
             (6, vec![(2, b(right)), (3, Value::Uint((*version).into()))])
         }
-        Change::Fence { generation } => (7, vec![(2, Value::Uint(*generation))]),
+        Change::Fence { generation, writer } => {
+            (7, vec![(2, Value::Uint(*generation)), (3, b(writer))])
+        }
     };
     fields.insert(0, (1, Value::Uint(kind)));
     Value::Map(fields)
@@ -185,6 +202,17 @@ mod read {
     pub(super) fn list(v: Value) -> Result<Vec<Value>, Error> {
         match v {
             Value::Array(a) => Ok(a),
+            _ => Err(Error::Invalid),
+        }
+    }
+
+    pub(super) fn seen(v: Value) -> Result<Seen, Error> {
+        let mut parts = list(v)?.into_iter();
+        match (parts.next(), parts.next(), parts.next()) {
+            (Some(p), Some(h), None) => Ok(Seen {
+                position: uint(p)?,
+                head: fixed(h)?,
+            }),
             _ => Err(Error::Invalid),
         }
     }
@@ -263,9 +291,10 @@ mod read {
                 }
             }
             7 => {
-                let [_, g] = fields(v, [1, 2])?;
+                let [_, g, w] = fields(v, [1, 2, 3])?;
                 Change::Fence {
                     generation: uint(g)?,
+                    writer: fixed(w)?,
                 }
             }
             _ => return Err(Error::Invalid),
@@ -279,7 +308,7 @@ impl Entry {
         encode(&Value::Map(vec![
             (1, b(&self.group)),
             (2, b(&self.op)),
-            (3, b(&self.seen)),
+            (3, seen_value(&self.seen)),
             (4, b(self.author.as_bytes())),
             (5, change(&self.change)),
             (6, b(self.signature.as_bytes())),
@@ -295,7 +324,7 @@ impl Entry {
         let entry = Self {
             group: read::fixed(group)?,
             op: read::fixed(op)?,
-            seen: read::fixed(seen)?,
+            seen: read::seen(seen)?,
             author: PublicKey::from_sec1(&author).map_err(|_| Error::Invalid)?,
             change: read::change(c)?,
             signature: RawSignature::from_slice(&sig).map_err(|_| Error::Invalid)?,
@@ -312,14 +341,14 @@ impl Entry {
     fn signed_bytes(
         group: &GroupId,
         op: &OpId,
-        seen: &Hash,
+        seen: &Seen,
         author: &PublicKey,
         c: &Change,
     ) -> Vec<u8> {
         encode(&Value::Map(vec![
             (1, b(group)),
             (2, b(op)),
-            (3, b(seen)),
+            (3, seen_value(seen)),
             (4, b(author.as_bytes())),
             (5, change(c)),
         ]))
@@ -329,7 +358,7 @@ impl Entry {
         key: &SoftwareKey,
         group: GroupId,
         op: OpId,
-        seen: Hash,
+        seen: Seen,
         mut change: Change,
     ) -> Self {
         // Lists are kept in their encoded order, so a decoded entry equals this one.

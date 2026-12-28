@@ -20,7 +20,7 @@ use std::path::Path;
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS genesis (
     one INTEGER PRIMARY KEY CHECK(one = 1),
-    grp BLOB NOT NULL, owner BLOB NOT NULL, stay BLOB NOT NULL
+    grp BLOB NOT NULL, owner BLOB NOT NULL, stay BLOB NOT NULL, writer BLOB NOT NULL
 );
 CREATE TABLE IF NOT EXISTS entries (
     position INTEGER PRIMARY KEY, op BLOB NOT NULL UNIQUE, entry BLOB NOT NULL,
@@ -58,6 +58,8 @@ fn int(n: u64) -> Result<i64, KeeperError> {
     i64::try_from(n).map_err(|_| damaged())
 }
 
+/// group, owner, owner stay, first writer
+type GenesisRow = (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>);
 type Row = (i64, Vec<u8>, Vec<u8>, Vec<u8>, i64, Vec<u8>);
 /// content, readers, head, generation, position, signature
 type SendRow = (Vec<u8>, Vec<u8>, Vec<u8>, i64, i64, Vec<u8>);
@@ -78,34 +80,36 @@ impl SqliteKeeper {
         owner: &PublicKey,
         group: crate::GroupId,
         owner_stay: Stay,
+        writer: crate::DeviceId,
     ) -> Result<Self, KeeperError> {
-        let genesis = AccessState::genesis(group, owner, owner_stay);
+        let genesis = AccessState::genesis(group, owner, owner_stay, writer);
         let db = Connection::open(path).map_err(storage)?;
         db.execute_batch(
             "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000;",
         )
         .map_err(storage)?;
         db.execute_batch(SCHEMA).map_err(storage)?;
-        let row: Option<(Vec<u8>, Vec<u8>, Vec<u8>)> = db
-            .query_row("SELECT grp, owner, stay FROM genesis", [], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        let row: Option<GenesisRow> = db
+            .query_row("SELECT grp, owner, stay, writer FROM genesis", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
             })
             .optional()
             .map_err(storage)?;
         match row {
             None => {
                 db.execute(
-                    "INSERT INTO genesis VALUES(1,?,?,?)",
+                    "INSERT INTO genesis VALUES(1,?,?,?,?)",
                     params![
                         group.as_slice(),
                         owner.as_bytes().as_slice(),
-                        owner_stay.as_slice()
+                        owner_stay.as_slice(),
+                        writer.as_slice()
                     ],
                 )
                 .map_err(storage)?;
             }
-            Some((g, o, s)) => {
-                if g != group || o != owner.as_bytes() || s != owner_stay {
+            Some((g, o, s, w)) => {
+                if g != group || o != owner.as_bytes() || s != owner_stay || w != writer {
                     return Err(damaged());
                 }
             }

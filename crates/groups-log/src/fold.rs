@@ -4,7 +4,7 @@
 //! names the entry, the head before it and the writer generation. A pending
 //! change gives nobody anything.
 
-use crate::entry::{Change, Entry, Right, Subject};
+use crate::entry::{Change, Entry, Right, Seen, Subject};
 use crate::keeper::Receipt;
 use crate::{digest, DeviceId, Error, GroupId, Hash, RightId, RoleId, Stay};
 use mousse_net_core::identity::PublicKey;
@@ -27,6 +27,8 @@ pub struct AccessState {
     pub position: u64,
     pub head: Hash,
     pub generation: u64,
+    /// The one device that may write under `generation`.
+    pub writer: DeviceId,
     pub owner: DeviceId,
     pub admins: BTreeSet<DeviceId>,
     pub members: BTreeSet<Stay>,
@@ -40,17 +42,20 @@ pub struct AccessState {
 }
 
 impl AccessState {
-    /// A new Group: its owner's device and membership, writer generation 1.
-    pub fn genesis(group: GroupId, owner: &PublicKey, owner_stay: Stay) -> Self {
+    /// A new Group: its owner's device and membership, and its first
+    /// writer, generation 1.
+    pub fn genesis(group: GroupId, owner: &PublicKey, owner_stay: Stay, writer: DeviceId) -> Self {
         let owner = owner.fingerprint();
         let mut bytes = group.to_vec();
         bytes.extend_from_slice(&owner);
         bytes.extend_from_slice(&owner_stay);
+        bytes.extend_from_slice(&writer);
         Self {
             group,
             position: 0,
             head: digest(GENESIS, &bytes),
             generation: 1,
+            writer,
             owner,
             admins: BTreeSet::new(),
             members: BTreeSet::from([owner_stay]),
@@ -58,6 +63,14 @@ impl AccessState {
             rights: BTreeMap::new(),
             role_versions: BTreeMap::new(),
             right_versions: BTreeMap::new(),
+        }
+    }
+
+    /// Where an entry made now must say it saw the log.
+    pub fn seen(&self) -> Seen {
+        Seen {
+            position: self.position,
+            head: self.head,
         }
     }
 
@@ -90,7 +103,7 @@ impl AccessState {
         if entry.group != self.group {
             return Err(Error::Invalid);
         }
-        if entry.seen != self.head {
+        if entry.seen != self.seen() {
             return Err(Error::OutOfOrder);
         }
         let author = entry.author_id();
@@ -176,17 +189,21 @@ impl AccessState {
                     return Err(Error::StaleVersion);
                 }
             }
-            Change::Fence { generation } => {
+            Change::Fence { generation, writer } => {
                 if *generation != next.generation + 1 {
                     return Err(Error::StaleVersion);
+                }
+                if *writer == next.writer {
+                    return Err(Error::Invalid);
                 }
             }
         }
         let entry_hash = entry.hash();
         next.position += 1;
         next.head = next_head(&self.head, &entry_hash);
-        if let Change::Fence { generation } = entry.change {
+        if let Change::Fence { generation, writer } = entry.change {
             next.generation = generation;
+            next.writer = writer;
         }
         Ok(next)
     }

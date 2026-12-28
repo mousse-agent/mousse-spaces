@@ -228,7 +228,7 @@ impl MemoryKeeper {
                 Err(KeeperError::Conflict)
             };
         }
-        if entry.seen != self.state.head {
+        if entry.seen != self.state.seen() {
             return Err(self.stale());
         }
         let next = self.state.apply(entry).map_err(KeeperError::Refused)?;
