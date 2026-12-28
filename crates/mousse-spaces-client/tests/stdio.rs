@@ -1554,9 +1554,12 @@ async fn watch_pushes_changes_only_to_a_version_2_parent() {
     let mut p = Pipe::start(dir);
     p.hello();
     let started = p.call("groups.watch", &watch);
+    // The owner's first list sent the Group's local genesis, so the server
+    // offers private conversations to this watch.
     assert_eq!(
         started["result"],
-        json!({"groupId":handle,"channels":[{"channelId":general,"head":"0"}],"watchId":"1"})
+        json!({"groupId":handle,"channels":[{"channelId":general,"head":"0"}],
+            "private":true,"watchId":"1"})
     );
     // A message from another session arrives unsolicited.
     let owner = key(3);
