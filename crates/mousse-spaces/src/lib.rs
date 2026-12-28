@@ -5,6 +5,7 @@ mod bot;
 mod dispatch;
 mod gate;
 mod hooks;
+mod owner;
 mod pairing;
 mod private;
 pub use pairing::{CreatorCode, OnPaired};
