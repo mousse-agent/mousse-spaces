@@ -1179,6 +1179,16 @@ pub(crate) async fn raise_approvals(
     approval_trigger::raise(profile, group, only).await
 }
 
+/// A watch refused for good (removed, at connect or at subscribe): asks lost
+/// after their send are dropped, never recorded (`retry_asks` meets the same
+/// refusal and clears them). Gives back the refusal.
+async fn refused(profile: &mut Profile, handle: &str, f: Failure) -> Failure {
+    if private::asks_gone(f) {
+        private::retry_asks(profile, handle).await;
+    }
+    f
+}
+
 pub(crate) async fn watch(profile: &mut Profile, input: &str) -> Result<(Value, Watch)> {
     let req: WatchRequest = object(input)?;
     let channels = req
@@ -1239,14 +1249,7 @@ pub(crate) async fn watch(profile: &mut Profile, input: &str) -> Result<(Value, 
     let connected = connect(&profile.groups, &req.group_id).await;
     let mut client = match connected {
         Ok(client) => client,
-        Err(f) => {
-            // Refused for good (removed): asks lost after their send are
-            // dropped, never recorded (`retry_asks` finds the same refusal).
-            if private::asks_gone(f) {
-                private::retry_asks(profile, &req.group_id).await;
-            }
-            return Err(f);
-        }
+        Err(f) => return Err(refused(profile, &req.group_id, f).await),
     };
     // Offered on this session and not fenced by an owner change. Settings that
     // cannot be read leave it unoffered: fail closed.
@@ -1266,13 +1269,22 @@ pub(crate) async fn watch(profile: &mut Profile, input: &str) -> Result<(Value, 
             (*id, after)
         })
         .collect();
-    let (subscription, ack) = client
+    let subscribed = client
         .subscribe_with(spaces_client::SubscribeOptions {
             channels: &opts_channels,
             revision: last_revision,
             read_marks: &read_marks,
         })
-        .await?;
+        .await;
+    // A directory read that fails leaves private unoffered and goes on; a
+    // removed member is refused here at the latest.
+    let (subscription, ack) = match subscribed {
+        Ok(subscribed) => subscribed,
+        Err(e) => {
+            drop(client);
+            return Err(refused(profile, &req.group_id, e.into()).await);
+        }
+    };
     let listed: Vec<Value> = ack
         .channels
         .iter()

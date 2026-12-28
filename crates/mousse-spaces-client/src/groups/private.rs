@@ -2179,6 +2179,16 @@ mod tests {
     }
 
     #[test]
+    fn a_refusal_at_subscribe_drops_lost_asks_but_an_outage_keeps_them() {
+        // `groups::refused` clears pending asks only for a refusal for good.
+        assert!(asks_gone(Error::Denied.into()));
+        assert!(asks_gone(Failure("not_available")));
+        for e in [Error::Transport, Error::Busy, Error::StorageUnavailable] {
+            assert!(!asks_gone(e.into()));
+        }
+    }
+
+    #[test]
     fn leaving_forgets_the_old_membership_and_revokes_its_authority() {
         let db = Connection::open_in_memory().unwrap();
         tables(&db).unwrap();
