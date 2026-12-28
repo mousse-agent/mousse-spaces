@@ -8,13 +8,17 @@
 //!   refused, and a member who was removed can't append any more.
 //! - Receipts (`groups.owner.receipts.record`) and publications
 //!   (`groups.owner.publication.commit`) need a verified request chain from
-//!   the member's own requests stream, and nothing natively records one yet.
-//!   So here, before and after the restart, a record is refused, nothing is
-//!   stored, and a lookup stays `absent`: never a made-up row.
+//!   the member's own requests stream. Without a request (Jo never asked):
+//!   refused, nothing stored, a lookup stays `absent`. With one (Mina asks
+//!   her bot in a private conversation, which records the signed slip):
+//!   both are stored, read back unchanged after a killed client, a retry
+//!   with the same opId gives the first, and after the bot is removed or the
+//!   Group's owner changes a new one is refused.
 mod common;
 
 use common::{key, serve};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use spaces_client::Trust;
 use spaces_core::Command;
 use spaces_store::Service;
@@ -237,6 +241,275 @@ async fn the_owner_stream_survives_a_killed_client_and_ends_with_the_membership(
 
     p.kill();
     mina.kill();
+    stop.send(()).ok();
+    task.await.ok();
+}
+
+/// Desktop `stableStringify`: object keys sorted, `JSON.stringify` otherwise.
+fn stable(v: &Value) -> String {
+    match v {
+        Value::Object(m) => {
+            let mut keys: Vec<&String> = m.keys().collect();
+            keys.sort();
+            let fields: Vec<String> = keys
+                .into_iter()
+                .map(|k| format!("{}:{}", serde_json::to_string(k).unwrap(), stable(&m[k])))
+                .collect();
+            format!("{{{}}}", fields.join(","))
+        }
+        Value::Array(a) => format!("[{}]", a.iter().map(stable).collect::<Vec<_>>().join(",")),
+        other => serde_json::to_string(other).unwrap(),
+    }
+}
+
+/// Desktop `inputs.ts` `digest`.
+fn digest(v: &Value) -> String {
+    hex::encode(Sha256::digest(stable(v).as_bytes()))
+}
+
+/// The request a mention of `bot` in the send `op` makes (`private::request_id`).
+fn request_id(handle: &str, op: &str, bot: &str) -> String {
+    let d = Sha256::new()
+        .chain_update(b"mousse request v1")
+        .chain_update(handle.as_bytes())
+        .chain_update([0])
+        .chain_update(format!("{op}:{bot}").as_bytes())
+        .finalize();
+    hex::encode(&d[..16])
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn receipts_and_publications_survive_a_killed_client_and_end_with_the_owner() {
+    let root = Box::leak(Box::new(tempfile::tempdir().unwrap()));
+    let mut store = Service::open(root.path()).unwrap();
+    let g = store.create(&key(3), [1; 16], "Atlas", "Mina").unwrap();
+    let sam = store
+        .session(g.group, &key(3))
+        .unwrap()
+        .apply(
+            [2; 16],
+            1,
+            Command::Admit {
+                display: "Sam".into(),
+                key: key(5).public_key(),
+                admin: false,
+            },
+        )
+        .unwrap()
+        .id;
+    let general = hex::encode(g.general);
+    let (e, stop, task) = serve(store).await;
+    let dir = folder();
+    provision(dir.path(), &e, 8, g.group, 3);
+    let mut p = Pipe::start(dir.path());
+    let handle = enter(&mut p);
+    let h = handle.as_str().unwrap().to_owned();
+    let me =
+        p.call("groups.private.channels", &json!({"groupId":handle}))["result"]["memberId"].clone();
+
+    // Mina's own bot, in a private conversation with her, asked once.
+    let info = p.call("groups.info", &json!({"groupId":handle}))["result"].clone();
+    let registered = p.call(
+        "groups.bots.register",
+        &json!({"groupId":handle,"opId":"bot-1","expectedRevision":info["revision"],
+            "name":"Helper"}),
+    )["result"]
+        .clone();
+    let bot = registered["botId"].as_str().unwrap().to_owned();
+    let preview = p.call(
+        "groups.private.preview",
+        &json!({"groupId":handle,"channelId":general,"memberIds":[],"botIds":[bot]}),
+    )["result"]
+        .clone();
+    let started = p.call(
+        "groups.private.start",
+        &json!({"groupId":handle,"channelId":general,"memberIds":[],"botIds":[bot],
+            "clientMessageId":"start-1","text":"Calendar","mentions":[],
+            "audienceVersion":preview["version"]}),
+    );
+    let conversation = started["result"]["conversationId"].clone();
+    assert!(conversation.is_string(), "{started}");
+    let opened = p.call(
+        "groups.private.open",
+        &json!({"groupId":handle,"conversationId":conversation}),
+    )["result"]
+        .clone();
+    let audience = opened["audienceVersion"].clone();
+    let asked = p.call(
+        "groups.private.send",
+        &json!({"groupId":handle,"conversationId":conversation,"clientMessageId":"ask-1",
+            "text":"Helper, am I free at three?","mentions":[bot],"audienceVersion":audience}),
+    );
+    assert!(asked["result"]["receipt"].is_object(), "{asked}");
+    let request = request_id(&h, "ask-1", &bot);
+
+    // The receipt of the step, against Mina's live state.
+    let state = p.call("groups.owner.current", &json!({"groupId":handle}))["result"].clone();
+    assert_eq!(state["current"], true, "{state}");
+    let record = json!({"groupId":handle,"opId":"receipt-ok","receipt":{
+        "group":handle,"requestId":request,"step":request,"asker":me,"botIds":[bot],
+        "audienceVersion":audience,"rightsVersion":state["rightsVersion"],
+        "sourceVersion":state["sourceVersion"],"ability":"answer","result":"done"}});
+    let row = p.call("groups.owner.receipts.record", &record);
+    assert_eq!(row["result"]["botId"], bot, "{row}");
+    assert_eq!(row["result"]["receipt"]["requestId"], request);
+    let row = row["result"].clone();
+    // A retry with the same opId: the first row, not a second one.
+    assert_eq!(
+        p.call("groups.owner.receipts.record", &record)["result"],
+        row
+    );
+
+    // The answer, published once under its opId.
+    let fence = json!({"group":handle,"requestId":request,"step":request,
+        "audienceVersion":audience,"sourceVersion":state["sourceVersion"],
+        "rightsVersion":state["rightsVersion"],
+        "route":{"do":"go","place":conversation,"readers":[me],"botIds":[bot]}});
+    let message = json!({"kind":"answer","result":{"text":"Yes, free at three"}});
+    let op = digest(&json!([
+        "group-ability",
+        handle,
+        request,
+        request,
+        "answer"
+    ]));
+    let legacy = digest(&json!(["group-ability", handle, request, request, "reply"]));
+    let commitment = digest(&json!({"fence":fence,"message":message}));
+    let commit = json!({"opId":op,"commitment":commitment,"fence":fence,"message":message,
+        "legacyOpId":legacy});
+    let published = p.call("groups.owner.publication.commit", &commit);
+    assert_eq!(
+        published["result"],
+        json!({"opId":op,"commitment":commitment}),
+        "{published}"
+    );
+    assert_eq!(
+        p.call("groups.owner.publication.commit", &commit)["result"],
+        published["result"]
+    );
+
+    // Killed; a fresh process reads both back unchanged.
+    p.kill();
+    let mut p = Pipe::start(dir.path());
+    let handle = enter(&mut p);
+    let rows = p.call(
+        "groups.owner.receipts",
+        &json!({"groupId":handle,"botId":bot}),
+    );
+    assert_eq!(rows["result"]["records"], json!([row]), "{rows}");
+    assert_eq!(
+        p.call("groups.owner.receipts.record", &record)["result"],
+        row
+    );
+    let lookup = p.call(
+        "groups.owner.publication.lookup",
+        &json!({"groupId":handle,"opId":op}),
+    );
+    assert_eq!(lookup["result"], published["result"], "{lookup}");
+    assert_eq!(
+        p.call("groups.owner.publication.commit", &commit)["result"],
+        published["result"]
+    );
+
+    // The Group's owner changes (Mina hands it to Sam): a new receipt is refused.
+    let op_id = [42u8; 16];
+    let successor = e.open(&key(5), g.group).await.unwrap();
+    let acceptance = successor.accept_ownership(op_id).unwrap();
+    drop(successor);
+    let mut owner = e.open(&key(3), g.group).await.unwrap();
+    owner
+        .command(
+            op_id,
+            spaces_core::wire::Action::TransferOwner {
+                successor: sam,
+                acceptance,
+            },
+        )
+        .await
+        .unwrap();
+    drop(owner);
+    let mut later = record.clone();
+    later["opId"] = json!("receipt-after-owner");
+    let refused = p.call("groups.owner.receipts.record", &later);
+    assert!(refused.get("error").is_some(), "{refused}");
+    // What was stored stays as it was.
+    let rows = p.call(
+        "groups.owner.receipts",
+        &json!({"groupId":handle,"botId":bot}),
+    );
+    assert_eq!(rows["result"]["records"], json!([row]), "{rows}");
+
+    p.kill();
+    stop.send(()).ok();
+    task.await.ok();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_receipt_for_a_removed_bot_is_refused() {
+    let root = Box::leak(Box::new(tempfile::tempdir().unwrap()));
+    let mut store = Service::open(root.path()).unwrap();
+    let g = store.create(&key(3), [1; 16], "Atlas", "Mina").unwrap();
+    let general = hex::encode(g.general);
+    let (e, stop, task) = serve(store).await;
+    let dir = folder();
+    provision(dir.path(), &e, 8, g.group, 3);
+    let mut p = Pipe::start(dir.path());
+    let handle = enter(&mut p);
+    let h = handle.as_str().unwrap().to_owned();
+    let me =
+        p.call("groups.private.channels", &json!({"groupId":handle}))["result"]["memberId"].clone();
+    let info = p.call("groups.info", &json!({"groupId":handle}))["result"].clone();
+    let registered = p.call(
+        "groups.bots.register",
+        &json!({"groupId":handle,"opId":"bot-1","expectedRevision":info["revision"],
+            "name":"Helper"}),
+    )["result"]
+        .clone();
+    let bot = registered["botId"].as_str().unwrap().to_owned();
+    let preview = p.call(
+        "groups.private.preview",
+        &json!({"groupId":handle,"channelId":general,"memberIds":[],"botIds":[bot]}),
+    )["result"]
+        .clone();
+    let started = p.call(
+        "groups.private.start",
+        &json!({"groupId":handle,"channelId":general,"memberIds":[],"botIds":[bot],
+            "clientMessageId":"start-1","text":"Calendar","mentions":[],
+            "audienceVersion":preview["version"]}),
+    );
+    let conversation = started["result"]["conversationId"].clone();
+    let audience = p.call(
+        "groups.private.open",
+        &json!({"groupId":handle,"conversationId":conversation}),
+    )["result"]["audienceVersion"]
+        .clone();
+    p.call(
+        "groups.private.send",
+        &json!({"groupId":handle,"conversationId":conversation,"clientMessageId":"ask-1",
+            "text":"Helper?","mentions":[bot],"audienceVersion":audience}),
+    );
+    let request = request_id(&h, "ask-1", &bot);
+    // The bot is removed before the receipt is written.
+    let info = p.call("groups.info", &json!({"groupId":handle}))["result"].clone();
+    let removed = p.call(
+        "groups.bots.remove",
+        &json!({"groupId":handle,"opId":"bot-2","expectedRevision":info["revision"],
+            "botId":bot}),
+    );
+    assert!(removed["result"]["revision"].is_string(), "{removed}");
+    let state = p.call("groups.owner.current", &json!({"groupId":handle}))["result"].clone();
+    let record = json!({"groupId":handle,"opId":"receipt-1","receipt":{
+        "group":handle,"requestId":request,"step":request,"asker":me,"botIds":[bot],
+        "audienceVersion":audience,"rightsVersion":state["rightsVersion"],
+        "sourceVersion":state["sourceVersion"],"ability":"answer","result":"done"}});
+    let refused = p.call("groups.owner.receipts.record", &record);
+    assert!(refused.get("error").is_some(), "{refused}");
+    let rows = p.call(
+        "groups.owner.receipts",
+        &json!({"groupId":handle,"botId":bot}),
+    );
+    assert_eq!(rows["result"]["records"], json!([]), "{rows}");
+    p.kill();
     stop.send(()).ok();
     task.await.ok();
 }
