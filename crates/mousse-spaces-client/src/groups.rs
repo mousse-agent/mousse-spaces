@@ -1293,7 +1293,6 @@ pub(crate) async fn watch(profile: &mut Profile, input: &str) -> Result<(Value, 
     }
     // Verified once subscribed on a server that echoed `private-v0`.
     let verified = has_private.then(|| private::Verified::new(&req.group_id));
-    drop(client);
     // Asks lost after their send, checked afresh once this watch makes
     // private work available (before it, the session is not offered and
     // nothing could be recorded); never fails the watch.
