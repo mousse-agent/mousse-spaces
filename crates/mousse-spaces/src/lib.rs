@@ -5,6 +5,7 @@ mod bot;
 mod dispatch;
 mod hooks;
 mod pairing;
+mod private;
 pub use pairing::{CreatorCode, OnPaired};
 mod live;
 mod threads;
@@ -825,6 +826,13 @@ async fn session(
                     | "mentions"
                     | "send.status"
                     | "read.advance"
+                    | "private.list"
+                    | "private.start"
+                    | "private.send"
+                    | "private.open"
+                    | "private.add"
+                    | "private.remove"
+                    | "private.rekey"
             )
         }) else {
             let _ = timeout(

@@ -1147,6 +1147,13 @@ impl Engine {
                         }
                         body
                     }
+                    "private.list" => crate::private::list(&session, &r.body)?,
+                    "private.start" => crate::private::start(&session, &r.body)?,
+                    "private.send" => crate::private::send(&session, &r.body)?,
+                    "private.open" => crate::private::open(&session, &r.body)?,
+                    "private.add" => crate::private::add(&session, &r.body)?,
+                    "private.remove" => crate::private::remove(&session, &r.body)?,
+                    "private.rekey" => crate::private::rekey(&session, &r.body)?,
                     "channel.roster" => {
                         let (channel, list, after, limit) = ChannelRoster::parse(&r.body)?;
                         session
