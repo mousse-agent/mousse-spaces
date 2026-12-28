@@ -50,6 +50,9 @@ fn open(
     e: &mousse_spaces_client::Endpoint,
     enrolled: Vec<Enrollment>,
 ) -> Profile {
+    // A profile folder only its owner may enter, as the profile requires.
+    #[cfg(unix)]
+    common::protect(root, 0o700);
     Profile::open(root, [id; 16], e.clone(), enrolled).unwrap()
 }
 

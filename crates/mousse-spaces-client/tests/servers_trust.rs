@@ -25,7 +25,16 @@ fn now() -> u64 {
 
 /// A fresh install: its private folder and profile ID, no server.
 fn fresh(root: &Path, id: u8) -> Profile {
+    private(root);
     Profile::open_servers(root, [id; 16], vec![]).unwrap()
+}
+
+/// A profile folder only its owner may enter, as the profile requires.
+fn private(root: &Path) {
+    #[cfg(unix)]
+    common::protect(root, 0o700);
+    #[cfg(not(unix))]
+    let _ = root;
 }
 
 /// The server `e` as a link names it.
@@ -139,6 +148,7 @@ struct Desk {
 
 impl Desk {
     async fn open(root: &Path, e: &mousse_spaces_client::Endpoint, group: [u8; 16]) -> Self {
+        private(root);
         let mut profile = Profile::open(
             root,
             [1; 16],
