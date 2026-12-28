@@ -863,6 +863,17 @@ pub(crate) async fn dispatch(profile: &mut Profile, op: Operation, input: &str) 
                 )
                 .await;
             }
+            // A member pass accepted: the draft jobs the hello-time
+            // announcement skipped for this Group are announced now, once,
+            // with the pass live (no other request or watch needed). Bounded;
+            // never changes the supply's outcome.
+            if let Some(handle) = hosted::open_pass_group(profile, input) {
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_secs(20),
+                    Box::pin(approval_trigger::announce_waiting(profile, &handle)),
+                )
+                .await;
+            }
             Ok(supplied)
         }
         Operation::IssuersSet => hosted::issuers(profile, input),

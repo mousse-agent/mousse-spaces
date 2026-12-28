@@ -944,14 +944,7 @@ async fn hosted_policy_reads_and_wakes_are_offered_verified_and_fail_closed() {
     // Cold start: the member pass is asked for and nothing is read; one
     // retry after the supply reads the same verified state.
     kill(std::mem::replace(&mut h.p, Pipe::start(h.dir.path())));
-    // The hello-time draft announcement may ask for the pass on its own.
-    let announced = hello_cold(&mut h.p);
-    assert!(
-        announced
-            .iter()
-            .all(|e| e["ev"] == "pass.needed" && e["purpose"] == "open" && e["groupId"] == group),
-        "{announced:?}"
-    );
+    h.p.call("hello", &json!({"version":2}));
     let (events, cold) = h.p.call("groups.owner.current", &at);
     assert_eq!(cold["error"], "pass_required", "{cold}");
     let asked = needs(&events);
@@ -1710,18 +1703,6 @@ fn rows(dir: &Path, table: &str) -> i64 {
         .unwrap()
 }
 
-/// A version 2 hello on a fresh process, and the events written after its
-/// reply: for a profile that runs a personal bot, the hello-time draft
-/// announcement (`announce_drafts`) connects on its own and, with no pass
-/// held, asks for one. Drained here with a call that needs neither a Group
-/// nor a pass, so the next call's events are that call's alone.
-fn hello_cold(p: &mut Pipe) -> Vec<Value> {
-    p.call("hello", &json!({"version":2}));
-    let (events, bare) = p.call("groups.owner.session", &json!({}));
-    assert!(bare["result"]["ownerId"].is_string(), "{bare}");
-    events
-}
-
 /// Stops `h`'s client (it holds `client.sqlite` exclusively while it runs),
 /// runs `f` on the closed profile folder, then starts a fresh, cold client
 /// (version 2 hello, no pass in memory) in its place.
@@ -1730,7 +1711,7 @@ fn offline<T>(h: &mut Hosted, f: impl FnOnce(&Path) -> T) -> T {
     let _ = h.p.0.wait();
     let out = f(h.dir.path());
     h.p = Pipe::start(h.dir.path());
-    hello_cold(&mut h.p);
+    h.p.call("hello", &json!({"version":2}));
     out
 }
 
@@ -2229,5 +2210,109 @@ async fn hosted_rights_narrowed_to_an_empty_role_verify_and_let_nobody_ask() {
     for m in [jo.p, h.p] {
         kill(m);
     }
+    let _ = h.stop.send(());
+}
+
+/// The draft jobs announced among `events`.
+fn draft_needed(events: &[Value]) -> Vec<&Value> {
+    events
+        .iter()
+        .filter(|e| e["ev"] == "groups.approvals.draft.needed")
+        .collect()
+}
+
+/// The hello-time draft announcement never connects to a hosted Group
+/// without a live member pass, so it asks for nothing on its own: on a cold
+/// process the first, unrelated request's reply carries exactly its own
+/// events. The waiting job is announced once, by the first supply of a live,
+/// matching member pass: not by a refused (forged) pass, which also gives no
+/// access, nor by one too close to expiry, nor again by a second supply.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cold_hello_asks_for_nothing_and_a_live_member_pass_announces_the_waiting_draft_once() {
+    let mut h = hosted().await;
+    let mut jo = join(&mut h, 0x21, "Jo");
+    let (group, channel) = (h.group.clone(), h.channel.clone());
+    let bot = personal_bot(&mut h);
+    // Jo may ask the bot and have its private answers: a card for Jo's
+    // request waits for the bot's draft.
+    let (version, roles) = rights_version(&mut h.p, &group, &bot);
+    let save = json!({"groupId":group,"opId":"grant-private","expectedVersion":version,
+        "botId":bot,"rolesVersion":roles,
+        "abilities":[{"abilityId":"answer","version":1,
+            "to":[{"kind":"person","memberId":jo.id}]}],
+        "privateAnswers":[{"kind":"person","memberId":jo.id}]});
+    let (_, saved) = h.p.call("groups.rights.save", &save);
+    assert!(saved["result"].is_object(), "{saved}");
+    ask_privately(&mut jo, &bot, "q-draft", "What did we decide?").expect("Jo may ask");
+
+    // The owner's scan, with the bot's own pass: the job is drawn.
+    let (events, _) = h.p.call(
+        "groups.watch",
+        &json!({"groupId":group,"channelIds":[channel]}),
+    );
+    let mut jobs: Vec<Value> = draft_needed(&events).into_iter().cloned().collect();
+    if let Some(need) = bot_needs(&events).first().cloned().cloned() {
+        let bot_key =
+            PublicKey::from_sec1(&hex::decode(need["botPublicKey"].as_str().unwrap()).unwrap())
+                .unwrap();
+        let bot_pass = supplied(
+            h.port,
+            "bot",
+            7,
+            &bot_key,
+            json!({"botKeyHash":need["botKeyHash"]}),
+        );
+        let (events, ok) = h.p.call("groups.pass.supply", &bot_pass);
+        assert_eq!(ok["result"], json!({}), "{ok}");
+        jobs.extend(draft_needed(&events).into_iter().cloned());
+    }
+    let job = jobs
+        .first()
+        .unwrap_or_else(|| panic!("no draft job drawn"))
+        .clone();
+    assert_eq!(job["groupId"], group, "{job}");
+    assert!(jobs.iter().all(|j| j["jobId"] == job["jobId"]), "{jobs:?}");
+
+    // A cold process: the hello announces nothing and asks for nothing, so
+    // an unrelated request right after it gets exactly its own events.
+    kill(std::mem::replace(&mut h.p, Pipe::start(h.dir.path())));
+    h.p.call("hello", &json!({"version":2}));
+    let (events, bare) = h.p.call("groups.owner.session", &json!({}));
+    assert!(bare["result"]["ownerId"].is_string(), "{bare}");
+    assert_eq!(events, Vec::<Value>::new(), "no hello-time events");
+
+    // A refused (forged) pass: no announcement, and no access after it.
+    let (forged_bytes, forged_expires) = pass(&key(0x22), &h.device, "open", 120_000);
+    let mut forged = open_pass(&h);
+    forged["pass"] = json!(forged_bytes);
+    forged["expires"] = json!(forged_expires);
+    let (events, refused) = h.p.call("groups.pass.supply", &forged);
+    assert!(refused.get("result").is_none(), "{refused}");
+    assert!(draft_needed(&events).is_empty(), "{events:?}");
+    let at = json!({"groupId":group});
+    let (events, denied) = h.p.call("groups.owner.session", &at);
+    assert_eq!(denied["error"], "pass_required", "{denied}");
+    assert_eq!(needs(&events).len(), 1, "{events:?}");
+    assert!(draft_needed(&events).is_empty(), "{events:?}");
+
+    // A pass too close to expiry is accepted but not live: still nothing.
+    let short = open_pass_for(&h, 9_000);
+    let (events, ok) = h.p.call("groups.pass.supply", &short);
+    assert_eq!(ok["result"], json!({}), "{ok}");
+    assert!(draft_needed(&events).is_empty(), "{events:?}");
+    assert!(needs(&events).is_empty(), "{events:?}");
+
+    // The first live matching pass announces the waiting job, once, and
+    // asks for nothing.
+    let live = open_pass(&h);
+    let (events, ok) = h.p.call("groups.pass.supply", &live);
+    assert_eq!(ok["result"], json!({}), "{ok}");
+    assert_eq!(draft_needed(&events), vec![&job], "{events:?}");
+    assert!(needs(&events).is_empty(), "{events:?}");
+    let (events, ok) = h.p.call("groups.pass.supply", &open_pass(&h));
+    assert_eq!(ok["result"], json!({}), "{ok}");
+    assert!(draft_needed(&events).is_empty(), "once: {events:?}");
+    kill(jo.p);
+    kill(h.p);
     let _ = h.stop.send(());
 }
