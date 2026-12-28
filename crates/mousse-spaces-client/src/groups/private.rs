@@ -67,6 +67,8 @@ struct Authority {
     verified: bool,
     /// Bumped on every revocation; each watch of the Group hears it.
     revoked: tokio::sync::watch::Sender<u64>,
+    /// Bumped when the Group's per-Group private availability flips.
+    features: tokio::sync::watch::Sender<u64>,
 }
 
 /// By Group handle. Private conversations are offered and served only while
@@ -84,24 +86,35 @@ pub(super) struct Verified {
     handle: String,
     /// Changes when the Group's authority is revoked.
     pub(super) revoked: tokio::sync::watch::Receiver<u64>,
+    /// Changes when the Group's private availability flips.
+    pub(super) features: tokio::sync::watch::Receiver<u64>,
 }
 
 impl Verified {
     pub(super) fn new(handle: &str) -> Self {
-        let revoked = with(|map| {
+        // A watch start or resume: a new chance for the per-Group proof.
+        next_proof(handle);
+        let (revoked, features) = with(|map| {
             let a = map.entry(handle.to_owned()).or_insert_with(|| Authority {
                 watches: 0,
                 verified: false,
                 revoked: tokio::sync::watch::channel(0).0,
+                features: tokio::sync::watch::channel(0).0,
             });
             a.watches += 1;
             a.verified = true;
-            a.revoked.subscribe()
+            (a.revoked.subscribe(), a.features.subscribe())
         })
-        .unwrap_or_else(|| tokio::sync::watch::channel(0).1);
+        .unwrap_or_else(|| {
+            (
+                tokio::sync::watch::channel(0).1,
+                tokio::sync::watch::channel(0).1,
+            )
+        });
         Self {
             handle: handle.to_owned(),
             revoked,
+            features,
         }
     }
 }
@@ -124,6 +137,8 @@ impl Drop for Verified {
 /// Nothing is cached beyond this flag: features and conversation keys are read
 /// afresh by each request. Call it BEFORE telling anyone.
 pub(super) fn revoke(handle: &str) {
+    // A watch event: a refused proof may be tried again.
+    next_proof(handle);
     with(|map| {
         if let Some(a) = map.get_mut(handle) {
             a.verified = false;
@@ -168,6 +183,81 @@ fn offered(handle: &str, echoes: bool, unchanged: bool) -> Result<()> {
     Ok(())
 }
 
+// ——— Per-Group availability ———
+//
+// The session's `private-v0` echo reflects the server-wide gate. Whether
+// this Group may use it is proven with an ordinary `private.list`, which the
+// server answers only after its own per-Group checks (gate configuration,
+// genesis permit, gate). Only a refusal is remembered, and only until the
+// next watch event; success is never remembered and grants nothing: every
+// private operation is still checked by the server when it runs.
+
+/// How long one proof may take before it counts as refused.
+const PROOF_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+#[derive(Default)]
+struct Availability {
+    /// Bumped on every watch start, resume or revocation.
+    generation: u64,
+    /// The generation at which a proof was refused.
+    refused_at: Option<u64>,
+    /// What features last said, to tell the watches only on a flip.
+    last: Option<bool>,
+}
+
+static AVAILABILITY: std::sync::Mutex<BTreeMap<String, Availability>> =
+    std::sync::Mutex::new(BTreeMap::new());
+
+fn next_proof(handle: &str) {
+    if let Ok(mut map) = AVAILABILITY.lock() {
+        map.entry(handle.to_owned()).or_default().generation += 1;
+    }
+}
+
+/// A refusal remembered since the last watch event.
+fn refused(handle: &str) -> bool {
+    AVAILABILITY.lock().is_ok_and(|map| {
+        map.get(handle)
+            .is_some_and(|a| a.refused_at == Some(a.generation))
+    })
+}
+
+/// Remember a proof's outcome (a refusal only) and tell the Group's watches
+/// when availability flipped.
+fn proven(handle: &str, ok: bool) {
+    let flipped = AVAILABILITY.lock().is_ok_and(|mut map| {
+        let a = map.entry(handle.to_owned()).or_default();
+        a.refused_at = (!ok).then_some(a.generation);
+        let flipped = a.last.is_some_and(|last| last != ok);
+        a.last = Some(ok);
+        flipped
+    });
+    if flipped {
+        with(|map| {
+            if let Some(a) = map.get_mut(handle) {
+                a.features.send_modify(|n| *n += 1);
+            }
+        });
+    }
+}
+
+/// Prove this Group's private availability with one `private.list`, at most
+/// once per watch event when refused. Refused, unavailable or slow: false.
+async fn prove(client: &mut Session<'_>, handle: &str, d: &GroupDirectory) -> bool {
+    if refused(handle) {
+        return false;
+    }
+    let ok = match d.channels.first() {
+        Some(channel) => matches!(
+            tokio::time::timeout(PROOF_TIMEOUT, client.private_list(channel.id)).await,
+            Ok(Ok(_))
+        ),
+        None => false,
+    };
+    proven(handle, ok);
+    ok
+}
+
 /// What `groups.features` adds for this Group, and its `private` answer.
 ///
 /// Methods: all nine, only when its server echoed `private-v0` on this
@@ -175,9 +265,10 @@ fn offered(handle: &str, echoes: bool, unchanged: bool) -> Result<()> {
 /// since its genesis.
 ///
 /// `private`, for the handover warning only and never for a decision: `true`
-/// when this session's server echoed `private-v0` and no owner change fences
-/// the Group, `false` only when it definitively did not or the Group is
-/// fenced, `None` when that is not known.
+/// when this session's server echoed `private-v0`, no owner change fences the
+/// Group, and this Group's last proof succeeded; `false` only when the server
+/// definitively did not echo it or the Group is fenced; `None` when that is
+/// not known, including a refused, unavailable or slow proof.
 pub(super) async fn features(
     client: &mut Session<'_>,
     handle: &str,
@@ -197,11 +288,19 @@ pub(super) async fn features(
         return Ok((&[], None));
     };
     let unchanged = owner_unchanged(client, &d).await;
-    let methods: &'static [&'static str] = match offered(handle, true, unchanged) {
+    if !unchanged {
+        // Fenced: the authority goes (watches told), and private is off.
+        let _ = offered(handle, true, false);
+        return Ok((&[], Some(false)));
+    }
+    if !prove(client, handle, &d).await {
+        return Ok((&[], None));
+    }
+    let methods: &'static [&'static str] = match offered(handle, true, true) {
         Ok(()) => &METHODS,
         Err(_) => &[],
     };
-    Ok((methods, Some(unchanged)))
+    Ok((methods, Some(true)))
 }
 
 /// Whether the Group's owner is unchanged since its genesis, by the server's
@@ -1405,6 +1504,31 @@ mod tests {
             json!([{"memberId":hex::encode([4u8;16]),
                 "devicePublicKey":hex::encode(device.as_bytes())}])
         );
+    }
+
+    #[test]
+    fn a_refused_proof_is_remembered_only_until_the_next_watch_event() {
+        let h = "h-proof";
+        let mut w = Verified::new(h);
+        assert!(!refused(h));
+        proven(h, true);
+        // Success is never remembered.
+        assert!(!refused(h));
+        w.features.borrow_and_update();
+        proven(h, false);
+        assert!(refused(h));
+        // A flip tells the Group's watches.
+        assert!(w.features.has_changed().unwrap());
+        w.features.borrow_and_update();
+        proven(h, false);
+        assert!(!w.features.has_changed().unwrap());
+        // The next watch event lets the proof run again.
+        revoke(h);
+        assert!(!refused(h));
+        proven(h, false);
+        let w2 = Verified::new(h);
+        assert!(!refused(h));
+        drop((w, w2));
     }
 
     #[test]
