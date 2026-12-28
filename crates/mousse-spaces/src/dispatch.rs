@@ -586,6 +586,11 @@ impl std::fmt::Display for UpdateRequired {
 }
 impl std::error::Error for UpdateRequired {}
 
+/// The frames served only to a session that declared `private-v0`.
+fn private_kind(kind: &str) -> bool {
+    kind.starts_with("private.") || matches!(kind, "bot.bind" | "bot.keys")
+}
+
 fn single(body: &[u8]) -> Result<Vec<u8>> {
     let mut f = Fields::decode(body)?;
     let value = f.bytes(1)?;
@@ -1050,6 +1055,12 @@ impl Engine {
                     upload,
                 },
             ) if proof.group() == r.group => {
+                // Private frames, and the bot keys that rest on them, exist
+                // only for a session that declared `private-v0`; any other
+                // is refused as for a frame this server does not know.
+                if !features.private && private_kind(kind) {
+                    return Err(wire::Invalid.into());
+                }
                 let session = match (&self.backend, grant.as_deref().copied()) {
                     (Backend::Managed(m), Some(live)) => {
                         ensure(!m.denials.denied_since(&live.endpoint_ref, live.denial_seq))?;
