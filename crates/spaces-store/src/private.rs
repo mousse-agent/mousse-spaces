@@ -32,12 +32,18 @@ pub struct PrivateRow {
     pub channel: Id,
     /// The channel message it is under.
     pub under: Id,
-    /// Replies this reader can read: exactly those from `reads_from` on.
+    /// Replies this reader can read: exactly those from `reads_from` on
+    /// and above `floor`.
     pub count: u64,
     /// Distinct authors of those replies, in the order of their first one.
     pub repliers: Vec<Replier>,
     /// The first sequence this reader may read (1 unless added later).
     pub reads_from: u64,
+    /// The conversation's highest sequence, purged replies included.
+    pub head: u64,
+    /// The retention floor: replies at or below it are purged or hidden by
+    /// retention, never counted and never returned.
+    pub floor: u64,
     pub readers: Vec<Id>,
     pub bots: Vec<Id>,
 }
@@ -105,7 +111,20 @@ fn tables(db: &Connection) -> Result<()> {
             member BLOB NOT NULL CHECK(length(member)=16),
             bot BLOB CHECK(bot IS NULL OR length(bot)=16),
             signed BLOB NOT NULL,
+            digest BLOB NOT NULL CHECK(length(digest)=32),
+            committed INTEGER NOT NULL,
             PRIMARY KEY(conversation,seq)
+         ) STRICT;
+         CREATE TABLE IF NOT EXISTS private_floor (
+            conversation BLOB PRIMARY KEY CHECK(length(conversation)=16),
+            seq INTEGER NOT NULL CHECK(seq>0)
+         ) STRICT;
+         CREATE TABLE IF NOT EXISTS private_purged (
+            id BLOB PRIMARY KEY CHECK(length(id)=16),
+            conversation BLOB NOT NULL CHECK(length(conversation)=16),
+            seq INTEGER NOT NULL CHECK(seq>0),
+            epoch INTEGER NOT NULL CHECK(epoch>0),
+            digest BLOB NOT NULL CHECK(length(digest)=32)
          ) STRICT;
          CREATE TABLE IF NOT EXISTS private_keys (
             conversation BLOB NOT NULL CHECK(length(conversation)=16),
@@ -153,39 +172,180 @@ fn group_owner(db: &Connection) -> Result<Id> {
     )?)
 }
 
+/// Whether `member`'s removal from the Group is pending: proposed but not
+/// yet confirmed by the keeper. Until it settles they read and send nothing
+/// private, nor do their bots.
+fn pending(db: &Connection, member: Id) -> Result<bool> {
+    if !crate::bots::has_table(db, "private_pending")? {
+        return Ok(false);
+    }
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM private_pending WHERE member=?)",
+        [member],
+        |r| r.get(0),
+    )?)
+}
+
 /// Whether `actor` reads conversation `id`, and from which sequence. A bot
-/// reads only conversations it is in; a person only those they are a reader of.
+/// reads only conversations it is in; a person only those they are a reader
+/// of. No one whose removal is pending reads anything, nor do their bots.
 fn reads_from(db: &Connection, actor: &Principal, id: Id) -> Result<Option<u64>> {
     if !exists(db)? {
         return Ok(None);
     }
     match actor {
-        Principal::Person { id: me, .. } => db
-            .query_row(
+        Principal::Person { id: me, .. } => {
+            if pending(db, *me)? {
+                return Ok(None);
+            }
+            db.query_row(
                 "SELECT reads_from FROM private_readers WHERE conversation=? AND member=?",
                 params![id, me],
                 |r| r.get::<_, i64>(0),
             )
             .optional()?
             .map(counter)
-            .transpose(),
+            .transpose()
+        }
         Principal::Bot(bot) => {
-            let inside: bool = db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM private_bots WHERE conversation=? AND bot=?)",
-                params![id, bot],
-                |r| r.get(0),
-            )?;
-            Ok(inside.then_some(1))
+            let owner: Option<Id> = db
+                .query_row(
+                    "SELECT b.owner FROM private_bots p JOIN bots b ON b.id=p.bot
+                     WHERE p.conversation=? AND p.bot=?",
+                    params![id, bot],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            match owner {
+                Some(owner) if !pending(db, owner)? => Ok(Some(1)),
+                _ => Ok(None),
+            }
         }
     }
 }
 
+fn stored_floor(db: &Connection, id: Id) -> Result<u64> {
+    if !crate::bots::has_table(db, "private_floor")? {
+        return Ok(0);
+    }
+    counter(
+        db.query_row(
+            "SELECT seq FROM private_floor WHERE conversation=?",
+            [id],
+            |r| r.get(0),
+        )
+        .optional()?
+        .unwrap_or(0),
+    )
+}
+
+/// The highest sequence, purged replies included, so none is reused.
 fn head(db: &Connection, id: Id) -> Result<u64> {
-    counter(db.query_row(
+    let stored = counter(db.query_row(
         "SELECT coalesce(max(seq),0) FROM private_messages WHERE conversation=?",
         [id],
         |r| r.get(0),
+    )?)?;
+    Ok(stored.max(stored_floor(db, id)?))
+}
+
+/// The highest sequence N such that every stored reply up to N is past the
+/// cutoff, as for channels in [`crate::retention`].
+fn prefix(db: &Connection, id: Id, cut: i64) -> Result<u64> {
+    if cut == 0 {
+        return Ok(0);
+    }
+    counter(db.query_row(
+        "SELECT coalesce(
+            (SELECT min(seq)-1 FROM private_messages WHERE conversation=?1 AND committed>=?2),
+            (SELECT max(seq) FROM private_messages WHERE conversation=?1),
+            0)",
+        params![id, cut],
+        |r| r.get(0),
     )?)
+}
+
+/// Replies at or below this are purged or hidden by retention: always a
+/// contiguous prefix, never counted, never returned.
+fn retention_floor(db: &Connection, id: Id, now: u64) -> Result<u64> {
+    let hidden = prefix(db, id, crate::retention::cutoff(db, now)?)?;
+    Ok(hidden.max(stored_floor(db, id)?))
+}
+
+/// Delete a conversation's expired prefix. Keep a tombstone of each reply,
+/// so a retry still answers with its sequence, and drop the key records
+/// that neither a remaining reply nor the current epoch needs.
+fn purge_conversation(db: &Connection, id: Id, cut: i64) -> Result<()> {
+    let upto = integer(prefix(db, id, cut)?)?;
+    if upto == 0 {
+        return Ok(());
+    }
+    db.execute(
+        "INSERT INTO private_floor VALUES(?1,?2)
+         ON CONFLICT(conversation) DO UPDATE SET seq=max(seq,excluded.seq)",
+        params![id, upto],
+    )?;
+    db.execute(
+        "INSERT OR IGNORE INTO private_purged
+         SELECT id,conversation,seq,epoch,digest FROM private_messages
+         WHERE conversation=? AND seq<=?",
+        params![id, upto],
+    )?;
+    db.execute(
+        "DELETE FROM private_messages WHERE conversation=? AND seq<=?",
+        params![id, upto],
+    )?;
+    db.execute(
+        "DELETE FROM private_keys WHERE conversation=?1
+         AND epoch<(SELECT epoch FROM private_conversations WHERE id=?1)
+         AND epoch NOT IN (SELECT epoch FROM private_messages WHERE conversation=?1)",
+        [id],
+    )?;
+    Ok(())
+}
+
+/// Purge every private conversation's expired replies. Reads hide them
+/// already; this frees the space. For the retention path (policy change).
+// Wired at stage 4 integration (retention::set, the gate's removal path).
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn purge(db: &Connection, now: u64) -> Result<()> {
+    let cut = crate::retention::cutoff(db, now)?;
+    if cut == 0 || !exists(db)? {
+        return Ok(());
+    }
+    let ids = {
+        let mut q = db.prepare("SELECT id FROM private_conversations")?;
+        let rows = q.query_map([], |r| r.get::<_, Id>(0))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    for id in ids {
+        purge_conversation(db, id, cut)?;
+    }
+    Ok(())
+}
+
+/// Mark `member`'s removal from the Group pending: from now on, in this
+/// transaction and after, they and their bots read and send nothing private.
+/// Call when the removal is proposed, before the keeper confirms it.
+// Wired at stage 4 integration (retention::set, the gate's removal path).
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn mark_pending(db: &Connection, member: Id) -> Result<()> {
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS private_pending (
+            member BLOB PRIMARY KEY CHECK(length(member)=16)
+         ) STRICT;",
+    )?;
+    db.execute("INSERT OR IGNORE INTO private_pending VALUES(?)", [member])?;
+    Ok(())
+}
+
+/// The keeper refused `member`'s removal: they read as before. A confirmed
+/// removal is cleared by [`forget_member`].
+pub(crate) fn clear_pending(db: &Connection, member: Id) -> Result<()> {
+    if crate::bots::has_table(db, "private_pending")? {
+        db.execute("DELETE FROM private_pending WHERE member=?", [member])?;
+    }
+    Ok(())
 }
 
 fn current_epoch(db: &Connection, id: Id) -> Result<u64> {
@@ -271,17 +431,18 @@ fn store_key(db: &Connection, id: Id, epoch: u64, key: &EpochKey) -> Result<()> 
 /// Store a reply after checking it is the caller's own, for this
 /// conversation, sealed under the current epoch's key.
 fn append(
+    session: &Session<'_>,
     db: &Connection,
     actor: &Principal,
-    key: &spaces_core::PublicKey,
-    group: Id,
     id: Id,
     epoch: u64,
     signed: &[u8],
+    now: u64,
 ) -> Result<u64> {
-    let (m, _) = Message::verify(signed).map_err(|_| Denied)?;
+    let (m, digest) = Message::verify(signed).map_err(|_| Denied)?;
     let (member, bot) = reader(db, actor)?;
-    if m.group != group || m.channel != id || m.author != *key || m.member != member {
+    if m.group != session.group || m.channel != id || m.author != session.key || m.member != member
+    {
         return Err(Denied.into());
     }
     if reads_from(db, actor, id)?.is_none() {
@@ -308,6 +469,28 @@ fn append(
             Err(Conflict.into())
         };
     }
+    // So is one retention already purged, by its digest.
+    if let Some((conversation, seq, at, stored)) = db
+        .query_row(
+            "SELECT conversation,seq,epoch,digest FROM private_purged WHERE id=?",
+            [m.id],
+            |r| {
+                Ok((
+                    r.get::<_, Id>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, [u8; 32]>(3)?,
+                ))
+            },
+        )
+        .optional()?
+    {
+        return if conversation == id && stored == digest && counter(at)? == epoch {
+            counter(seq)
+        } else {
+            Err(Conflict.into())
+        };
+    }
     let current = current_epoch(db, id)?;
     let keyed: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM private_keys WHERE conversation=? AND epoch=?)",
@@ -317,10 +500,11 @@ fn append(
     if epoch != current || !keyed {
         return Err(crate::Error::ReadersChanged);
     }
+    purge_conversation(db, id, crate::retention::cutoff(db, now)?)?;
     let seq = head(db, id)?.checked_add(1).ok_or(Limit)?;
     db.execute(
-        "INSERT INTO private_messages(conversation,seq,epoch,id,member,bot,signed)
-         VALUES(?,?,?,?,?,?,?)",
+        "INSERT INTO private_messages(conversation,seq,epoch,id,member,bot,signed,digest,committed)
+         VALUES(?,?,?,?,?,?,?,?,?)",
         params![
             id,
             integer(seq)?,
@@ -328,7 +512,9 @@ fn append(
             m.id,
             member,
             bot,
-            signed
+            signed,
+            digest,
+            integer(now)?
         ],
     )?;
     Ok(seq)
@@ -390,7 +576,7 @@ impl Session<'_> {
                 if existing != (channel, under, me) || record.as_ref() != Some(&key.record) {
                     return Err(Conflict.into());
                 }
-                return append(db, &actor, &self.key, self.group, id, 1, first);
+                return append(self, db, &actor, id, 1, first, crate::retention::now());
             }
             db.execute(
                 "INSERT INTO private_conversations VALUES(?,?,?,?,1)",
@@ -411,7 +597,7 @@ impl Session<'_> {
                 db.execute("INSERT INTO private_readers VALUES(?,?,1)", params![id, m])?;
             }
             store_key(db, id, 1, key)?;
-            append(db, &actor, &self.key, self.group, id, 1, first)
+            append(self, db, &actor, id, 1, first, crate::retention::now())
         })
     }
 
@@ -419,8 +605,13 @@ impl Session<'_> {
     /// Refused with [`crate::Error::ReadersChanged`] unless `epoch` is the
     /// current one and has a key record; nothing is stored then.
     pub fn private_send(&self, id: Id, epoch: u64, signed: &[u8]) -> Result<u64> {
+        self.private_send_at(id, epoch, signed, crate::retention::now())
+    }
+
+    /// [`Self::private_send`] committed at `now`.
+    pub fn private_send_at(&self, id: Id, epoch: u64, signed: &[u8], now: u64) -> Result<u64> {
         self.transaction(Immediate, |db, actor| {
-            append(db, &actor, &self.key, self.group, id, epoch, signed)
+            append(self, db, &actor, id, epoch, signed, now)
         })
     }
 
@@ -514,8 +705,16 @@ impl Session<'_> {
     /// the epochs of the replies it reads and of the current epoch, each
     /// only if it was sealed for the caller.
     pub fn private_open(&self, id: Id, after: u64) -> Result<PrivateOpen> {
+        self.private_open_at(id, after, crate::retention::now())
+    }
+
+    /// [`Self::private_open`] as of `now`: nothing at or below the
+    /// retention floor is returned.
+    pub fn private_open_at(&self, id: Id, after: u64, now: u64) -> Result<PrivateOpen> {
         self.transaction(Deferred, |db, actor| {
-            let from = reads_from(db, &actor, id)?.ok_or(Denied)?;
+            let from = reads_from(db, &actor, id)?
+                .ok_or(Denied)?
+                .max(retention_floor(db, id, now)?.saturating_add(1));
             let start = integer(from.max(after.saturating_add(1)))?;
             let mut q = db.prepare(
                 "SELECT seq,epoch,signed FROM private_messages
@@ -578,6 +777,12 @@ impl Session<'_> {
     /// The private conversations in `channel` the caller reads, each with
     /// its exact count and repliers as this caller sees them.
     pub fn private_list(&self, channel: Id) -> Result<Vec<PrivateRow>> {
+        self.private_list_at(channel, crate::retention::now())
+    }
+
+    /// [`Self::private_list`] as of `now`: replies at or below the retention
+    /// floor never count.
+    pub fn private_list_at(&self, channel: Id, now: u64) -> Result<Vec<PrivateRow>> {
         self.transaction(Deferred, |db, actor| {
             actor.channel(db, channel)?;
             if !exists(db)? {
@@ -593,6 +798,8 @@ impl Session<'_> {
                 let Some(from) = reads_from(db, &actor, id)? else {
                     continue;
                 };
+                let floor = retention_floor(db, id, now)?;
+                let visible = from.max(floor.saturating_add(1));
                 let under: Id = db.query_row(
                     "SELECT under FROM private_conversations WHERE id=?",
                     [id],
@@ -602,7 +809,7 @@ impl Session<'_> {
                     "SELECT member,bot FROM private_messages WHERE conversation=? AND seq>=? ORDER BY seq",
                 )?;
                 let authors = q
-                    .query_map(params![id, integer(from)?], |r| {
+                    .query_map(params![id, integer(visible)?], |r| {
                         Ok((r.get::<_, Id>(0)?, r.get::<_, Option<Id>>(1)?))
                     })?
                     .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -624,6 +831,8 @@ impl Session<'_> {
                     count: authors.len() as u64,
                     repliers,
                     reads_from: from,
+                    head: head(db, id)?,
+                    floor,
                     readers,
                     bots,
                 });
@@ -634,7 +843,7 @@ impl Session<'_> {
 }
 
 /// A member left the Group: they read no private conversation any more, nor
-/// do their bots. Each conversation they or their bots were in moves to a
+/// do their bots, and their removal is no longer pending. Each conversation they or their bots were in moves to a
 /// new epoch.
 pub(crate) fn forget_member(db: &Connection, member: Id) -> Result<()> {
     if exists(db)? {
@@ -651,7 +860,7 @@ pub(crate) fn forget_member(db: &Connection, member: Id) -> Result<()> {
         )?;
         db.execute("DELETE FROM private_readers WHERE member=?", [member])?;
     }
-    Ok(())
+    clear_pending(db, member)
 }
 
 /// A bot was removed: it is in no private conversation any more, and each
@@ -666,4 +875,62 @@ pub(crate) fn forget_bot(db: &Connection, bot: Id) -> Result<()> {
         db.execute("DELETE FROM private_bots WHERE bot=?", [bot])?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Service, SoftwareKey};
+
+    fn key(n: u8) -> SoftwareKey {
+        SoftwareKey::from_secret_bytes(&[n; 32]).unwrap()
+    }
+
+    #[test]
+    fn a_pending_removal_refuses_private_reads_and_sends_at_once_until_cleared() {
+        let root = tempfile::tempdir().unwrap();
+        let mut store = Service::open(root.path()).unwrap();
+        let g = store.create(&key(1), [1; 16], "Atlas", "Mina").unwrap();
+        let store = store;
+        let msg = |channel: Id, id: u8| {
+            Message {
+                group: g.group,
+                channel,
+                id: [id; 16],
+                member: g.owner,
+                author: key(1).public_key(),
+                created: 1,
+                text: "sealed".into(),
+            }
+            .signed(&key(1))
+            .unwrap()
+        };
+        let mina = || store.session(g.group, &key(1)).unwrap();
+        mina().send_with(&msg(g.general, 1), None, 1).unwrap();
+        let conv = [9; 16];
+        let sealed = EpochKey {
+            readers: vec![g.owner],
+            bots: vec![],
+            record: vec![1],
+        };
+        mina()
+            .private_start(conv, g.general, [1; 16], &[], &msg(conv, 2), &sealed)
+            .unwrap();
+        let denied = |r: Result<()>| matches!(r, Err(crate::Error::Policy(Denied)));
+
+        store.with(g.group, |db| mark_pending(db, g.owner)).unwrap();
+        assert!(denied(mina().private_open(conv, 0).map(|_| ())));
+        assert!(denied(
+            mina().private_send(conv, 1, &msg(conv, 3)).map(|_| ())
+        ));
+        assert!(denied(mina().private_rekey(conv, 1, &sealed)));
+        assert!(mina().private_list(g.general).unwrap().is_empty());
+
+        // The keeper refused the removal: everything is as before.
+        store
+            .with(g.group, |db| clear_pending(db, g.owner))
+            .unwrap();
+        assert_eq!(mina().private_open(conv, 0).unwrap().entries.len(), 1);
+        assert_eq!(mina().private_send(conv, 1, &msg(conv, 3)).unwrap(), 2);
+    }
 }
