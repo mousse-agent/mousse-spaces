@@ -222,6 +222,9 @@ async fn a_direct_ask_reaches_the_bots_runner_once_and_never_when_revoked_or_sta
             [&jo_handle],
         )
         .unwrap();
+    // Private work needs a running watch, as the apps keep.
+    let jo_watch = json!({"groupId": jo_handle, "channelIds": [general]}).to_string();
+    let (_, jo_watching) = super::watch(&mut jo_p, &jo_watch).await.unwrap();
     let again = call(
         &mut jo_p,
         Operation::PrivateStart,
@@ -231,6 +234,7 @@ async fn a_direct_ask_reaches_the_bots_runner_once_and_never_when_revoked_or_sta
     .unwrap();
     assert_eq!(again["receipt"]["messageId"], second.as_str(), "{again}");
     assert_eq!(kept_slip(&jo_p, &jo_handle, "q-2", bot), slip);
+    drop(jo_watching);
     assert_eq!(mina.raise_approvals(&handle, None).await, 1);
     assert_eq!(mina.raise_approvals(&handle, None).await, 0);
     let rows = imported(&mina, &handle);
