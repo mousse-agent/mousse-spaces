@@ -517,7 +517,8 @@ fn strip(rights: &mut Value) {
             a.remove("tools");
             a.remove("paused");
         }
-        if let Some(scope) = a["scope"].as_array_mut() {
+        // `get_mut`, not `a["scope"]`: indexing would add `scope: null`.
+        if let Some(scope) = a.get_mut("scope").and_then(Value::as_array_mut) {
             for r in scope.iter_mut().filter_map(Value::as_object_mut) {
                 r.remove("tool");
             }
@@ -1620,6 +1621,15 @@ mod tests {
             rights,
             json!({"abilities":[{"abilityId":"free_busy","scope":[{"id":r(1),"on":true}]}]})
         );
+    }
+
+    #[test]
+    fn strip_leaves_an_ability_without_scope_as_it_was() {
+        let mut rights =
+            json!({"abilities":[{"abilityId":"answer","kind":"answer","to":[],"version":1}]});
+        let before = rights.clone();
+        strip(&mut rights);
+        assert_eq!(rights, before);
     }
 
     #[test]
