@@ -441,6 +441,8 @@ pub struct Profile {
     pub(crate) candidates: Vec<Candidate>,
     /// The servers that did not answer the current listing in time.
     pub(crate) silent: Vec<Address>,
+    /// `groups.changed` notices raised by the last request, written before its reply.
+    pub(crate) permission_events: Vec<serde_json::Value>,
 }
 
 /// The reviewed destination of a join: origin, server signing key
@@ -1066,6 +1068,7 @@ impl Profile {
             secrets: Vec::new(),
             candidates: Vec::new(),
             silent: Vec::new(),
+            permission_events: Vec::new(),
         };
         // Issuer keys the parent set earlier win over provisioned ones.
         let saved: Option<(i64, String)> = profile
@@ -1214,6 +1217,7 @@ impl Profile {
             })
             .collect();
         events.extend(self.join_need.take());
+        events.append(&mut self.permission_events);
         for b in &self.groups {
             if let Some(h) = b.hosted() {
                 if h.take_need() {
