@@ -929,7 +929,7 @@ fn a_conversation_started_from_the_message_box_has_no_parent_message() {
 }
 
 #[test]
-fn unread_counts_visible_replies_past_each_readers_position_and_floor() {
+fn unread_counts_others_visible_replies_past_each_readers_position_and_floor() {
     let a = atlas();
     a.parent(a.general, 1);
     let conv = [61; 16];
@@ -950,13 +950,14 @@ fn unread_counts_visible_replies_past_each_readers_position_and_floor() {
             .unwrap()[0]
             .clone()
     };
-    // Nothing is read yet: every visible reply is unread, whoever wrote it.
+    // Nothing is read yet: every visible reply someone else wrote is unread.
+    // Jo started it (1), Mina answered twice (2, 3): their own never count.
     let (jo, mina) = (row(JO), row(MINA));
     assert_eq!(
         (jo.last, jo.unread, jo.excluded_through, jo.audience_version),
-        (Some([3; 16]), 3, 0, 1)
+        (Some([3; 16]), 2, 0, 1)
     );
-    assert_eq!(mina.unread, 3);
+    assert_eq!(mina.unread, 1);
 
     // The position only moves forward and never past the head.
     assert_eq!(a.person(JO).private_mark_read(conv, 2).unwrap(), 2);
@@ -964,7 +965,7 @@ fn unread_counts_visible_replies_past_each_readers_position_and_floor() {
     assert_eq!(a.person(JO).private_mark_read(conv, 1).unwrap(), 2);
     assert_eq!(a.person(JO).private_mark_read(conv, 99).unwrap(), 3);
     assert_eq!(row(JO).unread, 0);
-    assert_eq!(row(MINA).unread, 3);
+    assert_eq!(row(MINA).unread, 1);
     assert!(denied(a.person(KIM).private_mark_read(conv, 1)));
 
     // Kim, added later, has nothing to read yet, then just the new reply.
@@ -987,7 +988,8 @@ fn unread_counts_visible_replies_past_each_readers_position_and_floor() {
         .unwrap();
     let kim = row(KIM);
     assert_eq!((kim.last, kim.unread), (Some([4; 16]), 1));
-    assert_eq!(row(JO).unread, 1);
+    // Jo's own new reply is not unread for Jo.
+    assert_eq!(row(JO).unread, 0);
     assert_eq!(a.person(KIM).private_mark_read(conv, 4).unwrap(), 4);
     assert_eq!(row(KIM).unread, 0);
 }
