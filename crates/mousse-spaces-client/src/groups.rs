@@ -1236,7 +1236,16 @@ pub(crate) async fn watch(profile: &mut Profile, input: &str) -> Result<(Value, 
             None
         }
     };
-    let mut client = connect(&profile.groups, &req.group_id).await?;
+    let mut client = match connect(&profile.groups, &req.group_id).await {
+        Ok(c) => c,
+        Err(f) => {
+            // No watch, but lost asks are still checked: one of a member who
+            // is gone can never be recorded and is dropped; anything merely
+            // unreachable stays pending.
+            private::retry_asks(profile, &req.group_id).await;
+            return Err(f);
+        }
+    };
     // Offered on this session and not fenced by an owner change. Settings that
     // cannot be read leave it unoffered: fail closed.
     let has_private = client.supports_private()
@@ -1255,13 +1264,21 @@ pub(crate) async fn watch(profile: &mut Profile, input: &str) -> Result<(Value, 
             (*id, after)
         })
         .collect();
-    let (subscription, ack) = client
+    let subscribed = client
         .subscribe_with(spaces_client::SubscribeOptions {
             channels: &opts_channels,
             revision: last_revision,
             read_marks: &read_marks,
         })
-        .await?;
+        .await;
+    let (subscription, ack) = match subscribed {
+        Ok(s) => s,
+        Err(f) => {
+            // As above: a refused watch still settles lost asks.
+            private::retry_asks(profile, &req.group_id).await;
+            return Err(f.into());
+        }
+    };
     let listed: Vec<Value> = ack
         .channels
         .iter()
