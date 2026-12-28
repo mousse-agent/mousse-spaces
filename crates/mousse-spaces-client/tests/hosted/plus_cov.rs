@@ -821,3 +821,238 @@ async fn a_cold_hosted_process_asks_for_a_pass_before_any_write_and_one_retry_su
     kill(h.p);
     let _ = h.stop.send(());
 }
+
+/// Keys as a reader's own client gets them: the members' vouched devices
+/// and the bots whose bindings verify.
+struct Book {
+    devices: Vec<(Id, PublicKey)>,
+    bots: Vec<(Id, PublicKey)>,
+}
+
+impl spaces_core::wire::requests::Keys for Book {
+    fn person(&self, member: Id) -> Vec<PublicKey> {
+        self.devices
+            .iter()
+            .filter(|(m, _)| *m == member)
+            .map(|(_, k)| *k)
+            .collect()
+    }
+    fn bot(&self, bot: Id) -> Option<PublicKey> {
+        self.bots.iter().find(|(b, _)| *b == bot).map(|(_, k)| *k)
+    }
+}
+
+/// A 32-byte secret a profile keeps in `client.sqlite`.
+fn secret(dir: &Path, query: &str, arg: Option<Id>) -> SoftwareKey {
+    let db = rusqlite::Connection::open(dir.join("client.sqlite")).unwrap();
+    let raw: [u8; 32] = match arg {
+        Some(a) => db.query_row(query, [a], |r| r.get(0)),
+        None => db.query_row(query, [], |r| r.get(0)),
+    }
+    .unwrap();
+    SoftwareKey::from_secret_bytes(&raw).unwrap()
+}
+
+/// The owner's device, read from its profile.
+fn owner_device(h: &Hosted) -> SoftwareKey {
+    secret(
+        h.dir.path(),
+        "SELECT secret FROM hosted WHERE secret IS NOT NULL",
+        None,
+    )
+}
+
+/// The key a profile keeps for the bot it registered.
+fn bot_secret(dir: &Path, bot: Id) -> SoftwareKey {
+    secret(
+        dir,
+        "SELECT secret FROM bot_keys WHERE bot=? AND secret IS NOT NULL",
+        Some(bot),
+    )
+}
+
+/// The managed node at `port`, trusted through its private root `ca`.
+fn managed_endpoint(port: u16, ca: &[u8]) -> spaces_client::Endpoint {
+    spaces_client::Endpoint {
+        address: spaces_client::Address::Name {
+            host: "localhost".into(),
+            port,
+        },
+        trust: Trust::WebPki {
+            spki: None,
+            roots: Some(vec![ca.to_vec()]),
+        },
+        server: key(1).public_key(),
+        declare_features: true,
+        reach: spaces_client::Reach::Any,
+    }
+}
+
+/// What the owner's device reads, on an open pass of its own, through the
+/// managed passthrough: `private.devices`, then `bot.keys` for every live
+/// bot in the directory. Also its member ID.
+async fn owner_book(device: &SoftwareKey, port: u16, ca: &[u8]) -> (Book, Id) {
+    let (pass, _) = pass(&issuer(), &device.public_key(), "open", 120_000);
+    let mut c = managed_endpoint(port, ca)
+        .open_managed(device, SPACE, hex::decode(pass).unwrap())
+        .await
+        .unwrap();
+    let d = c.group_directory().await.unwrap();
+    let general = d.channels.iter().find(|c| c.is_general).unwrap().id;
+    let mut members: Vec<Id> = d.members.iter().map(|m| m.id).collect();
+    members.sort_unstable();
+    members.dedup();
+    let devices = c.member_device_keys(&members, general).await.unwrap();
+    let live: Vec<(Id, Id)> = d
+        .bots
+        .iter()
+        .filter(|b| !b.inactive)
+        .map(|b| (b.id, b.owner_member_id))
+        .collect();
+    let mut asked: Vec<Id> = live.iter().map(|(b, _)| *b).collect();
+    asked.sort_unstable();
+    let bots = c.bot_keys(&asked, general, &live, &devices).await.unwrap();
+    (Book { devices, bots }, d.my_member_id)
+}
+
+fn hex_id(v: &Value) -> Id {
+    hex::decode(v.as_str().unwrap())
+        .unwrap()
+        .try_into()
+        .unwrap()
+}
+
+fn register_bot(m: &mut Member, op: &str, name: &str) -> Id {
+    let revision =
+        m.p.call("groups.info", &json!({"groupId":m.group})).1["result"]["revision"].clone();
+    let (_, r) = m.p.call(
+        "groups.bots.register",
+        &json!({"groupId":m.group,"opId":op,"expectedRevision":revision,"name":name}),
+    );
+    hex_id(&r["result"]["botId"])
+}
+
+/// Cross-member bot keys through the managed passthrough, as on Plus: Jo's
+/// client binds the bots Jo registers and the owner's device reads and
+/// checks them; a read taken before a removal no longer verifies after it;
+/// the bindings outlast a node restart; and revoking the runner device ends
+/// its bot's key.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_bot_keys_are_discovered_across_members_and_end_with_removal_or_revocation() {
+    use spaces_core::wire::requests::{
+        link, resource, verify_chain, Keys, Move, Slip, Step, Values,
+    };
+    let mut h = hosted().await;
+    let mut jo = join(&mut h, 0x21, "Jo");
+    let jo_member = hex_id(&jo.id);
+    let first = register_bot(&mut jo, "bot-1", "First");
+    let second = register_bot(&mut jo, "bot-2", "Second");
+    let (_, devices) = jo.p.call(
+        "groups.devices",
+        &json!({"action":"list","groupId":jo.group}),
+    );
+    let jo_device = hex_id(
+        &devices["result"]["devices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|d| d["current"] == true)
+            .unwrap_or_else(|| panic!("{devices}"))["deviceId"],
+    );
+
+    // Discovery: the owner's device reads both of Jo's bots, bound by Jo's
+    // runner device and checked against Jo's vouched devices.
+    let owner = owner_device(&h);
+    let ca = fs::read(h.dir.path().join("hosted.der")).unwrap();
+    let (before, me) = owner_book(&owner, h.port, &ca).await;
+    let first_key = bot_secret(jo.dir.path(), first);
+    assert_eq!(before.bot(first), Some(first_key.public_key()));
+    assert_eq!(
+        before.bot(second),
+        Some(bot_secret(jo.dir.path(), second).public_key())
+    );
+    assert!(!before.person(jo_member).is_empty());
+
+    // A chain the first bot signed: the owner asked it; it passed on.
+    let slip = Slip {
+        group: SPACE,
+        request: [9; 16],
+        asker: me,
+        bot: first,
+        place: [5; 16],
+        question: [6; 16],
+        at: 1,
+    }
+    .signed_with(&owner)
+    .unwrap();
+    let res = resource("calendar");
+    let steps = vec![Step {
+        group: SPACE,
+        request: [9; 16],
+        previous: link(&slip),
+        action: Move::Pass {
+            from: first,
+            to: second,
+            ability: "free_busy".into(),
+            resource: res,
+            input: Values::default().digest(SPACE, [9; 16], "free_busy", &res),
+        },
+    }
+    .signed_with(&first_key)
+    .unwrap()];
+    assert!(verify_chain(&slip, &steps, &before).is_ok());
+
+    // Jo removes the first bot: a fresh read has no key for it, so the
+    // chain the earlier (now stale) read accepted no longer verifies.
+    let revision =
+        jo.p.call("groups.info", &json!({"groupId":jo.group})).1["result"]["revision"].clone();
+    let (_, removed) = jo.p.call(
+        "groups.bots.remove",
+        &json!({"groupId":jo.group,"opId":"remove-1","expectedRevision":revision,
+            "botId":hex::encode(first)}),
+    );
+    assert!(removed["result"].is_object(), "{removed}");
+    let (after, _) = owner_book(&owner, h.port, &ca).await;
+    assert_eq!(after.bot(first), None);
+    assert!(after.bot(second).is_some());
+    assert!(verify_chain(&slip, &steps, &after).is_err());
+
+    // A node restart (a new port and root) keeps the second bot's binding.
+    let stop = std::mem::replace(&mut h.stop, tokio::sync::oneshot::channel().0);
+    let _ = stop.send(());
+    (&mut h.node).await.unwrap();
+    let (port, ca, stop, node) = serve_node(&h._data.path().join("managed"), SPACE, false).await;
+    h.stop = stop;
+    h.node = node;
+    let (restarted, _) = owner_book(&owner, port, &ca).await;
+    assert_eq!(
+        restarted.bot(second),
+        Some(bot_secret(jo.dir.path(), second).public_key())
+    );
+    assert_eq!(restarted.bot(first), None);
+
+    // The owner revokes Jo's runner device: its bot has no key any more.
+    let (pass, _) = pass(&issuer(), &owner.public_key(), "open", 120_000);
+    let mut c = managed_endpoint(port, &ca)
+        .open_managed(&owner, SPACE, hex::decode(pass).unwrap())
+        .await
+        .unwrap();
+    c.command(
+        [0x7e; 16],
+        spaces_core::wire::Action::Revoke {
+            member: jo_member,
+            device: jo_device,
+        },
+    )
+    .await
+    .unwrap();
+    drop(c);
+    let (revoked, _) = owner_book(&owner, port, &ca).await;
+    assert_eq!(revoked.bot(second), None);
+    assert!(revoked.person(jo_member).is_empty());
+
+    for m in [jo.p, h.p] {
+        kill(m);
+    }
+    let _ = h.stop.send(());
+}
