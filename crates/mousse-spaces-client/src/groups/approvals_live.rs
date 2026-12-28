@@ -339,6 +339,10 @@ async fn an_approval_is_drawn_written_allowed_and_published_with_a_local_receipt
     let mut mina = open(&mina_root, 9, 3);
     mina.announce_drafts().await;
     assert_eq!(drafts(mina.take_events()), vec![announced.clone()]);
+    // Her watch starts again: private methods (and so approvals and the
+    // draft calls) are offered only while a verified watch runs.
+    let (_, _mina_watch) = super::watch(&mut mina, &watch(&handle)).await.unwrap();
+    mina.take_events();
     // A watch's full scan announces it again too, and a list.
     mina.raise_approvals(&handle, None).await;
     assert_eq!(drafts(mina.take_events()), vec![announced.clone()]);
