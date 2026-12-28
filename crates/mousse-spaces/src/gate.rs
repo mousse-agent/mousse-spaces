@@ -63,10 +63,10 @@ pub(crate) fn enabled() -> bool {
     with_gate(|g| Ok(g.any_open())).unwrap_or(false)
 }
 
-/// Whether `reader` may be served private content of `group` now. Fails
-/// closed whenever [`enabled`] would be false for this Group.
-pub(crate) fn private_allowed(group: Id, reader: Id) -> Result<(), Error> {
-    with_gate(|g| g.check_release(group, reader))
+/// Whether `reader`, on `device`, may be served private content of `group`
+/// now. Fails closed whenever [`enabled`] would be false for this Group.
+pub(crate) fn private_allowed(group: Id, reader: Id, device: DeviceId) -> Result<(), Error> {
+    with_gate(|g| g.check_release(group, reader, device))
 }
 
 /// The readiness of `group`'s gate, for the managed host only: answer it on
@@ -175,6 +175,26 @@ pub(crate) fn removal_refused(group: Id, member: Stay) {
     }
 }
 
+/// The server recorded a device change of `member` and it goes to the
+/// keeper, as a removal does. A revoked device is refused at once, until
+/// the keeper's head carries the revocation (then the confirmed state
+/// refuses it) or the keeper refuses it ([`device_refused`]). An admitted
+/// device needs no mark: nothing is released to a device the confirmed
+/// state doesn't hold, so it waits for the keeper anyway.
+pub(crate) fn device_pending(group: Id, member: Stay, device: DeviceId, present: bool) {
+    if let Some(g) = installed() {
+        g.device_pending(group, member, device, present);
+    }
+}
+
+/// The keeper refused that revocation: the device is served again, as far
+/// as the confirmed state allows.
+pub(crate) fn device_refused(group: Id, member: Stay, device: DeviceId) {
+    if let Some(g) = installed() {
+        g.device_refused(group, member, device);
+    }
+}
+
 struct GroupGate {
     gate: ServerGate,
     keeper_key: PublicKey,
@@ -183,6 +203,9 @@ struct GroupGate {
     /// Mirrors the gate's own pending removals: its release needs a send
     /// receipt, and this check runs before one exists.
     pending: BTreeSet<Stay>,
+    /// Revocations the server recorded that the confirmed state doesn't
+    /// carry yet: these devices get nothing meanwhile.
+    revoking: BTreeSet<(Stay, DeviceId)>,
     /// Why the last start didn't open, for the readiness report.
     last: Option<Closed>,
 }
@@ -254,6 +277,7 @@ impl PrivateGate {
             keeper,
             witness,
             pending: BTreeSet::new(),
+            revoking: BTreeSet::new(),
             last: None,
         }
     }
@@ -359,21 +383,49 @@ impl PrivateGate {
         .unwrap_or(Readiness::Closed(Closed::Unconfirmed))
     }
 
-    /// Whether `reader` may be served `group`'s private content now: the
-    /// gate is open, the keeper just confirmed this server's state under a
-    /// new nonce, and the reader is a member whose removal isn't pending.
-    /// A keeper that moved ahead refuses everyone until [`Self::start`]
-    /// catches up.
-    pub(crate) fn check_release(&self, group: Id, reader: Id) -> Result<(), Error> {
+    /// Whether `reader`, on `device`, may be served `group`'s private
+    /// content now: the gate is open, the keeper just confirmed this
+    /// server's state under a new nonce, the reader is a member whose
+    /// removal isn't pending, and `device` is one of the reader's devices in
+    /// that confirmed state, its revocation not pending. The server's own
+    /// store, which may be older, never adds a device here. A keeper that
+    /// moved ahead refuses everyone until [`Self::start`] catches up.
+    pub(crate) fn check_release(
+        &self,
+        group: Id,
+        reader: Id,
+        device: DeviceId,
+    ) -> Result<(), Error> {
         self.with_group(group, |g| {
             confirmed(g)?;
             let state = g.gate.state();
-            if !state.members.contains(&reader) || g.pending.contains(&reader) {
+            if !state.members.contains(&reader)
+                || g.pending.contains(&reader)
+                || !state.device_present(&reader, &device)
+                || g.revoking.contains(&(reader, device))
+            {
                 return Err(Error::NotAllowed);
             }
             Ok(())
         })
         .unwrap_or(Err(Error::Unconfirmed))
+    }
+
+    pub(crate) fn device_pending(&self, group: Id, member: Stay, device: DeviceId, present: bool) {
+        self.with_group(group, |g| {
+            if present {
+                // Served once confirmed; a revocation it replaces stays
+                // until the keeper's head says otherwise.
+                return;
+            }
+            g.revoking.insert((member, device));
+        });
+    }
+
+    pub(crate) fn device_refused(&self, group: Id, member: Stay, device: DeviceId) {
+        self.with_group(group, |g| {
+            g.revoking.remove(&(member, device));
+        });
     }
 
     /// The server recorded `member`'s removal: they get nothing until the
@@ -499,8 +551,11 @@ fn open(me: DeviceId, g: &mut GroupGate) -> Result<(), Closed> {
                 g.gate
                     .catch_up(&confirmed)
                     .map_err(|_| Closed::Unconfirmed)?;
-                let members = &g.gate.state().members;
-                g.pending.retain(|m| members.contains(m));
+                let state = g.gate.state();
+                g.pending.retain(|m| state.members.contains(m));
+                // A revocation the keeper confirmed is now the state's to
+                // refuse; one it hasn't yet stays marked.
+                g.revoking.retain(|(m, d)| state.device_present(m, d));
             }
             other => return other,
         }
@@ -650,11 +705,35 @@ pub(crate) mod tests {
         Change::Member { stay, present }
     }
 
+    /// Ana's device: the owner's creating device.
+    fn ana() -> DeviceId {
+        key(1).public_key().fingerprint()
+    }
+
+    /// Priya's first device.
+    fn priya() -> DeviceId {
+        key(2).public_key().fingerprint()
+    }
+
+    fn device(stay: Stay, device: DeviceId, present: bool) -> Change {
+        Change::Device {
+            stay,
+            device,
+            present,
+        }
+    }
+
+    /// Priya joins with her first device, confirmed at keeper and witness.
+    fn priya_joins(op: u8) {
+        confirm(op, member(PRIYA, true), true);
+        confirm(op + 1, device(PRIYA, priya(), true), true);
+    }
+
     #[test]
     fn off_by_default() {
         // Nothing in the tests installs the process gate.
         assert!(!enabled());
-        assert_eq!(private_allowed(G, ANA), Err(Error::Unconfirmed));
+        assert_eq!(private_allowed(G, ANA, ana()), Err(Error::Unconfirmed));
         assert_eq!(readiness(G), Readiness::Off);
         assert_eq!(
             readiness_reply(G),
@@ -667,8 +746,11 @@ pub(crate) mod tests {
         let gate = setup();
         assert!(!gate.any_open());
         // Configured but never started: closed.
-        assert_eq!(gate.check_release(G, ANA), Err(Error::Unconfirmed));
-        assert_eq!(gate.check_release([7; 16], ANA), Err(Error::Unconfirmed));
+        assert_eq!(gate.check_release(G, ANA, ana()), Err(Error::Unconfirmed));
+        assert_eq!(
+            gate.check_release([7; 16], ANA, ana()),
+            Err(Error::Unconfirmed)
+        );
         assert_eq!(gate.readiness(G), Readiness::Closed(Closed::Unconfirmed));
         assert_eq!(gate.readiness([7; 16]), Readiness::NotConfigured);
     }
@@ -705,12 +787,15 @@ pub(crate) mod tests {
         keeper(|k| k.down = false);
         witness(|w| w.down = true);
         assert_eq!(gate.start(G), Err(Closed::NoWitness));
-        assert_eq!(gate.check_release(G, ANA), Err(Error::Unconfirmed));
+        assert_eq!(gate.check_release(G, ANA, ana()), Err(Error::Unconfirmed));
         witness(|w| w.down = false);
         assert_eq!(gate.start(G), Ok(()));
         assert!(gate.any_open());
-        assert_eq!(gate.check_release(G, ANA), Ok(()));
-        assert_eq!(gate.check_release(G, PRIYA), Err(Error::NotAllowed));
+        assert_eq!(gate.check_release(G, ANA, ana()), Ok(()));
+        assert_eq!(
+            gate.check_release(G, PRIYA, priya()),
+            Err(Error::NotAllowed)
+        );
         // A Group configured twice could forget a fence: refused.
         assert_eq!(
             gate.configure(genesis(), key(99).public_key(), Box::new(K), Box::new(W)),
@@ -738,9 +823,9 @@ pub(crate) mod tests {
     #[test]
     fn catches_up_then_opens() {
         let gate = setup();
-        confirm(1, member(PRIYA, true), true);
+        priya_joins(1);
         assert_eq!(gate.start(G), Ok(()));
-        assert_eq!(gate.check_release(G, PRIYA), Ok(()));
+        assert_eq!(gate.check_release(G, PRIYA, priya()), Ok(()));
     }
 
     #[test]
@@ -764,39 +849,191 @@ pub(crate) mod tests {
             true,
         );
         // The fence is ahead of this server: nothing is released.
-        assert_eq!(gate.check_release(G, ANA), Err(Error::Unconfirmed));
+        assert_eq!(gate.check_release(G, ANA, ana()), Err(Error::Unconfirmed));
         assert_eq!(gate.start(G), Err(Closed::Fenced));
         assert!(!gate.any_open());
         assert_eq!(gate.start(G), Err(Closed::Fenced));
-        assert_eq!(gate.check_release(G, ANA), Err(Error::Unconfirmed));
+        assert_eq!(gate.check_release(G, ANA, ana()), Err(Error::Unconfirmed));
         assert_eq!(gate.readiness(G), Readiness::Closed(Closed::Fenced));
     }
 
     #[test]
     fn release_is_refused_while_the_keeper_is_ahead() {
         let gate = setup();
-        confirm(1, member(PRIYA, true), true);
+        priya_joins(1);
         assert_eq!(gate.start(G), Ok(()));
-        confirm(2, member(PRIYA, false), true);
+        confirm(3, member(PRIYA, false), true);
         // Priya's removal is confirmed but not yet folded here: nobody gets
         // anything, Ana included, until the server catches up.
-        assert_eq!(gate.check_release(G, PRIYA), Err(Error::Unconfirmed));
-        assert_eq!(gate.check_release(G, ANA), Err(Error::Unconfirmed));
+        assert_eq!(
+            gate.check_release(G, PRIYA, priya()),
+            Err(Error::Unconfirmed)
+        );
+        assert_eq!(gate.check_release(G, ANA, ana()), Err(Error::Unconfirmed));
         assert_eq!(gate.start(G), Ok(()));
-        assert_eq!(gate.check_release(G, PRIYA), Err(Error::NotAllowed));
-        assert_eq!(gate.check_release(G, ANA), Ok(()));
+        assert_eq!(
+            gate.check_release(G, PRIYA, priya()),
+            Err(Error::NotAllowed)
+        );
+        assert_eq!(gate.check_release(G, ANA, ana()), Ok(()));
     }
 
     #[test]
     fn a_pending_removal_is_served_nothing_until_refused() {
         let gate = setup();
-        confirm(1, member(PRIYA, true), true);
+        priya_joins(1);
         assert_eq!(gate.start(G), Ok(()));
         gate.removal_pending(G, PRIYA);
-        assert_eq!(gate.check_release(G, PRIYA), Err(Error::NotAllowed));
-        assert_eq!(gate.check_release(G, ANA), Ok(()));
+        assert_eq!(
+            gate.check_release(G, PRIYA, priya()),
+            Err(Error::NotAllowed)
+        );
+        assert_eq!(gate.check_release(G, ANA, ana()), Ok(()));
         gate.removal_refused(G, PRIYA);
-        assert_eq!(gate.check_release(G, PRIYA), Ok(()));
+        assert_eq!(gate.check_release(G, PRIYA, priya()), Ok(()));
+    }
+
+    #[test]
+    fn a_member_without_a_confirmed_device_is_served_nothing() {
+        let gate = setup();
+        confirm(1, member(PRIYA, true), true);
+        assert_eq!(gate.start(G), Ok(()));
+        // A member, but no device of hers is confirmed yet: the admission
+        // the server stored isn't served until the keeper carries it.
+        gate.device_pending(G, PRIYA, priya(), true);
+        assert_eq!(
+            gate.check_release(G, PRIYA, priya()),
+            Err(Error::NotAllowed)
+        );
+        confirm(2, device(PRIYA, priya(), true), true);
+        // Confirmed but not yet folded here: refused, as everyone is.
+        assert_eq!(
+            gate.check_release(G, PRIYA, priya()),
+            Err(Error::Unconfirmed)
+        );
+        assert_eq!(gate.start(G), Ok(()));
+        assert_eq!(gate.check_release(G, PRIYA, priya()), Ok(()));
+        // Ana's device doesn't stand in for Priya, nor Priya's for Ana.
+        assert_eq!(gate.check_release(G, PRIYA, ana()), Err(Error::NotAllowed));
+        assert_eq!(gate.check_release(G, ANA, priya()), Err(Error::NotAllowed));
+    }
+
+    #[test]
+    fn a_revoked_device_is_refused_before_the_keeper_confirms() {
+        let gate = setup();
+        priya_joins(1);
+        confirm(
+            3,
+            device(PRIYA, key(3).public_key().fingerprint(), true),
+            true,
+        );
+        assert_eq!(gate.start(G), Ok(()));
+        let other = key(3).public_key().fingerprint();
+        assert_eq!(gate.check_release(G, PRIYA, priya()), Ok(()));
+        // The server revoked Priya's first device; the keeper hasn't yet.
+        gate.device_pending(G, PRIYA, priya(), false);
+        assert_eq!(
+            gate.check_release(G, PRIYA, priya()),
+            Err(Error::NotAllowed)
+        );
+        // Her other device, and Ana, are served meanwhile.
+        assert_eq!(gate.check_release(G, PRIYA, other), Ok(()));
+        assert_eq!(gate.check_release(G, ANA, ana()), Ok(()));
+        // Once the keeper carries it, the confirmed state refuses it; the
+        // mark is gone and can't be refused back into service.
+        confirm(4, device(PRIYA, priya(), false), true);
+        assert_eq!(gate.start(G), Ok(()));
+        gate.device_refused(G, PRIYA, priya());
+        assert_eq!(
+            gate.check_release(G, PRIYA, priya()),
+            Err(Error::NotAllowed)
+        );
+        assert_eq!(gate.check_release(G, PRIYA, other), Ok(()));
+    }
+
+    #[test]
+    fn a_revocation_the_keeper_refuses_is_served_again() {
+        let gate = setup();
+        priya_joins(1);
+        assert_eq!(gate.start(G), Ok(()));
+        gate.device_pending(G, PRIYA, priya(), false);
+        assert_eq!(
+            gate.check_release(G, PRIYA, priya()),
+            Err(Error::NotAllowed)
+        );
+        gate.device_refused(G, PRIYA, priya());
+        assert_eq!(gate.check_release(G, PRIYA, priya()), Ok(()));
+    }
+
+    #[test]
+    fn a_server_restored_from_before_a_revocation_refuses_that_device() {
+        // The keeper and witness carry Priya's revocation. A server whose
+        // own store is older, and still lists the device, starts from its
+        // genesis as any restored server does.
+        doubles();
+        priya_joins(1);
+        confirm(3, device(PRIYA, priya(), false), true);
+        let gate = PrivateGate::new(ME);
+        gate.configure(genesis(), key(99).public_key(), Box::new(K), Box::new(W))
+            .unwrap();
+        // Before it catches up, nothing at all.
+        assert_eq!(
+            gate.check_release(G, PRIYA, priya()),
+            Err(Error::Unconfirmed)
+        );
+        assert_eq!(gate.start(G), Ok(()));
+        // The confirmed state decides, not the restored store.
+        assert_eq!(
+            gate.check_release(G, PRIYA, priya()),
+            Err(Error::NotAllowed)
+        );
+        assert_eq!(gate.check_release(G, ANA, ana()), Ok(()));
+    }
+
+    #[test]
+    fn a_restored_server_without_the_witness_stays_closed() {
+        // The keeper carries the revocation but the witness doesn't: they
+        // disagree, and the history isn't guessed.
+        doubles();
+        priya_joins(1);
+        confirm(3, device(PRIYA, priya(), false), false);
+        let gate = PrivateGate::new(ME);
+        gate.configure(genesis(), key(99).public_key(), Box::new(K), Box::new(W))
+            .unwrap();
+        assert_eq!(gate.start(G), Err(Closed::Unconfirmed));
+        assert!(!gate.any_open());
+        assert_eq!(
+            gate.check_release(G, PRIYA, priya()),
+            Err(Error::Unconfirmed)
+        );
+        assert_eq!(gate.check_release(G, ANA, ana()), Err(Error::Unconfirmed));
+    }
+
+    #[test]
+    fn a_witness_on_another_history_keeps_it_closed() {
+        // The witness holds a different device change at the same position.
+        doubles();
+        priya_joins(1);
+        let at = keeper(|k| k.state().seen());
+        let theirs = Entry::sign(&key(1), G, [9; 16], at, device(PRIYA, priya(), false));
+        let mut fork = MemoryKeeper::new(key(99), genesis());
+        let all = keeper(|k| k.since(0).unwrap());
+        fork.catch_up(all).unwrap();
+        let receipt = fork.append(&theirs, 1).unwrap();
+        witness(|w| w.acknowledge(&theirs, &receipt)).unwrap();
+        confirm(
+            3,
+            device(PRIYA, key(3).public_key().fingerprint(), true),
+            false,
+        );
+        let gate = PrivateGate::new(ME);
+        gate.configure(genesis(), key(99).public_key(), Box::new(K), Box::new(W))
+            .unwrap();
+        assert_ne!(gate.start(G), Ok(()));
+        assert_eq!(
+            gate.check_release(G, PRIYA, priya()),
+            Err(Error::Unconfirmed)
+        );
     }
 
     fn effect(owner: Id, intent: u8) -> Commit {

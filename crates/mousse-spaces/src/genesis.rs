@@ -104,18 +104,19 @@ pub(crate) fn verified_authority(session: &RemoteSession<'_>, group: Id) -> bool
 
 /// The one check before any private method, read or write: the Group has a
 /// [`verified_authority`] (an owner change fences it here, on every request) and its
-/// gate, built from that genesis, releases to `reader` now. Private handlers
+/// gate, built from that genesis, releases to `reader` on `device` now. Private handlers
 /// call this first and serve nothing otherwise; `private.list` then shows no
 /// rows, and nothing falls back to the channel.
 pub(crate) fn permit(
     session: &RemoteSession<'_>,
     group: Id,
     reader: Id,
+    device: groups_log::DeviceId,
 ) -> std::result::Result<(), groups_log::Error> {
     if !verified_authority(session, group) {
         return Err(groups_log::Error::Unconfirmed);
     }
-    crate::gate::private_allowed(group, reader)
+    crate::gate::private_allowed(group, reader, device)
 }
 
 /// `group.info` field 6, present only when a genesis is stored:

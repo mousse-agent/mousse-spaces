@@ -45,10 +45,10 @@ fn open_gate() -> Result<()> {
     }
 }
 
-/// The gate clears the caller (a bot reads as its owner) for `group` now.
-fn cleared(session: &RemoteSession<'_>) -> Result<()> {
+/// The gate clears the caller on `device` for `group` now.
+fn cleared(session: &RemoteSession<'_>, device: groups_log::DeviceId) -> Result<()> {
     let (group, member) = session.private_reader()?;
-    crate::gate::private_allowed(group, member).map_err(|e| {
+    crate::gate::private_allowed(group, member, device).map_err(|e| {
         let refused: spaces_store::Error = match e {
             groups_log::Error::NotAllowed => spaces_core::Error::Denied.into(),
             _ => spaces_store::Error::Unconfirmed,
@@ -80,10 +80,14 @@ fn sealed_for(group: Id, id: Id, epoch: u64, record: Vec<u8>) -> Result<EpochKey
     })
 }
 
-pub(crate) fn list(session: &RemoteSession<'_>, body: &[u8]) -> Result<Vec<u8>> {
+pub(crate) fn list(
+    session: &RemoteSession<'_>,
+    device: groups_log::DeviceId,
+    body: &[u8],
+) -> Result<Vec<u8>> {
     open_gate()?;
     let r = List::decode(body)?;
-    cleared(session)?;
+    cleared(session, device)?;
     let conversations = session
         .private_list(r.channel)?
         .into_iter()
@@ -147,10 +151,14 @@ pub(crate) fn send(session: &RemoteSession<'_>, body: &[u8]) -> Result<Vec<u8>> 
     Ok(Sent { seq }.encode())
 }
 
-pub(crate) fn open(session: &RemoteSession<'_>, body: &[u8]) -> Result<Vec<u8>> {
+pub(crate) fn open(
+    session: &RemoteSession<'_>,
+    device: groups_log::DeviceId,
+    body: &[u8],
+) -> Result<Vec<u8>> {
     open_gate()?;
     let r = Open::decode(body)?;
-    cleared(session)?;
+    cleared(session, device)?;
     let page = session.private_open(r.id, r.after)?;
     let mut opened = Opened {
         entries: page

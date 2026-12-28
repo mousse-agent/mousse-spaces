@@ -32,6 +32,10 @@ pub struct AccessState {
     pub owner: DeviceId,
     pub admins: BTreeSet<DeviceId>,
     pub members: BTreeSet<Stay>,
+    /// The confirmed devices of each present member. Only these are served.
+    /// The owner's creating device is the owner's first; every other device
+    /// is added by a confirmed [`Change::Device`].
+    pub devices: BTreeMap<Stay, BTreeSet<DeviceId>>,
     /// Role -> (version, members).
     pub roles: BTreeMap<RoleId, (u32, BTreeSet<Stay>)>,
     pub rights: BTreeMap<RightId, Right>,
@@ -59,6 +63,7 @@ impl AccessState {
             owner,
             admins: BTreeSet::new(),
             members: BTreeSet::from([owner_stay]),
+            devices: BTreeMap::from([(owner_stay, BTreeSet::from([owner]))]),
             roles: BTreeMap::new(),
             rights: BTreeMap::new(),
             role_versions: BTreeMap::new(),
@@ -76,6 +81,15 @@ impl AccessState {
 
     fn may_administer(&self, device: &DeviceId) -> bool {
         *device == self.owner || self.admins.contains(device)
+    }
+
+    /// Whether `device` is a confirmed device of present member `stay`.
+    pub fn device_present(&self, stay: &Stay, device: &DeviceId) -> bool {
+        self.members.contains(stay)
+            && self
+                .devices
+                .get(stay)
+                .is_some_and(|devices| devices.contains(device))
     }
 
     /// Whether `stay` holds `right` now, through Everyone, by name or through
@@ -109,6 +123,10 @@ impl AccessState {
         let author = entry.author_id();
         let allowed = match &entry.change {
             Change::Admin { .. } => author == self.owner,
+            // A member's own confirmed device, or the owner or an admin.
+            Change::Device { stay, .. } => {
+                self.may_administer(&author) || self.device_present(stay, &author)
+            }
             _ => self.may_administer(&author),
         };
         if !allowed {
@@ -131,7 +149,8 @@ impl AccessState {
                 if !next.members.remove(stay) {
                     return Err(Error::StaleVersion);
                 }
-                // Leaving ends every role and every right given by name.
+                // Leaving ends every device, role and right given by name.
+                next.devices.remove(stay);
                 for (_, members) in next.roles.values_mut() {
                     members.remove(stay);
                 }
@@ -187,6 +206,41 @@ impl AccessState {
                 bump(&mut next.right_versions, right, *version)?;
                 if next.rights.remove(right).is_none() {
                     return Err(Error::StaleVersion);
+                }
+            }
+            Change::Device {
+                stay,
+                device,
+                present,
+            } => {
+                if !next.members.contains(stay) {
+                    return Err(Error::Invalid);
+                }
+                if *present {
+                    // One device acts for one member only.
+                    let elsewhere = next
+                        .devices
+                        .iter()
+                        .any(|(s, d)| s != stay && d.contains(device));
+                    if elsewhere {
+                        return Err(Error::Invalid);
+                    }
+                    if !next.devices.entry(*stay).or_default().insert(*device) {
+                        return Err(Error::StaleVersion);
+                    }
+                } else {
+                    // The owner's device stays: a new one comes in first,
+                    // through a fence or an owner change, not here.
+                    if *device == next.owner {
+                        return Err(Error::NotAllowed);
+                    }
+                    let removed = next.devices.get_mut(stay).is_some_and(|d| d.remove(device));
+                    if !removed {
+                        return Err(Error::StaleVersion);
+                    }
+                    // A device that no longer acts for anyone administers
+                    // nothing either.
+                    next.admins.remove(device);
                 }
             }
             Change::Fence { generation, writer } => {

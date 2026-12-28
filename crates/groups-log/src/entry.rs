@@ -54,6 +54,15 @@ pub enum Change {
         right: RightId,
         version: u32,
     },
+    /// A device of member `stay` may act for them (`present`), or no longer.
+    /// Signed by one of that member's own confirmed devices, or by the owner
+    /// or an admin. Nothing private is released to a device until the
+    /// keeper's head carries it, and nothing after its removal.
+    Device {
+        stay: Stay,
+        device: DeviceId,
+        present: bool,
+    },
     /// The next writer generation, and the one device that writes under it.
     /// Appends under the old generation fail after it, and a server whose
     /// device isn't `writer` never opens again.
@@ -146,9 +155,48 @@ fn change(c: &Change) -> Value {
         Change::Fence { generation, writer } => {
             (7, vec![(2, Value::Uint(*generation)), (3, b(writer))])
         }
+        Change::Device {
+            stay,
+            device,
+            present,
+        } => device_format::encode(stay, device, *present),
     };
     fields.insert(0, (1, Value::Uint(kind)));
     Value::Map(fields)
+}
+
+/// PENDING INDEPENDENT REVIEW: the encoding of [`Change::Device`], kept in
+/// this one place so the review (or a change it asks for) touches nothing
+/// else. `{1: 8, 2: stay (16 bytes), 3: device fingerprint (32 bytes),
+/// 4: present 0|1}`, strict like every other change.
+mod device_format {
+    use super::{b, read, Change, DeviceId, Error, Stay, Value};
+
+    pub(super) const KIND: u64 = 8;
+
+    pub(super) fn encode(
+        stay: &Stay,
+        device: &DeviceId,
+        present: bool,
+    ) -> (u64, Vec<(u64, Value)>) {
+        (
+            KIND,
+            vec![
+                (2, b(stay)),
+                (3, b(device)),
+                (4, Value::Uint(present.into())),
+            ],
+        )
+    }
+
+    pub(super) fn decode(v: Value) -> Result<Change, Error> {
+        let [_, s, d, p] = read::fields(v, [1, 2, 3, 4])?;
+        Ok(Change::Device {
+            stay: read::fixed(s)?,
+            device: read::fixed(d)?,
+            present: read::flag(p)?,
+        })
+    }
 }
 
 /// Reads back what [`change`] and [`Entry::encode`] wrote. Anything else,
@@ -297,6 +345,7 @@ mod read {
                     writer: fixed(w)?,
                 }
             }
+            device_format::KIND => device_format::decode(v)?,
             _ => return Err(Error::Invalid),
         })
     }
