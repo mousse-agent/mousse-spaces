@@ -1,5 +1,5 @@
-//! A new Group's genesis, signed by the device that created it (Groups
-//! stage 4). Sign once with [`Client::prepare_genesis`] and keep the bytes:
+//! A Group's genesis, signed at creation by the device that created it
+//! (Groups stage 4). Sign once with [`Client::prepare_genesis`] and keep the bytes:
 //! a platform key may sign the same record differently each time, and the
 //! server takes only the first bytes it stored, then the same bytes again.
 use crate::{Client, Error, Result};
@@ -40,8 +40,8 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
     }
 
     /// The Group's genesis as the server holds it, from `group.info` field
-    /// 6. `None` when there is none (not enrolled, or an older server): the
-    /// caller fences private work then, as it does on `owner_changed`.
+    /// 6. `None` when the server holds none: the Group has no verified
+    /// authority, and the caller denies private work, as on `owner_changed`.
     pub async fn genesis_status(&mut self) -> Result<Option<GenesisStatus>> {
         let mut f = self
             .ready()

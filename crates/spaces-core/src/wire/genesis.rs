@@ -1,11 +1,11 @@
-//! The first entry of a new Group's access log, signed by the device that
-//! created it (Groups stage 4).
+//! The first entry of a Group's access log, signed at creation by the
+//! device that created it (Groups stage 4).
 //!
 //! It names the Group, its owner's device and membership and the server key
 //! that writes the confirmed log, so devices and the server can agree on
 //! `groups_log::fold::AccessState::genesis` without trusting configuration.
-//! Only Groups created by a build that knows it get one; existing Groups
-//! never do.
+//! It is the Group's only authority for private actions: a Group without a
+//! verified one has them denied, under the same rules as every Group.
 //!
 //! Signed under [`Purpose::Command`] with its own domain string in field 1,
 //! like an owner acceptance: no command, acceptance or message decoder takes

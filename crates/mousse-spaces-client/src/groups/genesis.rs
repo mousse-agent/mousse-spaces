@@ -1,25 +1,26 @@
-//! Send a new Group's genesis from the device that created it (Groups
-//! stage 4).
+//! Send a Group's genesis, made at creation, from the device that created
+//! it (Groups stage 4).
 //!
 //! A create journals the Group here; the genesis goes out right after a
 //! create on a private server, and otherwise on the next `groups.list` that
 //! reached the Group (a hosted Group needs an `open` pass, which a create
 //! does not have, and asking for one here would raise `pass.needed`). Only
-//! this profile's enrolled device for that Group ever sends it, and only for
-//! Groups it created through this build: nothing is sent for any other
-//! Group. A failure never fails the create.
+//! this profile's device for that Group ever sends it, and only for a Group
+//! it just created: nothing is sent for any other. A failure never fails
+//! the create.
 //!
 //! The signed bytes are kept once made, so a retry after a lost reply sends
 //! the same bytes, which the server answers with `ok`. A definitive refusal
-//! (an older Group, another device, a conflict) ends it; so do
+//! (no creation mark, another device, a conflict) ends it; so do
 //! [`ATTEMPTS`] attempts without an answer, so a server without
 //! `group.genesis` is not asked forever.
 //!
 //! Every `groups.list` that reaches a Group also reads its genesis status
 //! and keeps a local fence ([`private_fenced`], [`owner_changed`]): private
-//! work is fenced unless a verified record is held and the owner is
+//! work is denied unless a verified record is held and the owner is
 //! unchanged, by the server's word and by what this device sees. Once an
-//! owner change is seen it stays fenced.
+//! owner change is seen it stays denied. There is no other state: a Group
+//! without a verified authority is simply denied, like any other.
 use super::{connect, Profile};
 use crate::{profile::Binding, Result};
 use rusqlite::{params, Connection, OptionalExtension};
@@ -125,7 +126,7 @@ async fn send(profile: &mut Profile, handle: &str) -> Result<()> {
     };
     use spaces_client::Error::*;
     match tokio::time::timeout(WAIT, client.send_genesis(&signed)).await {
-        // Stored, or refused for good: an older Group, not the creating
+        // Stored, or refused for good: no creation mark, not the creating
         // device any more, other bytes already stored, or a bad record.
         Ok(Ok(()) | Err(Denied | Conflict | Invalid)) => done(&profile.db),
         // No answer, busy or a lost connection: the next list tries again.
@@ -138,7 +139,7 @@ async fn send(profile: &mut Profile, handle: &str) -> Result<()> {
 pub(super) enum Seen {
     /// The status read failed: keep what was known.
     Unknown,
-    /// No record: not enrolled, or an older server.
+    /// No record: no verified authority.
     Absent,
     Held(GenesisStatus),
 }
@@ -163,7 +164,7 @@ fn fence_table(db: &Connection) -> Result<()> {
     db.execute_batch(
         "CREATE TABLE IF NOT EXISTS genesis_fence (
             scope TEXT PRIMARY KEY,
-            enrolled INTEGER NOT NULL CHECK(enrolled IN (0,1)),
+            verified INTEGER NOT NULL CHECK(verified IN (0,1)),
             owner_changed INTEGER NOT NULL CHECK(owner_changed IN (0,1))
          ) STRICT;",
     )?;
@@ -175,7 +176,7 @@ fn fence_table(db: &Connection) -> Result<()> {
 /// is the owner but not the member the record names, or the other way
 /// round. A change once seen is kept.
 pub(super) fn observe(db: &Connection, handle: &str, d: &GroupDirectory, seen: &Seen) {
-    let (enrolled, changed) = match seen {
+    let (verified, changed) = match seen {
         Seen::Unknown => return,
         Seen::Absent => (false, false),
         Seen::Held(s) => {
@@ -186,9 +187,9 @@ pub(super) fn observe(db: &Connection, handle: &str, d: &GroupDirectory, seen: &
     let _ = fence_table(db).and_then(|()| {
         db.execute(
             "INSERT INTO genesis_fence VALUES(?,?,?) ON CONFLICT(scope) DO UPDATE
-             SET enrolled=excluded.enrolled,
+             SET verified=excluded.verified,
                  owner_changed=max(owner_changed,excluded.owner_changed)",
-            params![handle, i64::from(enrolled), i64::from(changed)],
+            params![handle, i64::from(verified), i64::from(changed)],
         )?;
         Ok(())
     });
@@ -206,7 +207,7 @@ fn fence(db: &Connection, handle: &str) -> Option<(bool, bool)> {
         return None;
     }
     db.query_row(
-        "SELECT enrolled,owner_changed FROM genesis_fence WHERE scope=?",
+        "SELECT verified,owner_changed FROM genesis_fence WHERE scope=?",
         [handle],
         |r| Ok((r.get::<_, i64>(0)? == 1, r.get::<_, i64>(1)? == 1)),
     )
@@ -222,7 +223,7 @@ pub(crate) fn private_fenced(db: &Connection, handle: &str) -> bool {
 }
 
 /// Whether this device saw the Group's owner change since its genesis, to
-/// tell that fence apart from a Group that was never enrolled.
+/// tell why private work is denied.
 pub(crate) fn owner_changed(db: &Connection, handle: &str) -> bool {
     matches!(fence(db, handle), Some((_, true)))
 }
@@ -265,7 +266,7 @@ mod tests {
     }
 
     #[test]
-    fn fenced_until_enrolled_and_for_good_after_an_owner_change() {
+    fn denied_until_verified_and_for_good_after_an_owner_change() {
         let db = Connection::open_in_memory().unwrap();
         assert!(private_fenced(&db, "g"));
         observe(&db, "g", &dir(2, "owner"), &Seen::Absent);

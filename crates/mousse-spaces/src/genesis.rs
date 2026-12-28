@@ -1,12 +1,12 @@
-//! `group.genesis`: a new Group's signed first log entry, and the access
-//! state the private gate may start from (Groups stage 4).
+//! `group.genesis`: a Group's signed first log entry, made at creation, and
+//! the access state the private gate may start from (Groups stage 4).
 //!
 //! The record is checked here against the caller's device key and this
-//! server's signing key, then stored; the store applies the rest (a Group
-//! this build created, its creating owner device, once). [`access_state`] is
-//! the only way the gate gets a genesis from the store, and it gives none for
-//! a Group without a record (every Group created before this build) or whose
-//! owner changed since: those stay off.
+//! server's signing key, then stored; the store applies the rest (marked at
+//! creation, its creating owner device, once). [`access_state`] is the only
+//! way the gate gets a genesis from the store. A Group without a verified
+//! authority (no record, or an owner change since) gets none, and its private
+//! actions are denied under the same rules as every Group.
 
 // The gate's installer reads access_state; it lands separately.
 #![cfg_attr(not(test), allow(dead_code))]
@@ -58,8 +58,8 @@ pub(crate) fn access_state(store: &Service, group: Id) -> Option<AccessState> {
 
 /// Whether `group` has a stored genesis whose owner or creating device
 /// changed since it was signed. Fails closed: a store that can't answer
-/// counts as changed. A Group without a record is not enrolled at all
-/// ([`enrolled`]), which keeps it off just the same.
+/// counts as changed. A Group without a record has no verified authority
+/// ([`verified_authority`]), which denies private actions just the same.
 pub(crate) fn owner_changed(store: &Service, group: Id) -> bool {
     match store.genesis(group) {
         Ok(Some(stored)) => !stored.owner_unchanged,
@@ -68,14 +68,14 @@ pub(crate) fn owner_changed(store: &Service, group: Id) -> bool {
     }
 }
 
-/// Whether the session's Group is enrolled: a verified record for this
-/// Group is stored and its owner and creating device are unchanged.
-pub(crate) fn enrolled(session: &RemoteSession<'_>, group: Id) -> bool {
+/// Whether the session's Group has a verified authority: a verified record
+/// for this Group is stored and its owner and creating device are unchanged.
+pub(crate) fn verified_authority(session: &RemoteSession<'_>, group: Id) -> bool {
     matches!(session.genesis(), Ok(Some(stored)) if state(group, Some(stored)).is_some())
 }
 
-/// The one check before any private method, read or write: the Group is
-/// [`enrolled`] (an owner change fences it here, on every request) and its
+/// The one check before any private method, read or write: the Group has a
+/// [`verified_authority`] (an owner change fences it here, on every request) and its
 /// gate, built from that genesis, releases to `reader` now. Private handlers
 /// call this first and serve nothing otherwise; `private.list` then shows no
 /// rows, and nothing falls back to the channel.
@@ -84,15 +84,16 @@ pub(crate) fn permit(
     group: Id,
     reader: Id,
 ) -> std::result::Result<(), groups_log::Error> {
-    if !enrolled(session, group) {
+    if !verified_authority(session, group) {
         return Err(groups_log::Error::Unconfirmed);
     }
     crate::gate::private_allowed(group, reader)
 }
 
 /// `group.info` field 6, present only when a genesis is stored:
-/// `bytes({1: signed record, 2: owner changed 0|1})`. Older clients ignore
-/// it; a client fences private work when it is absent or says changed.
+/// `bytes({1: signed record, 2: owner changed 0|1})`. A client that doesn't
+/// read it ignores it; one that does denies private work when it is absent
+/// or says changed.
 pub(crate) fn info_field(session: &RemoteSession<'_>) -> Result<Option<(u64, wire::Value)>> {
     let Some(stored) = session.genesis()? else {
         return Ok(None);

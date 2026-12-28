@@ -1,10 +1,12 @@
-//! The signed first entry of a new Group's access log (Groups stage 4).
+//! The signed first entry of a Group's access log, made at creation (Groups
+//! stage 4).
 //!
-//! Only a Group this build created may take one: [`allow`] runs inside
-//! `seed`, so a Group created before it has no `genesis_allowed` row and
-//! never gets a genesis, whoever asks. The record is accepted once, from the
-//! device that created the Group while it is still the owner's active device;
-//! the same bytes again are an answer, other bytes a conflict.
+//! [`allow`] runs inside `seed`, in the creating transaction, and is the only
+//! thing that lets a Group take a record: a Group without that mark never
+//! takes one, whoever asks. The record is accepted once, from the device that
+//! created the Group while it is still the owner's active device; the same
+//! bytes again are an answer, other bytes a conflict. A Group without a
+//! stored record has no verified authority, and private actions are denied.
 //!
 //! [`StoredGenesis::owner_unchanged`] is the fence: once ownership moved or
 //! the creating device was revoked, the record no longer describes the
@@ -113,8 +115,8 @@ pub(crate) fn owner_unchanged(db: &Connection, stay: Id, device: &[u8]) -> Resul
 }
 
 impl Session<'_> {
-    /// Store the Group's signed genesis. Accepted only for a Group created by
-    /// this build, from the device that created it while it is the active
+    /// Store the Group's signed genesis. Accepted only for a Group marked at
+    /// creation, from the device that created it while it is the active
     /// owner's device, naming this Group, that owner and that device. Once
     /// stored, the same bytes again succeed and any other bytes conflict.
     pub fn submit_genesis(&self, signed: &[u8]) -> Result<()> {
@@ -134,8 +136,8 @@ impl Session<'_> {
             if record.group != self.group || record.owner_stay != *me {
                 return Err(Denied.into());
             }
-            if let Some(existing) = stored(db)? {
-                return if existing.signed == signed {
+            if let Some(held) = stored(db)? {
+                return if held.signed == signed {
                     Ok(())
                 } else {
                     Err(Conflict.into())
@@ -257,9 +259,9 @@ mod tests {
     }
 
     #[test]
-    fn a_group_from_before_this_build_never_takes_one() {
+    fn a_group_without_the_creation_mark_never_takes_one() {
         let (_tmp, service, owner, created) = setup();
-        // As if seeded by an older build: no genesis_allowed row.
+        // Without the mark seed sets at creation.
         service
             .with(created.group, |db| {
                 db.execute("DELETE FROM genesis_allowed", [])?;
