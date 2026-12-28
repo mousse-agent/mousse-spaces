@@ -339,7 +339,7 @@ pub(super) async fn save_rights(profile: &mut Profile, input: &str) -> Result<Va
 }
 
 /// The permission methods this client implements at all.
-pub const METHODS: [&str; 15] = [
+pub const METHODS: [&str; 23] = [
     "groups.features",
     "groups.roles.list",
     "groups.roles.save",
@@ -355,6 +355,14 @@ pub const METHODS: [&str; 15] = [
     "groups.private.people",
     "groups.private.preview",
     "groups.private.status",
+    "groups.requests.list",
+    "groups.requests.cancel",
+    "groups.requests.confirm",
+    "groups.requests.mine",
+    "groups.approvals.list",
+    "groups.approvals.decide",
+    "groups.approvals.revise",
+    "groups.approvals.end",
 ];
 
 /// `groups.features`: what works in this Group for this person now. Only
@@ -392,6 +400,14 @@ pub(super) async fn features(profile: &mut Profile, input: &str) -> Result<Value
         client.supports_owner_stream(),
     );
     methods.extend(owner);
+    // Requests and approvals: only where this Group's effects can be
+    // verified now (a Local or Keepers genesis, the owner stream offered).
+    let authority = super::authority::Authority::of_session(&mut client).await;
+    methods.extend(super::owner_ops::request_features(
+        private_offered,
+        client.supports_owner_stream(),
+        authority.known(),
+    ));
     let mut out = json!({ "methods": methods });
     if owner_tools {
         out["ownerTools"] = json!(true);

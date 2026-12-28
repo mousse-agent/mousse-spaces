@@ -1,5 +1,6 @@
 //! Dispatch of the requests and approvals operations over this profile's
-//! owner stream (`owner_stream.rs`). Draft: listed nowhere until verified.
+//! owner stream (`owner_stream.rs`). A Group offers them only with verified
+//! support (`request_features`; approvals wait for their policy source).
 //!
 //! Built from the profile only: each Group's session (`connect`, the same
 //! route the private operations take, self-hosted or hosted), this device's
@@ -158,6 +159,42 @@ pub(crate) fn owner_features(
     }
     (methods, tools)
 }
+
+/// The requests and approvals methods one Group's `groups.features` lists:
+/// only with private conversations offered and verified for this Group,
+/// the owner stream offered, and a verified genesis whose authority (Local
+/// or Keepers) can confirm effects. Never for an Unspecified genesis.
+///
+/// Approvals are not listed yet: every card is drawn and refreshed from
+/// the policy source (`approvals::Ports::current`, `agreements`), which
+/// has no verified implementation, so each call would be `cannot_check`.
+pub(crate) fn request_features(
+    private_offered: bool,
+    owner_stream: bool,
+    authority_known: bool,
+) -> Vec<&'static str> {
+    if !(private_offered && owner_stream && authority_known) {
+        return Vec::new();
+    }
+    let mut methods = vec![
+        "groups.requests.list",
+        "groups.requests.cancel",
+        "groups.requests.confirm",
+        "groups.requests.mine",
+    ];
+    if APPROVALS_SUPPORTED {
+        methods.extend([
+            "groups.approvals.list",
+            "groups.approvals.decide",
+            "groups.approvals.revise",
+            "groups.approvals.end",
+        ]);
+    }
+    methods
+}
+
+/// Set once the approvals engine's policy source verifies (see above).
+const APPROVALS_SUPPORTED: bool = false;
 
 // ——— Request notices to the Group's watches ———
 
@@ -553,8 +590,6 @@ mod tests {
             "groups.owner.current",
             "groups.owner.verified",
             "groups.wake.take",
-            "groups.requests.list",
-            "groups.approvals.list",
         ];
         let owner = [
             "groups.owner.requests",
@@ -582,6 +617,42 @@ mod tests {
             assert!(crate::CAPABILITIES.contains(&name), "{name}");
             assert!(crate::PRIVATE_ONLY.contains(&name), "{name} for hosted");
         }
+        // Requests and approvals: implemented on every session and for the
+        // phone; a Group offers them only with verified support.
+        for name in [
+            "groups.requests.list",
+            "groups.requests.cancel",
+            "groups.requests.confirm",
+            "groups.requests.mine",
+            "groups.approvals.list",
+            "groups.approvals.decide",
+            "groups.approvals.revise",
+            "groups.approvals.end",
+        ] {
+            assert!(crate::CAPABILITIES.contains(&name), "{name}");
+            assert!(super::super::PERMISSION_METHODS.contains(&name), "{name}");
+            assert!(!crate::PRIVATE_ONLY.contains(&name), "{name}");
+        }
+        assert_eq!(
+            request_features(true, true, true),
+            vec![
+                "groups.requests.list",
+                "groups.requests.cancel",
+                "groups.requests.confirm",
+                "groups.requests.mine",
+            ]
+        );
+        // Not without private verified, the owner stream, or a genesis whose
+        // authority can confirm (Unspecified, missing, fenced).
+        for (private, stream, authority) in [
+            (false, true, true),
+            (true, false, true),
+            (true, true, false),
+        ] {
+            assert!(request_features(private, stream, authority).is_empty());
+        }
+        // Approvals wait for their policy source.
+        assert!(!request_features(true, true, true).contains(&"groups.approvals.list"));
         // Per Group: everything verified, or nothing.
         let (all, tools) = owner_features(true, false, true, true);
         assert_eq!(all, owner.to_vec());

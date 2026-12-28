@@ -1,6 +1,6 @@
-//! Where this person's requests stand (permissions plan §5, §6, §8). Draft,
-//! not activated: nothing here is listed in `groups.features` or in the
-//! phone's `PERMISSION_METHODS` until verified.
+//! Where this person's requests stand (permissions plan §5, §6, §8). In the
+//! phone's `PERMISSION_METHODS`; a Group's `groups.features` lists them only
+//! where its effects can be verified (`owner_ops::request_features`).
 //!
 //! The four `groups.requests.*` ops answer exactly as desktop
 //! `src/mms/groups/requests/index.ts` (`requestHandlers`, `project`): a

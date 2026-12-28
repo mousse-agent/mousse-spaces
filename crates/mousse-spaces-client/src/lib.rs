@@ -276,7 +276,7 @@ pub const PRIVATE_ONLY: [&str; 11] = [
 ];
 
 /// Every operation, advertised by a version 2 `hello`.
-pub const CAPABILITIES: [&str; 82] = [
+pub const CAPABILITIES: [&str; 90] = [
     "groups.list",
     "groups.info",
     "groups.channels.info",
@@ -296,6 +296,14 @@ pub const CAPABILITIES: [&str; 82] = [
     "groups.private.people",
     "groups.private.preview",
     "groups.private.status",
+    "groups.requests.list",
+    "groups.requests.cancel",
+    "groups.requests.confirm",
+    "groups.requests.mine",
+    "groups.approvals.list",
+    "groups.approvals.decide",
+    "groups.approvals.revise",
+    "groups.approvals.end",
     "groups.owner.requests",
     "groups.owner.commit",
     "groups.owner.journal.read",
