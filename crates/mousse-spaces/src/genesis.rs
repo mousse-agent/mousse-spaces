@@ -56,6 +56,57 @@ pub(crate) fn access_state(store: &Service, group: Id) -> Option<AccessState> {
     state(group, store.genesis(group).ok()?)
 }
 
+/// Whether `group` has a stored genesis whose owner or creating device
+/// changed since it was signed. Fails closed: a store that can't answer
+/// counts as changed. A Group without a record is not enrolled at all
+/// ([`enrolled`]), which keeps it off just the same.
+pub(crate) fn owner_changed(store: &Service, group: Id) -> bool {
+    match store.genesis(group) {
+        Ok(Some(stored)) => !stored.owner_unchanged,
+        Ok(None) => false,
+        Err(_) => true,
+    }
+}
+
+/// Whether the session's Group is enrolled: a verified record for this
+/// Group is stored and its owner and creating device are unchanged.
+pub(crate) fn enrolled(session: &RemoteSession<'_>, group: Id) -> bool {
+    matches!(session.genesis(), Ok(Some(stored)) if state(group, Some(stored)).is_some())
+}
+
+/// The one check before any private method, read or write: the Group is
+/// [`enrolled`] (an owner change fences it here, on every request) and its
+/// gate, built from that genesis, releases to `reader` now. Private handlers
+/// call this first and serve nothing otherwise; `private.list` then shows no
+/// rows, and nothing falls back to the channel.
+pub(crate) fn permit(
+    session: &RemoteSession<'_>,
+    group: Id,
+    reader: Id,
+) -> std::result::Result<(), groups_log::Error> {
+    if !enrolled(session, group) {
+        return Err(groups_log::Error::Unconfirmed);
+    }
+    crate::gate::private_allowed(group, reader)
+}
+
+/// `group.info` field 6, present only when a genesis is stored:
+/// `bytes({1: signed record, 2: owner changed 0|1})`. Older clients ignore
+/// it; a client fences private work when it is absent or says changed.
+pub(crate) fn info_field(session: &RemoteSession<'_>) -> Result<Option<(u64, wire::Value)>> {
+    let Some(stored) = session.genesis()? else {
+        return Ok(None);
+    };
+    let changed = u64::from(!stored.owner_unchanged);
+    Ok(Some((
+        6,
+        wire::bytes(&wire::pack(vec![
+            (1, wire::bytes(&stored.signed)),
+            (2, wire::Value::Uint(changed)),
+        ])),
+    )))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
