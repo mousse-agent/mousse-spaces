@@ -107,6 +107,17 @@ pub(crate) fn readiness_reply(group: Id) -> Value {
     ])
 }
 
+/// Serve `stored.group` through the installed gate; see
+/// [`PrivateGate::configure`]. Refused when the gate is off.
+pub(crate) fn configure(
+    stored: AccessState,
+    keeper_key: PublicKey,
+    keeper: Box<dyn Keeper + Send>,
+    witness: Box<dyn Witness + Send>,
+) -> Result<(), Error> {
+    with_gate(|g| g.configure(stored, keeper_key, keeper, witness))
+}
+
 /// Open (or reopen) `group`'s gate against its keeper and witness.
 pub(crate) fn start(group: Id) -> Result<(), Closed> {
     let mut result = Err(Closed::Unconfirmed);
