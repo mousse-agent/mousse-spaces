@@ -279,6 +279,8 @@ pub fn access(
         group_owner: stay(&genesis.owner_stay),
         reader,
         editor,
+        // The keeper log carries no sealed personal grants of this reader.
+        own: Vec::new(),
         members,
         roles,
         rights,
