@@ -1,6 +1,7 @@
 // Draft: registered once its record format passes architecture review.
 #[cfg_attr(not(test), allow(dead_code))]
 mod agreements;
+mod approval_source;
 mod approvals;
 mod audience;
 mod drafts;
