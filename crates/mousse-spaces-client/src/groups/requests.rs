@@ -1521,7 +1521,7 @@ pub(crate) async fn local_chain(
     request: Id,
 ) -> Result<requests::Chain> {
     let seal = super::private::seal_key(&profile.db, group)?;
-    let bots = local_bots(&profile.db, group)?;
+    let mut bots = local_bots(&profile.db, group)?;
     let mut client = super::connect(&profile.groups, group).await?;
     // Whose keys count depends on where the Group's access is verified.
     let status = client.genesis_status().await?;
@@ -1551,7 +1551,6 @@ pub(crate) async fn local_chain(
         .map_err(|_| CANNOT_CHECK)?;
     // Catch up on this device's own bindings, so others can check its bots.
     super::bot_binds::bind_unbound(&profile.db, &mut client, group).await?;
-    let mut bots = bots;
     let others = super::bot_binds::others(&mut client, &directory, general, &bots, &devices)
         .await
         .map_err(|_| CANNOT_CHECK)?;
