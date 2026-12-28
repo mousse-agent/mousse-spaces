@@ -1275,7 +1275,11 @@ impl StoreSide {
     /// An open-channel answer through the real store: Jo mentions Build in
     /// General (message `n`), and Build replies naming that mention, as the
     /// bot socket's `send` does (`BotSession::send`, `check_reply`).
-    fn channel_answer(&self, n: u8) -> spaces_store::Result<spaces_store::Ack> {
+    fn channel_answer(
+        &self,
+        n: u8,
+        answers: Option<&mut dyn spaces_store::Answers>,
+    ) -> spaces_store::Result<spaces_store::Ack> {
         use spaces_core::wire::{Message, Meta};
         let sign =
             |author: u8, id: u8, mentions: Vec<spaces_core::Id>, bot: Option<spaces_core::Id>| {
@@ -1306,7 +1310,7 @@ impl StoreSide {
         self.store()
             .session(self.group, &key(BUILD))
             .unwrap()
-            .send_reply(&reply, Some(&reply_meta), Some([n; 16]), 1)
+            .send_reply_answered(&reply, Some(&reply_meta), Some([n; 16]), answers, 1)
     }
 
     fn snapshot(&mut self, into: &Path) {
@@ -1524,6 +1528,30 @@ fn s7_r2_restored_revoked_right() {
     env.evidence(run, &srv);
 }
 
+/// The simulated server's gate as the store's `Answers`: the confirmed rule
+/// above, with Jo's store member ID mapped to the log stay PRIYA.
+struct SimAnswers<'a> {
+    srv: &'a Srv,
+    jo: spaces_core::Id,
+}
+
+impl spaces_store::Answers for SimAnswers<'_> {
+    fn may_ask(
+        &mut self,
+        bot: spaces_core::Id,
+        member: spaces_core::Id,
+    ) -> Result<(), spaces_store::Refused> {
+        if member != self.jo {
+            return Err(spaces_store::Refused::Unconfirmed);
+        }
+        match confirmed_may_ask(self.srv, &bot, &PRIYA) {
+            Ok(()) => Ok(()),
+            Err(Error::NotAllowed) => Err(spaces_store::Refused::Denied),
+            Err(_) => Err(spaces_store::Refused::Unconfirmed),
+        }
+    }
+}
+
 /// Scenario 8 (R2, rights, open channel): as S7, in a Group whose genesis
 /// names its keeper and witness, the server's store and state are restored
 /// from before a confirmed revocation of Build's answer right. An open-channel
@@ -1574,6 +1602,15 @@ fn s8_r2_restored_revoked_right_open_channel_answer() {
     store.owner_does(0x22, store.answer_right(vec![OPS]));
     assert_eq!(confirmed_may_ask(&srv, &bot, &PRIYA), Ok(()));
     log(run, "granted through role Ops at keeper, witness and store");
+    // Confirmed at the head: Build answers. Without the gate it can't check.
+    let jo = store.jo;
+    let answered = store.channel_answer(0x50, Some(&mut SimAnswers { srv: &srv, jo }));
+    assert!(answered.is_ok(), "{answered:?}");
+    assert!(matches!(
+        store.channel_answer(0x4f, None),
+        Err(spaces_store::Error::Unconfirmed)
+    ));
+    log(run, "confirmed right: answered; no gate: cannot_check");
 
     let before = srv.stored();
     store.snapshot(&env.path("server-store-at-4"));
@@ -1593,26 +1630,34 @@ fn s8_r2_restored_revoked_right_open_channel_answer() {
     let mut srv = Srv::boot(&env, before);
     assert_eq!(srv.start_once(run), Err(Closed::Behind));
     assert_eq!(store.jo_may_ask(), Some(true));
-    let answered = store.channel_answer(0x51);
-    log(
-        run,
-        format!("before catch-up, open-channel answer: {answered:?}"),
-    );
-    assert!(
-        matches!(answered, Err(spaces_store::Error::Unconfirmed)),
-        "a restored store answered on a revoked right before catch-up: {answered:?}"
-    );
+    for (n, with_gate) in [(0x51, true), (0x53, false)] {
+        let mut sim = SimAnswers { srv: &srv, jo };
+        let answers = with_gate.then_some(&mut sim as &mut dyn spaces_store::Answers);
+        let answered = store.channel_answer(n, answers);
+        log(
+            run,
+            format!("before catch-up (gate asked: {with_gate}), open-channel answer: {answered:?}"),
+        );
+        assert!(
+            matches!(answered, Err(spaces_store::Error::Unconfirmed)),
+            "a restored store answered on a revoked right before catch-up: {answered:?}"
+        );
+    }
 
     assert_eq!(srv.open(run), Ok(()));
     assert!(!srv.gate.state().rights.contains_key(&ANSWER_RIGHT));
-    let answered = store.channel_answer(0x52);
-    log(
-        run,
-        format!("after catch-up, open-channel answer: {answered:?}"),
-    );
-    assert!(
-        matches!(answered, Err(spaces_store::Error::Unconfirmed)),
-        "a restored store answered on a revoked right after catch-up: {answered:?}"
-    );
+    for (n, with_gate) in [(0x52, true), (0x54, false)] {
+        let mut sim = SimAnswers { srv: &srv, jo };
+        let answers = with_gate.then_some(&mut sim as &mut dyn spaces_store::Answers);
+        let answered = store.channel_answer(n, answers);
+        log(
+            run,
+            format!("after catch-up (gate asked: {with_gate}), open-channel answer: {answered:?}"),
+        );
+        assert!(
+            matches!(answered, Err(spaces_store::Error::Unconfirmed)),
+            "a restored store answered on a revoked right after catch-up: {answered:?}"
+        );
+    }
     env.evidence(run, &srv);
 }
