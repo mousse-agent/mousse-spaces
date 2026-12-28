@@ -281,7 +281,7 @@ fn a_revoked_runner_or_removed_bot_is_no_longer_served() {
 }
 
 #[test]
-fn a_reader_outside_the_channel_or_a_bot_is_refused() {
+fn a_read_in_an_unknown_channel_is_refused() {
     let a = atlas();
     assert!(denied(a.person(MINA).bot_keys([9; 16], &[a.build])));
 }
