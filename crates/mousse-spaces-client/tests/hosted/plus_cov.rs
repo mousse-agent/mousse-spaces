@@ -909,7 +909,11 @@ async fn hosted_policy_reads_and_wakes_are_offered_verified_and_fail_closed() {
     assert_eq!(h.p.call("groups.pass.supply", &open).1["result"], json!({}));
     let (events, again) = h.p.call("groups.owner.current", &at);
     assert!(needs(&events).is_empty(), "one retry: {events:?}");
-    assert_eq!(again["result"], state["result"], "{again}");
+    assert_eq!(again["result"]["current"], true, "{again}");
+    // The same state, read at another time (`now` differs).
+    for field in ["group", "groupOwner", "rightsVersion", "sourceVersion"] {
+        assert_eq!(again["result"][field], state["result"][field], "{field}");
+    }
     kill(jo.p);
     kill(h.p);
     let _ = h.stop.send(());
