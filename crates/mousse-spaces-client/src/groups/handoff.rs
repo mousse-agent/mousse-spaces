@@ -32,6 +32,7 @@ use crate::{Failure, Result};
 use serde_json::{json, Value};
 use spaces_core::wire::requests as wire;
 use spaces_core::wire::requests::{Chain, Move};
+use spaces_core::wire::Hash;
 use spaces_core::Id;
 
 const CANNOT_CHECK: Failure = Failure("cannot_check");
@@ -51,16 +52,13 @@ fn ensure(ok: bool) -> Result<()> {
 }
 
 /// The pass's signed input for a calendar call: SHA-256 of the canonical call.
-pub(crate) fn pass_input(call: &Value) -> Result<wire::Hash> {
+pub(crate) fn pass_input(call: &Value) -> Result<Hash> {
     let d = hex::decode(digest(call)?).map_err(|_| CANNOT_CHECK)?;
     d.try_into().map_err(|_| CANNOT_CHECK)
 }
 
 /// The pass a chain ends with, to `bot`: its predecessor link and fields.
-pub(crate) fn last_pass(
-    chain: &Chain,
-    bot: Id,
-) -> Option<(wire::Hash, String, wire::Hash, wire::Hash, Id)> {
+pub(crate) fn last_pass(chain: &Chain, bot: Id) -> Option<(Hash, String, Hash, Hash, Id)> {
     let step = chain.steps.last()?;
     match &step.action {
         Move::Pass {
@@ -94,9 +92,9 @@ pub(crate) fn check(
     author: Id,
     from_owner: Id,
     request: Id,
-    previous: &wire::Hash,
+    previous: &Hash,
     bot: Id,
-    pass: (&str, &wire::Hash, &wire::Hash),
+    pass: (&str, &Hash, &Hash),
 ) -> Result<Option<Handoff>> {
     let Ok(env) = serde_json::from_slice::<Value>(data) else {
         return Ok(None);
@@ -295,7 +293,7 @@ pub(crate) fn check_result(
     author: Id,
     to_owner: Id,
     request: Id,
-    step: &wire::Hash,
+    step: &Hash,
     fence: &Value,
 ) -> Result<Option<(Value, u64, Vec<String>, Vec<String>)>> {
     let Ok(env) = serde_json::from_slice::<Value>(data) else {
@@ -357,7 +355,7 @@ pub(crate) async fn open_result(
     profile: &mut super::Profile,
     handle: &str,
     request: Id,
-    step: &wire::Hash,
+    step: &Hash,
     fence: &Value,
 ) -> Result<Value> {
     let chain = super::requests::local_chain(profile, handle, request).await?;
@@ -428,7 +426,7 @@ mod tests {
     const BOT: Id = [7; 16];
     const ANA: Id = [1; 16];
     const KIM: Id = [3; 16];
-    const PREV: wire::Hash = [9; 32];
+    const PREV: Hash = [9; 32];
 
     fn call() -> Value {
         json!({"ability":"create_event","resource":"work",
@@ -460,7 +458,7 @@ mod tests {
         .unwrap()
     }
 
-    fn checked(data: &[u8], author: Id, input: &wire::Hash) -> Result<Option<Handoff>> {
+    fn checked(data: &[u8], author: Id, input: &Hash) -> Result<Option<Handoff>> {
         let res = wire::resource("work");
         check(
             data,
