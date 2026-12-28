@@ -1363,7 +1363,8 @@ mod tests {
         );
         assert!(refused(json!([]), json!([r(1), r(1)])), "duplicate scope");
         assert!(refused(
-            json!([{"id":r(1),"digest":r(7).to_uppercase()}]),
+            // Letters, so uppercase differs: `r(7)` is all digits.
+            json!([{"id":r(1),"digest":r(0xab).to_uppercase()}]),
             json!([r(1)])
         ));
         assert!(refused(
