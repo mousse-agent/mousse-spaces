@@ -125,14 +125,20 @@ async fn send(profile: &mut Profile, handle: &str) -> Result<()> {
             signed
         }
     };
-    use spaces_client::Error::*;
-    match tokio::time::timeout(WAIT, client.send_genesis(&signed)).await {
-        // Stored, or refused for good: no creation mark, not the creating
-        // device any more, other bytes already stored, or a bad record.
-        Ok(Ok(()) | Err(Denied | Conflict | Invalid)) => done(&profile.db),
-        // No answer, busy or a lost connection: the next list tries again.
-        _ => Ok(()),
+    let answer = tokio::time::timeout(WAIT, client.send_genesis(&signed)).await;
+    if finished(answer.ok().as_ref()) {
+        done(&profile.db)?;
     }
+    Ok(())
+}
+
+/// Whether a send's answer ends the journal entry: stored, or refused for
+/// good (no creation mark, not the creating device, other bytes already
+/// stored, a bad record). No answer, busy or a lost connection: the next
+/// list tries again.
+fn finished(answer: Option<&spaces_client::Result<()>>) -> bool {
+    use spaces_client::Error::*;
+    matches!(answer, Some(Ok(()) | Err(Denied | Conflict | Invalid)))
 }
 
 /// What one `groups.list` learned about a Group's genesis.
@@ -176,7 +182,22 @@ fn fence_table(db: &Connection) -> Result<()> {
 /// says so, or when this device's own view disagrees with the record: it
 /// is the owner but not the member the record names, or the other way
 /// round. A change once seen is kept.
+/// Whether a Group the server holds no genesis for should get one from this
+/// device: only when the server said so (`Absent`, never on an unknown or
+/// failed read) and this profile's member is the Group's owner. Which owner
+/// device may submit is the server's: it takes a genesis only from the
+/// device that created the Group under its creation mark, once, so a Group
+/// from before the mark, or another device, is refused and never enrolled.
+pub(super) fn wants_genesis(seen: &Seen, d: &GroupDirectory) -> bool {
+    matches!(seen, Seen::Absent) && d.role == "owner"
+}
+
 pub(super) fn observe(db: &Connection, handle: &str, d: &GroupDirectory, seen: &Seen) {
+    // A Group created elsewhere (the server's own tool) that its owner now
+    // reaches: journal it, and the list's retry signs and sends it.
+    if wants_genesis(seen, d) {
+        let _ = journal(db, handle);
+    }
     let (verified, changed) = match seen {
         Seen::Unknown => return,
         Seen::Absent => (false, false),
@@ -299,5 +320,45 @@ mod tests {
         // Another member, the owner unchanged.
         observe(&db, "c", &dir(4, "member"), &held(2, false));
         assert!(!private_fenced(&db, "c"));
+    }
+
+    fn journaled(db: &Connection, handle: &str) -> bool {
+        table(db).unwrap();
+        db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM genesis_outbox WHERE scope=?)",
+            [handle],
+            |r| r.get(0),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn the_owner_of_a_group_without_genesis_journals_it_once_reached() {
+        let db = Connection::open_in_memory().unwrap();
+        // A Group created with the server's tool: its owner's first list.
+        observe(&db, "made-elsewhere", &dir(2, "owner"), &Seen::Absent);
+        assert!(journaled(&db, "made-elsewhere"));
+        // Not the owner, an unknown or failed read, or a genesis held: never.
+        observe(&db, "member", &dir(3, "member"), &Seen::Absent);
+        observe(&db, "admin", &dir(3, "admin"), &Seen::Absent);
+        observe(&db, "unknown", &dir(2, "owner"), &Seen::Unknown);
+        observe(&db, "held", &dir(2, "owner"), &held(2, false));
+        for g in ["member", "admin", "unknown", "held"] {
+            assert!(!journaled(&db, g), "{g}");
+        }
+    }
+
+    #[test]
+    fn a_refusal_ends_the_journal_and_no_answer_keeps_it() {
+        use spaces_client::Error::*;
+        // Stored, or refused for good (another device, no creation mark,
+        // other bytes, a bad record): done, never asked again.
+        for answer in [Ok(()), Err(Denied), Err(Conflict), Err(Invalid)] {
+            assert!(finished(Some(&answer)), "{answer:?}");
+        }
+        // No answer, busy or a lost connection: the next list tries again.
+        assert!(!finished(None));
+        assert!(!finished(Some(&Err(Transport))));
+        assert!(!finished(Some(&Err(Busy))));
     }
 }

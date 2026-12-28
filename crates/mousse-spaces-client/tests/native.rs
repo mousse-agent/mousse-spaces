@@ -20,6 +20,9 @@ use std::{
 struct Calls {
     opens: AtomicUsize,
     messages: AtomicUsize,
+    /// Commands: only the Group's genesis, which its owner's first list
+    /// signs once for a Group made without this client.
+    commands: AtomicUsize,
 }
 
 // Simulate a device that returns DER and never exports its private key.
@@ -39,7 +42,7 @@ impl SpaceSigner for Device {
         let count = match record.purpose() {
             Purpose::Open => &self.calls.opens,
             Purpose::Message => &self.calls.messages,
-            Purpose::Command => panic!("this test sends no commands"),
+            Purpose::Command => &self.calls.commands,
             Purpose::Enroll => panic!("this test enrolls no seal key"),
         };
         count.fetch_add(1, SeqCst);
@@ -195,6 +198,8 @@ async fn native_profiles_isolate_positions_and_retry_the_same_message() {
     assert!(calls.opens.load(SeqCst) > opens);
     // The text is not stored, so each retry signs the same message again: the first send, the changed text, and this.
     assert_eq!(calls.messages.load(SeqCst), 3);
+    // The one genesis the owner's first list signed, and nothing else.
+    assert_eq!(calls.commands.load(SeqCst), 1);
     assert_eq!(ack["messageId"], page["messages"][0]["messageId"]);
     assert_eq!(ack["sequence"], "1");
     drop(a);
