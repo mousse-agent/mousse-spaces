@@ -872,3 +872,247 @@ fn a_group_with_rights_is_marked_so_an_older_build_cannot_open_it() {
         1
     );
 }
+
+// ---- Private conversations: routing, readers, counts (stage 4 groundwork) ----
+
+use spaces_store::Replier;
+
+const KIM: u8 = 4;
+
+impl Atlas {
+    fn admit_kim(&self) -> Id {
+        let rev = self.person(MINA).view().unwrap().revision;
+        self.person(MINA)
+            .apply(
+                [40; 16],
+                rev,
+                Admit {
+                    display: "Kim".into(),
+                    key: key(KIM).public_key(),
+                    admin: false,
+                },
+            )
+            .unwrap()
+            .id
+    }
+    /// A reply signed by `n` as `member`, bound to conversation `conv`.
+    fn private_msg(&self, n: u8, member: Id, conv: Id, id: u8) -> Vec<u8> {
+        Message {
+            group: self.group,
+            channel: conv,
+            id: [id; 16],
+            member,
+            author: key(n).public_key(),
+            created: 1,
+            text: format!("Private {id}"),
+        }
+        .signed(&key(n))
+        .unwrap()
+    }
+}
+
+#[test]
+fn a_private_conversation_is_invisible_to_others_and_counts_exactly_for_each_reader() {
+    let a = atlas();
+    let kim = a.admit_kim();
+    a.says(JO, a.general, 1, vec![]).unwrap();
+    let conv = [50; 16];
+    let first = a.private_msg(JO, a.jo, conv, 2);
+    assert_eq!(
+        a.person(JO)
+            .private_start(conv, a.general, [1; 16], &[], &[], &first)
+            .unwrap(),
+        1
+    );
+    // Jo and Mina, the Group owner, read it; Kim sees nothing of it.
+    let jo = a.person(JO).private_list(a.general).unwrap();
+    assert_eq!(
+        (jo[0].count, jo[0].repliers.clone()),
+        (1, vec![Replier::Member(a.jo)])
+    );
+    let mut readers = vec![a.jo, a.owner];
+    readers.sort();
+    assert_eq!(jo[0].readers, readers);
+    assert_eq!(a.person(MINA).private_list(a.general).unwrap().len(), 1);
+    assert!(a.person(KIM).private_list(a.general).unwrap().is_empty());
+    assert!(denied(a.person(KIM).private_open(conv, 0)));
+    assert!(denied(
+        a.person(KIM)
+            .private_send(conv, &a.private_msg(KIM, kim, conv, 3))
+    ));
+    // Replies count once each; repliers are distinct, in first-reply order.
+    a.person(MINA)
+        .private_send(conv, &a.private_msg(MINA, a.owner, conv, 4))
+        .unwrap();
+    a.person(JO)
+        .private_send(conv, &a.private_msg(JO, a.jo, conv, 5))
+        .unwrap();
+    let jo = a.person(JO).private_list(a.general).unwrap();
+    assert_eq!(jo[0].count, 3);
+    assert_eq!(
+        jo[0].repliers,
+        vec![Replier::Member(a.jo), Replier::Member(a.owner)]
+    );
+
+    // Kim, added later, reads from then on: no earlier reply, no earlier author.
+    a.person(JO).private_add(conv, kim).unwrap();
+    let k = a.person(KIM).private_list(a.general).unwrap();
+    assert_eq!(
+        (k[0].count, k[0].repliers.clone(), k[0].reads_from),
+        (0, vec![], 4)
+    );
+    assert!(a.person(KIM).private_open(conv, 0).unwrap().is_empty());
+    a.person(JO)
+        .private_send(conv, &a.private_msg(JO, a.jo, conv, 6))
+        .unwrap();
+    let k = a.person(KIM).private_list(a.general).unwrap();
+    assert_eq!(
+        (k[0].count, k[0].repliers.clone()),
+        (1, vec![Replier::Member(a.jo)])
+    );
+    assert_eq!(
+        a.person(KIM)
+            .private_open(conv, 0)
+            .unwrap()
+            .iter()
+            .map(|e| e.seq)
+            .collect::<Vec<_>>(),
+        vec![4]
+    );
+    // Everyone else's view is unchanged by Kim's narrower one.
+    assert_eq!(a.person(MINA).private_list(a.general).unwrap()[0].count, 4);
+
+    // Kim leaves the Group: out of the conversation at once.
+    let rev = a.person(MINA).view().unwrap().revision;
+    a.person(MINA)
+        .apply([41; 16], rev, RemoveMember(kim))
+        .unwrap();
+    assert!(!a.person(MINA).private_list(a.general).unwrap()[0]
+        .readers
+        .contains(&kim));
+}
+
+#[test]
+fn a_bot_in_a_private_conversation_replies_as_itself_and_brings_its_owner() {
+    let a = atlas();
+    let kim = a.admit_kim();
+    a.says(MINA, a.general, 1, vec![]).unwrap();
+    let conv = [51; 16];
+    // Kim starts it with Build, Jo's bot: Jo reads it as Build's owner.
+    let first = a.private_msg(KIM, kim, conv, 2);
+    a.person(KIM)
+        .private_start(conv, a.general, [1; 16], &[], &[a.build], &first)
+        .unwrap();
+    let row = &a.person(JO).private_list(a.general).unwrap()[0];
+    assert!(row.readers.contains(&a.jo) && row.bots == vec![a.build]);
+    // Build replies under Jo; it counts as Build, not as Jo.
+    let build = a.bot(BUILD);
+    let reply = Message {
+        group: a.group,
+        channel: conv,
+        id: [3; 16],
+        member: a.jo,
+        author: key(BUILD).public_key(),
+        created: 1,
+        text: "Bot".into(),
+    }
+    .signed(&key(BUILD))
+    .unwrap();
+    assert_eq!(build.private_send(conv, &reply).unwrap(), 2);
+    let jo_reply = a.private_msg(JO, a.jo, conv, 4);
+    a.person(JO).private_send(conv, &jo_reply).unwrap();
+    let row = &a.person(KIM).private_list(a.general).unwrap()[0];
+    assert_eq!(row.count, 3);
+    assert_eq!(
+        row.repliers,
+        vec![
+            Replier::Member(kim),
+            Replier::Bot {
+                bot: a.build,
+                member: a.jo
+            },
+            Replier::Member(a.jo)
+        ]
+    );
+    // Notes, not in it, reads and writes nothing there.
+    let notes = a.bot(NOTES);
+    assert!(denied(notes.private_open(conv, 0)));
+    let forged = Message {
+        group: a.group,
+        channel: conv,
+        id: [5; 16],
+        member: a.jo,
+        author: key(NOTES).public_key(),
+        created: 1,
+        text: "x".into(),
+    }
+    .signed(&key(NOTES))
+    .unwrap();
+    assert!(denied(notes.private_send(conv, &forged)));
+    // Once Build is removed, it is out of the conversation.
+    let rev = a.person(MINA).view().unwrap().revision;
+    a.person(JO)
+        .apply([42; 16], rev, RemoveBot(a.build))
+        .unwrap();
+    assert!(a.person(KIM).private_list(a.general).unwrap()[0]
+        .bots
+        .is_empty());
+}
+
+#[test]
+fn only_people_who_read_the_channel_and_a_real_parent_make_a_private_conversation() {
+    let a = atlas();
+    let kim = a.admit_kim();
+    a.says(JO, a.design, 1, vec![]).unwrap();
+    let conv = [52; 16];
+    let first = a.private_msg(JO, a.jo, conv, 2);
+    // Kim isn't in Design; the parent must be a message in that channel.
+    assert!(denied(a.person(JO).private_start(
+        conv,
+        a.design,
+        [1; 16],
+        &[kim],
+        &[],
+        &first
+    )));
+    assert!(denied(a.person(JO).private_start(
+        conv,
+        a.design,
+        [9; 16],
+        &[],
+        &[],
+        &first
+    )));
+    assert!(denied(a.person(KIM).private_start(
+        conv,
+        a.design,
+        [1; 16],
+        &[],
+        &[],
+        &first
+    )));
+    // A retry of the same start is the same reply; a changed one conflicts.
+    assert_eq!(
+        a.person(JO)
+            .private_start(conv, a.design, [1; 16], &[], &[], &first)
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        a.person(JO)
+            .private_start(conv, a.design, [1; 16], &[], &[], &first)
+            .unwrap(),
+        1
+    );
+    a.says(JO, a.design, 3, vec![]).unwrap();
+    assert!(matches!(
+        a.person(JO)
+            .private_start(conv, a.design, [3; 16], &[], &[], &first),
+        Err(Policy(Conflict))
+    ));
+    // A reply signed for another conversation is refused here.
+    assert!(denied(
+        a.person(JO)
+            .private_send(conv, &a.private_msg(JO, a.jo, [53; 16], 4))
+    ));
+}
