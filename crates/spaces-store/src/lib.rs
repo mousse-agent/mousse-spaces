@@ -72,6 +72,10 @@ pub enum Error {
     /// current, or the current epoch has no key record yet.
     #[error("readers_changed")]
     ReadersChanged,
+    /// A restricted send the keeper did not release to every reader now:
+    /// nothing was stored. It may be retried with the same bytes.
+    #[error("unconfirmed")]
+    Unconfirmed,
 }
 pub type Result<T> = std::result::Result<T, Error>;
 

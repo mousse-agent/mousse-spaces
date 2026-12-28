@@ -3,6 +3,13 @@
 //! Every kind is refused with `access_denied` unless the private gate is
 //! open. The server never sees plaintext: only signed ciphertext, and key
 //! records whose signature and addressing it checks but cannot open.
+//!
+//! S1: a reply (a start's first one included) is stored only once the
+//! Group's keeper, through its open gate, committed it as a send to every
+//! reader and bot of the epoch at the confirmed head; the store keeps the
+//! receipt with it. Without that it is `unconfirmed` and nothing is stored.
+//! Entries and rows are served only after the gate clears the caller's own
+//! membership on a fresh head proof (present, removal not pending).
 use spaces_core::{
     wire::{
         self,
@@ -38,6 +45,18 @@ fn open_gate() -> Result<()> {
     }
 }
 
+/// The gate clears the caller (a bot reads as its owner) for `group` now.
+fn cleared(session: &RemoteSession<'_>) -> Result<()> {
+    let (group, member) = session.private_reader()?;
+    crate::gate::private_allowed(group, member).map_err(|e| {
+        let refused: spaces_store::Error = match e {
+            groups_log::Error::NotAllowed => spaces_core::Error::Denied.into(),
+            _ => spaces_store::Error::Unconfirmed,
+        };
+        refused.into()
+    })
+}
+
 fn fits(body: Vec<u8>) -> Result<Vec<u8>> {
     // Refused rather than cut short.
     if body.len() > ROOM {
@@ -64,6 +83,7 @@ fn sealed_for(group: Id, id: Id, epoch: u64, record: Vec<u8>) -> Result<EpochKey
 pub(crate) fn list(session: &RemoteSession<'_>, body: &[u8]) -> Result<Vec<u8>> {
     open_gate()?;
     let r = List::decode(body)?;
+    cleared(session)?;
     let conversations = session
         .private_list(r.channel)?
         .into_iter()
@@ -106,20 +126,31 @@ pub(crate) fn start(session: &RemoteSession<'_>, group: Id, body: &[u8]) -> Resu
     if r.epoch != 1 || key.bots != r.bots {
         return Err(InvalidRecord.into());
     }
-    let seq = session.private_start(r.id, r.channel, r.under, &r.with, &r.first, &key)?;
+    // Released by the keeper to every reader and bot, or nothing is stored.
+    let mut keeper = crate::gate::confirm_for(group);
+    let releaser = keeper
+        .as_mut()
+        .map(|k| k as &mut dyn spaces_store::Releaser);
+    let seq = session.private_start(r.id, r.channel, r.under, &r.with, &r.first, &key, releaser)?;
     Ok(Sent { seq }.encode())
 }
 
 pub(crate) fn send(session: &RemoteSession<'_>, body: &[u8]) -> Result<Vec<u8>> {
     open_gate()?;
     let r = Reply::decode(body)?;
-    let seq = session.private_send(r.id, r.epoch, &r.signed)?;
+    let (group, _) = session.private_reader()?;
+    let mut keeper = crate::gate::confirm_for(group);
+    let releaser = keeper
+        .as_mut()
+        .map(|k| k as &mut dyn spaces_store::Releaser);
+    let seq = session.private_send(r.id, r.epoch, &r.signed, releaser)?;
     Ok(Sent { seq }.encode())
 }
 
 pub(crate) fn open(session: &RemoteSession<'_>, body: &[u8]) -> Result<Vec<u8>> {
     open_gate()?;
     let r = Open::decode(body)?;
+    cleared(session)?;
     let page = session.private_open(r.id, r.after)?;
     let mut opened = Opened {
         entries: page

@@ -729,11 +729,22 @@ impl RemoteSession<'_> {
         with: &[Id],
         first: &[u8],
         key: &crate::EpochKey,
+        releaser: Option<&mut dyn crate::Releaser>,
     ) -> Result<u64> {
-        self.0.private_start(id, channel, under, with, first, key)
+        self.0
+            .private_start(id, channel, under, with, first, key, releaser)
     }
-    pub fn private_send(&self, id: Id, epoch: u64, signed: &[u8]) -> Result<u64> {
-        self.0.private_send(id, epoch, signed)
+    pub fn private_send(
+        &self,
+        id: Id,
+        epoch: u64,
+        signed: &[u8],
+        releaser: Option<&mut dyn crate::Releaser>,
+    ) -> Result<u64> {
+        self.0.private_send(id, epoch, signed, releaser)
+    }
+    pub fn private_reader(&self) -> Result<(Id, Id)> {
+        self.0.private_reader()
     }
     pub fn private_open(&self, id: Id, after: u64) -> Result<crate::PrivateOpen> {
         self.0.private_open(id, after)
