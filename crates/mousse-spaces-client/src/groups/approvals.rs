@@ -186,6 +186,9 @@ pub(crate) struct Operation {
     pub intent: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repeat_sent_as: Option<String>,
+    /// For a revise: the card it produced, answered again on a replay.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub card: Option<Value>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -586,9 +589,36 @@ fn describe(f: &File) -> Value {
     }
 }
 
+/// A public 16-byte ID as lowercase hex. Internal stays never take this shape
+/// in a card or an agreement: they are never put there at all.
+fn public(id: &str) -> bool {
+    id.len() == 32 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 /// The card a window draws. Never the record.
 fn card(row: &Record) -> Result<Value> {
     let c = &row.context;
+    let a = &c.audience;
+    let ids = [
+        &c.group_id,
+        &c.channel_id,
+        &c.bot_id,
+        &c.asker_id,
+        &c.message_id,
+        &row.approval_id,
+    ];
+    let named = a
+        .readers
+        .iter()
+        .flat_map(|r| std::iter::once(&r.member_id).chain(r.bot_id.as_ref()));
+    let ok = ids.into_iter().all(|i| public(i))
+        && c.conversation_id.as_deref().is_none_or(public)
+        && row.sent_as.as_deref().is_none_or(public)
+        && named.into_iter().all(|i| public(i))
+        && a.bots.iter().all(|b| public(&b.bot_id));
+    if !ok {
+        return Err(CHECK);
+    }
     let mut v = json!({
         "groupId": c.group_id, "channelId": c.channel_id, "botId": c.bot_id,
         "askerId": c.asker_id, "askerName": c.asker_name, "messageId": c.message_id,
@@ -651,20 +681,26 @@ fn agreement(raw: &Value) -> Result<Value> {
     else {
         return Err(CHECK);
     };
-    if !abilities
-        .iter()
-        .all(|a| a.as_str().is_some_and(|s| !s.is_empty()))
+    if abilities.is_empty()
+        || !abilities
+            .iter()
+            .all(|a| a.as_str().is_some_and(|s| !s.is_empty()))
+        || ![group, id, member, bot].into_iter().all(public)
     {
         return Err(CHECK);
     }
+    // A role is named exactly when someone came in through one.
+    let role = match (kind, raw.get("roleId")) {
+        ("joined_role", Some(Value::String(role))) if public(role) => Some(role),
+        ("new_group_owner", None) => None,
+        _ => return Err(CHECK),
+    };
     let mut v = json!({
         "groupId": group, "agreementId": id, "kind": kind, "memberId": member,
         "abilityIds": abilities, "botId": bot, "expectedVersion": version,
     });
-    match raw.get("roleId") {
-        None => {}
-        Some(Value::String(role)) if !role.is_empty() => v["roleId"] = json!(role),
-        Some(_) => return Err(CHECK),
+    if let Some(role) = role {
+        v["roleId"] = json!(role);
     }
     Ok(v)
 }
@@ -940,6 +976,7 @@ impl<'p, P: Ports> Approvals<'p, P> {
             id: op_id.into(),
             intent,
             repeat_sent_as: None,
+            card: None,
         });
         Ok((row, false, operations))
     }
@@ -999,7 +1036,14 @@ impl<'p, P: Ports> Approvals<'p, P> {
             .operation("revise", input, &r.approval_id, &r.op_id, Some(&r.digest))
             .await?;
         if retry {
-            return card(&row);
+            // A replay answers what this revise produced, never the newest
+            // card, and changes nothing.
+            return row
+                .operations
+                .iter()
+                .find(|o| o.id == r.op_id)
+                .and_then(|o| o.card.clone())
+                .ok_or(CHECK);
         }
         let without = r.without_others_source == Some(true);
         let others =
@@ -1079,8 +1123,13 @@ impl<'p, P: Ports> Approvals<'p, P> {
         proposal(&mut next, c, answer)?;
         next.changed = Some(changed);
         next.selection = selection;
-        let next = self.write(next, None).await?;
-        card(&next)
+        // The card's digest does not cover operations: it is the card stored.
+        let produced = card(&next)?;
+        if let Some(op) = next.operations.iter_mut().find(|o| o.id == r.op_id) {
+            op.card = Some(produced.clone());
+        }
+        self.write(next, None).await?;
+        Ok(produced)
     }
 
     /// `groups.approvals.end`: stop a Today allowance.
@@ -1370,6 +1419,7 @@ impl<'p, P: Ports> Approvals<'p, P> {
             id: id.clone(),
             intent,
             repeat_sent_as: None,
+            card: None,
         });
         let next = self.write(next, None).await?;
         let result = self.deliver(next).await?;
@@ -1432,6 +1482,11 @@ mod tests {
     const QUESTION: &str = "When is the launch?";
     const WORDS: &str = "Thursday at nine.";
 
+    /// A public ID: 16 bytes of `n`, as hex.
+    fn h(n: u8) -> String {
+        hex::encode([n; 16])
+    }
+
     fn reader(id: &str) -> Reader {
         Reader {
             member_id: id.into(),
@@ -1443,27 +1498,27 @@ mod tests {
 
     fn context(request: &str) -> Context {
         Context {
-            group_id: "g1".into(),
-            channel_id: "c1".into(),
-            conversation_id: Some("conv".into()),
-            bot_id: "bot".into(),
-            asker_id: "ada".into(),
+            group_id: h(1),
+            channel_id: h(2),
+            conversation_id: Some(h(3)),
+            bot_id: h(4),
+            asker_id: h(5),
             asker_name: "Ada".into(),
-            message_id: "m1".into(),
+            message_id: h(6),
             question: QUESTION.into(),
             audience: Audience {
                 version: 1,
                 everyone: false,
-                readers: vec![reader("own"), reader("ada")],
+                readers: vec![reader(&h(7)), reader(&h(5))],
                 bots: vec![BotRef {
-                    bot_id: "bot".into(),
+                    bot_id: h(4),
                     name: "Helper".into(),
                 }],
                 later_read_earlier: false,
                 unconfirmed: None,
             },
             can_today: true,
-            owner_id: "own".into(),
+            owner_id: h(7),
             request_id: request.into(),
             started: 1_000,
             question_version: "q1".into(),
@@ -1488,11 +1543,13 @@ mod tests {
         publishes: usize,
         /// The append after a send is lost once.
         lose_sent_write: bool,
+        /// What the profile holds as waiting agreements, if not the default.
+        agreements: Option<Vec<Value>>,
     }
 
     fn fake() -> Fake {
         let mut f = Fake {
-            owner: "own".into(),
+            owner: h(7),
             now: 2_000,
             midnight: 50_000,
             ..Fake::default()
@@ -1536,9 +1593,12 @@ mod tests {
             Ok(true)
         }
         async fn agreements(&mut self) -> Result<Vec<Value>> {
+            if let Some(a) = &self.agreements {
+                return Ok(a.clone());
+            }
             Ok(vec![json!({
-                "groupId": "g1", "agreementId": "ag1", "kind": "joined_role", "memberId": "ada",
-                "roleId": "role1", "abilityIds": ["answer"], "botId": "bot", "expectedVersion": 3,
+                "groupId": h(1), "agreementId": h(8), "kind": "joined_role", "memberId": h(5),
+                "roleId": h(9), "abilityIds": ["answer"], "botId": h(4), "expectedVersion": 3,
                 "stays": ["st-ada"], "note": "never shown"
             })])
         }
@@ -1587,7 +1647,7 @@ mod tests {
             let id = v["id"].as_str().unwrap().to_owned();
             if !self.published.contains_key(&id) {
                 self.publishes += 1;
-                self.published.insert(id.clone(), format!("sent-{id}"));
+                self.published.insert(id.clone(), id.clone());
             }
             Ok(Delivered::Sent(self.published[&id].clone()))
         }
@@ -1617,7 +1677,7 @@ mod tests {
             assert_eq!(first["state"], "open");
             // Someone joins the conversation.
             let c = f.contexts.get_mut("r1").unwrap();
-            c.audience.readers.push(reader("bob"));
+            c.audience.readers.push(reader(&h(10)));
             c.stays.push("st-bob".into());
             c.audience.version = 2;
             c.last_addition = 2;
@@ -1630,7 +1690,7 @@ mod tests {
             assert_eq!(
                 events,
                 vec![
-                    json!({"ev": "groups.changed", "groupId": "g1", "reason": "permissions", "what": "approvals"})
+                    json!({"ev": "groups.changed", "groupId": h(1), "reason": "permissions", "what": "approvals"})
                 ]
             );
             // The OK on the old card is refused; nothing went out.
@@ -1656,8 +1716,8 @@ mod tests {
             }
             assert_eq!(
                 list["agreements"],
-                json!([{"groupId": "g1", "agreementId": "ag1", "kind": "joined_role", "memberId": "ada",
-                    "roleId": "role1", "abilityIds": ["answer"], "botId": "bot", "expectedVersion": 3}])
+                json!([{"groupId": h(1), "agreementId": h(8), "kind": "joined_role", "memberId": h(5),
+                    "roleId": h(9), "abilityIds": ["answer"], "botId": h(4), "expectedVersion": 3}])
             );
         });
     }
@@ -1694,7 +1754,7 @@ mod tests {
             // Another reader now: no repeat, and the allowance has ended.
             f.contexts.insert("r3".into(), context("r1"));
             let c = f.contexts.get_mut("r1").unwrap();
-            c.audience.readers.push(reader("bob"));
+            c.audience.readers.push(reader(&h(10)));
             c.stays.push("st-bob".into());
             c.audience.version = 2;
             c.last_addition = 2;
@@ -1759,7 +1819,7 @@ mod tests {
             open_card(&mut f).await;
             // A record not of this owner in the stream: nothing is shown.
             let mut foreign = f.rows["r1"].clone();
-            foreign.context.owner_id = "eve".into();
+            foreign.context.owner_id = h(11);
             foreign.context.request_id = "r9".into();
             f.rows.insert("r9".into(), foreign);
             assert_eq!(
@@ -1770,7 +1830,7 @@ mod tests {
             );
             // A request whose owner is someone else gets no card.
             let mut f = fake();
-            f.contexts.get_mut("r1").unwrap().owner_id = "eve".into();
+            f.contexts.get_mut("r1").unwrap().owner_id = h(11);
             assert_eq!(
                 Approvals::new(&mut f).propose("r1").await.unwrap_err(),
                 CHECK
@@ -1778,6 +1838,126 @@ mod tests {
             // A group ID is not an input: approvals are profile-routed.
             let routed = call(&mut f, "groups.approvals.list", r#"{"groupId":"g1"}"#).await;
             assert_eq!(routed.unwrap_err(), INVALID);
+        });
+    }
+
+    fn revise(card: &Value, op: &str, text: &str) -> String {
+        json!({"approvalId": card["approvalId"], "opId": op, "digest": card["digest"], "text": text})
+            .to_string()
+    }
+
+    #[test]
+    fn a_revise_replay_answers_its_own_card_after_later_revisions() {
+        run(async {
+            let mut f = fake();
+            let first = open_card(&mut f).await;
+            let one = revise(&first, "rv1", "Thursday.");
+            let (a, _) = call(&mut f, "groups.approvals.revise", &one).await.unwrap();
+            assert_ne!(a["approvalId"], first["approvalId"]);
+            assert_eq!(a["text"], "Thursday.");
+            let (b, _) = call(
+                &mut f,
+                "groups.approvals.revise",
+                &revise(&a, "rv2", "Friday."),
+            )
+            .await
+            .unwrap();
+            assert_eq!(b["text"], "Friday.");
+            let revision = f.rows["r1"].revision;
+            // The first revise again: its own card, not the newest, and
+            // nothing is applied again.
+            let (again, _) = call(&mut f, "groups.approvals.revise", &one).await.unwrap();
+            assert_eq!(again, a);
+            assert_eq!(f.rows["r1"].revision, revision);
+            assert_eq!(f.rows["r1"].answer.text, "Friday.");
+            // The same opId for other words conflicts.
+            let other = revise(&first, "rv1", "Saturday.");
+            let conflict = call(&mut f, "groups.approvals.revise", &other).await;
+            assert_eq!(conflict.unwrap_err(), CONFLICT);
+        });
+    }
+
+    #[test]
+    fn malformed_agreements_are_refused() {
+        run(async {
+            let good = json!({
+                "groupId": h(1), "agreementId": h(8), "kind": "joined_role", "memberId": h(5),
+                "roleId": h(9), "abilityIds": ["answer"], "botId": h(4), "expectedVersion": 3
+            });
+            let owner = json!({
+                "groupId": h(1), "agreementId": h(8), "kind": "new_group_owner", "memberId": h(5),
+                "abilityIds": ["answer"], "botId": h(4), "expectedVersion": 3
+            });
+            let mut f = fake();
+            f.agreements = Some(vec![good.clone(), owner.clone()]);
+            let (list, _) = call(&mut f, "groups.approvals.list", "{}").await.unwrap();
+            assert_eq!(list["agreements"], json!([good, owner]));
+            let broken = |change: fn(&mut Value)| {
+                let mut v = good.clone();
+                change(&mut v);
+                v
+            };
+            let malformed = [
+                broken(|v| v["abilityIds"] = json!([])),
+                broken(|v| {
+                    v.as_object_mut().unwrap().remove("roleId");
+                }),
+                broken(|v| v["kind"] = json!("new_group_owner")),
+                broken(|v| v["memberId"] = json!("st-ada")),
+                broken(|v| v["roleId"] = json!("role1")),
+            ];
+            for bad in malformed {
+                let mut f = fake();
+                f.agreements = Some(vec![bad.clone()]);
+                let refused = call(&mut f, "groups.approvals.list", "{}").await;
+                assert_eq!(refused.unwrap_err(), CHECK, "{bad}");
+            }
+        });
+    }
+
+    #[test]
+    fn the_asker_is_checked_by_their_current_membership() {
+        run(async {
+            let mut f = fake();
+            let first = open_card(&mut f).await;
+            // Ada left and came back: the same member ID, another membership.
+            f.contexts.get_mut("r1").unwrap().stays[1] = "st-ada-again".into();
+            let (list, _) = call(&mut f, "groups.approvals.list", "{}").await.unwrap();
+            assert!(list["cards"].as_array().unwrap().is_empty());
+            assert_eq!(f.rows["r1"].state, State::Void);
+            let old = call(
+                &mut f,
+                "groups.approvals.decide",
+                &decide(&first, "op1", "once"),
+            )
+            .await;
+            assert_eq!(old.unwrap_err(), VOID);
+            assert_eq!(f.publishes, 0);
+        });
+    }
+
+    #[test]
+    fn cards_carry_public_ids_only() {
+        run(async {
+            let mut f = fake();
+            let card = open_card(&mut f).await;
+            for id in [
+                &card["groupId"],
+                &card["botId"],
+                &card["askerId"],
+                &card["approvalId"],
+            ] {
+                assert!(public(id.as_str().unwrap()));
+            }
+            assert!(!card.to_string().contains("st-"));
+            // An internal or malformed ID never reaches a window.
+            let mut f = fake();
+            f.contexts.get_mut("r1").unwrap().bot_id = "st-own".into();
+            f.contexts.get_mut("r1").unwrap().audience.bots[0].bot_id = "st-own".into();
+            assert_eq!(
+                Approvals::new(&mut f).propose("r1").await.unwrap_err(),
+                CHECK
+            );
         });
     }
 }

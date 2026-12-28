@@ -39,8 +39,10 @@ pub const PAGE: usize = 64;
 pub const PAGE_BYTES: usize = 192 * 1024;
 /// The head of an empty stream.
 pub const GENESIS: Hash = [0; 32];
-/// Keeper receipt readers: the owner's own membership, nobody else.
-pub const MAX_RECEIPT_READERS: usize = 1;
+/// Keeper receipt readers. An owner-journal receipt names the owner alone;
+/// a release of a private reply or an approval publication names every
+/// reader of its epoch, so a receipt carries up to a publication's readers.
+pub const MAX_RECEIPT_READERS: usize = super::approvals::MAX_READERS;
 
 /// SHA-256 over a domain tag and length-prefixed parts.
 fn digest(domain: &[u8], parts: &[&[u8]]) -> Hash {
