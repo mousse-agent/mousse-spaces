@@ -823,3 +823,17 @@ pub(super) async fn owner_save(profile: &mut Profile, input: &str) -> Result<Val
     }
     owner_read(profile, &group, &bot).await
 }
+
+/// The sealed record and live roster to answer `allowed` for the owner's own
+/// personal bot's mentions. `None` when the record can't be read or its
+/// version isn't the server's: `allowed` is then unknown, never a guess.
+pub(super) async fn allowance(
+    profile: &mut Profile,
+    group: &str,
+    bot: Id,
+) -> Option<(personal::Admission, Snapshot)> {
+    let mut live = Live::open(profile, group).await.ok()?;
+    let (_, body) = live.rights(bot).await.ok()?;
+    let now = live.snapshot().await.ok()?;
+    Some((body, now))
+}
