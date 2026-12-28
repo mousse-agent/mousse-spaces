@@ -624,6 +624,8 @@ async fn a_start_that_asks_its_bot_records_one_request_once() {
 const LOSE_ASKS: (&str, &str) = ("MOUSSE_SPACES_TEST_ASKS_AT_ONCE", "0");
 
 /// The pending asks the profile's journal holds for one send or start.
+/// Read only while that profile's client is stopped: a running client holds
+/// client.sqlite exclusively.
 fn pending(dir: &Path, op: &str) -> Option<String> {
     rusqlite::Connection::open(dir.join("client.sqlite"))
         .unwrap()
@@ -693,6 +695,8 @@ async fn an_ask_lost_after_its_send_is_recorded_once_at_the_next_list() {
     let h = handle.as_str().unwrap().to_owned();
     // The send is stored, its ask lost with the connection.
     let mut p = Pipe::start_with(dir.path(), &[LOSE_ASKS]);
+    // Private work needs a running watch of the Group, as the apps keep.
+    enter(&mut p);
     let sent = p.call(
         "groups.private.send",
         &json!({"groupId":handle,"conversationId":conversation,"clientMessageId":"ask-1",
@@ -700,18 +704,18 @@ async fn an_ask_lost_after_its_send_is_recorded_once_at_the_next_list() {
     );
     assert!(sent["result"]["receipt"].is_object(), "{sent}");
     assert!(requests(&mut p, &handle).0.is_empty());
+    p.kill();
     assert!(pending(dir.path(), "ask-1").is_some());
     // The app restarts and lists: the ask is recorded, once.
-    p.kill();
     let mut p = Pipe::start(dir.path());
     enter(&mut p);
     let (asked, head) = requests(&mut p, &handle);
     assert_eq!(asked.len(), 1, "{asked:?}");
     assert_eq!(asked[0]["requestId"], request_id(&h, "ask-1", &bots[0]));
-    assert_eq!(pending(dir.path(), "ask-1"), None);
     enter(&mut p);
     assert_eq!(requests(&mut p, &handle), (asked, head));
     p.kill();
+    assert_eq!(pending(dir.path(), "ask-1"), None);
     stop.send(()).ok();
     task.await.ok();
 }
@@ -723,6 +727,7 @@ async fn of_two_asks_only_the_one_lost_is_recorded_later() {
     let h = handle.as_str().unwrap().to_owned();
     // The first ask is recorded, the second lost.
     let mut p = Pipe::start_with(dir.path(), &[("MOUSSE_SPACES_TEST_ASKS_AT_ONCE", "1")]);
+    enter(&mut p);
     let sent = p.call(
         "groups.private.send",
         &json!({"groupId":handle,"conversationId":conversation,"clientMessageId":"ask-2",
@@ -732,8 +737,8 @@ async fn of_two_asks_only_the_one_lost_is_recorded_later() {
     let (first, _) = requests(&mut p, &handle);
     assert_eq!(first.len(), 1, "{first:?}");
     assert_eq!(first[0]["requestId"], request_id(&h, "ask-2", &bots[0]));
-    assert!(pending(dir.path(), "ask-2").is_some());
     p.kill();
+    assert!(pending(dir.path(), "ask-2").is_some());
     // The next list records the second only; the first is as it was.
     let mut p = Pipe::start(dir.path());
     enter(&mut p);
@@ -743,8 +748,8 @@ async fn of_two_asks_only_the_one_lost_is_recorded_later() {
     assert!(both
         .iter()
         .any(|r| r["requestId"] == request_id(&h, "ask-2", &bots[1])));
-    assert_eq!(pending(dir.path(), "ask-2"), None);
     p.kill();
+    assert_eq!(pending(dir.path(), "ask-2"), None);
     stop.send(()).ok();
     task.await.ok();
 }
@@ -794,8 +799,8 @@ async fn a_lost_ask_of_a_removed_person_is_dropped_not_recorded() {
             "audienceVersion":1}),
     );
     assert!(started["result"]["receipt"].is_object(), "{started}");
-    assert!(pending(jo_dir.path(), "start-jo").is_some());
     p.kill();
+    assert!(pending(jo_dir.path(), "start-jo").is_some());
     // Jo is removed while the app is closed.
     let owner_key = key(3);
     let mut owner = e.open(&owner_key, g.group).await.unwrap();
@@ -811,8 +816,8 @@ async fn a_lost_ask_of_a_removed_person_is_dropped_not_recorded() {
         &json!({"groupId":handle,"channelIds":[general]}),
     );
     assert!(watched.get("error").is_some(), "{watched}");
-    assert_eq!(pending(jo_dir.path(), "start-jo"), None);
     p.kill();
+    assert_eq!(pending(jo_dir.path(), "start-jo"), None);
     mina.kill();
     stop.send(()).ok();
     task.await.ok();
