@@ -1201,6 +1201,9 @@ impl Engine {
                         let bot = wire::roles::RightRead::target(&r.body)?;
                         let mut read = session.answer_right(bot)?;
                         read.personal &= features.personal;
+                        if !read.personal {
+                            read.personal_version = None;
+                        }
                         let body = read.encode();
                         if body.len() > wire::FRAME - 1024 {
                             return Err(spaces_core::Error::Limit.into());

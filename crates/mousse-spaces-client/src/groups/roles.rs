@@ -459,6 +459,7 @@ mod tests {
             owner: [1; 16],
             allowed,
             personal: false,
+            personal_version: None,
         }
     }
 

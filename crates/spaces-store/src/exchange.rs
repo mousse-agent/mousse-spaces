@@ -1050,6 +1050,10 @@ impl Session<'_> {
                 members: members.clone(),
             },
             Action::RemoveRole(role) => Command::RemoveRole(*role),
+            Action::PersonalRightsVersion { bot, version } => Command::PersonalRightsVersion {
+                bot: *bot,
+                version: *version,
+            },
             Action::SetAnswerRight { bot, right } => Command::SetAnswerRight {
                 bot: *bot,
                 right: right.clone(),
@@ -1084,6 +1088,19 @@ impl Session<'_> {
         signed: &[u8],
         meta: Option<&[u8]>,
         reply_to: Option<Id>,
+        now: u64,
+    ) -> Result<Ack> {
+        self.send_authorized(signed, meta, reply_to, None, now)
+    }
+
+    /// [`Self::send_reply`] with the owner's answer authorization a personal
+    /// bot's reply needs (`wire::answer`, PENDING REVIEW).
+    pub fn send_authorized(
+        &self,
+        signed: &[u8],
+        meta: Option<&[u8]>,
+        reply_to: Option<Id>,
+        authorization: Option<&[u8]>,
         now: u64,
     ) -> Result<Ack> {
         let (m, digest) = Message::verify(signed).map_err(|_| Denied)?;
@@ -1152,7 +1169,15 @@ impl Session<'_> {
             // Bots never post in an admins-only channel.
             crate::channel_prefs::check_post(db, &actor, m.channel)?;
             if let Principal::Bot(me) = actor {
-                crate::rights::check_reply(db, me, m.channel, reply_to)?;
+                crate::rights::check_reply(
+                    db,
+                    self.group,
+                    me,
+                    m.channel,
+                    reply_to,
+                    authorization,
+                    now,
+                )?;
             }
             if let Some(a) = &annotation {
                 crate::bots::check_mentions(db, m.channel, &a.mentions)?;

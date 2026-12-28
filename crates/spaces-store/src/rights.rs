@@ -171,6 +171,13 @@ pub(crate) fn set_answer_right(db: &Connection, bot: Id, right: &AnswerRight) ->
     if !active {
         return Err(Denied.into());
     }
+    // D2/D3: the server keeps no holder list for a personal bot. Who may
+    // ask it is its owner's private grant, carried per answer instead
+    // (`wire::answer`).
+    let holders = right.everyone || !right.roles.is_empty() || !right.people.is_empty();
+    if holders && personal(db, bot)? {
+        return Err(Denied.into());
+    }
     for m in &right.people {
         if !active_member(db, m)? {
             return Err(Denied.into());
@@ -312,6 +319,57 @@ pub(crate) fn personal(db: &Connection, bot: Id) -> Result<bool> {
         .unwrap_or(false))
 }
 
+fn versions_table(db: &Connection) -> Result<()> {
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS personal_rights_versions (
+            bot BLOB PRIMARY KEY CHECK(length(bot)=16),
+            version INTEGER NOT NULL CHECK(version>0)
+         ) STRICT;",
+    )?;
+    Ok(())
+}
+
+/// The personal bot's current rights version; 0 before its owner set one.
+pub(crate) fn personal_version(db: &Connection, bot: Id) -> Result<u64> {
+    if !crate::bots::has_table(db, "personal_rights_versions")? {
+        return Ok(0);
+    }
+    let v: Option<i64> = db
+        .query_row(
+            "SELECT version FROM personal_rights_versions WHERE bot=?",
+            [bot],
+            |r| r.get(0),
+        )
+        .optional()?;
+    u64::try_from(v.unwrap_or(0)).map_err(|_| crate::Error::Invalid)
+}
+
+/// The owner raises their personal bot's rights version. It only moves up:
+/// the same or an older version is stale, so an authorization made under a
+/// version the owner has moved past never counts again.
+pub(crate) fn set_personal_version(db: &Connection, bot: Id, version: u64) -> Result<()> {
+    let active: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM active_bots WHERE id=?)",
+        [bot],
+        |r| r.get(0),
+    )?;
+    if !active || !personal(db, bot)? {
+        return Err(Denied.into());
+    }
+    if version <= personal_version(db, bot)? {
+        return Err(spaces_core::Error::Stale.into());
+    }
+    let stored =
+        i64::try_from(version).map_err(|_| crate::Error::from(spaces_core::Error::Limit))?;
+    versions_table(db)?;
+    db.execute(
+        "INSERT INTO personal_rights_versions VALUES(?,?)
+         ON CONFLICT(bot) DO UPDATE SET version=excluded.version",
+        params![bot, stored],
+    )?;
+    Ok(())
+}
+
 /// Who may edit `bot`'s rights: its owner for a personal bot, else the
 /// Group's owner and admins.
 pub(crate) fn may_edit(db: &Connection, bot: Id, member: Id, moderator: bool) -> Result<bool> {
@@ -346,13 +404,75 @@ pub(crate) fn may_ask(db: &Connection, bot: Id, member: Id) -> Result<bool> {
     )?)
 }
 
+/// Whether `member` is an active member who reads `channel`: the general
+/// channel, or one they are in.
+fn reads_channel(db: &Connection, member: Id, channel: Id) -> Result<bool> {
+    Ok(active_member(db, &member)?
+        && db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM channels c WHERE c.id=?1 AND (c.is_general
+               OR EXISTS(SELECT 1 FROM channel_members m WHERE m.channel_id=?1 AND m.member_id=?2)))",
+            params![channel, member],
+            |r| r.get(0),
+        )?)
+}
+
+/// D2/D3: a personal bot's answer counts only on its owner's own
+/// authorization for this asker and mention, checked here in the committing
+/// transaction: signed by an active device of the bot's owner, at the bot's
+/// current rights version, unexpired, for a mention in this channel by an
+/// asker who reads it now. Anything else is denied.
+#[allow(clippy::too_many_arguments)]
+fn check_personal(
+    db: &Connection,
+    group: Id,
+    bot: Id,
+    channel: Id,
+    mention: Id,
+    asker: Id,
+    authorization: Option<&[u8]>,
+    now: u64,
+) -> Result<()> {
+    use spaces_core::wire::answer::AnswerAuthorization;
+    let raw = authorization.ok_or(Denied)?;
+    let a = AnswerAuthorization::verify(raw).map_err(|_| Denied)?;
+    if a.group != group
+        || a.bot != bot
+        || a.channel != channel
+        || a.mention != mention
+        || a.asker != asker
+        || now >= a.expires
+    {
+        return Err(Denied.into());
+    }
+    let current = personal_version(db, bot)?;
+    if current == 0 || a.rights_version != current {
+        return Err(Denied.into());
+    }
+    let owners_device: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM bots b JOIN devices d ON d.member_id=b.owner
+           JOIN members m ON m.id=b.owner
+         WHERE b.id=? AND d.pub=? AND NOT d.revoked AND m.active)",
+        params![bot, a.device.as_bytes().as_slice()],
+        |r| r.get(0),
+    )?;
+    if !owners_device || !reads_channel(db, asker, channel)? {
+        return Err(Denied.into());
+    }
+    Ok(())
+}
+
 /// Every bot reply must name a mention of itself in `channel` whose author
-/// may ask it now. With no right saved, nobody may, so nothing commits.
+/// may ask it now. With no right saved, nobody may, so nothing commits. A
+/// personal bot's reply carries its owner's authorization instead
+/// ([`check_personal`]); a Group bot's follows its saved right.
 pub(crate) fn check_reply(
     db: &Connection,
+    group: Id,
     bot: Id,
     channel: Id,
     reply_to: Option<Id>,
+    authorization: Option<&[u8]>,
+    now: u64,
 ) -> Result<()> {
     let Some(message) = reply_to else {
         return Err(Denied.into());
@@ -368,6 +488,12 @@ pub(crate) fn check_reply(
     } else {
         None
     };
+    if personal(db, bot)? {
+        let Some(asker) = author else {
+            return Err(Denied.into());
+        };
+        return check_personal(db, group, bot, channel, message, asker, authorization, now);
+    }
     match author {
         Some(member) if may_ask(db, bot, member)? => Ok(()),
         _ => Err(Denied.into()),
@@ -426,6 +552,11 @@ impl crate::Session<'_> {
                 owner,
                 allowed,
                 personal: personal(db, bot)?,
+                personal_version: if personal(db, bot)? {
+                    Some(personal_version(db, bot)?)
+                } else {
+                    None
+                },
             })
         })
     }

@@ -104,6 +104,20 @@ impl BotSession<'_> {
         self.0.send_reply(signed, Some(meta), reply_to, now)
     }
 
+    /// [`Self::send`] with the bot owner's answer authorization, which a
+    /// personal bot's reply needs (`wire::answer`, PENDING REVIEW).
+    pub fn send_authorized(
+        &self,
+        signed: &[u8],
+        meta: &[u8],
+        reply_to: Option<Id>,
+        authorization: Option<&[u8]>,
+        now: u64,
+    ) -> Result<crate::Ack> {
+        self.0
+            .send_authorized(signed, Some(meta), reply_to, authorization, now)
+    }
+
     /// A reply in a private conversation this bot is in, sealed under
     /// `epoch`, admitted only on the keeper's release (`releaser`).
     pub fn private_send(
