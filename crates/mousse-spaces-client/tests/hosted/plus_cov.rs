@@ -2146,3 +2146,48 @@ async fn hosted_owner_session_of_a_removed_member_is_cannot_check() {
     kill(jp);
     let _ = h.stop.send(());
 }
+
+/// An owner narrows their personal bot's answer right to a role nobody
+/// holds yet: the policy state still verifies, its rights version moves,
+/// and nobody (not Jo, granted before) may ask the bot any more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_rights_narrowed_to_an_empty_role_verify_and_let_nobody_ask() {
+    let mut h = hosted().await;
+    let mut jo = join(&mut h, 0x21, "Jo");
+    let group = h.group.clone();
+    let bot = personal_bot(&mut h);
+    answer_to(
+        &mut h,
+        &bot,
+        "grant-jo",
+        json!([{"kind":"person","memberId":jo.id}]),
+    );
+    let granted = versions(&mut h.p, &group);
+    assert!(ask_privately(&mut jo, &bot, "jo-1", "Before?").is_some());
+
+    let at = json!({"groupId":group});
+    let v0 = h.p.call("groups.roles.list", &at).1["result"]["version"].clone();
+    let role = json!({"groupId":group,"opId":"role-empty","expectedVersion":v0,
+        "name":"Nobody yet","memberIds":[]});
+    let (_, saved) = h.p.call("groups.roles.save", &role);
+    let role_id = saved["result"]["roles"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{saved}"))
+        .iter()
+        .find(|r| r["name"] == "Nobody yet")
+        .unwrap_or_else(|| panic!("{saved}"))["roleId"]
+        .clone();
+    answer_to(
+        &mut h,
+        &bot,
+        "narrow-empty",
+        json!([{"kind":"role","roleId":role_id}]),
+    );
+    let narrowed = versions(&mut h.p, &group);
+    assert_ne!(narrowed.0, granted.0, "the rights version moves");
+    assert!(ask_privately(&mut jo, &bot, "jo-2", "After?").is_none());
+    for m in [jo.p, h.p] {
+        kill(m);
+    }
+    let _ = h.stop.send(());
+}
