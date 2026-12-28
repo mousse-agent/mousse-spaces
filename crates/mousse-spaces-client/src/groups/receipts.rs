@@ -258,6 +258,32 @@ pub fn row(ctx: &Context, op: &str, r: &AbilityReceipt) -> Result<Row> {
     })
 }
 
+/// The row already stored under `op`, if any: the same receipt gives it
+/// back (a retry after a lost reply, even once the versions it was checked
+/// at have moved); another receipt under that opId is `id_conflict`.
+/// Reads only this member's own sealed stream.
+pub async fn replay<S: OwnerStreams>(
+    s: &mut S,
+    group: &str,
+    op: &str,
+    receipt: &AbilityReceipt,
+) -> Result<Option<Json>> {
+    if !token(op) || op.len() > 128 {
+        return Err(INVALID);
+    }
+    let (_, id) = s.actor(group).await?;
+    let Some(raw) = s.lookup(group, &intent(&id, op)).await? else {
+        return Ok(None);
+    };
+    let stored: Row = serde_json::from_slice(&raw).map_err(|_| CANNOT_CHECK)?;
+    if stored.receipt != *receipt {
+        return Err(ID_CONFLICT);
+    }
+    serde_json::to_value(&stored)
+        .map(Some)
+        .map_err(|_| CANNOT_CHECK)
+}
+
 /// Store a row under its opId's intent, once. The same receipt again (a
 /// retry, here or on another device) gives the row first stored.
 pub async fn write<S: OwnerStreams>(s: &mut S, group: &str, op: &str, row: Row) -> Result<Json> {
@@ -456,6 +482,31 @@ mod store_tests {
         assert_eq!(rows[0]["botOwner"], "m1");
         assert_eq!(rows[0]["visibility"], "conversation");
         assert_eq!(rows[0]["position"], 7);
+    }
+
+    #[test]
+    fn a_stored_receipt_replays_after_its_versions_moved() {
+        let server: Server = Rc::default();
+        let mut io = Io { server };
+        assert_eq!(run(replay(&mut io, "g", "op1", &receipt("done"))), Ok(None));
+        let r = row(&ctx(100), "op1", &receipt("done")).unwrap();
+        let first = run(write(&mut io, "g", "op1", r)).unwrap();
+        // The versions moved: a new check would refuse, the replay doesn't.
+        let mut moved = ctx(200);
+        moved.rights_version = "rv2".into();
+        assert_eq!(
+            row(&moved, "op2", &receipt("done")).err(),
+            Some(CANNOT_CHECK)
+        );
+        assert_eq!(
+            run(replay(&mut io, "g", "op1", &receipt("done"))),
+            Ok(Some(first))
+        );
+        // Another receipt under that opId is a conflict, never a new row.
+        assert_eq!(
+            run(replay(&mut io, "g", "op1", &receipt("refused"))),
+            Err(ID_CONFLICT)
+        );
     }
 
     #[test]

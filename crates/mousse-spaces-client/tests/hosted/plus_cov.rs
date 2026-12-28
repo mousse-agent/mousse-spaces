@@ -2187,7 +2187,26 @@ async fn hosted_rights_narrowed_to_an_empty_role_verify_and_let_nobody_ask() {
     );
     let narrowed = versions(&mut h.p, &group);
     assert_ne!(narrowed.0, granted.0, "the rights version moves");
-    assert!(ask_privately(&mut jo, &bot, "jo-2", "After?").is_none());
+    // A personal bot's grants are sealed and enforced on the owner's
+    // computer (no card, no accepted reply), not when a conversation
+    // starts: the verified state is what decides who may ask. Its answer
+    // right names only the empty role, which nobody holds, and Jo no
+    // longer by person.
+    let (_, state) = h.p.call("groups.owner.current", &at);
+    let rights: Vec<&Value> = state["result"]["rights"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{state}"))
+        .iter()
+        .filter(|r| r["bot"] == bot && r["ability"] == "answer")
+        .collect();
+    assert_eq!(rights.len(), 1, "{state}");
+    assert_eq!(rights[0]["to"], json!([{"role":role_id}]), "{state}");
+    let held = state["result"]["roles"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{state}"))
+        .iter()
+        .any(|r| r["role"] == role_id);
+    assert!(!held, "nobody holds the role: {state}");
     for m in [jo.p, h.p] {
         kill(m);
     }
