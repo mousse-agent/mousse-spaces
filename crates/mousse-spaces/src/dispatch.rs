@@ -1259,6 +1259,13 @@ impl Engine {
                         } else {
                             session.apply_signed(&signed, now)?
                         };
+                        // The store forgot the member's private state as it
+                        // applied the removal; the gate refuses them too
+                        // until the keeper's head carries it, so nothing
+                        // private is released or confirmed for them meanwhile.
+                        if let Action::RemoveMember(member) = &action {
+                            crate::gate::removal_pending(receipt.group, *member);
+                        }
                         if matches!(action, Action::DeleteGroup) {
                             let _ = self.closed.send(receipt.group);
                             match &self.backend {

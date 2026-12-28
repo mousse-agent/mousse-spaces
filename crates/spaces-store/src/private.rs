@@ -378,7 +378,8 @@ fn purge_conversation(db: &Connection, id: Id, cut: i64) -> Result<()> {
 
 /// Purge every private conversation's expired replies. Reads hide them
 /// already; this frees the space. For the retention path (policy change).
-// Wired at stage 4 integration (retention::set, the gate's removal path).
+// Unused while removals apply at once: apply.rs forgets the member (forget_member)
+// and the server marks the gate pending (dispatch.rs). For a proposed removal.
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn purge(db: &Connection, now: u64) -> Result<()> {
     let cut = crate::retention::cutoff(db, now)?;
@@ -399,7 +400,8 @@ pub(crate) fn purge(db: &Connection, now: u64) -> Result<()> {
 /// Mark `member`'s removal from the Group pending: from now on, in this
 /// transaction and after, they and their bots read and send nothing private.
 /// Call when the removal is proposed, before the keeper confirms it.
-// Wired at stage 4 integration (retention::set, the gate's removal path).
+// Unused while removals apply at once: apply.rs forgets the member (forget_member)
+// and the server marks the gate pending (dispatch.rs). For a proposed removal.
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn mark_pending(db: &Connection, member: Id) -> Result<()> {
     db.execute_batch(
