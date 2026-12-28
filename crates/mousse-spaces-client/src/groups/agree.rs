@@ -346,8 +346,62 @@ impl Ports for Native<'_> {
     }
     async fn view(&mut self, group: &str, bot: &str) -> Result<Value> {
         let read = serde_json::json!({"groupId": group, "botId": bot}).to_string();
-        super::tools::read(self.profile, &read).await
+        let mut rights = super::tools::read(self.profile, &read).await?;
+        if rights["personal"] == true {
+            let waiting = if rights["canEdit"] == true {
+                // Shown only when it can be checked: an agreement not shown
+                // gives nobody anything.
+                self.waiting(group, bot).await.unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            rights["agreements"] = Value::Array(waiting);
+        }
+        Ok(rights)
     }
+}
+
+impl Native<'_> {
+    /// What still waits on this owner for `bot`, after every committed
+    /// decision: desktop `RightAgreement`s.
+    async fn waiting(&mut self, group: &str, bot: &str) -> Result<Vec<Value>> {
+        let (_, records) = self.load().await?;
+        let decided = settled(group, records)?;
+        let mut live = self.live(group, bot).await?;
+        let answered = agreements::settle(&mut live.state, &live.owner, &decided)?;
+        let versions = [(bot.to_owned(), live.version)].into();
+        let pending = agreements::pending(&live.state, &live.owner, &versions, &answered)?;
+        Ok(pending
+            .into_iter()
+            .filter(|p| p.bot_id == bot)
+            .map(|p| {
+                let mut a = serde_json::json!({"agreementId": p.agreement_id, "kind": p.kind,
+                    "memberId": p.member_id, "abilityIds": p.ability_ids});
+                if let Some(role) = p.role_id {
+                    a["roleId"] = serde_json::json!(role);
+                }
+                a
+            })
+            .collect())
+    }
+}
+
+/// `groups.rights.read`, with this owner's waiting agreements for a
+/// personal bot.
+pub(crate) async fn read(profile: &mut crate::Profile, input: &str) -> Result<Value> {
+    let raw: Value = serde_json::from_str(input).map_err(|_| INVALID)?;
+    let handle = raw["groupId"].as_str().ok_or(INVALID)?.to_owned();
+    let bot = raw["botId"].as_str().ok_or(INVALID)?.to_owned();
+    let rights = super::tools::read(profile, input).await?;
+    if rights["personal"] != true {
+        return Ok(rights);
+    }
+    Native {
+        profile,
+        handle: handle.clone(),
+    }
+    .view(&handle, &bot)
+    .await
 }
 
 /// `groups.rights.agree` on this device.

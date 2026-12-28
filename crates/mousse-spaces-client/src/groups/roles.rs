@@ -441,6 +441,7 @@ pub(super) async fn features(profile: &mut Profile, input: &str) -> Result<Value
     let req: Group = object(input)?;
     let mut client = connect(&profile.groups, &req.group_id).await?;
     let mut methods = vec!["groups.features", "groups.audience"];
+    let mut personal = false;
     if client.supports_roles() {
         methods.extend(["groups.roles.list", "groups.rights.read"]);
         let editor = editor(&mut client).await?;
@@ -453,7 +454,8 @@ pub(super) async fn features(profile: &mut Profile, input: &str) -> Result<Value
         }
         // Personal bots, where this Group's signed genesis supports them.
         // A personal bot's owner saves its rights, editor or not.
-        if super::personal_io::offered(&mut client, editor).await {
+        personal = super::personal_io::offered(&mut client, editor).await;
+        if personal {
             if !editor {
                 methods.push("groups.rights.save");
             }
@@ -479,6 +481,26 @@ pub(super) async fn features(profile: &mut Profile, input: &str) -> Result<Value
         client.supports_owner_stream(),
     );
     methods.extend(owner);
+    // Agreements and receipts live in this member's sealed owner stream and
+    // need a verified authority for it: a Local or Keepers genesis, owner
+    // unchanged. Agreements also need personal bots (and, under keepers, an
+    // editor, as `personal_io::offered` decides).
+    let stream = private_offered && client.supports_owner_stream();
+    let authority = super::receipt_log::authority(&mut client).await;
+    if stream && authority.is_some() {
+        if personal {
+            methods.push("groups.rights.agree");
+        }
+        methods.push("groups.receipts.list");
+        if profile.hosted_visible && !hosted {
+            methods.push("groups.owner.receipt");
+            // Who may read needs membership starts, which only the keeper
+            // log records.
+            if authority == Some(super::receipt_log::Verified::Keepers) {
+                methods.push("groups.owner.access");
+            }
+        }
+    }
     let mut out = json!({ "methods": methods });
     if owner_tools {
         out["ownerTools"] = json!(true);
