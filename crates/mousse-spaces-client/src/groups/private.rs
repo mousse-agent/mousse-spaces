@@ -1220,14 +1220,27 @@ pub(super) async fn send(profile: &mut Profile, input: &str) -> Result<Value> {
     let mentions = ids(&req.mentions)?;
     let seal = seal_key(&profile.db, scope)?;
     let prior = journaled(&profile.db, scope, op_id)?;
+    let message = derived(b"mousse private message v1", scope, op_id);
     if let Some(op) = &prior {
         same(op, "send", &raw)?;
         if op.seq.is_some() {
+            // Sent before; its requests may not have been recorded yet.
+            let (mut client, d) = session(&profile.groups, scope).await?;
+            record_asks(
+                profile,
+                &mut client,
+                &d,
+                scope,
+                op_id,
+                id,
+                message,
+                &mentions,
+            )
+            .await?;
             return confirmed(scope, op_id, op);
         }
     }
     let (mut client, d) = session(&profile.groups, scope).await?;
-    let message = derived(b"mousse private message v1", scope, op_id);
     // A journaled send goes again as it was, until the server says it was
     // sealed for readers that have changed.
     let mut pending = prior.and_then(|op| Some((op.epoch?, op.signed?)));
@@ -1285,6 +1298,18 @@ pub(super) async fn send(profile: &mut Profile, input: &str) -> Result<Value> {
         match client.private_send(id, epoch, &signed).await {
             Ok(seq) => {
                 finish_send(&profile.db, scope, op_id, seq)?;
+                // A retry with this clientMessageId records them if this fails.
+                record_asks(
+                    profile,
+                    &mut client,
+                    &d,
+                    scope,
+                    op_id,
+                    id,
+                    message,
+                    &mentions,
+                )
+                .await?;
                 let op = journaled(&profile.db, scope, op_id)?.ok_or(STORAGE)?;
                 return Ok(unsealed(confirmed(scope, op_id, &op)?, &skipped));
             }
@@ -1299,6 +1324,96 @@ pub(super) async fn send(profile: &mut Profile, input: &str) -> Result<Value> {
         }
     }
     Err(Failure("busy"))
+}
+
+/// The request a mention of `bot` in this send makes: the same on every
+/// device and every retry of this clientMessageId.
+pub(super) fn request_id(scope: &str, op_id: &str, bot: &Id) -> Id {
+    derived(
+        b"mousse request v1",
+        scope,
+        &format!("{op_id}:{}", hex::encode(bot)),
+    )
+}
+
+/// Each bot this send mentioned is asked: a slip signed by this device
+/// (asker, bot, the conversation, the message) is recorded, waiting, in this
+/// member's own requests stream (`requests::record_asked`), once. A Group
+/// whose server keeps no owner stream records nothing.
+#[allow(clippy::too_many_arguments)]
+async fn record_asks(
+    profile: &Profile,
+    client: &mut Session<'_>,
+    d: &GroupDirectory,
+    scope: &str,
+    op_id: &str,
+    conversation: Id,
+    message: Id,
+    mentions: &[Id],
+) -> Result<()> {
+    use super::requests::{Actor, Plain, RequestRecord, StateKind, Status, Stored};
+    if mentions.is_empty() || !client.supports_owner_stream() {
+        return Ok(());
+    }
+    let binding = profile
+        .groups
+        .iter()
+        .find(|g| g.handle == scope)
+        .ok_or(crate::DENIED)?;
+    let c = find(client, d, conversation).await?;
+    let me = client.member();
+    let general = d
+        .channels
+        .iter()
+        .find(|ch| ch.is_general)
+        .map(|ch| ch.id)
+        .ok_or(Failure("cannot_check"))?;
+    let readers: Vec<String> = c.readers.iter().map(hex::encode).collect();
+    let mut asks = Vec::with_capacity(mentions.len());
+    for bot in mentions {
+        let request = request_id(scope, op_id, bot);
+        let slip = spaces_core::wire::requests::Slip {
+            group: binding.group,
+            request,
+            asker: me,
+            bot: *bot,
+            place: conversation,
+            question: message,
+            at: spaces_client::now()?,
+        }
+        .signed_with(binding)
+        .map_err(|_| Failure("cannot_check"))?;
+        asks.push(Stored {
+            record: RequestRecord {
+                group_id: scope.to_owned(),
+                channel_id: hex::encode(c.channel),
+                conversation_id: Some(hex::encode(conversation)),
+                request_id: hex::encode(request),
+                version: 1,
+                message_id: hex::encode(message),
+                bot_id: hex::encode(bot),
+                asker: Actor {
+                    member_id: hex::encode(me),
+                    stay: hex::encode(me),
+                },
+                answer_readers: readers.clone(),
+                status: Status::Plain(Plain {
+                    state: StateKind::Waiting,
+                }),
+            },
+            step: None,
+            slip: Some(hex::encode(slip)),
+            steps: Vec::new(),
+        });
+    }
+    let seal = seal_key(&profile.db, scope)?;
+    let authority = super::authority::Authority::of_session(client).await;
+    let mut io =
+        super::owner_stream::OwnerIo::new(client, scope.to_owned(), seal, general, authority);
+    for stored in asks {
+        super::requests::record_asked(&mut io, scope, stored).await?;
+    }
+    Ok(())
 }
 
 /// `groups.private.people`: the chosen people become exactly `memberIds`.

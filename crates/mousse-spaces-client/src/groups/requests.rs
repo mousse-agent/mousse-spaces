@@ -673,6 +673,50 @@ pub fn op_intent(group: Id, op: &str) -> Hash {
     requests::intent(group, [0; 16], "request-op", op)
 }
 
+/// The intent a request this member asked is recorded under: one per
+/// Group and request, so the first record stands on every device.
+pub fn asked_intent(group: Id, request: Id) -> Hash {
+    requests::intent(group, request, "request-asked", "slip")
+}
+
+/// Record a request this member asked in their own [`STREAM`]: the record
+/// with its signed slip, so the chain verifies again from it (receipts,
+/// publications, `verified_step`). Idempotent: once recorded, by this or
+/// another device, it is never written again; nothing else is touched.
+pub async fn record_asked<S: OwnerStreams>(s: &mut S, group: &str, stored: Stored) -> Result<()> {
+    checked(&stored)?;
+    let request = request_of(&stored).ok_or(CANNOT_CHECK)?;
+    if stored.record.request_id != hex::encode(request) {
+        return fail();
+    }
+    let (_, id) = s.actor(group).await?;
+    let intent = asked_intent(id, request);
+    let plain = serde_json::to_vec(&Entry {
+        write: None,
+        records: vec![stored],
+    })
+    .map_err(|_| CANNOT_CHECK)?;
+    for _ in 0..4 {
+        if s.lookup(group, &intent).await?.is_some() {
+            return Ok(());
+        }
+        let (head, _) = s.load(group, STREAM).await?;
+        match s.append(group, STREAM, &head, &intent, &plain, false).await {
+            Appended::Recorded => {
+                s.changed(group);
+                return Ok(());
+            }
+            // Another write moved the head: look again, then append there.
+            Appended::Stale => continue,
+            // Another device recorded this request first: it stands.
+            Appended::Conflict => return Ok(()),
+            Appended::Limit => return Err(Failure("limit")),
+            Appended::Unconfirmed | Appended::Unknown => return Err(crate::UNAVAILABLE),
+        }
+    }
+    Err(STALE)
+}
+
 /// Fold entries: the latest version of every request.
 pub fn fold(entries: &[Entry]) -> Result<Vec<Stored>> {
     let mut out: Vec<Stored> = Vec::new();
