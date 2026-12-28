@@ -406,6 +406,8 @@ async fn pinned_child_reconciles_lost_reply_and_rechecks_access() {
 fn an_empty_profile_opens_and_can_begin_trusting_a_server() {
     let root = tempfile::tempdir().unwrap();
     let dir = root.path();
+    #[cfg(unix)]
+    protect(dir, 0o700);
     fs::write(
         dir.join("profile.json"),
         serde_json::to_vec(&json!({"version":1,"profileId":hex::encode([0x3c; 16])})).unwrap(),

@@ -748,12 +748,13 @@ async fn hosted_only_profile_and_issuer_refresh() {
             ],
         )
         .unwrap();
-    // Neither a private server nor Plus issuers: invalid.
+    // Neither a private server nor Plus issuers: a fresh install, which
+    // opens and can trust a server from a link.
     write(json!({"version":1,"profileId":hex::encode([9;16]),"hostedRoots":"hosted.der"}));
     let mut p = Pipe::start(dir);
     assert_eq!(
-        p.call("hello", &json!({"version":2})).1["error"],
-        "storage_unavailable"
+        p.call("hello", &json!({"version":2})).1["result"]["version"],
+        2
     );
     p.finish();
     // Only Plus issuers: valid. The pinned key is not the one signing yet.
