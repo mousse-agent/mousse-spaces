@@ -8,6 +8,7 @@ mod gate;
 pub mod gate_config;
 mod genesis;
 mod hooks;
+mod log_relay;
 mod owner;
 mod pairing;
 mod private;
@@ -849,6 +850,8 @@ async fn session(
                     | "approval.publish"
                     | "approval.lookup"
                     | "requests.check"
+                    | "log.since"
+                    | "log.head"
             )
         }) else {
             let _ = timeout(

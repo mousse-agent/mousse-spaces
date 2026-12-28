@@ -13,7 +13,7 @@
 
 use groups_log::fold::AccessState;
 use groups_log::net::Genesis;
-use spaces_core::wire::{self, genesis, genesis::GenesisRecord};
+use spaces_core::wire::{self, genesis, genesis::GenesisRecord, genesis::Keepers};
 use spaces_core::{Id, PublicKey};
 use spaces_store::{RemoteSession, Service, StoredGenesis};
 
@@ -35,13 +35,20 @@ pub(crate) fn submit(
     Ok(genesis::reply())
 }
 
-/// The access state a stored genesis describes, with the genesis the
-/// keeper opens its log from, or `None` when there is no usable one: no
-/// record, a record that no longer checks out, or an owner or owner device
-/// that changed since it was signed. Both come from the one verified record.
-fn verified(group: Id, stored: Option<StoredGenesis>) -> Option<(AccessState, Genesis)> {
+/// What the gate starts a Group from: its genesis access state, the genesis
+/// the keeper opens its log from, and the keeper and witness the owner named.
+/// All three come from the one verified record.
+pub(crate) type Verified = (AccessState, Genesis, Keepers);
+
+/// The [`Verified`] genesis of a stored record, or `None` when there is no
+/// usable one: no record, a record that no longer checks out, an owner or
+/// owner device that changed since it was signed, or a record that names no
+/// keeper (an old one): without an owner-named keeper nobody can check the
+/// keeper's receipts, so private conversations stay off.
+fn verified(group: Id, stored: Option<StoredGenesis>) -> Option<Verified> {
     let stored = stored.filter(|s| s.owner_unchanged)?;
     let record = GenesisRecord::verify_stored(&stored.signed).ok()?;
+    let keepers = record.keepers?;
     (record.group == group).then(|| {
         let genesis = Genesis {
             group,
@@ -50,20 +57,17 @@ fn verified(group: Id, stored: Option<StoredGenesis>) -> Option<(AccessState, Ge
             writer: record.writer,
         };
         let state = AccessState::genesis(group, &genesis.owner, genesis.owner_stay, genesis.writer);
-        (state, genesis)
+        (state, genesis, keepers)
     })
 }
 
 fn state(group: Id, stored: Option<StoredGenesis>) -> Option<AccessState> {
-    verified(group, stored).map(|(state, _)| state)
+    verified(group, stored).map(|(state, ..)| state)
 }
 
 /// [`gate_genesis`] from a stored genesis the server read itself: the
 /// managed host's admin socket, which has no member session.
-pub(crate) fn gate_genesis_stored(
-    group: Id,
-    stored: Option<StoredGenesis>,
-) -> Option<(AccessState, Genesis)> {
+pub(crate) fn gate_genesis_stored(group: Id, stored: Option<StoredGenesis>) -> Option<Verified> {
     verified(group, stored)
 }
 
@@ -71,10 +75,7 @@ pub(crate) fn gate_genesis_stored(
 /// standalone or a managed server alike: the same record and checks as
 /// [`access_state`], read through the session instead of the service, so it
 /// gives exactly the same state. `None` leaves the Group not_configured.
-pub(crate) fn gate_genesis(
-    session: &RemoteSession<'_>,
-    group: Id,
-) -> Option<(AccessState, Genesis)> {
+pub(crate) fn gate_genesis(session: &RemoteSession<'_>, group: Id) -> Option<Verified> {
     verified(group, session.genesis().ok()?)
 }
 
@@ -146,6 +147,13 @@ mod tests {
         SoftwareKey::from_secret_bytes(&[n; 32]).unwrap()
     }
 
+    fn keepers() -> Keepers {
+        Keepers {
+            keeper: key(10).public_key(),
+            witness: key(11).public_key(),
+        }
+    }
+
     fn signed(owner: &SoftwareKey, group: Id) -> (GenesisRecord, Vec<u8>) {
         let record = GenesisRecord {
             group,
@@ -153,6 +161,7 @@ mod tests {
             owner_stay: [2; 16],
             writer: key(9).public_key().fingerprint(),
             created_at: 1,
+            keepers: Some(keepers()),
         };
         let raw = record.signed_with(owner).unwrap();
         (record, raw)
@@ -185,8 +194,9 @@ mod tests {
             signed: raw,
             owner_unchanged: true,
         };
-        let (state, genesis) = verified([1; 16], Some(stored.clone())).unwrap();
+        let (state, genesis, named) = verified([1; 16], Some(stored.clone())).unwrap();
         assert_eq!(Some(state), super::state([1; 16], Some(stored)));
+        assert_eq!(named, keepers());
         assert_eq!(
             genesis,
             Genesis {
@@ -221,5 +231,22 @@ mod tests {
             owner_unchanged: true,
         };
         assert_eq!(state([1; 16], Some(tampered)), None);
+    }
+
+    #[test]
+    fn an_old_record_without_a_keeper_keeps_it_off() {
+        let owner = key(1);
+        let record = GenesisRecord {
+            keepers: None,
+            ..signed(&owner, [1; 16]).0
+        };
+        let stored = StoredGenesis {
+            signed: record.signed_with(&owner).unwrap(),
+            owner_unchanged: true,
+        };
+        // Still a valid record, but no authority for private conversations.
+        assert!(GenesisRecord::verify_stored(&stored.signed).is_ok());
+        assert_eq!(verified([1; 16], Some(stored.clone())), None);
+        assert_eq!(gate_genesis_stored([1; 16], Some(stored)), None);
     }
 }

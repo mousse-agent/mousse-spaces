@@ -202,6 +202,7 @@ mod tests {
             owner_stay: created.owner,
             writer: key(9).public_key().fingerprint(),
             created_at: 1,
+            keepers: None,
         }
     }
 
