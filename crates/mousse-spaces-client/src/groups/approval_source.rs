@@ -95,12 +95,15 @@ pub(crate) fn in_term(state: &PolicyState, r: &super::policy::Right) -> bool {
 }
 
 /// Whether a right of `ability` names `asker` directly (not everyone, not a
-/// role): an explicit grant.
+/// role): an explicit grant, in the owner term the state is judged in
+/// ([`in_term`]), as for [`holds`]. After a transfer the new Group owner
+/// reads every private conversation, so an earlier term's grant never
+/// releases a reply without a decision.
 fn named(state: &PolicyState, bot: &str, ability: &str, asker: &str) -> bool {
     state
         .rights
         .iter()
-        .filter(|r| r.bot == bot && r.ability == ability)
+        .filter(|r| r.bot == bot && r.ability == ability && in_term(state, r))
         .any(|r| {
             r.to.iter()
                 .any(|s| matches!(s, Subject::Person { stay, .. } if stay == asker))
@@ -661,6 +664,27 @@ mod tests {
         assert_eq!(
             release_now(&implicit, &alone, "o", "b", "o"),
             Release::Approval
+        );
+        // Handed to Kim (term 1): the owner's grants are of the earlier
+        // term, so the reply needs a decision until the owner agrees to
+        // Kim's term; once agreed, it is released as before.
+        let mut handed = state(both(), vec![bot("o", false)]);
+        handed.group_owner = "k".into();
+        handed.group_owner_term = Some(1);
+        for r in &mut handed.rights {
+            r.group_owner = Some("o".into());
+        }
+        assert_eq!(
+            release_now(&handed, &alone, "o", "b", "o"),
+            Release::Approval
+        );
+        for r in &mut handed.rights {
+            r.group_owner = Some("k".into());
+            r.group_owner_term = Some(1);
+        }
+        assert_eq!(
+            release_now(&handed, &alone, "o", "b", "o"),
+            Release::OwnerOnly
         );
     }
 
