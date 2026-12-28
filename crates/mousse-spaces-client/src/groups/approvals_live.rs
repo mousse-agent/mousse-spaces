@@ -43,7 +43,7 @@ async fn propose(
     group: Id,
     request: &str,
     secret: [u8; 32],
-) -> Value {
+) -> String {
     let now = spaces_client::now().unwrap();
     let policy = owner_ops::group_policy(p, handle, now).await.ok();
     assert!(policy.is_some(), "the Group's policy state verifies");

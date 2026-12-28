@@ -1290,7 +1290,6 @@ pub(crate) async fn watch(profile: &mut Profile, input: &str) -> Result<(Value, 
     let (subscription, ack) = match subscribed {
         Ok(subscribed) => subscribed,
         Err(e) => {
-            drop(client);
             return Err(refused(profile, &req.group_id, e.into()).await);
         }
     };
