@@ -1,6 +1,6 @@
 //! The sealed transport for structured ability publications: desktop
 //! `src/mms/groups/abilities/publication.ts` (`AbilityTransport`). Desktop
-//! only (hello version 2): never on the hosted allowlist, never on the phone.
+//! only (hello version 2), self-hosted or Plus-hosted Groups, never on the phone.
 //!
 //! - `groups.owner.publication.lookup {groupId, opId}` → `{opId, commitment}`
 //!   | `"absent"` | `"unknown"`.
@@ -356,16 +356,17 @@ fn bound(
     Ok(sealed.receipt)
 }
 
-/// The Group's ID, for a private (never hosted) Group of this profile.
+/// The Group's ID: a self-hosted Group of this profile, or a Plus-hosted
+/// one only when this session sees hosted Groups (`owner_ops::route`). A
+/// hosted Group's session is opened with its member pass (`connect`), so a
+/// missing or refused pass is `pass_required` before anything is written.
 fn group_of(profile: &Profile, handle: &str) -> Result<Id> {
     let b = profile
         .groups
         .iter()
         .find(|g| g.handle == handle)
         .ok_or(DENIED)?;
-    if b.hosted().is_some() {
-        return Err(DENIED);
-    }
+    super::owner_ops::route(b.hosted().is_some(), profile.hosted_visible).ok_or(DENIED)?;
     Ok(b.group)
 }
 
@@ -462,6 +463,9 @@ pub(super) async fn lookup(profile: &mut Profile, input: &str) -> Result<Value> 
         match found(&profile.groups, &seal, &req.group_id, group, &req.op_id).await {
             Ok(Some(receipt)) => receipt,
             Ok(None) => json!(ABSENT),
+            // A hosted Group's pass is asked for (`pass.needed`), never
+            // hidden as "unknown": the desktop supplies it and retries.
+            Err(e) if e == crate::profile::PASS_REQUIRED => return Err(e),
             // Authority could not be checked: never a guess.
             Err(_) => json!(UNKNOWN),
         },
