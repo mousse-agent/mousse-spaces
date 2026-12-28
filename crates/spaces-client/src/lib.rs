@@ -152,7 +152,9 @@ impl std::fmt::Display for Address {
 /// [`Endpoint::server`] is always checked in `hello` as well.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Trust {
-    /// A provisioned CA certificate and a mandatory leaf SPKI pin.
+    /// A provisioned CA certificate and a mandatory leaf SPKI pin. With an
+    /// empty `ca`, the pinned leaf alone, with no CA chain or name: an
+    /// spki-mode link's trust, for a server a person confirmed adding.
     Pinned { ca: Vec<u8>, spki: [u8; 32] },
     /// A CA-validated certificate for a host name, with an optional SPKI pin.
     /// `roots: None` uses the public WebPKI roots; `Some` replaces them with
@@ -182,6 +184,39 @@ pub struct Endpoint {
     pub declare_features: bool,
 }
 impl Endpoint {
+    /// Reach the server at `address` with `trust` and take its signing key
+    /// from its signed hello, only if the key's SHA-256 is `fingerprint`.
+    /// For adding a server a person confirmed from a link: `Error::Trust`
+    /// when the TLS pin or the key differs, `Error::Transport` when the
+    /// server cannot be reached.
+    pub async fn discover(address: Address, trust: Trust, fingerprint: [u8; 32]) -> Result<Self> {
+        use sha2::{Digest, Sha256};
+        // Not used before the key is known: only the hello is sent.
+        let unknown = SoftwareKey::from_secret_bytes(&[1; 32])
+            .map_err(|_| Error::Invalid)?
+            .public_key();
+        let probe = Self {
+            address,
+            trust,
+            server: unknown,
+            declare_features: false,
+        };
+        let client = random()?;
+        let (_, mut response) = Box::pin(Transport::hello(&probe, client, false)).await?;
+        let raw = response.bytes(1)?;
+        let server = wire::Challenge::named_server(&raw).map_err(|_| Error::Trust)?;
+        let named: [u8; 32] = Sha256::digest(server.as_bytes()).into();
+        if named != fingerprint {
+            return Err(Error::Trust);
+        }
+        wire::Challenge::verify(&raw, server, client, now()?).map_err(|_| Error::Trust)?;
+        Ok(Self {
+            server,
+            declare_features: true,
+            ..probe
+        })
+    }
+
     /// A pinned endpoint: provisioned CA, SPKI pin and server signing key.
     pub fn pinned(
         address: impl Into<Address>,
