@@ -988,6 +988,12 @@ impl Watch {
         }
     }
 
+    /// Whether this watch's server offers private conversations, verified on
+    /// its session and not fenced by an owner change. False once it ended.
+    pub fn private(&self) -> bool {
+        self.private.is_some()
+    }
+
     pub fn group_id(&self) -> &str {
         &self.handle
     }
@@ -1050,8 +1056,14 @@ pub(crate) async fn watch(profile: &mut Profile, input: &str) -> Result<(Value, 
             None
         }
     };
-    let client = connect(&profile.groups, &req.group_id).await?;
-    let has_private = client.supports_private();
+    let mut client = connect(&profile.groups, &req.group_id).await?;
+    // Offered on this session and not fenced by an owner change. Settings that
+    // cannot be read leave it unoffered: fail closed.
+    let has_private = client.supports_private()
+        && client
+            .group_directory()
+            .await
+            .is_ok_and(|d| !d.settings.owner_changed);
     let opts_channels: Vec<(Id, Option<u64>)> = channels
         .iter()
         .map(|id| {
@@ -1085,6 +1097,9 @@ pub(crate) async fn watch(profile: &mut Profile, input: &str) -> Result<(Value, 
         })
         .collect();
     let mut reply = json!({"groupId":req.group_id,"channels":listed});
+    if has_private {
+        reply["private"] = json!(true);
+    }
     if resumable {
         reply["revision"] = json!(ack.revision.to_string());
         if !ack.not_live.is_empty() {
