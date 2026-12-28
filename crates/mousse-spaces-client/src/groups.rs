@@ -28,6 +28,8 @@ mod policy_local;
 mod policy_source;
 mod publication;
 // Draft: registered once receipts are written and readable natively.
+#[cfg(test)]
+mod approvals_live;
 #[allow(dead_code)]
 mod receipts;
 mod requests;
