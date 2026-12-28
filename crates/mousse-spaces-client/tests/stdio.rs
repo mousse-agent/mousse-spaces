@@ -1788,25 +1788,16 @@ async fn watch_events_start_strictly_after_the_acknowledged_heads() {
     let busy = hex::encode(ids[0]);
     let watch =
         json!({"groupId":handle,"channelIds":ids.iter().map(hex::encode).collect::<Vec<_>>()});
-    // Keep posting to the first channel while the watch starts.
-    let running = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
-    let flag = running.clone();
-    // Once the watch has answered, only a few more: the open below reads
-    // everything after the acknowledged head, which must fit one page.
-    let watching = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let started = watching.clone();
-    let poster = tokio::spawn(async move {
-        let owner = key(3);
-        let mut after_watch = 0;
-        while flag.load(std::sync::atomic::Ordering::SeqCst) && after_watch < 4 {
+    // A fixed number of posts, never racing the watch: five before it
+    // starts, three once it has answered, so all that is read after the
+    // acknowledged head fits one page.
+    let post = |n: usize| {
+        let e = e.clone();
+        let ids = ids.clone();
+        async move {
+            let owner = key(3);
             let mut writer = e.open(&owner, group).await.unwrap();
-            for _ in 0..100 {
-                if !flag.load(std::sync::atomic::Ordering::SeqCst) || after_watch >= 4 {
-                    break;
-                }
-                if started.load(std::sync::atomic::Ordering::SeqCst) {
-                    after_watch += 1;
-                }
+            for _ in 0..n {
                 let draft = writer.prepare(ids[0], "x").unwrap();
                 writer
                     .transmit(&draft)
@@ -1817,23 +1808,22 @@ async fn watch_events_start_strictly_after_the_acknowledged_heads() {
                     .unwrap();
             }
         }
-    });
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    };
+    post(5).await;
     let ack = tokio::task::block_in_place(|| p.call("groups.watch", &watch));
-    watching.store(true, std::sync::atomic::Ordering::SeqCst);
     let acked: u64 = ack["result"]["channels"][0]["head"]
         .as_str()
         .unwrap()
         .parse()
         .unwrap();
+    assert_eq!(acked, 5, "{ack}");
+    post(3).await;
     let first = tokio::task::block_in_place(|| loop {
         let frame = p.next_frame();
         if frame["channelId"] == busy {
             break frame;
         }
     });
-    running.store(false, std::sync::atomic::Ordering::SeqCst);
-    poster.await.unwrap();
     let head: u64 = first["head"].as_str().unwrap().parse().unwrap();
     // Notices that wait for the parent are merged to the newest head, so the
     // first one can be further on. Nothing is skipped: what is read after the
