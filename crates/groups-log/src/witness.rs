@@ -25,8 +25,9 @@
 //! Removed members stay out on catch-up because catching up folds the same
 //! confirmed entries, removal included, through the same rules.
 //!
-//! [`MemoryWitness`] is a test double. It proves the ordering, not that a real
-//! witness is independent: that depends on where it runs.
+//! [`MemoryWitness`] is a test double. `durable::SqliteWitness` (feature
+//! `sqlite`) keeps the same rules in its own file. Either proves the ordering,
+//! not that a real witness is independent: that depends on where it runs.
 
 use crate::entry::Entry;
 use crate::fold::{fold, AccessState};
