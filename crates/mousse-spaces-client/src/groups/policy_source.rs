@@ -1127,28 +1127,106 @@ mod tests {
         a.roles.into_iter().map(|r| (r.stay, r.join_id)).collect()
     }
 
-    #[test]
-    fn a_join_lasts_until_the_member_leaves_the_role() {
+    fn bob(w: &World) -> Result<String> {
+        let (state, last, _) = w.check(None)?;
+        joins_from(&state, &last, &w.all())
+    }
+
+    fn joins_from(
+        state: &AccessState,
+        last: &Receipt,
+        entries: &[(Entry, Receipt)],
+    ) -> Result<String> {
+        let actor = Actor {
+            member_id: hex::encode(OWNER),
+            stay: hex::encode(OWNER),
+        };
+        let device = key(1).public_key().fingerprint();
+        let a = access(state, &genesis(), entries, last, actor, &device)?;
+        a.roles
+            .into_iter()
+            .find(|r| r.stay == hex::encode(BOB))
+            .map(|r| r.join_id)
+            .ok_or(CANNOT_CHECK)
+    }
+
+    /// Bob (Sam) in Design from the fourth confirmed entry.
+    fn design() -> World {
         let mut w = World::new();
         w.change(role(1, &[BOB]));
-        let first = joins_of(&w)[&hex::encode(BOB)].clone();
-        // Bob was added by the fourth confirmed entry.
-        assert_eq!(first, join_id(&G, &DESIGN, &BOB, 4));
-        // Adding Kim keeps Bob's join.
+        w
+    }
+
+    #[test]
+    fn a_join_is_where_the_member_was_last_added() {
+        let mut w = design();
+        assert_eq!(bob(&w).unwrap(), join_id(&G, &DESIGN, &BOB, 4));
+        // Adding Kim keeps Bob's join and starts Kim's.
         w.change(role(2, &[BOB, KIM]));
-        let both = joins_of(&w);
-        assert_eq!(both[&hex::encode(BOB)], first);
-        assert_eq!(both[&hex::encode(KIM)], join_id(&G, &DESIGN, &KIM, 5));
-        // An unrelated edit keeps it.
+        assert_eq!(bob(&w).unwrap(), join_id(&G, &DESIGN, &BOB, 4));
+        assert_eq!(
+            joins_of(&w)[&hex::encode(KIM)],
+            join_id(&G, &DESIGN, &KIM, 5)
+        );
+    }
+
+    #[test]
+    fn a_an_unrelated_edit_keeps_the_join() {
+        let mut w = design();
+        let first = bob(&w).unwrap();
         w.change(member([11; 16]));
-        assert_eq!(joins_of(&w)[&hex::encode(BOB)], first);
-        // Leaving the role and coming back is a new join.
-        w.change(role(3, &[KIM]));
-        assert!(!joins_of(&w).contains_key(&hex::encode(BOB)));
-        w.change(role(4, &[BOB, KIM]));
-        let again = joins_of(&w)[&hex::encode(BOB)].clone();
+        w.change(Change::Right(LogRight {
+            id: [6; 16],
+            version: 1,
+            bot: BOT,
+            ability: "answer".into(),
+            to: vec![LogSubject::Everyone],
+        }));
+        assert_eq!(bob(&w).unwrap(), first);
+    }
+
+    #[test]
+    fn b_leaving_the_role_and_coming_back_is_a_new_join() {
+        let mut w = design();
+        let first = bob(&w).unwrap();
+        w.change(role(2, &[KIM]));
+        assert_eq!(bob(&w).err(), NO);
+        w.change(role(3, &[BOB, KIM]));
+        let again = bob(&w).unwrap();
         assert_ne!(again, first);
-        assert_eq!(again, join_id(&G, &DESIGN, &BOB, 8));
+        assert_eq!(again, join_id(&G, &DESIGN, &BOB, 6));
+    }
+
+    #[test]
+    fn c_a_stale_restore_is_cannot_check_never_an_old_join() {
+        let mut w = design();
+        w.change(role(2, &[KIM]));
+        w.change(role(3, &[BOB, KIM]));
+        let (state, last, floor) = w.check(None).unwrap();
+        // Keeper and witness restored to when Bob's first join was current:
+        // the floor refuses it, so the old join never comes back.
+        assert_eq!(design().check(Some(&floor)).err(), NO);
+        // Current state with history replayed only up to an older head.
+        let all = w.all();
+        let older = &all[..4];
+        assert_eq!(joins_from(&state, &last, older).err(), NO);
+        let (_, old_last) = older.last().unwrap().clone();
+        assert_eq!(joins_from(&state, &old_last, older).err(), NO);
+    }
+
+    #[test]
+    fn d_an_ordinary_member_without_the_log_is_cannot_check() {
+        let w = design();
+        let (state, last, _) = w.check(None).unwrap();
+        // log.since/log.head are editor-only: an ordinary member gets no
+        // entries, and no join is inferred from the roster or role version.
+        assert_eq!(joins_from(&state, &last, &[]).err(), NO);
+        let (k, v) = (w.keeper.head(K).unwrap(), w.witness.head(W).unwrap());
+        let ev = Evidence {
+            keeper: (&k, &K),
+            witness: (&v, &W),
+        };
+        assert_eq!(confirmed(&genesis(), &[], &ev, None).err(), NO);
     }
 
     #[test]
