@@ -7475,7 +7475,6 @@ fn agreement_group(root: &Path) -> (Service, spaces_store::Created, [u8; 16], [u
         },
     )
     .unwrap();
-    drop(mina);
     (store, g, kim, lee, role)
 }
 
