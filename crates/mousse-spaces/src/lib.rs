@@ -838,6 +838,7 @@ async fn session(
                     | "private.start"
                     | "private.send"
                     | "private.open"
+                    | "private.find"
                     | "private.add"
                     | "private.remove"
                     | "private.rekey"

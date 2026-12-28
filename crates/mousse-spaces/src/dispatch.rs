@@ -1191,6 +1191,9 @@ impl Engine {
                     "private.open" => {
                         crate::private::open(&session, proof.actor().fingerprint(), &r.body)?
                     }
+                    "private.find" => {
+                        crate::private::find(&session, proof.actor().fingerprint(), &r.body)?
+                    }
                     "private.add" => crate::private::add(&session, &r.body)?,
                     "private.remove" => crate::private::remove(&session, &r.body)?,
                     "private.rekey" => {
