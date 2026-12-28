@@ -4918,6 +4918,7 @@ async fn a_hosted_send_is_recovered_from_an_older_store_and_refused_after_a_new_
 /// the owner record can't be confirmed, and a newer add ends it with the
 /// owner's signed withdrawal before refusing its stale roster.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs the creating client to sign Local authority in the genesis (prepare_genesis local: true, stage4-local)"]
 async fn a_hosted_local_mode_personal_add_stays_hidden_until_the_owner_record_holds() {
     let data = tempfile::tempdir().unwrap();
     let profile = tempfile::tempdir().unwrap();

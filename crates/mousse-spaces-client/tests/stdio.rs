@@ -7090,6 +7090,7 @@ fn local_genesis(store: &Service, group: [u8; 16], owner: [u8; 16], device: u8) 
         writer: [0x5e; 32],
         created_at: 1,
         keepers: None,
+        local: true,
     };
     let signed = record.signed_with(&key(device)).unwrap();
     store

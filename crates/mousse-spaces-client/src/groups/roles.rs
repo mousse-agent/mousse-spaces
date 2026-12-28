@@ -418,12 +418,21 @@ pub(super) async fn features(profile: &mut Profile, input: &str) -> Result<Value
     let mut methods = vec!["groups.features", "groups.audience"];
     if client.supports_roles() {
         methods.extend(["groups.roles.list", "groups.rights.read"]);
-        if editor(&mut client).await? {
+        let editor = editor(&mut client).await?;
+        if editor {
             methods.extend([
                 "groups.roles.save",
                 "groups.roles.remove",
                 "groups.rights.save",
             ]);
+        }
+        // Personal bots, where this Group's signed genesis supports them.
+        // A personal bot's owner saves its rights, editor or not.
+        if super::personal_io::offered(&mut client, editor).await {
+            if !editor {
+                methods.push("groups.rights.save");
+            }
+            methods.extend(super::personal_io::PERSONAL_METHODS);
         }
     }
     // Only when this Group's server echoed `private-v0`. `private` is for the

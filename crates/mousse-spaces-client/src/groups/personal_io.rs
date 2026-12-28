@@ -207,14 +207,18 @@ impl Ports for Live<'_> {
         if genesis.record.owner_stay != owner.id {
             return Err(CANNOT_CHECK);
         }
-        let roles = match genesis.record.keepers {
-            // Local mode: the Group's one server is its authority. A join is
-            // the server revision at which the member was last added to the
-            // role (`role.list` key 4), readable by every member.
-            None => local_joins(&d.group_id, &list)?,
+        use spaces_core::wire::genesis::Authority;
+        let roles = match genesis.record.authority() {
+            // An older or partial record: neither mode, nothing runs.
+            Authority::Unspecified => return Err(CANNOT_CHECK),
+            // Local mode, as the owner signed it: the Group's one server is
+            // its authority. A join is the server revision at which the
+            // member was last added to the role (`role.list` key 4),
+            // readable by every member.
+            Authority::Local => local_joins(&d.group_id, &list)?,
             // Keeper mode: only the keeper log's confirmed history, never
             // the server's revision.
-            Some(_) => {
+            Authority::Keepers(_) => {
                 // RELEASE BLOCKER, not a scope decision: an ordinary member
                 // has no verified view of the log's role joins to consent
                 // to (limited-disclosure review). Until then: cannot_check.
@@ -585,3 +589,40 @@ pub(super) async fn phone_pending(profile: &mut Profile, input: &str) -> Result<
     let live = Live::open(profile, &req.group_id).await?;
     Ok(json!({"pending": personal::phone_pending(&live.profile.db, &req.group_id, &who)?}))
 }
+
+/// Whether `groups.personal.*` may be offered for this Group to this member:
+/// a server that records bot kinds and keeps roles, and a verified genesis
+/// whose owner signed Local or Keepers (never Unspecified). In keeper mode
+/// only editors, until a verified consent view exists for anyone else.
+pub(super) async fn offered(
+    client: &mut spaces_client::Client<'_, crate::profile::Binding>,
+    editor: bool,
+) -> bool {
+    use spaces_core::wire::genesis::Authority;
+    if !client.supports_personal() || !client.supports_roles() {
+        return false;
+    }
+    match client.genesis_status().await {
+        Ok(Some(g)) if !g.owner_changed => match g.record.authority() {
+            Authority::Local => true,
+            Authority::Keepers(_) => editor,
+            Authority::Unspecified => false,
+        },
+        _ => false,
+    }
+}
+
+/// The personal bot methods, as `groups.features` and a version 2 `hello`
+/// list them. PENDING review.
+pub const PERSONAL_METHODS: [&str; 10] = [
+    "groups.personal.list",
+    "groups.personal.add",
+    "groups.personal.status",
+    "groups.personal.phone.reserve",
+    "groups.personal.phone.confirm",
+    "groups.personal.phone.end",
+    "groups.personal.phone.expire",
+    "groups.personal.phone.status",
+    "groups.personal.phone.pending",
+    "groups.personal.phone.revoke",
+];

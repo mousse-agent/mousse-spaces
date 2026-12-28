@@ -280,7 +280,7 @@ pub const PRIVATE_ONLY: [&str; 6] = [
 ];
 
 /// Every operation, advertised by a version 2 `hello`.
-pub const CAPABILITIES: [&str; 76] = [
+pub const CAPABILITIES: [&str; 86] = [
     "groups.list",
     "groups.info",
     "groups.channels.info",
@@ -291,6 +291,16 @@ pub const CAPABILITIES: [&str; 76] = [
     "groups.roles.remove",
     "groups.rights.read",
     "groups.rights.save",
+    "groups.personal.list",
+    "groups.personal.add",
+    "groups.personal.status",
+    "groups.personal.phone.reserve",
+    "groups.personal.phone.confirm",
+    "groups.personal.phone.end",
+    "groups.personal.phone.expire",
+    "groups.personal.phone.status",
+    "groups.personal.phone.pending",
+    "groups.personal.phone.revoke",
     "groups.private.channels",
     "groups.private.list",
     "groups.private.start",

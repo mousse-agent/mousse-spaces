@@ -176,7 +176,7 @@ async fn node(root: &Path) -> (u16, Vec<u8>, tokio::sync::oneshot::Sender<()>) {
 /// sealed owner record holds, the owner's approval turns it on, and exactly
 /// one personal bot is visible, once, with the same receipt on retry.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs the owner stream's local receipt without a keeper (stage4-local)"]
+#[ignore = "needs the creating client to sign Local authority in the genesis (prepare_genesis local: true, stage4-local)"]
 async fn a_hosted_personal_add_completes_with_one_visible_bot() {
     let data = tempfile::tempdir().unwrap();
     let profile = tempfile::tempdir().unwrap();
