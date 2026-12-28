@@ -19,6 +19,9 @@ pub struct Mention {
     pub committed: u64,
     pub signed: Vec<u8>,
     pub meta: Vec<u8>,
+    /// Whether its author may ask this bot now. A reply to it is refused
+    /// otherwise; with no right saved, always true.
+    pub allowed: bool,
 }
 
 /// A reply this bot committed, and whether retention has since removed it.
@@ -89,9 +92,16 @@ impl BotSession<'_> {
         self.0.history(channel, before, limit)
     }
 
-    /// A bot's reply must carry an annotation naming the bot.
-    pub fn send(&self, signed: &[u8], meta: &[u8], now: u64) -> Result<crate::Ack> {
-        self.0.send_with(signed, Some(meta), now)
+    /// A bot's reply must carry an annotation naming the bot, and names the
+    /// mention it answers when the bot has an `answer` right saved.
+    pub fn send(
+        &self,
+        signed: &[u8],
+        meta: &[u8],
+        reply_to: Option<Id>,
+        now: u64,
+    ) -> Result<crate::Ack> {
+        self.0.send_reply(signed, Some(meta), reply_to, now)
     }
 
     /// Look up a reply this bot already sent, by ID. Never sends. A reply
@@ -151,7 +161,7 @@ impl BotSession<'_> {
                 .map(|c| Ok((c.id, crate::retention::floor(db, c.id, now)?)))
                 .collect::<Result<Vec<(Id, u64)>>>()?;
             let mut q = db.prepare(
-                "SELECT x.seq,m.channel,m.seq,m.committed,m.signed,a.signed FROM mentions x
+                "SELECT x.seq,m.channel,m.seq,m.committed,m.signed,a.signed,m.member FROM mentions x
                  JOIN messages m ON m.id=x.message JOIN message_meta a ON a.message=m.id WHERE x.bot=? AND x.seq>? ORDER BY x.seq",
             )?;
             let mut rows = q.query(params![bot, after])?;
@@ -169,6 +179,7 @@ impl BotSession<'_> {
                     committed: counter(r.get(3)?)?,
                     signed: r.get(4)?,
                     meta: r.get(5)?,
+                    allowed: crate::rights::may_ask(db, bot, r.get(6)?)?,
                 });
                 if out.len() as u64 == limit {
                     break;

@@ -2,6 +2,7 @@
 pub mod creator_pairing;
 pub mod locator;
 pub mod pass;
+pub mod rights;
 pub mod wire;
 use mousse_net_core::cbor::{
     encode,
@@ -185,6 +186,19 @@ pub enum Command {
         channel: Id,
         muted: bool,
     },
+    /// Create or replace a role: its name and members (`role.save`).
+    SaveRole {
+        role: Id,
+        name: String,
+        members: Vec<Id>,
+    },
+    /// Remove a role. Rights that named it no longer count through it.
+    RemoveRole(Id),
+    /// Who may ask a bot for an answer (`bot.right`, ability `answer`).
+    SetAnswerRight {
+        bot: Id,
+        right: rights::AnswerRight,
+    },
 }
 
 fn bytes(data: &[u8]) -> Value {
@@ -347,6 +361,32 @@ impl Command {
                 bytes(channel),
                 Uint(u64::from(*muted)),
             ],
+            Self::SaveRole {
+                role,
+                name,
+                members,
+            } => {
+                *name = rights::role_name(name)?;
+                rights::normalize_ids(members, rights::MAX_NAMED)?;
+                vec![
+                    Text("role.save".into()),
+                    bytes(role),
+                    Text(name.clone()),
+                    ids(members),
+                ]
+            }
+            Self::RemoveRole(role) => vec![Text("role.remove".into()), bytes(role)],
+            Self::SetAnswerRight { bot, right } => {
+                right.normalize()?;
+                vec![
+                    Text("bot.right".into()),
+                    bytes(bot),
+                    Text("answer".into()),
+                    Uint(u64::from(right.everyone)),
+                    ids(&right.roles),
+                    ids(&right.people),
+                ]
+            }
             Self::Create(selection) | Self::Update(_, selection) => {
                 selection.normalize()?;
                 let mut values = vec![

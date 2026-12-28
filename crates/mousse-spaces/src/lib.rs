@@ -808,6 +808,8 @@ async fn session(
                     | "group.roster"
                     | "channel.list"
                     | "channel.info"
+                    | "role.list"
+                    | "right.read"
                     | "channel.roster"
                     | "pending.list"
                     | "device.list"

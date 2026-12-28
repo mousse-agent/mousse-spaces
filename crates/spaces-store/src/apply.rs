@@ -109,6 +109,8 @@ impl Session<'_> {
                 SetPosting { channel, .. } => moderator && actor.channel(db, *channel).is_ok(),
                 // Mutes are personal and never use Group receipts.
                 Mute { .. } => false,
+                // Roles and Group bots' rights: the owner and admins.
+                SaveRole { .. } | RemoveRole(_) | SetAnswerRight { .. } => moderator,
             };
             if !authorized {
                 return Err(Denied.into());
@@ -293,6 +295,7 @@ impl Session<'_> {
                         db.execute("DELETE FROM person_refs WHERE member_id=?", [target])?;
                     }
                     crate::read_state::clear(db, Some(target))?;
+                    crate::rights::forget_member(db, target)?;
                     target
                 }
                 RemoveBot(bot) => {
@@ -305,6 +308,7 @@ impl Session<'_> {
                         )?)?;
                         db.execute("DELETE FROM channel_bots WHERE bot_id=?", [bot])?;
                     }
+                    crate::rights::forget_bot(db, bot)?;
                     bot
                 }
                 SetBotLook { bot, look } => {
@@ -475,6 +479,22 @@ impl Session<'_> {
                     channel
                 }
                 Mute { .. } => return Err(Denied.into()),
+                SaveRole {
+                    role,
+                    name,
+                    members,
+                } => {
+                    crate::rights::save_role(db, role, &name, &members)?;
+                    role
+                }
+                RemoveRole(role) => {
+                    crate::rights::remove_role(db, role)?;
+                    role
+                }
+                SetAnswerRight { bot, right } => {
+                    crate::rights::set_answer_right(db, bot, &right)?;
+                    bot
+                }
                 Create(spec) => save_channel(db, id, None, spec)?,
                 Update(channel, spec) => save_channel(db, id, Some(channel), spec)?,
             };

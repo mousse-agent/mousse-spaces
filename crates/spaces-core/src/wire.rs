@@ -54,6 +54,10 @@ pub const FEATURE_LIVE_REAUTH: &str = "live-reauth";
 /// servers) to negotiate resumable watches (optional start cursors, revision
 /// and read-mark baselines, floor and visibility diffs, and `reset_required`).
 pub const FEATURE_WATCH_RESUME: &str = "watch-resume";
+/// The server keeps roles and bots' `answer` rights, serves `role.list` and
+/// `right.read`, and checks a bot's reply against the right of the person it
+/// answers (`send` field 3). Echoed by every server that has it.
+pub const FEATURE_ROLES: &str = "roles-v1";
 pub type Hash = [u8; 32];
 #[derive(Debug, thiserror::Error)]
 #[error("invalid_record")]
@@ -715,6 +719,19 @@ pub enum Action {
         channel: Id,
         muted: bool,
     },
+    /// `role.save`: create or replace a role.
+    SaveRole {
+        role: Id,
+        name: String,
+        members: Vec<Id>,
+    },
+    /// `role.remove`.
+    RemoveRole(Id),
+    /// `bot.right`: who may ask a bot for an answer.
+    SetAnswerRight {
+        bot: Id,
+        right: crate::rights::AnswerRight,
+    },
 }
 impl Action {
     fn parts(&self, actor: Id) -> (&'static str, Vec<u8>) {
@@ -837,6 +854,29 @@ impl Action {
             Self::Mute { channel, muted } => (
                 "channel.mute",
                 pack(vec![(1, bytes(channel)), (2, Uint(u64::from(*muted)))]),
+            ),
+            Self::SaveRole {
+                role,
+                name,
+                members,
+            } => (
+                "role.save",
+                pack(vec![
+                    (1, bytes(role)),
+                    (2, text(name)),
+                    (3, sorted_ids(members)),
+                ]),
+            ),
+            Self::RemoveRole(role) => ("role.remove", pack(vec![(1, bytes(role))])),
+            Self::SetAnswerRight { bot, right } => (
+                "bot.right",
+                pack(vec![
+                    (1, bytes(bot)),
+                    (2, text("answer")),
+                    (3, Uint(u64::from(right.everyone))),
+                    (4, sorted_ids(&right.roles)),
+                    (5, sorted_ids(&right.people)),
+                ]),
             ),
         }
     }
@@ -963,6 +1003,26 @@ impl Action {
                 channel: p.fixed(1)?,
                 muted: flag(&mut p, 2)?,
             },
+            // The store validates the name after authorizing the mutation.
+            "role.save" => Self::SaveRole {
+                role: p.fixed(1)?,
+                name: p.text(2)?,
+                members: read_ids(&mut p, 3, crate::rights::MAX_NAMED)?,
+            },
+            "role.remove" => Self::RemoveRole(p.fixed(1)?),
+            "bot.right" => {
+                let bot = p.fixed(1)?;
+                // The only ability a Group bot's right covers so far.
+                ensure(p.text(2)? == "answer")?;
+                Self::SetAnswerRight {
+                    bot,
+                    right: crate::rights::AnswerRight {
+                        everyone: flag(&mut p, 3)?,
+                        roles: read_ids(&mut p, 4, crate::rights::MAX_ROLES)?,
+                        people: read_ids(&mut p, 5, crate::rights::MAX_NAMED)?,
+                    },
+                }
+            }
             _ => return Err(Invalid),
         };
         p.finish()?;
@@ -1485,5 +1545,213 @@ mod tests {
         .is_err());
         assert!(Frame::decode(&[0xff]).is_err());
         assert!(Frame::decode(&vec![0; FRAME + 1]).is_err());
+    }
+}
+
+/// `role.list` (no body) and `right.read` (field 1: bot) replies, for servers
+/// that echo [`FEATURE_ROLES`].
+pub mod roles {
+    use super::{ensure, pack, read_ids, sorted_ids, text, Fields, Invalid, Result, Value};
+    use crate::rights::{role_name, AnswerRight, Role, MAX_NAMED, MAX_ROLES};
+    use crate::Id;
+    use Value::*;
+
+    /// Every role of the Group at one revision.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct RoleList {
+        pub revision: u64,
+        pub roles: Vec<Role>,
+    }
+
+    impl RoleList {
+        pub fn encode(&self) -> Vec<u8> {
+            let roles = self
+                .roles
+                .iter()
+                .map(|r| {
+                    Map(vec![
+                        (1, Bytes(r.id.to_vec())),
+                        (2, text(&r.name)),
+                        (3, sorted_ids(&r.members)),
+                    ])
+                })
+                .collect();
+            pack(vec![(1, Uint(self.revision)), (2, Array(roles))])
+        }
+
+        pub fn decode(fields: Fields) -> Result<Self> {
+            let mut f = fields;
+            let revision = super::count(&mut f, 1)?;
+            let Array(items) = f.required(2).map_err(|_| Invalid)? else {
+                return Err(Invalid);
+            };
+            ensure(items.len() <= MAX_ROLES)?;
+            let mut roles: Vec<Role> = Vec::with_capacity(items.len());
+            for item in items {
+                let mut r = Fields::from_value(item).map_err(|_| Invalid)?;
+                let role = Role {
+                    id: r.fixed(1)?,
+                    name: role_name(&r.text(2)?).map_err(|_| Invalid)?,
+                    members: read_ids(&mut r, 3, MAX_NAMED)?,
+                };
+                r.finish()?;
+                // Ordered by ID, without repeats.
+                ensure(roles.last().is_none_or(|last| last.id < role.id))?;
+                roles.push(role);
+            }
+            f.finish()?;
+            Ok(Self { revision, roles })
+        }
+    }
+
+    /// A bot's `answer` right at one revision. `right` is `None` when none
+    /// was ever saved: the server then does not restrict who it answers.
+    ///
+    /// Only the owner and admins see who holds it. For anyone else `right`
+    /// carries no holders and `allowed` says whether the reader may ask.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct RightRead {
+        pub revision: u64,
+        pub right: Option<AnswerRight>,
+        /// The Group owner's member ID, who reads every restricted answer.
+        pub owner: Id,
+        /// Set for readers who may not edit: whether they may ask the bot.
+        pub allowed: Option<bool>,
+    }
+
+    impl RightRead {
+        pub fn request(bot: Id) -> Vec<u8> {
+            pack(vec![(1, Bytes(bot.to_vec()))])
+        }
+
+        pub fn target(body: &[u8]) -> Result<Id> {
+            let mut f = Fields::decode(body)?;
+            let bot = f.fixed(1)?;
+            f.finish()?;
+            Ok(bot)
+        }
+
+        pub fn encode(&self) -> Vec<u8> {
+            let mut fields = vec![(1, Uint(self.revision)), (6, Bytes(self.owner.to_vec()))];
+            if let Some(r) = &self.right {
+                fields.push((2, Uint(1)));
+                // Holders only for those who may edit.
+                if self.allowed.is_none() {
+                    fields.push((3, Uint(u64::from(r.everyone))));
+                    fields.push((4, sorted_ids(&r.roles)));
+                    fields.push((5, sorted_ids(&r.people)));
+                }
+            }
+            if let Some(allowed) = self.allowed {
+                fields.push((7, Uint(u64::from(allowed))));
+            }
+            fields.sort_by_key(|(k, _)| *k);
+            pack(fields)
+        }
+
+        pub fn decode(fields: Fields) -> Result<Self> {
+            let mut f = fields;
+            let revision = super::count(&mut f, 1)?;
+            let set = match f.optional(2) {
+                None => false,
+                Some(Uint(1)) => true,
+                Some(_) => return Err(Invalid),
+            };
+            // A reader who may not edit gets no holders, and must get `allowed`.
+            let projected = f.optional(7);
+            let allowed = match projected {
+                None => None,
+                Some(Uint(n)) if n <= 1 => Some(n == 1),
+                Some(_) => return Err(Invalid),
+            };
+            let right = match (set, allowed) {
+                (false, _) => None,
+                (true, Some(_)) => Some(AnswerRight::default()),
+                (true, None) => Some(AnswerRight {
+                    everyone: super::flag(&mut f, 3)?,
+                    roles: read_ids(&mut f, 4, MAX_ROLES)?,
+                    people: read_ids(&mut f, 5, MAX_NAMED)?,
+                }),
+            };
+            let owner = f.fixed(6)?;
+            f.finish()?;
+            Ok(Self {
+                revision,
+                right,
+                owner,
+                allowed,
+            })
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn replies_read_back_and_unset_differs_from_nobody() {
+            let list = RoleList {
+                revision: 7,
+                roles: vec![Role {
+                    id: [1; 16],
+                    name: "Finance".into(),
+                    members: vec![[2; 16], [3; 16]],
+                }],
+            };
+            let back = RoleList::decode(Fields::decode(&list.encode()).unwrap()).unwrap();
+            assert_eq!(back, list);
+            for right in [
+                None,
+                Some(AnswerRight::default()),
+                Some(AnswerRight {
+                    everyone: true,
+                    roles: vec![[1; 16]],
+                    people: vec![[2; 16]],
+                }),
+            ] {
+                let read = RightRead {
+                    revision: 3,
+                    right,
+                    owner: [9; 16],
+                    allowed: None,
+                };
+                assert_eq!(
+                    RightRead::decode(Fields::decode(&read.encode()).unwrap()).unwrap(),
+                    read
+                );
+            }
+            // A projection for someone who may not edit carries no holders.
+            let full = AnswerRight {
+                everyone: false,
+                roles: vec![[1; 16]],
+                people: vec![[2; 16]],
+            };
+            let projected = RightRead {
+                revision: 3,
+                right: Some(full),
+                owner: [9; 16],
+                allowed: Some(true),
+            };
+            let back = RightRead::decode(Fields::decode(&projected.encode()).unwrap()).unwrap();
+            assert_eq!(back.right, Some(AnswerRight::default()));
+            assert_eq!(back.allowed, Some(true));
+            // Unsorted role IDs are refused.
+            let unsorted = RoleList {
+                revision: 1,
+                roles: vec![
+                    Role {
+                        id: [2; 16],
+                        name: "B".into(),
+                        members: vec![],
+                    },
+                    Role {
+                        id: [1; 16],
+                        name: "A".into(),
+                        members: vec![],
+                    },
+                ],
+            };
+            assert!(RoleList::decode(Fields::decode(&unsorted.encode()).unwrap()).is_err());
+        }
     }
 }

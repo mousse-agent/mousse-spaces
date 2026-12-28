@@ -30,10 +30,7 @@ pub(super) fn moderator(actor: Principal) -> Result<()> {
 }
 
 pub(super) fn supports_enrollment(db: &Connection) -> Result<bool> {
-    Ok(matches!(
-        db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?,
-        2 | 3
-    ))
+    Ok(matches!(crate::rights::base_version(db)?, 2 | 3))
 }
 
 pub(super) fn can_invite(db: &Connection, actor: &Principal) -> Result<bool> {
@@ -715,6 +712,27 @@ impl RemoteSession<'_> {
         self.0.channel_info_with(id, lists)
     }
 
+    /// Every role at the current revision. Members only.
+    pub fn roles(&self) -> Result<spaces_core::wire::roles::RoleList> {
+        self.0.roles()
+    }
+
+    /// A bot's `answer` right at the current revision. Members only.
+    pub fn answer_right(&self, bot: Id) -> Result<spaces_core::wire::roles::RightRead> {
+        self.0.answer_right(bot)
+    }
+
+    /// Send, naming the mention a bot's reply answers (see `Session::send_reply`).
+    pub fn send_reply(
+        &self,
+        signed: &[u8],
+        meta: Option<&[u8]>,
+        reply_to: Option<Id>,
+        now: u64,
+    ) -> Result<Ack> {
+        self.0.send_reply(signed, meta, reply_to, now)
+    }
+
     pub fn channel_roster(
         &self,
         id: Id,
@@ -962,6 +980,20 @@ impl Session<'_> {
                 channel: *channel,
                 admins_only: *admins_only,
             },
+            Action::SaveRole {
+                role,
+                name,
+                members,
+            } => Command::SaveRole {
+                role: *role,
+                name: name.clone(),
+                members: members.clone(),
+            },
+            Action::RemoveRole(role) => Command::RemoveRole(*role),
+            Action::SetAnswerRight { bot, right } => Command::SetAnswerRight {
+                bot: *bot,
+                right: right.clone(),
+            },
             // Personal and outside the Group revision.
             Action::Mute { channel, muted } => {
                 let receipt = self.mute(m.op, *channel, *muted, execute_at)?;
@@ -981,6 +1013,19 @@ impl Session<'_> {
     }
 
     pub fn send_with(&self, signed: &[u8], meta: Option<&[u8]>, now: u64) -> Result<Ack> {
+        self.send_reply(signed, meta, None, now)
+    }
+
+    /// Send, naming the mention a bot's reply answers. When the bot has an
+    /// `answer` right saved, the reply commits only if that mention's author
+    /// may ask it now, checked in the committing transaction.
+    pub fn send_reply(
+        &self,
+        signed: &[u8],
+        meta: Option<&[u8]>,
+        reply_to: Option<Id>,
+        now: u64,
+    ) -> Result<Ack> {
         let (m, digest) = Message::verify(signed).map_err(|_| Denied)?;
         if m.group != self.group || m.author != self.key {
             return Err(Denied.into());
@@ -1046,6 +1091,9 @@ impl Session<'_> {
             // after a retry of an already committed message has been answered.
             // Bots never post in an admins-only channel.
             crate::channel_prefs::check_post(db, &actor, m.channel)?;
+            if let Principal::Bot(me) = actor {
+                crate::rights::check_reply(db, me, m.channel, reply_to)?;
+            }
             if let Some(a) = &annotation {
                 crate::bots::check_mentions(db, m.channel, &a.mentions)?;
             }
