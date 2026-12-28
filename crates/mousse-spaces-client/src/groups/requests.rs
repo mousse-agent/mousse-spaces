@@ -937,6 +937,8 @@ pub enum Appended {
     Unconfirmed,
     /// Other bytes under this intent.
     Conflict,
+    /// The stream or this member's streams are full: nothing stored.
+    Limit,
     /// No answer: the outcome is unknown.
     Unknown,
 }
@@ -1061,6 +1063,7 @@ async fn commit<S: OwnerStreams>(
         }
         Appended::Stale => Ok(None),
         Appended::Conflict => Err(ID_CONFLICT),
+        Appended::Limit => Err(Failure("limit")),
         Appended::Unconfirmed | Appended::Unknown => fail(),
     }
 }
@@ -1446,6 +1449,7 @@ pub async fn journal_append<S: OwnerStreams>(s: &mut S, input: &str) -> Result<J
     {
         Appended::Recorded => true,
         Appended::Stale | Appended::Conflict => false,
+        Appended::Limit => return Err(Failure("limit")),
         Appended::Unconfirmed | Appended::Unknown => return fail(),
     };
     Ok(json!({ "accepted": accepted }))
@@ -1746,6 +1750,8 @@ mod stream_tests {
         keeper: bool,
         /// Store the next append but lose its answer.
         lose: bool,
+        /// The server's cap: the next stream append is refused, nothing stored.
+        full: bool,
         events: usize,
         actor: Option<Actor>,
         /// One action journal: (intent, plain).
@@ -1846,6 +1852,9 @@ mod stream_tests {
             if effect && !self.keeper {
                 return Appended::Unconfirmed;
             }
+            if self.full {
+                return Appended::Limit;
+            }
             self.entries.push((*intent, plain.to_vec(), effect));
             if std::mem::take(&mut self.lose) {
                 return Appended::Unknown;
@@ -1911,6 +1920,20 @@ mod stream_tests {
         assert_eq!(commit(&mut f, "g", id, &snap, &write, 10).await, Ok(None));
         assert_eq!(f.writes(), 0);
         assert_eq!(f.events, 0);
+    }
+
+    #[tokio::test]
+    async fn a_full_stream_is_limit_and_stores_nothing() {
+        let mut f = Fake::default();
+        f.seed(vec![waiting()]);
+        f.full = true;
+        assert_eq!(cancel(&mut f, CANCEL, 10).await, Err(Failure("limit")));
+        assert_eq!(f.writes(), 0);
+        assert_eq!(f.events, 0);
+        // Room again: the same opId goes through once.
+        f.full = false;
+        assert_eq!(cancel(&mut f, CANCEL, 10).await, Ok(json!({})));
+        assert_eq!(f.writes(), 1);
     }
 
     #[tokio::test]

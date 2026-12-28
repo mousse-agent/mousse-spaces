@@ -330,6 +330,8 @@ impl<'a, 'b> OwnerIo<'a, 'b> {
             Ok(Appended::Stale { .. }) => Outcome::Stale,
             Ok(Appended::Unconfirmed) => Outcome::Unconfirmed,
             Err(spaces_client::Error::Conflict) => Outcome::Conflict,
+            // Refused before anything was stored: the server's cap.
+            Err(spaces_client::Error::Limit) => Outcome::Limit,
             Err(_) => Outcome::Unknown,
         }
     }
@@ -466,6 +468,7 @@ impl OwnerIo<'_, '_> {
             Outcome::Recorded => Ok(true),
             Outcome::Stale => Ok(false),
             Outcome::Conflict => Err(Failure("id_conflict")),
+            Outcome::Limit => Err(Failure("limit")),
             Outcome::Unconfirmed | Outcome::Unknown => Err(CHECK),
         }
     }
