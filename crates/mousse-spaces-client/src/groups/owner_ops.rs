@@ -289,6 +289,25 @@ pub(crate) fn route(hosted: bool, hosted_visible: bool) -> Option<Route> {
     }
 }
 
+/// Whether this session may reach the Group `handle` by its route: a hosted
+/// Group only when hosted Groups are visible to it (never the phone), as
+/// [`route`] says. A Group this profile does not have is left to the caller,
+/// which answers it as its own contract says. Used by the policy and wake
+/// methods, which take no other gate.
+pub(crate) fn reachable(profile: &Profile, handle: &str) -> Result<()> {
+    match profile.groups.iter().find(|g| g.handle == handle) {
+        Some(g) => route(g.hosted().is_some(), profile.hosted_visible)
+            .map(|_| ())
+            .ok_or(crate::DENIED),
+        None => Ok(()),
+    }
+}
+
+/// `groupId` of a policy read's input, for [`reachable`] before it runs.
+pub(crate) fn policy_group(input: &str) -> Result<String> {
+    group_of(input)
+}
+
 /// The keys this profile holds for bots in `scope`, by bot ID. Holding a key
 /// says nothing about a bot's kind: [`personal_keys`] asks the server.
 fn bot_keys(db: &rusqlite::Connection, scope: &str) -> Result<Vec<(Id, Zeroizing<[u8; 32]>)>> {
