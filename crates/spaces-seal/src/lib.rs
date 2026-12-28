@@ -45,9 +45,6 @@ pub enum Error {
     /// This device has no sealed key in the record.
     #[error("this device is not a recipient of the key record")]
     NotRecipient,
-    /// The suite's AEAD is reserved but not available in this build.
-    #[error("AEAD suite not available in this build (AES-256-GCM is reserved)")]
-    UnsupportedSuite,
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -68,15 +65,12 @@ const NONCE_LEN: usize = 12;
 /// The AEAD of a suite, by its RFC 9180 aead_id (§7.3). The KEM and KDF are
 /// fixed: DHKEM(P-256, HKDF-SHA256) and HKDF-SHA256.
 ///
-/// Decision for the protocol reviewer: plan §11.4's candidate suite uses
-/// AES-256-GCM, but the aes-gcm crate is not in the lockfile and may not be
-/// added yet, so [`Aead::Aes256Gcm`] is reserved and refused with
-/// [`Error::UnsupportedSuite`] until it is. ChaCha20-Poly1305 is the only
-/// suite that seals or opens today.
+/// AES-256-GCM is the default (plan §11.4's approved suite);
+/// ChaCha20-Poly1305 is a second suite a caller may select.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(u16)]
 pub enum Aead {
-    /// AES-256-GCM, aead_id 0x0002. Reserved: refused at runtime.
+    /// AES-256-GCM, aead_id 0x0002. The default.
     Aes256Gcm = 0x0002,
     /// ChaCha20-Poly1305, aead_id 0x0003.
     ChaCha20Poly1305 = 0x0003,
@@ -84,27 +78,19 @@ pub enum Aead {
 
 impl Aead {
     /// The suite [`ConversationKey::generate`] uses.
-    pub const DEFAULT: Self = Self::ChaCha20Poly1305;
+    pub const DEFAULT: Self = Self::Aes256Gcm;
 
     /// The RFC 9180 aead_id.
     pub const fn id(self) -> u16 {
         self as u16
     }
 
-    /// The suite with this aead_id, reserved ones included.
+    /// The suite with this aead_id.
     pub fn from_id(id: u64) -> Option<Self> {
         match id {
             0x0002 => Some(Self::Aes256Gcm),
             0x0003 => Some(Self::ChaCha20Poly1305),
             _ => None,
-        }
-    }
-
-    /// Refuse a reserved suite.
-    pub(crate) fn check(self) -> Result<()> {
-        match self {
-            Self::ChaCha20Poly1305 => Ok(()),
-            Self::Aes256Gcm => Err(Error::UnsupportedSuite),
         }
     }
 
@@ -119,7 +105,13 @@ impl Aead {
             Self::ChaCha20Poly1305 => ChaCha20Poly1305::new(key.into())
                 .encrypt(&Nonce::from(nonce), Payload { msg: plain, aad })
                 .map_err(|_| Error::Open),
-            Self::Aes256Gcm => Err(Error::UnsupportedSuite),
+            Self::Aes256Gcm => {
+                use aes_gcm::aead::{Aead as _, Payload as AesPayload};
+                use aes_gcm::{Aes256Gcm, Key, KeyInit as _, Nonce as AesNonce};
+                Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(key))
+                    .encrypt(AesNonce::from_slice(&nonce), AesPayload { msg: plain, aad })
+                    .map_err(|_| Error::Open)
+            }
         }
     }
 
@@ -134,7 +126,16 @@ impl Aead {
             Self::ChaCha20Poly1305 => ChaCha20Poly1305::new(key.into())
                 .decrypt(&Nonce::from(nonce), Payload { msg: sealed, aad })
                 .map_err(|_| Error::Open),
-            Self::Aes256Gcm => Err(Error::UnsupportedSuite),
+            Self::Aes256Gcm => {
+                use aes_gcm::aead::{Aead as _, Payload as AesPayload};
+                use aes_gcm::{Aes256Gcm, Key, KeyInit as _, Nonce as AesNonce};
+                Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(key))
+                    .decrypt(
+                        AesNonce::from_slice(&nonce),
+                        AesPayload { msg: sealed, aad },
+                    )
+                    .map_err(|_| Error::Open)
+            }
         }
     }
 }
@@ -152,9 +153,8 @@ impl ConversationKey {
         Self::generate_for(Aead::DEFAULT)
     }
 
-    /// A fresh key for `aead`; a reserved suite is refused.
+    /// A fresh key for `aead`.
     pub fn generate_for(aead: Aead) -> Result<Self> {
-        aead.check()?;
         let mut key = Self {
             aead,
             key: [0u8; KEY_LEN],
@@ -286,7 +286,6 @@ impl KeyRecord {
             return Err(Error::Format);
         }
         let record = Self {
-            // A reserved suite decodes; `open` refuses it.
             aead: Aead::from_id(f.uint(2).map_err(format)?).ok_or(Error::Format)?,
             group: f.fixed::<16>(3).map_err(format)?,
             conversation: f.fixed::<16>(4).map_err(format)?,
@@ -388,7 +387,7 @@ pub fn seal(
 }
 
 /// Verify `record` and open the key sealed to `device`, under the record's
-/// suite (a reserved suite is refused with [`Error::UnsupportedSuite`]).
+/// suite.
 pub fn open(record: &KeyRecord, device: &SoftwareKey) -> Result<ConversationKey> {
     record.verify()?;
     let public = device.public_key();
@@ -435,7 +434,6 @@ pub fn encrypt(
     epoch: u64,
     plain: &[u8],
 ) -> Result<Vec<u8>> {
-    key.aead.check()?;
     let mut nonce = [0u8; NONCE_LEN];
     getrandom::fill(&mut nonce).map_err(|_| Error::Random)?;
     let aad = content_aad(group, conversation, message, epoch);
@@ -455,7 +453,6 @@ pub fn decrypt(
     epoch: u64,
     sealed: &[u8],
 ) -> Result<Vec<u8>> {
-    key.aead.check()?;
     if sealed.len() < NONCE_LEN + hpke::N_T {
         return Err(Error::Open);
     }
@@ -643,26 +640,23 @@ mod tests {
     }
 
     #[test]
-    fn the_suite_is_signed_and_reserved_suites_are_refused() {
-        assert_eq!(
-            ConversationKey::generate_for(Aead::Aes256Gcm).unwrap_err(),
-            Error::UnsupportedSuite
-        );
+    fn aes_256_gcm_is_the_default_and_the_suite_is_signed() {
         let key = ConversationKey::generate().unwrap();
-        assert_eq!(key.aead(), Aead::ChaCha20Poly1305);
+        assert_eq!(key.aead(), Aead::Aes256Gcm);
         let (sender, a) = (device(1), device(2));
         let r = record(&key, &sender, &[a.public_key()]);
-        assert_eq!(r.aead, Aead::ChaCha20Poly1305);
+        assert_eq!(r.aead, Aead::Aes256Gcm);
         assert_eq!(KeyRecord::decode(&r.encode()).unwrap().aead, r.aead);
 
         // Switching the suite breaks the signature...
         let mut switched = r.clone();
-        switched.aead = Aead::Aes256Gcm;
+        switched.aead = Aead::ChaCha20Poly1305;
         assert_eq!(switched.verify(), Err(Error::Signature));
-        // ...and once re-signed, the reserved suite is refused, not opened.
+        // ...and once re-signed, the sealed key still does not open: the
+        // suite is in the HPKE suite_id and info.
         switched.signature = sender.sign_raw(&switched.signed_bytes());
         switched.verify().unwrap();
-        assert_eq!(open(&switched, &a).unwrap_err(), Error::UnsupportedSuite);
+        assert_eq!(open(&switched, &a).unwrap_err(), Error::Open);
 
         // An unknown aead_id does not decode.
         let Ok(Value::Map(mut map)) = cbor::decode(&r.encode()) else {
@@ -674,19 +668,35 @@ mod tests {
             KeyRecord::decode(&cbor::encode(&Value::Map(map))),
             Err(Error::Format)
         );
+    }
 
-        let reserved = ConversationKey {
-            aead: Aead::Aes256Gcm,
-            key: [7; KEY_LEN],
-        };
-        assert_eq!(
-            encrypt(&reserved, GROUP, CONVERSATION, MESSAGE, 1, b"x").unwrap_err(),
-            Error::UnsupportedSuite
-        );
-        assert_eq!(
-            decrypt(&reserved, GROUP, CONVERSATION, MESSAGE, 1, &[0; 64]).unwrap_err(),
-            Error::UnsupportedSuite
-        );
+    #[test]
+    fn both_suites_seal_open_and_encrypt() {
+        let (sender, a) = (device(1), device(2));
+        for aead in [Aead::Aes256Gcm, Aead::ChaCha20Poly1305] {
+            let key = ConversationKey::generate_for(aead).unwrap();
+            let r = record(&key, &sender, &[a.public_key()]);
+            assert_eq!(r.aead, aead);
+            let opened = open(&r, &a).unwrap();
+            assert!(same(&opened, &key));
+            let sealed = encrypt(&key, GROUP, CONVERSATION, MESSAGE, 1, b"hi").unwrap();
+            assert_eq!(
+                decrypt(&opened, GROUP, CONVERSATION, MESSAGE, 1, &sealed).unwrap(),
+                b"hi"
+            );
+            // The same key bytes under the other suite do not decrypt.
+            let other = ConversationKey {
+                aead: match aead {
+                    Aead::Aes256Gcm => Aead::ChaCha20Poly1305,
+                    Aead::ChaCha20Poly1305 => Aead::Aes256Gcm,
+                },
+                key: key.key,
+            };
+            assert_eq!(
+                decrypt(&other, GROUP, CONVERSATION, MESSAGE, 1, &sealed),
+                Err(Error::Open)
+            );
+        }
     }
 
     #[test]

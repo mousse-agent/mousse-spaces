@@ -1,8 +1,8 @@
 //! RFC 9180 HPKE, base mode, single-shot, with DHKEM(P-256, HKDF-SHA256)
 //! (kem_id 0x0010) and HKDF-SHA256 (kdf_id 0x0001). The AEAD is an explicit
 //! [`Aead`] whose aead_id goes into the key schedule's suite_id, so a sealed
-//! value never opens under another suite. Only ChaCha20-Poly1305 (0x0003) is
-//! implemented; AES-256-GCM (0x0002) is reserved and refused.
+//! value never opens under another suite: AES-256-GCM (0x0002, the default)
+//! or ChaCha20-Poly1305 (0x0003).
 //!
 //! Section numbers below are RFC 9180's. The exporter (§5.3) and the PSK and
 //! Auth modes are not implemented: nothing here needs them.
@@ -193,7 +193,6 @@ fn seal_with_ikm(
     aad: &[u8],
     plain: &[u8],
 ) -> Result<Vec<u8>, Error> {
-    aead.check()?;
     let (enc, shared) = encap_with_ikm(recipient, ikm_e)?;
     let context = key_schedule(aead, &shared, info);
     let ct = aead.seal(&context.key, context.base_nonce, aad, plain)?;
@@ -225,7 +224,6 @@ pub(crate) fn open(
     aad: &[u8],
     sealed: &[u8],
 ) -> Result<Zeroizing<Vec<u8>>, Error> {
-    aead.check()?;
     if sealed.len() < N_ENC + N_T {
         return Err(Error::Open);
     }
@@ -352,16 +350,19 @@ mod tests {
     }
 
     #[test]
-    fn reserved_aes_256_gcm_is_refused() {
+    fn each_suite_opens_only_its_own_seal() {
         let r = derive_key_pair(&h(IKM_R)).unwrap();
-        assert!(matches!(
-            seal(Aead::Aes256Gcm, &r.public_key(), b"info", b"aad", b"secret"),
-            Err(Error::UnsupportedSuite)
-        ));
-        let sealed = seal(C, &r.public_key(), b"info", b"aad", b"secret").unwrap();
-        assert!(matches!(
-            open(Aead::Aes256Gcm, &r, b"info", b"aad", &sealed),
-            Err(Error::UnsupportedSuite)
-        ));
+        let aes = Aead::Aes256Gcm;
+        for (this, other) in [(aes, C), (C, aes)] {
+            let sealed = seal(this, &r.public_key(), b"info", b"aad", b"secret").unwrap();
+            assert_eq!(
+                open(this, &r, b"info", b"aad", &sealed).unwrap().to_vec(),
+                b"secret"
+            );
+            assert!(matches!(
+                open(other, &r, b"info", b"aad", &sealed),
+                Err(Error::Open)
+            ));
+        }
     }
 }
