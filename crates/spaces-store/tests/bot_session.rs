@@ -570,3 +570,305 @@ fn storage_admission_counts_annotations_mentions_and_receipts() {
     build.send(&reply, &reply_meta, None, 1).unwrap();
     assert_eq!(used(), annotated + cost);
 }
+
+// ---- Roles and the `answer` right (permissions plan, stage 3) ----------------
+
+use spaces_core::rights::AnswerRight;
+
+impl Atlas {
+    fn revision(&self) -> u64 {
+        self.person(MINA).view().unwrap().revision
+    }
+    fn by(&self, n: u8, op: u8, command: Command) -> spaces_store::Result<spaces_store::Receipt> {
+        let rev = self.revision();
+        self.person(n).apply([op; 16], rev, command)
+    }
+    fn right(&self, bot: Id, everyone: bool, roles: Vec<Id>, people: Vec<Id>) -> Command {
+        SetAnswerRight {
+            bot,
+            right: AnswerRight {
+                everyone,
+                roles,
+                people,
+            },
+        }
+    }
+    fn bot(&self, n: u8) -> spaces_store::BotSession<'_> {
+        self.store
+            .bot(&proof(self.group, &key(n), Login::Bot))
+            .unwrap()
+    }
+    /// Whether the mention in message `id` is marked allowed for `bot`.
+    fn allowed(&self, bot: &spaces_store::BotSession<'_>, id: u8) -> bool {
+        let rows = bot.mentions(0, 12).unwrap();
+        let row = rows
+            .iter()
+            .find(|m| Message::verify(&m.signed).unwrap().0.id == [id; 16])
+            .unwrap();
+        row.allowed
+    }
+}
+
+#[test]
+fn with_no_right_saved_a_bot_answers_as_before() {
+    let a = atlas();
+    let build = a.bot(BUILD);
+    a.says(JO, a.design, 1, vec![a.build]).unwrap();
+    assert!(a.allowed(&build, 1));
+    // Without a right, no mention needs naming: today's behaviour.
+    build
+        .send(
+            &a.reply(BUILD, a.build, a.design, 2, vec![]).0,
+            &a.reply(BUILD, a.build, a.design, 2, vec![]).1,
+            None,
+            1,
+        )
+        .unwrap();
+    assert!(a
+        .person(MINA)
+        .answer_right(a.build)
+        .unwrap()
+        .right
+        .is_none());
+}
+
+#[test]
+fn a_saved_right_decides_whom_the_bot_answers_at_commit() {
+    let a = atlas();
+    let build = a.bot(BUILD);
+    // Only Mina may ask Build.
+    a.by(MINA, 20, a.right(a.build, false, vec![], vec![a.owner]))
+        .unwrap();
+    // Jo, who may not edit, sees no holders, only that Jo may not ask.
+    let seen = a.person(JO).answer_right(a.build).unwrap();
+    assert_eq!(
+        (seen.right, seen.allowed),
+        (Some(AnswerRight::default()), Some(false))
+    );
+    // Mina, the owner, sees who holds it.
+    let full = a.person(MINA).answer_right(a.build).unwrap();
+    assert_eq!(full.allowed, None);
+    assert_eq!(full.right.unwrap().people, vec![a.owner]);
+    a.says(JO, a.design, 1, vec![a.build]).unwrap();
+    a.says(MINA, a.design, 2, vec![a.build]).unwrap();
+    assert!(!a.allowed(&build, 1));
+    assert!(a.allowed(&build, 2));
+    let (raw, meta) = a.reply(BUILD, a.build, a.design, 3, vec![]);
+    // Answering Jo, or naming nothing, is refused; answering Mina commits.
+    assert!(denied(build.send(&raw, &meta, Some([1; 16]), 1)));
+    assert!(denied(build.send(&raw, &meta, None, 1)));
+    // A message that doesn't mention this bot can't stand in.
+    a.says(MINA, a.design, 4, vec![]).unwrap();
+    assert!(denied(build.send(&raw, &meta, Some([4; 16]), 1)));
+    build.send(&raw, &meta, Some([2; 16]), 1).unwrap();
+}
+
+#[test]
+fn a_right_through_a_role_follows_the_role_and_stops_an_answer_in_progress() {
+    let a = atlas();
+    let build = a.bot(BUILD);
+    let ops = [30; 16];
+    a.by(
+        MINA,
+        21,
+        SaveRole {
+            role: ops,
+            name: "Ops".into(),
+            members: vec![a.jo],
+        },
+    )
+    .unwrap();
+    a.by(MINA, 22, a.right(a.build, false, vec![ops], vec![]))
+        .unwrap();
+    a.says(JO, a.design, 1, vec![a.build]).unwrap();
+    assert!(a.allowed(&build, 1));
+    // The bot starts answering Jo; meanwhile Jo leaves the role.
+    let (raw, meta) = a.reply(BUILD, a.build, a.design, 2, vec![]);
+    a.by(
+        MINA,
+        23,
+        SaveRole {
+            role: ops,
+            name: "Ops".into(),
+            members: vec![],
+        },
+    )
+    .unwrap();
+    assert!(denied(build.send(&raw, &meta, Some([1; 16]), 1)));
+    // Back in the role, the same reply commits: the right as it is now.
+    a.by(
+        MINA,
+        24,
+        SaveRole {
+            role: ops,
+            name: "Ops".into(),
+            members: vec![a.jo],
+        },
+    )
+    .unwrap();
+    build.send(&raw, &meta, Some([1; 16]), 1).unwrap();
+    // Removing the role takes it out of the right, which stays saved.
+    a.by(MINA, 25, RemoveRole(ops)).unwrap();
+    let read = a.person(JO).answer_right(a.build).unwrap();
+    assert_eq!(read.right, Some(AnswerRight::default()));
+    let (raw, meta) = a.reply(BUILD, a.build, a.design, 3, vec![]);
+    assert!(denied(build.send(&raw, &meta, Some([1; 16]), 1)));
+}
+
+#[test]
+fn an_explicitly_empty_right_answers_nobody_and_everyone_answers_all() {
+    let a = atlas();
+    let build = a.bot(BUILD);
+    a.by(MINA, 20, a.right(a.build, false, vec![], vec![]))
+        .unwrap();
+    a.says(MINA, a.design, 1, vec![a.build]).unwrap();
+    assert!(!a.allowed(&build, 1));
+    let (raw, meta) = a.reply(BUILD, a.build, a.design, 2, vec![]);
+    assert!(denied(build.send(&raw, &meta, Some([1; 16]), 1)));
+    a.by(MINA, 21, a.right(a.build, true, vec![], vec![]))
+        .unwrap();
+    build.send(&raw, &meta, Some([1; 16]), 1).unwrap();
+}
+
+#[test]
+fn only_the_owner_and_admins_change_roles_and_rights_at_the_current_revision() {
+    let a = atlas();
+    let role = SaveRole {
+        role: [31; 16],
+        name: "Ops".into(),
+        members: vec![],
+    };
+    assert!(denied(a.by(JO, 20, role.clone())));
+    assert!(denied(a.by(JO, 21, a.right(a.build, true, vec![], vec![]))));
+    // An old revision changes nothing.
+    let stale = a.revision() - 1;
+    assert!(matches!(
+        a.person(MINA).apply([22; 16], stale, role.clone()),
+        Err(Policy(Stale))
+    ));
+    a.by(MINA, 23, role).unwrap();
+    // Names are unique, ignoring case; a right names only what exists.
+    assert!(matches!(
+        a.by(
+            MINA,
+            24,
+            SaveRole {
+                role: [32; 16],
+                name: "ops".into(),
+                members: vec![]
+            }
+        ),
+        Err(Policy(NameUnavailable))
+    ));
+    assert!(denied(a.by(
+        MINA,
+        25,
+        a.right(a.build, false, vec![[99; 16]], vec![])
+    )));
+    assert!(denied(a.by(
+        MINA,
+        26,
+        a.right(a.build, false, vec![], vec![[98; 16]])
+    )));
+    assert!(denied(a.by(
+        MINA,
+        27,
+        SaveRole {
+            role: [33; 16],
+            name: "X".into(),
+            members: vec![[97; 16]]
+        }
+    )));
+    // Every member reads the roles.
+    let list = a.person(JO).roles().unwrap();
+    assert_eq!(list.roles.len(), 1);
+    assert_eq!(list.revision, a.revision());
+}
+
+#[test]
+fn leaving_ends_roles_and_rights_by_name_and_coming_back_starts_with_nothing() {
+    let a = atlas();
+    let ops = [30; 16];
+    // A bot of Mina's, so it stays when Jo leaves.
+    let helper = a
+        .by(
+            MINA,
+            19,
+            RegisterBot {
+                name: "Helper".into(),
+                key: key(12).public_key(),
+            },
+        )
+        .unwrap()
+        .id;
+    a.by(
+        MINA,
+        21,
+        SaveRole {
+            role: ops,
+            name: "Ops".into(),
+            members: vec![a.jo],
+        },
+    )
+    .unwrap();
+    a.by(
+        MINA,
+        22,
+        a.right(helper, false, vec![ops], vec![a.jo, a.owner]),
+    )
+    .unwrap();
+    a.by(MINA, 23, RemoveMember(a.jo)).unwrap();
+    let list = a.person(MINA).roles().unwrap();
+    assert!(list.roles[0].members.is_empty());
+    let read = a.person(MINA).answer_right(helper).unwrap().right.unwrap();
+    assert_eq!(read.people, vec![a.owner]);
+    assert_eq!(read.roles, vec![ops]);
+    // Jo's own bot left with Jo, and its right with it.
+    assert!(denied(a.person(MINA).answer_right(a.build)));
+}
+
+#[test]
+fn a_group_with_rights_is_marked_so_an_older_build_cannot_open_it() {
+    let a = atlas();
+    let path = a
+        .root
+        .path()
+        .join("spaces")
+        .join(hex::encode(a.group))
+        .join("space.sqlite");
+    let version = || {
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+            .unwrap()
+    };
+    let before = version();
+    assert!(matches!(before, 2 | 3));
+    a.by(
+        MINA,
+        20,
+        SaveRole {
+            role: [30; 16],
+            name: "Ops".into(),
+            members: vec![],
+        },
+    )
+    .unwrap();
+    // Older builds accept only 1, 2 and 3.
+    assert_eq!(version(), before + 2);
+    // This build still opens it, with its roles.
+    let Atlas {
+        root, store, group, ..
+    } = a;
+    drop(store);
+    let store = Service::open(root.path()).unwrap();
+    assert_eq!(
+        store
+            .session(group, &key(MINA))
+            .unwrap()
+            .roles()
+            .unwrap()
+            .roles
+            .len(),
+        1
+    );
+}
