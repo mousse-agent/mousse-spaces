@@ -28,6 +28,7 @@ use sha2::{Digest, Sha256};
 use spaces_client::Client;
 use spaces_core::{
     wire::{
+        approvals::{repeat_of, Publication, Published, NO_FILES},
         owner::{
             commit_content, entry_hash, entry_id, named_stream, Append, Appended, Entry,
             KeeperReceipt, SealedEntry, ENTRY,
@@ -411,18 +412,30 @@ impl OwnerIo<'_, '_> {
             allows: allows.map(|p| sha_hex(&[b"mousse approval publication v1", p])),
         };
         let plain = check(serde_json::to_vec(&card))?;
-        let intent: Hash = {
-            let mut h = Sha256::new();
-            for p in [
-                b"mousse approval row v1".as_slice(),
-                &self.group(),
-                key.as_bytes(),
-                &revision.to_be_bytes(),
-            ] {
-                h.update((p.len() as u64).to_be_bytes());
-                h.update(p);
+        // An entry that allows a publication is recorded under exactly the
+        // intent the server looks for before it publishes
+        // (`wire::approvals::Publication::intent`), and only for this owner.
+        let intent: Hash = match allows {
+            Some(raw) => {
+                let p = check(Publication::decode(raw))?;
+                if p.owner != self.owner() {
+                    return Err(CHECK);
+                }
+                p.intent()
             }
-            h.finalize().into()
+            None => {
+                let mut h = Sha256::new();
+                for p in [
+                    b"mousse approval row v1".as_slice(),
+                    &self.group(),
+                    key.as_bytes(),
+                    &revision.to_be_bytes(),
+                ] {
+                    h.update((p.len() as u64).to_be_bytes());
+                    h.update(p);
+                }
+                h.finalize().into()
+            }
         };
         match self
             .write(APPROVALS, &expected, &intent, &plain, allows.is_some())
@@ -432,6 +445,254 @@ impl OwnerIo<'_, '_> {
             Outcome::Stale => Ok(false),
             Outcome::Conflict => Err(Failure("id_conflict")),
             Outcome::Unconfirmed | Outcome::Unknown => Err(CHECK),
+        }
+    }
+}
+
+// ——— The approvals engine's `Ports` ———
+
+/// A personal bot of this owner on this device: its key and its session.
+pub(crate) struct BotSeat {
+    pub key: SoftwareKey,
+    pub client: spaces_client::BotClient<'static>,
+}
+
+/// `approvals::Ports` for one Group of this profile. Policy state
+/// (`current`, `agreements`) and the draft run are not here yet: they
+/// answer `cannot_check` until `groups/policy.rs` lands.
+pub(crate) struct ApprovalIo<'a, 'b> {
+    io: OwnerIo<'a, 'b>,
+    owner_hex: String,
+    bots: Vec<BotSeat>,
+    /// This device's offset from UTC now, in milliseconds, from the desktop.
+    /// `None`: no local midnight, so no Today.
+    utc_offset_ms: Option<i64>,
+}
+
+impl<'a, 'b> ApprovalIo<'a, 'b> {
+    pub(crate) fn new(io: OwnerIo<'a, 'b>, bots: Vec<BotSeat>, utc_offset_ms: Option<i64>) -> Self {
+        let owner_hex = hex::encode(io.owner());
+        Self {
+            io,
+            owner_hex,
+            bots,
+            utc_offset_ms,
+        }
+    }
+    pub(crate) fn touched(&self) -> bool {
+        self.io.touched()
+    }
+
+    fn id16(s: &str) -> Result<Id> {
+        check(hex::decode(s))?.try_into().map_err(|_| CHECK)
+    }
+
+    /// The keeper's receipt for exactly this publication.
+    fn sent(&self, p: &Publication, receipt: &[u8]) -> bool {
+        let Some(keeper) = &self.io.keeper else {
+            return false;
+        };
+        let Ok(r) = KeeperReceipt::decode(receipt) else {
+            return false;
+        };
+        let Ok(signature) = RawSignature::from_slice(&r.signature) else {
+            return false;
+        };
+        if r.group != self.io.group()
+            || r.message != p.id
+            || r.content != p.intent()
+            || r.readers != [p.owner]
+        {
+            return false;
+        }
+        SendReceipt {
+            intent: SendIntent {
+                group: r.group,
+                message: r.message,
+                content: r.content,
+                readers: r.readers,
+                head: r.head,
+                generation: r.generation,
+            },
+            position: r.position,
+            signature,
+        }
+        .verify(keeper)
+        .is_ok()
+    }
+}
+
+fn unix_ms() -> Result<u64> {
+    let d = check(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH))?;
+    u64::try_from(d.as_millis()).map_err(|_| CHECK)
+}
+
+impl super::approvals::Ports for ApprovalIo<'_, '_> {
+    fn owner(&self) -> &str {
+        &self.owner_hex
+    }
+    fn now(&self) -> Result<u64> {
+        unix_ms()
+    }
+    fn next_midnight(&self, at: u64) -> Result<u64> {
+        const DAY: i64 = 86_400_000;
+        let offset = self.utc_offset_ms.ok_or(CHECK)?;
+        if offset.abs() > DAY {
+            return Err(CHECK);
+        }
+        let local = i64::try_from(at).map_err(|_| CHECK)? + offset;
+        let next = (local.div_euclid(DAY) + 1) * DAY - offset;
+        u64::try_from(next).map_err(|_| CHECK)
+    }
+    async fn load(&mut self) -> Result<Vec<super::approvals::Record>> {
+        let rows = self
+            .io
+            .load_rows(|r: &super::approvals::Record| r.context.request_id.clone())
+            .await?;
+        // This Group's stream holds this Group's cards only.
+        if rows.iter().any(|r| r.context.group_id != self.io.handle) {
+            return Err(CHECK);
+        }
+        Ok(rows)
+    }
+    async fn append(
+        &mut self,
+        row: &super::approvals::Record,
+        effect: Option<&[u8]>,
+    ) -> Result<bool> {
+        if row.context.group_id != self.io.handle {
+            return Err(CHECK);
+        }
+        self.io
+            .append_row(row, &row.context.request_id, row.revision, effect)
+            .await
+    }
+    async fn agreements(&mut self) -> Result<Vec<serde_json::Value>> {
+        // Needs the policy state (groups/policy.rs).
+        Err(CHECK)
+    }
+    async fn current(
+        &mut self,
+        _request: &str,
+        _selection: &super::approvals::Selection,
+        _repeat: Option<&str>,
+    ) -> Result<Option<super::approvals::Context>> {
+        // Needs the policy state (groups/policy.rs).
+        Err(CHECK)
+    }
+    async fn draft(
+        &mut self,
+        _context: &super::approvals::Context,
+        _selection: &super::approvals::Selection,
+    ) -> Result<Option<(String, Vec<super::approvals::File>)>> {
+        // The tool-free draft run is not wired here.
+        Err(CHECK)
+    }
+    async fn prepare(&mut self, d: &super::approvals::Delivery) -> Result<Vec<u8>> {
+        let c = &d.context;
+        if c.group_id != self.io.handle || c.owner_id != self.owner_hex {
+            return Err(CHECK);
+        }
+        // Files are not carried by `approval.publish` yet.
+        if !d.files.is_empty() {
+            return Err(Failure("limit"));
+        }
+        let conversation = Self::id16(c.conversation_id.as_deref().ok_or(CHECK)?)?;
+        let bot = Self::id16(&c.bot_id)?;
+        let id = Self::id16(&d.id)?;
+        let consent: Hash = check(hex::decode(&d.digest))?
+            .try_into()
+            .map_err(|_| CHECK)?;
+        let mut readers = c
+            .audience
+            .readers
+            .iter()
+            .map(|r| Self::id16(&r.member_id))
+            .collect::<Result<Vec<Id>>>()?;
+        readers.sort_unstable();
+        readers.dedup();
+        // The newest epoch this device can open: the readers the owner saw
+        // must be that epoch's, or the server answers stale.
+        let io = &mut self.io;
+        let keys = check(io.client.private_epoch_keys(conversation, &io.seal).await)?;
+        let (epoch, key) = keys.iter().next_back().ok_or(CHECK)?;
+        let seat = self
+            .bots
+            .iter()
+            .find(|s| s.client.bot() == bot && s.client.owner() == self.io.owner())
+            .ok_or(CHECK)?;
+        let signed = check(spaces_client::owner::approval_message(
+            &seat.key,
+            self.io.group(),
+            self.io.owner(),
+            key,
+            conversation,
+            *epoch,
+            id,
+            d.issued,
+            &d.text,
+        ))?;
+        let p = Publication {
+            id,
+            owner: self.io.owner(),
+            bot,
+            conversation,
+            epoch: *epoch,
+            readers,
+            signed,
+            files: NO_FILES,
+            consent,
+            issued: d.issued,
+            expires: d.expires,
+            repeat: d.repeat.as_deref().map(repeat_of),
+        };
+        let raw = p.encode();
+        // What goes out must read back exactly.
+        if check(Publication::decode(&raw))? != p {
+            return Err(CHECK);
+        }
+        Ok(raw)
+    }
+    async fn lookup(&mut self, id: &str) -> Result<super::approvals::Looked> {
+        let id16 = Self::id16(id)?;
+        let Some(sent) = check(self.io.client.approval_lookup(id16).await)? else {
+            return Ok(super::approvals::Looked::Absent);
+        };
+        // Sent only with the keeper's receipt for the exact publication,
+        // which this owner's own record holds.
+        let rows = self
+            .io
+            .load_rows(|r: &super::approvals::Record| r.context.request_id.clone())
+            .await?;
+        let raw = rows
+            .iter()
+            .filter_map(|r| r.pending.as_ref())
+            .find(|p| p.id == id)
+            .and_then(|p| p.publication.as_deref())
+            .ok_or(CHECK)?;
+        let p = check(Publication::decode(&check(hex::decode(raw))?))?;
+        if p.id != id16 || !self.sent(&p, &sent.receipt) {
+            return Err(CHECK);
+        }
+        Ok(super::approvals::Looked::Sent(hex::encode(id16)))
+    }
+    async fn publish(&mut self, raw: &[u8]) -> Result<super::approvals::Delivered> {
+        let p = check(Publication::decode(raw))?;
+        if p.owner != self.io.owner() {
+            return Err(CHECK);
+        }
+        let seat = self
+            .bots
+            .iter_mut()
+            .find(|s| s.client.bot() == p.bot)
+            .ok_or(CHECK)?;
+        match check(seat.client.approval_publish(&p).await)? {
+            Published::Sent(s) if self.sent(&p, &s.receipt) => {
+                Ok(super::approvals::Delivered::Sent(hex::encode(p.id)))
+            }
+            Published::Sent(_) | Published::Unconfirmed => Err(CHECK),
+            Published::Stale => Ok(super::approvals::Delivered::Stale),
+            Published::Expired => Err(Failure("expired")),
         }
     }
 }
