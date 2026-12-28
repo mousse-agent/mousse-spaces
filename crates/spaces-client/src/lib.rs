@@ -3,6 +3,8 @@
 mod bot;
 mod directory;
 mod genesis;
+mod log;
+pub use log::LogPage;
 pub use genesis::GenesisStatus;
 mod outline;
 pub mod owner;
