@@ -349,9 +349,11 @@ pub(crate) async fn take(profile: &mut Profile, input: &str) -> Result<Value> {
         revoke(&profile.db, &wake.scope, Some(&wake.request))?;
         return Err(NOT_AVAILABLE);
     };
-    // The owner's selection in force for this resource and bot, unpaused,
-    // for this ability and still granted. The isolated profile the desktop
-    // runs the tool in comes from here, never from the desktop source.
+    // The owner's tool approval for this ability and resource: for the
+    // ability's current server version, unpaused, still in scope, and equal
+    // to the digest last observed here. The isolated profile and
+    // installation the desktop runs the tool in come from the verified
+    // observation, never from the desktop source.
     let resource = step.call["resource"].as_str().unwrap_or_default();
     let ability = step.call["ability"].as_str().unwrap_or_default();
     let selection =
