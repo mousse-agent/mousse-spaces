@@ -753,12 +753,19 @@ mod tests {
         );
         assert_ne!(before.rights_version, after.rights_version);
         let bot = hexs(&BOT);
-        for who in [OWNER, ADMIN, SAM, KIM] {
+        // Nobody gains it through the role; the bot's owner still asks it,
+        // as under "Only me", while its answer right stands.
+        for who in [ADMIN, SAM, KIM] {
             assert!(
                 !crate::groups::approval_source::may_ask(&after, &bot, &hexs(&who)),
                 "{who:?} may not ask"
             );
         }
+        assert!(crate::groups::approval_source::may_ask(
+            &after,
+            &bot,
+            &hexs(&OWNER)
+        ));
         // A role the server does not list is still refused.
         let mut gone = personal(Some(3), Some((3, vec![json!({"role":hexs(&EMPTY)})])));
         gone.roles.roles.retain(|x| x.id != EMPTY);

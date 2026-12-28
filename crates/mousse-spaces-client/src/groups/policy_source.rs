@@ -1218,14 +1218,21 @@ mod tests {
             }]
         );
         assert!(s.roles.iter().all(|r| r.role != hex::encode(DESIGN)));
-        // Nobody gains it through Design (Bob holds the other right).
-        for who in [OWNER, KIM] {
-            assert!(!super::super::approval_source::may_ask(
-                &s,
-                &hex::encode(BOT),
-                &hex::encode(who)
-            ));
-        }
+        // Nobody gains it through Design (Bob holds the other right). The
+        // bot's own owner asks it anyway, never as a holder ("Only me").
+        assert!(!super::super::approval_source::may_ask(
+            &s,
+            &hex::encode(BOT),
+            &hex::encode(KIM)
+        ));
+        let owns = s
+            .bots
+            .iter()
+            .any(|b| b.id == hex::encode(BOT) && b.owner == Some(hex::encode(OWNER)) && !b.paused);
+        assert_eq!(
+            super::super::approval_source::may_ask(&s, &hex::encode(BOT), &hex::encode(OWNER)),
+            owns
+        );
         // Design is removed; the right still names it: unknown.
         w.change(Change::RoleRemoved {
             role: DESIGN,
