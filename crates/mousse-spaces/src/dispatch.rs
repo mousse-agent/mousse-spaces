@@ -1147,6 +1147,12 @@ impl Engine {
                         }
                         body
                     }
+                    "group.genesis" => crate::genesis::submit(
+                        &session,
+                        proof.actor(),
+                        self.signing.public_key(),
+                        &r.body,
+                    )?,
                     "channel.roster" => {
                         let (channel, list, after, limit) = ChannelRoster::parse(&r.body)?;
                         session

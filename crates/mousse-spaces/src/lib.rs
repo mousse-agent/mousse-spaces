@@ -4,6 +4,7 @@ mod admin;
 mod bot;
 mod dispatch;
 mod gate;
+mod genesis;
 mod hooks;
 mod pairing;
 pub use pairing::{CreatorCode, OnPaired};
@@ -811,6 +812,7 @@ async fn session(
                     | "channel.info"
                     | "role.list"
                     | "right.read"
+                    | "group.genesis"
                     | "channel.roster"
                     | "pending.list"
                     | "device.list"
