@@ -7874,22 +7874,25 @@ async fn an_owner_change_asks_for_the_new_term_and_refuses_an_earlier_one() {
         json!({"groupId":mh,"opId":op,"expectedVersion":version,
             "botId":hex::encode(bot),"agreementId":agreement["agreementId"],"yes":true})
     };
+    // The rights version now, read immediately before each decision.
+    let current = |m: &mut Pipe| -> Value {
+        let read = ask(m, "groups.rights.read", &at);
+        let v = read["result"]["version"].clone();
+        assert!(v.is_u64(), "{read}");
+        v
+    };
     let stale = ask(
         &mut m,
         "groups.rights.agree",
         &decide("late", &before["version"]),
     );
     assert_eq!(stale["error"], "stale_revision", "{stale}");
-    // At grant-kim's version (also from before the transfer, which moves no
-    // rights version) it is decided now, in Kim's term. A join's agreement
+    // At the rights version now it is decided now, in Kim's term. A join's agreement
     // names no owner term, so this is the one still waiting, and it
     // confirms the person only: what waits after it is exactly Kim's term,
     // for Mina to agree to.
-    let late = ask(
-        &mut m,
-        "groups.rights.agree",
-        &decide("late-now", &granted["result"]["version"]),
-    );
+    let v = current(&mut m);
+    let late = ask(&mut m, "groups.rights.agree", &decide("late-now", &v));
     let waits = late["result"]["agreements"]
         .as_array()
         .unwrap_or_else(|| panic!("{late}"))
@@ -7932,7 +7935,8 @@ async fn an_owner_change_asks_for_the_new_term_and_refuses_an_earlier_one() {
         .cloned();
     let office = office.unwrap_or_else(|| panic!("{now}"));
     assert_eq!(office["memberId"], hex::encode(kim), "{office}");
-    let yes = json!({"groupId":mh,"opId":"office-yes","expectedVersion":now["version"],
+    let v = current(&mut m);
+    let yes = json!({"groupId":mh,"opId":"office-yes","expectedVersion":v,
         "botId":hex::encode(bot),"agreementId":office["agreementId"],"yes":true});
     let decided = ask(&mut m, "groups.rights.agree", &yes);
     assert!(decided.get("result").is_some(), "{decided}");
@@ -8039,10 +8043,11 @@ async fn an_owner_change_asks_for_the_new_term_and_refuses_an_earlier_one() {
     assert_eq!(office_a2["memberId"], hex::encode(g.owner), "{a2}");
     assert_ne!(office_a2["agreementId"], office["agreementId"], "{a2}");
     // The join agreed in A2, alone: still refused.
+    let v = current(&mut m);
     let joined = ask(
         &mut m,
         "groups.rights.agree",
-        &json!({"groupId":mh,"opId":"join-a2","expectedVersion":a2["version"],
+        &json!({"groupId":mh,"opId":"join-a2","expectedVersion":v,
             "botId":hex::encode(bot),"agreementId":join_a2["agreementId"],"yes":true}),
     );
     let left = joined["result"]["agreements"]
@@ -8059,10 +8064,11 @@ async fn an_owner_change_asks_for_the_new_term_and_refuses_an_earlier_one() {
     );
     assert_eq!(refused["error"], "access_denied", "{refused}");
     // Only Mina's agreement to her own new term lets Kim be answered.
+    let v = current(&mut m);
     let office_yes = ask(
         &mut m,
         "groups.rights.agree",
-        &json!({"groupId":mh,"opId":"office-a2","expectedVersion":joined["result"]["version"],
+        &json!({"groupId":mh,"opId":"office-a2","expectedVersion":v,
             "botId":hex::encode(bot),"agreementId":office_a2["agreementId"],"yes":true}),
     );
     assert!(office_yes["result"].is_object(), "{office_yes}");
