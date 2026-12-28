@@ -156,6 +156,29 @@ pub enum Operation {
     OwnerToolsObserve,
     #[serde(rename = "groups.owner.session")]
     OwnerSession,
+    /// PENDING review (D7). Desktop only (version 2), self-hosted Groups.
+    #[serde(rename = "groups.personal.list")]
+    PersonalList,
+    #[serde(rename = "groups.personal.add")]
+    PersonalAdd,
+    #[serde(rename = "groups.personal.status")]
+    PersonalStatus,
+    /// PENDING review (mousse #4323): the desktop service's calls for a
+    /// paired phone's request, with its verified binding.
+    #[serde(rename = "groups.personal.phone.reserve")]
+    PhonePersonalReserve,
+    #[serde(rename = "groups.personal.phone.confirm")]
+    PhonePersonalConfirm,
+    #[serde(rename = "groups.personal.phone.end")]
+    PhonePersonalEnd,
+    #[serde(rename = "groups.personal.phone.expire")]
+    PhonePersonalExpire,
+    #[serde(rename = "groups.personal.phone.status")]
+    PhonePersonalStatus,
+    #[serde(rename = "groups.personal.phone.pending")]
+    PhonePersonalPending,
+    #[serde(rename = "groups.personal.phone.revoke")]
+    PhonePersonalRevoke,
     #[serde(rename = "groups.private.drafts.list")]
     PrivateDraftsList,
     #[serde(rename = "groups.private.drafts.save")]
@@ -261,22 +284,17 @@ pub const CAPABILITIES_V1: [&str; 5] = [
 
 /// Operations that go through one of the profile's private servers. A profile
 /// with only hosted Groups does not advertise them.
-pub const PRIVATE_ONLY: [&str; 11] = [
+pub const PRIVATE_ONLY: [&str; 6] = [
     "groups.protect",
     "groups.connect",
     "groups.confirm",
     "groups.status",
     "groups.bots.prepare",
     "groups.bots.approve",
-    "groups.owner.requests",
-    "groups.owner.commit",
-    "groups.owner.journal.read",
-    "groups.owner.journal.append",
-    "groups.owner.tools.observe",
 ];
 
 /// Every operation, advertised by a version 2 `hello`.
-pub const CAPABILITIES: [&str; 82] = [
+pub const CAPABILITIES: [&str; 90] = [
     "groups.list",
     "groups.info",
     "groups.channels.info",
@@ -296,6 +314,14 @@ pub const CAPABILITIES: [&str; 82] = [
     "groups.private.people",
     "groups.private.preview",
     "groups.private.status",
+    "groups.requests.list",
+    "groups.requests.cancel",
+    "groups.requests.confirm",
+    "groups.requests.mine",
+    "groups.approvals.list",
+    "groups.approvals.decide",
+    "groups.approvals.revise",
+    "groups.approvals.end",
     "groups.owner.requests",
     "groups.owner.commit",
     "groups.owner.journal.read",

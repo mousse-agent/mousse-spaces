@@ -33,7 +33,13 @@ libc = "0.2"
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_System_Threading"] }
 
+[features]
+# A keeper and witness in the test process, for integration tests only.
+# Enabled by dev-dependencies, never in a release build.
+test-keeper = []
+
 [dev-dependencies]
+mousse-spaces = { path = ".", features = ["test-keeper"] }
 spaces-client = { path = "../spaces-client" }
 tempfile.workspace = true
 rusqlite = { version = "0.38", features = ["bundled"] }

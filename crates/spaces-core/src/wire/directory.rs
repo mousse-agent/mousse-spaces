@@ -219,6 +219,10 @@ pub struct Bot {
     /// True when the bot is disabled or its runner device is revoked while the
     /// owner member remains active. Omitted on the wire when false.
     pub inactive: bool,
+    /// PENDING architecture review (D7): the bot's signed, immutable kind
+    /// from `bot.register` key 4. Key 7, sent only as 1 and only to clients
+    /// that negotiated `personal-v0`; absent is a Group bot.
+    pub personal: bool,
 }
 impl Item for Bot {
     const LIST: List = List::Bots;
@@ -238,6 +242,9 @@ impl Item for Bot {
         if self.inactive {
             fields.push((6, Uint(1)));
         }
+        if self.personal {
+            fields.push((7, Uint(1)));
+        }
         Map(fields)
     }
     fn decode(mut f: Fields) -> Result<Self> {
@@ -253,6 +260,12 @@ impl Item for Bot {
             Some(_) => return Err(Invalid),
         };
         ensure(!inactive || !online)?;
+        // Only 1 is a kind; 0 or anything else is an ambiguous record.
+        let personal = match f.optional(7) {
+            None => false,
+            Some(Uint(1)) => true,
+            Some(_) => return Err(Invalid),
+        };
         Ok(Self {
             id: f.fixed(1)?,
             name: name(&mut f, 2)?,
@@ -260,6 +273,7 @@ impl Item for Bot {
             online,
             look,
             inactive,
+            personal,
         })
     }
 }

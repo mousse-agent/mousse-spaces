@@ -1,5 +1,6 @@
 //! Dispatch of the requests and approvals operations over this profile's
-//! owner stream (`owner_stream.rs`). Draft: listed nowhere until verified.
+//! owner stream (`owner_stream.rs`). A Group offers them only with verified
+//! support (`request_features`; approvals wait for their policy source).
 //!
 //! Built from the profile only: each Group's session (`connect`, the same
 //! route the private operations take, self-hosted or hosted), this device's
@@ -129,8 +130,8 @@ pub(super) async fn session(profile: &mut Profile, input: &str) -> Result<Value>
 // ——— What a Group's features list ———
 
 /// The owner-stream methods one Group's `groups.features` lists, and
-/// whether it lists `ownerTools`. Only to a version 2 desktop session, never
-/// for a hosted Group, and only when this Group's session offered both
+/// whether it lists `ownerTools`. Only to a version 2 desktop session, for a
+/// self-hosted or hosted Group alike, and only when its session offered both
 /// private conversations (verified, see `private::features`) and the owner
 /// stream. Publication, policy and wake methods have no verified support
 /// yet (keeper key, member-facing log, sealed handoff), so none is listed.
@@ -140,7 +141,10 @@ pub(crate) fn owner_features(
     private_offered: bool,
     owner_stream: bool,
 ) -> (Vec<&'static str>, bool) {
-    let supported = desktop_v2 && !hosted && private_offered && owner_stream;
+    // Hosted (Plus) Groups too: their session reaches the owner stream the
+    // same way, and the verified genesis decides who confirms there.
+    let _ = hosted;
+    let supported = desktop_v2 && private_offered && owner_stream;
     let methods = if supported {
         vec![
             "groups.owner.requests",
@@ -158,6 +162,42 @@ pub(crate) fn owner_features(
     }
     (methods, tools)
 }
+
+/// The requests and approvals methods one Group's `groups.features` lists:
+/// only with private conversations offered and verified for this Group,
+/// the owner stream offered, and a verified genesis whose authority (Local
+/// or Keepers) can confirm effects. Never for an Unspecified genesis.
+///
+/// Approvals are not listed yet: every card is drawn and refreshed from
+/// the policy source (`approvals::Ports::current`, `agreements`), which
+/// has no verified implementation, so each call would be `cannot_check`.
+pub(crate) fn request_features(
+    private_offered: bool,
+    owner_stream: bool,
+    authority_known: bool,
+) -> Vec<&'static str> {
+    if !(private_offered && owner_stream && authority_known) {
+        return Vec::new();
+    }
+    let mut methods = vec![
+        "groups.requests.list",
+        "groups.requests.cancel",
+        "groups.requests.confirm",
+        "groups.requests.mine",
+    ];
+    if APPROVALS_SUPPORTED {
+        methods.extend([
+            "groups.approvals.list",
+            "groups.approvals.decide",
+            "groups.approvals.revise",
+            "groups.approvals.end",
+        ]);
+    }
+    methods
+}
+
+/// Set once the approvals engine's policy source verifies (see above).
+const APPROVALS_SUPPORTED: bool = false;
 
 // ——— Request notices to the Group's watches ———
 
@@ -219,16 +259,43 @@ pub(crate) fn route(hosted: bool, hosted_visible: bool) -> Option<Route> {
     }
 }
 
-/// The personal bots this profile runs in `scope`, with their keys.
-fn bot_keys(db: &rusqlite::Connection, scope: &str) -> Result<Vec<Zeroizing<[u8; 32]>>> {
+/// The keys this profile holds for bots in `scope`, by bot ID. Holding a key
+/// says nothing about a bot's kind: [`personal_keys`] asks the server.
+fn bot_keys(db: &rusqlite::Connection, scope: &str) -> Result<Vec<(Id, Zeroizing<[u8; 32]>)>> {
     let mut q = db.prepare(
-        "SELECT secret FROM bot_keys WHERE scope=? AND bot IS NOT NULL AND removed=0 AND secret IS NOT NULL",
+        "SELECT bot,secret FROM bot_keys WHERE scope=? AND bot IS NOT NULL AND removed=0 AND secret IS NOT NULL",
     )?;
-    let rows = q.query_map([scope], |r| Ok(Zeroizing::new(r.get::<_, [u8; 32]>(0)?)))?;
+    let rows = q.query_map([scope], |r| {
+        Ok((r.get::<_, Id>(0)?, Zeroizing::new(r.get::<_, [u8; 32]>(1)?)))
+    })?;
     Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
 }
 
-async fn general(client: &mut spaces_client::Client<'_, crate::profile::Binding>) -> Result<Id> {
+/// Of `held`, the keys of bots the server's directory records as this
+/// member's own personal bots (signed kind, `personal-v0`). A server
+/// without the kind has none.
+fn personal_keys(
+    directory: &spaces_client::GroupDirectory,
+    negotiated: bool,
+    held: Vec<(Id, Zeroizing<[u8; 32]>)>,
+) -> Vec<Zeroizing<[u8; 32]>> {
+    if !negotiated {
+        return Vec::new();
+    }
+    held.into_iter()
+        .filter(|(bot, _)| {
+            directory
+                .bots
+                .iter()
+                .any(|b| b.id == *bot && b.personal && b.owner_member_id == directory.my_member_id)
+        })
+        .map(|(_, secret)| secret)
+        .collect()
+}
+
+pub(super) async fn general(
+    client: &mut spaces_client::Client<'_, crate::profile::Binding>,
+) -> Result<Id> {
     let d = client.group_directory().await?;
     d.channels
         .iter()
@@ -412,9 +479,20 @@ pub(super) async fn approvals(profile: &mut Profile, op: Operation, input: &str)
         let mut bots = Vec::new();
         if *r == Route::SelfHosted {
             let entry = profile.groups.iter().find(|g| g.handle == *handle);
-            if let (Some(Home::Private(server)), Ok(secrets)) =
+            if let (Some(Home::Private(server)), Ok(held)) =
                 (entry.map(|e| &e.home), bot_keys(&profile.db, handle))
             {
+                // Only bots the server says are this member's personal bots.
+                let secrets = match connect(&profile.groups, handle).await {
+                    Ok(mut c) => {
+                        let negotiated = c.supports_personal();
+                        match c.group_directory().await {
+                            Ok(d) => personal_keys(&d, negotiated, held),
+                            Err(_) => Vec::new(),
+                        }
+                    }
+                    Err(_) => Vec::new(),
+                };
                 for secret in secrets {
                     let (Ok(key), Ok(owned)) = (
                         SoftwareKey::from_secret_bytes(&secret),
@@ -472,6 +550,46 @@ mod tests {
 
     fn handles() -> Vec<String> {
         vec!["a".into(), "b".into()]
+    }
+
+    #[test]
+    fn a_held_key_seats_a_bot_only_when_the_server_says_it_is_mine_and_personal() {
+        use spaces_client::{Bot, GroupDirectory, GroupInfo};
+        let bot = |n: u8, owner: u8, personal: bool| Bot {
+            id: [n; 16],
+            name: format!("b{n}"),
+            owner_member_id: [owner; 16],
+            online: false,
+            look: None,
+            inactive: false,
+            personal,
+        };
+        let d = GroupDirectory {
+            group_id: [9; 16],
+            my_member_id: [1; 16],
+            role: "member".into(),
+            settings: GroupInfo {
+                name: "Atlas".into(),
+                revision: 1,
+                retention_days: 0,
+                members_can_add_channels: true,
+                members_can_invite: false,
+            },
+            channels: vec![],
+            members: vec![],
+            // A Group bot I run, my personal bot, someone else's personal bot.
+            bots: vec![bot(2, 1, false), bot(3, 1, true), bot(4, 5, true)],
+        };
+        let held = || {
+            [2u8, 3, 4, 6]
+                .map(|n| ([n; 16], Zeroizing::new([n; 32])))
+                .to_vec()
+        };
+        let seated = personal_keys(&d, true, held());
+        assert_eq!(seated.len(), 1);
+        assert_eq!(*seated[0], [3; 32]);
+        // Without the negotiated kind nothing is personal, keys or not.
+        assert!(personal_keys(&d, false, held()).is_empty());
     }
 
     #[test]
@@ -553,8 +671,6 @@ mod tests {
             "groups.owner.current",
             "groups.owner.verified",
             "groups.wake.take",
-            "groups.requests.list",
-            "groups.approvals.list",
         ];
         let owner = [
             "groups.owner.requests",
@@ -580,17 +696,59 @@ mod tests {
         }
         for name in owner {
             assert!(crate::CAPABILITIES.contains(&name), "{name}");
-            assert!(crate::PRIVATE_ONLY.contains(&name), "{name} for hosted");
+            // Hosted-only profiles list them too; a Group decides.
+            assert!(!crate::PRIVATE_ONLY.contains(&name), "{name} for hosted");
         }
+        // Requests and approvals: implemented on every session and for the
+        // phone; a Group offers them only with verified support.
+        for name in [
+            "groups.requests.list",
+            "groups.requests.cancel",
+            "groups.requests.confirm",
+            "groups.requests.mine",
+            "groups.approvals.list",
+            "groups.approvals.decide",
+            "groups.approvals.revise",
+            "groups.approvals.end",
+        ] {
+            assert!(crate::CAPABILITIES.contains(&name), "{name}");
+            assert!(super::super::PERMISSION_METHODS.contains(&name), "{name}");
+            assert!(!crate::PRIVATE_ONLY.contains(&name), "{name}");
+        }
+        assert_eq!(
+            request_features(true, true, true),
+            vec![
+                "groups.requests.list",
+                "groups.requests.cancel",
+                "groups.requests.confirm",
+                "groups.requests.mine",
+            ]
+        );
+        // Not without private verified, the owner stream, or a genesis whose
+        // authority can confirm (Unspecified, missing, fenced).
+        for (private, stream, authority) in [
+            (false, true, true),
+            (true, false, true),
+            (true, true, false),
+        ] {
+            assert!(request_features(private, stream, authority).is_empty());
+        }
+        // Approvals wait for their policy source.
+        assert!(!request_features(true, true, true).contains(&"groups.approvals.list"));
         // Per Group: everything verified, or nothing.
         let (all, tools) = owner_features(true, false, true, true);
         assert_eq!(all, owner.to_vec());
         assert!(tools);
+        // A verified hosted Group gets the same, with ownerTools.
+        assert_eq!(
+            owner_features(true, true, true, true),
+            (owner.to_vec(), true)
+        );
         for (v2, hosted, private, stream) in [
             (false, false, true, true),
-            (true, true, true, true),
+            (false, true, true, true),
             (true, false, false, true),
-            (true, false, true, false),
+            (true, true, true, false),
         ] {
             assert_eq!(owner_features(v2, hosted, private, stream), (vec![], false));
         }

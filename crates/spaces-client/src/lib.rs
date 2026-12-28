@@ -931,7 +931,8 @@ impl CommandInFlight<'_> {
             Action::Private(_)
             | Action::CreateChannel(_)
             | Action::ApproveDevice { .. }
-            | Action::RegisterBot { .. } => (count(&mut f, 1)?, Some(f.fixed(2)?)),
+            | Action::RegisterBot { .. }
+            | Action::RegisterPersonalBot { .. } => (count(&mut f, 1)?, Some(f.fixed(2)?)),
             Action::UpdateChannel(channel, _) => {
                 if f.fixed::<16>(2)? != channel {
                     return Err(Error::Invalid);
@@ -1040,6 +1041,13 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
         }
         match &mut action {
             Action::Create(_) => return Err(Error::Invalid),
+            // Never send a personal kind to a server that did not echo
+            // `personal-v0`: it could not record it.
+            Action::RegisterPersonalBot { .. } | Action::WithdrawPersonalBot(_)
+                if !self.transport.server_personal =>
+            {
+                return Err(Error::UpdateRequired)
+            }
             Action::CreateChannel(s) | Action::UpdateChannel(_, s) => {
                 s.normalize_roster().map_err(|e| match e {
                     spaces_core::Error::Limit => Error::Limit,
@@ -1179,6 +1187,12 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
     /// Whether both client and server negotiated `read-sync`.
     pub fn supports_read_sync(&self) -> bool {
         self.transport.server_read_sync
+    }
+
+    /// PENDING architecture review (D7): whether both sides negotiated
+    /// `personal-v0`, so bot kinds are read and recorded.
+    pub fn supports_personal(&self) -> bool {
+        self.transport.server_personal
     }
 
     /// Whether this Group's server keeps roles and answer rights.

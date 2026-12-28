@@ -228,7 +228,9 @@ async fn rights_of(profile: &mut Profile, group: &str, bot_hex: &str) -> Result<
     project(group, bot_hex, &read)
 }
 
-/// The contract's `BotRights` for one server read. `set` is true exactly
+/// The contract's `BotRights` for one server read. `personal` is the bot's
+/// signed kind from the server (`personal-v0`), never local inference: a
+/// server without it has only Group bots. `set` is true exactly
 /// when the server has a committed right for the bot, also an empty one
 /// (granted to nobody). Without one, `set` is false and nobody holds
 /// anything: the same as granted to nobody, and no other list stands in.
@@ -246,7 +248,7 @@ fn project(group: &str, bot_hex: &str, read: &RightRead) -> Result<Value> {
     };
     Ok(
         json!({"groupId":group,"botId":bot_hex,"version":version(read.revision)?,
-        "personal":false,"set":read.right.is_some(),"abilities":abilities,
+        "personal":read.personal,"set":read.right.is_some(),"abilities":abilities,
         "groupOwner":hex::encode(read.owner),"canEdit":can_edit}),
     )
 }
@@ -284,8 +286,18 @@ struct Ability {
     ability_id: String,
     version: u64,
     to: Vec<Holder>,
+    /// `BotRightsChange` fields of calendar abilities: never on `answer`.
+    #[serde(default)]
+    scope: Option<Vec<String>>,
+    #[serde(default)]
+    tools: Option<Vec<Value>>,
+    #[serde(default)]
+    alone: Option<bool>,
 }
 
+/// The contract's `BotRightsChange & Change`. `about` and `skills` are the
+/// owner's own words and choices: accepted, never sent to the Group server
+/// (no native home yet). `rolesVersion` is required for a personal bot.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct SaveRights {
@@ -294,6 +306,44 @@ struct SaveRights {
     expected_version: u64,
     bot_id: String,
     abilities: Vec<Ability>,
+    #[serde(default)]
+    roles_version: Option<u64>,
+    #[serde(default)]
+    about: Option<String>,
+    #[serde(default)]
+    skills: Option<Vec<String>>,
+    #[serde(default)]
+    private_answers: Option<Vec<Holder>>,
+}
+
+/// A personal bot's right as the server keeps it. The roles the owner chose
+/// become the people in them at exactly the `rolesVersion` shown, and the
+/// owner always holds it, so somebody added to a role later gets nothing
+/// without fresh consent. Any other version is stale; nothing is written.
+fn personal_right(
+    chosen: &AnswerRight,
+    roles: &spaces_core::wire::roles::RoleList,
+    roles_version: Option<u64>,
+    expected: u64,
+    owner: Id,
+) -> Result<AnswerRight> {
+    let shown = roles_version.ok_or(INVALID)?;
+    if shown != expected || roles.revision != shown {
+        return Err(STALE);
+    }
+    let mut right = AnswerRight {
+        everyone: chosen.everyone,
+        roles: Vec::new(),
+        people: chosen.people.clone(),
+    };
+    for id in &chosen.roles {
+        let role = roles.roles.iter().find(|r| r.id == *id).ok_or(STALE)?;
+        right.people.extend(role.members.iter().copied());
+    }
+    right.people.push(owner);
+    right.people.sort_unstable();
+    right.people.dedup();
+    Ok(right)
 }
 
 /// `groups.rights.save`: only the `answer` ability's holders can change.
@@ -307,7 +357,15 @@ pub(super) async fn save_rights(profile: &mut Profile, input: &str) -> Result<Va
     let [ability] = req.abilities.as_slice() else {
         return Err(INVALID);
     };
-    if ability.ability_id != "answer" || ability.version != 1 {
+    if ability.ability_id != "answer"
+        || ability.version != 1
+        || ability.scope.as_ref().is_some_and(|s| !s.is_empty())
+        || ability.tools.is_some()
+        || ability.alone == Some(true)
+        || req.private_answers.as_ref().is_some_and(|p| !p.is_empty())
+        || req.about.as_ref().is_some_and(|a| a.len() > 4096)
+        || req.skills.as_ref().is_some_and(|s| s.len() > 64)
+    {
         return Err(INVALID);
     }
     let mut right = AnswerRight::default();
@@ -322,6 +380,26 @@ pub(super) async fn save_rights(profile: &mut Profile, input: &str) -> Result<Va
     }
     right.roles = ids(&roles)?;
     right.people = ids(&people)?;
+    // The bot's signed kind decides the rules, read before anything is sent.
+    let (personal, me, list) = {
+        let mut client = connect(&profile.groups, &req.group_id).await?;
+        if !client.supports_roles() {
+            return Err(UNSUPPORTED);
+        }
+        let personal = client.supports_personal() && client.answer_right(bot).await?.personal;
+        let list = if personal {
+            Some(client.roles().await?)
+        } else {
+            None
+        };
+        (personal, client.group_directory().await?.my_member_id, list)
+    };
+    if personal {
+        let list = list.as_ref().ok_or(STALE)?;
+        right = personal_right(&right, list, req.roles_version, expected, me)?;
+    } else if req.roles_version.is_some_and(|v| v != expected) {
+        return Err(STALE);
+    }
     let to = holders(&right);
     let request =
         json!({"kind":"rights.save","expectedVersion":expected,"botId":req.bot_id,"to":to});
@@ -339,7 +417,7 @@ pub(super) async fn save_rights(profile: &mut Profile, input: &str) -> Result<Va
 }
 
 /// The permission methods this client implements at all.
-pub const METHODS: [&str; 15] = [
+pub const METHODS: [&str; 23] = [
     "groups.features",
     "groups.roles.list",
     "groups.roles.save",
@@ -355,6 +433,14 @@ pub const METHODS: [&str; 15] = [
     "groups.private.people",
     "groups.private.preview",
     "groups.private.status",
+    "groups.requests.list",
+    "groups.requests.cancel",
+    "groups.requests.confirm",
+    "groups.requests.mine",
+    "groups.approvals.list",
+    "groups.approvals.decide",
+    "groups.approvals.revise",
+    "groups.approvals.end",
 ];
 
 /// `groups.features`: what works in this Group for this person now. Only
@@ -379,7 +465,7 @@ pub(super) async fn features(profile: &mut Profile, input: &str) -> Result<Value
     let private_offered = !private.is_empty();
     methods.extend(private);
     // Owner-stream methods: a version 2 desktop session (hosted Groups
-    // visible only there), never a hosted Group, and only with private and
+    // visible only there), self-hosted or hosted, and only with private and
     // the owner stream both offered on this Group's session.
     let hosted = profile
         .groups
@@ -392,6 +478,14 @@ pub(super) async fn features(profile: &mut Profile, input: &str) -> Result<Value
         client.supports_owner_stream(),
     );
     methods.extend(owner);
+    // Requests and approvals: only where this Group's effects can be
+    // verified now (a Local or Keepers genesis, the owner stream offered).
+    let authority = super::authority::Authority::of_session(&mut client).await;
+    methods.extend(super::owner_ops::request_features(
+        private_offered,
+        client.supports_owner_stream(),
+        authority.known(),
+    ));
     let mut out = json!({ "methods": methods });
     if owner_tools {
         out["ownerTools"] = json!(true);
@@ -426,6 +520,7 @@ mod tests {
             right,
             owner: [1; 16],
             allowed,
+            personal: false,
         }
     }
 
@@ -469,5 +564,82 @@ mod tests {
         let unset = project("g1", BOT, &read(None, None)).unwrap();
         assert_eq!(confirmed(unset), Err(STALE));
         assert_eq!(confirmed(json!({})), Err(STALE));
+    }
+
+    #[test]
+    fn personal_comes_only_from_the_servers_signed_kind() {
+        let v = project("g1", BOT, &read(None, None)).unwrap();
+        assert_eq!(v["personal"], false);
+        let mut mine = read(Some(AnswerRight::default()), None);
+        mine.personal = true;
+        let v = project("g1", BOT, &mine).unwrap();
+        assert_eq!(v["personal"], true);
+        assert_eq!(v["canEdit"], true);
+        // An editor of the Group reading someone's personal bot: no holders.
+        let mut theirs = read(Some(AnswerRight::default()), Some(false));
+        theirs.personal = true;
+        let v = project("g1", BOT, &theirs).unwrap();
+        assert_eq!(
+            (v["personal"].clone(), v["canEdit"].clone()),
+            (json!(true), json!(false))
+        );
+    }
+
+    #[test]
+    fn a_personal_save_names_the_people_shown_and_needs_the_roles_version() {
+        use spaces_core::{rights::Role, wire::roles::RoleList};
+        let design = [7; 16];
+        let list = |revision, members: Vec<Id>| RoleList {
+            revision,
+            roles: vec![Role {
+                id: design,
+                name: "Design".into(),
+                joined: vec![1; members.len()],
+                members,
+            }],
+        };
+        let chosen = AnswerRight {
+            everyone: false,
+            roles: vec![design],
+            people: vec![[3; 16]],
+        };
+        let me = [1; 16];
+        let right = personal_right(&chosen, &list(9, vec![[4; 16]]), Some(9), 9, me).unwrap();
+        assert!(right.roles.is_empty());
+        assert_eq!(right.people, vec![[1; 16], [3; 16], [4; 16]]);
+        // Missing, moved, or not the version shown: nothing is written.
+        assert_eq!(
+            personal_right(&chosen, &list(9, vec![]), None, 9, me),
+            Err(INVALID)
+        );
+        assert_eq!(
+            personal_right(&chosen, &list(10, vec![]), Some(9), 9, me),
+            Err(STALE)
+        );
+        assert_eq!(
+            personal_right(&chosen, &list(9, vec![]), Some(8), 9, me),
+            Err(STALE)
+        );
+        // Nobody chosen: Only me.
+        let none =
+            personal_right(&AnswerRight::default(), &list(9, vec![]), Some(9), 9, me).unwrap();
+        assert_eq!(none.people, vec![me]);
+    }
+
+    #[test]
+    fn a_save_accepts_the_contract_fields_and_refuses_others() {
+        let base = r#"{"groupId":"g","opId":"o","expectedVersion":1,"botId":"b","abilities":[]"#;
+        for extra in [
+            "",
+            r#","rolesVersion":1"#,
+            r#","about":"x","skills":["s"]"#,
+            r#","privateAnswers":[]"#,
+        ] {
+            assert!(
+                serde_json::from_str::<SaveRights>(&format!("{base}{extra}}}")).is_ok(),
+                "{extra}"
+            );
+        }
+        assert!(serde_json::from_str::<SaveRights>(&format!(r#"{base},"other":1}}"#)).is_err());
     }
 }

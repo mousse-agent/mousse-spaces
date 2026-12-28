@@ -901,6 +901,31 @@ async fn hosted_only_profile_and_issuer_refresh() {
     let (events, watched) = p.call("groups.watch", &watch_req);
     assert!(events.is_empty(), "{events:?}");
     assert_eq!(watched["result"]["channels"][0]["head"], "1", "{watched}");
+    // A verified hosted Group (its local genesis sent by the list above, a
+    // live watch, the owner stream offered) offers requests and the owner
+    // methods with ownerTools, as a self-hosted one does.
+    assert!(
+        watcher_caps.contains(&"groups.owner.tools.observe"),
+        "{watcher_caps:?}"
+    );
+    let (_, features) = p.call("groups.features", &json!({"groupId":group}));
+    let methods: Vec<&str> = features["result"]["methods"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m.as_str().unwrap())
+        .collect();
+    for m in [
+        "groups.requests.list",
+        "groups.requests.confirm",
+        "groups.owner.requests",
+        "groups.owner.journal.read",
+        "groups.owner.tools.observe",
+    ] {
+        assert!(methods.contains(&m), "{m}: {features}");
+    }
+    assert_eq!(features["result"]["ownerTools"], true, "{features}");
+    assert!(!methods.contains(&"groups.approvals.list"), "{features}");
     let send2 = json!({"groupId":group,"channelId":channel,"clientMessageId":"m-2",
         "text":"live hosted","mentions":[]});
     let (events, sent2) = p.call("groups.send", &send2);
@@ -4911,4 +4936,70 @@ async fn a_hosted_send_is_recovered_from_an_older_store_and_refused_after_a_new_
         .await
         .unwrap();
     assert_eq!(there["head"], "2");
+}
+
+/// D7 on a Plus-hosted Group, through the member's own hosted session:
+/// without the keeper log's confirmed role joins, list and add fail closed
+/// and nothing is registered or visible.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hosted_personal_add_fails_closed_without_verified_role_joins() {
+    let data = tempfile::tempdir().unwrap();
+    let profile = tempfile::tempdir().unwrap();
+    let dir = profile.path();
+    #[cfg(unix)]
+    protect(dir, 0o700);
+    #[cfg(unix)]
+    protect(data.path(), 0o700);
+    let (port, hosted_root, stop_node) = node(&data.path().join("managed")).await;
+    fs::write(dir.join("hosted.der"), hosted_root).unwrap();
+    let issuer = key(0x11);
+    let server_key = hex::encode(key(1).public_key().as_bytes());
+    let origin = format!("https://localhost:{port}");
+    fs::write(
+        dir.join("profile.json"),
+        serde_json::to_vec(&json!({
+            "version": 1,
+            "profileId": hex::encode([0x44; 16]),
+            "hostedRoots": "hosted.der",
+            "plusIssuers": [hex::encode(issuer.public_key().as_bytes())]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let mut p = Pipe::start(dir);
+    p.call("hello", &json!({"version": 2}));
+    let create = json!({"target": "hosted", "opId": OP, "name": "Team", "displayName": "Ada"});
+    let (_, reply) = p.call("groups.create", &create);
+    let device = PublicKey::from_sec1(
+        &hex::decode(reply["result"]["devicePublicKey"].as_str().unwrap()).unwrap(),
+    )
+    .unwrap();
+    let supply = |purpose: &str, pass: &(String, u64)| {
+        let mut input = json!({"spaceId": hex::encode(SPACE), "purpose": purpose,
+            "origin": origin, "serverKey": server_key, "pass": pass.0, "expires": pass.1});
+        if purpose == "initialize" {
+            input["creationOpId"] = json!(OP);
+        }
+        input
+    };
+    let init = pass(&issuer, &device, "initialize", 120_000);
+    p.call("groups.pass.supply", &supply("initialize", &init));
+    let created = p.call("groups.create", &create).1["result"].clone();
+    assert_eq!(created["state"], "created", "{created}");
+    let group = created["groupId"].as_str().unwrap().to_owned();
+    let open = pass(&issuer, &device, "open", 120_000);
+    p.call("groups.pass.supply", &supply("open", &open));
+
+    let at = json!({"groupId": group});
+    // No verified role joins on this node (no keeper log): fail closed.
+    assert_eq!(p.call("groups.personal.list", &at).1["error"], "cannot_check");
+    let me = p.call("groups.info", &at).1["result"]["myMemberId"].clone();
+    let add = json!({"groupId": group, "channelId": "05".repeat(16), "mousseBotId": "bot-notes",
+        "opId": "add-1", "snapshotId": "0".repeat(64), "rolesVersion": 1,
+        "digest": "d".repeat(64),
+        "admission": {"owner": me, "name": "Notes", "about": "", "skills": [], "grants": []}});
+    assert_eq!(p.call("groups.personal.add", &add).1["error"], "cannot_check");
+    assert_eq!(p.call("groups.info", &at).1["result"]["bots"], json!([]));
+    drop(p);
+    let _ = stop_node.send(());
 }
