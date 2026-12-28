@@ -101,9 +101,10 @@ pub struct PrivateRow {
     /// The last sequence this reader can never read: the higher of `floor`
     /// and `reads_from - 1`.
     pub excluded_through: u64,
-    /// The current epoch: it changes whenever the readers or bots do.
+    /// Changes exactly when the readers or bots do.
     pub audience_version: u64,
-    /// The key epoch a send names now (equal to `audience_version`).
+    /// The key epoch a send names now. It changes with the audience version
+    /// and also when a reader enrolls or revokes a device.
     pub epoch: u64,
     pub readers: Vec<Id>,
     pub bots: Vec<Id>,
@@ -1113,7 +1114,9 @@ impl Session<'_> {
 
     /// Enroll the caller's own device's seal key with its proof, replacing
     /// any earlier one for this device. The server layer checks the proof;
-    /// the store keeps both as opaque bytes. People only.
+    /// the store keeps both as opaque bytes. People only. A new or changed
+    /// seal key moves every conversation the caller reads to a new epoch, so
+    /// nothing more is sent until a record is sealed to it too.
     pub fn private_enroll(&self, seal_key: &[u8], proof: &[u8]) -> Result<()> {
         self.transaction(Immediate, |db, actor| {
             let Principal::Person { id, device, .. } = &actor else {
@@ -1129,6 +1132,16 @@ impl Session<'_> {
                 return Err(Limit.into());
             }
             seal_table(db)?;
+            let before: Option<Vec<u8>> = db
+                .query_row(
+                    "SELECT seal_key FROM private_seal_keys WHERE device=?",
+                    [device],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if before.as_deref() != Some(seal_key) {
+                devices_changed(db, *id)?;
+            }
             db.execute(
                 "INSERT INTO private_seal_keys VALUES(?1,?2,?3,?4)
                  ON CONFLICT(device) DO UPDATE SET
@@ -1289,7 +1302,7 @@ impl Session<'_> {
                     last: replies.last().map(|r| r.1),
                     unread,
                     excluded_through,
-                    audience_version: current_epoch(db, id)?,
+                    audience_version: audience_version(db, id)?,
                     epoch: current_epoch(db, id)?,
                     starter,
                     readers,
@@ -1330,10 +1343,70 @@ pub(crate) fn forget_member(db: &Connection, member: Id) -> Result<()> {
     clear_pending(db, member)
 }
 
-/// A device was revoked: nothing is sealed to it any more.
+/// The devices of `member` changed: each conversation they read moves to a
+/// new epoch, whose record must be sealed to exactly the devices they have
+/// now. A bot reads on its owner's devices, and its owner is a reader. The
+/// readers did not change, so neither does the audience version: such an
+/// epoch is counted in `private_device_epochs` and left out of it.
+fn devices_changed(db: &Connection, member: Id) -> Result<()> {
+    if exists(db)? {
+        db.execute_batch(
+            "CREATE TABLE IF NOT EXISTS private_device_epochs (
+                conversation BLOB PRIMARY KEY CHECK(length(conversation)=16),
+                bumps INTEGER NOT NULL CHECK(bumps>0)
+             ) STRICT;",
+        )?;
+        db.execute(
+            "INSERT INTO private_device_epochs
+                SELECT conversation, 1 FROM private_readers WHERE member=?
+             ON CONFLICT(conversation) DO UPDATE SET bumps=bumps+1",
+            [member],
+        )?;
+        db.execute(
+            "UPDATE private_conversations SET epoch=epoch+1 WHERE id IN (
+                SELECT conversation FROM private_readers WHERE member=?)",
+            [member],
+        )?;
+    }
+    Ok(())
+}
+
+/// The audience version: the epoch less the epochs only devices started. It
+/// changes exactly when the readers or bots do.
+fn audience_version(db: &Connection, id: Id) -> Result<u64> {
+    let epoch = current_epoch(db, id)?;
+    if !crate::bots::has_table(db, "private_device_epochs")? {
+        return Ok(epoch);
+    }
+    let bumps: Option<i64> = db
+        .query_row(
+            "SELECT bumps FROM private_device_epochs WHERE conversation=?",
+            [id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    epoch
+        .checked_sub(counter(bumps.unwrap_or(0))?)
+        .ok_or(crate::Error::Invalid)
+}
+
+/// A device was revoked: nothing is sealed to it any more, and if it had a
+/// seal key, each conversation its member reads moves to a new epoch, so no
+/// later epoch's key ever reaches it. Earlier records stay as they were:
+/// history stays readable to the devices that held it.
 pub(crate) fn forget_device(db: &Connection, device: Id) -> Result<()> {
     if crate::bots::has_table(db, "private_seal_keys")? {
+        let member: Option<Id> = db
+            .query_row(
+                "SELECT member FROM private_seal_keys WHERE device=?",
+                [device],
+                |r| r.get(0),
+            )
+            .optional()?;
         db.execute("DELETE FROM private_seal_keys WHERE device=?", [device])?;
+        if let Some(member) = member {
+            devices_changed(db, member)?;
+        }
     }
     Ok(())
 }

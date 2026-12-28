@@ -9,19 +9,18 @@ publish = false
 [lints]
 workspace = true
 
-# Every dependency but aes-gcm is already in Cargo.lock through
-# mousse-net-core, at the versions and features it pins. p256 has no `ecdh`
-# feature enabled there; Diffie-Hellman is done with p256 arithmetic, as
-# mousse-net-core's account.rs does.
+# HPKE (RFC 9180) is the maintained `hpke` crate (rust-hpke), on the same
+# RustCrypto generation as mousse-net-core: p256 0.14, hkdf 0.13, sha2 0.11,
+# aead 0.6. `nistp` also brings p384 and p521, which nothing here uses.
 [dependencies]
 mousse-net-core.workspace = true
 spaces-core.workspace = true
-p256 = { version = "=0.14.0", default-features = false, features = ["ecdsa", "alloc"] }
-hkdf = { version = "=0.13.0", default-features = false }
+hpke = { version = "=0.15.3", default-features = false, features = ["alloc", "nistp", "aes", "chacha"] }
+rand_core = { version = "=0.10.1", default-features = false }
 chacha20poly1305 = { version = "=0.11.0", default-features = false, features = ["alloc"] }
-# AES-256-GCM, the default suite (plan §11.4). 0.10 uses aead 0.5 and
-# generic-array; 0.11 would share aead 0.6 with chacha20poly1305 above.
-aes-gcm = { version = "0.10", default-features = false, features = ["aes", "alloc"] }
+# AES-256-GCM, the default suite (plan §11.4). 0.11 shares aead 0.6 with
+# chacha20poly1305 and hpke.
+aes-gcm = { version = "0.11", default-features = false, features = ["aes", "alloc"] }
 sha2.workspace = true
 zeroize.workspace = true
 getrandom.workspace = true
