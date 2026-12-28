@@ -1073,6 +1073,8 @@ pub(super) async fn start(profile: &mut Profile, input: &str) -> Result<Value> {
             resume_start(profile, scope, op_id, &op, under, &with, &bots).await?;
         }
         let op = journaled(&profile.db, scope, op_id)?.ok_or(STORAGE)?;
+        // Its first message's asks, if a lost write missed them (idempotent).
+        start_asks(profile, scope, op_id, &op, &mentions).await?;
         return confirmed(scope, op_id, &op);
     }
     // A new conversation starts at epoch 1.
@@ -1112,7 +1114,36 @@ pub(super) async fn start(profile: &mut Profile, input: &str) -> Result<Value> {
     drop(client);
     settle_send(&profile.db, scope, op_id, outcome)?;
     let op = journaled(&profile.db, scope, op_id)?.ok_or(STORAGE)?;
+    // A retry with this clientMessageId records them if this fails.
+    start_asks(profile, scope, op_id, &op, &mentions).await?;
     Ok(unsealed(confirmed(scope, op_id, &op)?, &skipped))
+}
+
+/// The asks of a started conversation's first message, once it is stored:
+/// the same `record_asks` as a send, for the bots its text mentioned.
+async fn start_asks(
+    profile: &Profile,
+    scope: &str,
+    op_id: &str,
+    op: &Op,
+    mentions: &[Id],
+) -> Result<()> {
+    if mentions.is_empty() || op.seq.is_none() {
+        return Ok(());
+    }
+    let message = op.message.ok_or(STORAGE)?;
+    let (mut client, d) = session(&profile.groups, scope).await?;
+    record_asks(
+        profile,
+        &mut client,
+        &d,
+        scope,
+        op_id,
+        op.conversation,
+        message,
+        mentions,
+    )
+    .await
 }
 
 /// Nothing is sealed or sent under a key record unless the devices eligible

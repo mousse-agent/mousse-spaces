@@ -513,3 +513,81 @@ async fn a_receipt_for_a_removed_bot_is_refused() {
     stop.send(()).ok();
     task.await.ok();
 }
+
+/// The requests Mina's own stream holds, and its head.
+fn requests(p: &mut Pipe, handle: &Value) -> (Vec<Value>, Value) {
+    let snap = p.call("groups.owner.requests", &json!({"groupId":handle}));
+    let records = snap["result"]["records"].as_array().cloned();
+    assert!(records.is_some(), "{snap}");
+    (records.unwrap(), snap["result"]["revision"].clone())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_start_that_asks_its_bot_records_one_request_once() {
+    let root = Box::leak(Box::new(tempfile::tempdir().unwrap()));
+    let mut store = Service::open(root.path()).unwrap();
+    let g = store.create(&key(3), [1; 16], "Atlas", "Mina").unwrap();
+    let general = hex::encode(g.general);
+    let (e, stop, task) = serve(store).await;
+    let dir = folder();
+    provision(dir.path(), &e, 8, g.group, 3);
+    let mut p = Pipe::start(dir.path());
+    let handle = enter(&mut p);
+    let h = handle.as_str().unwrap().to_owned();
+    let me =
+        p.call("groups.private.channels", &json!({"groupId":handle}))["result"]["memberId"].clone();
+    let info = p.call("groups.info", &json!({"groupId":handle}))["result"].clone();
+    let bot = p.call(
+        "groups.bots.register",
+        &json!({"groupId":handle,"opId":"bot-1","expectedRevision":info["revision"],
+            "name":"Helper"}),
+    )["result"]["botId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (before, head) = requests(&mut p, &handle);
+    assert!(before.is_empty(), "{before:?}");
+
+    // A mention of something that isn't a bot of the conversation: refused,
+    // nothing started and nothing recorded.
+    let not_a_bot = json!({"groupId":handle,"channelId":general,"memberIds":[],"botIds":[bot],
+        "clientMessageId":"start-0","text":"Hello","mentions":[me],"audienceVersion":1});
+    let refused = p.call("groups.private.start", &not_a_bot);
+    assert_eq!(refused["error"], "invalid_request", "{refused}");
+    assert_eq!(requests(&mut p, &handle), (vec![], head));
+
+    // The first message asks the bot: exactly one request, waiting.
+    let start = json!({"groupId":handle,"channelId":general,"memberIds":[],"botIds":[bot],
+        "clientMessageId":"start-1","text":"Helper, am I free?","mentions":[bot],
+        "audienceVersion":1});
+    let started = p.call("groups.private.start", &start);
+    assert!(started["result"]["receipt"].is_object(), "{started}");
+    let (asked, head) = requests(&mut p, &handle);
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    assert_eq!(asked[0]["requestId"], request_id(&h, "start-1", &bot));
+    assert_eq!(asked[0]["botId"], bot);
+    assert_eq!(
+        asked[0]["conversationId"],
+        started["result"]["conversationId"]
+    );
+    assert_eq!(asked[0]["status"], json!({"state":"waiting"}));
+
+    // The same start again, and after a killed client: nothing new written.
+    assert_eq!(
+        p.call("groups.private.start", &start)["result"],
+        started["result"]
+    );
+    assert_eq!(requests(&mut p, &handle), (asked.clone(), head.clone()));
+    p.kill();
+    let mut p = Pipe::start(dir.path());
+    let handle = enter(&mut p);
+    assert_eq!(
+        p.call("groups.private.start", &start)["result"],
+        started["result"]
+    );
+    assert_eq!(requests(&mut p, &handle), (asked, head));
+
+    p.kill();
+    stop.send(()).ok();
+    task.await.ok();
+}
