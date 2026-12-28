@@ -122,6 +122,9 @@ pub struct ServerGate {
     fenced: bool,
     /// The nonce this gate last asked with. Each answer is taken once.
     asked: Option<[u8; 32]>,
+    /// Members whose removal this server recorded but the keeper has not
+    /// confirmed yet. They get nothing meanwhile (base plan 11.3, step 1).
+    pending: std::collections::BTreeSet<Stay>,
 }
 
 impl ServerGate {
@@ -142,6 +145,7 @@ impl ServerGate {
             open: false,
             fenced: false,
             asked: None,
+            pending: std::collections::BTreeSet::new(),
         }
     }
 
@@ -159,6 +163,17 @@ impl ServerGate {
     /// recorded old proof can't be replayed.
     pub fn ask(&mut self, nonce: [u8; 32]) {
         self.asked = Some(nonce);
+    }
+
+    /// The server recorded a removal and stops serving that member at once,
+    /// before the keeper confirms it.
+    pub fn removal_pending(&mut self, member: Stay) {
+        self.pending.insert(member);
+    }
+
+    /// The keeper refused that removal: the member is served again.
+    pub fn removal_refused(&mut self, member: Stay) {
+        self.pending.remove(&member);
     }
 
     fn take(&mut self, nonce: &[u8; 32]) -> bool {
@@ -208,6 +223,9 @@ impl ServerGate {
         let next = fold(&self.state, confirmed, &self.keeper)?;
         self.open = false;
         self.state = next;
+        // A confirmed removal no longer needs holding.
+        let members = &self.state.members;
+        self.pending.retain(|m| members.contains(m));
         let _ = self.writer_check();
         Ok(())
     }
@@ -238,8 +256,12 @@ impl ServerGate {
         if receipt.position > self.state.position {
             return Err(Error::Unconfirmed);
         }
-        // A reader who has left since gets nothing more, also of older sends.
-        if i.readers.binary_search(reader).is_err() || !self.state.members.contains(reader) {
+        // A reader who has left since, or whose removal is pending, gets
+        // nothing more, also of older sends.
+        if i.readers.binary_search(reader).is_err()
+            || !self.state.members.contains(reader)
+            || self.pending.contains(reader)
+        {
             return Err(Error::NotAllowed);
         }
         Ok(())

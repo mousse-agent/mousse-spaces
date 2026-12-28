@@ -71,7 +71,8 @@ impl World {
     fn change(&mut self, change: Change) -> Result<groups_log::keeper::Receipt, KeeperError> {
         let owner = key(1);
         let e = self.entry(&owner, change);
-        let receipt = self.keeper.append(&e)?;
+        let generation = self.keeper.state().generation;
+        let receipt = self.keeper.append(&e, generation)?;
         self.sync_witness();
         Ok(receipt)
     }
@@ -81,7 +82,8 @@ impl World {
     fn sync_witness(&mut self) {
         let from = self.witness.state().position;
         for (e, _) in self.keeper.since(from).unwrap() {
-            self.witness.append(&e).unwrap();
+            let generation = self.witness.state().generation;
+            self.witness.append(&e, generation).unwrap();
         }
     }
 
@@ -180,7 +182,7 @@ fn only_the_owner_and_admins_change_access() {
         },
     );
     assert_eq!(
-        w.keeper.append(&e),
+        w.keeper.append(&e, w.keeper.state().generation),
         Err(KeeperError::Refused(Error::NotAllowed))
     );
     // Made admin by the owner, the same device may.
@@ -196,7 +198,7 @@ fn only_the_owner_and_admins_change_access() {
             present: true,
         },
     );
-    w.keeper.append(&e).unwrap();
+    w.keeper.append(&e, w.keeper.state().generation).unwrap();
     // But an admin can't make admins.
     let e = w.entry(
         &stranger,
@@ -206,7 +208,7 @@ fn only_the_owner_and_admins_change_access() {
         },
     );
     assert_eq!(
-        w.keeper.append(&e),
+        w.keeper.append(&e, w.keeper.state().generation),
         Err(KeeperError::Refused(Error::NotAllowed))
     );
 }
@@ -234,7 +236,7 @@ fn a_grant_made_before_a_removal_cannot_put_anyone_back() {
         },
     );
     assert!(matches!(
-        w.keeper.append(&late),
+        w.keeper.append(&late, w.keeper.state().generation),
         Err(KeeperError::Stale { .. })
     ));
     // Signed again against the new head it is checked as new, and Kim is not a member.
@@ -247,7 +249,7 @@ fn a_grant_made_before_a_removal_cannot_put_anyone_back() {
         },
     );
     assert_eq!(
-        w.keeper.append(&fresh),
+        w.keeper.append(&fresh, w.keeper.state().generation),
         Err(KeeperError::Refused(Error::Invalid))
     );
 }
@@ -288,14 +290,17 @@ fn a_lost_answer_is_recovered_by_the_same_op_and_a_reused_op_conflicts() {
             members: vec![PRIYA],
         },
     );
-    let first = w.keeper.append(&e).unwrap();
+    let first = w.keeper.append(&e, w.keeper.state().generation).unwrap();
     // The head moved on meanwhile; the retry still gets the first receipt.
     w.change(Change::Member {
         stay: [8; 16],
         present: true,
     })
     .unwrap();
-    assert_eq!(w.keeper.append(&e), Ok(first.clone()));
+    assert_eq!(
+        w.keeper.append(&e, w.keeper.state().generation),
+        Ok(first.clone())
+    );
     assert_eq!(w.keeper.receipt(&e.op), Ok(Some(first)));
     let reused = Entry::sign(
         &owner,
@@ -307,7 +312,10 @@ fn a_lost_answer_is_recovered_by_the_same_op_and_a_reused_op_conflicts() {
             version: 2,
         },
     );
-    assert_eq!(w.keeper.append(&reused), Err(KeeperError::Conflict));
+    assert_eq!(
+        w.keeper.append(&reused, w.keeper.state().generation),
+        Err(KeeperError::Conflict)
+    );
 }
 
 // ---- S1: sends ordered against changes --------------------------------------
@@ -636,7 +644,7 @@ fn a_server_and_keeper_restored_together_are_caught_by_the_witness() {
     // and agree with the server's old state.
     let mut restored = MemoryKeeper::new(key(99), w.genesis.clone());
     for (e, _) in &old_entries {
-        restored.append(e).unwrap();
+        restored.append(e, 1).unwrap();
     }
     let mut server = gate(&w, SERVER, old_state);
     let nonce = [2; 32];
@@ -715,7 +723,7 @@ fn an_old_writer_after_a_fence_never_opens_and_the_named_successor_does() {
     };
     assert!(matches!(
         w.keeper.commit_send(&stale),
-        Err(KeeperError::Stale { generation: 2, .. })
+        Err(KeeperError::Fenced { generation: 2 })
     ));
 }
 
@@ -843,7 +851,7 @@ fn an_entry_is_bound_to_the_position_it_was_made_at() {
         },
     );
     assert!(matches!(
-        w.keeper.append(&e),
+        w.keeper.append(&e, w.keeper.state().generation),
         Err(KeeperError::Stale { .. })
     ));
     // Devices check it too, when they fold what a keeper confirmed.
@@ -863,7 +871,7 @@ fn an_entry_is_bound_to_the_position_it_was_made_at() {
         },
     );
     assert!(matches!(
-        w.keeper.append(&e),
+        w.keeper.append(&e, w.keeper.state().generation),
         Err(KeeperError::Stale { .. })
     ));
     let e = Entry::sign(
@@ -876,7 +884,7 @@ fn an_entry_is_bound_to_the_position_it_was_made_at() {
             present: true,
         },
     );
-    w.keeper.append(&e).unwrap();
+    w.keeper.append(&e, w.keeper.state().generation).unwrap();
     // The position is signed: changing it breaks the signature.
     let mut moved = e.clone();
     moved.seen.position += 1;

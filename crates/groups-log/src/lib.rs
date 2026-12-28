@@ -15,6 +15,7 @@ pub mod entry;
 pub mod fold;
 pub mod gate;
 pub mod keeper;
+pub mod witness;
 
 /// SHA-256 over a domain tag and canonical bytes.
 pub type Hash = [u8; 32];

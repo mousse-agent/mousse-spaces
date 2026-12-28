@@ -203,8 +203,15 @@ impl SqliteKeeper {
     fn append_locked(
         &mut self,
         entry: &Entry,
+        generation: u64,
     ) -> Result<(Receipt, Option<AccessState>), KeeperError> {
         self.sync()?;
+        // A writer fenced off may still read the receipt of its own op.
+        if generation != self.mem.state().generation && self.mem.receipt(&entry.op)?.is_none() {
+            return Err(KeeperError::Fenced {
+                generation: self.mem.state().generation,
+            });
+        }
         match self.mem.prepare_append(entry)? {
             Prepared::Replay((receipt, _)) => Ok((receipt, None)),
             Prepared::New((receipt, next)) => {
@@ -300,9 +307,10 @@ impl SqliteKeeper {
 }
 
 impl Keeper for SqliteKeeper {
-    fn append(&mut self, entry: &Entry) -> Result<Receipt, KeeperError> {
+    /// No witness yet: W1 on the SQLite keeper is still to come.
+    fn append(&mut self, entry: &Entry, generation: u64) -> Result<Receipt, KeeperError> {
         self.begin()?;
-        let out = self.append_locked(entry);
+        let out = self.append_locked(entry, generation);
         let (receipt, next) = self.finish(out)?;
         if let Some(next) = next {
             self.mem

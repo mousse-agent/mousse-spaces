@@ -393,16 +393,17 @@ impl Entry {
             .map_err(|_| Error::Invalid)
     }
 
-    /// The entry's identity: its signed bytes and signature.
+    /// The entry's identity: the canonical bytes its author signed. The
+    /// signature is checked but is not part of it, so another valid encoding
+    /// of the same signature can't make a second entry.
     pub fn hash(&self) -> Hash {
-        let mut bytes = Self::signed_bytes(
+        let bytes = Self::signed_bytes(
             &self.group,
             &self.op,
             &self.seen,
             &self.author,
             &self.change,
         );
-        bytes.extend_from_slice(self.signature.as_bytes());
         digest(ENTRY, &bytes)
     }
 

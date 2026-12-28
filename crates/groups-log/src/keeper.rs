@@ -21,14 +21,38 @@ pub enum KeeperError {
     /// The head or generation moved on. Fold to `head` and try again.
     #[error("stale")]
     Stale { head: Hash, generation: u64 },
+    /// The writer's generation is not the current one: another writer took
+    /// over. This writer must stop.
+    #[error("fenced")]
+    Fenced { generation: u64 },
     /// The same ID was used before for something else.
     #[error("conflict")]
     Conflict,
+    /// The witness has confirmed more than this keeper holds: this keeper was
+    /// restored or lost writes. Nothing is confirmed until it catches up.
+    #[error("rolled_back")]
+    RolledBack,
     /// The keeper's own rules refuse it (signature, authority, readers).
     #[error("refused")]
     Refused(Error),
     #[error("unavailable")]
     Unavailable,
+}
+
+/// A head proof of `state`, signed with `key`. Keepers and witnesses sign the
+/// same way, each with its own key.
+pub(crate) fn sign_proof(key: &SoftwareKey, state: &AccessState, nonce: [u8; 32]) -> HeadProof {
+    let mut proof = HeadProof {
+        group: state.group,
+        position: state.position,
+        head: state.head,
+        generation: state.generation,
+        nonce,
+        // Replaced below, once the other fields are set.
+        signature: key.sign_raw(&[]),
+    };
+    proof.signature = sign(key, PROOF, &proof.bytes());
+    proof
 }
 
 fn sign(key: &SoftwareKey, domain: &[u8], bytes: &[u8]) -> RawSignature {
@@ -147,7 +171,8 @@ pub trait Keeper {
     /// Append `entry` if it was made at the current head and passes the
     /// Group's rules. The same op with the same entry returns the first
     /// receipt, even after the head moved; with another entry it conflicts.
-    fn append(&mut self, entry: &Entry) -> Result<Receipt, KeeperError>;
+    /// `generation` is the writer's own: a writer fenced off gets `Fenced`.
+    fn append(&mut self, entry: &Entry, generation: u64) -> Result<Receipt, KeeperError>;
     fn receipt(&self, op: &OpId) -> Result<Option<Receipt>, KeeperError>;
     fn head(&self, nonce: [u8; 32]) -> Result<HeadProof, KeeperError>;
     /// Commit a restricted send at the current head. The same message with
@@ -167,6 +192,8 @@ pub struct MemoryKeeper {
     log: Vec<(Entry, Receipt)>,
     ops: BTreeMap<OpId, usize>,
     sends: BTreeMap<MessageId, SendReceipt>,
+    /// When set, an entry is confirmed only after the witness acknowledged it.
+    witness: Option<Box<dyn crate::witness::Witness>>,
     /// Set by tests: the keeper does not answer.
     pub down: bool,
 }
@@ -186,12 +213,33 @@ impl MemoryKeeper {
             log: Vec::new(),
             ops: BTreeMap::new(),
             sends: BTreeMap::new(),
+            witness: None,
             down: false,
         }
     }
 
     pub fn public_key(&self) -> PublicKey {
         self.key.public_key()
+    }
+
+    /// Take confirmed entries this keeper lost, from the witness, checked
+    /// the same way as any fold.
+    pub fn catch_up(&mut self, confirmed: Vec<(Entry, Receipt)>) -> Result<(), KeeperError> {
+        let next = crate::fold::fold(&self.state, &confirmed, &self.key.public_key())
+            .map_err(KeeperError::Refused)?;
+        self.record(confirmed, next);
+        Ok(())
+    }
+
+    /// Confirm nothing the witness has not acknowledged first (W1).
+    pub fn with_witness(mut self, witness: Box<dyn crate::witness::Witness>) -> Self {
+        self.witness = Some(witness);
+        self
+    }
+
+    /// The witness, for tests that stop or inspect it.
+    pub fn witness_mut(&mut self) -> Option<&mut (dyn crate::witness::Witness + 'static)> {
+        self.witness.as_deref_mut()
     }
 
     /// The state this keeper has confirmed.
@@ -263,17 +311,7 @@ impl MemoryKeeper {
         nonce: [u8; 32],
     ) -> Result<HeadProof, KeeperError> {
         self.up()?;
-        let mut proof = HeadProof {
-            group: state.group,
-            position: state.position,
-            head: state.head,
-            generation: state.generation,
-            nonce,
-            // Replaced below, once the other fields are set.
-            signature: self.key.sign_raw(&[]),
-        };
-        proof.signature = sign(&self.key, PROOF, &proof.bytes());
-        Ok(proof)
+        Ok(sign_proof(&self.key, state, nonce))
     }
 
     /// Check a send against the current state without recording it.
@@ -292,7 +330,12 @@ impl MemoryKeeper {
         if intent.group != self.state.group {
             return Err(KeeperError::Refused(Error::Invalid));
         }
-        if intent.head != self.state.head || intent.generation != self.state.generation {
+        if intent.generation != self.state.generation {
+            return Err(KeeperError::Fenced {
+                generation: self.state.generation,
+            });
+        }
+        if intent.head != self.state.head {
             return Err(self.stale());
         }
         let sorted = intent.readers.windows(2).all(|w| w[0] < w[1]);
@@ -327,10 +370,21 @@ pub(crate) fn same_send(first: &SendIntent, again: &SendIntent) -> bool {
 }
 
 impl Keeper for MemoryKeeper {
-    fn append(&mut self, entry: &Entry) -> Result<Receipt, KeeperError> {
+    fn append(&mut self, entry: &Entry, generation: u64) -> Result<Receipt, KeeperError> {
+        self.up()?;
+        if generation != self.state.generation && !self.ops.contains_key(&entry.op) {
+            return Err(KeeperError::Fenced {
+                generation: self.state.generation,
+            });
+        }
         match self.prepare_append(entry)? {
             Prepared::Replay((receipt, _)) => Ok(receipt),
             Prepared::New((receipt, next)) => {
+                // W1: the witness holds the same prefix, durably, before
+                // anything is confirmed here.
+                if let Some(w) = self.witness.as_mut() {
+                    w.acknowledge(entry, &receipt)?;
+                }
                 self.record(vec![(entry.clone(), receipt.clone())], next);
                 Ok(receipt)
             }
