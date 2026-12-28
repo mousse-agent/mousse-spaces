@@ -76,25 +76,71 @@ pub(crate) fn handle(
     let Some(roster) = roster else {
         return Err(denied());
     };
+    let me = roster.me;
+    let store = store_audience(
+        roster
+            .members
+            .iter()
+            .find(|p| p.id == me)
+            .map(|p| p.role.as_str()),
+    );
+    // A non-editor is refused here, before anything that depends on the
+    // Group's history is looked at, so the refusal is the same whatever the
+    // log holds: see [`respond`].
+    if store != Audience::Editor {
+        return Err(denied());
+    }
     if !crate::gate::enabled() || !crate::genesis::verified_authority(session, group) {
         return Err(denied());
     }
-    let me = roster.me;
-    let store = match roster
-        .members
-        .iter()
-        .find(|p| p.id == me)
-        .map(|p| p.role.as_str())
-    {
-        Some("owner" | "admin") => Audience::Editor,
-        Some("member") => Audience::Member,
-        // Anyone else, or a role this server doesn't know: the least.
-        _ => Audience::Guest,
-    };
     // First use configures the Group's gate from its verified genesis, as a
     // first private request would; only an owner-named keeper is configured.
     crate::gate_config::ensure(session, group);
-    match crate::gate::read_log(group, me, device, store, |audience, head, keeper| {
+    respond(
+        crate::gate::installed(),
+        store,
+        group,
+        me,
+        device,
+        kind,
+        body,
+    )
+}
+
+/// The store's word on the reader: owner or admin may be an editor, a member
+/// a member, and anyone else, or a role this server doesn't know, the least.
+fn store_audience(role: Option<&str>) -> Audience {
+    match role {
+        Some("owner" | "admin") => Audience::Editor,
+        Some("member") => Audience::Member,
+        _ => Audience::Guest,
+    }
+}
+
+/// Everything after the session: the reader, their device and the store's
+/// word on them, against `gate`.
+///
+/// Anyone the store doesn't know as an editor gets `access_denied` before
+/// the gate or the keeper is asked: never `unconfirmed` while the keeper is
+/// ahead of this server, never a refusal that depends on a pending removal,
+/// the cursor or the head. Those would tell a non-editor when the log moved,
+/// confidential changes included (D3). Not even a head proof is given: its
+/// position counts confidential changes, and its head hashes them
+/// (`docs/stage4-limited-disclosure.md`).
+fn respond(
+    gate: Option<&crate::gate::PrivateGate>,
+    store: Audience,
+    group: Id,
+    reader: groups_log::Stay,
+    device: groups_log::DeviceId,
+    kind: &str,
+    body: &[u8],
+) -> Result<Vec<u8>> {
+    if store != Audience::Editor {
+        return Err(denied());
+    }
+    let gate = gate.ok_or_else(denied)?;
+    match gate.read_log(group, reader, device, store, |audience, head, keeper| {
         relay(audience, head, keeper, kind, body)
     }) {
         Ok(reply) => reply,
@@ -623,5 +669,80 @@ mod tests {
 
     fn groups_log_g() -> Id {
         crate::gate::tests::G
+    }
+
+    /// What a non-editor sees of one history: every request they could
+    /// make, as the store's member or guest, on their confirmed device, an
+    /// unknown device, or as a non-member, rendered as the bytes or error
+    /// text they'd get. With the keeper's raw head proof for one nonce, which
+    /// is not served to them.
+    fn seen_by_non_editors(private_changes: u8, ahead: bool) -> (Vec<String>, u64) {
+        use crate::gate::tests::{confirm, device, member, priya, setup, G, PRIYA};
+        let gate = setup();
+        confirm(1, member(PRIYA, true), true);
+        confirm(2, device(PRIYA, priya(), true), true);
+        confirm(3, member(HOLDER_IN_GATE, true), true);
+        for n in 0..private_changes {
+            let right = Change::Right(Right {
+                id: [0xC5 + n; 16],
+                version: 1,
+                bot: [0xD1; 16],
+                ability: "answer".into(),
+                to: vec![Subject::Person(HOLDER_IN_GATE)],
+            });
+            confirm(4 + n, right, true);
+        }
+        assert_eq!(gate.start(G), Ok(()));
+        if ahead {
+            // One more confidential change the server hasn't caught up with.
+            let right = Change::Right(Right {
+                id: [0xE0; 16],
+                version: 1,
+                bot: [0xD2; 16],
+                ability: "answer".into(),
+                to: vec![Subject::Person(HOLDER_IN_GATE)],
+            });
+            confirm(20, right, true);
+        }
+        let mut requests: Vec<(&str, Vec<u8>)> = (0..=8).map(|c| ("log.since", since(c))).collect();
+        requests.push(("log.since", since(u64::MAX)));
+        requests.push(("log.head", nonce_body([3; 32])));
+        requests.push(("log.head", wire::pack(vec![])));
+        requests.push(("log.other", since(0)));
+        let mut seen = Vec::new();
+        for store in [Audience::Guest, Audience::Member] {
+            for (reader, dev) in [(PRIYA, priya()), (PRIYA, [0x44; 32]), ([0x55; 16], priya())] {
+                for (kind, body) in &requests {
+                    let r = respond(Some(&gate), store, G, reader, dev, kind, body);
+                    seen.push(match r {
+                        Ok(bytes) => format!("ok {}", hex::encode(bytes)),
+                        Err(e) => format!("err {e} {:?}", code(&*e)),
+                    });
+                }
+            }
+        }
+        let raw = crate::gate::tests::keeper(|k| k.head([3; 32]).unwrap().position);
+        (seen, raw)
+    }
+
+    #[test]
+    fn paired_histories_with_and_without_private_changes_look_the_same_to_non_editors() {
+        // Each history on its own thread: the doubles live in thread locals.
+        let run = |private: u8, ahead: bool| {
+            std::thread::spawn(move || seen_by_non_editors(private, ahead))
+                .join()
+                .unwrap()
+        };
+        let (plain, plain_head) = run(0, false);
+        assert!(plain
+            .iter()
+            .all(|s| s.starts_with("err ") && s.ends_with("\"denied\"")));
+        for (private, ahead) in [(1, false), (3, false), (0, true), (2, true)] {
+            let (other, other_head) = run(private, ahead);
+            assert_eq!(other, plain, "{private} private, ahead {ahead}");
+            // The keeper's own head proof would tell them apart: its position
+            // counts the confidential changes. So none is served to them.
+            assert_ne!(other_head, plain_head, "{private} private, ahead {ahead}");
+        }
     }
 }
