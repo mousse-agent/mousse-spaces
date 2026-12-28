@@ -655,3 +655,73 @@ fn a_group_bot_still_answers_on_its_saved_right() {
         .send_authorized(&raw, Some(&meta), Some([30; 16]), None, 1)
         .unwrap();
 }
+
+/// The server, not the client, decides: an authorization the owner's
+/// client signed before a rights change is refused once the server's
+/// version has moved, and so is every other mismatch. Each refusal stores
+/// nothing, so the same message ID later commits once on the owner's
+/// current authorization.
+#[test]
+fn a_refused_personal_answer_stores_nothing_and_an_old_version_never_commits() {
+    let f = fixture();
+    let mine = f.admitted(20, 10);
+    let general = f.general();
+    let head = || {
+        f.store
+            .session(f.group, &key(1))
+            .unwrap()
+            .history(general, None, 1)
+            .unwrap()
+            .head
+    };
+    let denied = |r: spaces_store::Result<spaces_store::Ack>| matches!(r, Err(Policy(Denied)));
+    let signed = |a: &AnswerAuthorization, k: u8| a.signed_with(&key(k)).unwrap();
+    f.mention(1, f.owner, general, 30, mine);
+    let before = head();
+    let refused = |authorization: &[u8], now: u64| {
+        assert!(denied(f.answer(
+            20,
+            mine,
+            general,
+            40,
+            30,
+            Some(authorization),
+            now
+        )));
+        assert_eq!(head(), before, "a refused answer stores nothing");
+    };
+
+    // No rights version saved yet: nothing authorizes, not even version 0.
+    refused(&signed(&grant(&f, mine, general, 30, 0), 3), 1);
+    // Signed at version 1; the owner moves to 2 before it is sent.
+    f.version(3, f.jo, 12, mine, 1).unwrap();
+    let at_one = signed(&grant(&f, mine, general, 30, 1), 3);
+    f.version(3, f.jo, 13, mine, 2).unwrap();
+    refused(&at_one, 1);
+    // A version the server has not reached is no better.
+    refused(&signed(&grant(&f, mine, general, 30, 3), 3), 1);
+
+    // At the current version, every other mismatch.
+    let current = grant(&f, mine, general, 30, 2);
+    refused(&signed(&current, 3), current.expires);
+    let mut asker = current.clone();
+    asker.asker = f.admin;
+    refused(&signed(&asker, 3), 1);
+    let mut channel = current.clone();
+    channel.channel = [9; 16];
+    refused(&signed(&channel, 3), 1);
+    let mut mention = current.clone();
+    mention.mention = [31; 16];
+    refused(&signed(&mention, 3), 1);
+    // Another member's device, by its own signature or naming Jo's.
+    let mut device = current.clone();
+    device.device = key(2).public_key();
+    refused(&signed(&device, 2), 1);
+    refused(&signed(&current, 2), 1);
+
+    // The ID is still free: Jo's current authorization commits it once.
+    let valid = signed(&current, 3);
+    f.answer(20, mine, general, 40, 30, Some(&valid), 1)
+        .unwrap();
+    assert_eq!(head(), before + 1);
+}
