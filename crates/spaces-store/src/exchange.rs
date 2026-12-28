@@ -690,6 +690,11 @@ pub struct Page {
 pub struct RemoteSession<'a>(pub(crate) Session<'a>);
 
 impl RemoteSession<'_> {
+    /// See [`Session::private_marks`].
+    pub fn private_marks(&self) -> Result<Vec<crate::PrivateMark>> {
+        self.0.private_marks()
+    }
+
     pub fn channel_list(
         &self,
         after: Option<Id>,

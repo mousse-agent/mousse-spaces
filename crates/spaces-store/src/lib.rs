@@ -12,8 +12,8 @@ pub use devices::{Device, Devices};
 mod bots;
 pub use bots::{BotIdentity, BotSession, Mention, Sent};
 pub use private::{
-    Authority, EpochKey, PrivateEntry, PrivateKey, PrivateOpen, PrivatePlace, PrivateRow, Refused,
-    Replier, SealDevice,
+    Authority, EpochKey, PrivateEntry, PrivateKey, PrivateMark, PrivateOpen, PrivatePlace,
+    PrivateRow, Refused, Replier, SealDevice,
 };
 mod departure;
 pub use departure::Departed;
