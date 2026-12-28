@@ -7816,6 +7816,23 @@ async fn an_owner_change_asks_for_the_new_term_and_refuses_an_earlier_one() {
             "abilities":[{"abilityId":"answer","version":1,"to":to}]}),
     );
     assert!(granted["result"].is_object(), "{granted}");
+    // A personal save consents to the role's members as shown: grant-kim
+    // agreed Kim's Design join, so it waits no more. Kim leaves Design and
+    // joins again: a new join, with a new agreement, that waits.
+    for (op, members) in [
+        ("design-kim-out-0", json!([])),
+        ("design-kim-in-0", json!([hex::encode(kim)])),
+    ] {
+        let version =
+            ask(&mut m, "groups.roles.list", &json!({"groupId":mh}))["result"]["version"].clone();
+        let saved = ask(
+            &mut m,
+            "groups.roles.save",
+            &json!({"groupId":mh,"opId":op,"expectedVersion":version,
+                "roleId":hex::encode(role),"name":"Design","memberIds":members}),
+        );
+        assert!(saved["result"].is_object(), "{saved}");
+    }
 
     // Mina hands the Group to Kim.
     let revision = ask(&mut m, "groups.info", &json!({"groupId":mh}))["result"]["revision"].clone();
@@ -7866,13 +7883,14 @@ async fn an_owner_change_asks_for_the_new_term_and_refuses_an_earlier_one() {
         "unknown_operation"
     );
 
-    // Kim's join was shown before grant-kim, which moved the rights version
-    // (still before the transfer). Decided at the version it was shown at,
-    // it is stale_revision: this proves a stale rights version is refused,
-    // not that the transfer by itself voids a join shown earlier.
-    let decide = |op: &str, version: &Value| {
+    // Kim's first join, as shown before grant-kim: grant-kim agreed it and
+    // moved the rights version (both before the transfer), so deciding it
+    // at the version it was shown at is stale_revision. This proves a stale
+    // version or an already answered join is refused, not that the
+    // transfer by itself voids a join shown earlier.
+    let decide = |op: &str, a: &Value, version: &Value| {
         json!({"groupId":mh,"opId":op,"expectedVersion":version,
-            "botId":hex::encode(bot),"agreementId":agreement["agreementId"],"yes":true})
+            "botId":hex::encode(bot),"agreementId":a["agreementId"],"yes":true})
     };
     // The rights version now, read immediately before each decision.
     let current = |m: &mut Pipe| -> Value {
@@ -7884,15 +7902,29 @@ async fn an_owner_change_asks_for_the_new_term_and_refuses_an_earlier_one() {
     let stale = ask(
         &mut m,
         "groups.rights.agree",
-        &decide("late", &before["version"]),
+        &decide("late", &agreement, &before["version"]),
     );
     assert_eq!(stale["error"], "stale_revision", "{stale}");
-    // At the rights version now it is decided now, in Kim's term. A join's agreement
-    // names no owner term, so this is the one still waiting, and it
-    // confirms the person only: what waits after it is exactly Kim's term,
-    // for Mina to agree to.
+    // Kim's new join, read now in Kim's term and decided at the rights
+    // version now. A join's agreement names no owner term, so it is the one
+    // waiting since before the transfer, and it confirms the person only:
+    // what waits after it is exactly Kim's term, for Mina to agree to.
+    let shown = ask(&mut m, "groups.rights.read", &at)["result"].clone();
+    let rejoined = shown["agreements"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{shown}"))
+        .iter()
+        .find(|x| x["kind"] == "joined_role")
+        .cloned()
+        .unwrap_or_else(|| panic!("{shown}"));
+    assert_eq!(rejoined["memberId"], hex::encode(kim), "{shown}");
+    assert_ne!(rejoined["agreementId"], agreement["agreementId"], "{shown}");
     let v = current(&mut m);
-    let late = ask(&mut m, "groups.rights.agree", &decide("late-now", &v));
+    let late = ask(
+        &mut m,
+        "groups.rights.agree",
+        &decide("late-now", &rejoined, &v),
+    );
     let waits = late["result"]["agreements"]
         .as_array()
         .unwrap_or_else(|| panic!("{late}"))
@@ -8039,6 +8071,7 @@ async fn an_owner_change_asks_for_the_new_term_and_refuses_an_earlier_one() {
     let join_a2 = find(&a2, "joined_role");
     assert_eq!(join_a2["memberId"], hex::encode(kim), "{a2}");
     assert_ne!(join_a2["agreementId"], agreement["agreementId"], "{a2}");
+    assert_ne!(join_a2["agreementId"], rejoined["agreementId"], "{a2}");
     let office_a2 = find(&a2, "new_group_owner");
     assert_eq!(office_a2["memberId"], hex::encode(g.owner), "{a2}");
     assert_ne!(office_a2["agreementId"], office["agreementId"], "{a2}");
