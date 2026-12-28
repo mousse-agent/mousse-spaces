@@ -480,6 +480,10 @@ pub(crate) struct ServerCandidate {
     pub origin: spaces_client::locator::Origin,
     pub fingerprint: [u8; 32],
     pub pin: Option<[u8; 32]>,
+    /// The server as `groups.server.review` reached it, key proven.
+    pub reviewed: Option<Arc<Endpoint>>,
+    /// Unix ms after which a reviewed candidate is no longer trusted.
+    pub expires: u64,
 }
 
 /// How to reach a server a link names: its TLS leaf pin, or the public CA
@@ -1043,6 +1047,11 @@ impl Profile {
             ) STRICT;
             CREATE TABLE IF NOT EXISTS baselines (scope TEXT PRIMARY KEY) STRICT;
             CREATE TABLE IF NOT EXISTS names (scope TEXT PRIMARY KEY, name TEXT NOT NULL) STRICT;
+            CREATE TABLE IF NOT EXISTS server_trusts (
+                op_id TEXT PRIMARY KEY,
+                origin TEXT NOT NULL,
+                fingerprint BLOB NOT NULL CHECK(length(fingerprint)=32)
+            ) STRICT;
             CREATE TABLE IF NOT EXISTS trusted_servers (
                 origin TEXT PRIMARY KEY,
                 fingerprint BLOB NOT NULL CHECK(length(fingerprint)=32),

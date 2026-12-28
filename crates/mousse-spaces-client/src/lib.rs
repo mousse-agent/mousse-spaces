@@ -225,6 +225,11 @@ pub enum Operation {
     ServersList,
     #[serde(rename = "groups.servers.remove")]
     ServersRemove,
+    /// The desktop's form: review reaches the server, trust saves it.
+    #[serde(rename = "groups.server.review")]
+    ServerReview,
+    #[serde(rename = "groups.server.trust")]
+    ServerTrust,
     #[serde(rename = "groups.protect")]
     Protect,
     #[serde(rename = "groups.connect")]
@@ -285,7 +290,7 @@ pub const PRIVATE_ONLY: [&str; 11] = [
 ];
 
 /// Every operation, advertised by a version 2 `hello`.
-pub const CAPABILITIES: [&str; 86] = [
+pub const CAPABILITIES: [&str; 88] = [
     "groups.list",
     "groups.info",
     "groups.channels.info",
@@ -343,6 +348,8 @@ pub const CAPABILITIES: [&str; 86] = [
     "groups.servers.trust",
     "groups.servers.list",
     "groups.servers.remove",
+    "groups.server.review",
+    "groups.server.trust",
     "groups.protect",
     "groups.connect",
     "groups.confirm",

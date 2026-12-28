@@ -408,3 +408,201 @@ async fn a_clean_phone_adds_itself_to_its_member_after_trusting_the_server() {
     let _ = stop.send(());
     let _ = task.await;
 }
+
+/// The server `e` as a link names it.
+fn connection_of(e: &mousse_spaces_client::Endpoint) -> Connection {
+    let pin = match &e.trust {
+        mousse_spaces_client::Trust::Pinned { spki, .. } => *spki,
+        _ => panic!("a pinned test server"),
+    };
+    Connection {
+        origin: format!("https://{}", e.address).parse().unwrap(),
+        fingerprint: e.server.fingerprint(),
+        trust: Trust::Pinned(pin),
+    }
+}
+
+fn setup_link(server: Connection) -> String {
+    Locator::Setup(server)
+        .encode(Format::Paste, now(), Context::Remote)
+        .unwrap()
+        .as_str()
+        .to_owned()
+}
+
+/// `groups.connect` with a setup link and a code that is never used here.
+async fn connect(p: &mut Profile, link: &str) -> Result<Value, &'static str> {
+    let handle = call(
+        p,
+        Operation::Protect,
+        json!({ "value": format!("{link} CODE-1234") }),
+    )
+    .await
+    .unwrap();
+    call(
+        p,
+        Operation::Connect,
+        json!({"intent":"create","locator":"server_link","codeHandle":handle["codeHandle"]}),
+    )
+    .await
+}
+
+async fn review(p: &mut Profile, link: &str) -> Result<Value, &'static str> {
+    call(p, Operation::ServerReview, json!({ "locator": link })).await
+}
+
+async fn trust_reviewed(
+    p: &mut Profile,
+    op: &str,
+    candidate: &Value,
+    fingerprint: &str,
+) -> Result<Value, &'static str> {
+    call(
+        p,
+        Operation::ServerTrust,
+        json!({"operationId":op,"candidateId":candidate["candidateId"],"fingerprint":fingerprint}),
+    )
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fresh_desktop_reviews_a_setup_link_and_connect_then_verifies_it() {
+    let Some(ip) = lan_ip() else {
+        eprintln!("skipped: no non-loopback interface");
+        return;
+    };
+    let data = tempfile::tempdir().unwrap();
+    let (e, stop, task) = serve_lan(Service::open(data.path()).unwrap(), ip).await;
+    let root = tempfile::tempdir().unwrap();
+    let real = connection_of(&e);
+    let link = setup_link(real.clone());
+    let fingerprint = hex::encode(real.fingerprint);
+    let mut desk = clean(root.path(), 1);
+
+    // No server saved: connect reads the link alone and contacts nothing.
+    let first = connect(&mut desk, &link).await.unwrap();
+    assert_eq!(first["trust"], "new");
+    assert_eq!(first["fingerprint"], fingerprint);
+    assert_eq!(first["host"], format!("{ip}:{}", real.origin.port()));
+    assert!(servers(&mut desk).await.is_empty());
+
+    // Review reaches the server and proves its key, and saves nothing.
+    let reviewed = review(&mut desk, &link).await.unwrap();
+    let mut keys: Vec<_> = reviewed.as_object().unwrap().keys().cloned().collect();
+    keys.sort();
+    assert_eq!(
+        keys,
+        ["candidateId", "expires", "fingerprint", "host", "network"]
+    );
+    assert_eq!(reviewed["fingerprint"], fingerprint);
+    assert_eq!(reviewed["network"], "private");
+    assert!(reviewed["expires"].as_u64().unwrap() > now());
+    assert!(servers(&mut desk).await.is_empty());
+
+    // A fingerprint other than the reviewed one saves nothing.
+    assert_eq!(
+        trust_reviewed(&mut desk, "trust-1", &reviewed, &"ab".repeat(32)).await,
+        Err("fingerprint_mismatch")
+    );
+    assert!(servers(&mut desk).await.is_empty());
+    // Only a reviewed candidate can be trusted this way.
+    let previewed = preview(&mut desk, &link).await.unwrap();
+    assert_eq!(
+        trust_reviewed(&mut desk, "trust-x", &previewed, &fingerprint).await,
+        Err("invalid_request")
+    );
+
+    let trusted = json!({"state":"trusted"});
+    assert_eq!(
+        trust_reviewed(&mut desk, "trust-1", &reviewed, &fingerprint)
+            .await
+            .unwrap(),
+        trusted
+    );
+    // The same operation again, as after a lost reply.
+    assert_eq!(
+        trust_reviewed(&mut desk, "trust-1", &reviewed, &fingerprint)
+            .await
+            .unwrap(),
+        trusted
+    );
+    assert_eq!(servers(&mut desk).await.len(), 1);
+    assert_eq!(
+        connect(&mut desk, &link).await.unwrap()["trust"],
+        "verified"
+    );
+
+    // The same address with another key: changed, and never reviewed into place.
+    let other = setup_link(Connection {
+        fingerprint: [0x5a; 32],
+        ..real.clone()
+    });
+    assert_eq!(
+        connect(&mut desk, &other).await.unwrap()["trust"],
+        "changed"
+    );
+    assert_eq!(review(&mut desk, &other).await, Err("identity_changed"));
+
+    // After a restart, from client.sqlite alone.
+    drop(desk);
+    let mut desk = clean(root.path(), 1);
+    assert_eq!(
+        connect(&mut desk, &link).await.unwrap()["trust"],
+        "verified"
+    );
+    assert_eq!(preview(&mut desk, &link).await.unwrap()["trust"], "known");
+    assert_eq!(
+        trust_reviewed(
+            &mut desk,
+            "trust-1",
+            &json!({"candidateId":"00".repeat(16)}),
+            &fingerprint
+        )
+        .await
+        .unwrap(),
+        trusted
+    );
+
+    let _ = stop.send(());
+    let _ = task.await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_device_link_is_reviewed_and_trusted_like_any_other() {
+    let Some(ip) = lan_ip() else {
+        eprintln!("skipped: no non-loopback interface");
+        return;
+    };
+    let data = tempfile::tempdir().unwrap();
+    let (e, stop, task) = serve_lan(Service::open(data.path()).unwrap(), ip).await;
+    let root = tempfile::tempdir().unwrap();
+    let real = connection_of(&e);
+    let link = Locator::AddDevice {
+        connection: real.clone(),
+        group: [1; 16],
+        member: [2; 16],
+        expires: now() + 60_000,
+    }
+    .encode(Format::AppUri, now(), Context::Remote)
+    .unwrap()
+    .as_str()
+    .to_owned();
+    let mut phone = clean(root.path(), 2);
+    let reviewed = review(&mut phone, &link).await.unwrap();
+    assert_eq!(reviewed["fingerprint"], hex::encode(real.fingerprint));
+    assert_eq!(
+        trust_reviewed(
+            &mut phone,
+            "trust-1",
+            &reviewed,
+            reviewed["fingerprint"].as_str().unwrap()
+        )
+        .await
+        .unwrap(),
+        json!({"state":"trusted"})
+    );
+    assert_eq!(preview(&mut phone, &link).await.unwrap()["trust"], "known");
+
+    let _ = stop.send(());
+    let _ = task.await;
+}
