@@ -9,7 +9,9 @@
 //! and the keeper's key). Also `private.devices` for this member's own
 //! enrolled seal keys, each with its enrollment proof checked.
 use crate::{Client, Error, Result};
+use mousse_net_core::identity::SoftwareKey;
 use spaces_core::wire::{
+    approvals::{LookupPublication, Publication, Published, Sent},
     owner::{
         verify_page, Append, Appended, Current, Entry, Found, Head, Load, Lookup, Page, GENESIS,
         MAX_ENTRIES,
@@ -150,5 +152,70 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
             out.push(d);
         }
         Ok(out)
+    }
+}
+
+/// Seal and sign one allowed reply as a bot, for `approval.publish`: the
+/// text under the conversation's epoch key, the message under the bot's
+/// key (`bot_key`), the bot's owner as its member.
+#[allow(clippy::too_many_arguments)]
+pub fn approval_message(
+    bot_key: &SoftwareKey,
+    group: Id,
+    owner: Id,
+    key: &spaces_seal::ConversationKey,
+    conversation: Id,
+    epoch: u64,
+    id: Id,
+    created: u64,
+    text: &str,
+) -> Result<Vec<u8>> {
+    use data_encoding::BASE64;
+    let body = crate::private::payload(text, Vec::new())?;
+    let sealed = spaces_seal::encrypt(key, group, conversation, id, epoch, &body)
+        .map_err(|_| Error::Invalid)?;
+    let message = spaces_core::wire::Message {
+        group,
+        member: owner,
+        author: bot_key.public_key(),
+        id,
+        channel: conversation,
+        text: BASE64.encode(&sealed),
+        created,
+    };
+    Ok(message.signed(bot_key)?)
+}
+
+/// `approval.publish` over a bot's transport: only that bot's own
+/// publication. `BotClient::approval_publish` calls this.
+pub(crate) async fn approval_publish(
+    transport: &mut crate::transport::Transport,
+    bot: Id,
+    owner: Id,
+    p: &Publication,
+) -> Result<Published> {
+    if p.bot != bot || p.owner != owner {
+        return Err(Error::Denied);
+    }
+    let f = transport
+        .exchange("approval.publish", p.encode(), "ok")
+        .await?;
+    Ok(Published::decode(&raw(f, 3)?)?)
+}
+
+impl<K: SpaceSigner + ?Sized> Client<'_, K> {
+    /// `approval.lookup`: whether this member's publication `id` went out.
+    pub async fn approval_lookup(&mut self, id: Id) -> Result<Option<Sent>> {
+        let body = LookupPublication {
+            id,
+            owner: self.member,
+        }
+        .encode();
+        let f = self
+            .ready()
+            .await?
+            .exchange("approval.lookup", body, "ok")
+            .await?;
+        Ok(Sent::decode_lookup(&raw(f, 3)?)?)
     }
 }
