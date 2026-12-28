@@ -104,9 +104,16 @@ impl BotSession<'_> {
         self.0.send_reply(signed, Some(meta), reply_to, now)
     }
 
-    /// A reply in a private conversation this bot is in, sealed under `epoch`.
-    pub fn private_send(&self, conversation: Id, epoch: u64, signed: &[u8]) -> Result<u64> {
-        self.0.private_send(conversation, epoch, signed)
+    /// A reply in a private conversation this bot is in, sealed under
+    /// `epoch`, admitted only on the keeper's release (`releaser`).
+    pub fn private_send(
+        &self,
+        conversation: Id,
+        epoch: u64,
+        signed: &[u8],
+        releaser: Option<&mut dyn crate::Releaser>,
+    ) -> Result<u64> {
+        self.0.private_send(conversation, epoch, signed, releaser)
     }
 
     /// Replies in a private conversation this bot is in, with the key
