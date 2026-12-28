@@ -183,3 +183,191 @@ async fn a_request_raises_one_card_once_and_never_for_a_stale_or_unallowed_asker
     stop.send(()).unwrap();
     server.await.unwrap().unwrap();
 }
+
+/// The draft jobs `p` announced since its events were last taken.
+fn jobs(p: &mut Profile) -> Vec<String> {
+    p.take_events()
+        .into_iter()
+        .filter(|e| e["ev"] == "groups.approvals.draft.needed")
+        .map(|e| e["jobId"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_owner_asking_their_bot_alone_is_raised_by_the_trigger_and_published_once() {
+    let data = tempfile::tempdir().unwrap();
+    let mut store = Service::open(data.path()).unwrap();
+    let g = store
+        .create(&key(3), [1; 16], "Harbour Bakery", "Mina")
+        .unwrap();
+    let mina_session = store.session(g.group, &key(3)).unwrap();
+    let jo = mina_session
+        .apply(
+            [2; 16],
+            mina_session.view().unwrap().revision,
+            Command::Admit {
+                display: "Jo".into(),
+                key: key(4).public_key(),
+                admin: false,
+            },
+        )
+        .unwrap()
+        .id;
+    drop(store);
+    let (endpoint, stop, server) = serve(Service::open(data.path()).unwrap()).await;
+    let root = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    common::protect(root.path(), 0o700);
+    let mut mina = Profile::open(
+        root.path(),
+        [9; 16],
+        endpoint.clone(),
+        vec![Enrollment {
+            group: g.group,
+            signer: Box::new(key(3)),
+        }],
+    )
+    .unwrap();
+    let general = hex::encode(g.general);
+    let handle = first_handle(&mut mina).await;
+    let (_, _mina_watch) = super::watch(
+        &mut mina,
+        &json!({"groupId": handle, "channelIds": [general]}).to_string(),
+    )
+    .await
+    .unwrap();
+    call(
+        &mut mina,
+        Operation::PrivateChannels,
+        json!({"groupId": handle}),
+    )
+    .await
+    .unwrap();
+    let (bot, _) =
+        super::approvals_live::admit_personal(&mut mina, &handle, &general, "notes").await;
+    // Mina may ask her own bot and have its private answers, by name.
+    super::approvals_live::grant(
+        &mut mina,
+        &handle,
+        bot,
+        "grant-1",
+        &[g.owner],
+        &["answer", "private_answers"],
+    )
+    .await;
+    let start = |op: &str, text: &str, members: Vec<String>| {
+        json!({"groupId": handle, "channelId": general, "memberIds": members,
+            "botIds": [hex::encode(bot)], "clientMessageId": op, "text": text,
+            "mentions": [hex::encode(bot)], "audienceVersion": 1})
+    };
+    let replies_with = |opened: &Value, words: &str| {
+        opened["messages"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{opened}"))
+            .iter()
+            .filter(|m| m.to_string().contains(words))
+            .count()
+    };
+
+    // Mina asks her bot, alone with it: the trigger raises it, once.
+    let own = call(
+        &mut mina,
+        Operation::PrivateStart,
+        start("q-own", "What is on my list?", vec![]),
+    )
+    .await
+    .unwrap();
+    let request = own["receipt"]["messageId"].as_str().unwrap().to_owned();
+    let conversation = own["conversationId"].as_str().unwrap().to_owned();
+    jobs(&mut mina);
+    assert_eq!(mina.raise_approvals(&handle, None).await, 1);
+    let raised = jobs(&mut mina);
+    assert_eq!(raised.len(), 1, "{raised:?}");
+    assert_eq!(mina.raise_approvals(&handle, None).await, 0);
+    // The desktop drafts; it goes out once, with no decision.
+    let context = call(
+        &mut mina,
+        Operation::ApprovalsDraftContext,
+        json!({"jobId": raised[0]}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(context["requestId"], request.as_str(), "{context}");
+    for _ in 0..2 {
+        let supplied = call(
+            &mut mina,
+            Operation::ApprovalsDraftSupply,
+            json!({"jobId": raised[0], "text": "Milk and eggs."}),
+        )
+        .await;
+        assert_eq!(supplied, Ok(json!({})));
+    }
+    assert_eq!(mina.raise_approvals(&handle, None).await, 0);
+    let open_own = json!({"groupId": handle, "conversationId": conversation});
+    let opened = call(&mut mina, Operation::PrivateOpen, open_own)
+        .await
+        .unwrap();
+    assert_eq!(replies_with(&opened, "Milk and eggs."), 1, "{opened}");
+    let listed = call(&mut mina, Operation::ApprovalsList, json!({}))
+        .await
+        .unwrap();
+    assert!(cards(&listed).is_empty(), "{listed}");
+
+    // Her reply where Jo also reads: never raised as owner-only. (Jo's
+    // device enrolled first, so the conversation can be sealed to her.)
+    let jo_root = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    common::protect(jo_root.path(), 0o700);
+    let mut jo_p = Profile::open(
+        jo_root.path(),
+        [8; 16],
+        endpoint.clone(),
+        vec![Enrollment {
+            group: g.group,
+            signer: Box::new(key(4)),
+        }],
+    )
+    .unwrap();
+    let jo_handle = first_handle(&mut jo_p).await;
+    call(
+        &mut jo_p,
+        Operation::PrivateChannels,
+        json!({"groupId": jo_handle}),
+    )
+    .await
+    .unwrap();
+    let shared = call(
+        &mut mina,
+        Operation::PrivateStart,
+        start("q-shared", "Shall we meet?", vec![hex::encode(jo)]),
+    )
+    .await
+    .unwrap();
+    let shared_request = shared["receipt"]["messageId"].as_str().unwrap().to_owned();
+    jobs(&mut mina);
+    assert_eq!(mina.raise_approvals(&handle, None).await, 0);
+    assert!(jobs(&mut mina).is_empty());
+    let listed = call(&mut mina, Operation::ApprovalsList, json!({}))
+        .await
+        .unwrap();
+    assert!(!cards(&listed).contains(&shared_request), "{listed}");
+    assert!(jobs(&mut mina).is_empty());
+
+    // Her message in the channel: never raised.
+    let sent = call(
+        &mut mina,
+        Operation::Send,
+        json!({"groupId": handle, "channelId": general,
+            "clientMessageId": hex::encode([8; 16]), "text": "Opening at nine.",
+            "mentions": [hex::encode(bot)]}),
+    )
+    .await;
+    assert!(sent.is_ok(), "{sent:?}");
+    assert_eq!(mina.raise_approvals(&handle, None).await, 0);
+    assert!(jobs(&mut mina).is_empty());
+
+    drop(mina);
+    drop(jo_p);
+    stop.send(()).unwrap();
+    server.await.unwrap().unwrap();
+}
