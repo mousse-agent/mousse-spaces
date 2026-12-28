@@ -92,14 +92,11 @@ pub(super) fn connect(profile: &mut Profile, input: &str) -> Result<Value> {
         .iter()
         .find(|s| s.review_setup_link(link).is_ok_and(|r| r.matches))
         .cloned();
-    let trust = match (
-        &server,
-        super::servers::known(profile, &named.origin, named.fingerprint, None),
-    ) {
-        (Some(_), _) => "verified",
-        (None, super::servers::Known::New) => "new",
-        // The same address saved with another identity.
-        (None, _) => "changed",
+    // New: none saved there. Changed: that address saved with another key,
+    // pin or mode, or the key at another address.
+    let trust = match (&server, super::servers::standing(profile, &named)) {
+        (Some(_), _) | (None, "known") => "verified",
+        (None, other) => other,
     };
     let candidate_id = opaque()?;
     if profile.candidates.len() >= MAX_HELD {
