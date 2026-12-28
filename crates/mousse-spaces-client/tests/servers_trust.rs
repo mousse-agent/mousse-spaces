@@ -198,11 +198,74 @@ async fn a_clean_profile_trusts_a_confirmed_server_and_joins_there() {
     .await
     .unwrap();
     assert_eq!(joined["state"], "pending");
+    // The host the person reviews is the host the invitation shows.
+    let shown = call(
+        &mut phone,
+        Operation::JoinPreview,
+        json!({ "locator": link }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        call(
+            &mut phone,
+            Operation::ServerReview,
+            json!({ "locator": link })
+        )
+        .await
+        .unwrap()["host"],
+        shown["host"]
+    );
 
-    // Kept in the profile, with no outside configuration.
+    // The owner approves; the phone is in the Group.
+    let request = call(
+        &mut desk.profile,
+        Operation::PendingList,
+        json!({"groupId":desk.handle}),
+    )
+    .await
+    .unwrap()["requests"][0]
+        .clone();
+    let revision = call(
+        &mut desk.profile,
+        Operation::Info,
+        json!({"groupId":desk.handle}),
+    )
+    .await
+    .unwrap()["revision"]
+        .clone();
+    call(
+        &mut desk.profile,
+        Operation::PendingDecide,
+        json!({"groupId":desk.handle,"opId":"decide-1","expectedRevision":revision,
+            "requestId":request["requestId"],"approve":true}),
+    )
+    .await
+    .unwrap();
+    let joined = call(
+        &mut phone,
+        Operation::JoinStatus,
+        json!({"operationId":"join-1"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(joined["state"], "joined");
+
+    // Kept in the profile, with no outside configuration: the server and
+    // the Group joined there.
     drop(phone);
     let mut phone = clean(phone_dir.path(), 2);
     assert_eq!(servers(&mut phone).await[0]["serverId"], id);
+    assert_eq!(
+        call(
+            &mut phone,
+            Operation::Info,
+            json!({"groupId":joined["groupId"]})
+        )
+        .await
+        .unwrap()["name"],
+        "Atlas"
+    );
 
     // The host's own server cannot be removed here; the added one can.
     let desk_servers = servers(&mut desk.profile).await;

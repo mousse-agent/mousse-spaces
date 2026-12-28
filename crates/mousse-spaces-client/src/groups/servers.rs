@@ -264,7 +264,8 @@ pub(super) async fn review(profile: &mut Profile, input: &str) -> Result<Value> 
         },
     );
     Ok(
-        json!({"candidateId":id,"host":format!("{}:{}", c.origin.host(), c.origin.port()),
+        // The same host string groups.join.preview shows for the link.
+        json!({"candidateId":id,"host":c.origin.https(),
         "fingerprint":hex::encode(c.fingerprint),"network":network,"expires":expires}),
     )
 }
