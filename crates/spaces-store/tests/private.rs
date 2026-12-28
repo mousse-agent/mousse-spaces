@@ -208,9 +208,14 @@ impl Atlas {
         if !bots.is_empty() {
             readers.push(self.jo);
         }
+        let readers = sorted(readers);
+        // Sealed to the readers' enrolled devices, as a client does; none
+        // when the request for them is refused (the start is then too).
+        let devices = self.seal_keys(n, spaces_store::PrivatePlace::Channel(channel), &readers);
         let key = EpochKey {
-            readers: sorted(readers),
+            readers,
             bots: bots.to_vec(),
+            devices,
             record: vec![1; 8],
         };
         self.person(n).private_start(
@@ -223,13 +228,25 @@ impl Atlas {
             Some(&mut Keeper),
         )
     }
-    /// A record for exactly the current readers and bots of `conv`.
+    /// The enrolled seal keys of `whose` at `place`, as `n` is given them.
+    fn seal_keys(&self, n: u8, place: spaces_store::PrivatePlace, whose: &[Id]) -> Vec<Vec<u8>> {
+        self.person(n)
+            .private_devices(place, whose)
+            .map(|d| d.into_iter().map(|d| d.seal_key).collect())
+            .unwrap_or_default()
+    }
+    /// A record for exactly the current readers, bots and devices of `conv`.
     fn sealed_now(&self, conv: Id, channel: Id, tag: u8) -> EpochKey {
         let rows = self.person(MINA).private_list(channel).unwrap();
         let row = rows.iter().find(|r| r.id == conv).unwrap();
         EpochKey {
             readers: row.readers.clone(),
             bots: row.bots.clone(),
+            devices: self.seal_keys(
+                MINA,
+                spaces_store::PrivatePlace::Conversation(conv),
+                &row.readers,
+            ),
             record: vec![tag; 8],
         }
     }
@@ -373,6 +390,7 @@ fn a_key_record_is_stored_once_by_a_reader_and_only_for_the_current_readers() {
     let without_owner = EpochKey {
         readers: vec![a.jo],
         bots: vec![],
+        devices: Vec::new(),
         record: vec![1; 8],
     };
     assert!(denied(a.person(JO).private_start(
@@ -636,6 +654,7 @@ fn only_people_who_read_the_channel_and_a_real_parent_make_a_private_conversatio
     let key = EpochKey {
         readers: sorted(vec![a.jo, a.owner]),
         bots: vec![],
+        devices: Vec::new(),
         record: vec![1; 8],
     };
     let first = a.reply(JO, a.jo, conv, conv[0]);
@@ -652,6 +671,7 @@ fn only_people_who_read_the_channel_and_a_real_parent_make_a_private_conversatio
     assert_eq!(a.start(JO, a.jo, conv, a.design, &[], &[]).unwrap(), 1);
     assert_eq!(a.start(JO, a.jo, conv, a.design, &[], &[]).unwrap(), 1);
     let other = EpochKey {
+        devices: Vec::new(),
         record: vec![7; 8],
         ..key.clone()
     };
@@ -792,6 +812,7 @@ fn a_conversation_started_from_the_message_box_has_no_parent_message() {
     let key = EpochKey {
         readers: sorted(vec![a.jo, a.owner]),
         bots: vec![],
+        devices: Vec::new(),
         record: vec![1; 8],
     };
     let start = |under| {
@@ -933,4 +954,54 @@ fn devices_are_given_only_for_those_who_may_read_and_have_enrolled() {
     assert!(devices(MINA, Conversation(conv), &[a.jo])
         .unwrap()
         .is_empty());
+}
+
+#[test]
+fn a_key_record_is_sealed_to_exactly_the_readers_enrolled_unrevoked_devices() {
+    let a = atlas();
+    a.parent(a.general, 1);
+    let conv = [63; 16];
+    // Nobody enrolled yet: the first record is sealed to nobody, and that is exact.
+    a.start(JO, a.jo, conv, a.general, &[], &[]).unwrap();
+    let enroll = |n: u8, tag: u8| a.person(n).private_enroll(&[tag; 65], &[tag; 8]).unwrap();
+    enroll(JO, 2);
+    enroll(MINA, 3);
+    enroll(KIM, 4);
+    // Kim joins: epoch 2, read by Jo, Kim and Mina (the Group owner).
+    a.person(JO).private_add(conv, a.kim).unwrap();
+    let to = |tags: &[u8]| EpochKey {
+        devices: tags.iter().map(|t| vec![*t; 65]).collect(),
+        ..a.sealed_now(conv, a.general, 2)
+    };
+    let changed = |key: EpochKey| {
+        matches!(
+            a.person(JO).private_rekey(conv, 2, &key),
+            Err(StoreError::ReadersChanged)
+        )
+    };
+    assert!(changed(to(&[2, 3])), "Kim's device is missing");
+    assert!(changed(to(&[2, 3, 4, 9])), "an extra device");
+    assert!(changed(to(&[2, 3, 3, 4])), "a device twice");
+    // A bot that does not read the conversation is refused outright.
+    let with_bot = EpochKey {
+        bots: vec![a.build],
+        ..to(&[2, 3, 4])
+    };
+    assert!(denied(a.person(JO).private_rekey(conv, 2, &with_bot)));
+
+    // Kim's device is revoked: sealing to it is refused, leaving it out is exact.
+    let kim_device = a
+        .person(KIM)
+        .devices(1, None, false)
+        .unwrap()
+        .devices
+        .iter()
+        .find(|d| d.current)
+        .unwrap()
+        .id;
+    a.apply(MINA, 46, RevokeDevice(kim_device));
+    assert!(changed(to(&[2, 3, 4])), "a revoked device");
+    a.person(JO).private_rekey(conv, 2, &to(&[2, 3])).unwrap();
+    // The same record again is the same store.
+    a.person(JO).private_rekey(conv, 2, &to(&[2, 3])).unwrap();
 }

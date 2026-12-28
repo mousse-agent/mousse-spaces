@@ -66,7 +66,8 @@ fn fits(body: Vec<u8>) -> Result<Vec<u8>> {
 }
 
 /// Whom `record` was sealed for, once it is signed and names this Group,
-/// conversation and epoch. The store checks they are the readers and bots.
+/// conversation and epoch. The store checks they are the readers and bots,
+/// and that the devices it was sealed to are exactly theirs.
 fn sealed_for(group: Id, id: Id, epoch: u64, record: Vec<u8>) -> Result<EpochKey> {
     let r = spaces_seal::KeyRecord::decode(&record).map_err(|_| InvalidRecord)?;
     r.verify().map_err(|_| InvalidRecord)?;
@@ -76,6 +77,11 @@ fn sealed_for(group: Id, id: Id, epoch: u64, record: Vec<u8>) -> Result<EpochKey
     Ok(EpochKey {
         readers: r.readers,
         bots: r.bots,
+        devices: r
+            .sealed
+            .iter()
+            .map(|(device, _)| device.as_bytes().to_vec())
+            .collect(),
         record,
     })
 }

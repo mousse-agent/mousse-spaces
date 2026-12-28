@@ -120,11 +120,15 @@ pub struct PrivateEntry {
 
 /// A key record offered for the current epoch. The store does not read
 /// `record`; it keeps whom it was sealed for and checks they are exactly the
-/// conversation's readers and bots now.
+/// conversation's readers and bots now, and that it was sealed to exactly
+/// their enrolled, unrevoked devices.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EpochKey {
     pub readers: Vec<Id>,
     pub bots: Vec<Id>,
+    /// The seal keys the record was sealed to, as the server layer read them
+    /// from the signed record.
+    pub devices: Vec<Vec<u8>>,
     pub record: Vec<u8>,
 }
 
@@ -499,12 +503,44 @@ fn members(db: &Connection, id: Id) -> Result<(Vec<Id>, Vec<Id>)> {
     ))
 }
 
+/// The enrolled seal keys of the unrevoked devices of `readers`, sorted and
+/// without repeats. A bot reads on its owner's devices, and its owner is a
+/// reader, so this is every device a key record must be sealed to.
+fn recipients(db: &Connection, readers: &[Id]) -> Result<Vec<Vec<u8>>> {
+    if !crate::bots::has_table(db, "private_seal_keys")? {
+        return Ok(Vec::new());
+    }
+    let mut q = db.prepare(
+        "SELECT s.seal_key FROM devices d
+         JOIN private_seal_keys s ON s.device=d.id AND s.member=d.member_id
+         WHERE d.member_id=? AND NOT d.revoked",
+    )?;
+    let mut out = Vec::new();
+    for reader in readers {
+        let rows = q.query_map([reader], |r| r.get::<_, Vec<u8>>(0))?;
+        for key in rows {
+            out.push(key?);
+        }
+    }
+    out.sort();
+    out.dedup();
+    Ok(out)
+}
+
 /// Keep `key` as the record of `epoch`, once. It must be sealed for exactly
-/// the current readers and bots; the same record again is the same store.
+/// the current readers and bots, and to exactly their enrolled, unrevoked
+/// devices: a missing, extra or revoked one is refused with
+/// [`crate::Error::ReadersChanged`], so the sender seals again. The same
+/// record again is the same store.
 fn store_key(db: &Connection, id: Id, epoch: u64, key: &EpochKey) -> Result<()> {
     let (readers, bots) = members(db, id)?;
     if key.record.is_empty() || sorted(&key.readers) != readers || sorted(&key.bots) != bots {
         return Err(Denied.into());
+    }
+    let mut devices = key.devices.clone();
+    devices.sort();
+    if devices.windows(2).any(|w| w[0] == w[1]) || devices != recipients(db, &readers)? {
+        return Err(crate::Error::ReadersChanged);
     }
     if let Some(record) = db
         .query_row(
@@ -1378,6 +1414,7 @@ mod tests {
         let sealed = EpochKey {
             readers: vec![g.owner],
             bots: vec![],
+            devices: Vec::new(),
             record: vec![1],
         };
         mina()
@@ -1462,6 +1499,7 @@ mod tests {
         let sealed = EpochKey {
             readers: readers.clone(),
             bots: vec![],
+            devices: Vec::new(),
             record: vec![1],
         };
         let first = msg(conv, 2, "sealed");
