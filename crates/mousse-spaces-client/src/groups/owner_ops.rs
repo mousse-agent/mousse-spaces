@@ -216,12 +216,15 @@ pub(crate) fn request_features(
 /// Plus-hosted Groups alike: the same native code runs over the Group's own
 /// session, opened with its member pass, behind the same route gate
 /// (`reachable`). Policy reads and wakes also need the Group's policy state
-/// to verify now.
+/// to verify now. The bot's draft calls (`DRAFT_METHODS`) also need `draft`:
+/// approvals offered to this owner, personal bots offered, and a personal
+/// bot of theirs run here.
 pub(crate) fn policy_features(
     desktop_v2: bool,
     hosted: bool,
     supported: bool,
     policy_verified: bool,
+    draft: bool,
 ) -> Vec<&'static str> {
     if !desktop_v2 || !supported {
         return Vec::new();
@@ -235,6 +238,9 @@ pub(crate) fn policy_features(
     ];
     if policy_verified {
         methods.extend(POLICY_AND_WAKE);
+        if draft {
+            methods.extend(DRAFT_METHODS);
+        }
     }
     methods
 }
@@ -245,22 +251,6 @@ pub(crate) const DRAFT_METHODS: [&str; 3] = [
     "groups.approvals.draft.supply",
     "groups.approvals.draft.fail",
 ];
-
-/// The draft calls one Group's `groups.features` lists: a version 2 desktop
-/// session only, where this Group offers approvals (verified policy state),
-/// personal bots, and this profile runs a personal bot it admitted there.
-pub(crate) fn draft_features(
-    desktop_v2: bool,
-    approvals: bool,
-    personal: bool,
-    runs: bool,
-) -> Vec<&'static str> {
-    if desktop_v2 && approvals && personal && runs {
-        DRAFT_METHODS.to_vec()
-    } else {
-        Vec::new()
-    }
-}
 
 /// Whether this profile runs a personal bot it admitted in `scope`: committed
 /// in its admission journal, with the bot's key held here. No network.
@@ -997,19 +987,30 @@ mod tests {
             // Never among the requests and approvals every session gets.
             assert!(!request_features(true, true, true, true).contains(&name));
         }
-        // Per Group: only on a version 2 desktop, with approvals and
-        // personal bots offered, and a personal bot run here.
-        assert_eq!(
-            draft_features(true, true, true, true),
-            DRAFT_METHODS.to_vec()
-        );
-        for (v2, approvals, personal, runs) in [
+        // Per Group, on the owner's path only: a version 2 desktop, private,
+        // the owner stream and a confirming authority, the policy state
+        // verified, and `draft` (approvals and personal bots offered, a
+        // personal bot run here).
+        let owner = policy_features(true, false, true, true, true);
+        assert!(DRAFT_METHODS.iter().all(|n| owner.contains(n)), "{owner:?}");
+        assert_eq!(policy_features(true, true, true, true, true), owner);
+        let drafts = |m: Vec<&str>| m.iter().any(|n| n.starts_with("groups.approvals.draft."));
+        for (v2, supported, verified, draft) in [
+            // A version 1 or phone session.
             (false, true, true, true),
+            // No private, owner stream or confirming authority.
             (true, false, true, true),
+            // The policy state (so approvals) not verified.
             (true, true, false, true),
+            // A member: no personal bot of theirs run here, or none offered.
             (true, true, true, false),
         ] {
-            assert!(draft_features(v2, approvals, personal, runs).is_empty());
+            assert!(!drafts(policy_features(
+                v2, false, supported, verified, draft
+            )));
+            assert!(!drafts(policy_features(
+                v2, true, supported, verified, draft
+            )));
         }
     }
 
@@ -1147,21 +1148,24 @@ mod tests {
             assert!(crate::CAPABILITIES.contains(name), "{name} not at hello");
             assert!(!crate::PRIVATE_ONLY.contains(name), "{name} not for hosted");
         }
-        let all = policy_features(true, false, true, true);
+        let all = policy_features(true, false, true, true, false);
         assert_eq!(all.len(), unsupported.len());
         assert!(unsupported.iter().all(|n| all.contains(n)));
         // Without the policy state verified: publication and receipts only.
-        assert_eq!(policy_features(true, false, true, false).len(), 4);
-        assert!(!policy_features(true, false, true, false).contains(&"groups.wake.take"));
+        assert_eq!(policy_features(true, false, true, false, false).len(), 4);
+        assert!(!policy_features(true, false, true, false, false).contains(&"groups.wake.take"));
         // A Plus-hosted Group: the same, publication and receipts always,
         // policy reads and wakes with the policy state verified.
-        assert_eq!(policy_features(true, true, true, true), all);
-        assert_eq!(policy_features(true, true, true, false), published.to_vec());
+        assert_eq!(policy_features(true, true, true, true, false), all);
+        assert_eq!(
+            policy_features(true, true, true, false, false),
+            published.to_vec()
+        );
         // Never a version 1 or phone session, or without private, the owner
         // stream and a confirming authority, hosted or not.
         for hosted in [false, true] {
-            assert!(policy_features(false, hosted, true, true).is_empty());
-            assert!(policy_features(true, hosted, false, true).is_empty());
+            assert!(policy_features(false, hosted, true, true, false).is_empty());
+            assert!(policy_features(true, hosted, false, true, false).is_empty());
         }
         for name in owner {
             assert!(crate::CAPABILITIES.contains(&name), "{name}");

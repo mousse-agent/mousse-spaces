@@ -522,19 +522,14 @@ pub(super) async fn features(profile: &mut Profile, input: &str) -> Result<Value
     );
     let approvals = requests.contains(&"groups.approvals.list");
     methods.extend(requests);
-    // The bot's draft: the owner's version 2 desktop, for a personal bot it
-    // runs here.
-    methods.extend(super::owner_ops::draft_features(
-        profile.hosted_visible,
-        approvals,
-        personal,
-        runs,
-    ));
+    // The bot's draft calls ride the owner's version 2 path: approvals
+    // offered, personal bots offered, and a personal bot of theirs run here.
     methods.extend(super::owner_ops::policy_features(
         profile.hosted_visible,
         hosted,
         private_offered && client.supports_owner_stream() && authority.known(),
         policy_verified,
+        approvals && personal && runs,
     ));
     // Agreements and receipts live in this member's sealed owner stream and
     // need a verified authority for it: a Local or Keepers genesis, owner
