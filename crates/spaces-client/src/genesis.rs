@@ -25,6 +25,8 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
             owner_stay: self.member,
             writer: self.server.fingerprint(),
             created_at,
+            // Naming the keeper and witness here is client work still to land.
+            keepers: None,
         };
         Ok(record.signed_with(self.device)?)
     }

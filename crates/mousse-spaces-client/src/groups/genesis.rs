@@ -260,6 +260,7 @@ mod tests {
                 owner_stay: [owner; 16],
                 writer: [9; 32],
                 created_at: 1,
+                keepers: None,
             },
             owner_changed: changed,
         })
