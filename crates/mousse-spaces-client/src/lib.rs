@@ -46,6 +46,7 @@ impl From<Error> for Failure {
             Error::Pairing => Self("pairing_failed"),
             Error::UpdateRequired => Self("update_required"),
             Error::ResetRequired => Self("reset_required"),
+            Error::ReadersChanged => Self("readers_changed"),
             Error::StorageUnavailable | Error::Outbox => STORAGE,
             _ => Self("unavailable"),
         }
@@ -98,6 +99,28 @@ pub enum Operation {
     RightsRead,
     #[serde(rename = "groups.rights.save")]
     RightsSave,
+    #[serde(rename = "groups.private.channels")]
+    PrivateChannels,
+    #[serde(rename = "groups.private.list")]
+    PrivateList,
+    #[serde(rename = "groups.private.start")]
+    PrivateStart,
+    #[serde(rename = "groups.private.open")]
+    PrivateOpen,
+    #[serde(rename = "groups.private.history")]
+    PrivateHistory,
+    #[serde(rename = "groups.private.send")]
+    PrivateSend,
+    #[serde(rename = "groups.private.people")]
+    PrivatePeople,
+    #[serde(rename = "groups.private.preview")]
+    PrivatePreview,
+    #[serde(rename = "groups.private.status")]
+    PrivateStatus,
+    #[serde(rename = "groups.private.drafts.list")]
+    PrivateDraftsList,
+    #[serde(rename = "groups.private.drafts.save")]
+    PrivateDraftsSave,
     #[serde(rename = "groups.open")]
     Open,
     #[serde(rename = "groups.send")]
@@ -209,7 +232,7 @@ pub const PRIVATE_ONLY: [&str; 6] = [
 ];
 
 /// Every operation, advertised by a version 2 `hello`.
-pub const CAPABILITIES: [&str; 67] = [
+pub const CAPABILITIES: [&str; 76] = [
     "groups.list",
     "groups.info",
     "groups.channels.info",
@@ -220,6 +243,15 @@ pub const CAPABILITIES: [&str; 67] = [
     "groups.roles.remove",
     "groups.rights.read",
     "groups.rights.save",
+    "groups.private.channels",
+    "groups.private.list",
+    "groups.private.start",
+    "groups.private.open",
+    "groups.private.history",
+    "groups.private.send",
+    "groups.private.people",
+    "groups.private.preview",
+    "groups.private.status",
     "groups.roles",
     "groups.rights.answer",
     "groups.bots.reply.checked",
