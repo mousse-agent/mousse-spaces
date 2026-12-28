@@ -7439,19 +7439,10 @@ async fn a_local_mode_personal_add_completes_with_one_visible_bot() {
     task.await.unwrap().unwrap();
 }
 
-/// A local-mode Group with a personal bot of Mina's granted `answer` to the
-/// Design role (Kim and Lee): its store, Group, bot and the two members.
-fn agreement_group(
-    root: &Path,
-) -> (
-    Service,
-    spaces_store::Created,
-    [u8; 16],
-    [u8; 16],
-    [u8; 16],
-    [u8; 16],
-) {
-    use spaces_core::{rights::AnswerRight, wire::Mutation};
+/// A local-mode Group of Mina's with Kim and Lee and an empty Design role:
+/// its store, Group, the two members and the role. The personal bot is
+/// admitted by the test's own profile ([`admit_notes`]).
+fn agreement_group(root: &Path) -> (Service, spaces_store::Created, [u8; 16], [u8; 16], [u8; 16]) {
     let mut store = Service::open(root).unwrap();
     let g = store.create(&key(3), [1; 16], "Atlas", "Mina").unwrap();
     local_genesis(&store, g.group, g.owner, 3);
@@ -7480,39 +7471,50 @@ fn agreement_group(
         Command::SaveRole {
             role,
             name: "Design".into(),
-            members: vec![kim, lee],
+            members: vec![],
         },
     )
     .unwrap();
-    let signed = |op: u8, action: Action| {
-        let raw = Mutation {
-            op: [op; 16],
-            revision: Some(rev(&mina)),
-            action,
-        }
-        .signed(&key(3), Some(g.group), Some(g.owner), 100);
-        mina.apply_signed(&raw, 1).unwrap().0.id
-    };
-    let bot = signed(
-        5,
-        Action::RegisterPersonalBot {
-            name: "Notes".into(),
-            key: key(20).public_key(),
-        },
+    drop(mina);
+    (store, g, kim, lee, role)
+}
+
+/// Mina's personal bot Notes, admitted for real with `answer` to Design
+/// while it is empty; then Kim and Lee join Design, so each join waits for
+/// Mina's agreement. Returns the bot ID.
+fn admit_notes(
+    p: &mut Pipe,
+    handle: &Value,
+    g: &spaces_store::Created,
+    kim: [u8; 16],
+    lee: [u8; 16],
+    role: [u8; 16],
+) -> [u8; 16] {
+    let at = json!({"groupId":handle});
+    let me = ask(p, "groups.info", &at)["result"]["myMemberId"].clone();
+    let roster = ask(p, "groups.personal.list", &at)["result"].clone();
+    let add = json!({"groupId":handle,"channelId":hex::encode(g.general),"mousseBotId":"notes",
+        "opId":"add-notes","snapshotId":roster["snapshotId"],"rolesVersion":roster["rolesVersion"],
+        "digest":"d".repeat(64),
+        "admission":{"owner":me,"name":"Notes","about":"","skills":[],"grants":[
+            {"ability":"answer","abilityVersion":1,"scope":[],"to":[{"role":hex::encode(role)}],
+             "agreed":[],"groupOwner":me,"alone":false}]}});
+    let added = ask(p, "groups.personal.add", &add);
+    let bot = added["result"]["botId"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{added}"))
+        .to_owned();
+    let version = ask(p, "groups.roles.list", &at)["result"]["version"].clone();
+    let mut members = vec![hex::encode(kim), hex::encode(lee)];
+    members.sort();
+    let saved = ask(
+        p,
+        "groups.roles.save",
+        &json!({"groupId":handle,"opId":"design-join","expectedVersion":version,
+            "roleId":hex::encode(role),"name":"Design","memberIds":members}),
     );
-    signed(6, Action::ApproveBot(bot));
-    signed(
-        7,
-        Action::SetAnswerRight {
-            bot,
-            right: AnswerRight {
-                everyone: false,
-                roles: vec![role],
-                people: vec![],
-            },
-        },
-    );
-    (store, g, bot, kim, lee, role)
+    assert!(saved["result"].is_object(), "{saved}");
+    hex::decode(bot).unwrap().try_into().unwrap()
 }
 
 /// One call while a watch may push events: the reply to this request,
@@ -7534,7 +7536,7 @@ fn ask(p: &mut Pipe, op: &str, input: &Value) -> Value {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn local_mode_agreements_and_receipts_against_a_real_server() {
     let root = Box::leak(Box::new(tempfile::tempdir().unwrap()));
-    let (store, g, bot, kim, lee, role) = agreement_group(root.path());
+    let (store, g, kim, lee, role) = agreement_group(root.path());
     let (e, stop, task) = serve(store).await;
     let profile = tempfile::tempdir().unwrap();
     let dir = profile.path();
@@ -7550,6 +7552,7 @@ async fn local_mode_agreements_and_receipts_against_a_real_server() {
         &json!({"groupId":handle,"channelIds":[hex::encode(g.general)]}),
     );
     assert!(watched["result"].is_object(), "{watched}");
+    let bot = admit_notes(&mut p, &handle, &g, kim, lee, role);
     // Offered on this verified local Group.
     let methods =
         ask(&mut p, "groups.features", &json!({"groupId":handle}))["result"]["methods"].clone();
@@ -7611,13 +7614,31 @@ async fn local_mode_agreements_and_receipts_against_a_real_server() {
     let left = after["agreements"].as_array().unwrap();
     assert_eq!(left.len(), 1, "{after}");
     assert_eq!(left[0]["memberId"], hex::encode(lee));
-    // KNOWN GAP (personal rights.save, not this op): a personal bot's server
-    // right that names a role lets every member of it ask, agreed or not.
-    // Here the role covers Kim already, so the grant adds nobody.
+    // The yes is in the sealed record: Kim's exact join is agreed, the role
+    // stays the holder, and the rights version moved by one.
     let to = after["abilities"][0]["to"].to_string();
     assert!(
         to.contains(&hex::encode(role)) && !to.contains(&hex::encode(kim)),
         "{to}"
+    );
+    assert_eq!(
+        after["version"],
+        json!(version.as_u64().unwrap() + 1),
+        "{after}"
+    );
+    let mut runner_at = at.clone();
+    runner_at["includeRunner"] = json!(true);
+    let sealed = ask(&mut p, "groups.rights.read", &runner_at)["result"].clone();
+    let agreed = sealed["runner"]["admission"]["grants"][0]["agreed"].clone();
+    assert_eq!(
+        agreed
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|j| j["stay"].clone())
+            .collect::<Vec<_>>(),
+        [json!(hex::encode(kim))],
+        "{sealed}"
     );
 
     // The same opId: the first decision, nothing new; other input conflicts.
@@ -7650,10 +7671,17 @@ async fn local_mode_agreements_and_receipts_against_a_real_server() {
     )["result"]
         .clone();
     assert_eq!(no["agreements"], json!([]), "{no}");
-    // A no adds nobody (the role-wide gap above still lets Lee ask).
+    // A no adds nobody: Lee's join is not agreed in the sealed record.
     assert!(!no["abilities"][0]["to"]
         .to_string()
         .contains(&hex::encode(lee)));
+    let sealed = ask(&mut p, "groups.rights.read", &runner_at)["result"].clone();
+    assert!(
+        !sealed["runner"]["admission"]["grants"][0]["agreed"]
+            .to_string()
+            .contains(&hex::encode(lee)),
+        "{sealed}"
+    );
     assert_eq!(
         ask(
             &mut p,
@@ -7663,21 +7691,8 @@ async fn local_mode_agreements_and_receipts_against_a_real_server() {
         "stale_revision"
     );
 
-    // Receipts: this profile runs the bot (its key kept as an admission does).
+    // Receipts: this profile runs the bot (its admission kept its key).
     close(p);
-    rusqlite::Connection::open(dir.join("client.sqlite"))
-        .unwrap()
-        .execute(
-            "INSERT INTO bot_keys(scope,op_id,name,secret,bot,removed) VALUES(?,?,?,?,?,0)",
-            rusqlite::params![
-                handle.as_str().unwrap(),
-                "add-1",
-                "Notes",
-                vec![20u8; 32],
-                bot.to_vec()
-            ],
-        )
-        .unwrap();
     let mut p = Pipe::start(dir);
     p.hello();
     p.call(
@@ -7746,7 +7761,7 @@ async fn local_mode_agreements_and_receipts_against_a_real_server() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_owner_change_leaves_no_earlier_term_to_agree_under() {
     let root = Box::leak(Box::new(tempfile::tempdir().unwrap()));
-    let (store, g, bot, kim, _lee, _role) = agreement_group(root.path());
+    let (store, g, kim, lee, role) = agreement_group(root.path());
     let (e, stop, task) = serve(store).await;
     let (mina_dir, kim_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     #[cfg(unix)]
@@ -7764,8 +7779,38 @@ async fn an_owner_change_leaves_no_earlier_term_to_agree_under() {
         &json!({"groupId":mh,"channelIds":[hex::encode(g.general)]}),
     );
     ask(&mut m, "groups.private.channels", &json!({"groupId":mh}));
+    let bot = admit_notes(&mut m, &mh, &g, kim, lee, role);
     let at = json!({"groupId":mh,"botId":hex::encode(bot)});
+    let both = ask(&mut m, "groups.rights.read", &at)["result"].clone();
+    assert_eq!(both["agreements"].as_array().unwrap().len(), 2, "{both}");
+    let for_lee = both["agreements"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["memberId"] == hex::encode(lee))
+        .unwrap()
+        .clone();
+    // Lee leaves Design: Lee's join is no longer pending, and deciding it
+    // is stale.
+    let version =
+        ask(&mut m, "groups.roles.list", &json!({"groupId":mh}))["result"]["version"].clone();
+    let saved = ask(
+        &mut m,
+        "groups.roles.save",
+        &json!({"groupId":mh,"opId":"design-lee-out","expectedVersion":version,
+            "roleId":hex::encode(role),"name":"Design","memberIds":[hex::encode(kim)]}),
+    );
+    assert!(saved["result"].is_object(), "{saved}");
     let before = ask(&mut m, "groups.rights.read", &at)["result"].clone();
+    let left = before["agreements"].as_array().unwrap();
+    assert_eq!(left.len(), 1, "{before}");
+    assert_eq!(left[0]["memberId"], hex::encode(kim));
+    let gone = json!({"groupId":mh,"opId":"lee-gone","expectedVersion":before["version"],
+        "botId":hex::encode(bot),"agreementId":for_lee["agreementId"],"yes":true});
+    assert_eq!(
+        ask(&mut m, "groups.rights.agree", &gone)["error"],
+        "stale_revision"
+    );
     let agreement = before["agreements"][0].clone();
     assert!(agreement.is_object(), "{before}");
 

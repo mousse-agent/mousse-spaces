@@ -284,6 +284,8 @@ impl Ports for Native<'_> {
             };
             super::policy::state(&mut source, group).await?
         };
+        // A personal bot's rights in this state are its owner's sealed grants,
+        // merged by the policy source (`policy_local`, one shared reader).
         if term(&self.profile.groups, group).await? != before {
             return Err(CANNOT_CHECK);
         }
@@ -336,6 +338,22 @@ impl Ports for Native<'_> {
             return Ok(());
         };
         let bot = super::fixed::<16>(&s.bot_id)?;
+        // A personal bot: the yes goes into its sealed record, at the next
+        // rights version. The server keeps no holders for it.
+        if super::personal::admitted(&self.profile.db, &self.handle, &bot)? {
+            let (Some(role), Some(join)) = (&s.role_id, &s.join_id) else {
+                return Err(CANNOT_CHECK);
+            };
+            return super::personal_io::agree_join(
+                self.profile,
+                &self.handle,
+                bot,
+                role,
+                &s.stay,
+                join,
+            )
+            .await;
+        }
         let person = super::fixed::<16>(&s.member_id)?;
         let role = super::fixed::<16>(s.role_id.as_deref().unwrap_or_default())?;
         let mut client = super::connect(&self.profile.groups, &self.handle).await?;
