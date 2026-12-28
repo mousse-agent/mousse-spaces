@@ -615,8 +615,10 @@ mod tests {
                 .unwrap()
                 .keys()
                 .cloned()
-                .collect::<Vec<_>>(),
+                .collect::<std::collections::BTreeSet<_>>(),
             ["ability", "askerId", "at", "botIds", "id", "result"]
+                .map(String::from)
+                .into()
         );
         let next = first["next"].as_str().unwrap().to_owned();
         let second = page(&mut f, Some(&next)).unwrap();
