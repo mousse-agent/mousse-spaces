@@ -833,6 +833,7 @@ async fn session(
                     | "private.add"
                     | "private.remove"
                     | "private.rekey"
+                    | "private.devices"
             )
         }) else {
             let _ = timeout(

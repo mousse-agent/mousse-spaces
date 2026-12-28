@@ -741,6 +741,8 @@ impl Engine {
                     ("update_required", 0)
                 } else if err.is::<ResetRequired>() {
                     ("reset_required", 0)
+                } else if err.is::<crate::private::InvalidRecord>() {
+                    ("invalid_record", 0)
                 } else {
                     failure(err.downcast_ref::<spaces_store::Error>(), established, find)
                 };
@@ -1157,12 +1159,19 @@ impl Engine {
                         body
                     }
                     "private.list" => crate::private::list(&session, &r.body)?,
-                    "private.start" => crate::private::start(&session, &r.body)?,
+                    "private.start" => {
+                        let group = proof.group().ok_or(wire::Invalid)?;
+                        crate::private::start(&session, group, &r.body)?
+                    }
                     "private.send" => crate::private::send(&session, &r.body)?,
                     "private.open" => crate::private::open(&session, &r.body)?,
                     "private.add" => crate::private::add(&session, &r.body)?,
                     "private.remove" => crate::private::remove(&session, &r.body)?,
-                    "private.rekey" => crate::private::rekey(&session, &r.body)?,
+                    "private.rekey" => {
+                        let group = proof.group().ok_or(wire::Invalid)?;
+                        crate::private::rekey(&session, group, &r.body)?
+                    }
+                    "private.devices" => crate::private::devices(&session, &r.body)?,
                     "channel.roster" => {
                         let (channel, list, after, limit) = ChannelRoster::parse(&r.body)?;
                         session

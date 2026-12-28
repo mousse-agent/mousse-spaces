@@ -11,6 +11,7 @@ workspace = true
 [dependencies]
 spaces-store.workspace = true
 spaces-core.workspace = true
+spaces-seal = { path = "../spaces-seal" }
 getrandom.workspace = true
 hex.workspace = true
 sha2.workspace = true
