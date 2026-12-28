@@ -455,6 +455,10 @@ async fn serve(
                                     | Operation::TransferPending
                                     | Operation::TransferAccept
                                     | Operation::TransferStatus
+                                    | Operation::OwnerRequests
+                                    | Operation::OwnerCommit
+                                    | Operation::OwnerJournalRead
+                                    | Operation::OwnerJournalAppend
                             ) =>
                     {
                         p.request(op, input).await.map_err(|e| e.code())

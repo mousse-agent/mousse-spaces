@@ -419,18 +419,107 @@ fn token(s: &str) -> bool {
 
 /// A stored record is usable only if its prompt digest is the one bound to
 /// it. Anything else is refused, never shown.
+/// A public ID: 16 bytes as lowercase hex (member, bot, channel, message,
+/// conversation). Never a device key, seal key or anything private.
+fn public_id(s: &str) -> bool {
+    s.len() == 32 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Desktop `inputs.ts` `visible`: not blank, no control, format or line
+/// and paragraph separator characters.
+fn shown(s: &str) -> bool {
+    !s.trim().is_empty()
+        && !s.contains(['\n', '\u{2028}', '\u{2029}'])
+        && super::approvals::visible(s)
+}
+
+/// `new Date(..).toISOString()`: `YYYY-MM-DDTHH:MM:SS.sssZ`.
+fn iso_time(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() == 24
+        && b.iter().enumerate().all(|(i, c)| match i {
+            4 | 7 => *c == b'-',
+            10 => *c == b'T',
+            13 | 16 => *c == b':',
+            19 => *c == b'.',
+            23 => *c == b'Z',
+            _ => c.is_ascii_digit(),
+        })
+}
+
+/// Desktop's invitee check: `^[^\s@,;<>]+@[^\s@,;<>]+$`.
+fn invitee(s: &str) -> bool {
+    let bad = |c: char| c.is_whitespace() || matches!(c, '@' | ',' | ';' | '<' | '>');
+    match s.split_once('@') {
+        Some((a, b)) => {
+            !a.is_empty() && !b.is_empty() && !a.chars().any(bad) && !b.chars().any(bad)
+        }
+        None => false,
+    }
+}
+
+/// The exact input of a Calendar call, as desktop `inputs.ts` `fields`
+/// lays it out: Calendar, Start, End, then for `create_event` a Title and
+/// one Invite per invitee, in that order and nothing else.
+pub fn canonical_input(ability: &str, input: &[ExactField]) -> bool {
+    let at = |i: usize, label: &str| input.get(i).is_some_and(|f| f.label == label);
+    if !(at(0, "Calendar") && at(1, "Start") && at(2, "End")) {
+        return false;
+    }
+    let (start, end) = (&input[1].value, &input[2].value);
+    if !shown(&input[0].value) || !iso_time(start) || !iso_time(end) || start >= end {
+        return false;
+    }
+    match ability {
+        "free_busy" => input.len() == 3,
+        "create_event" => {
+            at(3, "Title")
+                && shown(&input[3].value)
+                && input[4..]
+                    .iter()
+                    .all(|f| f.label == "Invite" && shown(&f.value) && invitee(&f.value))
+        }
+        _ => false,
+    }
+}
+
+fn actor_ok(a: &Actor) -> bool {
+    public_id(&a.member_id) && public_id(&a.stay)
+}
+
+/// A stored record is usable only with public IDs throughout, a canonical
+/// input, and the prompt digest bound to it. Anything else is refused,
+/// never shown.
 fn checked(s: &Stored) -> Result<()> {
     let r = &s.record;
-    if ![
-        &r.group_id,
-        &r.channel_id,
-        &r.request_id,
-        &r.message_id,
-        &r.bot_id,
-    ]
-    .iter()
-    .all(|t| token(t))
-    {
+    let ids_ok = token(&r.group_id)
+        && token(&r.request_id)
+        && [&r.channel_id, &r.message_id, &r.bot_id]
+            .iter()
+            .all(|t| public_id(t))
+        && r.conversation_id.as_deref().is_none_or(public_id)
+        && actor_ok(&r.asker)
+        && r.answer_readers.iter().all(|t| public_id(t));
+    let status_ok = match &r.status {
+        Status::Plain(_) | Status::Bare(_) => true,
+        Status::Private(p) => p.opens.as_deref().is_none_or(public_id),
+        Status::Steered(st) => st.allowed.iter().all(|t| public_id(t)),
+        Status::MayHaveRun(m) => {
+            public_id(&m.resource_owner) && m.opens.as_deref().is_none_or(public_id)
+        }
+        Status::Waiting(w) => public_id(&w.owner),
+        Status::Ended(e) => e.owner.as_deref().is_none_or(public_id),
+        Status::Confirm(c) => {
+            let p = &c.prompt;
+            public_id(&c.approver)
+                && p.to_bot_id.as_deref().is_none_or(public_id)
+                && p.receivers
+                    .iter()
+                    .all(|x| public_id(&x.member_id) && x.bot_id.as_deref().is_none_or(public_id))
+                && canonical_input(&p.ability, &p.input)
+        }
+    };
+    if !ids_ok || !status_ok {
         return fail();
     }
     if let Status::Confirm(c) = &r.status {
@@ -882,7 +971,9 @@ async fn snapshot<S: OwnerStreams>(
     op: Option<&str>,
 ) -> Result<(Snapshot, Id)> {
     let (actor, id) = s.actor(group).await?;
-    if !token(&actor.member_id) || !token(&actor.stay) {
+    // The requester's current membership, from the authenticated session:
+    // every record, receipt and write is checked against exactly this.
+    if !actor_ok(&actor) {
         return fail();
     }
     let (head, raw) = s.load(group, STREAM).await?;
@@ -1058,6 +1149,34 @@ pub async fn mine<S: OwnerStreams>(s: &mut S, input: &str, now: u64) -> Result<J
     change(s, Operation::Mine(crate::object(input)?), now).await
 }
 
+/// A delegated step as it stands now, for `publication.rs`: the versions
+/// it was checked against, until when it holds, and where its answer or
+/// returned result may go.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StepCheck {
+    pub audience_version: u64,
+    pub source_version: String,
+    pub rights_version: String,
+    pub expires: u64,
+    pub conversation_id: Option<String>,
+    pub return_to: Option<String>,
+}
+
+/// The signed chain up to `step`, verified now. Fails closed: the steps a
+/// bot signed are not kept anywhere this device can read and verify them,
+/// and the rights and source versions need the policy source
+/// (`policy.rs`), which has no implementation yet. Never `Ok(None)` for
+/// "absent": that would read as stale, not unknown.
+pub(crate) async fn verified_step(
+    _profile: &mut super::Profile,
+    _group: &str,
+    _request: &str,
+    _step: &str,
+    _now: u64,
+) -> Result<Option<StepCheck>> {
+    Err(CANNOT_CHECK)
+}
+
 /// `groups.owner.requests` (desktop only): `ListInput` or an operation's
 /// input. With an opId, the committed identity under it, if any.
 pub async fn owner_requests<S: OwnerStreams>(s: &mut S, input: &str) -> Result<Json> {
@@ -1170,22 +1289,22 @@ mod tests {
 
     fn me() -> Actor {
         Actor {
-            member_id: "m1".into(),
-            stay: "s1".into(),
+            member_id: "0000000000000000000000000000aa01".into(),
+            stay: "0000000000000000000000000000bb01".into(),
         }
     }
 
     fn record(version: u64, status: Status) -> RequestRecord {
         RequestRecord {
             group_id: "g".into(),
-            channel_id: "c".into(),
+            channel_id: "0000000000000000000000000000cc01".into(),
             conversation_id: None,
             request_id: "r".into(),
             version,
-            message_id: "msg".into(),
-            bot_id: "b".into(),
+            message_id: "0000000000000000000000000000dd01".into(),
+            bot_id: "0000000000000000000000000000ee01".into(),
             asker: me(),
-            answer_readers: vec!["s1".into()],
+            answer_readers: vec!["0000000000000000000000000000bb01".into()],
             status,
         }
     }
@@ -1198,8 +1317,20 @@ mod tests {
             ability: "create_event".into(),
             input: vec![
                 ExactField {
+                    label: "Calendar".into(),
+                    value: "work".into(),
+                },
+                ExactField {
                     label: "Start".into(),
                     value: "2026-12-28T10:00:00.000Z".into(),
+                },
+                ExactField {
+                    label: "End".into(),
+                    value: "2026-12-28T11:00:00.000Z".into(),
+                },
+                ExactField {
+                    label: "Title".into(),
+                    value: "Launch".into(),
                 },
                 ExactField {
                     label: "Invite".into(),
@@ -1217,10 +1348,17 @@ mod tests {
                 state: StateKind::Waiting,
             }),
         );
-        prompt.digest = prompt_digest("g", &r, STEP, ConfirmNotice::ConfirmAction, "s1", &prompt);
+        prompt.digest = prompt_digest(
+            "g",
+            &r,
+            STEP,
+            ConfirmNotice::ConfirmAction,
+            "0000000000000000000000000000bb01",
+            &prompt,
+        );
         r.status = Status::Confirm(Confirm {
             notice: ConfirmNotice::ConfirmAction,
-            approver: "s1".into(),
+            approver: "0000000000000000000000000000bb01".into(),
             prompt,
         });
         Stored {
@@ -1272,15 +1410,15 @@ mod tests {
         assert_eq!(view["confirm"]["as"], "asker");
         // Not a reader: nothing. Expired: nothing.
         let other = Actor {
-            member_id: "m2".into(),
-            stay: "s2".into(),
+            member_id: "0000000000000000000000000000aa02".into(),
+            stay: "0000000000000000000000000000bb02".into(),
         };
         assert_eq!(project(&s.record, &other, 10).unwrap(), None);
         assert_eq!(project(&s.record, &me(), 1_000).unwrap(), None);
         // The snapshot leaves out records this reader may not read.
         let mut hidden = prompted(1, "a@b.c");
         hidden.record.request_id = "r2".into();
-        hidden.record.answer_readers = vec!["s2".into()];
+        hidden.record.answer_readers = vec!["0000000000000000000000000000bb02".into()];
         let out = snap(vec![s, hidden]).to_json();
         assert_eq!(out["records"].as_array().unwrap().len(), 1);
     }
@@ -1290,7 +1428,7 @@ mod tests {
         let mut s = prompted(1, "a@b.c");
         assert!(checked(&s).is_ok());
         if let Status::Confirm(c) = &mut s.record.status {
-            c.prompt.input[1].value = "x@y.z".into();
+            c.prompt.input[4].value = "x@y.z".into();
         }
         assert!(checked(&s).is_err());
         // Another step, the same prompt: refused too.
@@ -1358,7 +1496,7 @@ mod tests {
             Status::Steered(Steered {
                 notice: SteeredNotice::SteeredWithoutRight,
                 action_digest: "c".repeat(64),
-                allowed: vec!["s1".into()],
+                allowed: vec!["0000000000000000000000000000bb01".into()],
             }),
         );
         let s = snap(vec![Stored {
@@ -1376,7 +1514,10 @@ mod tests {
         let new = &plan.entry.records[0].record;
         assert_eq!(new.request_id, "new");
         assert_eq!(new.asker, me());
-        assert_eq!(new.answer_readers, vec!["s1".to_string()]);
+        assert_eq!(
+            new.answer_readers,
+            vec!["0000000000000000000000000000bb01".to_string()]
+        );
         assert!(matches!(
             new.status,
             Status::Plain(Plain {
@@ -1418,5 +1559,356 @@ mod tests {
         assert_eq!(j["decision"]["newRequestId"], "n");
         assert_eq!(serde_json::from_value::<RequestWrite>(j).unwrap(), w);
         assert_eq!(changed("g", "w1")["watchId"], "w1");
+    }
+}
+
+/// The operations end to end over an in-memory owner stream with the same
+/// compare-and-set, intent and effect rules as `wire::owner`.
+#[cfg(test)]
+mod stream_tests {
+    use super::*;
+
+    #[derive(Default)]
+    struct Fake {
+        entries: Vec<(Hash, Vec<u8>, bool)>,
+        keeper: bool,
+        /// Store the next append but lose its answer.
+        lose: bool,
+        events: usize,
+        actor: Option<Actor>,
+    }
+
+    impl Fake {
+        fn head(&self) -> Hash {
+            let mut h = [0u8; 32];
+            h[..8].copy_from_slice(&(self.entries.len() as u64).to_be_bytes());
+            h
+        }
+        fn seed(&mut self, records: Vec<Stored>) {
+            let plain = serde_json::to_vec(&Entry {
+                write: None,
+                records,
+            })
+            .unwrap();
+            let intent = sha(&[&plain, &(self.entries.len() as u64).to_be_bytes()]);
+            self.entries.push((intent, plain, false));
+        }
+        fn writes(&self) -> usize {
+            self.entries
+                .iter()
+                .filter(|(_, p, _)| decode_entry(p).unwrap().write.is_some())
+                .count()
+        }
+    }
+
+    impl OwnerStreams for Fake {
+        async fn actor(&mut self, group: &str) -> Result<(Actor, Id)> {
+            assert_eq!(group, "g");
+            Ok((self.actor.clone().unwrap_or_else(me), [1; 16]))
+        }
+        async fn load(&mut self, _: &str, name: &str) -> Result<(Hash, Vec<Vec<u8>>)> {
+            assert_eq!(name, STREAM);
+            Ok((
+                self.head(),
+                self.entries.iter().map(|(_, p, _)| p.clone()).collect(),
+            ))
+        }
+        async fn lookup(&mut self, _: &str, intent: &Hash) -> Result<Option<Vec<u8>>> {
+            Ok(self
+                .entries
+                .iter()
+                .find(|(i, _, _)| i == intent)
+                .map(|(_, p, _)| p.clone()))
+        }
+        async fn append(
+            &mut self,
+            _: &str,
+            _: &str,
+            expected: &Hash,
+            intent: &Hash,
+            plain: &[u8],
+            effect: bool,
+        ) -> Appended {
+            if let Some((_, p, e)) = self.entries.iter().find(|(i, _, _)| i == intent) {
+                return if p == plain && *e == effect {
+                    Appended::Recorded
+                } else {
+                    Appended::Conflict
+                };
+            }
+            if *expected != self.head() {
+                return Appended::Stale;
+            }
+            if effect && !self.keeper {
+                return Appended::Unconfirmed;
+            }
+            self.entries.push((*intent, plain.to_vec(), effect));
+            if std::mem::take(&mut self.lose) {
+                return Appended::Unknown;
+            }
+            Appended::Recorded
+        }
+        fn changed(&mut self, _: &str) {
+            self.events += 1;
+        }
+    }
+
+    fn me() -> Actor {
+        Actor {
+            member_id: "0000000000000000000000000000aa01".into(),
+            stay: "0000000000000000000000000000bb01".into(),
+        }
+    }
+
+    fn waiting() -> Stored {
+        Stored {
+            record: RequestRecord {
+                group_id: "g".into(),
+                channel_id: "0000000000000000000000000000cc01".into(),
+                conversation_id: None,
+                request_id: "r".into(),
+                version: 1,
+                message_id: "0000000000000000000000000000dd01".into(),
+                bot_id: "0000000000000000000000000000ee01".into(),
+                asker: me(),
+                answer_readers: vec!["0000000000000000000000000000bb01".into()],
+                status: Status::Plain(Plain {
+                    state: StateKind::Waiting,
+                }),
+            },
+            step: None,
+            slip: None,
+        }
+    }
+
+    const CANCEL: &str = r#"{"groupId":"g","requestId":"r","opId":"op1"}"#;
+
+    #[tokio::test]
+    async fn a_moved_head_between_read_and_commit_is_stale_and_stores_nothing() {
+        let mut f = Fake::default();
+        f.seed(vec![waiting()]);
+        let (snap, id) = snapshot(&mut f, "g", None).await.unwrap();
+        let (row, decision) = decide(
+            &snap,
+            &Operation::Cancel(serde_json::from_str(CANCEL).unwrap()),
+            10,
+        )
+        .unwrap();
+        let write = RequestWrite {
+            actor: me(),
+            operation: Operation::Cancel(serde_json::from_str(CANCEL).unwrap()),
+            revision: snap.revision.clone(),
+            request_version: row.record.version,
+            decision,
+        };
+        // Another device writes first.
+        f.seed(vec![]);
+        assert_eq!(commit(&mut f, "g", id, &snap, &write, 10).await, Ok(None));
+        assert_eq!(f.writes(), 0);
+        assert_eq!(f.events, 0);
+    }
+
+    #[tokio::test]
+    async fn a_lost_answer_replays_by_op_id_and_other_input_conflicts() {
+        let mut f = Fake::default();
+        f.seed(vec![waiting()]);
+        f.lose = true;
+        assert_eq!(cancel(&mut f, CANCEL, 10).await, Err(CANNOT_CHECK));
+        assert_eq!(f.writes(), 1);
+        // The retry finds the committed identity: the first result.
+        assert_eq!(cancel(&mut f, CANCEL, 10).await, Ok(json!({})));
+        assert_eq!(f.writes(), 1);
+        // The same opId for another operation conflicts.
+        let mine = r#"{"groupId":"g","requestId":"r","opId":"op1"}"#;
+        assert_eq!(super::mine(&mut f, mine, 10).await, Err(ID_CONFLICT));
+        // And it is cancelled now: a new cancel is no longer offered.
+        let again = r#"{"groupId":"g","requestId":"r","opId":"op2"}"#;
+        assert_eq!(cancel(&mut f, again, 10).await, Err(NOT_AVAILABLE));
+        let listed = list(
+            &mut f,
+            r#"{"groupId":"g","channelId":"0000000000000000000000000000cc01"}"#,
+            10,
+        )
+        .await
+        .unwrap();
+        assert_eq!(listed["requests"][0]["state"], "cancelled");
+        assert_eq!(listed["requests"][0]["can"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn a_yes_without_the_keeper_fails_closed_and_a_no_is_stored() {
+        let mut f = Fake::default();
+        let mut s = waiting();
+        let mut prompt = Prompt {
+            digest: String::new(),
+            ability: "free_busy".into(),
+            input: vec![
+                ExactField {
+                    label: "Calendar".into(),
+                    value: "work".into(),
+                },
+                ExactField {
+                    label: "Start".into(),
+                    value: "2026-12-28T10:00:00.000Z".into(),
+                },
+                ExactField {
+                    label: "End".into(),
+                    value: "2026-12-28T11:00:00.000Z".into(),
+                },
+            ],
+            receivers: vec![],
+            to_bot_id: None,
+            expires: 1_000,
+            as_: As::Asker,
+        };
+        let step = "a".repeat(64);
+        prompt.digest = prompt_digest(
+            "g",
+            &s.record,
+            &step,
+            ConfirmNotice::ConfirmAction,
+            "0000000000000000000000000000bb01",
+            &prompt,
+        );
+        let digest = prompt.digest.clone();
+        s.record.status = Status::Confirm(Confirm {
+            notice: ConfirmNotice::ConfirmAction,
+            approver: "0000000000000000000000000000bb01".into(),
+            prompt,
+        });
+        s.step = Some(step);
+        f.seed(vec![s]);
+        let yes = format!(
+            r#"{{"groupId":"g","requestId":"r","opId":"y","digest":"{digest}","yes":true}}"#
+        );
+        assert_eq!(confirm(&mut f, &yes, 10).await, Err(CANNOT_CHECK));
+        assert_eq!(f.writes(), 0);
+        // A stale digest is stale_revision, before anything is written.
+        let old = format!(
+            r#"{{"groupId":"g","requestId":"r","opId":"o","digest":"{}","yes":true}}"#,
+            "f".repeat(64)
+        );
+        assert_eq!(confirm(&mut f, &old, 10).await, Err(STALE));
+        let no = format!(
+            r#"{{"groupId":"g","requestId":"r","opId":"n","digest":"{digest}","yes":false}}"#
+        );
+        assert_eq!(confirm(&mut f, &no, 10).await, Ok(json!({})));
+        assert_eq!(f.writes(), 1);
+        assert_eq!(f.events, 1);
+        // With the keeper confirming, a yes would be stored as an effect.
+        let mut k = Fake {
+            keeper: true,
+            ..Fake::default()
+        };
+        k.entries = f.entries[..1].to_vec();
+        assert_eq!(confirm(&mut k, &yes, 10).await, Ok(json!({})));
+        assert!(k.entries.last().unwrap().2);
+    }
+
+    #[tokio::test]
+    async fn a_reader_removed_or_another_member_is_not_offered_anything() {
+        let mut f = Fake::default();
+        let mut s = waiting();
+        // A permission change: this member no longer reads the answer.
+        s.record.answer_readers = vec!["0000000000000000000000000000bb02".into()];
+        f.seed(vec![s]);
+        let listed = list(
+            &mut f,
+            r#"{"groupId":"g","channelId":"0000000000000000000000000000cc01"}"#,
+            10,
+        )
+        .await
+        .unwrap();
+        assert_eq!(listed["requests"], json!([]));
+        assert_eq!(cancel(&mut f, CANCEL, 10).await, Err(NOT_AVAILABLE));
+        // A reader who is not the asker may not cancel.
+        let mut g = Fake {
+            actor: Some(Actor {
+                member_id: "0000000000000000000000000000aa02".into(),
+                stay: "0000000000000000000000000000bb02".into(),
+            }),
+            ..Fake::default()
+        };
+        g.entries = f.entries.clone();
+        assert_eq!(cancel(&mut g, CANCEL, 10).await, Err(NOT_AVAILABLE));
+        assert_eq!(g.writes(), 0);
+        // The snapshot leaves the record out for the removed reader.
+        let out = owner_requests(&mut f, r#"{"groupId":"g"}"#).await.unwrap();
+        assert_eq!(out["records"], json!([]));
+    }
+}
+
+#[cfg(test)]
+mod shape_tests {
+    use super::*;
+
+    fn f(label: &str, value: &str) -> ExactField {
+        ExactField {
+            label: label.into(),
+            value: value.into(),
+        }
+    }
+
+    const S: &str = "2026-12-28T10:00:00.000Z";
+    const E: &str = "2026-12-28T11:00:00.000Z";
+
+    #[test]
+    fn only_the_desktop_calendar_fields_in_their_order() {
+        let busy = [f("Calendar", "work"), f("Start", S), f("End", E)];
+        assert!(canonical_input("free_busy", &busy));
+        let event = [
+            f("Calendar", "work"),
+            f("Start", S),
+            f("End", E),
+            f("Title", "Launch"),
+            f("Invite", "a@b.c"),
+            f("Invite", "d@e.f"),
+        ];
+        assert!(canonical_input("create_event", &event));
+        // Out of order, renamed, extra, or free text in a field: refused.
+        assert!(!canonical_input(
+            "free_busy",
+            &[f("Start", S), f("Calendar", "work"), f("End", E)]
+        ));
+        assert!(!canonical_input(
+            "free_busy",
+            &[f("calendar", "work"), f("Start", S), f("End", E)]
+        ));
+        assert!(!canonical_input("free_busy", &event));
+        assert!(!canonical_input("create_event", &event[..3]));
+        let mut note = event.to_vec();
+        note.push(f("Note", "call me"));
+        assert!(!canonical_input("create_event", &note));
+        let mut bad = event.to_vec();
+        bad[4] = f("Invite", "not an address");
+        assert!(!canonical_input("create_event", &bad));
+        let mut hidden = event.to_vec();
+        hidden[3] = f("Title", "Launch\u{202e}");
+        assert!(!canonical_input("create_event", &hidden));
+        let mut lines = event.to_vec();
+        lines[3] = f("Title", "Launch\nand more");
+        assert!(!canonical_input("create_event", &lines));
+        // Start must be an exact ISO time before End.
+        assert!(!canonical_input(
+            "free_busy",
+            &[f("Calendar", "w"), f("Start", E), f("End", S)]
+        ));
+        assert!(!canonical_input(
+            "free_busy",
+            &[f("Calendar", "w"), f("Start", "today"), f("End", E)]
+        ));
+        assert!(!canonical_input("unknown", &busy));
+    }
+
+    #[test]
+    fn records_with_private_or_malformed_ids_are_refused() {
+        assert!(public_id("0000000000000000000000000000aa01"));
+        assert!(!public_id("m1"));
+        assert!(!public_id("0000000000000000000000000000AA01"));
+        let a = Actor {
+            member_id: "0000000000000000000000000000aa01".into(),
+            stay: "s1".into(),
+        };
+        assert!(!actor_ok(&a));
     }
 }

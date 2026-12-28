@@ -13,6 +13,7 @@ mod hosted;
 mod join;
 pub use join::preview_hosted_join;
 mod outbox;
+mod owner_ops;
 mod owner_stream;
 mod policy;
 mod publication;
@@ -674,16 +675,18 @@ pub(crate) async fn dispatch(profile: &mut Profile, op: Operation, input: &str) 
         Operation::PrivatePeople => Box::pin(private::people(profile, input)).await,
         Operation::PrivatePreview => Box::pin(private::preview(profile, input)).await,
         Operation::PrivateStatus => Box::pin(private::status(profile, input)).await,
-        // Not offered yet: their owner-stream ports, verified keeper key and
-        // policy source are not built in the profile, so they fail closed.
         Operation::RequestsList
         | Operation::RequestsCancel
         | Operation::RequestsConfirm
-        | Operation::RequestsMine
-        | Operation::ApprovalsList
+        | Operation::RequestsMine => Box::pin(owner_ops::requests(profile, op, input)).await,
+        Operation::ApprovalsList
         | Operation::ApprovalsDecide
         | Operation::ApprovalsRevise
-        | Operation::ApprovalsEnd => Err(UNAVAILABLE),
+        | Operation::ApprovalsEnd => Box::pin(owner_ops::approvals(profile, op, input)).await,
+        Operation::OwnerRequests
+        | Operation::OwnerCommit
+        | Operation::OwnerJournalRead
+        | Operation::OwnerJournalAppend => Box::pin(owner_ops::requests(profile, op, input)).await,
         Operation::PrivateDraftsList => Box::pin(drafts::list(profile, input)).await,
         Operation::PrivateDraftsSave => Box::pin(drafts::save(profile, input)).await,
         Operation::Open => open(profile, object(input)?).await,
