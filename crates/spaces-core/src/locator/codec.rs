@@ -110,12 +110,12 @@ impl Locator {
             Self::AddDevice {
                 connection,
                 group,
-                request,
+                member,
                 expires,
             } => Map(vec![
                 (1, connection.value(Action::AddDevice)),
                 (2, bytes(group)),
-                (3, bytes(request)),
+                (3, bytes(member)),
                 (4, Uint(*expires)),
             ]),
         }
@@ -144,7 +144,7 @@ impl Locator {
             Action::AddDevice => Self::AddDevice {
                 connection: Connection::decode(Fields::from_value(fields.required(1)?)?, action)?,
                 group: fields.fixed(2)?,
-                request: fields.fixed(3)?,
+                member: fields.fixed(3)?,
                 expires: fields.uint(4)?,
             },
         };

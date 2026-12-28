@@ -11,7 +11,7 @@ use rusqlite::{params, OptionalExtension};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use spaces_client::ClaimState;
+use spaces_client::{locator, ClaimState};
 use spaces_core::{wire::Owner, Id};
 use std::sync::Arc;
 use zeroize::Zeroizing;
@@ -77,26 +77,31 @@ pub(super) fn connect(profile: &mut Profile, input: &str) -> Result<Value> {
     let (Some(link), Some(code), None) = (parts.next(), parts.next(), parts.next()) else {
         return Err(INVALID);
     };
-    // Offline: the server the link names, or how the link reads if there is none.
-    let mut reviewed = None;
-    for server in &profile.servers {
-        if let Ok(review) = server.review_setup_link(link) {
-            let matches = review.matches;
-            if matches || reviewed.is_none() {
-                reviewed = Some((review, matches.then(|| server.clone())));
-            }
-            if matches {
-                break;
-            }
-        }
-    }
-    let (review, server) = reviewed.ok_or(INVALID)?;
-    let candidate_id = opaque()?;
-    let trust = if server.is_some() {
-        "verified"
-    } else {
-        "mismatch"
+    // Offline: the link itself names the server, also with no server saved.
+    let parsed = locator::Locator::parse(
+        link,
+        spaces_client::now()?,
+        locator::Context::AllowLoopbackSetup,
+    );
+    let Ok(locator::Locator::Setup(named)) = parsed else {
+        return Err(INVALID);
     };
+    // The saved server it names exactly, from the host or confirmed here.
+    let server = profile
+        .servers
+        .iter()
+        .find(|s| s.review_setup_link(link).is_ok_and(|r| r.matches))
+        .cloned();
+    let trust = match (
+        &server,
+        super::servers::known(profile, &named.origin, named.fingerprint, None),
+    ) {
+        (Some(_), _) => "verified",
+        (None, super::servers::Known::New) => "new",
+        // The same address saved with another identity.
+        (None, _) => "changed",
+    };
+    let candidate_id = opaque()?;
     if profile.candidates.len() >= MAX_HELD {
         profile.candidates.remove(0);
     }
@@ -107,8 +112,8 @@ pub(super) fn connect(profile: &mut Profile, input: &str) -> Result<Value> {
         server,
     });
     Ok(
-        json!({"candidateId":candidate_id,"host":format!("{}:{}", review.host, review.port),
-        "fingerprint":review.fingerprint,"trust":trust,"capabilities":["create"]}),
+        json!({"candidateId":candidate_id,"host":format!("{}:{}", named.origin.host(), named.origin.port()),
+        "fingerprint":hex::encode(named.fingerprint),"trust":trust,"capabilities":["create"]}),
     )
 }
 

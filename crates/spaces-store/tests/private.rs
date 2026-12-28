@@ -1272,6 +1272,47 @@ fn enrolling_a_device_starts_a_new_epoch_sealed_to_it() {
     );
 }
 
+/// A device added to a member (the phone a desktop's link adds) joins in a
+/// new epoch with its own seal key. No earlier epoch is sealed to it again.
+#[test]
+fn an_added_device_gets_no_earlier_epoch_sealed_to_it() {
+    let a = atlas();
+    a.parent(a.general, 1);
+    let conv = [66; 16];
+    a.start(JO, a.jo, conv, a.general, &[], &[]).unwrap();
+    let session = |k: u8| a.store.session(a.group, &key(k)).unwrap();
+    session(JO).private_enroll(&[2; 65], &[2; 8]).unwrap();
+    session(MINA).private_enroll(&[3; 65], &[3; 8]).unwrap();
+    let before = a.rekey_and_send(conv, 1, 10);
+
+    a.jo_device(TABLET);
+    session(TABLET).private_enroll(&[8; 65], &[8; 8]).unwrap();
+    // The earlier epoch's record cannot be replaced by one sealed to it too.
+    let resealed = EpochKey {
+        devices: vec![vec![2; 65], vec![3; 65], vec![8; 65]],
+        ..a.sealed_now(conv, a.general, 9)
+    };
+    assert!(readers_changed(
+        session(JO).private_rekey(conv, before, &resealed)
+    ));
+    // What it may fetch of that epoch is the record sealed before it came.
+    let keys = session(TABLET)
+        .private_open(conv, 0, Some(&mut Cleared))
+        .unwrap()
+        .keys;
+    assert!(keys
+        .iter()
+        .filter(|k| k.epoch == before)
+        .all(|k| k.record == vec![1; 8]));
+    // It reads from a new epoch on, sealed to its own seal key.
+    let after = a.rekey_and_send(conv, 2, 11);
+    assert_eq!(after, before + 1);
+    assert!(a
+        .sealed_now(conv, a.general, 2)
+        .devices
+        .contains(&vec![8; 65]));
+}
+
 #[test]
 fn a_reply_is_found_only_by_someone_who_reads_it_from_where_they_read() {
     let a = atlas();

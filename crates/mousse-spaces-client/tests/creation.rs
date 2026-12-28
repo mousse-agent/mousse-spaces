@@ -47,12 +47,13 @@ async fn pair_create_and_manage_devices_over_profile_operations() {
     let (endpoint, code, stop, task) = serve_unclaimed(Service::open(data.path()).unwrap()).await;
     let mut a = open(first.path(), 1, &endpoint);
 
-    // A link for another server key is reviewed as a mismatch and never claimed.
+    // A link for another server key at a saved address is reviewed as
+    // changed and never claimed.
     let mut other = endpoint.clone();
     other.server = key(9).public_key();
     let mut stranger = open(third.path(), 3, &other);
     let wrong = candidate(&mut stranger, &format!("{} {}", code.link, &*code.code)).await;
-    assert_eq!(wrong["trust"], "mismatch");
+    assert_eq!(wrong["trust"], "changed");
     let confirmed = call(
         &mut stranger,
         Operation::Confirm,

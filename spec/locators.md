@@ -12,7 +12,7 @@ update or device enrollment during preview.
 | --- | --- | --- |
 | Set up a creator connection | `mousse://spaces/connect#msc2_` | `msc2_` |
 | Request Group membership | `mousse://spaces/join#msj2_` | `msj2_` |
-| Request another device | `mousse://spaces/device#msd2_` | `msd2_` |
+| Add a device to a member | `mousse://spaces/device#msd2_` | `msd2_` |
 
 Append unpadded RFC 4648 base64url of one canonical CBOR map. Both forms
 carry identical bytes. Limit the entire input to 4,096 bytes before decoding.
@@ -36,7 +36,11 @@ random IDs in real applications.
 | Setup | The connection map itself with purpose `creator` |
 | Standalone Group invite | 1 version (uint 2), 2 `standalone`, 3 Group ID, 4 invitation ID, 5 expiry, 6 connection with purpose `join` |
 | Managed Group invite | 1 version (uint 2), 2 `managed`, 3 Group ID, 4 invitation ID, 5 expiry |
-| Add device | 1 connection with purpose `addDevice`, 2 Group ID, 3 request ID, 4 expiry |
+| Add device | 1 connection with purpose `addDevice`, 2 Group ID, 3 member ID, 4 expiry |
+
+A device of the member shows the add-device link. The new device asks to
+join that member with its own key, and the member approves it after
+comparing the code both devices show. The link grants nothing by itself.
 
 The device layout starts with the descriptor. Its version is carried in
 that map and the `msd2_` prefix. Standalone joins require both version
@@ -94,7 +98,7 @@ wildcards or zone identifiers are allowed.
 ## API and reproducible fixtures
 
 Use `spaces_client::preview_locator(input, context)` with the system clock
-for review. The preview omits Group, invitation and request IDs. Use
+for review. The preview omits Group, invitation and member IDs. Use
 `spaces_client::locator::Locator::parse(input, now, context)` for a typed
 record. Construct a `Locator` and call `encode(format, now, context)` for
 export. Choose `Format::AppUri` or `Format::Paste` and access the resulting
@@ -106,7 +110,7 @@ URI per case. [Rejection vectors](vectors/invalid-locators.tsv) pair a
 paste with its expected error. Both files are tab-separated with a header.
 Use a fixed clock of 1700000000000 ms and remote context except for the
 `local` positive case and the negative table, which allow loopback setup.
-The synthetic Group, invite and device request IDs repeat bytes 11, 22 and
+The synthetic Group, invite and device member IDs repeat bytes 11, 22 and
 33 respectively in hexadecimal. Fingerprint and pin repeat 44 and 55.
-Invites expire after 3,600,000 ms and the device request after 300,000 ms.
+Invites expire after 3,600,000 ms and the device link after 300,000 ms.
 Run `cargo test --locked --test pairing_matrix` for the offline matrix.

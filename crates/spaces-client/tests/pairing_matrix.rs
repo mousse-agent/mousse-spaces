@@ -49,7 +49,7 @@ fn fixture(case: &str) -> Locator {
         "device" => Locator::AddDevice {
             connection: connection("https://[fd00::5]:8443", Trust::Ca),
             group: [0x11; 16],
-            request: [0x33; 16],
+            member: [0x33; 16],
             expires: NOW + 300_000,
         },
         _ => panic!("unknown vector"),
@@ -187,7 +187,7 @@ fn client_preview_is_local_and_action_specific() {
     let device = Locator::AddDevice {
         connection: connection("https://[fd00::5]", Trust::Ca),
         group: [1; 16],
-        request: [2; 16],
+        member: [2; 16],
         expires: time + 60_000,
     }
     .encode(Paste, time, Remote)

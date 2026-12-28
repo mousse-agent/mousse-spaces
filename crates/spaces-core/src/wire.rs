@@ -243,6 +243,13 @@ impl Challenge {
         f.finish()?;
         Ok(out)
     }
+    /// The signing key a server names in its hello, read before it is
+    /// trusted. The caller compares it with a fingerprint it already holds,
+    /// then verifies the challenge with it; on its own it proves nothing.
+    pub fn named_server(raw: &[u8]) -> Result<PublicKey> {
+        let env = SignedEnvelope::decode(raw).map_err(|_| Invalid)?;
+        public(&mut Fields::decode(&env.record)?, 6)
+    }
 }
 #[derive(Clone)]
 pub enum Login {

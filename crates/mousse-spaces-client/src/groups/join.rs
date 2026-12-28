@@ -38,7 +38,7 @@ fn bound(profile: &Profile, row: &Row) -> Result<()> {
     profile.server_for(&row.destination).map(|_| ())
 }
 
-fn parse(input: &str) -> Result<locator::Locator> {
+pub(super) fn parse(input: &str) -> Result<locator::Locator> {
     let now = spaces_client::now()?;
     locator::Locator::parse(input, now, locator::Context::Remote).map_err(|e| match e {
         locator::Error::Expired => Failure("expired"),
@@ -65,12 +65,7 @@ fn invitation(profile: &Profile, link: locator::Locator) -> Result<Invitation> {
     else {
         return Err(Failure("unsupported"));
     };
-    let pin = match c.trust {
-        locator::Trust::Pinned(spki) => hex::encode(spki),
-        locator::Trust::Ca => "ca".into(),
-    };
-    let reviewed = format!("{} {} {pin}", c.origin.https(), hex::encode(c.fingerprint));
-    let server = profile.server_for(&reviewed)?;
+    let server = profile.server_for(&reviewed(&c))?;
     let fingerprint = c.fingerprint;
     Ok(Invitation {
         group,
@@ -80,6 +75,16 @@ fn invitation(profile: &Profile, link: locator::Locator) -> Result<Invitation> {
         fingerprint,
         server,
     })
+}
+
+/// A link's server as a join or device add reviews it: origin, server key
+/// fingerprint and TLS pin, matched against this profile's servers.
+pub(super) fn reviewed(c: &locator::Connection) -> String {
+    let pin = match c.trust {
+        locator::Trust::Pinned(spki) => hex::encode(spki),
+        locator::Trust::Ca => "ca".into(),
+    };
+    format!("{} {} {pin}", c.origin.https(), hex::encode(c.fingerprint))
 }
 
 #[derive(Deserialize)]
@@ -105,6 +110,21 @@ fn preview_for(profile: Option<&Profile>, input: &str) -> Result<Value> {
             return Err(Failure("unsupported"));
         }
         return Ok(json!({"kind":"managed","expires":expires}));
+    }
+    // A device of a member adds this profile to that member (`groups.devices`).
+    if let locator::Locator::AddDevice {
+        connection,
+        expires,
+        ..
+    } = &link
+    {
+        let profile = profile.ok_or(Failure("unsupported"))?;
+        if profile.servers.is_empty() {
+            return Err(Failure("unsupported"));
+        }
+        profile.server_for(&reviewed(connection))?;
+        return Ok(json!({"kind":"device","host":connection.origin.https(),
+            "fingerprint":hex::encode(connection.fingerprint),"expires":expires}));
     }
     let i = invitation(profile.ok_or(Failure("unsupported"))?, link)?;
     Ok(json!({"kind":"standalone","host":i.host,

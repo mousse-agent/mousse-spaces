@@ -254,6 +254,20 @@ pub enum Operation {
     IssuersSet,
     #[serde(rename = "groups.devices")]
     Devices,
+    /// Add a private server a person confirmed from a link, list and remove.
+    #[serde(rename = "groups.servers.preview")]
+    ServersPreview,
+    #[serde(rename = "groups.servers.trust")]
+    ServersTrust,
+    #[serde(rename = "groups.servers.list")]
+    ServersList,
+    #[serde(rename = "groups.servers.remove")]
+    ServersRemove,
+    /// The desktop's form: review reaches the server, trust saves it.
+    #[serde(rename = "groups.server.review")]
+    ServerReview,
+    #[serde(rename = "groups.server.trust")]
+    ServerTrust,
     #[serde(rename = "groups.protect")]
     Protect,
     #[serde(rename = "groups.connect")]
@@ -313,7 +327,7 @@ pub const PRIVATE_ONLY: [&str; 8] = [
 ];
 
 /// Every operation, advertised by a version 2 `hello`.
-pub const CAPABILITIES: [&str; 104] = [
+pub const CAPABILITIES: [&str; 110] = [
     "groups.list",
     "groups.info",
     "groups.channels.info",
@@ -389,6 +403,12 @@ pub const CAPABILITIES: [&str; 104] = [
     "groups.watch.resume",
     "groups.unwatch",
     "groups.devices",
+    "groups.servers.preview",
+    "groups.servers.trust",
+    "groups.servers.list",
+    "groups.servers.remove",
+    "groups.server.review",
+    "groups.server.trust",
     "groups.protect",
     "groups.connect",
     "groups.confirm",

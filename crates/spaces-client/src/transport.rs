@@ -73,7 +73,13 @@ async fn connect(endpoint: &Endpoint) -> Result<Socket> {
         }
     };
     let mut roots = rustls::RootCertStore::empty();
+    let mut leaf_only = false;
     let pinned = match &endpoint.trust {
+        // The pinned leaf alone: `setup` checks its SPKI after the handshake.
+        Trust::Pinned { ca, spki } if ca.is_empty() => {
+            leaf_only = true;
+            Some(*spki)
+        }
         Trust::Pinned { ca, spki } => {
             roots
                 .add(CertificateDer::from(ca.clone()))
@@ -101,13 +107,18 @@ async fn connect(endpoint: &Endpoint) -> Result<Socket> {
             *spki
         }
     };
-    let config = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::aws_lc_rs::default_provider(),
-    ))
-    .with_protocol_versions(&[&rustls::version::TLS13])
-    .map_err(|_| Error::Trust)?
-    .with_root_certificates(roots)
-    .with_no_client_auth();
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let builder = rustls::ClientConfig::builder_with_provider(provider.clone())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(|_| Error::Trust)?;
+    let config = if leaf_only {
+        builder
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(LeafOnly(provider)))
+            .with_no_client_auth()
+    } else {
+        builder.with_root_certificates(roots).with_no_client_auth()
+    };
     let connector = TlsConnector::from(Arc::new(config));
     // Every address the name has: a hosted server behind several machines
     // stays reachable while one of them is down.
@@ -122,6 +133,53 @@ async fn connect(endpoint: &Endpoint) -> Result<Socket> {
         setup(addr, endpoint, name.clone(), connector.clone(), pinned)
     })
     .await
+}
+
+/// Accepts any certificate chain and name, and still checks the handshake
+/// signature with the leaf's key. Only with a pin, which `setup` checks
+/// against that leaf before anything is sent: an spki-mode link's trust.
+#[derive(Debug)]
+struct LeafOnly(Arc<rustls::crypto::CryptoProvider>);
+
+impl rustls::client::danger::ServerCertVerifier for LeafOnly {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: rustls::pki_types::UnixTime,
+    ) -> std::result::Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        Ok(rustls::client::danger::ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &rustls::DigitallySignedStruct,
+    ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        // TLS 1.3 only.
+        Err(rustls::Error::General("TLS 1.2 is not used".into()))
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.0.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.0.signature_verification_algorithms.supported_schemes()
+    }
 }
 
 /// Whether a failed TLS handshake lost its connection or was refused. Only the
@@ -401,7 +459,11 @@ impl Transport {
     }
 
     /// Connect and send `hello`, declaring optional features when asked.
-    async fn hello(endpoint: &Endpoint, client: [u8; 32], declare: bool) -> Result<(Self, Fields)> {
+    pub(crate) async fn hello(
+        endpoint: &Endpoint,
+        client: [u8; 32],
+        declare: bool,
+    ) -> Result<(Self, Fields)> {
         let socket = timeout(TIMEOUT, connect(endpoint))
             .await
             .map_err(|_| Error::Transport)??;
