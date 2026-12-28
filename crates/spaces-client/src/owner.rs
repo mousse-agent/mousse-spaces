@@ -38,6 +38,11 @@ fn raw(mut f: Fields, max: u64) -> Result<Vec<u8>> {
 impl<K: SpaceSigner + ?Sized> Client<'_, K> {
     /// Whether this session's server offered the owner stream: it echoed
     /// `owner-stream-v0` together with `private-v0`.
+    /// The server key this session pinned and verified at login.
+    pub fn server_key(&self) -> spaces_core::PublicKey {
+        self.server
+    }
+
     pub fn supports_owner_stream(&self) -> bool {
         self.transport.server_owner_stream
     }

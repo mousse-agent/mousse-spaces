@@ -7,8 +7,9 @@
 //! member's enrolled seal keys, and the personal bots this profile runs on
 //! a self-hosted Group. What the profile cannot give yet fails closed with
 //! `cannot_check`, for that Group only:
-//! - the keeper's key: no verified genesis or access state names it, so no
-//!   effect entry is counted or written (a yes, an allowed card);
+//! - who confirms effects: from the verified genesis (`authority.rs`), the
+//!   keeper, or the genesis writer where the owner signed local authority;
+//!   with neither (or no verified genesis) no effect is counted or written;
 //! - the policy source (`approvals::Ports::current`, `agreements`) and the
 //!   draft run.
 //!
@@ -23,7 +24,7 @@ use super::{
     requests, Profile,
 };
 use crate::{profile::Home, Failure, Operation, Result, INVALID};
-use mousse_net_core::identity::{PublicKey, SoftwareKey};
+use mousse_net_core::identity::SoftwareKey;
 use serde_json::{json, Value};
 use spaces_core::Id;
 use std::collections::BTreeMap;
@@ -31,12 +32,6 @@ use zeroize::Zeroizing;
 
 const CANNOT_CHECK: Failure = Failure("cannot_check");
 const VOID: Failure = Failure("approval_void");
-
-/// The Group's keeper key from verified state. Genesis names only the
-/// server writer's fingerprint, never a keeper key, so there is none yet.
-fn keeper_key() -> Option<PublicKey> {
-    None
-}
 
 fn unix_ms() -> Result<u64> {
     let d = std::time::SystemTime::now()
@@ -270,7 +265,8 @@ pub(super) async fn requests(profile: &mut Profile, op: Operation, input: &str) 
         return Err(CANNOT_CHECK);
     }
     let place = general(&mut client).await?;
-    let mut io = OwnerIo::new(&mut client, handle.clone(), seal, place, keeper_key());
+    let authority = super::authority::Authority::of_session(&mut client).await;
+    let mut io = OwnerIo::new(&mut client, handle.clone(), seal, place, authority);
     let now = unix_ms()?;
     let out = match op {
         Operation::RequestsList => requests::list(&mut io, input, now).await,
@@ -441,7 +437,10 @@ pub(super) async fn approvals(profile: &mut Profile, op: Operation, input: &str)
     for (handle, _, _) in &prepared {
         let opened = match connect(&profile.groups, handle).await {
             Ok(mut c) if c.supports_private() => match general(&mut c).await {
-                Ok(place) => Ok((c, place)),
+                Ok(place) => {
+                    let authority = super::authority::Authority::of_session(&mut c).await;
+                    Ok((c, place, authority))
+                }
                 Err(e) => Err(e),
             },
             Ok(_) => Err(CANNOT_CHECK),
@@ -452,8 +451,8 @@ pub(super) async fn approvals(profile: &mut Profile, op: Operation, input: &str)
     let mut seats: Vec<Result<ApprovalIo<'_, '_>>> = Vec::with_capacity(clients.len());
     for (opened, (handle, seal, bots)) in clients.iter_mut().zip(prepared) {
         seats.push(match (opened, seal) {
-            (Ok((client, place)), Ok(seal)) => Ok(ApprovalIo::new(
-                OwnerIo::new(client, handle, seal, *place, keeper_key()),
+            (Ok((client, place, authority)), Ok(seal)) => Ok(ApprovalIo::new(
+                OwnerIo::new(client, handle, seal, *place, *authority),
                 bots,
                 offset,
             )),

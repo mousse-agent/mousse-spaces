@@ -1321,8 +1321,13 @@ async fn local_chain(
         .into_iter()
         .map(|d| d.device)
         .collect();
-    let mut io =
-        super::owner_stream::OwnerIo::new(&mut client, group.to_owned(), seal, general, None);
+    let mut io = super::owner_stream::OwnerIo::new(
+        &mut client,
+        group.to_owned(),
+        seal,
+        general,
+        super::authority::Authority::Unknown,
+    );
     let (_, raw) = io.read(STREAM).await?;
     let entries = raw
         .iter()
