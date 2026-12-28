@@ -42,6 +42,8 @@ pub(crate) struct Transport {
     pub(crate) server_watch_resume: bool,
     /// The server keeps roles and answer rights (`roles-v1`).
     pub(crate) server_roles: bool,
+    /// The server keeps sealed private conversations (`private-v0`).
+    pub(crate) server_private: bool,
 }
 
 async fn connect(endpoint: &Endpoint) -> Result<Socket> {
@@ -383,6 +385,7 @@ impl Transport {
             server_live_reauth: false,
             server_watch_resume: false,
             server_roles: false,
+            server_private: false,
         })
     }
 
@@ -400,6 +403,7 @@ impl Transport {
             server_live_reauth: false,
             server_watch_resume: false,
             server_roles: false,
+            server_private: false,
         };
         let mut hello = vec![(1, bytes(&client)), (2, Array(vec![Uint(1)]))];
         if declare {
@@ -414,6 +418,7 @@ impl Transport {
                     Text(spaces_core::wire::FEATURE_LIVE_REAUTH.into()),
                     Text(spaces_core::wire::FEATURE_WATCH_RESUME.into()),
                     Text(spaces_core::wire::FEATURE_ROLES.into()),
+                    Text(spaces_core::wire::private::FEATURE_PRIVATE.into()),
                 ]),
             ));
         }
@@ -456,6 +461,7 @@ impl Transport {
         t.server_live_reauth = has_feature(spaces_core::wire::FEATURE_LIVE_REAUTH);
         t.server_watch_resume = has_feature(spaces_core::wire::FEATURE_WATCH_RESUME);
         t.server_roles = has_feature(spaces_core::wire::FEATURE_ROLES);
+        t.server_private = has_feature(spaces_core::wire::private::FEATURE_PRIVATE);
         t.large_rosters = has_feature(spaces_core::wire::FEATURE_LARGE_ROSTERS);
         t.large_commands = has_feature(spaces_core::wire::FEATURE_LARGE_COMMANDS);
         t.group = group;
@@ -521,6 +527,7 @@ impl Transport {
                 "busy" => Error::Busy,
                 "id_conflict" => Error::Conflict,
                 "stale_revision" => Error::Stale,
+                "readers_changed" => Error::ReadersChanged,
                 "limit" => Error::Limit,
                 "pairing_failed" => Error::Pairing,
                 "update_required" => Error::UpdateRequired,
@@ -644,6 +651,7 @@ where
                     "busy" => Error::Busy,
                     "id_conflict" => Error::Conflict,
                     "stale_revision" => Error::Stale,
+                    "readers_changed" => Error::ReadersChanged,
                     "limit" => Error::Limit,
                     "pairing_failed" => Error::Pairing,
                     "update_required" => Error::UpdateRequired,

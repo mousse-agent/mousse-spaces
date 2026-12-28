@@ -1,0 +1,408 @@
+//! Private conversations under a channel (permissions plan, stage 4).
+//!
+//! Only for servers that echo `private-v0`. The words never leave this device
+//! in the clear: each reply is sealed with the conversation's key before it is
+//! signed, and the key travels only inside a [`KeyRecord`] sealed to the seal
+//! key of every device of every reader. The server sees ciphertext, sequence
+//! numbers and who reads.
+//!
+//! A device's seal key is separate from its signing key, which may be held in
+//! hardware and can only sign. It is announced once per session that needs it
+//! with [`Client::private_enroll`].
+use crate::{random, Client, Error, Result};
+use data_encoding::BASE64;
+use mousse_net_core::identity::SoftwareKey;
+use spaces_core::{
+    wire::{self, pack, private as wp, Fields, Message, SpaceSigner, Value::*},
+    Id, PublicKey,
+};
+pub use spaces_seal::{ConversationKey, KeyRecord};
+use std::collections::BTreeMap;
+pub use wp::{Conversation, Replier};
+
+/// The most mentions one private reply carries.
+const MENTIONS: usize = wire::MAX_MENTIONS;
+/// The longest sealed payload whose base64 still fits one message, with room
+/// for the AEAD tag and nonce.
+const PAYLOAD: usize = wire::MESSAGE / 4 * 3 - 64;
+
+/// A new seal key for this device in one Group. Keep it on the device only.
+pub fn seal_key() -> Result<SoftwareKey> {
+    // Nearly every 32 random bytes are a valid scalar.
+    for _ in 0..8 {
+        if let Ok(key) = SoftwareKey::from_secret_bytes(&random()?) {
+            return Ok(key);
+        }
+    }
+    Err(Error::Invalid)
+}
+
+/// One reply, opened on this device.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Reply {
+    pub seq: u64,
+    pub epoch: u64,
+    /// As signed: its `text` is the ciphertext, its `channel` the conversation.
+    pub message: Message,
+    /// The bot that wrote it for its owner, `message.member`.
+    pub bot: Option<Id>,
+    pub text: String,
+    pub mentions: Vec<Id>,
+}
+
+/// Replies after a position, opened, and the conversation's head.
+#[derive(Debug)]
+pub struct Opened {
+    pub head: u64,
+    pub replies: Vec<Reply>,
+}
+
+fn sealing(_: spaces_seal::Error) -> Error {
+    Error::Invalid
+}
+
+/// What is sealed: the words and the bots they mention.
+fn payload(text: &str, mut mentions: Vec<Id>) -> Result<Vec<u8>> {
+    mentions.sort_unstable();
+    mentions.dedup();
+    if text.trim().is_empty() || mentions.len() > MENTIONS {
+        return Err(Error::Invalid);
+    }
+    let ids = mentions.iter().map(|id| Bytes(id.to_vec())).collect();
+    let body = pack(vec![(1, Text(text.into())), (2, Array(ids))]);
+    if body.len() > PAYLOAD {
+        return Err(Error::Limit);
+    }
+    Ok(body)
+}
+
+fn unpayload(body: &[u8]) -> Result<(String, Vec<Id>)> {
+    let mut f = Fields::decode(body)?;
+    let text = f.text(1)?;
+    let mut mentions = Vec::new();
+    for item in f.array(2)? {
+        let Bytes(raw) = item else {
+            return Err(Error::Invalid);
+        };
+        mentions.push(Id::try_from(raw.as_slice()).map_err(|_| Error::Invalid)?);
+    }
+    f.finish()?;
+    if mentions.len() > MENTIONS || mentions.windows(2).any(|w| w[0] >= w[1]) {
+        return Err(Error::Invalid);
+    }
+    Ok((text, mentions))
+}
+
+impl<K: SpaceSigner + ?Sized> Client<'_, K> {
+    /// Whether this Group's server keeps private conversations (`private-v0`).
+    pub fn supports_private(&self) -> bool {
+        self.transport.server_private
+    }
+
+    async fn private_exchange(&mut self, kind: &str, body: Vec<u8>) -> Result<Fields> {
+        if !self.transport.server_private {
+            return Err(Error::UpdateRequired);
+        }
+        self.ready().await?.exchange(kind, body, "ok").await
+    }
+
+    /// Announce this device's seal key, so readers can seal keys to it. The
+    /// same key again changes nothing.
+    pub async fn private_enroll(&mut self, seal: &SoftwareKey) -> Result<()> {
+        let body = wp::Enroll {
+            key: seal.public_key(),
+        }
+        .encode();
+        self.private_exchange("private.enroll", body)
+            .await?
+            .finish()?;
+        Ok(())
+    }
+
+    /// The conversations in `channel` this member reads, each as they see it.
+    pub async fn private_list(&mut self, channel: Id) -> Result<Vec<Conversation>> {
+        let f = self
+            .private_exchange("private.list", wp::List { channel }.encode())
+            .await?;
+        let list = wp::Listing::decode(f)?;
+        for c in &list.conversations {
+            let visible = c.head.saturating_sub(c.reads_from.saturating_sub(1));
+            if c.channel != channel
+                || c.reads_from == 0
+                || c.epoch == 0
+                || c.count != visible
+                || c.repliers.len() as u64 > c.count
+                || c.readers.binary_search(&self.member).is_err()
+            {
+                return Err(Error::Invalid);
+            }
+        }
+        Ok(list.conversations)
+    }
+
+    /// The seal keys of every active device of these members.
+    async fn private_devices(&mut self, members: &[Id]) -> Result<Vec<PublicKey>> {
+        let body = wp::Devices {
+            members: members.to_vec(),
+        }
+        .encode();
+        let f = self.private_exchange("private.devices", body).await?;
+        Ok(wp::DeviceKeys::decode(f)?.keys)
+    }
+
+    /// A new key for `epoch` and its record, sealed to every device of every
+    /// reader. A bot reads on its owner's devices, and its owner is a reader.
+    pub async fn private_key(
+        &mut self,
+        conversation: Id,
+        epoch: u64,
+        readers: &[Id],
+        bots: &[Id],
+        seal: &SoftwareKey,
+    ) -> Result<(ConversationKey, KeyRecord)> {
+        if readers.binary_search(&self.member).is_err() {
+            return Err(Error::Denied);
+        }
+        let devices = self.private_devices(readers).await?;
+        if !devices.contains(&seal.public_key()) {
+            // Without its own key this device could not read what it sends.
+            return Err(Error::Invalid);
+        }
+        let key = ConversationKey::generate().map_err(sealing)?;
+        let record = spaces_seal::seal(
+            &key,
+            self.group,
+            conversation,
+            epoch,
+            readers,
+            bots,
+            &devices,
+            seal,
+        )
+        .map_err(sealing)?;
+        Ok((key, record))
+    }
+
+    /// Seal and sign one reply. Equal input is not equal output: keep the
+    /// signed bytes of a send whose outcome is unknown and send those again.
+    #[allow(clippy::too_many_arguments)]
+    pub fn private_prepare(
+        &self,
+        key: &ConversationKey,
+        conversation: Id,
+        epoch: u64,
+        id: Id,
+        created: u64,
+        text: &str,
+        mentions: Vec<Id>,
+    ) -> Result<Vec<u8>> {
+        let body = payload(text, mentions)?;
+        let sealed = spaces_seal::encrypt(key, self.group, conversation, id, epoch, &body)
+            .map_err(sealing)?;
+        let message = Message {
+            group: self.group,
+            member: self.member,
+            author: self.device.public_key(),
+            id,
+            channel: conversation,
+            text: BASE64.encode(&sealed),
+            created,
+        };
+        Ok(message.signed_with(self.device)?)
+    }
+
+    /// Start a conversation with its first reply, sealed at epoch 1 under
+    /// `record`. A retry of the same start answers with the same sequence.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn private_start(
+        &mut self,
+        id: Id,
+        channel: Id,
+        under: Option<Id>,
+        with: &[Id],
+        bots: &[Id],
+        first: &[u8],
+        record: &KeyRecord,
+    ) -> Result<u64> {
+        if record.epoch != 1 || record.conversation != id || record.group != self.group {
+            return Err(Error::Invalid);
+        }
+        let body = wp::Start {
+            id,
+            channel,
+            under,
+            with: with.to_vec(),
+            bots: bots.to_vec(),
+            first: first.to_vec(),
+            record: record.encode(),
+        }
+        .encode();
+        let f = self.private_exchange("private.start", body).await?;
+        Ok(wp::Sent::decode(f)?.seq)
+    }
+
+    /// Send a sealed reply under `epoch`. `ReadersChanged` when the readers
+    /// changed since: nothing was stored.
+    pub async fn private_send(&mut self, id: Id, epoch: u64, signed: &[u8]) -> Result<u64> {
+        let body = wp::Send {
+            id,
+            epoch,
+            signed: signed.to_vec(),
+        }
+        .encode();
+        let f = self.private_exchange("private.send", body).await?;
+        Ok(wp::Sent::decode(f)?.seq)
+    }
+
+    /// Add a person who can read the channel; they read from now on. The
+    /// new epoch needs a key: see [`Client::private_rekey`].
+    pub async fn private_add(&mut self, id: Id, member: Id) -> Result<u64> {
+        let f = self
+            .private_exchange("private.add", wp::Add { id, member }.encode())
+            .await?;
+        Ok(wp::Changed::decode(f)?.epoch)
+    }
+
+    /// Remove a reader. The new epoch needs a key the removed cannot open.
+    pub async fn private_remove(&mut self, id: Id, member: Id) -> Result<u64> {
+        let f = self
+            .private_exchange("private.remove", wp::Remove { id, member }.encode())
+            .await?;
+        Ok(wp::Changed::decode(f)?.epoch)
+    }
+
+    /// Store the key record of the current epoch. `Conflict` when another
+    /// reader stored one first: use theirs.
+    pub async fn private_rekey(&mut self, id: Id, record: &KeyRecord) -> Result<()> {
+        if record.conversation != id || record.group != self.group {
+            return Err(Error::Invalid);
+        }
+        let body = wp::Rekey {
+            id,
+            epoch: record.epoch,
+            record: record.encode(),
+        }
+        .encode();
+        self.private_exchange("private.rekey", body)
+            .await?
+            .finish()?;
+        Ok(())
+    }
+
+    async fn private_read(&mut self, id: Id, after: u64) -> Result<wp::Opened> {
+        let f = self
+            .private_exchange("private.open", wp::Open { id, after }.encode())
+            .await?;
+        Ok(wp::Opened::decode(f)?)
+    }
+
+    /// The keys this device can open, by epoch, from the records it may use.
+    fn private_keys(
+        &self,
+        id: Id,
+        records: &[Vec<u8>],
+        seal: &SoftwareKey,
+    ) -> Result<BTreeMap<u64, ConversationKey>> {
+        let mut keys = BTreeMap::new();
+        for raw in records {
+            let record = KeyRecord::decode(raw).map_err(sealing)?;
+            record.verify().map_err(sealing)?;
+            if record.group != self.group
+                || record.conversation != id
+                || record.readers.binary_search(&self.member).is_err()
+            {
+                return Err(Error::Invalid);
+            }
+            // A record sealed before this device enrolled has nothing for it.
+            if let Ok(key) = spaces_seal::open(&record, seal) {
+                if keys.insert(record.epoch, key).is_some() {
+                    return Err(Error::Invalid);
+                }
+            }
+        }
+        Ok(keys)
+    }
+
+    /// The key of every epoch this device can open, without any reply.
+    pub async fn private_epoch_keys(
+        &mut self,
+        id: Id,
+        seal: &SoftwareKey,
+    ) -> Result<BTreeMap<u64, ConversationKey>> {
+        let opened = self.private_read(id, wire::MAX).await?;
+        if !opened.entries.is_empty() {
+            return Err(Error::Invalid);
+        }
+        self.private_keys(id, &opened.records, seal)
+    }
+
+    /// Replies after `after` this member may read, opened, oldest first.
+    pub async fn private_open(&mut self, id: Id, after: u64, seal: &SoftwareKey) -> Result<Opened> {
+        let opened = self.private_read(id, after).await?;
+        let keys = self.private_keys(id, &opened.records, seal)?;
+        let mut replies = Vec::with_capacity(opened.entries.len());
+        let mut expected = after.saturating_add(1);
+        for entry in opened.entries {
+            let (message, _) = Message::verify(&entry.signed)?;
+            // Sequences are contiguous from where this reader starts.
+            if entry.seq < expected
+                || entry.seq > opened.head
+                || (!replies.is_empty() && entry.seq != expected)
+                || message.group != self.group
+                || message.channel != id
+            {
+                return Err(Error::Invalid);
+            }
+            expected = entry.seq + 1;
+            let key = keys.get(&entry.epoch).ok_or(Error::Invalid)?;
+            let sealed = BASE64
+                .decode(message.text.as_bytes())
+                .map_err(|_| Error::Invalid)?;
+            let body = spaces_seal::decrypt(key, self.group, id, message.id, entry.epoch, &sealed)
+                .map_err(sealing)?;
+            let (text, mentions) = unpayload(&body)?;
+            replies.push(Reply {
+                seq: entry.seq,
+                epoch: entry.epoch,
+                message,
+                bot: entry.bot,
+                text,
+                mentions,
+            });
+        }
+        if replies.last().is_some_and(|r| r.seq != opened.head) {
+            return Err(Error::Invalid);
+        }
+        Ok(Opened {
+            head: opened.head,
+            replies,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn payload_reads_back_with_sorted_unique_mentions() {
+        let body = payload("hello", vec![[3; 16], [1; 16], [3; 16]]).unwrap();
+        assert_eq!(
+            unpayload(&body).unwrap(),
+            ("hello".into(), vec![[1; 16], [3; 16]])
+        );
+    }
+
+    #[test]
+    fn payload_refuses_blank_and_oversized_text() {
+        assert_eq!(payload("  ", vec![]), Err(Error::Invalid));
+        assert_eq!(payload(&"x".repeat(PAYLOAD), vec![]), Err(Error::Limit));
+    }
+
+    #[test]
+    fn the_largest_payload_still_fits_one_message_once_sealed() {
+        // base64 of the payload plus a 16-byte tag and a 12-byte nonce.
+        let sealed = PAYLOAD + 28;
+        assert!(sealed.div_ceil(3) * 4 <= wire::MESSAGE);
+    }
+}
