@@ -264,10 +264,12 @@ pub fn access(
             to,
             agreed: None,
             group_owner: Some(stay(&genesis.owner_stay)),
+            group_owner_term: None,
             alone: None,
         });
     }
     Ok(Access {
+        authority: super::policy::Authority::Keeper,
         group: hex::encode(state.group),
         group_owner: stay(&genesis.owner_stay),
         reader,

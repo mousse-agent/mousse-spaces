@@ -102,6 +102,10 @@ pub struct Right {
     pub agreed: Option<Vec<RoleMembership>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub group_owner: Option<String>,
+    /// The Group owner's term this grant was agreed under. Native only,
+    /// never sent: `agreements.rs` compares it with the live term.
+    #[serde(skip)]
+    pub group_owner_term: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub alone: Option<bool>,
 }
@@ -174,6 +178,11 @@ pub struct PolicyState {
     pub current: bool,
     pub group: String,
     pub group_owner: String,
+    /// The Group owner's current term of office: in local mode the server
+    /// revision of the last owner change. Native only, never sent. `None`:
+    /// unknown, and nothing that depends on the office is decided.
+    #[serde(skip)]
+    pub group_owner_term: Option<u64>,
     pub members: Vec<Member>,
     pub roles: Vec<RoleMembership>,
     pub places: Vec<Place>,
@@ -187,9 +196,20 @@ pub struct PolicyState {
 
 // ——— Verified native inputs ———
 
-/// The keeper-confirmed rights log for one Group, as this reader may hold it.
+/// Where a Group's access state is verified.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Authority {
+    /// The keeper-confirmed log, with both named authorities' proofs.
+    Keeper,
+    /// A Group whose verified genesis names no keepers: the server's own
+    /// reads at one store revision. Never a keeper receipt.
+    Server,
+}
+
+/// A Group's verified access state, as this reader may hold it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Access {
+    pub authority: Authority,
     pub group: String,
     /// The Group owner's stay.
     pub group_owner: String,
@@ -302,7 +322,12 @@ fn commitment(label: &[u8], value: &Json) -> String {
 /// Map verified inputs to a `PolicyState`, or `cannot_check`.
 pub fn build(group: &str, access: &Access, view: &View, now: u64) -> Result<PolicyState> {
     ensure(token(group) && access.group == group && view.group == group)?;
-    ensure(token(&access.head) && access.receipt == Some((access.position, access.head.clone())))?;
+    ensure(token(&access.head))?;
+    // A keeper receipt pins the log's head; server reads never carry one.
+    ensure(match access.authority {
+        Authority::Keeper => access.receipt == Some((access.position, access.head.clone())),
+        Authority::Server => access.receipt.is_none(),
+    })?;
     ensure(token(&access.reader.member_id) && token(&access.reader.stay))?;
 
     let stays = unique(access.members.iter().map(|m| m.stay.as_str()))?;
@@ -379,7 +404,10 @@ pub fn build(group: &str, access: &Access, view: &View, now: u64) -> Result<Poli
             .collect()
     };
 
-    let rights_version = format!("{}:{}", access.position, access.head);
+    let rights_version = match access.authority {
+        Authority::Keeper => format!("{}:{}", access.position, access.head),
+        Authority::Server => format!("server:{}:{}", access.position, access.head),
+    };
     let source = json!({"group":group,"revision":view.revision,"members":access.members,
         "places":view.places,"bots":view.bots,"abilities":view.abilities,"roles":roles});
     let source_version = format!(
@@ -391,6 +419,7 @@ pub fn build(group: &str, access: &Access, view: &View, now: u64) -> Result<Poli
         current: true,
         group: group.to_owned(),
         group_owner: access.group_owner.clone(),
+        group_owner_term: None,
         members: access.members.clone(),
         roles,
         places: view.places.clone(),

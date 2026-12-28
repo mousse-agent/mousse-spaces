@@ -151,7 +151,7 @@ fn group_of(profile: &Profile, handle: &str) -> Result<Id> {
 }
 
 /// This profile runs the bot: it holds the bot's key and has not removed it.
-fn runs_bot(db: &Connection, scope: &str, bot: &Id) -> Result<bool> {
+pub(super) fn runs_bot(db: &Connection, scope: &str, bot: &Id) -> Result<bool> {
     Ok(db
         .query_row(
             "SELECT 1 FROM bot_keys WHERE scope=? AND bot=? AND removed=0 AND secret IS NOT NULL",
@@ -1207,10 +1207,11 @@ pub(crate) async fn for_dispatch(
 
 /// Whether `groups.features` lists `ownerTools`: on the desktop runner with
 /// protocol version 2 only, and only when the session negotiated the owner
-/// stream (`owner-stream-v0`, gate open). Never for hosted Groups or the
-/// phone.
-pub(crate) fn advertise(desktop_v2: bool, hosted: bool, owner_stream: bool) -> bool {
-    desktop_v2 && !hosted && owner_stream
+/// stream with verified support. Self-hosted and hosted Groups alike (a
+/// hosted Group's session reaches the owner stream the same way); never
+/// the phone.
+pub(crate) fn advertise(desktop_v2: bool, _hosted: bool, owner_stream: bool) -> bool {
+    desktop_v2 && owner_stream
 }
 
 #[cfg(test)]
@@ -1617,6 +1618,34 @@ mod tests {
         assert_eq!(v4["abilities"][0]["paused"], "changed");
     }
 
+    /// Saved tools `[{id, digest}]` stop counting when a later save removes
+    /// them, and an account replacement never inherits them: another
+    /// installation or isolated profile is another resource ID, which no
+    /// approval names, and observing the old resource with another digest
+    /// pauses it for good.
+    #[test]
+    fn a_removed_or_replaced_tool_never_counts_again() {
+        let first = approve_entry(3, &[tool(1, 7, false), tool(2, 8, false)]);
+        let live = |entries: &[Vec<u8>], n: u8| {
+            let folded = fold_all(entries);
+            state_of(&folded, &BOT, "free_busy").and_then(|s| s.live(&r(n)))
+        };
+        assert_eq!(live(&[first.clone()], 1), Some([7; 32]));
+        assert_eq!(live(&[first.clone()], 2), Some([8; 32]));
+        // Removed by a later save: gone, the other kept.
+        let removed = approve_entry(3, &[tool(1, 7, false)]);
+        assert_eq!(live(&[first.clone(), removed.clone()], 2), None);
+        assert_eq!(live(&[first.clone(), removed], 1), Some([7; 32]));
+        // Another account: another resource ID, named by no approval.
+        let old = resource_id("iso-a", "inst-a", "cal");
+        assert_ne!(old, resource_id("iso-a", "inst-b", "cal"));
+        assert_ne!(old, resource_id("iso-b", "inst-a", "cal"));
+        // The old resource seen with another digest: paused, for good.
+        let paused = pause_entry([7; 32], 1);
+        assert_eq!(live(&[first.clone(), paused.clone()], 1), None);
+        assert_eq!(live(&[first, paused], 2), Some([8; 32]), "only that tool");
+    }
+
     #[test]
     fn strip_removes_all_tool_data() {
         let mut rights = json!({"abilities":[{"abilityId":"free_busy","paused":"changed","tools":[],
@@ -1640,8 +1669,9 @@ mod tests {
     #[test]
     fn owner_tools_only_on_desktop_v2_with_the_owner_stream() {
         assert!(advertise(true, false, true));
+        assert!(advertise(true, true, true), "hosted too");
         assert!(!advertise(false, false, true));
-        assert!(!advertise(true, true, true));
+        assert!(!advertise(false, true, true));
         assert!(!advertise(true, false, false));
     }
 }

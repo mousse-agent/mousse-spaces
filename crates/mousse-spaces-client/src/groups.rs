@@ -1,5 +1,4 @@
-// Draft: registered once its record format passes architecture review.
-#[cfg_attr(not(test), allow(dead_code))]
+mod agree;
 mod agreements;
 mod approvals;
 mod audience;
@@ -20,13 +19,17 @@ mod outbox;
 mod owner;
 mod owner_ops;
 mod owner_stream;
+mod personal;
+mod personal_io;
 mod policy;
+mod policy_local;
 mod policy_source;
 mod publication;
-// Draft: registered once receipts are written and readable natively.
-#[allow(dead_code)]
+mod receipt_log;
 mod receipts;
 mod requests;
+#[cfg(test)]
+mod requests_live;
 #[cfg(test)]
 mod tests;
 mod tools;
@@ -681,8 +684,20 @@ pub(crate) async fn dispatch(profile: &mut Profile, op: Operation, input: &str) 
         Operation::RolesRemove => Box::pin(roles::remove(profile, input)).await,
         // A personal bot's owner gets their tool approvals merged in; anyone
         // else, and every other bot, is exactly `roles::*` (tools.rs).
-        Operation::RightsRead => Box::pin(tools::read(profile, input)).await,
+        Operation::RightsRead => Box::pin(agree::read(profile, input)).await,
         Operation::RightsSave => Box::pin(tools::save(profile, input)).await,
+        Operation::RightsAgree => Box::pin(agree::run(profile, input)).await,
+        Operation::ReceiptsList => Box::pin(receipt_log::run_list(profile, input)).await,
+        Operation::OwnerReceipt => Box::pin(receipt_log::run_record(profile, input)).await,
+        Operation::OwnerAccess => {
+            let now = spaces_client::now()?;
+            let mut source = policy_local::GroupSource {
+                profile,
+                now,
+                found: None,
+            };
+            Box::pin(receipts::owner_access(&mut source, input)).await
+        }
         Operation::OwnerToolsObserve => Box::pin(tools::observe(profile, input)).await,
         Operation::OwnerSession => Box::pin(owner_ops::session(profile, input)).await,
         Operation::PrivateChannels => Box::pin(private::channels(profile, input)).await,
@@ -710,7 +725,11 @@ pub(crate) async fn dispatch(profile: &mut Profile, op: Operation, input: &str) 
         Operation::OwnerPublicationCommit => Box::pin(publication::commit(profile, input)).await,
         Operation::OwnerCurrent | Operation::OwnerVerified => {
             let now = spaces_client::now()?;
-            let mut source = policy_source::NativeSource { profile, now };
+            let mut source = policy_local::GroupSource {
+                profile,
+                now,
+                found: None,
+            };
             if op == Operation::OwnerCurrent {
                 Box::pin(policy::current(&mut source, input)).await
             } else {
@@ -718,6 +737,26 @@ pub(crate) async fn dispatch(profile: &mut Profile, op: Operation, input: &str) 
             }
         }
         Operation::WakeTake => Box::pin(wake::take(profile, input)).await,
+        Operation::PersonalList => Box::pin(personal_io::list(profile, input)).await,
+        Operation::PersonalAdd => Box::pin(personal_io::add(profile, input)).await,
+        Operation::PersonalStatus => Box::pin(personal_io::status(profile, input)).await,
+        Operation::PhonePersonalReserve => {
+            Box::pin(personal_io::phone(profile, "reserve", input)).await
+        }
+        Operation::PhonePersonalConfirm => {
+            Box::pin(personal_io::phone(profile, "confirm", input)).await
+        }
+        Operation::PhonePersonalEnd => Box::pin(personal_io::phone(profile, "end", input)).await,
+        Operation::PhonePersonalExpire => {
+            Box::pin(personal_io::phone(profile, "expire", input)).await
+        }
+        Operation::PhonePersonalStatus => {
+            Box::pin(personal_io::phone(profile, "status", input)).await
+        }
+        Operation::PhonePersonalPending => {
+            Box::pin(personal_io::phone_pending(profile, input)).await
+        }
+        Operation::PhonePersonalRevoke => Box::pin(personal_io::phone_revoke(profile, input)).await,
         Operation::PrivateDraftsList => Box::pin(drafts::list(profile, input)).await,
         Operation::PrivateDraftsSave => Box::pin(drafts::save(profile, input)).await,
         Operation::Open => open(profile, object(input)?).await,

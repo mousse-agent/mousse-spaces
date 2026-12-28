@@ -86,6 +86,22 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
             owner_changed,
         }))
     }
+
+    /// The store revision the current owner's term began at, from
+    /// `group.info` field 7 (pending review): 0 for the creating owner.
+    /// `None` when the server doesn't send it.
+    pub async fn owner_term(&mut self) -> Result<Option<u64>> {
+        let mut f = self
+            .ready()
+            .await?
+            .exchange("group.info", pack(vec![]), "ok")
+            .await?;
+        match f.optional(7) {
+            None => Ok(None),
+            Some(Value::Uint(n)) => Ok(Some(n)),
+            Some(_) => Err(Error::Invalid),
+        }
+    }
 }
 
 #[cfg(test)]

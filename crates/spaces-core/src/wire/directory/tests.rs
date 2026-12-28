@@ -105,6 +105,7 @@ fn page_bounds_progress_and_response_extensions() {
                 online: false,
                 look: Some(max_look.clone()),
                 inactive: i % 2 == 1,
+                personal: false,
             })
             .collect(),
         next: None,
@@ -126,6 +127,7 @@ fn page_bounds_progress_and_response_extensions() {
             online: false,
             look: None,
             inactive: false,
+            personal: false,
         }
         .encode(),
     );
@@ -156,4 +158,26 @@ fn page_bounds_progress_and_response_extensions() {
         (6, Uint(2)),
     ]);
     assert!(Bot::decode(fields(&bad_inactive_val)).is_err());
+}
+
+#[test]
+fn a_roster_bot_reads_kind_only_as_one() {
+    let bot = Bot {
+        id: [1; 16],
+        name: "Mine".into(),
+        owner_member_id: [2; 16],
+        online: false,
+        look: None,
+        inactive: false,
+        personal: true,
+    };
+    let Map(items) = bot.encode() else { panic!() };
+    let encoded = pack(items.clone());
+    assert!(Bot::decode(fields(&encoded)).unwrap().personal);
+    for bad in [Uint(0), Uint(2), Text("1".into())] {
+        let mut items = items.clone();
+        items.retain(|(k, _)| *k != 7);
+        items.push((7, bad));
+        assert!(Bot::decode(fields(&pack(items))).is_err());
+    }
 }

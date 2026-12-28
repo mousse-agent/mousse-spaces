@@ -88,6 +88,7 @@ pub(crate) async fn append(
         }
         Outcome::Unconfirmed => Ok(Appended::Unconfirmed),
         Outcome::Conflict => Err(Failure("id_conflict")),
+        Outcome::Limit => Err(Failure("limit")),
         Outcome::Unknown => Err(CANNOT_CHECK),
     }
 }
