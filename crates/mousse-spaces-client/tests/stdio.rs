@@ -7866,16 +7866,35 @@ async fn an_owner_change_asks_for_the_new_term_and_refuses_an_earlier_one() {
         "unknown_operation"
     );
 
-    // The earlier term's agreement decides nothing now.
-    let decide = json!({"groupId":mh,"opId":"late","expectedVersion":before["version"],
-        "botId":hex::encode(bot),"agreementId":agreement["agreementId"],"yes":true});
-    let late = ask(&mut m, "groups.rights.agree", &decide);
-    assert!(late.get("result").is_none(), "{late}");
-    assert!(
-        ["cannot_check", "stale_revision", "not_available"]
-            .contains(&late["error"].as_str().unwrap()),
-        "{late}"
+    // Kim's join, shown in the earlier term: at the version it was shown
+    // at (before Kim's grant) it is stale.
+    let decide = |op: &str, version: &Value| {
+        json!({"groupId":mh,"opId":op,"expectedVersion":version,
+            "botId":hex::encode(bot),"agreementId":agreement["agreementId"],"yes":true})
+    };
+    let stale = ask(
+        &mut m,
+        "groups.rights.agree",
+        &decide("late", &before["version"]),
     );
+    assert_eq!(stale["error"], "stale_revision", "{stale}");
+    // At the current version it is a decision made now, in Kim's term: a
+    // join's agreement names no owner term, so it is the one still waiting.
+    // What waits after it is exactly Kim's term, for Mina to agree to; until
+    // then Kim's grants hold nothing (below).
+    let late = ask(
+        &mut m,
+        "groups.rights.agree",
+        &decide("late-now", &granted["result"]["version"]),
+    );
+    let waits = late["result"]["agreements"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{late}"))
+        .clone();
+    assert_eq!(waits.len(), 1, "{late}");
+    assert_eq!(waits[0]["kind"], "new_group_owner", "{late}");
+    assert_eq!(waits[0]["memberId"], hex::encode(kim), "{late}");
+    assert_eq!(waits[0]["abilityIds"], json!(["answer"]), "{late}");
     // Agree is still offered: the change is verified, not a fence.
     let methods =
         ask(&mut m, "groups.features", &json!({"groupId":mh}))["result"]["methods"].clone();
