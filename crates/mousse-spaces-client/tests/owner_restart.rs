@@ -33,7 +33,15 @@ struct Pipe(Child, u32);
 
 impl Pipe {
     fn start(dir: &Path) -> Self {
-        let child = std::process::Command::new(env!("CARGO_BIN_EXE_mousse-spaces-client"))
+        Self::start_with(dir, &[])
+    }
+    /// With test-only environment knobs (debug builds).
+    fn start_with(dir: &Path, env: &[(&str, &str)]) -> Self {
+        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_mousse-spaces-client"));
+        for (k, v) in env {
+            command.env(k, v);
+        }
+        let child = command
             .arg("stdio")
             .current_dir(dir)
             .stdin(Stdio::piped())
@@ -588,6 +596,204 @@ async fn a_start_that_asks_its_bot_records_one_request_once() {
     assert_eq!(requests(&mut p, &handle), (asked, head));
 
     p.kill();
+    stop.send(()).ok();
+    task.await.ok();
+}
+
+/// Every ask of a send or start is lost after the message is stored, as if
+/// the connection dropped right then.
+const LOSE_ASKS: (&str, &str) = ("MOUSSE_SPACES_TEST_ASKS_AT_ONCE", "0");
+
+/// The pending asks the profile's journal holds for one send or start.
+fn pending(dir: &Path, op: &str) -> Option<String> {
+    rusqlite::Connection::open(dir.join("client.sqlite"))
+        .unwrap()
+        .query_row("SELECT asks FROM private_ops WHERE op_id=?", [op], |r| {
+            r.get(0)
+        })
+        .unwrap()
+}
+
+/// Mina's Group with `n` bots of hers, and a private conversation with all
+/// of them that nobody has asked anything yet.
+async fn conversation_with_bots(
+    n: usize,
+) -> (
+    spaces_client::Endpoint,
+    tokio::sync::oneshot::Sender<()>,
+    tokio::task::JoinHandle<std::io::Result<()>>,
+    tempfile::TempDir,
+    Value,
+    Vec<String>,
+    Value,
+    Value,
+) {
+    let root = Box::leak(Box::new(tempfile::tempdir().unwrap()));
+    let mut store = Service::open(root.path()).unwrap();
+    let g = store.create(&key(3), [1; 16], "Atlas", "Mina").unwrap();
+    let general = hex::encode(g.general);
+    let (e, stop, task) = serve(store).await;
+    let dir = folder();
+    provision(dir.path(), &e, 8, g.group, 3);
+    let mut p = Pipe::start(dir.path());
+    let handle = enter(&mut p);
+    let mut bots = Vec::new();
+    for i in 0..n {
+        let info = p.call("groups.info", &json!({"groupId":handle}))["result"].clone();
+        let bot = p.call(
+            "groups.bots.register",
+            &json!({"groupId":handle,"opId":format!("bot-{i}"),
+                "expectedRevision":info["revision"],"name":format!("Helper {i}")}),
+        )["result"]["botId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        bots.push(bot);
+    }
+    bots.sort();
+    let started = p.call(
+        "groups.private.start",
+        &json!({"groupId":handle,"channelId":general,"memberIds":[],"botIds":bots,
+            "clientMessageId":"start-1","text":"Calendar","mentions":[],"audienceVersion":1}),
+    );
+    let conversation = started["result"]["conversationId"].clone();
+    assert!(conversation.is_string(), "{started}");
+    let audience = p.call(
+        "groups.private.open",
+        &json!({"groupId":handle,"conversationId":conversation}),
+    )["result"]["audienceVersion"]
+        .clone();
+    p.kill();
+    (e, stop, task, dir, handle, bots, conversation, audience)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_ask_lost_after_its_send_is_recorded_once_at_the_next_list() {
+    let (_e, stop, task, dir, handle, bots, conversation, audience) =
+        conversation_with_bots(1).await;
+    let h = handle.as_str().unwrap().to_owned();
+    // The send is stored, its ask lost with the connection.
+    let mut p = Pipe::start_with(dir.path(), &[LOSE_ASKS]);
+    let sent = p.call(
+        "groups.private.send",
+        &json!({"groupId":handle,"conversationId":conversation,"clientMessageId":"ask-1",
+            "text":"Helper, free at three?","mentions":[bots[0]],"audienceVersion":audience}),
+    );
+    assert!(sent["result"]["receipt"].is_object(), "{sent}");
+    assert!(requests(&mut p, &handle).0.is_empty());
+    assert!(pending(dir.path(), "ask-1").is_some());
+    // The app restarts and lists: the ask is recorded, once.
+    p.kill();
+    let mut p = Pipe::start(dir.path());
+    enter(&mut p);
+    let (asked, head) = requests(&mut p, &handle);
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    assert_eq!(asked[0]["requestId"], request_id(&h, "ask-1", &bots[0]));
+    assert_eq!(pending(dir.path(), "ask-1"), None);
+    enter(&mut p);
+    assert_eq!(requests(&mut p, &handle), (asked, head));
+    p.kill();
+    stop.send(()).ok();
+    task.await.ok();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn of_two_asks_only_the_one_lost_is_recorded_later() {
+    let (_e, stop, task, dir, handle, bots, conversation, audience) =
+        conversation_with_bots(2).await;
+    let h = handle.as_str().unwrap().to_owned();
+    // The first ask is recorded, the second lost.
+    let mut p = Pipe::start_with(dir.path(), &[("MOUSSE_SPACES_TEST_ASKS_AT_ONCE", "1")]);
+    let sent = p.call(
+        "groups.private.send",
+        &json!({"groupId":handle,"conversationId":conversation,"clientMessageId":"ask-2",
+            "text":"Both of you?","mentions":bots,"audienceVersion":audience}),
+    );
+    assert!(sent["result"]["receipt"].is_object(), "{sent}");
+    let (first, _) = requests(&mut p, &handle);
+    assert_eq!(first.len(), 1, "{first:?}");
+    assert_eq!(first[0]["requestId"], request_id(&h, "ask-2", &bots[0]));
+    assert!(pending(dir.path(), "ask-2").is_some());
+    p.kill();
+    // The next list records the second only; the first is as it was.
+    let mut p = Pipe::start(dir.path());
+    enter(&mut p);
+    let (both, _) = requests(&mut p, &handle);
+    assert_eq!(both.len(), 2, "{both:?}");
+    assert!(both.contains(&first[0]), "{both:?}");
+    assert!(both
+        .iter()
+        .any(|r| r["requestId"] == request_id(&h, "ask-2", &bots[1])));
+    assert_eq!(pending(dir.path(), "ask-2"), None);
+    p.kill();
+    stop.send(()).ok();
+    task.await.ok();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lost_ask_of_a_removed_person_is_dropped_not_recorded() {
+    let root = Box::leak(Box::new(tempfile::tempdir().unwrap()));
+    let mut store = Service::open(root.path()).unwrap();
+    let g = store.create(&key(3), [1; 16], "Atlas", "Mina").unwrap();
+    let jo = store
+        .session(g.group, &key(3))
+        .unwrap()
+        .apply(
+            [2; 16],
+            1,
+            Command::Admit {
+                display: "Jo".into(),
+                key: key(4).public_key(),
+                admin: false,
+            },
+        )
+        .unwrap()
+        .id;
+    let general = hex::encode(g.general);
+    let (e, stop, task) = serve(store).await;
+    // Mina's list signs the genesis; her bot is in the Group.
+    let mina_dir = folder();
+    provision(mina_dir.path(), &e, 8, g.group, 3);
+    let mut mina = Pipe::start(mina_dir.path());
+    let mina_handle = enter(&mut mina);
+    let info = mina.call("groups.info", &json!({"groupId":mina_handle}))["result"].clone();
+    let bot = mina.call(
+        "groups.bots.register",
+        &json!({"groupId":mina_handle,"opId":"bot-1","expectedRevision":info["revision"],
+            "name":"Helper"}),
+    )["result"]["botId"]
+        .clone();
+    // Jo starts a conversation with it, asking it; the ask is lost.
+    let jo_dir = folder();
+    provision(jo_dir.path(), &e, 9, g.group, 4);
+    let mut p = Pipe::start_with(jo_dir.path(), &[LOSE_ASKS]);
+    let handle = enter(&mut p);
+    let started = p.call(
+        "groups.private.start",
+        &json!({"groupId":handle,"channelId":general,"memberIds":[],"botIds":[bot],
+            "clientMessageId":"start-jo","text":"Helper?","mentions":[bot],
+            "audienceVersion":1}),
+    );
+    assert!(started["result"]["receipt"].is_object(), "{started}");
+    assert!(pending(jo_dir.path(), "start-jo").is_some());
+    p.kill();
+    // Jo is removed while the app is closed.
+    let mut owner = e.open(&key(3), g.group).await.unwrap();
+    owner
+        .command([9; 16], spaces_core::wire::Action::RemoveMember(jo))
+        .await
+        .unwrap();
+    drop(owner);
+    // Next time, the watch checks afresh: nothing recorded, the mark dropped.
+    let mut p = Pipe::start(jo_dir.path());
+    let watched = p.call(
+        "groups.watch",
+        &json!({"groupId":handle,"channelIds":[general]}),
+    );
+    assert!(watched.get("error").is_some(), "{watched}");
+    assert_eq!(pending(jo_dir.path(), "start-jo"), None);
+    p.kill();
+    mina.kill();
     stop.send(()).ok();
     task.await.ok();
 }
