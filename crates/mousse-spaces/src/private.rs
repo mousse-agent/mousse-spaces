@@ -174,9 +174,14 @@ pub(crate) fn devices(session: &RemoteSession<'_>, body: &[u8]) -> Result<Vec<u8
     open_gate()?;
     let r = Devices::decode(body)?;
     // The place is a conversation the caller reads, or else a channel.
-    let listed = match session.private_devices(spaces_store::PrivatePlace::Conversation(r.place), &r.members) {
+    let listed = match session.private_devices(
+        spaces_store::PrivatePlace::Conversation(r.place),
+        &r.members,
+    ) {
         Ok(listed) => listed,
-        Err(_) => session.private_devices(spaces_store::PrivatePlace::Channel(r.place), &r.members)?,
+        Err(_) => {
+            session.private_devices(spaces_store::PrivatePlace::Channel(r.place), &r.members)?
+        }
     };
     let devices = listed
         .into_iter()

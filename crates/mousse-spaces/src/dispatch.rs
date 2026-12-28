@@ -857,6 +857,7 @@ impl Engine {
                 // Never offered while the private gate is shut.
                 if crate::gate::enabled() {
                     echoed.push(Text(wire::FEATURE_PRIVATE.into()));
+                    echoed.push(Text(wire::owner::FEATURE_OWNER_STREAM.into()));
                 }
                 let body = pack(vec![
                     (1, Bytes(c.signed(&self.signing))),
@@ -1106,6 +1107,11 @@ impl Engine {
                 // verified authority (its signed first entry, owner unchanged)
                 // and its gate releases to this member now. Otherwise nothing
                 // private is served, and nothing falls back to the channel.
+                // The owner stream is offered only behind the same open gate;
+                // the store itself admits only the owner's own devices.
+                if kind.starts_with("owner.") && !crate::gate::enabled() {
+                    return Err(spaces_store::Error::from(spaces_core::Error::Denied).into());
+                }
                 if kind.starts_with("private.") {
                     let group = proof.group().ok_or(wire::Invalid)?;
                     let me = session.view()?.people.ok_or(wire::Invalid)?.me;

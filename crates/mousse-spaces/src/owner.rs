@@ -63,14 +63,15 @@ pub(crate) struct KeeperConfirm<'a> {
     pub key: PublicKey,
     /// The owner's membership in the keeper's log.
     pub stay: Stay,
+    /// The head and generation the gate just verified against this server's
+    /// folded state. A commit happens only there: a newer head this server
+    /// hasn't examined stops publication until it catches up and checks again.
+    pub at: (groups_log::Hash, u64),
 }
-
-/// A head moved between reading it and committing: read it again, once.
-const TRIES: usize = 2;
 
 impl Confirm for KeeperConfirm<'_> {
     fn confirm(&mut self, c: &Commit) -> std::result::Result<Vec<u8>, ConfirmError> {
-        for _ in 0..TRIES {
+        {
             let mut nonce = [0; 32];
             getrandom::fill(&mut nonce).map_err(|_| ConfirmError::Unavailable)?;
             let proof = self
@@ -78,6 +79,9 @@ impl Confirm for KeeperConfirm<'_> {
                 .head(nonce)
                 .map_err(|_| ConfirmError::Unavailable)?;
             if proof.verify(&self.key).is_err() || proof.nonce != nonce || proof.group != c.group {
+                return Err(ConfirmError::Unavailable);
+            }
+            if (proof.head, proof.generation) != self.at {
                 return Err(ConfirmError::Unavailable);
             }
             let intent = SendIntent {
@@ -92,7 +96,8 @@ impl Confirm for KeeperConfirm<'_> {
             // whatever the head is now.
             match self.keeper.commit_send(&intent) {
                 Ok(receipt) => return checked(&receipt, &intent, &self.key),
-                Err(KeeperError::Stale { .. }) => continue,
+                // Never retried on a newer, unexamined head.
+                Err(KeeperError::Stale { .. }) => return Err(ConfirmError::Unavailable),
                 Err(KeeperError::Conflict) => return Err(ConfirmError::Conflict),
                 Err(_) => return Err(ConfirmError::Unavailable),
             }
@@ -161,11 +166,13 @@ mod tests {
     fn the_keeper_confirms_once_replays_and_refuses_other_content() {
         let (group, stay) = ([1; 16], [5; 16]);
         let (mut k, key) = keeper(group, stay);
+        let k_at = (k.state().head, k.state().generation);
         let c = commit(group, b"sealed");
         let first = KeeperConfirm {
             keeper: &mut k,
             key,
             stay,
+            at: (k_at.0, k_at.1),
         }
         .confirm(&c)
         .unwrap();
@@ -179,6 +186,7 @@ mod tests {
             keeper: &mut k,
             key,
             stay,
+            at: (k_at.0, k_at.1),
         }
         .confirm(&c)
         .unwrap();
@@ -189,10 +197,25 @@ mod tests {
             KeeperConfirm {
                 keeper: &mut k,
                 key,
-                stay
+                stay,
+                at: (k_at.0, k_at.1),
             }
             .confirm(&other),
             Err(ConfirmError::Conflict)
+        );
+        // A head this server hasn't examined is no place to commit.
+        assert_eq!(
+            KeeperConfirm {
+                keeper: &mut k,
+                key,
+                stay,
+                at: ([7; 32], k_at.1),
+            }
+            .confirm(&Commit {
+                entry: [8; 16],
+                ..commit(group, b"y")
+            }),
+            Err(ConfirmError::Unavailable)
         );
         // A keeper that does not answer confirms nothing.
         k.down = true;
@@ -204,7 +227,8 @@ mod tests {
             KeeperConfirm {
                 keeper: &mut k,
                 key,
-                stay
+                stay,
+                at: (k_at.0, k_at.1),
             }
             .confirm(&fresh),
             Err(ConfirmError::Unavailable)
@@ -215,6 +239,7 @@ mod tests {
     fn a_receipt_under_another_key_is_no_confirmation() {
         let (group, stay) = ([1; 16], [5; 16]);
         let (mut k, _) = keeper(group, stay);
+        let k_at = (k.state().head, k.state().generation);
         let wrong = SoftwareKey::from_secret_bytes(&[9; 32])
             .unwrap()
             .public_key();
@@ -222,7 +247,8 @@ mod tests {
             KeeperConfirm {
                 keeper: &mut k,
                 key: wrong,
-                stay
+                stay,
+                at: (k_at.0, k_at.1),
             }
             .confirm(&commit(group, b"s")),
             Err(ConfirmError::Unavailable)

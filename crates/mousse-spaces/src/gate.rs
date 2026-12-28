@@ -319,10 +319,13 @@ impl PrivateGate {
         if !g.gate.state().members.contains(&stay) || g.pending.contains(&stay) {
             return Err(ConfirmError::Unavailable);
         }
+        let state = g.gate.state();
+        let at = (state.head, state.generation);
         crate::owner::KeeperConfirm {
             keeper: &mut *g.keeper,
             key: g.keeper_key,
             stay,
+            at,
         }
         .confirm(c)
     }

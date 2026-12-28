@@ -839,6 +839,10 @@ async fn session(
                     | "private.rekey"
                     | "private.devices"
                     | "private.enroll"
+                    | "owner.load"
+                    | "owner.append"
+                    | "owner.current"
+                    | "owner.lookup"
             )
         }) else {
             let _ = timeout(
