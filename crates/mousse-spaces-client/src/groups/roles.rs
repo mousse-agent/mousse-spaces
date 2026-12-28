@@ -8,11 +8,16 @@ use super::{commands, connect, fixed, object, Profile};
 use crate::{Failure, Result, INVALID};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use spaces_core::{rights::AnswerRight, wire::Action, Id};
+use spaces_core::{
+    rights::AnswerRight,
+    wire::{roles::RightRead, Action},
+    Id,
+};
 
 /// JSON numbers are exact up to here.
 const SAFE: u64 = (1 << 53) - 1;
 const UNSUPPORTED: Failure = Failure("unsupported");
+const STALE: Failure = Failure("stale_revision");
 
 fn version(n: u64) -> Result<Value> {
     if n > SAFE {
@@ -195,6 +200,14 @@ async fn rights_of(profile: &mut Profile, group: &str, bot_hex: &str) -> Result<
         return Err(UNSUPPORTED);
     }
     let read = client.answer_right(bot).await?;
+    project(group, bot_hex, &read)
+}
+
+/// The contract's `BotRights` for one server read. `set` is true exactly
+/// when the server has a committed right for the bot, also an empty one
+/// (granted to nobody). Without one, `set` is false and nobody holds
+/// anything: the same as granted to nobody, and no other list stands in.
+fn project(group: &str, bot_hex: &str, read: &RightRead) -> Result<Value> {
     let answer = |to: Vec<Value>| json!({"abilityId":"answer","kind":"answer","version":1,"to":to});
     let can_edit = read.allowed.is_none();
     let abilities = match (&read.right, read.allowed) {
@@ -211,6 +224,16 @@ async fn rights_of(profile: &mut Profile, group: &str, bot_hex: &str) -> Result<
         "personal":false,"set":read.right.is_some(),"abilities":abilities,
         "groupOwner":hex::encode(read.owner),"canEdit":can_edit}),
     )
+}
+
+/// A save is confirmed only by a readback that carries `set: true`: one
+/// without a committed right cannot show the save took effect.
+fn confirmed(readback: Value) -> Result<Value> {
+    if readback["set"] == true {
+        Ok(readback)
+    } else {
+        Err(STALE)
+    }
 }
 
 /// `groups.rights.read`
@@ -287,7 +310,7 @@ pub(super) async fn save_rights(profile: &mut Profile, input: &str) -> Result<Va
         Some(Action::SetAnswerRight { bot, right }),
     )
     .await?;
-    rights_of(profile, &req.group_id, &req.bot_id).await
+    confirmed(rights_of(profile, &req.group_id, &req.bot_id).await?)
 }
 
 /// The permission methods this client implements at all.
@@ -334,4 +357,62 @@ pub(super) async fn features(profile: &mut Profile, input: &str) -> Result<Value
         out["private"] = json!(offer);
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BOT: &str = "02020202020202020202020202020202";
+
+    fn read(right: Option<AnswerRight>, allowed: Option<bool>) -> RightRead {
+        RightRead {
+            revision: 7,
+            right,
+            owner: [1; 16],
+            allowed,
+        }
+    }
+
+    #[test]
+    fn an_empty_committed_right_is_set_with_no_holders() {
+        let v = project("g1", BOT, &read(Some(AnswerRight::default()), None)).unwrap();
+        assert_eq!(v["set"], true);
+        assert_eq!(v["abilities"][0]["to"], json!([]));
+    }
+
+    #[test]
+    fn no_committed_right_is_not_set_and_holds_nobody() {
+        let v = project("g1", BOT, &read(None, None)).unwrap();
+        assert_ne!(v["set"], true);
+        assert!(v["abilities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|a| a["to"] == json!([])));
+        // A reader who may not edit sees nothing to use.
+        let v = project("g1", BOT, &read(None, Some(false))).unwrap();
+        assert_ne!(v["set"], true);
+        assert_eq!(v["abilities"], json!([]));
+    }
+
+    #[test]
+    fn holders_show_only_for_a_committed_right() {
+        let right = AnswerRight {
+            everyone: true,
+            ..AnswerRight::default()
+        };
+        let v = project("g1", BOT, &read(Some(right), None)).unwrap();
+        assert_eq!(v["set"], true);
+        assert_eq!(v["abilities"][0]["to"], json!([{"kind":"everyone"}]));
+    }
+
+    #[test]
+    fn a_save_is_confirmed_only_by_a_readback_with_set() {
+        let set = project("g1", BOT, &read(Some(AnswerRight::default()), None)).unwrap();
+        assert_eq!(confirmed(set.clone()), Ok(set));
+        let unset = project("g1", BOT, &read(None, None)).unwrap();
+        assert_eq!(confirmed(unset), Err(STALE));
+        assert_eq!(confirmed(json!({})), Err(STALE));
+    }
 }
