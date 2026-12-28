@@ -120,6 +120,26 @@ pub fn enable() {
     let _ = gate::install(gate::PrivateGate::new(WRITER));
 }
 
+/// Configure and open `group`'s gate from its genesis when the test holds
+/// only the owner device's public key (a client process created the Group
+/// and keeps its private key). Nothing can be confirmed through it later;
+/// use [`Keepers::start`] for that. [`enable`] first.
+pub fn open(group: Id, owner_device: &PublicKey, owner_stay: Id) {
+    let keeper_key = SoftwareKey::from_secret_bytes(&[0x6b; 32]).expect("test key");
+    let witness_key = SoftwareKey::from_secret_bytes(&[0x6c; 32]).expect("test key");
+    let (keeper_pub, witness_pub) = (keeper_key.public_key(), witness_key.public_key());
+    let genesis = AccessState::genesis(group, owner_device, owner_stay, WRITER);
+    let (g1, g2) = (genesis.clone(), genesis.clone());
+    let keeper = TestKeeper(Actor::spawn(move || MemoryKeeper::new(keeper_key, g1)));
+    let witness = TestWitness(
+        Actor::spawn(move || MemoryWitness::new(witness_key, keeper_pub, g2)),
+        witness_pub,
+    );
+    gate::configure(genesis, keeper_pub, Box::new(keeper), Box::new(witness))
+        .expect("test gate enabled");
+    gate::start(group).expect("test gate opens");
+}
+
 /// One Group's keeper and witness, configured into the server's gate.
 pub struct Keepers {
     group: Id,
