@@ -24,6 +24,7 @@ use groups_log::{DeviceId, Error, Stay};
 use mousse_net_core::cbor::Value;
 use mousse_net_core::identity::PublicKey;
 use spaces_core::Id;
+use spaces_store::{Commit, Confirm, ConfirmError};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Mutex, OnceLock};
 
@@ -114,6 +115,33 @@ pub(crate) fn start(group: Id) -> Result<(), Closed> {
         Ok(())
     });
     result
+}
+
+/// Confirms `group`'s `owner.*` effect entries with its installed keeper.
+/// It holds no lock: each confirmation takes the gate briefly and checks it
+/// again, so a gate that closed meanwhile confirms nothing.
+pub(crate) struct GateConfirm {
+    group: Id,
+}
+
+/// A confirmer for `group` while its gate is open on verified keeper and
+/// witness proofs; otherwise `None`, and effect entries stay unconfirmed.
+/// Keeper calls block: call it, and the store with it, on a blocking thread
+/// (`Engine::run`), never holding the gate across an await.
+pub(crate) fn confirm_for(group: Id) -> Option<GateConfirm> {
+    let open = with_gate(|g| Ok(g.groups.get(&group).is_some_and(|g| g.gate.is_open())));
+    open.unwrap_or(false).then_some(GateConfirm { group })
+}
+
+impl Confirm for GateConfirm {
+    fn confirm(&mut self, c: &Commit) -> Result<Vec<u8>, ConfirmError> {
+        let mut out = Err(ConfirmError::Unavailable);
+        let _ = with_gate(|g| {
+            out = g.confirm(self.group, c);
+            Ok(())
+        });
+        out
+    }
 }
 
 /// The server recorded the removal of `member` from `group` and sent it to
@@ -271,6 +299,32 @@ impl PrivateGate {
             g.gate.removal_refused(member);
             g.pending.remove(&member);
         }
+    }
+
+    /// Confirm an `owner.*` effect entry with `group`'s keeper. Only while
+    /// the gate is open and the keeper confirms this server's state again,
+    /// and only for a present member whose removal isn't pending. A member's
+    /// `Stay` in the keeper's log is their member ID. The receipt is checked
+    /// against the configured keeper key before it is returned.
+    pub(crate) fn confirm(&mut self, group: Id, c: &Commit) -> Result<Vec<u8>, ConfirmError> {
+        if c.group != group {
+            return Err(ConfirmError::Unavailable);
+        }
+        let g = self
+            .groups
+            .get_mut(&group)
+            .ok_or(ConfirmError::Unavailable)?;
+        confirmed(g).map_err(|_| ConfirmError::Unavailable)?;
+        let stay: Stay = c.owner;
+        if !g.gate.state().members.contains(&stay) || g.pending.contains(&stay) {
+            return Err(ConfirmError::Unavailable);
+        }
+        crate::owner::KeeperConfirm {
+            keeper: &mut *g.keeper,
+            key: g.keeper_key,
+            stay,
+        }
+        .confirm(c)
     }
 }
 
@@ -604,5 +658,77 @@ mod tests {
         assert_eq!(gate.check_release(G, ANA), Ok(()));
         gate.removal_refused(G, PRIYA);
         assert_eq!(gate.check_release(G, PRIYA), Ok(()));
+    }
+
+    fn effect(owner: Id, intent: u8) -> Commit {
+        use spaces_core::wire::owner::{commit_content, entry_id};
+        let (stream, intent) = ([3; 16], [intent; 32]);
+        Commit {
+            group: G,
+            owner,
+            stream,
+            intent,
+            entry: entry_id(G, owner, stream, &intent),
+            content: commit_content(G, owner, stream, &intent, b"sealed", true),
+        }
+    }
+
+    #[test]
+    fn effects_are_confirmed_only_through_an_open_gate() {
+        // Nothing installed in the process: no confirmer at all.
+        assert!(confirm_for(G).is_none());
+        let mut gate = setup();
+        confirm(1, member(PRIYA, true), true);
+        // Configured but not open.
+        assert_eq!(
+            gate.confirm(G, &effect(ANA, 1)),
+            Err(ConfirmError::Unavailable)
+        );
+        assert_eq!(gate.start(G), Ok(()));
+        let first = gate.confirm(G, &effect(ANA, 1)).unwrap();
+        let r = spaces_core::wire::owner::KeeperReceipt::decode(&first).unwrap();
+        assert_eq!((r.group, r.readers.clone()), (G, vec![ANA]));
+        // The same entry again: the first receipt.
+        assert_eq!(gate.confirm(G, &effect(ANA, 1)), Ok(first));
+        // Not of this Group, or not a member: nothing.
+        let mut other = effect(ANA, 2);
+        other.group = [7; 16];
+        assert_eq!(gate.confirm(G, &other), Err(ConfirmError::Unavailable));
+        assert_eq!(
+            gate.confirm(G, &effect([4; 16], 3)),
+            Err(ConfirmError::Unavailable)
+        );
+        // A pending removal confirms nothing for that member.
+        gate.removal_pending(G, PRIYA);
+        assert_eq!(
+            gate.confirm(G, &effect(PRIYA, 4)),
+            Err(ConfirmError::Unavailable)
+        );
+    }
+
+    #[test]
+    fn no_effect_is_confirmed_while_the_keeper_is_ahead_or_fenced() {
+        let mut gate = setup();
+        assert_eq!(gate.start(G), Ok(()));
+        confirm(1, member(PRIYA, true), true);
+        assert_eq!(
+            gate.confirm(G, &effect(ANA, 1)),
+            Err(ConfirmError::Unavailable)
+        );
+        assert_eq!(gate.start(G), Ok(()));
+        assert!(gate.confirm(G, &effect(ANA, 1)).is_ok());
+        confirm(
+            2,
+            Change::Fence {
+                generation: 2,
+                writer: OTHER,
+            },
+            true,
+        );
+        assert_eq!(gate.start(G), Err(Closed::Fenced));
+        assert_eq!(
+            gate.confirm(G, &effect(ANA, 2)),
+            Err(ConfirmError::Unavailable)
+        );
     }
 }

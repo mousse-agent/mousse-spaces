@@ -23,6 +23,8 @@ pub use managed::{
     Initialization, ManagedGrant, ManagedRoster, ManagedStore, RevokeEndpointOutcome, Settlement,
     StageReceipt, StageRequest,
 };
+mod owner;
+pub use owner::{Commit, Confirm, ConfirmError};
 mod private;
 mod read_state;
 mod recovery;
