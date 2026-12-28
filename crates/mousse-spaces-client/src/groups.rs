@@ -1,3 +1,4 @@
+mod audience;
 mod bots;
 mod commands;
 mod creation;
@@ -635,6 +636,7 @@ pub(crate) async fn dispatch(profile: &mut Profile, op: Operation, input: &str) 
             result["muted"] = json!(info.muted);
             Ok(result)
         }
+        Operation::Audience => Box::pin(audience::audience(profile, input)).await,
         Operation::Open => open(profile, object(input)?).await,
         Operation::Send => outbox::send(profile, input).await,
         Operation::Invite => Box::pin(commands::invite(profile, input)).await,
