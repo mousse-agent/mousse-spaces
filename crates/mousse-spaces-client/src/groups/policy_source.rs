@@ -1203,15 +1203,21 @@ mod tests {
         // covers nobody.
         let s = owner_state(&w).unwrap();
         assert!(s.current);
-        assert_eq!(s.rights.len(), 1, "{:?}", s.rights);
+        // The world already grants Bob by person ([5; 16]); this is [6; 16].
+        let by_role = s
+            .rights
+            .iter()
+            .find(|r| r.id == hex::encode([6u8; 16]))
+            .unwrap_or_else(|| panic!("{:?}", s.rights));
         assert_eq!(
-            s.rights[0].to,
+            by_role.to,
             vec![Subject::Role {
                 role: hex::encode(DESIGN)
             }]
         );
         assert!(s.roles.iter().all(|r| r.role != hex::encode(DESIGN)));
-        for who in [OWNER, BOB, KIM] {
+        // Nobody gains it through Design (Bob holds the other right).
+        for who in [OWNER, KIM] {
             assert!(!super::super::approval_source::may_ask(
                 &s,
                 &hex::encode(BOT),
