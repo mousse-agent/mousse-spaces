@@ -427,7 +427,7 @@ pub(super) async fn save_rights(profile: &mut Profile, input: &str) -> Result<Va
 }
 
 /// The permission methods this client implements at all.
-pub const METHODS: [&str; 23] = [
+pub const METHODS: [&str; 25] = [
     "groups.features",
     "groups.roles.list",
     "groups.roles.save",
@@ -451,6 +451,8 @@ pub const METHODS: [&str; 23] = [
     "groups.approvals.decide",
     "groups.approvals.revise",
     "groups.approvals.end",
+    "groups.rights.agree",
+    "groups.receipts.list",
 ];
 
 /// `groups.features`: what works in this Group for this person now. Only
@@ -512,6 +514,12 @@ pub(super) async fn features(profile: &mut Profile, input: &str) -> Result<Value
         private_offered,
         client.supports_owner_stream(),
         authority.known(),
+        policy_verified,
+    ));
+    methods.extend(super::owner_ops::policy_features(
+        profile.hosted_visible,
+        hosted,
+        private_offered && client.supports_owner_stream() && authority.known(),
         policy_verified,
     ));
     // Agreements and receipts live in this member's sealed owner stream and

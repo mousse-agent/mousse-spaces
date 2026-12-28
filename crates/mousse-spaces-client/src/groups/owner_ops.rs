@@ -196,6 +196,39 @@ pub(crate) fn request_features(
     methods
 }
 
+/// Publication, receipts, policy and wake methods one Group's
+/// `groups.features` lists: a version 2 desktop session only, a self-hosted
+/// Group only (never through Plus, never the phone), with private
+/// conversations and the owner stream offered and a verified genesis whose
+/// authority can confirm effects. Policy reads and wakes also need the
+/// Group's policy state to verify now.
+pub(crate) fn policy_features(
+    desktop_v2: bool,
+    hosted: bool,
+    supported: bool,
+    policy_verified: bool,
+) -> Vec<&'static str> {
+    if !desktop_v2 || hosted || !supported {
+        return Vec::new();
+    }
+    let mut methods = vec![
+        "groups.owner.publication.lookup",
+        "groups.owner.publication.commit",
+        "groups.owner.receipts",
+        "groups.owner.receipts.record",
+    ];
+    if policy_verified {
+        methods.extend([
+            "groups.owner.current",
+            "groups.owner.verified",
+            "groups.wake.take",
+            "groups.wake.verified",
+            "groups.wake.open",
+        ]);
+    }
+    methods
+}
+
 // ——— Request notices to the Group's watches ———
 
 /// By Group handle: bumped once per committed request change.
@@ -897,9 +930,23 @@ mod tests {
                 "{name}"
             );
         }
+        // Listed at a version 2 hello for self-hosted Groups only; a Group
+        // offers them only with verified support (`policy_features`).
         for name in unsupported {
-            assert!(!crate::CAPABILITIES.contains(&name), "{name} advertised");
+            assert!(crate::CAPABILITIES.contains(&name), "{name} not at hello");
+            assert!(crate::PRIVATE_ONLY.contains(&name), "{name} for hosted");
         }
+        let all = policy_features(true, false, true, true);
+        assert_eq!(all.len(), unsupported.len());
+        assert!(unsupported.iter().all(|n| all.contains(n)));
+        // Without the policy state verified: publication and receipts only.
+        assert_eq!(policy_features(true, false, true, false).len(), 4);
+        assert!(!policy_features(true, false, true, false).contains(&"groups.wake.take"));
+        // Never a version 1 or phone session, a hosted Group, or without
+        // private, the owner stream and a confirming authority.
+        assert!(policy_features(false, false, true, true).is_empty());
+        assert!(policy_features(true, true, true, true).is_empty());
+        assert!(policy_features(true, false, false, true).is_empty());
         for name in owner {
             assert!(crate::CAPABILITIES.contains(&name), "{name}");
             // Hosted-only profiles list them too; a Group decides.
