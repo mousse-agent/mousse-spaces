@@ -217,6 +217,7 @@ async fn an_approval_is_drawn_written_allowed_and_published_with_a_local_receipt
 
     // The card, from verified reads only.
     let card = propose(&mut mina, &handle, g.group, &request, secret).await;
+    let drawn = card.clone();
     assert_eq!(card["question"], "When is the launch?", "{card}");
     assert_eq!(card["askerId"], hex::encode(jo), "{card}");
     assert_eq!(card["botId"], hex::encode(bot), "{card}");
@@ -252,6 +253,14 @@ async fn an_approval_is_drawn_written_allowed_and_published_with_a_local_receipt
         .unwrap_or_else(|| panic!("{listed}"))
         .clone();
     let approval = card["approvalId"].as_str().unwrap().to_owned();
+    // Listing refreshes the card from verified reads: nothing changed since
+    // it was drawn, so it is the same open card (else the list says what
+    // changed, and a revise would be void).
+    assert_eq!(card["state"], "open", "drawn {drawn}\nlisted {listed}");
+    assert_eq!(
+        card["approvalId"], drawn["approvalId"],
+        "drawn {drawn}\nlisted {listed}"
+    );
 
     // The owner writes the words, then allows them once.
     let revised = call(
