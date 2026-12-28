@@ -449,3 +449,26 @@ impl Profile {
         .map_err(|_| UNAVAILABLE)?
     }
 }
+
+/// Whether a `groups.rights.read` input asks for the runner's view of a
+/// personal bot's sealed record (`includeRunner`), whatever its value: the
+/// desktop's alone, refused to version 1 sessions and the phone.
+pub fn runner_asked(input: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(input)
+        .ok()
+        .is_some_and(|v| v.get("includeRunner").is_some())
+}
+
+#[cfg(test)]
+mod runner_tests {
+    #[test]
+    fn the_runner_view_is_recognized_whatever_its_value() {
+        assert!(super::runner_asked(
+            r#"{"groupId":"g","botId":"b","includeRunner":true}"#
+        ));
+        assert!(super::runner_asked(
+            r#"{"groupId":"g","botId":"b","includeRunner":false}"#
+        ));
+        assert!(!super::runner_asked(r#"{"groupId":"g","botId":"b"}"#));
+    }
+}

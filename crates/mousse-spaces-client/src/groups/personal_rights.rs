@@ -13,7 +13,7 @@
 //! A save that names anything this record can't keep (a skill whose text
 //! the owner never chose here, an unknown ability) is refused, never
 //! dropped. Non-owners never see holders.
-use super::personal::{check, Admission, Grant, Join, Snapshot, Tool, CANNOT_CHECK, STALE};
+use super::personal::{check, Admission, Grant, Join, Skill, Snapshot, Tool, CANNOT_CHECK, STALE};
 use crate::{Result, INVALID};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -77,7 +77,14 @@ fn kind(ability: &str) -> &'static str {
 
 /// `groups.rights.read` for the bot's owner, from the sealed record. Names
 /// and descriptions of skills, calendars and tools are the desktop's own.
-pub(super) fn project(group: &str, bot: &str, version: u64, a: &Admission) -> Result<Value> {
+/// `group_owner`: the current Group owner's member ID, from the live roster.
+pub(super) fn project(
+    group: &str,
+    bot: &str,
+    version: u64,
+    a: &Admission,
+    group_owner: &str,
+) -> Result<Value> {
     let mut abilities = Vec::new();
     let mut private = None;
     for g in &a.grants {
@@ -108,9 +115,8 @@ pub(super) fn project(group: &str, bot: &str, version: u64, a: &Admission) -> Re
     }
     let mut out = json!({"groupId": group, "botId": bot, "version": version, "personal": true,
         "set": true, "about": a.about,
-        "skills": a.skills.iter().map(|s| json!({"id": s.id, "on": true})).collect::<Vec<_>>(),
-        "abilities": abilities, "groupOwner": a.grants.first().map(|g| g.group_owner.clone())
-            .unwrap_or_default(),
+        "skills": a.skills.iter().map(|s| json!({"id": s.id, "on": s.on})).collect::<Vec<_>>(),
+        "abilities": abilities, "groupOwner": group_owner,
         "agreements": [], "canEdit": true});
     if let Some(p) = private {
         out["privateAnswers"] = json!(p);
@@ -179,6 +185,7 @@ fn grant(ability: &str, to: &[Value], live: &Snapshot) -> Result<Grant> {
         group_owner: live.group_owner.clone(),
         alone: false,
         tools: None,
+        off: Vec::new(),
     })
 }
 
@@ -187,11 +194,22 @@ fn grant(ability: &str, to: &[Value], live: &Snapshot) -> Result<Grant> {
 /// whose text was never chosen here, an ability outside the catalogue, a
 /// calendar scope without each tool approval.
 pub(super) fn next(prev: &Admission, c: &Change, live: &Snapshot) -> Result<Admission> {
-    let mut skills = Vec::with_capacity(c.skills.len());
-    for id in c.skills {
-        let known = prev.skills.iter().find(|s| &s.id == id).ok_or(INVALID)?;
-        skills.push(known.clone());
+    // The owner's whole chosen set stays, ticked or not, with its text: an
+    // unticked skill can be ticked again. One never chosen here: refused.
+    if c.skills
+        .iter()
+        .any(|id| !prev.skills.iter().any(|s| &s.id == id))
+    {
+        return Err(INVALID);
     }
+    let skills = prev
+        .skills
+        .iter()
+        .map(|s| Skill {
+            on: c.skills.contains(&s.id),
+            ..s.clone()
+        })
+        .collect();
     let mut grants = Vec::new();
     for a in c.abilities {
         if a.version != 1
@@ -209,10 +227,27 @@ pub(super) fn next(prev: &Admission, c: &Change, live: &Snapshot) -> Result<Admi
                 return Err(INVALID);
             }
         } else {
-            let tools = a.tools.clone().unwrap_or_default();
-            if tools.len() != scope.len() || !scope.iter().all(|s| tools.iter().any(|t| &t.id == s))
-            {
+            // A newly supplied digest is the desktop's live check. A scope
+            // entry without one is kept from before, OFF, never refused, so
+            // removing someone's rights never waits on a missing tool. One
+            // never chosen before has nothing to keep: refused.
+            let supplied = a.tools.clone().unwrap_or_default();
+            if supplied.iter().any(|t| !scope.contains(&t.id)) {
                 return Err(INVALID);
+            }
+            let before = prev.grants.iter().find(|p| p.ability == a.ability_id);
+            let mut tools = Vec::with_capacity(scope.len());
+            for id in &scope {
+                if let Some(t) = supplied.iter().find(|t| &t.id == id) {
+                    tools.push(t.clone());
+                    continue;
+                }
+                let kept = before
+                    .and_then(|p| p.tools.as_ref())
+                    .and_then(|ts| ts.iter().find(|t| &t.id == id))
+                    .ok_or(INVALID)?;
+                tools.push(kept.clone());
+                g.off.push(id.clone());
             }
             g.scope = scope;
             g.tools = Some(tools);
@@ -272,7 +307,7 @@ pub(super) fn may_answer(a: &Admission, live: &Snapshot, asker: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::super::personal::{join_id, Member, Role, Skill};
+    use super::super::personal::{join_id, Member, Role};
     use super::*;
 
     fn h(n: u8) -> String {
@@ -311,10 +346,18 @@ mod tests {
             owner: h(1),
             name: "Notes".into(),
             about: "".into(),
-            skills: vec![Skill {
-                id: "s1".into(),
-                text: "Be brief".into(),
-            }],
+            skills: vec![
+                Skill {
+                    id: "s1".into(),
+                    text: "Be brief".into(),
+                    on: true,
+                },
+                Skill {
+                    id: "s2".into(),
+                    text: "Cite notes".into(),
+                    on: true,
+                },
+            ],
             grants: vec![],
         }
     }
@@ -345,7 +388,7 @@ mod tests {
         assert_eq!(body.skills[0].text, "Be brief");
         assert_eq!(body.about, "Ask me about notes");
         assert_eq!(body.grants[0].agreed, now.roles[0].joins);
-        let read = project("g1", "b", 2, &body).unwrap();
+        let read = project("g1", "b", 2, &body, &h(2)).unwrap();
         assert_eq!(
             read["abilities"][0]["to"],
             json!([{"kind": "role", "roleId": h(7)}])
@@ -423,5 +466,106 @@ mod tests {
         let mut gone = shown.clone();
         gone.members.retain(|m| m.member_id != h(3));
         assert!(!may_answer(&body, &gone, &h(3)));
+    }
+
+    #[test]
+    fn unticked_skills_stay_and_the_group_owner_is_always_named() {
+        let now = live(&[]);
+        let one = ["s1".to_string()];
+        let change = Change {
+            about: "",
+            skills: &one,
+            abilities: &[],
+            private_answers: None,
+        };
+        let body = next(&admitted(), &change, &now).unwrap();
+        assert_eq!(body.skills.len(), 2);
+        assert!(body.skills[0].on && !body.skills[1].on);
+        assert_eq!(body.skills[1].text, "Cite notes");
+        // Ticked again later, from the kept text.
+        let both = ["s1".to_string(), "s2".to_string()];
+        let again = next(
+            &body,
+            &Change {
+                skills: &both,
+                ..change
+            },
+            &now,
+        )
+        .unwrap();
+        assert!(again.skills.iter().all(|s| s.on));
+        // No grants at all: the Group owner still comes from the live roster.
+        let read = project("g1", "b", 2, &body, &now.group_owner).unwrap();
+        assert_eq!(read["groupOwner"], json!(h(2)));
+        assert_eq!(
+            read["skills"],
+            json!([{"id": "s1", "on": true}, {"id": "s2", "on": false}])
+        );
+    }
+
+    #[test]
+    fn a_calendar_whose_tool_is_gone_is_kept_off_and_never_blocks_a_removal() {
+        let now = live(&[(3, 2)]);
+        let digest = |n: u8| hex::encode([n; 32]);
+        let first = vec![Ability {
+            ability_id: "free_busy".into(),
+            version: 1,
+            to: vec![json!({"kind": "person", "memberId": h(3)})],
+            scope: Some(vec!["c1".into()]),
+            tools: Some(vec![Tool {
+                id: "c1".into(),
+                digest: digest(1),
+            }]),
+            alone: None,
+        }];
+        let change = Change {
+            about: "",
+            skills: &[],
+            abilities: &first,
+            private_answers: None,
+        };
+        let body = next(&admitted(), &change, &now).unwrap();
+        // The tool is gone now: no digest supplied, and Ana is removed.
+        let removal = vec![Ability {
+            ability_id: "free_busy".into(),
+            version: 1,
+            to: vec![],
+            scope: Some(vec!["c1".into()]),
+            tools: None,
+            alone: None,
+        }];
+        let kept = next(
+            &body,
+            &Change {
+                abilities: &removal,
+                ..change
+            },
+            &now,
+        )
+        .unwrap();
+        let g = &kept.grants[0];
+        assert!(g.to.is_empty());
+        assert_eq!(g.off, ["c1"]);
+        assert_eq!(g.tools.as_ref().unwrap()[0].digest, digest(1));
+        let read = project("g1", "b", 3, &kept, &now.group_owner).unwrap();
+        assert_eq!(
+            read["abilities"][0]["scope"],
+            json!([{"id": "c1", "on": false}])
+        );
+        // A calendar never chosen before has nothing to keep: refused.
+        let mut new = removal;
+        new[0].scope = Some(vec!["c9".into()]);
+        assert_eq!(
+            next(
+                &body,
+                &Change {
+                    abilities: &new,
+                    ..change
+                },
+                &now
+            )
+            .err(),
+            Some(INVALID)
+        );
     }
 }

@@ -265,6 +265,11 @@ impl Profile {
             _ => {}
         }
         let op: Operation = serde_json::from_value(json!(method)).map_err(|_| INVALID)?;
+        // The runner's view of a personal bot's sealed record is the
+        // desktop's alone: never through the phone.
+        if matches!(op, Operation::RightsRead) && crate::runner_asked(input) {
+            return Err(crate::DENIED);
+        }
         // Approvals are the profile's, not one Group's: no groupId, so never
         // ask for a Group pass and never pick a Group. The profile's own
         // handling spans every Group the owner's bots are in.

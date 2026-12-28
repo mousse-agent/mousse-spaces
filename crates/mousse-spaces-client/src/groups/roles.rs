@@ -173,6 +173,10 @@ pub(super) async fn remove(profile: &mut Profile, input: &str) -> Result<Value> 
 struct Bot {
     group_id: String,
     bot_id: String,
+    /// Internal, owner only, desktop version 2 only: the runner's view of
+    /// the sealed record. Refused for anyone else (`access_denied`).
+    #[serde(default)]
+    include_runner: bool,
 }
 
 fn holders(r: &AnswerRight) -> Vec<Value> {
@@ -266,6 +270,12 @@ fn confirmed(readback: Value) -> Result<Value> {
 /// `groups.rights.read`
 pub(super) async fn read(profile: &mut Profile, input: &str) -> Result<Value> {
     let req: Bot = object(input)?;
+    if req.include_runner {
+        if !owns_personal(profile, &req.group_id, &req.bot_id).await? {
+            return Err(crate::DENIED);
+        }
+        return super::personal_io::runner_read(profile, &req.group_id, &req.bot_id).await;
+    }
     // The owner of a personal bot reads its sealed record; anyone else gets
     // the server's projection, which never carries a personal bot's holders.
     if owns_personal(profile, &req.group_id, &req.bot_id).await? {

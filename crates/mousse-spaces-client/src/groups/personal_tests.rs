@@ -272,6 +272,7 @@ fn consent(world: &mut World, op: &str) -> AddInput {
                 group_owner: h(&OWNER),
                 alone: false,
                 tools: None,
+                off: Vec::new(),
             }],
         },
     }
