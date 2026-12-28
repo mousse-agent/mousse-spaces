@@ -955,7 +955,20 @@ async fn session(
             }
             return;
         }
-        let write = matches!(frame.kind.as_str(), "send" | "command");
+        // Writes whose subscribers must poll: channel messages, commands, and
+        // the private writes that start a conversation, add a reply or change
+        // its readers or keys (the `private` live event follows them).
+        let write = matches!(
+            frame.kind.as_str(),
+            "send"
+                | "command"
+                | "private.start"
+                | "private.send"
+                | "private.add"
+                | "private.remove"
+                | "private.rekey"
+                | "private.enroll"
+        );
         let kind = frame.kind.clone();
         let reply_limit = Frame::reply_limit(&frame.kind);
         // Serialize response release with mutations. No successful revocation
