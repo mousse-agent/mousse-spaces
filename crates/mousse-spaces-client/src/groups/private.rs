@@ -352,7 +352,7 @@ pub(super) async fn features(
 pub(super) async fn owner_unchanged(client: &mut Session<'_>, d: &GroupDirectory) -> bool {
     match client.genesis_status().await {
         Ok(Some(s)) => {
-            if s.owner_changed {
+            if !super::authority::original_term(&s) {
                 // A verified change, and the directory's owner is the one
                 // the transfers reach.
                 super::authority::owner_verified(&s)

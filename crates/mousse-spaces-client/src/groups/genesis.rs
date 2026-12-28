@@ -206,7 +206,7 @@ pub(super) fn observe(db: &Connection, handle: &str, d: &GroupDirectory, seen: &
             // A verified owner change (`authority::owner_verified`) is no
             // fence; any other change, or a directory that disagrees with
             // the creating owner while none is reported, is.
-            let changed = if s.owner_changed {
+            let changed = if !super::authority::original_term(s) {
                 // Verified, and this device's own view agrees on who owns it.
                 !super::authority::owner_verified(s)
                     || (d.role == "owner") != (s.owner == Some(d.my_member_id))

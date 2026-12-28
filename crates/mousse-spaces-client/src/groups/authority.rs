@@ -30,13 +30,22 @@ use spaces_core::{
     Id,
 };
 
-/// Whether the Group's owner is one its verified genesis allows: the
-/// creating owner, or, under signed Local authority only, an owner reached
+/// Whether the Group is still in its original owner term, by everything the
+/// server sent: not flagged changed, owner term 0 (or not sent, from an
+/// older server) and no transfer recorded. A return to the founder is not
+/// the original term.
+pub(crate) fn original_term(g: &spaces_client::GenesisStatus) -> bool {
+    !g.owner_changed && g.owner_term.unwrap_or(0) == 0 && g.transfers.is_empty()
+}
+
+/// Whether the Group's owner is one its verified genesis allows: in the
+/// original term, the creating owner; in any later term (a return to the
+/// founder included), under signed Local authority only, an owner reached
 /// through the store's authenticated transfers ([`transferred`]). A term
-/// alone or a changed-owner flag alone is not enough; Keeper Groups stay
-/// fenced on any change (spec/local-owner-transfer.md in mousse-spaces).
+/// alone, a flag alone or a broken chain is not enough; Keeper Groups stay
+/// fenced after any transfer (spec/local-owner-transfer.md in mousse-spaces).
 pub(crate) fn owner_verified(g: &spaces_client::GenesisStatus) -> bool {
-    !g.owner_changed || (matches!(g.record.authority(), Signed::Local) && transferred(g))
+    original_term(g) || (matches!(g.record.authority(), Signed::Local) && transferred(g))
 }
 
 /// Whether the transfers in the same `group.info` answer carry ownership
@@ -286,6 +295,75 @@ pub(crate) mod tests {
             accepting_device: key(40).public_key().as_bytes().to_vec(),
         }];
         g
+    }
+
+    /// Handed to [5] at 7, then back to the founder [4] at 9, accepted by
+    /// the founder's device (key 41) for revision 8.
+    fn returned(g: spaces_client::GenesisStatus) -> spaces_client::GenesisStatus {
+        let mut g = handed(g);
+        let op = [10; 16];
+        let acceptance = spaces_core::wire::Acceptance {
+            group: g.record.group,
+            op,
+            successor: [4; 16],
+            revision: 8,
+            expires: 1_000,
+        }
+        .signed(&key(41));
+        g.owner_term = Some(9);
+        g.owner = Some([4; 16]);
+        g.transfers.push(spaces_client::OwnerTransfer {
+            revision: 9,
+            op,
+            previous: [5; 16],
+            successor: [4; 16],
+            acceptance,
+            accepting_device: key(41).public_key().as_bytes().to_vec(),
+        });
+        g
+    }
+
+    #[test]
+    fn a_return_to_the_founder_needs_the_whole_chain() {
+        let server = key(30).public_key();
+        let w = server.fingerprint();
+        let back = returned(genesis(None, true, w));
+        assert!(!original_term(&back));
+        assert!(owner_verified(&back));
+        assert_eq!(
+            Authority::of(Some(&back), [1; 16], &server),
+            Authority::Local(w)
+        );
+        // A server that says "unchanged" for a return proves nothing: the
+        // term and the transfers still need the chain.
+        let mut flagless = back.clone();
+        flagless.owner_changed = false;
+        assert!(!original_term(&flagless) && owner_verified(&flagless));
+        // Incomplete history: the first transfer missing.
+        let mut gap = back.clone();
+        gap.transfers.remove(0);
+        assert!(!owner_verified(&gap));
+        gap.owner_changed = false;
+        assert!(!owner_verified(&gap));
+        // A later term with no transfer at all, flag or not.
+        let mut bare = genesis(None, true, w);
+        bare.owner_term = Some(9);
+        assert!(!original_term(&bare) && !owner_verified(&bare));
+        // A Keeper Group's return stays fenced.
+        let keepers = Keepers {
+            keeper: key(31).public_key(),
+            witness: key(32).public_key(),
+        };
+        let mut kept = returned(genesis(Some(keepers), false, w));
+        assert!(!owner_verified(&kept));
+        kept.owner_changed = false;
+        assert!(!owner_verified(&kept));
+        assert_eq!(
+            Authority::of(Some(&kept), [1; 16], &server),
+            Authority::Unknown
+        );
+        // The original term, as before.
+        assert!(original_term(&genesis(None, true, w)));
     }
 
     #[test]
