@@ -25,9 +25,9 @@ Shared files (`Cargo.toml`, `lib.rs` module lists): add only your own line; the 
 RFC 9180 base mode, DHKEM(P-256, HKDF-SHA256), HKDF-SHA256. The AEAD is an explicit suite ID, signed into the
 `KeyRecord` and into the HPKE key schedule's `suite_id`: **AES-256-GCM (0x0002) is the default** (plan section 11.4);
 ChaCha20-Poly1305 (0x0003) is selectable. Labels are RFC 9180's: `"HPKE-v1"`, KEM `suite_id` `"KEM" || 0x0010`,
-HPKE `suite_id` `"HPKE" || 0x0010 || 0x0001 || aead_id`. The HPKE construction is written in `spaces-seal/src/hpke.rs`
-on RustCrypto primitives (p256, hkdf, sha2, aes-gcm, chacha20poly1305), not taken from an HPKE crate (see the review
-item: it should move to a maintained HPKE implementation). Interoperability tests: RFC 9180 A.5.1 (ChaCha20-Poly1305)
+HPKE `suite_id` `"HPKE" || 0x0010 || 0x0001 || aead_id`. HPKE is the maintained `hpke` crate (rust-hpke 0.15.3:
+`DhP256HkdfSha256`, `HkdfSha256`, `AesGcm256` / `ChaCha20Poly1305`) behind `spaces-seal/src/hpke.rs`; records sealed
+by the earlier hand-rolled code stay byte-compatible (tested). Interoperability tests: RFC 9180 A.5.1 (ChaCha20-Poly1305)
 and the CFRG test vector for the AES-256-GCM suite (mode 0, kem 16, kdf 1, aead 2).
 
 ```rust

@@ -1,6 +1,6 @@
 //! Private conversation keys for Groups (stage 4, draft).
 //!
-//! A [`ConversationKey`] is sealed to every reader device with RFC 9180 HPKE
+//! A [`ConversationKey`] is sealed to every reader device with RFC 9180 HPKE (the `hpke` crate)
 //! (base mode, DHKEM(P-256, HKDF-SHA256), HKDF-SHA256, and the key's [`Aead`])
 //! inside a [`KeyRecord`] the sender's device signs. Messages are encrypted
 //! under the key with the same AEAD. The AEAD is an explicit suite
@@ -105,13 +105,11 @@ impl Aead {
             Self::ChaCha20Poly1305 => ChaCha20Poly1305::new(key.into())
                 .encrypt(&Nonce::from(nonce), Payload { msg: plain, aad })
                 .map_err(|_| Error::Open),
-            Self::Aes256Gcm => {
-                use aes_gcm::aead::{Aead as _, Payload as AesPayload};
-                use aes_gcm::{Aes256Gcm, Key, KeyInit as _, Nonce as AesNonce};
-                Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(key))
-                    .encrypt(AesNonce::from_slice(&nonce), AesPayload { msg: plain, aad })
-                    .map_err(|_| Error::Open)
-            }
+            // aes-gcm 0.11 shares aead 0.6 (traits, key and nonce types)
+            // with chacha20poly1305.
+            Self::Aes256Gcm => aes_gcm::Aes256Gcm::new(key.into())
+                .encrypt(&Nonce::from(nonce), Payload { msg: plain, aad })
+                .map_err(|_| Error::Open),
         }
     }
 
@@ -126,16 +124,9 @@ impl Aead {
             Self::ChaCha20Poly1305 => ChaCha20Poly1305::new(key.into())
                 .decrypt(&Nonce::from(nonce), Payload { msg: sealed, aad })
                 .map_err(|_| Error::Open),
-            Self::Aes256Gcm => {
-                use aes_gcm::aead::{Aead as _, Payload as AesPayload};
-                use aes_gcm::{Aes256Gcm, Key, KeyInit as _, Nonce as AesNonce};
-                Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(key))
-                    .decrypt(
-                        AesNonce::from_slice(&nonce),
-                        AesPayload { msg: sealed, aad },
-                    )
-                    .map_err(|_| Error::Open)
-            }
+            Self::Aes256Gcm => aes_gcm::Aes256Gcm::new(key.into())
+                .decrypt(&Nonce::from(nonce), Payload { msg: sealed, aad })
+                .map_err(|_| Error::Open),
         }
     }
 }
@@ -497,6 +488,85 @@ mod tests {
             signer,
         )
         .unwrap()
+    }
+
+    /// A record and a message sealed by the earlier hand-rolled HPKE (before
+    /// the `hpke` crate), captured as bytes: each suite still verifies and
+    /// opens on both recipient devices, and the old ciphertext decrypts.
+    #[test]
+    fn records_and_ciphertexts_from_the_hand_rolled_code_still_open() {
+        let old = [
+            (
+                Aead::Aes256Gcm,
+                concat!(
+            "aa01781c6d6f757373652d67726f7570732d707269766174652d6b65792d76300202035001010101",
+            "01010101010101010101010104500202020202020202020202020202020205010682500808080808",
+            "08080808080808080808085009090909090909090909090909090909078150070707070707070707",
+            "07070707070707088282584104550f471003f3df97c3df506ac797f6721fb1a1fb7b8f6f83d22449",
+            "8a65c88e24136093d7012e509a73715cbd0b00a3cc0ff4b5c01b3ffa196ab1fb327036b8e6587104",
+            "02df1accecd39ef2e9aac8f0ff60cef8ef4939c544c30a2a5b7e4d979e5cd8b85a38e52fd2d91640",
+            "979d5086a5a0791bae269e970260318ab6ade1f02d9e4b7bd3ae59b9325883ae4c352cf46778c901",
+            "e335dd6cb8eb1861b92d0bc101d94c9a10dcd31190886c58f352c41a1d115c9182584104591ab771",
+            "ebbcfd6d9cb9094d106528add1a69d44c2c1f627f089ec58b9c61adf9f4e6abf0d045c0c693a3c68",
+            "ad7c97ca72be64def4a26fecd263dd98a92780f0587104c17644862e309280d61b0e7cfc5a399e77",
+            "459e9ea44d7d0a401ac95ddd46def513f5e9b5a2dd961cfa7edd6c817d14b3eb213018fa95d41cf6",
+            "022e8b01b7a8ece7fa1274a24488722c788bb78e040489d11615540ead49fdfc702cc6ecfaebf5e4",
+            "df557d2941d08176a1318be620415f095841046ff03b949241ce1dadd43519e6960e0a85b41a69a0",
+            "5c328103aa2bce1594ca163c4f753a55bf01dc53f6c0b0c7eee78b40c6ff7d25a96e2282b989cef7",
+            "1c144a0a584084af734596444aa9b3d96b1b86a6168eacc6eeb31b72c1d7a3a7fdb871b2e2ca0704",
+            "bedb4c039fbda828b61f1457e4b0d8048cdafe136c3cc90d6996516d6958",
+        ),
+                concat!(
+            "14ec3325d39ee098ff8fb657f8041edd7559ea602f125a5cbfd88a6cd31ba65687a1a84f2e5df605",
+            "2849",
+        ),
+            ),
+            (
+                Aead::ChaCha20Poly1305,
+                concat!(
+            "aa01781c6d6f757373652d67726f7570732d707269766174652d6b65792d76300203035001010101",
+            "01010101010101010101010104500202020202020202020202020202020205010682500808080808",
+            "08080808080808080808085009090909090909090909090909090909078150070707070707070707",
+            "07070707070707088282584104550f471003f3df97c3df506ac797f6721fb1a1fb7b8f6f83d22449",
+            "8a65c88e24136093d7012e509a73715cbd0b00a3cc0ff4b5c01b3ffa196ab1fb327036b8e6587104",
+            "df0233c2d9e818c0328971ac9d1b7f8b7a76196f3a6f3805029b1caa03d9804902263cc8a13b0a7e",
+            "70952590521346e495b5a5385bc5904726551974a01849407191b6f7f8878701c7ea0a1963ecb307",
+            "7535f1cf20c366574107a1ff920b1f3443b7aa3e52a774847e47cc904a8bb92082584104591ab771",
+            "ebbcfd6d9cb9094d106528add1a69d44c2c1f627f089ec58b9c61adf9f4e6abf0d045c0c693a3c68",
+            "ad7c97ca72be64def4a26fecd263dd98a92780f0587104035aef6d6bc4fbb78dd598bd21752a9bfa",
+            "a20b7f86ac600a44edded223227036a658843ca666ef49a545275dd0675fe466a7230bfe9b3cc5c8",
+            "68b870d176715c31d4c708f09f7d84f19f35799fc0a16d588ef581352fcc397c4a3713e59aeda813",
+            "ec29aee333fe87db742fd2f1d10d37095841046ff03b949241ce1dadd43519e6960e0a85b41a69a0",
+            "5c328103aa2bce1594ca163c4f753a55bf01dc53f6c0b0c7eee78b40c6ff7d25a96e2282b989cef7",
+            "1c144a0a5840f1e61181b568b8e5c42bdb17d12afcc65d9209e27b2135f1da587bb0daa90657487e",
+            "f3c353ca27938de1adac8950967dbf819f20f7fb8c6b40ca1cf6abe26614",
+        ),
+                concat!(
+            "1af93a152a902df571ab34218e8c3de6a098f718d6bf7f76b9ecffda26ccca12d59ac557055881f6",
+            "9f7c",
+        ),
+            ),
+        ];
+        for (aead, record, ct) in old {
+            let r = KeyRecord::decode(&hex::decode(record).unwrap()).unwrap();
+            r.verify().unwrap();
+            assert_eq!(r.aead, aead);
+            for d in [device(2), device(3)] {
+                let key = open(&r, &d).unwrap();
+                assert_eq!((key.aead, key.key), (aead, [5; KEY_LEN]));
+                let plain = decrypt(
+                    &key,
+                    GROUP,
+                    CONVERSATION,
+                    MESSAGE,
+                    1,
+                    &hex::decode(ct).unwrap(),
+                )
+                .unwrap();
+                assert_eq!(plain, b"old ciphertext");
+            }
+            assert_eq!(open(&r, &device(4)).unwrap_err(), Error::NotRecipient);
+        }
     }
 
     #[test]
