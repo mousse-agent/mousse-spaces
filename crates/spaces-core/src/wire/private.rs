@@ -663,6 +663,58 @@ impl DeviceKeys {
     }
 }
 
+/// `private.find`: 1 message ID. Where a reply with that ID is, among the
+/// conversations the caller reads, from where they read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Find {
+    pub message: Id,
+}
+
+impl Find {
+    pub fn encode(&self) -> Vec<u8> {
+        pack(vec![(1, id(&self.message))])
+    }
+
+    pub fn decode(body: &[u8]) -> Result<Self> {
+        let mut f = Fields::decode(body)?;
+        let s = Self {
+            message: f.fixed(1)?,
+        };
+        f.finish()?;
+        Ok(s)
+    }
+}
+
+/// The `private.find` reply: 1 found (0 or 1); when found, 2 conversation
+/// and 3 seq. Not found also when the reply is in a conversation the caller
+/// does not read, or before where they read: the same answer either way.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Located {
+    pub at: Option<(Id, u64)>,
+}
+
+impl Located {
+    pub fn encode(&self) -> Vec<u8> {
+        match self.at {
+            None => pack(vec![(1, Uint(0))]),
+            Some((conversation, seq)) => {
+                pack(vec![(1, Uint(1)), (2, id(&conversation)), (3, Uint(seq))])
+            }
+        }
+    }
+
+    pub fn decode(fields: Fields) -> Result<Self> {
+        let mut f = fields;
+        let at = match f.uint(1)? {
+            0 => None,
+            1 => Some((f.fixed(2)?, positive(&mut f, 3)?)),
+            _ => return Err(Invalid),
+        };
+        f.finish()?;
+        Ok(Self { at })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
