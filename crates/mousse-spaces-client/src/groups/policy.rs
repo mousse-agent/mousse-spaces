@@ -349,7 +349,6 @@ pub fn build(group: &str, access: &Access, view: &View, now: u64) -> Result<Poli
             .iter()
             .all(|r| token(&r.role) && token(&r.join_id) && stays.contains(r.stay.as_str())),
     )?;
-    let role_ids: BTreeSet<&str> = roles.iter().map(|r| r.role.as_str()).collect();
 
     let bots = unique(view.bots.iter().map(|b| b.id.as_str()))?;
     ensure(view.bots.iter().all(|b| {
@@ -381,7 +380,12 @@ pub fn build(group: &str, access: &Access, view: &View, now: u64) -> Result<Poli
         ensure(r.to.iter().all(|s| {
             match s {
                 Subject::Everyone => true,
-                Subject::Role { role } => role_ids.contains(role.as_str()),
+                // A role's existence is the source's check (local reads:
+                // every role the server lists, empty ones too). `roles`
+                // holds memberships only, so a right naming a role nobody
+                // holds yet, such as one narrowed to nobody, is valid and
+                // covers nobody.
+                Subject::Role { role } => token(role),
                 Subject::Person { person, stay } => access
                     .members
                     .iter()

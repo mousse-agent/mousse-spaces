@@ -580,6 +580,38 @@ mod tests {
     }
 
     #[test]
+    fn a_grant_narrowed_to_an_empty_role_verifies_and_lets_nobody_ask() {
+        const EMPTY: Id = [41; 16];
+        let before = state(&personal(Some(2), Some((2, vec![sam()])))).unwrap();
+        let mut r = personal(Some(3), Some((3, vec![json!({"role":hexs(&EMPTY)})])));
+        r.roles.roles.push(Role {
+            id: EMPTY,
+            name: "Nobody yet".into(),
+            members: vec![],
+            joined: vec![],
+        });
+        let after = state(&r).unwrap();
+        assert!(after.current);
+        assert_eq!(after.rights.len(), 1, "{:?}", after.rights);
+        assert_eq!(
+            after.rights[0].to,
+            vec![Subject::Role { role: hexs(&EMPTY) }]
+        );
+        assert_ne!(before.rights_version, after.rights_version);
+        let bot = hexs(&BOT);
+        for who in [OWNER, ADMIN, SAM, KIM] {
+            assert!(
+                !crate::groups::approval_source::may_ask(&after, &bot, &hexs(&who)),
+                "{who:?} may not ask"
+            );
+        }
+        // A role the server does not list is still refused.
+        let mut gone = personal(Some(3), Some((3, vec![json!({"role":hexs(&EMPTY)})])));
+        gone.roles.roles.retain(|x| x.id != EMPTY);
+        assert_eq!(state(&gone).err(), NO);
+    }
+
+    #[test]
     fn private_answers_is_in_the_catalogue() {
         let v = local_view(&read(OWNER, 5, 3, true), "h").unwrap();
         assert!(v
