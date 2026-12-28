@@ -344,7 +344,11 @@ impl Ports for Live<'_> {
             .run(op, request, || Action::ApproveBot(bot), None)
             .await
         {
-            Step::Done(_) => Step::Done(()),
+            Step::Done(_) => {
+                // Now enabled: bind its key so other members can check it.
+                super::bot_binds::after_commit(self.profile, &self.scope).await;
+                Step::Done(())
+            }
             Step::Uncertain => Step::Uncertain,
             Step::Refused(f) => Step::Refused(f),
         }

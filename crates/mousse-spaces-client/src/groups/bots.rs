@@ -470,6 +470,7 @@ pub(super) async fn register(profile: &mut Profile, input: &str) -> Result<Value
         &request,
         &receipt,
     )?;
+    super::bot_binds::after_commit(profile, &req.group_id).await;
     commands::output(profile, &req.group_id, &request, &receipt)
 }
 
@@ -537,6 +538,7 @@ pub(super) async fn approve(profile: &mut Profile, input: &str) -> Result<Value>
         &request,
         &receipt,
     )?;
+    super::bot_binds::after_commit(profile, &req.group_id).await;
     commands::output(profile, &req.group_id, &request, &receipt)
 }
 
