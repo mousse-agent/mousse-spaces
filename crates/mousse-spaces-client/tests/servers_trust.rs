@@ -243,6 +243,12 @@ async fn a_fresh_profile_previews_reviews_trusts_and_joins() {
             .unwrap(),
         ok
     );
+    // The same operation with another fingerprint is a conflict, never
+    // "trusted" for a server it did not save.
+    assert_eq!(
+        trust(&mut phone, "trust-1", &reviewed, &"cd".repeat(32)).await,
+        Err("id_conflict")
+    );
     assert_eq!(servers(&mut phone).await.len(), 1);
     assert_eq!(preview(&mut phone, &link).await.unwrap()["trust"], "known");
 

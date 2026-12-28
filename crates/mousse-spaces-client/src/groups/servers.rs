@@ -209,15 +209,26 @@ pub(super) fn trust(profile: &mut Profile, input: &str) -> Result<Value> {
     if !token(&req.operation_id) {
         return Err(INVALID);
     }
-    let done: Option<String> = profile
+    let done: Option<(String, Vec<u8>)> = profile
         .db
         .query_row(
-            "SELECT origin FROM server_trusts WHERE op_id=?",
+            "SELECT origin,fingerprint FROM server_trusts WHERE op_id=?",
             [&req.operation_id],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
-    if done.is_some() {
+    if let Some((origin, fingerprint)) = done {
+        // The same operation answers again only for what it saved: another
+        // fingerprint, or a candidate for another server, is a conflict.
+        let shown: [u8; 32] = fixed(&req.fingerprint)?;
+        let other = profile
+            .server_candidates
+            .iter()
+            .find(|c| c.id == req.candidate_id)
+            .is_some_and(|c| c.origin.https() != origin);
+        if fingerprint != shown || other {
+            return Err(Failure("id_conflict"));
+        }
         return Ok(json!({"state":"trusted"}));
     }
     let c = profile
