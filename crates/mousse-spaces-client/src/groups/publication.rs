@@ -352,13 +352,32 @@ fn group_of(profile: &Profile, handle: &str) -> Result<Id> {
 
 // ——— Lookup ———
 
+/// Where the reply with message ID `id` is, if this reader reads it: its
+/// conversation and sequence. No server frame answers this yet (it needs
+/// `private.find`), so nothing can be said to be absent: this refuses, and
+/// lookup answers "unknown" and commit refuses. Never a guess.
+async fn locate(_client: &mut super::private::Session<'_>, _id: Id) -> Result<Option<(Id, u64)>> {
+    Err(Failure("cannot_check"))
+}
+
+/// The verified chain of a request up to `step`. The only `PolicySource`
+/// (`policy_source::Unavailable`) cannot check one until its blockers land,
+/// so this refuses: nothing is published without a verified chain.
+async fn verified_step(
+    _group: &str,
+    _request: &str,
+    _step: &str,
+) -> Result<super::policy::VerifiedStep> {
+    Err(Failure("cannot_check"))
+}
+
 /// Where a publication is, read under verified authority: `Ok(None)` only
 /// when the server says no reply carries its ID for this reader.
 async fn found(profile: &Profile, handle: &str, group: Id, op: &str) -> Result<Option<Value>> {
     let seal = super::private::seal_key(&profile.db, handle)?;
     let (mut client, d) = super::private::session(&profile.groups, handle).await?;
     let id = message_id(group, op);
-    let Some((conversation, seq)) = client.private_find(id).await? else {
+    let Some((conversation, seq)) = locate(&mut client, id).await? else {
         return Ok(None);
     };
     let opened = client
@@ -429,28 +448,19 @@ pub(super) async fn commit(profile: &mut Profile, input: &str) -> Result<Value> 
         }
     }
 
-    // The signed chain, readers, versions and expiry, as they are now.
+    // The signed chain and versions, as they are now. The chain carries no
+    // expiry: the fence's versions and the live readers bound it instead.
     let now = spaces_client::now()?;
-    let Some(step) =
-        super::requests::verified_step(profile, &handle, &fence.request_id, &fence.step, now)
-            .await?
-    else {
-        return Ok(json!(STALE));
-    };
+    let step = verified_step(&handle, &fence.request_id, &fence.step).await?;
     if step.audience_version != fence.audience_version
         || step.source_version != fence.source_version
         || step.rights_version != fence.rights_version
-        || now >= step.expires
     {
         return Ok(json!(STALE));
     }
-    // A passed result goes back only to its predecessor's conversation.
-    let target = match kind {
-        "result" => step.return_to.as_deref(),
-        _ => step.conversation_id.as_deref(),
-    }
-    .ok_or(Failure("not_available"))?;
-    let conversation = fixed::<16>(target)?;
+    // Where the request was asked, which is where its answer and results go
+    // back; the route binding below decides who reads it.
+    let conversation = step.chain.slip.place;
 
     let seal = super::private::seal_key(&profile.db, &handle)?;
     let (mut client, d) = super::private::session(&profile.groups, &handle).await?;

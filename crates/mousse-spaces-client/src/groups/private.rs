@@ -28,7 +28,7 @@ use spaces_client::{
 use spaces_core::Id;
 use std::collections::BTreeMap;
 
-type Session<'a> = Client<'a, crate::profile::Binding>;
+pub(super) type Session<'a> = Client<'a, crate::profile::Binding>;
 
 /// JSON numbers are exact up to here.
 const SAFE: u64 = (1 << 53) - 1;
@@ -1374,6 +1374,7 @@ mod tests {
         let opened = spaces_client::private::Opened {
             head: 9,
             replies: vec![],
+            readers: Default::default(),
         };
         let p = page(&db, "g", &c, &opened, None).unwrap();
         assert_eq!(p["excludedThrough"], "6");
