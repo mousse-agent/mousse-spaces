@@ -439,6 +439,7 @@ mod tests {
         let sealed = EpochKey {
             readers: vec![g.owner, bob],
             bots: vec![bot],
+            devices: Vec::new(),
             record: vec![1],
         };
         mina.private_start(

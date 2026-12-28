@@ -67,6 +67,8 @@ struct Authority {
     verified: bool,
     /// Bumped on every revocation; each watch of the Group hears it.
     revoked: tokio::sync::watch::Sender<u64>,
+    /// Bumped when the Group's per-Group private availability flips.
+    features: tokio::sync::watch::Sender<u64>,
 }
 
 /// By Group handle. Private conversations are offered and served only while
@@ -84,24 +86,35 @@ pub(super) struct Verified {
     handle: String,
     /// Changes when the Group's authority is revoked.
     pub(super) revoked: tokio::sync::watch::Receiver<u64>,
+    /// Changes when the Group's private availability flips.
+    pub(super) features: tokio::sync::watch::Receiver<u64>,
 }
 
 impl Verified {
     pub(super) fn new(handle: &str) -> Self {
-        let revoked = with(|map| {
+        // A watch start or resume: a new chance for the per-Group proof.
+        next_proof(handle);
+        let (revoked, features) = with(|map| {
             let a = map.entry(handle.to_owned()).or_insert_with(|| Authority {
                 watches: 0,
                 verified: false,
                 revoked: tokio::sync::watch::channel(0).0,
+                features: tokio::sync::watch::channel(0).0,
             });
             a.watches += 1;
             a.verified = true;
-            a.revoked.subscribe()
+            (a.revoked.subscribe(), a.features.subscribe())
         })
-        .unwrap_or_else(|| tokio::sync::watch::channel(0).1);
+        .unwrap_or_else(|| {
+            (
+                tokio::sync::watch::channel(0).1,
+                tokio::sync::watch::channel(0).1,
+            )
+        });
         Self {
             handle: handle.to_owned(),
             revoked,
+            features,
         }
     }
 }
@@ -124,12 +137,34 @@ impl Drop for Verified {
 /// Nothing is cached beyond this flag: features and conversation keys are read
 /// afresh by each request. Call it BEFORE telling anyone.
 pub(super) fn revoke(handle: &str) {
+    // A watch event: a refused proof may be tried again.
+    next_proof(handle);
     with(|map| {
         if let Some(a) = map.get_mut(handle) {
             a.verified = false;
             a.revoked.send_modify(|n| *n += 1);
         }
     });
+}
+
+/// Forget everything private this device kept for a Group it left, or for
+/// an account switched away from: its seal key (bound to that membership; a
+/// rejoin enrolls a new one), its journal and drafts, and the Group's native
+/// authority. Nothing kept from the old membership may restore what it saw.
+/// Call inside the retiring transaction.
+pub(super) fn forget(db: &Connection, scope: &str) -> Result<()> {
+    for table in ["private_seal_keys", "private_ops", "private_drafts"] {
+        let exists: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?)",
+            [table],
+            |r| r.get(0),
+        )?;
+        if exists {
+            db.execute(&format!("DELETE FROM {table} WHERE scope=?"), [scope])?;
+        }
+    }
+    revoke(scope);
+    Ok(())
 }
 
 /// A fresh connection echoed `private-v0`: with a live watch, that renews.
@@ -168,6 +203,81 @@ fn offered(handle: &str, echoes: bool, unchanged: bool) -> Result<()> {
     Ok(())
 }
 
+// ——— Per-Group availability ———
+//
+// The session's `private-v0` echo reflects the server-wide gate. Whether
+// this Group may use it is proven with an ordinary `private.list`, which the
+// server answers only after its own per-Group checks (gate configuration,
+// genesis permit, gate). Only a refusal is remembered, and only until the
+// next watch event; success is never remembered and grants nothing: every
+// private operation is still checked by the server when it runs.
+
+/// How long one proof may take before it counts as refused.
+const PROOF_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+#[derive(Default)]
+struct Availability {
+    /// Bumped on every watch start, resume or revocation.
+    generation: u64,
+    /// The generation at which a proof was refused.
+    refused_at: Option<u64>,
+    /// What features last said, to tell the watches only on a flip.
+    last: Option<bool>,
+}
+
+static AVAILABILITY: std::sync::Mutex<BTreeMap<String, Availability>> =
+    std::sync::Mutex::new(BTreeMap::new());
+
+fn next_proof(handle: &str) {
+    if let Ok(mut map) = AVAILABILITY.lock() {
+        map.entry(handle.to_owned()).or_default().generation += 1;
+    }
+}
+
+/// A refusal remembered since the last watch event.
+fn refused(handle: &str) -> bool {
+    AVAILABILITY.lock().is_ok_and(|map| {
+        map.get(handle)
+            .is_some_and(|a| a.refused_at == Some(a.generation))
+    })
+}
+
+/// Remember a proof's outcome (a refusal only) and tell the Group's watches
+/// when availability flipped.
+fn proven(handle: &str, ok: bool) {
+    let flipped = AVAILABILITY.lock().is_ok_and(|mut map| {
+        let a = map.entry(handle.to_owned()).or_default();
+        a.refused_at = (!ok).then_some(a.generation);
+        let flipped = a.last.is_some_and(|last| last != ok);
+        a.last = Some(ok);
+        flipped
+    });
+    if flipped {
+        with(|map| {
+            if let Some(a) = map.get_mut(handle) {
+                a.features.send_modify(|n| *n += 1);
+            }
+        });
+    }
+}
+
+/// Prove this Group's private availability with one `private.list`, at most
+/// once per watch event when refused. Refused, unavailable or slow: false.
+async fn prove(client: &mut Session<'_>, handle: &str, d: &GroupDirectory) -> bool {
+    if refused(handle) {
+        return false;
+    }
+    let ok = match d.channels.first() {
+        Some(channel) => matches!(
+            tokio::time::timeout(PROOF_TIMEOUT, client.private_list(channel.id)).await,
+            Ok(Ok(_))
+        ),
+        None => false,
+    };
+    proven(handle, ok);
+    ok
+}
+
 /// What `groups.features` adds for this Group, and its `private` answer.
 ///
 /// Methods: all nine, only when its server echoed `private-v0` on this
@@ -175,9 +285,10 @@ fn offered(handle: &str, echoes: bool, unchanged: bool) -> Result<()> {
 /// since its genesis.
 ///
 /// `private`, for the handover warning only and never for a decision: `true`
-/// when this session's server echoed `private-v0` and no owner change fences
-/// the Group, `false` only when it definitively did not or the Group is
-/// fenced, `None` when that is not known.
+/// when this session's server echoed `private-v0`, no owner change fences the
+/// Group, and this Group's last proof succeeded; `false` only when the server
+/// definitively did not echo it or the Group is fenced; `None` when that is
+/// not known, including a refused, unavailable or slow proof.
 pub(super) async fn features(
     client: &mut Session<'_>,
     handle: &str,
@@ -197,11 +308,19 @@ pub(super) async fn features(
         return Ok((&[], None));
     };
     let unchanged = owner_unchanged(client, &d).await;
-    let methods: &'static [&'static str] = match offered(handle, true, unchanged) {
+    if !unchanged {
+        // Fenced: the authority goes (watches told), and private is off.
+        let _ = offered(handle, true, false);
+        return Ok((&[], Some(false)));
+    }
+    if !prove(client, handle, &d).await {
+        return Ok((&[], None));
+    }
+    let methods: &'static [&'static str] = match offered(handle, true, true) {
         Ok(()) => &METHODS,
         Err(_) => &[],
     };
-    Ok((methods, Some(unchanged)))
+    Ok((methods, Some(true)))
 }
 
 /// Whether the Group's owner is unchanged since its genesis, by the server's
@@ -327,10 +446,15 @@ pub(super) async fn session<'a>(
     Ok((client, d))
 }
 
-/// Whether private conversations may be used in this Group now, for drafts,
-/// which are otherwise local.
-pub(super) async fn fence(groups: &[crate::profile::Binding], group: &str) -> Result<()> {
-    session(groups, group).await.map(|_| ())
+/// Whether this device's own drafts of the Group may be read and saved.
+/// They are local copies of what this device wrote, so they stay usable
+/// without a watch and during a keeper or witness outage (D6); an owner
+/// change once seen here locks them, and nothing falls back to channels.
+pub(super) fn drafts_open(db: &Connection, group: &str) -> Result<()> {
+    if super::genesis::owner_changed(db, group) {
+        return Err(OWNER_CHANGED);
+    }
+    Ok(())
 }
 
 fn owner(d: &GroupDirectory) -> Result<Id> {
@@ -908,6 +1032,12 @@ pub(super) async fn start(profile: &mut Profile, input: &str) -> Result<Value> {
          VALUES(?,?,'start',?,?,?,?,1,?,?)",
         params![scope, op_id, raw.to_string(), conversation, channel, message, signed, record.encode()],
     )?;
+    // Checked again at commit: a device removed since sealing gets nothing.
+    if !client.private_recipients_current(&record, channel).await? {
+        drop(client);
+        delete_op(&profile.db, scope, op_id)?;
+        return Err(RECIPIENTS);
+    }
     let outcome = client
         .private_start(conversation, channel, under, &with, &bots, &signed, &record)
         .await;
@@ -915,6 +1045,24 @@ pub(super) async fn start(profile: &mut Profile, input: &str) -> Result<Value> {
     settle_send(&profile.db, scope, op_id, outcome)?;
     let op = journaled(&profile.db, scope, op_id)?.ok_or(STORAGE)?;
     Ok(unsealed(confirmed(scope, op_id, &op)?, &skipped))
+}
+
+/// Nothing is sealed or sent under a key record unless the devices eligible
+/// now are exactly those it was sealed to (D8): a device removed since, or
+/// one added, refuses with `cannot_check` and no content reaches the old set.
+const RECIPIENTS: Failure = Failure("cannot_check");
+
+/// Whether the record of `epoch` is still sealed to exactly the eligible devices.
+async fn recipients_hold(
+    client: &mut Session<'_>,
+    conversation: Id,
+    place: Id,
+    epoch: u64,
+) -> Result<bool> {
+    let Some(record) = client.private_epoch_record(conversation, epoch).await? else {
+        return Ok(false);
+    };
+    Ok(client.private_recipients_current(&record, place).await?)
 }
 
 /// Record a send's outcome. A refusal stored nothing: forget it, so the same
@@ -950,6 +1098,13 @@ async fn resume_start(
     };
     let record = KeyRecord::decode(record).map_err(|_| STORAGE)?;
     let (mut client, _) = session(&profile.groups, scope).await?;
+    // The same bytes go again only to exactly the devices they were sealed to.
+    if !client
+        .private_recipients_current(&record, op.channel)
+        .await?
+    {
+        return Err(RECIPIENTS);
+    }
     let outcome = client
         .private_start(
             op.conversation,
@@ -974,6 +1129,9 @@ pub(super) async fn current_key(
 ) -> Result<(ConversationKey, Vec<Skipped>)> {
     let mut keys = client.private_epoch_keys(c.id, seal).await?;
     if let Some(key) = keys.remove(&c.epoch) {
+        // Never send under a record sealed to a device that is not exactly
+        // the readers' current ones.
+        client.private_check_sealed(c.id, c.epoch).await?;
         return Ok((key, Vec::new()));
     }
     let new = client
@@ -1017,6 +1175,7 @@ pub(super) async fn send(profile: &mut Profile, input: &str) -> Result<Value> {
     let mut pending = prior.and_then(|op| Some((op.epoch?, op.signed?)));
     let mut skipped = Vec::new();
     for _ in 0..ATTEMPTS {
+        let fresh = pending.is_none();
         let (epoch, signed) = match pending.take() {
             Some(p) => p,
             None => {
@@ -1029,6 +1188,11 @@ pub(super) async fn send(profile: &mut Profile, input: &str) -> Result<Value> {
                 check_text(&req.text, &mentions, &c.bots)?;
                 let (key, left_out) = current_key(&mut client, &c, &seal).await?;
                 skipped = left_out;
+                // Before sealing content: the epoch's record names exactly
+                // the devices eligible now.
+                if !recipients_hold(&mut client, id, c.channel, c.epoch).await? {
+                    return Err(RECIPIENTS);
+                }
                 let signed = client.private_prepare(
                     &key,
                     id,
@@ -1049,6 +1213,17 @@ pub(super) async fn send(profile: &mut Profile, input: &str) -> Result<Value> {
                 (c.epoch, signed)
             }
         };
+        // Again at commit. A journaled send whose outcome is unknown stays
+        // pending; a fresh one is forgotten, as it never left.
+        let place = journaled(&profile.db, scope, op_id)?
+            .map(|op| op.channel)
+            .ok_or(STORAGE)?;
+        if !recipients_hold(&mut client, id, place, epoch).await? {
+            if journaled(&profile.db, scope, op_id)?.is_some_and(|op| op.seq.is_none()) && fresh {
+                delete_op(&profile.db, scope, op_id)?;
+            }
+            return Err(RECIPIENTS);
+        }
         match client.private_send(id, epoch, &signed).await {
             Ok(seq) => {
                 finish_send(&profile.db, scope, op_id, seq)?;
@@ -1177,6 +1352,11 @@ pub(super) async fn status(profile: &mut Profile, input: &str) -> Result<Value> 
                 return Err(STORAGE);
             };
             let (mut client, _) = session(&profile.groups, scope).await?;
+            // Sent again only to exactly the devices it was sealed to; else
+            // its outcome stays unknown, never "absent".
+            if !recipients_hold(&mut client, op.conversation, op.channel, epoch).await? {
+                return Err(RECIPIENTS);
+            }
             let outcome = client.private_send(op.conversation, epoch, signed).await;
             drop(client);
             match settle_send(&profile.db, scope, op_id, outcome) {
@@ -1405,6 +1585,82 @@ mod tests {
             json!([{"memberId":hex::encode([4u8;16]),
                 "devicePublicKey":hex::encode(device.as_bytes())}])
         );
+    }
+
+    #[test]
+    fn a_refused_proof_is_remembered_only_until_the_next_watch_event() {
+        let h = "h-proof";
+        let mut w = Verified::new(h);
+        assert!(!refused(h));
+        proven(h, true);
+        // Success is never remembered.
+        assert!(!refused(h));
+        w.features.borrow_and_update();
+        proven(h, false);
+        assert!(refused(h));
+        // A flip tells the Group's watches.
+        assert!(w.features.has_changed().unwrap());
+        w.features.borrow_and_update();
+        proven(h, false);
+        assert!(!w.features.has_changed().unwrap());
+        // The next watch event lets the proof run again.
+        revoke(h);
+        assert!(!refused(h));
+        proven(h, false);
+        let w2 = Verified::new(h);
+        assert!(!refused(h));
+        drop((w, w2));
+    }
+
+    #[test]
+    fn leaving_forgets_the_old_membership_and_revokes_its_authority() {
+        let db = Connection::open_in_memory().unwrap();
+        tables(&db).unwrap();
+        db.execute_batch(
+            "CREATE TABLE private_drafts(scope TEXT, op_id TEXT);
+             INSERT INTO private_seal_keys VALUES('left', zeroblob(32)), ('kept', zeroblob(32));
+             INSERT INTO private_ops(scope,op_id,kind,input,conversation,channel)
+               VALUES('left','o','send','{}',x'00',x'00'), ('kept','o','send','{}',x'00',x'00');
+             INSERT INTO private_drafts VALUES('left','d'), ('kept','d');",
+        )
+        .unwrap();
+        let w = Verified::new("left");
+        assert!(verified("left"));
+        forget(&db, "left").unwrap();
+        for table in ["private_seal_keys", "private_ops", "private_drafts"] {
+            let count = |scope: &str| -> i64 {
+                db.query_row(
+                    &format!("SELECT count(*) FROM {table} WHERE scope=?"),
+                    [scope],
+                    |r| r.get(0),
+                )
+                .unwrap()
+            };
+            assert_eq!((count("left"), count("kept")), (0, 1), "{table}");
+        }
+        // Private is not offered again until a fresh offer.
+        assert!(!verified("left"));
+        drop(w);
+        // A profile that never kept anything private forgets without error.
+        forget(&Connection::open_in_memory().unwrap(), "never").unwrap();
+    }
+
+    #[test]
+    fn watch_loss_hides_live_private_data_but_is_never_taken_for_an_outage() {
+        let h = "h-loss";
+        let w = Verified::new(h);
+        assert!(verified(h));
+        // What a watch does when it ends with an error: revoke, then let go.
+        revoke(h);
+        drop(w);
+        // Live private data is hidden at once: no session is offered.
+        assert!(!verified(h));
+        // Nothing records the loss as a refused or unavailable proof: the
+        // next verified watch proves availability afresh.
+        assert!(!refused(h));
+        let again = Verified::new(h);
+        assert!(verified(h) && !refused(h));
+        drop(again);
     }
 
     #[test]

@@ -693,6 +693,7 @@ pub(super) fn clear(profile: &mut Profile, input: &str) -> Result<Value> {
         ] {
             tx.execute(&format!("DELETE FROM {table} WHERE scope=?"), [scope])?;
         }
+        super::private::forget(&tx, scope)?;
     }
     tx.execute("DELETE FROM discovered_hosted", [])?;
     tx.execute("DELETE FROM hosted", [])?;

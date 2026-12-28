@@ -1154,32 +1154,43 @@ pub async fn mine<S: OwnerStreams>(s: &mut S, input: &str, now: u64) -> Result<J
     change(s, Operation::Mine(crate::object(input)?), now).await
 }
 
-/// A delegated step as it stands now, for `publication.rs`: the versions
-/// it was checked against, until when it holds, and where its answer or
-/// returned result may go.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct StepCheck {
-    pub audience_version: u64,
-    pub source_version: String,
-    pub rights_version: String,
-    pub expires: u64,
-    pub conversation_id: Option<String>,
-    pub return_to: Option<String>,
+/// How the step addressed to this profile's bot is to be run: on this
+/// computer (`to`: the bot it passes to, if any), or as a returned result
+/// arriving back here (`header`: the verified response header).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Dispatch {
+    Run { to: Option<Id> },
+    Receive { header: Json },
 }
 
-/// The signed chain up to `step`, verified now. Fails closed: the steps a
-/// bot signed are not kept anywhere this device can read and verify them,
-/// and the rights and source versions need the policy source
-/// (`policy.rs`), which has no implementation yet. Never `Ok(None)` for
-/// "absent": that would read as stale, not unknown.
+/// The step of a request addressed to one of this profile's bots, as
+/// verified now (`wake.rs`): its IDs, until when it holds, and the desktop
+/// projections `dispatchDelegation` needs (`PolicyRequest`, `Fence`,
+/// `CalendarCall`).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct VerifiedStep {
+    pub request_id: Id,
+    pub step: Hash,
+    pub bot: Id,
+    pub expires: u64,
+    pub request: Json,
+    pub fence: Json,
+    pub call: Json,
+    pub kind: Dispatch,
+}
+
+/// The latest step of `request` addressed to one of this profile's bots,
+/// verified now. Not reachable yet: the steps a bot signed are not kept
+/// anywhere this device can read and verify them, and the policy source
+/// cannot check a chain until the keeper key and key records land. It
+/// answers `unavailable` (the step may still be there; a wake is kept and
+/// retried), never a step it could not verify.
 pub(crate) async fn verified_step(
     _profile: &mut super::Profile,
     _group: &str,
-    _request: &str,
-    _step: &str,
-    _now: u64,
-) -> Result<Option<StepCheck>> {
-    Err(CANNOT_CHECK)
+    _request: Id,
+) -> Result<VerifiedStep> {
+    Err(crate::UNAVAILABLE)
 }
 
 /// `groups.owner.requests` (desktop only): `ListInput` or an operation's
@@ -1583,6 +1594,10 @@ mod stream_tests {
         lose: bool,
         events: usize,
         actor: Option<Actor>,
+        /// One action journal: (intent, plain).
+        journal: Vec<(Hash, Vec<u8>)>,
+        /// Another device appends to the journal just before ours lands.
+        race: bool,
     }
 
     impl Fake {
@@ -1614,13 +1629,21 @@ mod stream_tests {
             Ok((self.actor.clone().unwrap_or_else(me), [1; 16]))
         }
         async fn load(&mut self, _: &str, name: &str) -> Result<(Hash, Vec<Vec<u8>>)> {
-            assert_eq!(name, STREAM);
+            if name != STREAM {
+                assert!(name.starts_with(JOURNAL));
+                let mut h = [9u8; 32];
+                h[..8].copy_from_slice(&(self.journal.len() as u64).to_be_bytes());
+                return Ok((h, self.journal.iter().map(|(_, p)| p.clone()).collect()));
+            }
             Ok((
                 self.head(),
                 self.entries.iter().map(|(_, p, _)| p.clone()).collect(),
             ))
         }
         async fn lookup(&mut self, _: &str, intent: &Hash) -> Result<Option<Vec<u8>>> {
+            if let Some((_, p)) = self.journal.iter().find(|(i, _)| i == intent) {
+                return Ok(Some(p.clone()));
+            }
             Ok(self
                 .entries
                 .iter()
@@ -1630,12 +1653,32 @@ mod stream_tests {
         async fn append(
             &mut self,
             _: &str,
-            _: &str,
+            name: &str,
             expected: &Hash,
             intent: &Hash,
             plain: &[u8],
             effect: bool,
         ) -> Appended {
+            if name != STREAM {
+                if std::mem::take(&mut self.race) {
+                    let other = br#"{"digest":"other","attempt":"b"}"#.to_vec();
+                    self.journal.push(([7; 32], other));
+                }
+                if let Some((_, p)) = self.journal.iter().find(|(i, _)| i == intent) {
+                    return if p == plain {
+                        Appended::Recorded
+                    } else {
+                        Appended::Conflict
+                    };
+                }
+                let mut h = [9u8; 32];
+                h[..8].copy_from_slice(&(self.journal.len() as u64).to_be_bytes());
+                if *expected != h {
+                    return Appended::Stale;
+                }
+                self.journal.push((*intent, plain.to_vec()));
+                return Appended::Recorded;
+            }
             if let Some((_, p, e)) = self.entries.iter().find(|(i, _, _)| i == intent) {
                 return if p == plain && *e == effect {
                     Appended::Recorded
@@ -1843,6 +1886,46 @@ mod stream_tests {
         // The snapshot leaves the record out for the removed reader.
         let out = owner_requests(&mut f, r#"{"groupId":"g"}"#).await.unwrap();
         assert_eq!(out["records"], json!([]));
+    }
+
+    const JID: &str = "1111111111111111111111111111111111111111111111111111111111111111";
+
+    #[tokio::test]
+    async fn a_journal_append_on_a_moved_head_is_not_accepted() {
+        let mut f = Fake::default();
+        let first =
+            format!(r#"{{"groupId":"g","id":"{JID}","next":{{"digest":"d","attempt":"a"}}}}"#);
+        assert_eq!(
+            journal_append(&mut f, &first).await,
+            Ok(json!({"accepted": true}))
+        );
+        // The same call again after a lost answer: accepted, nothing added.
+        assert_eq!(
+            journal_append(&mut f, &first).await,
+            Ok(json!({"accepted": true}))
+        );
+        assert_eq!(f.journal.len(), 1);
+        // Expecting an empty journal when it is not: refused.
+        let late =
+            format!(r#"{{"groupId":"g","id":"{JID}","next":{{"digest":"d","attempt":"z"}}}}"#);
+        assert_eq!(
+            journal_append(&mut f, &late).await,
+            Ok(json!({"accepted": false}))
+        );
+        // Another device appends between our read and our append.
+        f.race = true;
+        let next = format!(
+            r#"{{"groupId":"g","id":"{JID}","expected":{{"digest":"d","attempt":"a"}},"next":{{"digest":"d","attempt":"a","eventId":"e1"}}}}"#
+        );
+        assert_eq!(
+            journal_append(&mut f, &next).await,
+            Ok(json!({"accepted": false}))
+        );
+        assert_eq!(f.journal.len(), 2);
+        let read = journal_read(&mut f, &format!(r#"{{"groupId":"g","id":"{JID}"}}"#))
+            .await
+            .unwrap();
+        assert_eq!(read["record"]["attempt"], "b");
     }
 }
 

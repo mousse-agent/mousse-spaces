@@ -2,8 +2,9 @@
 //! one channel's locked composers, in the order this device saved them, for
 //! the desktop's `privateDrafts` projection (`groupPrivateDrafts.ts`).
 //!
-//! Fenced like every private operation: refused without a verified watch of
-//! the Group, and once its owner has changed since its genesis.
+//! Local copies of what this device wrote: they stay readable and savable
+//! without a watch and through a keeper or witness outage (D6), and are
+//! never deleted by one. An owner change seen on this device locks them.
 //!
 //! THIS DEVICE ONLY. Edits live in this profile's database and nowhere else.
 //! Another device of the same person sees none of them: syncing needs the
@@ -141,7 +142,7 @@ pub(super) async fn list(profile: &mut Profile, input: &str) -> Result<Value> {
     let req: Channel = object(input)?;
     id(&req.channel_id)?;
     enrolled(profile, &req.group_id)?;
-    super::private::fence(&profile.groups, &req.group_id).await?;
+    super::private::drafts_open(&profile.db, &req.group_id)?;
     tables(&profile.db)?;
     edits(&profile.db, &req.group_id, &req.channel_id)
 }
@@ -157,9 +158,7 @@ pub(super) async fn save(profile: &mut Profile, input: &str) -> Result<Value> {
     let e: Edit = serde_json::from_value(raw).map_err(|_| INVALID)?;
     check_edit(&e)?;
     enrolled(profile, &e.group_id)?;
-    // Locked like every private read and write: only with a verified watch,
-    // and never after the Group's owner changed.
-    super::private::fence(&profile.groups, &e.group_id).await?;
+    super::private::drafts_open(&profile.db, &e.group_id)?;
     let db = &profile.db;
     tables(db)?;
     let text = serde_json::to_string(&e).map_err(|_| INVALID)?;

@@ -1,3 +1,6 @@
+// Draft: registered once its record format passes architecture review.
+#[cfg_attr(not(test), allow(dead_code))]
+mod agreements;
 mod approvals;
 mod audience;
 mod drafts;
@@ -13,15 +16,21 @@ mod hosted;
 mod join;
 pub use join::preview_hosted_join;
 mod outbox;
+mod owner;
 mod owner_ops;
 mod owner_stream;
 mod policy;
 mod policy_source;
 mod publication;
+// Draft: registered once receipts are written and readable natively.
+#[allow(dead_code)]
+mod receipts;
 mod requests;
 #[cfg(test)]
 mod tests;
+mod tools;
 mod transfer;
+mod wake;
 
 use crate::{
     object,
@@ -665,8 +674,11 @@ pub(crate) async fn dispatch(profile: &mut Profile, op: Operation, input: &str) 
         Operation::RolesList => Box::pin(roles::list(profile, input)).await,
         Operation::RolesSave => Box::pin(roles::save(profile, input)).await,
         Operation::RolesRemove => Box::pin(roles::remove(profile, input)).await,
-        Operation::RightsRead => Box::pin(roles::read(profile, input)).await,
-        Operation::RightsSave => Box::pin(roles::save_rights(profile, input)).await,
+        // A personal bot's owner gets their tool approvals merged in; anyone
+        // else, and every other bot, is exactly `roles::*` (tools.rs).
+        Operation::RightsRead => Box::pin(tools::read(profile, input)).await,
+        Operation::RightsSave => Box::pin(tools::save(profile, input)).await,
+        Operation::OwnerToolsObserve => Box::pin(tools::observe(profile, input)).await,
         Operation::PrivateChannels => Box::pin(private::channels(profile, input)).await,
         Operation::PrivateList => Box::pin(private::list(profile, input)).await,
         Operation::PrivateStart => Box::pin(private::start(profile, input)).await,
@@ -688,6 +700,18 @@ pub(crate) async fn dispatch(profile: &mut Profile, op: Operation, input: &str) 
         | Operation::OwnerCommit
         | Operation::OwnerJournalRead
         | Operation::OwnerJournalAppend => Box::pin(owner_ops::requests(profile, op, input)).await,
+        Operation::OwnerPublicationLookup => Box::pin(publication::lookup(profile, input)).await,
+        Operation::OwnerPublicationCommit => Box::pin(publication::commit(profile, input)).await,
+        Operation::OwnerCurrent | Operation::OwnerVerified => {
+            let now = spaces_client::now()?;
+            let mut source = policy_source::NativeSource { profile, now };
+            if op == Operation::OwnerCurrent {
+                Box::pin(policy::current(&mut source, input)).await
+            } else {
+                Box::pin(policy::verified(&mut source, input)).await
+            }
+        }
+        Operation::WakeTake => Box::pin(wake::take(profile, input)).await,
         Operation::PrivateDraftsList => Box::pin(drafts::list(profile, input)).await,
         Operation::PrivateDraftsSave => Box::pin(drafts::save(profile, input)).await,
         Operation::Open => open(profile, object(input)?).await,
@@ -826,14 +850,16 @@ pub struct Watch {
     requests: owner_ops::Notices,
 }
 
-/// Until the Group's native authority is revoked; never without one.
-async fn revocation(private: &mut Option<private::Verified>) {
+/// Until the Group's native authority is revoked (`rights`) or its private
+/// availability flips (`features`); never without a verified watch.
+async fn revocation(private: &mut Option<private::Verified>) -> &'static str {
     if let Some(v) = private {
-        if v.revoked.changed().await.is_ok() {
-            return;
+        tokio::select! {
+            r = v.revoked.changed() => if r.is_ok() { return "rights" },
+            r = v.features.changed() => if r.is_ok() { return "features" },
         }
     }
-    std::future::pending::<()>().await
+    std::future::pending::<&'static str>().await
 }
 
 /// A `permissions` notice. It says what to read again, never what changed.
@@ -880,7 +906,7 @@ impl Watch {
                     Event(spaces_client::Result<spaces_client::LiveEvent>),
                     PassSupplied,
                     RenewDue,
-                    Revoked,
+                    Revoked(&'static str),
                 }
                 let step = tokio::select! {
                     ev = self.subscription.next_live() => Step::Event(ev),
@@ -897,12 +923,12 @@ impl Watch {
                             None => std::future::pending().await,
                         }
                     } => Step::RenewDue,
-                    () = revocation(&mut self.private) => Step::Revoked,
+                    what = revocation(&mut self.private) => Step::Revoked(what),
                     () = self.requests.changed() => return Ok(permissions(&self.handle, "requests")),
                 };
                 match step {
                     Step::Event(ev) => ev?,
-                    Step::Revoked => return Ok(permissions(&self.handle, "rights")),
+                    Step::Revoked(what) => return Ok(permissions(&self.handle, what)),
                     Step::PassSupplied => {
                         if let Some(pass) = renewal.newer_pass(current_expires) {
                             let refused = renewal.admission.refused();
@@ -927,8 +953,8 @@ impl Watch {
                     ev = self.subscription.next_live() => ev?,
                     // Revoked elsewhere (a feature no longer offered, an owner
                     // change): already invalidated, now told.
-                    () = revocation(&mut self.private) => {
-                        return Ok(permissions(&self.handle, "rights"));
+                    what = revocation(&mut self.private) => {
+                        return Ok(permissions(&self.handle, what));
                     }
                     () = self.requests.changed() => return Ok(permissions(&self.handle, "requests")),
                 }
@@ -961,6 +987,8 @@ impl Watch {
                     channels_added,
                     channels_removed,
                 } => {
+                    // Older reads of who holds what are late from now on.
+                    roles::saw_change(&self.handle, revision);
                     // A revision may change roles, rights, members or the
                     // owner, and it does not say which: invalidate first, then
                     // tell, after the revision itself. This watch has already

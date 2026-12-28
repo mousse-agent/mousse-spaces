@@ -5938,6 +5938,11 @@ async fn a_send_whose_answer_was_lost_is_named_once_and_only_on_its_own_device()
     assert_eq!(observer.history(g.general, None).await.unwrap().head, 2);
     p.finish();
     other.finish();
+    drop((observer, relay));
+    // Read every file once the server has closed them: Windows refuses
+    // reads of a file a running server holds locked.
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
     // The server never learned the local ID.
     let mut looked = 0;
     let mut folders = vec![root.path().to_owned()];
@@ -5955,9 +5960,6 @@ async fn a_send_whose_answer_was_lost_is_named_once_and_only_on_its_own_device()
         }
     }
     assert!(looked > 0);
-    drop((observer, relay));
-    stop.send(()).unwrap();
-    task.await.unwrap().unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -6996,6 +6998,95 @@ async fn roles_and_a_bots_answer_right_decide_whom_it_answers() {
         .clone();
     assert_eq!(removed["roles"], json!([]));
     close(p);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+/// D1–D4: an admin sees who holds a Group bot's answer right; once demoted,
+/// the next read shows no holders and no edit, and the watch says to read
+/// rights again without naming anything.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_demoted_admin_gets_no_holder_list_after_the_change() {
+    let root = tempfile::tempdir().unwrap();
+    let profile = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    protect(profile.path(), 0o700);
+    let mut store = Service::open(root.path()).unwrap();
+    let mina = key(3);
+    let g = store.create(&mina, [1; 16], "Atlas", "Mina").unwrap();
+    let admit = Command::Admit {
+        display: "Jo".into(),
+        admin: true,
+        key: key(4).public_key(),
+    };
+    let jo = store
+        .session(g.group, &mina)
+        .unwrap()
+        .apply([2; 16], 1, admit)
+        .unwrap()
+        .id;
+    let (e, stop, task) = serve(store).await;
+    let mut owner = e.open(&mina, g.group).await.unwrap();
+    let bot = owner
+        .command(
+            [3; 16],
+            Action::RegisterBot {
+                name: "Helper".into(),
+                key: key(20).public_key(),
+                owner: g.owner,
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let right = spaces_core::rights::AnswerRight {
+        people: vec![jo],
+        ..Default::default()
+    };
+    owner
+        .command([4; 16], Action::SetAnswerRight { bot, right })
+        .await
+        .unwrap();
+
+    provision(profile.path(), &e, 9, &[(g.group, 4)]);
+    let mut p = Pipe::start(profile.path());
+    p.hello();
+    let handle = p.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
+    let at = json!({"groupId":handle,"botId":hex::encode(bot)});
+    let before = p.call("groups.rights.read", &at)["result"].clone();
+    assert_eq!(before["canEdit"], true);
+    assert_eq!(
+        before["abilities"][0]["to"],
+        json!([{"kind":"person","memberId":hex::encode(jo)}])
+    );
+
+    let watch = json!({"groupId":handle,"channelIds":[hex::encode(g.general)]});
+    let watch_id = p.call("groups.watch", &watch)["result"]["watchId"].clone();
+    owner
+        .command(
+            [5; 16],
+            Action::SetAdmin {
+                member: jo,
+                admin: false,
+            },
+        )
+        .await
+        .unwrap();
+    // The revision, then a bare notice to read rights again.
+    let revision = tokio::task::block_in_place(|| p.next_frame());
+    assert_eq!(revision["reason"], "revision", "{revision}");
+    let notice = tokio::task::block_in_place(|| p.next_frame());
+    assert_eq!(
+        notice,
+        json!({"ev":"groups.changed","reason":"permissions","what":"rights",
+            "groupId":handle,"watchId":watch_id})
+    );
+
+    let after = p.call("groups.rights.read", &at)["result"].clone();
+    assert_eq!(after["canEdit"], false, "{after}");
+    let text = after.to_string();
+    assert!(!text.contains(&hex::encode(jo)), "no holder named: {text}");
+    p.finish();
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
 }

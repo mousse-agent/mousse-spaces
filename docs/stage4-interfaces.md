@@ -22,23 +22,33 @@ Shared files (`Cargo.toml`, `lib.rs` module lists): add only your own line; the 
 
 ## seal (spaces-seal)
 
-RFC 9180 base mode, DHKEM(P-256, HKDF-SHA256), HKDF-SHA256, AEAD ChaCha20-Poly1305 (0x0003), built on
-the primitives `mousse-net-core` already depends on (p256, hkdf, sha2, chacha20poly1305). No new crates.
+RFC 9180 base mode, DHKEM(P-256, HKDF-SHA256), HKDF-SHA256. The AEAD is an explicit suite ID, signed into the
+`KeyRecord` and into the HPKE key schedule's `suite_id`: **AES-256-GCM (0x0002) is the default** (plan section 11.4);
+ChaCha20-Poly1305 (0x0003) is selectable. Labels are RFC 9180's: `"HPKE-v1"`, KEM `suite_id` `"KEM" || 0x0010`,
+HPKE `suite_id` `"HPKE" || 0x0010 || 0x0001 || aead_id`. HPKE is the maintained `hpke` crate (rust-hpke 0.15.3:
+`DhP256HkdfSha256`, `HkdfSha256`, `AesGcm256` / `ChaCha20Poly1305`) behind `spaces-seal/src/hpke.rs`; records sealed
+by the earlier hand-rolled code stay byte-compatible (tested). Interoperability tests: RFC 9180 A.5.1 (ChaCha20-Poly1305)
+and the CFRG test vector for the AES-256-GCM suite (mode 0, kem 16, kdf 1, aead 2).
 
 ```rust
-pub struct ConversationKey([u8; 32]);            // random, zeroized on drop
+pub enum Aead { Aes256Gcm = 0x0002, ChaCha20Poly1305 = 0x0003 }   // Aead::DEFAULT = Aes256Gcm
+pub struct ConversationKey { /* aead, 32 random bytes */ } // zeroized on drop
 pub struct KeyRecord {                           // signed by the sender's device
+    pub aead: Aead,
     pub group: Id, pub conversation: Id, pub epoch: u64,
     pub readers: Vec<Id>,                        // member IDs, sorted (bots: bot IDs in `bots`)
     pub bots: Vec<Id>,
     pub sealed: Vec<(DeviceKey, Vec<u8>)>,       // (recipient device public key, HPKE enc || ct)
     pub author: PublicKey, pub signature: RawSignature,
 }
-impl ConversationKey { pub fn generate() -> Result<Self>; }
+impl ConversationKey { pub fn generate() -> Result<Self>; pub fn generate_for(aead: Aead) -> Result<Self>; pub fn aead(&self) -> Aead; }
 pub fn seal(key: &ConversationKey, group: Id, conversation: Id, epoch: u64,
             readers: &[Id], bots: &[Id], devices: &[PublicKey], signer: &SoftwareKey) -> Result<KeyRecord>;
 pub fn open(record: &KeyRecord, device: &SoftwareKey) -> Result<ConversationKey>;
-impl KeyRecord { pub fn encode(&self) -> Vec<u8>; pub fn decode(b: &[u8]) -> Result<Self>; pub fn verify(&self) -> Result<()>; }
+impl KeyRecord { pub fn encode(&self) -> Vec<u8>; pub fn decode(b: &[u8]) -> Result<Self>; pub fn verify(&self) -> Result<()>;
+                 pub fn sealed_to_exactly(&self, devices: &[PublicKey]) -> bool; }
+// A record is accepted (server, private.start/rekey) and used for sending (client) only when it is sealed to
+// exactly the readers' enrolled, unrevoked seal devices; otherwise `readers_changed`.
 /// Content: AAD = group || conversation || message id || epoch.
 pub fn encrypt(key: &ConversationKey, group: Id, conversation: Id, message: Id, epoch: u64, plain: &[u8]) -> Result<Vec<u8>>;
 pub fn decrypt(key: &ConversationKey, group: Id, conversation: Id, message: Id, epoch: u64, sealed: &[u8]) -> Result<Vec<u8>>;

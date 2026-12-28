@@ -37,7 +37,7 @@ const CANNOT_CHECK: Failure = Failure("cannot_check");
 const NOT_AVAILABLE: Failure = Failure("not_available");
 const MAX_TOKEN: usize = 256;
 
-fn token(s: &str) -> bool {
+pub(super) fn token(s: &str) -> bool {
     !s.trim().is_empty() && s.len() <= MAX_TOKEN
 }
 
@@ -204,6 +204,11 @@ pub struct Access {
     pub head: String,
     /// The keeper's receipt for the last confirmed entry: the same position and head.
     pub receipt: Option<(u64, String)>,
+    /// The fingerprint (hex) of the device this reader authenticated with.
+    pub device: String,
+    /// Each present member's current membership: the confirmed position it
+    /// started at (stay -> position). Missing: unknown, never "always".
+    pub since: BTreeMap<String, u64>,
 }
 
 /// The Group view at one server revision, its signatures checked.
@@ -397,7 +402,10 @@ pub fn build(group: &str, access: &Access, view: &View, now: u64) -> Result<Poli
     })
 }
 
-async fn state<S: PolicySource>(s: &mut S, group: &str) -> Result<(PolicyState, Access)> {
+pub(super) async fn state<S: PolicySource>(
+    s: &mut S,
+    group: &str,
+) -> Result<(PolicyState, Access)> {
     let access = s.access(group).await?;
     let view = s.view(group).await?;
     let state = build(group, &access, &view, s.now())?;
@@ -405,7 +413,7 @@ async fn state<S: PolicySource>(s: &mut S, group: &str) -> Result<(PolicyState, 
 }
 
 /// Errors a reader may see; anything else is `cannot_check`.
-fn outward<T>(r: Result<T>) -> Result<T> {
+pub(super) fn outward<T>(r: Result<T>) -> Result<T> {
     r.map_err(|e| {
         if e == INVALID || e == NOT_AVAILABLE {
             e

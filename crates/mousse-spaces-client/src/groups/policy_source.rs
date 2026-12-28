@@ -1,28 +1,28 @@
 //! The verified native inputs of [`super::policy`]. Draft, not activated.
 //!
-//! - [`confirmed`] folds keeper-confirmed access-log entries from the
-//!   Group's verified genesis with `groups_log::fold::fold` (every receipt
-//!   checked against the keeper key) and then requires a fresh keeper head
-//!   proof at exactly that position and head, under this device's nonce.
+//! - [`confirmed`] is authenticated catch-up (access decisions D6): fold
+//!   every signed entry and receipt from the trusted anchor, the Group's
+//!   verified genesis, with the keeper key its owner signed into it
+//!   (`GenesisRecord.keepers`); then require fresh head proofs under this
+//!   device's own nonces from BOTH named authorities, the keeper and the
+//!   witness, for exactly that Group, generation, position and head; and
+//!   check the device's saved [`Floor`]: a lower generation, a rollback, a
+//!   fork or a gap is `cannot_check`. A device with no floor still needs
+//!   both proofs.
 //! - [`access`] maps that state to [`Access`]; [`view`] maps the Group
 //!   directory read on an authenticated session; [`ABILITIES`] is the fixed
 //!   local catalogue (desktop `abilities/personal.ts`).
 //! - [`verified_step`] checks a signed request chain with
-//!   `spaces_core::wire::requests::verify_chain`.
+//!   `spaces_core::wire::requests::verify_chain`, with [`LogKeys`]: a key
+//!   counts only as one of the member's devices the confirmed log names.
 //!
-//! Blockers (no protocol is invented here; nothing is faked):
-//! 1. No member-facing frame serves access-log entries, receipts or a head
-//!    proof. The keeper's `Since`/`Head` (`groups_log::net`) admit only the
-//!    one service key, and no Spaces frame relays them.
-//! 2. The verified genesis (`wire::genesis::GenesisRecord`) names no keeper
-//!    key, so a receipt can't be checked against anything the owner signed.
-//! 3. No member-facing frame serves other members' device keys or bot keys
-//!    (`requests::Keys`); `requests.check` is the server's own verdict.
-//! 4. The owner stream stores the signed slip (`Stored.slip`) but not the
-//!    signed steps, so a chain can't be re-verified from it.
-//!
-//! Until those land, [`Unavailable`] is the only [`PolicySource`]: every
-//! call is `cannot_check`.
+//! Gaps (nothing is faked; each is `cannot_check`):
+//! 1. No relay serves the witness: `log.head` is the keeper's alone, so no
+//!    independent current evidence reaches a member ([`witness_head`]).
+//! 2. The log names device fingerprints, not keys, and a signed envelope
+//!    carries no key: candidate keys must come from a key read (any source;
+//!    the log decides). No member-facing frame serves other members' keys.
+//! 3. The log names no bot keys, so a bot's pass can't be verified.
 use super::policy::{
     Ability, AbilityKind, Access, Bot, External, Member, Place, PlaceKind, PolicySource, Right,
     RoleMembership, Subject, VerifiedStep, View,
@@ -31,15 +31,14 @@ use super::requests::Actor;
 use crate::{Failure, Result};
 use groups_log::entry::{Entry, Subject as LogSubject};
 use groups_log::fold::{fold, AccessState};
-use groups_log::gate::{fresh, Check, Witness};
 use groups_log::keeper::{HeadProof, Receipt};
-use groups_log::DeviceId;
+use groups_log::{DeviceId, Hash};
 use sha2::{Digest, Sha256};
 use spaces_client::GroupDirectory;
 use spaces_core::wire::genesis::GenesisRecord;
 use spaces_core::wire::requests::{verify_chain, Keys};
 use spaces_core::PublicKey;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 const CANNOT_CHECK: Failure = Failure("cannot_check");
 
@@ -51,45 +50,74 @@ fn ensure(ok: bool) -> Result<()> {
     }
 }
 
-// ——— Access ———
+// ——— Authenticated catch-up ———
 
-/// What this device knows of the keeper: its key (blocker 2: from the
-/// verified genesis once it names one) and the newest position it has seen.
-pub struct KeeperView<'a> {
-    pub key: &'a PublicKey,
-    pub witness: &'a Witness,
+/// The highest confirmed point this device accepted for a Group.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Floor {
+    pub generation: u64,
+    pub position: u64,
+    pub head: Hash,
 }
 
-/// Fold confirmed entries (blocker 1: from a member-facing `log.since`)
-/// from the verified genesis, then check a fresh head proof (`log.head`)
-/// under `nonce`. Any receipt that fails, a gap, a rollback below the
-/// witness or a head that moved is `cannot_check`.
+/// Fresh head proofs from both named authorities, each under its own nonce.
+pub struct Evidence<'a> {
+    pub keeper: (&'a HeadProof, &'a [u8; 32]),
+    pub witness: (&'a HeadProof, &'a [u8; 32]),
+}
+
+fn proves(proof: &HeadProof, nonce: &[u8; 32], key: &PublicKey, state: &AccessState) -> bool {
+    proof.verify(key).is_ok()
+        && proof.nonce == *nonce
+        && proof.group == state.group
+        && proof.generation == state.generation
+        && proof.position == state.position
+        && proof.head == state.head
+}
+
+/// Catch up from the anchor and check it (see the module doc). Returns the
+/// state, its last receipt and the new floor to save.
 pub fn confirmed(
     genesis: &GenesisRecord,
     entries: &[(Entry, Receipt)],
-    keeper: &KeeperView,
-    proof: &HeadProof,
-    nonce: &[u8; 32],
-) -> Result<(AccessState, Receipt)> {
+    ev: &Evidence,
+    floor: Option<&Floor>,
+) -> Result<(AccessState, Receipt, Floor)> {
+    let keepers = genesis.keepers.ok_or(CANNOT_CHECK)?;
+    // One authority can't stand in for both.
+    ensure(keepers.keeper != keepers.witness && ev.keeper.1 != ev.witness.1)?;
     let start = AccessState::genesis(
         genesis.group,
         &genesis.owner_device,
         genesis.owner_stay,
         genesis.writer,
     );
-    let state = fold(&start, entries, keeper.key).map_err(|_| CANNOT_CHECK)?;
+    let state = fold(&start, entries, &keepers.keeper).map_err(|_| CANNOT_CHECK)?;
     // A Group with no confirmed entry has no receipt to pin: hold.
     let (_, last) = entries.last().ok_or(CANNOT_CHECK)?;
-    let check = Check {
-        proof,
-        nonce,
-        keeper: keeper.key,
-        witness: keeper.witness,
-    };
-    fresh(&state, &check).map_err(|_| CANNOT_CHECK)?;
-    ensure(proof.position == state.position && proof.head == state.head)?;
     ensure(last.position == state.position && last.head == state.head)?;
-    Ok((state, last.clone()))
+    ensure(proves(ev.keeper.0, ev.keeper.1, &keepers.keeper, &state))?;
+    ensure(proves(ev.witness.0, ev.witness.1, &keepers.witness, &state))?;
+    if let Some(f) = floor {
+        ensure(state.generation >= f.generation && state.position >= f.position)?;
+        // The same history up to the floor, or it is a fork.
+        let at = match f.position {
+            0 => start.head,
+            n => {
+                let i = usize::try_from(n - 1).map_err(|_| CANNOT_CHECK)?;
+                let (_, r) = entries.get(i).ok_or(CANNOT_CHECK)?;
+                ensure(r.position == n && r.generation <= f.generation)?;
+                r.head
+            }
+        };
+        ensure(at == f.head)?;
+    }
+    let next = Floor {
+        generation: state.generation,
+        position: state.position,
+        head: state.head,
+    };
+    Ok((state, last.clone(), next))
 }
 
 /// A stay in the log is the membership's member ID (`GenesisRecord.owner_stay`).
@@ -109,6 +137,24 @@ fn join_id(role: &[u8; 16], version: u32, member: &[u8; 16]) -> String {
             .chain_update(member)
             .finalize(),
     )
+}
+
+/// Where each present member's current membership started: the owner's at
+/// genesis (0), anyone else's at the confirmed position of the entry that
+/// last added them. An end removes the stay, so a rejoin starts afresh.
+/// `entries` are the confirmed log from genesis, as [`confirmed`] checked.
+pub fn tenures(owner: &[u8; 16], entries: &[(Entry, Receipt)]) -> BTreeMap<String, u64> {
+    let mut since = BTreeMap::from([(stay(owner), 0)]);
+    for (e, r) in entries {
+        if let groups_log::entry::Change::Member { stay: s, present } = &e.change {
+            if *present {
+                since.entry(stay(s)).or_insert(r.position);
+            } else {
+                since.remove(&stay(s));
+            }
+        }
+    }
+    since
 }
 
 fn catalogued(ability: &str) -> Option<&'static Spec> {
@@ -188,6 +234,9 @@ pub fn access(
         position: state.position,
         head: hex::encode(state.head),
         receipt: Some((last.position, hex::encode(last.head))),
+        device: hex::encode(device),
+        // Filled from the entries by the caller ([`tenures`]).
+        since: BTreeMap::new(),
     })
 }
 
@@ -357,39 +406,93 @@ impl PolicySource for Unavailable {
 /// Most confirmed entries one fold reads.
 const MAX_LOG: usize = 64 * 1024;
 
-/// The newest confirmed position this device has seen for a Group. It only
-/// moves forward, so a keeper or relay that answers with less is a rollback.
-fn last_seen(db: &rusqlite::Connection, scope: &str) -> Result<u64> {
+fn floors(db: &rusqlite::Connection) -> Result<()> {
     db.execute(
-        "CREATE TABLE IF NOT EXISTS log_seen (scope TEXT PRIMARY KEY, position INTEGER NOT NULL) STRICT",
+        "CREATE TABLE IF NOT EXISTS log_floor (scope TEXT NOT NULL, device BLOB NOT NULL,
+            generation INTEGER NOT NULL, position INTEGER NOT NULL, head BLOB NOT NULL,
+            PRIMARY KEY (scope, device)) STRICT",
         [],
-    )?;
-    let at: Option<i64> = rusqlite::OptionalExtension::optional(db.query_row(
-        "SELECT position FROM log_seen WHERE scope=?",
-        [scope],
-        |r| r.get(0),
-    ))?;
-    u64::try_from(at.unwrap_or(0)).map_err(|_| CANNOT_CHECK)
-}
-
-fn saw(db: &rusqlite::Connection, scope: &str, position: u64) -> Result<()> {
-    let at = i64::try_from(position).map_err(|_| CANNOT_CHECK)?;
-    db.execute(
-        "INSERT INTO log_seen VALUES(?1,?2)
-         ON CONFLICT(scope) DO UPDATE SET position=max(position, excluded.position)",
-        rusqlite::params![scope, at],
     )?;
     Ok(())
 }
 
-/// The keeper's key from the owner-signed keeper record (stage4-keeperkey).
-/// Until that record can be read and verified here, there is no key to
-/// check a receipt against: `cannot_check`.
-async fn keeper_key(
+/// The floor this device saved for a Group, across restarts.
+pub fn load_floor(
+    db: &rusqlite::Connection,
+    scope: &str,
+    device: &DeviceId,
+) -> Result<Option<Floor>> {
+    floors(db)?;
+    let row: Option<(i64, i64, Vec<u8>)> = rusqlite::OptionalExtension::optional(db.query_row(
+        "SELECT generation, position, head FROM log_floor WHERE scope=? AND device=?",
+        rusqlite::params![scope, device.as_slice()],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    ))?;
+    row.map(|(g, p, h)| {
+        Ok(Floor {
+            generation: u64::try_from(g).map_err(|_| CANNOT_CHECK)?,
+            position: u64::try_from(p).map_err(|_| CANNOT_CHECK)?,
+            head: h.try_into().map_err(|_| CANNOT_CHECK)?,
+        })
+    })
+    .transpose()
+}
+
+/// Raise the saved floor; a lower one never replaces it.
+pub fn save_floor(
+    db: &rusqlite::Connection,
+    scope: &str,
+    device: &DeviceId,
+    f: &Floor,
+) -> Result<()> {
+    floors(db)?;
+    let g = i64::try_from(f.generation).map_err(|_| CANNOT_CHECK)?;
+    let p = i64::try_from(f.position).map_err(|_| CANNOT_CHECK)?;
+    db.execute(
+        "INSERT INTO log_floor VALUES(?1,?2,?3,?4,?5)
+         ON CONFLICT(scope, device) DO UPDATE SET
+            generation=excluded.generation, position=excluded.position, head=excluded.head
+         WHERE excluded.generation > generation
+            OR (excluded.generation = generation AND excluded.position >= position)",
+        rusqlite::params![scope, device.as_slice(), g, p, f.head.as_slice()],
+    )?;
+    Ok(())
+}
+
+/// D6 gap 1: the witness's fresh head proof under this device's nonce. No
+/// relay serves the witness (`log.head` is the keeper's alone), and the
+/// keeper alone is not enough: `cannot_check`.
+async fn witness_head(
     _client: &mut spaces_client::Client<'_, crate::profile::Binding>,
-    _genesis: &GenesisRecord,
-) -> Result<PublicKey> {
+) -> Result<(HeadProof, [u8; 32])> {
     Err(CANNOT_CHECK)
+}
+
+/// Keys for `verify_chain`, trusted only through the confirmed log: a
+/// candidate key counts for a member only while its fingerprint is one of
+/// that present member's confirmed devices. The log names no bot keys.
+pub struct LogKeys<'a> {
+    pub state: &'a AccessState,
+    pub candidates: &'a [PublicKey],
+}
+
+impl Keys for LogKeys<'_> {
+    fn person(&self, member: spaces_core::Id) -> Vec<PublicKey> {
+        let Some(devices) = self.state.devices.get(&member) else {
+            return Vec::new();
+        };
+        if !self.state.members.contains(&member) {
+            return Vec::new();
+        }
+        self.candidates
+            .iter()
+            .filter(|k| devices.contains(&k.fingerprint()))
+            .copied()
+            .collect()
+    }
+    fn bot(&self, _: spaces_core::Id) -> Option<PublicKey> {
+        None
+    }
 }
 
 /// Reads verified native state for one profile. Group IDs are the
@@ -417,24 +520,25 @@ impl PolicySource for NativeSource<'_> {
         let mut client = super::connect(&self.profile.groups, handle).await?;
         let genesis = client.genesis_status().await?.ok_or(CANNOT_CHECK)?;
         ensure(!genesis.owner_changed && genesis.record.group == group)?;
-        let keeper = keeper_key(&mut client, &genesis.record).await?;
+        let floor = load_floor(&self.profile.db, handle, &device)?;
+        // Any refusal (a page this reader may not see, an unconfirmed
+        // keeper) fails the whole catch-up: never an empty log or the head.
         let entries = client.log_all(0, MAX_LOG).await?;
-        let (proof, nonce) = client.log_head().await?;
-        let witness = Witness {
-            position: last_seen(&self.profile.db, handle)?,
+        let keeper = client.log_head().await?;
+        let witness = witness_head(&mut client).await?;
+        let ev = Evidence {
+            keeper: (&keeper.0, &keeper.1),
+            witness: (&witness.0, &witness.1),
         };
-        let view = KeeperView {
-            key: &keeper,
-            witness: &witness,
-        };
-        let (state, last) = confirmed(&genesis.record, &entries, &view, &proof, &nonce)?;
-        saw(&self.profile.db, handle, state.position)?;
+        let (state, last, next) = confirmed(&genesis.record, &entries, &ev, floor.as_ref())?;
+        save_floor(&self.profile.db, handle, &device, &next)?;
         let me = hex::encode(client.member());
         let reader = Actor {
             member_id: me.clone(),
             stay: me,
         };
         let mut a = access(&state, &genesis.record, &last, reader, &device)?;
+        a.since = tenures(&genesis.record.owner_stay, &entries);
         a.group = handle.to_owned();
         Ok(a)
     }
@@ -448,9 +552,8 @@ impl PolicySource for NativeSource<'_> {
         Ok(v)
     }
 
-    /// The asker's and bots' current keys can't be derived here: the log
-    /// holds memberships and admin devices, the roster no keys, and
-    /// `device.list` only this member's own devices (blocker 3).
+    /// Gaps 2 and 3: no candidate keys for other members' devices reach
+    /// this device, and the log names no bot keys ([`LogKeys`]).
     async fn verified_step(&mut self, _: &str, _: &str, _: Option<&str>) -> Result<VerifiedStep> {
         Err(CANNOT_CHECK)
     }
@@ -467,6 +570,8 @@ mod tests {
     use groups_log::entry::{Change, Right as LogRight};
     use groups_log::keeper::{Keeper, MemoryKeeper};
     use mousse_net_core::identity::SoftwareKey;
+    use spaces_core::wire::genesis::Keepers;
+    use spaces_core::wire::requests::Slip;
 
     const G: [u8; 16] = [9; 16];
     const OWNER: [u8; 16] = [1; 16];
@@ -474,6 +579,8 @@ mod tests {
     const KIM: [u8; 16] = [3; 16];
     const BOT: [u8; 16] = [7; 16];
     const SERVER: DeviceId = [60; 32];
+    const K: [u8; 32] = [4; 32];
+    const W: [u8; 32] = [6; 32];
 
     fn key(n: u8) -> SoftwareKey {
         SoftwareKey::from_secret_bytes(&[n; 32]).unwrap()
@@ -486,12 +593,17 @@ mod tests {
             owner_stay: OWNER,
             writer: SERVER,
             created_at: 1,
-            keepers: None,
+            keepers: Some(Keepers {
+                keeper: key(99).public_key(),
+                witness: key(97).public_key(),
+            }),
         }
     }
 
+    /// The keeper and an independent witness given every confirmed entry.
     struct World {
         keeper: MemoryKeeper,
+        witness: MemoryKeeper,
         op: u8,
     }
 
@@ -500,7 +612,8 @@ mod tests {
             let g = genesis();
             let start = AccessState::genesis(G, &g.owner_device, OWNER, SERVER);
             let mut w = Self {
-                keeper: MemoryKeeper::new(key(99), start),
+                keeper: MemoryKeeper::new(key(99), start.clone()),
+                witness: MemoryKeeper::new(key(97), start),
                 op: 0,
             };
             for stay in [BOB, KIM] {
@@ -518,34 +631,34 @@ mod tests {
             }));
             w
         }
+        /// Append and confirm; the witness is caught up with it.
         fn change(&mut self, change: Change) {
             self.op += 1;
             let seen = self.keeper.state().seen();
             let e = Entry::sign(&key(1), G, [self.op; 16], seen, change);
             let generation = self.keeper.state().generation;
             self.keeper.append(&e, generation).unwrap();
+            // The witness holds the same entries at the same heads.
+            self.witness.append(&e, generation).unwrap();
         }
         fn all(&self) -> Vec<(Entry, Receipt)> {
             self.keeper.since(0).unwrap()
         }
-        fn proof(&self, nonce: [u8; 32]) -> HeadProof {
-            self.keeper.head(nonce).unwrap()
+        fn check(&self, floor: Option<&Floor>) -> Result<(AccessState, Receipt, Floor)> {
+            let (k, w) = (self.keeper.head(K).unwrap(), self.witness.head(W).unwrap());
+            let ev = Evidence {
+                keeper: (&k, &K),
+                witness: (&w, &W),
+            };
+            confirmed(&genesis(), &self.all(), &ev, floor)
         }
     }
 
-    fn check(
-        entries: &[(Entry, Receipt)],
-        seen: u64,
-        proof: &HeadProof,
-        nonce: &[u8; 32],
-    ) -> Result<(AccessState, Receipt)> {
-        let k = key(99).public_key();
-        let witness = Witness { position: seen };
-        let view = KeeperView {
-            key: &k,
-            witness: &witness,
-        };
-        confirmed(&genesis(), entries, &view, proof, nonce)
+    fn member(stay: [u8; 16]) -> Change {
+        Change::Member {
+            stay,
+            present: true,
+        }
     }
 
     fn group_view() -> View {
@@ -582,9 +695,7 @@ mod tests {
     }
 
     fn state_for(reader: [u8; 16], device: DeviceId) -> Result<PolicyState> {
-        let w = World::new();
-        let nonce = [4; 32];
-        let (state, last) = check(&w.all(), 0, &w.proof(nonce), &nonce)?;
+        let (state, last, _) = World::new().check(None)?;
         let actor = Actor {
             member_id: hex::encode(reader),
             stay: hex::encode(reader),
@@ -593,57 +704,148 @@ mod tests {
         build(&hex::encode(G), &a, &group_view(), 10)
     }
 
+    const NO: Option<Failure> = Some(CANNOT_CHECK);
+
     #[test]
-    fn a_gap_in_the_log_is_cannot_check() {
+    fn a_fresh_device_needs_both_authorities_now() {
         let w = World::new();
-        let nonce = [4; 32];
-        let mut all = w.all();
-        assert!(check(&all, 0, &w.proof(nonce), &nonce).is_ok());
-        all.remove(1);
-        assert_eq!(
-            check(&all, 0, &w.proof(nonce), &nonce).err(),
-            Some(CANNOT_CHECK)
-        );
+        // No saved position, both current: accepted, at the head.
+        let (state, _, floor) = w.check(None).unwrap();
+        assert_eq!((floor.position, floor.head), (3, state.head));
+        assert_eq!(floor.generation, 1);
     }
 
     #[test]
-    fn a_rollback_below_the_last_seen_is_cannot_check() {
-        let w = World::new();
-        let nonce = [4; 32];
+    fn a_missing_or_lagging_witness_is_cannot_check() {
+        let mut w = World::new();
         let all = w.all();
-        let n = all.len() as u64;
-        assert!(check(&all, n, &w.proof(nonce), &nonce).is_ok());
-        assert_eq!(
-            check(&all, n + 1, &w.proof(nonce), &nonce).err(),
-            Some(CANNOT_CHECK)
-        );
+        let k = w.keeper.head(K).unwrap();
+        // The keeper's proof offered for the witness too.
+        let ev = Evidence {
+            keeper: (&k, &K),
+            witness: (&k, &K),
+        };
+        assert_eq!(confirmed(&genesis(), &all, &ev, None).err(), NO);
+        // A witness that hasn't seen the latest entry.
+        let behind = w.witness.head(W).unwrap();
+        w.op += 1;
+        let seen = w.keeper.state().seen();
+        let e = Entry::sign(&key(1), G, [w.op; 16], seen, member([11; 16]));
+        w.keeper.append(&e, 1).unwrap();
+        let k = w.keeper.head(K).unwrap();
+        let ev = Evidence {
+            keeper: (&k, &K),
+            witness: (&behind, &W),
+        };
+        assert_eq!(confirmed(&genesis(), &w.all(), &ev, None).err(), NO);
+        // A genesis that names no keepers, or one authority as both.
+        let mut g = genesis();
+        g.keepers = None;
+        let w = World::new();
+        let (k, v) = (w.keeper.head(K).unwrap(), w.witness.head(W).unwrap());
+        let ev = Evidence {
+            keeper: (&k, &K),
+            witness: (&v, &W),
+        };
+        assert_eq!(confirmed(&g, &w.all(), &ev, None).err(), NO);
+        g.keepers = Some(Keepers {
+            keeper: key(99).public_key(),
+            witness: key(99).public_key(),
+        });
+        assert_eq!(confirmed(&g, &w.all(), &ev, None).err(), NO);
+    }
+
+    #[test]
+    fn a_gap_in_the_log_is_cannot_check() {
+        let w = World::new();
+        let mut all = w.all();
+        all.remove(1);
+        let (k, v) = (w.keeper.head(K).unwrap(), w.witness.head(W).unwrap());
+        let ev = Evidence {
+            keeper: (&k, &K),
+            witness: (&v, &W),
+        };
+        assert_eq!(confirmed(&genesis(), &all, &ev, None).err(), NO);
+    }
+
+    #[test]
+    fn a_rollback_below_the_floor_is_cannot_check() {
+        let mut w = World::new();
+        let old = World::new();
+        w.change(member([11; 16]));
+        let (_, _, floor) = w.check(None).unwrap();
+        // Keeper and witness both restored to before the last change.
+        assert_eq!(old.check(Some(&floor)).err(), NO);
+        // The same history again, or newer, is fine.
+        assert!(w.check(Some(&floor)).is_ok());
+        w.change(member([12; 16]));
+        assert!(w.check(Some(&floor)).is_ok());
+    }
+
+    #[test]
+    fn a_fork_at_the_floor_is_cannot_check() {
+        let (mut a, mut b) = (World::new(), World::new());
+        a.change(member([11; 16]));
+        b.change(member([12; 16]));
+        let (_, _, floor) = a.check(None).unwrap();
+        // Same position, another head.
+        assert_eq!(b.check(Some(&floor)).err(), NO);
+        b.change(member([13; 16]));
+        assert_eq!(b.check(Some(&floor)).err(), NO);
+    }
+
+    #[test]
+    fn a_lower_generation_is_cannot_check() {
+        let w = World::new();
+        let (_, _, mut floor) = w.check(None).unwrap();
+        floor.generation += 1;
+        assert_eq!(w.check(Some(&floor)).err(), NO);
     }
 
     #[test]
     fn a_stale_or_replayed_head_proof_is_cannot_check() {
         let mut w = World::new();
-        let nonce = [4; 32];
         let old = w.all();
-        // The keeper moved on after this device read the entries.
-        w.change(Change::Member {
-            stay: [11; 16],
-            present: true,
-        });
-        assert_eq!(
-            check(&old, 0, &w.proof(nonce), &nonce).err(),
-            Some(CANNOT_CHECK)
-        );
+        w.change(member([11; 16]));
+        let (k, v) = (w.keeper.head(K).unwrap(), w.witness.head(W).unwrap());
+        let ev = Evidence {
+            keeper: (&k, &K),
+            witness: (&v, &W),
+        };
+        // Proofs of a head the entries don't reach.
+        assert_eq!(confirmed(&genesis(), &old, &ev, None).err(), NO);
         // A proof under another nonce is a replay.
-        let all = w.all();
-        assert_eq!(
-            check(&all, 0, &w.proof([5; 32]), &nonce).err(),
-            Some(CANNOT_CHECK)
-        );
+        let replay = w.keeper.head([5; 32]).unwrap();
+        let ev = Evidence {
+            keeper: (&replay, &K),
+            witness: (&v, &W),
+        };
+        assert_eq!(confirmed(&genesis(), &w.all(), &ev, None).err(), NO);
         // An empty log has no receipt to pin.
-        assert_eq!(
-            check(&[], 0, &w.proof(nonce), &nonce).err(),
-            Some(CANNOT_CHECK)
-        );
+        assert_eq!(confirmed(&genesis(), &[], &ev, None).err(), NO);
+    }
+
+    #[test]
+    fn a_restart_keeps_the_floor() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("profile.db");
+        let device = [33; 32];
+        let mut w = World::new();
+        w.change(member([11; 16]));
+        let (_, _, floor) = w.check(None).unwrap();
+        {
+            let db = rusqlite::Connection::open(&path).unwrap();
+            save_floor(&db, "g", &device, &floor).unwrap();
+            // A lower floor never replaces it.
+            let (_, _, lower) = World::new().check(None).unwrap();
+            save_floor(&db, "g", &device, &lower).unwrap();
+        }
+        let db = rusqlite::Connection::open(&path).unwrap();
+        let saved = load_floor(&db, "g", &device).unwrap();
+        assert_eq!(saved, Some(floor));
+        // Per device: another device of this profile starts with none.
+        assert_eq!(load_floor(&db, "g", &[34; 32]).unwrap(), None);
+        assert_eq!(World::new().check(saved.as_ref()).err(), NO);
     }
 
     #[test]
@@ -683,6 +885,179 @@ mod tests {
         let kim = state_for(KIM, device).unwrap();
         assert!(kim.rights.is_empty());
         // Someone outside the log is not a reader at all.
-        assert_eq!(state_for([12; 16], device).err(), Some(CANNOT_CHECK));
+        assert_eq!(state_for([12; 16], device).err(), NO);
+    }
+
+    fn slip(asker: [u8; 16], by: &SoftwareKey) -> Vec<u8> {
+        Slip {
+            group: G,
+            request: [20; 16],
+            asker,
+            bot: BOT,
+            place: [8; 16],
+            question: [21; 16],
+            at: 1,
+        }
+        .signed_with(by)
+        .unwrap()
+    }
+
+    #[test]
+    fn chain_keys_count_only_as_confirmed_devices() {
+        let (state, _, _) = World::new().check(None).unwrap();
+        let candidates = [key(1).public_key(), key(5).public_key()];
+        let keys = LogKeys {
+            state: &state,
+            candidates: &candidates,
+        };
+        let check = |raw: &[u8]| {
+            verified_step(
+                &hex::encode(G),
+                &hex::encode([20; 16]),
+                raw,
+                &[],
+                &keys,
+                None,
+                ("r", "s"),
+                0,
+            )
+        };
+        // The owner's confirmed device signed it.
+        assert!(check(&slip(OWNER, &key(1))).is_ok());
+        // A key the log doesn't name for this member, offered or not.
+        assert_eq!(check(&slip(OWNER, &key(5))).err(), NO);
+        assert_eq!(check(&slip(BOB, &key(1))).err(), NO);
+        // No bot keys come from the log.
+        assert_eq!(keys.bot(BOT), None);
+    }
+
+    // ——— Receipt access (receipts.rs) ———
+
+    fn receipt_view(owner: [u8; 16]) -> View {
+        let mut v = group_view();
+        v.bots[0].owner = Some(hex::encode(owner));
+        v
+    }
+
+    fn receipt_access(
+        w: &World,
+        reader: [u8; 16],
+        device: u8,
+        bot_owner: [u8; 16],
+    ) -> Result<Json> {
+        let (state, last, _) = w.check(None)?;
+        let actor = Actor {
+            member_id: hex::encode(reader),
+            stay: hex::encode(reader),
+        };
+        let mut a = access(&state, &genesis(), &last, actor, &[device; 32])?;
+        a.since = tenures(&OWNER, &w.all());
+        let p = build(&hex::encode(G), &a, &receipt_view(bot_owner), 10)?;
+        super::super::receipts::project("p1", &hex::encode(BOT), &p, &a)
+    }
+
+    use serde_json::Value as Json;
+
+    #[test]
+    fn tenures_start_at_the_last_addition_and_end_with_departure() {
+        let mut w = World::new();
+        let h = hex::encode;
+        assert_eq!(
+            tenures(&OWNER, &w.all()),
+            BTreeMap::from([(h(OWNER), 0), (h(BOB), 1), (h(KIM), 2)])
+        );
+        w.change(Change::Member {
+            stay: BOB,
+            present: false,
+        });
+        assert!(!tenures(&OWNER, &w.all()).contains_key(&h(BOB)));
+        w.change(member(BOB));
+        assert_eq!(tenures(&OWNER, &w.all())[&h(BOB)], 5);
+    }
+
+    #[test]
+    fn the_bots_owner_and_the_group_owner_get_their_tenures() {
+        let w = World::new();
+        let mine = receipt_access(&w, BOB, 2, BOB).unwrap();
+        assert_eq!(mine["viewer"], hex::encode(BOB));
+        assert_eq!(mine["profileId"], "p1");
+        assert_eq!(
+            (
+                mine["groupOwnerSince"].clone(),
+                mine["botOwnerSince"].clone()
+            ),
+            (0.into(), 1.into())
+        );
+        assert_eq!(mine["state"]["group"], hex::encode(G));
+        let office = receipt_access(&w, OWNER, 1, BOB).unwrap();
+        assert_eq!(office["viewer"], hex::encode(OWNER));
+        assert_ne!(office["epoch"], mine["epoch"]);
+    }
+
+    #[test]
+    fn anyone_else_or_an_unknown_bot_is_not_available() {
+        let w = World::new();
+        assert_eq!(
+            receipt_access(&w, KIM, 3, BOB),
+            Err(Failure("not_available"))
+        );
+        let (state, last, _) = w.check(None).unwrap();
+        let actor = Actor {
+            member_id: hex::encode(BOB),
+            stay: hex::encode(BOB),
+        };
+        let mut a = access(&state, &genesis(), &last, actor, &[2; 32]).unwrap();
+        a.since = tenures(&OWNER, &w.all());
+        let p = build(&hex::encode(G), &a, &receipt_view(BOB), 10).unwrap();
+        let other = hex::encode([8; 16]);
+        assert_eq!(
+            super::super::receipts::project("p1", &other, &p, &a),
+            Err(Failure("not_available"))
+        );
+    }
+
+    #[test]
+    fn an_unknown_tenure_or_old_state_holds() {
+        let w = World::new();
+        let (state, last, _) = w.check(None).unwrap();
+        let actor = Actor {
+            member_id: hex::encode(BOB),
+            stay: hex::encode(BOB),
+        };
+        let a = access(&state, &genesis(), &last, actor, &[2; 32]).unwrap();
+        // Tenures never filled in: unknown, not "from the start".
+        let p = build(&hex::encode(G), &a, &receipt_view(BOB), 10).unwrap();
+        assert_eq!(
+            super::super::receipts::project("p1", &hex::encode(BOT), &p, &a),
+            Err(CANNOT_CHECK)
+        );
+        let mut old = p.clone();
+        old.current = false;
+        let mut filled = a.clone();
+        filled.since = tenures(&OWNER, &w.all());
+        assert_eq!(
+            super::super::receipts::project("p1", &hex::encode(BOT), &old, &filled),
+            Err(CANNOT_CHECK)
+        );
+    }
+
+    #[test]
+    fn a_rejoin_a_new_device_or_another_profile_is_a_new_epoch() {
+        let mut w = World::new();
+        let first = receipt_access(&w, BOB, 2, BOB).unwrap();
+        assert_ne!(
+            receipt_access(&w, BOB, 9, BOB).unwrap()["epoch"],
+            first["epoch"]
+        );
+        w.change(Change::Member {
+            stay: BOB,
+            present: false,
+        });
+        // Departed: no tenure, no reader.
+        assert_eq!(receipt_access(&w, BOB, 2, BOB), Err(CANNOT_CHECK));
+        w.change(member(BOB));
+        let again = receipt_access(&w, BOB, 2, BOB).unwrap();
+        assert_eq!(again["botOwnerSince"], 5);
+        assert_ne!(again["epoch"], first["epoch"]);
     }
 }

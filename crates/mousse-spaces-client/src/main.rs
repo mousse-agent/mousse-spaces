@@ -459,6 +459,12 @@ async fn serve(
                                     | Operation::OwnerCommit
                                     | Operation::OwnerJournalRead
                                     | Operation::OwnerJournalAppend
+                                    | Operation::OwnerPublicationLookup
+                                    | Operation::OwnerPublicationCommit
+                                    | Operation::OwnerCurrent
+                                    | Operation::OwnerVerified
+                                    | Operation::WakeTake
+                                    | Operation::OwnerToolsObserve
                             ) =>
                     {
                         p.request(op, input).await.map_err(|e| e.code())
@@ -468,6 +474,13 @@ async fn serve(
                 // Pass events go just before the reply that raised them.
                 for ev in p.take_events() {
                     if version >= 2 {
+                        guarded(dog, &mut writer, &ev)?;
+                    }
+                }
+                // Wakes only to a version 2 desktop session; taken only then,
+                // so they wait for one rather than being lost.
+                if version >= 2 {
+                    for ev in p.take_wakes() {
                         guarded(dog, &mut writer, &ev)?;
                     }
                 }

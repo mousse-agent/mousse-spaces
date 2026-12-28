@@ -50,12 +50,17 @@ fn now_ms() -> Result<u64> {
     u64::try_from(since.as_millis()).map_err(|_| STORAGE)
 }
 
+/// SQLite integers are signed: milliseconds past `i64::MAX` are refused.
+fn sql_ms(ms: u64) -> Result<i64> {
+    i64::try_from(ms).map_err(|_| STORAGE)
+}
+
 /// Create the table if needed and forget wakes whose request has expired.
 /// A row stays until then even once spent, so a step delivered again is
 /// never woken twice.
 fn prepare(db: &Connection, now: u64) -> Result<()> {
     db.execute_batch(TABLE)?;
-    db.execute("DELETE FROM group_wakes WHERE expires<=?", [now])?;
+    db.execute("DELETE FROM group_wakes WHERE expires<=?", [sql_ms(now)?])?;
     Ok(())
 }
 
@@ -91,7 +96,7 @@ fn record(
     let added = db.execute(
         "INSERT OR IGNORE INTO group_wakes (wake_id,scope,request,step,bot,expires)
          VALUES (?,?,?,?,?,?)",
-        params![wake_id, scope, request, step, bot, expires],
+        params![wake_id, scope, request, step, bot, sql_ms(expires)?],
     )?;
     Ok((added == 1).then_some(wake_id))
 }
@@ -147,7 +152,7 @@ fn live(db: &Connection, wake_id: &str, now: u64) -> Result<Option<Live>> {
         .query_row(
             "SELECT scope,request,step,bot FROM group_wakes
              WHERE wake_id=? AND spent=0 AND expires>?",
-            params![wake_id, now],
+            params![wake_id, sql_ms(now)?],
             |row| {
                 Ok(Live {
                     scope: row.get(0)?,
@@ -172,7 +177,9 @@ fn spend(db: &Connection, wake_id: &str) -> Result<bool> {
 /// `request` is `None` (leaving, losing the bot, a revoked device). Later
 /// takes answer `not_available`.
 pub(crate) fn revoke(db: &Connection, scope: &str, request: Option<&Id>) -> Result<()> {
-    prepare(db, now_ms()?)?;
+    // Only marks wakes spent: pruning by time belongs to the callers that
+    // pass their clock, so a revoke never removes another Group's wakes.
+    db.execute_batch(TABLE)?;
     match request {
         Some(request) => db.execute(
             "UPDATE group_wakes SET spent=1 WHERE scope=? AND request=?",

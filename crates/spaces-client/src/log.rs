@@ -7,17 +7,20 @@
 //! (`groups_log::fold::fold`, `groups_log::gate::fresh`). This file decodes
 //! and checks shape only.
 //!
-//! Frames (same field numbers and values as `groups_log::net`):
-//! - `log.since {1 position}` → `{1 [[entry bytes, receipt map]…], 2 more}`,
-//!   at most [`groups_log::net::PAGE`] entries, positions `position + 1…`.
-//! - `log.head {1 nonce}` → the keeper's head proof map under that nonce.
+//! Frames (PENDING independent review, as `mousse-spaces` `log_relay.rs`):
+//! each `ok` body is the keeper's own answer, encoded exactly as the
+//! keeper protocol does (`groups_log::net::encode_answer`, answer ID 0).
+//! - `log.since {1 position}` → `Answer::Entries` (at most
+//!   [`groups_log::net::PAGE`]), positions `position + 1…`.
+//! - `log.head {1 nonce}` → `Answer::Head`, the keeper's head proof.
+//!
+//! Any refusal, error or other answer (`Failed`, or a page a non-editor may
+//! not see) is an error: never an empty log and never the head.
 use crate::{random, Client, Error, Result};
 use groups_log::entry::Entry;
 use groups_log::keeper::{HeadProof, Receipt};
-/// Most entries in one page: `groups_log::net::PAGE`, behind its `net` feature.
-const PAGE: usize = 256;
-use mousse_net_core::identity::RawSignature;
-use spaces_core::wire::{bytes, pack, Fields, SpaceSigner, Value, Value::*};
+use groups_log::net::{decode_answer, Answer, PAGE};
+use spaces_core::wire::{bytes, pack, Fields, SpaceSigner, Value::*};
 
 /// One page of confirmed entries.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -26,73 +29,42 @@ pub struct LogPage {
     pub more: bool,
 }
 
-fn signature(f: &mut Fields, k: u64) -> Result<RawSignature> {
-    RawSignature::from_slice(&f.fixed::<64>(k)?).map_err(|_| Error::Invalid)
-}
-
-pub(crate) fn receipt(v: Value) -> Result<Receipt> {
-    let mut f = Fields::from_value(v)?;
-    let r = Receipt {
-        group: f.fixed(1)?,
-        op: f.fixed(2)?,
-        position: f.uint(3)?,
-        prev: f.fixed(4)?,
-        entry: f.fixed(5)?,
-        head: f.fixed(6)?,
-        generation: f.uint(7)?,
-        signature: signature(&mut f, 8)?,
-    };
-    f.finish()?;
-    Ok(r)
-}
-
-pub(crate) fn proof(mut f: Fields) -> Result<HeadProof> {
-    let p = HeadProof {
-        group: f.fixed(1)?,
-        position: f.uint(2)?,
-        head: f.fixed(3)?,
-        generation: f.uint(4)?,
-        nonce: f.fixed(5)?,
-        signature: signature(&mut f, 6)?,
-    };
-    f.finish()?;
-    Ok(p)
-}
-
 /// Decode a `log.since` answer to a request at `position` for `group`.
 /// Positions must follow on from `position` with no gap; a page cut short
 /// must hold something.
-pub(crate) fn page(mut f: Fields, group: [u8; 16], position: u64) -> Result<LogPage> {
-    let items = f.array(1)?;
-    if items.len() > PAGE {
+pub(crate) fn page(raw: &[u8], group: [u8; 16], position: u64) -> Result<LogPage> {
+    let Ok((0, Answer::Entries { entries, more })) = decode_answer(raw) else {
+        return Err(Error::Invalid);
+    };
+    if entries.len() > PAGE || (more && entries.is_empty()) {
         return Err(Error::Invalid);
     }
-    let more = match f.uint(2)? {
-        0 => false,
-        1 => true,
-        _ => return Err(Error::Invalid),
-    };
-    f.finish()?;
-    let mut entries = Vec::with_capacity(items.len());
-    for (i, item) in items.into_iter().enumerate() {
-        let Array(pair) = item else {
-            return Err(Error::Invalid);
-        };
-        let [Bytes(raw), r] = <[Value; 2]>::try_from(pair).map_err(|_| Error::Invalid)? else {
-            return Err(Error::Invalid);
-        };
-        let entry = Entry::decode(&raw).map_err(|_| Error::Invalid)?;
-        let receipt = receipt(r)?;
+    for (i, (entry, receipt)) in entries.iter().enumerate() {
         let at = position.checked_add(i as u64 + 1).ok_or(Error::Invalid)?;
         if receipt.group != group || entry.group != group || receipt.position != at {
             return Err(Error::Invalid);
         }
-        entries.push((entry, receipt));
-    }
-    if more && entries.is_empty() {
-        return Err(Error::Invalid);
     }
     Ok(LogPage { entries, more })
+}
+
+/// The keeper's answer bytes again from the decoded reply: its fields in
+/// key order, re-encoded canonically (`decode_answer` reads the bytes).
+/// Any key an answer doesn't have is a refusal.
+fn answer_bytes(mut f: Fields) -> Result<Vec<u8>> {
+    let map = (0..4)
+        .filter_map(|k| f.optional(k).map(|v| (k, v)))
+        .collect::<Vec<_>>();
+    f.finish()?;
+    Ok(pack(map))
+}
+
+/// Decode a `log.head` answer under `nonce` for `group`.
+pub(crate) fn head(raw: &[u8], group: [u8; 16], nonce: &[u8; 32]) -> Result<HeadProof> {
+    match decode_answer(raw) {
+        Ok((0, Answer::Head(p))) if p.nonce == *nonce && p.group == group => Ok(p),
+        _ => Err(Error::Invalid),
+    }
 }
 
 impl<K: SpaceSigner + ?Sized> Client<'_, K> {
@@ -104,7 +76,7 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
             .await?
             .exchange("log.since", pack(vec![(1, Uint(position))]), "ok")
             .await?;
-        page(f, group, position)
+        page(&answer_bytes(f)?, group, position)
     }
 
     /// Every confirmed entry after `position`, page by page, at most `limit`.
@@ -132,11 +104,7 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
             .await?
             .exchange("log.head", pack(vec![(1, bytes(&nonce))]), "ok")
             .await?;
-        let p = proof(f)?;
-        if p.nonce != nonce || p.group != self.group {
-            return Err(Error::Invalid);
-        }
-        Ok((p, nonce))
+        Ok((head(&answer_bytes(f)?, self.group, &nonce)?, nonce))
     }
 }
 
@@ -145,7 +113,8 @@ mod tests {
     use super::*;
     use groups_log::entry::Change;
     use groups_log::fold::AccessState;
-    use groups_log::keeper::{Keeper, MemoryKeeper};
+    use groups_log::keeper::{Keeper, KeeperError, MemoryKeeper};
+    use groups_log::net::encode_answer;
     use mousse_net_core::identity::SoftwareKey;
 
     const G: [u8; 16] = [9; 16];
@@ -154,20 +123,7 @@ mod tests {
         SoftwareKey::from_secret_bytes(&[n; 32]).unwrap()
     }
 
-    fn receipt_value(r: &Receipt) -> Value {
-        Map(vec![
-            (1, bytes(&r.group)),
-            (2, bytes(&r.op)),
-            (3, Uint(r.position)),
-            (4, bytes(&r.prev)),
-            (5, bytes(&r.entry)),
-            (6, bytes(&r.head)),
-            (7, Uint(r.generation)),
-            (8, bytes(r.signature.as_bytes())),
-        ])
-    }
-
-    fn confirmed(n: u8) -> Vec<(Entry, Receipt)> {
+    fn keeper(n: u8) -> MemoryKeeper {
         let owner = key(1);
         let genesis = AccessState::genesis(G, &owner.public_key(), [1; 16], [60; 32]);
         let mut k = MemoryKeeper::new(key(99), genesis);
@@ -180,29 +136,48 @@ mod tests {
             let e = Entry::sign(&owner, G, [i + 1; 16], seen, change);
             k.append(&e, 1).unwrap();
         }
-        k.since(0).unwrap()
+        k
     }
 
-    fn answer(entries: &[(Entry, Receipt)], more: u64) -> Fields {
-        let items = entries
-            .iter()
-            .map(|(e, r)| Array(vec![bytes(&e.encode()), receipt_value(r)]))
-            .collect();
-        Fields::decode(&pack(vec![(1, Array(items)), (2, Uint(more))])).unwrap()
+    /// As the relay sends it: the keeper's answer, decoded by the transport.
+    fn reply(answer: &Answer) -> Vec<u8> {
+        answer_bytes(Fields::decode(&encode_answer(0, answer)).unwrap()).unwrap()
+    }
+
+    fn entries(all: &[(Entry, Receipt)], more: bool) -> Vec<u8> {
+        reply(&Answer::Entries {
+            entries: all.to_vec(),
+            more,
+        })
     }
 
     #[test]
     fn a_page_follows_on_from_the_position_asked() {
-        let all = confirmed(3);
-        let p = page(answer(&all, 0), G, 0).unwrap();
+        let all = keeper(3).since(0).unwrap();
+        let p = page(&entries(&all, false), G, 0).unwrap();
         assert_eq!(p.entries, all);
         assert!(!p.more);
         // Asked after 1, but the relay answered from 1: a gap or a repeat.
-        assert_eq!(page(answer(&all, 0), G, 1), Err(Error::Invalid));
+        assert_eq!(page(&entries(&all, false), G, 1), Err(Error::Invalid));
         // Another Group's entries.
-        assert_eq!(page(answer(&all, 0), [8; 16], 0), Err(Error::Invalid));
+        assert_eq!(page(&entries(&all, false), [8; 16], 0), Err(Error::Invalid));
         // Cut short with nothing in it.
-        assert_eq!(page(answer(&[], 1), G, 0), Err(Error::Invalid));
-        assert_eq!(page(answer(&all, 2), G, 0), Err(Error::Invalid));
+        assert_eq!(page(&entries(&[], true), G, 0), Err(Error::Invalid));
+    }
+
+    #[test]
+    fn a_refusal_or_other_answer_is_never_a_page_or_the_head() {
+        let k = keeper(1);
+        let nonce = [4; 32];
+        let failed = reply(&Answer::Failed(KeeperError::Unavailable));
+        assert_eq!(page(&failed, G, 0), Err(Error::Invalid));
+        assert_eq!(head(&failed, G, &nonce), Err(Error::Invalid));
+        let proof = k.head(nonce).unwrap();
+        let ok = reply(&Answer::Head(proof.clone()));
+        assert_eq!(head(&ok, G, &nonce), Ok(proof));
+        // A head where a page was asked, another nonce, another Group.
+        assert_eq!(page(&ok, G, 0), Err(Error::Invalid));
+        assert_eq!(head(&ok, G, &[5; 32]), Err(Error::Invalid));
+        assert_eq!(head(&ok, [8; 16], &nonce), Err(Error::Invalid));
     }
 }
