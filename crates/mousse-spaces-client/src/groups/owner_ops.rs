@@ -108,9 +108,17 @@ pub(super) async fn session(profile: &mut Profile, input: &str) -> Result<Value>
         .ok_or(crate::DENIED)?;
     route(entry.hosted().is_some(), profile.hosted_visible).ok_or(crate::DENIED)?;
     let group = entry.group;
-    let mut client = connect(&profile.groups, handle)
-        .await
-        .map_err(|_| CANNOT_CHECK)?;
+    // A hosted Group's member challenge stays explicit: a missing or
+    // expiring pass answers `pass_required` (with `pass.needed`) before
+    // anything is read or written, so the desktop can renew it. Every other
+    // failure stays closed.
+    let mut client = connect(&profile.groups, handle).await.map_err(|e| {
+        if e == crate::profile::PASS_REQUIRED {
+            e
+        } else {
+            CANNOT_CHECK
+        }
+    })?;
     let d = client.group_directory().await.map_err(|_| CANNOT_CHECK)?;
     let member = client.member();
     // The member the login was bound to must be the one the verified
