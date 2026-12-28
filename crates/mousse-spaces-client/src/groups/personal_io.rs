@@ -23,8 +23,6 @@ pub(super) struct Live<'p> {
     pub profile: &'p mut Profile,
     pub scope: String,
     pub me: Id,
-    /// The engine's own connection to this profile's file.
-    journal: rusqlite::Connection,
 }
 
 impl<'p> Live<'p> {
@@ -45,12 +43,11 @@ impl<'p> Live<'p> {
             }
             client.group_directory().await?.my_member_id
         };
-        let journal = journal(profile)?;
+        personal::tables(&profile.db)?;
         Ok(Self {
             profile,
             scope: scope.into(),
             me,
-            journal,
         })
     }
 
@@ -108,8 +105,11 @@ fn new_key() -> Result<SoftwareKey> {
 }
 
 impl Ports for Live<'_> {
+    /// The profile's own database. It is opened exclusively by one process
+    /// and requests run one at a time, so the engine's compare-and-set
+    /// decisions never race another writer here.
     fn db(&self) -> &rusqlite::Connection {
-        &self.journal
+        &self.profile.db
     }
     async fn snapshot(&mut self) -> Result<Snapshot> {
         let mut client = connect(&self.profile.groups, &self.scope).await?;
@@ -297,17 +297,6 @@ impl Ports for Live<'_> {
 
 // ---- Operations. ----
 
-/// The engine's own connection to this profile's file, beside the one the
-/// commands journal uses: its decisions are compare-and-set, as between two
-/// processes.
-fn journal(profile: &Profile) -> Result<rusqlite::Connection> {
-    let path = profile.db.path().ok_or(CANNOT_CHECK)?.to_owned();
-    let db = rusqlite::Connection::open(path)?;
-    db.busy_timeout(std::time::Duration::from_secs(5))?;
-    personal::tables(&db)?;
-    Ok(db)
-}
-
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct Group {
@@ -318,7 +307,7 @@ struct Group {
 pub(super) async fn list(profile: &mut Profile, input: &str) -> Result<Value> {
     let req: Group = object(input)?;
     let mut live = Live::open(profile, &req.group_id).await?;
-    let joined = personal::joined(&live.journal, &req.group_id)?;
+    let joined = personal::joined(&live.profile.db, &req.group_id)?;
     Ok(live.snapshot().await?.json(&joined))
 }
 
@@ -405,7 +394,7 @@ pub(super) async fn phone(profile: &mut Profile, verb: &str, input: &str) -> Res
         }
         "status" => {
             let mut v = personal::phone_status(&mut live, &scope, &who, &req.op_id, now).await?;
-            v["pending"] = json!(personal::phone_pending(&live.journal, &scope, &who)?);
+            v["pending"] = json!(personal::phone_pending(&live.profile.db, &scope, &who)?);
             Ok(v)
         }
         _ => Err(INVALID),
