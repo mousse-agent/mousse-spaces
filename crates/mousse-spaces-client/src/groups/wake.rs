@@ -177,7 +177,9 @@ fn spend(db: &Connection, wake_id: &str) -> Result<bool> {
 /// `request` is `None` (leaving, losing the bot, a revoked device). Later
 /// takes answer `not_available`.
 pub(crate) fn revoke(db: &Connection, scope: &str, request: Option<&Id>) -> Result<()> {
-    prepare(db, now_ms()?)?;
+    // Only marks wakes spent: pruning by time belongs to the callers that
+    // pass their clock, so a revoke never removes another Group's wakes.
+    db.execute_batch(TABLE)?;
     match request {
         Some(request) => db.execute(
             "UPDATE group_wakes SET spent=1 WHERE scope=? AND request=?",
