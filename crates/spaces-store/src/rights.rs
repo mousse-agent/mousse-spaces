@@ -329,11 +329,13 @@ impl crate::Session<'_> {
                 [],
                 |r| r.get(0),
             )?;
-            let right = answer_right(db, bot)?;
-            let allowed = if editor {
-                None
+            let saved = answer_right(db, bot)?;
+            // Holders leave the store only for the owner and admins.
+            let (right, allowed) = if editor {
+                (saved, None)
             } else {
-                Some(may_ask(db, bot, me)?)
+                let allowed = may_ask(db, bot, me)?;
+                (saved.map(|_| AnswerRight::default()), Some(allowed))
             };
             Ok(spaces_core::wire::roles::RightRead {
                 revision: crate::view::revision(db)?,
