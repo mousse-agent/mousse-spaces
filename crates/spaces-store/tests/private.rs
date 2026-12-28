@@ -1341,6 +1341,14 @@ fn a_local_receipt_counts_nowhere_a_keeper_is_named_or_no_genesis_is() {
 }
 
 #[test]
+fn the_creating_owners_term_starts_at_zero_for_every_member() {
+    let a = atlas();
+    for n in [MINA, JO, KIM] {
+        assert_eq!(a.person(n).owner_term().unwrap(), 0);
+    }
+}
+
+#[test]
 fn an_older_genesis_without_the_local_marker_is_not_local() {
     let a = atlas();
     genesis(&a, false, false);

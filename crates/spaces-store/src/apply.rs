@@ -200,6 +200,8 @@ impl Session<'_> {
                     | RevokeBound { .. } | SetAdmin { admin: false, .. } | Withdraw(_)
                     | Decide { approve: true, .. } | DeleteGroup
             );
+            // Ownership moves: the owner's term starts at this revision.
+            let owner_moved = matches!(command, TransferOwner { .. });
             let result = match command {
                 Admit {
                     display,
@@ -552,6 +554,9 @@ impl Session<'_> {
                 crate::devices::prune(db, 0)?;
             }
             db.execute("UPDATE space SET revision=?", [stored_revision])?;
+            if owner_moved {
+                crate::genesis::set_owner_term(db, next)?;
+            }
             db.execute(
                 "INSERT INTO receipts VALUES(?,?,?,?,?)",
                 params![key, op, intent, result, stored_revision],

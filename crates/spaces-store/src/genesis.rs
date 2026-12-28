@@ -103,6 +103,35 @@ pub(crate) fn stored(db: &Connection) -> Result<Option<StoredGenesis>> {
     }))
 }
 
+/// The store revision at which the current owner's term began: the last
+/// ownership transfer, or 0 for the creating owner.
+pub(crate) fn owner_term(db: &Connection) -> Result<u64> {
+    if !crate::bots::has_table(db, "owner_term")? {
+        return Ok(0);
+    }
+    let term: i64 = db.query_row(
+        "SELECT revision FROM owner_term WHERE singleton=1",
+        [],
+        |r| r.get(0),
+    )?;
+    u64::try_from(term).map_err(|_| crate::Error::Invalid)
+}
+
+pub(crate) fn set_owner_term(db: &Connection, revision: u64) -> Result<()> {
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS owner_term (
+            singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+            revision INTEGER NOT NULL CHECK(revision>=0)
+         ) STRICT;",
+    )?;
+    let revision = i64::try_from(revision).map_err(|_| Limit)?;
+    db.execute(
+        "INSERT INTO owner_term VALUES(1,?) ON CONFLICT(singleton) DO UPDATE SET revision=excluded.revision",
+        [revision],
+    )?;
+    Ok(())
+}
+
 /// Who vouches for a Group's releases and confirmations, from its stored
 /// genesis as the owner signed it. Anything short of a verified record for
 /// this Group, its owner and creating device unchanged, is `Unspecified`.
@@ -234,6 +263,12 @@ impl Session<'_> {
         self.transaction(Deferred, |db, _| stored(db))
     }
 
+    /// The store revision the current owner's term began at (0: the
+    /// creating owner), for any member: agreements bind to it.
+    pub fn owner_term(&self) -> Result<u64> {
+        self.transaction(Deferred, |db, _| owner_term(db))
+    }
+
     /// The Group's [`Authority`] now, with its store revision.
     pub fn authority(&self) -> Result<(Authority, u64)> {
         let group = self.group;
@@ -257,6 +292,11 @@ impl RemoteSession<'_> {
     /// See [`Session::authority`].
     pub fn authority(&self) -> Result<(Authority, u64)> {
         self.0.authority()
+    }
+
+    /// See [`Session::owner_term`].
+    pub fn owner_term(&self) -> Result<u64> {
+        self.0.owner_term()
     }
 }
 
