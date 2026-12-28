@@ -1527,7 +1527,9 @@ pub(crate) async fn local_chain(
     let status = client.genesis_status().await?;
     let mode = super::policy_local::mode(
         status.as_ref().map(|s| &s.record),
-        status.as_ref().is_some_and(|s| s.owner_changed),
+        status
+            .as_ref()
+            .is_some_and(|s| !super::authority::owner_verified(s)),
         client_group(&profile.groups, group)?,
     )?;
     if mode != super::policy_local::Mode::Local {
@@ -1549,8 +1551,11 @@ pub(crate) async fn local_chain(
         .member_device_keys(&members, general)
         .await
         .map_err(|_| CANNOT_CHECK)?;
-    // Catch up on this device's own bindings, so others can check its bots.
-    super::bot_binds::bind_unbound(&mut profile.db, &mut client, group).await?;
+    // A read writes nothing, not even this device's own bot bindings: the
+    // bot's poll (`bot_binds::catch_up`) and `after_commit` catch those up.
+    // The writes built on it (receipts, publication, wake open) connect
+    // again after it; a pass refused there is `pass_required` with nothing
+    // written.
     let others = super::bot_binds::others(&mut client, &directory, general, &bots, &devices)
         .await
         .map_err(|_| CANNOT_CHECK)?;

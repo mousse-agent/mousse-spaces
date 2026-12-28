@@ -1,6 +1,6 @@
 //! The sealed transport for structured ability publications: desktop
 //! `src/mms/groups/abilities/publication.ts` (`AbilityTransport`). Desktop
-//! only (hello version 2): never on the hosted allowlist, never on the phone.
+//! only (hello version 2), self-hosted or Plus-hosted Groups, never on the phone.
 //!
 //! - `groups.owner.publication.lookup {groupId, opId}` → `{opId, commitment}`
 //!   | `"absent"` | `"unknown"`.
@@ -42,6 +42,7 @@ const UNKNOWN: &str = "unknown";
 const ABSENT: &str = "absent";
 const STALE: &str = "stale";
 const CONFLICT: Failure = Failure("id_conflict");
+const NOT_AVAILABLE: Failure = Failure("not_available");
 /// Version of the sealed envelope.
 const ENVELOPE: u64 = 1;
 
@@ -356,17 +357,43 @@ fn bound(
     Ok(sealed.receipt)
 }
 
-/// The Group's ID, for a private (never hosted) Group of this profile.
+/// The Group's ID: a self-hosted Group of this profile, or a Plus-hosted
+/// one only when this session sees hosted Groups (`owner_ops::route`). A
+/// hosted Group's session is opened with its member pass (`connect`), so a
+/// missing or refused pass is `pass_required` before anything is written.
 fn group_of(profile: &Profile, handle: &str) -> Result<Id> {
     let b = profile
         .groups
         .iter()
         .find(|g| g.handle == handle)
         .ok_or(DENIED)?;
-    if b.hosted().is_some() {
-        return Err(DENIED);
-    }
+    super::owner_ops::route(b.hosted().is_some(), profile.hosted_visible).ok_or(DENIED)?;
     Ok(b.group)
+}
+
+/// The bot holding the request at step `at` (0 = the slip): the last bot
+/// passed to before that step, else the bot the slip asked. A publication
+/// at that step is that bot's, so only its owner may make it.
+fn holder_at(chain: &spaces_core::wire::requests::Chain, at: usize) -> Id {
+    use spaces_core::wire::requests::Move;
+    chain
+        .steps
+        .iter()
+        .take(at)
+        .rev()
+        .find_map(|s| match &s.action {
+            Move::Pass { to, .. } => Some(*to),
+            Move::Steer { .. } => None,
+        })
+        .unwrap_or(chain.slip.bot)
+}
+
+/// Whether the verified directory lists `bot` as this reader's own and
+/// active: not disabled, its runner device not revoked.
+fn owns(d: &spaces_client::GroupDirectory, bot: Id) -> bool {
+    d.bots
+        .iter()
+        .any(|b| b.id == bot && b.owner_member_id == d.my_member_id && !b.inactive)
 }
 
 // ——— Lookup ———
@@ -463,6 +490,9 @@ pub(super) async fn lookup(profile: &mut Profile, input: &str) -> Result<Value> 
         match found(&profile.groups, &seal, &req.group_id, group, &req.op_id).await {
             Ok(Some(receipt)) => receipt,
             Ok(None) => json!(ABSENT),
+            // A hosted Group's pass is asked for (`pass.needed`), never
+            // hidden as "unknown": the desktop supplies it and retries.
+            Err(e) if e == crate::profile::PASS_REQUIRED => return Err(e),
             // Authority could not be checked: never a guess.
             Err(_) => json!(UNKNOWN),
         },
@@ -535,6 +565,14 @@ pub(super) async fn commit(profile: &mut Profile, input: &str) -> Result<Value> 
     // The route the policy chose must be exactly who reads it now.
     if route_ids(&fence.route) != Some((c.readers.clone(), c.bots.clone())) {
         return Ok(json!(STALE));
+    }
+    // Only the owner of the bot holding the request at this step publishes
+    // for it, and only while that bot is live and reads the conversation:
+    // checked here against the verified directory, never left to what a
+    // Group advertises.
+    let holder = holder_at(&step.chain, step.at);
+    if !owns(&d, holder) || !c.bots.contains(&holder) {
+        return Err(NOT_AVAILABLE);
     }
     // The authenticated owner, and the epoch of the verified key record the
     // reply is sealed under (`current_key` opens only verified records).
@@ -671,6 +709,42 @@ mod tests {
             Err(INVALID)
         );
         assert_eq!(kind(&json!({"kind":"reply","result":{}})), Err(INVALID));
+    }
+
+    #[test]
+    fn a_step_is_held_by_the_bot_last_passed_to_before_it() {
+        use spaces_core::wire::requests::{Chain, Move, Slip, Step};
+        let (asked, next, person) = ([1; 16], [2; 16], [3; 16]);
+        let step = |action| Step {
+            group: [9; 16],
+            request: [8; 16],
+            previous: [0; 32],
+            action,
+        };
+        let pass = Move::Pass {
+            from: asked,
+            to: next,
+            ability: "answer".into(),
+            resource: [0; 32],
+            input: [0; 32],
+        };
+        let chain = Chain {
+            slip: Slip {
+                group: [9; 16],
+                request: [8; 16],
+                asker: person,
+                bot: asked,
+                place: [7; 16],
+                question: [6; 16],
+                at: 0,
+            },
+            steps: vec![step(Move::Steer { by: person }), step(pass)],
+            links: vec![[0; 32]; 3],
+        };
+        // The slip and the steer: the bot asked; after the pass: the next.
+        assert_eq!(holder_at(&chain, 0), asked);
+        assert_eq!(holder_at(&chain, 1), asked);
+        assert_eq!(holder_at(&chain, 2), next);
     }
 
     #[test]

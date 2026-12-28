@@ -314,7 +314,7 @@ pub const CAPABILITIES_V1: [&str; 5] = [
 
 /// Operations that go through one of the profile's private servers. A profile
 /// with only hosted Groups does not advertise them.
-pub const PRIVATE_ONLY: [&str; 17] = [
+pub const PRIVATE_ONLY: [&str; 8] = [
     "groups.protect",
     "groups.connect",
     "groups.confirm",
@@ -324,17 +324,7 @@ pub const PRIVATE_ONLY: [&str; 17] = [
     // Offered only for self-hosted Groups (local-parity); the other owner
     // methods left this list so hosted-only profiles list them (activate).
     "groups.owner.access",
-    "groups.owner.receipt", // Publication, receipts, policy and wake: self-hosted Groups only, never
-    // through Plus (`owner_ops::policy_features`).
-    "groups.owner.publication.lookup",
-    "groups.owner.publication.commit",
-    "groups.owner.receipts",
-    "groups.owner.receipts.record",
-    "groups.owner.current",
-    "groups.owner.verified",
-    "groups.wake.take",
-    "groups.wake.verified",
-    "groups.wake.open",
+    "groups.owner.receipt",
 ];
 
 /// Every operation, advertised by a version 2 `hello`.

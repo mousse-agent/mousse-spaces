@@ -427,6 +427,8 @@ async fn list(profile: &mut Profile, req: List) -> Result<Value> {
     if reached {
         let handle = entry.handle.clone();
         genesis::retry(profile, &handle).await;
+        // Asks lost after their send, checked afresh; never fails the list.
+        private::retry_asks(profile, &handle).await;
     }
     Ok(result)
 }
@@ -756,6 +758,7 @@ pub(crate) async fn dispatch(profile: &mut Profile, op: Operation, input: &str) 
         Operation::OwnerPublicationLookup => Box::pin(publication::lookup(profile, input)).await,
         Operation::OwnerPublicationCommit => Box::pin(publication::commit(profile, input)).await,
         Operation::OwnerCurrent | Operation::OwnerVerified => {
+            owner_ops::reachable(profile, &owner_ops::policy_group(input)?)?;
             let now = spaces_client::now()?;
             let mut source = policy_local::GroupSource {
                 profile,
@@ -838,7 +841,22 @@ pub(crate) async fn dispatch(profile: &mut Profile, op: Operation, input: &str) 
         | Operation::Confirm
         | Operation::Status => Box::pin(owned(profile, op, input)).await,
         Operation::CreateStatus => hosted::status(profile, input),
-        Operation::PassSupply => hosted::supply(profile, input),
+        Operation::PassSupply => {
+            let supplied = hosted::supply(profile, input)?;
+            // A bot pass accepted: the cards that waited for it are raised
+            // now, by the same scan as a watch's (exactly once per request),
+            // with no other private change or watch needed. Bounded, and its
+            // outcome never changes the supply's: a scan that cannot finish
+            // settles nothing and the next one starts from the same place.
+            if let Some(handle) = hosted::bot_pass_group(profile, input) {
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_secs(20),
+                    Box::pin(approval_trigger::raise(profile, &handle, None)),
+                )
+                .await;
+            }
+            Ok(supplied)
+        }
         Operation::IssuersSet => hosted::issuers(profile, input),
         Operation::HostedSync => hosted::sync(profile, input),
         Operation::HostedClear => hosted::clear(profile, input),
@@ -1213,6 +1231,8 @@ pub(crate) async fn watch(profile: &mut Profile, input: &str) -> Result<(Value, 
             None
         }
     };
+    // Asks lost after their send, checked afresh; never fails the watch.
+    private::retry_asks(profile, &req.group_id).await;
     let mut client = connect(&profile.groups, &req.group_id).await?;
     // Offered on this session and not fenced by an owner change. Settings that
     // cannot be read leave it unoffered: fail closed.

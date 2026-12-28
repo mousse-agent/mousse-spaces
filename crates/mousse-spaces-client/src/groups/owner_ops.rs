@@ -205,20 +205,23 @@ pub(crate) fn request_features(
 }
 
 /// Publication, receipts, policy and wake methods one Group's
-/// `groups.features` lists: a version 2 desktop session only, a self-hosted
-/// Group only (never through Plus, never the phone), with private
-/// conversations and the owner stream offered and a verified genesis whose
-/// authority can confirm effects. Policy reads and wakes also need the
-/// Group's policy state to verify now.
+/// `groups.features` lists: a version 2 desktop session only (never the
+/// phone), with private conversations and the owner stream offered and a
+/// verified genesis whose authority can confirm effects. Self-hosted and
+/// Plus-hosted Groups alike: the same native code runs over the Group's own
+/// session, opened with its member pass, behind the same route gate
+/// (`reachable`). Policy reads and wakes also need the Group's policy state
+/// to verify now.
 pub(crate) fn policy_features(
     desktop_v2: bool,
     hosted: bool,
     supported: bool,
     policy_verified: bool,
 ) -> Vec<&'static str> {
-    if !desktop_v2 || hosted || !supported {
+    if !desktop_v2 || !supported {
         return Vec::new();
     }
+    let _ = hosted;
     let mut methods = vec![
         "groups.owner.publication.lookup",
         "groups.owner.publication.commit",
@@ -226,16 +229,19 @@ pub(crate) fn policy_features(
         "groups.owner.receipts.record",
     ];
     if policy_verified {
-        methods.extend([
-            "groups.owner.current",
-            "groups.owner.verified",
-            "groups.wake.take",
-            "groups.wake.verified",
-            "groups.wake.open",
-        ]);
+        methods.extend(POLICY_AND_WAKE);
     }
     methods
 }
+
+/// The policy reads and wakes, for self-hosted and Plus-hosted Groups alike.
+pub(crate) const POLICY_AND_WAKE: [&str; 5] = [
+    "groups.owner.current",
+    "groups.owner.verified",
+    "groups.wake.take",
+    "groups.wake.verified",
+    "groups.wake.open",
+];
 
 // ——— Request notices to the Group's watches ———
 
@@ -295,6 +301,25 @@ pub(crate) fn route(hosted: bool, hosted_visible: bool) -> Option<Route> {
         (true, true) => Some(Route::Hosted),
         (true, false) => None,
     }
+}
+
+/// Whether this session may reach the Group `handle` by its route: a hosted
+/// Group only when hosted Groups are visible to it (never the phone), as
+/// [`route`] says. A Group this profile does not have is left to the caller,
+/// which answers it as its own contract says. Used by the policy and wake
+/// methods, which take no other gate.
+pub(crate) fn reachable(profile: &Profile, handle: &str) -> Result<()> {
+    match profile.groups.iter().find(|g| g.handle == handle) {
+        Some(g) => route(g.hosted().is_some(), profile.hosted_visible)
+            .map(|_| ())
+            .ok_or(crate::DENIED),
+        None => Ok(()),
+    }
+}
+
+/// `groupId` of a policy read's input, for [`reachable`] before it runs.
+pub(crate) fn policy_group(input: &str) -> Result<String> {
+    group_of(input)
 }
 
 /// The keys this profile holds for bots in `scope`, by bot ID. Holding a key
@@ -439,10 +464,11 @@ pub(super) async fn record_receipt(profile: &mut Profile, input: &str) -> Result
         let readers: Vec<String> = c.readers.iter().map(hex::encode).collect();
         (unchanged, readers, hex::encode(client.member()))
     };
-    let bots = bot_keys(&profile.db, &handle)?
+    let held = bot_keys(&profile.db, &handle)?
         .into_iter()
         .map(|(id, _)| hex::encode(id))
         .collect();
+    let bots = owned_bots(held, &state.bots, &me);
     let ctx = super::receipts::Context {
         group: handle.clone(),
         me,
@@ -469,6 +495,19 @@ pub(super) async fn record_receipt(profile: &mut Profile, input: &str) -> Result
     let authority = super::authority::Authority::of_session(&mut client).await;
     let mut io = OwnerIo::new(&mut client, handle.clone(), seal, place, authority);
     super::receipts::write(&mut io, &handle, &req.op_id, row).await
+}
+
+/// Of the bots this profile holds keys for, those the verified policy state
+/// lists as live, active and owned by `me`: a key kept after the bot was
+/// removed or its runner device revoked, or for a bot someone else owns,
+/// writes no receipt.
+fn owned_bots(held: Vec<String>, live: &[super::policy::Bot], me: &str) -> Vec<String> {
+    held.into_iter()
+        .filter(|id| {
+            live.iter()
+                .any(|b| b.id == *id && b.owner.as_deref() == Some(me) && !b.paused)
+        })
+        .collect()
 }
 
 // ——— Approvals across the profile's Groups ———
@@ -565,7 +604,10 @@ pub(crate) async fn across<P: Ports>(
 /// Whether any hosted Group this call reaches lacks its member pass or a
 /// `bot` pass for a bot this profile runs there. Each missing pass is asked
 /// for (`pass.needed`, raised with the reply) in the same call.
-fn hosted_passes_missing(profile: &Profile, groups: &[(String, Id, Route)]) -> Result<bool> {
+pub(crate) fn hosted_passes_missing(
+    profile: &Profile,
+    groups: &[(String, Id, Route)],
+) -> Result<bool> {
     let mut missing = false;
     for (handle, _, r) in groups {
         if *r != Route::Hosted {
@@ -637,7 +679,11 @@ pub(crate) async fn self_hosted_seats(
 /// The personal bots this profile runs in a hosted Group, each opened with
 /// its OWN `bot` pass (never the member pass). A pass the node refuses is
 /// dropped and asked for again: `pass_required`, before any write.
-async fn hosted_seats(profile: &mut Profile, handle: &str, group: Id) -> Result<Vec<BotSeat>> {
+pub(crate) async fn hosted_seats(
+    profile: &mut Profile,
+    handle: &str,
+    group: Id,
+) -> Result<Vec<BotSeat>> {
     let Some(hosted) = profile
         .groups
         .iter()
@@ -883,6 +929,28 @@ mod tests {
     }
 
     #[test]
+    fn a_receipt_counts_only_bots_the_verified_state_says_are_mine() {
+        let bot = |id: &str, owner: Option<&str>, paused: bool| super::super::policy::Bot {
+            id: id.into(),
+            owner: owner.map(Into::into),
+            operators: None,
+            paused,
+        };
+        let live = [
+            bot("b1", Some("me"), false),
+            bot("b2", Some("jo"), false),
+            bot("b4", None, false),
+            bot("b5", Some("me"), true),
+        ];
+        let held = ["b1", "b2", "b3", "b4", "b5"].map(String::from).to_vec();
+        // b2 is Jo's, b3 was removed (gone from the state), b4 has no owner,
+        // b5's runner device was revoked.
+        assert_eq!(owned_bots(held, &live, "me"), ["b1"]);
+        assert!(owned_bots(vec!["b1".into()], &live, "jo").is_empty());
+        assert!(owned_bots(vec!["b1".into()], &[], "me").is_empty());
+    }
+
+    #[test]
     fn a_hosted_group_takes_the_hosted_route_and_only_when_visible() {
         assert_eq!(route(true, true), Some(Route::Hosted));
         assert_eq!(route(false, true), Some(Route::SelfHosted));
@@ -922,17 +990,20 @@ mod tests {
     /// is ever a phone permission method.
     #[test]
     fn advertisement_only_with_support() {
-        let unsupported = [
+        let published = [
             "groups.owner.publication.lookup",
             "groups.owner.publication.commit",
+            "groups.owner.receipts",
+            "groups.owner.receipts.record",
+        ];
+        let policy = [
             "groups.owner.current",
             "groups.owner.verified",
             "groups.wake.take",
-            "groups.owner.receipts",
-            "groups.owner.receipts.record",
             "groups.wake.verified",
             "groups.wake.open",
         ];
+        let unsupported: Vec<&str> = published.iter().chain(policy.iter()).copied().collect();
         let owner = [
             "groups.owner.requests",
             "groups.owner.commit",
@@ -952,11 +1023,11 @@ mod tests {
                 "{name}"
             );
         }
-        // Listed at a version 2 hello for self-hosted Groups only; a Group
-        // offers them only with verified support (`policy_features`).
-        for name in unsupported {
-            assert!(crate::CAPABILITIES.contains(&name), "{name} not at hello");
-            assert!(crate::PRIVATE_ONLY.contains(&name), "{name} for hosted");
+        // Listed at a version 2 hello; a Group offers them only with
+        // verified support (`policy_features`), self-hosted or Plus-hosted.
+        for name in &unsupported {
+            assert!(crate::CAPABILITIES.contains(name), "{name} not at hello");
+            assert!(!crate::PRIVATE_ONLY.contains(name), "{name} not for hosted");
         }
         let all = policy_features(true, false, true, true);
         assert_eq!(all.len(), unsupported.len());
@@ -964,11 +1035,16 @@ mod tests {
         // Without the policy state verified: publication and receipts only.
         assert_eq!(policy_features(true, false, true, false).len(), 4);
         assert!(!policy_features(true, false, true, false).contains(&"groups.wake.take"));
-        // Never a version 1 or phone session, a hosted Group, or without
-        // private, the owner stream and a confirming authority.
-        assert!(policy_features(false, false, true, true).is_empty());
-        assert!(policy_features(true, true, true, true).is_empty());
-        assert!(policy_features(true, false, false, true).is_empty());
+        // A Plus-hosted Group: the same, publication and receipts always,
+        // policy reads and wakes with the policy state verified.
+        assert_eq!(policy_features(true, true, true, true), all);
+        assert_eq!(policy_features(true, true, true, false), published.to_vec());
+        // Never a version 1 or phone session, or without private, the owner
+        // stream and a confirming authority, hosted or not.
+        for hosted in [false, true] {
+            assert!(policy_features(false, hosted, true, true).is_empty());
+            assert!(policy_features(true, hosted, false, true).is_empty());
+        }
         for name in owner {
             assert!(crate::CAPABILITIES.contains(&name), "{name}");
             // Hosted-only profiles list them too; a Group decides.
