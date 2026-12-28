@@ -28,6 +28,8 @@ mod publication;
 mod receipts;
 mod requests;
 #[cfg(test)]
+mod requests_live;
+#[cfg(test)]
 mod tests;
 mod tools;
 mod transfer;
