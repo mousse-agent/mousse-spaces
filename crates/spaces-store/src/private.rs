@@ -1798,6 +1798,7 @@ mod tests {
         let sealed = EpochKey {
             readers: sorted(&[g.owner, bob]),
             bots: vec![],
+            devices: vec![],
             record: vec![1],
         };
         mina()
@@ -1924,6 +1925,7 @@ mod tests {
         let sealed = EpochKey {
             readers: vec![g.owner],
             bots: vec![bot],
+            devices: vec![],
             record: vec![1],
         };
         mina()

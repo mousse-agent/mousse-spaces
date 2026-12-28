@@ -1179,7 +1179,7 @@ fn revoking_a_device_starts_a_new_epoch_that_never_reaches_it() {
 
     let row = || {
         a.person(JO)
-            .private_list(a.general)
+            .private_list(a.general, Some(&mut Cleared))
             .unwrap()
             .into_iter()
             .find(|r| r.id == conv)
@@ -1207,7 +1207,11 @@ fn revoking_a_device_starts_a_new_epoch_that_never_reaches_it() {
         &to(&[2, 3, 7])
     )));
     assert_eq!(a.rekey_and_send(conv, 2, 11), after);
-    let keys = a.person(JO).private_open(conv, 0).unwrap().keys;
+    let keys = a
+        .person(JO)
+        .private_open(conv, 0, Some(&mut Cleared))
+        .unwrap()
+        .keys;
     let epochs: Vec<u64> = keys.iter().map(|k| k.epoch).collect();
     // History stays readable: the earlier record is kept.
     assert!(epochs.contains(&before) && epochs.contains(&after));
