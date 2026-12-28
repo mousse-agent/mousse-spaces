@@ -464,9 +464,12 @@ pub(super) async fn list(profile: &mut Profile, input: &str) -> Result<Value> {
 pub(super) async fn add(profile: &mut Profile, input: &str) -> Result<Value> {
     let req: AddInput = object(input)?;
     let scope = req.group_id.clone();
+    let op = req.op_id.clone();
     let mut live = Live::open(profile, &scope).await?;
     let bot = personal::add(&mut live, &scope, req).await?;
-    Ok(json!({"botId": hex::encode(bot)}))
+    let mut out = json!({"botId": hex::encode(bot)});
+    personal::placement(&live.profile.db, &scope, &op, &mut out)?;
+    Ok(out)
 }
 
 /// `groups.personal.status`
@@ -682,8 +685,9 @@ pub(super) async fn owner_read(profile: &mut Profile, group: &str, bot: &str) ->
     let (version, body) = live.rights(id).await?;
     // The live role revision, so the desktop sees a concurrent edit
     // before it saves.
-    let roles_version = live.snapshot().await?.roles_version;
-    let mut read = super::personal_rights::project(group, bot, version, &body)?;
+    let roles_version = now.roles_version;
+    let now = live.snapshot().await?;
+    let mut read = super::personal_rights::project(group, bot, version, &body, &now.group_owner)?;
     read["rolesVersion"] = serde_json::json!(roles_version);
     Ok(read)
 }
@@ -848,8 +852,9 @@ pub(super) async fn runner_read(profile: &mut Profile, group: &str, bot: &str) -
     let mut live = Live::open(profile, group).await?;
     let (mousse_bot, channel, op) = personal::reconcile_bot(&mut live, group, &id).await?;
     let (version, body) = live.rights(id).await?;
-    let roles_version = live.snapshot().await?.roles_version;
-    let mut read = super::personal_rights::project(group, bot, version, &body)?;
+    let roles_version = now.roles_version;
+    let now = live.snapshot().await?;
+    let mut read = super::personal_rights::project(group, bot, version, &body, &now.group_owner)?;
     read["rolesVersion"] = serde_json::json!(roles_version);
     read["runner"] = serde_json::json!({"mousseBotId": mousse_bot, "channelId": channel,
         "opId": op, "admission": body});

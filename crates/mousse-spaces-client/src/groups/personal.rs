@@ -220,6 +220,17 @@ impl Snapshot {
 pub(super) struct Skill {
     pub id: String,
     pub text: String,
+    /// Chosen but unticked: kept with its text so it can be ticked again.
+    /// Absent means on, so an admission's bytes are unchanged.
+    #[serde(default = "on", skip_serializing_if = "is_on")]
+    pub on: bool,
+}
+
+fn on() -> bool {
+    true
+}
+fn is_on(v: &bool) -> bool {
+    *v
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -244,6 +255,10 @@ pub(super) struct Grant {
     pub alone: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tools: Option<Vec<Tool>>,
+    /// Scope entries kept from before whose tool isn't confirmed now: off
+    /// (disabled) until a later save supplies a digest again.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub off: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -331,7 +346,7 @@ fn subject(v: &Value) -> Result<Subject> {
 /// that names a person, role, join or office not exactly as it is now is
 /// stale: the owner reviews it again.
 pub(super) fn check(a: &Admission, live: &Snapshot) -> Result<()> {
-    if a.owner != live.owner || a.name.trim().is_empty() || a.name.len() > 64 {
+    if a.owner != live.owner || a.name.trim().is_empty() || a.name.chars().count() > 64 {
         return Err(INVALID);
     }
     let mut seen = std::collections::BTreeSet::new();
@@ -612,6 +627,31 @@ pub(super) async fn reconcile_bot<P: Ports>(
     }
     let add: AddInput = serde_json::from_str(&request).map_err(|_| CANNOT_CHECK)?;
     Ok((add.mousse_bot_id, add.channel_id, add.op_id))
+}
+
+/// Whether an admitted bot is in its bound channel: `placed: true`, or
+/// `placed: false` with `placement` "pending" (not yet answered; retried)
+/// or "refused" (the server refused; it can still be asked in general).
+pub(super) fn placement(db: &Connection, scope: &str, op: &str, out: &mut Value) -> Result<()> {
+    let placed: Option<i64> = db
+        .query_row(
+            "SELECT placed FROM personal_admissions WHERE scope=? AND origin='local' AND op_id=?",
+            params![scope, op],
+            |r| r.get(0),
+        )
+        .optional()?;
+    match placed {
+        Some(1) => out["placed"] = json!(true),
+        Some(2) => {
+            out["placed"] = json!(false);
+            out["placement"] = json!("refused");
+        }
+        _ => {
+            out["placed"] = json!(false);
+            out["placement"] = json!("pending");
+        }
+    }
+    Ok(())
 }
 
 /// Whether this profile admitted `bot` as its own personal bot in `scope`:
@@ -979,7 +1019,11 @@ pub(super) async fn status<P: Ports>(ports: &mut P, scope: &str, q: StatusInput)
         return Ok(json!({"state": "conflict"}));
     }
     match resume(ports, scope, r).await {
-        Ok(bot) => Ok(json!({"state": "committed", "botId": hex::encode(bot)})),
+        Ok(bot) => {
+            let mut v = json!({"state": "committed", "botId": hex::encode(bot)});
+            placement(ports.db(), scope, &q.op_id, &mut v)?;
+            Ok(v)
+        }
         Err(e) => match {
             let found = row(ports.db(), scope, &origin, &q.op_id)?;
             found.map(|r| r.state)
