@@ -456,10 +456,11 @@ pub(super) async fn record_receipt(profile: &mut Profile, input: &str) -> Result
         let readers: Vec<String> = c.readers.iter().map(hex::encode).collect();
         (unchanged, readers, hex::encode(client.member()))
     };
-    let bots = bot_keys(&profile.db, &handle)?
+    let held = bot_keys(&profile.db, &handle)?
         .into_iter()
         .map(|(id, _)| hex::encode(id))
         .collect();
+    let bots = owned_bots(held, &state.bots, &me);
     let ctx = super::receipts::Context {
         group: handle.clone(),
         me,
@@ -486,6 +487,19 @@ pub(super) async fn record_receipt(profile: &mut Profile, input: &str) -> Result
     let authority = super::authority::Authority::of_session(&mut client).await;
     let mut io = OwnerIo::new(&mut client, handle.clone(), seal, place, authority);
     super::receipts::write(&mut io, &handle, &req.op_id, row).await
+}
+
+/// Of the bots this profile holds keys for, those the verified policy state
+/// lists as live, active and owned by `me`: a key kept after the bot was
+/// removed or its runner device revoked, or for a bot someone else owns,
+/// writes no receipt.
+fn owned_bots(held: Vec<String>, live: &[super::policy::Bot], me: &str) -> Vec<String> {
+    held.into_iter()
+        .filter(|id| {
+            live.iter()
+                .any(|b| b.id == *id && b.owner.as_deref() == Some(me) && !b.paused)
+        })
+        .collect()
 }
 
 // ——— Approvals across the profile's Groups ———
@@ -904,6 +918,28 @@ mod tests {
             Ok(vec![("y".into(), "b".into())]),
         ];
         assert_eq!(pick(&twice, &handles(), "y"), Err(CANNOT_CHECK));
+    }
+
+    #[test]
+    fn a_receipt_counts_only_bots_the_verified_state_says_are_mine() {
+        let bot = |id: &str, owner: Option<&str>, paused: bool| super::super::policy::Bot {
+            id: id.into(),
+            owner: owner.map(Into::into),
+            operators: None,
+            paused,
+        };
+        let live = [
+            bot("b1", Some("me"), false),
+            bot("b2", Some("jo"), false),
+            bot("b4", None, false),
+            bot("b5", Some("me"), true),
+        ];
+        let held = ["b1", "b2", "b3", "b4", "b5"].map(String::from).to_vec();
+        // b2 is Jo's, b3 was removed (gone from the state), b4 has no owner,
+        // b5's runner device was revoked.
+        assert_eq!(owned_bots(held, &live, "me"), ["b1"]);
+        assert!(owned_bots(vec!["b1".into()], &live, "jo").is_empty());
+        assert!(owned_bots(vec!["b1".into()], &[], "me").is_empty());
     }
 
     #[test]

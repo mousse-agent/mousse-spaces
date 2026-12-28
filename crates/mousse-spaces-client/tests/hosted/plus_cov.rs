@@ -1670,3 +1670,100 @@ async fn hosted_bot_keys_are_discovered_across_members_and_end_with_removal_or_r
     }
     let _ = h.stop.send(());
 }
+
+/// The handlers themselves refuse a member for a bot they do not own, on a
+/// Plus-hosted Group where both methods are offered to every member: Jo,
+/// allowed to ask the owner's bot, asks it in a conversation of Jo's own
+/// (the slip lands in Jo's requests stream) and fences exactly that step,
+/// yet neither publishes an answer for the bot nor records its receipt,
+/// and nothing reaches the conversation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_publication_and_receipts_refuse_a_member_for_a_bot_they_do_not_own() {
+    let mut h = hosted().await;
+    let mut jo = join(&mut h, 0x21, "Jo");
+    let bot = personal_bot(&mut h);
+    answer_to(
+        &mut h,
+        &bot,
+        "grant-jo",
+        json!([{"kind":"person","memberId":jo.id}]),
+    );
+    let offered = methods(&mut jo.p, &jo.group);
+    for m in PUBLISHED {
+        assert!(has(&offered, m), "{m}: {offered:?}");
+    }
+
+    let start = json!({"groupId":jo.group,"channelId":jo.channel,"memberIds":[],"botIds":[bot],
+        "clientMessageId":"jo-ask","text":"Notes, when is the launch?","mentions":[bot],
+        "audienceVersion":1});
+    let (_, started) = jo.p.call("groups.private.start", &start);
+    let conversation = started["result"]["conversationId"].clone();
+    assert!(conversation.is_string(), "{started}");
+    let at = json!({"groupId":jo.group,"conversationId":conversation});
+    let (_, opened) = jo.p.call("groups.private.open", &at);
+    let audience = opened["result"]["audienceVersion"].clone();
+    let readers: Vec<Value> = opened["result"]["audience"]["readers"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{opened}"))
+        .iter()
+        .map(|r| r["memberId"].clone())
+        .collect();
+    let request = request_id(&jo.group, "jo-ask", &bot);
+    let v = versions(&mut jo.p, &jo.group);
+
+    // A fence for exactly this step and these readers: not Jo's to publish.
+    let fence = json!({"group":jo.group,"requestId":request,"step":request,
+        "audienceVersion":audience,"sourceVersion":v.1,"rightsVersion":v.0,
+        "route":{"do":"go","place":conversation,"readers":readers,"botIds":[bot]}});
+    let message = json!({"kind":"answer","result":{"text":"Launch is Friday"}});
+    let op = digest(&json!([
+        "group-ability",
+        jo.group,
+        request,
+        request,
+        "answer"
+    ]));
+    let legacy = digest(&json!([
+        "group-ability",
+        jo.group,
+        request,
+        request,
+        "reply"
+    ]));
+    let commitment = digest(&json!({"fence":fence,"message":message}));
+    let commit = json!({"opId":op,"commitment":commitment,"fence":fence,"message":message,
+        "legacyOpId":legacy});
+    let (_, refused) = jo.p.call("groups.owner.publication.commit", &commit);
+    assert_eq!(refused["error"], "not_available", "{refused}");
+    let lookup = json!({"groupId":jo.group,"opId":op});
+    assert_eq!(
+        jo.p.call("groups.owner.publication.lookup", &lookup).1["result"],
+        "absent"
+    );
+
+    let record = json!({"groupId":jo.group,"opId":"jo-receipt","receipt":{
+        "group":jo.group,"requestId":request,"step":request,"asker":jo.id,"botIds":[bot],
+        "audienceVersion":audience,"rightsVersion":v.0,"sourceVersion":v.1,
+        "ability":"answer","result":"done"}});
+    let (_, refused) = jo.p.call("groups.owner.receipts.record", &record);
+    assert_eq!(refused["error"], "not_available", "{refused}");
+    let (_, rows) = jo.p.call(
+        "groups.owner.receipts",
+        &json!({"groupId":jo.group,"botId":bot}),
+    );
+    assert_eq!(rows["result"]["records"], json!([]), "{rows}");
+
+    // Nothing but Jo's question is in the conversation.
+    let (_, after) = jo.p.call("groups.private.open", &at);
+    let texts: Vec<&str> = after["result"]["page"]["messages"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{after}"))
+        .iter()
+        .map(|m| m["text"].as_str().unwrap_or_default())
+        .collect();
+    assert_eq!(texts, ["Notes, when is the launch?"], "{after}");
+    for m in [jo.p, h.p] {
+        kill(m);
+    }
+    let _ = h.stop.send(());
+}
