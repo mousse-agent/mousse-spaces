@@ -68,6 +68,8 @@ CREATE TABLE IF NOT EXISTS personal_admissions (
     reason TEXT CHECK((state='terminal')=(reason IS NOT NULL)),
     deadline INTEGER,
     bot BLOB CHECK(bot IS NULL OR length(bot)=16),
+    -- The journal clock when this request's bot.approve was recorded.
+    approved_at INTEGER,
     PRIMARY KEY(scope, origin, op_id)
 ) STRICT;
 -- One started admission per bot at a time, whatever its origin, and one final.
@@ -75,7 +77,12 @@ CREATE UNIQUE INDEX IF NOT EXISTS personal_one_started ON personal_admissions(sc
     WHERE state IN ('registering','recording','approving','granting');
 CREATE UNIQUE INDEX IF NOT EXISTS personal_one_final ON personal_admissions(scope, mousse_bot)
     WHERE state='committed';
-CREATE TABLE IF NOT EXISTS personal_revoked (binding TEXT PRIMARY KEY) STRICT;";
+CREATE TABLE IF NOT EXISTS personal_revoked (
+    binding TEXT PRIMARY KEY,
+    at INTEGER NOT NULL
+) STRICT;
+-- One monotonic clock for durable ordering: approvals and revocations.
+CREATE TABLE IF NOT EXISTS personal_clock (n INTEGER PRIMARY KEY AUTOINCREMENT) STRICT;";
 
 pub(super) fn tables(db: &Connection) -> Result<()> {
     db.execute_batch(TABLES)?;
@@ -437,6 +444,8 @@ pub(super) trait Ports {
     async fn record(&mut self, intent: &[u8; 32], plain: &[u8]) -> Step<()>;
     async fn approve(&mut self, op: &str, bot: Id) -> Step<()>;
     async fn withdraw(&mut self, op: &str, bot: Id) -> Step<()>;
+    /// The owner's signed removal of their bot: final, never approved again.
+    async fn remove(&mut self, op: &str, bot: Id) -> Step<()>;
     async fn grant(&mut self, op: &str, bot: Id, right: &AnswerRight) -> Step<()>;
     /// Whether `bot` is now an active personal bot of this member.
     async fn mine(&mut self, bot: Id) -> Result<bool>;
@@ -498,6 +507,7 @@ const STARTED: &str = "('registering','recording','approving','granting')";
 struct Row {
     origin: String,
     binding: Option<String>,
+    approved_at: Option<i64>,
     op: String,
     digest: String,
     intent: Option<Vec<u8>>,
@@ -511,7 +521,7 @@ struct Row {
 fn row(db: &Connection, scope: &str, origin: &str, op: &str) -> Result<Option<Row>> {
     Ok(db
         .query_row(
-            "SELECT origin,op_id,digest,intent,request,state,reason,deadline,bot,binding
+            "SELECT origin,op_id,digest,intent,request,state,reason,deadline,bot,binding,approved_at
              FROM personal_admissions WHERE scope=? AND origin=? AND op_id=?",
             params![scope, origin, op],
             |r| {
@@ -526,6 +536,7 @@ fn row(db: &Connection, scope: &str, origin: &str, op: &str) -> Result<Option<Ro
                     deadline: r.get::<_, Option<i64>>(7)?.map(|d| d as u64),
                     bot: r.get(8)?,
                     binding: r.get(9)?,
+                    approved_at: r.get(10)?,
                 })
             },
         )
@@ -569,12 +580,25 @@ fn end(db: &Connection, scope: &str, r: &Row, from: &str, reason: &str) -> Resul
     )? == 1)
 }
 
+/// When `binding` was revoked, on the journal clock.
+fn revoked_at(db: &Connection, binding: &str) -> Result<Option<i64>> {
+    Ok(db
+        .query_row(
+            "SELECT at FROM personal_revoked WHERE binding=?",
+            [binding],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
 fn revoked(db: &Connection, binding: &str) -> Result<bool> {
-    Ok(db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM personal_revoked WHERE binding=?)",
-        [binding],
-        |r| r.get(0),
-    )?)
+    Ok(revoked_at(db, binding)?.is_some())
+}
+
+/// The next reading of the journal clock.
+fn tick(db: &Connection) -> Result<i64> {
+    db.execute("INSERT INTO personal_clock DEFAULT VALUES", [])?;
+    Ok(db.last_insert_rowid())
 }
 
 /// The mousseBotIds this owner already admitted in `scope`.
@@ -650,6 +674,31 @@ async fn exclude_started<P: Ports>(
     }
 }
 
+/// A request under a revoked binding without proof of approval first. A
+/// registration never turned on is withdrawn; one the server turned on all
+/// the same (a lost reply) is retired by the owner's signed removal. Only
+/// then does it end; until then it stays pending and inactive.
+async fn revoked_end<P: Ports>(ports: &mut P, scope: &str, r: &Row) -> Result<Id> {
+    if r.state == "reserved" {
+        end(ports.db(), scope, r, "reserved", "revoked")?;
+        return Err(NOT_AVAILABLE);
+    }
+    if exclude_started(ports, scope, r, "revoked").await? {
+        return Err(NOT_AVAILABLE);
+    }
+    let Some(bot) = r.bot else {
+        return Err(UNCERTAIN);
+    };
+    if matches!(r.state.as_str(), "approving" | "granting" | "committed") && ports.mine(bot).await?
+    {
+        if let Step::Done(()) = ports.remove(&sub(scope, r, "remove"), bot).await {
+            end(ports.db(), scope, r, &r.state, "revoked")?;
+            return Err(NOT_AVAILABLE);
+        }
+    }
+    Err(UNCERTAIN)
+}
+
 /// Move one started admission forward as far as it can go now.
 async fn resume<P: Ports>(ports: &mut P, scope: &str, mut r: Row) -> Result<Id> {
     if r.state == "terminal" {
@@ -660,22 +709,16 @@ async fn resume<P: Ports>(ports: &mut P, scope: &str, mut r: Row) -> Result<Id> 
     }
     // A revoked caller's unfinished work never goes forward: it ends on
     // proof, or stays pending and inactive.
+    // Under a revoked binding only what the journal proves was approved
+    // before the revocation was recorded goes on. Anything else never gets
+    // an approval or activation: it ends on proof, or stays pending.
     let gone = match &r.binding {
-        Some(b) => revoked(ports.db(), b)?,
-        None => false,
+        Some(b) => revoked_at(ports.db(), b)?,
+        None => None,
     };
-    if r.state != "committed" && r.state != "granting" && gone {
-        if exclude_started(ports, scope, &r, "revoked").await? {
-            return Err(NOT_AVAILABLE);
-        }
-        // Only a bot the owner's approval already turned on, before the
-        // revocation was known, is finished: never a second one.
-        let on = match (r.state.as_str(), r.bot) {
-            ("approving", Some(bot)) => ports.mine(bot).await.unwrap_or(false),
-            _ => false,
-        };
-        if !on {
-            return Err(UNCERTAIN);
+    if let Some(at) = gone {
+        if !r.approved_at.is_some_and(|approved| approved < at) {
+            return revoked_end(ports, scope, &r).await;
         }
     }
     let add: AddInput = serde_json::from_str(r.request.as_deref().ok_or(CANNOT_CHECK)?)
@@ -748,6 +791,14 @@ async fn resume<P: Ports>(ports: &mut P, scope: &str, mut r: Row) -> Result<Id> 
             // Moved by someone else meanwhile (an exclusion): read it again.
             r = row(ports.db(), scope, &r.origin, &r.op)?.ok_or(CANNOT_CHECK)?;
             return Box::pin(resume(ports, scope, r)).await;
+        }
+        if to == "granting" {
+            let at = tick(ports.db())?;
+            ports.db().execute(
+                "UPDATE personal_admissions SET approved_at=? WHERE scope=? AND origin=? AND op_id=?",
+                params![at, scope, r.origin, r.op],
+            )?;
+            r.approved_at = Some(at);
         }
         if to == "committed" {
             // Requests queued for this bot are closed, naming nobody.
@@ -1149,10 +1200,15 @@ pub(super) async fn phone_revoke<P: Ports>(
 ) -> Result<usize> {
     tables(ports.db())?;
     let (_, binding) = phone(caller)?;
-    ports.db().execute(
-        "INSERT OR IGNORE INTO personal_revoked VALUES(?)",
-        [&binding],
-    )?;
+    // Recorded once, on the journal clock: what was approved before it is
+    // provably so, everything after it is not.
+    if !revoked(ports.db(), &binding)? {
+        let at = tick(ports.db())?;
+        ports.db().execute(
+            "INSERT INTO personal_revoked(binding,at) VALUES(?,?)",
+            params![binding, at],
+        )?;
+    }
     let open: Vec<(String, String, String)> = {
         let mut q = ports.db().prepare(
             "SELECT scope,origin,op_id FROM personal_admissions WHERE binding=?

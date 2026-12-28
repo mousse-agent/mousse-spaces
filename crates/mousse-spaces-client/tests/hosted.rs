@@ -4912,3 +4912,79 @@ async fn a_hosted_send_is_recovered_from_an_older_store_and_refused_after_a_new_
         .unwrap();
     assert_eq!(there["head"], "2");
 }
+
+/// D7 on a Plus-hosted Group, through the member's own hosted session: the
+/// personal registration lands hidden, the add stays unresolved while the
+/// owner record can't be written, and the owner's signed withdrawal ends it
+/// before a stale roster is refused. Nothing ever becomes visible.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hosted_personal_add_stays_hidden_and_is_withdrawn_on_proof() {
+    let data = tempfile::tempdir().unwrap();
+    let profile = tempfile::tempdir().unwrap();
+    let dir = profile.path();
+    #[cfg(unix)]
+    protect(dir, 0o700);
+    #[cfg(unix)]
+    protect(data.path(), 0o700);
+    let (port, hosted_root, stop_node) = node(&data.path().join("managed")).await;
+    fs::write(dir.join("hosted.der"), hosted_root).unwrap();
+    let issuer = key(0x11);
+    let server_key = hex::encode(key(1).public_key().as_bytes());
+    let origin = format!("https://localhost:{port}");
+    fs::write(
+        dir.join("profile.json"),
+        serde_json::to_vec(&json!({
+            "version": 1,
+            "profileId": hex::encode([0x44; 16]),
+            "hostedRoots": "hosted.der",
+            "plusIssuers": [hex::encode(issuer.public_key().as_bytes())]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let mut p = Pipe::start(dir);
+    p.call("hello", &json!({"version": 2}));
+    let create = json!({"target": "hosted", "opId": OP, "name": "Team", "displayName": "Ada"});
+    let (_, reply) = p.call("groups.create", &create);
+    let device = PublicKey::from_sec1(
+        &hex::decode(reply["result"]["devicePublicKey"].as_str().unwrap()).unwrap(),
+    )
+    .unwrap();
+    let supply = |purpose: &str, pass: &(String, u64)| {
+        let mut input = json!({"spaceId": hex::encode(SPACE), "purpose": purpose,
+            "origin": origin, "serverKey": server_key, "pass": pass.0, "expires": pass.1});
+        if purpose == "initialize" {
+            input["creationOpId"] = json!(OP);
+        }
+        input
+    };
+    let init = pass(&issuer, &device, "initialize", 120_000);
+    p.call("groups.pass.supply", &supply("initialize", &init));
+    let created = p.call("groups.create", &create).1["result"].clone();
+    assert_eq!(created["state"], "created", "{created}");
+    let group = created["groupId"].as_str().unwrap().to_owned();
+    let open = pass(&issuer, &device, "open", 120_000);
+    p.call("groups.pass.supply", &supply("open", &open));
+
+    let at = json!({"groupId": group});
+    let (_, listed) = p.call("groups.personal.list", &at);
+    let roster = listed["result"].clone();
+    assert!(roster["snapshotId"].is_string(), "{listed}");
+    let me = p.call("groups.info", &at).1["result"]["myMemberId"].clone();
+    assert_eq!(roster["owner"], me);
+    let add = json!({"groupId": group, "channelId": "05".repeat(16), "mousseBotId": "bot-notes",
+        "opId": "add-1", "snapshotId": roster["snapshotId"], "rolesVersion": roster["rolesVersion"],
+        "digest": "d".repeat(64),
+        "admission": {"owner": me, "name": "Notes", "about": "", "skills": [], "grants": []}});
+    assert_eq!(p.call("groups.personal.add", &add).1["error"], "uncertain");
+    assert_eq!(p.call("groups.info", &at).1["result"]["bots"], json!([]));
+    let mut stale = add.clone();
+    stale["opId"] = json!("add-2");
+    stale["snapshotId"] = json!("0".repeat(64));
+    assert_eq!(p.call("groups.personal.add", &stale).1["error"], "stale_revision");
+    let status = json!({"groupId": group, "opId": "add-1", "digest": "d".repeat(64)});
+    assert_eq!(p.call("groups.personal.status", &status).1["result"]["state"], "absent");
+    assert_eq!(p.call("groups.info", &at).1["result"]["bots"], json!([]));
+    drop(p);
+    let _ = stop_node.send(());
+}

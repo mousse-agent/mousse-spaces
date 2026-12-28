@@ -271,6 +271,17 @@ impl Ports for Live<'_> {
         }
     }
 
+    async fn remove(&mut self, op: &str, bot: Id) -> Step<()> {
+        let request =
+            serde_json::json!({"kind":"personal.remove","opId":op,"botId":hex::encode(bot)})
+                .to_string();
+        match self.run(op, request, || Action::RemoveBot(bot), None).await {
+            Step::Done(_) => Step::Done(()),
+            Step::Uncertain => Step::Uncertain,
+            Step::Refused(f) => Step::Refused(f),
+        }
+    }
+
     async fn grant(&mut self, op: &str, bot: Id, right: &AnswerRight) -> Step<()> {
         let request =
             serde_json::json!({"kind":"personal.grant","opId":op,"botId":hex::encode(bot),

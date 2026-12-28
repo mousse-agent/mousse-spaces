@@ -18,6 +18,7 @@ struct World {
     pending: BTreeSet<Id>,
     enabled: BTreeSet<Id>,
     withdrawn: BTreeSet<Id>,
+    removed: BTreeSet<Id>,
     rights: BTreeMap<Id, AnswerRight>,
     /// Owner stream entries by intent.
     records: BTreeMap<[u8; 32], Vec<u8>>,
@@ -30,6 +31,9 @@ struct World {
     drop_register: bool,
     lose_record_ack: bool,
     lose_approve_ack: bool,
+    approve_down: bool,
+    grant_down: bool,
+    remove_down: bool,
     record_down: bool,
     /// The register signature's 60 seconds have passed.
     expired: bool,
@@ -162,6 +166,9 @@ impl Ports for Fake<'_> {
         Step::Done(())
     }
     async fn approve(&mut self, _op: &str, bot: Id) -> Step<()> {
+        if self.approve_down {
+            return Step::Uncertain;
+        }
         if self.enabled.contains(&bot) {
             return Step::Done(());
         }
@@ -184,7 +191,21 @@ impl Ports for Fake<'_> {
         self.withdrawn.insert(bot);
         Step::Done(())
     }
+    async fn remove(&mut self, _op: &str, bot: Id) -> Step<()> {
+        if self.remove_down {
+            return Step::Uncertain;
+        }
+        if self.removed.contains(&bot) || self.enabled.remove(&bot) {
+            self.removed.insert(bot);
+            self.rights.remove(&bot);
+            return Step::Done(());
+        }
+        Step::Refused(CANNOT_CHECK)
+    }
     async fn grant(&mut self, _op: &str, bot: Id, right: &AnswerRight) -> Step<()> {
+        if self.grant_down {
+            return Step::Uncertain;
+        }
         self.rights.insert(bot, right.clone());
         Step::Done(())
     }
@@ -906,20 +927,139 @@ fn a_regrant_gets_a_full_queue_and_stale_requests_end_with_one_final_admission()
     assert_eq!(w.withdrawn.len(), 1);
 }
 
+/// Which binding's request holds the one final admission of `bot`.
+fn final_origin(db: &Connection, bot: &str) -> Vec<Option<String>> {
+    let mut q = db
+        .prepare("SELECT binding FROM personal_admissions WHERE mousse_bot=? AND state='committed'")
+        .unwrap();
+    q.query_map([bot], |r| r.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+}
+
+fn binding_of(o: &Origin) -> Option<String> {
+    o.binding_key()
+}
+
+/// The point at which the revocation lands, with or without the reply lost.
+#[derive(Clone, Copy, Debug)]
+enum Point {
+    BeforeRegister,
+    AfterRegister,
+    AfterRecord,
+    AfterApprove,
+}
+
+/// Reserve and confirm under the old grant, stopping at `point` (its reply
+/// lost when `lost`), then revoke; then the regranted phone asks again.
+fn revoke_at(point: Point, lost: bool) -> (Connection, World, Origin, Origin) {
+    let db = db();
+    let mut w = World::new();
+    let (old, new) = (granted(1, 0), granted(1, 1));
+    let input = consent(&mut w, "op1");
+    reserve(&db, &mut w, &old, &input, T0).unwrap();
+    match point {
+        Point::BeforeRegister => {}
+        Point::AfterRegister => {
+            // Registered; the owner record can't be written.
+            w.lose_register_ack = lost;
+            w.record_down = true;
+            let _ = confirm(&db, &mut w, &old, input.clone(), T0);
+            w.record_down = false;
+            if lost {
+                // The lost registration reply leaves it at `registering`.
+                assert!(w.records.is_empty());
+            }
+        }
+        Point::AfterRecord => {
+            w.lose_record_ack = lost;
+            if !lost {
+                // Recorded, then the approval never goes out.
+                w.record_down = false;
+            }
+            w.approve_down = true;
+            let _ = confirm(&db, &mut w, &old, input.clone(), T0);
+            w.approve_down = false;
+        }
+        Point::AfterApprove => {
+            w.lose_approve_ack = lost;
+            w.grant_down = !lost;
+            let _ = confirm(&db, &mut w, &old, input.clone(), T0);
+            w.grant_down = false;
+        }
+    }
+    block(phone_revoke(&mut fake(&db, &mut w), &old, T0)).unwrap();
+    (db, w, old, new)
+}
+
 #[test]
-fn a_revoked_request_already_turned_on_finishes_and_blocks_a_second_bot() {
+fn only_an_approval_journaled_before_the_revocation_survives_it_and_stays_private() {
+    for lost in [false, true] {
+        for point in [
+            Point::BeforeRegister,
+            Point::AfterRegister,
+            Point::AfterRecord,
+            Point::AfterApprove,
+        ] {
+            let (db, mut w, old, new) = revoke_at(point, lost);
+            let label = format!("{point:?} lost={lost}");
+            let survived = matches!(point, Point::AfterApprove) && !lost;
+            // The regranted phone never learns the old result, either way.
+            let asked = block(phone_status(&mut fake(&db, &mut w), GROUP, &new, "op1", T0));
+            assert_eq!(asked, Err(NOT_AVAILABLE), "{label}");
+            if survived {
+                // Approved under the original binding before the revocation:
+                // finished, once, and it stays that binding's.
+                assert_eq!(w.visible().len(), 1, "{label}");
+                assert_eq!(
+                    final_origin(&db, "bot-notes"),
+                    [binding_of(&old)],
+                    "{label}"
+                );
+            } else {
+                // Never turned on, or turned off by the owner's removal.
+                assert!(w.visible().is_empty(), "{label}");
+                assert!(final_origin(&db, "bot-notes").is_empty(), "{label}");
+            }
+            // The regranted phone's own request for the same bot: one final
+            // admission at most, under the new binding unless the old survived.
+            let mut again = consent(&mut w, "op2");
+            again.mousse_bot_id = "bot-notes".into();
+            let queued = reserve(&db, &mut w, &new, &again, T0);
+            if survived {
+                assert_eq!(queued, Err(NOT_AVAILABLE), "{label}");
+            } else {
+                confirm(&db, &mut w, &new, again, T0).unwrap();
+                assert_eq!(
+                    final_origin(&db, "bot-notes"),
+                    [binding_of(&new)],
+                    "{label}"
+                );
+            }
+            assert_eq!(w.visible().len(), 1, "{label}");
+            let _ = old;
+        }
+    }
+}
+
+#[test]
+fn an_unproven_approval_is_never_called_refused_while_unresolved() {
+    // Approval sent, reply lost, and the server can't be reached to remove it.
     let db = db();
     let mut w = World::new();
     let old = granted(1, 0);
     let input = consent(&mut w, "op1");
     reserve(&db, &mut w, &old, &input, T0).unwrap();
     w.lose_approve_ack = true;
-    assert_eq!(confirm(&db, &mut w, &old, input, T0), Err(UNCERTAIN));
+    let _ = confirm(&db, &mut w, &old, input, T0);
+    w.remove_down = true;
     block(phone_revoke(&mut fake(&db, &mut w), &old, T0)).unwrap();
-    let mut again = consent(&mut w, "op2");
-    again.mousse_bot_id = "bot-notes".into();
-    let new = granted(1, 1);
-    assert_eq!(reserve(&db, &mut w, &new, &again, T0), Err(NOT_AVAILABLE));
-    assert_eq!(w.visible().len(), 1);
-    assert_eq!(joined(&db, GROUP).unwrap(), ["bot-notes"]);
+    let s = pstatus(&db, &mut w, &old, "op1", T0);
+    assert_eq!(s["state"], "unknown", "{s}");
+    assert!(final_origin(&db, "bot-notes").is_empty());
+    // Once the removal goes through, it ends for good.
+    w.remove_down = false;
+    assert_eq!(pstatus(&db, &mut w, &old, "op1", T0)["state"], "refused");
+    assert!(w.visible().is_empty());
 }
