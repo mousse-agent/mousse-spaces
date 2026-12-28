@@ -15,7 +15,7 @@ use mousse_net_core::identity::SoftwareKey;
 use rusqlite::params;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use spaces_core::{rights::AnswerRight, wire::Action, Id};
+use spaces_core::{wire::Action, Id};
 use zeroize::Zeroizing;
 
 pub(super) struct Live<'p> {
@@ -412,22 +412,11 @@ impl Ports for Live<'_> {
         }
     }
 
-    async fn grant(&mut self, op: &str, bot: Id, right: &AnswerRight) -> Step<()> {
-        let request =
-            serde_json::json!({"kind":"personal.grant","opId":op,"botId":hex::encode(bot),
-            "everyone":right.everyone,
-            "roles":right.roles.iter().map(hex::encode).collect::<Vec<_>>(),
-            "people":right.people.iter().map(hex::encode).collect::<Vec<_>>()})
-            .to_string();
-        let action = || Action::SetAnswerRight {
-            bot,
-            right: right.clone(),
-        };
-        match self.run(op, request, action, None).await {
-            Step::Done(_) => Step::Done(()),
-            Step::Uncertain => Step::Uncertain,
-            Step::Refused(f) => Step::Refused(f),
-        }
+    /// PENDING the Owner stream worker's server branch
+    /// (`stage4-personal-auth-srv`, `personal.rights.version`): not on this
+    /// branch, so the bump can't be sent and the step stays pending.
+    async fn publish(&mut self, _op: &str, _bot: Id, _expected: u64) -> Step<()> {
+        Step::Uncertain
     }
 
     async fn mine(&mut self, bot: Id) -> Result<bool> {
@@ -626,3 +615,127 @@ pub const PERSONAL_METHODS: [&str; 10] = [
     "groups.personal.phone.pending",
     "groups.personal.phone.revoke",
 ];
+
+// ---- A personal bot's rights, from and to the sealed record (D2/D3). ----
+
+/// PENDING the Owner stream worker's server branch: the server's rights
+/// version of a personal bot (`personal.rights.version`). Not on this
+/// branch: `cannot_check`, never a guess.
+async fn rights_version(_live: &mut Live<'_>, _bot: Id) -> Result<u64> {
+    Err(CANNOT_CHECK)
+}
+
+impl Live<'_> {
+    /// The verified plaintexts of the owner stream "personal".
+    async fn sealed(&mut self) -> Result<Vec<Vec<u8>>> {
+        let seal = super::private::seal_key(&self.profile.db, &self.scope)?;
+        let mut client = connect(&self.profile.groups, &self.scope).await?;
+        if !client.supports_private() {
+            return Err(CANNOT_CHECK);
+        }
+        let place = super::owner_ops::general(&mut client).await?;
+        let mut io = OwnerIo::new(&mut client, self.scope.clone(), seal, place, None);
+        Ok(io.read(personal::STREAM).await?.1)
+    }
+
+    /// The owner's own personal bot: its rights version and sealed body.
+    async fn rights(&mut self, bot: Id) -> Result<(u64, personal::Admission)> {
+        if !self.mine(bot).await? {
+            return Err(personal::ACCESS_DENIED);
+        }
+        let plains = self.sealed().await?;
+        let (version, body) =
+            super::personal_rights::latest(&plains, &hex::encode(bot))?.ok_or(CANNOT_CHECK)?;
+        // The sealed record and the server's version must be the same one.
+        if rights_version(self, bot).await? != version {
+            return Err(CANNOT_CHECK);
+        }
+        Ok((version, body))
+    }
+}
+
+/// `groups.rights.read` of the owner's own personal bot: the owner
+/// projection of the verified sealed record. Never a server holder list.
+pub(super) async fn owner_read(profile: &mut Profile, group: &str, bot: &str) -> Result<Value> {
+    let id = super::fixed::<16>(bot)?;
+    let mut live = Live::open(profile, group).await?;
+    let (version, body) = live.rights(id).await?;
+    super::personal_rights::project(group, bot, version, &body)
+}
+
+/// The contract's `BotRightsChange & Change` for a personal bot.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct OwnerSave {
+    group_id: String,
+    op_id: String,
+    expected_version: u64,
+    bot_id: String,
+    abilities: Vec<super::personal_rights::Ability>,
+    roles_version: Option<u64>,
+    #[serde(default)]
+    about: String,
+    #[serde(default)]
+    skills: Vec<String>,
+    #[serde(default)]
+    private_answers: Option<Vec<Value>>,
+}
+
+/// `groups.rights.save` of the owner's own personal bot: the new sealed
+/// record (an effect entry under its receipt), then the server's rights
+/// version moves from `expectedVersion`. Confirmed by both, never by a
+/// holder readback; a moved roles or rights version is stale, nothing
+/// written.
+pub(super) async fn owner_save(profile: &mut Profile, input: &str) -> Result<Value> {
+    let req: OwnerSave = object(input)?;
+    if !commands::token(&req.op_id) || req.about.len() > 4096 || req.skills.len() > 64 {
+        return Err(INVALID);
+    }
+    let id = super::fixed::<16>(&req.bot_id)?;
+    let (group, bot) = (req.group_id.clone(), req.bot_id.clone());
+    let mut live = Live::open(profile, &group).await?;
+    let now = live.snapshot().await?;
+    if req.roles_version.ok_or(INVALID)? != now.roles_version {
+        return Err(personal::STALE);
+    }
+    let (version, prev) = live.rights(id).await?;
+    if version != req.expected_version {
+        return Err(personal::STALE);
+    }
+    let change = super::personal_rights::Change {
+        about: &req.about,
+        skills: &req.skills,
+        abilities: &req.abilities,
+        private_answers: req.private_answers.as_deref(),
+    };
+    let body = super::personal_rights::next(&prev, &change, &now)?;
+    let plain = super::personal_rights::record(&group, &bot, &req.op_id, version + 1, &body);
+    // One intent per save opId: the same opId with other choices conflicts
+    // in the owner stream; an exact retry replays.
+    let intent: [u8; 32] = {
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        for part in [
+            b"mousse-groups-personal-rights-v0".as_slice(),
+            group.as_bytes(),
+            &id,
+            req.op_id.as_bytes(),
+        ] {
+            h.update((part.len() as u64).to_be_bytes());
+            h.update(part);
+        }
+        h.finalize().into()
+    };
+    match live.record(&intent, &plain).await {
+        Step::Done(()) => {}
+        Step::Uncertain => return Err(personal::UNCERTAIN),
+        Step::Refused(_) => return Err(personal::CONFLICT),
+    }
+    let op = format!("pr-{}", hex::encode(&intent[..16]));
+    match live.publish(&op, id, version).await {
+        Step::Done(()) => {}
+        Step::Uncertain => return Err(personal::UNCERTAIN),
+        Step::Refused(f) => return Err(f),
+    }
+    owner_read(profile, &group, &bot).await
+}

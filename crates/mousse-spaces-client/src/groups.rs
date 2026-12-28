@@ -17,6 +17,7 @@ mod owner_ops;
 mod owner_stream;
 mod personal;
 mod personal_io;
+mod personal_rights;
 mod policy;
 mod policy_source;
 mod publication;

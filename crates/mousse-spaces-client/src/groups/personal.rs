@@ -39,7 +39,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use spaces_core::{rights::AnswerRight, Id};
+use spaces_core::Id;
 
 pub(super) const STALE: Failure = Failure("stale_revision");
 pub(super) const CONFLICT: Failure = Failure("id_conflict");
@@ -392,33 +392,6 @@ pub(super) fn check(a: &Admission, live: &Snapshot) -> Result<()> {
     Ok(())
 }
 
-/// The bot's `answer` right, always with its owner. A role is never given
-/// to the server as a role: only the people whose joins the owner agreed to,
-/// so somebody added to it later gets nothing without fresh consent, and
-/// leaving the Group (a new member ID on return) ends it.
-pub(super) fn answer_right(a: &Admission, owner: Id) -> Result<AnswerRight> {
-    let mut right = AnswerRight::default();
-    if let Some(g) = a.grants.iter().find(|g| g.ability == "answer") {
-        for s in &g.to {
-            match subject(s)? {
-                Subject::Everyone => right.everyone = true,
-                Subject::Role(r) => {
-                    for j in g.agreed.iter().filter(|j| j.role == r) {
-                        right.people.push(super::fixed(&j.stay)?);
-                    }
-                }
-                Subject::Person(p) => right.people.push(super::fixed(&p)?),
-            }
-        }
-    }
-    right.people.push(owner);
-    right.roles.sort_unstable();
-    right.roles.dedup();
-    right.people.sort_unstable();
-    right.people.dedup();
-    Ok(right)
-}
-
 // ---- What one step reaches. ----
 
 pub(super) enum Step<T> {
@@ -452,7 +425,9 @@ pub(super) trait Ports {
     async fn place(&mut self, op: &str, bot: Id, channel: &str) -> Step<()>;
     /// The owner's signed removal of their bot: final, never approved again.
     async fn remove(&mut self, op: &str, bot: Id) -> Step<()>;
-    async fn grant(&mut self, op: &str, bot: Id, right: &AnswerRight) -> Step<()>;
+    /// Move the server's rights version of `bot` from `expected` to the
+    /// next (`personal.rights.version`), the only rights state it keeps.
+    async fn publish(&mut self, op: &str, bot: Id, expected: u64) -> Step<()>;
     /// Whether `bot` is now an active personal bot of this member.
     async fn mine(&mut self, bot: Id) -> Result<bool>;
 }
@@ -772,10 +747,11 @@ async fn resume<P: Ports>(ports: &mut P, scope: &str, mut r: Row) -> Result<Id> 
                 Step::Uncertain => return Err(UNCERTAIN),
                 Step::Refused(_) => return Err(CANNOT_CHECK),
             },
+            // The sealed record holds the rights; the server learns only that
+            // they now exist, at rights version 1. No holders reach it.
             "granting" => {
-                let right = answer_right(&add.admission, ports.me())?;
                 match ports
-                    .grant(&sub(scope, &r, "grant"), r.bot.ok_or(CANNOT_CHECK)?, &right)
+                    .publish(&sub(scope, &r, "grant"), r.bot.ok_or(CANNOT_CHECK)?, 0)
                     .await
                 {
                     Step::Done(()) => ("committed", None),

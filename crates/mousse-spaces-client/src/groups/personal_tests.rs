@@ -22,7 +22,8 @@ struct World {
     /// Channel placements, as (bot, channel hex).
     placed: Vec<(Id, String)>,
     place_down: bool,
-    rights: BTreeMap<Id, AnswerRight>,
+    /// Bots whose rights version the server moved to 1: no holders.
+    published: BTreeSet<Id>,
     /// Owner stream entries by intent.
     records: BTreeMap<[u8; 32], Vec<u8>>,
     /// Role Design's members and the revision each joined at.
@@ -209,22 +210,28 @@ impl Ports for Fake<'_> {
         }
         if self.removed.contains(&bot) || self.enabled.remove(&bot) {
             self.removed.insert(bot);
-            self.rights.remove(&bot);
             return Step::Done(());
         }
         Step::Refused(CANNOT_CHECK)
     }
-    async fn grant(&mut self, _op: &str, bot: Id, right: &AnswerRight) -> Step<()> {
+    async fn publish(&mut self, _op: &str, bot: Id, _expected: u64) -> Step<()> {
         if self.grant_down {
             return Step::Uncertain;
         }
-        self.rights.insert(bot, right.clone());
+        self.published.insert(bot);
         Step::Done(())
     }
     async fn mine(&mut self, bot: Id) -> Result<bool> {
         Ok(self.enabled.contains(&bot))
     }
 }
+
+fn live_of(w: &mut World) -> Snapshot {
+    let scratch = Connection::open_in_memory().unwrap();
+    block(async { fake(&scratch, w).snapshot().await }).unwrap()
+}
+
+use super::super::personal_rights::may_answer;
 
 fn db() -> Connection {
     Connection::open_in_memory().unwrap()
@@ -295,11 +302,13 @@ fn one_visible_bot_only_after_every_step_and_an_identical_retry_returns_it() {
     let bot = run(&db, &mut w, input.clone()).unwrap();
     assert_eq!(w.visible(), [bot]);
     assert_eq!(w.records.len(), 1);
-    // Only me, and the agreed Design join (Ana).
-    let mut people = vec![ME, ANA];
-    people.sort();
-    assert_eq!(w.rights[&bot].people, people);
-    assert!(w.rights[&bot].roles.is_empty());
+    // The server learned only that its rights exist; the sealed record
+    // lets me and the agreed Design join (Ana) ask, nobody else.
+    assert!(w.published.contains(&bot));
+    let now = live_of(&mut w);
+    assert!(may_answer(&input.admission, &now, &h(&ME)));
+    assert!(may_answer(&input.admission, &now, &h(&ANA)));
+    assert!(!may_answer(&input.admission, &now, &h(&KIM)));
     assert_eq!(run(&db, &mut w, input.clone()).unwrap(), bot);
     assert_eq!(w.registered.len(), 1);
     let s = lookup(&db, &mut w, "op1", &input.digest);
@@ -372,9 +381,10 @@ fn kim_added_to_design_after_consent_gets_nothing_without_fresh_consent() {
     // Kim joins after the bot was admitted: the right names people, not Design.
     let mut w = World::new();
     let input = consent(&mut w, "op2");
-    let bot = run(&db, &mut w, input).unwrap();
+    run(&db, &mut w, input.clone()).unwrap();
     w.design.push((KIM, 9));
-    assert!(!w.rights[&bot].people.contains(&KIM));
+    let now = live_of(&mut w);
+    assert!(!may_answer(&input.admission, &now, &h(&KIM)));
 }
 
 #[test]
@@ -457,15 +467,12 @@ fn every_new_ability_starts_at_only_me() {
     let (db, mut w) = (db(), World::new());
     let mut input = consent(&mut w, "op1");
     input.admission.grants.clear();
-    let bot = run(&db, &mut w, input).unwrap();
-    assert_eq!(
-        w.rights[&bot],
-        AnswerRight {
-            everyone: false,
-            roles: vec![],
-            people: vec![ME],
-        }
-    );
+    run(&db, &mut w, input.clone()).unwrap();
+    let now = live_of(&mut w);
+    assert!(may_answer(&input.admission, &now, &h(&ME)));
+    for other in [OWNER, ANA, KIM] {
+        assert!(!may_answer(&input.admission, &now, &h(&other)));
+    }
 }
 
 // ---- The paired phone's route. ----
