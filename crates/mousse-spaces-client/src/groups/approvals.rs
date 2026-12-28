@@ -1004,6 +1004,13 @@ impl<'p, P: Ports> Approvals<'p, P> {
             let Ok(row) = self.refresh(row, false).await else {
                 continue;
             };
+            // A job still waiting is announced again, once per list: a
+            // context that could not be checked is asked again then, never
+            // in a loop of its own.
+            if let Some(d) = row.draft.as_ref().filter(|_| drafting(&row)) {
+                self.needed
+                    .insert((row.context.group_id.clone(), d.job.clone()));
+            }
             let shown = matches!(
                 row.state,
                 State::Open | State::Nothing | State::Sending | State::Today
@@ -2577,6 +2584,96 @@ mod tests {
             .unwrap();
             assert_eq!(out["state"], "rejected");
             assert_eq!(f.publishes, 0);
+        });
+    }
+    #[test]
+    fn a_grant_removed_between_context_and_supply_opens_nothing() {
+        run(async {
+            let mut f = fake();
+            Approvals::new(&mut f).propose("r1").await.unwrap();
+            let pending = job(&f, "r1");
+            let input = json!({"jobId": pending}).to_string();
+            call(&mut f, "groups.approvals.draft.context", &input)
+                .await
+                .unwrap();
+            // The owner takes Ada's private_answers away while the bot drafts.
+            let c = f.contexts.get_mut("r1").unwrap();
+            c.can_today = false;
+            c.rights_version = "r2".into();
+            let supply = json!({"jobId": pending, "text": WORDS}).to_string();
+            assert_eq!(
+                call(&mut f, "groups.approvals.draft.supply", &supply)
+                    .await
+                    .unwrap_err(),
+                VOID
+            );
+            let row = &f.rows["r1"];
+            assert_ne!(row.state, State::Open);
+            assert_eq!(row.answer.text, "");
+            assert!(row.draft.is_none());
+            assert_eq!(f.publishes, 0);
+        });
+    }
+
+    #[test]
+    fn the_context_can_be_read_again_without_changing_the_job() {
+        run(async {
+            let mut f = fake();
+            Approvals::new(&mut f).propose("r1").await.unwrap();
+            let pending = job(&f, "r1");
+            let revision = f.rows["r1"].revision;
+            let input = json!({"jobId": pending}).to_string();
+            let (before, _) = call(&mut f, "groups.approvals.draft.context", &input)
+                .await
+                .unwrap();
+            let (after, events) = call(&mut f, "groups.approvals.draft.context", &input)
+                .await
+                .unwrap();
+            assert_eq!(before, after);
+            assert!(events.is_empty());
+            assert_eq!(f.rows["r1"].revision, revision);
+            assert_eq!(job(&f, "r1"), pending);
+            for k in [
+                "questionVersion",
+                "rightsVersion",
+                "sourceVersion",
+                "expires",
+                "issued",
+            ] {
+                assert!(after.get(k).is_some(), "{k}");
+            }
+            assert_eq!(after["expires"], 1_000 + DAY);
+        });
+    }
+
+    #[test]
+    fn a_failed_draft_is_never_asked_again_until_the_request_changes() {
+        run(async {
+            let mut f = fake();
+            Approvals::new(&mut f).propose("r1").await.unwrap();
+            let pending = job(&f, "r1");
+            let fail = json!({"jobId": pending, "reason": "not_found"}).to_string();
+            call(&mut f, "groups.approvals.draft.fail", &fail)
+                .await
+                .unwrap();
+            for _ in 0..2 {
+                let (list, events) = call(&mut f, "groups.approvals.list", "{}").await.unwrap();
+                assert!(needed(&events).is_empty(), "{events:?}");
+                assert_eq!(list["cards"][0]["nothing"], "not_found");
+            }
+            let mut engine = Approvals::new(&mut f);
+            engine.announce().await.unwrap();
+            assert!(needed(&engine.events()).is_empty());
+            // A pending job, by contrast, is announced once per list.
+            let mut g = fake();
+            Approvals::new(&mut g).propose("r1").await.unwrap();
+            let (_, events) = call(&mut g, "groups.approvals.list", "{}").await.unwrap();
+            assert_eq!(needed(&events), vec![job(&g, "r1")]);
+            // The question changes: a new draft is asked for once.
+            f.contexts.get_mut("r1").unwrap().question_version = "q2".into();
+            let (_, events) = call(&mut f, "groups.approvals.list", "{}").await.unwrap();
+            assert_eq!(needed(&events), vec![job(&f, "r1")]);
+            assert_ne!(job(&f, "r1"), pending);
         });
     }
 }
