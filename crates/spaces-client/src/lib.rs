@@ -40,6 +40,8 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 pub use transport::pin;
+#[cfg(feature = "test-names")]
+pub use transport::resolve_name_for_tests;
 use transport::Transport;
 mod live;
 
@@ -81,6 +83,9 @@ pub enum Error {
     /// A chosen reader has no device enrolled to open a private conversation yet.
     #[error("readers_not_ready")]
     ReadersNotReady,
+    /// A trusted host name resolved to no address the link address rules allow.
+    #[error("blocked_address")]
+    Blocked,
 }
 impl From<wire::Invalid> for Error {
     fn from(_: wire::Invalid) -> Self {
@@ -178,6 +183,19 @@ pub enum Found {
     Unknown,
 }
 
+/// Which addresses a host name may be reached at.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reach {
+    /// Whatever it resolves to: hosted, configured and test servers.
+    Any,
+    /// A server a person trusted by host name from a link: at every
+    /// connection, only the resolved addresses the link address rules allow
+    /// (spec/locators.md), and a private one only if it was reviewed as
+    /// private. None allowed is `Error::Blocked`. An address literal is the
+    /// address itself and is not checked again.
+    Checked { private: bool },
+}
+
 #[derive(Clone)]
 pub struct Endpoint {
     pub address: Address,
@@ -186,6 +204,7 @@ pub struct Endpoint {
     /// Declare optional protocol features in `hello`. Only compatibility
     /// tests turn this off to act as an older client.
     pub declare_features: bool,
+    pub reach: Reach,
 }
 impl Endpoint {
     /// Reach the server at `address` with `trust` and take its signing key
@@ -211,6 +230,7 @@ impl Endpoint {
             trust,
             server: unknown,
             declare_features: false,
+            reach: Reach::Any,
         };
         let client = random()?;
         let (_, mut response) = Box::pin(Transport::hello_via(&probe, client, false, dial)).await?;
@@ -240,6 +260,7 @@ impl Endpoint {
             trust: Trust::Pinned { ca, spki },
             server,
             declare_features: true,
+            reach: Reach::Any,
         }
     }
 }

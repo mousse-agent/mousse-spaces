@@ -6,7 +6,7 @@
 //! another identity is never replaced, and there is no trusting it anyway.
 use super::{commands::token, join, object, Profile};
 use crate::{
-    profile::{destination, fixed, link_trust, ServerCandidate},
+    profile::{destination, fixed, link_reach, link_trust, ServerCandidate},
     Endpoint, Failure, Result, INVALID, STORAGE,
 };
 use rusqlite::{params, OptionalExtension};
@@ -171,7 +171,12 @@ pub(super) async fn review(profile: &mut Profile, input: &str) -> Result<Value> 
     let reviewed = match known(profile, &c) {
         Known::Same(server) => server,
         Known::Changed => return Err(CHANGED),
-        Known::New => Arc::new(reach(&c, &dial).await?),
+        Known::New => {
+            let found = reach(&c, &dial).await?;
+            // Later connections are held to the network reviewed now.
+            let reach = link_reach(&found.address, private);
+            Arc::new(Endpoint { reach, ..found })
+        }
     };
     let id = hex::encode(spaces_client::random::<16>()?);
     let expires = spaces_client::now()?.saturating_add(REVIEWED_MS);
@@ -184,6 +189,7 @@ pub(super) async fn review(profile: &mut Profile, input: &str) -> Result<Value> 
         fingerprint: c.fingerprint,
         pin: link_pin(&c.trust),
         reviewed: Some(reviewed),
+        private,
         expires,
     });
     // The same host string groups.join.preview shows for the link.
@@ -262,13 +268,15 @@ pub(super) fn trust(profile: &mut Profile, input: &str) -> Result<Value> {
     let tx = profile.db.unchecked_transaction()?;
     if new {
         tx.execute(
-            "INSERT INTO trusted_servers(origin,fingerprint,pin,server,added) VALUES(?,?,?,?,?)",
+            "INSERT INTO trusted_servers(origin,fingerprint,pin,server,added,network)
+             VALUES(?,?,?,?,?,?)",
             params![
                 c.origin.https(),
                 c.fingerprint,
                 c.pin,
                 reviewed.server.as_bytes().to_vec(),
-                i64::try_from(spaces_client::now()?).map_err(|_| STORAGE)?
+                i64::try_from(spaces_client::now()?).map_err(|_| STORAGE)?,
+                if c.private { "private" } else { "public" }
             ],
         )?;
     }

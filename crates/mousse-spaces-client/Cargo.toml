@@ -27,6 +27,8 @@ serde_json = { version = "1", features = ["raw_value"] }
 winapi-util = "0.1.11"
 
 [dev-dependencies]
+# A test names what a trusted host name resolves to.
+spaces-client = { path = "../spaces-client", features = ["test-names"] }
 mousse-spaces = { path = "../mousse-spaces", features = ["test-keeper"] }
 spaces-store.workspace = true
 tempfile.workspace = true
