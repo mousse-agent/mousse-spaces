@@ -183,7 +183,7 @@ impl KeyRecord {
                 _ => Err(Error::Format),
             }
         }
-        let format = |_| Error::Format;
+        let format = |_: cbor::FieldError| Error::Format;
         let mut f = Fields::decode(b).map_err(format)?;
         if f.text(1).map_err(format)? != RECORD_DOMAIN {
             return Err(Error::Format);
