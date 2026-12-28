@@ -185,6 +185,13 @@ impl Store {
         rows.into_iter().map(|r| self.entry_row(r)).collect()
     }
 
+    /// The stored entry at `position`, unchecked.
+    fn at(&self, position: u64) -> Result<Option<(Entry, Receipt)>, KeeperError> {
+        Ok(self
+            .rows(&format!("{ROW} WHERE position = ?"), int(position)?)?
+            .pop())
+    }
+
     /// Stored entries after `position`, unchecked.
     fn after(&self, position: u64) -> Result<Vec<(Entry, Receipt)>, KeeperError> {
         self.rows(
@@ -637,8 +644,14 @@ impl SqliteWitness {
         if receipt.position > expected {
             return Err(KeeperError::Unavailable);
         }
-        // The keeper lost writes or was restored.
-        if receipt.position < expected || receipt.prev != self.state.head {
+        // Held already: the same entry again is a lost answer; another one
+        // means the keeper lost writes or was restored.
+        if receipt.position < expected {
+            let held = self.store.at(receipt.position)?;
+            crate::witness::held_again(held.as_ref(), entry, receipt)?;
+            return Ok(self.state.clone());
+        }
+        if receipt.prev != self.state.head {
             return Err(KeeperError::RolledBack);
         }
         let next = fold(
