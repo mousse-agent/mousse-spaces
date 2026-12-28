@@ -1,0 +1,102 @@
+name: Test artifacts
+
+# Opt-in test binaries for recovery checks on authorized test hosts. Never a
+# release: nothing is signed, published or deployed, and the files expire.
+# Runs only when a pull request gets the `test-artifacts` label, or by hand.
+on:
+  pull_request:
+    types: [labeled]
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: Full commit SHA of mousse-spaces to build
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    if: github.event_name == 'workflow_dispatch' || github.event.label.name == 'test-artifacts'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            name: linux-x64
+            exe: ""
+          - os: windows-latest
+            name: windows-x64
+            exe: .exe
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+        working-directory: mousse-spaces
+    steps:
+      - name: Choose the commit
+        id: sha
+        working-directory: .
+        env:
+          INPUT: ${{ github.event.inputs.sha || github.event.pull_request.head.sha }}
+        run: |
+          echo "$INPUT" | grep -Eq '^[0-9a-f]{40}([0-9a-f]{24})?$'
+          echo "sha=$INPUT" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.sha.outputs.sha }}
+          path: mousse-spaces
+
+      # The README is the single source for the mousse-net revision.
+      - name: Read mousse-net revision from README
+        id: net
+        run: |
+          rev=$(grep -oE '^at `[0-9a-f]{40}`' README.md | grep -oE '[0-9a-f]{40}')
+          test -n "$rev"
+          echo "rev=$rev" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: mousse-agent/mousse-net
+          ref: ${{ steps.net.outputs.rev }}
+          path: mousse-net
+
+      - name: Install Rust 1.96
+        run: |
+          rustup toolchain install 1.96 --profile minimal
+          rustup override set 1.96
+
+      - name: Build the server and the recovery fixture
+        run: |
+          test "$(git rev-parse HEAD)" = "${{ steps.sha.outputs.sha }}"
+          cargo build --release --locked -p mousse-spaces --bin mousse-spaces
+          # Older commits have no fixture; the artifact then holds the server alone.
+          if [ -f crates/spaces-store/examples/recovery_fixture.rs ]; then
+            cargo build --release --locked -p spaces-store --example recovery_fixture
+          fi
+
+      - name: Collect with checksums
+        run: |
+          out="$GITHUB_WORKSPACE/out"
+          mkdir -p "$out"
+          cp "target/release/mousse-spaces${{ matrix.exe }}" "$out/"
+          if [ -f "target/release/examples/recovery_fixture${{ matrix.exe }}" ]; then
+            cp "target/release/examples/recovery_fixture${{ matrix.exe }}" "$out/"
+          fi
+          {
+            echo "mousse-spaces ${{ steps.sha.outputs.sha }}"
+            echo "mousse-net ${{ steps.net.outputs.rev }}"
+            rustc --version
+          } > "$out/SOURCE"
+          cd "$out" && sha256sum * > SHA256SUMS && cat SHA256SUMS
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-${{ matrix.name }}-${{ steps.sha.outputs.sha }}
+          path: out/
+          if-no-files-found: error
+          retention-days: 3
