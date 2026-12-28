@@ -1,0 +1,328 @@
+//! The signed first entry of a new Group's access log (Groups stage 4).
+//!
+//! Only a Group this build created may take one: [`allow`] runs inside
+//! `seed`, so a Group created before it has no `genesis_allowed` row and
+//! never gets a genesis, whoever asks. The record is accepted once, from the
+//! device that created the Group while it is still the owner's active device;
+//! the same bytes again are an answer, other bytes a conflict.
+//!
+//! [`StoredGenesis::owner_unchanged`] is the fence: once ownership moved or
+//! the creating device was revoked, the record no longer describes the
+//! Group and nothing should be built from it.
+use crate::{Connection, Id, Principal, RemoteSession, Result, Service, Session};
+use rusqlite::{params, OptionalExtension, TransactionBehavior::*};
+use spaces_core::{wire::genesis::GenesisRecord, Error::*};
+
+fn tables(db: &Connection) -> Result<()> {
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS genesis_allowed (
+            singleton INTEGER PRIMARY KEY CHECK(singleton=1)
+         ) STRICT;
+         CREATE TABLE IF NOT EXISTS genesis (
+            singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+            owner BLOB NOT NULL CHECK(length(owner)=16),
+            device BLOB NOT NULL CHECK(length(device)=65),
+            signed BLOB NOT NULL
+         ) STRICT;",
+    )?;
+    Ok(())
+}
+
+/// Mark a Group being created now as one that may take a genesis. Called
+/// from `seed`, in the creating transaction.
+pub(crate) fn allow(tx: &Connection) -> Result<()> {
+    tables(tx)?;
+    tx.execute("INSERT INTO genesis_allowed VALUES(1)", [])?;
+    Ok(())
+}
+
+fn allowed(db: &Connection) -> Result<bool> {
+    if !crate::bots::has_table(db, "genesis_allowed")? {
+        return Ok(false);
+    }
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM genesis_allowed WHERE singleton=1)",
+        [],
+        |r| r.get(0),
+    )?)
+}
+
+/// The device key of the revision-1 receipt, the one that created the Group.
+fn creator(db: &Connection) -> Result<Vec<u8>> {
+    Ok(
+        db.query_row("SELECT actor FROM receipts WHERE revision=1", [], |r| {
+            r.get(0)
+        })?,
+    )
+}
+
+/// The active owner's member ID.
+fn owner(db: &Connection) -> Result<Id> {
+    Ok(db.query_row(
+        "SELECT id FROM members WHERE role='owner' AND active",
+        [],
+        |r| r.get(0),
+    )?)
+}
+
+/// A stored genesis and whether it still describes the Group.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoredGenesis {
+    /// The signed record, as the creating device sent it.
+    pub signed: Vec<u8>,
+    /// The owner is still the member the record names, and the device that
+    /// signed it is still theirs and not revoked.
+    pub owner_unchanged: bool,
+}
+
+fn stored(db: &Connection) -> Result<Option<StoredGenesis>> {
+    if !crate::bots::has_table(db, "genesis")? {
+        return Ok(None);
+    }
+    let row = db
+        .query_row(
+            "SELECT owner,device,signed FROM genesis WHERE singleton=1",
+            [],
+            |r| {
+                Ok((
+                    r.get::<_, Id>(0)?,
+                    r.get::<_, Vec<u8>>(1)?,
+                    r.get::<_, Vec<u8>>(2)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((stay, device, signed)) = row else {
+        return Ok(None);
+    };
+    Ok(Some(StoredGenesis {
+        signed,
+        owner_unchanged: owner_unchanged(db, stay, &device)?,
+    }))
+}
+
+/// Whether the active owner is still `stay` and `device` is still one of
+/// their devices, not revoked.
+pub(crate) fn owner_unchanged(db: &Connection, stay: Id, device: &[u8]) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM members m JOIN devices d ON d.member_id=m.id
+          WHERE m.id=? AND m.role='owner' AND m.active AND d.pub=? AND NOT d.revoked)",
+        params![stay, device],
+        |r| r.get(0),
+    )?)
+}
+
+impl Session<'_> {
+    /// Store the Group's signed genesis. Accepted only for a Group created by
+    /// this build, from the device that created it while it is the active
+    /// owner's device, naming this Group, that owner and that device. Once
+    /// stored, the same bytes again succeed and any other bytes conflict.
+    pub fn submit_genesis(&self, signed: &[u8]) -> Result<()> {
+        self.transaction(Immediate, |db, actor| {
+            let Principal::Person { id: me, role, .. } = &actor else {
+                return Err(Denied.into());
+            };
+            if !allowed(db)? || role != "owner" || *me != owner(db)? {
+                return Err(Denied.into());
+            }
+            let key = self.key.as_bytes().as_slice();
+            if creator(db)? != key {
+                return Err(Denied.into());
+            }
+            // The server checked the signature already; this is the store's own.
+            let record = GenesisRecord::verify(signed, self.key).map_err(|_| Denied)?;
+            if record.group != self.group || record.owner_stay != *me {
+                return Err(Denied.into());
+            }
+            if let Some(existing) = stored(db)? {
+                return if existing.signed == signed {
+                    Ok(())
+                } else {
+                    Err(Conflict.into())
+                };
+            }
+            db.execute(
+                "INSERT INTO genesis VALUES(1,?,?,?)",
+                params![me, key, signed],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// The stored genesis, for any member or bot of the Group.
+    pub fn genesis(&self) -> Result<Option<StoredGenesis>> {
+        self.transaction(Deferred, |db, _| stored(db))
+    }
+}
+
+impl RemoteSession<'_> {
+    /// See [`Session::submit_genesis`].
+    pub fn submit_genesis(&self, signed: &[u8]) -> Result<()> {
+        self.0.submit_genesis(signed)
+    }
+
+    /// See [`Session::genesis`].
+    pub fn genesis(&self) -> Result<Option<StoredGenesis>> {
+        self.0.genesis()
+    }
+}
+
+impl Service {
+    /// The stored genesis of a published Group, without a session: for the
+    /// server's own gate. `None` for a Group without one.
+    pub fn genesis(&self, group: Id) -> Result<Option<StoredGenesis>> {
+        self.with(group, |db| stored(db))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::SoftwareKey;
+    use spaces_core::wire::genesis::GenesisRecord;
+
+    fn key(n: u8) -> SoftwareKey {
+        SoftwareKey::from_secret_bytes(&[n; 32]).unwrap()
+    }
+
+    fn setup() -> (tempfile::TempDir, Service, SoftwareKey, crate::Created) {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut service = Service::open(tmp.path()).unwrap();
+        let owner = key(1);
+        let created = service.create(&owner, [7; 16], "Atlas", "Mina").unwrap();
+        (tmp, service, owner, created)
+    }
+
+    fn record(created: &crate::Created, device: &SoftwareKey) -> GenesisRecord {
+        GenesisRecord {
+            group: created.group,
+            owner_device: device.public_key(),
+            owner_stay: created.owner,
+            writer: key(9).public_key().fingerprint(),
+            created_at: 1,
+        }
+    }
+
+    #[test]
+    fn the_creating_owner_device_stores_it_once() {
+        let (_tmp, service, owner, created) = setup();
+        let signed = record(&created, &owner).signed_with(&owner).unwrap();
+        let session = service.session(created.group, &owner).unwrap();
+        assert_eq!(session.genesis().unwrap(), None);
+        session.submit_genesis(&signed).unwrap();
+        // The same bytes again: an answer, not an error.
+        session.submit_genesis(&signed).unwrap();
+        let stored = service.genesis(created.group).unwrap().unwrap();
+        assert_eq!(stored.signed, signed);
+        assert!(stored.owner_unchanged);
+        // Other bytes, even a valid record, conflict.
+        let mut later = record(&created, &owner);
+        later.created_at = 2;
+        assert!(matches!(
+            session.submit_genesis(&later.signed_with(&owner).unwrap()),
+            Err(crate::Error::Policy(Conflict))
+        ));
+        assert_eq!(
+            service.genesis(created.group).unwrap().unwrap().signed,
+            signed
+        );
+    }
+
+    #[test]
+    fn records_naming_something_else_are_refused() {
+        let (_tmp, service, owner, created) = setup();
+        let session = service.session(created.group, &owner).unwrap();
+        let mut other_group = record(&created, &owner);
+        other_group.group = [0; 16];
+        let mut other_owner = record(&created, &owner);
+        other_owner.owner_stay = [0; 16];
+        for r in [other_group, other_owner] {
+            assert!(matches!(
+                session.submit_genesis(&r.signed_with(&owner).unwrap()),
+                Err(crate::Error::Policy(Denied))
+            ));
+        }
+        // Signed by another key than the session's.
+        let stranger = key(2);
+        let foreign = record(&created, &stranger).signed_with(&stranger).unwrap();
+        assert!(matches!(
+            session.submit_genesis(&foreign),
+            Err(crate::Error::Policy(Denied))
+        ));
+        assert!(matches!(
+            session.submit_genesis(b"not a record"),
+            Err(crate::Error::Policy(Denied))
+        ));
+        assert_eq!(service.genesis(created.group).unwrap(), None);
+    }
+
+    #[test]
+    fn a_group_from_before_this_build_never_takes_one() {
+        let (_tmp, service, owner, created) = setup();
+        // As if seeded by an older build: no genesis_allowed row.
+        service
+            .with(created.group, |db| {
+                db.execute("DELETE FROM genesis_allowed", [])?;
+                Ok(())
+            })
+            .unwrap();
+        let signed = record(&created, &owner).signed_with(&owner).unwrap();
+        let session = service.session(created.group, &owner).unwrap();
+        assert!(matches!(
+            session.submit_genesis(&signed),
+            Err(crate::Error::Policy(Denied))
+        ));
+        assert_eq!(service.genesis(created.group).unwrap(), None);
+    }
+
+    #[test]
+    fn an_owner_change_fences_the_record() {
+        let (_tmp, service, owner, created) = setup();
+        let signed = record(&created, &owner).signed_with(&owner).unwrap();
+        service
+            .session(created.group, &owner)
+            .unwrap()
+            .submit_genesis(&signed)
+            .unwrap();
+        // Ownership moves to another member.
+        service
+            .with(created.group, |db| {
+                db.execute(
+                    "UPDATE members SET role='member' WHERE id=?",
+                    [created.owner],
+                )?;
+                db.execute(
+                    "INSERT INTO members(id,display,role) VALUES(?,'Ada','owner')",
+                    [[5u8; 16]],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let stored = service.genesis(created.group).unwrap().unwrap();
+        assert!(!stored.owner_unchanged);
+    }
+
+    #[test]
+    fn a_revoked_creating_device_fences_the_record() {
+        let (_tmp, service, owner, created) = setup();
+        let signed = record(&created, &owner).signed_with(&owner).unwrap();
+        service
+            .session(created.group, &owner)
+            .unwrap()
+            .submit_genesis(&signed)
+            .unwrap();
+        service
+            .with(created.group, |db| {
+                db.execute("UPDATE devices SET revoked=1", [])?;
+                Ok(())
+            })
+            .unwrap();
+        assert!(
+            !service
+                .genesis(created.group)
+                .unwrap()
+                .unwrap()
+                .owner_unchanged
+        );
+    }
+}
