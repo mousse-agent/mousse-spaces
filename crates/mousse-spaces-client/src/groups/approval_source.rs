@@ -66,6 +66,19 @@ fn holds(state: &PolicyState, bot: &str, ability: &str, asker: &str) -> bool {
         })
 }
 
+/// Whether a right of `ability` names `asker` directly (not everyone, not a
+/// role): an explicit grant.
+fn named(state: &PolicyState, bot: &str, ability: &str, asker: &str) -> bool {
+    state
+        .rights
+        .iter()
+        .filter(|r| r.bot == bot && r.ability == ability)
+        .any(|r| {
+            r.to.iter()
+                .any(|s| matches!(s, Subject::Person { stay, .. } if stay == asker))
+        })
+}
+
 /// `owner_only`: a conversation of the owner and their bot alone, so the
 /// answer reaches nobody else. Otherwise an approval is needed. (The read
 /// set of another person's sources is not seen here, so `others_source` is
@@ -74,6 +87,36 @@ pub(crate) fn release(audience: &Audience, owner: &str, bot: &str) -> Release {
     let only_owner = audience.readers.len() == 1 && audience.readers[0].member_id == owner;
     let only_bot = audience.bots.len() == 1 && audience.bots[0].bot_id == bot;
     if !audience.everyone && !audience.later_read_earlier && only_owner && only_bot {
+        Release::OwnerOnly
+    } else {
+        Release::Approval
+    }
+}
+
+/// The release a card gets from the verified state now. `owner_only` (the
+/// reply goes out once drafted, with no decision) only when the asker is the
+/// bot's current owner, the conversation holds that owner and that bot
+/// alone (no everyone, no later readers), the state names this owner as the
+/// bot's, unpaused, and the owner holds both its `answer` and an explicit
+/// `private_answers` grant. Anything else needs the owner's decision.
+pub(crate) fn release_now(
+    state: &PolicyState,
+    audience: &Audience,
+    owner: &str,
+    bot: &str,
+    asker: &str,
+) -> Release {
+    let owned = state
+        .bots
+        .iter()
+        .any(|b| b.id == bot && b.owner.as_deref() == Some(owner) && !b.paused);
+    let alone = release(audience, owner, bot) == Release::OwnerOnly;
+    if alone
+        && owned
+        && asker == owner
+        && may_ask(state, bot, asker)
+        && named(state, bot, "private_answers", asker)
+    {
         Release::OwnerOnly
     } else {
         Release::Approval
@@ -184,7 +227,7 @@ pub(crate) async fn context(
     }
     let shaped = super::private::audience(&d, c.audience_version, c.starter, &c.readers, &c.bots)?;
     let audience: Audience = serde_json::from_value(shaped).map_err(|_| CHECK)?;
-    let release = release(&audience, &owner, &bot_hex);
+    let release = release_now(state, &audience, &owner, &bot_hex, &asker_hex);
     // On this server a membership's stay is its member ID.
     let stays = audience
         .readers
@@ -368,6 +411,92 @@ mod tests {
         let mut answer = right(vec![Subject::Everyone], None);
         answer.ability = "answer".into();
         assert!(!can_today(&state(vec![answer]), "b", "a"));
+    }
+
+    #[test]
+    fn only_the_current_owner_alone_with_both_grants_is_released_without_a_decision() {
+        let person = |ability: &str, stay: &str| {
+            let mut r = right(
+                vec![Subject::Person {
+                    person: "m".into(),
+                    stay: stay.into(),
+                }],
+                None,
+            );
+            r.ability = ability.into();
+            r
+        };
+        let bot = |owner: &str, paused: bool| super::super::policy::Bot {
+            id: "b".into(),
+            owner: Some(owner.into()),
+            operators: None,
+            paused,
+        };
+        let state = |rights: Vec<Right>, bots| PolicyState {
+            current: true,
+            group: "g".into(),
+            group_owner: "o".into(),
+            group_owner_term: None,
+            members: vec![],
+            roles: vec![],
+            places: vec![],
+            bots,
+            abilities: vec![],
+            rights,
+            rights_version: "rv".into(),
+            source_version: "sv".into(),
+            now: 1,
+        };
+        let both = || vec![person("answer", "o"), person("private_answers", "o")];
+        let alone = audience(&["o"], &["b"]);
+        let ok = state(both(), vec![bot("o", false)]);
+        assert_eq!(release_now(&ok, &alone, "o", "b", "o"), Release::OwnerOnly);
+        // Anyone else asking, or another reader or bot: a decision.
+        assert_eq!(release_now(&ok, &alone, "o", "b", "a"), Release::Approval);
+        let wider = audience(&["o", "a"], &["b"]);
+        assert_eq!(release_now(&ok, &wider, "o", "b", "o"), Release::Approval);
+        let bots = audience(&["o"], &["b", "c"]);
+        assert_eq!(release_now(&ok, &bots, "o", "b", "o"), Release::Approval);
+        let mut later = alone.clone();
+        later.later_read_earlier = true;
+        assert_eq!(release_now(&ok, &later, "o", "b", "o"), Release::Approval);
+        let mut everyone = alone.clone();
+        everyone.everyone = true;
+        assert_eq!(
+            release_now(&ok, &everyone, "o", "b", "o"),
+            Release::Approval
+        );
+        // Not this owner's bot now, or paused (its runner revoked).
+        let theirs = state(both(), vec![bot("x", false)]);
+        assert_eq!(
+            release_now(&theirs, &alone, "o", "b", "o"),
+            Release::Approval
+        );
+        let paused = state(both(), vec![bot("o", true)]);
+        assert_eq!(
+            release_now(&paused, &alone, "o", "b", "o"),
+            Release::Approval
+        );
+        // Both grants, and private answers named explicitly.
+        let no_private = state(vec![person("answer", "o")], vec![bot("o", false)]);
+        assert_eq!(
+            release_now(&no_private, &alone, "o", "b", "o"),
+            Release::Approval
+        );
+        let no_answer = state(vec![person("private_answers", "o")], vec![bot("o", false)]);
+        assert_eq!(
+            release_now(&no_answer, &alone, "o", "b", "o"),
+            Release::Approval
+        );
+        let mut to_all = person("answer", "o");
+        to_all.to = vec![Subject::Everyone];
+        let mut private_all = person("private_answers", "o");
+        private_all.to = vec![Subject::Everyone];
+        let implicit = state(vec![to_all, private_all], vec![bot("o", false)]);
+        assert_eq!(
+            release_now(&implicit, &alone, "o", "b", "o"),
+            Release::Approval
+        );
     }
 
     #[test]
