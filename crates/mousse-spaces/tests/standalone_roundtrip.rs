@@ -855,6 +855,19 @@ async fn storage_failure_is_private_until_group_access_is_established() {
     // Simulate the Group volume becoming unavailable after authentication.
     let directory = root.path().join("spaces").join(hex::encode(group.group));
     let offline = root.path().join("offline");
+    // Windows refuses to move a folder holding the file the server keeps
+    // open. A second link makes the store refuse that file and close it;
+    // without the link the folder can then be moved.
+    #[cfg(windows)]
+    {
+        let link = root.path().join("link");
+        std::fs::hard_link(directory.join("space.sqlite"), &link).unwrap();
+        assert!(matches!(
+            server.endpoint.open(&owner, group.group).await,
+            Err(Error::Denied)
+        ));
+        std::fs::remove_file(link).unwrap();
+    }
     std::fs::rename(&directory, &offline).unwrap();
     denied_before_access(&server.endpoint, group.group).await;
     // Even the owner's fresh proof cannot establish membership without storage.
