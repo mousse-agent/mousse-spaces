@@ -325,6 +325,18 @@ async fn serve(
                 // Taken again after the pause: a barrier may have dropped it.
                 if let Some(event) = queue.take_if_current(event) {
                     guarded(dog, &mut writer, &event)?;
+                    // A private change may be a request for this owner's
+                    // personal bot: raise its approval card, once.
+                    if let (Some(p), Some((group, conversation))) =
+                        (profile.as_mut(), private_change(&event))
+                    {
+                        p.raise_approvals(&group, Some(&conversation)).await;
+                        for ev in p.take_events() {
+                            if version >= 2 {
+                                guarded(dog, &mut writer, &ev)?;
+                            }
+                        }
+                    }
                 }
                 while watches.try_join_next().is_some() {}
                 continue;
@@ -399,6 +411,13 @@ async fn serve(
                                 running.insert(next_watch, task);
                                 value
                             });
+                    // Requests that reached this owner's bots while no watch
+                    // ran (a restart) get their cards now, once.
+                    if let Ok(value) = &result {
+                        if let Some(group) = value["groupId"].as_str() {
+                            p.raise_approvals(group, None).await;
+                        }
+                    }
                     // Hosted Groups raise pass events before the reply to `groups.watch`.
                     for ev in p.take_events() {
                         if version >= 2 {
@@ -428,6 +447,12 @@ async fn serve(
             } else {
                 let op = serde::de::value::StrDeserializer::<serde::de::value::Error>::new(&req.op);
                 let result = match Operation::deserialize(op) {
+                    // The runner's view of a personal bot: version 2 only.
+                    Ok(Operation::RightsRead)
+                        if version < 2 && mousse_spaces_client::runner_asked(input) =>
+                    {
+                        Err("access_denied")
+                    }
                     // Hosted Groups need events, so their operations are version 2 only.
                     Ok(op)
                         if version >= 2
@@ -455,6 +480,40 @@ async fn serve(
                                     | Operation::TransferPending
                                     | Operation::TransferAccept
                                     | Operation::TransferStatus
+                                    | Operation::ApprovalsDraftContext
+                                    | Operation::ApprovalsDraftSupply
+                                    | Operation::ApprovalsDraftFail
+                                    | Operation::OwnerRequests
+                                    | Operation::OwnerCommit
+                                    | Operation::OwnerJournalRead
+                                    | Operation::OwnerJournalAppend
+                                    | Operation::OwnerReceipts
+                                    | Operation::OwnerReceiptsRecord
+                                    | Operation::OwnerPublicationLookup
+                                    | Operation::OwnerPublicationCommit
+                                    | Operation::OwnerCurrent
+                                    | Operation::OwnerVerified
+                                    | Operation::WakeTake
+                                    | Operation::WakeVerified
+                                    | Operation::WakeOpen
+                                    | Operation::OwnerToolsObserve
+                                    | Operation::OwnerSession
+                                    | Operation::OwnerAccess
+                                    | Operation::OwnerReceipt
+                                    | Operation::PersonalList
+                                    | Operation::PersonalAdd
+                                    | Operation::PersonalStatus
+                                    | Operation::PhonePersonalReserve
+                                    | Operation::PhonePersonalConfirm
+                                    | Operation::PhonePersonalEnd
+                                    | Operation::PhonePersonalExpire
+                                    | Operation::PhonePersonalStatus
+                                    | Operation::PhonePersonalPending
+                                    | Operation::PhonePersonalRevoke
+                                    | Operation::ServersList
+                                    | Operation::ServersRemove
+                                    | Operation::ServerReview
+                                    | Operation::ServerTrust
                             ) =>
                     {
                         p.request(op, input).await.map_err(|e| e.code())
@@ -464,6 +523,13 @@ async fn serve(
                 // Pass events go just before the reply that raised them.
                 for ev in p.take_events() {
                     if version >= 2 {
+                        guarded(dog, &mut writer, &ev)?;
+                    }
+                }
+                // Wakes only to a version 2 desktop session; taken only then,
+                // so they wait for one rather than being lost.
+                if version >= 2 {
+                    for ev in p.take_wakes() {
                         guarded(dog, &mut writer, &ev)?;
                     }
                 }
@@ -488,6 +554,7 @@ async fn serve(
         } else {
             Err(INVALID)
         };
+        let greeted = req.op == "hello" && result.is_ok();
         let g = dog.arm();
         reply(&mut writer, req.id, result, req.parts)?;
         dog.disarm(g);
@@ -495,6 +562,17 @@ async fn serve(
         // so they can never be read as the end of a later watch.
         for event in queue.take_watches(&std::mem::take(&mut unwatched)) {
             guarded(dog, &mut writer, &event)?;
+        }
+        // After the first version 2 hello (so after a restart): draft jobs
+        // still waiting for this owner's desktop are announced again, with
+        // no watch needed. After the reply, never part of it; bounded.
+        if greeted && version >= 2 {
+            if let Some(p) = profile.as_mut() {
+                p.announce_drafts().await;
+                for ev in p.take_events() {
+                    guarded(dog, &mut writer, &ev)?;
+                }
+            }
         }
         if profile.is_none() {
             break;
@@ -757,6 +835,20 @@ fn test_event_delay() -> Option<Duration> {
         "MOUSSE_SPACES_STDIO_TEST_EVENT_DELAY_MS",
         Duration::from_secs(2),
     )
+}
+
+/// The Group and conversation of a watch's private-change notice.
+fn private_change(event: &Value) -> Option<(String, String)> {
+    if event["ev"] != "groups.changed"
+        || event["reason"] != "permissions"
+        || event["what"] != "private"
+    {
+        return None;
+    }
+    Some((
+        event["groupId"].as_str()?.to_owned(),
+        event["conversationId"].as_str()?.to_owned(),
+    ))
 }
 
 /// Queue one watch's events until it ends.

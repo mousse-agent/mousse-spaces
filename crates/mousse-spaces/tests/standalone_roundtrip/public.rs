@@ -204,6 +204,7 @@ async fn web_pki_accepts_a_host_name_behind_an_intermediate() {
         },
         server: key(1).public_key(),
         declare_features: true,
+        reach: spaces_client::Reach::Any,
     };
     e.open(&key(3), group).await.unwrap();
     // An optional pin is still enforced when given.

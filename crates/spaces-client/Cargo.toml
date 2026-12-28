@@ -10,6 +10,8 @@ workspace = true
 
 [dependencies]
 spaces-core.workspace = true
+# The confirmed access log a member reads through the server.
+groups-log = { path = "../groups-log", features = ["net"] }
 mousse-net-core.workspace = true
 tokio.workspace = true
 tokio-rustls.workspace = true
@@ -18,8 +20,14 @@ futures-util.workspace = true
 sha2.workspace = true
 getrandom.workspace = true
 thiserror.workspace = true
+spaces-seal = { path = "../spaces-seal" }
+data-encoding = "2"
 rustls-webpki = "0.103.17"
 webpki-roots = "1"
+
+[features]
+# Tests of dependents only: name what a host name resolves to.
+test-names = []
 
 [dev-dependencies]
 data-encoding = "2"

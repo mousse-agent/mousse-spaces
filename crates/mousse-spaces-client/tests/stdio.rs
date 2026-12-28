@@ -399,6 +399,44 @@ async fn pinned_child_reconciles_lost_reply_and_rechecks_access() {
     task.await.unwrap().unwrap();
 }
 
+/// A fresh install: profile.json names no server and no Plus issuers. The
+/// profile opens, offers server review and trust, lists nothing, and opens
+/// again after a restart with the same empty profile.json.
+#[test]
+fn an_empty_profile_opens_and_can_begin_trusting_a_server() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    #[cfg(unix)]
+    protect(dir, 0o700);
+    fs::write(
+        dir.join("profile.json"),
+        serde_json::to_vec(&json!({"version":1,"profileId":hex::encode([0x3c; 16])})).unwrap(),
+    )
+    .unwrap();
+    for _ in 0..2 {
+        let mut p = Pipe::start(dir);
+        p.hello();
+        let caps = mousse_spaces_client::CAPABILITIES;
+        for op in [
+            "groups.server.review",
+            "groups.server.trust",
+            "groups.join.preview",
+            "groups.connect",
+        ] {
+            assert!(caps.contains(&op), "{op}");
+        }
+        assert_eq!(
+            p.call("groups.list", &json!({}))["result"]["groups"],
+            json!([])
+        );
+        assert_eq!(
+            p.call("groups.join.preview", &json!({"locator":"x"}))["error"],
+            "invalid_request"
+        );
+        p.finish();
+    }
+}
+
 fn provision(dir: &Path, e: &spaces_client::Endpoint, profile: u8, groups: &[([u8; 16], u8)]) {
     let Trust::Pinned { ca, spki } = &e.trust else {
         unreachable!()
@@ -1538,9 +1576,42 @@ async fn watch_pushes_changes_only_to_a_version_2_parent() {
     protect(dir, 0o700);
     let mut store = Service::open(root.path()).unwrap();
     let g = store.create(&key(3), [1; 16], "Atlas", "Mina").unwrap();
+    store
+        .session(g.group, &key(3))
+        .unwrap()
+        .apply(
+            [2; 16],
+            1,
+            spaces_core::Command::Admit {
+                display: "Jo".into(),
+                key: key(4).public_key(),
+                admin: false,
+            },
+        )
+        .unwrap();
     let (e, stop, task) = serve(store).await;
     provision(dir, &e, 9, &[(g.group, 3)]);
     let general = hex::encode(g.general);
+
+    // Before the owner's first list there is no signed genesis: a member's
+    // watch names no private support (the field is absent, not false).
+    let jo_profile = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    protect(jo_profile.path(), 0o700);
+    provision(jo_profile.path(), &e, 10, &[(g.group, 4)]);
+    let mut jo = Pipe::start(jo_profile.path());
+    jo.hello();
+    let jo_handle = jo.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
+    let jo_watch = jo.call(
+        "groups.watch",
+        &json!({"groupId":jo_handle,"channelIds":[general]}),
+    );
+    assert_eq!(
+        jo_watch["result"],
+        json!({"groupId":jo_handle,"channels":[{"channelId":general,"head":"0"}],"watchId":"1"})
+    );
+    jo.0.stdin.take();
+    jo.finish();
 
     // Version 1 never sees the op or an event.
     let mut v1 = Pipe::start(dir);
@@ -1554,9 +1625,12 @@ async fn watch_pushes_changes_only_to_a_version_2_parent() {
     let mut p = Pipe::start(dir);
     p.hello();
     let started = p.call("groups.watch", &watch);
+    // The owner's first list sent the Group's local genesis, so the server
+    // offers private conversations to this watch.
     assert_eq!(
         started["result"],
-        json!({"groupId":handle,"channels":[{"channelId":general,"head":"0"}],"watchId":"1"})
+        json!({"groupId":handle,"channels":[{"channelId":general,"head":"0"}],
+            "private":true,"watchId":"1"})
     );
     // A message from another session arrives unsolicited.
     let owner = key(3);
@@ -1714,17 +1788,16 @@ async fn watch_events_start_strictly_after_the_acknowledged_heads() {
     let busy = hex::encode(ids[0]);
     let watch =
         json!({"groupId":handle,"channelIds":ids.iter().map(hex::encode).collect::<Vec<_>>()});
-    // Keep posting to the first channel while the watch starts.
-    let running = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
-    let flag = running.clone();
-    let poster = tokio::spawn(async move {
-        let owner = key(3);
-        while flag.load(std::sync::atomic::Ordering::SeqCst) {
+    // A fixed number of posts, never racing the watch: five before it
+    // starts, three once it has answered, so all that is read after the
+    // acknowledged head fits one page.
+    let post = |n: usize| {
+        let e = e.clone();
+        let ids = ids.clone();
+        async move {
+            let owner = key(3);
             let mut writer = e.open(&owner, group).await.unwrap();
-            for _ in 0..100 {
-                if !flag.load(std::sync::atomic::Ordering::SeqCst) {
-                    break;
-                }
+            for _ in 0..n {
                 let draft = writer.prepare(ids[0], "x").unwrap();
                 writer
                     .transmit(&draft)
@@ -1735,22 +1808,22 @@ async fn watch_events_start_strictly_after_the_acknowledged_heads() {
                     .unwrap();
             }
         }
-    });
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    };
+    post(5).await;
     let ack = tokio::task::block_in_place(|| p.call("groups.watch", &watch));
     let acked: u64 = ack["result"]["channels"][0]["head"]
         .as_str()
         .unwrap()
         .parse()
         .unwrap();
+    assert_eq!(acked, 5, "{ack}");
+    post(3).await;
     let first = tokio::task::block_in_place(|| loop {
         let frame = p.next_frame();
         if frame["channelId"] == busy {
             break frame;
         }
     });
-    running.store(false, std::sync::atomic::Ordering::SeqCst);
-    poster.await.unwrap();
     let head: u64 = first["head"].as_str().unwrap().parse().unwrap();
     // Notices that wait for the parent are merged to the newest head, so the
     // first one can be further on. Nothing is skipped: what is read after the
@@ -2327,6 +2400,7 @@ async fn a_bot_reads_live_mentions_from_its_start_and_replies_once_per_op() {
         .unwrap()
         .try_into()
         .unwrap();
+    answer_everyone(&mut p, &handle, &bot);
 
     // A person mentions the bot before it ever ran: context, never an invocation.
     let owner = key(3);
@@ -2391,7 +2465,7 @@ async fn a_bot_reads_live_mentions_from_its_start_and_replies_once_per_op() {
 
     // A reply is journaled under its opId: a retry reads its status and never sends twice.
     let reply = json!({"groupId":handle,"botId":bot,"opId":"reply-1","channelId":general,
-        "text":"On it"});
+        "text":"On it","replyTo":hex::encode(ask.id())});
     let sent = p.call("groups.bots.reply", &reply)["result"].clone();
     assert_eq!(sent["messageId"].as_str().unwrap().len(), 32);
     assert_eq!(p.call("groups.bots.reply", &reply)["result"], sent);
@@ -2469,6 +2543,40 @@ async fn bot_group(
     (e, stop, task, group, ids, p, handle, bot, registered)
 }
 
+/// Let every member ask `bot` for answers. A bot's reply commits only when
+/// it names a mention of the bot whose author may ask it now, and nobody may
+/// until an editor grants the answer right.
+fn answer_everyone(p: &mut Pipe, handle: &Value, bot: &Value) {
+    let at = json!({"groupId":handle,"botId":bot});
+    let read = p.call("groups.rights.read", &at)["result"].clone();
+    let save = json!({"groupId":handle,"opId":format!("answer-{}", bot.as_str().unwrap()),
+        "expectedVersion":read["version"],"botId":bot,
+        "abilities":[{"abilityId":"answer","version":1,"to":[{"kind":"everyone"}]}]});
+    let saved = p.call("groups.rights.save", &save)["result"].clone();
+    assert_eq!(saved["set"], true, "{saved}");
+}
+
+/// This profile's member mentions `bot` in `channel`: what a reply may answer.
+fn mention(p: &mut Pipe, handle: &Value, channel: &str, bot: &Value, op: &str) -> Value {
+    let send = json!({"groupId":handle,"channelId":channel,"clientMessageId":op,
+        "text":"Helper, a moment?","mentions":[bot]});
+    let id = p.call("groups.send", &send)["result"]["messageId"].clone();
+    assert!(id.is_string(), "{id}");
+    id
+}
+
+/// The same, as a signed command of the Group's owner.
+async fn grant_everyone(writer: &mut spaces_client::Client<'_>, op: [u8; 16], bot: [u8; 16]) {
+    let right = spaces_core::rights::AnswerRight {
+        everyone: true,
+        ..Default::default()
+    };
+    writer
+        .command(op, spaces_core::wire::Action::SetAnswerRight { bot, right })
+        .await
+        .unwrap();
+}
+
 fn count(dir: &Path, sql: &str) -> i64 {
     rusqlite::Connection::open(dir.join("client.sqlite"))
         .unwrap()
@@ -2539,11 +2647,15 @@ async fn removing_a_bot_forgets_its_start_and_replies_also_through_status() {
     let dir = profile.path();
     #[cfg(unix)]
     protect(dir, 0o700);
-    let (_e, stop, task, _group, ids, mut p, handle, bot, registered) = bot_group(dir).await;
+    let (_e, stop, task, _group, ids, mut p, handle, bot, _) = bot_group(dir).await;
+    answer_everyone(&mut p, &handle, &bot);
+    let asked = mention(&mut p, &handle, &hex::encode(ids[0]), &bot, "ask-1");
     let reply = json!({"groupId":handle,"botId":bot,"opId":"reply-1",
-        "channelId":hex::encode(ids[0]),"text":"On it"});
+        "channelId":hex::encode(ids[0]),"text":"On it","replyTo":asked});
     assert!(p.call("groups.bots.reply", &reply)["result"].is_object());
-    let remove = json!({"groupId":handle,"opId":"bot-2","expectedRevision":registered["revision"],
+    // The grant moved the revision on from the registration's.
+    let info = p.call("groups.info", &json!({"groupId":handle}))["result"].clone();
+    let remove = json!({"groupId":handle,"opId":"bot-2","expectedRevision":info["revision"],
         "botId":bot});
     assert!(p.call("groups.bots.remove", &remove)["result"].is_object());
     close(p);
@@ -2580,8 +2692,10 @@ async fn the_reply_journal_keeps_only_small_receipts_and_never_fills_up() {
     protect(dir, 0o700);
     let (_e, stop, task, _group, ids, mut p, handle, bot, _) = bot_group(dir).await;
     let channel = hex::encode(ids[0]);
+    answer_everyone(&mut p, &handle, &bot);
+    let asked = mention(&mut p, &handle, &channel, &bot, "ask-1");
     let reply = json!({"groupId":handle,"botId":bot,"opId":"reply-1","channelId":channel,
-        "text":"On it"});
+        "text":"On it","replyTo":asked});
     assert!(p.call("groups.bots.reply", &reply)["result"].is_object());
     close(p);
     // Once committed, only a receipt is kept: no signed draft.
@@ -3340,6 +3454,7 @@ async fn watch_passes_live_mentions_only_when_present() {
         .unwrap()
         .unwrap();
     let bot_hex = hex::encode(bot);
+    grant_everyone(&mut writer, [13; 16], bot).await;
 
     let mut p = Pipe::start(dir);
     p.hello();
@@ -3405,11 +3520,11 @@ async fn watch_passes_live_mentions_only_when_present() {
             "messageId":hex::encode(mentioned.id()),"watchId":"2"})
     );
 
-    // 3. Bot reply with no mentions: mentions field is omitted.
+    // 3. Bot reply with no mentions, answering the one above: mentions field is omitted.
     let mut runner = e.open_bot(&bot_key, g.group).await.unwrap();
     let reply = runner.prepare_reply(g.general, "All good", vec![]).unwrap();
     runner
-        .transmit(&reply)
+        .transmit_reply(&reply, Some(mentioned.id()))
         .await
         .unwrap()
         .acknowledge()
@@ -3458,6 +3573,7 @@ async fn bot_looks_and_message_meta_are_opt_in() {
         .unwrap()
         .unwrap();
     let bot_hex = hex::encode(bot);
+    grant_everyone(&mut writer, [13; 16], bot).await;
     let mentioned = writer
         .prepare_mentioning(g.general, "Helper ping", vec![bot])
         .unwrap();
@@ -3471,7 +3587,7 @@ async fn bot_looks_and_message_meta_are_opt_in() {
     let mut runner = e.open_bot(&bot_key, g.group).await.unwrap();
     let reply = runner.prepare_reply(g.general, "Ready", vec![]).unwrap();
     runner
-        .transmit(&reply)
+        .transmit_reply(&reply, Some(mentioned.id()))
         .await
         .unwrap()
         .acknowledge()
@@ -3500,12 +3616,12 @@ async fn bot_looks_and_message_meta_are_opt_in() {
         &json!({
             "groupId": handle,
             "opId": "look-1",
-            "expectedRevision": "2",
+            "expectedRevision": "3",
             "botId": bot_hex,
             "look": look
         }),
     );
-    assert_eq!(set["result"]["revision"], "3");
+    assert_eq!(set["result"]["revision"], "4");
     // Without includeLook, groups.info keeps the original shape.
     let plain_info = p.call("groups.info", &json!({"groupId": handle}));
     assert!(plain_info["result"]["bots"][0].get("look").is_none());
@@ -3791,11 +3907,14 @@ async fn moderator_registers_a_members_bot_and_the_owner_approves_and_runs_it() 
         &json!({"groupId":ada_handle,"botId":bot_id})
     )["result"]["start"]
         .is_string());
-    assert!(ada
-        .call(
-            "groups.bots.reply",
-            &json!({"groupId":ada_handle,"botId":bot_id,"opId":"rep-1","channelId":general,"text":"Hello from AdaBot"})
-        )["result"]["messageId"]
+    // Mina, the owner, lets everyone ask it; Ada asks, and the bot answers that.
+    answer_everyone(&mut mina, &mina_handle, &json!(bot_id));
+    let asked = mention(&mut ada, &ada_handle, &general, &json!(bot_id), "ask-1");
+    assert!(ada.call(
+        "groups.bots.reply",
+        &json!({"groupId":ada_handle,"botId":bot_id,"opId":"rep-1","channelId":general,
+                "text":"Hello from AdaBot","replyTo":asked})
+    )["result"]["messageId"]
         .is_string());
     assert_eq!(
         mina.call(
@@ -4141,6 +4260,7 @@ async fn sent_text_never_reaches_the_disk_and_a_killed_client_still_retries_once
         .unwrap()
         .try_into()
         .unwrap();
+    answer_everyone(&mut p, &handle, &bot);
     close(p);
     // The acknowledgement cannot be saved: both messages commit, and their outcome stays unknown here.
     database(dir)
@@ -4153,9 +4273,20 @@ async fn sent_text_never_reaches_the_disk_and_a_killed_client_still_retries_once
     p.hello();
     let send = json!({"groupId":handle,"channelId":hex::encode(ids[0]),"clientMessageId":"m-1",
         "text":format!("{SENT} \u{1F600}\nline"),"mentions":[hex::encode(bot_id)]});
-    let reply = json!({"groupId":handle,"botId":bot,"opId":"r-1","channelId":hex::encode(ids[0]),
-        "text":REPLY});
     assert_eq!(p.call("groups.send", &send)["error"], "storage_unavailable");
+    // The message committed: the reply answers it.
+    let asked = e
+        .open(&key(3), group)
+        .await
+        .unwrap()
+        .history(ids[0], None)
+        .await
+        .unwrap()
+        .rows[0]
+        .message
+        .id;
+    let reply = json!({"groupId":handle,"botId":bot,"opId":"r-1","channelId":hex::encode(ids[0]),
+        "text":REPLY,"replyTo":hex::encode(asked)});
     assert_eq!(
         p.call("groups.bots.reply", &reply)["error"],
         "storage_unavailable"
@@ -4213,7 +4344,8 @@ async fn text_stored_by_an_earlier_version_is_wiped_and_every_message_still_retr
     let dir = profile.path();
     #[cfg(unix)]
     protect(dir, 0o700);
-    let (e, stop, task, group, ids, p, handle, bot, _) = bot_group(dir).await;
+    let (e, stop, task, group, ids, mut p, handle, bot, _) = bot_group(dir).await;
+    answer_everyone(&mut p, &handle, &bot);
     close(p);
     let scope = handle.as_str().unwrap();
     let bot_id: [u8; 16] = hex::decode(bot.as_str().unwrap())
@@ -4252,8 +4384,9 @@ async fn text_stored_by_an_earlier_version_is_wiped_and_every_message_still_retr
         runner.prepare_reply(ids[0], REPLY, vec![]).unwrap(),
         runner.prepare_reply(ids[0], REPLY, vec![]).unwrap(),
     ];
+    // Both answer the acknowledged mention.
     runner
-        .transmit(&replies[0])
+        .transmit_reply(&replies[0], Some(acked.id()))
         .await
         .unwrap()
         .acknowledge()
@@ -4307,7 +4440,13 @@ async fn text_stored_by_an_earlier_version_is_wiped_and_every_message_still_retr
                 bot_id,
                 op,
                 ids[0],
-                sha2::Sha256::digest(REPLY).to_vec(),
+                // As kept for a reply naming the mention it answers.
+                sha2::Sha256::new()
+                    .chain_update(b"mousse reply to v1")
+                    .chain_update(acked.id())
+                    .chain_update(REPLY)
+                    .finalize()
+                    .to_vec(),
                 draft.id(),
                 draft.record(),
                 REPLY
@@ -4392,7 +4531,7 @@ async fn text_stored_by_an_earlier_version_is_wiped_and_every_message_still_retr
             let sent = p.call(
                 "groups.bots.reply",
                 &json!({"groupId":handle,"botId":bot,"opId":op,"channelId":hex::encode(ids[0]),
-                    "text":REPLY}),
+                    "text":REPLY,"replyTo":hex::encode(acked.id())}),
             )["result"]
                 .clone();
             assert_eq!(sent["messageId"], hex::encode(draft.id()), "{op}");
@@ -5517,19 +5656,24 @@ async fn a_wiped_profile_is_not_written_again_by_an_open_or_by_what_this_version
     let dir = profile.path();
     #[cfg(unix)]
     protect(dir, 0o700);
-    let (_e, stop, task, _group, ids, p, handle, bot, _) = bot_group(dir).await;
+    let (_e, stop, task, _group, ids, mut p, handle, bot, _) = bot_group(dir).await;
+    answer_everyone(&mut p, &handle, &bot);
     close(p);
     assert!(!open_writes(dir));
     let channel = hex::encode(ids[0]);
     let mut p = Pipe::start(dir);
     p.hello();
     // Outlines of both lengths, a reply, and an edit.
+    let mut asked = Value::Null;
     for (id, mentions) in [("plain", json!([])), ("mentioning", json!([bot]))] {
         let send = json!({"groupId":handle,"channelId":channel,"clientMessageId":id,
             "text":SENT,"mentions":mentions});
-        assert!(p.call("groups.send", &send)["result"].is_object());
+        let sent = p.call("groups.send", &send)["result"].clone();
+        assert!(sent.is_object());
+        asked = sent["messageId"].clone();
     }
-    let reply = json!({"groupId":handle,"botId":bot,"opId":"r-1","channelId":channel,"text":REPLY});
+    let reply = json!({"groupId":handle,"botId":bot,"opId":"r-1","channelId":channel,"text":REPLY,
+        "replyTo":asked});
     assert!(p.call("groups.bots.reply", &reply)["result"].is_object());
     let mute = json!({"groupId":handle,"opId":"mute","channelId":channel,"muted":true});
     assert!(p.call("groups.channels.mute", &mute)["result"].is_object());
@@ -5867,6 +6011,11 @@ async fn a_send_whose_answer_was_lost_is_named_once_and_only_on_its_own_device()
     assert_eq!(observer.history(g.general, None).await.unwrap().head, 2);
     p.finish();
     other.finish();
+    drop((observer, relay));
+    // Read every file once the server has closed them: Windows refuses
+    // reads of a file a running server holds locked.
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
     // The server never learned the local ID.
     let mut looked = 0;
     let mut folders = vec![root.path().to_owned()];
@@ -5884,9 +6033,6 @@ async fn a_send_whose_answer_was_lost_is_named_once_and_only_on_its_own_device()
         }
     }
     assert!(looked > 0);
-    drop((observer, relay));
-    stop.send(()).unwrap();
-    task.await.unwrap().unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -6084,9 +6230,11 @@ async fn a_record_that_disagrees_with_the_message_names_nothing() {
     send["clientMessageId"] = json!("real");
     send["text"] = json!("Helper, are you there?");
     send["mentions"] = json!([hex::encode(bot)]);
-    assert_eq!(p.call("groups.send", &send)["result"]["sequence"], "1");
+    answer_everyone(&mut p, &handle, &json!(hex::encode(bot)));
+    let asked = p.call("groups.send", &send)["result"].clone();
+    assert_eq!(asked["sequence"], "1");
     let reply = json!({"groupId":handle,"botId":hex::encode(bot),"opId":"r-1",
-        "channelId":hex::encode(general),"text":"Yes"});
+        "channelId":hex::encode(general),"text":"Yes","replyTo":asked["messageId"]});
     assert_eq!(
         p.call("groups.bots.reply", &reply)["result"]["sequence"],
         "2"
@@ -6905,8 +7053,10 @@ async fn roles_and_a_bots_answer_right_decide_whom_it_answers() {
         p.call("groups.rights.save", &deploy)["error"],
         "invalid_request"
     );
+    // `about` and `skills` belong to the contract's BotRightsChange; a
+    // field outside it is still refused.
     let mut extra = grant("right-5", version, json!([]));
-    extra["about"] = json!("words");
+    extra["unknown"] = json!("words");
     assert_eq!(
         p.call("groups.rights.save", &extra)["error"],
         "invalid_request"
@@ -6922,6 +7072,1510 @@ async fn roles_and_a_bots_answer_right_decide_whom_it_answers() {
     )["result"]
         .clone();
     assert_eq!(removed["roles"], json!([]));
+    close(p);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+/// D1–D4: an admin sees who holds a Group bot's answer right; once demoted,
+/// the next read shows no holders and no edit, and the watch says to read
+/// rights again without naming anything.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_demoted_admin_gets_no_holder_list_after_the_change() {
+    let root = tempfile::tempdir().unwrap();
+    let profile = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    protect(profile.path(), 0o700);
+    let mut store = Service::open(root.path()).unwrap();
+    let mina = key(3);
+    let g = store.create(&mina, [1; 16], "Atlas", "Mina").unwrap();
+    let admit = Command::Admit {
+        display: "Jo".into(),
+        admin: true,
+        key: key(4).public_key(),
+    };
+    let jo = store
+        .session(g.group, &mina)
+        .unwrap()
+        .apply([2; 16], 1, admit)
+        .unwrap()
+        .id;
+    let (e, stop, task) = serve(store).await;
+    let mut owner = e.open(&mina, g.group).await.unwrap();
+    let bot = owner
+        .command(
+            [3; 16],
+            Action::RegisterBot {
+                name: "Helper".into(),
+                key: key(20).public_key(),
+                owner: g.owner,
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let right = spaces_core::rights::AnswerRight {
+        people: vec![jo],
+        ..Default::default()
+    };
+    owner
+        .command([4; 16], Action::SetAnswerRight { bot, right })
+        .await
+        .unwrap();
+
+    provision(profile.path(), &e, 9, &[(g.group, 4)]);
+    let mut p = Pipe::start(profile.path());
+    p.hello();
+    let handle = p.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
+    let at = json!({"groupId":handle,"botId":hex::encode(bot)});
+    let before = p.call("groups.rights.read", &at)["result"].clone();
+    assert_eq!(before["canEdit"], true);
+    assert_eq!(
+        before["abilities"][0]["to"],
+        json!([{"kind":"person","memberId":hex::encode(jo)}])
+    );
+
+    let watch = json!({"groupId":handle,"channelIds":[hex::encode(g.general)]});
+    let watch_id = p.call("groups.watch", &watch)["result"]["watchId"].clone();
+    owner
+        .command(
+            [5; 16],
+            Action::SetAdmin {
+                member: jo,
+                admin: false,
+            },
+        )
+        .await
+        .unwrap();
+    // The revision, then a bare notice to read rights again.
+    let revision = tokio::task::block_in_place(|| p.next_frame());
+    assert_eq!(revision["reason"], "revision", "{revision}");
+    let notice = tokio::task::block_in_place(|| p.next_frame());
+    assert_eq!(
+        notice,
+        json!({"ev":"groups.changed","reason":"permissions","what":"rights",
+            "groupId":handle,"watchId":watch_id})
+    );
+
+    let after = p.call("groups.rights.read", &at)["result"].clone();
+    assert_eq!(after["canEdit"], false, "{after}");
+    let text = after.to_string();
+    assert!(!text.contains(&hex::encode(jo)), "no holder named: {text}");
+    p.finish();
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+/// Personal bot admission is desktop (version 2) only. The owner's first
+/// list sends the creating device's Local genesis, so the Group is verified
+/// and the roster is shown. (A Group with no verified genesis fails closed:
+/// `an_ordinary_member_cannot_add_a_personal_bot_yet`.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn personal_admission_is_version_2_only_and_verified_after_the_first_list() {
+    let profile = tempfile::tempdir().unwrap();
+    let dir = profile.path();
+    #[cfg(unix)]
+    protect(dir, 0o700);
+    let (_e, stop, task, _group, _ids) = one_group(dir, 1).await;
+
+    let mut v1 = Pipe::start(dir);
+    v1.call("hello", &json!({"version":1}));
+    let handle = v1.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
+    let group = json!({"groupId":handle});
+    assert_eq!(
+        v1.call("groups.personal.list", &group)["error"],
+        "unsupported"
+    );
+    v1.0.stdin.take();
+    v1.finish();
+
+    let mut p = Pipe::start(dir);
+    p.hello();
+    p.call("groups.list", &json!({}));
+    let me = p.call("groups.info", &group)["result"]["myMemberId"].clone();
+    let listed = p.call("groups.personal.list", &group);
+    assert_eq!(listed["result"]["owner"], me, "{listed}");
+    assert!(listed["result"]["snapshotId"].is_string(), "{listed}");
+    close(p);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+/// A Group without a verified genesis has no authority to show a roster
+/// for consent: an ordinary member (as anyone) gets `cannot_check` for list
+/// and add, and nothing is registered. (In keeper mode non-editors stay
+/// refused until a verified consent view exists: release blocker.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_ordinary_member_cannot_add_a_personal_bot_yet() {
+    let root = Box::leak(Box::new(tempfile::tempdir().unwrap()));
+    let mut store = Service::open(root.path()).unwrap();
+    let g = store.create(&key(3), [1; 16], "Atlas", "Mina").unwrap();
+    let admit = Command::Admit {
+        display: "Jo".into(),
+        key: key(4).public_key(),
+        admin: false,
+    };
+    store
+        .session(g.group, &key(3))
+        .unwrap()
+        .apply([3; 16], 1, admit)
+        .unwrap();
+    let (e, stop, task) = serve(store).await;
+    let profile = tempfile::tempdir().unwrap();
+    let dir = profile.path();
+    #[cfg(unix)]
+    protect(dir, 0o700);
+    provision(dir, &e, 8, &[(g.group, 4)]);
+    let mut jo = Pipe::start(dir);
+    jo.hello();
+    let handle = jo.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
+    let group = json!({"groupId":handle});
+    let info = jo.call("groups.info", &group)["result"].clone();
+    assert_eq!(info["role"], "member", "{info}");
+    assert_eq!(
+        jo.call("groups.personal.list", &group)["error"],
+        "cannot_check"
+    );
+    let add = json!({"groupId":handle,"channelId":"05".repeat(16),"mousseBotId":"bot-notes",
+        "opId":"add-1","snapshotId":"0".repeat(64),"rolesVersion":1,"digest":"d".repeat(64),
+        "admission":{"owner":info["myMemberId"],"name":"Notes","about":"","skills":[],"grants":[]}});
+    assert_eq!(
+        jo.call("groups.personal.add", &add)["error"],
+        "cannot_check"
+    );
+    close(jo);
+    assert_eq!(count(dir, "SELECT count(*) FROM bot_keys"), 0);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+/// Sign and store a genesis naming no keepers, as the creating device does:
+/// the Group is in local mode.
+fn local_genesis(store: &Service, group: [u8; 16], owner: [u8; 16], device: u8) {
+    let record = spaces_core::wire::genesis::GenesisRecord {
+        group,
+        owner_device: key(device).public_key(),
+        owner_stay: owner,
+        // The test server signs as key 1 (`common::Loopback`): a local
+        // receipt verifies only against the writer the genesis names.
+        writer: key(1).public_key().fingerprint(),
+        created_at: 1,
+        keepers: None,
+        local: true,
+    };
+    let signed = record.signed_with(&key(device)).unwrap();
+    store
+        .session(group, &key(device))
+        .unwrap()
+        .submit_genesis(&signed)
+        .unwrap();
+}
+
+/// D7 in local mode against a real server (a verified genesis with no
+/// keepers, this server as writer): a stale roster is refused with nothing
+/// registered; the add completes with one visible bot in its channel; a
+/// lost reply's retry returns the same bot; changed choices under the same
+/// opId conflict; a second add for the same bot is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_local_mode_personal_add_refuses_stale_and_conflicting_requests_around_one_bot() {
+    let root = Box::leak(Box::new(tempfile::tempdir().unwrap()));
+    let mut store = Service::open(root.path()).unwrap();
+    let g = store.create(&key(3), [1; 16], "Atlas", "Mina").unwrap();
+    local_genesis(&store, g.group, g.owner, 3);
+    let (e, stop, task) = serve(store).await;
+    let profile = tempfile::tempdir().unwrap();
+    let dir = profile.path();
+    #[cfg(unix)]
+    protect(dir, 0o700);
+    provision(dir, &e, 9, &[(g.group, 3)]);
+    let mut p = Pipe::start(dir);
+    p.hello();
+    let handle = p.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
+    let group = json!({"groupId":handle});
+    let me = p.call("groups.info", &group)["result"]["myMemberId"].clone();
+    let listed = p.call("groups.personal.list", &group);
+    let roster = listed["result"].clone();
+    assert_eq!(roster["owner"], me, "{listed}");
+    let add = json!({"groupId":handle,"channelId":hex::encode(g.general),"mousseBotId":"bot-notes",
+        "opId":"add-1","snapshotId":roster["snapshotId"],"rolesVersion":roster["rolesVersion"],
+        "digest":"d".repeat(64),
+        "admission":{"owner":me,"name":"Notes","about":"","skills":[],"grants":[]}});
+    // A roster other than the one shown: refused before anything is written.
+    let mut stale = add.clone();
+    stale["opId"] = json!("add-0");
+    stale["snapshotId"] = json!("0".repeat(64));
+    assert_eq!(
+        p.call("groups.personal.add", &stale)["error"],
+        "stale_revision"
+    );
+    assert_eq!(p.call("groups.info", &group)["result"]["bots"], json!([]));
+    // The add completes: one visible bot, in its (general) channel.
+    let added = p.call("groups.personal.add", &add);
+    let bot = added["result"]["botId"].clone();
+    assert!(bot.is_string(), "{added}");
+    assert_eq!(added["result"]["placed"], true, "{added}");
+    let bots = p.call("groups.info", &group)["result"]["bots"].clone();
+    assert_eq!(bots.as_array().unwrap().len(), 1, "{bots}");
+    // A lost reply: the identical retry returns the same bot, no second one.
+    assert_eq!(p.call("groups.personal.add", &add)["result"]["botId"], bot);
+    let status = json!({"groupId":handle,"opId":"add-1","digest":"d".repeat(64)});
+    let s = p.call("groups.personal.status", &status)["result"].clone();
+    assert_eq!(
+        (s["state"].clone(), s["botId"].clone()),
+        (json!("committed"), bot.clone())
+    );
+    // Changed choices under the same opId conflict and change nothing.
+    let mut changed = add.clone();
+    changed["digest"] = json!("e".repeat(64));
+    assert_eq!(
+        p.call("groups.personal.add", &changed)["error"],
+        "id_conflict"
+    );
+    // Another add for the same bot: one final admission.
+    let again_roster = p.call("groups.personal.list", &group)["result"].clone();
+    assert_eq!(again_roster["joined"], json!(["bot-notes"]));
+    let mut again = add.clone();
+    again["opId"] = json!("add-2");
+    again["snapshotId"] = again_roster["snapshotId"].clone();
+    again["rolesVersion"] = again_roster["rolesVersion"].clone();
+    assert_eq!(
+        p.call("groups.personal.add", &again)["error"],
+        "not_available"
+    );
+    assert_eq!(
+        p.call("groups.info", &group)["result"]["bots"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    close(p);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+/// In local mode an ordinary member reads the roster for consent too: the
+/// server, the Group's one authority, shows role joins to every member.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_ordinary_member_reads_the_roster_in_local_mode() {
+    let root = Box::leak(Box::new(tempfile::tempdir().unwrap()));
+    let mut store = Service::open(root.path()).unwrap();
+    let g = store.create(&key(3), [1; 16], "Atlas", "Mina").unwrap();
+    local_genesis(&store, g.group, g.owner, 3);
+    let admit = Command::Admit {
+        display: "Jo".into(),
+        key: key(4).public_key(),
+        admin: false,
+    };
+    store
+        .session(g.group, &key(3))
+        .unwrap()
+        .apply([3; 16], 1, admit)
+        .unwrap();
+    let (e, stop, task) = serve(store).await;
+    let profile = tempfile::tempdir().unwrap();
+    let dir = profile.path();
+    #[cfg(unix)]
+    protect(dir, 0o700);
+    provision(dir, &e, 8, &[(g.group, 4)]);
+    let mut jo = Pipe::start(dir);
+    jo.hello();
+    let handle = jo.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
+    let group = json!({"groupId":handle});
+    let me = jo.call("groups.info", &group)["result"]["myMemberId"].clone();
+    let listed = jo.call("groups.personal.list", &group);
+    assert_eq!(listed["result"]["owner"], me, "{listed}");
+    close(jo);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+/// The owner directive's proof: a self-hosted Group in local mode admits a
+/// personal bot, with exactly one visible bot placed in its channel.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_local_mode_personal_add_completes_with_one_visible_bot() {
+    let root = Box::leak(Box::new(tempfile::tempdir().unwrap()));
+    let mut store = Service::open(root.path()).unwrap();
+    let g = store.create(&key(3), [1; 16], "Atlas", "Mina").unwrap();
+    local_genesis(&store, g.group, g.owner, 3);
+    let (e, stop, task) = serve(store).await;
+    let profile = tempfile::tempdir().unwrap();
+    let dir = profile.path();
+    #[cfg(unix)]
+    protect(dir, 0o700);
+    provision(dir, &e, 9, &[(g.group, 3)]);
+    let mut p = Pipe::start(dir);
+    p.hello();
+    let handle = p.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
+    let group = json!({"groupId":handle});
+    let info = p.call("groups.info", &group)["result"].clone();
+    let me = info["myMemberId"].clone();
+    let general = hex::encode(g.general);
+    let roster = p.call("groups.personal.list", &group)["result"].clone();
+    let add = json!({"groupId":handle,"channelId":general,"mousseBotId":"bot-notes",
+        "opId":"add-1","snapshotId":roster["snapshotId"],"rolesVersion":roster["rolesVersion"],
+        "digest":"d".repeat(64),
+        "admission":{"owner":me,"name":"Notes","about":"","skills":[],"grants":[]}});
+    let added = p.call("groups.personal.add", &add);
+    let bot = added["result"]["botId"].clone();
+    assert!(bot.is_string(), "{added}");
+    let bots = p.call("groups.info", &group)["result"]["bots"].clone();
+    assert_eq!(bots.as_array().unwrap().len(), 1, "{bots}");
+    assert_eq!(bots[0]["botId"], bot);
+    assert_eq!(p.call("groups.personal.add", &add)["result"]["botId"], bot);
+    let rights =
+        p.call("groups.rights.read", &json!({"groupId":handle,"botId":bot}))["result"].clone();
+    assert_eq!(rights["personal"], true, "{rights}");
+    close(p);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+/// A local-mode Group of Mina's with Kim and Lee and an empty Design role:
+/// its store, Group, the two members and the role. The personal bot is
+/// admitted by the test's own profile ([`admit_notes`]).
+fn agreement_group(root: &Path) -> (Service, spaces_store::Created, [u8; 16], [u8; 16], [u8; 16]) {
+    let mut store = Service::open(root).unwrap();
+    let g = store.create(&key(3), [1; 16], "Atlas", "Mina").unwrap();
+    local_genesis(&store, g.group, g.owner, 3);
+    let mina = store.session(g.group, &key(3)).unwrap();
+    let rev = |s: &spaces_store::Session<'_>| s.view().unwrap().revision;
+    let admit = |n: u8, op: u8| {
+        let r = rev(&mina);
+        mina.apply(
+            [op; 16],
+            r,
+            Command::Admit {
+                display: format!("P{n}"),
+                key: key(n).public_key(),
+                admin: false,
+            },
+        )
+        .unwrap()
+        .id
+    };
+    let kim = admit(4, 2);
+    let lee = admit(5, 3);
+    let role = [0xd5; 16];
+    mina.apply(
+        [4; 16],
+        rev(&mina),
+        Command::SaveRole {
+            role,
+            name: "Design".into(),
+            members: vec![],
+        },
+    )
+    .unwrap();
+    (store, g, kim, lee, role)
+}
+
+/// Mina's personal bot Notes, admitted for real with `answer` to Design
+/// while it is empty; then Kim and Lee join Design, so each join waits for
+/// Mina's agreement. Returns the bot ID.
+fn admit_notes(
+    p: &mut Pipe,
+    handle: &Value,
+    g: &spaces_store::Created,
+    kim: [u8; 16],
+    lee: [u8; 16],
+    role: [u8; 16],
+) -> [u8; 16] {
+    let at = json!({"groupId":handle});
+    let me = ask(p, "groups.info", &at)["result"]["myMemberId"].clone();
+    let roster = ask(p, "groups.personal.list", &at)["result"].clone();
+    let add = json!({"groupId":handle,"channelId":hex::encode(g.general),"mousseBotId":"notes",
+        "opId":"add-notes","snapshotId":roster["snapshotId"],"rolesVersion":roster["rolesVersion"],
+        "digest":"d".repeat(64),
+        "admission":{"owner":me,"name":"Notes","about":"","skills":[],"grants":[
+            {"ability":"answer","abilityVersion":1,"scope":[],"to":[{"role":hex::encode(role)}],
+             "agreed":[],"groupOwner":me,"alone":false}]}});
+    let added = ask(p, "groups.personal.add", &add);
+    let bot = added["result"]["botId"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{added}"))
+        .to_owned();
+    let version = ask(p, "groups.roles.list", &at)["result"]["version"].clone();
+    let mut members = vec![hex::encode(kim), hex::encode(lee)];
+    members.sort();
+    let saved = ask(
+        p,
+        "groups.roles.save",
+        &json!({"groupId":handle,"opId":"design-join","expectedVersion":version,
+            "roleId":hex::encode(role),"name":"Design","memberIds":members}),
+    );
+    assert!(saved["result"].is_object(), "{saved}");
+    hex::decode(bot).unwrap().try_into().unwrap()
+}
+
+/// One call while a watch may push events: the reply to this request,
+/// skipping any event before it.
+fn ask(p: &mut Pipe, op: &str, input: &Value) -> Value {
+    p.write(op, input);
+    loop {
+        let frame = p.next_frame();
+        if frame.get("re") == Some(&json!(p.1)) {
+            return frame;
+        }
+    }
+}
+
+/// groups.rights.agree and groups.receipts.list against a real server in
+/// local mode: what waits, yes and no each once, a retry, a changed intent,
+/// a stale version, receipts only to an eligible reader, and an owner change
+/// that leaves nothing decidable.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn local_mode_agreements_and_receipts_against_a_real_server() {
+    let root = Box::leak(Box::new(tempfile::tempdir().unwrap()));
+    let (store, g, kim, lee, role) = agreement_group(root.path());
+    let (e, stop, task) = serve(store).await;
+    let profile = tempfile::tempdir().unwrap();
+    let dir = profile.path();
+    #[cfg(unix)]
+    protect(dir, 0o700);
+    provision(dir, &e, 9, &[(g.group, 3)]);
+    // Private and the owner stream need a running watch, as in the app.
+    let mut p = Pipe::start(dir);
+    p.hello();
+    let handle = p.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
+    let watched = p.call(
+        "groups.watch",
+        &json!({"groupId":handle,"channelIds":[hex::encode(g.general)]}),
+    );
+    assert!(watched["result"].is_object(), "{watched}");
+    let bot = admit_notes(&mut p, &handle, &g, kim, lee, role);
+    // Offered on this verified local Group.
+    let methods =
+        ask(&mut p, "groups.features", &json!({"groupId":handle}))["result"]["methods"].clone();
+    for m in ["groups.rights.agree", "groups.receipts.list"] {
+        assert!(
+            methods.as_array().unwrap().iter().any(|x| x == m),
+            "{m}: {methods}"
+        );
+    }
+    let bot_hex = hex::encode(bot);
+    let at = json!({"groupId":handle,"botId":bot_hex});
+
+    // Two joins wait: Kim's and Lee's, for answer.
+    // As the app does on opening the Group: this device's seal key is
+    // announced, so its owner stream opens.
+    let enrolled = ask(
+        &mut p,
+        "groups.private.channels",
+        &json!({"groupId":handle}),
+    );
+    assert!(enrolled["result"].is_object(), "{enrolled}");
+    let rights = ask(&mut p, "groups.rights.read", &at)["result"].clone();
+    assert_eq!(rights["personal"], true, "{rights}");
+    let waiting = rights["agreements"].as_array().unwrap().clone();
+    assert_eq!(waiting.len(), 2, "{rights}");
+    let of = |m: [u8; 16]| {
+        waiting
+            .iter()
+            .find(|a| a["memberId"] == hex::encode(m))
+            .unwrap()
+            .clone()
+    };
+    let (for_kim, for_lee) = (of(kim), of(lee));
+    assert_eq!(for_kim["kind"], "joined_role");
+    assert_eq!(for_kim["roleId"], hex::encode(role));
+    assert_eq!(for_kim["abilityIds"], json!(["answer"]));
+    let version = rights["version"].clone();
+    let decide = |op: &str, a: &Value, yes: bool, v: &Value| {
+        json!({"groupId":handle,"opId":op,"expectedVersion":v,"botId":bot_hex,
+            "agreementId":a["agreementId"],"yes":yes})
+    };
+
+    // A stale version decides nothing.
+    let older = json!(version.as_u64().unwrap() - 1);
+    assert_eq!(
+        ask(
+            &mut p,
+            "groups.rights.agree",
+            &decide("a0", &for_kim, true, &older)
+        )["error"],
+        "stale_revision"
+    );
+
+    // Yes for Kim: the answer is the owner's rights now, Kim's agreement gone.
+    let yes = decide("a1", &for_kim, true, &version);
+    let first = ask(&mut p, "groups.rights.agree", &yes);
+    let after = first["result"].clone();
+    assert_eq!(after["personal"], true, "{first}");
+    let left = after["agreements"].as_array().unwrap();
+    assert_eq!(left.len(), 1, "{after}");
+    assert_eq!(left[0]["memberId"], hex::encode(lee));
+    // The yes is in the sealed record: Kim's exact join is agreed, the role
+    // stays the holder, and the rights version moved by one.
+    let to = after["abilities"][0]["to"].to_string();
+    assert!(
+        to.contains(&hex::encode(role)) && !to.contains(&hex::encode(kim)),
+        "{to}"
+    );
+    assert_eq!(
+        after["version"],
+        json!(version.as_u64().unwrap() + 1),
+        "{after}"
+    );
+    let mut runner_at = at.clone();
+    runner_at["includeRunner"] = json!(true);
+    let sealed = ask(&mut p, "groups.rights.read", &runner_at)["result"].clone();
+    let agreed = sealed["runner"]["admission"]["grants"][0]["agreed"].clone();
+    assert_eq!(
+        agreed
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|j| j["stay"].clone())
+            .collect::<Vec<_>>(),
+        [json!(hex::encode(kim))],
+        "{sealed}"
+    );
+
+    // The same opId: the first decision, nothing new; other input conflicts.
+    let again = ask(&mut p, "groups.rights.agree", &yes)["result"].clone();
+    assert_eq!(again["agreements"], after["agreements"]);
+    assert_eq!(
+        ask(
+            &mut p,
+            "groups.rights.agree",
+            &decide("a1", &for_kim, false, &version)
+        )["error"],
+        "id_conflict"
+    );
+    // Consumed: a new decision on Kim's agreement is stale.
+    let now = after["version"].clone();
+    assert_eq!(
+        ask(
+            &mut p,
+            "groups.rights.agree",
+            &decide("a2", &for_kim, false, &now)
+        )["error"],
+        "stale_revision"
+    );
+
+    // No for Lee: consumed, and Lee gets nothing.
+    let no = ask(
+        &mut p,
+        "groups.rights.agree",
+        &decide("a3", &for_lee, false, &now),
+    )["result"]
+        .clone();
+    assert_eq!(no["agreements"], json!([]), "{no}");
+    // A no adds nobody: Lee's join is not agreed in the sealed record.
+    assert!(!no["abilities"][0]["to"]
+        .to_string()
+        .contains(&hex::encode(lee)));
+    let sealed = ask(&mut p, "groups.rights.read", &runner_at)["result"].clone();
+    assert!(
+        !sealed["runner"]["admission"]["grants"][0]["agreed"]
+            .to_string()
+            .contains(&hex::encode(lee)),
+        "{sealed}"
+    );
+    assert_eq!(
+        ask(
+            &mut p,
+            "groups.rights.agree",
+            &decide("a4", &for_lee, true, &no["version"])
+        )["error"],
+        "stale_revision"
+    );
+
+    // Receipts: this profile runs the bot (its admission kept its key).
+    close(p);
+    let mut p = Pipe::start(dir);
+    p.hello();
+    p.call(
+        "groups.watch",
+        &json!({"groupId":handle,"channelIds":[hex::encode(g.general)]}),
+    );
+    ask(
+        &mut p,
+        "groups.private.channels",
+        &json!({"groupId":handle}),
+    );
+    let general = hex::encode(g.general);
+    let me = hex::encode(g.owner);
+    let receipt = |step: &str, readers: Vec<String>| {
+        json!({"groupId":handle,"requestId":"r1","step":step,"asker":hex::encode(kim),
+            "askerId":hex::encode(kim),"botIds":[bot_hex],"ability":"answer","result":"read",
+            "audienceVersion":1,"rightsVersion":"1","sourceVersion":"1","place":general,
+            "readers":readers,"visibility":"conversation"})
+    };
+    let both = vec![hex::encode(kim), me.clone()];
+    let ok = ask(&mut p, "groups.owner.receipt", &receipt("s1", both.clone()));
+    assert_eq!(ok["result"], json!({}), "{ok}");
+    // The same step again: the first; another outcome conflicts.
+    assert_eq!(
+        ask(&mut p, "groups.owner.receipt", &receipt("s1", both))["result"],
+        json!({})
+    );
+    // Not among its original readers: kept, never shown to this owner.
+    ask(
+        &mut p,
+        "groups.owner.receipt",
+        &receipt("s2", vec![hex::encode(kim)]),
+    );
+    let listed = ask(&mut p, "groups.receipts.list", &at);
+    let lines = listed["result"]["receipts"].as_array().unwrap().clone();
+    assert_eq!(lines.len(), 1, "{listed}");
+    assert_eq!(lines[0]["askerId"], hex::encode(kim));
+    assert_eq!(lines[0]["result"], "read");
+    let text = listed.to_string();
+    assert!(
+        !text.contains("r1") && !text.contains(&general),
+        "content-free: {text}"
+    );
+    close(p);
+
+    // Kim reads no receipts of a bot that isn't Kim's.
+    let kim_profile = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    protect(kim_profile.path(), 0o700);
+    provision(kim_profile.path(), &e, 10, &[(g.group, 4)]);
+    let mut k = Pipe::start(kim_profile.path());
+    k.hello();
+    let kh = k.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
+    let kim_read = k.call(
+        "groups.receipts.list",
+        &json!({"groupId":kh,"botId":bot_hex}),
+    );
+    assert_eq!(kim_read["error"], "not_available", "{kim_read}");
+    close(k);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+/// After a verified owner change (local authority, the new term reported),
+/// nothing is decided from an earlier term, and the new owner's term waits
+/// on the personal bot's owner: listed and decidable.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_owner_change_asks_for_the_new_term_and_refuses_an_earlier_one() {
+    let root = Box::leak(Box::new(tempfile::tempdir().unwrap()));
+    let (store, g, kim, lee, role) = agreement_group(root.path());
+    let (e, stop, task) = serve(store).await;
+    let (mina_dir, kim_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    #[cfg(unix)]
+    {
+        protect(mina_dir.path(), 0o700);
+        protect(kim_dir.path(), 0o700);
+    }
+    provision(mina_dir.path(), &e, 11, &[(g.group, 3)]);
+    provision(kim_dir.path(), &e, 12, &[(g.group, 4)]);
+    let mut m = Pipe::start(mina_dir.path());
+    m.hello();
+    let mh = m.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
+    m.call(
+        "groups.watch",
+        &json!({"groupId":mh,"channelIds":[hex::encode(g.general)]}),
+    );
+    ask(&mut m, "groups.private.channels", &json!({"groupId":mh}));
+    let bot = admit_notes(&mut m, &mh, &g, kim, lee, role);
+    let at = json!({"groupId":mh,"botId":hex::encode(bot)});
+    let both = ask(&mut m, "groups.rights.read", &at)["result"].clone();
+    assert_eq!(both["agreements"].as_array().unwrap().len(), 2, "{both}");
+    let for_lee = both["agreements"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["memberId"] == hex::encode(lee))
+        .unwrap()
+        .clone();
+    // Lee leaves Design: Lee's join is no longer pending, and deciding it
+    // is stale.
+    let version =
+        ask(&mut m, "groups.roles.list", &json!({"groupId":mh}))["result"]["version"].clone();
+    let saved = ask(
+        &mut m,
+        "groups.roles.save",
+        &json!({"groupId":mh,"opId":"design-lee-out","expectedVersion":version,
+            "roleId":hex::encode(role),"name":"Design","memberIds":[hex::encode(kim)]}),
+    );
+    assert!(saved["result"].is_object(), "{saved}");
+    let before = ask(&mut m, "groups.rights.read", &at)["result"].clone();
+    let left = before["agreements"].as_array().unwrap();
+    assert_eq!(left.len(), 1, "{before}");
+    assert_eq!(left[0]["memberId"], hex::encode(kim));
+    let gone = json!({"groupId":mh,"opId":"lee-gone","expectedVersion":before["version"],
+        "botId":hex::encode(bot),"agreementId":for_lee["agreementId"],"yes":true});
+    assert_eq!(
+        ask(&mut m, "groups.rights.agree", &gone)["error"],
+        "stale_revision"
+    );
+    let agreement = before["agreements"][0].clone();
+    assert!(agreement.is_object(), "{before}");
+    // Mina also lets Kim ask her bot by name, in her own term.
+    let to = json!([{"kind":"role","roleId":hex::encode(role)},
+        {"kind":"person","memberId":hex::encode(kim)}]);
+    let granted = ask(
+        &mut m,
+        "groups.rights.save",
+        &json!({"groupId":mh,"opId":"grant-kim","expectedVersion":before["version"],
+            "botId":hex::encode(bot),"rolesVersion":before["rolesVersion"],
+            "abilities":[{"abilityId":"answer","version":1,"to":to}]}),
+    );
+    assert!(granted["result"].is_object(), "{granted}");
+    // A personal save consents to the role's members as shown: grant-kim
+    // agreed Kim's Design join, so it waits no more. Kim leaves Design and
+    // joins again: a new join, with a new agreement, that waits.
+    for (op, members) in [
+        ("design-kim-out-0", json!([])),
+        ("design-kim-in-0", json!([hex::encode(kim)])),
+    ] {
+        let version =
+            ask(&mut m, "groups.roles.list", &json!({"groupId":mh}))["result"]["version"].clone();
+        let saved = ask(
+            &mut m,
+            "groups.roles.save",
+            &json!({"groupId":mh,"opId":op,"expectedVersion":version,
+                "roleId":hex::encode(role),"name":"Design","memberIds":members}),
+        );
+        assert!(saved["result"].is_object(), "{saved}");
+    }
+
+    // Mina hands the Group to Kim.
+    let revision = ask(&mut m, "groups.info", &json!({"groupId":mh}))["result"]["revision"].clone();
+    let offer = json!({"groupId":mh,"opId":"x1","expectedRevision":revision,
+        "successorMemberId":hex::encode(kim)});
+    let offered = ask(&mut m, "groups.transfer.offer", &offer)["result"].clone();
+    let mut k = Pipe::start(kim_dir.path());
+    k.hello();
+    let kh = k.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
+    let accept = json!({"groupId":kh,"opId":"a1","transferId":offered["transferId"],
+        "expectedRevision":revision});
+    assert_eq!(
+        k.call("groups.transfer.accept", &accept)["result"]["state"],
+        "accepted"
+    );
+    let status = ask(
+        &mut m,
+        "groups.transfer.status",
+        &json!({"groupId":mh,"opId":"x1"}),
+    );
+    assert_eq!(status["result"]["state"], "committed", "{status}");
+    // Kim asks Mina's bot by mention; her bot answers through the owner's
+    // authorization (personal_io::authorize) on its own socket.
+    let general = hex::encode(g.general);
+    let kim_asks = |k: &mut Pipe, op: &str| -> Value {
+        let sent = ask(
+            k,
+            "groups.send",
+            &json!({"groupId":kh,"channelId":general,"clientMessageId":op,
+                "text":"Notes, a summary please","mentions":[hex::encode(bot)]}),
+        );
+        let id = sent["result"]["messageId"].clone();
+        assert!(id.is_string(), "{sent}");
+        id
+    };
+    let reply = |op: &str, to: &Value| {
+        json!({"groupId":mh,"botId":hex::encode(bot),"opId":op,"channelId":general,
+            "text":"Here it is","replyTo":to})
+    };
+    let reply_status = |op: &str| json!({"groupId":mh,"botId":hex::encode(bot),"opId":op});
+    // Kim's grant is of Mina's term: until Mina agrees to Kim's, it holds
+    // nothing. The reply is refused and nothing of it is kept.
+    let first = kim_asks(&mut k, "kim-ask-1");
+    let refused = ask(&mut m, "groups.bots.reply", &reply("rep-1", &first));
+    assert_eq!(refused["error"], "access_denied", "{refused}");
+    assert_eq!(
+        ask(&mut m, "groups.bots.reply.status", &reply_status("rep-1"))["error"],
+        "unknown_operation"
+    );
+
+    // Kim's first join, as shown before grant-kim: grant-kim agreed it and
+    // moved the rights version (both before the transfer), so deciding it
+    // at the version it was shown at is stale_revision. This proves a stale
+    // version or an already answered join is refused, not that the
+    // transfer by itself voids a join shown earlier.
+    let decide = |op: &str, a: &Value, version: &Value| {
+        json!({"groupId":mh,"opId":op,"expectedVersion":version,
+            "botId":hex::encode(bot),"agreementId":a["agreementId"],"yes":true})
+    };
+    // The rights version now, read immediately before each decision.
+    let current = |m: &mut Pipe| -> Value {
+        let read = ask(m, "groups.rights.read", &at);
+        let v = read["result"]["version"].clone();
+        assert!(v.is_u64(), "{read}");
+        v
+    };
+    let stale = ask(
+        &mut m,
+        "groups.rights.agree",
+        &decide("late", &agreement, &before["version"]),
+    );
+    assert_eq!(stale["error"], "stale_revision", "{stale}");
+    // Kim's new join, read now in Kim's term and decided at the rights
+    // version now. A join's agreement names no owner term, so it is the one
+    // waiting since before the transfer, and it confirms the person only:
+    // what waits after it is exactly Kim's term, for Mina to agree to.
+    let shown = ask(&mut m, "groups.rights.read", &at)["result"].clone();
+    let rejoined = shown["agreements"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{shown}"))
+        .iter()
+        .find(|x| x["kind"] == "joined_role")
+        .cloned()
+        .unwrap_or_else(|| panic!("{shown}"));
+    assert_eq!(rejoined["memberId"], hex::encode(kim), "{shown}");
+    assert_ne!(rejoined["agreementId"], agreement["agreementId"], "{shown}");
+    let v = current(&mut m);
+    let late = ask(
+        &mut m,
+        "groups.rights.agree",
+        &decide("late-now", &rejoined, &v),
+    );
+    let waits = late["result"]["agreements"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{late}"))
+        .clone();
+    assert_eq!(waits.len(), 1, "{late}");
+    assert_eq!(waits[0]["kind"], "new_group_owner", "{late}");
+    assert_eq!(waits[0]["memberId"], hex::encode(kim), "{late}");
+    assert_eq!(waits[0]["abilityIds"], json!(["answer"]), "{late}");
+    // The join alone activates nothing: Kim's ask is still refused, and
+    // nothing of the reply is kept.
+    let joined_only = kim_asks(&mut k, "kim-ask-join");
+    let refused = ask(
+        &mut m,
+        "groups.bots.reply",
+        &reply("rep-join", &joined_only),
+    );
+    assert_eq!(refused["error"], "access_denied", "{refused}");
+    assert_eq!(
+        ask(
+            &mut m,
+            "groups.bots.reply.status",
+            &reply_status("rep-join")
+        )["error"],
+        "unknown_operation"
+    );
+    // Agree is still offered: the change is verified, not a fence.
+    let methods =
+        ask(&mut m, "groups.features", &json!({"groupId":mh}))["result"]["methods"].clone();
+    assert!(
+        methods.to_string().contains("groups.rights.agree"),
+        "{methods}"
+    );
+    // Kim's term waits on Mina, the bot's owner: listed, and decidable.
+    let now = ask(&mut m, "groups.rights.read", &at)["result"].clone();
+    let office = now["agreements"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["kind"] == "new_group_owner")
+        .cloned();
+    let office = office.unwrap_or_else(|| panic!("{now}"));
+    assert_eq!(office["memberId"], hex::encode(kim), "{office}");
+    let v = current(&mut m);
+    let yes = json!({"groupId":mh,"opId":"office-yes","expectedVersion":v,
+        "botId":hex::encode(bot),"agreementId":office["agreementId"],"yes":true});
+    let decided = ask(&mut m, "groups.rights.agree", &yes);
+    assert!(decided.get("result").is_some(), "{decided}");
+    // Agreed: Kim's ask is answered now, and the reply is kept.
+    let answered = ask(&mut m, "groups.bots.reply", &reply("rep-2", &first));
+    assert!(answered["result"]["sequence"].is_string(), "{answered}");
+    assert_eq!(
+        ask(&mut m, "groups.bots.reply.status", &reply_status("rep-2"))["result"]["state"],
+        "committed"
+    );
+    // Agreed: it no longer waits.
+    let after = ask(&mut m, "groups.rights.read", &at)["result"].clone();
+    assert!(
+        !after["agreements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|x| x["kind"] == "new_group_owner"),
+        "{after}"
+    );
+    // Kept: after a restart, Mina's yes still answers Kim's term, and the
+    // same decision again changes nothing.
+    close(m);
+    let mut m = Pipe::start(mina_dir.path());
+    m.hello();
+    m.call(
+        "groups.watch",
+        &json!({"groupId":mh,"channelIds":[hex::encode(g.general)]}),
+    );
+    let kept = ask(&mut m, "groups.rights.read", &at)["result"].clone();
+    let waits = kept["agreements"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{kept}"));
+    assert!(
+        !waits.iter().any(|x| x["kind"] == "new_group_owner"),
+        "{kept}"
+    );
+    // Kim may still ask after the restart.
+    let later = kim_asks(&mut k, "kim-ask-2");
+    let again = ask(&mut m, "groups.bots.reply", &reply("rep-3", &later));
+    assert!(again["result"]["sequence"].is_string(), "{again}");
+    let replay = ask(&mut m, "groups.rights.agree", &yes);
+    assert!(replay["result"].is_object(), "{replay}");
+    assert!(
+        !replay["result"]["agreements"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{replay}"))
+            .iter()
+            .any(|x| x["kind"] == "new_group_owner"),
+        "{replay}"
+    );
+
+    // A→B→A: Kim hands the Group back to Mina. Mina's new term (A2) needs
+    // its own agreement: Kim's term's yes is not reused.
+    let back_rev = k.call("groups.info", &json!({"groupId":kh}))["result"]["revision"].clone();
+    let back = k.call(
+        "groups.transfer.offer",
+        &json!({"groupId":kh,"opId":"x2","expectedRevision":back_rev,
+            "successorMemberId":hex::encode(g.owner)}),
+    )["result"]
+        .clone();
+    assert!(back["transferId"].is_string(), "{back}");
+    let taken = ask(
+        &mut m,
+        "groups.transfer.accept",
+        &json!({"groupId":mh,"opId":"a2","transferId":back["transferId"],
+            "expectedRevision":back_rev}),
+    );
+    assert_eq!(taken["result"]["state"], "accepted", "{taken}");
+    let returned = k.call("groups.transfer.status", &json!({"groupId":kh,"opId":"x2"}));
+    assert_eq!(returned["result"]["state"], "committed", "{returned}");
+    let in_a2 = kim_asks(&mut k, "kim-ask-a2");
+    let refused = ask(&mut m, "groups.bots.reply", &reply("rep-a2", &in_a2));
+    assert_eq!(refused["error"], "access_denied", "{refused}");
+    // Kim leaves Design and joins again in A2: a new join, which waits.
+    for (op, members) in [
+        ("design-kim-out", json!([])),
+        ("design-kim-in", json!([hex::encode(kim)])),
+    ] {
+        let version =
+            ask(&mut m, "groups.roles.list", &json!({"groupId":mh}))["result"]["version"].clone();
+        let saved = ask(
+            &mut m,
+            "groups.roles.save",
+            &json!({"groupId":mh,"opId":op,"expectedVersion":version,
+                "roleId":hex::encode(role),"name":"Design","memberIds":members}),
+        );
+        assert!(saved["result"].is_object(), "{saved}");
+    }
+    let a2 = ask(&mut m, "groups.rights.read", &at)["result"].clone();
+    let find = |list: &Value, kind: &str| -> Value {
+        list["agreements"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{list}"))
+            .iter()
+            .find(|x| x["kind"] == kind)
+            .cloned()
+            .unwrap_or_else(|| panic!("{kind}: {list}"))
+    };
+    let join_a2 = find(&a2, "joined_role");
+    assert_eq!(join_a2["memberId"], hex::encode(kim), "{a2}");
+    assert_ne!(join_a2["agreementId"], agreement["agreementId"], "{a2}");
+    assert_ne!(join_a2["agreementId"], rejoined["agreementId"], "{a2}");
+    let office_a2 = find(&a2, "new_group_owner");
+    assert_eq!(office_a2["memberId"], hex::encode(g.owner), "{a2}");
+    assert_ne!(office_a2["agreementId"], office["agreementId"], "{a2}");
+    // The join agreed in A2, alone: still refused.
+    let v = current(&mut m);
+    let joined = ask(
+        &mut m,
+        "groups.rights.agree",
+        &json!({"groupId":mh,"opId":"join-a2","expectedVersion":v,
+            "botId":hex::encode(bot),"agreementId":join_a2["agreementId"],"yes":true}),
+    );
+    let left = joined["result"]["agreements"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{joined}"))
+        .clone();
+    assert_eq!(left.len(), 1, "{joined}");
+    assert_eq!(left[0]["agreementId"], office_a2["agreementId"], "{joined}");
+    let join_only = kim_asks(&mut k, "kim-ask-a2-join");
+    let refused = ask(
+        &mut m,
+        "groups.bots.reply",
+        &reply("rep-a2-join", &join_only),
+    );
+    assert_eq!(refused["error"], "access_denied", "{refused}");
+    // Only Mina's agreement to her own new term lets Kim be answered.
+    let v = current(&mut m);
+    let office_yes = ask(
+        &mut m,
+        "groups.rights.agree",
+        &json!({"groupId":mh,"opId":"office-a2","expectedVersion":v,
+            "botId":hex::encode(bot),"agreementId":office_a2["agreementId"],"yes":true}),
+    );
+    assert!(office_yes["result"].is_object(), "{office_yes}");
+    let answered = ask(&mut m, "groups.bots.reply", &reply("rep-a2-ok", &join_only));
+    assert!(answered["result"]["sequence"].is_string(), "{answered}");
+    close(k);
+    close(m);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+// ——— Adding a device by link (groups.devices link / add) ———
+
+/// A profile with no Groups yet, trusting `e`.
+fn fresh(e: &spaces_client::Endpoint, profile: u8) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    protect(dir.path(), 0o700);
+    provision(dir.path(), e, profile, &[]);
+    dir
+}
+
+fn member_of(store: &Service, group: [u8; 16], owner: u8, n: u8, op: u8) -> [u8; 16] {
+    let s = store.session(group, &key(owner)).unwrap();
+    let revision = s.view().unwrap().revision;
+    s.apply(
+        [op; 16],
+        revision,
+        Command::Admit {
+            display: format!("P{n}"),
+            key: key(n).public_key(),
+            admin: false,
+        },
+    )
+    .unwrap()
+    .id
+}
+
+fn approve(p: &mut Pipe, handle: &Value, op: &str, request: &Value) -> Value {
+    let revision = p.call("groups.info", &json!({"groupId":handle}))["result"]["revision"].clone();
+    p.call(
+        "groups.devices",
+        &json!({"action":"approve","groupId":handle,"opId":op,"expectedRevision":revision,
+            "requestId":request}),
+    )
+}
+
+/// The member's device shows a link; a fresh profile applies with it, the
+/// member approves the request whose comparison matches, and the same call
+/// again finishes: the new device reads the Group. A second add of a Group
+/// the profile has is `existing`; the same operationId with another link is
+/// `id_conflict`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_device_adds_itself_by_link_and_reads_the_group() {
+    let Some(ip) = lan_ip() else {
+        eprintln!("skipped: no non-loopback interface");
+        return;
+    };
+    let root = tempfile::tempdir().unwrap();
+    let mut store = Service::open(root.path()).unwrap();
+    let atlas = store.create(&key(3), [1; 16], "Atlas", "Mina").unwrap();
+    let (e, stop, task) = serve_lan(store, ip).await;
+    let a_dir = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    protect(a_dir.path(), 0o700);
+    provision(a_dir.path(), &e, 7, &[(atlas.group, 3)]);
+    let b_dir = fresh(&e, 8);
+
+    let mut a = Pipe::start(a_dir.path());
+    a.hello();
+    let handle = a.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
+    let before = now_ms();
+    let link =
+        a.call("groups.devices", &json!({"action":"link","groupId":handle}))["result"].clone();
+    assert_eq!(link["groupId"], handle, "{link}");
+    let locator = link["locator"].as_str().unwrap().to_owned();
+    assert!(
+        locator.starts_with("mousse://spaces/device#msd2_"),
+        "{locator}"
+    );
+    let expires = link["expires"].as_u64().unwrap();
+    assert!(expires > before && expires <= now_ms() + 300_000, "{link}");
+
+    let mut b = Pipe::start(b_dir.path());
+    b.hello();
+    let add = json!({"action":"add","operationId":"dev-1","locator":locator});
+    let pending = b.call("groups.devices", &add)["result"].clone();
+    assert_eq!(pending["state"], "pending", "{pending}");
+    assert_eq!(pending["operationId"], "dev-1");
+    assert!(pending["requestId"].is_string() && pending["comparison"].is_string());
+    assert!(pending["expires"].as_u64().unwrap() > now_ms());
+    // Repeating before approval: the same request, never a second one.
+    assert_eq!(b.call("groups.devices", &add)["result"], pending);
+    assert_eq!(
+        b.call("groups.list", &json!({}))["result"]["groups"],
+        json!([])
+    );
+
+    // The member sees exactly that request, with the same comparison.
+    let listed =
+        a.call("groups.devices", &json!({"action":"list","groupId":handle}))["result"].clone();
+    let requests = listed["requests"].as_array().unwrap().clone();
+    assert_eq!(requests.len(), 1, "{listed}");
+    assert_eq!(requests[0]["requestId"], pending["requestId"]);
+    assert_eq!(requests[0]["comparison"], pending["comparison"]);
+    let approved = approve(&mut a, &handle, "approve-1", &pending["requestId"]);
+    assert!(approved["result"]["revision"].is_string(), "{approved}");
+
+    // The same call again finishes, and only names the Group.
+    let added = b.call("groups.devices", &add)["result"].clone();
+    assert_eq!(added["state"], "added", "{added}");
+    assert_eq!(added["operationId"], "dev-1");
+    let new_handle = added["groupId"].clone();
+    assert!(new_handle.is_string());
+    assert_eq!(added.as_object().unwrap().len(), 3, "{added}");
+    // And again: the same answer, nothing new.
+    assert_eq!(b.call("groups.devices", &add)["result"], added);
+    let info = b.call("groups.info", &json!({"groupId":new_handle}))["result"].clone();
+    assert_eq!(info["name"], "Atlas", "{info}");
+    assert_eq!(info["myMemberId"], hex::encode(atlas.owner));
+    // The member now has two devices.
+    let listed =
+        a.call("groups.devices", &json!({"action":"list","groupId":handle}))["result"].clone();
+    assert_eq!(listed["devices"].as_array().unwrap().len(), 2, "{listed}");
+    assert_eq!(listed["requests"], json!([]));
+
+    // A Group this profile already has.
+    let again = json!({"action":"add","operationId":"dev-2","locator":locator});
+    assert_eq!(b.call("groups.devices", &again)["error"], "existing");
+    // The same operationId for another link.
+    let other = a.call("groups.devices", &json!({"action":"link","groupId":handle}))["result"]
+        ["locator"]
+        .clone();
+    if other != json!(locator) {
+        let changed = json!({"action":"add","operationId":"dev-1","locator":other});
+        assert_eq!(b.call("groups.devices", &changed)["error"], "id_conflict");
+    }
+    close(a);
+    close(b);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+/// An expired link applies for nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_expired_device_link_is_refused() {
+    use spaces_core::locator::{Context, Format, Locator};
+    let Some(ip) = lan_ip() else {
+        eprintln!("skipped: no non-loopback interface");
+        return;
+    };
+    let root = tempfile::tempdir().unwrap();
+    let mut store = Service::open(root.path()).unwrap();
+    let atlas = store.create(&key(3), [1; 16], "Atlas", "Mina").unwrap();
+    let (e, stop, task) = serve_lan(store, ip).await;
+    let a_dir = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    protect(a_dir.path(), 0o700);
+    provision(a_dir.path(), &e, 7, &[(atlas.group, 3)]);
+    let b_dir = fresh(&e, 8);
+    let mut a = Pipe::start(a_dir.path());
+    a.hello();
+    let handle = a.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
+    let link =
+        a.call("groups.devices", &json!({"action":"link","groupId":handle}))["result"].clone();
+    close(a);
+    // The same link, but ended a second ago (encoded as of before then).
+    let Locator::AddDevice {
+        connection,
+        group,
+        member,
+        ..
+    } = Locator::parse(link["locator"].as_str().unwrap(), now_ms(), Context::Remote).unwrap()
+    else {
+        unreachable!()
+    };
+    let ended = now_ms() - 1_000;
+    let expired = Locator::AddDevice {
+        connection,
+        group,
+        member,
+        expires: ended,
+    }
+    .encode(Format::AppUri, ended - 60_000, Context::Remote)
+    .unwrap();
+
+    let mut b = Pipe::start(b_dir.path());
+    b.hello();
+    let add = json!({"action":"add","operationId":"late-1","locator":expired.as_str()});
+    assert_eq!(b.call("groups.devices", &add)["error"], "expired");
+    // Nothing was applied for, and the operationId is still free.
+    assert_eq!(
+        b.call("groups.list", &json!({}))["result"]["groups"],
+        json!([])
+    );
+    close(b);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+/// A link names its member: another member's device can't approve the
+/// request (it isn't theirs to see), and once the named member leaves, a
+/// device of theirs, added or applying, is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_link_adds_only_the_member_it_names_and_not_after_they_leave() {
+    let Some(ip) = lan_ip() else {
+        eprintln!("skipped: no non-loopback interface");
+        return;
+    };
+    let root = tempfile::tempdir().unwrap();
+    let mut store = Service::open(root.path()).unwrap();
+    let atlas = store.create(&key(3), [1; 16], "Atlas", "Mina").unwrap();
+    let jo = member_of(&store, atlas.group, 3, 4, 2);
+    let (e, stop, task) = serve_lan(store, ip).await;
+    let (mina_dir, jo_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    #[cfg(unix)]
+    for d in [mina_dir.path(), jo_dir.path()] {
+        protect(d, 0o700);
+    }
+    provision(mina_dir.path(), &e, 7, &[(atlas.group, 3)]);
+    provision(jo_dir.path(), &e, 9, &[(atlas.group, 4)]);
+    let (b_dir, c_dir) = (fresh(&e, 8), fresh(&e, 10));
+
+    let mut mina = Pipe::start(mina_dir.path());
+    mina.hello();
+    let mh = mina.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
+    let mut jo_p = Pipe::start(jo_dir.path());
+    jo_p.hello();
+    let jh = jo_p.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
+    let link = jo_p.call("groups.devices", &json!({"action":"link","groupId":jh}))["result"]
+        ["locator"]
+        .clone();
+
+    let mut b = Pipe::start(b_dir.path());
+    b.hello();
+    let add = json!({"action":"add","operationId":"dev-1","locator":link});
+    let pending = b.call("groups.devices", &add)["result"].clone();
+    assert_eq!(pending["state"], "pending", "{pending}");
+
+    // Mina is not the member the link names: she doesn't see the request
+    // and can't approve it.
+    let minas =
+        mina.call("groups.devices", &json!({"action":"list","groupId":mh}))["result"].clone();
+    assert_eq!(minas["requests"], json!([]), "{minas}");
+    assert_eq!(
+        approve(&mut mina, &mh, "steal-1", &pending["requestId"])["error"],
+        "access_denied"
+    );
+    assert_eq!(b.call("groups.devices", &add)["result"], pending);
+
+    // Jo approves: B is Jo's device.
+    let jos = jo_p.call("groups.devices", &json!({"action":"list","groupId":jh}))["result"].clone();
+    assert_eq!(jos["requests"][0]["comparison"], pending["comparison"]);
+    assert!(approve(&mut jo_p, &jh, "approve-1", &pending["requestId"])["result"].is_object());
+    let added = b.call("groups.devices", &add)["result"].clone();
+    assert_eq!(added["state"], "added", "{added}");
+    let info = b.call("groups.info", &json!({"groupId":added["groupId"]}))["result"].clone();
+    assert_eq!(info["myMemberId"], hex::encode(jo));
+
+    // Jo leaves the Group.
+    let revision = jo_p.call("groups.info", &json!({"groupId":jh}))["result"]["revision"].clone();
+    let left = jo_p.call(
+        "groups.leave",
+        &json!({"groupId":jh,"opId":"leave-1","expectedRevision":revision}),
+    );
+    assert!(left["result"]["revision"].is_string(), "{left}");
+    // B, Jo's added device, is refused now, and finishing again says so.
+    assert_eq!(b.call("groups.devices", &add)["error"], "access_denied");
+    let gone = b.call("groups.info", &json!({"groupId":added["groupId"]}));
+    assert!(
+        gone.get("result").is_none() && gone["error"].is_string(),
+        "{gone}"
+    );
+    // A new device applying with Jo's old link is refused too.
+    let mut c = Pipe::start(c_dir.path());
+    c.hello();
+    let late = json!({"action":"add","operationId":"dev-9","locator":link});
+    assert_eq!(c.call("groups.devices", &late)["error"], "access_denied");
+    for p in [mina, jo_p, b, c] {
+        close(p);
+    }
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+/// A personal bot's calendar pins live in its sealed record alone, through
+/// the real dispatch (tools.rs in front): given at add, read back on with
+/// their digest and not paused; the runner's view comes with includeRunner;
+/// a save keeps a pin it repeats and turns off one it leaves out; a new
+/// calendar without a digest is refused; and `about` counts UTF-16 units.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_personal_bots_calendar_pins_stay_in_its_sealed_record() {
+    let root = Box::leak(Box::new(tempfile::tempdir().unwrap()));
+    let mut store = Service::open(root.path()).unwrap();
+    let g = store.create(&key(3), [1; 16], "Atlas", "Mina").unwrap();
+    local_genesis(&store, g.group, g.owner, 3);
+    let (e, stop, task) = serve(store).await;
+    let profile = tempfile::tempdir().unwrap();
+    let dir = profile.path();
+    #[cfg(unix)]
+    protect(dir, 0o700);
+    provision(dir, &e, 9, &[(g.group, 3)]);
+    let mut p = Pipe::start(dir);
+    p.hello();
+    let handle = p.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
+    let group = json!({"groupId":handle});
+    let me = p.call("groups.info", &group)["result"]["myMemberId"].clone();
+    let roster = p.call("groups.personal.list", &group)["result"].clone();
+    let (cal, pin) = ("c1".repeat(32), "a".repeat(64));
+    let add = json!({"groupId":handle,"channelId":hex::encode(g.general),"mousseBotId":"bot-cal",
+        "opId":"add-cal","snapshotId":roster["snapshotId"],"rolesVersion":roster["rolesVersion"],
+        "digest":"d".repeat(64),
+        "admission":{"owner":me,"name":"Calendar","about":"","skills":[],"grants":[
+            {"ability":"free_busy","abilityVersion":1,"scope":[cal],"to":[],"agreed":[],
+             "groupOwner":me,"alone":false,"tools":[{"id":cal,"digest":pin}]}]}});
+    let added = p.call("groups.personal.add", &add);
+    let bot = added["result"]["botId"].clone();
+    assert!(bot.is_string(), "{added}");
+    let at = json!({"groupId":handle,"botId":bot});
+    let read = |p: &mut Pipe| {
+        let r = p.call("groups.rights.read", &at);
+        assert!(r["result"].is_object(), "{r}");
+        r["result"].clone()
+    };
+    let busy = |r: &Value| {
+        r["abilities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["abilityId"] == "free_busy")
+            .cloned()
+            .unwrap()
+    };
+    // Given at add: on, with its digest, not paused.
+    let r = read(&mut p);
+    let a = busy(&r);
+    assert_eq!(a["scope"], json!([{"id": cal, "on": true}]), "{r}");
+    assert_eq!(a["tools"], json!([{"id": cal, "digest": pin}]), "{r}");
+    assert!(a.get("paused").is_none(), "{r}");
+    // The runner's view, kept through the agreements step.
+    let mut runner_at = at.clone();
+    runner_at["includeRunner"] = json!(true);
+    let runner = p.call("groups.rights.read", &runner_at)["result"].clone();
+    assert_eq!(runner["runner"]["mousseBotId"], "bot-cal", "{runner}");
+    // A plain read never carries it.
+    assert!(r.get("runner").is_none(), "{r}");
+
+    let save = |p: &mut Pipe, op: &str, r: &Value, ability: Value, about: &str| {
+        p.call(
+            "groups.rights.save",
+            &json!({"groupId":handle,"opId":op,"expectedVersion":r["version"],"botId":bot,
+                "rolesVersion":r["rolesVersion"],"about":about,"skills":[],"abilities":[ability]}),
+        )
+    };
+    let with_pin = json!({"abilityId":"free_busy","version":1,"to":[],"scope":[cal],
+        "tools":[{"id":cal,"digest":pin}]});
+    // The same pin again: still on.
+    let saved = save(&mut p, "save-1", &r, with_pin.clone(), "");
+    assert_eq!(
+        busy(&saved["result"])["scope"],
+        json!([{"id": cal, "on": true}]),
+        "{saved}"
+    );
+    // Left out: kept, off, with its digest.
+    let r = read(&mut p);
+    let without = json!({"abilityId":"free_busy","version":1,"to":[],"scope":[cal]});
+    let saved = save(&mut p, "save-2", &r, without, "");
+    let a = busy(&saved["result"]);
+    assert_eq!(a["scope"], json!([{"id": cal, "on": false}]), "{saved}");
+    assert_eq!(a["tools"], json!([{"id": cal, "digest": pin}]), "{saved}");
+    // A calendar never chosen, without a digest: refused, nothing changes.
+    let r = read(&mut p);
+    let new_cal = json!({"abilityId":"free_busy","version":1,"to":[],"scope":["c2".repeat(32)]});
+    assert_eq!(
+        save(&mut p, "save-3", &r, new_cal, "")["error"],
+        "invalid_request"
+    );
+    assert_eq!(read(&mut p)["version"], r["version"]);
+    // `about` in UTF-16 units: 2000 non-Latin characters (6000 bytes) save,
+    // 2001 are refused.
+    let long = "語".repeat(2000);
+    let saved = save(&mut p, "save-4", &r, with_pin.clone(), &long);
+    assert_eq!(saved["result"]["about"], json!(long), "{saved}");
+    let r = read(&mut p);
+    let longer = "語".repeat(2001);
+    assert_eq!(
+        save(&mut p, "save-5", &r, with_pin, &longer)["error"],
+        "invalid_request"
+    );
+    close(p);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+/// groups.owner.tools.observe on a personal bot compares with its sealed
+/// pin alone: the same digest isn't paused; a changed digest, a calendar
+/// turned off, and a calendar gone are each paused; and observing never
+/// changes the record (its version and pins stay as the owner saved them).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn observing_a_personal_bots_calendar_compares_with_its_sealed_pin_only() {
+    use sha2::{Digest, Sha256};
+    let root = Box::leak(Box::new(tempfile::tempdir().unwrap()));
+    let mut store = Service::open(root.path()).unwrap();
+    let g = store.create(&key(3), [1; 16], "Atlas", "Mina").unwrap();
+    local_genesis(&store, g.group, g.owner, 3);
+    let (e, stop, task) = serve(store).await;
+    let profile = tempfile::tempdir().unwrap();
+    let dir = profile.path();
+    #[cfg(unix)]
+    protect(dir, 0o700);
+    provision(dir, &e, 9, &[(g.group, 3)]);
+    let mut p = Pipe::start(dir);
+    p.hello();
+    let handle = p.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
+    let group = json!({"groupId":handle});
+    let me = p.call("groups.info", &group)["result"]["myMemberId"].clone();
+    let roster = p.call("groups.personal.list", &group)["result"].clone();
+    // The desktop's calendar resource ID (`tools::resource_id`).
+    let (iso, inst, provider) = ("iso-1", "inst-1", "cal-1");
+    let canonical = json!(["group-calendar-v1", iso, inst, provider]).to_string();
+    let cal = hex::encode(Sha256::digest(canonical.as_bytes()));
+    let pin = "a".repeat(64);
+    let add = json!({"groupId":handle,"channelId":hex::encode(g.general),"mousseBotId":"bot-obs",
+        "opId":"add-obs","snapshotId":roster["snapshotId"],"rolesVersion":roster["rolesVersion"],
+        "digest":"d".repeat(64),
+        "admission":{"owner":me,"name":"Calendar","about":"","skills":[],"grants":[
+            {"ability":"free_busy","abilityVersion":1,"scope":[cal],"to":[],"agreed":[],
+             "groupOwner":me,"alone":false,"tools":[{"id":cal,"digest":pin}]}]}});
+    let added = p.call("groups.personal.add", &add);
+    let bot = added["result"]["botId"].clone();
+    assert!(bot.is_string(), "{added}");
+    let observe = |p: &mut Pipe, digest: &str| {
+        let r = p.call(
+            "groups.owner.tools.observe",
+            &json!({"groupId":handle,"botId":bot,"abilityId":"free_busy","resourceId":cal,
+                "digest":digest,"isolatedProfileId":iso,"installationId":inst,
+                "providerCalendarId":provider}),
+        );
+        assert!(r["result"].is_object(), "{r}");
+        r["result"]["paused"].clone()
+    };
+    let at = json!({"groupId":handle,"botId":bot});
+    let before = p.call("groups.rights.read", &at)["result"].clone();
+    // The same pin: not paused.
+    assert_eq!(observe(&mut p, &pin), json!(false));
+    // A changed digest: paused, and the record is untouched.
+    assert_eq!(observe(&mut p, &"b".repeat(64)), json!(true));
+    let after = p.call("groups.rights.read", &at)["result"].clone();
+    assert_eq!(after["version"], before["version"]);
+    assert_eq!(after["abilities"], before["abilities"]);
+    // Turned off by the owner's save (the pin left out): paused.
+    let save = |p: &mut Pipe, op: &str, r: &Value, abilities: Value| {
+        let saved = p.call(
+            "groups.rights.save",
+            &json!({"groupId":handle,"opId":op,"expectedVersion":r["version"],"botId":bot,
+                "rolesVersion":r["rolesVersion"],"about":"","skills":[],"abilities":abilities}),
+        );
+        assert!(saved["result"].is_object(), "{saved}");
+        saved["result"].clone()
+    };
+    let off = save(
+        &mut p,
+        "obs-off",
+        &after,
+        json!([{"abilityId":"free_busy","version":1,"to":[],"scope":[cal]}]),
+    );
+    assert_eq!(observe(&mut p, &pin), json!(true));
+    // Gone from the record altogether: paused.
+    let gone = save(&mut p, "obs-gone", &off, json!([]));
+    assert_eq!(observe(&mut p, &pin), json!(true));
+    // Observing wrote nothing: the record is still the owner's last save.
+    let last = p.call("groups.rights.read", &at)["result"].clone();
+    assert_eq!(last["version"], gone["version"]);
+    assert_eq!(last["abilities"], gone["abilities"]);
     close(p);
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();

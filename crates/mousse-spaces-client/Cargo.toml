@@ -11,6 +11,9 @@ workspace = true
 [dependencies]
 spaces-client = { path = "../spaces-client" }
 spaces-core.workspace = true
+spaces-seal = { path = "../spaces-seal" }
+# The confirmed access log, folded and checked on this device.
+groups-log = { path = "../groups-log" }
 mousse-net-core.workspace = true
 hex.workspace = true
 sha2.workspace = true
@@ -24,7 +27,9 @@ serde_json = { version = "1", features = ["raw_value"] }
 winapi-util = "0.1.11"
 
 [dev-dependencies]
-mousse-spaces = { path = "../mousse-spaces" }
+# A test names what a trusted host name resolves to.
+spaces-client = { path = "../spaces-client", features = ["test-names"] }
+mousse-spaces = { path = "../mousse-spaces", features = ["test-keeper"] }
 spaces-store.workspace = true
 tempfile.workspace = true
 rcgen = { version = "0.14", default-features = false, features = ["ring"] }

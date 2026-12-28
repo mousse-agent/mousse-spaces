@@ -239,9 +239,36 @@ impl Session<'_> {
     }
 }
 
+impl Session<'_> {
+    /// The member and public key of device `id`, revoked or not, for the
+    /// server's private gate after it applied a revocation. `None` for a
+    /// device this Group never had.
+    pub fn device_key(&self, id: Id) -> Result<Option<(Id, PublicKey)>> {
+        self.transaction(rusqlite::TransactionBehavior::Deferred, |db, _| {
+            let row: Option<(Id, Vec<u8>)> = db
+                .query_row("SELECT member_id,pub FROM devices WHERE id=?", [id], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })
+                .optional()?;
+            row.map(|(member, key)| {
+                Ok((
+                    member,
+                    PublicKey::from_sec1(&key).map_err(|_| Error::Invalid)?,
+                ))
+            })
+            .transpose()
+        })
+    }
+}
+
 impl RemoteSession<'_> {
     pub fn devices(&self, now: u64, after: Option<Id>, revoked: bool) -> Result<Devices> {
         self.0.devices(now, after, revoked)
+    }
+
+    /// See [`Session::device_key`].
+    pub fn device_key(&self, id: Id) -> Result<Option<(Id, PublicKey)>> {
+        self.0.device_key(id)
     }
 }
 

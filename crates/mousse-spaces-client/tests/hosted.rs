@@ -1,6 +1,9 @@
 //! A fake Mousse Plus parent drives a hosted Group through the desktop child:
 //! create, open, send and pass renewal against a local managed node.
 mod common;
+// Stage 4 features on a Plus-hosted Group, sharing the helpers below.
+#[path = "hosted/plus_cov.rs"]
+mod plus_cov;
 
 #[cfg(unix)]
 use common::protect;
@@ -745,12 +748,13 @@ async fn hosted_only_profile_and_issuer_refresh() {
             ],
         )
         .unwrap();
-    // Neither a private server nor Plus issuers: invalid.
+    // Neither a private server nor Plus issuers: a fresh install, which
+    // opens and can trust a server from a link.
     write(json!({"version":1,"profileId":hex::encode([9;16]),"hostedRoots":"hosted.der"}));
     let mut p = Pipe::start(dir);
     assert_eq!(
-        p.call("hello", &json!({"version":2})).1["error"],
-        "storage_unavailable"
+        p.call("hello", &json!({"version":2})).1["result"]["version"],
+        2
     );
     p.finish();
     // Only Plus issuers: valid. The pinned key is not the one signing yet.
@@ -761,19 +765,23 @@ async fn hosted_only_profile_and_issuer_refresh() {
     let mut p = Pipe::start(dir);
     let (_, hello) = p.call("hello", &json!({"version":2}));
     assert_eq!(hello["result"]["version"], 2, "{hello}");
-    // Only what this profile can do is advertised: no private-server ops.
+    // Everything is advertised, setup included, before any private server
+    // is trusted: a cached hello stays right after the first trust.
     let advertised: Vec<&str> = hello["result"]["capabilities"]
         .as_array()
         .unwrap()
         .iter()
         .map(|c| c.as_str().unwrap())
         .collect();
-    let expected: Vec<&str> = mousse_spaces_client::CAPABILITIES
-        .iter()
-        .copied()
-        .filter(|c| !mousse_spaces_client::PRIVATE_ONLY.contains(c))
-        .collect();
-    assert_eq!(advertised, expected);
+    assert_eq!(advertised, mousse_spaces_client::CAPABILITIES.to_vec());
+    for op in [
+        "groups.protect",
+        "groups.connect",
+        "groups.confirm",
+        "groups.status",
+    ] {
+        assert!(advertised.contains(&op), "{op}");
+    }
     assert_eq!(
         p.call("groups.list", &json!({})).1["result"],
         json!({"groups":[]})
@@ -901,6 +909,32 @@ async fn hosted_only_profile_and_issuer_refresh() {
     let (events, watched) = p.call("groups.watch", &watch_req);
     assert!(events.is_empty(), "{events:?}");
     assert_eq!(watched["result"]["channels"][0]["head"], "1", "{watched}");
+    // A verified hosted Group (its local genesis sent by the list above, a
+    // live watch, the owner stream offered) offers requests and the owner
+    // methods with ownerTools, as a self-hosted one does.
+    assert!(
+        watcher_caps.contains(&"groups.owner.tools.observe"),
+        "{watcher_caps:?}"
+    );
+    let (_, features) = p.call("groups.features", &json!({"groupId":group}));
+    let methods: Vec<&str> = features["result"]["methods"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m.as_str().unwrap())
+        .collect();
+    for m in [
+        "groups.requests.list",
+        "groups.requests.confirm",
+        "groups.owner.requests",
+        "groups.owner.journal.read",
+        "groups.owner.tools.observe",
+    ] {
+        assert!(methods.contains(&m), "{m}: {features}");
+    }
+    assert_eq!(features["result"]["ownerTools"], true, "{features}");
+    // Approvals verify from the same local genesis (native approvals context).
+    assert!(methods.contains(&"groups.approvals.list"), "{features}");
     let send2 = json!({"groupId":group,"channelId":channel,"clientMessageId":"m-2",
         "text":"live hosted","mentions":[]});
     let (events, sent2) = p.call("groups.send", &send2);
@@ -1210,6 +1244,44 @@ async fn hosted_bot_lifecycle_and_reauth() {
     assert!(events.is_empty(), "unexpected events: {events:?}");
     assert_eq!(reply["result"]["mentions"], json!([]), "{reply}");
 
+    // A reply where nobody asked is denied, as is one before any right.
+    let unasked = json!({
+        "groupId": group,
+        "botId": bot_id,
+        "opId": "rep-unasked",
+        "channelId": channel,
+        "text": "nobody asked"
+    });
+    assert_eq!(
+        p.call("groups.bots.reply", &unasked).1["error"],
+        "access_denied"
+    );
+    // The owner lets everyone ask the bot, through the signed setting.
+    let (_, info) = p.call("groups.info", &json!({"groupId": group}));
+    let version: u64 = info["result"]["revision"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let (_, granted) = p.call(
+        "groups.rights.save",
+        &json!({
+            "groupId": group,
+            "opId": "grant-1",
+            "expectedVersion": version,
+            "botId": bot_id,
+            "abilities": [{"abilityId": "answer", "version": 1, "to": [{"kind": "everyone"}]}]
+        }),
+    );
+    assert!(granted["result"].is_object(), "{granted}");
+    // Ada asks the bot; it answers that mention.
+    let (_, asked) = p.call(
+        "groups.send",
+        &json!({"groupId": group, "channelId": channel, "clientMessageId": "ask-1",
+            "text": "Helper, hello", "mentions": [bot_id]}),
+    );
+    let ask_id = asked["result"]["messageId"].as_str().unwrap().to_owned();
+    assert_eq!(asked["result"]["sequence"], "1", "{asked}");
     // Post a bot reply and check its status.
     let (_, replied) = p.call(
         "groups.bots.reply",
@@ -1218,10 +1290,11 @@ async fn hosted_bot_lifecycle_and_reauth() {
             "botId": bot_id,
             "opId": "rep-1",
             "channelId": channel,
-            "text": "hi from hosted bot"
+            "text": "hi from hosted bot",
+            "replyTo": ask_id
         }),
     );
-    assert_eq!(replied["result"]["sequence"], "1", "{replied}");
+    assert_eq!(replied["result"]["sequence"], "2", "{replied}");
     let (_, status) = p.call(
         "groups.bots.reply.status",
         &json!({"groupId": group, "botId": bot_id, "opId": "rep-1"}),
@@ -1231,10 +1304,13 @@ async fn hosted_bot_lifecycle_and_reauth() {
         "groups.open",
         &json!({"groupId": group, "channelId": channel}),
     );
-    assert_eq!(
-        opened["result"]["messages"][0]["text"],
-        "hi from hosted bot"
-    );
+    let texts: Vec<&str> = opened["result"]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["text"].as_str().unwrap())
+        .collect();
+    assert!(texts.contains(&"hi from hosted bot"), "{opened}");
 
     // R2: posting in an admins-only channel returns access_denied (not pass_required),
     // leaves the valid bot pass intact, and cleans up the refused draft.
@@ -1261,7 +1337,8 @@ async fn hosted_bot_lifecycle_and_reauth() {
             "botId": bot_id,
             "opId": "rep-denied",
             "channelId": channel,
-            "text": "should be denied"
+            "text": "should be denied",
+            "replyTo": ask_id
         }),
     );
     assert_eq!(denied_reply["error"], "access_denied", "{denied_reply}");
@@ -4868,4 +4945,217 @@ async fn a_hosted_send_is_recovered_from_an_older_store_and_refused_after_a_new_
         .await
         .unwrap();
     assert_eq!(there["head"], "2");
+}
+
+/// D7 on a Plus-hosted Group in local mode, through the member's own hosted
+/// session: a stale roster is refused with nothing registered, then the add
+/// completes with one visible bot in its channel, and a lost reply's retry
+/// returns the same bot.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hosted_local_mode_personal_add_completes_with_one_visible_bot() {
+    let data = tempfile::tempdir().unwrap();
+    let profile = tempfile::tempdir().unwrap();
+    let dir = profile.path();
+    #[cfg(unix)]
+    protect(dir, 0o700);
+    #[cfg(unix)]
+    protect(data.path(), 0o700);
+    let (port, hosted_root, stop_node) = node(&data.path().join("managed")).await;
+    fs::write(dir.join("hosted.der"), hosted_root).unwrap();
+    let issuer = key(0x11);
+    let server_key = hex::encode(key(1).public_key().as_bytes());
+    let origin = format!("https://localhost:{port}");
+    fs::write(
+        dir.join("profile.json"),
+        serde_json::to_vec(&json!({
+            "version": 1,
+            "profileId": hex::encode([0x44; 16]),
+            "hostedRoots": "hosted.der",
+            "plusIssuers": [hex::encode(issuer.public_key().as_bytes())]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let mut p = Pipe::start(dir);
+    p.call("hello", &json!({"version": 2}));
+    let create = json!({"target": "hosted", "opId": OP, "name": "Team", "displayName": "Ada"});
+    let (_, reply) = p.call("groups.create", &create);
+    let device = PublicKey::from_sec1(
+        &hex::decode(reply["result"]["devicePublicKey"].as_str().unwrap()).unwrap(),
+    )
+    .unwrap();
+    let supply = |purpose: &str, pass: &(String, u64)| {
+        let mut input = json!({"spaceId": hex::encode(SPACE), "purpose": purpose,
+            "origin": origin, "serverKey": server_key, "pass": pass.0, "expires": pass.1});
+        if purpose == "initialize" {
+            input["creationOpId"] = json!(OP);
+        }
+        input
+    };
+    let init = pass(&issuer, &device, "initialize", 120_000);
+    p.call("groups.pass.supply", &supply("initialize", &init));
+    let created = p.call("groups.create", &create).1["result"].clone();
+    assert_eq!(created["state"], "created", "{created}");
+    let group = created["groupId"].as_str().unwrap().to_owned();
+    let open = pass(&issuer, &device, "open", 120_000);
+    p.call("groups.pass.supply", &supply("open", &open));
+
+    // The first list sends the creating device's genesis (no keepers): the
+    // Group is in local mode, with the node as its one authority.
+    p.call("groups.list", &json!({}));
+    let at = json!({"groupId": group});
+    let (_, listed) = p.call("groups.personal.list", &at);
+    let roster = listed["result"].clone();
+    assert!(roster["snapshotId"].is_string(), "{listed}");
+    let me = p.call("groups.info", &at).1["result"]["myMemberId"].clone();
+    let general = created["channelId"].as_str().unwrap().to_owned();
+    let add = json!({"groupId": group, "channelId": general, "mousseBotId": "bot-notes",
+        "opId": "add-1", "snapshotId": roster["snapshotId"], "rolesVersion": roster["rolesVersion"],
+        "digest": "d".repeat(64),
+        "admission": {"owner": me, "name": "Notes", "about": "", "skills": [], "grants": []}});
+    let mut stale = add.clone();
+    stale["opId"] = json!("add-0");
+    stale["snapshotId"] = json!("0".repeat(64));
+    assert_eq!(
+        p.call("groups.personal.add", &stale).1["error"],
+        "stale_revision"
+    );
+    assert_eq!(p.call("groups.info", &at).1["result"]["bots"], json!([]));
+    let (_, added) = p.call("groups.personal.add", &add);
+    let bot = added["result"]["botId"].clone();
+    assert!(bot.is_string(), "{added}");
+    assert_eq!(added["result"]["placed"], true, "{added}");
+    let bots = p.call("groups.info", &at).1["result"]["bots"].clone();
+    assert_eq!(bots.as_array().unwrap().len(), 1, "{bots}");
+    assert_eq!(
+        p.call("groups.personal.add", &add).1["result"]["botId"],
+        bot
+    );
+    let status = json!({"groupId": group, "opId": "add-1", "digest": "d".repeat(64)});
+    assert_eq!(
+        p.call("groups.personal.status", &status).1["result"]["state"],
+        "committed"
+    );
+    drop(p);
+    let _ = stop_node.send(());
+}
+
+/// Desktop answers every `pass.needed`, then retries exactly once. So on a
+/// fresh process an approvals call asks for the member pass and each run
+/// bot's own `bot` pass together, before anything is opened or written;
+/// with both supplied, the one retry asks for nothing more. (It then ends
+/// at the approvals policy source, which does not verify yet.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cold_approvals_call_asks_for_member_and_bot_passes_together() {
+    let data = tempfile::tempdir().unwrap();
+    let profile = tempfile::tempdir().unwrap();
+    let dir = profile.path();
+    #[cfg(unix)]
+    protect(dir, 0o700);
+    #[cfg(unix)]
+    protect(data.path(), 0o700);
+    let (port, hosted_root, stop_node) = node(&data.path().join("managed")).await;
+    fs::write(dir.join("hosted.der"), hosted_root).unwrap();
+    let issuer = key(0x11);
+    let server_key = hex::encode(key(1).public_key().as_bytes());
+    let origin = format!("https://localhost:{port}");
+    fs::write(
+        dir.join("profile.json"),
+        serde_json::to_vec(&json!({
+            "version": 1,
+            "profileId": hex::encode([0x45; 16]),
+            "hostedRoots": "hosted.der",
+            "plusIssuers": [hex::encode(issuer.public_key().as_bytes())]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let supply = |purpose: &str, pass: &(String, u64), bot: Option<&str>| {
+        let mut input = json!({
+            "spaceId": hex::encode(SPACE),
+            "purpose": purpose,
+            "origin": origin,
+            "serverKey": server_key,
+            "pass": pass.0,
+            "expires": pass.1
+        });
+        if purpose == "initialize" {
+            input["creationOpId"] = json!(OP);
+        }
+        if let Some(bot) = bot {
+            input["botKeyHash"] = json!(bot);
+        }
+        input
+    };
+
+    // A hosted Group with a bot this profile runs.
+    let mut p = Pipe::start(dir);
+    p.call("hello", &json!({"version": 2}));
+    let create = json!({"target": "hosted", "opId": OP, "name": "Team", "displayName": "Ada"});
+    let (_, reply) = p.call("groups.create", &create);
+    let device = PublicKey::from_sec1(
+        &hex::decode(reply["result"]["devicePublicKey"].as_str().unwrap()).unwrap(),
+    )
+    .unwrap();
+    let init = pass(&issuer, &device, "initialize", 120_000);
+    p.call("groups.pass.supply", &supply("initialize", &init, None));
+    let created = p.call("groups.create", &create).1["result"].clone();
+    let group = created["groupId"].as_str().unwrap().to_owned();
+    let open = pass(&issuer, &device, "open", 120_000);
+    p.call("groups.pass.supply", &supply("open", &open, None));
+    let rev = p.call("groups.info", &json!({"groupId": group})).1["result"]["revision"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let reg = p.call(
+        "groups.bots.register",
+        &json!({"groupId": group, "opId": "reg-1", "expectedRevision": rev, "name": "Helper"}),
+    );
+    assert!(reg.1["result"]["botId"].is_string(), "{:?}", reg.1);
+    drop(p.0.stdin.take());
+    p.finish();
+
+    // A fresh process: no pass in memory.
+    let mut p = Pipe::start(dir);
+    p.call("hello", &json!({"version": 2}));
+    let (events, reply) = p.call("groups.approvals.list", &json!({}));
+    assert_eq!(reply["error"], "pass_required", "{reply}");
+    let purposes: Vec<&str> = events
+        .iter()
+        .filter(|e| e["ev"] == "pass.needed")
+        .map(|e| e["purpose"].as_str().unwrap())
+        .collect();
+    assert!(purposes.contains(&"open"), "{events:?}");
+    assert!(purposes.contains(&"bot"), "{events:?}");
+    let bot = events
+        .iter()
+        .find(|e| e["purpose"] == "bot")
+        .unwrap()
+        .clone();
+    assert_eq!(bot["groupId"], group);
+    let bot_hash = bot["botKeyHash"].as_str().unwrap().to_owned();
+    let bot_pub =
+        PublicKey::from_sec1(&hex::decode(bot["botPublicKey"].as_str().unwrap()).unwrap()).unwrap();
+
+    // Both supplied: the single retry asks for no pass at all.
+    let open = pass(&issuer, &device, "open", 120_000);
+    p.call("groups.pass.supply", &supply("open", &open, None));
+    let bot_pass = pass(&issuer, &bot_pub, "bot", 120_000);
+    assert_eq!(
+        p.call(
+            "groups.pass.supply",
+            &supply("bot", &bot_pass, Some(&bot_hash))
+        )
+        .1["result"],
+        json!({})
+    );
+    let (events, reply) = p.call("groups.approvals.list", &json!({}));
+    assert!(
+        events.iter().all(|e| e["ev"] != "pass.needed"),
+        "{events:?}"
+    );
+    assert_ne!(reply["error"], "pass_required", "{reply}");
+    drop(p.0.stdin.take());
+    p.finish();
+    let _ = stop_node.send(());
 }

@@ -59,7 +59,7 @@ impl Binding {
         self.group == space && self.hosted().is_some()
     }
     /// Whether this is on the private server with this signing key.
-    fn on(&self, server: &PublicKey) -> bool {
+    pub(crate) fn on(&self, server: &PublicKey) -> bool {
         matches!(&self.home, Home::Private(e) if e.server == *server)
     }
 }
@@ -187,8 +187,32 @@ pub(crate) struct Hosted {
     bot_sessions: tokio::sync::Mutex<HashMap<[u8; 32], BotSession>>,
     pins: Pins,
     pass_tx: tokio::sync::watch::Sender<Option<Supplied>>,
+    /// The hello-time draft announcement skipped this Group (no live member
+    /// pass then); the first matching live `open` pass runs it, once.
+    announce_waiting: AtomicBool,
 }
 impl Hosted {
+    /// Whether a live member pass is held now that no call would ask to
+    /// renew: an `open` pass from a pinned issuer, further from expiry than
+    /// the renewal window. Asks for nothing and changes nothing.
+    pub(crate) fn holds_live_pass(&self) -> bool {
+        let Ok(now) = spaces_client::now() else {
+            return false;
+        };
+        self.supplied.lock().is_ok_and(|s| {
+            s.as_ref().is_some_and(|s| {
+                pinned(&self.pins, &s.issuer) && s.expires > now.saturating_add(RENEW_MS)
+            })
+        })
+    }
+    /// The draft announcement waits for this Group's next live member pass.
+    pub(crate) fn wait_announce(&self) {
+        self.announce_waiting.store(true, Ordering::Relaxed);
+    }
+    /// Whether an announcement was waiting; it waits no longer.
+    pub(crate) fn take_announce(&self) -> bool {
+        self.announce_waiting.swap(false, Ordering::Relaxed)
+    }
     /// A live `open` pass and its node, or `pass_required` after asking the
     /// parent for one. A pass close to expiry is used once more while a
     /// renewal is requested.
@@ -439,8 +463,15 @@ pub struct Profile {
     /// One-use protected inputs. Never written to disk or logged.
     pub(crate) secrets: Vec<(String, zeroize::Zeroizing<String>)>,
     pub(crate) candidates: Vec<Candidate>,
+    /// Servers reviewed from links (`groups.server.review`), memory only.
+    pub(crate) server_candidates: Vec<ServerCandidate>,
     /// The servers that did not answer the current listing in time.
     pub(crate) silent: Vec<Address>,
+    /// `groups.changed` notices raised by the last request, written before its reply.
+    pub(crate) permission_events: Vec<serde_json::Value>,
+    /// Drawn when this runner loads the profile; memory only. A new login
+    /// (hello) or a restart gives a new one (`groups.owner.session`).
+    pub(crate) login_epoch: [u8; 32],
 }
 
 /// The reviewed destination of a join: origin, server signing key
@@ -464,6 +495,98 @@ pub(crate) fn destination(endpoint: &spaces_client::Endpoint) -> Result<String> 
         origin.https(),
         hex::encode(fingerprint)
     ))
+}
+
+/// A server a link names, held until the person confirms it (or not).
+#[derive(Clone)]
+pub(crate) struct ServerCandidate {
+    pub id: String,
+    pub origin: spaces_client::locator::Origin,
+    pub fingerprint: [u8; 32],
+    pub pin: Option<[u8; 32]>,
+    /// The server as `groups.server.review` reached it, key proven.
+    pub reviewed: Option<Arc<Endpoint>>,
+    /// Whether review reached it on a private address.
+    pub private: bool,
+    /// Unix ms after which a reviewed candidate is no longer trusted.
+    pub expires: u64,
+}
+
+/// How to reach a server a link names: its TLS leaf pin, or the public CA
+/// roots for a host name. `None` for a bare address without a pin, which
+/// nothing could vouch for.
+pub(crate) fn link_trust(
+    origin: &spaces_client::locator::Origin,
+    pin: Option<[u8; 32]>,
+) -> Option<(Address, Trust)> {
+    let host = origin.host();
+    let ip = host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .parse::<std::net::IpAddr>()
+        .ok();
+    let address = match ip {
+        Some(ip) => Address::Socket(std::net::SocketAddr::new(ip, origin.port())),
+        None => Address::Name {
+            host: host.to_owned(),
+            port: origin.port(),
+        },
+    };
+    let trust = match (pin, ip) {
+        (Some(spki), _) => Trust::Pinned {
+            ca: Vec::new(),
+            spki,
+        },
+        (None, None) => Trust::WebPki {
+            spki: None,
+            roots: None,
+        },
+        (None, Some(_)) => return None,
+    };
+    Some((address, trust))
+}
+
+/// A server trusted from a link: a host name is checked against the link
+/// address rules at every connection, with the network it was reviewed on;
+/// an address literal is the address itself.
+pub(crate) fn link_reach(address: &Address, private: bool) -> spaces_client::Reach {
+    match address {
+        Address::Name { .. } => spaces_client::Reach::Checked { private },
+        Address::Socket(_) => spaces_client::Reach::Any,
+    }
+}
+
+/// Add the servers a person confirmed (`groups.server.trust`) to the
+/// provisioned ones. One the host also provisions is there already.
+fn load_trusted(db: &Connection, servers: &mut Vec<Arc<Endpoint>>) -> Result<()> {
+    let rows = db
+        .prepare("SELECT origin,pin,server,network FROM trusted_servers ORDER BY added,origin")?
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Option<[u8; 32]>>(1)?,
+                r.get::<_, Vec<u8>>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (origin, pin, server, network) in rows {
+        let origin: spaces_client::locator::Origin = origin.parse().map_err(|_| STORAGE)?;
+        let server = PublicKey::from_sec1(&server).map_err(|_| STORAGE)?;
+        let (address, trust) = link_trust(&origin, pin).ok_or(STORAGE)?;
+        if servers.iter().any(|s| s.server == server) {
+            continue;
+        }
+        let reach = link_reach(&address, network == "private");
+        servers.push(Arc::new(Endpoint {
+            address,
+            trust,
+            server,
+            declare_features: true,
+            reach,
+        }));
+    }
+    Ok(())
 }
 
 fn reviewed_server<'a>(servers: &'a [Arc<Endpoint>], reviewed: &str) -> Option<&'a Arc<Endpoint>> {
@@ -600,6 +723,7 @@ pub(crate) fn hosted_binding_signer(
         bot_sessions: tokio::sync::Mutex::new(HashMap::new()),
         pins: pins.clone(),
         pass_tx: tokio::sync::watch::channel(None).0,
+        announce_waiting: AtomicBool::new(false),
     };
     Binding {
         handle: hosted_handle(profile_id, group, &public),
@@ -963,6 +1087,19 @@ impl Profile {
             ) STRICT;
             CREATE TABLE IF NOT EXISTS baselines (scope TEXT PRIMARY KEY) STRICT;
             CREATE TABLE IF NOT EXISTS names (scope TEXT PRIMARY KEY, name TEXT NOT NULL) STRICT;
+            CREATE TABLE IF NOT EXISTS server_trusts (
+                op_id TEXT PRIMARY KEY,
+                origin TEXT NOT NULL,
+                fingerprint BLOB NOT NULL CHECK(length(fingerprint)=32)
+            ) STRICT;
+            CREATE TABLE IF NOT EXISTS trusted_servers (
+                origin TEXT PRIMARY KEY,
+                fingerprint BLOB NOT NULL CHECK(length(fingerprint)=32),
+                pin BLOB CHECK(pin IS NULL OR length(pin)=32),
+                server BLOB NOT NULL CHECK(length(server)=65),
+                added INTEGER NOT NULL,
+                network TEXT NOT NULL DEFAULT 'public' CHECK(network IN ('public','private'))
+            ) STRICT;
             CREATE TABLE IF NOT EXISTS discovered_hosted (
                 space BLOB PRIMARY KEY CHECK(length(space)=16),
                 state TEXT NOT NULL,
@@ -989,6 +1126,19 @@ impl Profile {
             )?;
         }
         crate::scrub::remove_text(&mut db)?;
+        // Rows kept before the review's network was: the stricter public.
+        let has_network: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('trusted_servers') WHERE name='network')",
+            [],
+            |r| r.get(0),
+        )?;
+        if !has_network {
+            db.execute_batch(
+                "ALTER TABLE trusted_servers ADD COLUMN network TEXT NOT NULL DEFAULT 'public' CHECK(network IN ('public','private'));",
+            )?;
+        }
+        // Servers a person added from a link, before the Groups bound to them.
+        load_trusted(&db, &mut servers)?;
         // A Group left or deleted here stays retired, whichever key it had. It
         // is passed over before anything else, so the key of a later join of
         // the same Group finds its place free.
@@ -1065,7 +1215,10 @@ impl Profile {
             hosted_key_store: None,
             secrets: Vec::new(),
             candidates: Vec::new(),
+            server_candidates: Vec::new(),
             silent: Vec::new(),
+            permission_events: Vec::new(),
+            login_epoch: spaces_client::random::<32>()?,
         };
         // Issuer keys the parent set earlier win over provisioned ones.
         let saved: Option<(i64, String)> = profile
@@ -1181,13 +1334,13 @@ impl Profile {
     }
 
     /// The capabilities a version 2 `hello` advertises for this profile:
-    /// a hosted-only profile omits private-server operations.
+    /// all of them. Any profile can trust a private server from a link at
+    /// any time, so the setup operations are there before the first trust,
+    /// and a session that cached its hello needs no restart after it. Each
+    /// call still needs explicit trust, and a Group's `groups.features`
+    /// decides what it offers.
     pub fn capabilities(&self) -> Vec<&'static str> {
-        crate::CAPABILITIES
-            .iter()
-            .copied()
-            .filter(|c| !self.servers.is_empty() || !crate::PRIVATE_ONLY.contains(c))
-            .collect()
+        crate::CAPABILITIES.to_vec()
     }
 
     /// Hide hosted Groups from every operation, as for a version 1 session.
@@ -1214,6 +1367,7 @@ impl Profile {
             })
             .collect();
         events.extend(self.join_need.take());
+        events.append(&mut self.permission_events);
         for b in &self.groups {
             if let Some(h) = b.hosted() {
                 if h.take_need() {

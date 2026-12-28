@@ -281,7 +281,9 @@ pub(super) async fn create(profile: &mut Profile, input: &str) -> Result<Value> 
     )?;
     profile.sort();
     let done = row(profile, op)?.ok_or(STORAGE)?;
-    result(profile, &req.op_id, &done)
+    let created = result(profile, &req.op_id, &done)?;
+    super::genesis::submit_after_create(profile, &created).await;
+    Ok(created)
 }
 
 /// Ask for an `initialize` pass, or, once an initialize was sent, for an
@@ -354,6 +356,41 @@ fn node(profile: &Profile, origin: &str) -> Result<(String, u16)> {
 /// `groups.pass.supply`: a pass Plus issued for this profile's device, with
 /// the node that serves the Space (from `/v1/spaces/resolve` or `reserve`).
 /// Kept in memory only.
+/// The hosted Group a member `open` pass supply is for (not a creation's or
+/// a join's): called only after [`supply`] accepted it (`groups.rs`).
+pub(super) fn open_pass_group(profile: &Profile, input: &str) -> Option<String> {
+    let req: Supply = object(input).ok()?;
+    if req.purpose != "open"
+        || req.creation_op_id.is_some()
+        || req.join_op_id.is_some()
+        || req.bot_key_hash.is_some()
+    {
+        return None;
+    }
+    let space: Id = fixed(&req.space_id).ok()?;
+    profile
+        .groups
+        .iter()
+        .find(|b| b.hosts(space))
+        .map(|b| b.handle.clone())
+}
+
+/// The Group a `bot` pass supply is for: its hosted Group on that Space.
+/// Called only after [`supply`] accepted it, so the approval cards that
+/// waited for that bot's pass are raised at once (`groups.rs`).
+pub(super) fn bot_pass_group(profile: &Profile, input: &str) -> Option<String> {
+    let req: Supply = object(input).ok()?;
+    if req.purpose != "bot" || req.bot_key_hash.is_none() || req.join_op_id.is_some() {
+        return None;
+    }
+    let space: Id = fixed(&req.space_id).ok()?;
+    profile
+        .groups
+        .iter()
+        .find(|b| b.hosts(space))
+        .map(|b| b.handle.clone())
+}
+
 pub(super) fn supply(profile: &mut Profile, input: &str) -> Result<Value> {
     let req: Supply = object(input)?;
     let space: Id = fixed(&req.space_id)?;
@@ -454,6 +491,8 @@ pub(super) fn supply(profile: &mut Profile, input: &str) -> Result<Value> {
             server,
             // This client reads pages that start after a retention floor.
             declare_features: true,
+            // A hosted node: named by Plus, not by a link.
+            reach: spaces_client::Reach::Any,
         },
         pass,
         expires: req.expires,
@@ -691,6 +730,7 @@ pub(super) fn clear(profile: &mut Profile, input: &str) -> Result<Value> {
         ] {
             tx.execute(&format!("DELETE FROM {table} WHERE scope=?"), [scope])?;
         }
+        super::private::forget(&tx, scope)?;
     }
     tx.execute("DELETE FROM discovered_hosted", [])?;
     tx.execute("DELETE FROM hosted", [])?;

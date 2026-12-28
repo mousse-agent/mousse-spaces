@@ -1,9 +1,17 @@
 //! Headless native client. Provision trust and scoped signing keys out of band.
 //! Each connection is bound to one Group and one fresh authentication proof.
 mod bot;
+mod bot_keys;
 mod directory;
+mod genesis;
+mod log;
+mod member_keys;
+pub use genesis::{GenesisStatus, OwnerTransfer};
+pub use log::LogPage;
 mod outline;
+pub mod owner;
 mod pairing;
+pub mod private;
 mod renew;
 pub use bot::{BotClient, Mention, Mentions, ReplyStatus};
 pub use outline::Outline;
@@ -33,6 +41,8 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 pub use transport::pin;
+#[cfg(feature = "test-names")]
+pub use transport::resolve_name_for_tests;
 use transport::Transport;
 mod live;
 
@@ -68,6 +78,15 @@ pub enum Error {
     UpdateRequired,
     #[error("reset_required")]
     ResetRequired,
+    /// A private send named an epoch whose readers changed: nothing was stored.
+    #[error("readers_changed")]
+    ReadersChanged,
+    /// A chosen reader has no device enrolled to open a private conversation yet.
+    #[error("readers_not_ready")]
+    ReadersNotReady,
+    /// A trusted host name resolved to no address the link address rules allow.
+    #[error("blocked_address")]
+    Blocked,
 }
 impl From<wire::Invalid> for Error {
     fn from(_: wire::Invalid) -> Self {
@@ -143,7 +162,9 @@ impl std::fmt::Display for Address {
 /// [`Endpoint::server`] is always checked in `hello` as well.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Trust {
-    /// A provisioned CA certificate and a mandatory leaf SPKI pin.
+    /// A provisioned CA certificate and a mandatory leaf SPKI pin. With an
+    /// empty `ca`, the pinned leaf alone, with no CA chain or name: an
+    /// spki-mode link's trust, for a server a person confirmed adding.
     Pinned { ca: Vec<u8>, spki: [u8; 32] },
     /// A CA-validated certificate for a host name, with an optional SPKI pin.
     /// `roots: None` uses the public WebPKI roots; `Some` replaces them with
@@ -163,6 +184,19 @@ pub enum Found {
     Unknown,
 }
 
+/// Which addresses a host name may be reached at.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reach {
+    /// Whatever it resolves to: hosted, configured and test servers.
+    Any,
+    /// A server a person trusted by host name from a link: at every
+    /// connection, only the resolved addresses the link address rules allow
+    /// (spec/locators.md), and a private one only if it was reviewed as
+    /// private. None allowed is `Error::Blocked`. An address literal is the
+    /// address itself and is not checked again.
+    Checked { private: bool },
+}
+
 #[derive(Clone)]
 pub struct Endpoint {
     pub address: Address,
@@ -171,8 +205,50 @@ pub struct Endpoint {
     /// Declare optional protocol features in `hello`. Only compatibility
     /// tests turn this off to act as an older client.
     pub declare_features: bool,
+    pub reach: Reach,
 }
 impl Endpoint {
+    /// Reach the server at `address` with `trust` and take its signing key
+    /// from its signed hello, only if the key's SHA-256 is `fingerprint`.
+    /// For adding a server a person confirmed from a link: `Error::Trust`
+    /// when the TLS pin or the key differs, `Error::Transport` when the
+    /// server cannot be reached. With `dial`, only those addresses are
+    /// dialed, the ones the caller checked for a host name, which stays the
+    /// TLS name; the name is not resolved again.
+    pub async fn discover(
+        address: Address,
+        trust: Trust,
+        fingerprint: [u8; 32],
+        dial: Option<&[SocketAddr]>,
+    ) -> Result<Self> {
+        use sha2::{Digest, Sha256};
+        // Not used before the key is known: only the hello is sent.
+        let unknown = SoftwareKey::from_secret_bytes(&[1; 32])
+            .map_err(|_| Error::Invalid)?
+            .public_key();
+        let probe = Self {
+            address,
+            trust,
+            server: unknown,
+            declare_features: false,
+            reach: Reach::Any,
+        };
+        let client = random()?;
+        let (_, mut response) = Box::pin(Transport::hello_via(&probe, client, false, dial)).await?;
+        let raw = response.bytes(1)?;
+        let server = wire::Challenge::named_server(&raw).map_err(|_| Error::Trust)?;
+        let named: [u8; 32] = Sha256::digest(server.as_bytes()).into();
+        if named != fingerprint {
+            return Err(Error::Trust);
+        }
+        wire::Challenge::verify(&raw, server, client, now()?).map_err(|_| Error::Trust)?;
+        Ok(Self {
+            server,
+            declare_features: true,
+            ..probe
+        })
+    }
+
     /// A pinned endpoint: provisioned CA, SPKI pin and server signing key.
     pub fn pinned(
         address: impl Into<Address>,
@@ -185,6 +261,7 @@ impl Endpoint {
             trust: Trust::Pinned { ca, spki },
             server,
             declare_features: true,
+            reach: Reach::Any,
         }
     }
 }
@@ -922,7 +999,8 @@ impl CommandInFlight<'_> {
             Action::Private(_)
             | Action::CreateChannel(_)
             | Action::ApproveDevice { .. }
-            | Action::RegisterBot { .. } => (count(&mut f, 1)?, Some(f.fixed(2)?)),
+            | Action::RegisterBot { .. }
+            | Action::RegisterPersonalBot { .. } => (count(&mut f, 1)?, Some(f.fixed(2)?)),
             Action::UpdateChannel(channel, _) => {
                 if f.fixed::<16>(2)? != channel {
                     return Err(Error::Invalid);
@@ -1031,6 +1109,15 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
         }
         match &mut action {
             Action::Create(_) => return Err(Error::Invalid),
+            // Never send a personal kind to a server that did not echo
+            // `personal-v0`: it could not record it.
+            Action::RegisterPersonalBot { .. }
+            | Action::WithdrawPersonalBot(_)
+            | Action::PersonalRightsVersion { .. }
+                if !self.transport.server_personal =>
+            {
+                return Err(Error::UpdateRequired)
+            }
             Action::CreateChannel(s) | Action::UpdateChannel(_, s) => {
                 s.normalize_roster().map_err(|e| match e {
                     spaces_core::Error::Limit => Error::Limit,
@@ -1170,6 +1257,12 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
     /// Whether both client and server negotiated `read-sync`.
     pub fn supports_read_sync(&self) -> bool {
         self.transport.server_read_sync
+    }
+
+    /// PENDING architecture review (D7): whether both sides negotiated
+    /// `personal-v0`, so bot kinds are read and recorded.
+    pub fn supports_personal(&self) -> bool {
+        self.transport.server_personal
     }
 
     /// Whether this Group's server keeps roles and answer rights.

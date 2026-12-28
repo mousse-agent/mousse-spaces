@@ -1,17 +1,53 @@
+mod agree;
+mod agreements;
+mod approval_source;
+mod approval_trigger;
+mod approvals;
+mod asks;
 mod audience;
+mod drafts;
+mod private;
 mod roles;
 pub use roles::METHODS as PERMISSION_METHODS;
+mod bot_binds;
 mod bots;
 mod commands;
 mod creation;
 mod devices;
+mod genesis;
 mod hosted;
 mod join;
+mod servers;
 pub use join::preview_hosted_join;
+#[cfg(test)]
+mod approval_trigger_live;
+#[cfg(test)]
+mod approvals_live;
+#[cfg(test)]
+mod asks_live;
+mod authority;
+mod handoff;
 mod outbox;
+mod owner;
+mod owner_ops;
+mod owner_stream;
+mod personal;
+mod personal_io;
+mod personal_rights;
+mod policy;
+mod policy_local;
+mod policy_source;
+mod publication;
+mod receipt_log;
+mod receipts;
+mod requests;
+#[cfg(test)]
+mod requests_live;
 #[cfg(test)]
 mod tests;
+mod tools;
 mod transfer;
+mod wake;
 
 use crate::{
     object,
@@ -247,23 +283,33 @@ fn directory(
     Ok(output)
 }
 
+#[cfg(test)]
 async fn listed_directory(
     opened: spaces_client::Result<Client<'_, Binding>>,
 ) -> Result<Option<GroupDirectory>> {
-    // Authorization can change between login and any page of the directory.
-    // Omit only this enrollment.
-    let view = match opened {
-        Ok(mut client) => client.group_directory().await,
-        Err(error) => Err(error),
-    };
-    match view {
+    match opened {
+        Ok(mut client) => read_directory(&mut client).await,
+        Err(spaces_client::Error::Denied) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// The directory on an open session. Authorization can change between login
+/// and any page of the directory: omit only this enrollment.
+async fn read_directory(client: &mut Client<'_, Binding>) -> Result<Option<GroupDirectory>> {
+    match client.group_directory().await {
         Err(spaces_client::Error::Denied) => Ok(None),
         other => other.map(Some).map_err(Into::into),
     }
 }
 
 /// One Group's directory, or `None` when access ended during the read.
-async fn look(entry: &Binding) -> Result<Option<GroupDirectory>> {
+/// `seal` is this Group's seal key, read before any await so the list stays
+/// `Send` (a shared database handle is not).
+async fn look(
+    seal: Option<mousse_net_core::identity::SoftwareKey>,
+    entry: &Binding,
+) -> Result<Option<(GroupDirectory, genesis::Seen)>> {
     let now = spaces_client::now().map_err(|_| UNAVAILABLE)?;
     // A device the node just refused is not logged in again while listing.
     if let Some(hosted) = entry.hosted() {
@@ -272,7 +318,24 @@ async fn look(entry: &Binding) -> Result<Option<GroupDirectory>> {
         }
     }
     match login(entry).await? {
-        Login::Open(opened) => listed_directory(opened).await,
+        Login::Open(opened) => {
+            let (opened, seen) = genesis::status(opened).await;
+            let mut client = match opened {
+                Ok(client) => client,
+                Err(spaces_client::Error::Denied) => return Ok(None),
+                Err(error) => return Err(error.into()),
+            };
+            // The directory first: a refused enrollment may close the session.
+            let Some(directory) = read_directory(&mut client).await? else {
+                return Ok(None);
+            };
+            // A member can be sealed to from its first list with a verified
+            // genesis on. A failed enrollment never costs the list.
+            if let (Some(seal), genesis::Seen::Held(_)) = (seal.as_ref(), &seen) {
+                private::enroll_with(seal, &entry.handle, &mut client).await;
+            }
+            Ok(Some((directory, seen)))
+        }
         Login::Refused => Err(DENIED),
     }
 }
@@ -322,6 +385,7 @@ async fn list(profile: &mut Profile, req: List) -> Result<Value> {
         Home::Plus(hosted) => hosted.address(),
         Home::Private(server) => Some(server.address.clone()),
     };
+    let mut reached = false;
     let reported = req.unreachable.filter(|u| u.group_id == entry.handle);
     let group = if let Some(Unreachable { code, .. }) = reported {
         // Plus does not know this person in the Group: leave it out.
@@ -334,7 +398,8 @@ async fn list(profile: &mut Profile, req: List) -> Result<Value> {
         let seen = if address.as_ref().is_some_and(|a| profile.silent.contains(a)) {
             Err(UNAVAILABLE)
         } else {
-            tokio::time::timeout(GROUP_TIMEOUT, look(entry))
+            let seal = private::seal_key(&profile.db, &entry.handle).ok();
+            tokio::time::timeout(GROUP_TIMEOUT, look(seal, entry))
                 .await
                 .unwrap_or(Err(UNAVAILABLE))
         };
@@ -342,7 +407,11 @@ async fn list(profile: &mut Profile, req: List) -> Result<Value> {
             profile.silent.extend(address);
         }
         match seen {
-            Ok(Some(d)) => Some(directory(&profile.db, &entry.handle, d, false, false)?),
+            Ok(Some((d, seen))) => {
+                reached = true;
+                genesis::observe(&profile.db, &entry.handle, &d, &seen);
+                Some(directory(&profile.db, &entry.handle, d, false, false)?)
+            }
             Ok(None) => None,
             // Plus still lists the Space for this person: show it as discovered,
             // so opening it reports why. Otherwise leave it out.
@@ -354,6 +423,12 @@ async fn list(profile: &mut Profile, req: List) -> Result<Value> {
     let mut result = json!({"groups":Vec::from_iter(group)});
     if at + 1 < shown.len() || !discovered.is_empty() {
         result["next"] = json!(entry.handle);
+    }
+    if reached {
+        let handle = entry.handle.clone();
+        genesis::retry(profile, &handle).await;
+        // Asks lost after their send, checked afresh; never fails the list.
+        private::retry_asks(profile, &handle).await;
     }
     Ok(result)
 }
@@ -546,6 +621,10 @@ async fn owned(profile: &mut Profile, op: Operation, input: &str) -> Result<Valu
     match op {
         Operation::Create => Box::pin(create(profile, input)).await,
         Operation::Devices => Box::pin(devices::devices(profile, input)).await,
+        Operation::ServersList => servers::list(profile, input),
+        Operation::ServersRemove => servers::remove(profile, input),
+        Operation::ServerReview => Box::pin(servers::review(profile, input)).await,
+        Operation::ServerTrust => servers::trust(profile, input),
         Operation::Protect => creation::protect(profile, input),
         Operation::Connect => creation::connect(profile, input),
         Operation::Confirm => Box::pin(creation::confirm(profile, input)).await,
@@ -568,18 +647,10 @@ async fn create(profile: &mut Profile, input: &str) -> Result<Value> {
 }
 
 pub(crate) async fn dispatch(profile: &mut Profile, op: Operation, input: &str) -> Result<Value> {
-    // Hosted profiles support invitations, joining, and own-device management without a private server.
-    if profile.servers.is_empty()
-        && matches!(
-            op,
-            Operation::Protect
-                | Operation::Connect
-                | Operation::Confirm
-                | Operation::Status
-                | Operation::BotsPrepare
-                | Operation::BotsApprove
-        )
-    {
+    // Setup (protect, connect, confirm, status) works before the first
+    // trusted server: connect answers `new` and confirm needs a trusted
+    // candidate. Bot setup needs a private server.
+    if profile.servers.is_empty() && matches!(op, Operation::BotsPrepare | Operation::BotsApprove) {
         return Err(Failure("unsupported"));
     }
     if !profile.hosted_visible {
@@ -643,8 +714,96 @@ pub(crate) async fn dispatch(profile: &mut Profile, op: Operation, input: &str) 
         Operation::RolesList => Box::pin(roles::list(profile, input)).await,
         Operation::RolesSave => Box::pin(roles::save(profile, input)).await,
         Operation::RolesRemove => Box::pin(roles::remove(profile, input)).await,
-        Operation::RightsRead => Box::pin(roles::read(profile, input)).await,
-        Operation::RightsSave => Box::pin(roles::save_rights(profile, input)).await,
+        // A personal bot's owner gets their tool approvals merged in; anyone
+        // else, and every other bot, is exactly `roles::*` (tools.rs).
+        Operation::RightsRead => Box::pin(agree::read(profile, input)).await,
+        Operation::RightsSave => Box::pin(tools::save(profile, input)).await,
+        Operation::RightsAgree => Box::pin(agree::run(profile, input)).await,
+        Operation::ReceiptsList => Box::pin(receipt_log::run_list(profile, input)).await,
+        Operation::OwnerReceipt => Box::pin(receipt_log::run_record(profile, input)).await,
+        Operation::OwnerAccess => {
+            let now = spaces_client::now()?;
+            let mut source = policy_local::GroupSource {
+                profile,
+                now,
+                found: None,
+            };
+            Box::pin(receipts::owner_access(&mut source, input)).await
+        }
+        Operation::OwnerToolsObserve => Box::pin(tools::observe(profile, input)).await,
+        Operation::OwnerSession => Box::pin(owner_ops::session(profile, input)).await,
+        Operation::PrivateChannels => Box::pin(private::channels(profile, input)).await,
+        Operation::PrivateList => Box::pin(private::list(profile, input)).await,
+        Operation::PrivateStart => Box::pin(private::start(profile, input)).await,
+        Operation::PrivateOpen => Box::pin(private::open(profile, input)).await,
+        Operation::PrivateHistory => Box::pin(private::history(profile, input)).await,
+        Operation::PrivateSend => Box::pin(private::send(profile, input)).await,
+        Operation::PrivatePeople => Box::pin(private::people(profile, input)).await,
+        Operation::PrivatePreview => Box::pin(private::preview(profile, input)).await,
+        Operation::PrivateStatus => Box::pin(private::status(profile, input)).await,
+        Operation::RequestsList
+        | Operation::RequestsCancel
+        | Operation::RequestsConfirm
+        | Operation::RequestsMine => Box::pin(owner_ops::requests(profile, op, input)).await,
+        Operation::ApprovalsList
+        | Operation::ApprovalsDecide
+        | Operation::ApprovalsRevise
+        | Operation::ApprovalsEnd
+        | Operation::ApprovalsDraftContext
+        | Operation::ApprovalsDraftSupply
+        | Operation::ApprovalsDraftFail => Box::pin(owner_ops::approvals(profile, op, input)).await,
+        Operation::OwnerRequests
+        | Operation::OwnerCommit
+        | Operation::OwnerJournalRead
+        | Operation::OwnerJournalAppend
+        | Operation::OwnerReceipts => Box::pin(owner_ops::requests(profile, op, input)).await,
+        Operation::OwnerReceiptsRecord => Box::pin(owner_ops::record_receipt(profile, input)).await,
+        Operation::OwnerPublicationLookup => Box::pin(publication::lookup(profile, input)).await,
+        Operation::OwnerPublicationCommit => Box::pin(publication::commit(profile, input)).await,
+        Operation::OwnerCurrent | Operation::OwnerVerified => {
+            let handle = owner_ops::policy_group(input)?;
+            owner_ops::reachable(profile, &handle)?;
+            // Refused by the node moments ago: closed, and no pass asked for.
+            if owner_ops::refused_now(profile, &handle) {
+                return Err(crate::Failure("cannot_check"));
+            }
+            let now = spaces_client::now()?;
+            let mut source = policy_local::GroupSource {
+                profile,
+                now,
+                found: None,
+            };
+            if op == Operation::OwnerCurrent {
+                Box::pin(policy::current(&mut source, input)).await
+            } else {
+                Box::pin(policy::verified(&mut source, input)).await
+            }
+        }
+        Operation::WakeTake => Box::pin(wake::take(profile, input)).await,
+        Operation::WakeVerified => Box::pin(wake::verified(profile, input)).await,
+        Operation::WakeOpen => Box::pin(wake::open(profile, input)).await,
+        Operation::PersonalList => Box::pin(personal_io::list(profile, input)).await,
+        Operation::PersonalAdd => Box::pin(personal_io::add(profile, input)).await,
+        Operation::PersonalStatus => Box::pin(personal_io::status(profile, input)).await,
+        Operation::PhonePersonalReserve => {
+            Box::pin(personal_io::phone(profile, "reserve", input)).await
+        }
+        Operation::PhonePersonalConfirm => {
+            Box::pin(personal_io::phone(profile, "confirm", input)).await
+        }
+        Operation::PhonePersonalEnd => Box::pin(personal_io::phone(profile, "end", input)).await,
+        Operation::PhonePersonalExpire => {
+            Box::pin(personal_io::phone(profile, "expire", input)).await
+        }
+        Operation::PhonePersonalStatus => {
+            Box::pin(personal_io::phone(profile, "status", input)).await
+        }
+        Operation::PhonePersonalPending => {
+            Box::pin(personal_io::phone_pending(profile, input)).await
+        }
+        Operation::PhonePersonalRevoke => Box::pin(personal_io::phone_revoke(profile, input)).await,
+        Operation::PrivateDraftsList => Box::pin(drafts::list(profile, input)).await,
+        Operation::PrivateDraftsSave => Box::pin(drafts::save(profile, input)).await,
         Operation::Open => open(profile, object(input)?).await,
         Operation::Send => outbox::send(profile, input).await,
         Operation::Invite => Box::pin(commands::invite(profile, input)).await,
@@ -681,12 +840,42 @@ pub(crate) async fn dispatch(profile: &mut Profile, op: Operation, input: &str) 
         // Kept out of this frame: the main thread's stack is small in debug builds.
         Operation::Create
         | Operation::Devices
+        | Operation::ServersList
+        | Operation::ServersRemove
+        | Operation::ServerReview
+        | Operation::ServerTrust
         | Operation::Protect
         | Operation::Connect
         | Operation::Confirm
         | Operation::Status => Box::pin(owned(profile, op, input)).await,
         Operation::CreateStatus => hosted::status(profile, input),
-        Operation::PassSupply => hosted::supply(profile, input),
+        Operation::PassSupply => {
+            let supplied = hosted::supply(profile, input)?;
+            // A bot pass accepted: the cards that waited for it are raised
+            // now, by the same scan as a watch's (exactly once per request),
+            // with no other private change or watch needed. Bounded, and its
+            // outcome never changes the supply's: a scan that cannot finish
+            // settles nothing and the next one starts from the same place.
+            if let Some(handle) = hosted::bot_pass_group(profile, input) {
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_secs(20),
+                    Box::pin(approval_trigger::raise(profile, &handle, None)),
+                )
+                .await;
+            }
+            // A member pass accepted: the draft jobs the hello-time
+            // announcement skipped for this Group are announced now, once,
+            // with the pass live (no other request or watch needed). Bounded;
+            // never changes the supply's outcome.
+            if let Some(handle) = hosted::open_pass_group(profile, input) {
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_secs(20),
+                    Box::pin(approval_trigger::announce_waiting(profile, &handle)),
+                )
+                .await;
+            }
+            Ok(supplied)
+        }
         Operation::IssuersSet => hosted::issuers(profile, input),
         Operation::HostedSync => hosted::sync(profile, input),
         Operation::HostedClear => hosted::clear(profile, input),
@@ -773,13 +962,49 @@ pub struct Watch {
     read_sync: bool,
     resumable: bool,
     hosted_renewal: Option<HostedRenewal>,
+    /// Notices already decided, written before reading the socket again.
+    pending: std::collections::VecDeque<Value>,
+    /// Held while this watch verifies private conversations for its Group.
+    private: Option<private::Verified>,
+    /// Committed changes to the Group's requests on this device.
+    requests: owner_ops::Notices,
+}
+
+/// Until the Group's native authority is revoked (`rights`) or its private
+/// availability flips (`features`); never without a verified watch.
+async fn revocation(private: &mut Option<private::Verified>) -> &'static str {
+    if let Some(v) = private {
+        tokio::select! {
+            r = v.revoked.changed() => if r.is_ok() { return "rights" },
+            r = v.features.changed() => if r.is_ok() { return "features" },
+        }
+    }
+    std::future::pending::<&'static str>().await
+}
+
+/// A `permissions` notice. It says what to read again, never what changed.
+fn permissions(handle: &str, what: &str) -> Value {
+    json!({"ev":"groups.changed","reason":"permissions","what":what,"groupId":handle})
 }
 
 impl Watch {
     /// The next `groups.changed` (or `pass.needed` for hosted credential
     /// renewal) event. An error ends the watch.
     pub async fn next(&mut self) -> Result<Value> {
+        let result = self.next_event().await;
+        if result.is_err() && self.private.take().is_some() {
+            // Disconnected: features are unverified until a fresh offer, and
+            // other watches of the Group are told. This one ends (`ended`).
+            private::revoke(&self.handle);
+        }
+        result
+    }
+
+    async fn next_event(&mut self) -> Result<Value> {
         loop {
+            if let Some(event) = self.pending.pop_front() {
+                return Ok(event);
+            }
             let can_reauth = self.subscription.can_reauth();
             let current_expires = self.subscription.pass_expires();
             let renew_at = self.subscription.renew_at();
@@ -801,6 +1026,7 @@ impl Watch {
                     Event(spaces_client::Result<spaces_client::LiveEvent>),
                     PassSupplied,
                     RenewDue,
+                    Revoked(&'static str),
                 }
                 let step = tokio::select! {
                     ev = self.subscription.next_live() => Step::Event(ev),
@@ -817,9 +1043,12 @@ impl Watch {
                             None => std::future::pending().await,
                         }
                     } => Step::RenewDue,
+                    what = revocation(&mut self.private) => Step::Revoked(what),
+                    () = self.requests.changed() => return Ok(permissions(&self.handle, "requests")),
                 };
                 match step {
                     Step::Event(ev) => ev?,
+                    Step::Revoked(what) => return Ok(permissions(&self.handle, what)),
                     Step::PassSupplied => {
                         if let Some(pass) = renewal.newer_pass(current_expires) {
                             let refused = renewal.admission.refused();
@@ -840,7 +1069,15 @@ impl Watch {
                     }
                 }
             } else {
-                self.subscription.next_live().await?
+                tokio::select! {
+                    ev = self.subscription.next_live() => ev?,
+                    // Revoked elsewhere (a feature no longer offered, an owner
+                    // change): already invalidated, now told.
+                    what = revocation(&mut self.private) => {
+                        return Ok(permissions(&self.handle, what));
+                    }
+                    () = self.requests.changed() => return Ok(permissions(&self.handle, "requests")),
+                }
             };
             match event {
                 spaces_client::LiveEvent::Message {
@@ -870,6 +1107,17 @@ impl Watch {
                     channels_added,
                     channels_removed,
                 } => {
+                    // Older reads of who holds what are late from now on.
+                    roles::saw_change(&self.handle, revision);
+                    // A revision may change roles, rights, members or the
+                    // owner, and it does not say which: invalidate first, then
+                    // tell, after the revision itself. This watch has already
+                    // heard its own revocation.
+                    private::revoke(&self.handle);
+                    if let Some(v) = self.private.as_mut() {
+                        v.revoked.borrow_and_update();
+                    }
+                    self.pending.push_back(permissions(&self.handle, "rights"));
                     let mut event = json!({
                         "ev":"groups.changed","groupId":self.handle,
                         "reason":"revision","revision":revision.to_string()
@@ -885,6 +1133,22 @@ impl Watch {
                         }
                     }
                     return Ok(event);
+                }
+                spaces_client::LiveEvent::Private {
+                    channel,
+                    conversation,
+                } => {
+                    // Only a watch that verified private on this server.
+                    if self.private.is_some() {
+                        let mut event = permissions(&self.handle, "private");
+                        if let Some(channel) = channel {
+                            event["channelId"] = json!(hex::encode(channel));
+                        }
+                        if let Some(conversation) = conversation {
+                            event["conversationId"] = json!(hex::encode(conversation));
+                        }
+                        return Ok(event);
+                    }
                 }
                 spaces_client::LiveEvent::Read { channel, max_read } => {
                     if self.read_sync {
@@ -908,9 +1172,41 @@ impl Watch {
         }
     }
 
+    /// Whether this watch's server offers private conversations, verified on
+    /// its session and not fenced by an owner change. False once it ended.
+    pub fn private(&self) -> bool {
+        self.private.is_some()
+    }
+
     pub fn group_id(&self) -> &str {
         &self.handle
     }
+}
+
+/// Raise approval cards for new requests to this owner's personal bots in
+/// one Group's private conversations (`approval_trigger.rs`).
+pub(crate) async fn raise_approvals(
+    profile: &mut Profile,
+    group: &str,
+    only: Option<Id>,
+) -> Result<usize> {
+    approval_trigger::raise(profile, group, only).await
+}
+
+/// A watch refused for good (removed, at connect or at subscribe): asks lost
+/// after their send are dropped, never recorded (`retry_asks` meets the same
+/// refusal and clears them). Gives back the refusal.
+async fn refused(profile: &mut Profile, handle: &str, f: Failure) -> Failure {
+    if private::asks_gone(f) {
+        private::retry_asks(profile, handle).await;
+    }
+    f
+}
+
+/// Announce again the draft jobs still waiting in one Group
+/// (`approval_trigger::announce`).
+pub(crate) async fn announce_drafts(profile: &mut Profile, group: &str) -> Result<()> {
+    approval_trigger::announce(profile, group).await
 }
 
 pub(crate) async fn watch(profile: &mut Profile, input: &str) -> Result<(Value, Watch)> {
@@ -970,7 +1266,22 @@ pub(crate) async fn watch(profile: &mut Profile, input: &str) -> Result<(Value, 
             None
         }
     };
-    let client = connect(&profile.groups, &req.group_id).await?;
+    let connected = connect(&profile.groups, &req.group_id).await;
+    let mut client = match connected {
+        Ok(client) => client,
+        Err(f) => return Err(refused(profile, &req.group_id, f).await),
+    };
+    // Offered on this session and not fenced by an owner change. Settings that
+    // cannot be read leave it unoffered: fail closed.
+    let has_private = client.supports_private()
+        && match client.group_directory().await {
+            Ok(d) => private::owner_unchanged(&mut client, &d).await,
+            Err(_) => false,
+        };
+    // This device can be sealed to from its first verified watch on.
+    if has_private {
+        private::enroll(&profile.db, &req.group_id, &mut client).await;
+    }
     let opts_channels: Vec<(Id, Option<u64>)> = channels
         .iter()
         .map(|id| {
@@ -978,13 +1289,21 @@ pub(crate) async fn watch(profile: &mut Profile, input: &str) -> Result<(Value, 
             (*id, after)
         })
         .collect();
-    let (subscription, ack) = client
+    let subscribed = client
         .subscribe_with(spaces_client::SubscribeOptions {
             channels: &opts_channels,
             revision: last_revision,
             read_marks: &read_marks,
         })
-        .await?;
+        .await;
+    // A directory read that fails leaves private unoffered and goes on; a
+    // removed member is refused here at the latest.
+    let (subscription, ack) = match subscribed {
+        Ok(subscribed) => subscribed,
+        Err(e) => {
+            return Err(refused(profile, &req.group_id, e.into()).await);
+        }
+    };
     let listed: Vec<Value> = ack
         .channels
         .iter()
@@ -1004,6 +1323,9 @@ pub(crate) async fn watch(profile: &mut Profile, input: &str) -> Result<(Value, 
         })
         .collect();
     let mut reply = json!({"groupId":req.group_id,"channels":listed});
+    if has_private {
+        reply["private"] = json!(true);
+    }
     if resumable {
         reply["revision"] = json!(ack.revision.to_string());
         if !ack.not_live.is_empty() {
@@ -1011,15 +1333,24 @@ pub(crate) async fn watch(profile: &mut Profile, input: &str) -> Result<(Value, 
             reply["notLive"] = json!({"channelIds":ids,"reason":"server_update"});
         }
     }
+    // Verified once subscribed on a server that echoed `private-v0`.
+    let verified = has_private.then(|| private::Verified::new(&req.group_id));
+    // Asks lost after their send, checked afresh once this watch makes
+    // private work available (before it, the session is not offered and
+    // nothing could be recorded); never fails the watch.
+    private::retry_asks(profile, &req.group_id).await;
     Ok((
         reply,
         Watch {
+            requests: owner_ops::Notices::new(&req.group_id),
             handle: req.group_id,
             subscription,
             mentions: req.mentions,
             read_sync: req.read_sync,
             resumable,
             hosted_renewal,
+            pending: std::collections::VecDeque::new(),
+            private: verified,
         },
     ))
 }

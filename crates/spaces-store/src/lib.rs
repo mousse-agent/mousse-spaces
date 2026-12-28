@@ -2,28 +2,44 @@
 //! A local session requires a private key. Remote sessions require a verified
 //! socket proof and current membership in the selected Group.
 mod apply;
+mod approvals;
+pub use approvals::{Release, Releaser};
+mod requests;
+pub use requests::{AbilityRight, Refusal};
 mod devices;
 mod opened;
 pub use devices::{Device, Devices};
+mod bot_keys;
+pub use bot_keys::BoundBot;
 mod bots;
 pub use bots::{BotIdentity, BotSession, Mention, Sent};
+pub use private::{
+    Authority, EpochKey, PrivateEntry, PrivateKey, PrivateMark, PrivateOpen, PrivatePlace,
+    PrivateRow, Refused, Replier, SealDevice,
+};
 mod departure;
 pub use departure::Departed;
 mod channel_prefs;
 mod exchange;
 mod files;
+mod genesis;
 mod limits;
 mod managed;
 pub use exchange::{Ack, Entry, Lookup, Page, RemoteSession};
+pub use genesis::{Authority as GroupAuthority, StoredGenesis, Transfer as OwnerTransfer};
 pub use limits::{GroupLimits, GroupUsage};
 pub use managed::{
     Initialization, ManagedGrant, ManagedRoster, ManagedStore, RevokeEndpointOutcome, Settlement,
     StageReceipt, StageRequest,
 };
+mod owner;
+pub use owner::{Commit, Confirm, ConfirmError};
+mod private;
 mod read_state;
 mod recovery;
 mod retention;
 mod rights;
+pub use rights::Answers;
 #[cfg(test)]
 mod side_by_side;
 pub use retention::MAX_DAYS as MAX_RETENTION_DAYS;
@@ -56,6 +72,14 @@ pub enum Error {
     Invalid,
     #[error("randomness_unavailable")]
     Random,
+    /// A private send or key record named an epoch that is no longer
+    /// current, or the current epoch has no key record yet.
+    #[error("readers_changed")]
+    ReadersChanged,
+    /// A restricted send the keeper did not release to every reader now:
+    /// nothing was stored. It may be retried with the same bytes.
+    #[error("unconfirmed")]
+    Unconfirmed,
 }
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -161,6 +185,7 @@ fn seed(
         "INSERT INTO receipts VALUES(?,?,?,?,1)",
         params![actor, op, hash, general],
     )?;
+    genesis::allow(tx)?;
     Ok(Created {
         group,
         owner,

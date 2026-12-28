@@ -1,0 +1,30 @@
+[package]
+name = "spaces-seal"
+description = "Private conversation keys for Groups: RFC 9180 HPKE to each reader device, a signed key record, and message encryption. Draft, not used by the server or clients yet."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+# HPKE (RFC 9180) is the maintained `hpke` crate (rust-hpke), on the same
+# RustCrypto generation as mousse-net-core: p256 0.14, hkdf 0.13, sha2 0.11,
+# aead 0.6. `nistp` also brings p384 and p521, which nothing here uses.
+[dependencies]
+mousse-net-core.workspace = true
+spaces-core.workspace = true
+hpke = { version = "=0.15.3", default-features = false, features = ["alloc", "nistp", "aes", "chacha"] }
+rand_core = { version = "=0.10.1", default-features = false }
+chacha20poly1305 = { version = "=0.11.0", default-features = false, features = ["alloc"] }
+# AES-256-GCM, the default suite (plan §11.4). 0.11 shares aead 0.6 with
+# chacha20poly1305 and hpke.
+aes-gcm = { version = "0.11", default-features = false, features = ["aes", "alloc"] }
+sha2.workspace = true
+zeroize.workspace = true
+getrandom.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+hex.workspace = true

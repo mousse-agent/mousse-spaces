@@ -104,6 +104,110 @@ impl BotSession<'_> {
         self.0.send_reply(signed, Some(meta), reply_to, now)
     }
 
+    /// [`Self::send`], with the server's confirmed rights asked at commit.
+    pub fn send_answered(
+        &self,
+        signed: &[u8],
+        meta: &[u8],
+        reply_to: Option<Id>,
+        answers: Option<&mut dyn crate::Answers>,
+        now: u64,
+    ) -> Result<crate::Ack> {
+        self.0
+            .send_reply_answered(signed, Some(meta), reply_to, answers, now)
+    }
+
+    /// [`Self::send`] with the bot owner's answer authorization, which a
+    /// personal bot's reply needs (`wire::answer`, PENDING REVIEW).
+    pub fn send_authorized(
+        &self,
+        signed: &[u8],
+        meta: &[u8],
+        reply_to: Option<Id>,
+        authorization: Option<&[u8]>,
+        now: u64,
+    ) -> Result<crate::Ack> {
+        self.0
+            .send_authorized(signed, Some(meta), reply_to, authorization, now)
+    }
+
+    /// [`Self::send`] with both: the server's confirmed rights for a Group
+    /// bot and its owner's authorization for a personal bot. The bot socket
+    /// uses this one.
+    pub fn send_full(
+        &self,
+        signed: &[u8],
+        meta: &[u8],
+        reply_to: Option<Id>,
+        answers: Option<&mut dyn crate::Answers>,
+        authorization: Option<&[u8]>,
+        now: u64,
+    ) -> Result<crate::Ack> {
+        self.0
+            .send_reply_full(signed, Some(meta), reply_to, answers, authorization, now)
+    }
+
+    /// The Group's stored genesis, for the server's gate.
+    pub fn genesis(&self) -> Result<Option<crate::StoredGenesis>> {
+        self.0.genesis()
+    }
+
+    /// The Group this bot session is for.
+    pub fn group(&self) -> Id {
+        self.0.group
+    }
+
+    /// The Group's authority now, with its store revision: what decides who
+    /// releases this bot's approval publications.
+    pub fn authority(&self) -> Result<(crate::GroupAuthority, u64)> {
+        self.0.authority()
+    }
+
+    /// Publish the owner's allowed reply as this bot (see
+    /// [`Session::approval_publish`]): only the bot the publication names,
+    /// under its owner, released to every reader.
+    pub fn approval_publish(
+        &self,
+        p: &spaces_core::wire::approvals::Publication,
+        releaser: Option<&mut dyn crate::Releaser>,
+        now: u64,
+    ) -> Result<spaces_core::wire::approvals::Published> {
+        self.0.approval_publish(p, releaser, now)
+    }
+
+    /// Whether the owner's publication `id` went out (see
+    /// [`Session::approval_lookup`]): asked by one of the owner's bots.
+    pub fn approval_lookup(
+        &self,
+        id: Id,
+        owner: Id,
+    ) -> Result<Option<spaces_core::wire::approvals::Sent>> {
+        self.0.approval_lookup(id, owner)
+    }
+
+    /// A reply in a private conversation this bot is in, sealed under
+    /// `epoch`, admitted only on the keeper's release (`releaser`).
+    pub fn private_send(
+        &self,
+        conversation: Id,
+        epoch: u64,
+        signed: &[u8],
+        releaser: Option<&mut dyn crate::Releaser>,
+    ) -> Result<u64> {
+        self.0.private_send(conversation, epoch, signed, releaser)
+    }
+
+    /// Replies in a private conversation this bot is in, with the key
+    /// records it may use.
+    pub fn private_open(
+        &self,
+        conversation: Id,
+        after: u64,
+        authority: Option<&mut dyn crate::Authority>,
+    ) -> Result<crate::PrivateOpen> {
+        self.0.private_open(conversation, after, authority)
+    }
+
     /// Look up a reply this bot already sent, by ID. Never sends. A reply
     /// removed by retention is still reported, marked `purged`.
     pub fn sent(&self, id: Id) -> Result<Option<Sent>> {
@@ -192,6 +296,14 @@ impl BotSession<'_> {
 
 fn counter(n: i64) -> Result<u64> {
     u64::try_from(n).map_err(|_| Error::Invalid)
+}
+
+pub(crate) fn has_column(db: &Connection, table: &str, column: &str) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name=?2)",
+        rusqlite::params![table, column],
+        |r| r.get(0),
+    )?)
 }
 
 pub(crate) fn has_table(db: &Connection, name: &str) -> Result<bool> {

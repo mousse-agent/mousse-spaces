@@ -1,8 +1,9 @@
-//! `groups.devices`: list, approve and revoke this member's devices, and add
-//! this profile as a new device of an existing member.
+//! `groups.devices`: list, approve and revoke this member's devices, show a
+//! link for adding one, and add this profile as a new device of an existing
+//! member, from that link or from the Group and member IDs.
 use super::{
-    commands::{execute, token},
-    connect, counter, object, Profile,
+    commands::{execute, private_destination, token},
+    connect, counter, join, object, Profile,
 };
 use crate::{
     profile::{destination, fixed, Home},
@@ -12,6 +13,7 @@ use mousse_net_core::identity::SoftwareKey;
 use rusqlite::{params, OptionalExtension};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use spaces_client::locator;
 use spaces_core::{
     wire::{Action, DeviceRequest},
     Id,
@@ -47,17 +49,28 @@ enum Request {
         expected_revision: String,
         device_id: String,
     },
-    /// On the new device: apply, then repeat the same call to finish.
+    /// On a device of the member: a link their new device adds itself with.
+    #[serde(rename = "link", rename_all = "camelCase")]
+    Link { group_id: String },
+    /// On the new device: apply, then repeat the same call to finish. Either
+    /// a `locator` from `link`, or the Group and member IDs.
     #[serde(rename = "add", rename_all = "camelCase")]
     Add {
         operation_id: String,
-        group: String,
-        member_id: String,
+        #[serde(default)]
+        locator: Option<String>,
+        #[serde(default)]
+        group: Option<String>,
+        #[serde(default)]
+        member_id: Option<String>,
         /// The server's key fingerprint, needed only with several servers.
         #[serde(default)]
         server: Option<String>,
     },
 }
+
+/// How long an add-device link is good for: the most the locator allows.
+const LINK_MS: u64 = 300_000;
 
 pub(super) async fn devices(profile: &mut Profile, input: &str) -> Result<Value> {
     match object::<Request>(input)? {
@@ -148,23 +161,25 @@ pub(super) async fn devices(profile: &mut Profile, input: &str) -> Result<Value>
             )
             .await
         }
+        Request::Link { group_id } => link(profile, &group_id).await,
         Request::Add {
             operation_id,
+            locator,
             group,
             member_id,
             server,
         } => {
-            if profile.servers.is_empty() {
-                return Err(Failure("unsupported"));
+            match (locator, group, member_id, server) {
+                // Without the link's server trusted here: trust_failed.
+                (Some(link), None, None, None) => add_linked(profile, &operation_id, &link).await,
+                (None, Some(_), Some(_), _) if profile.servers.is_empty() => {
+                    Err(Failure("unsupported"))
+                }
+                (None, Some(group), Some(member), server) => {
+                    add_by_ids(profile, &operation_id, &group, &member, server.as_deref()).await
+                }
+                _ => Err(INVALID),
             }
-            add(
-                profile,
-                &operation_id,
-                &group,
-                &member_id,
-                server.as_deref(),
-            )
-            .await
         }
     }
 }
@@ -343,33 +358,102 @@ fn applying(profile: &Profile, fingerprint: Option<&str>) -> Result<Arc<Endpoint
     found.cloned().ok_or(Failure("trust_failed"))
 }
 
-async fn add(
+/// `link`: an add-device link for this member of a private server's Group,
+/// for their new device. It names the server, the Group and the member, and
+/// grants nothing: the member approves the request with its comparison code.
+async fn link(profile: &mut Profile, scope: &str) -> Result<Value> {
+    let binding = profile
+        .groups
+        .iter()
+        .find(|g| g.handle == scope)
+        .ok_or(crate::DENIED)?;
+    // Hosted Groups bind devices via Mousse ID.
+    let Home::Private(server) = &binding.home else {
+        return Err(Failure("unsupported"));
+    };
+    let locator::Destination::Standalone(connection) = private_destination(server)? else {
+        return Err(STORAGE);
+    };
+    let group = binding.group;
+    let member = connect(&profile.groups, scope).await?.member();
+    let now = spaces_client::now()?;
+    let expires = now.saturating_add(LINK_MS);
+    let link = locator::Locator::AddDevice {
+        connection,
+        group,
+        member,
+        expires,
+    };
+    let encoded = link
+        .encode(locator::Format::AppUri, now, locator::Context::Remote)
+        .map_err(|_| Failure("unsupported"))?;
+    Ok(json!({"groupId":scope,"locator":encoded.as_str(),"expires":expires}))
+}
+
+/// From an add-device link. It is read on the first call only: repeating the
+/// call finishes the same request, also after the link expired.
+async fn add_linked(profile: &mut Profile, op: &str, input: &str) -> Result<Value> {
+    let request = json!({ "locator": input }).to_string();
+    add(profile, op, request, |profile| {
+        let locator::Locator::AddDevice {
+            connection,
+            group,
+            member,
+            ..
+        } = join::parse(input)?
+        else {
+            return Err(Failure("unsupported"));
+        };
+        Ok((
+            group,
+            member,
+            profile.server_for(&join::reviewed(&connection))?,
+        ))
+    })
+    .await
+}
+
+async fn add_by_ids(
     profile: &mut Profile,
     op: &str,
     group: &str,
     member: &str,
     server: Option<&str>,
 ) -> Result<Value> {
-    if !token(op) {
-        return Err(INVALID);
-    }
     let mut request = json!({"group":group,"memberId":member});
     if let Some(server) = server {
         request["server"] = json!(server);
     }
-    let request = request.to_string();
+    add(profile, op, request.to_string(), |profile| {
+        let (group, member): (Id, Id) = (fixed(group)?, fixed(member)?);
+        // Most likely the hosted Group is meant, which adds no devices this
+        // way. No private server hears of it, unless one is named.
+        if server.is_none() && profile.groups.iter().any(|g| g.hosts(group)) {
+            return Err(Failure("unsupported"));
+        }
+        Ok((group, member, applying(profile, server)?))
+    })
+    .await
+}
+
+/// Apply as a new device of `member`, journaled under `op` with `request`,
+/// then finish on a later call. `target` names the Group, the member and the
+/// server, and is asked only before the first application.
+async fn add(
+    profile: &mut Profile,
+    op: &str,
+    request: String,
+    target: impl FnOnce(&Profile) -> Result<(Id, Id, Arc<Endpoint>)>,
+) -> Result<Value> {
+    if !token(op) {
+        return Err(INVALID);
+    }
     let saved = row(profile, op)?;
     let row = match saved {
         Some(row) if row.request != request => return Err(Failure("id_conflict")),
         Some(row) => row,
         None => {
-            let (group, member): (Id, Id) = (fixed(group)?, fixed(member)?);
-            // Most likely the hosted Group is meant, which adds no devices this
-            // way. No private server hears of it, unless one is named.
-            if server.is_none() && profile.groups.iter().any(|g| g.hosts(group)) {
-                return Err(Failure("unsupported"));
-            }
-            let server = applying(profile, server)?;
+            let (group, member, server) = target(&*profile)?;
             if profile.on_server(&server, group).is_some() {
                 return Err(Failure("existing"));
             }

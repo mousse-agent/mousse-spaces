@@ -115,6 +115,15 @@ pub enum Command {
         key: PublicKey,
         owner: Id,
     },
+    /// PENDING architecture review (D7): the signer's own personal bot
+    /// (`bot.register` key 4). Its kind is recorded once and never changes.
+    RegisterPersonalBot {
+        name: String,
+        key: PublicKey,
+    },
+    /// PENDING architecture review (D7): retire the signer's own personal
+    /// bot while it still waits for approval (`bot.withdraw`).
+    WithdrawPersonalBot(Id),
     /// The bot's owner consents to a bot registered for them by a moderator.
     ApproveBot(Id),
     ApproveBotWithKey {
@@ -198,6 +207,12 @@ pub enum Command {
     SetAnswerRight {
         bot: Id,
         right: rights::AnswerRight,
+    },
+    /// The owner raises their personal bot's rights version
+    /// (`personal.rights.version`). PENDING REVIEW (D2/D3).
+    PersonalRightsVersion {
+        bot: Id,
+        version: u64,
     },
 }
 
@@ -288,7 +303,16 @@ impl Command {
                     bytes(owner),
                 ]
             }
+            Self::RegisterPersonalBot { name, key } => {
+                *name = label(name)?;
+                vec![
+                    Text("bot.personal".into()),
+                    Text(name.clone()),
+                    bytes(key.as_bytes()),
+                ]
+            }
             Self::ApproveBot(id) => vec![Text("bot.approve".into()), bytes(id)],
+            Self::WithdrawPersonalBot(id) => vec![Text("bot.withdraw".into()), bytes(id)],
             Self::ApproveBotWithKey { bot, key } => vec![
                 Text("bot.approve".into()),
                 bytes(bot),
@@ -376,6 +400,11 @@ impl Command {
                 ]
             }
             Self::RemoveRole(role) => vec![Text("role.remove".into()), bytes(role)],
+            Self::PersonalRightsVersion { bot, version } => vec![
+                Text("personal.rights.version".into()),
+                bytes(bot),
+                Uint(*version),
+            ],
             Self::SetAnswerRight { bot, right } => {
                 right.normalize()?;
                 vec![

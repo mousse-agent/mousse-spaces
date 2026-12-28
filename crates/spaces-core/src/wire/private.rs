@@ -1,0 +1,1028 @@
+//! Private conversations (stage 4 draft), for servers that echo
+//! [`super::FEATURE_PRIVATE`].
+//!
+//! The server never sees plaintext: `first` and `signed` are signed messages
+//! whose text is ciphertext, and `record` is an encoded key record. Both are
+//! opaque here.
+//!
+//! Requests have `encode` (client) and `decode(body)` (server); replies have
+//! `encode` (server) and `decode(Fields)` (client). Every one refuses unknown
+//! fields.
+use super::{
+    count, ensure, key, optional_id, pack, public, read_ids, sorted_ids, text, Fields, Invalid,
+    Purpose, Result, SpaceSigner, Value,
+};
+use crate::rights::MAX_NAMED;
+use crate::{Id, PublicKey};
+use Value::*;
+
+/// People or bots named in one conversation.
+pub const MAX_PEOPLE: usize = MAX_NAMED;
+/// Device keys in one `private.devices` reply.
+pub const MAX_DEVICES: usize = 16 * MAX_PEOPLE;
+
+fn id(i: &Id) -> Value {
+    Bytes(i.to_vec())
+}
+
+fn blob(f: &mut Fields, n: u64) -> Result<Vec<u8>> {
+    let b = f.bytes(n)?;
+    ensure(!b.is_empty())?;
+    Ok(b)
+}
+
+fn items(f: &mut Fields, n: u64) -> Result<Vec<Fields>> {
+    f.array(n)?
+        .into_iter()
+        .map(|v| Fields::from_value(v).map_err(|_| Invalid))
+        .collect()
+}
+
+fn positive(f: &mut Fields, n: u64) -> Result<u64> {
+    let v = count(f, n)?;
+    ensure(v >= 1)?;
+    Ok(v)
+}
+
+/// `private.list`: 1 channel.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct List {
+    pub channel: Id,
+}
+
+impl List {
+    pub fn encode(&self) -> Vec<u8> {
+        pack(vec![(1, id(&self.channel))])
+    }
+
+    pub fn decode(body: &[u8]) -> Result<Self> {
+        let mut f = Fields::decode(body)?;
+        let channel = f.fixed(1)?;
+        f.finish()?;
+        Ok(Self { channel })
+    }
+}
+
+/// `private.start`: 1 id, 2 channel, 3 under (absent when started from the
+/// message box, with no parent), 4 with (sorted), 5 bots (sorted), 6 first
+/// (signed message), 7 record (key record), 8 epoch of that record.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Start {
+    pub id: Id,
+    pub channel: Id,
+    pub under: Option<Id>,
+    pub with: Vec<Id>,
+    pub bots: Vec<Id>,
+    pub first: Vec<u8>,
+    pub epoch: u64,
+    pub record: Vec<u8>,
+}
+
+impl Start {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut fields = vec![
+            (1, id(&self.id)),
+            (2, id(&self.channel)),
+            (4, sorted_ids(&self.with)),
+            (5, sorted_ids(&self.bots)),
+            (6, Bytes(self.first.clone())),
+            (7, Bytes(self.record.clone())),
+            (8, Uint(self.epoch)),
+        ];
+        if let Some(under) = &self.under {
+            fields.push((3, id(under)));
+        }
+        pack(fields)
+    }
+
+    pub fn decode(body: &[u8]) -> Result<Self> {
+        let mut f = Fields::decode(body)?;
+        let s = Self {
+            id: f.fixed(1)?,
+            channel: f.fixed(2)?,
+            under: optional_id(&mut f, 3)?,
+            with: read_ids(&mut f, 4, MAX_PEOPLE)?,
+            bots: read_ids(&mut f, 5, MAX_PEOPLE)?,
+            first: blob(&mut f, 6)?,
+            record: blob(&mut f, 7)?,
+            epoch: positive(&mut f, 8)?,
+        };
+        f.finish()?;
+        Ok(s)
+    }
+}
+
+/// `private.send`: 1 id, 2 epoch, 3 signed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Send {
+    pub id: Id,
+    pub epoch: u64,
+    pub signed: Vec<u8>,
+}
+
+impl Send {
+    pub fn encode(&self) -> Vec<u8> {
+        pack(vec![
+            (1, id(&self.id)),
+            (2, Uint(self.epoch)),
+            (3, Bytes(self.signed.clone())),
+        ])
+    }
+
+    pub fn decode(body: &[u8]) -> Result<Self> {
+        let mut f = Fields::decode(body)?;
+        let s = Self {
+            id: f.fixed(1)?,
+            epoch: positive(&mut f, 2)?,
+            signed: blob(&mut f, 3)?,
+        };
+        f.finish()?;
+        Ok(s)
+    }
+}
+
+/// `private.open`: 1 id, 2 after (0 for the start).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Open {
+    pub id: Id,
+    pub after: u64,
+}
+
+impl Open {
+    pub fn encode(&self) -> Vec<u8> {
+        pack(vec![(1, id(&self.id)), (2, Uint(self.after))])
+    }
+
+    pub fn decode(body: &[u8]) -> Result<Self> {
+        let mut f = Fields::decode(body)?;
+        let s = Self {
+            id: f.fixed(1)?,
+            after: count(&mut f, 2)?,
+        };
+        f.finish()?;
+        Ok(s)
+    }
+}
+
+fn change(id: &Id, member: &Id) -> Vec<u8> {
+    pack(vec![(1, self::id(id)), (2, self::id(member))])
+}
+
+fn read_change(body: &[u8]) -> Result<(Id, Id)> {
+    let mut f = Fields::decode(body)?;
+    let c = (f.fixed(1)?, f.fixed(2)?);
+    f.finish()?;
+    Ok(c)
+}
+
+/// `private.add`: 1 id, 2 member.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Add {
+    pub id: Id,
+    pub member: Id,
+}
+
+impl Add {
+    pub fn encode(&self) -> Vec<u8> {
+        change(&self.id, &self.member)
+    }
+
+    pub fn decode(body: &[u8]) -> Result<Self> {
+        let (id, member) = read_change(body)?;
+        Ok(Self { id, member })
+    }
+}
+
+/// `private.remove`: 1 id, 2 member.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Remove {
+    pub id: Id,
+    pub member: Id,
+}
+
+impl Remove {
+    pub fn encode(&self) -> Vec<u8> {
+        change(&self.id, &self.member)
+    }
+
+    pub fn decode(body: &[u8]) -> Result<Self> {
+        let (id, member) = read_change(body)?;
+        Ok(Self { id, member })
+    }
+}
+
+/// `private.rekey`: 1 id, 2 epoch, 3 record.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Rekey {
+    pub id: Id,
+    pub epoch: u64,
+    pub record: Vec<u8>,
+}
+
+impl Rekey {
+    pub fn encode(&self) -> Vec<u8> {
+        pack(vec![
+            (1, id(&self.id)),
+            (2, Uint(self.epoch)),
+            (3, Bytes(self.record.clone())),
+        ])
+    }
+
+    pub fn decode(body: &[u8]) -> Result<Self> {
+        let mut f = Fields::decode(body)?;
+        let s = Self {
+            id: f.fixed(1)?,
+            epoch: positive(&mut f, 2)?,
+            record: blob(&mut f, 3)?,
+        };
+        f.finish()?;
+        Ok(s)
+    }
+}
+
+/// `private.devices`: 1 place (a channel, or a conversation the caller
+/// reads), 2 members (sorted; bots resolve to their owner's devices).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Devices {
+    pub members: Vec<Id>,
+    pub place: Id,
+}
+
+impl Devices {
+    pub fn encode(&self) -> Vec<u8> {
+        pack(vec![(1, id(&self.place)), (2, sorted_ids(&self.members))])
+    }
+
+    pub fn decode(body: &[u8]) -> Result<Self> {
+        let mut f = Fields::decode(body)?;
+        let s = Self {
+            place: f.fixed(1)?,
+            members: read_ids(&mut f, 2, MAX_PEOPLE)?,
+        };
+        ensure(!s.members.is_empty())?;
+        f.finish()?;
+        Ok(s)
+    }
+}
+
+/// Who wrote a reply: 1 member, 2 bot (absent for a person).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Replier {
+    pub member: Id,
+    pub bot: Option<Id>,
+}
+
+/// One conversation as one reader sees it: 1 id, 2 channel, 3 under
+/// (optional), 4 count, 5 repliers, 6 reads from, 7 readers (sorted), 8 bots
+/// (sorted), 9 epoch, 10 starter, 11 head, 12 floor, 13 unread, 14 last
+/// (optional), 15 audience version.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Conversation {
+    pub id: Id,
+    pub channel: Id,
+    /// The channel message it is under; `None` when started from the message box.
+    pub under: Option<Id>,
+    pub starter: Id,
+    /// The newest reply's sequence.
+    pub head: u64,
+    /// Replies before this sequence were removed by retention.
+    pub floor: u64,
+    /// Replies this reader can read.
+    pub count: u64,
+    pub unread: u64,
+    /// The last message this reader can see.
+    pub last: Option<Id>,
+    /// Authors of those replies, in the order of their first one, without repeats.
+    pub repliers: Vec<Replier>,
+    pub reads_from: u64,
+    pub readers: Vec<Id>,
+    pub bots: Vec<Id>,
+    /// The current key epoch; a send names it.
+    pub epoch: u64,
+    pub audience_version: u64,
+}
+
+impl Conversation {
+    fn value(&self) -> Value {
+        let repliers = self
+            .repliers
+            .iter()
+            .map(|r| {
+                let mut m = vec![(1, id(&r.member))];
+                if let Some(bot) = &r.bot {
+                    m.push((2, id(bot)));
+                }
+                Map(m)
+            })
+            .collect();
+        let mut m = vec![
+            (1, id(&self.id)),
+            (2, id(&self.channel)),
+            (4, Uint(self.count)),
+            (5, Array(repliers)),
+            (6, Uint(self.reads_from)),
+            (7, sorted_ids(&self.readers)),
+            (8, sorted_ids(&self.bots)),
+            (9, Uint(self.epoch)),
+            (10, id(&self.starter)),
+            (11, Uint(self.head)),
+            (12, Uint(self.floor)),
+            (13, Uint(self.unread)),
+            (15, Uint(self.audience_version)),
+        ];
+        if let Some(under) = &self.under {
+            m.push((3, id(under)));
+        }
+        if let Some(last) = &self.last {
+            m.push((14, id(last)));
+        }
+        m.sort_unstable_by_key(|p| p.0);
+        Map(m)
+    }
+
+    fn read(mut f: Fields) -> Result<Self> {
+        let listed = items(&mut f, 5)?;
+        ensure(listed.len() <= 2 * MAX_PEOPLE)?;
+        let mut repliers: Vec<Replier> = Vec::with_capacity(listed.len());
+        for mut r in listed {
+            let replier = Replier {
+                member: r.fixed(1)?,
+                bot: optional_id(&mut r, 2)?,
+            };
+            r.finish()?;
+            ensure(!repliers.contains(&replier))?;
+            repliers.push(replier);
+        }
+        let c = Self {
+            id: f.fixed(1)?,
+            channel: f.fixed(2)?,
+            under: optional_id(&mut f, 3)?,
+            count: count(&mut f, 4)?,
+            repliers,
+            reads_from: positive(&mut f, 6)?,
+            readers: read_ids(&mut f, 7, MAX_PEOPLE)?,
+            bots: read_ids(&mut f, 8, MAX_PEOPLE)?,
+            epoch: positive(&mut f, 9)?,
+            starter: f.fixed(10)?,
+            head: count(&mut f, 11)?,
+            floor: count(&mut f, 12)?,
+            unread: count(&mut f, 13)?,
+            last: optional_id(&mut f, 14)?,
+            audience_version: count(&mut f, 15)?,
+        };
+        ensure(c.count <= c.head && c.unread <= c.count)?;
+        f.finish()?;
+        Ok(c)
+    }
+}
+
+/// The `private.list` reply: 1 conversations, ordered by ID.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Listing {
+    pub conversations: Vec<Conversation>,
+}
+
+impl Listing {
+    pub fn encode(&self) -> Vec<u8> {
+        pack(vec![(
+            1,
+            Array(self.conversations.iter().map(Conversation::value).collect()),
+        )])
+    }
+
+    pub fn decode(fields: Fields) -> Result<Self> {
+        let mut f = fields;
+        let mut conversations: Vec<Conversation> = Vec::new();
+        for c in items(&mut f, 1)? {
+            let c = Conversation::read(c)?;
+            ensure(conversations.last().is_none_or(|last| last.id < c.id))?;
+            conversations.push(c);
+        }
+        f.finish()?;
+        Ok(Self { conversations })
+    }
+}
+
+/// The `private.start` and `private.send` reply: 1 seq of the stored reply.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Sent {
+    pub seq: u64,
+}
+
+impl Sent {
+    pub fn encode(&self) -> Vec<u8> {
+        pack(vec![(1, Uint(self.seq))])
+    }
+
+    pub fn decode(fields: Fields) -> Result<Self> {
+        let mut f = fields;
+        let seq = positive(&mut f, 1)?;
+        f.finish()?;
+        Ok(Self { seq })
+    }
+}
+
+/// The `private.add`, `private.remove` and `private.rekey` reply: 1 the
+/// current epoch, which needs a key record when it is new.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Changed {
+    pub epoch: u64,
+}
+
+impl Changed {
+    pub fn encode(&self) -> Vec<u8> {
+        pack(vec![(1, Uint(self.epoch))])
+    }
+
+    pub fn decode(fields: Fields) -> Result<Self> {
+        let mut f = fields;
+        let epoch = positive(&mut f, 1)?;
+        f.finish()?;
+        Ok(Self { epoch })
+    }
+}
+
+/// A stored reply: 1 seq, 2 signed, 3 the epoch it was sealed under.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Entry {
+    pub seq: u64,
+    pub signed: Vec<u8>,
+    pub epoch: u64,
+}
+
+/// The `private.open` reply: 1 entries (ascending seq), 2 records (the key
+/// records this reader may use, oldest epoch first), 3 head, 4 floor.
+/// Entries may be cut to fit one frame: while the last seq is below `head`,
+/// ask again after it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Opened {
+    pub entries: Vec<Entry>,
+    pub records: Vec<Vec<u8>>,
+    pub head: u64,
+    pub floor: u64,
+}
+
+impl Opened {
+    pub fn encode(&self) -> Vec<u8> {
+        let entries = self
+            .entries
+            .iter()
+            .map(|e| {
+                Map(vec![
+                    (1, Uint(e.seq)),
+                    (2, Bytes(e.signed.clone())),
+                    (3, Uint(e.epoch)),
+                ])
+            })
+            .collect();
+        let records = self.records.iter().map(|r| Bytes(r.clone())).collect();
+        pack(vec![
+            (1, Array(entries)),
+            (2, Array(records)),
+            (3, Uint(self.head)),
+            (4, Uint(self.floor)),
+        ])
+    }
+
+    pub fn decode(fields: Fields) -> Result<Self> {
+        let mut f = fields;
+        let mut entries: Vec<Entry> = Vec::new();
+        for mut e in items(&mut f, 1)? {
+            let entry = Entry {
+                seq: positive(&mut e, 1)?,
+                signed: blob(&mut e, 2)?,
+                epoch: positive(&mut e, 3)?,
+            };
+            e.finish()?;
+            ensure(entries.last().is_none_or(|last| last.seq < entry.seq))?;
+            entries.push(entry);
+        }
+        let mut records = Vec::new();
+        for r in f.array(2)? {
+            let Bytes(r) = r else {
+                return Err(Invalid);
+            };
+            ensure(!r.is_empty())?;
+            records.push(r);
+        }
+        let head = count(&mut f, 3)?;
+        let floor = count(&mut f, 4)?;
+        ensure(entries.last().is_none_or(|last| last.seq <= head))?;
+        f.finish()?;
+        Ok(Self {
+            entries,
+            records,
+            head,
+            floor,
+        })
+    }
+}
+
+/// Domain of the record that binds a seal key to a device.
+pub const ENROLL_DOMAIN: &str = "mousse.spaces.private.enroll.v0";
+
+/// The canonical record a device signs to enroll `seal` as its key for
+/// private conversations: 1 domain, 2 group, 3 member, 4 device, 5 seal.
+pub fn enrollment(group: Id, member: Id, device: PublicKey, seal: PublicKey) -> Vec<u8> {
+    pack(vec![
+        (1, text(ENROLL_DOMAIN)),
+        (2, id(&group)),
+        (3, id(&member)),
+        (4, key(device)),
+        (5, key(seal)),
+    ])
+}
+
+/// The enrollment proof: the device's signed envelope over [`enrollment`].
+pub fn sign_enrollment(
+    signer: &(impl SpaceSigner + ?Sized),
+    group: Id,
+    member: Id,
+    seal: PublicKey,
+) -> Result<Vec<u8>> {
+    let device = signer.public_key();
+    let record = enrollment(group, member, device, seal);
+    super::signer::envelope(signer, device, group, Purpose::Enroll, record)
+}
+
+/// Check `proof` is `device`'s signature binding `seal` in `group`, and
+/// return the member it names. The caller checks that member.
+pub fn enrolled_member(proof: &[u8], group: Id, device: PublicKey, seal: PublicKey) -> Result<Id> {
+    let record = super::checked(proof, device)?;
+    let mut f = Fields::decode(&record)?;
+    ensure(f.text(1)? == ENROLL_DOMAIN)?;
+    let member: Id = f.fixed(3)?;
+    ensure(record == enrollment(group, member, device, seal))?;
+    Ok(member)
+}
+
+/// `private.enroll`: 1 key (the seal key), 2 proof (from [`sign_enrollment`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Enroll {
+    pub key: PublicKey,
+    pub proof: Vec<u8>,
+}
+
+impl Enroll {
+    pub fn encode(&self) -> Vec<u8> {
+        pack(vec![(1, key(self.key)), (2, Bytes(self.proof.clone()))])
+    }
+
+    pub fn decode(body: &[u8]) -> Result<Self> {
+        let mut f = Fields::decode(body)?;
+        let s = Self {
+            key: public(&mut f, 1)?,
+            proof: blob(&mut f, 2)?,
+        };
+        f.finish()?;
+        Ok(s)
+    }
+}
+
+/// The `private.enroll` reply carries no fields.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Enrolled;
+
+impl Enrolled {
+    pub fn encode(&self) -> Vec<u8> {
+        pack(vec![])
+    }
+
+    pub fn decode(fields: Fields) -> Result<Self> {
+        fields.finish()?;
+        Ok(Self)
+    }
+}
+
+/// One enrolled device: 1 member, 2 device, 3 seal, 4 proof.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeviceKey {
+    pub member: Id,
+    pub device: PublicKey,
+    pub seal: PublicKey,
+    pub proof: Vec<u8>,
+}
+
+impl DeviceKey {
+    /// Whether the device really bound this seal key for this member in
+    /// `group`. A client seals only to keys that pass.
+    pub fn verify(&self, group: Id) -> Result<()> {
+        let member = enrolled_member(&self.proof, group, self.device, self.seal)?;
+        ensure(member == self.member)
+    }
+}
+
+/// The `private.devices` reply: 1 devices, ordered by member then device,
+/// one entry per device.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeviceKeys {
+    pub devices: Vec<DeviceKey>,
+}
+
+impl DeviceKeys {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut devices: Vec<&DeviceKey> = self.devices.iter().collect();
+        devices.sort_unstable_by_key(|d| (d.member, d.device));
+        devices.dedup_by_key(|d| (d.member, d.device));
+        let items = devices
+            .iter()
+            .map(|d| {
+                Map(vec![
+                    (1, id(&d.member)),
+                    (2, key(d.device)),
+                    (3, key(d.seal)),
+                    (4, Bytes(d.proof.clone())),
+                ])
+            })
+            .collect();
+        pack(vec![(1, Array(items))])
+    }
+
+    pub fn decode(fields: Fields) -> Result<Self> {
+        let mut f = fields;
+        let listed = items(&mut f, 1)?;
+        ensure(listed.len() <= MAX_DEVICES)?;
+        let mut devices: Vec<DeviceKey> = Vec::with_capacity(listed.len());
+        for mut d in listed {
+            let device = DeviceKey {
+                member: d.fixed(1)?,
+                device: public(&mut d, 2)?,
+                seal: public(&mut d, 3)?,
+                proof: blob(&mut d, 4)?,
+            };
+            d.finish()?;
+            ensure(
+                devices
+                    .last()
+                    .is_none_or(|last| (last.member, last.device) < (device.member, device.device)),
+            )?;
+            devices.push(device);
+        }
+        f.finish()?;
+        Ok(Self { devices })
+    }
+}
+
+/// `private.find`: 1 message ID. Where a reply with that ID is, among the
+/// conversations the caller reads, from where they read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Find {
+    pub message: Id,
+}
+
+impl Find {
+    pub fn encode(&self) -> Vec<u8> {
+        pack(vec![(1, id(&self.message))])
+    }
+
+    pub fn decode(body: &[u8]) -> Result<Self> {
+        let mut f = Fields::decode(body)?;
+        let s = Self {
+            message: f.fixed(1)?,
+        };
+        f.finish()?;
+        Ok(s)
+    }
+}
+
+/// The `private.find` reply: 1 found (0 or 1); when found, 2 conversation
+/// and 3 seq. Not found also when the reply is in a conversation the caller
+/// does not read, or before where they read: the same answer either way.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Located {
+    pub at: Option<(Id, u64)>,
+}
+
+impl Located {
+    pub fn encode(&self) -> Vec<u8> {
+        match self.at {
+            None => pack(vec![(1, Uint(0))]),
+            Some((conversation, seq)) => {
+                pack(vec![(1, Uint(1)), (2, id(&conversation)), (3, Uint(seq))])
+            }
+        }
+    }
+
+    pub fn decode(fields: Fields) -> Result<Self> {
+        let mut f = fields;
+        let at = match f.uint(1)? {
+            0 => None,
+            1 => Some((f.fixed(2)?, positive(&mut f, 3)?)),
+            _ => return Err(Invalid),
+        };
+        f.finish()?;
+        Ok(Self { at })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mousse_net_core::identity::SoftwareKey;
+
+    fn pk(n: u8) -> PublicKey {
+        SoftwareKey::from_secret_bytes(&[n; 32])
+            .unwrap()
+            .public_key()
+    }
+
+    fn fields(body: &[u8]) -> Fields {
+        Fields::decode(body).unwrap()
+    }
+
+    fn conversation(id: u8) -> Conversation {
+        Conversation {
+            id: [id; 16],
+            channel: [2; 16],
+            under: Some([3; 16]),
+            starter: [4; 16],
+            head: 7,
+            floor: 1,
+            count: 2,
+            unread: 1,
+            last: Some([8; 16]),
+            repliers: vec![
+                Replier {
+                    member: [4; 16],
+                    bot: None,
+                },
+                Replier {
+                    member: [4; 16],
+                    bot: Some([5; 16]),
+                },
+            ],
+            reads_from: 1,
+            readers: vec![[4; 16], [6; 16]],
+            bots: vec![[5; 16]],
+            epoch: 3,
+            audience_version: 2,
+        }
+    }
+
+    fn start(under: Option<Id>) -> Start {
+        Start {
+            id: [1; 16],
+            channel: [2; 16],
+            under,
+            with: vec![[6; 16], [4; 16]],
+            bots: vec![[5; 16]],
+            first: vec![1, 2],
+            epoch: 1,
+            record: vec![3],
+        }
+    }
+
+    #[test]
+    fn requests_read_back() {
+        let list = List { channel: [1; 16] };
+        assert_eq!(List::decode(&list.encode()).unwrap(), list);
+        for under in [Some([3; 16]), None] {
+            let back = Start::decode(&start(under).encode()).unwrap();
+            assert_eq!(back.under, under);
+            // People are sent sorted.
+            assert_eq!(back.with, vec![[4; 16], [6; 16]]);
+            assert_eq!((back.epoch, back.record), (1, vec![3]));
+        }
+        let send = Send {
+            id: [1; 16],
+            epoch: 2,
+            signed: vec![9],
+        };
+        assert_eq!(Send::decode(&send.encode()).unwrap(), send);
+        let open = Open {
+            id: [1; 16],
+            after: 0,
+        };
+        assert_eq!(Open::decode(&open.encode()).unwrap(), open);
+        let add = Add {
+            id: [1; 16],
+            member: [4; 16],
+        };
+        assert_eq!(Add::decode(&add.encode()).unwrap(), add);
+        let remove = Remove {
+            id: [1; 16],
+            member: [4; 16],
+        };
+        assert_eq!(Remove::decode(&remove.encode()).unwrap(), remove);
+        let rekey = Rekey {
+            id: [1; 16],
+            epoch: 4,
+            record: vec![7],
+        };
+        assert_eq!(Rekey::decode(&rekey.encode()).unwrap(), rekey);
+        let devices = Devices {
+            members: vec![[4; 16], [6; 16]],
+            place: [2; 16],
+        };
+        assert_eq!(Devices::decode(&devices.encode()).unwrap(), devices);
+    }
+
+    #[test]
+    fn replies_read_back() {
+        let mut boxed = conversation(2);
+        boxed.under = None;
+        boxed.last = None;
+        let listing = Listing {
+            conversations: vec![conversation(1), boxed],
+        };
+        assert_eq!(Listing::decode(fields(&listing.encode())).unwrap(), listing);
+        let sent = Sent { seq: 5 };
+        assert_eq!(Sent::decode(fields(&sent.encode())).unwrap(), sent);
+        let changed = Changed { epoch: 2 };
+        assert_eq!(Changed::decode(fields(&changed.encode())).unwrap(), changed);
+        let opened = Opened {
+            entries: vec![
+                Entry {
+                    seq: 2,
+                    signed: vec![1],
+                    epoch: 1,
+                },
+                Entry {
+                    seq: 3,
+                    signed: vec![2],
+                    epoch: 2,
+                },
+            ],
+            records: vec![vec![3], vec![4]],
+            head: 5,
+            floor: 1,
+        };
+        assert_eq!(Opened::decode(fields(&opened.encode())).unwrap(), opened);
+        let group = [7; 16];
+        let k1 = SoftwareKey::from_secret_bytes(&[1; 32]).unwrap();
+        let k2 = SoftwareKey::from_secret_bytes(&[2; 32]).unwrap();
+        let entry = |member: Id, k: &SoftwareKey, seal: u8| DeviceKey {
+            member,
+            device: k.public_key(),
+            seal: pk(seal),
+            proof: sign_enrollment(k, group, member, pk(seal)).unwrap(),
+        };
+        let keys = DeviceKeys {
+            devices: vec![
+                entry([6; 16], &k1, 3),
+                entry([4; 16], &k2, 4),
+                entry([4; 16], &k1, 5),
+            ],
+        };
+        let back = DeviceKeys::decode(fields(&keys.encode())).unwrap();
+        // Sent ordered by member, then device; every proof checks.
+        let order: Vec<(Id, PublicKey)> =
+            back.devices.iter().map(|d| (d.member, d.device)).collect();
+        let mut sorted = order.clone();
+        sorted.sort_unstable();
+        assert_eq!(order, sorted);
+        assert_eq!(back.devices.len(), 3);
+        for d in &back.devices {
+            d.verify(group).unwrap();
+        }
+        let enroll = Enroll {
+            key: pk(3),
+            proof: vec![1],
+        };
+        assert_eq!(Enroll::decode(&enroll.encode()).unwrap(), enroll);
+        Enrolled::decode(fields(&Enrolled.encode())).unwrap();
+    }
+
+    #[test]
+    fn enrollment_binds_group_member_device_and_seal() {
+        let group = [7; 16];
+        let me = [4; 16];
+        let device = SoftwareKey::from_secret_bytes(&[1; 32]).unwrap();
+        let other = SoftwareKey::from_secret_bytes(&[2; 32]).unwrap();
+        let proof = sign_enrollment(&device, group, me, pk(3)).unwrap();
+        assert_eq!(
+            enrolled_member(&proof, group, device.public_key(), pk(3)).unwrap(),
+            me
+        );
+        // Another Group, device or seal key, or a signature by someone else.
+        assert!(enrolled_member(&proof, [8; 16], device.public_key(), pk(3)).is_err());
+        assert!(enrolled_member(&proof, group, other.public_key(), pk(3)).is_err());
+        assert!(enrolled_member(&proof, group, device.public_key(), pk(5)).is_err());
+        let forged = sign_enrollment(&other, group, me, pk(3)).unwrap();
+        assert!(enrolled_member(&forged, group, device.public_key(), pk(3)).is_err());
+        // A listed device claiming another member fails its check.
+        let listed = DeviceKey {
+            member: [9; 16],
+            device: device.public_key(),
+            seal: pk(3),
+            proof,
+        };
+        assert!(listed.verify(group).is_err());
+    }
+
+    #[test]
+    fn unknown_fields_are_refused() {
+        let extra = |mut all: Vec<(u64, Value)>| {
+            all.push((99, Uint(0)));
+            pack(all)
+        };
+        let one = || vec![(1, id(&[1; 16]))];
+        let two = || vec![(1, id(&[1; 16])), (2, id(&[2; 16]))];
+        let three = || vec![(1, id(&[1; 16])), (2, Uint(1)), (3, Bytes(vec![1]))];
+        assert!(List::decode(&extra(one())).is_err());
+        assert!(Open::decode(&extra(vec![(1, id(&[1; 16])), (2, Uint(0))])).is_err());
+        assert!(Add::decode(&extra(two())).is_err());
+        assert!(Remove::decode(&extra(two())).is_err());
+        assert!(Send::decode(&extra(three())).is_err());
+        assert!(Rekey::decode(&extra(three())).is_err());
+        assert!(Devices::decode(&extra(vec![
+            (1, id(&[1; 16])),
+            (2, Array(vec![id(&[2; 16])]))
+        ]))
+        .is_err());
+        assert!(Start::decode(&extra(vec![
+            (1, id(&[1; 16])),
+            (2, id(&[2; 16])),
+            (4, Array(vec![])),
+            (5, Array(vec![])),
+            (6, Bytes(vec![1])),
+            (7, Bytes(vec![1])),
+            (8, Uint(1)),
+        ]))
+        .is_err());
+        assert!(Enroll::decode(&extra(vec![(1, key(pk(1))), (2, Bytes(vec![1]))])).is_err());
+        assert!(Enrolled::decode(fields(&extra(vec![]))).is_err());
+        assert!(Sent::decode(fields(&extra(vec![(1, Uint(1))]))).is_err());
+        assert!(Changed::decode(fields(&extra(vec![(1, Uint(1))]))).is_err());
+        // Inside a listed conversation too.
+        let Map(mut c) = conversation(1).value() else {
+            unreachable!()
+        };
+        c.push((99, Uint(0)));
+        assert!(Listing::decode(fields(&pack(vec![(1, Array(vec![Map(c)]))]))).is_err());
+    }
+
+    #[test]
+    fn malformed_values_are_refused() {
+        // Epoch 0 and empty ciphertext.
+        let send = |epoch: u64, signed: Vec<u8>| {
+            pack(vec![
+                (1, id(&[1; 16])),
+                (2, Uint(epoch)),
+                (3, Bytes(signed)),
+            ])
+        };
+        assert!(Send::decode(&send(0, vec![1])).is_err());
+        assert!(Send::decode(&send(1, vec![])).is_err());
+        let mut zero = start(None);
+        zero.epoch = 0;
+        assert!(Start::decode(&zero.encode()).is_err());
+        // Unsorted people, short IDs, no members.
+        let unsorted = pack(vec![
+            (1, id(&[1; 16])),
+            (2, id(&[2; 16])),
+            (4, Array(vec![id(&[6; 16]), id(&[4; 16])])),
+            (5, Array(vec![])),
+            (6, Bytes(vec![1])),
+            (7, Bytes(vec![1])),
+            (8, Uint(1)),
+        ]);
+        assert!(Start::decode(&unsorted).is_err());
+        assert!(List::decode(&pack(vec![(1, Bytes(vec![1; 15]))])).is_err());
+        let nobody = Devices {
+            members: vec![],
+            place: [2; 16],
+        };
+        assert!(Devices::decode(&nobody.encode()).is_err());
+        // Conversations out of order, a repeated replier, more unread than readable.
+        let listing = Listing {
+            conversations: vec![conversation(2), conversation(1)],
+        };
+        assert!(Listing::decode(fields(&listing.encode())).is_err());
+        let mut twice = conversation(1);
+        twice.repliers.push(twice.repliers[0]);
+        let listing = Listing {
+            conversations: vec![twice],
+        };
+        assert!(Listing::decode(fields(&listing.encode())).is_err());
+        let mut unread = conversation(1);
+        unread.unread = 3;
+        let listing = Listing {
+            conversations: vec![unread],
+        };
+        assert!(Listing::decode(fields(&listing.encode())).is_err());
+        // An entry past the head.
+        let opened = Opened {
+            entries: vec![Entry {
+                seq: 6,
+                signed: vec![1],
+                epoch: 1,
+            }],
+            records: vec![],
+            head: 5,
+            floor: 1,
+        };
+        assert!(Opened::decode(fields(&opened.encode())).is_err());
+        // Devices out of order.
+        let device = |member: u8| {
+            Map(vec![
+                (1, id(&[member; 16])),
+                (2, key(pk(1))),
+                (3, key(pk(2))),
+                (4, Bytes(vec![1])),
+            ])
+        };
+        let unordered = pack(vec![(1, Array(vec![device(6), device(4)]))]);
+        assert!(DeviceKeys::decode(fields(&unordered)).is_err());
+    }
+}

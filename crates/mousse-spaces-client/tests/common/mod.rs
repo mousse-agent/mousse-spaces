@@ -12,7 +12,7 @@ pub fn key(n: u8) -> SoftwareKey {
     SoftwareKey::from_secret_bytes(&[n; 32]).unwrap()
 }
 
-type Running = (
+pub type Running = (
     Endpoint,
     oneshot::Sender<()>,
     tokio::task::JoinHandle<std::io::Result<()>>,
@@ -144,6 +144,28 @@ async fn serve_lan_at(
     oneshot::Sender<()>,
     tokio::task::JoinHandle<std::io::Result<()>>,
 ) {
+    serve_as(store, ip, bind, identity, &ip.to_string()).await
+}
+
+/// A server at `ip` that expects to be dialed by the name `host` (the
+/// WebSocket `Host` it accepts). The endpoint returned names its address;
+/// a test reaches it by `host` with the leaf pin.
+#[allow(dead_code)]
+pub async fn serve_named(store: Service, ip: std::net::IpAddr, host: &str) -> Running {
+    serve_as(store, ip, std::net::SocketAddr::new(ip, 0), 1, host).await
+}
+
+async fn serve_as(
+    store: Service,
+    ip: std::net::IpAddr,
+    bind: std::net::SocketAddr,
+    identity: u8,
+    host: &str,
+) -> (
+    Endpoint,
+    oneshot::Sender<()>,
+    tokio::task::JoinHandle<std::io::Result<()>>,
+) {
     let mut ca = CertificateParams::new(Vec::<String>::new()).unwrap();
     ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
     ca.key_usages.push(KeyUsagePurpose::KeyCertSign);
@@ -156,7 +178,7 @@ async fn serve_lan_at(
         .unwrap();
     let server = Server::bind_public(
         bind,
-        &ip.to_string(),
+        host,
         store,
         cert.der().to_vec(),
         tls.serialize_der(),
@@ -319,6 +341,7 @@ async fn pass(
 }
 
 #[cfg(unix)]
+#[allow(dead_code)] // not every test binary uses it
 pub fn protect(path: &Path, mode: u32) {
     use std::os::unix::fs::PermissionsExt;
     fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();

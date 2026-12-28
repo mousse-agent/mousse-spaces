@@ -393,6 +393,11 @@ pub(crate) struct Features {
     pub(crate) watch_resume: bool,
     /// The client reads `allowed` (field 7) on bot mention rows.
     pub(crate) roles: bool,
+    /// PENDING architecture review (D7): the client reads a bot's signed
+    /// kind (roster bot key 7, `right.read` key 8).
+    pub(crate) personal: bool,
+    /// The client reads the `private` live event (`private-v0`).
+    pub(crate) private: bool,
 }
 
 pub(crate) enum State {
@@ -581,6 +586,11 @@ impl std::fmt::Display for UpdateRequired {
 }
 impl std::error::Error for UpdateRequired {}
 
+/// The frames served only to a session that declared `private-v0`.
+fn private_kind(kind: &str) -> bool {
+    kind.starts_with("private.") || matches!(kind, "bot.bind" | "bot.keys")
+}
+
 fn single(body: &[u8]) -> Result<Vec<u8>> {
     let mut f = Fields::decode(body)?;
     let value = f.bytes(1)?;
@@ -608,6 +618,10 @@ fn failure(
             },
             0,
         ),
+        // A private send under an old key epoch; nothing was stored.
+        Some(Error::ReadersChanged) => ("readers_changed", 0),
+        // Not released by the keeper to every reader; nothing was stored.
+        Some(Error::Unconfirmed) => ("unconfirmed", 1),
         // Preserve policy outcomes such as a valid invite reaching capacity.
         // Storage conditions are private until the session is established.
         // A lookup must never read a storage fault as proof of absence.
@@ -739,11 +753,16 @@ impl Engine {
                     ("update_required", 0)
                 } else if err.is::<ResetRequired>() {
                     ("reset_required", 0)
+                } else if err.is::<crate::private::InvalidRecord>() {
+                    ("invalid_record", 0)
                 } else {
                     failure(err.downcast_ref::<spaces_store::Error>(), established, find)
                 };
                 // A stale continuation can restart at page one on this socket.
-                if !(established && request.kind == "channel.list" && code == "stale_revision") {
+                // So can a private send after the readers changed.
+                let recoverable = (request.kind == "channel.list" && code == "stale_revision")
+                    || (request.kind == "private.send" && code == "readers_changed");
+                if !(established && recoverable) {
                     *state = State::Closed;
                 }
                 ("error", pack(vec![(1, text(code)), (2, Uint(retry))]))
@@ -823,6 +842,12 @@ impl Engine {
                         roles: names
                             .iter()
                             .any(|n| matches!(n, Text(t) if t == wire::FEATURE_ROLES)),
+                        personal: names
+                            .iter()
+                            .any(|n| matches!(n, Text(t) if t == wire::FEATURE_PERSONAL)),
+                        private: names
+                            .iter()
+                            .any(|n| matches!(n, Text(t) if t == wire::FEATURE_PRIVATE)),
                     },
                     _ => return Err(wire::Invalid.into()),
                 };
@@ -839,6 +864,7 @@ impl Engine {
                     Text(wire::FEATURE_LARGE_ROSTERS.into()),
                     Text(wire::FEATURE_LARGE_COMMANDS.into()),
                     Text(wire::FEATURE_ROLES.into()),
+                    Text(wire::FEATURE_PERSONAL.into()),
                 ];
                 if features.live_reauth {
                     echoed.push(Text(wire::FEATURE_LIVE_REAUTH.into()));
@@ -846,6 +872,13 @@ impl Engine {
                 if features.watch_resume {
                     echoed.push(Text(wire::FEATURE_WATCH_RESUME.into()));
                 }
+                // Offered by every server now: a Group whose owner chose
+                // local authority uses them on this server alone, and a
+                // keeper-named Group only through its open gate. Each request
+                // is still decided for its own Group; a Group without a
+                // verified genesis gets none of them.
+                echoed.push(Text(wire::FEATURE_PRIVATE.into()));
+                echoed.push(Text(wire::owner::FEATURE_OWNER_STREAM.into()));
                 let body = pack(vec![
                     (1, Bytes(c.signed(&self.signing))),
                     (2, Array(echoed)),
@@ -1022,6 +1055,12 @@ impl Engine {
                     upload,
                 },
             ) if proof.group() == r.group => {
+                // Private frames, and the bot keys that rest on them, exist
+                // only for a session that declared `private-v0`; any other
+                // is refused as for a frame this server does not know.
+                if !features.private && private_kind(kind) {
+                    return Err(wire::Invalid.into());
+                }
                 let session = match (&self.backend, grant.as_deref().copied()) {
                     (Backend::Managed(m), Some(live)) => {
                         ensure(!m.denials.denied_since(&live.endpoint_ref, live.denial_seq))?;
@@ -1036,6 +1075,16 @@ impl Engine {
                             a.limits == live.grant.limits && a.history_days == live.history_days,
                         )?;
                         let grant = live.effective_grant(&a, now, Instant::now());
+                        if live.purpose == "bot" && crate::approvals::KINDS.contains(&kind) {
+                            let body = crate::approvals::handle_bot(
+                                &m.store.bot(grant)?,
+                                kind,
+                                &r.body,
+                                &self.signing,
+                                now,
+                            )?;
+                            return Ok(("ok", body));
+                        }
                         if live.purpose == "bot" {
                             let body = crate::bot::respond(
                                 m.store.bot(grant)?,
@@ -1048,6 +1097,21 @@ impl Engine {
                             return Ok(("ok", body));
                         }
                         m.store.authorized(grant)?
+                    }
+                    (Backend::Standalone { store, .. }, None)
+                        if matches!(proof.login(), Login::Bot)
+                            && crate::approvals::KINDS.contains(&kind) =>
+                    {
+                        // An owner's personal bot publishing what its owner
+                        // allowed: released as for the owner's own session.
+                        let body = crate::approvals::handle_bot(
+                            &store.bot(proof)?,
+                            kind,
+                            &r.body,
+                            &self.signing,
+                            now,
+                        )?;
+                        return Ok(("ok", body));
                     }
                     (Backend::Standalone { store, .. }, None)
                         if matches!(proof.login(), Login::Bot) =>
@@ -1090,6 +1154,28 @@ impl Engine {
                     }
                     _ => return Err(wire::Invalid.into()),
                 };
+                // The one check before any private method: the Group has a
+                // verified authority (its signed first entry, owner unchanged)
+                // and its gate releases to this member now. Otherwise nothing
+                // private is served, and nothing falls back to the channel.
+                // The owner stream is offered only behind the same open gate;
+                // the store itself admits only the owner's own devices.
+                // Local authority for this Group, or the keeper gate.
+                let mode = crate::local::mode(&session, &self.signing);
+                let local = matches!(mode, crate::local::Mode::Local(_));
+                if kind.starts_with("owner.") && !local && !crate::gate::enabled() {
+                    return Err(spaces_store::Error::from(spaces_core::Error::Denied).into());
+                }
+                if kind.starts_with("private.") && !local {
+                    let group = proof.group().ok_or(wire::Invalid)?;
+                    let me = session.view()?.people.ok_or(wire::Invalid)?.me;
+                    // First use configures and starts the Group's gate from its
+                    // verified genesis, read through this session on standalone
+                    // and managed servers alike.
+                    crate::gate_config::ensure(&session, group);
+                    crate::genesis::permit(&session, group, me, proof.actor().fingerprint())
+                        .map_err(|_| spaces_store::Error::from(spaces_core::Error::Denied))?;
+                }
                 let body = match kind {
                     "channel.list" | "group.roster" => {
                         let (list, after, limit) = List::parse(kind, &r.body)?;
@@ -1112,9 +1198,20 @@ impl Engine {
                                 page.encode()
                             }
                             List::Members => session.members(after, limit)?.encode(),
-                            List::Bots => session
-                                .bots_with_inactive(after, limit, features.inactive_bots)?
-                                .encode(),
+                            List::Bots => {
+                                let mut page = session.bots_with_inactive(
+                                    after,
+                                    limit,
+                                    features.inactive_bots,
+                                )?;
+                                // An older client refuses a key it does not know.
+                                if !features.personal {
+                                    for bot in &mut page.items {
+                                        bot.personal = false;
+                                    }
+                                }
+                                page.encode()
+                            }
                         }
                     }
                     "channel.info" => {
@@ -1131,7 +1228,14 @@ impl Engine {
                     }
                     "role.list" => {
                         Fields::decode(&r.body)?.finish()?;
-                        let body = session.roles()?.encode();
+                        let mut list = session.roles()?;
+                        // An older client refuses key 4.
+                        if !features.personal {
+                            for role in &mut list.roles {
+                                role.joined.clear();
+                            }
+                        }
+                        let body = list.encode();
                         // Room for the reply's framing; a list too large for
                         // one frame is refused rather than cut short.
                         if body.len() > wire::FRAME - 1024 {
@@ -1141,12 +1245,107 @@ impl Engine {
                     }
                     "right.read" => {
                         let bot = wire::roles::RightRead::target(&r.body)?;
-                        let body = session.answer_right(bot)?.encode();
+                        let mut read = session.answer_right(bot)?;
+                        read.personal &= features.personal;
+                        if !read.personal {
+                            read.personal_version = None;
+                        }
+                        let body = read.encode();
                         if body.len() > wire::FRAME - 1024 {
                             return Err(spaces_core::Error::Limit.into());
                         }
                         body
                     }
+                    "private.list" => {
+                        crate::private::list(&session, mode, proof.actor().fingerprint(), &r.body)?
+                    }
+                    "private.start" => {
+                        let group = proof.group().ok_or(wire::Invalid)?;
+                        crate::private::start(&session, mode, group, &r.body)?
+                    }
+                    "private.send" => crate::private::send(&session, mode, &r.body)?,
+                    "private.open" => {
+                        crate::private::open(&session, mode, proof.actor().fingerprint(), &r.body)?
+                    }
+                    "private.find" => {
+                        crate::private::find(&session, mode, proof.actor().fingerprint(), &r.body)?
+                    }
+                    "private.add" => crate::private::add(&session, mode, &r.body)?,
+                    "private.remove" => crate::private::remove(&session, mode, &r.body)?,
+                    "private.rekey" => {
+                        let group = proof.group().ok_or(wire::Invalid)?;
+                        crate::private::rekey(&session, mode, group, &r.body)?
+                    }
+                    "private.devices" => crate::private::devices(&session, mode, &r.body)?,
+                    "bot.bind" => crate::private::bot_bind(&session, mode, &r.body)?,
+                    "bot.keys" => crate::private::bot_keys(&session, mode, &r.body)?,
+                    "private.enroll" => {
+                        let group = proof.group().ok_or(wire::Invalid)?;
+                        crate::private::enroll(&session, mode, group, proof.actor(), &r.body)?
+                    }
+                    // The keeper-confirmed log, relayed to current members
+                    // only; the keeper calls block, as below.
+                    kind if crate::log_relay::KINDS.contains(&kind) => {
+                        let group = proof.group().ok_or(wire::Invalid)?;
+                        crate::log_relay::handle(
+                            &session,
+                            group,
+                            proof.actor().fingerprint(),
+                            kind,
+                            &r.body,
+                        )?
+                    }
+                    // Runs on a blocking thread (`Engine::run`): the keeper
+                    // calls block. Without an open gate an effect entry is
+                    // answered unconfirmed and nothing is stored.
+                    kind if crate::owner::KINDS.contains(&kind) => {
+                        let group = proof.group().ok_or(wire::Invalid)?;
+                        match mode {
+                            crate::local::Mode::Local(signing) => crate::owner::handle(
+                                &session,
+                                kind,
+                                &r.body,
+                                Some(&mut crate::local::LocalAuthority { signing }),
+                            )?,
+                            crate::local::Mode::Keeper => {
+                                let mut confirm = crate::gate::confirm_for(group);
+                                crate::owner::handle(
+                                    &session,
+                                    kind,
+                                    &r.body,
+                                    confirm
+                                        .as_mut()
+                                        .map(|c| c as &mut dyn spaces_store::Confirm),
+                                )?
+                            }
+                        }
+                    }
+                    // Without an open gate nothing is released: refused.
+                    kind if crate::approvals::KINDS.contains(&kind) => {
+                        if !local && !crate::gate::enabled() {
+                            return Err(
+                                spaces_store::Error::from(spaces_core::Error::Denied).into()
+                            );
+                        }
+                        let group = proof.group().ok_or(wire::Invalid)?;
+                        crate::private::releasing(mode, group, |releaser| {
+                            crate::approvals::handle(&session, kind, &r.body, releaser, now)
+                        })?
+                    }
+                    kind if crate::requests::KINDS.contains(&kind) => {
+                        if !local && !crate::gate::enabled() {
+                            return Err(
+                                spaces_store::Error::from(spaces_core::Error::Denied).into()
+                            );
+                        }
+                        crate::requests::handle(&session, kind, &r.body)?
+                    }
+                    "group.genesis" => crate::genesis::submit(
+                        &session,
+                        proof.actor(),
+                        self.signing.public_key(),
+                        &r.body,
+                    )?,
                     "channel.roster" => {
                         let (channel, list, after, limit) = ChannelRoster::parse(&r.body)?;
                         session
@@ -1166,13 +1365,18 @@ impl Engine {
                         Fields::decode(&r.body)?.finish()?;
                         let view = session.view()?;
                         let people = view.people.ok_or(wire::Invalid)?;
-                        pack(vec![
+                        let mut info = vec![
                             (1, Text(people.name)),
                             (2, Uint(view.revision)),
                             (3, Uint(session.retention_days()?)),
                             (4, Uint(u64::from(people.members_can_add_channels))),
                             (5, Uint(u64::from(people.members_can_invite))),
-                        ])
+                        ];
+                        info.extend(crate::genesis::info_field(&session)?);
+                        // Field 7 (pending review): the store revision the
+                        // owner's term began at, for agreements to bind to.
+                        info.push((7, Uint(session.owner_term()?)));
+                        pack(info)
                     }
                     "command.part" => {
                         let room = || {
@@ -1190,6 +1394,41 @@ impl Engine {
                         } else {
                             session.apply_signed(&signed, now)?
                         };
+                        // The store forgot the member's private state as it
+                        // applied the removal; the gate refuses them too
+                        // until the keeper's head carries it, so nothing
+                        // private is released or confirmed for them meanwhile.
+                        if let Action::RemoveMember(member) = &action {
+                            crate::gate::removal_pending(receipt.group, *member);
+                        }
+                        // Device changes go to the keeper the same way: a
+                        // revoked device is refused at once, an admitted one
+                        // only once the keeper's head carries it.
+                        match &action {
+                            Action::Revoke { device, .. } => {
+                                // The device's own member and key, from the row
+                                // the revocation just marked. Not found: the
+                                // revocation changed nothing the gate serves.
+                                if let Some((member, key)) = session.device_key(*device)? {
+                                    crate::gate::device_pending(
+                                        receipt.group,
+                                        member,
+                                        key.fingerprint(),
+                                        false,
+                                    );
+                                }
+                            }
+                            Action::ApproveDevice { applicant, .. } => {
+                                let me = session.view()?.people.ok_or(wire::Invalid)?.me;
+                                crate::gate::device_pending(
+                                    receipt.group,
+                                    me,
+                                    applicant.fingerprint(),
+                                    true,
+                                );
+                            }
+                            _ => {}
+                        }
                         if matches!(action, Action::DeleteGroup) {
                             let _ = self.closed.send(receipt.group);
                             match &self.backend {
@@ -1207,7 +1446,8 @@ impl Engine {
                             | Action::Private(_)
                             | Action::CreateChannel(_)
                             | Action::UpdateChannel(..)
-                            | Action::RegisterBot { .. } => {
+                            | Action::RegisterBot { .. }
+                            | Action::RegisterPersonalBot { .. } => {
                                 pack(vec![(1, rev), (2, bytes(&receipt.id))])
                             }
                             _ => pack(vec![(1, rev)]),

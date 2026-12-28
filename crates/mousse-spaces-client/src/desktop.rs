@@ -155,7 +155,6 @@ pub fn load() -> Result<Profile> {
     if !config.groups.iter().chain(further).all(|g| named.insert(g)) {
         return Err(STORAGE);
     }
-    let private = !servers.is_empty();
     if config.plus_issuers.len() > 8 {
         return Err(STORAGE);
     }
@@ -175,9 +174,8 @@ pub fn load() -> Result<Profile> {
     let mut opened = Profile::open_servers(&root, profile, servers).map_err(|e| e.code())?;
     opened.set_hosted_roots(roots);
     opened.set_plus_issuers(issuers);
-    // Neither a private server nor Plus issuers: nothing could ever work.
-    if !private && !opened.has_plus_issuers() {
-        return Err(STORAGE);
-    }
+    // A profile with neither a private server nor Plus issuers is a fresh
+    // install: it trusts servers from links (kept in client.sqlite), so it
+    // opens.
     Ok(opened)
 }

@@ -123,6 +123,14 @@ impl Endpoint {
 }
 
 impl BotClient<'_> {
+    /// Publish an approved card's reply through this bot's own session.
+    pub async fn approval_publish(
+        &mut self,
+        p: &spaces_core::wire::approvals::Publication,
+    ) -> Result<spaces_core::wire::approvals::Published> {
+        crate::owner::approval_publish(&mut self.transport, self.bot, self.owner, p).await
+    }
+
     pub fn bot(&self) -> Id {
         self.bot
     }
@@ -322,11 +330,28 @@ impl BotClient<'_> {
         draft: &Draft,
         reply_to: Option<Id>,
     ) -> Result<InFlight<'_>> {
+        self.transmit_authorized(draft, reply_to, None).await
+    }
+
+    /// Send a reply naming the mention it answers, with the bot owner's
+    /// answer authorization (`spaces_core::wire::answer`, PENDING REVIEW),
+    /// which a personal bot's reply needs: send field 4.
+    pub async fn transmit_authorized(
+        &mut self,
+        draft: &Draft,
+        reply_to: Option<Id>,
+        authorization: Option<&[u8]>,
+    ) -> Result<InFlight<'_>> {
         self.check(draft)?;
         let request = random()?;
-        let body = match reply_to {
-            None => draft.send_body(),
-            Some(id) => {
+        if authorization.is_some_and(|a| a.len() > spaces_core::wire::answer::MAX) {
+            return Err(Error::Invalid);
+        }
+        let body = match (reply_to, authorization) {
+            (None, None) => draft.send_body(),
+            // An authorization always names the mention it answers.
+            (None, Some(_)) => return Err(Error::Invalid),
+            (Some(id), authorization) => {
                 // A server without roles would refuse the extra field.
                 if !self.transport.server_roles {
                     return Err(Error::UpdateRequired);
@@ -337,6 +362,9 @@ impl BotClient<'_> {
                     fields.push((2, bytes(&raw)));
                 }
                 fields.push((3, bytes(&id)));
+                if let Some(a) = authorization {
+                    fields.push((4, bytes(a)));
+                }
                 pack(fields)
             }
         };

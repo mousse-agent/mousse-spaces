@@ -8,6 +8,8 @@ pub enum Purpose {
     Message,
     /// A signed Group command (invite, decision, channel or permission edit).
     Command,
+    /// A device binding its seal key for private conversations.
+    Enroll,
 }
 
 /// Only the wire encoders can construct this canonical signing input.

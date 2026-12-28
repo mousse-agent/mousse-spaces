@@ -24,8 +24,12 @@ const UNCERTAIN: Failure = Failure("uncertain");
 struct Invitation {
     group: Id,
     invite: Id,
+    // Read by the trust checks' tests; preview now reads the link itself.
+    #[allow(dead_code)]
     expires: u64,
+    #[allow(dead_code)]
     host: String,
+    #[allow(dead_code)]
     fingerprint: [u8; 32],
     server: Arc<Endpoint>,
 }
@@ -38,7 +42,7 @@ fn bound(profile: &Profile, row: &Row) -> Result<()> {
     profile.server_for(&row.destination).map(|_| ())
 }
 
-fn parse(input: &str) -> Result<locator::Locator> {
+pub(super) fn parse(input: &str) -> Result<locator::Locator> {
     let now = spaces_client::now()?;
     locator::Locator::parse(input, now, locator::Context::Remote).map_err(|e| match e {
         locator::Error::Expired => Failure("expired"),
@@ -53,8 +57,9 @@ pub fn preview_hosted_join(input: &str) -> Result<Value> {
 }
 
 fn invitation(profile: &Profile, link: locator::Locator) -> Result<Invitation> {
+    // Without the server's stored trust there is nothing to join.
     if profile.servers.is_empty() {
-        return Err(Failure("unsupported"));
+        return Err(Failure("trust_failed"));
     }
     let locator::Locator::Join {
         destination: locator::Destination::Standalone(c),
@@ -65,12 +70,7 @@ fn invitation(profile: &Profile, link: locator::Locator) -> Result<Invitation> {
     else {
         return Err(Failure("unsupported"));
     };
-    let pin = match c.trust {
-        locator::Trust::Pinned(spki) => hex::encode(spki),
-        locator::Trust::Ca => "ca".into(),
-    };
-    let reviewed = format!("{} {} {pin}", c.origin.https(), hex::encode(c.fingerprint));
-    let server = profile.server_for(&reviewed)?;
+    let server = profile.server_for(&reviewed(&c))?;
     let fingerprint = c.fingerprint;
     Ok(Invitation {
         group,
@@ -80,6 +80,16 @@ fn invitation(profile: &Profile, link: locator::Locator) -> Result<Invitation> {
         fingerprint,
         server,
     })
+}
+
+/// A link's server as a join or device add reviews it: origin, server key
+/// fingerprint and TLS pin, matched against this profile's servers.
+pub(super) fn reviewed(c: &locator::Connection) -> String {
+    let pin = match c.trust {
+        locator::Trust::Pinned(spki) => hex::encode(spki),
+        locator::Trust::Ca => "ca".into(),
+    };
+    format!("{} {} {pin}", c.origin.https(), hex::encode(c.fingerprint))
 }
 
 #[derive(Deserialize)]
@@ -106,9 +116,28 @@ fn preview_for(profile: Option<&Profile>, input: &str) -> Result<Value> {
         }
         return Ok(json!({"kind":"managed","expires":expires}));
     }
-    let i = invitation(profile.ok_or(Failure("unsupported"))?, link)?;
-    Ok(json!({"kind":"standalone","host":i.host,
-        "fingerprint":hex::encode(i.fingerprint),"expires":i.expires}))
+    let profile = profile.ok_or(Failure("unsupported"))?;
+    // An invitation, or a device of a member adding this profile to that
+    // member (`groups.devices`). Offline: how this profile knows the server
+    // is told, never decided here; `groups.server.review` and `trust` add
+    // a new one.
+    let (kind, c, expires) = match &link {
+        locator::Locator::Join {
+            destination: locator::Destination::Standalone(c),
+            expires,
+            ..
+        } => ("standalone", c, *expires),
+        locator::Locator::AddDevice {
+            connection,
+            expires,
+            ..
+        } => ("device", connection, *expires),
+        _ => return Err(Failure("unsupported")),
+    };
+    Ok(
+        json!({"kind":kind,"host":c.origin.https(),"fingerprint":hex::encode(c.fingerprint),
+        "expires":expires,"trust":super::servers::standing(profile, c)}),
+    )
 }
 
 #[derive(Deserialize)]

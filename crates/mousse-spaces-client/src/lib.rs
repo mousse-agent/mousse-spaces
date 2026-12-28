@@ -13,7 +13,7 @@ pub use profile::{Enrollment, HostedKeyStore, PrivateServer, Profile};
 use serde::Deserialize;
 use serde_json::Value;
 use spaces_client::Error;
-pub use spaces_client::{Address, Endpoint, Trust};
+pub use spaces_client::{Address, Endpoint, Reach, Trust};
 pub use spaces_core::{
     wire::{Purpose, SpaceRecord, SpaceSigner},
     Id, PublicKey,
@@ -46,6 +46,9 @@ impl From<Error> for Failure {
             Error::Pairing => Self("pairing_failed"),
             Error::UpdateRequired => Self("update_required"),
             Error::ResetRequired => Self("reset_required"),
+            Error::ReadersNotReady => Self("readers_not_ready"),
+            Error::ReadersChanged => Self("readers_changed"),
+            Error::Blocked => Self("blocked_address"),
             Error::StorageUnavailable | Error::Outbox => STORAGE,
             _ => Self("unavailable"),
         }
@@ -98,6 +101,116 @@ pub enum Operation {
     RightsRead,
     #[serde(rename = "groups.rights.save")]
     RightsSave,
+    #[serde(rename = "groups.rights.agree")]
+    RightsAgree,
+    #[serde(rename = "groups.receipts.list")]
+    ReceiptsList,
+    #[serde(rename = "groups.private.channels")]
+    PrivateChannels,
+    #[serde(rename = "groups.private.list")]
+    PrivateList,
+    #[serde(rename = "groups.private.start")]
+    PrivateStart,
+    #[serde(rename = "groups.private.open")]
+    PrivateOpen,
+    #[serde(rename = "groups.private.history")]
+    PrivateHistory,
+    #[serde(rename = "groups.private.send")]
+    PrivateSend,
+    #[serde(rename = "groups.private.people")]
+    PrivatePeople,
+    #[serde(rename = "groups.private.preview")]
+    PrivatePreview,
+    #[serde(rename = "groups.private.status")]
+    PrivateStatus,
+    #[serde(rename = "groups.requests.list")]
+    RequestsList,
+    #[serde(rename = "groups.requests.cancel")]
+    RequestsCancel,
+    #[serde(rename = "groups.requests.confirm")]
+    RequestsConfirm,
+    #[serde(rename = "groups.requests.mine")]
+    RequestsMine,
+    #[serde(rename = "groups.approvals.list")]
+    ApprovalsList,
+    #[serde(rename = "groups.approvals.decide")]
+    ApprovalsDecide,
+    #[serde(rename = "groups.approvals.revise")]
+    ApprovalsRevise,
+    #[serde(rename = "groups.approvals.end")]
+    ApprovalsEnd,
+    /// Desktop only (version 2): the bot's draft for a card, asked with
+    /// `groups.approvals.draft.needed`.
+    #[serde(rename = "groups.approvals.draft.context")]
+    ApprovalsDraftContext,
+    #[serde(rename = "groups.approvals.draft.supply")]
+    ApprovalsDraftSupply,
+    #[serde(rename = "groups.approvals.draft.fail")]
+    ApprovalsDraftFail,
+    /// Desktop only (version 2): the trusted runtime's request source.
+    #[serde(rename = "groups.owner.requests")]
+    OwnerRequests,
+    #[serde(rename = "groups.owner.commit")]
+    OwnerCommit,
+    #[serde(rename = "groups.owner.journal.read")]
+    OwnerJournalRead,
+    #[serde(rename = "groups.owner.journal.append")]
+    OwnerJournalAppend,
+    #[serde(rename = "groups.owner.receipts")]
+    OwnerReceipts,
+    #[serde(rename = "groups.owner.receipts.record")]
+    OwnerReceiptsRecord,
+    #[serde(rename = "groups.owner.publication.lookup")]
+    OwnerPublicationLookup,
+    #[serde(rename = "groups.owner.publication.commit")]
+    OwnerPublicationCommit,
+    #[serde(rename = "groups.owner.current")]
+    OwnerCurrent,
+    #[serde(rename = "groups.owner.verified")]
+    OwnerVerified,
+    #[serde(rename = "groups.wake.take")]
+    WakeTake,
+    #[serde(rename = "groups.wake.verified")]
+    WakeVerified,
+    #[serde(rename = "groups.wake.open")]
+    WakeOpen,
+    #[serde(rename = "groups.owner.tools.observe")]
+    OwnerToolsObserve,
+    #[serde(rename = "groups.owner.session")]
+    OwnerSession,
+    /// Desktop only (version 2): who may read a bot's receipts.
+    #[serde(rename = "groups.owner.access")]
+    OwnerAccess,
+    /// Desktop only (version 2): the trusted runtime records one receipt.
+    #[serde(rename = "groups.owner.receipt")]
+    OwnerReceipt,
+    /// PENDING review (D7). Desktop only (version 2), self-hosted Groups.
+    #[serde(rename = "groups.personal.list")]
+    PersonalList,
+    #[serde(rename = "groups.personal.add")]
+    PersonalAdd,
+    #[serde(rename = "groups.personal.status")]
+    PersonalStatus,
+    /// PENDING review (mousse #4323): the desktop service's calls for a
+    /// paired phone's request, with its verified binding.
+    #[serde(rename = "groups.personal.phone.reserve")]
+    PhonePersonalReserve,
+    #[serde(rename = "groups.personal.phone.confirm")]
+    PhonePersonalConfirm,
+    #[serde(rename = "groups.personal.phone.end")]
+    PhonePersonalEnd,
+    #[serde(rename = "groups.personal.phone.expire")]
+    PhonePersonalExpire,
+    #[serde(rename = "groups.personal.phone.status")]
+    PhonePersonalStatus,
+    #[serde(rename = "groups.personal.phone.pending")]
+    PhonePersonalPending,
+    #[serde(rename = "groups.personal.phone.revoke")]
+    PhonePersonalRevoke,
+    #[serde(rename = "groups.private.drafts.list")]
+    PrivateDraftsList,
+    #[serde(rename = "groups.private.drafts.save")]
+    PrivateDraftsSave,
     #[serde(rename = "groups.open")]
     Open,
     #[serde(rename = "groups.send")]
@@ -154,6 +267,16 @@ pub enum Operation {
     IssuersSet,
     #[serde(rename = "groups.devices")]
     Devices,
+    /// The private servers a person added from links: list and remove.
+    #[serde(rename = "groups.servers.list")]
+    ServersList,
+    #[serde(rename = "groups.servers.remove")]
+    ServersRemove,
+    /// Review reaches a link's server and saves nothing; trust keeps it.
+    #[serde(rename = "groups.server.review")]
+    ServerReview,
+    #[serde(rename = "groups.server.trust")]
+    ServerTrust,
     #[serde(rename = "groups.protect")]
     Protect,
     #[serde(rename = "groups.connect")]
@@ -199,17 +322,21 @@ pub const CAPABILITIES_V1: [&str; 5] = [
 
 /// Operations that go through one of the profile's private servers. A profile
 /// with only hosted Groups does not advertise them.
-pub const PRIVATE_ONLY: [&str; 6] = [
+pub const PRIVATE_ONLY: [&str; 8] = [
     "groups.protect",
     "groups.connect",
     "groups.confirm",
     "groups.status",
     "groups.bots.prepare",
     "groups.bots.approve",
+    // Offered only for self-hosted Groups (local-parity); the other owner
+    // methods left this list so hosted-only profiles list them (activate).
+    "groups.owner.access",
+    "groups.owner.receipt",
 ];
 
 /// Every operation, advertised by a version 2 `hello`.
-pub const CAPABILITIES: [&str; 67] = [
+pub const CAPABILITIES: [&str; 120] = [
     "groups.list",
     "groups.info",
     "groups.channels.info",
@@ -220,6 +347,46 @@ pub const CAPABILITIES: [&str; 67] = [
     "groups.roles.remove",
     "groups.rights.read",
     "groups.rights.save",
+    "groups.rights.agree",
+    "groups.receipts.list",
+    "groups.personal.list",
+    "groups.personal.add",
+    "groups.personal.status",
+    "groups.personal.phone.reserve",
+    "groups.personal.phone.confirm",
+    "groups.personal.phone.end",
+    "groups.personal.phone.expire",
+    "groups.personal.phone.status",
+    "groups.personal.phone.pending",
+    "groups.personal.phone.revoke",
+    "groups.private.channels",
+    "groups.private.list",
+    "groups.private.start",
+    "groups.private.open",
+    "groups.private.history",
+    "groups.private.send",
+    "groups.private.people",
+    "groups.private.preview",
+    "groups.private.status",
+    "groups.requests.list",
+    "groups.requests.cancel",
+    "groups.requests.confirm",
+    "groups.requests.mine",
+    "groups.approvals.list",
+    "groups.approvals.decide",
+    "groups.approvals.revise",
+    "groups.approvals.end",
+    "groups.approvals.draft.context",
+    "groups.approvals.draft.supply",
+    "groups.approvals.draft.fail",
+    "groups.owner.requests",
+    "groups.owner.commit",
+    "groups.owner.journal.read",
+    "groups.owner.journal.append",
+    "groups.owner.tools.observe",
+    "groups.owner.session",
+    "groups.owner.access",
+    "groups.owner.receipt",
     "groups.roles",
     "groups.rights.answer",
     "groups.bots.reply.checked",
@@ -248,6 +415,10 @@ pub const CAPABILITIES: [&str; 67] = [
     "groups.watch.resume",
     "groups.unwatch",
     "groups.devices",
+    "groups.servers.list",
+    "groups.servers.remove",
+    "groups.server.review",
+    "groups.server.trust",
     "groups.protect",
     "groups.connect",
     "groups.confirm",
@@ -277,9 +448,57 @@ pub const CAPABILITIES: [&str; 67] = [
     "groups.hosted.clear",
     "groups.reply.parts",
     "groups.request.parts",
+    "groups.owner.publication.lookup",
+    "groups.owner.publication.commit",
+    "groups.owner.receipts",
+    "groups.owner.receipts.record",
+    "groups.owner.current",
+    "groups.owner.verified",
+    "groups.wake.take",
+    "groups.wake.verified",
+    "groups.wake.open",
 ];
 
 impl Profile {
+    /// Raise an approval card for each new request that reached this
+    /// owner's personal bot in one of `group`'s private conversations
+    /// (`conversation` only, or all), exactly once per request. The desktop
+    /// runner calls it when a watch reports a private change and when a
+    /// watch starts; the cards' `groups.changed` notices come with
+    /// [`Profile::take_events`]. Returns how many cards were raised; a
+    /// Group that cannot be checked now raises none and is scanned again
+    /// next time.
+    pub async fn raise_approvals(&mut self, group: &str, conversation: Option<&str>) -> usize {
+        let only = match conversation.map(profile::fixed::<16>) {
+            Some(Ok(id)) => Some(id),
+            Some(Err(_)) => return 0,
+            None => None,
+        };
+        tokio::time::timeout(
+            Duration::from_secs(60),
+            Box::pin(groups::raise_approvals(self, group, only)),
+        )
+        .await
+        .ok()
+        .and_then(|r| r.ok())
+        .unwrap_or(0)
+    }
+
+    /// Announce again every draft job still waiting for this owner's desktop
+    /// (`groups.approvals.draft.needed`, with [`Profile::take_events`]), in
+    /// each Group this session reaches. The desktop runner calls it after
+    /// the first version 2 hello, so a restart needs no watch. Bounded: a
+    /// Group not read in time is announced by its next watch or list.
+    pub async fn announce_drafts(&mut self) {
+        let handles: Vec<String> = self.groups.iter().map(|g| g.handle.clone()).collect();
+        let all = async {
+            for handle in &handles {
+                let _ = Box::pin(groups::announce_drafts(self, handle)).await;
+            }
+        };
+        let _ = tokio::time::timeout(Duration::from_secs(20), all).await;
+    }
+
     /// Start a `groups.watch`: subscribe to channels of one Group from their
     /// current heads. Drive the returned [`Watch`] for `groups.changed` events.
     pub async fn watch(&mut self, input: &str) -> Result<(Value, Watch)> {
@@ -310,5 +529,28 @@ impl Profile {
         )
         .await
         .map_err(|_| UNAVAILABLE)?
+    }
+}
+
+/// Whether a `groups.rights.read` input asks for the runner's view of a
+/// personal bot's sealed record (`includeRunner`), whatever its value: the
+/// desktop's alone, refused to version 1 sessions and the phone.
+pub fn runner_asked(input: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(input)
+        .ok()
+        .is_some_and(|v| v.get("includeRunner").is_some())
+}
+
+#[cfg(test)]
+mod runner_tests {
+    #[test]
+    fn the_runner_view_is_recognized_whatever_its_value() {
+        assert!(super::runner_asked(
+            r#"{"groupId":"g","botId":"b","includeRunner":true}"#
+        ));
+        assert!(super::runner_asked(
+            r#"{"groupId":"g","botId":"b","includeRunner":false}"#
+        ));
+        assert!(!super::runner_asked(r#"{"groupId":"g","botId":"b"}"#));
     }
 }

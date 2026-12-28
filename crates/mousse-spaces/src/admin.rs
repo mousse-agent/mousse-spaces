@@ -753,6 +753,31 @@ fn respond(engine: &Engine, body: &[u8], clock: &dyn Fn() -> u64) -> Value {
             };
             finish_stage(&m.store, request, until, clock)
         }
+        // Whether this Space's private gate is open on verified keeper and
+        // witness proofs. Owner-only, host-local: this socket. Never enables:
+        // with the gate launched, it configures and starts a Space with a
+        // verified genesis as a first private request would, so the host
+        // sees ready without waiting for a client.
+        "private_gate" => {
+            if f.finish().is_err() {
+                return error("invalid_request");
+            }
+            // A Space whose owner chose local authority, naming this
+            // server's key: its own state, bound to the Space and its store
+            // revision. A keeper-named Space never reads as local, whatever
+            // the keeper configuration.
+            if let Ok(Some((spaces_store::GroupAuthority::Local { writer }, revision))) =
+                m.store.authority(space)
+            {
+                if writer == engine.signing.public_key().fingerprint() {
+                    return crate::local::readiness_reply(space, revision);
+                }
+            }
+            let readiness = crate::gate_config::readiness(space, || {
+                crate::genesis::gate_genesis_stored(space, m.store.genesis(space).ok()?)
+            });
+            crate::gate::reply(space, readiness)
+        }
         _ => error("invalid_request"),
     }
 }

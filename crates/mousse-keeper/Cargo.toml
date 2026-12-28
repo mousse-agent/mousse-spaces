@@ -1,0 +1,30 @@
+[package]
+name = "mousse-keeper"
+description = "Serves Group keepers (and witnesses) to one Spaces server over TLS WebSocket. Candidate for review, not used by the server yet."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+groups-log = { path = "../groups-log", features = ["sqlite", "net"] }
+mousse-net-core.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+tokio-tungstenite.workspace = true
+futures-util.workspace = true
+getrandom.workspace = true
+hex.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+# The synthetic single-machine recovery simulation (tests/recovery_sim.rs).
+rcgen = { version = "0.14", default-features = false, features = ["ring"] }
+sha2.workspace = true
+tempfile.workspace = true
+# S7: the server's own rights store, restored from before a revocation.
+spaces-core.workspace = true
+spaces-store.workspace = true

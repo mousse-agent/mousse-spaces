@@ -284,6 +284,62 @@ pub(super) async fn execute_with(
     })
 }
 
+/// Proof that nothing under `op` committed or ever can (D7): never
+/// journaled, or its signature has expired and a status lookup found no
+/// receipt on a session that is still this member's. A refusal is that
+/// absence only because the member is still active afterwards: revocation
+/// is permanent, so it was active at the lookup too. Only for commands any
+/// active member may run (a personal bot's registration), where the store
+/// refuses a lookup for nothing but a missing receipt.
+pub(super) async fn proven_absent(
+    db: &mut rusqlite::Connection,
+    groups: &[Binding],
+    scope: &str,
+    op: &str,
+) -> Result<bool> {
+    let row = db
+        .query_row(
+            &format!("SELECT {RECORD},settled FROM commands c WHERE scope=? AND op_id=?"),
+            params![scope, op],
+            |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, i64>(1)?)),
+        )
+        .optional()?;
+    let Some((record, settled)) = row else {
+        return Ok(true);
+    };
+    if received(&record).is_some() || spaces_client::now()? <= settled as u64 {
+        return Ok(false);
+    }
+    let mut client = connect(groups, scope).await?;
+    let saved = restore(&client, &record)?;
+    match client.command_status(&saved).await {
+        Err(spaces_client::Error::Denied) => {}
+        _ => return Ok(false),
+    }
+    let mut fresh = connect(groups, scope).await?;
+    Ok(fresh.group_directory().await.is_ok())
+}
+
+/// Forget a command the server refused outright, and the key beside it, so
+/// the same opId signs afresh. Only for refusals that prove it never ran.
+pub(super) fn forget_refused(db: &mut rusqlite::Connection, scope: &str, op: &str) -> Result<()> {
+    let tx = db.transaction()?;
+    tx.execute(
+        "DELETE FROM large_commands WHERE scope=? AND op_id=?",
+        params![scope, op],
+    )?;
+    tx.execute(
+        "DELETE FROM commands WHERE scope=? AND op_id=?",
+        params![scope, op],
+    )?;
+    tx.execute(
+        "DELETE FROM bot_keys WHERE scope=? AND op_id=? AND bot IS NULL",
+        params![scope, op],
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
 /// Resolve or replay an opId: returns the journaled request and its receipt.
 async fn resume(profile: &mut Profile, scope: &str, op: &str) -> Result<Option<Value>> {
     let row = profile
@@ -359,7 +415,7 @@ pub(super) fn output(
 }
 
 /// A private invitation must name a publicly reachable server.
-fn private_destination(endpoint: &Endpoint) -> Result<locator::Destination> {
+pub(super) fn private_destination(endpoint: &Endpoint) -> Result<locator::Destination> {
     use sha2::{Digest, Sha256};
     if endpoint.address.loopback().is_some() {
         return Err(UNSUPPORTED);
@@ -691,6 +747,7 @@ fn retire(
     ] {
         tx.execute(&format!("DELETE FROM {table} WHERE scope=?"), [scope])?;
     }
+    super::private::forget(&tx, scope)?;
     tx.commit()?;
     if let Some(store) = &profile.hosted_key_store {
         for alias in deleted_aliases {

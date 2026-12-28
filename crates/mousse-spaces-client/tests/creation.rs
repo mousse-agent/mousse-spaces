@@ -47,12 +47,13 @@ async fn pair_create_and_manage_devices_over_profile_operations() {
     let (endpoint, code, stop, task) = serve_unclaimed(Service::open(data.path()).unwrap()).await;
     let mut a = open(first.path(), 1, &endpoint);
 
-    // A link for another server key is reviewed as a mismatch and never claimed.
+    // A link for another server key at a saved address is reviewed as
+    // changed and never claimed.
     let mut other = endpoint.clone();
     other.server = key(9).public_key();
     let mut stranger = open(third.path(), 3, &other);
     let wrong = candidate(&mut stranger, &format!("{} {}", code.link, &*code.code)).await;
-    assert_eq!(wrong["trust"], "mismatch");
+    assert_eq!(wrong["trust"], "changed");
     let confirmed = call(
         &mut stranger,
         Operation::Confirm,
@@ -486,25 +487,25 @@ async fn a_wrong_code_fails_pairing_and_spends_the_candidate() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_hosted_only_profile_leaves_out_private_server_operations() {
+async fn a_profile_without_a_private_server_can_begin_setup() {
     let root = tempfile::tempdir().unwrap();
     #[cfg(unix)]
     common::protect(root.path(), 0o700);
     let mut p = Profile::open_hosted(root.path(), [9; 16]).unwrap();
     let advertised = p.capabilities();
-    // Hosted Groups list and revoke their devices; pairing stays private-only.
     assert!(advertised.contains(&"groups.devices"));
+    assert!(advertised.contains(&"groups.create"));
+    // Setup is advertised before the first trusted server, so a cached
+    // hello stays right after it; each step still needs explicit trust.
     for op in [
         "groups.protect",
         "groups.connect",
         "groups.confirm",
         "groups.status",
     ] {
-        assert!(!advertised.contains(&op), "{op} advertised");
+        assert!(advertised.contains(&op), "{op} not advertised");
     }
-    assert!(advertised.contains(&"groups.create"));
     for (op, input) in [
-        (Operation::Protect, json!({"value":"x"})),
         (
             Operation::Connect,
             json!({"intent":"create","locator":"server_link","codeHandle":"00"}),
@@ -513,10 +514,22 @@ async fn a_hosted_only_profile_leaves_out_private_server_operations() {
             Operation::Confirm,
             json!({"operationId":"p","decision":"connect"}),
         ),
-        (Operation::Status, json!({"operationId":"c"})),
     ] {
-        assert_eq!(call(&mut p, op, input).await, Err("unsupported"));
+        // They reach their own checks: nothing is refused as unsupported,
+        // and nothing unknown is accepted.
+        let answer = call(&mut p, op, input).await;
+        assert!(answer.is_err(), "{op:?} accepted {answer:?}");
+        assert_ne!(answer, Err("unsupported"), "{op:?}");
     }
+    // Status of an operation never started is not refused either: it says
+    // to retry, and creates nothing.
+    let status = call(&mut p, Operation::Status, json!({"operationId":"c"})).await;
+    assert_ne!(status, Err("unsupported"));
+    // Bot setup still needs a private server.
+    assert_eq!(
+        call(&mut p, Operation::BotsPrepare, json!({"groupId":"x"})).await,
+        Err("unsupported")
+    );
 }
 
 /// 256 more rows, the number at which these journals once stopped.

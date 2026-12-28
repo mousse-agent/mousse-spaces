@@ -200,6 +200,36 @@ pub struct ManagedRoster {
 }
 
 impl ManagedStore {
+    /// The stored genesis of an initialized Space, without a session: for
+    /// the server's own private gate. `None` for a Space without one.
+    pub fn genesis(&self, space_id: Id) -> Result<Option<crate::StoredGenesis>> {
+        self.opened.hold(space_id, |held| {
+            if self.initialization_held(held, space_id)?.is_none() {
+                return Ok(None);
+            }
+            let receipt = self.assignment(space_id)?.ok_or(Error::Invalid)?;
+            self.with_held(held, receipt, |db| crate::genesis::stored(db))
+        })
+    }
+
+    /// The [`crate::GroupAuthority`] of an initialized Space and its store
+    /// revision, without a session: for the host's readiness report.
+    /// `None` for a Space not initialized.
+    pub fn authority(&self, space_id: Id) -> Result<Option<(crate::GroupAuthority, u64)>> {
+        self.opened.hold(space_id, |held| {
+            if self.initialization_held(held, space_id)?.is_none() {
+                return Ok(None);
+            }
+            let receipt = self.assignment(space_id)?.ok_or(Error::Invalid)?;
+            self.with_held(held, receipt, |db| {
+                Ok(Some((
+                    crate::genesis::authority(db, space_id)?,
+                    crate::view::revision(db)?,
+                )))
+            })
+        })
+    }
+
     /// The roster of an initialized Space, read in one transaction so the
     /// epoch, sequence and entries form one snapshot.
     pub fn roster(&self, space_id: Id) -> Result<Option<ManagedRoster>> {

@@ -12,7 +12,7 @@ use spaces_core::{
 };
 use spaces_store::RemoteSession;
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -30,6 +30,8 @@ pub(crate) enum Mark {
         removed: Vec<Id>,
     },
     Read(Id, u64),
+    /// A private conversation as this reader was told of it.
+    Private(Id, (u64, u64)),
 }
 
 /// Encoded event frames with what each moves forward once sent.
@@ -49,6 +51,9 @@ pub(crate) struct Subscription {
     /// Channels visible to this principal at the last acknowledged revision
     /// (populated for `watch-resume` subscriptions to compute visibility diffs).
     visible_channels: BTreeSet<Id>,
+    /// For a client that reads `private` events: each private conversation
+    /// this reader was told of, at (epoch, head). `None` for older clients.
+    private: Option<BTreeMap<Id, (u64, u64)>>,
 }
 
 impl State {
@@ -100,6 +105,11 @@ impl Subscription {
                     if let Some(last) = self.last_reads.get_mut(pos) {
                         *last = (*last).max(seq);
                     }
+                }
+            }
+            Mark::Private(conversation, at) => {
+                if let Some(told) = self.private.as_mut() {
+                    told.insert(conversation, at);
                 }
             }
         }
@@ -165,10 +175,12 @@ impl Engine {
     fn try_subscribe(&self, state: &State, r: &Frame) -> Result<(Vec<u8>, Subscription)> {
         let now = u64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis())?;
         let group = r.group.ok_or(wire::Invalid)?;
-        let (read_sync, watch_resume) = match state {
+        let (read_sync, watch_resume, private) = match state {
             State::Active {
                 proof, features, ..
-            } if proof.group() == Some(group) => (features.read_sync, features.watch_resume),
+            } if proof.group() == Some(group) => {
+                (features.read_sync, features.watch_resume, features.private)
+            }
             _ => return Err(wire::Invalid.into()),
         };
         let mut f = Fields::decode(&r.body)?;
@@ -261,6 +273,22 @@ impl Engine {
         } else {
             BTreeSet::new()
         };
+        // What this reader already knows of: conversations read through
+        // their head. Any with an unread reply, also one sent while this
+        // watch was gone, is told on the first poll, so a resumed watch
+        // misses none.
+        let private = if private {
+            Some(
+                session
+                    .private_marks()?
+                    .into_iter()
+                    .filter(|m| m.read >= m.head)
+                    .map(|m| (m.conversation, (m.epoch, m.head)))
+                    .collect(),
+            )
+        } else {
+            None
+        };
         let body = pack(vec![(1, Uint(revision)), (2, Array(heads))]);
         Ok((
             body,
@@ -275,6 +303,7 @@ impl Engine {
                 watch_resume,
                 next_channel: 0,
                 visible_channels,
+                private,
             },
         ))
     }
@@ -453,6 +482,31 @@ impl Engine {
                         }
                     }
                 }
+            }
+        }
+        // Private conversations of this reader that changed since it was
+        // told: a start, a reply, or a change of readers. The channel and the
+        // conversation only, never words. A reader removed, and everyone
+        // else, is never told: they are not readers of it now.
+        if let Some(told) = sub.private.as_mut() {
+            let now = session.private_marks()?;
+            told.retain(|id, _| now.iter().any(|m| m.conversation == *id));
+            for m in now {
+                let at = (m.epoch, m.head);
+                if told.get(&m.conversation) == Some(&at) {
+                    continue;
+                }
+                let encoded = frame(pack(vec![
+                    (1, text("private")),
+                    (2, bytes(&m.channel)),
+                    (3, bytes(&m.conversation)),
+                ]));
+                if bytes_out + encoded.len() > BATCH_BYTES && !out.is_empty() {
+                    more = true;
+                    break;
+                }
+                bytes_out += encoded.len();
+                out.push((encoded, Mark::Private(m.conversation, at)));
             }
         }
         Ok((out, more))

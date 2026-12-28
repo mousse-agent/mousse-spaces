@@ -690,6 +690,11 @@ pub struct Page {
 pub struct RemoteSession<'a>(pub(crate) Session<'a>);
 
 impl RemoteSession<'_> {
+    /// See [`Session::private_marks`].
+    pub fn private_marks(&self) -> Result<Vec<crate::PrivateMark>> {
+        self.0.private_marks()
+    }
+
     pub fn channel_list(
         &self,
         after: Option<Id>,
@@ -715,6 +720,80 @@ impl RemoteSession<'_> {
     /// Every role at the current revision. Members only.
     pub fn roles(&self) -> Result<spaces_core::wire::roles::RoleList> {
         self.0.roles()
+    }
+
+    // Private conversations: the server's view of `Session`'s private_* calls.
+    pub fn private_list(
+        &self,
+        channel: Id,
+        authority: Option<&mut dyn crate::Authority>,
+    ) -> Result<Vec<crate::PrivateRow>> {
+        self.0.private_list(channel, authority)
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn private_start(
+        &self,
+        id: Id,
+        channel: Id,
+        under: Option<Id>,
+        with: &[Id],
+        first: &[u8],
+        key: &crate::EpochKey,
+        releaser: Option<&mut dyn crate::Releaser>,
+    ) -> Result<u64> {
+        self.0
+            .private_start(id, channel, under, with, first, key, releaser)
+    }
+    pub fn private_send(
+        &self,
+        id: Id,
+        epoch: u64,
+        signed: &[u8],
+        releaser: Option<&mut dyn crate::Releaser>,
+    ) -> Result<u64> {
+        self.0.private_send(id, epoch, signed, releaser)
+    }
+    pub fn private_reader(&self) -> Result<(Id, Id)> {
+        self.0.private_reader()
+    }
+    pub fn private_open(
+        &self,
+        id: Id,
+        after: u64,
+        authority: Option<&mut dyn crate::Authority>,
+    ) -> Result<crate::PrivateOpen> {
+        self.0.private_open(id, after, authority)
+    }
+    pub fn private_find(&self, message: Id) -> Result<Option<(Id, u64)>> {
+        self.0.private_find(message)
+    }
+    pub fn private_add(&self, id: Id, member: Id) -> Result<u64> {
+        self.0.private_add(id, member)
+    }
+    pub fn private_remove(&self, id: Id, member: Id) -> Result<u64> {
+        self.0.private_remove(id, member)
+    }
+    pub fn private_rekey(&self, id: Id, epoch: u64, key: &crate::EpochKey) -> Result<()> {
+        self.0.private_rekey(id, epoch, key)
+    }
+    pub fn private_mark_read(&self, id: Id, seq: u64) -> Result<u64> {
+        self.0.private_mark_read(id, seq)
+    }
+    pub fn private_enroll(&self, seal_key: &[u8], proof: &[u8]) -> Result<()> {
+        self.0.private_enroll(seal_key, proof)
+    }
+    pub fn private_devices(
+        &self,
+        place: crate::PrivatePlace,
+        whose: &[Id],
+    ) -> Result<Vec<crate::SealDevice>> {
+        self.0.private_devices(place, whose)
+    }
+    pub fn bot_bind(&self, bot: Id, proof: &[u8]) -> Result<()> {
+        self.0.bot_bind(bot, proof)
+    }
+    pub fn bot_keys(&self, channel: Id, bots: &[Id]) -> Result<Vec<crate::BoundBot>> {
+        self.0.bot_keys(channel, bots)
     }
 
     /// A bot's `answer` right at the current revision. Members only.
@@ -953,12 +1032,17 @@ impl Session<'_> {
                 key: *key,
                 owner: *owner,
             },
+            Action::RegisterPersonalBot { name, key } => Command::RegisterPersonalBot {
+                name: name.clone(),
+                key: *key,
+            },
             Action::ApproveBot(bot) => Command::ApproveBot(*bot),
             Action::ApproveBotWithKey { bot, key } => Command::ApproveBotWithKey {
                 bot: *bot,
                 key: *key,
             },
             Action::RemoveBot(bot) => Command::RemoveBot(*bot),
+            Action::WithdrawPersonalBot(bot) => Command::WithdrawPersonalBot(*bot),
             Action::SetBotLook { bot, look } => Command::SetBotLook {
                 bot: *bot,
                 look: look.clone(),
@@ -990,6 +1074,10 @@ impl Session<'_> {
                 members: members.clone(),
             },
             Action::RemoveRole(role) => Command::RemoveRole(*role),
+            Action::PersonalRightsVersion { bot, version } => Command::PersonalRightsVersion {
+                bot: *bot,
+                version: *version,
+            },
             Action::SetAnswerRight { bot, right } => Command::SetAnswerRight {
                 bot: *bot,
                 right: right.clone(),
@@ -1016,14 +1104,58 @@ impl Session<'_> {
         self.send_reply(signed, meta, None, now)
     }
 
-    /// Send, naming the mention a bot's reply answers. When the bot has an
-    /// `answer` right saved, the reply commits only if that mention's author
-    /// may ask it now, checked in the committing transaction.
+    /// Send, naming the mention a bot's reply answers. A bot's reply commits
+    /// only if that mention's author may ask it now, checked in the
+    /// committing transaction; a missing right denies. In a Group whose
+    /// genesis names a keeper, that right must also be confirmed at the
+    /// server's verified head, and with no [`crate::Answers`] it is not
+    /// (see [`Self::send_reply_answered`]).
     pub fn send_reply(
         &self,
         signed: &[u8],
         meta: Option<&[u8]>,
         reply_to: Option<Id>,
+        now: u64,
+    ) -> Result<Ack> {
+        self.send_reply_full(signed, meta, reply_to, None, None, now)
+    }
+
+    /// [`Self::send_reply`], with the server's confirmed rights (its gate)
+    /// asked inside the committing transaction.
+    pub fn send_reply_answered(
+        &self,
+        signed: &[u8],
+        meta: Option<&[u8]>,
+        reply_to: Option<Id>,
+        answers: Option<&mut dyn crate::Answers>,
+        now: u64,
+    ) -> Result<Ack> {
+        self.send_reply_full(signed, meta, reply_to, answers, None, now)
+    }
+
+    /// [`Self::send_reply`] with the owner's answer authorization a personal
+    /// bot's reply needs (`wire::answer`, PENDING REVIEW).
+    pub fn send_authorized(
+        &self,
+        signed: &[u8],
+        meta: Option<&[u8]>,
+        reply_to: Option<Id>,
+        authorization: Option<&[u8]>,
+        now: u64,
+    ) -> Result<Ack> {
+        self.send_reply_full(signed, meta, reply_to, None, authorization, now)
+    }
+
+    /// A bot reply with both: the server's confirmed rights for a Group bot
+    /// (`answers`) and its owner's authorization for a personal bot.
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_reply_full(
+        &self,
+        signed: &[u8],
+        meta: Option<&[u8]>,
+        reply_to: Option<Id>,
+        answers: Option<&mut dyn crate::Answers>,
+        authorization: Option<&[u8]>,
         now: u64,
     ) -> Result<Ack> {
         let (m, digest) = Message::verify(signed).map_err(|_| Denied)?;
@@ -1092,7 +1224,16 @@ impl Session<'_> {
             // Bots never post in an admins-only channel.
             crate::channel_prefs::check_post(db, &actor, m.channel)?;
             if let Principal::Bot(me) = actor {
-                crate::rights::check_reply(db, me, m.channel, reply_to)?;
+                crate::rights::check_reply(
+                    db,
+                    self.group,
+                    me,
+                    m.channel,
+                    reply_to,
+                    answers,
+                    authorization,
+                    now,
+                )?;
             }
             if let Some(a) = &annotation {
                 crate::bots::check_mentions(db, m.channel, &a.mentions)?;

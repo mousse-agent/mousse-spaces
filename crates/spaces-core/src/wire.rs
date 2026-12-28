@@ -1,5 +1,13 @@
 //! The only signing entry points accept typed Space records.
+pub mod answer;
+pub mod approvals;
+pub mod bot_keys;
 pub mod directory;
+pub mod genesis;
+pub mod local;
+pub mod owner;
+pub mod private;
+pub mod requests;
 mod signer;
 pub use signer::{Purpose, SpaceRecord, SpaceSigner};
 
@@ -58,6 +66,14 @@ pub const FEATURE_WATCH_RESUME: &str = "watch-resume";
 /// `right.read`, and checks a bot's reply against the right of the person it
 /// answers (`send` field 3). Echoed by every server that has it.
 pub const FEATURE_ROLES: &str = "roles-v1";
+/// Echoed in `challenge` field 2 only by servers whose private conversations
+/// gate is open: the `private.*` frames of [`private`]. Draft.
+pub const FEATURE_PRIVATE: &str = "private-v0";
+/// PENDING architecture review (D7). Declared in `hello` field 3 by clients
+/// that read a bot's signed kind, and echoed in `challenge` field 2 by servers
+/// that record it: `bot.register` key 4 and `group.roster` bot key 7. Without
+/// the echo a client must refuse to register a personal bot.
+pub const FEATURE_PERSONAL: &str = "personal-v0";
 pub type Hash = [u8; 32];
 #[derive(Debug, thiserror::Error)]
 #[error("invalid_record")]
@@ -227,6 +243,13 @@ impl Challenge {
         )?;
         f.finish()?;
         Ok(out)
+    }
+    /// The signing key a server names in its hello, read before it is
+    /// trusted. The caller compares it with a fingerprint it already holds,
+    /// then verifies the challenge with it; on its own it proves nothing.
+    pub fn named_server(raw: &[u8]) -> Result<PublicKey> {
+        let env = SignedEnvelope::decode(raw).map_err(|_| Invalid)?;
+        public(&mut Fields::decode(&env.record)?, 6)
     }
 }
 #[derive(Clone)]
@@ -691,6 +714,17 @@ pub enum Action {
         key: PublicKey,
         owner: Id,
     },
+    /// PENDING architecture review (D7): `bot.register` with key 4 set to 1.
+    /// The signer's own personal bot; its kind is immutable. Key 3 must name
+    /// the signer's member, so nobody registers a personal bot for another.
+    RegisterPersonalBot {
+        name: String,
+        key: PublicKey,
+    },
+    /// PENDING architecture review (D7): `bot.withdraw`. Retires the
+    /// signer's own personal bot while it is still waiting for approval, so
+    /// it can never be approved. Its receipt proves it was never turned on.
+    WithdrawPersonalBot(Id),
     /// The owner's consent to a bot a moderator registered for them.
     ApproveBot(Id),
     ApproveBotWithKey {
@@ -731,6 +765,14 @@ pub enum Action {
     SetAnswerRight {
         bot: Id,
         right: crate::rights::AnswerRight,
+    },
+    /// `personal.rights.version`: the owner's rights version of their
+    /// personal bot, raised on every narrowing or change. It ends every
+    /// answer authorization made under an earlier one (`wire::answer`).
+    /// PENDING REVIEW (D2/D3).
+    PersonalRightsVersion {
+        bot: Id,
+        version: u64,
     },
 }
 impl Action {
@@ -824,7 +866,17 @@ impl Action {
                 "bot.register",
                 pack(vec![(1, text(name)), (2, key(*k)), (3, bytes(owner))]),
             ),
+            Self::RegisterPersonalBot { name, key: k } => (
+                "bot.register",
+                pack(vec![
+                    (1, text(name)),
+                    (2, key(*k)),
+                    (3, bytes(&actor)),
+                    (4, Uint(1)),
+                ]),
+            ),
             Self::ApproveBot(bot) => ("bot.approve", pack(vec![(1, bytes(bot))])),
+            Self::WithdrawPersonalBot(bot) => ("bot.withdraw", pack(vec![(1, bytes(bot))])),
             Self::ApproveBotWithKey { bot, key: k } => {
                 ("bot.approve", pack(vec![(1, bytes(bot)), (2, key(*k))]))
             }
@@ -868,6 +920,10 @@ impl Action {
                 ]),
             ),
             Self::RemoveRole(role) => ("role.remove", pack(vec![(1, bytes(role))])),
+            Self::PersonalRightsVersion { bot, version } => (
+                "personal.rights.version",
+                pack(vec![(1, bytes(bot)), (2, Uint(*version))]),
+            ),
             Self::SetAnswerRight { bot, right } => (
                 "bot.right",
                 pack(vec![
@@ -964,11 +1020,20 @@ impl Action {
             "group.rename" => Self::Rename(p.text(1)?),
             "group.channel_creation" => Self::AllowChannelCreation(flag(&mut p, 1)?),
             // The store validates the name after authorizing the mutation.
-            "bot.register" => Self::RegisterBot {
-                name: p.text(1)?,
-                key: public(&mut p, 2)?,
-                owner: p.fixed(3)?,
-            },
+            // Key 4 is the bot's signed, immutable kind: absent is a Group bot,
+            // 1 is the signer's personal bot, anything else is refused.
+            "bot.register" => {
+                let name = p.text(1)?;
+                let key = public(&mut p, 2)?;
+                let owner = p.fixed(3)?;
+                match p.optional(4) {
+                    None => Self::RegisterBot { name, key, owner },
+                    Some(Uint(1)) if member == Some(owner) => {
+                        Self::RegisterPersonalBot { name, key }
+                    }
+                    Some(_) => return Err(Invalid),
+                }
+            }
             "bot.approve" => {
                 let bot = p.fixed(1)?;
                 match optional_public(&mut p, 2)? {
@@ -977,6 +1042,7 @@ impl Action {
                 }
             }
             "bot.remove" => Self::RemoveBot(p.fixed(1)?),
+            "bot.withdraw" => Self::WithdrawPersonalBot(p.fixed(1)?),
             "bot.look" => {
                 let bot = p.fixed(1)?;
                 let look = p.text(2)?;
@@ -1010,6 +1076,10 @@ impl Action {
                 members: read_ids(&mut p, 3, crate::rights::MAX_NAMED)?,
             },
             "role.remove" => Self::RemoveRole(p.fixed(1)?),
+            "personal.rights.version" => Self::PersonalRightsVersion {
+                bot: p.fixed(1)?,
+                version: count(&mut p, 2)?,
+            },
             "bot.right" => {
                 let bot = p.fixed(1)?;
                 // The only ability a Group bot's right covers so far.
@@ -1408,6 +1478,67 @@ mod tests {
     }
 
     #[test]
+    fn a_bots_kind_is_only_absent_or_the_signers_own_personal_bot() {
+        let device = SoftwareKey::from_secret_bytes(&[1; 32]).unwrap();
+        let actor = device.public_key();
+        let bot = SoftwareKey::from_secret_bytes(&[5; 32])
+            .unwrap()
+            .public_key();
+        let me = [2; 16];
+        let parse = |fields| Action::parse("bot.register", &pack(fields), [4; 16], actor, Some(me));
+        let base = |owner: Id| vec![(1, text("Mine")), (2, key(bot)), (3, bytes(&owner))];
+        assert!(matches!(parse(base(me)), Ok(Action::RegisterBot { .. })));
+        let with = |owner, kind| {
+            let mut f = base(owner);
+            f.push((4, kind));
+            f
+        };
+        assert!(matches!(
+            parse(with(me, Uint(1))),
+            Ok(Action::RegisterPersonalBot { .. })
+        ));
+        // A personal bot for someone else, an explicit 0, or an unknown kind.
+        assert!(parse(with([9; 16], Uint(1))).is_err());
+        assert!(parse(with(me, Uint(0))).is_err());
+        assert!(parse(with(me, Uint(2))).is_err());
+        assert!(parse(with(me, text("personal"))).is_err());
+        // The encoding round-trips through a signed command.
+        let signed = Mutation {
+            op: [4; 16],
+            revision: Some(1),
+            action: Action::RegisterPersonalBot {
+                name: "Mine".into(),
+                key: bot,
+            },
+        }
+        .signed(&device, Some([3; 16]), Some(me), 10);
+        let back = Mutation::verify(&signed, actor, Some([3; 16]), Some(me), 1).unwrap();
+        assert!(matches!(back.action, Action::RegisterPersonalBot { .. }));
+        // Verified as another member (a moderator's own device claiming Jo).
+        assert!(Mutation::verify(&signed, actor, Some([3; 16]), Some([9; 16]), 1).is_err());
+    }
+
+    #[test]
+    fn a_right_reads_kind_only_as_one() {
+        let read = roles::RightRead {
+            revision: 1,
+            right: None,
+            owner: [9; 16],
+            allowed: None,
+            personal: true,
+            personal_version: Some(4),
+        };
+        let back = roles::RightRead::decode(Fields::decode(&read.encode()).unwrap()).unwrap();
+        assert!(back.personal);
+        assert_eq!(back.personal_version, Some(4));
+        // A version without the personal kind is refused.
+        let stray = pack(vec![(1, Uint(1)), (6, bytes(&[9; 16])), (9, Uint(4))]);
+        assert!(roles::RightRead::decode(Fields::decode(&stray).unwrap()).is_err());
+        let zero = pack(vec![(1, Uint(1)), (6, bytes(&[9; 16])), (8, Uint(0))]);
+        assert!(roles::RightRead::decode(Fields::decode(&zero).unwrap()).is_err());
+    }
+
+    #[test]
     fn channel_name_policy_does_not_relax_payload_shape() {
         let actor = SoftwareKey::from_secret_bytes(&[1; 32])
             .unwrap()
@@ -1551,7 +1682,7 @@ mod tests {
 /// `role.list` (no body) and `right.read` (field 1: bot) replies, for servers
 /// that echo [`FEATURE_ROLES`].
 pub mod roles {
-    use super::{ensure, pack, read_ids, sorted_ids, text, Fields, Invalid, Result, Value};
+    use super::{bytes, ensure, pack, read_ids, sorted_ids, text, Fields, Invalid, Result, Value};
     use crate::rights::{role_name, AnswerRight, Role, MAX_NAMED, MAX_ROLES};
     use crate::Id;
     use Value::*;
@@ -1569,11 +1700,25 @@ pub mod roles {
                 .roles
                 .iter()
                 .map(|r| {
-                    Map(vec![
+                    let mut pairs: Vec<(Id, Option<u64>)> = r
+                        .members
+                        .iter()
+                        .enumerate()
+                        .map(|(i, m)| (*m, r.joined.get(i).copied()))
+                        .collect();
+                    pairs.sort_unstable_by_key(|p| p.0);
+                    let mut fields = vec![
                         (1, Bytes(r.id.to_vec())),
                         (2, text(&r.name)),
-                        (3, sorted_ids(&r.members)),
-                    ])
+                        (3, Array(pairs.iter().map(|p| bytes(&p.0)).collect())),
+                    ];
+                    if !r.joined.is_empty() && r.joined.len() == r.members.len() {
+                        fields.push((
+                            4,
+                            Array(pairs.iter().map(|p| Uint(p.1.unwrap_or(0))).collect()),
+                        ));
+                    }
+                    Map(fields)
                 })
                 .collect();
             pack(vec![(1, Uint(self.revision)), (2, Array(roles))])
@@ -1589,10 +1734,26 @@ pub mod roles {
             let mut roles: Vec<Role> = Vec::with_capacity(items.len());
             for item in items {
                 let mut r = Fields::from_value(item).map_err(|_| Invalid)?;
+                let id = r.fixed(1)?;
+                let name = role_name(&r.text(2)?).map_err(|_| Invalid)?;
+                let members = read_ids(&mut r, 3, MAX_NAMED)?;
+                // One join revision per member, in the members' order.
+                let joined = match r.optional(4) {
+                    None => Vec::new(),
+                    Some(Array(revs)) if revs.len() == members.len() => revs
+                        .into_iter()
+                        .map(|v| match v {
+                            Uint(n) if n <= super::MAX => Ok(n),
+                            _ => Err(Invalid),
+                        })
+                        .collect::<Result<Vec<u64>>>()?,
+                    Some(_) => return Err(Invalid),
+                };
                 let role = Role {
-                    id: r.fixed(1)?,
-                    name: role_name(&r.text(2)?).map_err(|_| Invalid)?,
-                    members: read_ids(&mut r, 3, MAX_NAMED)?,
+                    id,
+                    name,
+                    members,
+                    joined,
                 };
                 r.finish()?;
                 // Ordered by ID, without repeats.
@@ -1617,6 +1778,13 @@ pub mod roles {
         pub owner: Id,
         /// Set for readers who may not edit: whether they may ask the bot.
         pub allowed: Option<bool>,
+        /// PENDING architecture review (D7): the bot's signed kind. Key 8,
+        /// sent only as 1. A personal bot's holders go to its owner alone.
+        pub personal: bool,
+        /// PENDING REVIEW (D2/D3): a personal bot's current rights version,
+        /// key 9, only beside key 8 (0 before its owner set one). An answer
+        /// authorization (`wire::answer`) must name exactly this version.
+        pub personal_version: Option<u64>,
     }
 
     impl RightRead {
@@ -1644,6 +1812,12 @@ pub mod roles {
             }
             if let Some(allowed) = self.allowed {
                 fields.push((7, Uint(u64::from(allowed))));
+            }
+            if self.personal {
+                fields.push((8, Uint(1)));
+                if let Some(v) = self.personal_version {
+                    fields.push((9, Uint(v)));
+                }
             }
             fields.sort_by_key(|(k, _)| *k);
             pack(fields)
@@ -1674,12 +1848,24 @@ pub mod roles {
                 }),
             };
             let owner = f.fixed(6)?;
+            let personal = match f.optional(8) {
+                None => false,
+                Some(Uint(1)) => true,
+                Some(_) => return Err(Invalid),
+            };
+            let personal_version = match f.optional(9) {
+                None => None,
+                Some(Uint(v)) if personal && v <= super::MAX => Some(v),
+                Some(_) => return Err(Invalid),
+            };
             f.finish()?;
             Ok(Self {
                 revision,
                 right,
                 owner,
                 allowed,
+                personal,
+                personal_version,
             })
         }
     }
@@ -1696,6 +1882,7 @@ pub mod roles {
                     id: [1; 16],
                     name: "Finance".into(),
                     members: vec![[2; 16], [3; 16]],
+                    joined: vec![4, 6],
                 }],
             };
             let back = RoleList::decode(Fields::decode(&list.encode()).unwrap()).unwrap();
@@ -1714,6 +1901,8 @@ pub mod roles {
                     right,
                     owner: [9; 16],
                     allowed: None,
+                    personal: false,
+                    personal_version: None,
                 };
                 assert_eq!(
                     RightRead::decode(Fields::decode(&read.encode()).unwrap()).unwrap(),
@@ -1731,6 +1920,8 @@ pub mod roles {
                 right: Some(full),
                 owner: [9; 16],
                 allowed: Some(true),
+                personal: false,
+                personal_version: None,
             };
             let back = RightRead::decode(Fields::decode(&projected.encode()).unwrap()).unwrap();
             assert_eq!(back.right, Some(AnswerRight::default()));
@@ -1743,11 +1934,13 @@ pub mod roles {
                         id: [2; 16],
                         name: "B".into(),
                         members: vec![],
+                        joined: vec![],
                     },
                     Role {
                         id: [1; 16],
                         name: "A".into(),
                         members: vec![],
+                        joined: vec![],
                     },
                 ],
             };

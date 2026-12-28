@@ -74,6 +74,8 @@ jobs:
         run: |
           test "$(git rev-parse HEAD)" = "${{ steps.sha.outputs.sha }}"
           cargo build --release --locked -p mousse-spaces --bin mousse-spaces
+          # The matching native client, for desktop and joint checks.
+          cargo build --release --locked -p mousse-spaces-client --bin mousse-spaces-client
           # Older commits have no fixture; the artifact then holds the server alone.
           if [ -f crates/spaces-store/examples/recovery_fixture.rs ]; then
             cargo build --release --locked -p spaces-store --example recovery_fixture
@@ -84,6 +86,7 @@ jobs:
           out="$GITHUB_WORKSPACE/out"
           mkdir -p "$out"
           cp "target/release/mousse-spaces${{ matrix.exe }}" "$out/"
+          cp "target/release/mousse-spaces-client${{ matrix.exe }}" "$out/"
           if [ -f "target/release/examples/recovery_fixture${{ matrix.exe }}" ]; then
             cp "target/release/examples/recovery_fixture${{ matrix.exe }}" "$out/"
           fi
