@@ -1102,6 +1102,16 @@ impl Engine {
                     }
                     _ => return Err(wire::Invalid.into()),
                 };
+                // The one check before any private method: the Group has a
+                // verified authority (its signed first entry, owner unchanged)
+                // and its gate releases to this member now. Otherwise nothing
+                // private is served, and nothing falls back to the channel.
+                if kind.starts_with("private.") {
+                    let group = proof.group().ok_or(wire::Invalid)?;
+                    let me = session.view()?.people.ok_or(wire::Invalid)?.me;
+                    crate::genesis::permit(&session, group, me)
+                        .map_err(|_| spaces_store::Error::from(spaces_core::Error::Denied))?;
+                }
                 let body = match kind {
                     "channel.list" | "group.roster" => {
                         let (list, after, limit) = List::parse(kind, &r.body)?;
