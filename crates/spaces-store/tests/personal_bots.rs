@@ -725,3 +725,91 @@ fn a_refused_personal_answer_stores_nothing_and_an_old_version_never_commits() {
         .unwrap();
     assert_eq!(head(), before + 1);
 }
+
+impl Fixture {
+    /// A further device `n` for Jo, approved from Jo's first device (key 3).
+    fn jo_device(&self, n: u8, op: u8) -> Id {
+        use spaces_core::wire::{Challenge, Frame, Login, Proof};
+        let challenge = Challenge {
+            client: [1; 32],
+            nonce: [2; 32],
+            expires: 60_000,
+        };
+        let login = Login::AddDevice { member: self.jo };
+        let frame = Frame {
+            kind: login.request_kind().into(),
+            id: [n; 16],
+            group: Some(self.group),
+            body: login.body(&challenge, Some(self.group), [n; 16], &key(n)),
+        };
+        let proof = Proof::verify(&frame, challenge, 10).unwrap();
+        let request = self.store.request_device(&proof, 10).unwrap();
+        self.store
+            .session(self.group, &key(3))
+            .unwrap()
+            .apply(
+                [op; 16],
+                self.revision(),
+                spaces_core::Command::ApproveDevice {
+                    id: request.id,
+                    applicant: key(n).public_key(),
+                    now: 10,
+                },
+            )
+            .unwrap()
+            .id
+    }
+}
+
+/// An authorization from one of the owner's devices counts only while that
+/// device is active: once Jo revokes it, what it signs is refused and stores
+/// nothing, while Jo's remaining device still authorizes.
+#[test]
+fn a_revoked_owner_device_authorizes_no_more_answers() {
+    let f = fixture();
+    let mine = f.admitted(20, 10);
+    let general = f.general();
+    f.version(3, f.jo, 12, mine, 1).unwrap();
+    let laptop = f.jo_device(5, 13);
+    let head = || {
+        f.store
+            .session(f.group, &key(1))
+            .unwrap()
+            .history(general, None, 1)
+            .unwrap()
+            .head
+    };
+    let from = |device: u8, mention: u8| {
+        let mut a = grant(&f, mine, general, mention, 1);
+        a.device = key(device).public_key();
+        a.signed_with(&key(device)).unwrap()
+    };
+
+    // While active, the second device authorizes like the first.
+    f.mention(1, f.owner, general, 30, mine);
+    f.answer(20, mine, general, 40, 30, Some(&from(5, 30)), 1)
+        .unwrap();
+
+    // Jo revokes it: what it signs is refused, and nothing is stored.
+    f.store
+        .session(f.group, &key(3))
+        .unwrap()
+        .apply(
+            [14; 16],
+            f.revision(),
+            spaces_core::Command::RevokeDevice(laptop),
+        )
+        .unwrap();
+    f.mention(1, f.owner, general, 31, mine);
+    let before = head();
+    assert!(matches!(
+        f.answer(20, mine, general, 41, 31, Some(&from(5, 31)), 1),
+        Err(Policy(Denied))
+    ));
+    assert_eq!(head(), before, "a refused answer stores nothing");
+
+    // Jo's remaining active device authorizes the same answer, once.
+    f.answer(20, mine, general, 41, 31, Some(&from(3, 31)), 1)
+        .unwrap();
+    assert_eq!(head(), before + 1);
+}
