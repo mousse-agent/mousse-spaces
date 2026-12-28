@@ -711,7 +711,7 @@ async fn resume<P: Ports>(ports: &mut P, scope: &str, mut r: Row) -> Result<Id> 
         None => None,
     };
     if let Some(at) = gone {
-        if !r.approved_at.is_some_and(|approved| approved < at) {
+        if r.approved_at.is_none_or(|approved| approved >= at) {
             return revoked_end(ports, scope, &r).await;
         }
     }
@@ -950,10 +950,7 @@ pub(super) async fn status<P: Ports>(ports: &mut P, scope: &str, q: StatusInput)
     }
     match resume(ports, scope, r).await {
         Ok(bot) => Ok(json!({"state": "committed", "botId": hex::encode(bot)})),
-        Err(e) => match {
-            let found = row(ports.db(), scope, &origin, &q.op_id)?;
-            found.map(|r| r.state)
-        } {
+        Err(e) => match row(ports.db(), scope, &origin, &q.op_id)?.map(|r| r.state) {
             // Ended on proof: nothing under this opId is unresolved. Its
             // terminal row still refuses every later add under it.
             Some(s) if s == "terminal" => Ok(json!({"state": "absent"})),

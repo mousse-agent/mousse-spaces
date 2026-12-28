@@ -1630,8 +1630,8 @@ mod tests {
             let folded = fold_all(entries);
             state_of(&folded, &BOT, "free_busy").and_then(|s| s.live(&r(n)))
         };
-        assert_eq!(live(&[first.clone()], 1), Some([7; 32]));
-        assert_eq!(live(&[first.clone()], 2), Some([8; 32]));
+        assert_eq!(live(std::slice::from_ref(&first), 1), Some([7; 32]));
+        assert_eq!(live(std::slice::from_ref(&first), 2), Some([8; 32]));
         // Removed by a later save: gone, the other kept.
         let removed = approve_entry(3, &[tool(1, 7, false)]);
         assert_eq!(live(&[first.clone(), removed.clone()], 2), None);

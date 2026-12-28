@@ -14,6 +14,7 @@ use serde_json::{json, Value};
 use spaces_store::Service;
 
 #[path = "../../tests/common/mod.rs"]
+#[allow(clippy::duplicate_mod)]
 mod common;
 
 const NOW_PLUS: u64 = 3_600_000;

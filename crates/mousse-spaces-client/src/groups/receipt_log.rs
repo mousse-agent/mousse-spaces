@@ -126,7 +126,7 @@ fn valid(r: &Receipt) -> Result<()> {
         && ABILITIES.contains(&r.ability.as_str())
         && RESULTS.contains(&r.result.as_str())
         && (r.result != "sent_with_ok" || r.ability == "private_answers")
-        && r.audience_version <= (1 << 53) - 1
+        && r.audience_version < (1 << 53)
         && matches!(r.visibility.as_str(), "conversation" | "owner_only")
         && r.readers.iter().all(|s| token(s))
         && unique(&r.readers)
@@ -693,8 +693,10 @@ mod tests {
 
     #[tokio::test]
     async fn a_full_stream_is_limit_and_a_lost_answer_replays() {
-        let mut f = Fake::default();
-        f.refuse = Some(Appended::Limit);
+        let mut f = Fake {
+            refuse: Some(Appended::Limit),
+            ..Fake::default()
+        };
         assert_eq!(
             record(&mut f, &receipt("s1", "read").to_string()).await,
             Err(LIMIT)

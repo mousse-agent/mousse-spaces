@@ -750,7 +750,7 @@ mod tests {
         let yes_ben = settled(&s, &ben, true);
         let mut after = s.clone();
         assert_eq!(
-            settle(&mut after, OWNER, &[yes_ben.clone()]).unwrap(),
+            settle(&mut after, OWNER, std::slice::from_ref(&yes_ben)).unwrap(),
             vec![ben.agreement_id.clone()]
         );
         assert!(office(&after).is_empty());
@@ -795,7 +795,7 @@ mod tests {
         let yes = settled(&s, &ada, true);
         assert_eq!(yes.agreement_id(G).unwrap(), ada.agreement_id);
         let mut after = s.clone();
-        let answered = settle(&mut after, OWNER, &[yes.clone()]).unwrap();
+        let answered = settle(&mut after, OWNER, std::slice::from_ref(&yes)).unwrap();
         let left = pending(&after, OWNER, &versions(), &answered).unwrap();
         assert!(left.iter().all(|p| p.member_id != "m-s-ada"));
         // Ada leaves the role and joins again: a new join ID, a new agreement.

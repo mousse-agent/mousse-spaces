@@ -422,7 +422,7 @@ pub(crate) async fn run(profile: &mut crate::Profile, input: &str) -> Result<Val
     let raw: Value = serde_json::from_str(input).map_err(|_| INVALID)?;
     let handle = raw["groupId"].as_str().ok_or(INVALID)?.to_owned();
     let me = {
-        let mut client = super::connect(&profile.groups, &handle).await?;
+        let client = super::connect(&profile.groups, &handle).await?;
         hex::encode(client.member())
     };
     let mut ports = Native { profile, handle };
