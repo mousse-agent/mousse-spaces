@@ -1234,6 +1234,8 @@ impl StoreSide {
             &spaces_store::EpochKey {
                 readers,
                 bots: vec![self.build],
+                // No device enrolled a seal key in this store.
+                devices: vec![],
                 record: vec![1],
             },
             Some(&mut Releasing),
