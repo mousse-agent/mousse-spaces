@@ -58,6 +58,10 @@ pub enum Error {
     Invalid,
     #[error("randomness_unavailable")]
     Random,
+    /// A private send or key record named an epoch that is no longer
+    /// current, or the current epoch has no key record yet.
+    #[error("readers_changed")]
+    ReadersChanged,
 }
 pub type Result<T> = std::result::Result<T, Error>;
 
