@@ -126,9 +126,13 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
             .await?;
         let list = wp::Listing::decode(f)?;
         for c in &list.conversations {
-            let visible = c.head.saturating_sub(c.reads_from.saturating_sub(1));
+            // Replies after both the retention floor and the reader's start.
+            let visible = c
+                .head
+                .saturating_sub(c.floor.max(c.reads_from.saturating_sub(1)));
             if c.channel != channel
                 || c.reads_from == 0
+                || c.floor > c.head
                 || c.epoch == 0
                 || c.count != visible
                 || c.repliers.len() as u64 > c.count

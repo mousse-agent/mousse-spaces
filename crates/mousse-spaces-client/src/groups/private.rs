@@ -245,8 +245,14 @@ fn excluded(c: &Conversation) -> u64 {
     c.reads_from.saturating_sub(1)
 }
 
+/// The last sequence this reader cannot read for any reason: before they
+/// joined, or purged by retention.
+fn hidden(c: &Conversation) -> u64 {
+    c.floor.max(excluded(c))
+}
+
 fn row(db: &Connection, scope: &str, d: &GroupDirectory, c: &Conversation) -> Result<Value> {
-    let floor = excluded(c);
+    let floor = hidden(c);
     let read = read_position(db, scope, c.id)?.max(floor);
     let unread = c.head.saturating_sub(read).min(c.count);
     let repliers: Vec<Value> = c
@@ -268,6 +274,8 @@ fn row(db: &Connection, scope: &str, d: &GroupDirectory, c: &Conversation) -> Re
     }
     if floor > 0 {
         out["floor"] = json!(floor.to_string());
+    }
+    if c.reads_from > 1 {
         out["readsFrom"] = json!({"reason":"added","at":c.reads_from.to_string()});
     }
     Ok(out)
@@ -456,7 +464,7 @@ fn page(
         let skip = messages.len().saturating_sub(cap);
         messages.drain(..skip);
     }
-    let floor = excluded(c);
+    let floor = hidden(c);
     let mut out = json!({"groupId":scope,"channelId":hex::encode(c.channel),
         "head":opened.head.to_string(),"messages":messages});
     if floor > 0 {
@@ -464,7 +472,7 @@ fn page(
     }
     Ok(
         json!({"conversationId":hex::encode(c.id),"audienceVersion":number(c.epoch)?,
-        "excludedThrough":floor.to_string(),"page":out}),
+        "excludedThrough":excluded(c).to_string(),"page":out}),
     )
 }
 
@@ -480,9 +488,9 @@ pub(super) async fn open(profile: &mut Profile, input: &str) -> Result<Value> {
     let c = find(&mut client, &d, id).await?;
     let from = match after {
         Some(seq) if seq > c.head => return Err(INVALID),
-        Some(seq) if c.head - seq.max(excluded(&c)) > CONTINUATION => return Err(FULL),
-        Some(seq) => seq.max(excluded(&c)),
-        None => excluded(&c).max(c.head.saturating_sub(PAGE)),
+        Some(seq) if c.head - seq.max(hidden(&c)) > CONTINUATION => return Err(FULL),
+        Some(seq) => seq.max(hidden(&c)),
+        None => hidden(&c).max(c.head.saturating_sub(PAGE)),
     };
     let opened = client.private_open(id, from, &seal).await?;
     if opened.head != c.head {
@@ -513,7 +521,7 @@ pub(super) async fn history(profile: &mut Profile, input: &str) -> Result<Value>
     if before - 1 > c.head {
         return Err(INVALID);
     }
-    let from = excluded(&c).max((before - 1).saturating_sub(PAGE));
+    let from = hidden(&c).max((before - 1).saturating_sub(PAGE));
     // The wire has no upper bound: it reads to the head. Bounded by FRAME below.
     let opened = client.private_open(id, from, &seal).await?;
     let result = page(&profile.db, &req.group_id, &c, &opened, Some(before))?;
@@ -1090,13 +1098,18 @@ mod tests {
     }
 
     fn conversation(head: u64, reads_from: u64) -> Conversation {
+        purged(head, reads_from, 0)
+    }
+
+    fn purged(head: u64, reads_from: u64, floor: u64) -> Conversation {
         Conversation {
             id: [5; 16],
             channel: [6; 16],
             under: Some([7; 16]),
             starter: [2; 16],
             head,
-            count: head.saturating_sub(reads_from - 1),
+            count: head.saturating_sub(floor.max(reads_from - 1)),
+            floor,
             repliers: vec![
                 Replier {
                     member: [2; 16],
@@ -1138,6 +1151,32 @@ mod tests {
         assert_eq!(v["unread"], 2);
         let v = row(&db, "g", &d, &conversation(9, 1)).unwrap();
         assert!(v.get("floor").is_none() && v.get("readsFrom").is_none());
+    }
+
+    #[test]
+    fn a_row_and_a_page_start_after_retention_but_name_only_the_join_as_excluded() {
+        let db = Connection::open_in_memory().unwrap();
+        tables(&db).unwrap();
+        let c = purged(9, 4, 6);
+        let v = row(&db, "g", &directory(), &c).unwrap();
+        assert_eq!(
+            (v["count"].clone(), v["unread"].clone()),
+            (json!(3), json!(3))
+        );
+        assert_eq!(v["floor"], "6");
+        assert_eq!(v["readsFrom"], json!({"reason":"added","at":"4"}));
+        let opened = spaces_client::private::Opened {
+            head: 9,
+            replies: vec![],
+        };
+        let p = page(&db, "g", &c, &opened, None).unwrap();
+        assert_eq!(p["excludedThrough"], "3");
+        assert_eq!(p["page"]["floor"], "6");
+        assert_eq!(p["audienceVersion"], 2);
+        // Purged alone: a floor, but nobody joined late.
+        let v = row(&db, "g", &directory(), &purged(9, 1, 2)).unwrap();
+        assert_eq!(v["floor"], "2");
+        assert!(v.get("readsFrom").is_none());
     }
 
     #[test]
