@@ -1,6 +1,9 @@
 //! A fake Mousse Plus parent drives a hosted Group through the desktop child:
 //! create, open, send and pass renewal against a local managed node.
 mod common;
+// Stage 4 features on a Plus-hosted Group, sharing the helpers below.
+#[path = "hosted/plus_cov.rs"]
+mod plus_cov;
 
 #[cfg(unix)]
 use common::protect;
