@@ -700,6 +700,7 @@ pub(crate) async fn dispatch(profile: &mut Profile, op: Operation, input: &str) 
             Box::pin(personal_io::phone(profile, "confirm", input)).await
         }
         Operation::PhonePersonalEnd => Box::pin(personal_io::phone(profile, "end", input)).await,
+        Operation::PhonePersonalExpire => Box::pin(personal_io::phone(profile, "expire", input)).await,
         Operation::PhonePersonalStatus => {
             Box::pin(personal_io::phone(profile, "status", input)).await
         }

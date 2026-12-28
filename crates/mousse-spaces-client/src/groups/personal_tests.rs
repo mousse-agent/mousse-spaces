@@ -440,7 +440,19 @@ fn every_new_ability_starts_at_only_me() {
 const T0: u64 = 1_000_000;
 
 fn phone(n: u8) -> Origin {
-    Origin::Phone(vec![n; 8])
+    granted(n, 0)
+}
+
+/// Phone `n` in its Full access period `period`: same identity, new binding.
+fn granted(n: u8, period: u8) -> Origin {
+    Origin::Phone {
+        identity: vec![n; 8],
+        binding: vec![n, period, 0xb1],
+    }
+}
+
+fn expire(db: &Connection, w: &mut World, who: &Origin, op: &str) -> Value {
+    block(phone_expire(&mut fake(db, w), GROUP, who, op, T0)).unwrap()
 }
 
 fn reserve(
@@ -705,4 +717,132 @@ fn phone_queues_are_bounded_and_reservations_expire_without_extension() {
         "expired"
     );
     assert!(w.registered.is_empty());
+}
+
+#[test]
+fn closing_an_unsent_op_excludes_it_for_good_and_an_add_that_came_first_wins() {
+    // Exclusion first: absence and the exclusion in one transaction.
+    let (dir, a, _b) = file();
+    let mut w = World::new();
+    let input = consent(&mut w, "op1");
+    assert_eq!(pstatus(&a, &mut w, &phone(1), "op1", T0)["state"], "absent");
+    let closed = expire(&a, &mut w, &phone(1), "op1");
+    assert_eq!(
+        (closed["state"].clone(), closed["reason"].clone()),
+        (json!("refused"), json!("expired"))
+    );
+    // A lost reply: the retry returns the durable outcome.
+    assert_eq!(expire(&a, &mut w, &phone(1), "op1"), closed);
+    // The delayed add, after a restart: refused, nothing registered.
+    drop(a);
+    let a = Connection::open(dir.path().join("profile.sqlite")).unwrap();
+    assert_eq!(
+        reserve(&a, &mut w, &phone(1), &input, T0).unwrap()["state"],
+        "refused"
+    );
+    assert_eq!(
+        confirm(&a, &mut w, &phone(1), input.clone(), T0),
+        Err(NOT_AVAILABLE)
+    );
+    assert!(w.registered.is_empty());
+    // The same opId from another phone is its own.
+    assert_eq!(
+        reserve(&a, &mut w, &phone(2), &input, T0).unwrap()["state"],
+        "confirm_on_computer"
+    );
+
+    // Add first: the close returns its actual state and ends nothing.
+    let db = db();
+    let mut w = World::new();
+    let input = consent(&mut w, "op1");
+    reserve(&db, &mut w, &phone(1), &input, T0).unwrap();
+    assert_eq!(
+        expire(&db, &mut w, &phone(1), "op1")["state"],
+        "confirm_on_computer"
+    );
+    let bot = confirm(&db, &mut w, &phone(1), input, T0).unwrap();
+    assert_eq!(
+        expire(&db, &mut w, &phone(1), "op1")["botId"],
+        json!(h(&bot))
+    );
+}
+
+#[test]
+fn a_failed_write_is_unknown_and_excludes_nothing() {
+    let db = db();
+    let mut w = World::new();
+    tables(&db).unwrap();
+    db.execute_batch(
+        "CREATE TEMP TRIGGER refuse BEFORE INSERT ON personal_admissions
+         BEGIN SELECT RAISE(ABORT,'disk full'); END;",
+    )
+    .unwrap();
+    assert_eq!(expire(&db, &mut w, &phone(1), "op1")["state"], "unknown");
+    db.execute_batch("DROP TRIGGER refuse;").unwrap();
+    assert_eq!(
+        pstatus(&db, &mut w, &phone(1), "op1", T0)["state"],
+        "absent"
+    );
+    let input = consent(&mut w, "op1");
+    assert_eq!(
+        reserve(&db, &mut w, &phone(1), &input, T0).unwrap()["state"],
+        "confirm_on_computer"
+    );
+}
+
+#[test]
+fn a_regranted_phone_gets_no_old_answer_before_or_after_commit_or_restart() {
+    // Before commit: revoked, then granted again under a new binding.
+    let (dir, a, _b) = file();
+    let mut w = World::new();
+    let input = consent(&mut w, "op1");
+    reserve(&a, &mut w, &granted(1, 0), &input, T0).unwrap();
+    block(phone_revoke(&mut fake(&a, &mut w), &granted(1, 0), T0)).unwrap();
+    let again = granted(1, 1);
+    let call = |db: &Connection, w: &mut World| {
+        block(phone_status(&mut fake(db, w), GROUP, &again, "op1", T0))
+    };
+    assert_eq!(call(&a, &mut w), Err(NOT_AVAILABLE));
+    assert_eq!(reserve(&a, &mut w, &again, &input, T0), Err(NOT_AVAILABLE));
+    assert_eq!(
+        block(phone_expire(
+            &mut fake(&a, &mut w),
+            GROUP,
+            &again,
+            "op1",
+            T0
+        )),
+        Err(NOT_AVAILABLE)
+    );
+    // ...and after a restart.
+    drop(a);
+    let a = Connection::open(dir.path().join("profile.sqlite")).unwrap();
+    assert_eq!(call(&a, &mut w), Err(NOT_AVAILABLE));
+    // A new opId under the new binding is fine.
+    let mut fresh = consent(&mut w, "op2");
+    fresh.mousse_bot_id = "bot-other".into();
+    assert_eq!(
+        reserve(&a, &mut w, &again, &fresh, T0).unwrap()["state"],
+        "confirm_on_computer"
+    );
+
+    // After commit: the old result never reaches the regranted phone.
+    let db = db();
+    let mut w = World::new();
+    let input = consent(&mut w, "op1");
+    reserve(&db, &mut w, &granted(2, 0), &input, T0).unwrap();
+    confirm(&db, &mut w, &granted(2, 0), input, T0).unwrap();
+    let status = block(phone_status(
+        &mut fake(&db, &mut w),
+        GROUP,
+        &granted(2, 1),
+        "op1",
+        T0,
+    ));
+    assert_eq!(status, Err(NOT_AVAILABLE));
+    // A different phone with the same opId is independent.
+    assert_eq!(
+        pstatus(&db, &mut w, &granted(3, 0), "op1", T0)["state"],
+        "absent"
+    );
 }

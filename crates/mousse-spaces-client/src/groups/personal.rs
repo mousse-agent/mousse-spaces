@@ -58,6 +58,7 @@ const ABILITIES: [&str; 4] = ["answer", "free_busy", "create_event", "private_an
 const TABLES: &str = "
 CREATE TABLE IF NOT EXISTS personal_admissions (
     scope TEXT NOT NULL, origin TEXT NOT NULL, op_id TEXT NOT NULL,
+    binding TEXT CHECK((origin='local')=(binding IS NULL)),
     digest TEXT NOT NULL,
     intent BLOB CHECK(intent IS NULL OR length(intent)=32),
     mousse_bot TEXT NOT NULL,
@@ -74,7 +75,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS personal_one_started ON personal_admissions(sc
     WHERE state IN ('registering','recording','approving','granting');
 CREATE UNIQUE INDEX IF NOT EXISTS personal_one_final ON personal_admissions(scope, mousse_bot)
     WHERE state='committed';
-CREATE TABLE IF NOT EXISTS personal_revoked (origin TEXT PRIMARY KEY) STRICT;";
+CREATE TABLE IF NOT EXISTS personal_revoked (binding TEXT PRIMARY KEY) STRICT;";
 
 pub(super) fn tables(db: &Connection) -> Result<()> {
     db.execute_batch(TABLES)?;
@@ -447,20 +448,42 @@ pub(super) trait Ports {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Origin {
     Local,
-    /// The verified phone authorization binding (device, pairing, Full
-    /// access period, computer, profile, login), as the desktop service
-    /// passes it. Only its digest is kept.
-    Phone(Vec<u8>),
+    /// A directly paired phone with Full access, as the desktop service
+    /// verified it. `identity` names the device and outlives Full access
+    /// periods; `binding` names this authorization (device, original
+    /// pairing, uninterrupted Full access period, computer, profile, owner
+    /// login), so a regrant is a new binding for the same identity. Only
+    /// their digests are kept.
+    Phone {
+        identity: Vec<u8>,
+        binding: Vec<u8>,
+    },
 }
 
+/// PENDING review: domains of the two phone digests.
+pub(super) const PHONE_IDENTITY_DOMAIN: &[u8] = b"mousse-groups-phone-identity-v0";
+pub(super) const PHONE_BINDING_DOMAIN: &[u8] = b"mousse-groups-phone-binding-v0";
+
 impl Origin {
+    /// The journal space: one per phone identity, so its opIds persist
+    /// across regrants and never meet another phone's or the window's.
     fn key(&self) -> String {
         match self {
             Origin::Local => "local".into(),
-            Origin::Phone(binding) => format!(
-                "phone:{}",
-                hex::encode(sha(&[b"mousse-groups-phone-binding-v0", binding]))
-            ),
+            Origin::Phone { identity, .. } => {
+                format!(
+                    "phone:{}",
+                    hex::encode(sha(&[PHONE_IDENTITY_DOMAIN, identity]))
+                )
+            }
+        }
+    }
+    fn binding_key(&self) -> Option<String> {
+        match self {
+            Origin::Local => None,
+            Origin::Phone { binding, .. } => {
+                Some(hex::encode(sha(&[PHONE_BINDING_DOMAIN, binding])))
+            }
         }
     }
 }
@@ -474,6 +497,7 @@ const STARTED: &str = "('registering','recording','approving','granting')";
 
 struct Row {
     origin: String,
+    binding: Option<String>,
     op: String,
     digest: String,
     intent: Option<Vec<u8>>,
@@ -487,7 +511,7 @@ struct Row {
 fn row(db: &Connection, scope: &str, origin: &str, op: &str) -> Result<Option<Row>> {
     Ok(db
         .query_row(
-            "SELECT origin,op_id,digest,intent,request,state,reason,deadline,bot
+            "SELECT origin,op_id,digest,intent,request,state,reason,deadline,bot,binding
              FROM personal_admissions WHERE scope=? AND origin=? AND op_id=?",
             params![scope, origin, op],
             |r| {
@@ -501,6 +525,7 @@ fn row(db: &Connection, scope: &str, origin: &str, op: &str) -> Result<Option<Ro
                     reason: r.get(6)?,
                     deadline: r.get::<_, Option<i64>>(7)?.map(|d| d as u64),
                     bot: r.get(8)?,
+                    binding: r.get(9)?,
                 })
             },
         )
@@ -544,10 +569,10 @@ fn end(db: &Connection, scope: &str, r: &Row, from: &str, reason: &str) -> Resul
     )? == 1)
 }
 
-fn revoked(db: &Connection, origin: &str) -> Result<bool> {
+fn revoked(db: &Connection, binding: &str) -> Result<bool> {
     Ok(db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM personal_revoked WHERE origin=?)",
-        [origin],
+        "SELECT EXISTS(SELECT 1 FROM personal_revoked WHERE binding=?)",
+        [binding],
         |r| r.get(0),
     )?)
 }
@@ -635,7 +660,11 @@ async fn resume<P: Ports>(ports: &mut P, scope: &str, mut r: Row) -> Result<Id> 
     }
     // A revoked caller's unfinished work never goes forward: it ends on
     // proof, or stays pending and inactive.
-    if r.state != "committed" && r.state != "granting" && revoked(ports.db(), &r.origin)? {
+    let gone = match &r.binding {
+        Some(b) => revoked(ports.db(), b)?,
+        None => false,
+    };
+    if r.state != "committed" && r.state != "granting" && gone {
         return if exclude_started(ports, scope, &r, "revoked").await? {
             Err(NOT_AVAILABLE)
         } else {
@@ -866,10 +895,24 @@ pub(super) async fn status<P: Ports>(ports: &mut P, scope: &str, q: StatusInput)
 
 // ---- The paired phone's route (`groups.phone.personal.*`). PENDING review. ----
 
-fn phone(origin: &Origin) -> Result<String> {
+/// The caller's phone identity key and binding key.
+fn phone(origin: &Origin) -> Result<(String, String)> {
     match origin {
-        Origin::Phone(b) if !b.is_empty() => Ok(origin.key()),
+        Origin::Phone { identity, binding } if !identity.is_empty() && !binding.is_empty() => {
+            Ok((origin.key(), origin.binding_key().ok_or(INVALID)?))
+        }
         _ => Err(INVALID),
+    }
+}
+
+/// The same phone and opId under another binding (Full access revoked and
+/// granted again): never the old result, never a terminal answer. The old
+/// request is reconciled privately on the computer.
+fn same_binding(r: &Row, binding: &str) -> Result<()> {
+    if r.binding.as_deref() == Some(binding) {
+        Ok(())
+    } else {
+        Err(NOT_AVAILABLE)
     }
 }
 
@@ -883,7 +926,6 @@ async fn phone_state<P: Ports>(ports: &mut P, scope: &str, r: Row, now: u64) -> 
             return Ok(json!({"state": "refused", "reason": "expired"}));
         }
         let found = row(ports.db(), scope, &origin, &op)?;
-
         if let Some(now) = found {
             if now.state == "reserved" {
                 return Ok(json!({"state": "confirm_on_computer"}));
@@ -892,7 +934,9 @@ async fn phone_state<P: Ports>(ports: &mut P, scope: &str, r: Row, now: u64) -> 
         }
     }
     let result = resume(ports, scope, r).await;
-    let now = row(ports.db(), scope, &origin, &op)?.ok_or(CANNOT_CHECK)?;
+    let Ok(Some(now)) = row(ports.db(), scope, &origin, &op) else {
+        return Ok(json!({"state": "unknown"}));
+    };
     Ok(match (result, now.state.as_str()) {
         (Ok(bot), _) => json!({"state": "added", "botId": hex::encode(bot)}),
         (_, "terminal") => json!({"state": "refused", "reason": now.reason}),
@@ -915,16 +959,19 @@ pub(super) async fn phone_reserve<P: Ports>(
     now: u64,
 ) -> Result<Value> {
     tables(ports.db())?;
-    let origin = phone(caller)?;
+    let (origin, binding) = phone(caller)?;
     if !token(op) || !token(bot) || !hex64(digest) {
         return Err(INVALID);
     }
-    if revoked(ports.db(), &origin)? {
+    if revoked(ports.db(), &binding)? {
         return Err(NOT_AVAILABLE);
     }
     let found = row(ports.db(), scope, &origin, op)?;
-
     if let Some(r) = found {
+        same_binding(&r, &binding)?;
+        if r.state == "terminal" {
+            return Ok(json!({"state": "refused", "reason": r.reason}));
+        }
         if r.digest != digest {
             return Err(CONFLICT);
         }
@@ -947,23 +994,17 @@ pub(super) async fn phone_reserve<P: Ports>(
         return Err(LIMIT);
     }
     tx.execute(
-        "INSERT INTO personal_admissions(scope,origin,op_id,digest,mousse_bot,state,deadline)
-         VALUES(?,?,?,?,?,'reserved',?)",
-        params![
-            scope,
-            origin,
-            op,
-            digest,
-            bot,
-            (now + RESERVATION_MS) as i64
-        ],
+        "INSERT INTO personal_admissions(scope,origin,binding,op_id,digest,mousse_bot,state,deadline)
+         VALUES(?,?,?,?,?,?,'reserved',?)",
+        params![scope, origin, binding, op, digest, bot, (now + RESERVATION_MS) as i64],
     )?;
     tx.commit()?;
     Ok(json!({"state": "confirm_on_computer"}))
 }
 
 /// The owner confirmed a phone's request on this computer: admit it, from
-/// exactly the reserved digest. Late, ended, expired or revoked: refused.
+/// exactly the reserved digest. Late, ended, expired, revoked or regranted:
+/// refused.
 pub(super) async fn phone_confirm<P: Ports>(
     ports: &mut P,
     scope: &str,
@@ -972,18 +1013,22 @@ pub(super) async fn phone_confirm<P: Ports>(
     now: u64,
 ) -> Result<Id> {
     tables(ports.db())?;
-    let origin = phone(caller)?;
+    let (origin, binding) = phone(caller)?;
     if add.group_id != scope || !add.well_formed() {
         return Err(INVALID);
     }
     // Absence proves nothing, and nothing is admitted without a reservation.
     let r = row(ports.db(), scope, &origin, &add.op_id)?.ok_or(NOT_AVAILABLE)?;
+    same_binding(&r, &binding)?;
+    if r.state == "terminal" {
+        return Err(terminal(r.reason.as_deref()));
+    }
     if r.digest != add.digest {
         return Err(CONFLICT);
     }
     match r.state.as_str() {
         "reserved" => {
-            if revoked(ports.db(), &origin)? {
+            if revoked(ports.db(), &binding)? {
                 end(ports.db(), scope, &r, "reserved", "revoked")?;
                 return Err(NOT_AVAILABLE);
             }
@@ -1002,9 +1047,10 @@ pub(super) async fn phone_confirm<P: Ports>(
     }
 }
 
-/// End a phone's request: declined, failed system confirmation, stale
-/// choices, a lost sheet, expiry. Reserved: ended at once, for good. Started:
-/// ended only on proof; otherwise it stays pending and inactive (`unknown`).
+/// End a phone's request on the computer: declined, failed system
+/// confirmation, stale choices, a lost sheet. Reserved: ended at once, for
+/// good. Started: ended only on proof; otherwise it stays pending and
+/// inactive (`unknown`). Nothing under that opId: nothing to end.
 pub(super) async fn phone_exclude<P: Ports>(
     ports: &mut P,
     scope: &str,
@@ -1014,46 +1060,105 @@ pub(super) async fn phone_exclude<P: Ports>(
     now: u64,
 ) -> Result<Value> {
     tables(ports.db())?;
-    let origin = phone(caller)?;
+    let (origin, binding) = phone(caller)?;
     let Some(r) = row(ports.db(), scope, &origin, op)? else {
         return Ok(json!({"state": "absent"}));
     };
+    same_binding(&r, &binding)?;
+    exclude_row(ports, scope, r, reason, now).await
+}
+
+async fn exclude_row<P: Ports>(
+    ports: &mut P,
+    scope: &str,
+    r: Row,
+    reason: &str,
+    now: u64,
+) -> Result<Value> {
+    let (origin, op) = (r.origin.clone(), r.op.clone());
     if r.state == "reserved" && end(ports.db(), scope, &r, "reserved", reason)? {
         return Ok(json!({"state": "refused", "reason": reason}));
     }
-    let r = row(ports.db(), scope, &origin, op)?.ok_or(CANNOT_CHECK)?;
+    let r = row(ports.db(), scope, &origin, &op)?.ok_or(CANNOT_CHECK)?;
     if STARTED.contains(&format!("'{}'", r.state)) {
         exclude_started(ports, scope, &r, reason).await?;
     }
-    let r = row(ports.db(), scope, &origin, op)?.ok_or(CANNOT_CHECK)?;
+    let r = row(ports.db(), scope, &origin, &op)?.ok_or(CANNOT_CHECK)?;
     phone_state(ports, scope, r, now).await
 }
 
-/// Full revocation of a phone's access: every request it has is ended (on
-/// proof where it started), and the binding stays revoked, so its pending
-/// confirmations never come back, even after reauthorization.
+/// A phone that may have crashed before sending asks to close its opId.
+/// Only here does absence become an answer: in one transaction the journal
+/// finds nothing under (this phone, opId) and records a terminal exclusion
+/// under this binding, and only once that is durable is `expired` returned.
+/// An add that got there first wins: its actual state is returned. Any read
+/// or write failure is `unknown`, and nothing is excluded.
+pub(super) async fn phone_expire<P: Ports>(
+    ports: &mut P,
+    scope: &str,
+    caller: &Origin,
+    op: &str,
+    now: u64,
+) -> Result<Value> {
+    tables(ports.db())?;
+    let (origin, binding) = phone(caller)?;
+    if !token(op) {
+        return Err(INVALID);
+    }
+    let excluded = (|| -> rusqlite::Result<bool> {
+        let tx = rusqlite::Transaction::new_unchecked(
+            ports.db(),
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
+        let n = tx.execute(
+            "INSERT OR IGNORE INTO personal_admissions(scope,origin,binding,op_id,digest,mousse_bot,state,reason)
+             VALUES(?,?,?,?,'','','terminal','expired')",
+            params![scope, origin, binding, op],
+        )?;
+        tx.commit()?;
+        Ok(n == 1)
+    })();
+    match excluded {
+        Ok(true) => Ok(json!({"state": "refused", "reason": "expired"})),
+        Ok(false) => match row(ports.db(), scope, &origin, op) {
+            Ok(Some(r)) => {
+                same_binding(&r, &binding)?;
+                phone_state(ports, scope, r, now).await
+            }
+            _ => Ok(json!({"state": "unknown"})),
+        },
+        Err(_) => Ok(json!({"state": "unknown"})),
+    }
+}
+
+/// Full revocation of a phone's access: every request under that binding is
+/// ended (on proof where it started), and the binding stays revoked, so its
+/// pending confirmations never come back. A regrant is a new binding.
 pub(super) async fn phone_revoke<P: Ports>(
     ports: &mut P,
     caller: &Origin,
     now: u64,
 ) -> Result<usize> {
     tables(ports.db())?;
-    let origin = phone(caller)?;
+    let (_, binding) = phone(caller)?;
     ports.db().execute(
         "INSERT OR IGNORE INTO personal_revoked VALUES(?)",
-        [&origin],
+        [&binding],
     )?;
-    let open: Vec<(String, String)> = {
+    let open: Vec<(String, String, String)> = {
         let mut q = ports.db().prepare(
-            "SELECT scope,op_id FROM personal_admissions WHERE origin=?
+            "SELECT scope,origin,op_id FROM personal_admissions WHERE binding=?
              AND state NOT IN ('terminal','committed')",
         )?;
-        let rows = q.query_map([&origin], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        let rows = q.query_map([&binding], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
         rows.collect::<std::result::Result<_, _>>()?
     };
     let mut unresolved = 0;
-    for (scope, op) in open {
-        let v = phone_exclude(ports, &scope, caller, &op, "revoked", now).await?;
+    for (scope, origin, op) in open {
+        let Some(r) = row(ports.db(), &scope, &origin, &op)? else {
+            continue;
+        };
+        let v = exclude_row(ports, &scope, r, "revoked", now).await?;
         if v["state"] != "refused" {
             unresolved += 1;
         }
@@ -1070,24 +1175,26 @@ pub(super) async fn phone_status<P: Ports>(
     now: u64,
 ) -> Result<Value> {
     tables(ports.db())?;
-    let origin = phone(caller)?;
-    let found = row(ports.db(), scope, &origin, op)?;
-
-    match found {
-        None => Ok(json!({"state": "absent"})),
-        Some(r) => phone_state(ports, scope, r, now).await,
+    let (origin, binding) = phone(caller)?;
+    match row(ports.db(), scope, &origin, op) {
+        Ok(None) => Ok(json!({"state": "absent"})),
+        Ok(Some(r)) => {
+            same_binding(&r, &binding)?;
+            phone_state(ports, scope, r, now).await
+        }
+        Err(_) => Ok(json!({"state": "unknown"})),
     }
 }
 
-/// This phone's unresolved requests in `scope`, one per bot.
+/// This phone's unresolved requests in `scope` under this binding, one per bot.
 pub(super) fn phone_pending(db: &Connection, scope: &str, caller: &Origin) -> Result<Vec<Value>> {
     tables(db)?;
-    let origin = phone(caller)?;
+    let (origin, binding) = phone(caller)?;
     let mut q = db.prepare(
-        "SELECT op_id,mousse_bot FROM personal_admissions WHERE scope=? AND origin=?
+        "SELECT op_id,mousse_bot FROM personal_admissions WHERE scope=? AND origin=? AND binding=?
          AND state NOT IN ('terminal','committed') ORDER BY mousse_bot",
     )?;
-    let rows = q.query_map(params![scope, origin], |r| {
+    let rows = q.query_map(params![scope, origin, binding], |r| {
         Ok(json!({"opId": r.get::<_, String>(0)?, "mousseBotId": r.get::<_, String>(1)?}))
     })?;
     Ok(rows.collect::<std::result::Result<_, _>>()?)

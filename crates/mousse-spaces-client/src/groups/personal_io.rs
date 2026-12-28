@@ -335,6 +335,7 @@ pub(super) async fn status(profile: &mut Profile, input: &str) -> Result<Value> 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct PhoneCall {
+    phone_identity: String,
     binding: String,
     group_id: String,
     op_id: String,
@@ -348,12 +349,20 @@ struct PhoneCall {
     add: Option<AddInput>,
 }
 
-fn caller(binding: &str) -> Result<Origin> {
-    let raw = hex::decode(binding).map_err(|_| INVALID)?;
-    if raw.is_empty() || raw.len() > 1024 {
-        return Err(INVALID);
-    }
-    Ok(Origin::Phone(raw))
+/// The verified phone, from the desktop service's own records: `identity`
+/// and `binding` as hex of the bytes it built (each at most 1024 bytes).
+fn caller(identity: &str, binding: &str) -> Result<Origin> {
+    let bytes = |h: &str| -> Result<Vec<u8>> {
+        let raw = hex::decode(h).map_err(|_| INVALID)?;
+        if raw.is_empty() || raw.len() > 1024 {
+            return Err(INVALID);
+        }
+        Ok(raw)
+    };
+    Ok(Origin::Phone {
+        identity: bytes(identity)?,
+        binding: bytes(binding)?,
+    })
 }
 
 fn now_ms() -> Result<u64> {
@@ -362,10 +371,10 @@ fn now_ms() -> Result<u64> {
 
 const REASONS: [&str; 5] = ["declined", "unconfirmed", "stale", "lost", "expired"];
 
-/// `groups.personal.phone.reserve|confirm|end|status`
+/// `groups.personal.phone.reserve|confirm|end|expire|status`
 pub(super) async fn phone(profile: &mut Profile, verb: &str, input: &str) -> Result<Value> {
     let req: PhoneCall = object(input)?;
-    let who = caller(&req.binding)?;
+    let who = caller(&req.phone_identity, &req.binding)?;
     let scope = req.group_id.clone();
     let mut live = Live::open(profile, &scope).await?;
     let now = now_ms()?;
@@ -392,6 +401,7 @@ pub(super) async fn phone(profile: &mut Profile, verb: &str, input: &str) -> Res
                 .ok_or(INVALID)?;
             personal::phone_exclude(&mut live, &scope, &who, &req.op_id, reason, now).await
         }
+        "expire" => personal::phone_expire(&mut live, &scope, &who, &req.op_id, now).await,
         "status" => {
             let mut v = personal::phone_status(&mut live, &scope, &who, &req.op_id, now).await?;
             v["pending"] = json!(personal::phone_pending(&live.profile.db, &scope, &who)?);
@@ -404,6 +414,7 @@ pub(super) async fn phone(profile: &mut Profile, verb: &str, input: &str) -> Res
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct Revoke {
+    phone_identity: String,
     binding: String,
     /// Groups this phone's requests may be in: each is reconciled there.
     group_ids: Vec<String>,
@@ -412,7 +423,7 @@ struct Revoke {
 /// `groups.personal.phone.revoke`: full revocation of one phone's access.
 pub(super) async fn phone_revoke(profile: &mut Profile, input: &str) -> Result<Value> {
     let req: Revoke = object(input)?;
-    let who = caller(&req.binding)?;
+    let who = caller(&req.phone_identity, &req.binding)?;
     let now = now_ms()?;
     let mut unresolved = 0;
     for scope in &req.group_ids {

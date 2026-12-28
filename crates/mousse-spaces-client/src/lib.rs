@@ -157,6 +157,8 @@ pub enum Operation {
     PhonePersonalConfirm,
     #[serde(rename = "groups.personal.phone.end")]
     PhonePersonalEnd,
+    #[serde(rename = "groups.personal.phone.expire")]
+    PhonePersonalExpire,
     #[serde(rename = "groups.personal.phone.status")]
     PhonePersonalStatus,
     #[serde(rename = "groups.personal.phone.revoke")]
