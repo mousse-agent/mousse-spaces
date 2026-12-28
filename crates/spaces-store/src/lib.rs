@@ -8,7 +8,7 @@ pub use devices::{Device, Devices};
 mod bots;
 pub use bots::{BotIdentity, BotSession, Mention, Sent};
 pub use private::{
-    EpochKey, PrivateEntry, PrivateKey, PrivateOpen, PrivatePlace, PrivateRow, Replier,
+    EpochKey, PrivateEntry, PrivateKey, PrivateOpen, PrivatePlace, PrivateRow, Replier, SealDevice,
 };
 mod departure;
 pub use departure::Departed;

@@ -33,6 +33,32 @@ pub enum PrivatePlace {
     Conversation(Id),
 }
 
+/// An enrolled device a key record can be sealed to: its member, its
+/// signing key, the seal key it enrolled and the proof binding the two
+/// (checked by the server layer, opaque here).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SealDevice {
+    pub member: Id,
+    pub device: spaces_core::PublicKey,
+    pub seal_key: Vec<u8>,
+    pub proof: Vec<u8>,
+}
+
+/// Upper bound on an enrolled seal key or proof.
+const MAX_SEAL_BYTES: usize = 4096;
+
+fn seal_table(db: &Connection) -> Result<()> {
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS private_seal_keys (
+            device BLOB PRIMARY KEY CHECK(length(device)=16),
+            member BLOB NOT NULL CHECK(length(member)=16),
+            seal_key BLOB NOT NULL,
+            proof BLOB NOT NULL
+         ) STRICT;",
+    )?;
+    Ok(())
+}
+
 /// One private conversation as one reader sees it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PrivateRow {
@@ -845,17 +871,41 @@ impl Session<'_> {
         })
     }
 
-    /// The public keys of the active devices of `whose`, to seal a key
-    /// record for them, as `(member, key)` sorted by member then device. A
-    /// bot resolves to its owner's devices. For a conversation about to
+    /// Enroll the caller's own device's seal key with its proof, replacing
+    /// any earlier one for this device. The server layer checks the proof;
+    /// the store keeps both as opaque bytes. People only.
+    pub fn private_enroll(&self, seal_key: &[u8], proof: &[u8]) -> Result<()> {
+        self.transaction(Immediate, |db, actor| {
+            let Principal::Person { id, device, .. } = &actor else {
+                return Err(Denied.into());
+            };
+            if pending(db, *id)? {
+                return Err(Denied.into());
+            }
+            if seal_key.is_empty() || proof.is_empty() {
+                return Err(Denied.into());
+            }
+            if seal_key.len() > MAX_SEAL_BYTES || proof.len() > MAX_SEAL_BYTES {
+                return Err(Limit.into());
+            }
+            seal_table(db)?;
+            db.execute(
+                "INSERT INTO private_seal_keys VALUES(?1,?2,?3,?4)
+                 ON CONFLICT(device) DO UPDATE SET
+                    member=excluded.member, seal_key=excluded.seal_key, proof=excluded.proof",
+                params![device, id, seal_key, proof],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// The enrolled, active devices of `whose`, to seal a key record for
+    /// them, sorted by member then device; devices that have not enrolled
+    /// are left out. A bot resolves to its owner's devices. For a conversation about to
     /// start each must be able to read the channel (the caller too); for an
     /// existing one each must read it now (the caller too). Anyone else, or
     /// anyone whose removal is pending, refuses the whole request.
-    pub fn private_devices(
-        &self,
-        place: PrivatePlace,
-        whose: &[Id],
-    ) -> Result<Vec<(Id, spaces_core::PublicKey)>> {
+    pub fn private_devices(&self, place: PrivatePlace, whose: &[Id]) -> Result<Vec<SealDevice>> {
         self.transaction(Deferred, |db, actor| {
             let (people, bots): (Vec<Id>, Vec<Id>) = match place {
                 PrivatePlace::Channel(channel) => {
@@ -886,16 +936,33 @@ impl Session<'_> {
                 if pending(db, owner)? {
                     return Err(Denied.into());
                 }
-                let mut q = db.prepare(
-                    "SELECT pub FROM devices WHERE member_id=? AND NOT revoked ORDER BY id",
-                )?;
-                let keys = q
-                    .query_map([owner], |r| r.get::<_, Vec<u8>>(0))?
+            }
+            if !crate::bots::has_table(db, "private_seal_keys")? {
+                return Ok(out);
+            }
+            let mut q = db.prepare(
+                "SELECT d.pub,s.seal_key,s.proof FROM devices d
+                 JOIN private_seal_keys s ON s.device=d.id AND s.member=d.member_id
+                 WHERE d.member_id=? AND NOT d.revoked ORDER BY d.id",
+            )?;
+            for owner in sorted(&owners) {
+                let rows = q
+                    .query_map([owner], |r| {
+                        Ok((
+                            r.get::<_, Vec<u8>>(0)?,
+                            r.get::<_, Vec<u8>>(1)?,
+                            r.get::<_, Vec<u8>>(2)?,
+                        ))
+                    })?
                     .collect::<std::result::Result<Vec<_>, _>>()?;
-                for key in keys {
-                    let key = spaces_core::PublicKey::from_sec1(&key)
-                        .map_err(|_| crate::Error::Invalid)?;
-                    out.push((owner, key));
+                for (key, seal_key, proof) in rows {
+                    out.push(SealDevice {
+                        member: owner,
+                        device: spaces_core::PublicKey::from_sec1(&key)
+                            .map_err(|_| crate::Error::Invalid)?,
+                        seal_key,
+                        proof,
+                    });
                 }
             }
             Ok(out)
@@ -1018,7 +1085,18 @@ pub(crate) fn forget_member(db: &Connection, member: Id) -> Result<()> {
         )?;
         db.execute("DELETE FROM private_readers WHERE member=?", [member])?;
     }
+    if crate::bots::has_table(db, "private_seal_keys")? {
+        db.execute("DELETE FROM private_seal_keys WHERE member=?", [member])?;
+    }
     clear_pending(db, member)
+}
+
+/// A device was revoked: nothing is sealed to it any more.
+pub(crate) fn forget_device(db: &Connection, device: Id) -> Result<()> {
+    if crate::bots::has_table(db, "private_seal_keys")? {
+        db.execute("DELETE FROM private_seal_keys WHERE device=?", [device])?;
+    }
+    Ok(())
 }
 
 /// A bot was removed: it is in no private conversation any more, and each
