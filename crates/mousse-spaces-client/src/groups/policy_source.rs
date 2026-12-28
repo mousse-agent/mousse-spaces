@@ -487,6 +487,7 @@ mod tests {
             writer: SERVER,
             created_at: 1,
             keepers: None,
+            local: false,
         }
     }
 

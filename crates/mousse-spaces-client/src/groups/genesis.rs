@@ -261,6 +261,7 @@ mod tests {
                 writer: [9; 32],
                 created_at: 1,
                 keepers: None,
+                local: false,
             },
             owner_changed: changed,
         })
