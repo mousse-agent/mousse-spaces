@@ -26,12 +26,13 @@ use mousse_net_core::identity::PublicKey;
 use spaces_core::Id;
 use spaces_store::{Commit, Confirm, ConfirmError};
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// Rounds of catching up one `start` may take before it gives up as `Behind`.
 const CATCH_UP_ROUNDS: usize = 4;
 
-static GATE: OnceLock<Mutex<PrivateGate>> = OnceLock::new();
+static GATE: OnceLock<PrivateGate> = OnceLock::new();
 
 fn flag() -> bool {
     std::env::var("MOUSSE_SPACES_PRIVATE").as_deref() == Ok("1")
@@ -40,20 +41,19 @@ fn flag() -> bool {
 /// Install the process's gate, once. A second install is refused, so a
 /// fenced Group can't be reopened by configuring it again.
 pub(crate) fn install(gate: PrivateGate) -> Result<(), PrivateGate> {
-    GATE.set(Mutex::new(gate)).map_err(|m| {
-        m.into_inner()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    })
+    GATE.set(gate)
 }
 
-fn with_gate<T>(f: impl FnOnce(&mut PrivateGate) -> Result<T, Error>) -> Result<T, Error> {
+/// The installed gate, while `MOUSSE_SPACES_PRIVATE=1`.
+pub(crate) fn installed() -> Option<&'static PrivateGate> {
     if !flag() {
-        return Err(Error::Unconfirmed);
+        return None;
     }
-    let gate = GATE.get().ok_or(Error::Unconfirmed)?;
-    // A panic while holding it leaves state nobody checked: stay closed.
-    let mut gate = gate.lock().map_err(|_| Error::Unconfirmed)?;
-    f(&mut gate)
+    GATE.get()
+}
+
+fn with_gate<T>(f: impl FnOnce(&PrivateGate) -> Result<T, Error>) -> Result<T, Error> {
+    f(installed().ok_or(Error::Unconfirmed)?)
 }
 
 /// Whether private conversations are on at all: the flag is set, a gate is
@@ -120,12 +120,7 @@ pub(crate) fn configure(
 
 /// Open (or reopen) `group`'s gate against its keeper and witness.
 pub(crate) fn start(group: Id) -> Result<(), Closed> {
-    let mut result = Err(Closed::Unconfirmed);
-    let _ = with_gate(|g| {
-        result = g.start(group);
-        Ok(())
-    });
-    result
+    installed().map_or(Err(Closed::Unconfirmed), |g| g.start(group))
 }
 
 /// Confirms `group`'s `owner.*` effect entries with its installed keeper.
@@ -140,18 +135,13 @@ pub(crate) struct GateConfirm {
 /// Keeper calls block: call it, and the store with it, on a blocking thread
 /// (`Engine::run`), never holding the gate across an await.
 pub(crate) fn confirm_for(group: Id) -> Option<GateConfirm> {
-    let open = with_gate(|g| Ok(g.groups.get(&group).is_some_and(|g| g.gate.is_open())));
+    let open = with_gate(|g| Ok(g.is_open(group)));
     open.unwrap_or(false).then_some(GateConfirm { group })
 }
 
 impl Confirm for GateConfirm {
     fn confirm(&mut self, c: &Commit) -> Result<Vec<u8>, ConfirmError> {
-        let mut out = Err(ConfirmError::Unavailable);
-        let _ = with_gate(|g| {
-            out = g.confirm(self.group, c);
-            Ok(())
-        });
-        out
+        installed().map_or(Err(ConfirmError::Unavailable), |g| g.confirm(self.group, c))
     }
 }
 
@@ -161,18 +151,16 @@ impl Confirm for GateConfirm {
 /// keeper. It is cleared when the server catches up past the confirmed
 /// removal, or by [`removal_refused`].
 pub(crate) fn removal_pending(group: Id, member: Stay) {
-    let _ = with_gate(|g| {
+    if let Some(g) = installed() {
         g.removal_pending(group, member);
-        Ok(())
-    });
+    }
 }
 
 /// The keeper refused that removal: the member is served again.
 pub(crate) fn removal_refused(group: Id, member: Stay) {
-    let _ = with_gate(|g| {
+    if let Some(g) = installed() {
         g.removal_refused(group, member);
-        Ok(())
-    });
+    }
 }
 
 struct GroupGate {
@@ -187,11 +175,23 @@ struct GroupGate {
     last: Option<Closed>,
 }
 
+/// One Group's gate behind a lock of its own: a slow keeper or witness holds
+/// up only its own Group.
+struct Entry {
+    /// `gate.is_open()` as of the last time the Group's lock was let go.
+    open: AtomicBool,
+    group: Mutex<GroupGate>,
+}
+
 /// One [`ServerGate`] per Group, with that Group's keeper and witness.
+///
+/// No keeper or witness is ever asked while `groups` is held: it is taken
+/// only to find a Group or add one. Each Group's calls hold that Group's own
+/// lock, nothing else.
 pub(crate) struct PrivateGate {
     /// This server's device: the writer it must be named as.
     me: DeviceId,
-    groups: BTreeMap<Id, GroupGate>,
+    groups: Mutex<BTreeMap<Id, Arc<Entry>>>,
 }
 
 fn nonce() -> Option<[u8; 32]> {
@@ -204,8 +204,61 @@ impl PrivateGate {
     pub(crate) fn new(me: DeviceId) -> Self {
         Self {
             me,
-            groups: BTreeMap::new(),
+            groups: Mutex::new(BTreeMap::new()),
         }
+    }
+
+    /// A panic while the list was held leaves it unchecked: find nothing.
+    fn entry(&self, group: Id) -> Option<Arc<Entry>> {
+        self.groups.lock().ok()?.get(&group).cloned()
+    }
+
+    /// Run `f` on `group`'s gate under that Group's lock alone. A Group
+    /// whose lock was poisoned stays closed.
+    fn with_group<T>(&self, group: Id, f: impl FnOnce(&mut GroupGate) -> T) -> Option<T> {
+        let entry = self.entry(group)?;
+        let mut g = entry.group.lock().ok()?;
+        let out = f(&mut g);
+        entry.open.store(g.gate.is_open(), Ordering::SeqCst);
+        Some(out)
+    }
+
+    fn build(
+        &self,
+        stored: AccessState,
+        keeper_key: PublicKey,
+        keeper: Box<dyn Keeper + Send>,
+        witness: Box<dyn Witness + Send>,
+    ) -> GroupGate {
+        let gate = ServerGate::new(
+            keeper_key.clone(),
+            Some(witness.public_key()),
+            self.me,
+            stored,
+        );
+        GroupGate {
+            gate,
+            keeper_key,
+            keeper,
+            witness,
+            pending: BTreeSet::new(),
+            last: None,
+        }
+    }
+
+    /// Add `g` for `group` unless the Group is configured already; then `g`
+    /// is dropped and refused, so a fence the other one saw is never lost.
+    fn insert(&self, group: Id, g: GroupGate) -> Result<(), Error> {
+        let mut groups = self.groups.lock().map_err(|_| Error::Unconfirmed)?;
+        if groups.contains_key(&group) {
+            return Err(Error::Invalid);
+        }
+        let entry = Entry {
+            open: AtomicBool::new(g.gate.is_open()),
+            group: Mutex::new(g),
+        };
+        groups.insert(group, Arc::new(entry));
+        Ok(())
     }
 
     /// Serve `stored.group` through `keeper` and `witness`. `stored` is the
@@ -215,70 +268,83 @@ impl PrivateGate {
     /// doesn't vouch for its own key. The gate stays closed until
     /// [`Self::start`]. A Group already configured is refused.
     pub(crate) fn configure(
-        &mut self,
+        &self,
         stored: AccessState,
         keeper_key: PublicKey,
         keeper: Box<dyn Keeper + Send>,
         witness: Box<dyn Witness + Send>,
     ) -> Result<(), Error> {
         let group = stored.group;
-        if self.groups.contains_key(&group) {
-            return Err(Error::Invalid);
-        }
-        let gate = ServerGate::new(
-            keeper_key.clone(),
-            Some(witness.public_key()),
-            self.me,
-            stored,
-        );
-        self.groups.insert(
-            group,
-            GroupGate {
-                gate,
-                keeper_key,
-                keeper,
-                witness,
-                pending: BTreeSet::new(),
-                last: None,
-            },
-        );
-        Ok(())
+        let g = self.build(stored, keeper_key, keeper, witness);
+        self.insert(group, g)
+    }
+
+    /// [`Self::configure`] and [`Self::start`] in one, asking the keeper and
+    /// witness before the Group is added, under no shared lock. It is added,
+    /// open or not, only if nobody configured the Group meanwhile; otherwise
+    /// this one is dropped and the answer is `Unconfirmed`.
+    pub(crate) fn open_new(
+        &self,
+        stored: AccessState,
+        keeper_key: PublicKey,
+        keeper: Box<dyn Keeper + Send>,
+        witness: Box<dyn Witness + Send>,
+    ) -> Result<(), Closed> {
+        let group = stored.group;
+        let mut g = self.build(stored, keeper_key, keeper, witness);
+        let opened = open(self.me, &mut g);
+        g.last = opened.err();
+        self.insert(group, g).map_err(|_| Closed::Unconfirmed)?;
+        opened
     }
 
     fn any_open(&self) -> bool {
-        self.groups.values().any(|g| g.gate.is_open())
+        self.groups
+            .lock()
+            .is_ok_and(|groups| groups.values().any(|e| e.open.load(Ordering::SeqCst)))
+    }
+
+    fn is_open(&self, group: Id) -> bool {
+        self.entry(group)
+            .is_some_and(|e| e.open.load(Ordering::SeqCst))
     }
 
     /// Ask the keeper and witness under a fresh nonce and open when both
     /// confirm this server's state. When either is ahead, fold what it
     /// confirmed and ask again. A fence naming another writer closes the
     /// Group for good.
-    pub(crate) fn start(&mut self, group: Id) -> Result<(), Closed> {
+    pub(crate) fn start(&self, group: Id) -> Result<(), Closed> {
         let me = self.me;
-        let g = self.groups.get_mut(&group).ok_or(Closed::Unconfirmed)?;
-        let opened = open(me, g);
-        g.last = opened.err();
-        opened
+        self.with_group(group, |g| {
+            let opened = open(me, g);
+            g.last = opened.err();
+            opened
+        })
+        .unwrap_or(Err(Closed::Unconfirmed))
     }
 
     /// Whether the managed host may count on private conversations of
     /// `group`: the gate opened on keeper and witness proofs for it, and the
     /// keeper confirms the same state again now.
     pub(crate) fn readiness(&self, group: Id) -> Readiness {
-        let Some(g) = self.groups.get(&group) else {
+        if self.entry(group).is_none() {
             return Readiness::NotConfigured;
-        };
-        if g.gate.state().writer != self.me {
-            return Readiness::Closed(Closed::Fenced);
         }
-        if confirmed(g).is_ok() {
-            let s = g.gate.state();
-            return Readiness::Ready {
-                position: s.position,
-                generation: s.generation,
-            };
-        }
-        Readiness::Closed(g.last.unwrap_or(Closed::Unconfirmed))
+        let me = self.me;
+        self.with_group(group, |g| {
+            if g.gate.state().writer != me {
+                return Readiness::Closed(Closed::Fenced);
+            }
+            if confirmed(g).is_ok() {
+                let s = g.gate.state();
+                return Readiness::Ready {
+                    position: s.position,
+                    generation: s.generation,
+                };
+            }
+            Readiness::Closed(g.last.unwrap_or(Closed::Unconfirmed))
+        })
+        .unwrap_or(Readiness::Closed(Closed::Unconfirmed))
     }
 
     /// Whether `reader` may be served `group`'s private content now: the
@@ -287,29 +353,31 @@ impl PrivateGate {
     /// A keeper that moved ahead refuses everyone until [`Self::start`]
     /// catches up.
     pub(crate) fn check_release(&self, group: Id, reader: Id) -> Result<(), Error> {
-        let g = self.groups.get(&group).ok_or(Error::Unconfirmed)?;
-        confirmed(g)?;
-        let state = g.gate.state();
-        if !state.members.contains(&reader) || g.pending.contains(&reader) {
-            return Err(Error::NotAllowed);
-        }
-        Ok(())
+        self.with_group(group, |g| {
+            confirmed(g)?;
+            let state = g.gate.state();
+            if !state.members.contains(&reader) || g.pending.contains(&reader) {
+                return Err(Error::NotAllowed);
+            }
+            Ok(())
+        })
+        .unwrap_or(Err(Error::Unconfirmed))
     }
 
     /// The server recorded `member`'s removal: they get nothing until the
     /// keeper refuses it.
-    pub(crate) fn removal_pending(&mut self, group: Id, member: Stay) {
-        if let Some(g) = self.groups.get_mut(&group) {
+    pub(crate) fn removal_pending(&self, group: Id, member: Stay) {
+        self.with_group(group, |g| {
             g.gate.removal_pending(member);
             g.pending.insert(member);
-        }
+        });
     }
 
-    pub(crate) fn removal_refused(&mut self, group: Id, member: Stay) {
-        if let Some(g) = self.groups.get_mut(&group) {
+    pub(crate) fn removal_refused(&self, group: Id, member: Stay) {
+        self.with_group(group, |g| {
             g.gate.removal_refused(member);
             g.pending.remove(&member);
-        }
+        });
     }
 
     /// Confirm an `owner.*` effect entry with `group`'s keeper. Only while
@@ -317,28 +385,27 @@ impl PrivateGate {
     /// and only for a present member whose removal isn't pending. A member's
     /// `Stay` in the keeper's log is their member ID. The receipt is checked
     /// against the configured keeper key before it is returned.
-    pub(crate) fn confirm(&mut self, group: Id, c: &Commit) -> Result<Vec<u8>, ConfirmError> {
+    pub(crate) fn confirm(&self, group: Id, c: &Commit) -> Result<Vec<u8>, ConfirmError> {
         if c.group != group {
             return Err(ConfirmError::Unavailable);
         }
-        let g = self
-            .groups
-            .get_mut(&group)
-            .ok_or(ConfirmError::Unavailable)?;
-        confirmed(g).map_err(|_| ConfirmError::Unavailable)?;
-        let stay: Stay = c.owner;
-        if !g.gate.state().members.contains(&stay) || g.pending.contains(&stay) {
-            return Err(ConfirmError::Unavailable);
-        }
-        let state = g.gate.state();
-        let at = (state.head, state.generation);
-        crate::owner::KeeperConfirm {
-            keeper: &mut *g.keeper,
-            key: g.keeper_key,
-            stay,
-            at,
-        }
-        .confirm(c)
+        self.with_group(group, |g| {
+            confirmed(g).map_err(|_| ConfirmError::Unavailable)?;
+            let stay: Stay = c.owner;
+            if !g.gate.state().members.contains(&stay) || g.pending.contains(&stay) {
+                return Err(ConfirmError::Unavailable);
+            }
+            let state = g.gate.state();
+            let at = (state.head, state.generation);
+            crate::owner::KeeperConfirm {
+                keeper: &mut *g.keeper,
+                key: g.keeper_key,
+                stay,
+                at,
+            }
+            .confirm(c)
+        })
+        .unwrap_or(Err(ConfirmError::Unavailable))
     }
 }
 
@@ -415,7 +482,7 @@ fn confirmed(g: &GroupGate) -> Result<(), Error> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use groups_log::entry::{Change, Entry};
     use groups_log::keeper::{
@@ -426,11 +493,11 @@ mod tests {
     use mousse_net_core::identity::SoftwareKey;
     use std::cell::RefCell;
 
-    const G: Id = [9; 16];
-    const ANA: Stay = [1; 16];
+    pub(crate) const G: Id = [9; 16];
+    pub(crate) const ANA: Stay = [1; 16];
     const PRIYA: Stay = [2; 16];
-    const ME: DeviceId = [60; 32];
-    const OTHER: DeviceId = [61; 32];
+    pub(crate) const ME: DeviceId = [60; 32];
+    pub(crate) const OTHER: DeviceId = [61; 32];
 
     // The doubles aren't `Send` (the keeper may hold a witness that isn't),
     // and each test runs on its own thread: keep them there and hand the
@@ -440,15 +507,15 @@ mod tests {
         static WITNESS: RefCell<Option<MemoryWitness>> = const { RefCell::new(None) };
     }
 
-    fn keeper<T>(f: impl FnOnce(&mut MemoryKeeper) -> T) -> T {
+    pub(crate) fn keeper<T>(f: impl FnOnce(&mut MemoryKeeper) -> T) -> T {
         KEEPER.with_borrow_mut(|k| f(k.as_mut().unwrap()))
     }
 
-    fn witness<T>(f: impl FnOnce(&mut MemoryWitness) -> T) -> T {
+    pub(crate) fn witness<T>(f: impl FnOnce(&mut MemoryWitness) -> T) -> T {
         WITNESS.with_borrow_mut(|w| f(w.as_mut().unwrap()))
     }
 
-    struct K;
+    pub(crate) struct K;
     impl Keeper for K {
         fn append(&mut self, entry: &Entry, generation: u64) -> Result<Receipt, KeeperError> {
             keeper(|k| k.append(entry, generation))
@@ -470,7 +537,7 @@ mod tests {
         }
     }
 
-    struct W;
+    pub(crate) struct W;
     impl Witness for W {
         fn acknowledge(&mut self, entry: &Entry, receipt: &Receipt) -> Result<(), KeeperError> {
             witness(|w| w.acknowledge(entry, receipt))
@@ -486,23 +553,29 @@ mod tests {
         }
     }
 
-    fn key(n: u8) -> SoftwareKey {
+    pub(crate) fn key(n: u8) -> SoftwareKey {
         SoftwareKey::from_secret_bytes(&[n; 32]).unwrap()
     }
 
-    fn genesis() -> AccessState {
+    pub(crate) fn genesis() -> AccessState {
         AccessState::genesis(G, &key(1).public_key(), ANA, ME)
     }
 
-    /// A gate for G over a fresh keeper and witness that agree on genesis.
-    fn setup() -> PrivateGate {
+    /// A fresh keeper (key 99) and witness (key 97) on this thread that agree
+    /// on genesis.
+    pub(crate) fn doubles() {
         KEEPER.set(Some(MemoryKeeper::new(key(99), genesis())));
         WITNESS.set(Some(MemoryWitness::new(
             key(97),
             key(99).public_key(),
             genesis(),
         )));
-        let mut gate = PrivateGate::new(ME);
+    }
+
+    /// A gate for G over [`doubles`].
+    fn setup() -> PrivateGate {
+        doubles();
+        let gate = PrivateGate::new(ME);
         gate.configure(genesis(), key(99).public_key(), Box::new(K), Box::new(W))
             .unwrap();
         gate
@@ -510,7 +583,7 @@ mod tests {
 
     /// The owner confirms `change` at the keeper; the witness holds it too
     /// unless `witness_too` is false.
-    fn confirm(op: u8, change: Change, witness_too: bool) {
+    pub(crate) fn confirm(op: u8, change: Change, witness_too: bool) {
         let entry = keeper(|k| Entry::sign(&key(1), G, [op; 16], k.state().seen(), change));
         let receipt = keeper(|k| {
             let generation = k.state().generation;
@@ -521,7 +594,7 @@ mod tests {
         }
     }
 
-    fn member(stay: Stay, present: bool) -> Change {
+    pub(crate) fn member(stay: Stay, present: bool) -> Change {
         Change::Member { stay, present }
     }
 
@@ -550,7 +623,7 @@ mod tests {
 
     #[test]
     fn ready_only_while_keeper_and_witness_confirm_it() {
-        let mut gate = setup();
+        let gate = setup();
         witness(|w| w.down = true);
         assert_eq!(gate.start(G), Err(Closed::NoWitness));
         assert_eq!(gate.readiness(G), Readiness::Closed(Closed::NoWitness));
@@ -574,7 +647,7 @@ mod tests {
 
     #[test]
     fn opens_only_with_keeper_and_witness() {
-        let mut gate = setup();
+        let gate = setup();
         keeper(|k| k.down = true);
         assert_eq!(gate.start(G), Err(Closed::Unconfirmed));
         keeper(|k| k.down = false);
@@ -602,7 +675,7 @@ mod tests {
             key(99).public_key(),
             genesis(),
         )));
-        let mut gate = PrivateGate::new(ME);
+        let gate = PrivateGate::new(ME);
         gate.configure(genesis(), key(99).public_key(), Box::new(K), Box::new(W))
             .unwrap();
         assert_eq!(gate.start(G), Err(Closed::NoWitness));
@@ -612,7 +685,7 @@ mod tests {
 
     #[test]
     fn catches_up_then_opens() {
-        let mut gate = setup();
+        let gate = setup();
         confirm(1, member(PRIYA, true), true);
         assert_eq!(gate.start(G), Ok(()));
         assert_eq!(gate.check_release(G, PRIYA), Ok(()));
@@ -620,7 +693,7 @@ mod tests {
 
     #[test]
     fn a_witness_that_lags_the_keeper_keeps_it_closed() {
-        let mut gate = setup();
+        let gate = setup();
         confirm(1, member(PRIYA, true), false);
         assert_eq!(gate.start(G), Err(Closed::Unconfirmed));
         assert!(!gate.any_open());
@@ -628,7 +701,7 @@ mod tests {
 
     #[test]
     fn a_fence_closes_it_for_good() {
-        let mut gate = setup();
+        let gate = setup();
         assert_eq!(gate.start(G), Ok(()));
         confirm(
             1,
@@ -649,7 +722,7 @@ mod tests {
 
     #[test]
     fn release_is_refused_while_the_keeper_is_ahead() {
-        let mut gate = setup();
+        let gate = setup();
         confirm(1, member(PRIYA, true), true);
         assert_eq!(gate.start(G), Ok(()));
         confirm(2, member(PRIYA, false), true);
@@ -664,7 +737,7 @@ mod tests {
 
     #[test]
     fn a_pending_removal_is_served_nothing_until_refused() {
-        let mut gate = setup();
+        let gate = setup();
         confirm(1, member(PRIYA, true), true);
         assert_eq!(gate.start(G), Ok(()));
         gate.removal_pending(G, PRIYA);
@@ -691,7 +764,7 @@ mod tests {
     fn effects_are_confirmed_only_through_an_open_gate() {
         // Nothing installed in the process: no confirmer at all.
         assert!(confirm_for(G).is_none());
-        let mut gate = setup();
+        let gate = setup();
         confirm(1, member(PRIYA, true), true);
         // Configured but not open.
         assert_eq!(
@@ -722,7 +795,7 @@ mod tests {
 
     #[test]
     fn no_effect_is_confirmed_while_the_keeper_is_ahead_or_fenced() {
-        let mut gate = setup();
+        let gate = setup();
         assert_eq!(gate.start(G), Ok(()));
         confirm(1, member(PRIYA, true), true);
         assert_eq!(
