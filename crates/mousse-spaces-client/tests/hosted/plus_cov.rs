@@ -944,7 +944,14 @@ async fn hosted_policy_reads_and_wakes_are_offered_verified_and_fail_closed() {
     // Cold start: the member pass is asked for and nothing is read; one
     // retry after the supply reads the same verified state.
     kill(std::mem::replace(&mut h.p, Pipe::start(h.dir.path())));
-    h.p.call("hello", &json!({"version":2}));
+    // The hello-time draft announcement may ask for the pass on its own.
+    let announced = hello_cold(&mut h.p);
+    assert!(
+        announced
+            .iter()
+            .all(|e| e["ev"] == "pass.needed" && e["purpose"] == "open" && e["groupId"] == group),
+        "{announced:?}"
+    );
     let (events, cold) = h.p.call("groups.owner.current", &at);
     assert_eq!(cold["error"], "pass_required", "{cold}");
     let asked = needs(&events);
@@ -1703,6 +1710,18 @@ fn rows(dir: &Path, table: &str) -> i64 {
         .unwrap()
 }
 
+/// A version 2 hello on a fresh process, and the events written after its
+/// reply: for a profile that runs a personal bot, the hello-time draft
+/// announcement (`announce_drafts`) connects on its own and, with no pass
+/// held, asks for one. Drained here with a call that needs neither a Group
+/// nor a pass, so the next call's events are that call's alone.
+fn hello_cold(p: &mut Pipe) -> Vec<Value> {
+    p.call("hello", &json!({"version":2}));
+    let (events, bare) = p.call("groups.owner.session", &json!({}));
+    assert!(bare["result"]["ownerId"].is_string(), "{bare}");
+    events
+}
+
 /// Stops `h`'s client (it holds `client.sqlite` exclusively while it runs),
 /// runs `f` on the closed profile folder, then starts a fresh, cold client
 /// (version 2 hello, no pass in memory) in its place.
@@ -1711,7 +1730,7 @@ fn offline<T>(h: &mut Hosted, f: impl FnOnce(&Path) -> T) -> T {
     let _ = h.p.0.wait();
     let out = f(h.dir.path());
     h.p = Pipe::start(h.dir.path());
-    h.p.call("hello", &json!({"version":2}));
+    hello_cold(&mut h.p);
     out
 }
 
