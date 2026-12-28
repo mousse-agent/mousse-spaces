@@ -71,38 +71,63 @@ pub(crate) struct KeeperConfirm<'a> {
 
 impl Confirm for KeeperConfirm<'_> {
     fn confirm(&mut self, c: &Commit) -> std::result::Result<Vec<u8>, ConfirmError> {
-        {
-            let mut nonce = [0; 32];
-            getrandom::fill(&mut nonce).map_err(|_| ConfirmError::Unavailable)?;
-            let proof = self
-                .keeper
-                .head(nonce)
-                .map_err(|_| ConfirmError::Unavailable)?;
-            if proof.verify(&self.key).is_err() || proof.nonce != nonce || proof.group != c.group {
-                return Err(ConfirmError::Unavailable);
-            }
-            if (proof.head, proof.generation) != self.at {
-                return Err(ConfirmError::Unavailable);
-            }
-            let intent = SendIntent {
+        commit_send_at(
+            &mut *self.keeper,
+            &self.key,
+            self.at,
+            SendTo {
                 group: c.group,
                 message: c.entry,
                 content: c.content,
                 readers: vec![self.stay],
-                head: proof.head,
-                generation: proof.generation,
-            };
-            // The same message and content again returns the first receipt,
-            // whatever the head is now.
-            match self.keeper.commit_send(&intent) {
-                Ok(receipt) => return checked(&receipt, &intent, &self.key),
-                // Never retried on a newer, unexamined head.
-                Err(KeeperError::Stale { .. }) => return Err(ConfirmError::Unavailable),
-                Err(KeeperError::Conflict) => return Err(ConfirmError::Conflict),
-                Err(_) => return Err(ConfirmError::Unavailable),
-            }
-        }
-        Err(ConfirmError::Unavailable)
+            },
+        )
+    }
+}
+
+/// A restricted send for the keeper to commit: `readers` are memberships in
+/// its log, sorted, without repeats.
+pub(crate) struct SendTo {
+    pub group: spaces_core::Id,
+    pub message: spaces_core::Id,
+    pub content: groups_log::Hash,
+    pub readers: Vec<Stay>,
+}
+
+/// Commit `to` with `keeper` at `at`, the head and generation the gate just
+/// verified, and return the receipt checked against `key`. The same message
+/// and content to the same readers returns the first receipt, whatever the
+/// head is now. Never retried on a newer, unexamined head.
+pub(crate) fn commit_send_at(
+    keeper: &mut dyn Keeper,
+    key: &PublicKey,
+    at: (groups_log::Hash, u64),
+    to: SendTo,
+) -> std::result::Result<Vec<u8>, ConfirmError> {
+    if to.readers.is_empty() || !to.readers.windows(2).all(|w| w[0] < w[1]) {
+        return Err(ConfirmError::Unavailable);
+    }
+    let mut nonce = [0; 32];
+    getrandom::fill(&mut nonce).map_err(|_| ConfirmError::Unavailable)?;
+    let proof = keeper.head(nonce).map_err(|_| ConfirmError::Unavailable)?;
+    if proof.verify(key).is_err() || proof.nonce != nonce || proof.group != to.group {
+        return Err(ConfirmError::Unavailable);
+    }
+    if (proof.head, proof.generation) != at {
+        return Err(ConfirmError::Unavailable);
+    }
+    let intent = SendIntent {
+        group: to.group,
+        message: to.message,
+        content: to.content,
+        readers: to.readers,
+        head: proof.head,
+        generation: proof.generation,
+    };
+    match keeper.commit_send(&intent) {
+        Ok(receipt) => checked(&receipt, &intent, key),
+        Err(KeeperError::Conflict) => Err(ConfirmError::Conflict),
+        Err(_) => Err(ConfirmError::Unavailable),
     }
 }
 
