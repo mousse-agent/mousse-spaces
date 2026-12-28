@@ -397,6 +397,7 @@ impl Fixture {
 
     /// Bot key `b` (Jo's bot `bot`) answers mention `to` in `channel` as
     /// message `id`, carrying `authorization`.
+    #[allow(clippy::too_many_arguments)]
     fn answer(
         &self,
         b: u8,

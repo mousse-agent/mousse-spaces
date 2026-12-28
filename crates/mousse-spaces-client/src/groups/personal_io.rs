@@ -666,7 +666,14 @@ impl Live<'_> {
             return Err(CANNOT_CHECK);
         }
         let place = super::owner_ops::general(&mut client).await?;
-        let mut io = OwnerIo::new(&mut client, self.scope.clone(), seal, place, None);
+        // A read only: no authority confirms anything here.
+        let mut io = OwnerIo::new(
+            &mut client,
+            self.scope.clone(),
+            seal,
+            place,
+            super::authority::Authority::Unknown,
+        );
         Ok(io.read(personal::STREAM).await?.1)
     }
 
@@ -694,8 +701,8 @@ pub(super) async fn owner_read(profile: &mut Profile, group: &str, bot: &str) ->
     let (version, body) = live.rights(id).await?;
     // The live role revision, so the desktop sees a concurrent edit
     // before it saves.
-    let roles_version = now.roles_version;
     let now = live.snapshot().await?;
+    let roles_version = now.roles_version;
     let mut read = super::personal_rights::project(group, bot, version, &body, &now.group_owner)?;
     read["rolesVersion"] = serde_json::json!(roles_version);
     Ok(read)
@@ -861,8 +868,8 @@ pub(super) async fn runner_read(profile: &mut Profile, group: &str, bot: &str) -
     let mut live = Live::open(profile, group).await?;
     let (mousse_bot, channel, op) = personal::reconcile_bot(&mut live, group, &id).await?;
     let (version, body) = live.rights(id).await?;
-    let roles_version = now.roles_version;
     let now = live.snapshot().await?;
+    let roles_version = now.roles_version;
     let mut read = super::personal_rights::project(group, bot, version, &body, &now.group_owner)?;
     read["rolesVersion"] = serde_json::json!(roles_version);
     read["runner"] = serde_json::json!({"mousseBotId": mousse_bot, "channelId": channel,
