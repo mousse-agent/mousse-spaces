@@ -681,3 +681,80 @@ async fn hosted_approvals_are_offered_to_the_owner_and_list_nothing_for_a_member
     kill(h.p);
     let _ = h.stop.send(());
 }
+
+/// Cold start: a fresh profile process holds no pass. Its first write asks
+/// the parent for one (`pass.needed`) and changes nothing; one retry after
+/// the supply succeeds, exactly once. The same for a joined member.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cold_hosted_process_asks_for_a_pass_before_any_write_and_one_retry_succeeds() {
+    let mut h = hosted().await;
+    let jo = join(&mut h, 0x21, "Jo");
+    let (group, channel) = (h.group.clone(), h.channel.clone());
+    let at = json!({"groupId":group});
+    let v0 = h.p.call("groups.roles.list", &at).1["result"]["version"]
+        .as_u64()
+        .unwrap();
+    kill(std::mem::replace(&mut h.p, Pipe::start(h.dir.path())));
+    h.p.call("hello", &json!({"version":2}));
+
+    let send = json!({"groupId":group,"channelId":channel,"clientMessageId":"cold-1",
+        "text":"after a restart","mentions":[]});
+    let role = json!({"groupId":group,"opId":"cold-role","expectedVersion":v0,"name":"Ops",
+        "memberIds":[]});
+    for (op, input) in [("groups.send", &send), ("groups.roles.save", &role)] {
+        let (events, reply) = h.p.call(op, input);
+        assert_eq!(reply["error"], "pass_required", "{op}: {reply}");
+        let asked = needs(&events);
+        assert_eq!(asked.len(), 1, "{op}: {events:?}");
+        assert_eq!(asked[0]["purpose"], "open");
+        assert_eq!(asked[0]["groupId"], group);
+        assert_eq!(asked[0]["spaceId"], hex::encode(SPACE));
+    }
+    let open = open_pass(&h);
+    let (events, ok) = h.p.call("groups.pass.supply", &open);
+    assert_eq!(ok["result"], json!({}));
+    assert!(needs(&events).is_empty(), "{events:?}");
+    let (events, sent) = h.p.call("groups.send", &send);
+    assert_eq!(
+        sent["result"]["sequence"], "1",
+        "only the retry posted: {sent}"
+    );
+    assert!(needs(&events).is_empty(), "{events:?}");
+    let (_, saved) = h.p.call("groups.roles.save", &role);
+    assert_eq!(
+        saved["result"]["version"].as_u64(),
+        Some(v0 + 1),
+        "saved once: {saved}"
+    );
+    let (_, opened) =
+        h.p.call("groups.open", &json!({"groupId":group,"channelId":channel}));
+    assert_eq!(opened["result"]["head"], "1", "{opened}");
+
+    // A joined member's fresh process: the same, with its own device.
+    let Member {
+        dir,
+        group: their,
+        channel: their_channel,
+        p,
+        ..
+    } = jo;
+    kill(p);
+    let mut g = Pipe::start(dir.path());
+    g.call("hello", &json!({"version":2}));
+    let hello = json!({"groupId":their,"channelId":their_channel,"clientMessageId":"jo-cold",
+        "text":"me too","mentions":[]});
+    let (events, reply) = g.call("groups.send", &hello);
+    assert_eq!(reply["error"], "pass_required", "{reply}");
+    let asked = needs(&events);
+    assert_eq!(asked.len(), 1, "{events:?}");
+    assert_eq!(asked[0]["purpose"], "open");
+    let device =
+        PublicKey::from_sec1(&hex::decode(asked[0]["devicePublicKey"].as_str().unwrap()).unwrap())
+            .unwrap();
+    let theirs = supplied(h.port, "open", 0x21, &device, json!({}));
+    assert_eq!(g.call("groups.pass.supply", &theirs).1["result"], json!({}));
+    assert_eq!(g.call("groups.send", &hello).1["result"]["sequence"], "2");
+    kill(g);
+    kill(h.p);
+    let _ = h.stop.send(());
+}
