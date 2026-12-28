@@ -35,7 +35,7 @@ A transfer counts only when every one of these holds:
 - its writer is the one it was signed with. The server also compares the
   writer to its own signing key (`local::mode`), so the original writer
   continues. Local mode has no writer generation.
-- and **either** the owner and the creating device are unchanged (the D8
+- and **either** the Group is still in its **original term** (the D8
   case), **or** `attested` finds one unbroken chain of recorded transfers:
   - the chain starts at the owner the genesis names;
   - each transfer's previous owner is the last one's successor;
@@ -44,6 +44,23 @@ A transfer counts only when every one of these holds:
   - the last transfer is at exactly the owner term, within the current
     revision.
 
+## The original term, returns and the founder's device
+
+- **The original term:** owner term 0 and no transfer recorded. The owner is
+  still the member the genesis names, and the founder's creating device is
+  theirs and not revoked. `StoredGenesis::owner_unchanged` is true only here.
+  In this term a revoked founder device fences the Group, exactly as D8 does.
+- **Every later term needs the full chain,** a return to the founder
+  included. Once any transfer is recorded or the owner term is above 0, the
+  Group is never "unchanged" again. `group.info` field 6 then says changed,
+  even when ownership came back to the founder. A return (A→B→A) holds Local
+  authority only through the complete chain A→B, B→A. If any part of that
+  history is missing, there is no authority.
+- **The founder's device after a transfer:** once ownership has moved, the
+  chain of acceptances carries authority, not the founder's creating
+  device. Revoking that device then changes nothing.
+- **Keeper Groups** are fenced after any transfer, a return included.
+
 ## What does not count
 
 None of these give Local authority:
@@ -51,11 +68,13 @@ None of these give Local authority:
 - a numeric owner term alone;
 - `owner_unchanged = false` alone;
 - a broken, reordered or tampered chain;
-- a revoked creating device alone, without a transfer;
+- a revoked creating device in the original term (with no transfer);
+- a later term (owner term above 0) with no recorded transfer, or a return
+  whose earlier transfers are missing;
 - a missing genesis, or another Group's;
 - a writer that isn't this server;
 - any unverifiable change;
-- a Keeper genesis.
+- a Keeper genesis, after any transfer, a return included.
 
 Groups whose owner changed before transfers were recorded have no chain, so
 they stay fenced.
@@ -79,8 +98,11 @@ they stay fenced.
 recorded transfers (key 3: revision, op, previous, successor, acceptance,
 accepting device) and the active owner (key 4). Field 7 is the owner term.
 
-A client (`authority::owner_verified`) accepts a Local owner change only
-when the transfers form the same chain as above:
+A client (`authority::owner_verified`) treats a Group as unchanged only in
+the original term (`original_term`): not flagged changed, owner term 0 and no
+transfers sent. It accepts any later term, a return included, only under
+signed Local authority and only when the transfers form the same chain as
+above. It doesn't rely on the flag:
 
 - each acceptance verifies under the device it names, for this Group, its
   op and the revision before it;
