@@ -56,9 +56,17 @@ A transfer counts only when every one of these holds:
   even when ownership came back to the founder. A return (A→B→A) holds Local
   authority only through the complete chain A→B, B→A. If any part of that
   history is missing, there is no authority.
-- **The founder's device after a transfer:** once ownership has moved, the
-  chain of acceptances carries authority, not the founder's creating
-  device. Revoking that device then changes nothing.
+- **The founder's creating device, by timing:**
+  - **(i) Before any transfer**, in the original term: a revoked founder
+    device fences the Group. This is D8, unchanged.
+  - **(ii) After an attested transfer**: the founder's creating device plays
+    no part in deciding authority; the chain of transfers does. That never
+    means the revoked device is authorized. It still can't log in, sign,
+    authorize or accept a transfer, or vouch. Only active devices do any of
+    these, and the founder acts in a later term only through one of their
+    active devices. Grants and receipts from an earlier term are never
+    replayed: they need the new owner's agreement, and an earlier-term local
+    receipt no longer vouches.
 - **Keeper Groups** are fenced after any transfer, a return included.
 
 ## What does not count

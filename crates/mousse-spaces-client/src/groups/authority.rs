@@ -367,6 +367,35 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn the_founder_device_before_and_after_a_transfer() {
+        let server = key(30).public_key();
+        let w = server.fingerprint();
+        // (i) Term 0, the founder's device revoked: the server reports the
+        // record changed, with no transfer. Fenced, as D8.
+        let mut revoked = genesis(None, true, w);
+        revoked.owner_changed = true;
+        revoked.owner_term = Some(0);
+        assert!(!original_term(&revoked) && !owner_verified(&revoked));
+        assert_eq!(
+            Authority::of(Some(&revoked), [1; 16], &server),
+            Authority::Unknown
+        );
+        // (ii) After A→B: the chain carries authority; the founder's device
+        // plays no part (none of it is in what's checked).
+        let after = handed(genesis(None, true, w));
+        assert!(owner_verified(&after));
+        // A return to the founder accepted by the founder's other, active
+        // device (key 41): Local through the whole chain.
+        let back = returned(genesis(None, true, w));
+        assert!(owner_verified(&back));
+        // The same return claimed for the founder's creating device but
+        // signed by another key: no authority.
+        let mut forged = back.clone();
+        forged.transfers[1].accepting_device = key(20).public_key().as_bytes().to_vec();
+        assert!(!owner_verified(&forged));
+    }
+
+    #[test]
     fn the_signed_genesis_decides_the_authority() {
         let server = key(30).public_key();
         let w = server.fingerprint();

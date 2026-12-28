@@ -1097,4 +1097,135 @@ mod tests {
             );
         }
     }
+
+    // ——— The founder's device, before and after a transfer ———
+
+    fn revoke(service: &Service, created: &crate::Created, device: &SoftwareKey) {
+        service
+            .with(created.group, |db| {
+                db.execute(
+                    "UPDATE devices SET revoked=1 WHERE pub=?",
+                    [device.public_key().as_bytes().as_slice()],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    /// A second, active device for a member, as an approved device would be.
+    fn second_device(service: &Service, created: &crate::Created, member: Id, n: u8) {
+        service
+            .with(created.group, |db| {
+                db.execute(
+                    "INSERT INTO devices(id,member_id,pub) VALUES(?,?,?)",
+                    params![[n; 16], member, key(n).public_key().as_bytes().as_slice()],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn a_founder_device_revoked_in_term_0_fences_and_transfers_nothing() {
+        let (_tmp, service, owner, created, ada) = local_group();
+        revoke(&service, &created, &owner);
+        // D8 unchanged: no authority in the original term.
+        assert_eq!(
+            authority_of(&service, &created, &key(2)),
+            Authority::Unspecified
+        );
+        // The revoked device can't log in, so it authorizes no transfer.
+        assert!(service.session(created.group, &owner).is_err());
+        // A transfer accepted by a revoked device of the successor is refused
+        // too, even from an active owner device (a fresh Group).
+        let (_tmp2, service2, owner2, created2, ada2) = local_group();
+        revoke(&service2, &created2, &key(2));
+        assert!(transfer(&service2, &created2, &owner2, ada2, &key(2), [3; 16]).is_err());
+        assert!(service2
+            .session(created2.group, &owner2)
+            .unwrap()
+            .owner_transfers()
+            .unwrap()
+            .0
+            .is_empty());
+        assert_eq!(
+            authority_of(&service2, &created2, &owner2),
+            Authority::Local { writer: writer() }
+        );
+        let _ = ada;
+    }
+
+    #[test]
+    fn a_founder_device_revoked_after_a_transfer_keeps_the_new_owner_local_and_acts_for_nobody() {
+        let (_tmp, service, owner, created, ada) = local_group();
+        transfer(&service, &created, &owner, ada, &key(2), [3; 16]).unwrap();
+        revoke(&service, &created, &owner);
+        assert_eq!(
+            authority_of(&service, &created, &key(2)),
+            Authority::Local { writer: writer() }
+        );
+        // The revoked device itself is authorized for nothing: no session.
+        assert!(service.session(created.group, &owner).is_err());
+    }
+
+    #[test]
+    fn a_return_to_a_founder_whose_device_was_revoked_goes_only_through_an_active_device() {
+        let (_tmp, service, owner, created, ada) = local_group();
+        second_device(&service, &created, created.owner, 6);
+        transfer(&service, &created, &owner, ada, &key(2), [3; 16]).unwrap();
+        let first_term_revision = service
+            .session(created.group, &key(2))
+            .unwrap()
+            .owner_term()
+            .unwrap()
+            - 1;
+        revoke(&service, &created, &owner);
+        // Accepted by the founder's revoked device: refused, nothing recorded.
+        assert!(transfer(&service, &created, &key(2), created.owner, &owner, [4; 16]).is_err());
+        // Accepted by the founder's active device: back, Local through the
+        // whole chain.
+        transfer(&service, &created, &key(2), created.owner, &key(6), [5; 16]).unwrap();
+        let (chain, active) = service
+            .session(created.group, &key(6))
+            .unwrap()
+            .owner_transfers()
+            .unwrap();
+        assert_eq!(chain.len(), 2);
+        assert_eq!(active, Some(created.owner));
+        assert_eq!(
+            authority_of(&service, &created, &key(6)),
+            Authority::Local { writer: writer() }
+        );
+        // The revoked device still acts for nobody.
+        assert!(service.session(created.group, &owner).is_err());
+        // Nothing from the founder's first term is replayed: a local receipt
+        // decided then no longer vouches.
+        let early = spaces_core::wire::local::LocalReceipt {
+            group: created.group,
+            message: [6; 16],
+            content: [7; 32],
+            readers: vec![created.owner],
+            bots: vec![],
+            epoch: 1,
+            revision: first_term_revision,
+            writer: key(9).public_key(),
+        }
+        .sign(&key(9))
+        .unwrap();
+        let vouched = service
+            .with(created.group, |db| {
+                vouches(
+                    db,
+                    created.group,
+                    &early,
+                    [6; 16],
+                    Some(&[7; 32]),
+                    &[created.owner],
+                    &[],
+                    1,
+                )
+            })
+            .unwrap();
+        assert!(!vouched);
+    }
 }
