@@ -1264,6 +1264,7 @@ impl StoreSide {
             writer: key(SERVER).public_key().fingerprint(),
             created_at: 1,
             keepers: Some(Keepers { keeper, witness }),
+            local: false,
         }
         .signed_with(&key(MINA))
         .unwrap();

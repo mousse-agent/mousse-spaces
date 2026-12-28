@@ -1352,7 +1352,7 @@ fn a_local_group_sends_on_the_servers_local_receipt_alone() {
     genesis(&a, true, false);
     assert!(matches!(
         a.person(MINA).authority().unwrap().0,
-        spaces_store::Authority::Local { .. }
+        spaces_store::GroupAuthority::Local { .. }
     ));
     a.parent(a.general, 1);
     let conv = [50; 16];
@@ -1406,12 +1406,12 @@ fn a_local_receipt_counts_nowhere_a_keeper_is_named_or_no_genesis_is() {
             genesis(&a, false, true);
             assert_eq!(
                 a.person(MINA).authority().unwrap().0,
-                spaces_store::Authority::Keepers
+                spaces_store::GroupAuthority::Keepers
             );
         } else {
             assert_eq!(
                 a.person(MINA).authority().unwrap().0,
-                spaces_store::Authority::Unspecified
+                spaces_store::GroupAuthority::Unspecified
             );
         }
         a.parent(a.general, 1);
@@ -1446,7 +1446,7 @@ fn an_older_genesis_without_the_local_marker_is_not_local() {
     genesis(&a, false, false);
     assert_eq!(
         a.person(MINA).authority().unwrap().0,
-        spaces_store::Authority::Unspecified
+        spaces_store::GroupAuthority::Unspecified
     );
     a.parent(a.general, 1);
     assert!(readers_changed(a.start_by(

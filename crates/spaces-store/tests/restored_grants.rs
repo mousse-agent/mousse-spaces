@@ -131,6 +131,7 @@ impl Atlas {
                     keeper: key(99).public_key(),
                     witness: key(97).public_key(),
                 }),
+                local: false,
             }
             .signed_with(&key(MINA))
             .unwrap();

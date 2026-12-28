@@ -616,8 +616,6 @@ fn send_content(signed: &[u8], epoch: u64, readers: &[Id], bots: &[Id]) -> Hash 
     ])
 }
 
-/// The receipt is the keeper's commit of this message to exactly `readers`.
-
 /// The readers and bots the epoch's key record was sealed for.
 fn sealed_to(db: &Connection, id: Id, epoch: u64) -> Result<Option<(Vec<Id>, Vec<Id>)>> {
     db.query_row(
