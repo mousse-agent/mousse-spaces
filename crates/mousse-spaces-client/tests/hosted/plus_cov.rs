@@ -2075,8 +2075,10 @@ async fn hosted_owner_session_of_a_removed_member_is_cannot_check() {
     let (_, mine) = jp.call("groups.owner.session", &at);
     assert_eq!(mine["result"]["actor"]["memberId"], jo_id, "{mine}");
 
-    // The owner removes Jo, straight on the node.
-    let owner = owner_device(&h);
+    // The owner removes Jo, straight on the node. The owner's client holds
+    // its profile exclusively: stop it, then read the device key.
+    kill(h.p);
+    let owner = owner_device(h.dir.path());
     let ca = fs::read(h.dir.path().join("hosted.der")).unwrap();
     let (bytes, _) = pass(&issuer(), &owner.public_key(), "open", 120_000);
     let mut c = managed_endpoint(h.port, &ca)
@@ -2122,6 +2124,5 @@ async fn hosted_owner_session_of_a_removed_member_is_cannot_check() {
         assert!(needs(&events).is_empty(), "call {call} {op}: {events:?}");
     }
     kill(jp);
-    kill(h.p);
     let _ = h.stop.send(());
 }
