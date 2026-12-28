@@ -1088,10 +1088,10 @@ pub(crate) async fn watch(profile: &mut Profile, input: &str) -> Result<(Value, 
     // Offered on this session and not fenced by an owner change. Settings that
     // cannot be read leave it unoffered: fail closed.
     let has_private = client.supports_private()
-        && client
-            .group_directory()
-            .await
-            .is_ok_and(|d| !d.settings.owner_changed);
+        && match client.group_directory().await {
+            Ok(d) => private::owner_unchanged(&mut client, &d).await,
+            Err(_) => false,
+        };
     let opts_channels: Vec<(Id, Option<u64>)> = channels
         .iter()
         .map(|id| {

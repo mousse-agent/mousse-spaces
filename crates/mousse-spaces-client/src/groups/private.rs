@@ -148,14 +148,14 @@ fn verified(handle: &str) -> bool {
 /// Check what a fresh connection offers against the Group's authority: lose
 /// it when `private-v0` is no longer echoed or the owner changed, renew it
 /// otherwise. Only a change from verified tells the watches.
-fn offered(handle: &str, echoes: bool, d: &GroupDirectory) -> Result<()> {
+fn offered(handle: &str, echoes: bool, unchanged: bool) -> Result<()> {
     if !echoes {
         if verified(handle) {
             revoke(handle);
         }
         return Err(UNSUPPORTED);
     }
-    if d.settings.owner_changed {
+    if !unchanged {
         if verified(handle) {
             revoke(handle);
         }
@@ -196,11 +196,26 @@ pub(super) async fn features(
     let Ok(d) = client.group_directory().await else {
         return Ok((&[], None));
     };
-    let methods: &'static [&'static str] = match offered(handle, true, &d) {
+    let unchanged = owner_unchanged(client, &d).await;
+    let methods: &'static [&'static str] = match offered(handle, true, unchanged) {
         Ok(()) => &METHODS,
         Err(_) => &[],
     };
-    Ok((methods, Some(!d.settings.owner_changed)))
+    Ok((methods, Some(unchanged)))
+}
+
+/// Whether the Group's owner is unchanged since its genesis, by the server's
+/// word (`group.info` genesis status) and by this device's own view: it is
+/// the owner exactly when it is the member the genesis names. A Group with no
+/// verified genesis, or one whose status cannot be read, counts as changed:
+/// fail closed.
+pub(super) async fn owner_unchanged(client: &mut Session<'_>, d: &GroupDirectory) -> bool {
+    match client.genesis_status().await {
+        Ok(Some(s)) => {
+            !s.owner_changed && (d.role == "owner") == (d.my_member_id == s.record.owner_stay)
+        }
+        _ => false,
+    }
 }
 
 fn tables(db: &Connection) -> Result<()> {
@@ -307,16 +322,9 @@ pub(super) async fn session<'a>(
         return Err(UNSUPPORTED);
     }
     let d = client.group_directory().await?;
-    offered(group, echoes, &d)?;
+    let unchanged = owner_unchanged(&mut client, &d).await;
+    offered(group, echoes, unchanged)?;
     Ok((client, d))
-}
-
-/// The ownership-change fence.
-fn fenced(d: &GroupDirectory) -> Result<()> {
-    if d.settings.owner_changed {
-        return Err(OWNER_CHANGED);
-    }
-    Ok(())
 }
 
 /// Whether private conversations may be used in this Group now, for drafts,
@@ -540,7 +548,6 @@ async fn proposed(
         Err(Error::Stale) => read_channel(client, channel).await?,
         other => other?,
     };
-    fenced(&d)?;
     if info.revision != d.settings.revision
         || with.iter().any(|m| !info.member_ids.contains(m))
         || bots.iter().any(|b| !info.bot_ids.contains(b))
@@ -1205,7 +1212,6 @@ mod tests {
                 retention_days: 0,
                 members_can_add_channels: true,
                 members_can_invite: false,
-                owner_changed: false,
             },
             channels: vec![],
             members: vec![
@@ -1401,14 +1407,6 @@ mod tests {
     }
 
     #[test]
-    fn an_ownership_change_fences_private() {
-        let mut d = directory();
-        assert_eq!(fenced(&d), Ok(()));
-        d.settings.owner_changed = true;
-        assert_eq!(fenced(&d), Err(OWNER_CHANGED));
-    }
-
-    #[test]
     fn private_is_offered_only_while_a_verified_watch_runs() {
         let h = "h-test";
         assert!(!verified(h));
@@ -1424,30 +1422,27 @@ mod tests {
     #[test]
     fn a_revocation_refuses_until_a_fresh_offer_and_tells_every_watch() {
         let h = "h-revoke";
-        let mut d = directory();
         let mut w = Verified::new(h);
         w.revoked.borrow_and_update();
         revoke(h);
         assert!(!verified(h));
         assert!(w.revoked.has_changed().unwrap());
         // A fresh echo with the watch still live renews.
-        assert_eq!(offered(h, true, &d), Ok(()));
+        assert_eq!(offered(h, true, true), Ok(()));
         // The server no longer echoes private-v0: lost, and told once.
         w.revoked.borrow_and_update();
-        assert_eq!(offered(h, false, &d), Err(UNSUPPORTED));
+        assert_eq!(offered(h, false, true), Err(UNSUPPORTED));
         assert!(w.revoked.has_changed().unwrap());
         w.revoked.borrow_and_update();
-        assert_eq!(offered(h, false, &d), Err(UNSUPPORTED));
+        assert_eq!(offered(h, false, true), Err(UNSUPPORTED));
         assert!(!w.revoked.has_changed().unwrap());
         // An owner change fences, whatever the echo.
-        assert_eq!(offered(h, true, &d), Ok(()));
-        d.settings.owner_changed = true;
-        assert_eq!(offered(h, true, &d), Err(OWNER_CHANGED));
+        assert_eq!(offered(h, true, true), Ok(()));
+        assert_eq!(offered(h, true, false), Err(OWNER_CHANGED));
         assert!(!verified(h));
         drop(w);
         // No live watch: a fresh echo alone does not verify.
-        d.settings.owner_changed = false;
-        assert_eq!(offered(h, true, &d), Err(UNSUPPORTED));
+        assert_eq!(offered(h, true, true), Err(UNSUPPORTED));
     }
 
     #[test]
