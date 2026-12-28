@@ -265,6 +265,21 @@ impl Profile {
             _ => {}
         }
         let op: Operation = serde_json::from_value(json!(method)).map_err(|_| INVALID)?;
+        // Approvals are the profile's, not one Group's: no groupId, so never
+        // ask for a Group pass and never pick a Group. The profile's own
+        // handling spans every Group the owner's bots are in.
+        if matches!(
+            op,
+            Operation::ApprovalsList
+                | Operation::ApprovalsDecide
+                | Operation::ApprovalsRevise
+                | Operation::ApprovalsEnd
+        ) {
+            return match self.request(op, input).await {
+                Err(PASS_REQUIRED) => Err(UNAVAILABLE),
+                other => other,
+            };
+        }
         if !matches!(
             op,
             Operation::List
@@ -277,6 +292,17 @@ impl Profile {
                 | Operation::RolesRemove
                 | Operation::RightsRead
                 | Operation::RightsSave
+                | Operation::PrivateChannels
+                | Operation::PrivateList
+                | Operation::PrivateStart
+                | Operation::PrivateOpen
+                | Operation::PrivateHistory
+                | Operation::PrivateSend
+                | Operation::PrivatePeople
+                | Operation::PrivatePreview
+                | Operation::PrivateStatus
+                | Operation::PrivateDraftsList
+                | Operation::PrivateDraftsSave
                 | Operation::Open
                 | Operation::History
                 | Operation::Send

@@ -1,4 +1,6 @@
 mod audience;
+mod drafts;
+mod private;
 mod roles;
 pub use roles::METHODS as PERMISSION_METHODS;
 mod bots;
@@ -658,6 +660,17 @@ pub(crate) async fn dispatch(profile: &mut Profile, op: Operation, input: &str) 
         Operation::RolesRemove => Box::pin(roles::remove(profile, input)).await,
         Operation::RightsRead => Box::pin(roles::read(profile, input)).await,
         Operation::RightsSave => Box::pin(roles::save_rights(profile, input)).await,
+        Operation::PrivateChannels => Box::pin(private::channels(profile, input)).await,
+        Operation::PrivateList => Box::pin(private::list(profile, input)).await,
+        Operation::PrivateStart => Box::pin(private::start(profile, input)).await,
+        Operation::PrivateOpen => Box::pin(private::open(profile, input)).await,
+        Operation::PrivateHistory => Box::pin(private::history(profile, input)).await,
+        Operation::PrivateSend => Box::pin(private::send(profile, input)).await,
+        Operation::PrivatePeople => Box::pin(private::people(profile, input)).await,
+        Operation::PrivatePreview => Box::pin(private::preview(profile, input)).await,
+        Operation::PrivateStatus => Box::pin(private::status(profile, input)).await,
+        Operation::PrivateDraftsList => Box::pin(drafts::list(profile, input)).await,
+        Operation::PrivateDraftsSave => Box::pin(drafts::save(profile, input)).await,
         Operation::Open => open(profile, object(input)?).await,
         Operation::Send => outbox::send(profile, input).await,
         Operation::Invite => Box::pin(commands::invite(profile, input)).await,
@@ -786,13 +799,45 @@ pub struct Watch {
     read_sync: bool,
     resumable: bool,
     hosted_renewal: Option<HostedRenewal>,
+    /// Notices already decided, written before reading the socket again.
+    pending: std::collections::VecDeque<Value>,
+    /// Held while this watch verifies private conversations for its Group.
+    private: Option<private::Verified>,
+}
+
+/// Until the Group's native authority is revoked; never without one.
+async fn revocation(private: &mut Option<private::Verified>) {
+    if let Some(v) = private {
+        if v.revoked.changed().await.is_ok() {
+            return;
+        }
+    }
+    std::future::pending::<()>().await
+}
+
+/// A `permissions` notice. It says what to read again, never what changed.
+fn permissions(handle: &str, what: &str) -> Value {
+    json!({"ev":"groups.changed","reason":"permissions","what":what,"groupId":handle})
 }
 
 impl Watch {
     /// The next `groups.changed` (or `pass.needed` for hosted credential
     /// renewal) event. An error ends the watch.
     pub async fn next(&mut self) -> Result<Value> {
+        let result = self.next_event().await;
+        if result.is_err() && self.private.take().is_some() {
+            // Disconnected: features are unverified until a fresh offer, and
+            // other watches of the Group are told. This one ends (`ended`).
+            private::revoke(&self.handle);
+        }
+        result
+    }
+
+    async fn next_event(&mut self) -> Result<Value> {
         loop {
+            if let Some(event) = self.pending.pop_front() {
+                return Ok(event);
+            }
             let can_reauth = self.subscription.can_reauth();
             let current_expires = self.subscription.pass_expires();
             let renew_at = self.subscription.renew_at();
@@ -814,6 +859,7 @@ impl Watch {
                     Event(spaces_client::Result<spaces_client::LiveEvent>),
                     PassSupplied,
                     RenewDue,
+                    Revoked,
                 }
                 let step = tokio::select! {
                     ev = self.subscription.next_live() => Step::Event(ev),
@@ -830,9 +876,11 @@ impl Watch {
                             None => std::future::pending().await,
                         }
                     } => Step::RenewDue,
+                    () = revocation(&mut self.private) => Step::Revoked,
                 };
                 match step {
                     Step::Event(ev) => ev?,
+                    Step::Revoked => return Ok(permissions(&self.handle, "rights")),
                     Step::PassSupplied => {
                         if let Some(pass) = renewal.newer_pass(current_expires) {
                             let refused = renewal.admission.refused();
@@ -853,7 +901,14 @@ impl Watch {
                     }
                 }
             } else {
-                self.subscription.next_live().await?
+                tokio::select! {
+                    ev = self.subscription.next_live() => ev?,
+                    // Revoked elsewhere (a feature no longer offered, an owner
+                    // change): already invalidated, now told.
+                    () = revocation(&mut self.private) => {
+                        return Ok(permissions(&self.handle, "rights"));
+                    }
+                }
             };
             match event {
                 spaces_client::LiveEvent::Message {
@@ -883,6 +938,15 @@ impl Watch {
                     channels_added,
                     channels_removed,
                 } => {
+                    // A revision may change roles, rights, members or the
+                    // owner, and it does not say which: invalidate first, then
+                    // tell, after the revision itself. This watch has already
+                    // heard its own revocation.
+                    private::revoke(&self.handle);
+                    if let Some(v) = self.private.as_mut() {
+                        v.revoked.borrow_and_update();
+                    }
+                    self.pending.push_back(permissions(&self.handle, "rights"));
                     let mut event = json!({
                         "ev":"groups.changed","groupId":self.handle,
                         "reason":"revision","revision":revision.to_string()
@@ -898,6 +962,22 @@ impl Watch {
                         }
                     }
                     return Ok(event);
+                }
+                spaces_client::LiveEvent::Private {
+                    channel,
+                    conversation,
+                } => {
+                    // Only a watch that verified private on this server.
+                    if self.private.is_some() {
+                        let mut event = permissions(&self.handle, "private");
+                        if let Some(channel) = channel {
+                            event["channelId"] = json!(hex::encode(channel));
+                        }
+                        if let Some(conversation) = conversation {
+                            event["conversationId"] = json!(hex::encode(conversation));
+                        }
+                        return Ok(event);
+                    }
                 }
                 spaces_client::LiveEvent::Read { channel, max_read } => {
                     if self.read_sync {
@@ -919,6 +999,12 @@ impl Watch {
                 }
             }
         }
+    }
+
+    /// Whether this watch's server offers private conversations, verified on
+    /// its session and not fenced by an owner change. False once it ended.
+    pub fn private(&self) -> bool {
+        self.private.is_some()
     }
 
     pub fn group_id(&self) -> &str {
@@ -983,7 +1069,14 @@ pub(crate) async fn watch(profile: &mut Profile, input: &str) -> Result<(Value, 
             None
         }
     };
-    let client = connect(&profile.groups, &req.group_id).await?;
+    let mut client = connect(&profile.groups, &req.group_id).await?;
+    // Offered on this session and not fenced by an owner change. Settings that
+    // cannot be read leave it unoffered: fail closed.
+    let has_private = client.supports_private()
+        && client
+            .group_directory()
+            .await
+            .is_ok_and(|d| !d.settings.owner_changed);
     let opts_channels: Vec<(Id, Option<u64>)> = channels
         .iter()
         .map(|id| {
@@ -1017,6 +1110,9 @@ pub(crate) async fn watch(profile: &mut Profile, input: &str) -> Result<(Value, 
         })
         .collect();
     let mut reply = json!({"groupId":req.group_id,"channels":listed});
+    if has_private {
+        reply["private"] = json!(true);
+    }
     if resumable {
         reply["revision"] = json!(ack.revision.to_string());
         if !ack.not_live.is_empty() {
@@ -1024,6 +1120,8 @@ pub(crate) async fn watch(profile: &mut Profile, input: &str) -> Result<(Value, 
             reply["notLive"] = json!({"channelIds":ids,"reason":"server_update"});
         }
     }
+    // Verified once subscribed on a server that echoed `private-v0`.
+    let verified = has_private.then(|| private::Verified::new(&req.group_id));
     Ok((
         reply,
         Watch {
@@ -1033,6 +1131,8 @@ pub(crate) async fn watch(profile: &mut Profile, input: &str) -> Result<(Value, 
             read_sync: req.read_sync,
             resumable,
             hosted_renewal,
+            pending: std::collections::VecDeque::new(),
+            private: verified,
         },
     ))
 }

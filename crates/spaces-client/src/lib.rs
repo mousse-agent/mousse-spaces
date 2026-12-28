@@ -6,6 +6,7 @@ mod genesis;
 pub use genesis::GenesisStatus;
 mod outline;
 mod pairing;
+pub mod private;
 mod renew;
 pub use bot::{BotClient, Mention, Mentions, ReplyStatus};
 pub use outline::Outline;
@@ -70,6 +71,9 @@ pub enum Error {
     UpdateRequired,
     #[error("reset_required")]
     ResetRequired,
+    /// A private send named an epoch whose readers changed: nothing was stored.
+    #[error("readers_changed")]
+    ReadersChanged,
 }
 impl From<wire::Invalid> for Error {
     fn from(_: wire::Invalid) -> Self {
