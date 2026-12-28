@@ -683,6 +683,10 @@ pub(crate) async fn dispatch(profile: &mut Profile, op: Operation, input: &str) 
         | Operation::ApprovalsDecide
         | Operation::ApprovalsRevise
         | Operation::ApprovalsEnd => Box::pin(owner_ops::approvals(profile, op, input)).await,
+        Operation::OwnerRequests
+        | Operation::OwnerCommit
+        | Operation::OwnerJournalRead
+        | Operation::OwnerJournalAppend => Box::pin(owner_ops::requests(profile, op, input)).await,
         Operation::PrivateDraftsList => Box::pin(drafts::list(profile, input)).await,
         Operation::PrivateDraftsSave => Box::pin(drafts::save(profile, input)).await,
         Operation::Open => open(profile, object(input)?).await,

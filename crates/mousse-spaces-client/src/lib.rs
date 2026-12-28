@@ -133,6 +133,15 @@ pub enum Operation {
     ApprovalsRevise,
     #[serde(rename = "groups.approvals.end")]
     ApprovalsEnd,
+    /// Desktop only (version 2): the trusted runtime's request source.
+    #[serde(rename = "groups.owner.requests")]
+    OwnerRequests,
+    #[serde(rename = "groups.owner.commit")]
+    OwnerCommit,
+    #[serde(rename = "groups.owner.journal.read")]
+    OwnerJournalRead,
+    #[serde(rename = "groups.owner.journal.append")]
+    OwnerJournalAppend,
     #[serde(rename = "groups.private.drafts.list")]
     PrivateDraftsList,
     #[serde(rename = "groups.private.drafts.save")]

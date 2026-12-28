@@ -37,7 +37,12 @@ fn unix_ms() -> Result<u64> {
 
 fn group_of(input: &str) -> Result<String> {
     let raw: Value = serde_json::from_str(input).map_err(|_| INVALID)?;
-    let group = raw.get("groupId").and_then(Value::as_str).ok_or(INVALID)?;
+    // A `RequestWrite` names its Group inside its operation.
+    let group = raw
+        .get("groupId")
+        .or_else(|| raw.pointer("/operation/input/groupId"))
+        .and_then(Value::as_str)
+        .ok_or(INVALID)?;
     if group.is_empty() || group.len() > 256 {
         return Err(INVALID);
     }
@@ -75,7 +80,8 @@ async fn general(client: &mut spaces_client::Client<'_, crate::profile::Binding>
         .ok_or(CANNOT_CHECK)
 }
 
-/// `groups.requests.list|cancel|confirm|mine`.
+/// `groups.requests.list|cancel|confirm|mine` and the desktop's
+/// `groups.owner.requests|commit|journal.read|journal.append`.
 pub(super) async fn requests(profile: &mut Profile, op: Operation, input: &str) -> Result<Value> {
     let handle = group_of(input)?;
     private_entry(profile, &handle)?;
@@ -92,6 +98,10 @@ pub(super) async fn requests(profile: &mut Profile, op: Operation, input: &str) 
         Operation::RequestsCancel => requests::cancel(&mut io, input, now).await,
         Operation::RequestsConfirm => requests::confirm(&mut io, input, now).await,
         Operation::RequestsMine => requests::mine(&mut io, input, now).await,
+        Operation::OwnerRequests => requests::owner_requests(&mut io, input).await,
+        Operation::OwnerCommit => requests::owner_commit(&mut io, input, now).await,
+        Operation::OwnerJournalRead => requests::journal_read(&mut io, input).await,
+        Operation::OwnerJournalAppend => requests::journal_append(&mut io, input).await,
         _ => Err(INVALID),
     }
 }
