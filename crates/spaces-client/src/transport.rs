@@ -161,7 +161,7 @@ pub fn resolve_name_for_tests(host: &str, ips: Vec<std::net::IpAddr>) {
 }
 
 /// Every address `host` has.
-pub(crate) async fn resolve(host: &str, port: u16) -> Result<Vec<SocketAddr>> {
+async fn resolve(host: &str, port: u16) -> Result<Vec<SocketAddr>> {
     #[cfg(feature = "test-names")]
     {
         let named = TEST_NAMES

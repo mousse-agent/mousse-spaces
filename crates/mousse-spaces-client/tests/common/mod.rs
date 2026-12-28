@@ -172,13 +172,7 @@ async fn serve_as(
     let issuer_key = KeyPair::generate().unwrap();
     let root = ca.self_signed(&issuer_key).unwrap();
     let tls = KeyPair::generate().unwrap();
-    // Named for its address and for the host it expects, so a client that
-    // checks the name against its CA can dial it by either.
-    let mut names = vec![ip.to_string()];
-    if host != ip.to_string() {
-        names.push(host.to_owned());
-    }
-    let cert = CertificateParams::new(names)
+    let cert = CertificateParams::new(vec![ip.to_string()])
         .unwrap()
         .signed_by(&tls, &Issuer::new(ca, issuer_key))
         .unwrap();
