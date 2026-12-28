@@ -3,6 +3,7 @@
 mod bot;
 mod directory;
 mod genesis;
+pub use genesis::GenesisStatus;
 mod outline;
 mod pairing;
 mod renew;
