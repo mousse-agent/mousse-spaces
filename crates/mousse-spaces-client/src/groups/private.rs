@@ -1558,7 +1558,7 @@ fn kept_asks(db: &Connection, scope: &str, op: &str, bots: &[Id]) -> Result<Vec<
 
 /// Whether a failure means the asks can never be recorded from here: this
 /// person or device was removed, or the conversation isn't theirs any more.
-fn asks_gone(f: Failure) -> bool {
+pub(super) fn asks_gone(f: Failure) -> bool {
     f == crate::DENIED || f.code() == "not_available"
 }
 
