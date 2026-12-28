@@ -5,6 +5,7 @@ mod bots;
 mod commands;
 mod creation;
 mod devices;
+mod genesis;
 mod hosted;
 mod join;
 pub use join::preview_hosted_join;
@@ -322,6 +323,7 @@ async fn list(profile: &mut Profile, req: List) -> Result<Value> {
         Home::Plus(hosted) => hosted.address(),
         Home::Private(server) => Some(server.address.clone()),
     };
+    let mut reached = false;
     let reported = req.unreachable.filter(|u| u.group_id == entry.handle);
     let group = if let Some(Unreachable { code, .. }) = reported {
         // Plus does not know this person in the Group: leave it out.
@@ -342,7 +344,10 @@ async fn list(profile: &mut Profile, req: List) -> Result<Value> {
             profile.silent.extend(address);
         }
         match seen {
-            Ok(Some(d)) => Some(directory(&profile.db, &entry.handle, d, false, false)?),
+            Ok(Some(d)) => {
+                reached = true;
+                Some(directory(&profile.db, &entry.handle, d, false, false)?)
+            }
             Ok(None) => None,
             // Plus still lists the Space for this person: show it as discovered,
             // so opening it reports why. Otherwise leave it out.
@@ -354,6 +359,10 @@ async fn list(profile: &mut Profile, req: List) -> Result<Value> {
     let mut result = json!({"groups":Vec::from_iter(group)});
     if at + 1 < shown.len() || !discovered.is_empty() {
         result["next"] = json!(entry.handle);
+    }
+    if reached {
+        let handle = entry.handle.clone();
+        genesis::retry(profile, &handle).await;
     }
     Ok(result)
 }

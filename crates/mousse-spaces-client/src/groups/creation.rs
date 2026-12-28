@@ -437,7 +437,9 @@ async fn submit(profile: &mut Profile, op_id: &str) -> Result<Value> {
         Err(spaces_client::Error::Transport) => return Ok(json!({"state":"pending"})),
         Err(e) => return Ok(json!({"state":"failed","errorCode":crate::Failure::from(e).code()})),
     };
-    finish(profile, &server, op_id, created, owner)
+    let done = finish(profile, &server, op_id, created, owner)?;
+    super::genesis::submit_after_create(profile, &done).await;
+    Ok(done)
 }
 
 /// Record and enroll a created Group, and report it.
@@ -450,6 +452,8 @@ fn finish(
 ) -> Result<Value> {
     // First, so an ID the server may not use is never saved.
     let handle = profile.bind(server, created.group, owner)?;
+    // A create resolved through status is journaled too; groups.list sends it.
+    let _ = super::genesis::journal(&profile.db, &handle);
     profile.db.execute(
         "UPDATE creations SET grp=?,state='created' WHERE op_id=?",
         params![created.group, op_id],
