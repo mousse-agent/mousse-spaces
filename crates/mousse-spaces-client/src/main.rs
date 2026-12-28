@@ -415,7 +415,7 @@ async fn serve(
                     // ran (a restart) get their cards now, once.
                     if let Ok(value) = &result {
                         if let Some(group) = value["groupId"].as_str() {
-                            p.raise_approvals(&group.to_owned(), None).await;
+                            p.raise_approvals(group, None).await;
                         }
                     }
                     // Hosted Groups raise pass events before the reply to `groups.watch`.

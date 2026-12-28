@@ -91,7 +91,6 @@ async fn a_request_raises_one_card_once_and_never_for_a_stale_or_unallowed_asker
             },
         )
         .unwrap();
-    drop(mina_session);
     drop(store);
     let (endpoint, stop, server) = serve(Service::open(data.path()).unwrap()).await;
 

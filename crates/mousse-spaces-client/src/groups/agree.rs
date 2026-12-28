@@ -256,6 +256,17 @@ fn decode(plain: &[u8]) -> Result<Record> {
     serde_json::from_slice(plain).map_err(|_| CANNOT_CHECK)
 }
 
+impl Native<'_> {
+    async fn write_plain(
+        &mut self,
+        expected: &Hash,
+        intent: &Hash,
+        plain: &[u8],
+    ) -> Result<Appended> {
+        Ok(with_io!(self, io => io.write(STREAM, expected, intent, plain, true).await))
+    }
+}
+
 impl Ports for Native<'_> {
     async fn live(&mut self, group: &str, bot: &str) -> Result<Live> {
         if group != self.handle {
@@ -312,11 +323,11 @@ impl Ports for Native<'_> {
         let Ok(plain) = serde_json::to_vec(record) else {
             return Appended::Unknown;
         };
-        let written: Result<Appended> = async {
-            Ok(with_io!(self, io => io.write(STREAM, expected, intent, &plain, true).await))
-        }
-        .await;
-        written.unwrap_or(Appended::Unknown)
+        // Through a method, not an async block: a block would capture
+        // `self.profile.db` by shared reference and stop being Send.
+        self.write_plain(expected, intent, &plain)
+            .await
+            .unwrap_or(Appended::Unknown)
     }
     async fn grant(&mut self, record: &Record) -> Result<()> {
         let s = &record.settled;

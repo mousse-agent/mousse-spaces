@@ -228,7 +228,8 @@ async fn the_owner_stream_survives_a_killed_client_and_ends_with_the_membership(
     nothing_made_up(&mut p, &handle);
 
     // Jo is removed: nothing new is written any more.
-    let mut owner = e.open(&key(3), g.group).await.unwrap();
+    let owner_key = key(3);
+    let mut owner = e.open(&owner_key, g.group).await.unwrap();
     owner
         .command([9; 16], spaces_core::wire::Action::RemoveMember(jo))
         .await
@@ -413,10 +414,12 @@ async fn receipts_and_publications_survive_a_killed_client_and_end_with_the_owne
 
     // The Group's owner changes (Mina hands it to Sam): a new receipt is refused.
     let op_id = [42u8; 16];
-    let successor = e.open(&key(5), g.group).await.unwrap();
+    let successor_key = key(5);
+    let successor = e.open(&successor_key, g.group).await.unwrap();
     let acceptance = successor.accept_ownership(op_id).unwrap();
     drop(successor);
-    let mut owner = e.open(&key(3), g.group).await.unwrap();
+    let owner_key = key(3);
+    let mut owner = e.open(&owner_key, g.group).await.unwrap();
     owner
         .command(
             op_id,
