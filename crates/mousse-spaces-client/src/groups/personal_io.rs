@@ -97,6 +97,63 @@ fn definitive(f: Failure) -> bool {
     )
 }
 
+/// Local mode: each role member's join from the server's own record of the
+/// revision at which they were last added. A server without it can't show
+/// which joins were agreed: `cannot_check`.
+fn local_joins(group: &Id, list: &spaces_core::wire::roles::RoleList) -> Result<Vec<Role>> {
+    list.roles
+        .iter()
+        .map(|r| {
+            if r.joined.len() != r.members.len() {
+                return Err(CANNOT_CHECK);
+            }
+            let id = hex::encode(r.id);
+            Ok(Role {
+                joins: r
+                    .members
+                    .iter()
+                    .zip(&r.joined)
+                    .map(|(m, at)| personal::Join {
+                        role: id.clone(),
+                        stay: hex::encode(m),
+                        join_id: personal::join_id(group, &r.id, m, *at),
+                    })
+                    .collect(),
+                id,
+            })
+        })
+        .collect()
+}
+
+/// Keeper mode: the log's confirmed joins, which must agree with the
+/// server's roles exactly.
+fn confirmed_joins(
+    list: &spaces_core::wire::roles::RoleList,
+    verified: &[personal::Join],
+) -> Result<Vec<Role>> {
+    let mut roles = Vec::with_capacity(list.roles.len());
+    for r in &list.roles {
+        let id = hex::encode(r.id);
+        let joins: Vec<personal::Join> =
+            verified.iter().filter(|j| j.role == id).cloned().collect();
+        let mut shown: Vec<String> = r.members.iter().map(hex::encode).collect();
+        let mut confirmed: Vec<String> = joins.iter().map(|j| j.stay.clone()).collect();
+        shown.sort();
+        confirmed.sort();
+        if shown != confirmed {
+            return Err(CANNOT_CHECK);
+        }
+        roles.push(Role { id, joins });
+    }
+    if verified
+        .iter()
+        .any(|j| !roles.iter().any(|r| r.id == j.role))
+    {
+        return Err(CANNOT_CHECK);
+    }
+    Ok(roles)
+}
+
 /// Every current role join, from the keeper log's confirmed history (D6):
 /// `joinId` is `personal::join_id` over the confirmed position of the entry
 /// that last added the member to the role. PENDING integration: on the
@@ -135,11 +192,10 @@ impl Ports for Live<'_> {
         if d.my_member_id != self.me {
             return Err(personal::ACCESS_DENIED);
         }
-        // RELEASE BLOCKER, not a scope decision: an ordinary member who owns
-        // a personal bot has no verified view of role joins to consent to.
-        // The fix belongs to the limited-disclosure review (a verified
-        // consent view for non-editors). Until then: cannot_check.
-        if !matches!(d.role.as_str(), "owner" | "admin") {
+        // The verified genesis decides the mode. None, or one the owner or
+        // creating device has moved away from: no verified authority.
+        let genesis = client.genesis_status().await?.ok_or(CANNOT_CHECK)?;
+        if genesis.owner_changed {
             return Err(CANNOT_CHECK);
         }
         let list = client.roles().await?;
@@ -148,30 +204,27 @@ impl Ports for Live<'_> {
             .iter()
             .find(|m| m.role == "owner")
             .ok_or(CANNOT_CHECK)?;
-        // Joins only from the keeper log's confirmed history, never from
-        // the server's revision. The server's roles must agree with it.
-        let verified = verified_joins(self.profile, &self.scope).await?;
-        let mut roles = Vec::with_capacity(list.roles.len());
-        for r in &list.roles {
-            let id = hex::encode(r.id);
-            let joins: Vec<personal::Join> =
-                verified.iter().filter(|j| j.role == id).cloned().collect();
-            let mut shown: Vec<String> = r.members.iter().map(hex::encode).collect();
-            let mut confirmed: Vec<String> = joins.iter().map(|j| j.stay.clone()).collect();
-            shown.sort();
-            confirmed.sort();
-            if shown != confirmed {
-                return Err(CANNOT_CHECK);
-            }
-            roles.push(Role { id, joins });
-        }
-        // Nothing the log confirms may be missing from the server's roles.
-        if verified
-            .iter()
-            .any(|j| !roles.iter().any(|r| r.id == j.role))
-        {
+        if genesis.record.owner_stay != owner.id {
             return Err(CANNOT_CHECK);
         }
+        let roles = match genesis.record.keepers {
+            // Local mode: the Group's one server is its authority. A join is
+            // the server revision at which the member was last added to the
+            // role (`role.list` key 4), readable by every member.
+            None => local_joins(&d.group_id, &list)?,
+            // Keeper mode: only the keeper log's confirmed history, never
+            // the server's revision.
+            Some(_) => {
+                // RELEASE BLOCKER, not a scope decision: an ordinary member
+                // has no verified view of the log's role joins to consent
+                // to (limited-disclosure review). Until then: cannot_check.
+                if !matches!(d.role.as_str(), "owner" | "admin") {
+                    return Err(CANNOT_CHECK);
+                }
+                let verified = verified_joins(self.profile, &self.scope).await?;
+                confirmed_joins(&list, &verified)?
+            }
+        };
         Ok(Snapshot {
             group_id: self.scope.clone(),
             roles_version: list.revision,
@@ -288,6 +341,56 @@ impl Ports for Live<'_> {
             .run(op, request, || Action::WithdrawPersonalBot(bot), None)
             .await
         {
+            Step::Done(_) => Step::Done(()),
+            Step::Uncertain => Step::Uncertain,
+            Step::Refused(f) => Step::Refused(f),
+        }
+    }
+
+    async fn place(&mut self, op: &str, bot: Id, channel: &str) -> Step<()> {
+        let Ok(channel) = super::fixed::<16>(channel) else {
+            return Step::Refused(INVALID);
+        };
+        let Ok(mut client) = connect(&self.profile.groups, &self.scope).await else {
+            return Step::Uncertain;
+        };
+        let Ok(d) = client.group_directory().await else {
+            return Step::Uncertain;
+        };
+        if d.channels.iter().any(|c| c.id == channel && c.is_general) {
+            return Step::Done(());
+        }
+        let info = match client.channel_info(channel).await {
+            Ok(info) => info,
+            Err(spaces_client::Error::Denied) => return Step::Refused(personal::ACCESS_DENIED),
+            Err(_) => return Step::Uncertain,
+        };
+        if info.bot_ids.contains(&bot) {
+            return Step::Done(());
+        }
+        let mut bots = info.bot_ids.clone();
+        bots.push(bot);
+        bots.sort_unstable();
+        let selection = spaces_core::Selection {
+            name: info.summary.name.clone(),
+            members: info.member_ids.clone(),
+            bots,
+        };
+        drop(client);
+        let request = serde_json::json!({"kind":"personal.place","opId":op,
+            "botId":hex::encode(bot),"channelId":hex::encode(channel)})
+        .to_string();
+        let make = || {
+            Action::UpdateChannel(
+                channel,
+                spaces_core::Selection {
+                    name: selection.name.clone(),
+                    members: selection.members.clone(),
+                    bots: selection.bots.clone(),
+                },
+            )
+        };
+        match self.run(op, request, make, None).await {
             Step::Done(_) => Step::Done(()),
             Step::Uncertain => Step::Uncertain,
             Step::Refused(f) => Step::Refused(f),
