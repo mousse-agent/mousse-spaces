@@ -698,6 +698,24 @@ impl Live<'_> {
     }
 }
 
+/// The latest sealed record of this member's own personal `bot`, read and
+/// verified from their owner stream, or `None` when there is none yet. The
+/// caller compares its version with the server's `personal.rights.version`
+/// from the same read it builds on (`policy_local`); `Live::rights` is the
+/// same reader with that check made on a fresh read.
+pub(super) async fn sealed_rights(
+    profile: &mut Profile,
+    scope: &str,
+    bot: Id,
+) -> Result<Option<(u64, personal::Admission)>> {
+    let mut live = Live::open(profile, scope).await?;
+    if !live.mine(bot).await? {
+        return Err(personal::ACCESS_DENIED);
+    }
+    let plains = live.sealed().await?;
+    super::personal_rights::latest(&plains, &hex::encode(bot))
+}
+
 /// `groups.rights.read` of the owner's own personal bot: the owner
 /// projection of the verified sealed record. Never a server holder list.
 pub(super) async fn owner_read(profile: &mut Profile, group: &str, bot: &str) -> Result<Value> {
