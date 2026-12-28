@@ -3,6 +3,7 @@ mod agreements;
 mod approval_source;
 mod approval_trigger;
 mod approvals;
+mod asks;
 mod audience;
 mod drafts;
 mod private;
@@ -22,6 +23,8 @@ pub use join::preview_hosted_join;
 mod approval_trigger_live;
 #[cfg(test)]
 mod approvals_live;
+#[cfg(test)]
+mod asks_live;
 mod authority;
 mod handoff;
 mod outbox;
