@@ -24,8 +24,12 @@ const UNCERTAIN: Failure = Failure("uncertain");
 struct Invitation {
     group: Id,
     invite: Id,
+    // Read by the trust checks' tests; preview now reads the link itself.
+    #[allow(dead_code)]
     expires: u64,
+    #[allow(dead_code)]
     host: String,
+    #[allow(dead_code)]
     fingerprint: [u8; 32],
     server: Arc<Endpoint>,
 }

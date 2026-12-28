@@ -12,6 +12,7 @@ use spaces_core::{rights::AnswerRight, wire::Action, Command, Id};
 use spaces_store::Service;
 
 #[path = "../../tests/common/mod.rs"]
+#[allow(clippy::duplicate_mod)]
 mod common;
 
 const BOT_SECRET: [u8; 32] = [21; 32];
@@ -180,7 +181,8 @@ async fn a_request_raises_one_card_once_and_never_for_a_stale_or_unallowed_asker
     // loses the right to ask the bot. No card.
     let mut sam_p = open(roots[2].path(), 7, 5);
     let second = ask(&mut sam_p, &general, bot, "q-2", "And the menu?").await;
-    let mut admin = endpoint.open(&key(3), g.group).await.unwrap();
+    let admin_key = key(3);
+    let mut admin = endpoint.open(&admin_key, g.group).await.unwrap();
     admin
         .command(
             [7; 16],
