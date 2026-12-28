@@ -258,6 +258,10 @@ pub struct Stored {
     /// Hex signed `wire::requests::Slip` that started it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub slip: Option<String>,
+    /// Hex signed `wire::requests::Step`s after the slip, oldest first, so
+    /// the chain can be verified again from this record alone.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub steps: Vec<String>,
 }
 
 // ——— Operations and writes (desktop `Identity`, `RequestWrite`) ———
@@ -882,6 +886,7 @@ pub fn plan_commit(
                 },
                 step: None,
                 slip: None,
+                steps: Vec::new(),
             });
         }
     }
@@ -1365,6 +1370,7 @@ mod tests {
             record: r,
             step: Some(STEP.into()),
             slip: None,
+            steps: Vec::new(),
         }
     }
 
@@ -1503,6 +1509,7 @@ mod tests {
             record: r,
             step: None,
             slip: None,
+            steps: Vec::new(),
         }]);
         let op = Operation::Mine(RequestInput {
             group_id: "g".into(),
@@ -1678,6 +1685,7 @@ mod stream_tests {
             },
             step: None,
             slip: None,
+            steps: Vec::new(),
         }
     }
 
