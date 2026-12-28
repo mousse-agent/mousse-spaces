@@ -1,0 +1,204 @@
+//! `private.*` requests from an authenticated member socket (stage 4 draft).
+//!
+//! Every kind is refused with `access_denied` unless the private gate is
+//! open. The server never sees plaintext: only signed ciphertext, and key
+//! records whose signature and addressing it checks but cannot open.
+use spaces_core::{
+    wire::{
+        self,
+        private::{
+            Add, Changed, Conversation, DeviceKey, DeviceKeys, Devices, Enroll, Enrolled, Entry,
+            List, Listing, Open, Opened, Rekey, Remove, Replier, Send as Reply, Sent, Start,
+        },
+    },
+    Id, PublicKey,
+};
+use spaces_store::{EpochKey, RemoteSession};
+
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+/// Room for the reply's framing.
+const ROOM: usize = wire::FRAME - 1024;
+
+/// A key record that does not decode, verify, or name this conversation and epoch.
+#[derive(Debug)]
+pub(crate) struct InvalidRecord;
+impl std::fmt::Display for InvalidRecord {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("invalid_record")
+    }
+}
+impl std::error::Error for InvalidRecord {}
+
+fn open_gate() -> Result<()> {
+    if crate::gate::enabled() {
+        Ok(())
+    } else {
+        Err(spaces_store::Error::from(spaces_core::Error::Denied).into())
+    }
+}
+
+fn fits(body: Vec<u8>) -> Result<Vec<u8>> {
+    // Refused rather than cut short.
+    if body.len() > ROOM {
+        return Err(spaces_store::Error::from(spaces_core::Error::Limit).into());
+    }
+    Ok(body)
+}
+
+/// Whom `record` was sealed for, once it is signed and names this Group,
+/// conversation and epoch. The store checks they are the readers and bots.
+fn sealed_for(group: Id, id: Id, epoch: u64, record: Vec<u8>) -> Result<EpochKey> {
+    let r = spaces_seal::KeyRecord::decode(&record).map_err(|_| InvalidRecord)?;
+    r.verify().map_err(|_| InvalidRecord)?;
+    if r.group != group || r.conversation != id || r.epoch != epoch {
+        return Err(InvalidRecord.into());
+    }
+    Ok(EpochKey {
+        readers: r.readers,
+        bots: r.bots,
+        record,
+    })
+}
+
+pub(crate) fn list(session: &RemoteSession<'_>, body: &[u8]) -> Result<Vec<u8>> {
+    open_gate()?;
+    let r = List::decode(body)?;
+    let conversations = session
+        .private_list(r.channel)?
+        .into_iter()
+        .map(|row| Conversation {
+            id: row.id,
+            channel: row.channel,
+            under: row.under,
+            starter: row.starter,
+            head: row.head,
+            floor: row.floor,
+            count: row.count,
+            unread: row.unread,
+            last: row.last,
+            repliers: row
+                .repliers
+                .into_iter()
+                .map(|r| match r {
+                    spaces_store::Replier::Member(member) => Replier { member, bot: None },
+                    spaces_store::Replier::Bot { bot, member } => Replier {
+                        member,
+                        bot: Some(bot),
+                    },
+                })
+                .collect(),
+            reads_from: row.reads_from,
+            readers: row.readers,
+            bots: row.bots,
+            epoch: row.epoch,
+            audience_version: row.audience_version,
+        })
+        .collect();
+    fits(Listing { conversations }.encode())
+}
+
+pub(crate) fn start(session: &RemoteSession<'_>, group: Id, body: &[u8]) -> Result<Vec<u8>> {
+    open_gate()?;
+    let r = Start::decode(body)?;
+    let key = sealed_for(group, r.id, r.epoch, r.record)?;
+    // The bots chosen are the bots the key was sealed for.
+    if r.epoch != 1 || key.bots != r.bots {
+        return Err(InvalidRecord.into());
+    }
+    let seq = session.private_start(r.id, r.channel, r.under, &r.with, &r.first, &key)?;
+    Ok(Sent { seq }.encode())
+}
+
+pub(crate) fn send(session: &RemoteSession<'_>, body: &[u8]) -> Result<Vec<u8>> {
+    open_gate()?;
+    let r = Reply::decode(body)?;
+    let seq = session.private_send(r.id, r.epoch, &r.signed)?;
+    Ok(Sent { seq }.encode())
+}
+
+pub(crate) fn open(session: &RemoteSession<'_>, body: &[u8]) -> Result<Vec<u8>> {
+    open_gate()?;
+    let r = Open::decode(body)?;
+    let page = session.private_open(r.id, r.after)?;
+    let mut opened = Opened {
+        entries: page
+            .entries
+            .into_iter()
+            .map(|e| Entry {
+                seq: e.seq,
+                signed: e.signed,
+                epoch: e.epoch,
+            })
+            .collect(),
+        records: page.keys.into_iter().map(|k| k.record).collect(),
+        head: page.head,
+        floor: page.floor,
+    };
+    // Cut the oldest-first page to one frame; the reader asks again after
+    // its last seq while that is below `head`. Key records are never cut.
+    let mut body = opened.encode();
+    while body.len() > ROOM && opened.entries.len() > 1 {
+        let keep = opened.entries.len() / 2;
+        opened.entries.truncate(keep);
+        body = opened.encode();
+    }
+    fits(body)
+}
+
+pub(crate) fn add(session: &RemoteSession<'_>, body: &[u8]) -> Result<Vec<u8>> {
+    open_gate()?;
+    let r = Add::decode(body)?;
+    let epoch = session.private_add(r.id, r.member)?;
+    Ok(Changed { epoch }.encode())
+}
+
+pub(crate) fn remove(session: &RemoteSession<'_>, body: &[u8]) -> Result<Vec<u8>> {
+    open_gate()?;
+    let r = Remove::decode(body)?;
+    let epoch = session.private_remove(r.id, r.member)?;
+    Ok(Changed { epoch }.encode())
+}
+
+pub(crate) fn rekey(session: &RemoteSession<'_>, group: Id, body: &[u8]) -> Result<Vec<u8>> {
+    open_gate()?;
+    let r = Rekey::decode(body)?;
+    let key = sealed_for(group, r.id, r.epoch, r.record)?;
+    session.private_rekey(r.id, r.epoch, &key)?;
+    Ok(Changed { epoch: r.epoch }.encode())
+}
+
+/// Device keys of the members named who may read `place` (a channel, or a
+/// conversation the caller reads); a bot resolves to its owner's devices.
+pub(crate) fn devices(session: &RemoteSession<'_>, body: &[u8]) -> Result<Vec<u8>> {
+    open_gate()?;
+    let r = Devices::decode(body)?;
+    let devices = session
+        .private_devices(r.place, &r.members)?
+        .into_iter()
+        .map(|(member, device, seal, proof)| DeviceKey {
+            member,
+            device,
+            seal,
+            proof,
+        })
+        .collect();
+    fits(DeviceKeys { devices }.encode())
+}
+
+/// Keep the caller device's seal key once its proof checks: signed by this
+/// device, for this Group, naming this seal key. The store checks the member
+/// named is the caller and the device is theirs and active.
+pub(crate) fn enroll(
+    session: &RemoteSession<'_>,
+    group: Id,
+    device: PublicKey,
+    body: &[u8],
+) -> Result<Vec<u8>> {
+    open_gate()?;
+    let r = Enroll::decode(body)?;
+    let member = wire::private::enrolled_member(&r.proof, group, device, r.key)
+        .map_err(|_| spaces_store::Error::from(spaces_core::Error::Denied))?;
+    session.private_enroll(member, device, r.key, &r.proof)?;
+    Ok(Enrolled.encode())
+}

@@ -1,5 +1,6 @@
 //! The only signing entry points accept typed Space records.
 pub mod directory;
+pub mod private;
 mod signer;
 pub use signer::{Purpose, SpaceRecord, SpaceSigner};
 
@@ -58,6 +59,9 @@ pub const FEATURE_WATCH_RESUME: &str = "watch-resume";
 /// `right.read`, and checks a bot's reply against the right of the person it
 /// answers (`send` field 3). Echoed by every server that has it.
 pub const FEATURE_ROLES: &str = "roles-v1";
+/// Echoed in `challenge` field 2 only by servers whose private conversations
+/// gate is open: the `private.*` frames of [`private`]. Draft.
+pub const FEATURE_PRIVATE: &str = "private-v0";
 pub type Hash = [u8; 32];
 #[derive(Debug, thiserror::Error)]
 #[error("invalid_record")]

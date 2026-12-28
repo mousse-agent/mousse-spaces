@@ -608,6 +608,8 @@ fn failure(
             },
             0,
         ),
+        // A private send under an old key epoch; nothing was stored.
+        Some(Error::ReadersChanged) => ("readers_changed", 0),
         // Preserve policy outcomes such as a valid invite reaching capacity.
         // Storage conditions are private until the session is established.
         // A lookup must never read a storage fault as proof of absence.
@@ -739,11 +741,16 @@ impl Engine {
                     ("update_required", 0)
                 } else if err.is::<ResetRequired>() {
                     ("reset_required", 0)
+                } else if err.is::<crate::private::InvalidRecord>() {
+                    ("invalid_record", 0)
                 } else {
                     failure(err.downcast_ref::<spaces_store::Error>(), established, find)
                 };
                 // A stale continuation can restart at page one on this socket.
-                if !(established && request.kind == "channel.list" && code == "stale_revision") {
+                // So can a private send after the readers changed.
+                let recoverable = (request.kind == "channel.list" && code == "stale_revision")
+                    || (request.kind == "private.send" && code == "readers_changed");
+                if !(established && recoverable) {
                     *state = State::Closed;
                 }
                 ("error", pack(vec![(1, text(code)), (2, Uint(retry))]))
@@ -845,6 +852,10 @@ impl Engine {
                 }
                 if features.watch_resume {
                     echoed.push(Text(wire::FEATURE_WATCH_RESUME.into()));
+                }
+                // Never offered while the private gate is shut.
+                if crate::gate::enabled() {
+                    echoed.push(Text(wire::FEATURE_PRIVATE.into()));
                 }
                 let body = pack(vec![
                     (1, Bytes(c.signed(&self.signing))),
@@ -1146,6 +1157,24 @@ impl Engine {
                             return Err(spaces_core::Error::Limit.into());
                         }
                         body
+                    }
+                    "private.list" => crate::private::list(&session, &r.body)?,
+                    "private.start" => {
+                        let group = proof.group().ok_or(wire::Invalid)?;
+                        crate::private::start(&session, group, &r.body)?
+                    }
+                    "private.send" => crate::private::send(&session, &r.body)?,
+                    "private.open" => crate::private::open(&session, &r.body)?,
+                    "private.add" => crate::private::add(&session, &r.body)?,
+                    "private.remove" => crate::private::remove(&session, &r.body)?,
+                    "private.rekey" => {
+                        let group = proof.group().ok_or(wire::Invalid)?;
+                        crate::private::rekey(&session, group, &r.body)?
+                    }
+                    "private.devices" => crate::private::devices(&session, &r.body)?,
+                    "private.enroll" => {
+                        let group = proof.group().ok_or(wire::Invalid)?;
+                        crate::private::enroll(&session, group, proof.actor(), &r.body)?
                     }
                     "channel.roster" => {
                         let (channel, list, after, limit) = ChannelRoster::parse(&r.body)?;
