@@ -12,19 +12,29 @@
 //! - **Lost answers.** A request whose connection goes away still runs to its
 //!   end. The server asks again by op or message and gets the first answer.
 //!
+//! - **Only the writer submits.** An append or send must be signed by the
+//!   current writer: the key whose fingerprint is `AccessState::writer` in
+//!   the state this keeper confirmed. Anyone else, the allowed server
+//!   included once it is fenced, gets `Fenced`. Asking again for what is
+//!   already recorded gets its first answer, as from the keeper itself.
+//!
 //! A service is a keeper or a witness: what [`Open`] returns decides which
-//! requests it answers.
+//! requests it answers. Its key (the one each challenge announces) must be
+//! the key that log signs with. A keeper and the witness for it must run in
+//! different restore domains, never from one backup or one disk, or a
+//! restore can roll both back together.
 
 use futures_util::{SinkExt, StreamExt};
 use groups_log::entry::Entry;
+use groups_log::fold::{fold, AccessState};
 use groups_log::keeper::{Keeper, KeeperError, Receipt};
 use groups_log::net::{
-    check_hello, decode_request, encode_answer, Answer, Genesis, Handshake, Request, FRAME, PAGE,
-    PATH, PROTOCOL,
+    check_hello, decode_request, encode_answer, sign_send_ack, Answer, Genesis, Handshake, Request,
+    FRAME, PAGE, PATH, PROTOCOL,
 };
 use groups_log::witness::Witness;
 use groups_log::{Error, GroupId};
-use mousse_net_core::identity::PublicKey;
+use mousse_net_core::identity::{PublicKey, SoftwareKey};
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::sync::{mpsc, Arc, Mutex};
@@ -79,7 +89,7 @@ pub enum Held {
 /// Called again on the next request if it fails.
 pub type Open = Arc<dyn Fn(&Genesis) -> Result<Held, KeeperError> + Send + Sync>;
 
-type Job = Box<dyn FnOnce(Result<&mut Held, KeeperError>) + Send>;
+type Job = Box<dyn FnOnce(Result<&mut Served, KeeperError>) + Send>;
 
 /// The thread that owns one Group's log.
 struct Log {
@@ -88,17 +98,17 @@ struct Log {
 }
 
 impl Log {
-    fn start(genesis: Genesis, open: Open) -> io::Result<Self> {
+    fn start(genesis: Genesis, open: Open, signer: SoftwareKey) -> io::Result<Self> {
         let (jobs, rx) = mpsc::channel::<Job>();
         std::thread::Builder::new()
             .name("mousse-keeper-log".into())
             .spawn(move || {
-                let mut held: Option<Held> = None;
+                let mut held: Option<Served> = None;
                 // Ends once the Log and every queued job are gone.
                 for job in rx {
                     if held.is_none() {
                         match open(&genesis) {
-                            Ok(h) => held = Some(h),
+                            Ok(h) => held = Some(Served::new(h, &genesis, signer.clone())),
                             Err(e) => {
                                 job(Err(e));
                                 continue;
@@ -132,35 +142,131 @@ fn page(mut entries: Vec<(Entry, Receipt)>) -> Answer {
     Answer::Entries { entries, more }
 }
 
-/// One request against a Group's log. A request the log doesn't serve
-/// (a witness request to a keeper, or the other way) is refused.
-pub fn handle(held: &mut Held, request: Request) -> Answer {
-    let out = match (held, request) {
-        (_, Request::Open(_)) => Ok(Answer::Opened),
-        (Held::Keeper(k), Request::Append { entry, generation }) => {
-            k.append(&entry, generation).map(Answer::Receipt)
+/// A Group's log, as this service serves it.
+pub struct Served {
+    held: Held,
+    /// The keeper's confirmed state as of the last submission, for who the
+    /// writer is.
+    state: AccessState,
+    /// The service's key: what the log signs with, and what signs a
+    /// witness's send acknowledgements.
+    signer: SoftwareKey,
+}
+
+impl Served {
+    pub fn new(held: Held, genesis: &Genesis, signer: SoftwareKey) -> Self {
+        Self {
+            held,
+            state: AccessState::genesis(
+                genesis.group,
+                &genesis.owner,
+                genesis.owner_stay,
+                genesis.writer,
+            ),
+            signer,
         }
-        (Held::Keeper(k), Request::Receipt { op, .. }) => k.receipt(&op).map(Answer::MaybeReceipt),
-        (Held::Keeper(k), Request::Head { nonce, .. }) => k.head(nonce).map(Answer::Head),
-        (Held::Keeper(k), Request::CommitSend(intent)) => k.commit_send(&intent).map(Answer::Send),
-        (Held::Keeper(k), Request::Sent { message, .. }) => k.sent(&message).map(Answer::MaybeSend),
-        (Held::Keeper(k), Request::Since { position, .. }) => k.since(position).map(page),
-        (
-            Held::Witness(w),
-            Request::Acknowledge {
+    }
+
+    /// The keeper's confirmed state now: what it confirmed since the last
+    /// look, folded and checked under the service's key.
+    fn current(&mut self) -> Result<&AccessState, KeeperError> {
+        if let Held::Keeper(k) = &self.held {
+            let delta = k.since(self.state.position)?;
+            if !delta.is_empty() {
+                self.state = fold(&self.state, &delta, &self.signer.public_key())
+                    .map_err(KeeperError::Refused)?;
+            }
+        }
+        Ok(&self.state)
+    }
+
+    /// Take an append or a send only from the current writer. Requests run
+    /// one at a time on this log's thread, so the writer can't change
+    /// between this check and the keeper's own.
+    fn admit(&mut self, request: &Request) -> Result<(), KeeperError> {
+        let Held::Keeper(k) = &self.held else {
+            return Ok(());
+        };
+        let (signed, recorded) = match request {
+            Request::Append {
                 entry,
-                receipt,
-                nonce,
-            },
-        ) => w
-            .acknowledge(&entry, &receipt)
-            .and_then(|()| w.head(nonce))
-            .map(Answer::Acknowledged),
-        (Held::Witness(w), Request::WitnessHead { nonce, .. }) => w.head(nonce).map(Answer::Head),
-        (Held::Witness(w), Request::WitnessSince { position, .. }) => w.since(position).map(page),
-        _ => Err(KeeperError::Refused(Error::Invalid)),
-    };
-    out.unwrap_or_else(Answer::Failed)
+                generation,
+                by,
+            } => (
+                by.check_append(entry, *generation),
+                k.receipt(&entry.op)?.is_some(),
+            ),
+            Request::CommitSend { intent, by } => {
+                (by.check_send(intent), k.sent(&intent.message)?.is_some())
+            }
+            _ => return Ok(()),
+        };
+        let writer = signed.map_err(KeeperError::Refused)?;
+        // Already recorded: the keeper answers with the first receipt, or a
+        // conflict, and records nothing.
+        if recorded {
+            return Ok(());
+        }
+        let state = self.current()?;
+        if writer != state.writer {
+            return Err(KeeperError::Fenced {
+                generation: state.generation,
+            });
+        }
+        Ok(())
+    }
+
+    /// One request against the log. A request the log doesn't serve (a
+    /// witness request to a keeper, or the other way) is refused.
+    pub fn handle(&mut self, request: Request) -> Answer {
+        let out = self.admit(&request).and_then(|()| self.dispatch(request));
+        out.unwrap_or_else(Answer::Failed)
+    }
+
+    fn dispatch(&mut self, request: Request) -> Result<Answer, KeeperError> {
+        let signer = &self.signer;
+        match (&mut self.held, request) {
+            (_, Request::Open(_)) => Ok(Answer::Opened),
+            (
+                Held::Keeper(k),
+                Request::Append {
+                    entry, generation, ..
+                },
+            ) => k.append(&entry, generation).map(Answer::Receipt),
+            (Held::Keeper(k), Request::Receipt { op, .. }) => {
+                k.receipt(&op).map(Answer::MaybeReceipt)
+            }
+            (Held::Keeper(k), Request::Head { nonce, .. }) => k.head(nonce).map(Answer::Head),
+            (Held::Keeper(k), Request::CommitSend { intent, .. }) => {
+                k.commit_send(&intent).map(Answer::Send)
+            }
+            (Held::Keeper(k), Request::Sent { message, .. }) => {
+                k.sent(&message).map(Answer::MaybeSend)
+            }
+            (Held::Keeper(k), Request::Since { position, .. }) => k.since(position).map(page),
+            (
+                Held::Witness(w),
+                Request::Acknowledge {
+                    entry,
+                    receipt,
+                    nonce,
+                },
+            ) => w
+                .acknowledge(&entry, &receipt)
+                .and_then(|()| w.head(nonce))
+                .map(Answer::Acknowledged),
+            (Held::Witness(w), Request::AcknowledgeSend { receipt, nonce }) => w
+                .acknowledge_send(&receipt)
+                .map(|()| Answer::SendAcknowledged(sign_send_ack(signer, &receipt, &nonce))),
+            (Held::Witness(w), Request::WitnessHead { nonce, .. }) => {
+                w.head(nonce).map(Answer::Head)
+            }
+            (Held::Witness(w), Request::WitnessSince { position, .. }) => {
+                w.since(position).map(page)
+            }
+            _ => Err(KeeperError::Refused(Error::Invalid)),
+        }
+    }
 }
 
 /// The logs this service holds, and who may use them.
@@ -168,15 +274,17 @@ pub struct Service {
     /// Announced in every challenge; the key its receipts or proofs are
     /// signed with.
     key: PublicKey,
+    signer: SoftwareKey,
     allowed: PublicKey,
     open: Open,
     logs: Mutex<HashMap<GroupId, Log>>,
 }
 
 impl Service {
-    pub fn new(key: PublicKey, allowed: PublicKey, open: Open) -> Self {
+    pub fn new(signer: SoftwareKey, allowed: PublicKey, open: Open) -> Self {
         Self {
-            key,
+            key: signer.public_key(),
+            signer,
             allowed,
             open,
             logs: Mutex::new(HashMap::new()),
@@ -197,7 +305,7 @@ impl Service {
                 }
                 Some(_) => {}
                 None => {
-                    let log = Log::start(genesis, self.open.clone())
+                    let log = Log::start(genesis, self.open.clone(), self.signer.clone())
                         .map_err(|_| KeeperError::Unavailable)?;
                     logs.insert(genesis.group, log);
                 }
@@ -227,9 +335,9 @@ impl Service {
             return Answer::Failed(KeeperError::Unavailable);
         };
         let (tx, rx) = oneshot::channel();
-        let job: Job = Box::new(move |held: Result<&mut Held, KeeperError>| {
-            let _ = tx.send(match held {
-                Ok(h) => handle(h, request),
+        let job: Job = Box::new(move |served: Result<&mut Served, KeeperError>| {
+            let _ = tx.send(match served {
+                Ok(s) => s.handle(request),
                 Err(e) => Answer::Failed(e),
             });
         });
@@ -481,13 +589,13 @@ mod tests {
     use super::*;
     use groups_log::entry::Change;
     use groups_log::fold::AccessState;
-    use groups_log::keeper::MemoryKeeper;
+    use groups_log::keeper::{MemoryKeeper, SendIntent};
+    use groups_log::net::Signed;
     use groups_log::Stay;
     use mousse_net_core::identity::SoftwareKey;
 
     const G: GroupId = [9; 16];
     const ANA: Stay = [1; 16];
-    const SERVER: [u8; 32] = [60; 32];
 
     fn key(n: u8) -> SoftwareKey {
         SoftwareKey::from_secret_bytes(&[n; 32]).unwrap()
@@ -498,7 +606,7 @@ mod tests {
             group: G,
             owner: key(1).public_key(),
             owner_stay: ANA,
-            writer: SERVER,
+            writer: key(60).public_key().fingerprint(),
         }
     }
 
@@ -532,70 +640,142 @@ mod tests {
         )
     }
 
+    fn served() -> Served {
+        let g = genesis();
+        let keeper = MemoryKeeper::new(key(99), state(&g));
+        Served::new(Held::Keeper(Box::new(keeper)), &g, key(99))
+    }
+
+    fn append(served: &mut Served, entry: &Entry, generation: u64, by: u8) -> Answer {
+        served.handle(Request::Append {
+            entry: entry.clone(),
+            generation,
+            by: Signed::append(&key(by), entry, generation),
+        })
+    }
+
     #[test]
     fn a_keeper_answers_keeper_requests_and_refuses_witness_ones() {
-        let g = genesis();
-        let mut held = Held::Keeper(Box::new(MemoryKeeper::new(key(99), state(&g))));
-        let entry = member(&state(&g), 2);
-        let Answer::Receipt(receipt) = handle(
-            &mut held,
-            Request::Append {
-                entry: entry.clone(),
-                generation: 1,
-            },
-        ) else {
+        let mut served = served();
+        let entry = member(&state(&genesis()), 2);
+        let Answer::Receipt(receipt) = append(&mut served, &entry, 1, 60) else {
             panic!("no receipt")
         };
         assert_eq!(
-            handle(
-                &mut held,
-                Request::Receipt {
-                    group: G,
-                    op: id(2)
-                }
-            ),
+            served.handle(Request::Receipt {
+                group: G,
+                op: id(2)
+            }),
             Answer::MaybeReceipt(Some(receipt.clone()))
         );
         assert_eq!(
-            handle(
-                &mut held,
-                Request::Since {
-                    group: G,
-                    position: 0
-                }
-            ),
+            served.handle(Request::Since {
+                group: G,
+                position: 0
+            }),
             Answer::Entries {
                 entries: vec![(entry, receipt)],
                 more: false
             }
         );
         assert_eq!(
-            handle(
-                &mut held,
-                Request::WitnessHead {
-                    group: G,
-                    nonce: [1; 32]
-                }
-            ),
+            served.handle(Request::WitnessHead {
+                group: G,
+                nonce: [1; 32]
+            }),
             Answer::Failed(KeeperError::Refused(Error::Invalid))
         );
     }
 
     #[test]
-    fn a_fenced_writer_gets_the_keepers_own_error() {
-        let g = genesis();
-        let mut held = Held::Keeper(Box::new(MemoryKeeper::new(key(99), state(&g))));
-        let entry = member(&state(&g), 2);
+    fn a_writer_of_an_old_generation_gets_the_keepers_own_error() {
+        let mut served = served();
+        let entry = member(&state(&genesis()), 2);
         assert_eq!(
-            handle(
-                &mut held,
-                Request::Append {
-                    entry,
-                    generation: 7
-                }
-            ),
+            append(&mut served, &entry, 7, 60),
             Answer::Failed(KeeperError::Fenced { generation: 1 })
         );
+    }
+
+    #[test]
+    fn only_the_current_writer_submits_even_over_an_open_channel() {
+        let mut served = served();
+        let g = genesis();
+        let entry = member(&state(&g), 2);
+        // An impostor's own valid signature: not the writer.
+        assert_eq!(
+            append(&mut served, &entry, 1, 61),
+            Answer::Failed(KeeperError::Fenced { generation: 1 })
+        );
+        // The writer's signature over something else.
+        let forged = served.handle(Request::Append {
+            entry: entry.clone(),
+            generation: 1,
+            by: Signed::append(&key(60), &entry, 2),
+        });
+        assert_eq!(forged, Answer::Failed(KeeperError::Refused(Error::Invalid)));
+        let sending = SendIntent {
+            group: G,
+            message: [5; 16],
+            content: [6; 32],
+            readers: vec![ANA],
+            head: state(&g).head,
+            generation: 1,
+        };
+        assert_eq!(
+            served.handle(Request::CommitSend {
+                by: Signed::send(&key(61), &sending),
+                intent: sending.clone(),
+            }),
+            Answer::Failed(KeeperError::Fenced { generation: 1 })
+        );
+        assert!(matches!(
+            served.handle(Request::CommitSend {
+                by: Signed::send(&key(60), &sending),
+                intent: sending,
+            }),
+            Answer::Send(_)
+        ));
+    }
+
+    #[test]
+    fn a_fenced_writer_is_refused_and_the_new_one_takes_over() {
+        let mut served = served();
+        let next = key(62).public_key().fingerprint();
+        let fence = Entry::sign(
+            &key(1),
+            G,
+            id(1),
+            state(&genesis()).seen(),
+            Change::Fence {
+                generation: 2,
+                writer: next,
+            },
+        );
+        assert!(matches!(
+            append(&mut served, &fence, 1, 60),
+            Answer::Receipt(_)
+        ));
+        let seen = served.current().unwrap().clone();
+        assert_eq!(seen.writer, next);
+        let entry = member(&seen, 2);
+        // The old writer, at the old or the new generation.
+        for generation in [1, 2] {
+            assert_eq!(
+                append(&mut served, &entry, generation, 60),
+                Answer::Failed(KeeperError::Fenced { generation: 2 })
+            );
+        }
+        assert!(matches!(
+            append(&mut served, &entry, 2, 62),
+            Answer::Receipt(_)
+        ));
+        // Asking again for what is recorded gets its first answer, from
+        // anyone the channel lets in; nothing new is recorded.
+        let Answer::Receipt(first) = append(&mut served, &fence, 1, 60) else {
+            panic!("no first receipt")
+        };
+        assert_eq!(first.position, 1);
     }
 
     #[test]
@@ -618,7 +798,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_group_opened_with_another_genesis_is_refused() {
-        let service = Service::new(key(99).public_key(), key(5).public_key(), memory());
+        let service = Service::new(key(99), key(5).public_key(), memory());
         assert_eq!(service.open(genesis()).await, Ok(()));
         let mut other = genesis();
         other.owner_stay = [7; 16];
@@ -652,7 +832,7 @@ mod tests {
                 Ok(Held::Keeper(Box::new(MemoryKeeper::new(key(99), state(g)))))
             }
         });
-        let service = Service::new(key(99).public_key(), key(5).public_key(), failing);
+        let service = Service::new(key(99), key(5).public_key(), failing);
         let mut wrong = genesis();
         wrong.owner_stay = [7; 16];
         assert_eq!(
