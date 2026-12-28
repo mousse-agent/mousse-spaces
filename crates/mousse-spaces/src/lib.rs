@@ -4,6 +4,7 @@ mod admin;
 mod bot;
 mod dispatch;
 mod gate;
+pub mod gate_config;
 mod genesis;
 mod hooks;
 mod owner;

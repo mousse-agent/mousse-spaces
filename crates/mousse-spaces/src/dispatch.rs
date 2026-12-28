@@ -1115,6 +1115,11 @@ impl Engine {
                 if kind.starts_with("private.") {
                     let group = proof.group().ok_or(wire::Invalid)?;
                     let me = session.view()?.people.ok_or(wire::Invalid)?.me;
+                    // First use configures and starts the Group's gate from its
+                    // verified genesis. Managed Groups have no genesis reader yet.
+                    if let Backend::Standalone { store, .. } = &self.backend {
+                        crate::gate_config::ensure(store, group);
+                    }
                     crate::genesis::permit(&session, group, me)
                         .map_err(|_| spaces_store::Error::from(spaces_core::Error::Denied))?;
                 }
