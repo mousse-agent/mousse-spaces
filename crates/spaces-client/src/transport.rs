@@ -44,6 +44,8 @@ pub(crate) struct Transport {
     pub(crate) server_roles: bool,
     /// The server keeps sealed private conversations (`private-v0`).
     pub(crate) server_private: bool,
+    /// The server echoed `owner-stream-v0` (with private, gate open).
+    pub(crate) server_owner_stream: bool,
     /// This session asked the server which features it has: without that,
     /// a missing feature says nothing.
     pub(crate) features_asked: bool,
@@ -389,6 +391,7 @@ impl Transport {
             server_watch_resume: false,
             server_roles: false,
             server_private: false,
+            server_owner_stream: false,
             features_asked: false,
         })
     }
@@ -408,6 +411,7 @@ impl Transport {
             server_watch_resume: false,
             server_roles: false,
             server_private: false,
+            server_owner_stream: false,
             features_asked: false,
         };
         let mut hello = vec![(1, bytes(&client)), (2, Array(vec![Uint(1)]))];
@@ -467,6 +471,8 @@ impl Transport {
         t.server_watch_resume = has_feature(spaces_core::wire::FEATURE_WATCH_RESUME);
         t.server_roles = has_feature(spaces_core::wire::FEATURE_ROLES);
         t.server_private = has_feature(spaces_core::wire::FEATURE_PRIVATE);
+        t.server_owner_stream =
+            t.server_private && has_feature(spaces_core::wire::owner::FEATURE_OWNER_STREAM);
         // A known-legacy server, or one that refused the feature list, has no
         // private-v0: that is an answer too.
         t.features_asked = endpoint.declare_features;

@@ -154,6 +154,8 @@ pub enum Operation {
     WakeTake,
     #[serde(rename = "groups.owner.tools.observe")]
     OwnerToolsObserve,
+    #[serde(rename = "groups.owner.session")]
+    OwnerSession,
     #[serde(rename = "groups.private.drafts.list")]
     PrivateDraftsList,
     #[serde(rename = "groups.private.drafts.save")]
@@ -259,17 +261,22 @@ pub const CAPABILITIES_V1: [&str; 5] = [
 
 /// Operations that go through one of the profile's private servers. A profile
 /// with only hosted Groups does not advertise them.
-pub const PRIVATE_ONLY: [&str; 6] = [
+pub const PRIVATE_ONLY: [&str; 11] = [
     "groups.protect",
     "groups.connect",
     "groups.confirm",
     "groups.status",
     "groups.bots.prepare",
     "groups.bots.approve",
+    "groups.owner.requests",
+    "groups.owner.commit",
+    "groups.owner.journal.read",
+    "groups.owner.journal.append",
+    "groups.owner.tools.observe",
 ];
 
 /// Every operation, advertised by a version 2 `hello`.
-pub const CAPABILITIES: [&str; 76] = [
+pub const CAPABILITIES: [&str; 82] = [
     "groups.list",
     "groups.info",
     "groups.channels.info",
@@ -289,6 +296,12 @@ pub const CAPABILITIES: [&str; 76] = [
     "groups.private.people",
     "groups.private.preview",
     "groups.private.status",
+    "groups.owner.requests",
+    "groups.owner.commit",
+    "groups.owner.journal.read",
+    "groups.owner.journal.append",
+    "groups.owner.tools.observe",
+    "groups.owner.session",
     "groups.roles",
     "groups.rights.answer",
     "groups.bots.reply.checked",

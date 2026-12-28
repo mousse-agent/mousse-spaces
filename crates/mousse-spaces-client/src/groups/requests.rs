@@ -1179,18 +1179,172 @@ pub(crate) struct VerifiedStep {
     pub kind: Dispatch,
 }
 
+// ——— The signed chain a record keeps ———
+
+fn unhex(s: &str) -> Result<Vec<u8>> {
+    hex::decode(s).map_err(|_| CANNOT_CHECK)
+}
+
+/// The request ID a stored record's signed slip names, without trusting it:
+/// used only to find the record, never to authorize anything.
+pub(crate) fn request_of(s: &Stored) -> Option<Id> {
+    let raw = hex::decode(s.slip.as_deref()?).ok()?;
+    let env = mousse_net_core::relay_hosted::records::SignedEnvelope::decode(&raw).ok()?;
+    let mut f = spaces_core::wire::Fields::decode(&env.record).ok()?;
+    f.text(1)
+        .ok()
+        .filter(|t| t == "mousse-spaces-request-slip-v1")?;
+    f.fixed(3).ok()
+}
+
+/// Verify a stored record's whole chain from its own signed slip and steps
+/// against `keys`: every signature, link, hop and repeat. A missing slip, a
+/// key that is not known, or a broken link is `cannot_check`.
+pub(crate) fn stored_chain(s: &Stored, keys: &dyn requests::Keys) -> Result<requests::Chain> {
+    let slip = unhex(s.slip.as_deref().ok_or(CANNOT_CHECK)?)?;
+    let steps = s
+        .steps
+        .iter()
+        .map(|h| unhex(h))
+        .collect::<Result<Vec<_>>>()?;
+    requests::verify_chain(&slip, &steps, keys).map_err(|_| CANNOT_CHECK)
+}
+
+/// The record with one more signed step, kept only when the whole chain
+/// with it verifies (the step names the current head and its signer's key
+/// is known). The version is the caller's to move.
+pub(crate) fn with_step(s: &Stored, raw: &[u8], keys: &dyn requests::Keys) -> Result<Stored> {
+    let mut next = s.clone();
+    next.steps.push(hex::encode(raw));
+    stored_chain(&next, keys)?;
+    Ok(next)
+}
+
+/// Keys this profile can check itself: this member's own enrolled devices
+/// (each bound by its device's enrollment proof) and the bots it runs. No
+/// frame serves other members' device keys or other people's bot keys yet,
+/// so a chain naming anyone else does not verify (`cannot_check`).
+pub(crate) struct LocalKeys {
+    pub me: Id,
+    pub devices: Vec<spaces_core::PublicKey>,
+    pub bots: Vec<(Id, spaces_core::PublicKey)>,
+}
+
+impl requests::Keys for LocalKeys {
+    fn person(&self, member: Id) -> Vec<spaces_core::PublicKey> {
+        if member == self.me {
+            self.devices.clone()
+        } else {
+            Vec::new()
+        }
+    }
+    fn bot(&self, bot: Id) -> Option<spaces_core::PublicKey> {
+        self.bots.iter().find(|(id, _)| *id == bot).map(|(_, k)| *k)
+    }
+}
+
+/// The bot a verified chain is with now: the last pass's target, else the
+/// slip's bot.
+pub(crate) fn addressed(chain: &requests::Chain) -> Id {
+    chain.current_bot()
+}
+
 /// The latest step of `request` addressed to one of this profile's bots,
-/// verified now. Not reachable yet: the steps a bot signed are not kept
-/// anywhere this device can read and verify them, and the policy source
-/// cannot check a chain until the keeper key and key records land. It
-/// answers `unavailable` (the step may still be there; a wake is kept and
-/// retried), never a step it could not verify.
+/// verified now. The chain itself is verified from the record's own signed
+/// slip and steps ([`stored_chain`]); what `dispatchDelegation` also needs
+/// (the fence's rights and source versions and route, and the exact call,
+/// which travels sealed between bots) comes from the policy source, which
+/// cannot check yet. So this answers `unavailable` (retryable: a wake is
+/// kept), never a step it could not verify.
 pub(crate) async fn verified_step(
-    _profile: &mut super::Profile,
-    _group: &str,
-    _request: Id,
+    profile: &mut super::Profile,
+    group: &str,
+    request: Id,
 ) -> Result<VerifiedStep> {
+    let chain = local_chain(profile, group, request).await?;
+    // Only a step that is with one of this profile's bots wakes anything.
+    if !local_bots(&profile.db, group)?
+        .iter()
+        .any(|(id, _)| *id == addressed(&chain))
+    {
+        return Err(Failure("not_available"));
+    }
+    // The fence and the exact call need the policy source (keeper key,
+    // member-facing log) and the sealed handoff: not here yet.
     Err(crate::UNAVAILABLE)
+}
+
+/// The bots this profile runs in `scope`, with their public keys.
+fn local_bots(db: &rusqlite::Connection, scope: &str) -> Result<Vec<(Id, spaces_core::PublicKey)>> {
+    let mut q = db.prepare(
+        "SELECT bot,secret FROM bot_keys WHERE scope=? AND bot IS NOT NULL AND removed=0 AND secret IS NOT NULL",
+    )?;
+    let rows = q.query_map([scope], |r| {
+        Ok((
+            r.get::<_, Id>(0)?,
+            zeroize::Zeroizing::new(r.get::<_, [u8; 32]>(1)?),
+        ))
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (bot, secret) = row?;
+        let key = mousse_net_core::identity::SoftwareKey::from_secret_bytes(&secret)
+            .map_err(|_| CANNOT_CHECK)?;
+        out.push((bot, key.public_key()));
+    }
+    Ok(out)
+}
+
+/// The verified chain of `request` from this member's own owner stream.
+async fn local_chain(
+    profile: &mut super::Profile,
+    group: &str,
+    request: Id,
+) -> Result<requests::Chain> {
+    let seal = super::private::seal_key(&profile.db, group)?;
+    let bots = local_bots(&profile.db, group)?;
+    let mut client = super::connect(&profile.groups, group).await?;
+    let general = client
+        .group_directory()
+        .await?
+        .channels
+        .iter()
+        .find(|c| c.is_general)
+        .map(|c| c.id)
+        .ok_or(CANNOT_CHECK)?;
+    let me = client.member();
+    let devices = client
+        .own_seal_devices(general)
+        .await
+        .map_err(|_| CANNOT_CHECK)?
+        .into_iter()
+        .map(|d| d.device)
+        .collect();
+    let mut io =
+        super::owner_stream::OwnerIo::new(&mut client, group.to_owned(), seal, general, None);
+    let (_, raw) = io.read(STREAM).await?;
+    let entries = raw
+        .iter()
+        .map(|r| decode_entry(r))
+        .collect::<Result<Vec<_>>>()?;
+    let stored = fold(&entries)?
+        .into_iter()
+        .find(|s| request_of(s) == Some(request))
+        .ok_or(Failure("not_available"))?;
+    let keys = LocalKeys { me, devices, bots };
+    let chain = stored_chain(&stored, &keys)?;
+    if chain.slip.request != request || chain.slip.group != client_group(&profile.groups, group)? {
+        return Err(CANNOT_CHECK);
+    }
+    Ok(chain)
+}
+
+fn client_group(groups: &[crate::profile::Binding], handle: &str) -> Result<Id> {
+    groups
+        .iter()
+        .find(|g| g.handle == handle)
+        .map(|g| g.group)
+        .ok_or(CANNOT_CHECK)
 }
 
 /// `groups.owner.requests` (desktop only): `ListInput` or an operation's
@@ -2001,5 +2155,155 @@ mod shape_tests {
             stay: "s1".into(),
         };
         assert!(!actor_ok(&a));
+    }
+}
+
+#[cfg(test)]
+mod chain_tests {
+    use super::*;
+    use mousse_net_core::identity::SoftwareKey;
+    use requests::{link, resource, Move, Slip, Step, Values};
+
+    const G: Id = [1; 16];
+    const R: Id = [2; 16];
+    const ME: Id = [3; 16];
+    const OTHER: Id = [4; 16];
+
+    fn key(n: u8) -> SoftwareKey {
+        SoftwareKey::from_secret_bytes(&[n; 32]).unwrap()
+    }
+    fn bot(n: u8) -> Id {
+        [0x40 + n; 16]
+    }
+
+    fn keys() -> LocalKeys {
+        LocalKeys {
+            me: ME,
+            devices: vec![key(1).public_key()],
+            bots: (1..=3)
+                .map(|n| (bot(n), key(10 + n).public_key()))
+                .collect(),
+        }
+    }
+
+    fn slip() -> Vec<u8> {
+        Slip {
+            group: G,
+            request: R,
+            asker: ME,
+            bot: bot(1),
+            place: [5; 16],
+            question: [6; 16],
+            at: 1,
+        }
+        .signed_with(&key(1))
+        .unwrap()
+    }
+
+    fn pass(prev: &[u8], from: u8, to: u8) -> Vec<u8> {
+        let res = resource("work");
+        Step {
+            group: G,
+            request: R,
+            previous: link(prev),
+            action: Move::Pass {
+                from: bot(from),
+                to: bot(to),
+                ability: "free_busy".into(),
+                resource: res,
+                input: Values::default().digest(G, R, "free_busy", &res),
+            },
+        }
+        .signed_with(&key(10 + from))
+        .unwrap()
+    }
+
+    fn stored(slip: &[u8], steps: &[Vec<u8>]) -> Stored {
+        Stored {
+            record: RequestRecord {
+                group_id: "g".into(),
+                channel_id: "0000000000000000000000000000cc01".into(),
+                conversation_id: None,
+                request_id: "r".into(),
+                version: 1,
+                message_id: "0000000000000000000000000000dd01".into(),
+                bot_id: "0000000000000000000000000000ee01".into(),
+                asker: Actor {
+                    member_id: hex::encode(ME),
+                    stay: hex::encode(ME),
+                },
+                answer_readers: vec![hex::encode(ME)],
+                status: Status::Plain(Plain {
+                    state: StateKind::Waiting,
+                }),
+            },
+            step: None,
+            slip: Some(hex::encode(slip)),
+            steps: steps.iter().map(hex::encode).collect(),
+        }
+    }
+
+    #[test]
+    fn a_stored_chain_verifies_from_its_own_slip_and_steps() {
+        let s = slip();
+        let p1 = pass(&s, 1, 2);
+        let rec = stored(&s, &[p1.clone()]);
+        assert_eq!(request_of(&rec), Some(R));
+        let chain = stored_chain(&rec, &keys()).unwrap();
+        assert_eq!(addressed(&chain), bot(2));
+        // One more verified step is kept.
+        let p2 = pass(&p1, 2, 3);
+        let next = with_step(&rec, &p2, &keys()).unwrap();
+        assert_eq!(next.steps.len(), 2);
+        assert_eq!(addressed(&stored_chain(&next, &keys()).unwrap()), bot(3));
+    }
+
+    #[test]
+    fn a_broken_link_is_cannot_check_and_is_never_kept() {
+        let s = slip();
+        let p1 = pass(&s, 1, 2);
+        // Names the slip, not the step before it.
+        let skipped = pass(&s, 2, 3);
+        let broken = stored(&s, &[p1.clone(), skipped.clone()]);
+        assert_eq!(stored_chain(&broken, &keys()).unwrap_err(), CANNOT_CHECK);
+        let rec = stored(&s, &[p1]);
+        assert_eq!(
+            with_step(&rec, &skipped, &keys()).unwrap_err(),
+            CANNOT_CHECK
+        );
+        // No slip at all, or a step that is not hex.
+        let mut bare = rec.clone();
+        bare.slip = None;
+        assert_eq!(stored_chain(&bare, &keys()).unwrap_err(), CANNOT_CHECK);
+        let mut garbled = rec;
+        garbled.steps.push("zz".into());
+        assert_eq!(stored_chain(&garbled, &keys()).unwrap_err(), CANNOT_CHECK);
+    }
+
+    #[test]
+    fn a_signer_this_profile_cannot_check_is_cannot_check() {
+        // Another member steers: their device keys are not served to us.
+        let s = slip();
+        let steer = Step {
+            group: G,
+            request: R,
+            previous: link(&s),
+            action: Move::Steer { by: OTHER },
+        }
+        .signed_with(&key(2))
+        .unwrap();
+        assert_eq!(
+            stored_chain(&stored(&s, &[steer]), &keys()).unwrap_err(),
+            CANNOT_CHECK
+        );
+        // A bot this profile does not run.
+        let foreign = pass(&s, 1, 9);
+        let rec = stored(&s, &[foreign.clone()]);
+        assert!(
+            stored_chain(&rec, &keys()).is_ok(),
+            "passing to it is signed by bot 1"
+        );
+        let onward = pass(&foreign, 9, 2);
+        assert_eq!(with_step(&rec, &onward, &keys()).unwrap_err(), CANNOT_CHECK);
     }
 }

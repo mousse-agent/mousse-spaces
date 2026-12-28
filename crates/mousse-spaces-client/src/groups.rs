@@ -679,6 +679,7 @@ pub(crate) async fn dispatch(profile: &mut Profile, op: Operation, input: &str) 
         Operation::RightsRead => Box::pin(tools::read(profile, input)).await,
         Operation::RightsSave => Box::pin(tools::save(profile, input)).await,
         Operation::OwnerToolsObserve => Box::pin(tools::observe(profile, input)).await,
+        Operation::OwnerSession => Box::pin(owner_ops::session(profile, input)).await,
         Operation::PrivateChannels => Box::pin(private::channels(profile, input)).await,
         Operation::PrivateList => Box::pin(private::list(profile, input)).await,
         Operation::PrivateStart => Box::pin(private::start(profile, input)).await,

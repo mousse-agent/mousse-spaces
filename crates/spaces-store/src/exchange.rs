@@ -749,6 +749,9 @@ impl RemoteSession<'_> {
     pub fn private_open(&self, id: Id, after: u64) -> Result<crate::PrivateOpen> {
         self.0.private_open(id, after)
     }
+    pub fn private_find(&self, message: Id) -> Result<Option<(Id, u64)>> {
+        self.0.private_find(message)
+    }
     pub fn private_add(&self, id: Id, member: Id) -> Result<u64> {
         self.0.private_add(id, member)
     }

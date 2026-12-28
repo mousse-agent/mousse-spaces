@@ -157,6 +157,21 @@ pub(crate) fn send(session: &RemoteSession<'_>, body: &[u8]) -> Result<Vec<u8>> 
     Ok(Sent { seq }.encode())
 }
 
+/// `private.find`: where a reply is, among the conversations the caller
+/// reads. Gated exactly as `private.open`: refused unless private release
+/// is allowed for this device now.
+pub(crate) fn find(
+    session: &RemoteSession<'_>,
+    device: groups_log::DeviceId,
+    body: &[u8],
+) -> Result<Vec<u8>> {
+    open_gate()?;
+    let r = wire::private::Find::decode(body)?;
+    cleared(session, device)?;
+    let at = session.private_find(r.message)?;
+    Ok(wire::private::Located { at }.encode())
+}
+
 pub(crate) fn open(
     session: &RemoteSession<'_>,
     device: groups_log::DeviceId,

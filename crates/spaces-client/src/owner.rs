@@ -36,6 +36,12 @@ fn raw(mut f: Fields, max: u64) -> Result<Vec<u8>> {
 }
 
 impl<K: SpaceSigner + ?Sized> Client<'_, K> {
+    /// Whether this session's server offered the owner stream: it echoed
+    /// `owner-stream-v0` together with `private-v0`.
+    pub fn supports_owner_stream(&self) -> bool {
+        self.transport.server_owner_stream
+    }
+
     /// `owner.load`: one page after `after`.
     pub async fn owner_load(&mut self, stream: Id, after: u64) -> Result<Page> {
         let body = Load {

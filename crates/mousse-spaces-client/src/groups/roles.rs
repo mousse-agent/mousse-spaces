@@ -376,8 +376,26 @@ pub(super) async fn features(profile: &mut Profile, input: &str) -> Result<Value
     // Only when this Group's server echoed `private-v0`. `private` is for the
     // handover warning only; it is left out when not known.
     let (private, offer) = super::private::features(&mut client, &req.group_id).await?;
+    let private_offered = !private.is_empty();
     methods.extend(private);
+    // Owner-stream methods: a version 2 desktop session (hosted Groups
+    // visible only there), never a hosted Group, and only with private and
+    // the owner stream both offered on this Group's session.
+    let hosted = profile
+        .groups
+        .iter()
+        .any(|g| g.handle == req.group_id && g.hosted().is_some());
+    let (owner, owner_tools) = super::owner_ops::owner_features(
+        profile.hosted_visible,
+        hosted,
+        private_offered,
+        client.supports_owner_stream(),
+    );
+    methods.extend(owner);
     let mut out = json!({ "methods": methods });
+    if owner_tools {
+        out["ownerTools"] = json!(true);
+    }
     if let Some(offer) = offer {
         out["private"] = json!(offer);
     }

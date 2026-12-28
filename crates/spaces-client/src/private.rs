@@ -175,6 +175,16 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
         self.ready().await?.exchange(kind, body, "ok").await
     }
 
+    /// `private.find`: the conversation and seq of the reply with message ID
+    /// `message`, if this member reads it. `None` is the server's verified
+    /// answer that no reply this member reads carries that ID.
+    pub async fn private_find(&mut self, message: Id) -> Result<Option<(Id, u64)>> {
+        let f = self
+            .private_exchange("private.find", wp::Find { message }.encode())
+            .await?;
+        Ok(wp::Located::decode(f)?.at)
+    }
+
     /// Announce this device's seal key with its proof, so readers can seal
     /// keys to it. The same key again changes nothing.
     pub async fn private_enroll(&mut self, seal: &SoftwareKey) -> Result<()> {
