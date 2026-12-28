@@ -741,6 +741,25 @@ pub(crate) struct Approvals<'p, P: Ports> {
     needed: BTreeSet<(String, String)>,
 }
 
+/// A verified owner-only card: the bot's current owner asked it, alone with
+/// it in a private conversation (no everyone, no later readers), holding its
+/// `private_answers` (`can_today`; the release itself also needs `answer`
+/// and an explicit grant, `approval_source::release_now`). Only such a card
+/// goes out with no decision, once its draft is supplied.
+fn owner_alone(c: &Context) -> bool {
+    let a = &c.audience;
+    c.release == Release::OwnerOnly
+        && c.asker_id == c.owner_id
+        && c.conversation_id.is_some()
+        && c.can_today
+        && !a.everyone
+        && !a.later_read_earlier
+        && a.readers.len() == 1
+        && a.readers[0].member_id == c.owner_id
+        && a.bots.len() == 1
+        && a.bots[0].bot_id == c.bot_id
+}
+
 /// A draft job waits on the owner's desktop: the card is not shown yet.
 fn drafting(row: &Record) -> bool {
     row.state == State::Nothing
@@ -986,16 +1005,15 @@ impl<'p, P: Ports> Approvals<'p, P> {
         };
         proposal(&mut row, c, answer)?;
         let row = self.write(row, None).await?;
-        let row = if row.context.release == Release::OwnerOnly && row.state == State::Open {
-            self.queue(row, false).await?
-        } else {
-            self.refresh(row, false).await?
-        };
+        let row = self.refresh(row, false).await?;
         card(&row)
     }
 
     /// `groups.approvals.list`: what waits for this owner.
     pub(crate) async fn list(&mut self) -> Result<Value> {
+        // Owner-only replies waiting to go out go first; one that can't now
+        // is tried again at the next list or scan, never in a loop.
+        let _ = self.release().await;
         let mut cards = Vec::new();
         for row in self.read().await? {
             // A card that can't be checked now (its asker left, its readers
@@ -1300,7 +1318,10 @@ impl<'p, P: Ports> Approvals<'p, P> {
         // change while one was asked for (that job ends unanswered); never
         // one while a queued OK is being sent.
         let (answer, draft) = if changed.iter().any(|x| *x != Change::Readers) || drafting(&row) {
-            if row.pending.is_some() {
+            // An owner-only reply queued with no decision: anything changed
+            // means no automatic release, and the card is drawn again for
+            // the owner to decide.
+            if row.pending.is_some() && row.context.release != Release::OwnerOnly {
                 (empty(Nothing::Failed), None)
             } else {
                 self.begin(&c)?
@@ -1371,6 +1392,19 @@ impl<'p, P: Ports> Approvals<'p, P> {
                     let mut done = current;
                     done.pending = None;
                     return self.write(done, None).await;
+                }
+                // Owner-only, released with no decision: checked again now,
+                // with the bot's current owner, device and runner. Otherwise
+                // nothing goes out, ever.
+                if current.context.release == Release::OwnerOnly
+                    && (!owner_alone(&current.context)
+                        || self.ports.runner(&current.context.bot_id).await?.is_none())
+                {
+                    let mut withheld = current;
+                    withheld.pending = None;
+                    withheld.state = State::Void;
+                    self.write(withheld, None).await?;
+                    return Err(VOID);
                 }
                 let request = row.context.request_id.clone();
                 let selection = row.selection.clone();
@@ -1641,8 +1675,62 @@ impl<'p, P: Ports> Approvals<'p, P> {
             words: Some(words),
             ..d
         });
-        self.write(next, None).await?;
+        let written = self.write(next, None).await?;
+        // A verified owner-only card goes out once, under the owner-only
+        // rule: supply itself grants nothing, and everything is checked
+        // again first. One that can't go now is tried again at the next
+        // list or scan.
+        if !failed && written.context.release == Release::OwnerOnly {
+            let _ = self.release_one(written).await;
+        }
         Ok(json!({}))
+    }
+
+    /// Owner-only cards whose reply is due: a supplied draft not queued yet,
+    /// or a queued one not published (after a restart, say). Each is
+    /// published at most once (its one ID is looked up first).
+    pub(crate) async fn release(&mut self) -> Result<()> {
+        let mut held = false;
+        for row in self.read().await? {
+            let supplied = row.state == State::Open
+                && row
+                    .draft
+                    .as_ref()
+                    .is_some_and(|d| d.state == JobState::Supplied);
+            let queued = row.state == State::Sending
+                && row.pending.as_ref().is_some_and(|p| p.repeat.is_none());
+            if row.context.release != Release::OwnerOnly || !(supplied || queued) {
+                continue;
+            }
+            held |= self.release_one(row).await.is_err();
+        }
+        if held {
+            Err(CHECK)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Release one owner-only card: checked again now (the request, the
+    /// owner and bot alone, both grants, the owner's device and runner),
+    /// then queued once and delivered. Anything changed: it is drawn again
+    /// for the owner's decision, or void, and nothing goes out.
+    async fn release_one(&mut self, row: Record) -> Result<Record> {
+        if row.state != State::Open {
+            return self.deliver(row).await;
+        }
+        let fresh = self.refresh(row, false).await?;
+        if fresh.state != State::Open || fresh.context.release != Release::OwnerOnly {
+            return Ok(fresh);
+        }
+        if !owner_alone(&fresh.context) || self.ports.runner(&fresh.context.bot_id).await?.is_none()
+        {
+            let mut withheld = fresh;
+            withheld.state = State::Void;
+            self.write(withheld, None).await?;
+            return Err(VOID);
+        }
+        self.queue(fresh, false).await
     }
 
     /// `groups.approvals.draft.fail`: the bot has nothing to offer. The card
@@ -1689,7 +1777,7 @@ impl<'p, P: Ports> Approvals<'p, P> {
         let mut held = false;
         for row in self.read().await? {
             let done = if row.state == State::Open && row.context.release == Release::OwnerOnly {
-                self.queue(row, false).await.map(|_| ())
+                self.release_one(row).await.map(|_| ())
             } else {
                 match self.deliver(row).await {
                     Ok(r) => self.refresh(r, false).await.map(|_| ()),
@@ -1808,6 +1896,8 @@ mod tests {
         agreements: Option<Vec<Value>>,
         /// Whether this device runs the bot for this owner.
         runs: bool,
+        /// The next publication fails before it is sent (a crash, say).
+        fail_publish: bool,
     }
 
     fn fake() -> Fake {
@@ -1898,6 +1988,10 @@ mod tests {
         async fn publish(&mut self, publication: &[u8]) -> Result<Delivered> {
             // Only bytes the owner's stream allowed go out.
             assert!(self.effects.iter().any(|e| e == publication));
+            if self.fail_publish {
+                self.fail_publish = false;
+                return Err(Failure("storage_unavailable"));
+            }
             let v: Value = serde_json::from_slice(publication).unwrap();
             let id = v["id"].as_str().unwrap().to_owned();
             if !self.published.contains_key(&id) {
@@ -2674,6 +2768,142 @@ mod tests {
             let (_, events) = call(&mut f, "groups.approvals.list", "{}").await.unwrap();
             assert_eq!(needed(&events), vec![job(&f, "r1")]);
             assert_ne!(job(&f, "r1"), pending);
+        });
+    }
+    /// Ada is gone: the owner asks their own bot, alone with it.
+    fn own(f: &mut Fake) {
+        let c = f.contexts.get_mut("r1").unwrap();
+        c.asker_id = h(7);
+        c.audience.readers = vec![reader(&h(7))];
+        c.stays = vec!["st-own".into()];
+        c.release = Release::OwnerOnly;
+    }
+
+    #[test]
+    fn an_owner_only_draft_goes_out_once_and_a_duplicate_supply_changes_nothing() {
+        run(async {
+            let mut f = fake();
+            own(&mut f);
+            Approvals::new(&mut f).propose("r1").await.unwrap();
+            let pending = job(&f, "r1");
+            desktop_supplies(&mut f, "r1", WORDS).await.unwrap();
+            assert_eq!(f.publishes, 1);
+            assert_eq!(f.rows["r1"].state, State::Sent);
+            assert_eq!(f.prepared[0].text, WORDS);
+            assert_eq!(f.prepared[0].mark, Mark::default());
+            let again = json!({"jobId": pending, "text": WORDS, "files": plan()}).to_string();
+            assert_eq!(
+                call(&mut f, "groups.approvals.draft.supply", &again)
+                    .await
+                    .unwrap()
+                    .0,
+                json!({})
+            );
+            call(&mut f, "groups.approvals.list", "{}").await.unwrap();
+            assert_eq!(f.publishes, 1);
+            assert_eq!(f.prepared.len(), 1);
+        });
+    }
+
+    #[test]
+    fn an_owner_only_reply_lost_before_a_restart_is_published_once_after() {
+        run(async {
+            let mut f = fake();
+            own(&mut f);
+            Approvals::new(&mut f).propose("r1").await.unwrap();
+            f.fail_publish = true;
+            desktop_supplies(&mut f, "r1", WORDS).await.unwrap();
+            assert_eq!(f.publishes, 0);
+            assert_eq!(f.rows["r1"].state, State::Sending);
+            // A new process lists: the same bytes go out, once.
+            call(&mut f, "groups.approvals.list", "{}").await.unwrap();
+            assert_eq!(f.publishes, 1);
+            assert_eq!(f.rows["r1"].state, State::Sent);
+            call(&mut f, "groups.approvals.list", "{}").await.unwrap();
+            assert_eq!(f.publishes, 1);
+            assert_eq!(f.prepared.len(), 1);
+        });
+    }
+
+    #[test]
+    fn a_reader_added_before_publication_means_the_owner_decides() {
+        run(async {
+            let mut f = fake();
+            own(&mut f);
+            Approvals::new(&mut f).propose("r1").await.unwrap();
+            f.fail_publish = true;
+            desktop_supplies(&mut f, "r1", WORDS).await.unwrap();
+            // Ada joins the conversation before the reply went out.
+            let c = f.contexts.get_mut("r1").unwrap();
+            c.audience.readers.push(reader(&h(5)));
+            c.stays.push("st-ada".into());
+            c.audience.version = 2;
+            c.last_addition = 2;
+            c.release = Release::Approval;
+            call(&mut f, "groups.approvals.list", "{}").await.unwrap();
+            assert_eq!(f.publishes, 0);
+            // Drawn again as an ordinary card, waiting for its draft.
+            assert_eq!(f.rows["r1"].context.release, Release::Approval);
+            assert!(f.rows["r1"].pending.is_none());
+            desktop_supplies(&mut f, "r1", WORDS).await.unwrap();
+            call(&mut f, "groups.approvals.list", "{}").await.unwrap();
+            assert_eq!(f.publishes, 0, "an ordinary card waits for the owner");
+            let card = card(&f.rows["r1"]).unwrap();
+            assert_eq!(card["state"], "open");
+            call(
+                &mut f,
+                "groups.approvals.decide",
+                &decide(&card, "op1", "once"),
+            )
+            .await
+            .unwrap();
+            assert_eq!(f.publishes, 1);
+        });
+    }
+
+    #[test]
+    fn a_revocation_before_publication_publishes_nothing() {
+        run(async {
+            // The owner's private_answers grant is withdrawn.
+            let mut f = fake();
+            own(&mut f);
+            Approvals::new(&mut f).propose("r1").await.unwrap();
+            f.fail_publish = true;
+            desktop_supplies(&mut f, "r1", WORDS).await.unwrap();
+            let c = f.contexts.get_mut("r1").unwrap();
+            c.can_today = false;
+            c.rights_version = "r2".into();
+            c.release = Release::Approval;
+            call(&mut f, "groups.approvals.list", "{}").await.unwrap();
+            call(&mut f, "groups.approvals.list", "{}").await.unwrap();
+            assert_eq!(f.publishes, 0);
+            assert!(f.rows["r1"].pending.is_none());
+            assert!(f.rows["r1"].draft.is_none());
+            // The runner device is revoked: void, and never later.
+            let mut g = fake();
+            own(&mut g);
+            Approvals::new(&mut g).propose("r1").await.unwrap();
+            g.fail_publish = true;
+            desktop_supplies(&mut g, "r1", WORDS).await.unwrap();
+            g.runs = false;
+            call(&mut g, "groups.approvals.list", "{}").await.unwrap();
+            assert_eq!(g.rows["r1"].state, State::Void);
+            g.runs = true;
+            call(&mut g, "groups.approvals.list", "{}").await.unwrap();
+            assert_eq!(g.publishes, 0);
+        });
+    }
+
+    #[test]
+    fn an_ordinary_card_still_needs_the_owners_decision() {
+        run(async {
+            let mut f = fake();
+            open_card(&mut f).await;
+            for _ in 0..2 {
+                call(&mut f, "groups.approvals.list", "{}").await.unwrap();
+            }
+            assert_eq!(f.publishes, 0);
+            assert_eq!(f.rows["r1"].state, State::Open);
         });
     }
 }
