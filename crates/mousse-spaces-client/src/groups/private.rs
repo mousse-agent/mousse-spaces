@@ -30,6 +30,17 @@ use std::collections::BTreeMap;
 
 pub(super) type Session<'a> = Client<'a, crate::profile::Binding>;
 
+/// Debug builds only, and only with `MOUSSE_SPACES_DIAG` set: which step of
+/// a private change failed, and how, on stderr.
+fn diag(step: &str, error: &dyn std::fmt::Debug) {
+    #[cfg(debug_assertions)]
+    if std::env::var_os("MOUSSE_SPACES_DIAG").is_some() {
+        eprintln!("mousse-spaces diag: private {step}: {error:?}");
+    }
+    #[cfg(not(debug_assertions))]
+    let _ = (step, error);
+}
+
 /// JSON numbers are exact up to here.
 const SAFE: u64 = (1 << 53) - 1;
 const UNSUPPORTED: Failure = Failure("unsupported");
@@ -1237,7 +1248,10 @@ pub(super) async fn current_key(
     c: &Conversation,
     seal: &mousse_net_core::identity::SoftwareKey,
 ) -> Result<(ConversationKey, Vec<Skipped>)> {
-    let mut keys = client.private_epoch_keys(c.id, seal).await?;
+    let mut keys = client
+        .private_epoch_keys(c.id, seal)
+        .await
+        .inspect_err(|e| diag("epoch keys", e))?;
     if let Some(key) = keys.remove(&c.epoch) {
         // Never send under a record sealed to a device that is not exactly
         // the readers' current ones.
@@ -1246,8 +1260,13 @@ pub(super) async fn current_key(
     }
     let new = client
         .private_key(c.channel, c.id, c.epoch, &c.readers, &c.bots, seal)
-        .await?;
-    match client.private_rekey(c.id, &new.record).await {
+        .await
+        .inspect_err(|e| diag("new key", e))?;
+    match client
+        .private_rekey(c.id, &new.record)
+        .await
+        .inspect_err(|e| diag("rekey", e))
+    {
         Ok(()) => Ok((new.key, new.skipped)),
         // Another reader stored this epoch's record first: use theirs.
         Err(Error::Conflict) => client
@@ -1498,8 +1517,12 @@ pub(super) async fn people(profile: &mut Profile, input: &str) -> Result<Value> 
             return confirmed(scope, op_id, op);
         }
     }
-    let (mut client, d) = session(&profile.groups, scope).await?;
-    let c = find(&mut client, &d, id).await?;
+    let (mut client, d) = session(&profile.groups, scope)
+        .await
+        .inspect_err(|e| diag("session", e))?;
+    let c = find(&mut client, &d, id)
+        .await
+        .inspect_err(|e| diag("find", e))?;
     if bots != c.bots {
         return Err(UNSUPPORTED);
     }
@@ -1523,7 +1546,10 @@ pub(super) async fn people(profile: &mut Profile, input: &str) -> Result<Value> 
         .iter()
         .filter(|m| c.readers.binary_search(m).is_err())
     {
-        client.private_add(id, *member).await?;
+        client
+            .private_add(id, *member)
+            .await
+            .inspect_err(|e| diag("add", e))?;
         changed = true;
     }
     for member in c
@@ -1531,13 +1557,18 @@ pub(super) async fn people(profile: &mut Profile, input: &str) -> Result<Value> 
         .iter()
         .filter(|m| chosen.binary_search(m).is_err() && !fixed_readers.contains(m))
     {
-        client.private_remove(id, *member).await?;
+        client
+            .private_remove(id, *member)
+            .await
+            .inspect_err(|e| diag("remove", e))?;
         changed = true;
     }
     let mut skipped = Vec::new();
     if changed || prior.is_some() {
         // The new epoch needs a key that only the readers now can open.
-        let now = find(&mut client, &d, id).await?;
+        let now = find(&mut client, &d, id)
+            .await
+            .inspect_err(|e| diag("find after the change", e))?;
         skipped = current_key(&mut client, &now, &seal).await?.1;
     }
     drop(client);
