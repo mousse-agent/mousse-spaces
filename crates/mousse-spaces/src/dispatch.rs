@@ -1300,6 +1300,9 @@ impl Engine {
                             (5, Uint(u64::from(people.members_can_invite))),
                         ];
                         info.extend(crate::genesis::info_field(&session)?);
+                        // Field 7 (pending review): the store revision the
+                        // owner's term began at, for agreements to bind to.
+                        info.push((7, Uint(session.owner_term()?)));
                         pack(info)
                     }
                     "command.part" => {
