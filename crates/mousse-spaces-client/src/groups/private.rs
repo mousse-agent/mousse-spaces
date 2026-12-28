@@ -28,7 +28,7 @@ use spaces_client::{
 use spaces_core::Id;
 use std::collections::BTreeMap;
 
-type Session<'a> = Client<'a, crate::profile::Binding>;
+pub(super) type Session<'a> = Client<'a, crate::profile::Binding>;
 
 /// JSON numbers are exact up to here.
 const SAFE: u64 = (1 << 53) - 1;
@@ -148,14 +148,14 @@ fn verified(handle: &str) -> bool {
 /// Check what a fresh connection offers against the Group's authority: lose
 /// it when `private-v0` is no longer echoed or the owner changed, renew it
 /// otherwise. Only a change from verified tells the watches.
-fn offered(handle: &str, echoes: bool, d: &GroupDirectory) -> Result<()> {
+fn offered(handle: &str, echoes: bool, unchanged: bool) -> Result<()> {
     if !echoes {
         if verified(handle) {
             revoke(handle);
         }
         return Err(UNSUPPORTED);
     }
-    if d.settings.owner_changed {
+    if !unchanged {
         if verified(handle) {
             revoke(handle);
         }
@@ -196,11 +196,26 @@ pub(super) async fn features(
     let Ok(d) = client.group_directory().await else {
         return Ok((&[], None));
     };
-    let methods: &'static [&'static str] = match offered(handle, true, &d) {
+    let unchanged = owner_unchanged(client, &d).await;
+    let methods: &'static [&'static str] = match offered(handle, true, unchanged) {
         Ok(()) => &METHODS,
         Err(_) => &[],
     };
-    Ok((methods, Some(!d.settings.owner_changed)))
+    Ok((methods, Some(unchanged)))
+}
+
+/// Whether the Group's owner is unchanged since its genesis, by the server's
+/// word (`group.info` genesis status) and by this device's own view: it is
+/// the owner exactly when it is the member the genesis names. A Group with no
+/// verified genesis, or one whose status cannot be read, counts as changed:
+/// fail closed.
+pub(super) async fn owner_unchanged(client: &mut Session<'_>, d: &GroupDirectory) -> bool {
+    match client.genesis_status().await {
+        Ok(Some(s)) => {
+            !s.owner_changed && (d.role == "owner") == (d.my_member_id == s.record.owner_stay)
+        }
+        _ => false,
+    }
 }
 
 fn tables(db: &Connection) -> Result<()> {
@@ -297,7 +312,7 @@ fn ids(list: &[String]) -> Result<Vec<Id>> {
 /// A session for private conversations, with the directory it read: only
 /// while a verified watch of the Group runs, on a server with `private-v0`,
 /// and never once the Group's owner has changed since its genesis.
-async fn session<'a>(
+pub(super) async fn session<'a>(
     groups: &'a [crate::profile::Binding],
     group: &str,
 ) -> Result<(Session<'a>, GroupDirectory)> {
@@ -307,16 +322,9 @@ async fn session<'a>(
         return Err(UNSUPPORTED);
     }
     let d = client.group_directory().await?;
-    offered(group, echoes, &d)?;
+    let unchanged = owner_unchanged(&mut client, &d).await;
+    offered(group, echoes, unchanged)?;
     Ok((client, d))
-}
-
-/// The ownership-change fence.
-fn fenced(d: &GroupDirectory) -> Result<()> {
-    if d.settings.owner_changed {
-        return Err(OWNER_CHANGED);
-    }
-    Ok(())
 }
 
 /// Whether private conversations may be used in this Group now, for drafts,
@@ -439,7 +447,11 @@ fn row(scope: &str, d: &GroupDirectory, c: &Conversation) -> Result<Value> {
 }
 
 /// The conversation with this ID that this member reads, in any channel.
-async fn find(client: &mut Session<'_>, d: &GroupDirectory, id: Id) -> Result<Conversation> {
+pub(super) async fn find(
+    client: &mut Session<'_>,
+    d: &GroupDirectory,
+    id: Id,
+) -> Result<Conversation> {
     for channel in &d.channels {
         if let Some(c) = client
             .private_list(channel.id)
@@ -536,7 +548,6 @@ async fn proposed(
         Err(Error::Stale) => read_channel(client, channel).await?,
         other => other?,
     };
-    fenced(&d)?;
     if info.revision != d.settings.revision
         || with.iter().any(|m| !info.member_ids.contains(m))
         || bots.iter().any(|b| !info.bot_ids.contains(b))
@@ -649,7 +660,7 @@ pub(super) async fn open(profile: &mut Profile, input: &str) -> Result<Value> {
         None => hidden(&c).max(c.head.saturating_sub(PAGE)),
     };
     // The server marks them read for every device of this member.
-    let opened = client.private_open(id, from, true, &seal).await?;
+    let opened = client.private_open(id, from, &seal).await?;
     if opened.head != c.head {
         // The conversation moved between the two reads: read it again.
         return Err(Failure("stale_revision"));
@@ -678,7 +689,7 @@ pub(super) async fn history(profile: &mut Profile, input: &str) -> Result<Value>
     }
     let from = hidden(&c).max((before - 1).saturating_sub(PAGE));
     // The wire has no upper bound: it reads to the head. Bounded by FRAME below.
-    let opened = client.private_open(id, from, false, &seal).await?;
+    let opened = client.private_open(id, from, &seal).await?;
     let result = page(&profile.db, &req.group_id, &c, &opened, Some(before))?;
     if serde_json::to_vec(&result).map_err(|_| FULL)?.len() + 64 > crate::FRAME {
         return Err(FULL);
@@ -956,7 +967,7 @@ async fn resume_start(
 
 /// The key of the conversation's current epoch, making and storing its
 /// record when no reader has yet, with any devices left out of a new one.
-async fn current_key(
+pub(super) async fn current_key(
     client: &mut Session<'_>,
     c: &Conversation,
     seal: &mousse_net_core::identity::SoftwareKey,
@@ -1201,7 +1212,6 @@ mod tests {
                 retention_days: 0,
                 members_can_add_channels: true,
                 members_can_invite: false,
-                owner_changed: false,
             },
             channels: vec![],
             members: vec![
@@ -1364,6 +1374,7 @@ mod tests {
         let opened = spaces_client::private::Opened {
             head: 9,
             replies: vec![],
+            readers: Default::default(),
         };
         let p = page(&db, "g", &c, &opened, None).unwrap();
         assert_eq!(p["excludedThrough"], "6");
@@ -1397,14 +1408,6 @@ mod tests {
     }
 
     #[test]
-    fn an_ownership_change_fences_private() {
-        let mut d = directory();
-        assert_eq!(fenced(&d), Ok(()));
-        d.settings.owner_changed = true;
-        assert_eq!(fenced(&d), Err(OWNER_CHANGED));
-    }
-
-    #[test]
     fn private_is_offered_only_while_a_verified_watch_runs() {
         let h = "h-test";
         assert!(!verified(h));
@@ -1420,30 +1423,27 @@ mod tests {
     #[test]
     fn a_revocation_refuses_until_a_fresh_offer_and_tells_every_watch() {
         let h = "h-revoke";
-        let mut d = directory();
         let mut w = Verified::new(h);
         w.revoked.borrow_and_update();
         revoke(h);
         assert!(!verified(h));
         assert!(w.revoked.has_changed().unwrap());
         // A fresh echo with the watch still live renews.
-        assert_eq!(offered(h, true, &d), Ok(()));
+        assert_eq!(offered(h, true, true), Ok(()));
         // The server no longer echoes private-v0: lost, and told once.
         w.revoked.borrow_and_update();
-        assert_eq!(offered(h, false, &d), Err(UNSUPPORTED));
+        assert_eq!(offered(h, false, true), Err(UNSUPPORTED));
         assert!(w.revoked.has_changed().unwrap());
         w.revoked.borrow_and_update();
-        assert_eq!(offered(h, false, &d), Err(UNSUPPORTED));
+        assert_eq!(offered(h, false, true), Err(UNSUPPORTED));
         assert!(!w.revoked.has_changed().unwrap());
         // An owner change fences, whatever the echo.
-        assert_eq!(offered(h, true, &d), Ok(()));
-        d.settings.owner_changed = true;
-        assert_eq!(offered(h, true, &d), Err(OWNER_CHANGED));
+        assert_eq!(offered(h, true, true), Ok(()));
+        assert_eq!(offered(h, true, false), Err(OWNER_CHANGED));
         assert!(!verified(h));
         drop(w);
         // No live watch: a fresh echo alone does not verify.
-        d.settings.owner_changed = false;
-        assert_eq!(offered(h, true, &d), Err(UNSUPPORTED));
+        assert_eq!(offered(h, true, true), Err(UNSUPPORTED));
     }
 
     #[test]

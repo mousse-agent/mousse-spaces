@@ -504,7 +504,7 @@ pub async fn verified<S: PolicySource>(s: &mut S, input: &str) -> Result<Json> {
             ensure(input.step.as_deref().map_or(true, |t| t == step))?;
             // The state after the request's own versions are re-read: one
             // that moved while the chain was checked is stale.
-            let (again, _) = state(s, &input.group_id).await?;
+            let (again, _) = self::state(s, &input.group_id).await?;
             ensure(
                 again.rights_version == state.rights_version
                     && again.source_version == state.source_version,

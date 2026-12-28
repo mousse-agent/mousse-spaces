@@ -194,8 +194,27 @@ struct Fence {
     audience_version: u64,
     source_version: String,
     rights_version: String,
-    #[allow(dead_code)]
+    /// The policy's `go` route: `{do, place, readers, botIds, quote?}`.
     route: Value,
+}
+
+/// The readers and bots a fence's route names, sorted, or `None` when the
+/// route does not name them as unique IDs.
+fn route_ids(route: &Value) -> Option<(Vec<Id>, Vec<Id>)> {
+    let ids = |v: &Value| -> Option<Vec<Id>> {
+        let mut out = v
+            .as_array()?
+            .iter()
+            .map(|x| fixed::<16>(x.as_str()?).ok())
+            .collect::<Option<Vec<Id>>>()?;
+        out.sort_unstable();
+        let unique = out.windows(2).all(|w| w[0] != w[1]);
+        unique.then_some(out)
+    };
+    if route["do"] != "go" {
+        return None;
+    }
+    Some((ids(&route["readers"])?, ids(&route["botIds"])?))
 }
 
 #[derive(Deserialize)]
@@ -268,6 +287,7 @@ fn receipt_of(data: &[u8], op: &str) -> Option<Sealed> {
         epoch: env["epoch"].as_u64()?,
         readers: ids(&env["readers"])?,
         bots: ids(&env["bots"])?,
+        route: route_ids(&env["fence"]["route"])?,
     })
 }
 
@@ -279,6 +299,8 @@ struct Sealed {
     epoch: u64,
     readers: Vec<String>,
     bots: Vec<String>,
+    /// The readers and bots its fence's route named.
+    route: (Vec<Id>, Vec<Id>),
 }
 
 fn hexes(ids: &[Id]) -> Vec<String> {
@@ -289,8 +311,9 @@ fn hexes(ids: &[Id]) -> Vec<String> {
 /// and bots its own envelope names must be those of the verified key
 /// record it was sealed under, and the conversation's readers now. A
 /// receipt for any other reader set is not a match (`cannot_check`, which
-/// lookup answers as "unknown"). An owner-only journal receipt never stands
-/// in for a delivery.
+/// lookup answers as "unknown"). The fence's route must name exactly those
+/// readers and bots too. An owner-only journal receipt never stands in for a
+/// delivery.
 fn bound(
     sealed: Sealed,
     reply_epoch: u64,
@@ -305,7 +328,9 @@ fn bound(
         && sealed.bots == hexes(bots)
         && now.epoch == reply_epoch
         && now.readers == *readers
-        && now.bots == *bots;
+        && now.bots == *bots
+        && sealed.route.0 == *readers
+        && sealed.route.1 == *bots;
     if !same {
         return Err(Failure("cannot_check"));
     }
@@ -327,17 +352,36 @@ fn group_of(profile: &Profile, handle: &str) -> Result<Id> {
 
 // ——— Lookup ———
 
+/// Where the reply with message ID `id` is, if this reader reads it: its
+/// conversation and sequence. No server frame answers this yet (it needs
+/// `private.find`), so nothing can be said to be absent: this refuses, and
+/// lookup answers "unknown" and commit refuses. Never a guess.
+async fn locate(_client: &mut super::private::Session<'_>, _id: Id) -> Result<Option<(Id, u64)>> {
+    Err(Failure("cannot_check"))
+}
+
+/// The verified chain of a request up to `step`. The only `PolicySource`
+/// (`policy_source::Unavailable`) cannot check one until its blockers land,
+/// so this refuses: nothing is published without a verified chain.
+async fn verified_step(
+    _group: &str,
+    _request: &str,
+    _step: &str,
+) -> Result<super::policy::VerifiedStep> {
+    Err(Failure("cannot_check"))
+}
+
 /// Where a publication is, read under verified authority: `Ok(None)` only
 /// when the server says no reply carries its ID for this reader.
 async fn found(profile: &Profile, handle: &str, group: Id, op: &str) -> Result<Option<Value>> {
     let seal = super::private::seal_key(&profile.db, handle)?;
     let (mut client, d) = super::private::session(&profile.groups, handle).await?;
     let id = message_id(group, op);
-    let Some((conversation, seq)) = client.private_find(id).await? else {
+    let Some((conversation, seq)) = locate(&mut client, id).await? else {
         return Ok(None);
     };
     let opened = client
-        .private_open(conversation, seq.saturating_sub(1), false, &seal)
+        .private_open(conversation, seq.saturating_sub(1), &seal)
         .await?;
     let reply = opened
         .replies
@@ -404,34 +448,29 @@ pub(super) async fn commit(profile: &mut Profile, input: &str) -> Result<Value> 
         }
     }
 
-    // The signed chain, readers, versions and expiry, as they are now.
+    // The signed chain and versions, as they are now. The chain carries no
+    // expiry: the fence's versions and the live readers bound it instead.
     let now = spaces_client::now()?;
-    let Some(step) =
-        super::requests::verified_step(profile, &handle, &fence.request_id, &fence.step, now)
-            .await?
-    else {
-        return Ok(json!(STALE));
-    };
+    let step = verified_step(&handle, &fence.request_id, &fence.step).await?;
     if step.audience_version != fence.audience_version
         || step.source_version != fence.source_version
         || step.rights_version != fence.rights_version
-        || now >= step.expires
     {
         return Ok(json!(STALE));
     }
-    // A passed result goes back only to its predecessor's conversation.
-    let target = match kind {
-        "result" => step.return_to.as_deref(),
-        _ => step.conversation_id.as_deref(),
-    }
-    .ok_or(Failure("not_available"))?;
-    let conversation = fixed::<16>(target)?;
+    // Where the request was asked, which is where its answer and results go
+    // back; the route binding below decides who reads it.
+    let conversation = step.chain.slip.place;
 
     let seal = super::private::seal_key(&profile.db, &handle)?;
     let (mut client, d) = super::private::session(&profile.groups, &handle).await?;
     let c = super::private::find(&mut client, &d, conversation).await?;
     // Sealed for exactly the readers the fence was made for.
     if c.audience_version != fence.audience_version {
+        return Ok(json!(STALE));
+    }
+    // The route the policy chose must be exactly who reads it now.
+    if route_ids(&fence.route) != Some((c.readers.clone(), c.bots.clone())) {
         return Ok(json!(STALE));
     }
     let envelope = {
@@ -529,6 +568,27 @@ mod tests {
     }
 
     #[test]
+    fn a_route_names_unique_readers_and_bots_of_a_go() {
+        let (a, b) = (hex::encode([1u8; 16]), hex::encode([2u8; 16]));
+        assert_eq!(
+            route_ids(&json!({"do":"go","place":"p","readers":[b,a],"botIds":[]})),
+            Some((vec![[1u8; 16], [2u8; 16]], vec![]))
+        );
+        assert_eq!(
+            route_ids(&json!({"do":"go","readers":[a,a],"botIds":[]})),
+            None
+        );
+        assert_eq!(
+            route_ids(&json!({"do":"ask","readers":[],"botIds":[]})),
+            None
+        );
+        assert_eq!(
+            route_ids(&json!({"do":"go","readers":["x"],"botIds":[]})),
+            None
+        );
+    }
+
+    #[test]
     fn a_message_has_exactly_its_kind_fields() {
         assert_eq!(kind(&json!({"kind":"answer","result":{}})), Ok("answer"));
         assert_eq!(
@@ -555,14 +615,19 @@ mod tests {
 
     #[test]
     fn an_envelope_gives_its_receipt_only_for_its_op() {
-        let env = br#"{"bots":[],"commitment":"c","epoch":3,"fence":{},"message":{},"opId":"o","readers":["aa"],"v":1}"#;
+        let a = hex::encode([0xaa_u8; 16]);
+        let env = format!(
+            r#"{{"bots":[],"commitment":"c","epoch":3,"fence":{{"route":{{"do":"go","place":"p","readers":["{a}"],"botIds":[]}}}},"message":{{}},"opId":"o","readers":["{a}"],"v":1}}"#
+        );
+        let env = env.as_bytes();
         assert_eq!(
             receipt_of(env, "o"),
             Some(Sealed {
                 receipt: json!({"opId":"o","commitment":"c"}),
                 epoch: 3,
-                readers: vec!["aa".into()],
+                readers: vec![a.clone()],
                 bots: vec![],
+                route: (vec![[0xaa; 16]], vec![]),
             })
         );
         assert_eq!(receipt_of(env, "p"), None);
@@ -601,6 +666,7 @@ mod tests {
             epoch: 3,
             readers: hexes(&readers),
             bots: vec![],
+            route: (readers.clone(), vec![]),
         };
         let record = (readers.clone(), vec![]);
         let now = conversation(3, readers.clone());
@@ -613,6 +679,10 @@ mod tests {
         // Sealed to other readers than the record says.
         let other = (vec![[1u8; 16]], vec![]);
         assert!(bound(sealed(), 3, Some(&other), &now).is_err());
+        // The fence's route named other readers.
+        let mut narrower = sealed();
+        narrower.route = (vec![[1u8; 16]], vec![]);
+        assert!(bound(narrower, 3, Some(&record), &now).is_err());
         // The conversation's readers changed since.
         let later = conversation(4, vec![[1u8; 16], [2u8; 16], [3u8; 16]]);
         assert!(bound(sealed(), 3, Some(&record), &later).is_err());
