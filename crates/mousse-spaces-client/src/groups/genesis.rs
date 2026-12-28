@@ -391,6 +391,25 @@ mod tests {
         assert!(private_fenced(&db, "d"));
     }
 
+    #[test]
+    fn a_founder_device_revoked_in_term_0_fences_private_work() {
+        // The server reports the record changed in term 0, with no
+        // transfer: D8, fenced for good, whoever this device is.
+        let revoked = {
+            let Seen::Held(mut s) = held(2, true) else {
+                unreachable!()
+            };
+            s.record.local = true;
+            s.owner_term = Some(0);
+            Seen::Held(s)
+        };
+        let db = Connection::open_in_memory().unwrap();
+        observe(&db, "a", &dir(2, "owner"), &revoked);
+        assert!(private_fenced(&db, "a") && owner_changed(&db, "a"));
+        observe(&db, "b", &dir(3, "member"), &revoked);
+        assert!(private_fenced(&db, "b"));
+    }
+
     fn journaled(db: &Connection, handle: &str) -> bool {
         table(db).unwrap();
         db.query_row(
