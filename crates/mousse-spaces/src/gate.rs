@@ -35,7 +35,21 @@ const CATCH_UP_ROUNDS: usize = 4;
 static GATE: OnceLock<PrivateGate> = OnceLock::new();
 
 fn flag() -> bool {
+    #[cfg(feature = "test-keeper")]
+    if TEST_ON.load(std::sync::atomic::Ordering::SeqCst) {
+        return true;
+    }
     std::env::var("MOUSSE_SPACES_PRIVATE").as_deref() == Ok("1")
+}
+
+/// Set by `test_keeper::enable` (feature `test-keeper`, tests only) instead
+/// of the environment flag.
+#[cfg(feature = "test-keeper")]
+static TEST_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(feature = "test-keeper")]
+pub(crate) fn enable_for_tests() {
+    TEST_ON.store(true, std::sync::atomic::Ordering::SeqCst);
 }
 
 /// Install the process's gate, once. A second install is refused, so a

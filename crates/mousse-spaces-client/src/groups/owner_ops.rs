@@ -224,16 +224,43 @@ pub(crate) fn route(hosted: bool, hosted_visible: bool) -> Option<Route> {
     }
 }
 
-/// The personal bots this profile runs in `scope`, with their keys.
-fn bot_keys(db: &rusqlite::Connection, scope: &str) -> Result<Vec<Zeroizing<[u8; 32]>>> {
+/// The keys this profile holds for bots in `scope`, by bot ID. Holding a key
+/// says nothing about a bot's kind: [`personal_keys`] asks the server.
+fn bot_keys(db: &rusqlite::Connection, scope: &str) -> Result<Vec<(Id, Zeroizing<[u8; 32]>)>> {
     let mut q = db.prepare(
-        "SELECT secret FROM bot_keys WHERE scope=? AND bot IS NOT NULL AND removed=0 AND secret IS NOT NULL",
+        "SELECT bot,secret FROM bot_keys WHERE scope=? AND bot IS NOT NULL AND removed=0 AND secret IS NOT NULL",
     )?;
-    let rows = q.query_map([scope], |r| Ok(Zeroizing::new(r.get::<_, [u8; 32]>(0)?)))?;
+    let rows = q.query_map([scope], |r| {
+        Ok((r.get::<_, Id>(0)?, Zeroizing::new(r.get::<_, [u8; 32]>(1)?)))
+    })?;
     Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
 }
 
-async fn general(client: &mut spaces_client::Client<'_, crate::profile::Binding>) -> Result<Id> {
+/// Of `held`, the keys of bots the server's directory records as this
+/// member's own personal bots (signed kind, `personal-v0`). A server
+/// without the kind has none.
+fn personal_keys(
+    directory: &spaces_client::GroupDirectory,
+    negotiated: bool,
+    held: Vec<(Id, Zeroizing<[u8; 32]>)>,
+) -> Vec<Zeroizing<[u8; 32]>> {
+    if !negotiated {
+        return Vec::new();
+    }
+    held.into_iter()
+        .filter(|(bot, _)| {
+            directory
+                .bots
+                .iter()
+                .any(|b| b.id == *bot && b.personal && b.owner_member_id == directory.my_member_id)
+        })
+        .map(|(_, secret)| secret)
+        .collect()
+}
+
+pub(super) async fn general(
+    client: &mut spaces_client::Client<'_, crate::profile::Binding>,
+) -> Result<Id> {
     let d = client.group_directory().await?;
     d.channels
         .iter()
@@ -416,9 +443,20 @@ pub(super) async fn approvals(profile: &mut Profile, op: Operation, input: &str)
         let mut bots = Vec::new();
         if *r == Route::SelfHosted {
             let entry = profile.groups.iter().find(|g| g.handle == *handle);
-            if let (Some(Home::Private(server)), Ok(secrets)) =
+            if let (Some(Home::Private(server)), Ok(held)) =
                 (entry.map(|e| &e.home), bot_keys(&profile.db, handle))
             {
+                // Only bots the server says are this member's personal bots.
+                let secrets = match connect(&profile.groups, handle).await {
+                    Ok(mut c) => {
+                        let negotiated = c.supports_personal();
+                        match c.group_directory().await {
+                            Ok(d) => personal_keys(&d, negotiated, held),
+                            Err(_) => Vec::new(),
+                        }
+                    }
+                    Err(_) => Vec::new(),
+                };
                 for secret in secrets {
                     let (Ok(key), Ok(owned)) = (
                         SoftwareKey::from_secret_bytes(&secret),
@@ -473,6 +511,46 @@ mod tests {
 
     fn handles() -> Vec<String> {
         vec!["a".into(), "b".into()]
+    }
+
+    #[test]
+    fn a_held_key_seats_a_bot_only_when_the_server_says_it_is_mine_and_personal() {
+        use spaces_client::{Bot, GroupDirectory, GroupInfo};
+        let bot = |n: u8, owner: u8, personal: bool| Bot {
+            id: [n; 16],
+            name: format!("b{n}"),
+            owner_member_id: [owner; 16],
+            online: false,
+            look: None,
+            inactive: false,
+            personal,
+        };
+        let d = GroupDirectory {
+            group_id: [9; 16],
+            my_member_id: [1; 16],
+            role: "member".into(),
+            settings: GroupInfo {
+                name: "Atlas".into(),
+                revision: 1,
+                retention_days: 0,
+                members_can_add_channels: true,
+                members_can_invite: false,
+            },
+            channels: vec![],
+            members: vec![],
+            // A Group bot I run, my personal bot, someone else's personal bot.
+            bots: vec![bot(2, 1, false), bot(3, 1, true), bot(4, 5, true)],
+        };
+        let held = || {
+            [2u8, 3, 4, 6]
+                .map(|n| ([n; 16], Zeroizing::new([n; 32])))
+                .to_vec()
+        };
+        let seated = personal_keys(&d, true, held());
+        assert_eq!(seated.len(), 1);
+        assert_eq!(*seated[0], [3; 32]);
+        // Without the negotiated kind nothing is personal, keys or not.
+        assert!(personal_keys(&d, false, held()).is_empty());
     }
 
     #[test]
