@@ -10,9 +10,14 @@
 //! names this server as `me` by that key's fingerprint.
 //!
 //! Each Group is configured lazily, on its first private request, from its
-//! verified genesis ([`crate::genesis::access_state`]) and nothing else, and
-//! its gate is started then. A Group without one stays `not_configured`, so
-//! its private requests are denied.
+//! verified genesis ([`crate::genesis::gate_genesis`], the same record and
+//! checks on standalone and managed servers) and nothing else, and its gate
+//! is started then. A Group without one stays `not_configured`, so its
+//! private requests are denied.
+//!
+//! No keeper or witness is asked while a lock shared by Groups is held: the
+//! launch lock only records what each Group is doing, and the gate adds a
+//! Group only after asking. A slow keeper for one Group delays no other.
 //!
 //! The remotes block on their own runtime: [`ensure`] runs on a store
 //! thread, never inside an async task.
@@ -20,11 +25,12 @@
 use crate::gate::{self, PrivateGate};
 use groups_log::fold::AccessState;
 use groups_log::gate::Closed;
+use groups_log::keeper::Keeper;
 use groups_log::net::{Endpoint, Genesis, RemoteKeeper, RemoteWitness};
+use groups_log::witness::Witness;
 use mousse_net_core::identity::{PublicKey, SoftwareKey};
-use spaces_core::wire::genesis::GenesisRecord;
 use spaces_core::Id;
-use spaces_store::Service;
+use spaces_store::RemoteSession;
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -45,7 +51,9 @@ pub const WITNESS: [&str; 4] = [
     "MOUSSE_SPACES_WITNESS_CA",
 ];
 
-/// How long a Group whose gate did not open waits before it is started again.
+/// How long a Group waits before its gate is started again: one that did
+/// not open, or one that opened, whose keeper may have confirmed changes
+/// since that only a start catches up with.
 const RETRY: Duration = Duration::from_secs(30);
 /// Largest CA certificate file read.
 const CA_LIMIT: u64 = 65_536;
@@ -61,25 +69,57 @@ struct Remote {
 struct Off(&'static str, &'static str);
 
 enum Started {
-    Open,
+    /// A request is asking the keeper and witness now; others don't wait.
+    Opening,
+    Open(Instant),
     /// Another writer took over: never started again.
     Fenced,
     Closed(Instant),
 }
 
-fn started(result: Result<(), Closed>) -> Started {
+fn started(result: Result<(), Closed>, now: Instant) -> Started {
     match result {
-        Ok(()) => Started::Open,
+        Ok(()) => Started::Open(now),
         Err(Closed::Fenced) => Started::Fenced,
-        Err(_) => Started::Closed(Instant::now()),
+        Err(_) => Started::Closed(now),
     }
 }
+
+type Groups = Mutex<HashMap<Id, Started>>;
 
 struct Launch {
     keeper: Remote,
     witness: Remote,
     signing: SoftwareKey,
-    groups: Mutex<HashMap<Id, Started>>,
+    groups: Groups,
+}
+
+/// A Group's keeper key, keeper and witness.
+type Remotes = (PublicKey, Box<dyn Keeper + Send>, Box<dyn Witness + Send>);
+
+impl Launch {
+    /// The remotes of one Group. Nothing is dialed until they are asked.
+    fn remotes(&self, genesis: &Genesis) -> Option<Remotes> {
+        let keeper = RemoteKeeper::new(
+            self.keeper.endpoint.clone(),
+            self.keeper.key,
+            self.signing.clone(),
+            self.signing.clone(),
+            *genesis,
+        )
+        .ok()?;
+        let witness = RemoteWitness::new(
+            self.witness.endpoint.clone(),
+            self.witness.key,
+            self.keeper.key,
+            self.signing.clone(),
+            *genesis,
+        )
+        .ok()?;
+        let keeper: Box<dyn Keeper + Send> = Box::new(keeper);
+        let witness: Box<dyn Witness + Send> = Box::new(witness);
+        Some((self.keeper.key, keeper, witness))
+    }
 }
 
 static LAUNCH: OnceLock<Launch> = OnceLock::new();
@@ -185,73 +225,78 @@ pub fn launch(signing: &SoftwareKey) -> bool {
     true
 }
 
-/// The gate's starting state and the keeper's genesis for `group`, both
-/// from its one verified genesis, or `None`.
-fn verified(store: &Service, group: Id) -> Option<(AccessState, Genesis)> {
-    let state = crate::genesis::access_state(store, group)?;
-    let stored = store.genesis(group).ok()??;
-    let record = GenesisRecord::verify_stored(&stored.signed).ok()?;
-    let genesis = Genesis {
-        group,
-        owner: record.owner_device,
-        owner_stay: record.owner_stay,
-        writer: record.writer,
-    };
-    // The keeper opens its log from exactly the state the gate starts from.
-    let same = AccessState::genesis(group, &genesis.owner, genesis.owner_stay, genesis.writer);
-    (same == state).then_some((state, genesis))
+enum Step {
+    Wait,
+    Configure,
+    Restart,
 }
 
-/// Before `group`'s first private request: configure its gate from its
-/// verified genesis and start it. A Group without one is left
-/// not_configured and looked at again on its next request. A gate that
-/// didn't open is started again after [`RETRY`]; a fenced one never.
-pub(crate) fn ensure(store: &Service, group: Id) {
-    let Some(launch) = LAUNCH.get() else {
-        return;
-    };
-    let mut groups = launch.groups.lock().unwrap_or_else(|e| e.into_inner());
-    match groups.get(&group) {
-        Some(Started::Open | Started::Fenced) => return,
-        Some(Started::Closed(at)) => {
-            if at.elapsed() >= RETRY {
-                groups.insert(group, started(gate::start(group)));
-            }
-            return;
+/// What to do for `group` at `now`, decided and marked under the launch
+/// lock, which is let go before anyone is asked.
+fn step(groups: &Groups, group: Id, now: Instant) -> Step {
+    let mut groups = groups.lock().unwrap_or_else(|e| e.into_inner());
+    let step = match groups.get(&group) {
+        None => Step::Configure,
+        Some(Started::Open(at) | Started::Closed(at))
+            if now.saturating_duration_since(*at) >= RETRY =>
+        {
+            Step::Restart
         }
-        None => {}
+        Some(_) => Step::Wait,
+    };
+    if !matches!(step, Step::Wait) {
+        groups.insert(group, Started::Opening);
     }
-    let Some((state, genesis)) = verified(store, group) else {
+    step
+}
+
+/// Record how it went. `None`: the Group couldn't be configured (no verified
+/// genesis), so it is looked at again on its next request.
+fn settle(groups: &Groups, group: Id, result: Option<Result<(), Closed>>, now: Instant) {
+    let mut groups = groups.lock().unwrap_or_else(|e| e.into_inner());
+    match result {
+        Some(result) => groups.insert(group, started(result, now)),
+        None => groups.remove(&group),
+    };
+}
+
+/// [`ensure`] against a given gate, launch record, clock, genesis and
+/// remotes.
+fn run(
+    gate: &PrivateGate,
+    groups: &Groups,
+    group: Id,
+    now: Instant,
+    genesis: impl FnOnce() -> Option<(AccessState, Genesis)>,
+    remotes: impl FnOnce(&Genesis) -> Option<Remotes>,
+) {
+    let result = match step(groups, group, now) {
+        Step::Wait => return,
+        Step::Restart => Some(gate.start(group)),
+        Step::Configure => genesis().and_then(|(state, genesis)| {
+            let (key, keeper, witness) = remotes(&genesis)?;
+            Some(gate.open_new(state, key, keeper, witness))
+        }),
+    };
+    settle(groups, group, result, now);
+}
+
+/// Before each of `group`'s private requests: on the first, configure its
+/// gate from its verified genesis and start it. A Group without one is left
+/// not_configured and looked at again on its next request. A gate is started
+/// again [`RETRY`] after its last start, open or not; a fenced one never.
+pub(crate) fn ensure(session: &RemoteSession<'_>, group: Id) {
+    let (Some(launch), Some(gate)) = (LAUNCH.get(), gate::installed()) else {
         return;
     };
-    let keeper = RemoteKeeper::new(
-        launch.keeper.endpoint.clone(),
-        launch.keeper.key,
-        launch.signing.clone(),
-        launch.signing.clone(),
-        genesis,
+    run(
+        gate,
+        &launch.groups,
+        group,
+        Instant::now(),
+        || crate::genesis::gate_genesis(session, group),
+        |genesis| launch.remotes(genesis),
     );
-    let witness = RemoteWitness::new(
-        launch.witness.endpoint.clone(),
-        launch.witness.key,
-        launch.keeper.key,
-        launch.signing.clone(),
-        genesis,
-    );
-    let (Ok(keeper), Ok(witness)) = (keeper, witness) else {
-        return;
-    };
-    if gate::configure(
-        state,
-        launch.keeper.key,
-        Box::new(keeper),
-        Box::new(witness),
-    )
-    .is_err()
-    {
-        return;
-    }
-    groups.insert(group, started(gate::start(group)));
 }
 
 #[cfg(test)]
@@ -370,5 +415,149 @@ mod tests {
         assert_eq!(address("[::1]:443"), Some(("::1".into(), 443)));
         assert_eq!(address("[::1:443"), None);
         assert_eq!(address(":443"), None);
+    }
+
+    mod ensure {
+        use super::super::{run, Groups, Remotes, Started, RETRY};
+        use crate::gate::tests::{
+            confirm, doubles, genesis, keeper, key, member, G, K, ME, OTHER, W,
+        };
+        use crate::gate::{PrivateGate, Readiness};
+        use groups_log::entry::Change;
+        use groups_log::fold::AccessState;
+        use groups_log::gate::Closed;
+        use groups_log::keeper::Keeper;
+        use groups_log::net::Genesis;
+        use groups_log::witness::Witness;
+        use std::time::{Duration, Instant};
+
+        fn verified() -> Option<(AccessState, Genesis)> {
+            Some((
+                genesis(),
+                Genesis {
+                    group: G,
+                    owner: key(1).public_key(),
+                    owner_stay: crate::gate::tests::ANA,
+                    writer: ME,
+                },
+            ))
+        }
+
+        fn remotes(_: &Genesis) -> Option<Remotes> {
+            let keeper: Box<dyn Keeper + Send> = Box::new(K);
+            let witness: Box<dyn Witness + Send> = Box::new(W);
+            Some((key(99).public_key(), keeper, witness))
+        }
+
+        fn at(groups: &Groups) -> Option<&'static str> {
+            groups.lock().unwrap().get(&G).map(|s| match s {
+                Started::Opening => "opening",
+                Started::Open(_) => "open",
+                Started::Fenced => "fenced",
+                Started::Closed(_) => "closed",
+            })
+        }
+
+        #[test]
+        fn a_group_without_verified_genesis_stays_not_configured() {
+            doubles();
+            let (gate, groups) = (PrivateGate::new(ME), Groups::default());
+            let t0 = Instant::now();
+            run(&gate, &groups, G, t0, || None, remotes);
+            assert_eq!(gate.readiness(G), Readiness::NotConfigured);
+            // Looked at again on the next request, and opens once it has one.
+            assert_eq!(at(&groups), None);
+            run(&gate, &groups, G, t0, verified, remotes);
+            assert_eq!(
+                gate.readiness(G),
+                Readiness::Ready {
+                    position: 0,
+                    generation: 1
+                }
+            );
+        }
+
+        #[test]
+        fn a_keeper_down_is_retried_after_thirty_seconds_and_then_opens() {
+            doubles();
+            let (gate, groups) = (PrivateGate::new(ME), Groups::default());
+            let t0 = Instant::now();
+            keeper(|k| k.down = true);
+            run(&gate, &groups, G, t0, verified, remotes);
+            assert_eq!(at(&groups), Some("closed"));
+            keeper(|k| k.down = false);
+            assert_eq!(gate.readiness(G), Readiness::Closed(Closed::Unconfirmed));
+            // Not before RETRY, even with the keeper back.
+            run(
+                &gate,
+                &groups,
+                G,
+                t0 + RETRY - Duration::from_secs(1),
+                verified,
+                remotes,
+            );
+            assert_eq!(gate.readiness(G), Readiness::Closed(Closed::Unconfirmed));
+            let t1 = t0 + RETRY;
+            run(&gate, &groups, G, t1, verified, remotes);
+            assert_eq!(at(&groups), Some("open"));
+            assert_eq!(
+                gate.readiness(G),
+                Readiness::Ready {
+                    position: 0,
+                    generation: 1
+                }
+            );
+            // An open gate catches up with what the keeper confirmed since,
+            // RETRY after its last start.
+            confirm(1, member([2; 16], true), true);
+            assert_eq!(gate.readiness(G), Readiness::Closed(Closed::Unconfirmed));
+            run(&gate, &groups, G, t1 + RETRY, verified, remotes);
+            assert_eq!(
+                gate.readiness(G),
+                Readiness::Ready {
+                    position: 1,
+                    generation: 1
+                }
+            );
+        }
+
+        #[test]
+        fn a_fenced_group_is_never_started_again() {
+            doubles();
+            confirm(
+                1,
+                Change::Fence {
+                    generation: 2,
+                    writer: OTHER,
+                },
+                true,
+            );
+            let (gate, groups) = (PrivateGate::new(ME), Groups::default());
+            let t0 = Instant::now();
+            run(&gate, &groups, G, t0, verified, remotes);
+            assert_eq!(at(&groups), Some("fenced"));
+            assert_eq!(gate.readiness(G), Readiness::Closed(Closed::Fenced));
+            // Never asked again: a keeper down would show as closed.
+            keeper(|k| k.down = true);
+            run(&gate, &groups, G, t0 + RETRY * 100, verified, remotes);
+            assert_eq!(at(&groups), Some("fenced"));
+        }
+
+        #[test]
+        fn a_group_another_request_is_opening_waits() {
+            doubles();
+            let (gate, groups) = (PrivateGate::new(ME), Groups::default());
+            groups.lock().unwrap().insert(G, Started::Opening);
+            run(&gate, &groups, G, Instant::now(), verified, remotes);
+            assert_eq!(gate.readiness(G), Readiness::NotConfigured);
+            // Configured by someone else meanwhile: ours is dropped.
+            assert!(gate
+                .configure(genesis(), key(99).public_key(), Box::new(K), Box::new(W))
+                .is_ok());
+            assert_eq!(
+                gate.open_new(genesis(), key(99).public_key(), Box::new(K), Box::new(W)),
+                Err(Closed::Unconfirmed)
+            );
+        }
     }
 }

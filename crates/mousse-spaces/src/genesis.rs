@@ -12,6 +12,7 @@
 #![cfg_attr(not(test), allow(dead_code))]
 
 use groups_log::fold::AccessState;
+use groups_log::net::Genesis;
 use spaces_core::wire::{self, genesis, genesis::GenesisRecord};
 use spaces_core::{Id, PublicKey};
 use spaces_store::{RemoteSession, Service, StoredGenesis};
@@ -34,20 +35,38 @@ pub(crate) fn submit(
     Ok(genesis::reply())
 }
 
-/// The access state a stored genesis describes, or `None` when there is no
-/// usable one: no record, a record that no longer checks out, or an owner
-/// or owner device that changed since it was signed.
-fn state(group: Id, stored: Option<StoredGenesis>) -> Option<AccessState> {
+/// The access state a stored genesis describes, with the genesis the
+/// keeper opens its log from, or `None` when there is no usable one: no
+/// record, a record that no longer checks out, or an owner or owner device
+/// that changed since it was signed. Both come from the one verified record.
+fn verified(group: Id, stored: Option<StoredGenesis>) -> Option<(AccessState, Genesis)> {
     let stored = stored.filter(|s| s.owner_unchanged)?;
     let record = GenesisRecord::verify_stored(&stored.signed).ok()?;
     (record.group == group).then(|| {
-        AccessState::genesis(
+        let genesis = Genesis {
             group,
-            &record.owner_device,
-            record.owner_stay,
-            record.writer,
-        )
+            owner: record.owner_device,
+            owner_stay: record.owner_stay,
+            writer: record.writer,
+        };
+        let state = AccessState::genesis(group, &genesis.owner, genesis.owner_stay, genesis.writer);
+        (state, genesis)
     })
+}
+
+fn state(group: Id, stored: Option<StoredGenesis>) -> Option<AccessState> {
+    verified(group, stored).map(|(state, _)| state)
+}
+
+/// The verified genesis of the session's Group, for its private gate, on a
+/// standalone or a managed server alike: the same record and checks as
+/// [`access_state`], read through the session instead of the service, so it
+/// gives exactly the same state. `None` leaves the Group not_configured.
+pub(crate) fn gate_genesis(
+    session: &RemoteSession<'_>,
+    group: Id,
+) -> Option<(AccessState, Genesis)> {
+    verified(group, session.genesis().ok()?)
 }
 
 /// The genesis access state of `group` on a standalone server, for the
@@ -145,6 +164,27 @@ mod tests {
                 record.owner_stay,
                 record.writer
             ))
+        );
+    }
+
+    #[test]
+    fn the_gate_and_the_keeper_start_from_the_same_record() {
+        let owner = key(1);
+        let (record, raw) = signed(&owner, [1; 16]);
+        let stored = StoredGenesis {
+            signed: raw,
+            owner_unchanged: true,
+        };
+        let (state, genesis) = verified([1; 16], Some(stored.clone())).unwrap();
+        assert_eq!(Some(state), super::state([1; 16], Some(stored)));
+        assert_eq!(
+            genesis,
+            Genesis {
+                group: [1; 16],
+                owner: owner.public_key(),
+                owner_stay: record.owner_stay,
+                writer: record.writer,
+            }
         );
     }
 
