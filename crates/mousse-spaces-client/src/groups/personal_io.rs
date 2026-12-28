@@ -837,3 +837,21 @@ pub(super) async fn allowance(
     let now = live.snapshot().await.ok()?;
     Some((body, now))
 }
+
+/// `groups.rights.read` with `includeRunner` (owner only, desktop version 2
+/// only; the caller refuses anyone else): the owner projection plus the
+/// runner's own view of the verified sealed record, after reconciling the
+/// admission from the journal. A server rights version other than the
+/// record's: `cannot_check`.
+pub(super) async fn runner_read(profile: &mut Profile, group: &str, bot: &str) -> Result<Value> {
+    let id = super::fixed::<16>(bot)?;
+    let mut live = Live::open(profile, group).await?;
+    let (mousse_bot, channel, op) = personal::reconcile_bot(&mut live, group, &id).await?;
+    let (version, body) = live.rights(id).await?;
+    let roles_version = live.snapshot().await?.roles_version;
+    let mut read = super::personal_rights::project(group, bot, version, &body)?;
+    read["rolesVersion"] = serde_json::json!(roles_version);
+    read["runner"] = serde_json::json!({"mousseBotId": mousse_bot, "channelId": channel,
+        "opId": op, "admission": body});
+    Ok(read)
+}

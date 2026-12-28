@@ -208,7 +208,6 @@ impl Keepers {
         gate::start(self.group).expect("test gate catches up");
     }
 
-
     /// `member` joins the confirmed log.
     pub fn member(&self, member: Id) {
         self.confirm(Change::Member {

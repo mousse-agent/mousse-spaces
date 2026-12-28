@@ -584,6 +584,36 @@ fn tick(db: &Connection) -> Result<i64> {
     Ok(db.last_insert_rowid())
 }
 
+/// Reconcile this profile's admission of `bot` from the journal (a lost
+/// reply, a restart) and answer its local bot, channel and opId once it is
+/// committed. Pending: its own error (`uncertain`, ...). No journal entry
+/// (admitted elsewhere): `cannot_check`.
+pub(super) async fn reconcile_bot<P: Ports>(
+    ports: &mut P,
+    scope: &str,
+    bot: &Id,
+) -> Result<(String, String, String)> {
+    tables(ports.db())?;
+    let found: Option<(String, String)> = ports
+        .db()
+        .query_row(
+            "SELECT origin,op_id FROM personal_admissions WHERE scope=? AND bot=?
+             AND state!='terminal' ORDER BY rowid DESC LIMIT 1",
+            params![scope, bot],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let (origin, op) = found.ok_or(CANNOT_CHECK)?;
+    let r = row(ports.db(), scope, &origin, &op)?.ok_or(CANNOT_CHECK)?;
+    let request = r.request.clone().ok_or(CANNOT_CHECK)?;
+    let id = resume(ports, scope, r).await?;
+    if &id != bot {
+        return Err(CANNOT_CHECK);
+    }
+    let add: AddInput = serde_json::from_str(&request).map_err(|_| CANNOT_CHECK)?;
+    Ok((add.mousse_bot_id, add.channel_id, add.op_id))
+}
+
 /// Whether this profile admitted `bot` as its own personal bot in `scope`:
 /// read from the admission journal, with no network.
 pub(super) fn admitted(db: &Connection, scope: &str, bot: &Id) -> Result<bool> {

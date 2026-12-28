@@ -428,6 +428,12 @@ async fn serve(
             } else {
                 let op = serde::de::value::StrDeserializer::<serde::de::value::Error>::new(&req.op);
                 let result = match Operation::deserialize(op) {
+                    // The runner's view of a personal bot: version 2 only.
+                    Ok(Operation::RightsRead)
+                        if version < 2 && mousse_spaces_client::runner_asked(input) =>
+                    {
+                        Err("access_denied")
+                    }
                     // Hosted Groups need events, so their operations are version 2 only.
                     Ok(op)
                         if version >= 2

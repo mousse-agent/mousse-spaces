@@ -4985,9 +4985,15 @@ async fn a_hosted_local_mode_personal_add_stays_hidden_until_the_owner_record_ho
     let mut stale = add.clone();
     stale["opId"] = json!("add-2");
     stale["snapshotId"] = json!("0".repeat(64));
-    assert_eq!(p.call("groups.personal.add", &stale).1["error"], "stale_revision");
+    assert_eq!(
+        p.call("groups.personal.add", &stale).1["error"],
+        "stale_revision"
+    );
     let status = json!({"groupId": group, "opId": "add-1", "digest": "d".repeat(64)});
-    assert_eq!(p.call("groups.personal.status", &status).1["result"]["state"], "absent");
+    assert_eq!(
+        p.call("groups.personal.status", &status).1["result"]["state"],
+        "absent"
+    );
     assert_eq!(p.call("groups.info", &at).1["result"]["bots"], json!([]));
     drop(p);
     let _ = stop_node.send(());

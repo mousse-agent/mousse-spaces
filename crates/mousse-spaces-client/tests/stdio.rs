@@ -7017,20 +7017,29 @@ async fn a_personal_add_fails_closed_without_verified_role_joins() {
     v1.call("hello", &json!({"version":1}));
     let handle = v1.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
     let group = json!({"groupId":handle});
-    assert_eq!(v1.call("groups.personal.list", &group)["error"], "unsupported");
+    assert_eq!(
+        v1.call("groups.personal.list", &group)["error"],
+        "unsupported"
+    );
     v1.0.stdin.take();
     v1.finish();
 
     let mut p = Pipe::start(dir);
     p.hello();
     let me = p.call("groups.info", &group)["result"]["myMemberId"].clone();
-    assert_eq!(p.call("groups.personal.list", &group)["error"], "cannot_check");
+    assert_eq!(
+        p.call("groups.personal.list", &group)["error"],
+        "cannot_check"
+    );
     let add = json!({"groupId":handle,"channelId":"05".repeat(16),"mousseBotId":"bot-notes",
         "opId":"add-1","snapshotId":"0".repeat(64),"rolesVersion":1,"digest":"d".repeat(64),
         "admission":{"owner":me,"name":"Notes","about":"","skills":[],"grants":[]}});
     assert_eq!(p.call("groups.personal.add", &add)["error"], "cannot_check");
     let status = json!({"groupId":handle,"opId":"add-1","digest":"d".repeat(64)});
-    assert_eq!(p.call("groups.personal.status", &status)["result"]["state"], "absent");
+    assert_eq!(
+        p.call("groups.personal.status", &status)["result"]["state"],
+        "absent"
+    );
     assert_eq!(p.call("groups.info", &group)["result"]["bots"], json!([]));
     close(p);
     assert_eq!(count(dir, "SELECT count(*) FROM bot_keys"), 0);
@@ -7069,11 +7078,17 @@ async fn an_ordinary_member_cannot_add_a_personal_bot_yet() {
     let group = json!({"groupId":handle});
     let info = jo.call("groups.info", &group)["result"].clone();
     assert_eq!(info["role"], "member", "{info}");
-    assert_eq!(jo.call("groups.personal.list", &group)["error"], "cannot_check");
+    assert_eq!(
+        jo.call("groups.personal.list", &group)["error"],
+        "cannot_check"
+    );
     let add = json!({"groupId":handle,"channelId":"05".repeat(16),"mousseBotId":"bot-notes",
         "opId":"add-1","snapshotId":"0".repeat(64),"rolesVersion":1,"digest":"d".repeat(64),
         "admission":{"owner":info["myMemberId"],"name":"Notes","about":"","skills":[],"grants":[]}});
-    assert_eq!(jo.call("groups.personal.add", &add)["error"], "cannot_check");
+    assert_eq!(
+        jo.call("groups.personal.add", &add)["error"],
+        "cannot_check"
+    );
     close(jo);
     assert_eq!(count(dir, "SELECT count(*) FROM bot_keys"), 0);
     stop.send(()).unwrap();
@@ -7134,9 +7149,15 @@ async fn a_local_mode_personal_add_stays_hidden_until_the_owner_record_holds() {
     let mut stale = add.clone();
     stale["opId"] = json!("add-2");
     stale["snapshotId"] = json!("0".repeat(64));
-    assert_eq!(p.call("groups.personal.add", &stale)["error"], "stale_revision");
+    assert_eq!(
+        p.call("groups.personal.add", &stale)["error"],
+        "stale_revision"
+    );
     let status = json!({"groupId":handle,"opId":"add-1","digest":"d".repeat(64)});
-    assert_eq!(p.call("groups.personal.status", &status)["result"]["state"], "absent");
+    assert_eq!(
+        p.call("groups.personal.status", &status)["result"]["state"],
+        "absent"
+    );
     assert_eq!(p.call("groups.info", &group)["result"]["bots"], json!([]));
     close(p);
     stop.send(()).unwrap();
@@ -7213,7 +7234,8 @@ async fn a_local_mode_personal_add_completes_with_one_visible_bot() {
     assert_eq!(bots.as_array().unwrap().len(), 1, "{bots}");
     assert_eq!(bots[0]["botId"], bot);
     assert_eq!(p.call("groups.personal.add", &add)["result"]["botId"], bot);
-    let rights = p.call("groups.rights.read", &json!({"groupId":handle,"botId":bot}))["result"].clone();
+    let rights =
+        p.call("groups.rights.read", &json!({"groupId":handle,"botId":bot}))["result"].clone();
     assert_eq!(rights["personal"], true, "{rights}");
     close(p);
     stop.send(()).unwrap();
