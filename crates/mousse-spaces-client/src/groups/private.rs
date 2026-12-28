@@ -446,10 +446,15 @@ pub(super) async fn session<'a>(
     Ok((client, d))
 }
 
-/// Whether private conversations may be used in this Group now, for drafts,
-/// which are otherwise local.
-pub(super) async fn fence(groups: &[crate::profile::Binding], group: &str) -> Result<()> {
-    session(groups, group).await.map(|_| ())
+/// Whether this device's own drafts of the Group may be read and saved.
+/// They are local copies of what this device wrote, so they stay usable
+/// without a watch and during a keeper or witness outage (D6); an owner
+/// change once seen here locks them, and nothing falls back to channels.
+pub(super) fn drafts_open(db: &Connection, group: &str) -> Result<()> {
+    if super::genesis::owner_changed(db, group) {
+        return Err(OWNER_CHANGED);
+    }
+    Ok(())
 }
 
 fn owner(d: &GroupDirectory) -> Result<Id> {
@@ -1635,6 +1640,24 @@ mod tests {
         drop(w);
         // A profile that never kept anything private forgets without error.
         forget(&Connection::open_in_memory().unwrap(), "never").unwrap();
+    }
+
+    #[test]
+    fn watch_loss_hides_live_private_data_but_is_never_taken_for_an_outage() {
+        let h = "h-loss";
+        let w = Verified::new(h);
+        assert!(verified(h));
+        // What a watch does when it ends with an error: revoke, then let go.
+        revoke(h);
+        drop(w);
+        // Live private data is hidden at once: no session is offered.
+        assert!(!verified(h));
+        // Nothing records the loss as a refused or unavailable proof: the
+        // next verified watch proves availability afresh.
+        assert!(!refused(h));
+        let again = Verified::new(h);
+        assert!(verified(h) && !refused(h));
+        drop(again);
     }
 
     #[test]

@@ -435,3 +435,67 @@ async fn a_committed_request_change_reaches_the_watch() {
     stop.send(()).unwrap();
     server.await.unwrap().unwrap();
 }
+
+/// D6: this device's drafts are local copies of what it wrote. They are
+/// saved and read with no watch at all and stay readable while the server
+/// is gone; an owner change seen here locks them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn local_drafts_stay_through_an_outage_and_lock_on_an_owner_change() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    common::protect(dir.path(), 0o700);
+    let mut store = Service::open(root.path()).unwrap();
+    let a = store.create(&key(3), [1; 16], "First", "Alice").unwrap();
+    let (endpoint, stop, server) = serve(store).await;
+    let mut profile = Profile::open(
+        dir.path(),
+        [9; 16],
+        endpoint.clone(),
+        vec![Enrollment {
+            group: a.group,
+            signer: Box::new(key(3)),
+        }],
+    )
+    .unwrap();
+    let handle = profile.groups[0].handle.clone();
+    let channel = hex::encode(a.general);
+    let edit = json!({"groupId":handle,"channelId":channel,"opId":hex::encode([5u8;16]),
+        "replaces":null,"draft":{"locked":true,"text":"later","mentions":[],
+        "memberIds":[],"botIds":[],"audienceVersion":1}});
+    let saved = profile
+        .request(Operation::PrivateDraftsSave, &edit.to_string())
+        .await
+        .unwrap();
+    assert_eq!(saved["edits"].as_array().unwrap().len(), 1);
+
+    // The server is gone: an outage. The local copy is still there.
+    stop.send(()).unwrap();
+    server.await.unwrap().unwrap();
+    let list = json!({"groupId":handle,"channelId":channel}).to_string();
+    let read = profile
+        .request(Operation::PrivateDraftsList, &list)
+        .await
+        .unwrap();
+    assert_eq!(read["edits"], saved["edits"]);
+    assert_eq!(read["sync"], "this_device");
+
+    // An owner change seen on this device locks them; they are not deleted.
+    profile
+        .db
+        .execute_batch(&format!(
+            "CREATE TABLE IF NOT EXISTS genesis_fence (scope TEXT PRIMARY KEY,
+               verified INTEGER NOT NULL, owner_changed INTEGER NOT NULL) STRICT;
+             INSERT INTO genesis_fence VALUES('{handle}',1,1);"
+        ))
+        .unwrap();
+    assert_eq!(
+        profile.request(Operation::PrivateDraftsList, &list).await,
+        Err(crate::Failure("owner_changed"))
+    );
+    let kept: i64 = profile
+        .db
+        .query_row("SELECT count(*) FROM private_drafts", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(kept, 1);
+}
