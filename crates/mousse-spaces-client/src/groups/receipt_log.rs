@@ -1,0 +1,649 @@
+//! What a bot did, as content-free receipts (desktop `AbilityReceipt`,
+//! `GroupReceiptLine`, mousse #4325 "A receipt for restricted work").
+//!
+//! - **Writer**, `groups.owner.receipt` (desktop only): the trusted runtime
+//!   on the bot owner's computer records one receipt per restricted read,
+//!   action or refusal. Each is one sealed entry in the owner's own stream
+//!   [`STREAM`], signed by this device's enrolled seal key and sealed to
+//!   the owner's devices. A receipt grants nothing, so it is not an effect
+//!   entry and needs no server receipt. Its intent is the Group, request
+//!   and step: the same receipt again replays, and another outcome for the
+//!   same step is `id_conflict` (it needs reconciliation, never a second
+//!   row). No message, draft, tool input or output, title or account label
+//!   has a field to go in.
+//! - **Read**, `groups.receipts.list`: the bot's owner reads their own
+//!   stream. They get only the public lines, newest first, at most
+//!   [`PAGE`]. A cursor is bound to the reader, the Group, the bot and this
+//!   process, so a restart needs a fresh first page.
+//! - **Full**: either owner-stream cap (4,096 per stream, 16,384 per owner)
+//!   is `limit`, and the runtime must then deny new protected work
+//!   (#4325 "Durability").
+//!
+//! Not here, flagged for decisions:
+//! - The Group owner's office copy. An owner stream has one reader and one
+//!   writer, so a runner can't write into the Group owner's stream. The
+//!   Group owner gets `not_available` unless they own the bot.
+//! - Expiry. Rows older than 90 days by this device's clock are not shown.
+//!   They are not erased (an owner stream can't be), and without trusted
+//!   time the clock is this device's own.
+//! - The reader list is kept up to [`READERS`] people; a larger audience is
+//!   `limit`.
+use super::requests::Appended;
+use crate::{Failure, Result, INVALID};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use spaces_core::wire::Hash;
+use std::sync::OnceLock;
+
+pub(crate) const STREAM: &str = "receipts";
+const INTENT: &[u8] = b"mousse-groups-receipt-v0";
+const KIND: &str = "receipt";
+pub(crate) const PAGE: usize = 50;
+pub(crate) const READERS: usize = 256;
+const LIFETIME: u64 = 90 * 86_400_000;
+
+const ID_CONFLICT: Failure = Failure("id_conflict");
+const CANNOT_CHECK: Failure = Failure("cannot_check");
+const NOT_AVAILABLE: Failure = Failure("not_available");
+const LIMIT: Failure = Failure("limit");
+
+const ABILITIES: [&str; 8] = [
+    "answer",
+    "free_busy",
+    "calendar_details",
+    "create_event",
+    "files",
+    "project_status",
+    "deploy",
+    "private_answers",
+];
+const RESULTS: [&str; 5] = ["read", "done", "refused", "unknown", "sent_with_ok"];
+
+/// One receipt as the runtime gives it and as it is sealed.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub(crate) struct Receipt {
+    pub group_id: String,
+    pub request_id: String,
+    pub step: String,
+    /// The asker's stay at the time, and their public member ID.
+    pub asker: String,
+    pub asker_id: String,
+    pub bot_ids: Vec<String>,
+    pub ability: String,
+    pub result: String,
+    pub audience_version: u64,
+    pub rights_version: String,
+    pub source_version: String,
+    pub place: String,
+    pub readers: Vec<String>,
+    pub visibility: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub(crate) struct Row {
+    pub kind: String,
+    pub version: u8,
+    /// This device's clock when it was recorded.
+    pub at: u64,
+    pub receipt: Receipt,
+}
+
+fn hex32(s: &str) -> bool {
+    s.len() == 32 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn token(s: &str) -> bool {
+    (1..=256).contains(&s.len()) && !s.trim().is_empty()
+}
+
+/// Exactly the receipt shapes the desktop reader accepts, and nothing else.
+fn valid(r: &Receipt) -> Result<()> {
+    let unique = |v: &[String]| {
+        let mut s = v.to_vec();
+        s.sort();
+        s.dedup();
+        s.len() == v.len()
+    };
+    let ok = [
+        &r.group_id,
+        &r.request_id,
+        &r.step,
+        &r.asker,
+        &r.rights_version,
+        &r.source_version,
+        &r.place,
+    ]
+    .iter()
+    .all(|s| token(s))
+        && hex32(&r.asker_id)
+        && (1..=3).contains(&r.bot_ids.len())
+        && r.bot_ids.iter().all(|b| hex32(b))
+        && unique(&r.bot_ids)
+        && ABILITIES.contains(&r.ability.as_str())
+        && RESULTS.contains(&r.result.as_str())
+        && (r.result != "sent_with_ok" || r.ability == "private_answers")
+        && r.audience_version <= (1 << 53) - 1
+        && matches!(r.visibility.as_str(), "conversation" | "owner_only")
+        && r.readers.iter().all(|s| token(s))
+        && unique(&r.readers)
+        && (r.visibility != "conversation" || r.readers.contains(&r.asker));
+    if !ok {
+        return Err(INVALID);
+    }
+    if r.readers.len() > READERS {
+        return Err(LIMIT);
+    }
+    Ok(())
+}
+
+pub(crate) fn intent(group: &str, request: &str, step: &str) -> Hash {
+    let mut h = Sha256::new().chain_update(INTENT);
+    for part in [group, request, step] {
+        h.update((part.len() as u64).to_be_bytes());
+        h.update(part.as_bytes());
+    }
+    h.finalize().into()
+}
+
+#[allow(async_fn_in_trait)]
+pub(crate) trait Ports {
+    /// Committed rows of [`STREAM`], oldest first, with their positions, and the head.
+    async fn load(&mut self) -> Result<(Hash, Vec<(u64, Row)>)>;
+    async fn find(&mut self, intent: &Hash) -> Result<Option<Row>>;
+    async fn append(&mut self, expected: &Hash, intent: &Hash, row: &Row) -> Appended;
+    /// Whether this profile runs `bot` in this Group.
+    fn runs(&self, bot: &str) -> Result<bool>;
+    fn now(&self) -> Result<u64>;
+}
+
+/// `groups.owner.receipt`: record one receipt. Answers `{}`.
+pub(crate) async fn record<P: Ports>(p: &mut P, input: &str) -> Result<Value> {
+    let r: Receipt = crate::object(input)?;
+    valid(&r)?;
+    // Only a bot this profile runs leaves a receipt in its owner's stream.
+    if !r.bot_ids.iter().any(|b| p.runs(b).unwrap_or(false)) {
+        return Err(NOT_AVAILABLE);
+    }
+    let key = intent(&r.group_id, &r.request_id, &r.step);
+    let same = |row: &Row| row.receipt == r;
+    if let Some(row) = p.find(&key).await? {
+        return if same(&row) {
+            Ok(json!({}))
+        } else {
+            Err(ID_CONFLICT)
+        };
+    }
+    let row = Row {
+        kind: KIND.into(),
+        version: 0,
+        at: p.now()?,
+        receipt: r,
+    };
+    for _ in 0..3 {
+        let (head, _) = p.load().await?;
+        match p.append(&head, &key, &row).await {
+            Appended::Recorded => return Ok(json!({})),
+            Appended::Stale => continue,
+            Appended::Conflict => {
+                return match p.find(&key).await? {
+                    Some(first) if same(&first) => Ok(json!({})),
+                    Some(_) => Err(ID_CONFLICT),
+                    None => Err(CANNOT_CHECK),
+                }
+            }
+            Appended::Limit => return Err(LIMIT),
+            Appended::Unconfirmed | Appended::Unknown => return Err(CANNOT_CHECK),
+        }
+    }
+    Err(CANNOT_CHECK)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct ListInput {
+    group_id: String,
+    bot_id: String,
+    #[serde(default)]
+    cursor: Option<String>,
+}
+
+/// Changes on every start of this process, so an old cursor is refused.
+fn process() -> &'static [u8; 16] {
+    static EPOCH: OnceLock<[u8; 16]> = OnceLock::new();
+    EPOCH.get_or_init(|| {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or_default();
+        let mut h = Sha256::new()
+            .chain_update(b"mousse receipts process v0")
+            .chain_update(nanos.to_be_bytes())
+            .chain_update(std::process::id().to_be_bytes());
+        h.update(format!("{:p}", &nanos).as_bytes());
+        h.finalize()[..16].try_into().unwrap_or_default()
+    })
+}
+
+fn cursor(binding: &[u8; 32], seq: u64) -> String {
+    let mac = Sha256::new()
+        .chain_update(binding)
+        .chain_update(seq.to_be_bytes())
+        .finalize();
+    format!("{seq:016x}{}", hex::encode(&mac[..16]))
+}
+
+/// `groups.receipts.list` for the reader whose member ID is `me`. `owner`
+/// is the bot's owner by the Group's directory; anyone else is
+/// `not_available`.
+pub(crate) async fn list<P: Ports>(
+    p: &mut P,
+    me: &str,
+    owner: Option<&str>,
+    input: &str,
+) -> Result<Value> {
+    let i: ListInput = crate::object(input)?;
+    if !token(&i.group_id) || !hex32(&i.bot_id) {
+        return Err(INVALID);
+    }
+    if owner != Some(me) || !p.runs(&i.bot_id)? {
+        return Err(NOT_AVAILABLE);
+    }
+    let binding: [u8; 32] = Sha256::new()
+        .chain_update(b"mousse receipts cursor v0")
+        .chain_update(i.group_id.as_bytes())
+        .chain_update([0])
+        .chain_update(me.as_bytes())
+        .chain_update([0])
+        .chain_update(i.bot_id.as_bytes())
+        .chain_update(process())
+        .finalize()
+        .into();
+    let before = match &i.cursor {
+        None => u64::MAX,
+        Some(c) => {
+            let seq = c
+                .get(..16)
+                .and_then(|s| u64::from_str_radix(s, 16).ok())
+                .ok_or(NOT_AVAILABLE)?;
+            if *c != cursor(&binding, seq) {
+                return Err(NOT_AVAILABLE);
+            }
+            seq
+        }
+    };
+    let now = p.now()?;
+    let (_, rows) = p.load().await?;
+    let mut previous = u64::MAX;
+    let mut lines = Vec::new();
+    for (seq, row) in rows.iter().rev() {
+        if *seq >= previous {
+            return Err(CANNOT_CHECK);
+        }
+        previous = *seq;
+        if row.kind != KIND || row.version != 0 || row.receipt.group_id != i.group_id {
+            return Err(CANNOT_CHECK);
+        }
+        valid(&row.receipt).map_err(|_| CANNOT_CHECK)?;
+        if *seq >= before
+            || !row.receipt.bot_ids.contains(&i.bot_id)
+            || row.at > now
+            || row.at + LIFETIME <= now
+        {
+            continue;
+        }
+        if lines.len() == PAGE {
+            let last = lines.last().map(|(s, _)| *s).unwrap_or(*seq);
+            let page: Vec<Value> = lines.into_iter().map(|(_, l)| l).collect();
+            return Ok(json!({"receipts": page, "next": cursor(&binding, last)}));
+        }
+        let r = &row.receipt;
+        let id = Sha256::new()
+            .chain_update(b"mousse receipt line v0")
+            .chain_update(binding)
+            .chain_update(seq.to_be_bytes())
+            .finalize();
+        lines.push((
+            *seq,
+            json!({"id": hex::encode(&id[..16]), "at": row.at, "askerId": r.asker_id,
+                "botIds": r.bot_ids, "ability": r.ability, "result": r.result}),
+        ));
+    }
+    let page: Vec<Value> = lines.into_iter().map(|(_, l)| l).collect();
+    Ok(json!({ "receipts": page }))
+}
+
+// ——— The native ports ———
+
+pub(crate) struct Native<'p> {
+    pub profile: &'p mut crate::Profile,
+    pub handle: String,
+}
+
+macro_rules! with_io {
+    ($n:expr, $io:ident => $body:expr) => {{
+        let seal = super::private::seal_key(&$n.profile.db, &$n.handle)?;
+        let mut client = super::connect(&$n.profile.groups, &$n.handle).await?;
+        if !client.supports_private() {
+            return Err(CANNOT_CHECK);
+        }
+        let place = super::owner_ops::general(&mut client).await?;
+        let mut $io = super::owner_stream::OwnerIo::new(
+            &mut client,
+            $n.handle.clone(),
+            seal,
+            place,
+            super::owner_ops::keeper_key(),
+        );
+        $body
+    }};
+}
+
+fn decode(plain: &[u8]) -> Result<Row> {
+    serde_json::from_slice(plain).map_err(|_| CANNOT_CHECK)
+}
+
+impl Ports for Native<'_> {
+    async fn load(&mut self) -> Result<(Hash, Vec<(u64, Row)>)> {
+        let stream = spaces_core::wire::owner::named_stream(self.group()?, STREAM);
+        let (head, rows) = with_io!(self, io => io.read_stream(stream).await?);
+        let rows = rows
+            .into_iter()
+            .map(|(seq, p)| Ok((seq, decode(&p)?)))
+            .collect::<Result<_>>()?;
+        Ok((head, rows))
+    }
+    async fn find(&mut self, intent: &Hash) -> Result<Option<Row>> {
+        let found = with_io!(self, io => io.find(intent).await?);
+        found.as_deref().map(decode).transpose()
+    }
+    async fn append(&mut self, expected: &Hash, intent: &Hash, row: &Row) -> Appended {
+        let Ok(plain) = serde_json::to_vec(row) else {
+            return Appended::Unknown;
+        };
+        let written: Result<Appended> = async {
+            Ok(with_io!(self, io => io.write(STREAM, expected, intent, &plain, false).await))
+        }
+        .await;
+        written.unwrap_or(Appended::Unknown)
+    }
+    fn runs(&self, bot: &str) -> Result<bool> {
+        super::tools::runs_bot(&self.profile.db, &self.handle, &super::fixed::<16>(bot)?)
+    }
+    fn now(&self) -> Result<u64> {
+        Ok(spaces_client::now()?)
+    }
+}
+
+impl Native<'_> {
+    /// The Group ID behind this handle, as the owner stream names it.
+    fn group(&self) -> Result<spaces_core::Id> {
+        self.profile
+            .groups
+            .iter()
+            .find(|g| g.handle == self.handle)
+            .map(|g| g.group)
+            .ok_or(crate::DENIED)
+    }
+}
+
+fn handle_of(input: &str) -> Result<String> {
+    let raw: Value = serde_json::from_str(input).map_err(|_| INVALID)?;
+    Ok(raw["groupId"].as_str().ok_or(INVALID)?.to_owned())
+}
+
+/// `groups.owner.receipt` on this device.
+pub(crate) async fn run_record(profile: &mut crate::Profile, input: &str) -> Result<Value> {
+    let handle = handle_of(input)?;
+    record(&mut Native { profile, handle }, input).await
+}
+
+/// `groups.receipts.list` on this device.
+pub(crate) async fn run_list(profile: &mut crate::Profile, input: &str) -> Result<Value> {
+    let handle = handle_of(input)?;
+    let raw: Value = serde_json::from_str(input).map_err(|_| INVALID)?;
+    let bot = raw["botId"].as_str().ok_or(INVALID)?.to_owned();
+    let (me, owner) = {
+        let mut client = super::connect(&profile.groups, &handle).await?;
+        let d = client.group_directory().await?;
+        let id = super::fixed::<16>(&bot)?;
+        let owner = d
+            .bots
+            .iter()
+            .find(|b| b.id == id)
+            .map(|b| hex::encode(b.owner_member_id));
+        (hex::encode(d.my_member_id), owner)
+    };
+    list(
+        &mut Native { profile, handle },
+        &me,
+        owner.as_deref(),
+        input,
+    )
+    .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BOT: &str = "b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0";
+    const ME: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const KIM: &str = "cccccccccccccccccccccccccccccccc";
+    const DAY: u64 = 86_400_000;
+
+    #[derive(Default)]
+    struct Fake {
+        entries: Vec<(Hash, Vec<u8>)>,
+        now: u64,
+        refuse: Option<Appended>,
+        lose: bool,
+        not_mine: bool,
+    }
+
+    fn head(n: usize) -> Hash {
+        let mut h = [0u8; 32];
+        h[..8].copy_from_slice(&(n as u64).to_be_bytes());
+        h
+    }
+
+    impl Ports for Fake {
+        async fn load(&mut self) -> Result<(Hash, Vec<(u64, Row)>)> {
+            let rows = self
+                .entries
+                .iter()
+                .enumerate()
+                .map(|(i, (_, p))| (i as u64 + 1, serde_json::from_slice(p).unwrap()))
+                .collect();
+            Ok((head(self.entries.len()), rows))
+        }
+        async fn find(&mut self, intent: &Hash) -> Result<Option<Row>> {
+            Ok(self
+                .entries
+                .iter()
+                .find(|(i, _)| i == intent)
+                .map(|(_, p)| serde_json::from_slice(p).unwrap()))
+        }
+        async fn append(&mut self, expected: &Hash, intent: &Hash, row: &Row) -> Appended {
+            if let Some(a) = self.refuse.take() {
+                return a;
+            }
+            let plain = serde_json::to_vec(row).unwrap();
+            if let Some((_, p)) = self.entries.iter().find(|(i, _)| i == intent) {
+                return if *p == plain {
+                    Appended::Recorded
+                } else {
+                    Appended::Conflict
+                };
+            }
+            if *expected != head(self.entries.len()) {
+                return Appended::Stale;
+            }
+            self.entries.push((*intent, plain));
+            if std::mem::take(&mut self.lose) {
+                return Appended::Unknown;
+            }
+            Appended::Recorded
+        }
+        fn runs(&self, bot: &str) -> Result<bool> {
+            Ok(!self.not_mine && bot == BOT)
+        }
+        fn now(&self) -> Result<u64> {
+            Ok(self.now)
+        }
+    }
+
+    fn receipt(step: &str, result: &str) -> Value {
+        json!({"groupId": "g", "requestId": "r1", "step": step, "asker": KIM, "askerId": KIM,
+            "botIds": [BOT], "ability": "free_busy", "result": result, "audienceVersion": 3,
+            "rightsVersion": "4:ab", "sourceVersion": "5", "place": "p1",
+            "readers": [KIM, ME], "visibility": "conversation"})
+    }
+
+    fn page(f: &mut Fake, cursor: Option<&str>) -> Result<Value> {
+        let mut i = json!({"groupId": "g", "botId": BOT});
+        if let Some(c) = cursor {
+            i["cursor"] = json!(c);
+        }
+        futures_lite(list(f, ME, Some(ME), &i.to_string()))
+    }
+
+    fn futures_lite<F: std::future::Future>(f: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(f)
+    }
+
+    #[tokio::test]
+    async fn a_receipt_is_kept_once_and_another_outcome_conflicts() {
+        let mut f = Fake {
+            now: 10 * DAY,
+            ..Fake::default()
+        };
+        let r = receipt("s1", "read").to_string();
+        assert_eq!(record(&mut f, &r).await, Ok(json!({})));
+        assert_eq!(record(&mut f, &r).await, Ok(json!({})));
+        assert_eq!(f.entries.len(), 1);
+        let other = receipt("s1", "refused").to_string();
+        assert_eq!(record(&mut f, &other).await, Err(ID_CONFLICT));
+        assert_eq!(f.entries.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn content_fields_and_bad_shapes_are_refused() {
+        let mut f = Fake::default();
+        let mut with_text = receipt("s1", "read");
+        with_text["text"] = json!("hello");
+        let mut sent = receipt("s1", "sent_with_ok");
+        sent["ability"] = json!("free_busy");
+        let mut hidden_asker = receipt("s1", "read");
+        hidden_asker["readers"] = json!([ME]);
+        let mut many = receipt("s1", "read");
+        many["botIds"] = json!([BOT, KIM, ME, "dddddddddddddddddddddddddddddddd"]);
+        for bad in [with_text, sent, hidden_asker, many] {
+            assert_eq!(
+                record(&mut f, &bad.to_string()).await,
+                Err(INVALID),
+                "{bad}"
+            );
+        }
+        assert!(f.entries.is_empty());
+    }
+
+    #[tokio::test]
+    async fn only_a_bot_this_profile_runs_records() {
+        let mut f = Fake {
+            not_mine: true,
+            ..Fake::default()
+        };
+        assert_eq!(
+            record(&mut f, &receipt("s1", "read").to_string()).await,
+            Err(NOT_AVAILABLE)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_full_stream_is_limit_and_a_lost_answer_replays() {
+        let mut f = Fake::default();
+        f.refuse = Some(Appended::Limit);
+        assert_eq!(
+            record(&mut f, &receipt("s1", "read").to_string()).await,
+            Err(LIMIT)
+        );
+        assert!(f.entries.is_empty());
+        f.lose = true;
+        assert_eq!(
+            record(&mut f, &receipt("s1", "read").to_string()).await,
+            Err(CANNOT_CHECK)
+        );
+        assert_eq!(
+            record(&mut f, &receipt("s1", "read").to_string()).await,
+            Ok(json!({}))
+        );
+        assert_eq!(f.entries.len(), 1);
+        let mut wide = receipt("s2", "read");
+        let readers: Vec<String> = (0..=READERS).map(|n| format!("{n:032x}")).collect();
+        wide["readers"] = json!(readers);
+        wide["visibility"] = json!("owner_only");
+        assert_eq!(record(&mut f, &wide.to_string()).await, Err(LIMIT));
+    }
+
+    #[test]
+    fn the_owner_pages_newest_first_and_cursors_bind() {
+        let mut f = Fake {
+            now: 100 * DAY,
+            ..Fake::default()
+        };
+        for n in 0..(PAGE + 3) {
+            f.now = 100 * DAY + n as u64;
+            futures_lite(record(
+                &mut f,
+                &receipt(&format!("s{n}"), "done").to_string(),
+            ))
+            .unwrap();
+        }
+        let first = page(&mut f, None).unwrap();
+        let lines = first["receipts"].as_array().unwrap();
+        assert_eq!(lines.len(), PAGE);
+        assert!(lines[0]["at"].as_u64() > lines[1]["at"].as_u64());
+        assert_eq!(
+            lines[0]
+                .as_object()
+                .unwrap()
+                .keys()
+                .cloned()
+                .collect::<Vec<_>>(),
+            ["ability", "askerId", "at", "botIds", "id", "result"]
+        );
+        let next = first["next"].as_str().unwrap().to_owned();
+        let second = page(&mut f, Some(&next)).unwrap();
+        assert_eq!(second["receipts"].as_array().unwrap().len(), 3);
+        assert!(second.get("next").is_none());
+        // A forged cursor, or one for another bot, is refused.
+        let mut forged = next.clone();
+        forged.replace_range(16.., &"0".repeat(32));
+        assert_eq!(page(&mut f, Some(&forged)), Err(NOT_AVAILABLE));
+    }
+
+    #[test]
+    fn nobody_but_the_bots_owner_reads_and_old_rows_are_gone() {
+        let mut f = Fake {
+            now: 10 * DAY,
+            ..Fake::default()
+        };
+        futures_lite(record(&mut f, &receipt("s1", "read").to_string())).unwrap();
+        let i = json!({"groupId": "g", "botId": BOT}).to_string();
+        // The Group owner, an admin or the asker: not the bot's owner.
+        assert_eq!(
+            futures_lite(list(&mut f, ME, Some(KIM), &i)),
+            Err(NOT_AVAILABLE)
+        );
+        assert_eq!(futures_lite(list(&mut f, ME, None, &i)), Err(NOT_AVAILABLE));
+        // Day 100: older than 90 days, not shown.
+        f.now = 100 * DAY + 1;
+        assert_eq!(page(&mut f, None).unwrap()["receipts"], json!([]));
+    }
+}

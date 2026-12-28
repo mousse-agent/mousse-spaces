@@ -145,7 +145,7 @@ fn group_of(profile: &Profile, handle: &str) -> Result<Id> {
 }
 
 /// This profile runs the bot: it holds the bot's key and has not removed it.
-fn runs_bot(db: &Connection, scope: &str, bot: &Id) -> Result<bool> {
+pub(super) fn runs_bot(db: &Connection, scope: &str, bot: &Id) -> Result<bool> {
     Ok(db
         .query_row(
             "SELECT 1 FROM bot_keys WHERE scope=? AND bot=? AND removed=0 AND secret IS NOT NULL",
