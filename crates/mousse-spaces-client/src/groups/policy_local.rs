@@ -577,9 +577,19 @@ mod tests {
         assert_eq!(state(&personal(Some(1), None)).err(), NO);
         // No server version for a personal bot.
         assert_eq!(state(&personal(None, Some((1, vec![sam()])))).err(), NO);
-        // A record naming someone who isn't a member now.
+    }
+
+    #[test]
+    fn a_former_member_in_an_up_to_date_record_holds_nothing() {
+        // The record is at the server's version but names someone who left:
+        // they hold nothing, and the Group stays checked (a480263).
         let gone = json!({"person":hexs(&[9; 16]),"stay":hexs(&[9; 16])});
-        assert_eq!(state(&personal(Some(1), Some((1, vec![gone])))).err(), NO);
+        let s = state(&personal(Some(1), Some((1, vec![gone, sam()])))).unwrap();
+        assert_eq!(s.rights.len(), 1, "{:?}", s.rights);
+        assert_eq!(s.rights[0].to, vec![me(SAM)]);
+        // A stale record naming them is still refused.
+        let gone = json!({"person":hexs(&[9; 16]),"stay":hexs(&[9; 16])});
+        assert_eq!(state(&personal(Some(2), Some((1, vec![gone])))).err(), NO);
     }
 
     #[test]
