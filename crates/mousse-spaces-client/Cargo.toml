@@ -11,6 +11,8 @@ workspace = true
 [dependencies]
 spaces-client = { path = "../spaces-client" }
 spaces-core.workspace = true
+spaces-seal = { path = "../spaces-seal" }
+groups-log = { path = "../groups-log" }
 mousse-net-core.workspace = true
 hex.workspace = true
 sha2.workspace = true
