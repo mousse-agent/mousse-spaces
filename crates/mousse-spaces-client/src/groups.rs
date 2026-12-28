@@ -279,20 +279,29 @@ fn directory(
 async fn listed_directory(
     opened: spaces_client::Result<Client<'_, Binding>>,
 ) -> Result<Option<GroupDirectory>> {
-    // Authorization can change between login and any page of the directory.
-    // Omit only this enrollment.
-    let view = match opened {
-        Ok(mut client) => client.group_directory().await,
-        Err(error) => Err(error),
-    };
-    match view {
+    match opened {
+        Ok(mut client) => read_directory(&mut client).await,
+        Err(spaces_client::Error::Denied) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// The directory on an open session. Authorization can change between login
+/// and any page of the directory: omit only this enrollment.
+async fn read_directory(client: &mut Client<'_, Binding>) -> Result<Option<GroupDirectory>> {
+    match client.group_directory().await {
         Err(spaces_client::Error::Denied) => Ok(None),
         other => other.map(Some).map_err(Into::into),
     }
 }
 
 /// One Group's directory, or `None` when access ended during the read.
-async fn look(db: &Connection, entry: &Binding) -> Result<Option<(GroupDirectory, genesis::Seen)>> {
+/// `seal` is this Group's seal key, read before any await so the list stays
+/// `Send` (a shared database handle is not).
+async fn look(
+    seal: Option<mousse_net_core::identity::SoftwareKey>,
+    entry: &Binding,
+) -> Result<Option<(GroupDirectory, genesis::Seen)>> {
     let now = spaces_client::now().map_err(|_| UNAVAILABLE)?;
     // A device the node just refused is not logged in again while listing.
     if let Some(hosted) = entry.hosted() {
@@ -302,12 +311,22 @@ async fn look(db: &Connection, entry: &Binding) -> Result<Option<(GroupDirectory
     }
     match login(entry).await? {
         Login::Open(opened) => {
-            let (mut opened, seen) = genesis::status(opened).await;
-            // A member can be sealed to from its first list on.
-            if let Ok(client) = opened.as_mut() {
-                private::enroll(db, &entry.handle, client).await;
+            let (opened, seen) = genesis::status(opened).await;
+            let mut client = match opened {
+                Ok(client) => client,
+                Err(spaces_client::Error::Denied) => return Ok(None),
+                Err(error) => return Err(error.into()),
+            };
+            // The directory first: a refused enrollment may close the session.
+            let Some(directory) = read_directory(&mut client).await? else {
+                return Ok(None);
+            };
+            // A member can be sealed to from its first list with a verified
+            // genesis on. A failed enrollment never costs the list.
+            if let (Some(seal), genesis::Seen::Held(_)) = (seal.as_ref(), &seen) {
+                private::enroll_with(seal, &entry.handle, &mut client).await;
             }
-            Ok(listed_directory(opened).await?.map(|d| (d, seen)))
+            Ok(Some((directory, seen)))
         }
         Login::Refused => Err(DENIED),
     }
@@ -371,7 +390,8 @@ async fn list(profile: &mut Profile, req: List) -> Result<Value> {
         let seen = if address.as_ref().is_some_and(|a| profile.silent.contains(a)) {
             Err(UNAVAILABLE)
         } else {
-            tokio::time::timeout(GROUP_TIMEOUT, look(&profile.db, entry))
+            let seal = private::seal_key(&profile.db, &entry.handle).ok();
+            tokio::time::timeout(GROUP_TIMEOUT, look(seal, entry))
                 .await
                 .unwrap_or(Err(UNAVAILABLE))
         };

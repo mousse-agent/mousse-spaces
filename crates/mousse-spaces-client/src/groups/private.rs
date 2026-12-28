@@ -450,7 +450,19 @@ pub(super) async fn enroll(db: &Connection, handle: &str, client: &mut Session<'
     let Ok(seal) = seal_key(db, handle) else {
         return;
     };
-    if client.private_enroll(&seal).await.is_ok() {
+    enroll_with(&seal, handle, client).await;
+}
+
+/// [`enroll`] with the seal key already read, for callers that must stay `Send`.
+pub(super) async fn enroll_with(
+    seal: &mousse_net_core::identity::SoftwareKey,
+    handle: &str,
+    client: &mut Session<'_>,
+) {
+    if !client.supports_private() || ENROLLED.lock().is_ok_and(|e| e.contains(handle)) {
+        return;
+    }
+    if client.private_enroll(seal).await.is_ok() {
         if let Ok(mut e) = ENROLLED.lock() {
             e.insert(handle.to_owned());
         }

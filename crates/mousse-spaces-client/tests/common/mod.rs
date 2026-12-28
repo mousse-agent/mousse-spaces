@@ -319,6 +319,7 @@ async fn pass(
 }
 
 #[cfg(unix)]
+#[allow(dead_code)] // not every test binary uses it
 pub fn protect(path: &Path, mode: u32) {
     use std::os::unix::fs::PermissionsExt;
     fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
