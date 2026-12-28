@@ -932,7 +932,8 @@ async fn hosted_only_profile_and_issuer_refresh() {
         assert!(methods.contains(&m), "{m}: {features}");
     }
     assert_eq!(features["result"]["ownerTools"], true, "{features}");
-    assert!(!methods.contains(&"groups.approvals.list"), "{features}");
+    // Approvals verify from the same local genesis (native approvals context).
+    assert!(methods.contains(&"groups.approvals.list"), "{features}");
     let send2 = json!({"groupId":group,"channelId":channel,"clientMessageId":"m-2",
         "text":"live hosted","mentions":[]});
     let (events, sent2) = p.call("groups.send", &send2);
