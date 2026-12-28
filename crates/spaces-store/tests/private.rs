@@ -767,15 +767,31 @@ fn last_and_unread_follow_each_readers_own_position() {
 }
 
 #[test]
-fn devices_are_given_only_for_those_who_may_read() {
-    use spaces_store::PrivatePlace::{Channel, Conversation};
+fn devices_are_given_only_for_those_who_may_read_and_have_enrolled() {
+    use spaces_store::{
+        PrivatePlace::{Channel, Conversation},
+        SealDevice,
+    };
     let a = atlas();
     let devices = |n: u8, place, whose: &[Id]| a.person(n).private_devices(place, whose);
-    let jo_key = key(JO).public_key();
-    // A new conversation in Design: Jo and Build (Jo's devices), not Kim.
+    let enroll = |n: u8, tag: u8| a.person(n).private_enroll(&[tag; 65], &[tag; 8]);
+    let device = |member: Id, n: u8, tag: u8| SealDevice {
+        member,
+        device: key(n).public_key(),
+        seal_key: vec![tag; 65],
+        proof: vec![tag; 8],
+    };
+    // Nobody has enrolled: nothing to seal to, though the request is allowed.
+    assert!(devices(MINA, Channel(a.design), &[a.jo])
+        .unwrap()
+        .is_empty());
+    enroll(JO, 1).unwrap();
+    // Enrolling again replaces the device's earlier seal key.
+    enroll(JO, 2).unwrap();
+    // A new conversation in Design: Jo and Build (Jo's device), not Kim.
     assert_eq!(
         devices(MINA, Channel(a.design), &[a.jo, a.build]).unwrap(),
-        vec![(a.jo, jo_key)]
+        vec![device(a.jo, JO, 2)]
     );
     assert!(denied(devices(MINA, Channel(a.design), &[a.kim])));
     assert!(denied(devices(KIM, Channel(a.design), &[a.jo])));
@@ -784,15 +800,34 @@ fn devices_are_given_only_for_those_who_may_read() {
     a.parent(a.general, 1);
     let conv = [62; 16];
     a.start(JO, a.jo, conv, a.general, &[], &[]).unwrap();
-    let both = devices(JO, Conversation(conv), &[a.owner, a.jo]).unwrap();
-    let mut expected = vec![(a.owner, key(MINA).public_key()), (a.jo, jo_key)];
-    expected.sort_by_key(|(m, _)| *m);
-    assert_eq!(both, expected);
+    enroll(MINA, 3).unwrap();
+    enroll(KIM, 4).unwrap();
+    let mut expected = vec![device(a.owner, MINA, 3), device(a.jo, JO, 2)];
+    expected.sort_by_key(|d| d.member);
+    assert_eq!(
+        devices(JO, Conversation(conv), &[a.owner, a.jo]).unwrap(),
+        expected
+    );
     assert!(denied(devices(JO, Conversation(conv), &[a.kim])));
     assert!(denied(devices(KIM, Conversation(conv), &[a.jo])));
     a.person(JO).private_add(conv, a.kim).unwrap();
     assert_eq!(
         devices(JO, Conversation(conv), &[a.kim]).unwrap(),
-        vec![(a.kim, key(KIM).public_key())]
+        vec![device(a.kim, KIM, 4)]
     );
+
+    // A revoked device is never sealed to again.
+    let jo_device = a
+        .person(JO)
+        .devices(1, None, false)
+        .unwrap()
+        .devices
+        .iter()
+        .find(|d| d.current)
+        .unwrap()
+        .id;
+    a.apply(MINA, 45, RevokeDevice(jo_device));
+    assert!(devices(MINA, Conversation(conv), &[a.jo])
+        .unwrap()
+        .is_empty());
 }
