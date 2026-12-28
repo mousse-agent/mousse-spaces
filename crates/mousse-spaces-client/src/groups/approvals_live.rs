@@ -308,17 +308,55 @@ async fn an_approval_is_drawn_written_allowed_and_published_with_a_local_receipt
         .await
         .unwrap();
     assert!(waiting["cards"].as_array().unwrap().is_empty(), "{waiting}");
-    // A restart's scan announces the same job again.
-    mina.take_events();
+    // A restart: the same profile opened again, no watch running. What the
+    // runner does after the first version 2 hello announces the same job.
+    let announced = json!({"ev": "groups.approvals.draft.needed", "groupId": handle, "jobId": job});
+    let drafts = |events: Vec<Value>| -> Vec<Value> {
+        events
+            .into_iter()
+            .filter(|e| e["ev"] == "groups.approvals.draft.needed")
+            .collect()
+    };
+    drop(_mina_watch);
+    drop(mina);
+    let mut mina = open(&mina_root, 9, 3);
+    mina.announce_drafts().await;
+    assert_eq!(drafts(mina.take_events()), vec![announced.clone()]);
+    // A watch's full scan announces it again too, and a list.
     mina.raise_approvals(&handle, None).await;
-    let again: Vec<Value> = mina
-        .take_events()
-        .into_iter()
-        .filter(|e| e["ev"] == "groups.approvals.draft.needed")
-        .collect();
-    assert_eq!(
-        again,
-        vec![json!({"ev": "groups.approvals.draft.needed", "groupId": handle, "jobId": job})]
+    assert_eq!(drafts(mina.take_events()), vec![announced.clone()]);
+    call(&mut mina, Operation::ApprovalsList, json!({}))
+        .await
+        .unwrap();
+    assert_eq!(drafts(mina.take_events()), vec![announced]);
+    // The owner's desktop is offered the draft calls in this Group.
+    let features = call(&mut mina, Operation::Features, json!({"groupId": handle}))
+        .await
+        .unwrap();
+    for name in [
+        "groups.approvals.draft.context",
+        "groups.approvals.draft.supply",
+        "groups.approvals.draft.fail",
+    ] {
+        assert!(
+            features["methods"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(name)),
+            "{name} {features}"
+        );
+    }
+    // Jo runs no personal bot here: never offered to her.
+    let jo_features = call(
+        &mut jo_p,
+        Operation::Features,
+        json!({"groupId": jo_handle}),
+    )
+    .await
+    .unwrap();
+    assert!(
+        !jo_features.to_string().contains("groups.approvals.draft"),
+        "{jo_features}"
     );
     // The desktop drafts; the card opens with those words, and nothing is sent.
     desktop_drafts(&mut mina, &job, &request, bot, "We launch soon.").await;
