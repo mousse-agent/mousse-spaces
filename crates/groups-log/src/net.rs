@@ -916,7 +916,7 @@ mod link {
                 let config = WebSocketConfig::default()
                     .max_frame_size(Some(FRAME))
                     .max_message_size(Some(FRAME))
-                    .max_write_buffer_size(1024 * 1024);
+                    .max_write_buffer_size(2 * FRAME);
                 let Ok((socket, response)) =
                     client_async_with_config(request, tls, Some(config)).await
                 else {
