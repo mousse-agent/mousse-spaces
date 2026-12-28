@@ -1046,7 +1046,9 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
             Action::Create(_) => return Err(Error::Invalid),
             // Never send a personal kind to a server that did not echo
             // `personal-v0`: it could not record it.
-            Action::RegisterPersonalBot { .. } | Action::WithdrawPersonalBot(_)
+            Action::RegisterPersonalBot { .. }
+            | Action::WithdrawPersonalBot(_)
+            | Action::PersonalRightsVersion { .. }
                 if !self.transport.server_personal =>
             {
                 return Err(Error::UpdateRequired)

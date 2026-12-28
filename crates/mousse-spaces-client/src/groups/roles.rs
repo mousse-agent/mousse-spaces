@@ -266,7 +266,32 @@ fn confirmed(readback: Value) -> Result<Value> {
 /// `groups.rights.read`
 pub(super) async fn read(profile: &mut Profile, input: &str) -> Result<Value> {
     let req: Bot = object(input)?;
+    // The owner of a personal bot reads its sealed record; anyone else gets
+    // the server's projection, which never carries a personal bot's holders.
+    if owns_personal(profile, &req.group_id, &req.bot_id).await? {
+        return super::personal_io::owner_read(profile, &req.group_id, &req.bot_id).await;
+    }
     rights_of(profile, &req.group_id, &req.bot_id).await
+}
+
+/// Whether `bot` is this member's own personal bot, by the server's signed
+/// kind and owner.
+pub(super) async fn owns_personal(profile: &mut Profile, group: &str, bot: &str) -> Result<bool> {
+    let id = fixed::<16>(bot)?;
+    let mut client = connect(&profile.groups, group).await?;
+    if !client.supports_personal() {
+        return Ok(false);
+    }
+    let d = client.group_directory().await?;
+    Ok(d.bots
+        .iter()
+        .any(|b| b.id == id && b.personal && b.owner_member_id == d.my_member_id))
+}
+
+/// Whether `bot` is a personal bot at all, by the server's signed kind.
+async fn is_personal(profile: &mut Profile, group: &str, bot: Id) -> Result<bool> {
+    let mut client = connect(&profile.groups, group).await?;
+    Ok(client.supports_personal() && client.answer_right(bot).await?.personal)
 }
 
 #[derive(Deserialize)]
@@ -316,38 +341,19 @@ struct SaveRights {
     private_answers: Option<Vec<Holder>>,
 }
 
-/// A personal bot's right as the server keeps it. The roles the owner chose
-/// become the people in them at exactly the `rolesVersion` shown, and the
-/// owner always holds it, so somebody added to a role later gets nothing
-/// without fresh consent. Any other version is stale; nothing is written.
-fn personal_right(
-    chosen: &AnswerRight,
-    roles: &spaces_core::wire::roles::RoleList,
-    roles_version: Option<u64>,
-    expected: u64,
-    owner: Id,
-) -> Result<AnswerRight> {
-    let shown = roles_version.ok_or(INVALID)?;
-    if shown != expected || roles.revision != shown {
-        return Err(STALE);
-    }
-    let mut right = AnswerRight {
-        everyone: chosen.everyone,
-        roles: Vec::new(),
-        people: chosen.people.clone(),
-    };
-    for id in &chosen.roles {
-        let role = roles.roles.iter().find(|r| r.id == *id).ok_or(STALE)?;
-        right.people.extend(role.members.iter().copied());
-    }
-    right.people.push(owner);
-    right.people.sort_unstable();
-    right.people.dedup();
-    Ok(right)
-}
-
 /// `groups.rights.save`: only the `answer` ability's holders can change.
 pub(super) async fn save_rights(profile: &mut Profile, input: &str) -> Result<Value> {
+    // A personal bot's choices go only to its owner's sealed record.
+    let raw: Value = serde_json::from_str(input).map_err(|_| INVALID)?;
+    let (Some(group), Some(bot)) = (raw["groupId"].as_str(), raw["botId"].as_str()) else {
+        return Err(INVALID);
+    };
+    if is_personal(profile, group, fixed::<16>(bot)?).await? {
+        if !owns_personal(profile, group, bot).await? {
+            return Err(crate::DENIED);
+        }
+        return super::personal_io::owner_save(profile, input).await;
+    }
     let req: SaveRights = object(input)?;
     if !commands::token(&req.op_id) {
         return Err(INVALID);
@@ -380,25 +386,19 @@ pub(super) async fn save_rights(profile: &mut Profile, input: &str) -> Result<Va
     }
     right.roles = ids(&roles)?;
     right.people = ids(&people)?;
-    // The bot's signed kind decides the rules, read before anything is sent.
-    let (personal, me, list) = {
-        let mut client = connect(&profile.groups, &req.group_id).await?;
-        if !client.supports_roles() {
-            return Err(UNSUPPORTED);
-        }
-        let personal = client.supports_personal() && client.answer_right(bot).await?.personal;
-        let list = if personal {
-            Some(client.roles().await?)
+    // A Group bot: editors only, roles stay roles.
+    if req.roles_version.is_some_and(|v| v != expected)
+        || req.private_answers.as_ref().is_some_and(|p| !p.is_empty())
+        || req.skills.as_ref().is_some_and(|s| !s.is_empty())
+        || req.about.as_ref().is_some_and(|a| !a.is_empty())
+    {
+        // Nothing native keeps a Group bot's about or skills: refused, not
+        // dropped.
+        return Err(if req.roles_version.is_some_and(|v| v != expected) {
+            STALE
         } else {
-            None
-        };
-        (personal, client.group_directory().await?.my_member_id, list)
-    };
-    if personal {
-        let list = list.as_ref().ok_or(STALE)?;
-        right = personal_right(&right, list, req.roles_version, expected, me)?;
-    } else if req.roles_version.is_some_and(|v| v != expected) {
-        return Err(STALE);
+            INVALID
+        });
     }
     let to = holders(&right);
     let request =
@@ -552,6 +552,7 @@ mod tests {
             owner: [1; 16],
             allowed,
             personal: false,
+            personal_version: None,
         }
     }
 
@@ -614,47 +615,6 @@ mod tests {
             (v["personal"].clone(), v["canEdit"].clone()),
             (json!(true), json!(false))
         );
-    }
-
-    #[test]
-    fn a_personal_save_names_the_people_shown_and_needs_the_roles_version() {
-        use spaces_core::{rights::Role, wire::roles::RoleList};
-        let design = [7; 16];
-        let list = |revision, members: Vec<Id>| RoleList {
-            revision,
-            roles: vec![Role {
-                id: design,
-                name: "Design".into(),
-                joined: vec![1; members.len()],
-                members,
-            }],
-        };
-        let chosen = AnswerRight {
-            everyone: false,
-            roles: vec![design],
-            people: vec![[3; 16]],
-        };
-        let me = [1; 16];
-        let right = personal_right(&chosen, &list(9, vec![[4; 16]]), Some(9), 9, me).unwrap();
-        assert!(right.roles.is_empty());
-        assert_eq!(right.people, vec![[1; 16], [3; 16], [4; 16]]);
-        // Missing, moved, or not the version shown: nothing is written.
-        assert_eq!(
-            personal_right(&chosen, &list(9, vec![]), None, 9, me),
-            Err(INVALID)
-        );
-        assert_eq!(
-            personal_right(&chosen, &list(10, vec![]), Some(9), 9, me),
-            Err(STALE)
-        );
-        assert_eq!(
-            personal_right(&chosen, &list(9, vec![]), Some(8), 9, me),
-            Err(STALE)
-        );
-        // Nobody chosen: Only me.
-        let none =
-            personal_right(&AnswerRight::default(), &list(9, vec![]), Some(9), 9, me).unwrap();
-        assert_eq!(none.people, vec![me]);
     }
 
     #[test]

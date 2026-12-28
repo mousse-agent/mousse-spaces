@@ -117,6 +117,36 @@ impl BotSession<'_> {
             .send_reply_answered(signed, Some(meta), reply_to, answers, now)
     }
 
+    /// [`Self::send`] with the bot owner's answer authorization, which a
+    /// personal bot's reply needs (`wire::answer`, PENDING REVIEW).
+    pub fn send_authorized(
+        &self,
+        signed: &[u8],
+        meta: &[u8],
+        reply_to: Option<Id>,
+        authorization: Option<&[u8]>,
+        now: u64,
+    ) -> Result<crate::Ack> {
+        self.0
+            .send_authorized(signed, Some(meta), reply_to, authorization, now)
+    }
+
+    /// [`Self::send`] with both: the server's confirmed rights for a Group
+    /// bot and its owner's authorization for a personal bot. The bot socket
+    /// uses this one.
+    pub fn send_full(
+        &self,
+        signed: &[u8],
+        meta: &[u8],
+        reply_to: Option<Id>,
+        answers: Option<&mut dyn crate::Answers>,
+        authorization: Option<&[u8]>,
+        now: u64,
+    ) -> Result<crate::Ack> {
+        self.0
+            .send_reply_full(signed, Some(meta), reply_to, answers, authorization, now)
+    }
+
     /// The Group's stored genesis, for the server's gate.
     pub fn genesis(&self) -> Result<Option<crate::StoredGenesis>> {
         self.0.genesis()

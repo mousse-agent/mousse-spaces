@@ -830,6 +830,13 @@ pub(super) async fn mentions(profile: &mut Profile, input: &str) -> Result<Value
     let bot: [u8; 16] = fixed(&req.bot_id)?;
     let after = req.after.as_deref().map(counter).transpose()?;
     let key = run_key(profile, &req.group_id, &bot)?;
+    // A personal bot's `allowed` is the sealed record's answer, for its own
+    // owner; the server keeps no holders for it. Unknown: left out.
+    let personal = if super::personal::admitted(&profile.db, &req.group_id, &bot)? {
+        Some(super::personal_io::allowance(profile, &req.group_id, bot).await)
+    } else {
+        None
+    };
     let (db, groups) = (&mut profile.db, &profile.groups);
     let start: Option<i64> = db
         .query_row(
@@ -888,8 +895,18 @@ pub(super) async fn mentions(profile: &mut Profile, input: &str) -> Result<Value
                 "messageId":hex::encode(m.row.message.id),"memberId":hex::encode(m.row.message.member),
                 "sequence":m.row.seq.to_string(),"text":m.row.message.text});
             // From a server with roles: whether its author may ask this bot now.
-            if let Some(allowed) = m.allowed {
-                row["allowed"] = json!(allowed);
+            match &personal {
+                Some(Some((body, live))) => {
+                    let asker = hex::encode(m.row.message.member);
+                    let ok = super::personal_rights::may_answer(body, live, &asker);
+                    row["allowed"] = json!(ok);
+                }
+                Some(None) => {}
+                None => {
+                    if let Some(allowed) = m.allowed {
+                        row["allowed"] = json!(allowed);
+                    }
+                }
             }
             row
         })
@@ -1055,6 +1072,22 @@ pub(super) async fn reply(profile: &mut Profile, input: &str) -> Result<Value> {
         return Err(crate::FULL);
     }
     let key = run_key(profile, &req.group_id, &bot)?;
+    // A personal bot answers only on its owner's authorization, checked
+    // against the sealed record now and signed by the owner's device. A
+    // retry answered from its kept receipt needs none (and no server).
+    let answered =
+        saved(&profile.db, &req.group_id, &bot, &req.op_id)?.is_some_and(|p| p.seq.is_some());
+    let authorization = match reply_to {
+        Some(mention)
+            if !answered && super::personal::admitted(&profile.db, &req.group_id, &bot)? =>
+        {
+            Some(
+                super::personal_io::authorize(profile, &req.group_id, bot, channel, mention)
+                    .await?,
+            )
+        }
+        _ => None,
+    };
     let (db, groups) = (&mut profile.db, &profile.groups);
     let prior = saved(db, &req.group_id, &bot, &req.op_id)?;
     if let Some(p) = &prior {
@@ -1119,7 +1152,11 @@ pub(super) async fn reply(profile: &mut Profile, input: &str) -> Result<Value> {
             draft
         }
     };
-    let outcome = match conn.client().transmit_reply(&draft, reply_to).await {
+    let outcome = match conn
+        .client()
+        .transmit_authorized(&draft, reply_to, authorization.as_deref())
+        .await
+    {
         Ok(in_flight) => in_flight.acknowledge().await,
         Err(e) => Err(e),
     };

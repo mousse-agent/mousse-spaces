@@ -99,18 +99,20 @@ pub(crate) fn respond(
             pack(result)
         }
         "send" => {
-            let (signed, meta, reply_to) = bot_send_body(&r.body)?;
-            // In a keeper-named Group the reply's right counts only as
-            // confirmed at the gate's verified head (D5), asked at commit.
+            let (signed, meta, reply_to, authorization) = bot_send_body(&r.body)?;
+            // A Group bot in a keeper-named Group: its right counts only as
+            // confirmed at the gate's verified head (D5), asked at commit. A
+            // personal bot: its owner's authorization (D2/D3).
             crate::gate_config::ensure_bot(&session);
             let mut answers = crate::gate::GateAnswers {
                 group: session.group(),
             };
-            let ack = session.send_answered(
+            let ack = session.send_full(
                 &signed,
                 &meta.ok_or(wire::Invalid)?,
                 reply_to,
                 Some(&mut answers),
+                authorization.as_deref(),
                 now,
             )?;
             ack_body(&ack)
@@ -152,7 +154,12 @@ fn ack_body(ack: &spaces_store::Ack) -> Vec<u8> {
 /// A bot's `send`: the signed message, its annotation and, as field 3, the
 /// mention it answers.
 /// The signed message, its annotation and the mention it answers.
-type BotSend = (Vec<u8>, Option<Vec<u8>>, Option<spaces_core::Id>);
+type BotSend = (
+    Vec<u8>,
+    Option<Vec<u8>>,
+    Option<spaces_core::Id>,
+    Option<Vec<u8>>,
+);
 
 fn bot_send_body(body: &[u8]) -> Result<BotSend> {
     let mut f = Fields::decode(body)?;
@@ -167,8 +174,14 @@ fn bot_send_body(body: &[u8]) -> Result<BotSend> {
         Some(Bytes(raw)) => Some(raw.try_into().map_err(|_| wire::Invalid)?),
         Some(_) => return Err(wire::Invalid.into()),
     };
+    // A personal bot's owner authorization (`wire::answer`, PENDING REVIEW).
+    let authorization = match f.optional(4) {
+        None => None,
+        Some(Bytes(raw)) if raw.len() <= wire::answer::MAX => Some(raw),
+        Some(_) => return Err(wire::Invalid.into()),
+    };
     f.finish()?;
-    Ok((signed, meta, reply_to))
+    Ok((signed, meta, reply_to, authorization))
 }
 
 pub(crate) fn send_body(body: &[u8]) -> Result<(Vec<u8>, Option<Vec<u8>>)> {

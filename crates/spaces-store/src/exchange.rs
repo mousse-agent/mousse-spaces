@@ -1063,6 +1063,10 @@ impl Session<'_> {
                 members: members.clone(),
             },
             Action::RemoveRole(role) => Command::RemoveRole(*role),
+            Action::PersonalRightsVersion { bot, version } => Command::PersonalRightsVersion {
+                bot: *bot,
+                version: *version,
+            },
             Action::SetAnswerRight { bot, right } => Command::SetAnswerRight {
                 bot: *bot,
                 right: right.clone(),
@@ -1102,7 +1106,7 @@ impl Session<'_> {
         reply_to: Option<Id>,
         now: u64,
     ) -> Result<Ack> {
-        self.send_reply_answered(signed, meta, reply_to, None, now)
+        self.send_reply_full(signed, meta, reply_to, None, None, now)
     }
 
     /// [`Self::send_reply`], with the server's confirmed rights (its gate)
@@ -1113,6 +1117,34 @@ impl Session<'_> {
         meta: Option<&[u8]>,
         reply_to: Option<Id>,
         answers: Option<&mut dyn crate::Answers>,
+        now: u64,
+    ) -> Result<Ack> {
+        self.send_reply_full(signed, meta, reply_to, answers, None, now)
+    }
+
+    /// [`Self::send_reply`] with the owner's answer authorization a personal
+    /// bot's reply needs (`wire::answer`, PENDING REVIEW).
+    pub fn send_authorized(
+        &self,
+        signed: &[u8],
+        meta: Option<&[u8]>,
+        reply_to: Option<Id>,
+        authorization: Option<&[u8]>,
+        now: u64,
+    ) -> Result<Ack> {
+        self.send_reply_full(signed, meta, reply_to, None, authorization, now)
+    }
+
+    /// A bot reply with both: the server's confirmed rights for a Group bot
+    /// (`answers`) and its owner's authorization for a personal bot.
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_reply_full(
+        &self,
+        signed: &[u8],
+        meta: Option<&[u8]>,
+        reply_to: Option<Id>,
+        answers: Option<&mut dyn crate::Answers>,
+        authorization: Option<&[u8]>,
         now: u64,
     ) -> Result<Ack> {
         let (m, digest) = Message::verify(signed).map_err(|_| Denied)?;
@@ -1181,7 +1213,16 @@ impl Session<'_> {
             // Bots never post in an admins-only channel.
             crate::channel_prefs::check_post(db, &actor, m.channel)?;
             if let Principal::Bot(me) = actor {
-                crate::rights::check_reply(db, me, m.channel, reply_to, answers)?;
+                crate::rights::check_reply(
+                    db,
+                    self.group,
+                    me,
+                    m.channel,
+                    reply_to,
+                    answers,
+                    authorization,
+                    now,
+                )?;
             }
             if let Some(a) = &annotation {
                 crate::bots::check_mentions(db, m.channel, &a.mentions)?;
