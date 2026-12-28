@@ -846,3 +846,80 @@ fn a_regranted_phone_gets_no_old_answer_before_or_after_commit_or_restart() {
         "absent"
     );
 }
+
+#[test]
+fn the_deadline_is_returned_and_never_moves() {
+    let db = db();
+    let mut w = World::new();
+    let input = consent(&mut w, "op1");
+    let first = reserve(&db, &mut w, &phone(1), &input, T0).unwrap();
+    assert_eq!(first["expires"], json!(T0 + RESERVATION_MS));
+    let retry = reserve(&db, &mut w, &phone(1), &input, T0 + 5_000).unwrap();
+    assert_eq!(retry["expires"], first["expires"]);
+    assert_eq!(
+        pstatus(&db, &mut w, &phone(1), "op1", T0 + 9_000)["expires"],
+        first["expires"]
+    );
+    assert_eq!(
+        phone_pending(&db, GROUP, &phone(1)).unwrap(),
+        [json!({"opId": "op1", "mousseBotId": "bot-notes"})]
+    );
+}
+
+#[test]
+fn a_regrant_gets_a_full_queue_and_stale_requests_end_with_one_final_admission() {
+    let db = db();
+    let mut w = World::new();
+    let old = granted(1, 0);
+    // Three requests queued under the old grant; one confirmed and stuck.
+    let mut inputs = Vec::new();
+    for n in 0..3u8 {
+        let mut i = consent(&mut w, &format!("old{n}"));
+        i.mousse_bot_id = format!("bot-{n}");
+        reserve(&db, &mut w, &old, &i, T0).unwrap();
+        inputs.push(i);
+    }
+    w.record_down = true;
+    let stuck = consent(&mut w, "old0");
+    let mut stuck = stuck;
+    stuck.mousse_bot_id = "bot-0".into();
+    stuck.digest = inputs[0].digest.clone();
+    assert_eq!(confirm(&db, &mut w, &old, stuck, T0), Err(UNCERTAIN));
+    w.record_down = false;
+    block(phone_revoke(&mut fake(&db, &mut w), &old, T0)).unwrap();
+    // The new grant's queue is empty: three fresh requests fit.
+    let new = granted(1, 1);
+    let mut fresh = Vec::new();
+    for n in 0..3u8 {
+        let mut i = consent(&mut w, &format!("new{n}"));
+        i.mousse_bot_id = format!("bot-{n}");
+        assert_eq!(
+            reserve(&db, &mut w, &new, &i, T0).unwrap()["state"],
+            "confirm_on_computer"
+        );
+        fresh.push(i);
+    }
+    assert!(phone_pending(&db, GROUP, &old).unwrap().is_empty());
+    // The same bot again: exactly one final admission, the stuck one withdrawn.
+    let bot = confirm(&db, &mut w, &new, fresh.remove(0), T0).unwrap();
+    assert_eq!(w.visible(), [bot]);
+    assert_eq!(w.withdrawn.len(), 1);
+}
+
+#[test]
+fn a_revoked_request_already_turned_on_finishes_and_blocks_a_second_bot() {
+    let db = db();
+    let mut w = World::new();
+    let old = granted(1, 0);
+    let input = consent(&mut w, "op1");
+    reserve(&db, &mut w, &old, &input, T0).unwrap();
+    w.lose_approve_ack = true;
+    assert_eq!(confirm(&db, &mut w, &old, input, T0), Err(UNCERTAIN));
+    block(phone_revoke(&mut fake(&db, &mut w), &old, T0)).unwrap();
+    let mut again = consent(&mut w, "op2");
+    again.mousse_bot_id = "bot-notes".into();
+    let new = granted(1, 1);
+    assert_eq!(reserve(&db, &mut w, &new, &again, T0), Err(NOT_AVAILABLE));
+    assert_eq!(w.visible().len(), 1);
+    assert_eq!(joined(&db, GROUP).unwrap(), ["bot-notes"]);
+}

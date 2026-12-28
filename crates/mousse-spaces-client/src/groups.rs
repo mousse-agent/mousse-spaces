@@ -704,6 +704,7 @@ pub(crate) async fn dispatch(profile: &mut Profile, op: Operation, input: &str) 
         Operation::PhonePersonalStatus => {
             Box::pin(personal_io::phone(profile, "status", input)).await
         }
+        Operation::PhonePersonalPending => Box::pin(personal_io::phone_pending(profile, input)).await,
         Operation::PhonePersonalRevoke => Box::pin(personal_io::phone_revoke(profile, input)).await,
         Operation::PrivateDraftsList => Box::pin(drafts::list(profile, input)).await,
         Operation::PrivateDraftsSave => Box::pin(drafts::save(profile, input)).await,

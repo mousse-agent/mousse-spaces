@@ -1,6 +1,6 @@
 //! D7: the admission engine's ports on this profile (`personal.rs`).
-//! PENDING architecture review. Self-hosted Groups only: a hosted bot needs
-//! a pass of its own, which nothing here can obtain yet.
+//! PENDING architecture review. Self-hosted and Plus-hosted Groups: every
+//! step is the owner member's own command or owner-stream entry.
 use super::object;
 use super::{
     commands, connect,
@@ -33,7 +33,10 @@ impl<'p> Live<'p> {
             .iter()
             .find(|g| g.handle == scope)
             .ok_or(personal::NOT_AVAILABLE)?;
-        if entry.hosted().is_some() {
+        // Plus-hosted Groups too, through the member's own hosted session,
+        // and only where a version 2 parent sees them. Admission needs no
+        // bot pass; running the bot afterwards does (`bots.rs` BotConn).
+        if entry.hosted().is_some() && !profile.hosted_visible {
             return Err(personal::NOT_AVAILABLE);
         }
         let me = {
@@ -402,11 +405,7 @@ pub(super) async fn phone(profile: &mut Profile, verb: &str, input: &str) -> Res
             personal::phone_exclude(&mut live, &scope, &who, &req.op_id, reason, now).await
         }
         "expire" => personal::phone_expire(&mut live, &scope, &who, &req.op_id, now).await,
-        "status" => {
-            let mut v = personal::phone_status(&mut live, &scope, &who, &req.op_id, now).await?;
-            v["pending"] = json!(personal::phone_pending(&live.profile.db, &scope, &who)?);
-            Ok(v)
-        }
+        "status" => personal::phone_status(&mut live, &scope, &who, &req.op_id, now).await,
         _ => Err(INVALID),
     }
 }
@@ -431,4 +430,21 @@ pub(super) async fn phone_revoke(profile: &mut Profile, input: &str) -> Result<V
         unresolved += personal::phone_revoke(&mut live, &who, now).await?;
     }
     Ok(json!({"unresolved": unresolved}))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct PendingCall {
+    phone_identity: String,
+    binding: String,
+    group_id: String,
+}
+
+/// `groups.personal.phone.pending`: this binding's unresolved requests in
+/// one Group, as recorded. No status is made up and nothing expires here.
+pub(super) async fn phone_pending(profile: &mut Profile, input: &str) -> Result<Value> {
+    let req: PendingCall = object(input)?;
+    let who = caller(&req.phone_identity, &req.binding)?;
+    let live = Live::open(profile, &req.group_id).await?;
+    Ok(json!({"pending": personal::phone_pending(&live.profile.db, &req.group_id, &who)?}))
 }

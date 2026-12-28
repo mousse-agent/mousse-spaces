@@ -665,11 +665,18 @@ async fn resume<P: Ports>(ports: &mut P, scope: &str, mut r: Row) -> Result<Id> 
         None => false,
     };
     if r.state != "committed" && r.state != "granting" && gone {
-        return if exclude_started(ports, scope, &r, "revoked").await? {
-            Err(NOT_AVAILABLE)
-        } else {
-            Err(UNCERTAIN)
+        if exclude_started(ports, scope, &r, "revoked").await? {
+            return Err(NOT_AVAILABLE);
+        }
+        // Only a bot the owner's approval already turned on, before the
+        // revocation was known, is finished: never a second one.
+        let on = match (r.state.as_str(), r.bot) {
+            ("approving", Some(bot)) => ports.mine(bot).await.unwrap_or(false),
+            _ => false,
         };
+        if !on {
+            return Err(UNCERTAIN);
+        }
     }
     let add: AddInput = serde_json::from_str(r.request.as_deref().ok_or(CANNOT_CHECK)?)
         .map_err(|_| CANNOT_CHECK)?;
@@ -928,7 +935,7 @@ async fn phone_state<P: Ports>(ports: &mut P, scope: &str, r: Row, now: u64) -> 
         let found = row(ports.db(), scope, &origin, &op)?;
         if let Some(now) = found {
             if now.state == "reserved" {
-                return Ok(json!({"state": "confirm_on_computer"}));
+                return Ok(json!({"state": "confirm_on_computer", "expires": now.deadline}));
             }
             return Box::pin(phone_state(ports, scope, now, 0)).await;
         }
@@ -999,7 +1006,8 @@ pub(super) async fn phone_reserve<P: Ports>(
         params![scope, origin, binding, op, digest, bot, (now + RESERVATION_MS) as i64],
     )?;
     tx.commit()?;
-    Ok(json!({"state": "confirm_on_computer"}))
+    // Fixed here, once: no retry or status ever moves it.
+    Ok(json!({"state": "confirm_on_computer", "expires": now + RESERVATION_MS}))
 }
 
 /// The owner confirmed a phone's request on this computer: admit it, from

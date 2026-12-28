@@ -467,6 +467,7 @@ async fn serve(
                                     | Operation::PhonePersonalEnd
                                     | Operation::PhonePersonalExpire
                                     | Operation::PhonePersonalStatus
+                                    | Operation::PhonePersonalPending
                                     | Operation::PhonePersonalRevoke
                             ) =>
                     {

@@ -161,6 +161,8 @@ pub enum Operation {
     PhonePersonalExpire,
     #[serde(rename = "groups.personal.phone.status")]
     PhonePersonalStatus,
+    #[serde(rename = "groups.personal.phone.pending")]
+    PhonePersonalPending,
     #[serde(rename = "groups.personal.phone.revoke")]
     PhonePersonalRevoke,
     #[serde(rename = "groups.private.drafts.list")]
