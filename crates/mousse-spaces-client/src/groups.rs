@@ -264,7 +264,7 @@ async fn listed_directory(
 }
 
 /// One Group's directory, or `None` when access ended during the read.
-async fn look(entry: &Binding) -> Result<Option<GroupDirectory>> {
+async fn look(entry: &Binding) -> Result<Option<(GroupDirectory, genesis::Seen)>> {
     let now = spaces_client::now().map_err(|_| UNAVAILABLE)?;
     // A device the node just refused is not logged in again while listing.
     if let Some(hosted) = entry.hosted() {
@@ -273,7 +273,10 @@ async fn look(entry: &Binding) -> Result<Option<GroupDirectory>> {
         }
     }
     match login(entry).await? {
-        Login::Open(opened) => listed_directory(opened).await,
+        Login::Open(opened) => {
+            let (opened, seen) = genesis::status(opened).await;
+            Ok(listed_directory(opened).await?.map(|d| (d, seen)))
+        }
         Login::Refused => Err(DENIED),
     }
 }
@@ -344,8 +347,9 @@ async fn list(profile: &mut Profile, req: List) -> Result<Value> {
             profile.silent.extend(address);
         }
         match seen {
-            Ok(Some(d)) => {
+            Ok(Some((d, seen))) => {
                 reached = true;
+                genesis::observe(&profile.db, &entry.handle, &d, &seen);
                 Some(directory(&profile.db, &entry.handle, d, false, false)?)
             }
             Ok(None) => None,

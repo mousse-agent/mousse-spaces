@@ -14,10 +14,17 @@
 //! (an older Group, another device, a conflict) ends it; so do
 //! [`ATTEMPTS`] attempts without an answer, so a server without
 //! `group.genesis` is not asked forever.
+//!
+//! Every `groups.list` that reaches a Group also reads its genesis status
+//! and keeps a local fence ([`private_fenced`], [`owner_changed`]): private
+//! work is fenced unless a verified record is held and the owner is
+//! unchanged, by the server's word and by what this device sees. Once an
+//! owner change is seen it stays fenced.
 use super::{connect, Profile};
-use crate::Result;
+use crate::{profile::Binding, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::Value;
+use spaces_client::{Client, GenesisStatus, GroupDirectory};
 use std::time::Duration;
 
 /// Attempts before giving up on a server that never answers.
@@ -123,5 +130,170 @@ async fn send(profile: &mut Profile, handle: &str) -> Result<()> {
         Ok(Ok(()) | Err(Denied | Conflict | Invalid)) => done(&profile.db),
         // No answer, busy or a lost connection: the next list tries again.
         _ => Ok(()),
+    }
+}
+
+/// What one `groups.list` learned about a Group's genesis.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum Seen {
+    /// The status read failed: keep what was known.
+    Unknown,
+    /// No record: not enrolled, or an older server.
+    Absent,
+    Held(GenesisStatus),
+}
+
+/// Read the genesis status on a session about to read the directory.
+pub(super) async fn status<'a>(
+    opened: spaces_client::Result<Client<'a, Binding>>,
+) -> (spaces_client::Result<Client<'a, Binding>>, Seen) {
+    let mut client = match opened {
+        Ok(client) => client,
+        Err(e) => return (Err(e), Seen::Unknown),
+    };
+    let seen = match client.genesis_status().await {
+        Ok(None) => Seen::Absent,
+        Ok(Some(status)) => Seen::Held(status),
+        Err(_) => Seen::Unknown,
+    };
+    (Ok(client), seen)
+}
+
+fn fence_table(db: &Connection) -> Result<()> {
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS genesis_fence (
+            scope TEXT PRIMARY KEY,
+            enrolled INTEGER NOT NULL CHECK(enrolled IN (0,1)),
+            owner_changed INTEGER NOT NULL CHECK(owner_changed IN (0,1))
+         ) STRICT;",
+    )?;
+    Ok(())
+}
+
+/// Record what a list saw. The owner counts as changed when the server
+/// says so, or when this device's own view disagrees with the record: it
+/// is the owner but not the member the record names, or the other way
+/// round. A change once seen is kept.
+pub(super) fn observe(db: &Connection, handle: &str, d: &GroupDirectory, seen: &Seen) {
+    let (enrolled, changed) = match seen {
+        Seen::Unknown => return,
+        Seen::Absent => (false, false),
+        Seen::Held(s) => {
+            let mine = d.my_member_id == s.record.owner_stay;
+            (true, s.owner_changed || (d.role == "owner") != mine)
+        }
+    };
+    let _ = fence_table(db).and_then(|()| {
+        db.execute(
+            "INSERT INTO genesis_fence VALUES(?,?,?) ON CONFLICT(scope) DO UPDATE
+             SET enrolled=excluded.enrolled,
+                 owner_changed=max(owner_changed,excluded.owner_changed)",
+            params![handle, i64::from(enrolled), i64::from(changed)],
+        )?;
+        Ok(())
+    });
+}
+
+fn fence(db: &Connection, handle: &str) -> Option<(bool, bool)> {
+    let exists: bool = db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='genesis_fence')",
+            [],
+            |r| r.get(0),
+        )
+        .ok()?;
+    if !exists {
+        return None;
+    }
+    db.query_row(
+        "SELECT enrolled,owner_changed FROM genesis_fence WHERE scope=?",
+        [handle],
+        |r| Ok((r.get::<_, i64>(0)? == 1, r.get::<_, i64>(1)? == 1)),
+    )
+    .ok()
+}
+
+/// Whether private work in the Group is fenced on this device: true unless
+/// the last list saw a verified genesis and no owner change was ever seen.
+/// Fails closed. Private ops check it first: no reads, sends or drafts,
+/// no rows listed, and no fallback to the channel.
+pub(crate) fn private_fenced(db: &Connection, handle: &str) -> bool {
+    !matches!(fence(db, handle), Some((true, false)))
+}
+
+/// Whether this device saw the Group's owner change since its genesis, to
+/// tell that fence apart from a Group that was never enrolled.
+pub(crate) fn owner_changed(db: &Connection, handle: &str) -> bool {
+    matches!(fence(db, handle), Some((_, true)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use spaces_core::wire::genesis::GenesisRecord;
+
+    fn dir(me: u8, role: &str) -> GroupDirectory {
+        GroupDirectory {
+            group_id: [1; 16],
+            my_member_id: [me; 16],
+            role: role.into(),
+            settings: spaces_client::GroupInfo {
+                name: "Atlas".into(),
+                revision: 1,
+                retention_days: 0,
+                members_can_add_channels: false,
+                members_can_invite: false,
+            },
+            channels: vec![],
+            members: vec![],
+            bots: vec![],
+        }
+    }
+
+    fn held(owner: u8, changed: bool) -> Seen {
+        let key = mousse_net_core::identity::SoftwareKey::from_secret_bytes(&[1; 32]).unwrap();
+        Seen::Held(GenesisStatus {
+            record: GenesisRecord {
+                group: [1; 16],
+                owner_device: key.public_key(),
+                owner_stay: [owner; 16],
+                writer: [9; 32],
+                created_at: 1,
+            },
+            owner_changed: changed,
+        })
+    }
+
+    #[test]
+    fn fenced_until_enrolled_and_for_good_after_an_owner_change() {
+        let db = Connection::open_in_memory().unwrap();
+        assert!(private_fenced(&db, "g"));
+        observe(&db, "g", &dir(2, "owner"), &Seen::Absent);
+        assert!(private_fenced(&db, "g"));
+        observe(&db, "g", &dir(2, "owner"), &held(2, false));
+        assert!(!private_fenced(&db, "g"));
+        // A failed read changes nothing.
+        observe(&db, "g", &dir(2, "owner"), &Seen::Unknown);
+        assert!(!private_fenced(&db, "g"));
+        // The server reports a change.
+        observe(&db, "g", &dir(2, "owner"), &held(2, true));
+        assert!(private_fenced(&db, "g") && owner_changed(&db, "g"));
+        // It stays fenced even if a later read looks fine.
+        observe(&db, "g", &dir(2, "owner"), &held(2, false));
+        assert!(private_fenced(&db, "g"));
+    }
+
+    #[test]
+    fn this_devices_own_view_fences_too() {
+        let db = Connection::open_in_memory().unwrap();
+        // I became the owner, but the record names someone else.
+        observe(&db, "a", &dir(3, "owner"), &held(2, false));
+        assert!(owner_changed(&db, "a"));
+        // I am the member it names, but no longer the owner.
+        observe(&db, "b", &dir(2, "member"), &held(2, false));
+        assert!(owner_changed(&db, "b"));
+        // Another member, the owner unchanged.
+        observe(&db, "c", &dir(4, "member"), &held(2, false));
+        assert!(!private_fenced(&db, "c"));
     }
 }
