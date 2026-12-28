@@ -187,8 +187,32 @@ pub(crate) struct Hosted {
     bot_sessions: tokio::sync::Mutex<HashMap<[u8; 32], BotSession>>,
     pins: Pins,
     pass_tx: tokio::sync::watch::Sender<Option<Supplied>>,
+    /// The hello-time draft announcement skipped this Group (no live member
+    /// pass then); the first matching live `open` pass runs it, once.
+    announce_waiting: AtomicBool,
 }
 impl Hosted {
+    /// Whether a live member pass is held now that no call would ask to
+    /// renew: an `open` pass from a pinned issuer, further from expiry than
+    /// the renewal window. Asks for nothing and changes nothing.
+    pub(crate) fn holds_live_pass(&self) -> bool {
+        let Ok(now) = spaces_client::now() else {
+            return false;
+        };
+        self.supplied.lock().is_ok_and(|s| {
+            s.as_ref().is_some_and(|s| {
+                pinned(&self.pins, &s.issuer) && s.expires > now.saturating_add(RENEW_MS)
+            })
+        })
+    }
+    /// The draft announcement waits for this Group's next live member pass.
+    pub(crate) fn wait_announce(&self) {
+        self.announce_waiting.store(true, Ordering::Relaxed);
+    }
+    /// Whether an announcement was waiting; it waits no longer.
+    pub(crate) fn take_announce(&self) -> bool {
+        self.announce_waiting.swap(false, Ordering::Relaxed)
+    }
     /// A live `open` pass and its node, or `pass_required` after asking the
     /// parent for one. A pass close to expiry is used once more while a
     /// renewal is requested.
@@ -699,6 +723,7 @@ pub(crate) fn hosted_binding_signer(
         bot_sessions: tokio::sync::Mutex::new(HashMap::new()),
         pins: pins.clone(),
         pass_tx: tokio::sync::watch::channel(None).0,
+        announce_waiting: AtomicBool::new(false),
     };
     Binding {
         handle: hosted_handle(profile_id, group, &public),

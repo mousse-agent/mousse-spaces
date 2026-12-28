@@ -340,7 +340,53 @@ pub(crate) async fn announce(profile: &mut Profile, handle: &str) -> Result<()> 
     if owner_ops::route(hosted, profile.hosted_visible).is_none() {
         return Ok(());
     }
+    // A hosted Group with no live member pass is not connected to: the
+    // announcement runs after the hello reply, so a pass request from it
+    // would land on whatever request the desktop sent next. It waits for
+    // the first matching live `open` pass instead (`announce_waiting`).
+    if let Some(h) = entry.hosted() {
+        if !h.holds_live_pass() {
+            if owner_ops::runs_personal(&profile.db, handle) {
+                h.wait_announce();
+            }
+            return Ok(());
+        }
+    }
     resume(profile, handle).await
+}
+
+/// After an accepted `open` pass for the hosted Group `handle`: the draft
+/// announcement the hello skipped for it runs now, once. Only with that pass
+/// live (one too close to expiry keeps it waiting), so it asks for nothing.
+pub(crate) async fn announce_waiting(profile: &mut Profile, handle: &str) -> Result<()> {
+    let Some(entry) = profile.groups.iter().find(|g| g.handle == handle) else {
+        return Ok(());
+    };
+    let Some(h) = entry.hosted() else {
+        return Ok(());
+    };
+    if owner_ops::route(true, profile.hosted_visible).is_none()
+        || !h.holds_live_pass()
+        || !h.take_announce()
+    {
+        return Ok(());
+    }
+    let out = resume(profile, handle).await;
+    if out.is_err() {
+        // Not announced (the node refused the pass, or did not answer): it
+        // waits for the next live pass, and this supply's reply carries no
+        // pass request of its own; the next call that needs the pass asks.
+        if let Some(h) = profile
+            .groups
+            .iter()
+            .find(|g| g.handle == handle)
+            .and_then(|g| g.hosted())
+        {
+            h.take_need();
+            h.wait_announce();
+        }
+    }
+    out
 }
 
 /// Announce every draft job still pending in `handle`, again: the owner's
