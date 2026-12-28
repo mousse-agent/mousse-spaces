@@ -9,8 +9,8 @@
 //! `encode` (server) and `decode(Fields)` (client). Every one refuses unknown
 //! fields.
 use super::{
-    count, ensure, key, optional_id, pack, public, read_ids, sorted_ids, Fields, Invalid, Result,
-    Value,
+    count, ensure, key, optional_id, pack, public, read_ids, sorted_ids, text, Fields, Invalid,
+    Purpose, Result, SpaceSigner, Value,
 };
 use crate::rights::MAX_NAMED;
 use crate::{Id, PublicKey};
@@ -518,21 +518,122 @@ impl Opened {
     }
 }
 
-/// The `private.devices` reply: 1 devices, each 1 member, 2 public key,
-/// ordered by member then key, without repeats.
+/// Domain of the record that binds a seal key to a device.
+pub const ENROLL_DOMAIN: &str = "mousse.spaces.private.enroll.v0";
+
+/// The canonical record a device signs to enroll `seal` as its key for
+/// private conversations: 1 domain, 2 group, 3 member, 4 device, 5 seal.
+pub fn enrollment(group: Id, member: Id, device: PublicKey, seal: PublicKey) -> Vec<u8> {
+    pack(vec![
+        (1, text(ENROLL_DOMAIN)),
+        (2, id(&group)),
+        (3, id(&member)),
+        (4, key(device)),
+        (5, key(seal)),
+    ])
+}
+
+/// The enrollment proof: the device's signed envelope over [`enrollment`].
+pub fn sign_enrollment(
+    signer: &(impl SpaceSigner + ?Sized),
+    group: Id,
+    member: Id,
+    seal: PublicKey,
+) -> Result<Vec<u8>> {
+    let device = signer.public_key();
+    let record = enrollment(group, member, device, seal);
+    super::signer::envelope(signer, device, group, Purpose::Enroll, record)
+}
+
+/// Check `proof` is `device`'s signature binding `seal` in `group`, and
+/// return the member it names. The caller checks that member.
+pub fn enrolled_member(proof: &[u8], group: Id, device: PublicKey, seal: PublicKey) -> Result<Id> {
+    let record = super::checked(proof, device)?;
+    let mut f = Fields::decode(&record)?;
+    ensure(f.text(1)? == ENROLL_DOMAIN)?;
+    let member: Id = f.fixed(3)?;
+    ensure(record == enrollment(group, member, device, seal))?;
+    Ok(member)
+}
+
+/// `private.enroll`: 1 key (the seal key), 2 proof (from [`sign_enrollment`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Enroll {
+    pub key: PublicKey,
+    pub proof: Vec<u8>,
+}
+
+impl Enroll {
+    pub fn encode(&self) -> Vec<u8> {
+        pack(vec![(1, key(self.key)), (2, Bytes(self.proof.clone()))])
+    }
+
+    pub fn decode(body: &[u8]) -> Result<Self> {
+        let mut f = Fields::decode(body)?;
+        let s = Self {
+            key: public(&mut f, 1)?,
+            proof: blob(&mut f, 2)?,
+        };
+        f.finish()?;
+        Ok(s)
+    }
+}
+
+/// The `private.enroll` reply carries no fields.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Enrolled;
+
+impl Enrolled {
+    pub fn encode(&self) -> Vec<u8> {
+        pack(vec![])
+    }
+
+    pub fn decode(fields: Fields) -> Result<Self> {
+        fields.finish()?;
+        Ok(Self)
+    }
+}
+
+/// One enrolled device: 1 member, 2 device, 3 seal, 4 proof.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeviceKey {
+    pub member: Id,
+    pub device: PublicKey,
+    pub seal: PublicKey,
+    pub proof: Vec<u8>,
+}
+
+impl DeviceKey {
+    /// Whether the device really bound this seal key for this member in
+    /// `group`. A client seals only to keys that pass.
+    pub fn verify(&self, group: Id) -> Result<()> {
+        let member = enrolled_member(&self.proof, group, self.device, self.seal)?;
+        ensure(member == self.member)
+    }
+}
+
+/// The `private.devices` reply: 1 devices, ordered by member then device,
+/// one entry per device.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DeviceKeys {
-    pub devices: Vec<(Id, PublicKey)>,
+    pub devices: Vec<DeviceKey>,
 }
 
 impl DeviceKeys {
     pub fn encode(&self) -> Vec<u8> {
-        let mut devices = self.devices.clone();
-        devices.sort_unstable();
-        devices.dedup();
+        let mut devices: Vec<&DeviceKey> = self.devices.iter().collect();
+        devices.sort_unstable_by_key(|d| (d.member, d.device));
+        devices.dedup_by_key(|d| (d.member, d.device));
         let items = devices
             .iter()
-            .map(|(m, k)| Map(vec![(1, id(m)), (2, key(*k))]))
+            .map(|d| {
+                Map(vec![
+                    (1, id(&d.member)),
+                    (2, key(d.device)),
+                    (3, key(d.seal)),
+                    (4, Bytes(d.proof.clone())),
+                ])
+            })
             .collect();
         pack(vec![(1, Array(items))])
     }
@@ -541,11 +642,20 @@ impl DeviceKeys {
         let mut f = fields;
         let listed = items(&mut f, 1)?;
         ensure(listed.len() <= MAX_DEVICES)?;
-        let mut devices: Vec<(Id, PublicKey)> = Vec::with_capacity(listed.len());
+        let mut devices: Vec<DeviceKey> = Vec::with_capacity(listed.len());
         for mut d in listed {
-            let device = (d.fixed(1)?, public(&mut d, 2)?);
+            let device = DeviceKey {
+                member: d.fixed(1)?,
+                device: public(&mut d, 2)?,
+                seal: public(&mut d, 3)?,
+                proof: blob(&mut d, 4)?,
+            };
             d.finish()?;
-            ensure(devices.last().is_none_or(|last| *last < device))?;
+            ensure(
+                devices
+                    .last()
+                    .is_none_or(|last| (last.member, last.device) < (device.member, device.device)),
+            )?;
             devices.push(device);
         }
         f.finish()?;
@@ -686,16 +796,66 @@ mod tests {
             floor: 1,
         };
         assert_eq!(Opened::decode(fields(&opened.encode())).unwrap(), opened);
-        let a = pk(1);
-        let b = pk(2);
+        let group = [7; 16];
+        let k1 = SoftwareKey::from_secret_bytes(&[1; 32]).unwrap();
+        let k2 = SoftwareKey::from_secret_bytes(&[2; 32]).unwrap();
+        let entry = |member: Id, k: &SoftwareKey, seal: u8| DeviceKey {
+            member,
+            device: k.public_key(),
+            seal: pk(seal),
+            proof: sign_enrollment(k, group, member, pk(seal)).unwrap(),
+        };
         let keys = DeviceKeys {
-            devices: vec![([6; 16], a), ([4; 16], b), ([4; 16], a)],
+            devices: vec![
+                entry([6; 16], &k1, 3),
+                entry([4; 16], &k2, 4),
+                entry([4; 16], &k1, 5),
+            ],
         };
         let back = DeviceKeys::decode(fields(&keys.encode())).unwrap();
-        // Sent ordered by member, then key.
-        let mut sorted = keys.devices.clone();
+        // Sent ordered by member, then device; every proof checks.
+        let order: Vec<(Id, PublicKey)> =
+            back.devices.iter().map(|d| (d.member, d.device)).collect();
+        let mut sorted = order.clone();
         sorted.sort_unstable();
-        assert_eq!(back.devices, sorted);
+        assert_eq!(order, sorted);
+        assert_eq!(back.devices.len(), 3);
+        for d in &back.devices {
+            d.verify(group).unwrap();
+        }
+        let enroll = Enroll {
+            key: pk(3),
+            proof: vec![1],
+        };
+        assert_eq!(Enroll::decode(&enroll.encode()).unwrap(), enroll);
+        Enrolled::decode(fields(&Enrolled.encode())).unwrap();
+    }
+
+    #[test]
+    fn enrollment_binds_group_member_device_and_seal() {
+        let group = [7; 16];
+        let me = [4; 16];
+        let device = SoftwareKey::from_secret_bytes(&[1; 32]).unwrap();
+        let other = SoftwareKey::from_secret_bytes(&[2; 32]).unwrap();
+        let proof = sign_enrollment(&device, group, me, pk(3)).unwrap();
+        assert_eq!(
+            enrolled_member(&proof, group, device.public_key(), pk(3)).unwrap(),
+            me
+        );
+        // Another Group, device or seal key, or a signature by someone else.
+        assert!(enrolled_member(&proof, [8; 16], device.public_key(), pk(3)).is_err());
+        assert!(enrolled_member(&proof, group, other.public_key(), pk(3)).is_err());
+        assert!(enrolled_member(&proof, group, device.public_key(), pk(5)).is_err());
+        let forged = sign_enrollment(&other, group, me, pk(3)).unwrap();
+        assert!(enrolled_member(&forged, group, device.public_key(), pk(3)).is_err());
+        // A listed device claiming another member fails its check.
+        let listed = DeviceKey {
+            member: [9; 16],
+            device: device.public_key(),
+            seal: pk(3),
+            proof,
+        };
+        assert!(listed.verify(group).is_err());
     }
 
     #[test]
@@ -728,6 +888,8 @@ mod tests {
             (8, Uint(1)),
         ]))
         .is_err());
+        assert!(Enroll::decode(&extra(vec![(1, key(pk(1))), (2, Bytes(vec![1]))])).is_err());
+        assert!(Enrolled::decode(fields(&extra(vec![]))).is_err());
         assert!(Sent::decode(fields(&extra(vec![(1, Uint(1))]))).is_err());
         assert!(Changed::decode(fields(&extra(vec![(1, Uint(1))]))).is_err());
         // Inside a listed conversation too.
@@ -800,14 +962,15 @@ mod tests {
         };
         assert!(Opened::decode(fields(&opened.encode())).is_err());
         // Devices out of order.
-        let a = pk(1);
-        let unordered = pack(vec![(
-            1,
-            Array(vec![
-                Map(vec![(1, id(&[6; 16])), (2, key(a))]),
-                Map(vec![(1, id(&[4; 16])), (2, key(a))]),
-            ]),
-        )]);
+        let device = |member: u8| {
+            Map(vec![
+                (1, id(&[member; 16])),
+                (2, key(pk(1))),
+                (3, key(pk(2))),
+                (4, Bytes(vec![1])),
+            ])
+        };
+        let unordered = pack(vec![(1, Array(vec![device(6), device(4)]))]);
         assert!(DeviceKeys::decode(fields(&unordered)).is_err());
     }
 }
