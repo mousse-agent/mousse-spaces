@@ -644,3 +644,40 @@ async fn hosted_personal_bot_replies_on_the_owners_authorization_until_rights_na
     kill(h.p);
     let _ = h.stop.send(());
 }
+
+/// Approvals on a Plus-hosted Group, once their native Context lands: the
+/// owner's list spans the Group and starts empty, a member sees none of the
+/// owner's cards.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "approvals are off (owner_ops::APPROVALS_SUPPORTED = false) until the native approvals Context lands (Requests worker)"]
+async fn hosted_approvals_are_offered_to_the_owner_and_list_nothing_for_a_member() {
+    let mut h = hosted().await;
+    let mut jo = join(&mut h, 0x21, "Jo");
+    let group = h.group.clone();
+    personal_bot(&mut h);
+    let offered = methods(&mut h.p, &group);
+    for m in [
+        "groups.approvals.list",
+        "groups.approvals.decide",
+        "groups.approvals.revise",
+        "groups.approvals.end",
+    ] {
+        assert!(has(&offered, m), "{m}: {offered:?}");
+    }
+    let (_, listed) = h.p.call("groups.approvals.list", &json!({}));
+    assert_eq!(
+        listed["result"],
+        json!({"cards":[],"agreements":[]}),
+        "{listed}"
+    );
+    assert_eq!(
+        h.p.call("groups.approvals.list", &json!({"groupId":group}))
+            .1["error"],
+        "invalid_request"
+    );
+    let (_, theirs) = jo.p.call("groups.approvals.list", &json!({}));
+    assert_eq!(theirs["result"]["cards"], json!([]), "{theirs}");
+    kill(jo.p);
+    kill(h.p);
+    let _ = h.stop.send(());
+}
