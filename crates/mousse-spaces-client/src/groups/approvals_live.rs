@@ -62,7 +62,10 @@ async fn propose(
     assert!(matches!(authority, Authority::Local(_)), "{authority:?}");
     let general = owner_ops::general(&mut client).await.unwrap();
     let io = OwnerIo::new(&mut client, handle.to_owned(), seal, general, authority);
-    let mut ports = ApprovalIo::new(io, vec![seat], Some(0), policy);
+    // The owner's draft stands in for the tool-free draft run, which this
+    // device does not have: without one every card is drawn as nothing.
+    let mut ports =
+        ApprovalIo::new(io, vec![seat], Some(0), policy).with_test_draft("We launch soon.");
     let mut engine = Approvals::new(&mut ports);
     engine.propose(request).await.unwrap()
 }
@@ -218,6 +221,8 @@ async fn an_approval_is_drawn_written_allowed_and_published_with_a_local_receipt
     // The card, from verified reads only.
     let card = propose(&mut mina, &handle, g.group, &request, secret).await;
     let drawn = card.clone();
+    assert_eq!(card["state"], "open", "{card}");
+    assert_eq!(card["text"], "We launch soon.", "{card}");
     assert_eq!(card["question"], "When is the launch?", "{card}");
     assert_eq!(card["askerId"], hex::encode(jo), "{card}");
     assert_eq!(card["botId"], hex::encode(bot), "{card}");
@@ -259,6 +264,11 @@ async fn an_approval_is_drawn_written_allowed_and_published_with_a_local_receipt
     assert_eq!(card["state"], "open", "drawn {drawn}\nlisted {listed}");
     assert_eq!(
         card["approvalId"], drawn["approvalId"],
+        "drawn {drawn}\nlisted {listed}"
+    );
+    // Unchanged by the refresh: the same digest the owner was shown.
+    assert_eq!(
+        card["digest"], drawn["digest"],
         "drawn {drawn}\nlisted {listed}"
     );
 
