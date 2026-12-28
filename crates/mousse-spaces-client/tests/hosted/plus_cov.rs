@@ -544,3 +544,103 @@ async fn hosted_agreements_and_receipts_are_the_owners_and_end_with_an_owner_cha
     }
     let _ = h.stop.send(());
 }
+
+/// A personal bot on a Plus-hosted Group: admitted through the owner's
+/// computer with one visible bot; its replies need a hosted bot pass (the
+/// cached member pass is never used instead); a reply carrying the owner's
+/// signed authorization is accepted; once its rights are narrowed the same
+/// asker's next reply is refused and nothing is kept, while the owner may
+/// still ask.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_personal_bot_replies_on_the_owners_authorization_until_rights_narrow() {
+    let mut h = hosted().await;
+    let mut jo = join(&mut h, 0x21, "Jo");
+    let group = h.group.clone();
+    let channel = h.channel.clone();
+    let bot = personal_bot(&mut h);
+    answer_to(
+        &mut h,
+        &bot,
+        "grant-jo",
+        json!([{"kind":"person","memberId":jo.id}]),
+    );
+
+    let ask = |p: &mut Pipe, group: &str, channel: &str, op: &str| {
+        let send = json!({"groupId":group,"channelId":channel,"clientMessageId":op,
+            "text":"Notes, a summary please","mentions":[bot]});
+        p.call("groups.send", &send).1
+    };
+    let asked = ask(&mut jo.p, &jo.group, &jo.channel, "ask-1");
+    let mention = asked["result"]["messageId"].clone();
+    assert!(mention.is_string(), "{asked}");
+    let reply = |op: &str, to: &Value| {
+        json!({"groupId":group,"botId":bot,"opId":op,"channelId":channel,
+            "text":"Here it is","replyTo":to})
+    };
+
+    // No bot pass yet: asked for, even with an open pass cached.
+    let (events, refused) = h.p.call("groups.bots.reply", &reply("rep-1", &mention));
+    assert_eq!(refused["error"], "pass_required", "{refused}");
+    let asked_for = needs(&events);
+    assert!(!asked_for.is_empty(), "{events:?}");
+    assert!(
+        asked_for.iter().all(|e| e["purpose"] == "bot"),
+        "{events:?}"
+    );
+    let bot_key =
+        PublicKey::from_sec1(&hex::decode(asked_for[0]["botPublicKey"].as_str().unwrap()).unwrap())
+            .unwrap();
+    let bot_pass = supplied(
+        h.port,
+        "bot",
+        7,
+        &bot_key,
+        json!({"botKeyHash":asked_for[0]["botKeyHash"]}),
+    );
+    assert_eq!(
+        h.p.call("groups.pass.supply", &bot_pass).1["result"],
+        json!({})
+    );
+
+    // Authorized by the owner's device under the current rights: accepted.
+    let (_, sent) = h.p.call("groups.bots.reply", &reply("rep-1", &mention));
+    assert!(sent["result"]["sequence"].is_string(), "{sent}");
+    let status = json!({"groupId":group,"botId":bot,"opId":"rep-1"});
+    assert_eq!(
+        h.p.call("groups.bots.reply.status", &status).1["result"]["state"],
+        "committed"
+    );
+
+    // Narrowed: Jo may no longer ask. Jo's next mention is refused, or the
+    // reply to it is, and nothing of that reply is kept.
+    answer_to(&mut h, &bot, "narrow", json!([]));
+    let again = ask(&mut jo.p, &jo.group, &jo.channel, "ask-2");
+    match again.get("result") {
+        Some(r) => {
+            let (_, refused) =
+                h.p.call("groups.bots.reply", &reply("rep-2", &r["messageId"]));
+            assert_eq!(refused["error"], "access_denied", "{refused}");
+            let gone = json!({"groupId":group,"botId":bot,"opId":"rep-2"});
+            assert_eq!(
+                h.p.call("groups.bots.reply.status", &gone).1["error"],
+                "unknown_operation"
+            );
+        }
+        None => assert_eq!(again["error"], "access_denied", "{again}"),
+    }
+    // The settled reply keeps its receipt, sent nowhere again.
+    assert_eq!(
+        h.p.call("groups.bots.reply", &reply("rep-1", &mention)).1["result"],
+        sent["result"]
+    );
+    // The bot's owner may always ask it.
+    let own = ask(&mut h.p, &group, &channel, "ask-3");
+    let (_, answered) = h.p.call(
+        "groups.bots.reply",
+        &reply("rep-3", &own["result"]["messageId"]),
+    );
+    assert!(answered["result"]["sequence"].is_string(), "{answered}");
+    kill(jo.p);
+    kill(h.p);
+    let _ = h.stop.send(());
+}
