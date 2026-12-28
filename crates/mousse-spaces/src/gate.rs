@@ -128,6 +128,13 @@ pub(crate) fn start(group: Id) -> Result<(), Closed> {
     installed().map_or(Err(Closed::Unconfirmed), |g| g.start(group))
 }
 
+/// Run `f` with `group`'s configured keeper, under that Group's lock alone,
+/// for the member-facing log relay (`log_relay.rs`). `None` while the gate
+/// is off or the Group has no keeper configured.
+pub(crate) fn with_keeper<T>(group: Id, f: impl FnOnce(&dyn Keeper) -> T) -> Option<T> {
+    installed()?.with_keeper(group, f)
+}
+
 /// Confirms `group`'s `owner.*` effect entries with its installed keeper.
 /// It holds no lock: each confirmation takes the gate briefly and checks it
 /// again, so a gate that closed meanwhile confirms nothing.
@@ -308,6 +315,11 @@ impl PrivateGate {
         g.last = opened.err();
         self.insert(group, g).map_err(|_| Closed::Unconfirmed)?;
         opened
+    }
+
+    /// See [`with_keeper`].
+    pub(crate) fn with_keeper<T>(&self, group: Id, f: impl FnOnce(&dyn Keeper) -> T) -> Option<T> {
+        self.with_group(group, |g| f(&*g.keeper))
     }
 
     fn any_open(&self) -> bool {
