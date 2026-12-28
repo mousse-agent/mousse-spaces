@@ -264,7 +264,7 @@ async fn the_owner_asking_their_bot_alone_is_raised_by_the_trigger_and_published
             "mentions": [hex::encode(bot)], "audienceVersion": 1})
     };
     let replies_with = |opened: &Value, words: &str| {
-        opened["messages"]
+        opened["page"]["messages"]
             .as_array()
             .unwrap_or_else(|| panic!("{opened}"))
             .iter()
@@ -409,7 +409,11 @@ async fn the_owner_asking_their_bot_alone_is_raised_by_the_trigger_and_published
     )
     .await
     .unwrap();
-    assert_eq!(opened["messages"].as_array().unwrap().len(), 1, "{opened}");
+    assert_eq!(
+        opened["page"]["messages"].as_array().unwrap().len(),
+        1,
+        "{opened}"
+    );
 
     drop(mina);
     drop(jo_p);

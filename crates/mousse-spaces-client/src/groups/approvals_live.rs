@@ -508,7 +508,7 @@ async fn an_approval_is_drawn_written_allowed_and_published_with_a_local_receipt
             "mentions": [hex::encode(bot)], "audienceVersion": 1})
     };
     let replies_with = |opened: &Value, words: &str| {
-        opened["messages"]
+        opened["page"]["messages"]
             .as_array()
             .unwrap_or_else(|| panic!("{opened}"))
             .iter()
