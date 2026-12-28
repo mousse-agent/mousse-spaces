@@ -226,12 +226,18 @@ impl<'a, 'b> OwnerIo<'a, 'b> {
     /// Every committed plaintext of a named stream, oldest first, and its head.
     pub(crate) async fn read(&mut self, name: &str) -> Result<(Hash, Vec<Vec<u8>>)> {
         let stream = named_stream(self.group(), name);
+        let (head, entries) = self.read_stream(stream).await?;
+        Ok((head, entries.into_iter().map(|(_, p)| p).collect()))
+    }
+
+    /// Every committed plaintext of a stream with its position, and its head.
+    pub(crate) async fn read_stream(&mut self, stream: Id) -> Result<(Hash, Vec<(u64, Vec<u8>)>)> {
         let (head, entries) = check(self.client.owner_entries(stream).await)?;
         let authors = self.authors().await?;
         let mut out = Vec::with_capacity(entries.len());
         for e in &entries {
             if let Some(plain) = self.open(stream, e, &authors)? {
-                out.push(plain);
+                out.push((e.seq, plain));
             }
         }
         self.heads.insert(stream, head.head);
@@ -281,6 +287,22 @@ impl<'a, 'b> OwnerIo<'a, 'b> {
             return Outcome::Unconfirmed;
         }
         let stream = named_stream(self.group(), name);
+        self.write_stream(stream, expected, intent, plain, effect)
+            .await
+    }
+
+    /// Seal and append to a stream at exactly `expected`.
+    pub(crate) async fn write_stream(
+        &mut self,
+        stream: Id,
+        expected: &Hash,
+        intent: &Hash,
+        plain: &[u8],
+        effect: bool,
+    ) -> Outcome {
+        if effect && self.keeper.is_none() {
+            return Outcome::Unconfirmed;
+        }
         let Ok(sealed) = self.seal(stream, intent, plain).await else {
             return Outcome::Unknown;
         };
