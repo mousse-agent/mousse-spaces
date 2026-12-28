@@ -478,6 +478,16 @@ fn only_its_owner_raises_a_personal_bots_rights_version() {
         f.version(3, f.jo, 17, mine, 2),
         Err(Policy(Stale))
     ));
+    // right.read gives the current version to every member who reads it.
+    for n in [1, 3] {
+        let read = f
+            .store
+            .session(f.group, &key(n))
+            .unwrap()
+            .answer_right(mine)
+            .unwrap();
+        assert_eq!(read.personal_version, Some(5));
+    }
     // A Group bot has no such version.
     let shared = f
         .run(
