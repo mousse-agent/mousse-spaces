@@ -376,15 +376,29 @@ pub(crate) async fn take(profile: &mut Profile, input: &str) -> Result<Value> {
     if !spend(&profile.db, &req.wake_id)? {
         return Err(NOT_AVAILABLE);
     }
-    Ok(json!({
-        "groupId": wake.scope,
-        "requestId": hex::encode(wake.request),
-        "wakeId": req.wake_id,
+    let mut out = projection(&wake.scope, &step, signed, selection);
+    out["wakeId"] = json!(req.wake_id);
+    Ok(out)
+}
+
+/// What `take` and `verified` both give for one verified step, built in one
+/// place so they never differ: `{groupId, requestId, expires, signed,
+/// selection, snapshot, confirmations}`. `take` adds its `wakeId`.
+fn projection(scope: &str, step: &VerifiedStep, signed: Value, selection: Value) -> Value {
+    json!({
+        "groupId": scope,
+        "requestId": hex::encode(step.request_id),
         // Until when the step holds (Unix ms); the worker stops by then.
         "expires": step.expires,
         "signed": signed,
         "selection": selection,
-    }))
+        "snapshot": {
+            "state": step.state,
+            "request": step.request,
+            "localBot": hex::encode(step.bot),
+        },
+        "confirmations": step.confirmations,
+    })
 }
 
 #[derive(Deserialize)]
@@ -420,19 +434,7 @@ pub(crate) async fn verified(profile: &mut Profile, input: &str) -> Result<Value
     let resource = step.call["resource"].as_str().unwrap_or_default();
     let ability = step.call["ability"].as_str().unwrap_or_default();
     let selection = tools::for_dispatch(profile, &scope, resource, step.bot, ability).await?;
-    Ok(json!({
-        "groupId": scope,
-        "requestId": req.request_id,
-        "expires": step.expires,
-        "signed": signed,
-        "selection": selection,
-        "snapshot": {
-            "state": step.state,
-            "request": step.request,
-            "localBot": hex::encode(step.bot),
-        },
-        "confirmations": step.confirmations,
-    }))
+    Ok(projection(&scope, &step, signed, selection))
 }
 
 const OPENS: &str = "CREATE TABLE IF NOT EXISTS group_opens (
@@ -633,6 +635,35 @@ mod tests {
             kind,
             state: json!({"current":true}),
             confirmations: json!([]),
+        }
+    }
+
+    #[test]
+    fn take_and_verified_give_the_same_projection() {
+        let selection = json!({"resourceId":"cal","digest":"d","isolatedProfileId":"p",
+            "installationId":"i"});
+        for kind in [
+            Dispatch::Run { to: Some([8; 16]) },
+            Dispatch::Receive {
+                header: json!({"steps":[],"item":{},"content":"c","call":
+                    {"ability":"create_event","resource":"cal","input":{"start":1,"end":2,
+                    "title":"Sync","invitees":["a@x.test"]}}}),
+            },
+        ] {
+            let step = verified(kind);
+            let signed = signed(&step, SCOPE).expect("binds");
+            let mut taken = projection(SCOPE, &step, signed.clone(), selection.clone());
+            taken["wakeId"] = json!("w");
+            let looked = projection(SCOPE, &step, signed, selection.clone());
+            let mut without = taken.clone();
+            without.as_object_mut().unwrap().remove("wakeId");
+            assert_eq!(without, looked);
+            assert_eq!(
+                serde_json::to_string(&taken["signed"]).unwrap(),
+                serde_json::to_string(&looked["signed"]).unwrap()
+            );
+            assert_eq!(looked["expires"], LATER);
+            assert_eq!(looked["snapshot"]["localBot"], hex::encode(BOT));
         }
     }
 
