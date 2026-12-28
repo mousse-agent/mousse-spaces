@@ -277,6 +277,19 @@ impl Ports for Native<'_> {
             return Err(CANNOT_CHECK);
         }
         state.group_owner_term = Some(before);
+        // The policy source refuses any Group whose owner changed, so a
+        // state it gives is in the creating owner's term (0), and every
+        // grant naming that owner was made in it. No grant records its own
+        // term yet: in any later term nothing is marked, and each grant
+        // needs the new owner's agreement.
+        if before == 0 {
+            let owner = state.group_owner.clone();
+            for r in &mut state.rights {
+                if r.group_owner.as_deref() == Some(owner.as_str()) {
+                    r.group_owner_term = Some(0);
+                }
+            }
+        }
         let read = serde_json::json!({"groupId": group, "botId": bot}).to_string();
         let rights = super::roles::read(self.profile, &read).await?;
         let version = rights["version"].as_u64().ok_or(CANNOT_CHECK)?;
