@@ -359,7 +359,7 @@ pub(super) fn output(
 }
 
 /// A private invitation must name a publicly reachable server.
-fn private_destination(endpoint: &Endpoint) -> Result<locator::Destination> {
+pub(super) fn private_destination(endpoint: &Endpoint) -> Result<locator::Destination> {
     use sha2::{Digest, Sha256};
     if endpoint.address.loopback().is_some() {
         return Err(UNSUPPORTED);
