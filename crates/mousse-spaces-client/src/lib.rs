@@ -139,6 +139,14 @@ pub enum Operation {
     ApprovalsRevise,
     #[serde(rename = "groups.approvals.end")]
     ApprovalsEnd,
+    /// Desktop only (version 2): the bot's draft for a card, asked with
+    /// `groups.approvals.draft.needed`.
+    #[serde(rename = "groups.approvals.draft.context")]
+    ApprovalsDraftContext,
+    #[serde(rename = "groups.approvals.draft.supply")]
+    ApprovalsDraftSupply,
+    #[serde(rename = "groups.approvals.draft.fail")]
+    ApprovalsDraftFail,
     /// Desktop only (version 2): the trusted runtime's request source.
     #[serde(rename = "groups.owner.requests")]
     OwnerRequests,
@@ -328,7 +336,7 @@ pub const PRIVATE_ONLY: [&str; 8] = [
 ];
 
 /// Every operation, advertised by a version 2 `hello`.
-pub const CAPABILITIES: [&str; 117] = [
+pub const CAPABILITIES: [&str; 120] = [
     "groups.list",
     "groups.info",
     "groups.channels.info",
@@ -368,6 +376,9 @@ pub const CAPABILITIES: [&str; 117] = [
     "groups.approvals.decide",
     "groups.approvals.revise",
     "groups.approvals.end",
+    "groups.approvals.draft.context",
+    "groups.approvals.draft.supply",
+    "groups.approvals.draft.fail",
     "groups.owner.requests",
     "groups.owner.commit",
     "groups.owner.journal.read",
@@ -471,6 +482,21 @@ impl Profile {
         .ok()
         .and_then(|r| r.ok())
         .unwrap_or(0)
+    }
+
+    /// Announce again every draft job still waiting for this owner's desktop
+    /// (`groups.approvals.draft.needed`, with [`Profile::take_events`]), in
+    /// each Group this session reaches. The desktop runner calls it after
+    /// the first version 2 hello, so a restart needs no watch. Bounded: a
+    /// Group not read in time is announced by its next watch or list.
+    pub async fn announce_drafts(&mut self) {
+        let handles: Vec<String> = self.groups.iter().map(|g| g.handle.clone()).collect();
+        let all = async {
+            for handle in &handles {
+                let _ = Box::pin(groups::announce_drafts(self, handle)).await;
+            }
+        };
+        let _ = tokio::time::timeout(Duration::from_secs(20), all).await;
     }
 
     /// Start a `groups.watch`: subscribe to channels of one Group from their

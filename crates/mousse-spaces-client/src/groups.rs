@@ -748,7 +748,10 @@ pub(crate) async fn dispatch(profile: &mut Profile, op: Operation, input: &str) 
         Operation::ApprovalsList
         | Operation::ApprovalsDecide
         | Operation::ApprovalsRevise
-        | Operation::ApprovalsEnd => Box::pin(owner_ops::approvals(profile, op, input)).await,
+        | Operation::ApprovalsEnd
+        | Operation::ApprovalsDraftContext
+        | Operation::ApprovalsDraftSupply
+        | Operation::ApprovalsDraftFail => Box::pin(owner_ops::approvals(profile, op, input)).await,
         Operation::OwnerRequests
         | Operation::OwnerCommit
         | Operation::OwnerJournalRead
@@ -1187,6 +1190,12 @@ async fn refused(profile: &mut Profile, handle: &str, f: Failure) -> Failure {
         private::retry_asks(profile, handle).await;
     }
     f
+}
+
+/// Announce again the draft jobs still waiting in one Group
+/// (`approval_trigger::announce`).
+pub(crate) async fn announce_drafts(profile: &mut Profile, group: &str) -> Result<()> {
+    approval_trigger::announce(profile, group).await
 }
 
 pub(crate) async fn watch(profile: &mut Profile, input: &str) -> Result<(Value, Watch)> {

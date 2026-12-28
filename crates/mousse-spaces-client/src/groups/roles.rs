@@ -468,6 +468,7 @@ pub(super) async fn features(profile: &mut Profile, input: &str) -> Result<Value
     let policy_verified = super::owner_ops::group_policy(profile, &req.group_id, now)
         .await
         .is_ok();
+    let runs = super::owner_ops::runs_personal(&profile.db, &req.group_id);
     let mut client = connect(&profile.groups, &req.group_id).await?;
     let mut methods = vec!["groups.features", "groups.audience"];
     let mut personal = false;
@@ -513,11 +514,21 @@ pub(super) async fn features(profile: &mut Profile, input: &str) -> Result<Value
     // Requests and approvals: only where this Group's effects can be
     // verified now (a Local or Keepers genesis, the owner stream offered).
     let authority = super::authority::Authority::of_session(&mut client).await;
-    methods.extend(super::owner_ops::request_features(
+    let requests = super::owner_ops::request_features(
         private_offered,
         client.supports_owner_stream(),
         authority.known(),
         policy_verified,
+    );
+    let approvals = requests.contains(&"groups.approvals.list");
+    methods.extend(requests);
+    // The bot's draft: the owner's version 2 desktop, for a personal bot it
+    // runs here.
+    methods.extend(super::owner_ops::draft_features(
+        profile.hosted_visible,
+        approvals,
+        personal,
+        runs,
     ));
     methods.extend(super::owner_ops::policy_features(
         profile.hosted_visible,
