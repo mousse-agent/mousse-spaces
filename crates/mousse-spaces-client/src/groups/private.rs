@@ -147,6 +147,26 @@ pub(super) fn revoke(handle: &str) {
     });
 }
 
+/// Forget everything private this device kept for a Group it left, or for
+/// an account switched away from: its seal key (bound to that membership; a
+/// rejoin enrolls a new one), its journal and drafts, and the Group's native
+/// authority. Nothing kept from the old membership may restore what it saw.
+/// Call inside the retiring transaction.
+pub(super) fn forget(db: &Connection, scope: &str) -> Result<()> {
+    for table in ["private_seal_keys", "private_ops", "private_drafts"] {
+        let exists: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?)",
+            [table],
+            |r| r.get(0),
+        )?;
+        if exists {
+            db.execute(&format!("DELETE FROM {table} WHERE scope=?"), [scope])?;
+        }
+    }
+    revoke(scope);
+    Ok(())
+}
+
 /// A fresh connection echoed `private-v0`: with a live watch, that renews.
 fn renew(handle: &str) {
     with(|map| {
