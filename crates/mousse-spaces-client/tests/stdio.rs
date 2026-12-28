@@ -7245,11 +7245,12 @@ fn local_genesis(store: &Service, group: [u8; 16], owner: [u8; 16], device: u8) 
 }
 
 /// D7 in local mode against a real server (a verified genesis with no
-/// keepers): the roster comes from the server, the registration lands
-/// hidden, and while the owner record can't be confirmed the add stays
-/// unresolved; a newer add ends it with the owner's signed withdrawal.
+/// keepers, this server as writer): a stale roster is refused with nothing
+/// registered; the add completes with one visible bot in its channel; a
+/// lost reply's retry returns the same bot; changed choices under the same
+/// opId conflict; a second add for the same bot is refused.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_local_mode_personal_add_stays_hidden_until_the_owner_record_holds() {
+async fn a_local_mode_personal_add_refuses_stale_and_conflicting_requests_around_one_bot() {
     let root = Box::leak(Box::new(tempfile::tempdir().unwrap()));
     let mut store = Service::open(root.path()).unwrap();
     let g = store.create(&key(3), [1; 16], "Atlas", "Mina").unwrap();
@@ -7268,26 +7269,59 @@ async fn a_local_mode_personal_add_stays_hidden_until_the_owner_record_holds() {
     let listed = p.call("groups.personal.list", &group);
     let roster = listed["result"].clone();
     assert_eq!(roster["owner"], me, "{listed}");
-    let add = json!({"groupId":handle,"channelId":"05".repeat(16),"mousseBotId":"bot-notes",
+    let add = json!({"groupId":handle,"channelId":hex::encode(g.general),"mousseBotId":"bot-notes",
         "opId":"add-1","snapshotId":roster["snapshotId"],"rolesVersion":roster["rolesVersion"],
         "digest":"d".repeat(64),
         "admission":{"owner":me,"name":"Notes","about":"","skills":[],"grants":[]}});
-    let first = p.call("groups.personal.add", &add);
-    assert_eq!(first["error"], "uncertain", "{first}");
-    assert_eq!(p.call("groups.info", &group)["result"]["bots"], json!([]));
+    // A roster other than the one shown: refused before anything is written.
     let mut stale = add.clone();
-    stale["opId"] = json!("add-2");
+    stale["opId"] = json!("add-0");
     stale["snapshotId"] = json!("0".repeat(64));
     assert_eq!(
         p.call("groups.personal.add", &stale)["error"],
         "stale_revision"
     );
-    let status = json!({"groupId":handle,"opId":"add-1","digest":"d".repeat(64)});
-    assert_eq!(
-        p.call("groups.personal.status", &status)["result"]["state"],
-        "absent"
-    );
     assert_eq!(p.call("groups.info", &group)["result"]["bots"], json!([]));
+    // The add completes: one visible bot, in its (general) channel.
+    let added = p.call("groups.personal.add", &add);
+    let bot = added["result"]["botId"].clone();
+    assert!(bot.is_string(), "{added}");
+    assert_eq!(added["result"]["placed"], true, "{added}");
+    let bots = p.call("groups.info", &group)["result"]["bots"].clone();
+    assert_eq!(bots.as_array().unwrap().len(), 1, "{bots}");
+    // A lost reply: the identical retry returns the same bot, no second one.
+    assert_eq!(p.call("groups.personal.add", &add)["result"]["botId"], bot);
+    let status = json!({"groupId":handle,"opId":"add-1","digest":"d".repeat(64)});
+    let s = p.call("groups.personal.status", &status)["result"].clone();
+    assert_eq!(
+        (s["state"].clone(), s["botId"].clone()),
+        (json!("committed"), bot.clone())
+    );
+    // Changed choices under the same opId conflict and change nothing.
+    let mut changed = add.clone();
+    changed["digest"] = json!("e".repeat(64));
+    assert_eq!(
+        p.call("groups.personal.add", &changed)["error"],
+        "id_conflict"
+    );
+    // Another add for the same bot: one final admission.
+    let again_roster = p.call("groups.personal.list", &group)["result"].clone();
+    assert_eq!(again_roster["joined"], json!(["bot-notes"]));
+    let mut again = add.clone();
+    again["opId"] = json!("add-2");
+    again["snapshotId"] = again_roster["snapshotId"].clone();
+    again["rolesVersion"] = again_roster["rolesVersion"].clone();
+    assert_eq!(
+        p.call("groups.personal.add", &again)["error"],
+        "not_available"
+    );
+    assert_eq!(
+        p.call("groups.info", &group)["result"]["bots"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
     close(p);
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
@@ -7332,7 +7366,6 @@ async fn an_ordinary_member_reads_the_roster_in_local_mode() {
 /// The owner directive's proof: a self-hosted Group in local mode admits a
 /// personal bot, with exactly one visible bot placed in its channel.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs the owner stream's local receipt without a keeper (stage4-local)"]
 async fn a_local_mode_personal_add_completes_with_one_visible_bot() {
     let root = Box::leak(Box::new(tempfile::tempdir().unwrap()));
     let mut store = Service::open(root.path()).unwrap();

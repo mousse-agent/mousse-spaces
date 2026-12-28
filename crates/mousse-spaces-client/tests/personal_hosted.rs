@@ -176,7 +176,6 @@ async fn node(root: &Path) -> (u16, Vec<u8>, tokio::sync::oneshot::Sender<()>) {
 /// sealed owner record holds, the owner's approval turns it on, and exactly
 /// one personal bot is visible, once, with the same receipt on retry.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs the creating client to sign Local authority in the genesis (prepare_genesis local: true, stage4-local)"]
 async fn a_hosted_personal_add_completes_with_one_visible_bot() {
     let data = tempfile::tempdir().unwrap();
     let profile = tempfile::tempdir().unwrap();
@@ -236,7 +235,8 @@ async fn a_hosted_personal_add_completes_with_one_visible_bot() {
     let listed = p.call("groups.personal.list", &at);
     let roster = listed["result"].clone();
     assert!(roster["snapshotId"].is_string(), "{listed}");
-    let add = json!({"groupId": group, "channelId": "05".repeat(16), "mousseBotId": "bot-notes",
+    let general = created["channelId"].as_str().unwrap().to_owned();
+    let add = json!({"groupId": group, "channelId": general, "mousseBotId": "bot-notes",
         "opId": "add-1", "snapshotId": roster["snapshotId"], "rolesVersion": roster["rolesVersion"],
         "digest": "d".repeat(64),
         "admission": {"owner": me, "name": "Notes", "about": "", "skills": [], "grants": []}});
