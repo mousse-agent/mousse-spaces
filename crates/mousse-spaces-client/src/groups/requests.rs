@@ -1244,6 +1244,28 @@ impl requests::Keys for LocalKeys {
     }
 }
 
+/// Keys from the Group's verified state in local mode: every current
+/// member's devices whose binding proof holds (`private.devices`, live), and
+/// the bots this profile runs. Other people's bots have no key source yet, so
+/// a pass they signed does not verify (`cannot_check`).
+pub(crate) struct VerifiedKeys {
+    pub devices: Vec<(Id, spaces_core::PublicKey)>,
+    pub bots: Vec<(Id, spaces_core::PublicKey)>,
+}
+
+impl requests::Keys for VerifiedKeys {
+    fn person(&self, member: Id) -> Vec<spaces_core::PublicKey> {
+        self.devices
+            .iter()
+            .filter(|(m, _)| *m == member)
+            .map(|(_, k)| *k)
+            .collect()
+    }
+    fn bot(&self, bot: Id) -> Option<spaces_core::PublicKey> {
+        self.bots.iter().find(|(id, _)| *id == bot).map(|(_, k)| *k)
+    }
+}
+
 /// The bot a verified chain is with now: the last pass's target, else the
 /// slip's bot.
 pub(crate) fn addressed(chain: &requests::Chain) -> Id {
@@ -1270,8 +1292,12 @@ pub(crate) async fn verified_step(
     {
         return Err(Failure("not_available"));
     }
-    // The fence and the exact call need the policy source (keeper key,
-    // member-facing log) and the sealed handoff: not here yet.
+    // The chain verifies (local mode: members' live device keys). Still
+    // missing for a calendar job, so retryable `unavailable`, never a guess:
+    // - the exact call: a pass signs only the input's digest; its values
+    //   travel sealed from the passing bot, and no sealed handoff exists;
+    // - the fence's route and audience version: decided where the pass was
+    //   authorized, carried with that handoff, not derivable here.
     Err(crate::UNAVAILABLE)
 }
 
@@ -1305,22 +1331,32 @@ async fn local_chain(
     let seal = super::private::seal_key(&profile.db, group)?;
     let bots = local_bots(&profile.db, group)?;
     let mut client = super::connect(&profile.groups, group).await?;
-    let general = client
-        .group_directory()
-        .await?
+    // Whose keys count depends on where the Group's access is verified.
+    let status = client.genesis_status().await?;
+    let mode = super::policy_local::mode(
+        status.as_ref().map(|s| &s.record),
+        status.as_ref().is_some_and(|s| s.owner_changed),
+        client_group(&profile.groups, group)?,
+    )?;
+    if mode != super::policy_local::Mode::Local {
+        // Keeper mode takes keys only through the confirmed log, which needs
+        // both authorities' current proofs (no witness relay yet).
+        return Err(CANNOT_CHECK);
+    }
+    let directory = client.group_directory().await?;
+    let general = directory
         .channels
         .iter()
         .find(|c| c.is_general)
         .map(|c| c.id)
         .ok_or(CANNOT_CHECK)?;
-    let me = client.member();
+    let mut members: Vec<Id> = directory.members.iter().map(|m| m.id).collect();
+    members.sort_unstable();
+    members.dedup();
     let devices = client
-        .own_seal_devices(general)
+        .member_device_keys(&members, general)
         .await
-        .map_err(|_| CANNOT_CHECK)?
-        .into_iter()
-        .map(|d| d.device)
-        .collect();
+        .map_err(|_| CANNOT_CHECK)?;
     let mut io = super::owner_stream::OwnerIo::new(
         &mut client,
         group.to_owned(),
@@ -1337,7 +1373,7 @@ async fn local_chain(
         .into_iter()
         .find(|s| request_of(s) == Some(request))
         .ok_or(Failure("not_available"))?;
-    let keys = LocalKeys { me, devices, bots };
+    let keys = VerifiedKeys { devices, bots };
     let chain = stored_chain(&stored, &keys)?;
     if chain.slip.request != request || chain.slip.group != client_group(&profile.groups, group)? {
         return Err(CANNOT_CHECK);
@@ -2247,6 +2283,50 @@ mod chain_tests {
             slip: Some(hex::encode(slip)),
             steps: steps.iter().map(hex::encode).collect(),
         }
+    }
+
+    fn verified(devices: Vec<(Id, spaces_core::PublicKey)>) -> VerifiedKeys {
+        VerifiedKeys {
+            devices,
+            bots: vec![(bot(1), key(11).public_key())],
+        }
+    }
+
+    #[test]
+    fn another_members_device_verifies_their_slip_in_local_mode() {
+        let s = slip();
+        let rec = stored(&s, &[]);
+        // The asker's device, as the server's live read gives it.
+        assert!(stored_chain(&rec, &verified(vec![(ME, key(1).public_key())])).is_ok());
+        // The same key under another member, or no key for the asker.
+        assert_eq!(
+            stored_chain(&rec, &verified(vec![(OTHER, key(1).public_key())])).err(),
+            Some(CANNOT_CHECK)
+        );
+        assert_eq!(
+            stored_chain(&rec, &verified(vec![])).err(),
+            Some(CANNOT_CHECK)
+        );
+        // A device removed since: its key is gone from the next read.
+        assert_eq!(
+            stored_chain(&rec, &verified(vec![(ME, key(9).public_key())])).err(),
+            Some(CANNOT_CHECK)
+        );
+    }
+
+    #[test]
+    fn a_pass_by_someone_elses_bot_has_no_key_in_local_mode() {
+        let s = slip();
+        // Bot 1 is this profile's: its pass verifies.
+        let p1 = pass(&s, 1, 2);
+        let keys = verified(vec![(ME, key(1).public_key())]);
+        assert!(stored_chain(&stored(&s, std::slice::from_ref(&p1)), &keys).is_ok());
+        // Bot 2 is someone else's: no key source, so its pass doesn't.
+        let p2 = pass(&p1, 2, 3);
+        assert_eq!(
+            stored_chain(&stored(&s, &[p1, p2]), &keys).err(),
+            Some(CANNOT_CHECK)
+        );
     }
 
     #[test]
