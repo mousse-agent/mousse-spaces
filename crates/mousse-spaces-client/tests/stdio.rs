@@ -8049,3 +8049,112 @@ async fn a_link_adds_only_the_member_it_names_and_not_after_they_leave() {
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
 }
+
+/// A personal bot's calendar pins live in its sealed record alone, through
+/// the real dispatch (tools.rs in front): given at add, read back on with
+/// their digest and not paused; the runner's view comes with includeRunner;
+/// a save keeps a pin it repeats and turns off one it leaves out; a new
+/// calendar without a digest is refused; and `about` counts UTF-16 units.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_personal_bots_calendar_pins_stay_in_its_sealed_record() {
+    let root = Box::leak(Box::new(tempfile::tempdir().unwrap()));
+    let mut store = Service::open(root.path()).unwrap();
+    let g = store.create(&key(3), [1; 16], "Atlas", "Mina").unwrap();
+    local_genesis(&store, g.group, g.owner, 3);
+    let (e, stop, task) = serve(store).await;
+    let profile = tempfile::tempdir().unwrap();
+    let dir = profile.path();
+    #[cfg(unix)]
+    protect(dir, 0o700);
+    provision(dir, &e, 9, &[(g.group, 3)]);
+    let mut p = Pipe::start(dir);
+    p.hello();
+    let handle = p.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
+    let group = json!({"groupId":handle});
+    let me = p.call("groups.info", &group)["result"]["myMemberId"].clone();
+    let roster = p.call("groups.personal.list", &group)["result"].clone();
+    let (cal, pin) = ("c1".repeat(32), "a".repeat(64));
+    let add = json!({"groupId":handle,"channelId":hex::encode(g.general),"mousseBotId":"bot-cal",
+        "opId":"add-cal","snapshotId":roster["snapshotId"],"rolesVersion":roster["rolesVersion"],
+        "digest":"d".repeat(64),
+        "admission":{"owner":me,"name":"Calendar","about":"","skills":[],"grants":[
+            {"ability":"free_busy","abilityVersion":1,"scope":[cal],"to":[],"agreed":[],
+             "groupOwner":me,"alone":false,"tools":[{"id":cal,"digest":pin}]}]}});
+    let added = p.call("groups.personal.add", &add);
+    let bot = added["result"]["botId"].clone();
+    assert!(bot.is_string(), "{added}");
+    let at = json!({"groupId":handle,"botId":bot});
+    let read = |p: &mut Pipe| {
+        let r = p.call("groups.rights.read", &at);
+        assert!(r["result"].is_object(), "{r}");
+        r["result"].clone()
+    };
+    let busy = |r: &Value| {
+        r["abilities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["abilityId"] == "free_busy")
+            .cloned()
+            .unwrap()
+    };
+    // Given at add: on, with its digest, not paused.
+    let r = read(&mut p);
+    let a = busy(&r);
+    assert_eq!(a["scope"], json!([{"id": cal, "on": true}]), "{r}");
+    assert_eq!(a["tools"], json!([{"id": cal, "digest": pin}]), "{r}");
+    assert!(a.get("paused").is_none(), "{r}");
+    // The runner's view, kept through the agreements step.
+    let mut runner_at = at.clone();
+    runner_at["includeRunner"] = json!(true);
+    let runner = p.call("groups.rights.read", &runner_at)["result"].clone();
+    assert_eq!(runner["runner"]["mousseBotId"], "bot-cal", "{runner}");
+    // A plain read never carries it.
+    assert!(r.get("runner").is_none(), "{r}");
+
+    let save = |p: &mut Pipe, op: &str, r: &Value, ability: Value, about: &str| {
+        p.call(
+            "groups.rights.save",
+            &json!({"groupId":handle,"opId":op,"expectedVersion":r["version"],"botId":bot,
+                "rolesVersion":r["rolesVersion"],"about":about,"skills":[],"abilities":[ability]}),
+        )
+    };
+    let with_pin = json!({"abilityId":"free_busy","version":1,"to":[],"scope":[cal],
+        "tools":[{"id":cal,"digest":pin}]});
+    // The same pin again: still on.
+    let saved = save(&mut p, "save-1", &r, with_pin.clone(), "");
+    assert_eq!(
+        busy(&saved["result"])["scope"],
+        json!([{"id": cal, "on": true}]),
+        "{saved}"
+    );
+    // Left out: kept, off, with its digest.
+    let r = read(&mut p);
+    let without = json!({"abilityId":"free_busy","version":1,"to":[],"scope":[cal]});
+    let saved = save(&mut p, "save-2", &r, without, "");
+    let a = busy(&saved["result"]);
+    assert_eq!(a["scope"], json!([{"id": cal, "on": false}]), "{saved}");
+    assert_eq!(a["tools"], json!([{"id": cal, "digest": pin}]), "{saved}");
+    // A calendar never chosen, without a digest: refused, nothing changes.
+    let r = read(&mut p);
+    let new_cal = json!({"abilityId":"free_busy","version":1,"to":[],"scope":["c2".repeat(32)]});
+    assert_eq!(
+        save(&mut p, "save-3", &r, new_cal, "")["error"],
+        "invalid_request"
+    );
+    assert_eq!(read(&mut p)["version"], r["version"]);
+    // `about` in UTF-16 units: 2000 non-Latin characters (6000 bytes) save,
+    // 2001 are refused.
+    let long = "語".repeat(2000);
+    let saved = save(&mut p, "save-4", &r, with_pin.clone(), &long);
+    assert_eq!(saved["result"]["about"], json!(long), "{saved}");
+    let r = read(&mut p);
+    let longer = "語".repeat(2001);
+    assert_eq!(
+        save(&mut p, "save-5", &r, with_pin, &longer)["error"],
+        "invalid_request"
+    );
+    close(p);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
