@@ -81,6 +81,27 @@ pub struct Opened {
     pub readers: BTreeMap<u64, (Vec<Id>, Vec<Id>)>,
 }
 
+/// Whether `record` names exactly these readers and bots, and is sealed to
+/// exactly these devices, each once.
+pub fn exact_recipients(
+    record: &KeyRecord,
+    readers: &[Id],
+    bots: &[Id],
+    devices: &[PublicKey],
+) -> bool {
+    let mut sealed: Vec<&[u8]> = record
+        .sealed
+        .iter()
+        .map(|(d, _)| d.as_bytes().as_slice())
+        .collect();
+    let mut wanted: Vec<&[u8]> = devices.iter().map(|d| d.as_bytes().as_slice()).collect();
+    sealed.sort_unstable();
+    wanted.sort_unstable();
+    wanted.dedup();
+    let unique = sealed.windows(2).all(|w| w[0] != w[1]);
+    unique && sealed == wanted && record.readers == readers && record.bots == bots
+}
+
 fn sealing(_: spaces_seal::Error) -> Error {
     Error::Invalid
 }
@@ -265,11 +286,51 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
             seal,
         )
         .map_err(sealing)?;
+        // The signed record must name exactly the readers, bots and verified
+        // devices it was made for: nobody more, nobody less.
+        if !exact_recipients(&record, readers, bots, &devices) {
+            return Err(Error::Invalid);
+        }
         Ok(NewKey {
             key,
             record,
             skipped,
         })
+    }
+
+    /// Whether the devices eligible now, freshly fetched and verified, are
+    /// exactly those `record` was sealed to. Check it before sealing content
+    /// under a record and again right before sending it: a device removed in
+    /// between must not receive what it could open. Which devices a member
+    /// has is still the server's word.
+    pub async fn private_recipients_current(
+        &mut self,
+        record: &KeyRecord,
+        place: Id,
+    ) -> Result<bool> {
+        let (devices, _) = self.private_devices(&record.readers, place).await?;
+        Ok(exact_recipients(
+            record,
+            &record.readers,
+            &record.bots,
+            &devices,
+        ))
+    }
+
+    /// The verified key record of `epoch`, if this member may use it.
+    pub async fn private_epoch_record(&mut self, id: Id, epoch: u64) -> Result<Option<KeyRecord>> {
+        let opened = self.private_read(id, wire::MAX - 1).await?;
+        for raw in &opened.records {
+            let record = KeyRecord::decode(raw).map_err(sealing)?;
+            record.verify().map_err(sealing)?;
+            if record.group != self.group || record.conversation != id {
+                return Err(Error::Invalid);
+            }
+            if record.epoch == epoch {
+                return Ok(Some(record));
+            }
+        }
+        Ok(None)
     }
 
     /// Seal and sign one reply. Equal input is not equal output: keep the
@@ -505,6 +566,41 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn device(n: u8) -> SoftwareKey {
+        SoftwareKey::from_secret_bytes(&[n; 32]).unwrap()
+    }
+
+    #[test]
+    fn a_record_names_exactly_its_devices_and_a_removed_one_is_no_recipient() {
+        let (phone, laptop, author) = (device(1), device(2), device(3));
+        let both = [phone.public_key(), laptop.public_key()];
+        let readers = [[7u8; 16]];
+        let key = ConversationKey::generate().unwrap();
+        let record =
+            spaces_seal::seal(&key, [1; 16], [2; 16], 1, &readers, &[], &both, &author).unwrap();
+        assert!(exact_recipients(&record, &readers, &[], &both));
+        // The order the devices came in does not matter, repeats do not count.
+        let reversed = [laptop.public_key(), phone.public_key(), phone.public_key()];
+        assert!(exact_recipients(&record, &readers, &[], &reversed));
+        // The phone was removed after sealing: the record is no longer exact,
+        // and content must not be sealed under it.
+        assert!(!exact_recipients(
+            &record,
+            &readers,
+            &[],
+            &[laptop.public_key()]
+        ));
+        // A device the record lacks, other readers or bots: not exact either.
+        let third = [
+            phone.public_key(),
+            laptop.public_key(),
+            device(4).public_key(),
+        ];
+        assert!(!exact_recipients(&record, &readers, &[], &third));
+        assert!(!exact_recipients(&record, &[[8u8; 16]], &[], &both));
+        assert!(!exact_recipients(&record, &readers, &[[9u8; 16]], &both));
+    }
 
     #[test]
     fn payload_reads_back_with_sorted_unique_mentions() {
