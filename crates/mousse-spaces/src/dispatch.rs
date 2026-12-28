@@ -1075,6 +1075,16 @@ impl Engine {
                             a.limits == live.grant.limits && a.history_days == live.history_days,
                         )?;
                         let grant = live.effective_grant(&a, now, Instant::now());
+                        if live.purpose == "bot" && crate::approvals::KINDS.contains(&kind) {
+                            let body = crate::approvals::handle_bot(
+                                &m.store.bot(grant)?,
+                                kind,
+                                &r.body,
+                                &self.signing,
+                                now,
+                            )?;
+                            return Ok(("ok", body));
+                        }
                         if live.purpose == "bot" {
                             let body = crate::bot::respond(
                                 m.store.bot(grant)?,
@@ -1087,6 +1097,21 @@ impl Engine {
                             return Ok(("ok", body));
                         }
                         m.store.authorized(grant)?
+                    }
+                    (Backend::Standalone { store, .. }, None)
+                        if matches!(proof.login(), Login::Bot)
+                            && crate::approvals::KINDS.contains(&kind) =>
+                    {
+                        // An owner's personal bot publishing what its owner
+                        // allowed: released as for the owner's own session.
+                        let body = crate::approvals::handle_bot(
+                            &store.bot(proof)?,
+                            kind,
+                            &r.body,
+                            &self.signing,
+                            now,
+                        )?;
+                        return Ok(("ok", body));
                     }
                     (Backend::Standalone { store, .. }, None)
                         if matches!(proof.login(), Login::Bot) =>

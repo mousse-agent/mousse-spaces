@@ -38,7 +38,12 @@ pub(crate) enum Mode<'a> {
 /// The session's Group's [`Mode`]: local only when its verified genesis
 /// chose local authority and names this server's key as the writer.
 pub(crate) fn mode<'a>(session: &RemoteSession<'_>, signing: &'a SoftwareKey) -> Mode<'a> {
-    match session.authority() {
+    of(session.authority(), signing)
+}
+
+/// [`mode`] from a Group's authority as any session read it (a bot's too).
+pub(crate) fn of<E>(authority: Result<(Authority, u64), E>, signing: &SoftwareKey) -> Mode<'_> {
+    match authority {
         Ok((Authority::Local { writer }, _)) if writer == signing.public_key().fingerprint() => {
             Mode::Local(signing)
         }
