@@ -22,6 +22,9 @@ mod owner_stream;
 mod policy;
 mod policy_source;
 mod publication;
+// Draft: registered once receipts are written and readable natively.
+#[allow(dead_code)]
+mod receipts;
 mod requests;
 #[cfg(test)]
 mod tests;
