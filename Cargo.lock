@@ -1336,6 +1336,7 @@ dependencies = [
  "data-encoding",
  "futures-util",
  "getrandom 0.4.4",
+ "groups-log",
  "mousse-net-core",
  "rustls-webpki",
  "sha2",
