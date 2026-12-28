@@ -13,6 +13,7 @@ mod hosted;
 mod join;
 pub use join::preview_hosted_join;
 mod outbox;
+mod owner;
 mod owner_ops;
 mod owner_stream;
 mod policy;
@@ -21,7 +22,9 @@ mod publication;
 mod requests;
 #[cfg(test)]
 mod tests;
+mod tools;
 mod transfer;
+mod wake;
 
 use crate::{
     object,
@@ -665,8 +668,11 @@ pub(crate) async fn dispatch(profile: &mut Profile, op: Operation, input: &str) 
         Operation::RolesList => Box::pin(roles::list(profile, input)).await,
         Operation::RolesSave => Box::pin(roles::save(profile, input)).await,
         Operation::RolesRemove => Box::pin(roles::remove(profile, input)).await,
-        Operation::RightsRead => Box::pin(roles::read(profile, input)).await,
-        Operation::RightsSave => Box::pin(roles::save_rights(profile, input)).await,
+        // A personal bot's owner gets their tool approvals merged in; anyone
+        // else, and every other bot, is exactly `roles::*` (tools.rs).
+        Operation::RightsRead => Box::pin(tools::read(profile, input)).await,
+        Operation::RightsSave => Box::pin(tools::save(profile, input)).await,
+        Operation::OwnerToolsObserve => Box::pin(tools::observe(profile, input)).await,
         Operation::PrivateChannels => Box::pin(private::channels(profile, input)).await,
         Operation::PrivateList => Box::pin(private::list(profile, input)).await,
         Operation::PrivateStart => Box::pin(private::start(profile, input)).await,
@@ -688,6 +694,18 @@ pub(crate) async fn dispatch(profile: &mut Profile, op: Operation, input: &str) 
         | Operation::OwnerCommit
         | Operation::OwnerJournalRead
         | Operation::OwnerJournalAppend => Box::pin(owner_ops::requests(profile, op, input)).await,
+        Operation::OwnerPublicationLookup => Box::pin(publication::lookup(profile, input)).await,
+        Operation::OwnerPublicationCommit => Box::pin(publication::commit(profile, input)).await,
+        Operation::OwnerCurrent | Operation::OwnerVerified => {
+            let now = spaces_client::now()?;
+            let mut source = policy_source::NativeSource { profile, now };
+            if op == Operation::OwnerCurrent {
+                Box::pin(policy::current(&mut source, input)).await
+            } else {
+                Box::pin(policy::verified(&mut source, input)).await
+            }
+        }
+        Operation::WakeTake => Box::pin(wake::take(profile, input)).await,
         Operation::PrivateDraftsList => Box::pin(drafts::list(profile, input)).await,
         Operation::PrivateDraftsSave => Box::pin(drafts::save(profile, input)).await,
         Operation::Open => open(profile, object(input)?).await,

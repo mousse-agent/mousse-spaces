@@ -9,7 +9,7 @@
 //!
 //! Nothing here touches a public Group log. A publication is one sealed
 //! private reply whose structured payload is the canonical envelope
-//! `{bots, commitment, epoch, fence, message, opId, readers, v}`, readable
+//! `{bots, commitment, epoch, fence, message, opId, owner, readers, v}`, readable
 //! only by the readers of the conversation it is sealed to. The envelope
 //! binds the exact readers and epoch it was sealed to, and a receipt counts
 //! only while they are those of the verified key record it was sealed under
@@ -291,6 +291,25 @@ fn receipt_of(data: &[u8], op: &str) -> Option<Sealed> {
     })
 }
 
+/// The publishing owner a sealed envelope names, and the one this session
+/// authenticated as: the member the server bound this device's login to,
+/// which the verified directory must name as this reader too. Never taken
+/// from the transport alone.
+fn authenticated_owner(
+    client: &super::private::Session<'_>,
+    d: &spaces_client::GroupDirectory,
+) -> Result<String> {
+    if d.my_member_id != client.member() {
+        return Err(Failure("cannot_check"));
+    }
+    Ok(hex::encode(client.member()))
+}
+
+fn envelope_owner(data: &[u8]) -> Option<String> {
+    let env: Value = serde_json::from_slice(data).ok()?;
+    env["owner"].as_str().map(str::to_owned)
+}
+
 /// What a sealed publication says of itself: its receipt, and the exact
 /// readers and epoch it was sealed to.
 #[derive(Debug, PartialEq)]
@@ -373,15 +392,22 @@ async fn verified_step(
 
 /// Where a publication is, read under verified authority: `Ok(None)` only
 /// when the server says no reply carries its ID for this reader.
-async fn found(profile: &Profile, handle: &str, group: Id, op: &str) -> Result<Option<Value>> {
-    let seal = super::private::seal_key(&profile.db, handle)?;
-    let (mut client, d) = super::private::session(&profile.groups, handle).await?;
+/// Takes the Group bindings and the seal key, never the profile: a
+/// database handle held across an await would make the request not `Send`.
+async fn found(
+    groups: &[crate::profile::Binding],
+    seal: &mousse_net_core::identity::SoftwareKey,
+    handle: &str,
+    group: Id,
+    op: &str,
+) -> Result<Option<Value>> {
+    let (mut client, d) = super::private::session(groups, handle).await?;
     let id = message_id(group, op);
     let Some((conversation, seq)) = locate(&mut client, id).await? else {
         return Ok(None);
     };
     let opened = client
-        .private_open(conversation, seq.saturating_sub(1), &seal)
+        .private_open(conversation, seq.saturating_sub(1), seal)
         .await?;
     let reply = opened
         .replies
@@ -390,6 +416,10 @@ async fn found(profile: &Profile, handle: &str, group: Id, op: &str) -> Result<O
         .ok_or(Failure("cannot_check"))?;
     let data = reply.data.as_deref().ok_or(Failure("cannot_check"))?;
     let sealed = receipt_of(data, op).ok_or(Failure("cannot_check"))?;
+    // Published by this authenticated owner, or it is not this receipt.
+    if envelope_owner(data) != Some(authenticated_owner(&client, &d)?) {
+        return Err(Failure("cannot_check"));
+    }
     let now = super::private::find(&mut client, &d, conversation).await?;
     bound(sealed, reply.epoch, opened.readers.get(&reply.epoch), &now).map(Some)
 }
@@ -399,8 +429,9 @@ pub(super) async fn lookup(profile: &mut Profile, input: &str) -> Result<Value> 
     let req: LookupReq = object(input)?;
     hex64(&req.op_id)?;
     let group = group_of(profile, &req.group_id)?;
+    let seal = super::private::seal_key(&profile.db, &req.group_id)?;
     Ok(
-        match found(profile, &req.group_id, group, &req.op_id).await {
+        match found(&profile.groups, &seal, &req.group_id, group, &req.op_id).await {
             Ok(Some(receipt)) => receipt,
             Ok(None) => json!(ABSENT),
             // Authority could not be checked: never a guess.
@@ -434,16 +465,20 @@ pub(super) async fn commit(profile: &mut Profile, input: &str) -> Result<Value> 
     }
     let handle = fence.group.clone();
     let group = group_of(profile, &handle)?;
+    let seal = super::private::seal_key(&profile.db, &handle)?;
     let receipt = json!({"opId":req.op_id,"commitment":commitment});
 
     // Already there (this device or another): the same commitment or nothing.
-    match found(profile, &handle, group, &req.op_id).await? {
+    match found(&profile.groups, &seal, &handle, group, &req.op_id).await? {
         Some(r) if r == receipt => return Ok(receipt),
         Some(_) => return Err(CONFLICT),
         None => {}
     }
     if let Some(legacy) = &req.legacy_op_id {
-        if found(profile, &handle, group, legacy).await?.is_some() {
+        if found(&profile.groups, &seal, &handle, group, legacy)
+            .await?
+            .is_some()
+        {
             return Ok(json!(STALE));
         }
     }
@@ -462,7 +497,6 @@ pub(super) async fn commit(profile: &mut Profile, input: &str) -> Result<Value> 
     // back; the route binding below decides who reads it.
     let conversation = step.chain.slip.place;
 
-    let seal = super::private::seal_key(&profile.db, &handle)?;
     let (mut client, d) = super::private::session(&profile.groups, &handle).await?;
     let c = super::private::find(&mut client, &d, conversation).await?;
     // Sealed for exactly the readers the fence was made for.
@@ -473,13 +507,17 @@ pub(super) async fn commit(profile: &mut Profile, input: &str) -> Result<Value> 
     if route_ids(&fence.route) != Some((c.readers.clone(), c.bots.clone())) {
         return Ok(json!(STALE));
     }
+    // The authenticated owner, and the epoch of the verified key record the
+    // reply is sealed under (`current_key` opens only verified records).
+    let owner = authenticated_owner(&client, &d)?;
     let envelope = {
         let mut s = String::new();
         stable(
             &json!({"v":ENVELOPE,"opId":req.op_id,"commitment":commitment,
                 "fence":req.fence,"message":req.message,
                 // The receipt binds every reader it is delivered to.
-                "epoch":c.epoch,"readers":hexes(&c.readers),"bots":hexes(&c.bots)}),
+                "epoch":c.epoch,"readers":hexes(&c.readers),"bots":hexes(&c.bots),
+                "owner":owner}),
             &mut s,
         )?;
         s.into_bytes()
@@ -504,7 +542,7 @@ pub(super) async fn commit(profile: &mut Profile, input: &str) -> Result<Value> 
         // the same commitment.
         Err(Error::Conflict) => {
             drop(client);
-            match found(profile, &handle, group, &req.op_id).await? {
+            match found(&profile.groups, &seal, &handle, group, &req.op_id).await? {
                 Some(r) if r == receipt => Ok(receipt),
                 _ => Err(CONFLICT),
             }
