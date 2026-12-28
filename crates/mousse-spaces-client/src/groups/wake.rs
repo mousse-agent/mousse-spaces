@@ -4,17 +4,21 @@
 //! it, the client records a random local wake ID for that step and raises
 //! `{ev:"groups.wake", groupId, requestId, wakeId}` to the desktop parent. The
 //! parent's trusted worker then calls `groups.wake.take {wakeId}` once to get
-//! the step's structured input, re-verified at that moment.
+//! the signed dispatch its `dispatchDelegation` needs (desktop
+//! `src/mms/groups/runtime/delegation.ts` `SignedDispatch` @ 7b4f8fcf),
+//! re-verified at that moment. See [`signed`] for the exact shape.
 //!
 //! - A wake is single use, one per step, and expires with its request.
 //! - Only the request ID, step hash, bot and expiry are stored here, never
 //!   the input: `take` reads the step again through the requests worker.
-//! - Neither the event nor the op carries free text, and neither reaches the
-//!   phone: events leave only through [`Profile::take_wakes`], which the
+//! - The event carries IDs only. The op returns only the signed, structured
+//!   dispatch (an approved calendar call's own fields, such as an event title
+//!   and invitees, are part of it), never a message or prompt. Neither reaches
+//!   the phone: events leave only through [`Profile::take_wakes`], which the
 //!   desktop runner calls; the hosted `plus_request` allowlist does not list
 //!   `groups.wake.take`.
 
-use super::requests;
+use super::requests::{self, Dispatch, VerifiedStep};
 use crate::{object, profile::Profile, Failure, Result, STORAGE};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Deserialize;
@@ -183,13 +187,16 @@ pub(crate) fn revoke(db: &Connection, scope: &str, request: Option<&Id>) -> Resu
 /// this profile runs; anything else is ignored, never woken.
 pub(crate) async fn on_step(profile: &mut Profile, group: &str, request: Id) -> Result<()> {
     let step = requests::verified_step(profile, group, request).await?;
-    if step.request != request || !runs_bot(&profile.db, group, &step.bot)? {
+    if step.request_id != request
+        || !runs_bot(&profile.db, group, &step.bot)?
+        || signed(&step, group).is_none()
+    {
         return Ok(());
     }
     record(
         &profile.db,
         group,
-        &step.request,
+        &step.request_id,
         &step.step,
         &step.bot,
         step.expires,
@@ -224,7 +231,83 @@ fn retryable(failure: Failure) -> bool {
     )
 }
 
-/// `groups.wake.take {wakeId}`: the verified step's structured input, once.
+/// The desktop `SignedDispatch` for a verified step, without its three
+/// desktop-local fields (`profileId`, `isolatedProfileId`, and the sealed
+/// `response` handle of a receive), which the desktop source adds from its own
+/// trusted state:
+///
+/// ```text
+/// { localBot: hex bot ID,
+///   request: PolicyRequest,   // verified: true, session: "group"
+///   fence: Fence,             // route.do: "go"
+///   call: CalendarCall,
+///   invitees: string[],       // call.input.invitees for create_event, else []
+///   kind: "run", to?: hex bot ID
+/// | kind: "receive", header: { steps, call, item, content } }
+/// ```
+///
+/// `None` when the parts do not bind to each other or to this Group, request
+/// and step as `dispatchDelegation` requires; such a step is never woken or
+/// taken. The desktop checks all of this again.
+fn signed(step: &VerifiedStep, group: &str) -> Option<Value> {
+    let request_id = hex::encode(step.request_id);
+    let (request, fence, call) = (&step.request, &step.fence, &step.call);
+    let slip = &request["slip"];
+    let last = request["steps"]
+        .as_array()?
+        .last()
+        .map_or(&slip["id"], |last| &last["id"]);
+    let ability = call["ability"].as_str()?;
+    if request["verified"] != true
+        || request["session"] != "group"
+        || slip["group"] != group
+        || slip["id"] != request_id.as_str()
+        || fence["group"] != group
+        || fence["requestId"] != request_id.as_str()
+        || !matches!(fence["step"].as_str(), Some(id) if !id.is_empty())
+        || &fence["step"] != last
+        || fence["audienceVersion"] != request["audienceVersion"]
+        || fence["route"]["do"] != "go"
+        || fence["route"]["place"] != slip["place"]
+        || !matches!(ability, "free_busy" | "create_event")
+    {
+        return None;
+    }
+    let invitees = if ability == "create_event" {
+        call["input"]["invitees"].as_array()?.clone()
+    } else {
+        Vec::new()
+    };
+    let mut signed = json!({
+        "localBot": hex::encode(step.bot),
+        "request": request,
+        "fence": fence,
+        "call": call,
+        "invitees": invitees,
+    });
+    match &step.kind {
+        Dispatch::Run { to } => {
+            signed["kind"] = json!("run");
+            if let Some(to) = to {
+                if fence["route"]["botIds"] != json!([hex::encode(to)]) {
+                    return None;
+                }
+                signed["to"] = json!(hex::encode(to));
+            }
+        }
+        Dispatch::Receive { header } => {
+            if &header["call"] != call {
+                return None;
+            }
+            signed["kind"] = json!("receive");
+            signed["header"] = header.clone();
+        }
+    }
+    Some(signed)
+}
+
+/// `groups.wake.take {wakeId}`: `{groupId, requestId, wakeId, signed}` once,
+/// `signed` as [`signed`] gives it.
 pub(crate) async fn take(profile: &mut Profile, input: &str) -> Result<Value> {
     let req: Take = object(input)?;
     if req.wake_id.len() != 32 || hex::decode(&req.wake_id).is_err() {
@@ -252,7 +335,7 @@ pub(crate) async fn take(profile: &mut Profile, input: &str) -> Result<Value> {
         }
     };
     let now = now_ms()?;
-    if step.request != wake.request
+    if step.request_id != wake.request
         || step.step != wake.step
         || step.bot != wake.bot
         || step.expires <= now
@@ -261,15 +344,18 @@ pub(crate) async fn take(profile: &mut Profile, input: &str) -> Result<Value> {
         revoke(&profile.db, &wake.scope, Some(&wake.request))?;
         return Err(NOT_AVAILABLE);
     }
+    let Some(signed) = signed(&step, &wake.scope) else {
+        revoke(&profile.db, &wake.scope, Some(&wake.request))?;
+        return Err(NOT_AVAILABLE);
+    };
     if !spend(&profile.db, &req.wake_id)? {
         return Err(NOT_AVAILABLE);
     }
     Ok(json!({
         "groupId": wake.scope,
         "requestId": hex::encode(wake.request),
-        "stepHash": hex::encode(wake.step),
-        "botId": hex::encode(wake.bot),
-        "input": step.input,
+        "wakeId": req.wake_id,
+        "signed": signed,
     }))
 }
 
@@ -390,6 +476,91 @@ mod tests {
             live(&db, &b, NOW).unwrap().is_some(),
             "other Groups keep theirs"
         );
+    }
+
+    fn verified(kind: Dispatch) -> VerifiedStep {
+        let request_id = hex::encode(REQUEST);
+        let call = json!({"ability":"create_event","resource":"cal",
+            "input":{"start":1,"end":2,"title":"Sync","invitees":["a@x.test"]}});
+        VerifiedStep {
+            request_id: REQUEST,
+            step: STEP,
+            bot: BOT,
+            expires: LATER,
+            request: json!({"verified":true,"session":"group","audienceVersion":3,
+                "slip":{"id":request_id,"group":SCOPE,"asker":"m1","bot":"b0",
+                    "place":"p1","question":"q"},
+                "steps":[{"id":"s2","previous":request_id,"kind":"steer","by":"m1"}],
+                "read":[]}),
+            fence: json!({"group":SCOPE,"requestId":request_id,"step":"s2",
+                "audienceVersion":3,"sourceVersion":"v1","rightsVersion":"r1",
+                "route":{"do":"go","place":"p1","readers":["m1"],"botIds":[hex::encode([8u8;16])]}}),
+            call,
+            kind,
+        }
+    }
+
+    #[test]
+    fn signed_dispatch_has_the_desktop_shape() {
+        let step = verified(Dispatch::Run { to: Some([8; 16]) });
+        let signed = signed(&step, SCOPE).expect("binds");
+        assert_eq!(signed["localBot"], hex::encode(BOT));
+        assert_eq!(signed["kind"], "run");
+        assert_eq!(signed["to"], hex::encode([8u8; 16]));
+        assert_eq!(signed["invitees"], json!(["a@x.test"]));
+        assert_eq!(signed["request"], step.request);
+        assert_eq!(signed["fence"], step.fence);
+        assert_eq!(signed["call"], step.call);
+        assert!(signed.get("profileId").is_none());
+        assert!(signed.get("isolatedProfileId").is_none());
+
+        let mut free = verified(Dispatch::Run { to: None });
+        free.call = json!({"ability":"free_busy","resource":"cal","input":{"start":1,"end":2}});
+        let signed = super::signed(&free, SCOPE).expect("binds");
+        assert_eq!(signed["invitees"], json!([]));
+        assert!(signed.get("to").is_none());
+
+        let call = step.call.clone();
+        let header = json!({"steps":[],"call":call,"item":{},"content":"c"});
+        let receive = super::signed(
+            &verified(Dispatch::Receive {
+                header: header.clone(),
+            }),
+            SCOPE,
+        )
+        .expect("binds");
+        assert_eq!(receive["kind"], "receive");
+        assert_eq!(receive["header"], header);
+    }
+
+    #[test]
+    fn unbound_dispatches_are_refused() {
+        let ok = verified(Dispatch::Run { to: None });
+        assert!(signed(&ok, SCOPE).is_some());
+        assert!(signed(&ok, "g2").is_none(), "another Group");
+        fn refuse(edit: impl Fn(&mut VerifiedStep)) -> bool {
+            let mut step = verified(Dispatch::Run { to: None });
+            edit(&mut step);
+            signed(&step, SCOPE).is_none()
+        }
+        assert!(refuse(|s| s.request["verified"] = json!(false)));
+        assert!(refuse(|s| s.request["session"] = json!("draft")));
+        assert!(refuse(|s| s.request_id = [9; 16]));
+        assert!(
+            refuse(|s| s.fence["step"] = json!("s1")),
+            "not the last step"
+        );
+        assert!(refuse(|s| s.fence["audienceVersion"] = json!(4)));
+        assert!(refuse(|s| s.fence["route"]["do"] = json!("hold")));
+        assert!(refuse(|s| s.fence["route"]["place"] = json!("p2")));
+        assert!(refuse(|s| s.call["ability"] = json!("send_mail")));
+        assert!(
+            refuse(|s| s.kind = Dispatch::Run { to: Some([7; 16]) }),
+            "to is not the route"
+        );
+        assert!(refuse(|s| s.kind = Dispatch::Receive {
+            header: json!({"call":{"ability":"free_busy"}})
+        }));
     }
 
     #[test]
