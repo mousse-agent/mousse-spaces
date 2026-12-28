@@ -441,6 +441,30 @@ pub const CAPABILITIES: [&str; 110] = [
 ];
 
 impl Profile {
+    /// Raise an approval card for each new request that reached this
+    /// owner's personal bot in one of `group`'s private conversations
+    /// (`conversation` only, or all), exactly once per request. The desktop
+    /// runner calls it when a watch reports a private change and when a
+    /// watch starts; the cards' `groups.changed` notices come with
+    /// [`Profile::take_events`]. Returns how many cards were raised; a
+    /// Group that cannot be checked now raises none and is scanned again
+    /// next time.
+    pub async fn raise_approvals(&mut self, group: &str, conversation: Option<&str>) -> usize {
+        let only = match conversation.map(profile::fixed::<16>) {
+            Some(Ok(id)) => Some(id),
+            Some(Err(_)) => return 0,
+            None => None,
+        };
+        tokio::time::timeout(
+            Duration::from_secs(60),
+            Box::pin(groups::raise_approvals(self, group, only)),
+        )
+        .await
+        .ok()
+        .and_then(|r| r.ok())
+        .unwrap_or(0)
+    }
+
     /// Start a `groups.watch`: subscribe to channels of one Group from their
     /// current heads. Drive the returned [`Watch`] for `groups.changed` events.
     pub async fn watch(&mut self, input: &str) -> Result<(Value, Watch)> {

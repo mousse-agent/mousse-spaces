@@ -1,6 +1,7 @@
 mod agree;
 mod agreements;
 mod approval_source;
+mod approval_trigger;
 mod approvals;
 mod audience;
 mod drafts;
@@ -16,6 +17,8 @@ mod hosted;
 mod join;
 mod servers;
 pub use join::preview_hosted_join;
+#[cfg(test)]
+mod approval_trigger_live;
 #[cfg(test)]
 mod approvals_live;
 mod authority;
@@ -1126,6 +1129,16 @@ impl Watch {
     pub fn group_id(&self) -> &str {
         &self.handle
     }
+}
+
+/// Raise approval cards for new requests to this owner's personal bots in
+/// one Group's private conversations (`approval_trigger.rs`).
+pub(crate) async fn raise_approvals(
+    profile: &mut Profile,
+    group: &str,
+    only: Option<Id>,
+) -> Result<usize> {
+    approval_trigger::raise(profile, group, only).await
 }
 
 pub(crate) async fn watch(profile: &mut Profile, input: &str) -> Result<(Value, Watch)> {

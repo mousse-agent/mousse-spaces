@@ -325,6 +325,18 @@ async fn serve(
                 // Taken again after the pause: a barrier may have dropped it.
                 if let Some(event) = queue.take_if_current(event) {
                     guarded(dog, &mut writer, &event)?;
+                    // A private change may be a request for this owner's
+                    // personal bot: raise its approval card, once.
+                    if let (Some(p), Some((group, conversation))) =
+                        (profile.as_mut(), private_change(&event))
+                    {
+                        p.raise_approvals(&group, Some(&conversation)).await;
+                        for ev in p.take_events() {
+                            if version >= 2 {
+                                guarded(dog, &mut writer, &ev)?;
+                            }
+                        }
+                    }
                 }
                 while watches.try_join_next().is_some() {}
                 continue;
@@ -399,6 +411,13 @@ async fn serve(
                                 running.insert(next_watch, task);
                                 value
                             });
+                    // Requests that reached this owner's bots while no watch
+                    // ran (a restart) get their cards now, once.
+                    if let Ok(value) = &result {
+                        if let Some(group) = value["groupId"].as_str() {
+                            p.raise_approvals(&group.to_owned(), None).await;
+                        }
+                    }
                     // Hosted Groups raise pass events before the reply to `groups.watch`.
                     for ev in p.take_events() {
                         if version >= 2 {
@@ -801,6 +820,20 @@ fn test_event_delay() -> Option<Duration> {
         "MOUSSE_SPACES_STDIO_TEST_EVENT_DELAY_MS",
         Duration::from_secs(2),
     )
+}
+
+/// The Group and conversation of a watch's private-change notice.
+fn private_change(event: &Value) -> Option<(String, String)> {
+    if event["ev"] != "groups.changed"
+        || event["reason"] != "permissions"
+        || event["what"] != "private"
+    {
+        return None;
+    }
+    Some((
+        event["groupId"].as_str()?.to_owned(),
+        event["conversationId"].as_str()?.to_owned(),
+    ))
 }
 
 /// Queue one watch's events until it ends.
