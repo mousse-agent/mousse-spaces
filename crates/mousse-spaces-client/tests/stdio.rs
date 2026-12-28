@@ -7866,8 +7866,10 @@ async fn an_owner_change_asks_for_the_new_term_and_refuses_an_earlier_one() {
         "unknown_operation"
     );
 
-    // Kim's join, shown in the earlier term: at the version it was shown
-    // at (before Kim's grant) it is stale.
+    // Kim's join was shown before grant-kim, which moved the rights version
+    // (still before the transfer). Decided at the version it was shown at,
+    // it is stale_revision: this proves a stale rights version is refused,
+    // not that the transfer by itself voids a join shown earlier.
     let decide = |op: &str, version: &Value| {
         json!({"groupId":mh,"opId":op,"expectedVersion":version,
             "botId":hex::encode(bot),"agreementId":agreement["agreementId"],"yes":true})
@@ -7878,10 +7880,11 @@ async fn an_owner_change_asks_for_the_new_term_and_refuses_an_earlier_one() {
         &decide("late", &before["version"]),
     );
     assert_eq!(stale["error"], "stale_revision", "{stale}");
-    // At the current version it is a decision made now, in Kim's term: a
-    // join's agreement names no owner term, so it is the one still waiting.
-    // What waits after it is exactly Kim's term, for Mina to agree to; until
-    // then Kim's grants hold nothing (below).
+    // At grant-kim's version (also from before the transfer, which moves no
+    // rights version) it is decided now, in Kim's term. A join's agreement
+    // names no owner term, so this is the one still waiting, and it
+    // confirms the person only: what waits after it is exactly Kim's term,
+    // for Mina to agree to.
     let late = ask(
         &mut m,
         "groups.rights.agree",
@@ -7895,6 +7898,23 @@ async fn an_owner_change_asks_for_the_new_term_and_refuses_an_earlier_one() {
     assert_eq!(waits[0]["kind"], "new_group_owner", "{late}");
     assert_eq!(waits[0]["memberId"], hex::encode(kim), "{late}");
     assert_eq!(waits[0]["abilityIds"], json!(["answer"]), "{late}");
+    // The join alone activates nothing: Kim's ask is still refused, and
+    // nothing of the reply is kept.
+    let joined_only = kim_asks(&mut k, "kim-ask-join");
+    let refused = ask(
+        &mut m,
+        "groups.bots.reply",
+        &reply("rep-join", &joined_only),
+    );
+    assert_eq!(refused["error"], "access_denied", "{refused}");
+    assert_eq!(
+        ask(
+            &mut m,
+            "groups.bots.reply.status",
+            &reply_status("rep-join")
+        )["error"],
+        "unknown_operation"
+    );
     // Agree is still offered: the change is verified, not a fence.
     let methods =
         ask(&mut m, "groups.features", &json!({"groupId":mh}))["result"]["methods"].clone();
@@ -7964,6 +7984,90 @@ async fn an_owner_change_asks_for_the_new_term_and_refuses_an_earlier_one() {
             .any(|x| x["kind"] == "new_group_owner"),
         "{replay}"
     );
+
+    // A→B→A: Kim hands the Group back to Mina. Mina's new term (A2) needs
+    // its own agreement: Kim's term's yes is not reused.
+    let back_rev = k.call("groups.info", &json!({"groupId":kh}))["result"]["revision"].clone();
+    let back = k.call(
+        "groups.transfer.offer",
+        &json!({"groupId":kh,"opId":"x2","expectedRevision":back_rev,
+            "successorMemberId":hex::encode(g.owner)}),
+    )["result"]
+        .clone();
+    assert!(back["transferId"].is_string(), "{back}");
+    let taken = ask(
+        &mut m,
+        "groups.transfer.accept",
+        &json!({"groupId":mh,"opId":"a2","transferId":back["transferId"],
+            "expectedRevision":back_rev}),
+    );
+    assert_eq!(taken["result"]["state"], "accepted", "{taken}");
+    let returned = k.call("groups.transfer.status", &json!({"groupId":kh,"opId":"x2"}));
+    assert_eq!(returned["result"]["state"], "committed", "{returned}");
+    let in_a2 = kim_asks(&mut k, "kim-ask-a2");
+    let refused = ask(&mut m, "groups.bots.reply", &reply("rep-a2", &in_a2));
+    assert_eq!(refused["error"], "access_denied", "{refused}");
+    // Kim leaves Design and joins again in A2: a new join, which waits.
+    for (op, members) in [
+        ("design-kim-out", json!([])),
+        ("design-kim-in", json!([hex::encode(kim)])),
+    ] {
+        let version =
+            ask(&mut m, "groups.roles.list", &json!({"groupId":mh}))["result"]["version"].clone();
+        let saved = ask(
+            &mut m,
+            "groups.roles.save",
+            &json!({"groupId":mh,"opId":op,"expectedVersion":version,
+                "roleId":hex::encode(role),"name":"Design","memberIds":members}),
+        );
+        assert!(saved["result"].is_object(), "{saved}");
+    }
+    let a2 = ask(&mut m, "groups.rights.read", &at)["result"].clone();
+    let find = |list: &Value, kind: &str| -> Value {
+        list["agreements"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{list}"))
+            .iter()
+            .find(|x| x["kind"] == kind)
+            .cloned()
+            .unwrap_or_else(|| panic!("{kind}: {list}"))
+    };
+    let join_a2 = find(&a2, "joined_role");
+    assert_eq!(join_a2["memberId"], hex::encode(kim), "{a2}");
+    assert_ne!(join_a2["agreementId"], agreement["agreementId"], "{a2}");
+    let office_a2 = find(&a2, "new_group_owner");
+    assert_eq!(office_a2["memberId"], hex::encode(g.owner), "{a2}");
+    assert_ne!(office_a2["agreementId"], office["agreementId"], "{a2}");
+    // The join agreed in A2, alone: still refused.
+    let joined = ask(
+        &mut m,
+        "groups.rights.agree",
+        &json!({"groupId":mh,"opId":"join-a2","expectedVersion":a2["version"],
+            "botId":hex::encode(bot),"agreementId":join_a2["agreementId"],"yes":true}),
+    );
+    let left = joined["result"]["agreements"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{joined}"))
+        .clone();
+    assert_eq!(left.len(), 1, "{joined}");
+    assert_eq!(left[0]["agreementId"], office_a2["agreementId"], "{joined}");
+    let join_only = kim_asks(&mut k, "kim-ask-a2-join");
+    let refused = ask(
+        &mut m,
+        "groups.bots.reply",
+        &reply("rep-a2-join", &join_only),
+    );
+    assert_eq!(refused["error"], "access_denied", "{refused}");
+    // Only Mina's agreement to her own new term lets Kim be answered.
+    let office_yes = ask(
+        &mut m,
+        "groups.rights.agree",
+        &json!({"groupId":mh,"opId":"office-a2","expectedVersion":joined["result"]["version"],
+            "botId":hex::encode(bot),"agreementId":office_a2["agreementId"],"yes":true}),
+    );
+    assert!(office_yes["result"].is_object(), "{office_yes}");
+    let answered = ask(&mut m, "groups.bots.reply", &reply("rep-a2-ok", &join_only));
+    assert!(answered["result"]["sequence"].is_string(), "{answered}");
     close(k);
     close(m);
     stop.send(()).unwrap();

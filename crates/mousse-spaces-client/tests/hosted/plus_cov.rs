@@ -455,15 +455,20 @@ fn answer_to(h: &mut Hosted, bot: &Value, op: &str, to: Value) -> Value {
 /// Agreements (`groups.rights.agree`) and receipts on a Plus-hosted Group:
 /// the owner decides once, a stale version and a non-owner decide nothing,
 /// a non-owner reads no receipts, the self-hosted-only owner methods stay
-/// off, and after an owner change the earlier term decides nothing.
+/// off. After an owner change, and again after the Group comes back
+/// (A→B→A), a join confirms the person only: the bot answers that person
+/// only once its owner agreed to the current owner's term.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hosted_agreements_and_receipts_are_the_owners_and_end_with_an_owner_change() {
     let mut h = hosted().await;
     let mut jo = join(&mut h, 0x21, "Jo");
-    let sam = join(&mut h, 0x22, "Sam");
+    let mut sam = join(&mut h, 0x22, "Sam");
     let group = h.group.clone();
+    let channel = h.channel.clone();
     let bot = personal_bot(&mut h);
     let at = json!({"groupId":group});
+    let owner_id = h.p.call("groups.info", &at).1["result"]["myMemberId"].clone();
+    assert!(owner_id.is_string());
     // A personal save consents to the role's members as shown, so Design is
     // granted while empty; Jo and Sam join afterwards and each join waits
     // for the owner's agreement.
@@ -589,10 +594,150 @@ async fn hosted_agreements_and_receipts_are_the_owners_and_end_with_an_owner_cha
     assert_eq!(waits[0]["abilityIds"], json!(["answer"]), "{late}");
     let offered = methods(&mut h.p, &group);
     assert!(has(&offered, "groups.rights.agree"), "{offered:?}");
+
+    // The join alone activates nothing: Sam's ask gets no reply (the
+    // node may refuse the mention itself, or the reply is refused). First
+    // the bot's own pass, asked for once.
+    let (events, first) = sam_asks(&mut h.p, &mut sam, &group, &channel, &bot, "s1");
+    if first["error"] == "pass_required" {
+        let asked_for = needs(&events);
+        assert!(!asked_for.is_empty(), "{events:?}");
+        let bot_key = PublicKey::from_sec1(
+            &hex::decode(asked_for[0]["botPublicKey"].as_str().unwrap()).unwrap(),
+        )
+        .unwrap();
+        let bot_pass = supplied(
+            h.port,
+            "bot",
+            7,
+            &bot_key,
+            json!({"botKeyHash":asked_for[0]["botKeyHash"]}),
+        );
+        assert_eq!(
+            h.p.call("groups.pass.supply", &bot_pass).1["result"],
+            json!({})
+        );
+    }
+    let (_, refused) = sam_asks(&mut h.p, &mut sam, &group, &channel, &bot, "s2");
+    assert_eq!(refused["error"], "access_denied", "{refused}");
+    // Only the owner's agreement to Jo's term lets Sam be answered.
+    let (_, office) = h.p.call(
+        "groups.rights.agree",
+        &decide(
+            &group,
+            "office-1",
+            &waits[0],
+            true,
+            &late["result"]["version"],
+        ),
+    );
+    assert_eq!(office["result"]["agreements"], json!([]), "{office}");
+    let (_, answered) = sam_asks(&mut h.p, &mut sam, &group, &channel, &bot, "s3");
+    assert!(answered["result"]["sequence"].is_string(), "{answered}");
+
+    // A→B→A: Jo hands the Group back. The owner's new term (A2) needs its
+    // own agreement; Jo's term's yes is not reused.
+    let at_jo = json!({"groupId":jo.group});
+    let back_rev = jo.p.call("groups.info", &at_jo).1["result"]["revision"].clone();
+    let (_, back) = jo.p.call(
+        "groups.transfer.offer",
+        &json!({"groupId":jo.group,"opId":"x2","expectedRevision":back_rev,
+            "successorMemberId":owner_id}),
+    );
+    assert!(back["result"]["transferId"].is_string(), "{back}");
+    let (_, taken) = h.p.call(
+        "groups.transfer.accept",
+        &json!({"groupId":group,"opId":"t2","transferId":back["result"]["transferId"],
+            "expectedRevision":back_rev}),
+    );
+    assert_eq!(taken["result"]["state"], "accepted", "{taken}");
+    let (_, returned) = jo.p.call(
+        "groups.transfer.status",
+        &json!({"groupId":jo.group,"opId":"x2"}),
+    );
+    assert_eq!(returned["result"]["state"], "committed", "{returned}");
+    let (_, refused) = sam_asks(&mut h.p, &mut sam, &group, &channel, &bot, "s4");
+    assert_eq!(refused["error"], "access_denied", "{refused}");
+    // Sam leaves Design and joins again in A2: a new join, which waits.
+    for (op, members) in [
+        ("role-3", json!([jo.id])),
+        ("role-4", json!([jo.id, sam.id])),
+    ] {
+        let v = h.p.call("groups.roles.list", &at).1["result"]["version"].clone();
+        let save = json!({"groupId":group,"opId":op,"expectedVersion":v,
+            "roleId":role_id,"name":"Design","memberIds":members});
+        let (_, saved) = h.p.call("groups.roles.save", &save);
+        assert!(saved["result"].is_object(), "{saved}");
+    }
+    let (_, a2) = h.p.call("groups.rights.read", &bot_at);
+    let find = |kind: &str| -> Value {
+        a2["result"]["agreements"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{a2}"))
+            .iter()
+            .find(|x| x["kind"] == kind)
+            .cloned()
+            .unwrap_or_else(|| panic!("{kind}: {a2}"))
+    };
+    let join_a2 = find("joined_role");
+    assert_eq!(join_a2["memberId"], sam.id, "{a2}");
+    assert_ne!(join_a2["agreementId"], for_sam["agreementId"], "{a2}");
+    let office_a2 = find("new_group_owner");
+    assert_eq!(office_a2["memberId"], owner_id, "{a2}");
+    assert_ne!(office_a2["agreementId"], waits[0]["agreementId"], "{a2}");
+    // The join agreed in A2, alone: still no reply.
+    let (_, joined) = h.p.call(
+        "groups.rights.agree",
+        &decide(&group, "join-a2", &join_a2, true, &a2["result"]["version"]),
+    );
+    let left = joined["result"]["agreements"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{joined}"))
+        .clone();
+    assert_eq!(left.len(), 1, "{joined}");
+    assert_eq!(left[0]["agreementId"], office_a2["agreementId"], "{joined}");
+    let (_, refused) = sam_asks(&mut h.p, &mut sam, &group, &channel, &bot, "s5");
+    assert_eq!(refused["error"], "access_denied", "{refused}");
+    // Only the owner's agreement to A2 lets Sam be answered.
+    let (_, office) = h.p.call(
+        "groups.rights.agree",
+        &decide(
+            &group,
+            "office-a2",
+            &office_a2,
+            true,
+            &joined["result"]["version"],
+        ),
+    );
+    assert_eq!(office["result"]["agreements"], json!([]), "{office}");
+    let (_, answered) = sam_asks(&mut h.p, &mut sam, &group, &channel, &bot, "s6");
+    assert!(answered["result"]["sequence"].is_string(), "{answered}");
     for m in [jo.p, sam.p, h.p] {
         kill(m);
     }
     let _ = h.stop.send(());
+}
+
+/// Sam asks the owner's personal bot by mention and the owner's computer
+/// replies to it: the reply's answer, or the node's refusal of the mention
+/// itself (it never reaches the bot). With the events of the last call.
+fn sam_asks(
+    owner: &mut Pipe,
+    sam: &mut Member,
+    group: &str,
+    channel: &str,
+    bot: &Value,
+    op: &str,
+) -> (Vec<Value>, Value) {
+    let send = json!({"groupId":sam.group,"channelId":sam.channel,"clientMessageId":op,
+        "text":"Notes, a summary please","mentions":[bot]});
+    let (events, asked) = sam.p.call("groups.send", &send);
+    let Some(mention) = asked["result"]["messageId"].as_str() else {
+        return (events, asked);
+    };
+    let reply = json!({"groupId":group,"botId":bot,"opId":format!("rep-{op}"),
+        "channelId":channel,"text":"Here it is","replyTo":mention});
+    owner.call("groups.bots.reply", &reply)
 }
 
 /// A personal bot on a Plus-hosted Group: admitted through the owner's
