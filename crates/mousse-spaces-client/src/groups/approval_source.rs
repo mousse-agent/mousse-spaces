@@ -593,6 +593,35 @@ mod tests {
         // Not the owner per the state (none recorded): must hold it.
         let unowned = state(vec![only_me("answer", vec![])], vec![]);
         assert!(!may_ask(&unowned, "b", "o"));
+        // "Only me" with another reader present: an ordinary approval.
+        let wider = audience(&["o", "a"], &["b"]);
+        assert_eq!(release_now(&ok, &wider, "o", "b", "o"), Release::Approval);
+        // Private answers stay explicit: never implied by ownership.
+        assert!(can_today(&ok, "b", "o"));
+        let plain = state(vec![only_me("answer", vec![])], vec![bot(false)]);
+        assert!(may_ask(&plain, "b", "o"));
+        assert!(!can_today(&plain, "b", "o"));
+        // A former owner after a transfer: neither.
+        let moved = super::super::policy::Bot {
+            owner: Some("x".into()),
+            ..bot(false)
+        };
+        let transferred = state(
+            vec![
+                only_me("answer", vec![]),
+                only_me("private_answers", vec![]),
+            ],
+            vec![moved],
+        );
+        assert!(!may_ask(&transferred, "b", "o"));
+        assert!(!can_today(&transferred, "b", "o"));
+        assert_eq!(
+            release_now(&transferred, &alone, "o", "b", "o"),
+            Release::Approval
+        );
+        // Someone else under "Only me": neither.
+        assert!(!may_ask(&plain, "b", "a"));
+        assert!(!can_today(&plain, "b", "a"));
     }
 
     #[test]
