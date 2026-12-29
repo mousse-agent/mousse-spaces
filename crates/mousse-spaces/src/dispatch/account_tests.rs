@@ -276,17 +276,23 @@ fn the_server_verifier_refuses_every_list_until_net_lands() {
         h.register_body(&k, device, [10; 16]),
     );
     assert_eq!(reply.kind, "ok");
-    let reply = h.request(
-        &mut state,
-        "account.refresh",
-        Refresh {
-            list: list(1, now_ms() + HOUR, &[&k]),
-            chain: chain(),
-            list_digest: None,
-        }
-        .encode(),
+    // Registered, the device has no access until a list verifies it, and
+    // the server's verifier refuses every list: it stays suspended.
+    let reply = h
+        .login(
+            &k,
+            Login::AccountOpen(Refresh {
+                list: list(1, now_ms() + HOUR, &[&k]),
+                chain: chain(),
+                list_digest: None,
+            }),
+        )
+        .1;
+    assert_eq!(code(&reply), "suspended");
+    assert_eq!(
+        code(&h.request(&mut state, "device.list", pack(vec![]))),
+        "suspended"
     );
-    assert_eq!(code(&reply), "access_denied");
 }
 
 pub(super) fn chain() -> Vec<Vec<u8>> {
@@ -799,4 +805,104 @@ fn list_parts_need_the_declaration_and_a_pending_login() {
         .encode(),
     );
     assert_eq!(reply.kind, "error");
+}
+
+impl Harness {
+    /// An `open` login for `k` on a socket that declared `features`.
+    fn open_with(&self, k: &SoftwareKey, features: &[&str]) -> (State, Frame) {
+        let mut state = State::New;
+        let (c, _) = self.hello(&mut state, features);
+        let reply = self.engine.respond(
+            &mut state,
+            Frame {
+                id: [2; 16],
+                group: Some(self.group),
+                kind: "auth".into(),
+                body: Login::open_body(&c, self.group, [2; 16], k).unwrap(),
+            },
+        );
+        (state, reply)
+    }
+}
+
+/// A registered device without a verified list is told `suspended`, at
+/// login and on a session it already had, only on a client that declared
+/// `account-devices`; any other client gets `access_denied`.
+#[test]
+fn a_suspended_device_is_named_only_to_a_declaring_client() {
+    let h = Harness::new(Box::new(Double));
+    let owner = key(1);
+    let device = owner_device(&h, &owner);
+    let (mut declared, _) = h.open(&owner);
+    let (mut undeclared, _) = h.open_with(&owner, &[]);
+    let reply = h.request(
+        &mut declared,
+        "account.register",
+        h.register_body(&owner, device, [10; 16]),
+    );
+    assert_eq!(reply.kind, "ok");
+    assert_eq!(
+        code(&h.request(&mut declared, "device.list", pack(vec![]))),
+        "suspended"
+    );
+    assert_eq!(
+        code(&h.request(&mut undeclared, "device.list", pack(vec![]))),
+        "access_denied"
+    );
+    let (_, reply) = h.open_with(&owner, &[FEATURE_ACCOUNT_DEVICES]);
+    assert_eq!(code(&reply), "suspended");
+    let (_, reply) = h.open_with(&owner, &[]);
+    assert_eq!(code(&reply), "access_denied");
+}
+
+/// A revoked device is told `revoked` the same way.
+#[test]
+fn a_revoked_device_is_named_only_to_a_declaring_client() {
+    let h = Harness::new(Box::new(Double));
+    let mut owner = h.fresh_owner(&[&key(2)]);
+    let w2 = key(2);
+    let d2 = h.add_device(h.owner, &w2);
+    let (mut s2, _) = h.open(&w2);
+    let reply = h.request(
+        &mut s2,
+        "account.register",
+        h.register_body(&w2, d2, [11; 16]),
+    );
+    assert_eq!(reply.kind, "ok");
+    let reply = h.request(
+        &mut owner,
+        "account.remove",
+        Remove { tag: [11; 16] }.encode(),
+    );
+    assert_eq!(reply.kind, "ok");
+    assert_eq!(
+        code(&h.request(&mut s2, "device.list", pack(vec![]))),
+        "revoked"
+    );
+    let (_, reply) = h.open_with(&w2, &[FEATURE_ACCOUNT_DEVICES]);
+    assert_eq!(code(&reply), "revoked");
+    let (_, reply) = h.open_with(&w2, &[]);
+    assert_eq!(code(&reply), "access_denied");
+    // A stale list at account.open names it too.
+    let (_, reply) = h.login(
+        &w2,
+        Login::AccountOpen(Refresh {
+            list: list(3, now_ms() + HOUR, &[&key(1), &w2]),
+            chain: chain(),
+            list_digest: None,
+        }),
+    );
+    assert_eq!(code(&reply), "revoked");
+}
+
+/// A key this Group does not know learns nothing beyond `access_denied`,
+/// declared or not.
+#[test]
+fn an_unknown_key_gets_access_denied() {
+    let h = Harness::new(Box::new(Double));
+    let stranger = key(77);
+    for features in [&[FEATURE_ACCOUNT_DEVICES][..], &[][..]] {
+        let (_, reply) = h.open_with(&stranger, features);
+        assert_eq!(code(&reply), "access_denied");
+    }
 }
