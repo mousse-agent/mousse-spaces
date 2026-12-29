@@ -112,14 +112,35 @@ impl ManagedStore {
         })
     }
 
-    /// Bind the original owner and general channel in the staged file. The
-    /// same operation can be retried after either process loses its reply.
+    /// Bind the original owner and general channel in the staged file. A
+    /// failure after commit (during checkpoint, flush, or directory sync)
+    /// returns an error whose outcome is unknown: retry the same operation to
+    /// recover the original receipt and repeat every durability barrier.
     pub fn initialize(
         &self,
         grant: ManagedGrant,
         op: Id,
         name: &str,
         display: &str,
+    ) -> Result<Created> {
+        self.initialize_with_barriers(
+            grant,
+            op,
+            name,
+            display,
+            files::flush_group,
+            files::sync_directory,
+        )
+    }
+
+    pub(super) fn initialize_with_barriers(
+        &self,
+        grant: ManagedGrant,
+        op: Id,
+        name: &str,
+        display: &str,
+        flush_group: impl FnOnce(Connection, &std::path::Path) -> Result<()>,
+        sync_directory: impl FnOnce(&std::path::Path) -> Result<()>,
     ) -> Result<Created> {
         let group = grant.receipt.space_id;
         let name = label(name)?;
@@ -163,10 +184,13 @@ impl ManagedStore {
         tx.commit()?;
         Ok(result)
         })?;
+        // Already committed: any error below leaves the outcome unknown.
+        // Retrying the same initialize recovers the original receipt and
+        // repeats the flush and directory sync.
         let db = held.take().ok_or(Error::Invalid)?;
         let dir = files::slot(&self.spaces, group, false)?;
-        files::flush_group(db, &dir)?;
-        files::sync_directory(&dir)?;
+        flush_group(db, &dir)?;
+        sync_directory(&dir)?;
         grant.current()?;
         Ok(result)
         })

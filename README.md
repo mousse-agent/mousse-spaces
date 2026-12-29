@@ -406,6 +406,21 @@ requires a temporary copy of the database and any journal or write-ahead
 log in the same directory. Allow disk space for several such copies when
 many Groups reconnect together.
 
+Watch disk use. The server reserves no disk space and does not stop a Group
+from filling the disk, so plan for the whole volume being used. A managed
+host's volume may share a disk with other services, such as the Plus
+database; a full disk then stops those too. When the disk is full or fails,
+a write that fails inside a transaction rolls back whole; if a failure happens
+after commit during flush, checkpoint, or directory sync (such as managed
+initialization or staging), the error reply means the outcome is unknown, and
+retrying the same operation recovers the original receipt and repeats the
+durability barriers. Established sessions (and `pending.find`) get
+`storage_unavailable` with retry 1; requests without an established session
+(such as join or device requests) still get `access_denied` so storage faults
+do not reveal whether a Group exists. Reads go on. The same operation ID
+commits once when retried after space returns. Clients do not retry by
+themselves.
+
 The server has 64 sign-in slots. Other connections wait, even if they are
 for a different Group. There is no fixed limit on signed-in or live devices.
 When sizing the file descriptor limit (`ulimit -n`, `LimitNOFILE=`), count
