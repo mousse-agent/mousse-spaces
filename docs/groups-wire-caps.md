@@ -275,9 +275,16 @@ What each peer does:
 |---|---|---|---|
 | Rust server (`mousse-spaces`) | nothing (keeps write policy via `legacy`) | feature bool, readable flags, degrade paths, part upload/read, paging, echo | body record check, chain check, part store |
 | Rust client crates | relaxed decoders, new-shape decoders, declare | writer caps lifted when echoed; refuse locally otherwise | body upload, chained reads |
-| Desktop | pin bump only | pin bump; lift Groups composer/form caps when the bundled client reports the echo. Hosted Groups over the Plus helper keep each frame within `SPACES_MAX_BODY` = 16 KiB (`src/mms/groups/hosted/engineTransport.ts:7` in the desktop repo); parts at 12 KiB already fit. | pin bump; show the lead-in, then load the rest |
+| Desktop | pin bump only | pin bump; lift Groups composer/form caps only for a Group whose watch reply says `unbounded: true` (see "How desktop and Android learn the echo" below). The stdio pipe's 256 KiB frame already has `groups.request.parts` / `groups.reply.parts` above it, so large bodies need no desktop transport change. (`SPACES_MAX_BODY` 16 KiB only bounds Plus control calls, never Group traffic.) | pin bump; show the lead-in, then load the rest |
 | Android | pin bump only (Kotlin passes bytes) | pin bump; lift UI caps as desktop | pin bump; same UI |
 | Plus | nothing | deploy the Stage W server to nodes; pass format unchanged (`PURPOSE_MAX`, `ENVELOPE_MAX` stay) | deploy |
+
+**How desktop and Android learn the echo.** The bundled `mousse-spaces-client` advertises the capability
+`groups.unbounded` in its stdio hello `capabilities` list (`mousse-spaces-client/src/lib.rs`, beside
+`groups.reply.parts`) once it is Stage W on the writer side. For each Group, the `groups.watch` reply carries
+`unbounded: true` only when that Group's server echoed `unbounded-v1` (the same pattern as `private: true`,
+`mousse-spaces-client/src/groups.rs:1326`). An app lifts a composer cap for a Group only when both hold; a missing
+capability or a missing field means "keep the old caps".
 
 ## 8. Tests per stage
 
