@@ -128,7 +128,7 @@ ends and replays), **connection** (socket closed), **stuck** (fails every time; 
 | `MAX_ABOUT` / `MAX_SKILLS` | 2,000 UTF-16 units / 256 | **none** on read (`groups/personal_rights.rs:26`, `personal.rs:266`) | writer only, `groups/personal_io.rs:849-850` | accepted; only the owner `ENTRY` (32 KiB) applies, so beyond ~32 KiB the owner page fails as in 2.2 | Writer UI cap (desktop's own count). Group bots use other limits (`roles.rs:382-383`: 4,096 B / 64) |
 | approvals `MAX_CHARS` / `MAX_FILES` | 4,000 / 10 | none on read | `groups/approvals.rs:412` (card "too long"), `:1238` | accepted (bounded by owner `ENTRY`) | Writer UI cap |
 | publication signed reply | `MESSAGE` × 2 | `spaces-core/src/wire/approvals.rs:130` | same | command refused: **connection** | Follows the message record size (section 6) |
-| Group bot about / skills | 4,096 B / 64 | none on read | `groups/roles.rs:382-383` | — | Writer cap (differs from personal bots) |
+| Group bot about / skills | 4,096 B / 64 | none on read | `groups/roles.rs:382-383` | — | Dead check: any non-empty Group bot about/skills is refused at `roles.rs:403-411` (not stored natively) |
 | receipt log `READERS` | 256 | `groups/receipt_log.rs:137-138`, checked again on read `:321-330` (before the `before` filter) | writer `:137` | every receipt page fails: **stuck** | Usage cap in **shared** sealed data: each receipt is a sealed entry in the owner's stream (`receipt_log.rs:1-19`, `:415-423`), read by all the owner's devices, old ones included |
 | receipt `bot_ids` | 1..=3 | `groups/receipt_log.rs:123`; `groups/receipts.rs:228` | same | that receipt or the whole page refused | Follows the request chain length (`MAX_PASSES` + 1) |
 | requests `MAX_ENTRIES` | 4,096 | `groups/requests.rs:1032` | none (grows) | every requests operation fails `cannot_check`: **stuck** | Usage cap that grows with use |
@@ -248,7 +248,7 @@ untouched because of R0.
 | `Frame::decode` `event` ≤ `MESSAGE + 2048` (`wire.rs:185`) | `event` ≤ `FRAME` on clients; the server's inbound limit (`lib.rs:689`) stays |
 | `decode_history` exact row count (`lib.rs:1632-1636`) | on an `unbounded-v1` connection: 1..12 contiguous rows (a page shortened to fit `FRAME`) |
 | owner stream total (`spaces-client/src/owner.rs:79`; `mousse-spaces-client/src/groups/requests.rs:1032`) | no total; page until `more` is false |
-| `sealed()` / `SealedEntry::decode` ≤ `ENTRY` (`wire/owner.rs:154`, `:179-180`) | unchanged until section 8 (sealed) |
+| `sealed()` / `SealedEntry::decode` ≤ `ENTRY` (`wire/owner.rs:154`, `:179-180`) | unchanged in R; removed by S2 (section 8.4) |
 | `KeeperReceipt::decode` (`owner.rs:559`, `approvals.rs:119`) | bounded by `FRAME` (`approvals.rs:111`) |
 | request chain `MAX_STEPS`/`MAX_VALUES`/`MAX_RECEIVERS`/`MAX_PASSES` on decode | no count; chain linking and signatures stay |
 | `role.list` / `right.read` `MAX_ROLES`, `MAX_NAMED` (`wire.rs:1733-1739`, `:1846-1847`) | no count, plus a decoder for the paged form |
@@ -312,7 +312,7 @@ fit one `send` frame, and 12 of them must fit one history page.
   - The body record is sent only to `long-body-v1` connections (history row field 6, event field 8).
   - Old readers and `unbounded-v1`-only readers see one row: the author's signed lead-in, with its explicit line.
   - Search and notifications use the full body on Stage L clients and the lead-in elsewhere.
-- Private replies follow section 8: deferred.
+- Private (sealed) replies over 16 KiB: Stage S2 (section 8.4).
 
 **Option B: split into several ordinary messages.** No new record kind. Old readers see N messages with an
 unmarked cut. Each part must be non-blank (`wire.rs:1269`), so whitespace runs across a split cannot be signed.
@@ -345,21 +345,146 @@ bodies):
   is committed.
 - Committed bodies and extensions follow the message's retention and deletion.
 
-## 8. Sealed content: deferred, with requirements
+## 8. Sealed content: stages S1 and S2
 
-Private replies (`spaces-client/src/private.rs:122`, `:155`, `:591-602`), owner-stream entries (`ENTRY`) and
-receipts (`groups/receipt_log.rs:137-138`, `:321-330`, `:415-423`) are sealed, so the server cannot see inside
-or degrade them. Their old readers are the owner's or the conversation readers' other devices, some of them old.
-They keep their old caps in this plan.
+Sealed content is read only by devices that hold a key: conversation readers' devices for private replies, the
+owner's devices for owner-stream entries (receipts and personal bot descriptions included). The server cannot
+see inside, so it cannot degrade an over-cap item. The plan below has the same three parts as the unsealed
+stages: writers exceed an old cap only inside a key whose every holder declared the ability; a marker outside
+the seal lets the server withhold from anyone else; and devices that cannot read get today's "unreadable" or
+"update required" view, never a broken page. Confidentiality is unchanged. Keys are still sealed only to
+enrolled, proof-checked devices, and the new records carry only feature names and digests, never content.
 
-A later design must cover each of these:
-- bind "may exceed" to the conversation epoch and its enrolled devices, inside the signed key record;
-- recheck at commit, because readers change (`private_add`, `spaces-store/src/private.rs:1036-1062`, moves the
-  epoch);
-- mark an over-cap sealed record outside the seal, so the server can withhold it from old devices and they can
-  show "update to read";
-- recover when a device is downgraded, offline or newly enrolled: rekey to a legacy epoch, or keep it out until
-  it updates.
+Facts this rests on:
+- A `KeyRecord` is decoded strictly (`spaces-seal/src/lib.rs:254-307`, `finish()`), and its header is the HPKE
+  `info` (`:203-221`). A new field would break every old device, so the shape stays v1 and the binding goes in a
+  separate signed record.
+- An old device already shows a reply as **unreadable**, not as an error, when it holds no key for that reply's
+  epoch (`spaces-client/src/private.rs:543-547`, `:588-592`). It still checks each entry's outer
+  `Message::verify` (`:577`), so the outer message must stay ≤ 16 KiB.
+- Sealed plaintexts are strict: the payload uses `finish()` (`private.rs:141-160`), and owner-entry JSON uses
+  `deny_unknown_fields` (`groups/personal.rs:265`, `groups/receipt_log.rs:66`, `:86`). An unknown kind or version
+  fails the whole read (`receipt_log.rs:325-327`). Over-cap content therefore never goes where an old device
+  decrypts it.
+- The server knows each connection's device key (`exchange.rs:1162`, `m.author != self.key`) and each enrolled
+  device's seal key (`DeviceKeys`, `spaces-core/src/wire/private.rs:618-662`).
+
+### 8.1 Records and frames (S1, feature and device ability `sealed-unbounded-v1`)
+
+- **Device abilities record**, signed by the device key, beside the enrollment proof (`private.rs:520-557`):
+  `mousse.spaces.private.abilities.v1` {1 domain, 2 group, 3 member, 4 device, 5 seal, 6 abilities (sorted
+  names), 7 issued}. It is sent with a new `private.abilities` command and stored per device. `private.devices`
+  returns it as `DeviceKey` field 5, but only to `sealed-unbounded-v1` connections (old decoders `finish()` each
+  item, `:653`). The server cannot forge it. If the server withholds it, the writer falls back to legacy: safe.
+- **Epoch abilities record**, signed by the key record's author: `mousse.spaces.private.epoch.v1` {1 domain,
+  2 group, 3 conversation, 4 epoch, 5 SHA-256 of the `KeyRecord`, 6 abilities, 7 SHA-256 of the sorted sealed-to
+  device keys}. It is sent with `private.rekey` / `private.start` as a new optional field and stored beside the
+  key record. It is returned only to declared connections. This record is the **epoch binding**, and the server's
+  copy is the **marker outside the seal**: an epoch either is capable or is not. There is no per-reply marker, so
+  no single reply reveals that it is large or has many mentions.
+- **Owner entries**: an owner-stream entry is its own one-entry epoch (a fresh key sealed to the owner's devices,
+  `spaces-core/src/wire/owner.rs:16-20`). `owner.append` gets an optional field 6 = the same epoch abilities
+  record. The server stores it as the entry's marker.
+
+### 8.2 Rules
+
+- **Writing.** A writer puts over-cap content inside a key only when that key has an epoch abilities record
+  listing the ability, and every sealed-to device has a verified abilities record listing it. Examples: 33+
+  mentions in a private payload, a receipt with 257+ readers or 4+ bot IDs.
+- **Recheck at commit**, in the same store transaction as the write:
+  - `private.rekey` / `private.start` / `owner.append` with an epoch record are refused unless field 5 matches
+    the key record and field 7 matches its sealed list;
+  - every sealed-to device must currently hold an abilities record with each listed ability;
+  - the sealed list must cover every currently enrolled device of every reader, minus devices the conversation's
+    recovery policy excludes (8.3).
+  - `private.send` into a capable epoch is refused with the existing `readers_changed` if any of that has changed
+    since (a reader or device added or removed, or a device downgraded). The client already rekeys on
+    `readers_changed`.
+- **Serving a connection without `sealed-unbounded-v1`:**
+  - a device that is not sealed to a capable epoch gets the entries as today and shows them as unreadable;
+  - a device that is sealed to it (a downgrade) gets `update_required` for that page;
+  - owner-stream pages with a marked entry get `update_required` on the first page (the stream is a hash chain
+    and cannot skip, `owner.rs:130-147`).
+- **Reading on a capable device.** Over-cap content found in an epoch without the ability is shown as one
+  unreadable reply, not a failed page. It is either a writer bug or a forgery.
+
+### 8.3 Recovery
+
+- **Downgraded device** (connects without declaring): the server drops that device's abilities record and sends
+  the existing `private` live event. The next send into a capable epoch gets `readers_changed`, and the writer
+  rekeys by the policy below. Pages of capable epochs sealed to that device get `update_required` ("update to
+  read"). Nothing is lost.
+- **Offline device**: nothing changes. It holds the epoch keys and catches up through legacy and capable epochs.
+  If it returns on an old build, it is a downgraded device.
+- **Newly enrolled device**: same as today for epochs sealed before it enrolled (unreadable). Its enrollment
+  moves the device set, so the next send gets `readers_changed` and a rekey: capable if it declared, otherwise
+  by the policy.
+- **Policy per conversation** (owner decision 7):
+  - **rekey to legacy** (recommended default): the new epoch has no abilities record and is sealed to every
+    device, and over-cap content is refused locally ("a reader's device must update");
+  - **exclude until updated**: the capable epoch is sealed only to capable devices, and old devices show the
+    new replies as unreadable, an existing view.
+- **Revocation mid-epoch** (a reader or device removed): unchanged. Removal already moves the epoch, and the
+  new epoch is evaluated from scratch.
+
+### 8.4 Large sealed items (S2, ability `sealed-long-v1`, after Stage L and S1)
+
+- **Private reply over 16 KiB.**
+  - The outer v1 message stays ≤ 16 KiB, so old devices still pass `Message::verify`. Its sealed lead-in payload
+    gains field 4 `{length, head, count}`, allowed only in capable epochs.
+  - The parts are encrypted under the same epoch key, with the AEAD bound to (group, conversation, message id,
+    epoch, part index).
+  - `head` is the hash chain of section 6 over the part ciphertexts. It is committed inside the seal, so the
+    server can neither reorder parts nor cut them short.
+  - Upload uses `part` and reading uses object-bound `part.read` (section 7). Access is rechecked as "reader of
+    that epoch at that sequence".
+  - Identity includes the body record (section 6).
+- **Owner entry over 32 KiB.** The entry stays ≤ `ENTRY` as a sealed lead plus field `{length, head, count}`.
+  The rest is parts under the entry's own key. A marked entry follows the serving rule above.
+- After S2, `ENTRY` and the private payload size are record bounds like the 16 KiB message record, not limits
+  on what a person can store.
+
+### 8.5 Each cap
+
+| Cap | Stage | How |
+|---|---|---|
+| Private reply mentions 32 (`spaces-client/src/private.rs:32`, `:122`, `:155`) | S1 | unbounded payload field 2 in capable epochs |
+| Private reply body 16 KiB inside the seal (`PAYLOAD`, `private.rs:35`) | S2 | sealed lead-in plus sealed parts |
+| Owner `ENTRY` 32 KiB (`wire/owner.rs:34`) | S2 | sealed lead plus parts; `ENTRY` becomes a record bound |
+| Receipt readers 256, bot IDs 3 (`groups/receipt_log.rs:123`, `:137`; `groups/receipts.rs:228`) | S1 | receipt `Row` version 1, written only in entries whose epoch record lists the ability; marked, so old owner devices get `update_required` for the receipt stream, never a page they reject |
+| Personal bot `MAX_ABOUT` 2,000 / `MAX_SKILLS` 256 (`groups/personal_io.rs:817-850`) | S1 up to one entry, S2 beyond | see below |
+| Group bot about / skills 4,096 B / 64 (`groups/roles.rs:382-383`) | R (removal) | not a storage cap. Any non-empty Group bot about or skills is refused right after (`roles.rs:403-411`: "Nothing native keeps a Group bot's about or skills"), so the check is dead and can go. Storing Group bot descriptions at all is a new feature (owner decision 8). |
+
+**Personal bot descriptions** need no device gating, because the legacy entry stays readable by everyone:
+- **Legacy entry.** The `Admission` entry (`groups/personal.rs:265-272`, strict) keeps `about` within 2,000
+  UTF-16 units and `skills` within 256. When the full description is longer, `about` is cut at a character
+  boundary and ends with a fixed marker line: "… The full description has N more characters and M more skills.
+  Update Mousse to see all of it." So an old device never shows a cut description as complete. Skills beyond
+  256 are counted in that line.
+- **Full description.** It goes in a separate named stream, `personal.profile.v1`, which old devices never open
+  (`owner::named_stream`). Its entry is {admission entry hash, about, skills}, written after the admission entry.
+  A Stage S1 reader shows the full version when the profile entry names the current admission entry's hash, and
+  the legacy one otherwise. S2 parts remove the 32 KiB bound on that entry.
+- **Editing.** An edit writes both entries again. A reader that sees a profile entry for an older admission
+  ignores it.
+
+### 8.6 Tests (focused first)
+
+- **Old-device fixtures**: frozen copies of today's `KeyRecord::decode`, `unpayload`, receipt `valid`, and the
+  `Admission` serde type read an S1/S2 server's replies for an undeclared device: unreadable, `update_required`,
+  or the marked legacy description, never a failed page.
+- **Bursts**: 33 and 320 mentions; 257 and 2,570 receipt readers; 4 and 40 bot IDs; 2,001 and 20,000
+  characters and 257 and 2,560 skills; 16 KiB + 1 and 1 MiB sealed bodies; 32 KiB + 1 and 1 MiB owner entries.
+- **Recheck at commit**: a device enrolls, downgrades or is removed between rekey and send → `readers_changed`;
+  an epoch record whose digests do not match → refused; an outsider or non-reader asking `part.read` → denied.
+- **Revocation mid-epoch**: removing a reader during a capable epoch moves the epoch; the removed device reads
+  nothing after it.
+- **Rekey**: an old device enrolls → the next send rekeys to legacy (default policy) and over-cap content is
+  refused locally; with the exclude policy, the old device sees the new replies as unreadable.
+- **Downgrade and offline**: a downgraded device holding a capable key gets `update_required` and its abilities
+  are dropped; an offline device catches up through legacy and capable epochs.
+- **Integrity**: a swapped, missing, reordered or truncated sealed part fails at that part; parts never decrypt
+  under another message's or part index's AAD.
 
 ## 9. Order, peers and tests
 
@@ -373,7 +498,11 @@ A later design must cover each of these:
 4. Server Stage W (store caps, degrade paths, paging, parts, `user_version` mark, echo). Plus deploys it to its
    nodes (no deployment here).
 5. Writers: client crates lift caps on echoing connections; apps lift composer caps in the same pin bump.
-6. Stage L, then sealed content, each after its own approval.
+6. Stage L.
+7. Stage S1 (sealed counts: private mentions, receipts, personal bot descriptions within one entry), after W.
+8. Stage S2 (large sealed items), after L and S1.
+
+Each of L, S1 and S2 needs its own approval.
 
 ### 9.2 What each peer does
 
@@ -381,7 +510,7 @@ A later design must cover each of these:
 |---|---|---|---|
 | Rust server | legacy admission everywhere | flags, degrade, paging, parts, mark, echo | body record, identity, chain checks |
 | Rust client crates | relaxed decoders, new-shape decoders, declare | writer caps lifted per sending connection | body upload, chained reads, outbox by reference |
-| Desktop | pin bump | pin bump, composer caps lifted by the app signal (9.3), Group bot about/skills (`groups/roles.rs:382-383`) | pin bump, lead-in then rest |
+| Desktop | pin bump | pin bump, composer caps lifted by the app signal (9.3) | pin bump, lead-in then rest; S1/S2: pin bump, description marker, unreadable/update views it already has |
 | Android | pin bump (Kotlin passes bytes) | as desktop | as desktop |
 | Plus | nothing | deploy to nodes; pass format unchanged | deploy |
 
@@ -447,8 +576,7 @@ Run focused tests first; reuse `spaces-store/tests/old_client.rs` (frozen old ch
 | Locator `MAX_INPUT` 4,096 B | Input format, not protocol |
 | `hello` field 2 `[1]`, Frame field 1 = 1, `mousse.spaces.v1` | Version markers; behaviour changes go through feature names |
 | Creator pairing `MAX_ATTEMPTS` 5 | Anti-guessing bound on a short secret |
-| Sealed content caps (private mentions, `ENTRY`, receipt `READERS`) | Until section 8 is designed and approved |
-| Receipt `bot_ids` 1..=3 | Follows the request chain length; goes with `MAX_PASSES` |
+| `ENTRY` 32 KiB and the sealed payload size, after S2 | Record bounds: larger content goes in sealed parts (section 8) |
 
 ## 11. Adjacent defects (not fixed here)
 
