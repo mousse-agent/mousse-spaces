@@ -874,8 +874,10 @@ impl Draft {
     }
     fn open(server: PublicKey, signed: Vec<u8>, meta: Option<Vec<u8>>) -> Result<Self> {
         let (message, digest) = Message::verify(&signed)?;
+        // A draft is outbound: its annotation goes to the server as saved,
+        // so it keeps the bounds every server admits, unlike a reader's.
         let meta = match meta {
-            Some(raw) => Some((Meta::verify(&raw, &message, digest)?, raw)),
+            Some(raw) => Some((wire::legacy::meta(&raw, &message, digest)?, raw)),
             None => None,
         };
         Ok(Self {

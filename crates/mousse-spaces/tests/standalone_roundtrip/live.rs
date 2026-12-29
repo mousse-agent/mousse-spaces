@@ -230,6 +230,99 @@ async fn a_reconnect_resumes_without_gaps_or_duplicates() {
     server.shutdown().await;
 }
 
+/// The next message event with its annotation's mention count.
+async fn mentioned(sub: &mut Subscription) -> (u64, String, usize) {
+    loop {
+        match timeout(WAIT, sub.next()).await.unwrap().unwrap() {
+            Event::Message {
+                seq, message, meta, ..
+            } => return (seq, message.text, meta.map_or(0, |m| m.mentions.len())),
+            Event::Changed { .. } | Event::Read { .. } => {}
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn annotated_messages_resume_from_a_saved_or_stale_cursor() {
+    let root = tempfile::tempdir().unwrap();
+    let (mina, jo) = (key(3), key(4));
+    let (server, group, general, jo_id) = group(root.path(), &mina, &jo).await;
+    let e = &server.endpoint;
+    let mut person = e.open(&jo, group).await.unwrap();
+    // Jo's own bots, active at once and mentionable in General.
+    let mut bots = Vec::new();
+    for n in 0..32u8 {
+        let bot = person
+            .command(
+                [40 + n; 16],
+                Action::RegisterBot {
+                    name: format!("Bot {n}"),
+                    key: key(100 + n).public_key(),
+                    owner: jo_id,
+                },
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        bots.push(bot);
+    }
+    // The most mentions a server admits, in every message.
+    async fn ask(client: &mut Client<'_>, channel: Id, text: &str, bots: &[Id]) {
+        let draft = client
+            .prepare_mentioning(channel, text, bots.to_vec())
+            .unwrap();
+        client
+            .transmit(&draft)
+            .await
+            .unwrap()
+            .acknowledge()
+            .await
+            .unwrap();
+    }
+    let (mut sub, _) = e
+        .open(&mina, group)
+        .await
+        .unwrap()
+        .subscribe(&[(general, 0)])
+        .await
+        .unwrap();
+    ask(&mut person, general, "m1", &bots).await;
+    assert_eq!(mentioned(&mut sub).await, (1, "m1".into(), 32));
+    let cursors = sub.cursors().to_vec();
+    drop(sub);
+    ask(&mut person, general, "m2", &bots).await;
+    ask(&mut person, general, "m3", &bots).await;
+    // From the saved cursor: only what was missed, annotations intact.
+    let (mut sub, heads) = e
+        .open(&mina, group)
+        .await
+        .unwrap()
+        .subscribe(&cursors)
+        .await
+        .unwrap();
+    assert_eq!(heads, [3]);
+    for n in 2..=3 {
+        assert_eq!(mentioned(&mut sub).await, (n, format!("m{n}"), 32));
+    }
+    drop(sub);
+    // From a stale cursor (behind what was already seen): everything again,
+    // in order, with no gap and nothing twice.
+    let (mut sub, _) = e
+        .open(&mina, group)
+        .await
+        .unwrap()
+        .subscribe(&[(general, 0)])
+        .await
+        .unwrap();
+    for n in 1..=3 {
+        assert_eq!(mentioned(&mut sub).await, (n, format!("m{n}"), 32));
+    }
+    assert!(timeout(Duration::from_millis(300), sub.next())
+        .await
+        .is_err());
+    server.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_slow_subscriber_is_closed_without_holding_up_others() {
     let root = tempfile::tempdir().unwrap();

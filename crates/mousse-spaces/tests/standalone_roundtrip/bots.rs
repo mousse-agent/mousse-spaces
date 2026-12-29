@@ -406,3 +406,134 @@ async fn a_purged_bot_reply_retried_exactly_returns_its_receipt() {
         .unwrap();
     assert_eq!((again.seq, again.committed), (first.seq, first.committed));
 }
+
+/// A saved outbox record whose annotation is replaced by one signed by `k`
+/// with these mentions, without the writer's bound of 32.
+fn with_mentions(record: &[u8], k: &SoftwareKey, mentions: &[Id], bot: Option<Id>) -> Vec<u8> {
+    use mousse_net_core::relay_hosted::records::SignedEnvelope;
+    use spaces_core::wire::{bytes, key as public, pack, text, Fields, Message, Value::*};
+    let mut f = Fields::decode(record).unwrap();
+    let server = f.bytes(1).unwrap();
+    let signed = f.bytes(2).unwrap();
+    let (m, digest) = Message::verify(&signed).unwrap();
+    let ids = mentions.iter().map(|id| Bytes(id.to_vec())).collect();
+    let mut fields = vec![
+        (1, text("mousse-spaces-message-meta-v1")),
+        (2, Uint(1)),
+        (3, bytes(&m.group)),
+        (4, bytes(&m.channel)),
+        (5, bytes(&m.id)),
+        (6, bytes(&digest)),
+        (7, public(m.author)),
+        (8, Array(ids)),
+    ];
+    if let Some(bot) = bot {
+        fields.push((9, bytes(&bot)));
+    }
+    let record = pack(fields);
+    let signature = k.sign_raw(&record);
+    let meta = SignedEnvelope { record, signature }.encode();
+    pack(vec![
+        (1, Bytes(server)),
+        (2, Bytes(signed)),
+        (3, Bytes(meta)),
+    ])
+}
+
+#[tokio::test]
+async fn a_saved_draft_or_reply_over_32_mentions_is_refused_before_sending() {
+    let root = tempfile::tempdir().unwrap();
+    let (mina, jo) = (key(3), key(4));
+    let mut store = Service::open(root.path()).unwrap();
+    let g = store.create(&mina, [1; 16], "Atlas", "Mina").unwrap();
+    let jo_id = store
+        .session(g.group, &mina)
+        .unwrap()
+        .apply(
+            [2; 16],
+            1,
+            Command::Admit {
+                display: "Jo".into(),
+                admin: false,
+                key: jo.public_key(),
+            },
+        )
+        .unwrap()
+        .id;
+    drop(store);
+    let server = Keys::generate().start(root.path()).await;
+    let e = &server.endpoint;
+    let mut person = e.open(&jo, g.group).await.unwrap();
+    // Jo's own 32 bots, active at once; everyone may ask the first.
+    let mut bots = Vec::new();
+    for n in 0..32u8 {
+        let action = Action::RegisterBot {
+            name: format!("Bot {n}"),
+            key: key(100 + n).public_key(),
+            owner: jo_id,
+        };
+        bots.push(person.command([40 + n; 16], action).await.unwrap().unwrap());
+    }
+    let mut owner = e.open(&mina, g.group).await.unwrap();
+    owner.command([90; 16], everyone(bots[0])).await.unwrap();
+    let mut sorted = bots.clone();
+    sorted.sort_unstable();
+    let mut over = sorted.clone();
+    over.push([0xff; 16]);
+
+    // A person's saved draft: 32 mentions restore and send.
+    let draft = person
+        .prepare_mentioning(g.general, "ask", bots.clone())
+        .unwrap();
+    let restored = person
+        .restore_draft(&draft.record(), g.general, "ask")
+        .unwrap();
+    let ask = restored.id();
+    person
+        .transmit(&restored)
+        .await
+        .unwrap()
+        .acknowledge()
+        .await
+        .unwrap();
+    // 33 are refused locally, as before readers were relaxed, from memory
+    // and from a saved file, and nothing reaches the server.
+    let draft = person.prepare(g.general, "too many").unwrap();
+    let record = with_mentions(&draft.record(), &jo, &over, None);
+    assert!(matches!(
+        person.restore_draft(&record, g.general, "too many"),
+        Err(Error::Invalid)
+    ));
+    let file = root.path().join("outbox-draft");
+    std::fs::write(&file, &record).unwrap();
+    assert!(matches!(Draft::load(&file), Err(Error::Invalid)));
+    assert_eq!(person.history(g.general, None).await.unwrap().head, 1);
+
+    // A bot's saved reply: 32 mentions restore and send; 33 are refused.
+    let bot_key = key(100);
+    let mut runner = e.open_bot(&bot_key, g.group).await.unwrap();
+    let reply = runner
+        .prepare_reply(g.general, "done", bots.clone())
+        .unwrap();
+    let restored = runner
+        .restore_reply(&reply.record(), g.general, "done")
+        .unwrap();
+    runner
+        .transmit_reply(&restored, Some(ask))
+        .await
+        .unwrap()
+        .acknowledge()
+        .await
+        .unwrap();
+    let reply = runner.prepare_reply(g.general, "again", vec![]).unwrap();
+    let record = with_mentions(&reply.record(), &bot_key, &over, Some(bots[0]));
+    assert!(matches!(
+        runner.restore_reply(&record, g.general, "again"),
+        Err(Error::Invalid)
+    ));
+    // The same record with 32 mentions is the bot's own and restores.
+    let record = with_mentions(&reply.record(), &bot_key, &sorted, Some(bots[0]));
+    assert!(runner.restore_reply(&record, g.general, "again").is_ok());
+    assert_eq!(person.history(g.general, None).await.unwrap().head, 2);
+    server.shutdown().await;
+}
