@@ -17,8 +17,9 @@ use crate::{limits::measure, Connection, Result};
 use rusqlite::OptionalExtension;
 
 /// Counted tables, the fixed bytes of a row and the column whose length is
-/// added. Must charge what `usage_v1.sql` and `bots::usage_bytes` count.
-const CHARGES: [(&str, u32, Option<&str>); 15] = [
+/// added. Must charge what `usage_v1.sql`, `bots::usage_bytes` and
+/// `reactions::usage_bytes` count.
+const CHARGES: [(&str, u32, Option<&str>); 17] = [
     ("space", 26, Some("name")),
     ("members", 18, Some("display")),
     ("devices", 98, None),
@@ -35,6 +36,8 @@ const CHARGES: [(&str, u32, Option<&str>); 15] = [
     ("message_meta", 32, Some("signed")),
     ("mentions", 40, None),
     ("bot_receipts", 80, None),
+    ("reactions", crate::reactions::REACTION_BYTES, Some("emoji")),
+    ("reaction_versions", crate::reactions::VERSION_BYTES, None),
 ];
 
 fn triggers(table: &str, fixed: u32, column: Option<&str>) -> String {

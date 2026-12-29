@@ -14,5 +14,6 @@ SELECT (SELECT count(*) FROM members WHERE active),
      + (SELECT coalesce(sum(98 + length(CAST(display AS BLOB))),0) FROM pending)
      + 81 * ?1
      + (SELECT coalesce(sum(169 + length(signed)),0) FROM messages)
-     -- Bot annotations, mention rows and reply receipts (tables added lazily).
+     -- Bot annotations, mention rows, reply receipts, reactions and reaction
+     -- versions (tables added lazily).
      + ?2
