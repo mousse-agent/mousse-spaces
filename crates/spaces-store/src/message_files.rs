@@ -480,6 +480,16 @@ pub(crate) fn attach(
     Ok(())
 }
 
+/// The column that returns a message's signed file record, if any, for a
+/// query whose `messages` row is named `alias`.
+pub(crate) fn record_column(db: &Connection, alias: &str) -> Result<String> {
+    Ok(if has_table(db, "message_files")? {
+        format!("(SELECT signed FROM message_files WHERE message={alias}.id)")
+    } else {
+        "NULL".into()
+    })
+}
+
 /// Drop every upload, for a deleted Group whose messages are gone.
 pub(crate) fn forget(db: &Connection) -> Result<()> {
     if has_table(db, "file_uploads")? {
