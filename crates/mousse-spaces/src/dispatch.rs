@@ -398,6 +398,9 @@ pub(crate) struct Features {
     pub(crate) personal: bool,
     /// The client reads the `private` live event (`private-v0`).
     pub(crate) private: bool,
+    /// Files (`files-v1`): `file.*` frames, `send` fields 3 and 4, and the
+    /// file record on history and mention rows.
+    pub(crate) files: bool,
 }
 
 pub(crate) enum State {
@@ -851,6 +854,9 @@ impl Engine {
                         private: names
                             .iter()
                             .any(|n| matches!(n, Text(t) if t == wire::FEATURE_PRIVATE)),
+                        files: names
+                            .iter()
+                            .any(|n| matches!(n, Text(t) if t == wire::FEATURE_FILES)),
                     },
                     _ => return Err(wire::Invalid.into()),
                 };
@@ -882,6 +888,8 @@ impl Engine {
                 // verified genesis gets none of them.
                 echoed.push(Text(wire::FEATURE_PRIVATE.into()));
                 echoed.push(Text(wire::owner::FEATURE_OWNER_STREAM.into()));
+                // Files: every server that keeps them echoes them.
+                echoed.push(Text(wire::FEATURE_FILES.into()));
                 let body = pack(vec![
                     (1, Bytes(c.signed(&self.signing))),
                     (2, Array(echoed)),
@@ -1096,6 +1104,7 @@ impl Engine {
                                 now,
                                 features.floor,
                                 features.roles,
+                                features.files,
                             )?;
                             return Ok(("ok", body));
                         }
@@ -1126,6 +1135,7 @@ impl Engine {
                             now,
                             features.floor,
                             features.roles,
+                            features.files,
                         )?;
                         return Ok(("ok", body));
                     }
@@ -1561,14 +1571,28 @@ impl Engine {
                         pack(result)
                     }
                     "send" => {
-                        let (signed, meta) = crate::bot::send_body(&r.body)?;
-                        let ack = session.send_with(&signed, meta.as_deref(), now)?;
+                        let (signed, meta, files) = crate::bot::send_body(&r.body)?;
+                        let ack = match files {
+                            None => session.send_with(&signed, meta.as_deref(), now)?,
+                            // Only a connection that declared files sends them.
+                            Some(_) if !features.files => return Err(wire::Invalid.into()),
+                            Some((record, uploads)) => session.send_files(
+                                &signed,
+                                meta.as_deref(),
+                                &record,
+                                &uploads,
+                                now,
+                            )?,
+                        };
                         pack(vec![
                             (1, bytes(&ack.id)),
                             (2, Uint(ack.seq)),
                             (3, Uint(ack.seq)),
                             (4, Uint(ack.committed)),
                         ])
+                    }
+                    "file.begin" | "file.part" | "file.read" if features.files => {
+                        crate::files::respond(&session, kind, &r.body, now)?
                     }
                     "history" => {
                         let mut f = Fields::decode(&r.body)?;
@@ -1580,7 +1604,10 @@ impl Engine {
                         };
                         let limit = count(&mut f, 3)?;
                         f.finish()?;
-                        let page = session.history(channel, before, limit)?;
+                        let mut page = session.history(channel, before, limit)?;
+                        page.rows = crate::bot::fit(page.rows, |r| {
+                            crate::bot::entry_size(r, features.files)
+                        });
                         // A client that cannot read a page with a retention gap
                         // gets a clear error, never a page it rejects.
                         if page.floor > 0 && !features.floor {
@@ -1593,7 +1620,11 @@ impl Engine {
                         if let Some(row) = page.rows.last().filter(|r| r.seq > page.floor + 1) {
                             result.push((2, Uint(row.seq)))
                         }
-                        let rows = page.rows.into_iter().map(crate::bot::history_row).collect();
+                        let rows = page
+                            .rows
+                            .into_iter()
+                            .map(|r| crate::bot::history_row(r, features.files))
+                            .collect();
                         result.push((1, Array(rows)));
                         pack(result)
                     }

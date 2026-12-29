@@ -4,6 +4,7 @@ mod admin;
 mod approvals;
 mod bot;
 mod dispatch;
+mod files;
 mod gate;
 pub mod gate_config;
 mod genesis;
@@ -858,6 +859,10 @@ async fn session(
                     | "requests.check"
                     | "log.since"
                     | "log.head"
+                    // Files (`files-v1`).
+                    | "file.begin"
+                    | "file.part"
+                    | "file.read"
             )
         }) else {
             let _ = timeout(
@@ -875,6 +880,10 @@ async fn session(
             frame.kind.as_str(),
             "channel.list" | "group.roster" | "channel.roster" | "bot.pending" | "command.part"
         ) {
+            left += 1;
+        }
+        // So is each chunk of a file, so one connection carries a whole file (D4).
+        if matches!(frame.kind.as_str(), "file.part" | "file.read") {
             left += 1;
         }
         if frame.kind == "pending.find" && !finds.allow(peer) {

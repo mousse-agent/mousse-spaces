@@ -28,6 +28,7 @@ pub(crate) fn respond(
     now: u64,
     floor_ok: bool,
     roles_ok: bool,
+    files_ok: bool,
 ) -> Result<Vec<u8>> {
     Ok(match kind {
         "channel.list" => {
@@ -45,7 +46,8 @@ pub(crate) fn respond(
             };
             let limit = count(&mut f, 3)?;
             f.finish()?;
-            let page = session.history(channel, before, limit)?;
+            let mut page = session.history(channel, before, limit)?;
+            page.rows = fit(page.rows, |r| entry_size(r, files_ok));
             // As for people: a client that cannot read a retention gap gets
             // a clear error, and one that can gets the floor.
             if page.floor > 0 && !floor_ok {
@@ -58,7 +60,11 @@ pub(crate) fn respond(
             if let Some(row) = page.rows.last().filter(|r| r.seq > page.floor + 1) {
                 result.push((2, Uint(row.seq)))
             }
-            let rows = page.rows.into_iter().map(history_row).collect();
+            let rows = page
+                .rows
+                .into_iter()
+                .map(|r| history_row(r, files_ok))
+                .collect();
             result.push((1, Array(rows)));
             pack(result)
         }
@@ -71,7 +77,15 @@ pub(crate) fn respond(
             };
             let limit = count(&mut f, 2)?;
             f.finish()?;
-            let rows = session.mentions(after, limit)?;
+            let rows = fit(session.mentions(after, limit)?, |m| {
+                m.signed.len()
+                    + m.meta.len()
+                    + if files_ok {
+                        m.files.as_ref().map_or(0, Vec::len)
+                    } else {
+                        0
+                    }
+            });
             // The newest cursor lets a fresh runner skip catch-up mentions.
             let mut result = vec![(3, Uint(session.mention_head()?))];
             if let Some(last) = rows.last() {
@@ -92,11 +106,22 @@ pub(crate) fn respond(
                     if roles_ok {
                         row.push((7, Uint(u64::from(m.allowed))));
                     }
+                    // The file record, as on history rows (`files-v1`).
+                    if let (true, Some(files)) = (files_ok, m.files) {
+                        row.push((8, Bytes(files)));
+                    }
                     Map(row)
                 })
                 .collect();
             result.push((1, Array(rows)));
             pack(result)
+        }
+        // A bot reads the files of a mention of it (`files-v1`), and never uploads.
+        "file.read" if files_ok => {
+            crate::files::read(
+                &r.body,
+                |c, m, i, o| Ok(session.file_read(c, m, i, o, now)?),
+            )?
         }
         "send" => {
             let (signed, meta, reply_to, authorization) = bot_send_body(&r.body)?;
@@ -184,7 +209,16 @@ fn bot_send_body(body: &[u8]) -> Result<BotSend> {
     Ok((signed, meta, reply_to, authorization))
 }
 
-pub(crate) fn send_body(body: &[u8]) -> Result<(Vec<u8>, Option<Vec<u8>>)> {
+/// A person's `send`: the signed message, its annotation and, with
+/// `files-v1`, the signed file record (field 3) with its upload IDs in record
+/// order (field 4). Fields 3 and 4 come together or not at all.
+type PersonSend = (
+    Vec<u8>,
+    Option<Vec<u8>>,
+    Option<(Vec<u8>, Vec<spaces_core::Id>)>,
+);
+
+pub(crate) fn send_body(body: &[u8]) -> Result<PersonSend> {
     let mut f = Fields::decode(body)?;
     let signed = f.bytes(1)?;
     let meta = match f.optional(2) {
@@ -192,12 +226,59 @@ pub(crate) fn send_body(body: &[u8]) -> Result<(Vec<u8>, Option<Vec<u8>>)> {
         Some(Bytes(raw)) => Some(raw),
         Some(_) => return Err(wire::Invalid.into()),
     };
+    let files = match (f.optional(3), f.optional(4)) {
+        (None, None) => None,
+        (Some(Bytes(record)), Some(Array(ids)))
+            if record.len() <= wire::files::RECORD && ids.len() <= wire::files::MAX_FILES =>
+        {
+            let uploads = ids
+                .into_iter()
+                .map(|v| match v {
+                    Bytes(raw) => raw.try_into().map_err(|_| wire::Invalid),
+                    _ => Err(wire::Invalid),
+                })
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            Some((record, uploads))
+        }
+        _ => return Err(wire::Invalid.into()),
+    };
     f.finish()?;
-    Ok((signed, meta))
+    Ok((signed, meta, files))
+}
+
+/// The longest prefix of a page's rows whose signed bytes fit one reply
+/// frame, and always the first row. With file records (up to
+/// `files::RECORD` each) twelve rows can outgrow a frame; the page's cursor
+/// then names the last row kept, so the next page goes on from there.
+pub(crate) fn fit<T>(mut rows: Vec<T>, size: impl Fn(&T) -> usize) -> Vec<T> {
+    let budget = wire::FRAME - 8 * 1024;
+    let mut used = 0;
+    let keep = rows
+        .iter()
+        .take_while(|r| {
+            used += size(r) + 64;
+            used <= budget
+        })
+        .count()
+        .max(1);
+    rows.truncate(keep);
+    rows
+}
+
+/// Bytes a history row puts in a reply.
+pub(crate) fn entry_size(r: &spaces_store::Entry, files_ok: bool) -> usize {
+    r.signed.len()
+        + r.meta.as_ref().map_or(0, Vec::len)
+        + if files_ok {
+            r.files.as_ref().map_or(0, Vec::len)
+        } else {
+            0
+        }
 }
 
 /// One history row. Older clients read fields 1-3 and ignore the annotation.
-pub(crate) fn history_row(r: spaces_store::Entry) -> wire::Value {
+/// The file record (field 5) goes only to a connection with `files-v1`.
+pub(crate) fn history_row(r: spaces_store::Entry, files_ok: bool) -> wire::Value {
     let mut row = vec![
         (1, Uint(r.seq)),
         (2, Uint(r.committed)),
@@ -205,6 +286,9 @@ pub(crate) fn history_row(r: spaces_store::Entry) -> wire::Value {
     ];
     if let Some(meta) = r.meta {
         row.push((4, Bytes(meta)));
+    }
+    if let (true, Some(files)) = (files_ok, r.files) {
+        row.push((5, Bytes(files)));
     }
     Map(row)
 }
