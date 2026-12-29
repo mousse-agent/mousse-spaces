@@ -5,6 +5,7 @@ pub mod bot_keys;
 pub mod directory;
 pub mod files;
 pub mod genesis;
+pub mod legacy;
 pub mod local;
 pub mod owner;
 pub mod private;
@@ -1284,10 +1285,12 @@ impl Message {
     }
 }
 
-/// Most bots one message can mention.
+/// Most bots one message can mention when this client writes it. Readers
+/// accept more ([`Meta::verify`]); servers admit at most [`legacy::MENTIONS`].
 pub const MAX_MENTIONS: usize = 32;
-/// Largest signed annotation. A `send` frame carries one message envelope
-/// (at most `MESSAGE + 512`) and one annotation, so its cap is `MESSAGE + 2048`.
+/// Largest signed annotation this client writes. A `send` frame carries one
+/// message envelope (at most `MESSAGE + 512`) and one annotation, so its cap
+/// is `MESSAGE + 2048`.
 pub const META: usize = 1024;
 
 /// Bot fields for one message, signed by the message's author as a separate
@@ -1343,9 +1346,10 @@ impl Meta {
         ensure(signed.len() <= META)?;
         Ok(signed)
     }
-    /// Verify an annotation against the message it claims to describe.
+    /// Verify an annotation against the message it claims to describe. A
+    /// reader's bound is the frame the annotation arrived in, not a mention
+    /// count; a server admits one only through [`legacy::meta`].
     pub fn verify(raw: &[u8], message: &Message, digest: Hash) -> Result<Self> {
-        ensure(raw.len() <= META)?;
         let env = SignedEnvelope::decode(raw).map_err(|_| Invalid)?;
         let mut f = Fields::decode(&env.record)?;
         ensure(f.text(1)? == "mousse-spaces-message-meta-v1" && f.uint(2)? == 1)?;
@@ -1355,7 +1359,7 @@ impl Meta {
             message: f.fixed(5)?,
             digest: f.fixed(6)?,
             author: public(&mut f, 7)?,
-            mentions: read_ids(&mut f, 8, MAX_MENTIONS)?,
+            mentions: read_ids(&mut f, 8, usize::MAX)?,
             bot: optional_id(&mut f, 9)?,
         };
         f.finish()?;
@@ -1459,6 +1463,92 @@ mod tests {
         };
         assert!(too_many.signed_with(&k).is_err());
     }
+    /// An annotation with these mention values, signed by `k` but without the
+    /// writer's bounds.
+    fn raw_annotation(k: &SoftwareKey, m: &Message, digest: Hash, mentions: Vec<Value>) -> Vec<u8> {
+        let fields = vec![
+            (1, text("mousse-spaces-message-meta-v1")),
+            (2, Uint(1)),
+            (3, bytes(&m.group)),
+            (4, bytes(&m.channel)),
+            (5, bytes(&m.id)),
+            (6, bytes(&digest)),
+            (7, key(m.author)),
+            (8, Array(mentions)),
+        ];
+        signer::envelope(k, k.public_key(), m.group, Purpose::Message, pack(fields)).unwrap()
+    }
+    fn mention_values(count: usize) -> Vec<Value> {
+        (0..count as u16)
+            .map(|n| {
+                let mut id = [0; 16];
+                id[..2].copy_from_slice(&n.to_be_bytes());
+                Bytes(id.to_vec())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn readers_accept_any_mention_count_and_servers_admit_the_old_bounds() {
+        let k = SoftwareKey::from_secret_bytes(&[1; 32]).unwrap();
+        let message = Message {
+            group: [2; 16],
+            channel: [3; 16],
+            id: [4; 16],
+            member: [5; 16],
+            author: k.public_key(),
+            created: 1,
+            text: "hi".into(),
+        };
+        let (_, digest) = Message::verify(&message.signed(&k).unwrap()).unwrap();
+        let at = |count| raw_annotation(&k, &message, digest, mention_values(count));
+        // The old cap is still what a server admits, and what this client writes.
+        let max = at(legacy::MENTIONS);
+        assert_eq!(
+            Meta::verify(&max, &message, digest).unwrap().mentions.len(),
+            32
+        );
+        assert!(legacy::meta(&max, &message, digest).is_ok());
+        // Old cap + 1, past 1,024 bytes, and 10 times the old cap: readers
+        // accept them; admission refuses them with the old error.
+        for count in [33, 64, 320] {
+            let raw = at(count);
+            assert_eq!(raw.len() <= legacy::META, count == 33);
+            let meta = Meta::verify(&raw, &message, digest).unwrap();
+            assert_eq!(meta.mentions.len(), count);
+            assert!(matches!(legacy::meta(&raw, &message, digest), Err(Invalid)));
+            assert!(meta.signed_with(&k).is_err());
+        }
+        // Malformed annotations stay refused by both, at any size.
+        let id = |b: u8| Bytes(vec![b; 16]);
+        let mut big = mention_values(40);
+        big.push(id(0));
+        let bad = [
+            vec![id(2), id(1)],
+            vec![id(1), id(1)],
+            vec![Bytes(vec![1; 15])],
+            vec![Text("x".into())],
+            big,
+        ];
+        for mentions in bad {
+            let raw = raw_annotation(&k, &message, digest, mentions);
+            assert!(Meta::verify(&raw, &message, digest).is_err());
+            assert!(legacy::meta(&raw, &message, digest).is_err());
+        }
+        let raw = at(320);
+        assert!(Meta::verify(&raw, &message, [9; 32]).is_err());
+        let other = SoftwareKey::from_secret_bytes(&[7; 32]).unwrap();
+        let forged = SignedEnvelope {
+            record: SignedEnvelope::decode(&raw).unwrap().record,
+            signature: other.sign_raw(&SignedEnvelope::decode(&raw).unwrap().record),
+        }
+        .encode();
+        assert!(Meta::verify(&forged, &message, digest).is_err());
+        let mut cut = raw.clone();
+        cut.pop();
+        assert!(Meta::verify(&cut, &message, digest).is_err());
+    }
+
     #[test]
     fn permissions_require_exact_flags_member_and_revision() {
         let device = SoftwareKey::from_secret_bytes(&[1; 32]).unwrap();

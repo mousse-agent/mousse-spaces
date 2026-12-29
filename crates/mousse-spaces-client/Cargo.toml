@@ -33,3 +33,8 @@ mousse-spaces = { path = "../mousse-spaces", features = ["test-keeper"] }
 spaces-store.workspace = true
 tempfile.workspace = true
 rcgen = { version = "0.14", default-features = false, features = ["ring"] }
+
+# Its unit tests run with the crate's.
+[[example]]
+name = "group_probe"
+test = true

@@ -9,7 +9,7 @@ use rusqlite::{
     TransactionBehavior::{Deferred, Immediate},
 };
 use spaces_core::{
-    wire::{directory, Action, Login, Message, Meta, Mutation, Pending, PendingState, Proof, MAX},
+    wire::{directory, Action, Login, Message, Mutation, Pending, PendingState, Proof, MAX},
     Command,
     Error::*,
     PublicKey, Selection,
@@ -1295,7 +1295,7 @@ impl Session<'_> {
             .transpose()
             .map_err(|_| Error::Request)?;
         let annotation = meta
-            .map(|raw| Meta::verify(raw, &m, digest))
+            .map(|raw| spaces_core::wire::legacy::meta(raw, &m, digest))
             .transpose()
             .map_err(|_| Denied)?;
         let bot = annotation.as_ref().and_then(|a| a.bot);
