@@ -5,7 +5,7 @@ use spaces_core::{
     wire, PublicKey,
 };
 use std::{
-    collections::{BTreeSet, HashMap, VecDeque},
+    collections::{BTreeSet, HashMap},
     path::Path,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -206,12 +206,12 @@ struct Inner {
     active: HashMap<[u8; 32], u64>,
     /// `active` ordered by when each ends, to drop only those that ended.
     ends: BTreeSet<(u64, [u8; 32])>,
-    /// Sequence number of each endpoint's latest denial, kept after undeny
-    /// for `HISTORY_MS`.
-    last: HashMap<[u8; 32], u64>,
-    /// Every denial of the last `HISTORY_MS` as (time in Unix ms, sequence,
-    /// endpoint), in sequence order, to drop only those that are too old.
-    made: VecDeque<(u64, u64, [u8; 32])>,
+    /// Sequence number and time (Unix ms) of each endpoint's latest
+    /// denial, kept after undeny for `HISTORY_MS`.
+    last: HashMap<[u8; 32], (u64, u64)>,
+    /// `last` ordered by time, one entry per endpoint, to drop only those
+    /// that are too old. A repeated denial replaces its endpoint's entry.
+    made: BTreeSet<(u64, u64, [u8; 32])>,
     /// Highest sequence expired from `last`: older sessions close.
     floor: u64,
     seq: u64,
@@ -227,23 +227,17 @@ impl Inner {
             self.ends.pop_first();
             self.active.remove(&endpoint);
         }
-        while let Some(&(at, seq, endpoint)) = self.made.front() {
-            // An earlier clock reading keeps a later entry a little longer.
+        while let Some(&(at, seq, endpoint)) = self.made.first() {
             if now.saturating_sub(at) < HISTORY_MS {
                 break;
             }
-            self.made.pop_front();
-            if self.last.get(&endpoint) == Some(&seq) {
-                self.last.remove(&endpoint);
-            }
+            self.made.pop_first();
+            self.last.remove(&endpoint);
             self.floor = self.floor.max(seq);
         }
         // After a burst, give back what is no longer used.
         shrink_map(&mut self.active);
         shrink_map(&mut self.last);
-        if self.made.capacity() > 4 * self.made.len() + 64 {
-            self.made.shrink_to(2 * self.made.len());
-        }
     }
 }
 
@@ -297,8 +291,11 @@ impl Denials {
             g.ends.insert((until, endpoint));
             g.seq += 1;
             let seq = g.seq;
-            g.last.insert(endpoint, seq);
-            g.made.push_back((now, seq, endpoint));
+            // The newer denial covers every session the older one did.
+            if let Some((old, at)) = g.last.insert(endpoint, (seq, now)) {
+                g.made.remove(&(at, old, endpoint));
+            }
+            g.made.insert((now, seq, endpoint));
             seq
         };
         self.changed.send_replace(seq);
@@ -327,7 +324,7 @@ impl Denials {
     /// Whether `endpoint` was denied after sequence `seen`.
     pub fn denied_since(&self, endpoint: &[u8; 32], seen: u64) -> bool {
         let g = self.lock();
-        g.floor > seen || g.last.get(endpoint).is_some_and(|s| *s > seen)
+        g.floor > seen || g.last.get(endpoint).is_some_and(|(s, _)| *s > seen)
     }
     pub fn len(&self) -> usize {
         self.lock().active.len()
@@ -498,7 +495,7 @@ mod tests {
         {
             let g = d.lock();
             assert!(g.last.is_empty() && g.made.is_empty());
-            assert!(g.last.capacity() < 1024 && g.made.capacity() < 1024);
+            assert!(g.last.capacity() < 1024);
         }
         d.deny([1; 32], end + HISTORY_MS + 100, end + HISTORY_MS)
             .unwrap();
@@ -511,6 +508,29 @@ mod tests {
         // and still hears of later ones.
         assert!(d.denied_since(&[1; 32], between));
         assert!(!d.denied_since(&[1; 32], after));
+    }
+
+    #[test]
+    fn a_repeated_denial_keeps_one_history_entry() {
+        let d = Denials::default();
+        let before = d.seq();
+        for n in 0..10_000u64 {
+            d.deny([1; 32], 200 + n, 100 + n).unwrap();
+        }
+        let between = d.seq();
+        {
+            let g = d.lock();
+            assert_eq!((g.last.len(), g.made.len()), (1, 1));
+        }
+        // Sessions from before any of them still close.
+        assert!(d.denied_since(&[1; 32], before));
+        assert!(d.denied_since(&[1; 32], between - 1));
+        assert!(!d.denied_since(&[1; 32], between));
+        // Once the latest is older than the window, one step forgets it.
+        assert!(!d.denied(&[2; 32], 100 + 9_999 + HISTORY_MS));
+        let g = d.lock();
+        assert!(g.last.is_empty() && g.made.is_empty());
+        assert_eq!(g.floor, between);
     }
 
     #[test]
