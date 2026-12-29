@@ -858,3 +858,108 @@ fn rule_4_a_foreign_list_never_links() {
     assert_eq!(policy(f.link(&r(), &foreign, T0).unwrap_err()), Denied);
     assert_eq!(f.devices(), before);
 }
+
+/// Two redemptions racing on one challenge, by the same key and secret:
+/// exactly one links, the other gets the retry answer (the same identity),
+/// and only one device is stored.
+#[test]
+fn a_concurrent_redemption_on_one_challenge_links_once() {
+    let f = setup();
+    f.issue(&key(1), TAG_R, TICKET, &SECRET, T0).unwrap();
+    let c = f.challenge(&r(), TICKET, T0).unwrap();
+    let body = f.redeem_body(&r(), &r_list(T0), Some(c));
+    let before = f.devices();
+    let start = std::sync::Barrier::new(2);
+    let answers: Vec<Redemption> = std::thread::scope(|scope| {
+        let race = || {
+            let body = body.clone();
+            let start = &start;
+            let f = &f;
+            scope.spawn(move || {
+                start.wait();
+                f.redeem_with(&r(), body, T0).unwrap()
+            })
+        };
+        let (a, b) = (race(), race());
+        vec![a.join().unwrap(), b.join().unwrap()]
+    });
+    assert_eq!(answers[0], answers[1]);
+    assert_eq!(answers[0].state, Linked::Active);
+    assert_eq!(f.devices(), before + 1);
+    assert_eq!(f.count("SELECT count(*) FROM ticket_challenges"), 0);
+}
+
+/// Two different computers racing on one ticket, each with its own
+/// challenge: exactly one links; the loser is refused and stores nothing.
+#[test]
+fn concurrent_redemptions_by_two_keys_link_exactly_one() {
+    let f = setup();
+    let s = key(52);
+    f.refresh(&key(1), &list(3, T0 + 20 * HOUR, &[&key(1), &r(), &s]), T0)
+        .unwrap();
+    f.issue(&key(1), TAG_R, TICKET, &SECRET, T0).unwrap();
+    let l = list(3, T0 + 20 * HOUR, &[&key(1), &r(), &s]);
+    let bodies: Vec<(SoftwareKey, Redeem)> = [r(), s]
+        .into_iter()
+        .map(|k| {
+            let c = f.challenge(&k, TICKET, T0).unwrap();
+            let body = f.redeem_body(&k, &l, Some(c));
+            (k, body)
+        })
+        .collect();
+    let before = f.devices();
+    let start = std::sync::Barrier::new(2);
+    let results: Vec<Result<Redemption>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = bodies
+            .iter()
+            .map(|(k, body)| {
+                let (start, f) = (&start, &f);
+                scope.spawn(move || {
+                    start.wait();
+                    f.redeem_with(k, body.clone(), T0)
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 1);
+    let loser = results
+        .into_iter()
+        .find(|r| r.is_err())
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(policy(loser), Denied);
+    assert_eq!(f.devices(), before + 1);
+    assert_eq!(f.count("SELECT count(*) FROM ticket_challenges"), 0);
+}
+
+/// Plus fixture: an envelope whose `issued_at` is ahead of the server's
+/// clock by more than the skew is refused; within it, accepted.
+#[test]
+fn a_proof_issued_in_the_future_is_refused() {
+    use super::testing::{fresh_envelope_at, SKEW};
+    let f = setup();
+    f.issue(&key(1), TAG_R, TICKET, &SECRET, T0).unwrap();
+    let l = r_list(T0);
+    let c = f.challenge(&r(), TICKET, T0).unwrap();
+    let mut body = f.redeem_body(&r(), &l, Some(c));
+    body.fresh = Some(fresh_envelope_at(
+        &chain()[0],
+        &c,
+        &l,
+        T0 + SKEW + 1,
+        endpoint_of(&r()),
+    ));
+    assert_eq!(
+        refusal(f.redeem_with(&r(), body.clone(), T0).unwrap_err()),
+        Refusal::FreshProofInvalid
+    );
+    body.fresh = Some(fresh_envelope_at(
+        &chain()[0],
+        &c,
+        &l,
+        T0 + SKEW,
+        endpoint_of(&r()),
+    ));
+    f.redeem_with(&r(), body, T0).unwrap();
+}
