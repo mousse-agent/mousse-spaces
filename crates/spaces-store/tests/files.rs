@@ -1,4 +1,4 @@
-//! Files in Group channel messages (`files-v1`, D3/D4/D6): upload, resume,
+//! Files in Group channel messages (`files-v1`, D3/D4, no usage caps): upload, resume,
 //! attach on send, read, retry, access and expiry.
 use sha2::{Digest, Sha256};
 use spaces_core::{
@@ -518,4 +518,25 @@ fn names_types_and_empty_files_are_checked_before_anything_is_stored() {
         jo.file_begin(g.general, "e.txt", "text/plain", 0, sha(b"x"), t),
         Err(Error::Request)
     ));
+}
+
+#[test]
+fn no_quota_refuses_file_bytes_and_usage_still_counts_them() {
+    let root = tempfile::tempdir().unwrap();
+    let mut store = Service::open(root.path()).unwrap();
+    let g = setup(&mut store);
+    // A policy far below what the Group holds, and read-only: reporting only.
+    let policy = spaces_store::GroupLimits {
+        version: 1,
+        max_people: 10,
+        max_bytes: 1,
+        read_only: true,
+    };
+    store.set_limits(g.group, policy).unwrap();
+    let jo = store.session(g.group, &key(2)).unwrap();
+    let t = now();
+    let before = store.usage(g.group).unwrap().logical_bytes;
+    let a = photo();
+    upload(&jo, g.general, "p.jpg", &a, t);
+    assert!(store.usage(g.group).unwrap().logical_bytes >= before + a.len() as u64);
 }

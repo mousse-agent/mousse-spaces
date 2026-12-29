@@ -60,7 +60,7 @@ CREATE TABLE IF NOT EXISTS file_uploads (
     received INTEGER NOT NULL CHECK(received BETWEEN 0 AND size),
     touched INTEGER NOT NULL CHECK(touched>=0),
     message BLOB CHECK(message IS NULL OR length(message)=16),
-    idx INTEGER CHECK((message IS NULL)=(idx IS NULL) AND (idx IS NULL OR idx BETWEEN 0 AND 31)),
+    idx INTEGER CHECK((message IS NULL)=(idx IS NULL) AND (idx IS NULL OR idx>=0)),
     UNIQUE(message,idx)
 ) STRICT;
 CREATE INDEX IF NOT EXISTS file_uploads_resume
@@ -74,7 +74,7 @@ CREATE TABLE IF NOT EXISTS file_chunks (
 ) STRICT;
 CREATE TABLE IF NOT EXISTS message_files (
     message BLOB PRIMARY KEY CHECK(length(message)=16),
-    signed BLOB NOT NULL CHECK(length(signed) BETWEEN 1 AND 15360)
+    signed BLOB NOT NULL CHECK(length(signed) BETWEEN 1 AND 163840)
 ) STRICT;
 CREATE TRIGGER IF NOT EXISTS forget_message_files AFTER DELETE ON messages
 BEGIN
@@ -132,11 +132,6 @@ fn stored_hash(db: &Connection, id: Id) -> Result<Hash> {
         hash.update(r.get::<_, Vec<u8>>(0)?);
     }
     Ok(hash.finalize().into())
-}
-
-/// No write is refused on usage (no limits): nothing to check.
-fn quota(_db: &Connection) -> Result<()> {
-    Ok(())
 }
 
 /// The outcome of a part. A hash mismatch forgets the upload and an idle
@@ -197,7 +192,6 @@ impl Session<'_> {
                          VALUES(?,?,?,?,?,?,?,0,?)",
                         params![id, member, channel, sha256, integer(size)?, name, r#type, integer(now)?],
                     )?;
-                    quota(db)?;
                     (id, 0)
                 }
             };
@@ -290,7 +284,8 @@ impl Session<'_> {
                 forget_upload(db, upload)?;
                 return Ok(Part::Mismatch);
             }
-            quota(db)?;
+            // No quota refuses file bytes (owner decision): `CHARGES` only
+            // reports them. A full or failing disk is `storage_unavailable`.
             Ok(Part::Stored(state(end)))
         })?;
         match part {
