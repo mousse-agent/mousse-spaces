@@ -51,6 +51,10 @@ impl From<Error> for Failure {
             Error::Blocked => Self("blocked_address"),
             Error::Gone => Self("gone"),
             Error::StorageUnavailable | Error::Outbox => STORAGE,
+            // Named refusals reach only `groups.account`, which keeps them
+            // (`groups::account`); every other operation answers as before.
+            Error::Account(_) => DENIED,
+            Error::Unsupported => Self("unsupported"),
             _ => Self("unavailable"),
         }
     }
@@ -272,6 +276,9 @@ pub enum Operation {
     IssuersSet,
     #[serde(rename = "groups.devices")]
     Devices,
+    /// Account devices: registration, tickets and sign-out.
+    #[serde(rename = "groups.account")]
+    Account,
     /// The private servers a person added from links: list and remove.
     #[serde(rename = "groups.servers.list")]
     ServersList,
@@ -341,7 +348,7 @@ pub const PRIVATE_ONLY: [&str; 8] = [
 ];
 
 /// Every operation, advertised by a version 2 `hello`.
-pub const CAPABILITIES: [&str; 123] = [
+pub const CAPABILITIES: [&str; 124] = [
     "groups.list",
     "groups.info",
     "groups.channels.info",
@@ -423,6 +430,7 @@ pub const CAPABILITIES: [&str; 123] = [
     "groups.watch.resume",
     "groups.unwatch",
     "groups.devices",
+    "groups.account",
     "groups.servers.list",
     "groups.servers.remove",
     "groups.server.review",
