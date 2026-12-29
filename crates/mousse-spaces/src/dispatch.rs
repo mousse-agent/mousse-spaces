@@ -388,6 +388,8 @@ pub(crate) struct Features {
     pub(crate) device_added_at: bool,
     /// The client pages `device.list` requests (cursor field 3, next field 4).
     pub(crate) device_request_pages: bool,
+    /// The client reads paged visibility changes (`changed` field 9).
+    pub(crate) watch_changes: bool,
     /// Mutual read-sync negotiation (`read.advance`, `maxRead`, `"read"` event).
     pub(crate) read_sync: bool,
     /// The client accepts inactive bot entries (`inactive` field 6) in `group.roster`.
@@ -866,6 +868,9 @@ impl Engine {
                         device_request_pages: names.iter().any(
                             |n| matches!(n, Text(t) if t == wire::FEATURE_DEVICE_REQUEST_PAGES),
                         ),
+                        watch_changes: names
+                            .iter()
+                            .any(|n| matches!(n, Text(t) if t == wire::FEATURE_WATCH_CHANGES)),
                         read_sync: names
                             .iter()
                             .any(|n| matches!(n, Text(t) if t == wire::FEATURE_READ_SYNC)),
@@ -922,6 +927,9 @@ impl Engine {
                 }
                 if features.device_request_pages {
                     echoed.push(Text(wire::FEATURE_DEVICE_REQUEST_PAGES.into()));
+                }
+                if features.watch_resume && features.watch_changes {
+                    echoed.push(Text(wire::FEATURE_WATCH_CHANGES.into()));
                 }
                 // Offered by every server now: a Group whose owner chose
                 // local authority uses them on this server alone, and a

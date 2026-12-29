@@ -880,6 +880,7 @@ pub(crate) mod names {
         wire::FEATURE_PERSONAL,
         wire::FEATURE_UNBOUNDED,
         wire::FEATURE_DEVICE_REQUEST_PAGES,
+        wire::FEATURE_WATCH_CHANGES,
     ];
 
     #[cfg(feature = "test-hooks")]

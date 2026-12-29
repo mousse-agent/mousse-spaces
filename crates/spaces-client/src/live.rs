@@ -121,6 +121,9 @@ pub struct Subscription {
     pass_schedule: Option<(u64, u64)>,
     /// Events received while waiting for an in-place `reauth` reply.
     buffered: VecDeque<LiveEvent>,
+    /// Channels gained and lost in the pages of a `changed` event so far,
+    /// from a server with `watch-changes`. Told as one event after the last.
+    paged: Option<(Vec<Id>, Vec<Id>)>,
 }
 
 impl<K: SpaceSigner + ?Sized> Client<'_, K> {
@@ -285,6 +288,7 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
                 revision,
                 pass_schedule: self.pass_schedule,
                 buffered: VecDeque::new(),
+                paged: None,
             },
             SubscribeAck {
                 revision,
@@ -341,8 +345,9 @@ impl Subscription {
         loop {
             match self.transport.event_or_reply(self.request, req_id).await? {
                 LiveFrame::Event(f) => {
-                    let ev = self.decode_live(f)?;
-                    self.buffered.push_back(ev);
+                    if let Some(ev) = self.decode_live(f)? {
+                        self.buffered.push_back(ev);
+                    }
                 }
                 LiveFrame::Reply(mut f) => {
                     let end = count(&mut f, 1)?;
@@ -359,8 +364,12 @@ impl Subscription {
         if let Some(ev) = self.buffered.pop_front() {
             return Ok(ev);
         }
-        let f = self.transport.event(self.request).await?;
-        self.decode_live(f)
+        loop {
+            let f = self.transport.event(self.request).await?;
+            if let Some(ev) = self.decode_live(f)? {
+                return Ok(ev);
+            }
+        }
     }
 
     /// The next event. Waits without a time limit. [`Error::Denied`] means
@@ -396,7 +405,8 @@ impl Subscription {
         }
     }
 
-    fn decode_live(&mut self, mut f: Fields) -> Result<LiveEvent> {
+    /// `None` for a page of a `changed` event that more pages follow.
+    fn decode_live(&mut self, mut f: Fields) -> Result<Option<LiveEvent>> {
         // Retention purged messages: the next one follows this sequence.
         let kind = f.text(1)?;
         if kind == "floor" {
@@ -412,9 +422,59 @@ impl Subscription {
                 return Err(Error::Invalid);
             }
             cursor.1 = floor;
-            return Ok(LiveEvent::Floor { channel, floor });
+            return Ok(Some(LiveEvent::Floor { channel, floor }));
         }
-        self.event_live(&kind, f)
+        if kind == "changed" {
+            return self.changed(f);
+        }
+        self.event_live(&kind, f).map(Some)
+    }
+
+    /// A `changed` event, or `None` for a page that more pages follow.
+    fn changed(&mut self, mut f: Fields) -> Result<Option<LiveEvent>> {
+        let revision = count(&mut f, 6)?;
+        let parse_ids = |val: Option<spaces_core::wire::Value>| -> Result<Vec<Id>> {
+            match val {
+                None => Ok(Vec::new()),
+                Some(Array(items)) => items
+                    .into_iter()
+                    .map(|v| match v {
+                        Bytes(b) => b.try_into().map_err(|_| Error::Invalid),
+                        _ => Err(Error::Invalid),
+                    })
+                    .collect(),
+                _ => Err(Error::Invalid),
+            }
+        };
+        let mut channels_added = parse_ids(f.optional(7))?;
+        let mut channels_removed = parse_ids(f.optional(8))?;
+        let more = match f.optional(9) {
+            None => false,
+            Some(Uint(1)) => true,
+            _ => return Err(Error::Invalid),
+        };
+        f.finish()?;
+        if revision == self.revision {
+            return Err(Error::Invalid);
+        }
+        for id in &channels_removed {
+            self.cursors.retain(|(c, _)| c != id);
+            self.read_marks.retain(|(c, _)| c != id);
+        }
+        if let Some((added, removed)) = self.paged.take() {
+            channels_added.splice(0..0, added);
+            channels_removed.splice(0..0, removed);
+        }
+        if more {
+            self.paged = Some((channels_added, channels_removed));
+            return Ok(None);
+        }
+        self.revision = revision;
+        Ok(Some(LiveEvent::Changed {
+            revision,
+            channels_added,
+            channels_removed,
+        }))
     }
 
     fn event_live(&mut self, kind: &str, mut f: Fields) -> Result<LiveEvent> {
@@ -438,38 +498,6 @@ impl Subscription {
                     message,
                     meta: meta.map(Box::new),
                     extension: extension.map(Box::new),
-                })
-            }
-            "changed" => {
-                let revision = count(&mut f, 6)?;
-                let parse_ids = |val: Option<spaces_core::wire::Value>| -> Result<Vec<Id>> {
-                    match val {
-                        None => Ok(Vec::new()),
-                        Some(Array(items)) => items
-                            .into_iter()
-                            .map(|v| match v {
-                                Bytes(b) => b.try_into().map_err(|_| Error::Invalid),
-                                _ => Err(Error::Invalid),
-                            })
-                            .collect(),
-                        _ => Err(Error::Invalid),
-                    }
-                };
-                let channels_added = parse_ids(f.optional(7))?;
-                let channels_removed = parse_ids(f.optional(8))?;
-                f.finish()?;
-                if revision == self.revision {
-                    return Err(Error::Invalid);
-                }
-                self.revision = revision;
-                for id in &channels_removed {
-                    self.cursors.retain(|(c, _)| c != id);
-                    self.read_marks.retain(|(c, _)| c != id);
-                }
-                Ok(LiveEvent::Changed {
-                    revision,
-                    channels_added,
-                    channels_removed,
                 })
             }
             "private" => {

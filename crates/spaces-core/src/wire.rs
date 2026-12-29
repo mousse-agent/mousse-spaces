@@ -78,6 +78,13 @@ pub const FEATURE_LIVE_REAUTH: &str = "live-reauth";
 /// servers) to negotiate resumable watches (optional start cursors, revision
 /// and read-mark baselines, floor and visibility diffs, and `reset_required`).
 pub const FEATURE_WATCH_RESUME: &str = "watch-resume";
+/// Declared in `hello` field 3 with `watch-resume`, and echoed in `challenge`
+/// field 2 by servers that keep a channel visibility log. A `changed` event
+/// then names only the channels whose visibility changed since the watch's
+/// last revision, in pages: every page but the last carries field 9 = 1 and
+/// the revision it runs up to, which the client takes only from the last.
+/// A watch is reset only when it is behind what the log keeps.
+pub const FEATURE_WATCH_CHANGES: &str = "watch-changes";
 /// The server keeps roles and bots' `answer` rights, serves `role.list` and
 /// `right.read`, and checks a bot's reply against the right of the person it
 /// answers (`send` field 3). Echoed by every server that has it.

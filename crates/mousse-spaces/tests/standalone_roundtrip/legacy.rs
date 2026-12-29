@@ -226,7 +226,7 @@ async fn todays_client_opens_a_server_that_takes_sixteen_names() {
     // One hello with every name today's client has, no retry, no reconnect:
     // the ten from before `hello-names-v1` and `unbounded-v1`.
     assert_eq!(server.hellos(), [NEW.to_vec()]);
-    assert_eq!(*server.names.lock().unwrap(), [12]);
+    assert_eq!(*server.names.lock().unwrap(), [13]);
 }
 
 /// Eighteen names: 16 unknown ones, then `read-sync`, which is echoed in

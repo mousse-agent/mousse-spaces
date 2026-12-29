@@ -2086,11 +2086,51 @@ async fn revoke_endpoint_closes_the_device_stream_without_a_deny() {
     r.shutdown().await;
 }
 
-/// A watch keeps at most `TRACKED` (1,024) visible channel IDs to tell what
-/// changed. Past that it is reset on the next change, and the client lists
-/// its channels again: no event names more channels than fit a frame.
+/// The next event, which must be a change: its revision, gains and losses.
+async fn changed(sub: &mut spaces_client::Subscription) -> (u64, Vec<Id>, Vec<Id>) {
+    match timeout(Duration::from_secs(5), sub.next_live())
+        .await
+        .expect("no event")
+        .unwrap()
+    {
+        spaces_client::LiveEvent::Changed {
+            revision,
+            channels_added,
+            channels_removed,
+        } => (revision, channels_added, channels_removed),
+        _ => panic!("expected a change"),
+    }
+}
+
+/// Channels written beside the running server, as many as a test needs.
+fn fill_channels(root: &Path, me: Id, from: u64, to: u64) {
+    let file = root.join("spaces").join(hex::encode(SPACE));
+    let mut db = rusqlite::Connection::open(file.join("space.sqlite")).unwrap();
+    db.busy_timeout(Duration::from_secs(5)).unwrap();
+    let tx = db.transaction().unwrap();
+    for n in from..to {
+        let mut id = [0xc0; 16];
+        id[..8].copy_from_slice(&n.to_be_bytes());
+        tx.execute(
+            "INSERT INTO channels(id,name,is_general,creator) VALUES(?,?,0,?)",
+            rusqlite::params![id, format!("filled {n}"), me],
+        )
+        .unwrap();
+        tx.execute(
+            "INSERT INTO channel_members VALUES(?,?)",
+            rusqlite::params![id, me],
+        )
+        .unwrap();
+    }
+    tx.commit().unwrap();
+}
+
+/// With `watch-changes`, a watch over any number of channels is told each
+/// revision's visibility changes from the Group's log: nothing for an
+/// unrelated change, pages of channels for a large one (seen by the client
+/// as one event), and a reset only when it is behind what the log keeps.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_watch_over_many_channels_is_reset_instead_of_sent_a_huge_change() {
+async fn a_watch_over_many_channels_is_told_changes_from_the_log() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("managed");
     let r = initialized(&root).await;
@@ -2102,30 +2142,9 @@ async fn a_watch_over_many_channels_is_reset_instead_of_sent_a_huge_change() {
     let directory = writer.group_directory().await.unwrap();
     let general = directory.channels[0].id;
     let me = directory.my_member_id;
-    // 1,100 channels Ada is in, written beside the running server.
-    {
-        let file = root.join("spaces").join(hex::encode(SPACE));
-        let mut db = rusqlite::Connection::open(file.join("space.sqlite")).unwrap();
-        db.busy_timeout(Duration::from_secs(5)).unwrap();
-        let tx = db.transaction().unwrap();
-        for n in 0..1100u64 {
-            let mut id = [0xc0; 16];
-            id[..8].copy_from_slice(&n.to_be_bytes());
-            tx.execute(
-                "INSERT INTO channels(id,name,is_general,creator) VALUES(?,?,0,?)",
-                rusqlite::params![id, format!("filled {n}"), me],
-            )
-            .unwrap();
-            tx.execute(
-                "INSERT INTO channel_members VALUES(?,?)",
-                rusqlite::params![id, me],
-            )
-            .unwrap();
-        }
-        tx.commit().unwrap();
-    }
-    let watch = |pass| async {
-        r.e.open_managed(&owner, SPACE, pass)
+    fill_channels(&root, me, 0, 1100);
+    let watch = || async {
+        r.e.open_managed(&owner, SPACE, pass(&key(0x11), &owner, "open"))
             .await
             .unwrap()
             .subscribe_with(spaces_client::SubscribeOptions {
@@ -2137,10 +2156,28 @@ async fn a_watch_over_many_channels_is_reset_instead_of_sent_a_huge_change() {
             .unwrap()
             .0
     };
-    let mut sub = watch(pass(&key(0x11), &owner, "open")).await;
-    writer
+    let mut sub = watch().await;
+    // Unrelated revisions: an empty change each, never a reset.
+    let mut last = 0;
+    for n in 0..3u8 {
+        writer
+            .command(
+                [0x50 + n; 16],
+                spaces_core::wire::Action::Rename(format!("Team {n}")),
+            )
+            .await
+            .unwrap();
+        let (revision, added, removed) = changed(&mut sub).await;
+        assert!(revision > last);
+        last = revision;
+        assert!(added.is_empty() && removed.is_empty());
+    }
+    // 600 channels gained at once, and one more by a command: two pages on
+    // the wire, one event for the client.
+    fill_channels(&root, me, 2000, 2600);
+    let room = writer
         .command(
-            [0x41; 16],
+            [0x60; 16],
             spaces_core::wire::Action::CreateChannel(spaces_core::Selection {
                 name: "one more".into(),
                 members: vec![me],
@@ -2150,12 +2187,32 @@ async fn a_watch_over_many_channels_is_reset_instead_of_sent_a_huge_change() {
         .await
         .unwrap()
         .unwrap();
-    let next = timeout(Duration::from_secs(5), sub.next_live())
+    let (revision, added, removed) = changed(&mut sub).await;
+    assert_eq!(revision, last + 1);
+    assert_eq!(added.len(), 601);
+    assert!(added.contains(&room));
+    assert!(removed.is_empty());
+    // Behind what the log keeps: the next change resets the watch.
+    {
+        let file = root.join("spaces").join(hex::encode(SPACE));
+        let db = rusqlite::Connection::open(file.join("space.sqlite")).unwrap();
+        db.busy_timeout(Duration::from_secs(5)).unwrap();
+        db.execute("UPDATE visibility_floor SET rev=rev+100", [])
+            .unwrap();
+    }
+    writer
+        .command(
+            [0x61; 16],
+            spaces_core::wire::Action::Rename("Later".into()),
+        )
         .await
-        .expect("no answer to the change");
-    assert_eq!(next.err(), Some(Error::ResetRequired));
+        .unwrap();
+    let reset = timeout(Duration::from_secs(5), sub.next_live())
+        .await
+        .unwrap();
+    assert_eq!(reset.err(), Some(Error::ResetRequired));
     // Starting over works, and every channel can be listed to the end.
-    let _again = watch(pass(&key(0x11), &owner, "open")).await;
+    let _again = watch().await;
     let mut seen = 0;
     let mut after = None;
     loop {
@@ -2166,6 +2223,6 @@ async fn a_watch_over_many_channels_is_reset_instead_of_sent_a_huge_change() {
             None => break,
         }
     }
-    assert_eq!(seen, 1 + 1100 + 1);
+    assert_eq!(seen, 1 + 1100 + 600 + 1);
     r.shutdown().await;
 }
