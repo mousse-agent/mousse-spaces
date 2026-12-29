@@ -49,6 +49,8 @@ impl From<Error> for Failure {
             Error::ReadersNotReady => Self("readers_not_ready"),
             Error::ReadersChanged => Self("readers_changed"),
             Error::Blocked => Self("blocked_address"),
+            Error::Request => INVALID,
+            Error::Gone => Self("gone"),
             Error::StorageUnavailable | Error::Outbox => STORAGE,
             _ => Self("unavailable"),
         }
@@ -215,6 +217,13 @@ pub enum Operation {
     Open,
     #[serde(rename = "groups.send")]
     Send,
+    /// Files in channel messages (`files-v1`).
+    #[serde(rename = "groups.files.begin")]
+    FilesBegin,
+    #[serde(rename = "groups.files.part")]
+    FilesPart,
+    #[serde(rename = "groups.files.read")]
+    FilesRead,
     #[serde(rename = "groups.invite")]
     Invite,
     #[serde(rename = "groups.pending.list")]
@@ -336,7 +345,7 @@ pub const PRIVATE_ONLY: [&str; 8] = [
 ];
 
 /// Every operation, advertised by a version 2 `hello`.
-pub const CAPABILITIES: [&str; 120] = [
+pub const CAPABILITIES: [&str; 123] = [
     "groups.list",
     "groups.info",
     "groups.channels.info",
@@ -394,6 +403,10 @@ pub const CAPABILITIES: [&str; 120] = [
     "groups.send",
     "groups.send.mentions",
     "groups.send.recoverable",
+    // Files (`files-v1`); `groups.features` lists them per Group.
+    "groups.files.begin",
+    "groups.files.part",
+    "groups.files.read",
     "groups.invite",
     "groups.pending.list",
     "groups.pending.decide",

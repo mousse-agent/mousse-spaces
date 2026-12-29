@@ -170,6 +170,9 @@ pub(super) fn forget(db: &Connection, scope: &str) -> Result<()> {
         "private_drafts",
         "private_asks",
         "group_asks_received",
+        // Files begun and drafts' file lists (`files.rs`), with the Group.
+        super::files::KEPT[0],
+        super::files::KEPT[1],
     ] {
         let exists: bool = db.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?)",

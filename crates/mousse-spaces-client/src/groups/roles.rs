@@ -551,6 +551,10 @@ pub(super) async fn features(profile: &mut Profile, input: &str) -> Result<Value
             }
         }
     }
+    // Files, only where this Group's server echoed `files-v1`.
+    if client.supports_files() {
+        methods.extend(super::files::METHODS);
+    }
     let mut out = json!({ "methods": methods });
     if owner_tools {
         out["ownerTools"] = json!(true);

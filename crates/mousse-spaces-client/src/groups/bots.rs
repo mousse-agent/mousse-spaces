@@ -1225,3 +1225,42 @@ pub(super) async fn reply_status(profile: &mut Profile, input: &str) -> Result<V
         }
     })
 }
+
+/// Bytes of a file for a bot this profile runs, read with the bot's own key:
+/// the server serves only the files of a message that mentions the bot, in a
+/// channel it reads now (`groups.files.read` with `botId`).
+pub(super) async fn file_read(
+    profile: &mut Profile,
+    scope: &str,
+    bot: [u8; 16],
+    channel: [u8; 16],
+    message: [u8; 16],
+    index: u64,
+    offset: u64,
+) -> Result<spaces_client::FileBytes> {
+    let key = run_key(profile, scope, &bot)?;
+    let groups = &profile.groups;
+    let mut conn = BotConn::open(groups, scope, &key).await?;
+    let out = match conn
+        .client()
+        .file_read(channel, message, index, offset)
+        .await
+    {
+        Ok(out) => out,
+        Err(e) if conn.is_reused() && !matches!(e, spaces_client::Error::Denied) => {
+            drop(conn);
+            conn = BotConn::open(groups, scope, &key).await?;
+            match conn
+                .client()
+                .file_read(channel, message, index, offset)
+                .await
+            {
+                Ok(out) => out,
+                Err(e) => return Err(conn.fail(e)),
+            }
+        }
+        Err(e) => return Err(conn.fail(e)),
+    };
+    conn.finish().await;
+    Ok(out)
+}
