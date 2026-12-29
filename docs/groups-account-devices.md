@@ -146,7 +146,7 @@ refused, and the grace never applies to new linking.
 | Case | Allowed only when | Never |
 |---|---|---|
 | First redemption | conditions 1-3 above, with a list the helper verified online in its current run and issued within the link window | with a list older than the link window, even within its lifetime (`current_list_needed`); with a list past `not after`, in the grace or not; with a list older than one the server accepted that omits R; with a withdrawn, void or consumed ticket; while the issuer is suspended or revoked; with a stored newest list past its `not after`; for a removed tag |
-| First redemption while Plus is unreachable | not allowed: the helper has no online-verified list to serve, and any cached list fails the link window | refused, with nothing stored |
+| First redemption while Plus is unreachable | not allowed: the helper has no online-verified list to serve, and a cached list older than the link window is refused (one issued within the window was itself signed by Plus within the last 10 minutes and is accepted) | refused, with nothing stored |
 | Retry of a consumed ticket (same key and secret) | always answers with the original device identity only; a session follows only if the device is active and fresh now | refreshes `fresh until`, restores a suspended or revoked device, or links again |
 | Continued access of an already-linked device (refresh, `AccountOpen`), also during an outage | until `fresh until = not after + 24 h` of the newest list naming it that the server accepted, so at most 48 h after the issue of the newest Plus-signed list naming it | extended by a restart, a retry, a replayed list (a lower order, or the same order with an earlier `not after`, is refused) or a list past `not after` |
 | Restart of the client or helper | no list is available until Plus answers (the helper serves only lists verified online in its current run); an already-linked device keeps opening ordinary sessions while the server's `fresh until` holds, since that needs no list; only a refresh needs a list | extends or shortens existing access before the 48 h bound; serves a list stored before the restart |
@@ -1158,9 +1158,14 @@ decision and the linking rule.
   the members and order unchanged. It is a draft pending owner approval.
 - **Fail-closed against an older Plus.** The helper always sends
   `fresh:true`. An older Plus ignores it and returns its stored list with
-  its real, older `issued_at`; the server's link window refuses it with
-  `current_list_needed`, nothing is stored, and first linking fails closed.
-  Already-linked devices are unaffected.
+  its real `issued_at`. The server enforces only the link window: a stored
+  list older than 10 minutes is refused with `current_list_needed` and
+  nothing is stored; a stored list that Plus happened to sign within the last
+  10 minutes is accepted, because it meets the same freshness bound. No
+  capability detection is needed: the guarantee is the issue-time bound, not
+  the request flag. Already-linked devices are unaffected. Tests cover both a
+  6-hour-old and a 5-minute-old stored list from a Plus that ignores
+  `fresh:true`.
 - **Depends on Plus providing the replayable `groups.slots.changed` event**
   (per writer and reader sequence, push, and catch-up on connect). Without
   catch-up, a missed push would stall inclusion until the next account
