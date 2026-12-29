@@ -7,7 +7,10 @@
 //! any other attribute.
 //!
 //! Frames, only when the server echoes [`FEATURE_ACCOUNT_DEVICES`]:
-//! `account.register` ([`Register`]) and `account.remove` ([`Remove`]).
+//! `account.register` ([`Register`]), `account.remove` ([`Remove`]),
+//! `account.ticket` ([`Issue`]) and `account.refresh` ([`Refresh`]). Logins: `ticket.challenge`
+//! ([`super::Login::TicketChallenge`], answered by [`TicketChallenge`]) and
+//! `device.ticket` ([`super::Login::DeviceTicket`], carrying [`Redeem`]).
 use super::{bytes, checked, ensure, pack, sign, text, Fields, Invalid, Result, Value};
 use crate::{Id, PublicKey};
 use mousse_net_core::identity::SoftwareKey;
@@ -132,6 +135,170 @@ impl Remove {
     }
 }
 
+/// `account.ticket`: `IssueDeviceTicket{tag, id, hash}`, where `hash` is
+/// [`ticket_hash`] of the secret.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Issue {
+    pub tag: [u8; TAG],
+    pub id: Id,
+    pub hash: [u8; 32],
+}
+
+impl Issue {
+    pub fn encode(&self) -> Vec<u8> {
+        pack(vec![
+            (1, bytes(&self.tag)),
+            (2, bytes(&self.id)),
+            (3, bytes(&self.hash)),
+        ])
+    }
+
+    pub fn decode(raw: &[u8]) -> Result<Self> {
+        let mut f = Fields::decode(raw)?;
+        let r = Self {
+            tag: f.fixed(1)?,
+            id: f.fixed(2)?,
+            hash: f.fixed(3)?,
+        };
+        f.finish()?;
+        Ok(r)
+    }
+}
+
+/// The answer to `ticket.challenge`: 32 random bytes for Plus to sign over,
+/// valid until `expires` (Unix ms).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TicketChallenge {
+    pub challenge: [u8; 32],
+    pub expires: u64,
+}
+
+impl TicketChallenge {
+    pub fn encode(&self) -> Vec<u8> {
+        pack(vec![(1, bytes(&self.challenge)), (2, Uint(self.expires))])
+    }
+
+    pub fn decode(raw: &[u8]) -> Result<Self> {
+        let mut f = Fields::decode(raw)?;
+        let r = Self {
+            challenge: f.fixed(1)?,
+            expires: super::count(&mut f, 2)?,
+        };
+        f.finish()?;
+        Ok(r)
+    }
+}
+
+/// A Plus key chain, generation 1 first.
+fn chain_value(chain: &[Vec<u8>]) -> Value {
+    Array(chain.iter().map(|l| bytes(l)).collect())
+}
+
+fn read_chain(f: &mut Fields, n: u64) -> Result<Vec<Vec<u8>>> {
+    f.array(n)?
+        .into_iter()
+        .map(|v| match v {
+            Bytes(b) => Ok(b),
+            _ => Err(Invalid),
+        })
+        .collect()
+}
+
+/// `Login::DeviceTicket{member, ticket, secret, list, chain, binding,
+/// fresh_envelope}`: redeem a ticket with a new key. `fresh` is the
+/// `mousse-plus-fresh-v1` envelope over this server's challenge; a retry of
+/// a ticket this key already redeemed needs none.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Redeem {
+    pub member: Id,
+    pub ticket: Id,
+    pub secret: [u8; 32],
+    pub list: Vec<u8>,
+    pub chain: Vec<Vec<u8>>,
+    pub binding: Vec<u8>,
+    pub fresh: Option<Vec<u8>>,
+}
+
+impl Redeem {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut m = vec![
+            (1, bytes(&self.member)),
+            (2, bytes(&self.ticket)),
+            (3, bytes(&self.secret)),
+            (4, bytes(&self.list)),
+            (5, chain_value(&self.chain)),
+            (6, bytes(&self.binding)),
+        ];
+        if let Some(fresh) = &self.fresh {
+            m.push((7, bytes(fresh)));
+        }
+        pack(m)
+    }
+
+    pub fn decode(raw: &[u8]) -> Result<Self> {
+        let mut f = Fields::decode(raw)?;
+        let r = Self {
+            member: f.fixed(1)?,
+            ticket: f.fixed(2)?,
+            secret: f.fixed(3)?,
+            list: f.bytes(4)?,
+            chain: read_chain(&mut f, 5)?,
+            binding: f.bytes(6)?,
+            fresh: match f.optional(7) {
+                None => None,
+                Some(Bytes(b)) => Some(b),
+                Some(_) => return Err(Invalid),
+            },
+        };
+        f.finish()?;
+        Ok(r)
+    }
+}
+
+/// `account.refresh`: `RefreshAccountDevice{list, chain}`, the newest Plus
+/// list naming this device and the account key chain it verifies under.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Refresh {
+    pub list: Vec<u8>,
+    pub chain: Vec<Vec<u8>>,
+}
+
+impl Refresh {
+    pub fn encode(&self) -> Vec<u8> {
+        pack(vec![(1, bytes(&self.list)), (2, chain_value(&self.chain))])
+    }
+
+    pub fn decode(raw: &[u8]) -> Result<Self> {
+        let mut f = Fields::decode(raw)?;
+        let r = Self {
+            list: f.bytes(1)?,
+            chain: read_chain(&mut f, 2)?,
+        };
+        f.finish()?;
+        Ok(r)
+    }
+}
+
+/// Whether an `auth` body is a login that adds a device when it succeeds
+/// (`device.ticket`), so the Group's watchers must read it again.
+pub fn adds_device(body: &[u8]) -> bool {
+    Fields::decode(body)
+        .and_then(|mut f| f.text(1))
+        .is_ok_and(|purpose| purpose == "device.ticket")
+}
+
+/// The member and ticket a `ticket.challenge` names.
+pub(super) fn challenge_payload(member: &Id, ticket: &Id) -> Vec<u8> {
+    pack(vec![(1, bytes(member)), (2, bytes(ticket))])
+}
+
+pub(super) fn read_challenge_payload(raw: &[u8]) -> Result<(Id, Id)> {
+    let mut f = Fields::decode(raw)?;
+    let r = (f.fixed(1)?, f.fixed(2)?);
+    f.finish()?;
+    Ok(r)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -175,5 +342,33 @@ mod tests {
         assert_eq!(Register::decode(&r.encode()).unwrap(), r);
         let r = Remove { tag: [5; 16] };
         assert_eq!(Remove::decode(&r.encode()).unwrap(), r);
+        let r = Issue {
+            tag: [1; 16],
+            id: [2; 16],
+            hash: [3; 32],
+        };
+        assert_eq!(Issue::decode(&r.encode()).unwrap(), r);
+        let r = TicketChallenge {
+            challenge: [4; 32],
+            expires: 9,
+        };
+        assert_eq!(TicketChallenge::decode(&r.encode()).unwrap(), r);
+        let mut r = Redeem {
+            member: [1; 16],
+            ticket: [2; 16],
+            secret: [3; 32],
+            list: vec![4],
+            chain: vec![vec![5], vec![6]],
+            binding: vec![7],
+            fresh: Some(vec![8]),
+        };
+        assert_eq!(Redeem::decode(&r.encode()).unwrap(), r);
+        r.fresh = None;
+        assert_eq!(Redeem::decode(&r.encode()).unwrap(), r);
+        let r = Refresh {
+            list: vec![1],
+            chain: vec![vec![2]],
+        };
+        assert_eq!(Refresh::decode(&r.encode()).unwrap(), r);
     }
 }

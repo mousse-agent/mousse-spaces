@@ -1033,6 +1033,44 @@ impl Engine {
                         ensure(creator.is_none_or(|c| proof.actor() != c))?;
                         crate::bot::opened(&store.bot(&proof)?)?
                     }
+                    Login::TicketChallenge { .. } => {
+                        ensure(features.account_devices)?;
+                        ensure(creator.is_none_or(|c| proof.actor() != c))?;
+                        // Consume the hello challenge; no session.
+                        let c = store.ticket_challenge(&proof, now)?;
+                        return Ok(("ok", c.encode()));
+                    }
+                    Login::DeviceTicket(_) => {
+                        ensure(features.account_devices)?;
+                        ensure(creator.is_none_or(|c| proof.actor() != c))?;
+                        let group = proof.group().ok_or(wire::Invalid)?;
+                        let linked = store.redeem_ticket(self.backend.account()?, &proof, now)?;
+                        let status = match linked.state {
+                            spaces_store::Linked::Active => None,
+                            spaces_store::Linked::Suspended => Some("suspended"),
+                            spaces_store::Linked::Revoked => Some("revoked"),
+                        };
+                        if let Some(status) = status {
+                            // Only the original device identity, and no session.
+                            return Ok((
+                                "ok",
+                                pack(vec![
+                                    (1, bytes(&linked.member)),
+                                    (3, bytes(&linked.device)),
+                                    (8, text(status)),
+                                ]),
+                            ));
+                        }
+                        // As for an approved device: the keeper's head must
+                        // carry it before the gate serves it.
+                        crate::gate::device_pending(
+                            group,
+                            linked.member,
+                            proof.actor().fingerprint(),
+                            true,
+                        );
+                        opened(&store.remote(&proof)?, "standalone")?
+                    }
                 };
                 *state = State::Active {
                     proof,
@@ -1506,6 +1544,21 @@ impl Engine {
                     "account.register" => {
                         let request = wire::account::Register::decode(&r.body)?;
                         session.register_account_device(self.backend.account()?, &request)?;
+                        pack(vec![])
+                    }
+                    "account.ticket" => {
+                        let request = wire::account::Issue::decode(&r.body)?;
+                        session.issue_device_ticket(&request, now)?;
+                        pack(vec![])
+                    }
+                    "account.refresh" => {
+                        let request = wire::account::Refresh::decode(&r.body)?;
+                        session.refresh_account_device(
+                            self.backend.account()?,
+                            &request.list,
+                            &request.chain,
+                            now,
+                        )?;
                         pack(vec![])
                     }
                     "account.remove" => {

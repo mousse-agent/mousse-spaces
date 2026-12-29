@@ -1,25 +1,10 @@
-//! Store tests for account devices. The Net checks run through [`Double`], a
-//! stand-in with the same contract as the `mousse-net-core` functions it
-//! replaces (TODO(mousse-net#231)).
+//! Store tests for account devices. The Net checks run through
+//! [`testing::Double`], a stand-in with the same contract as the
+//! `mousse-net-core` functions it replaces (TODO(mousse-net#231)).
+use super::testing::{binding, Double};
 use super::*;
 use crate::{random_id, Service, SoftwareKey};
 use spaces_core::{wire::account::Register, Command};
-
-/// Binding bytes the double accepts: `endpoint ‖ group ‖ device key`.
-pub(crate) fn binding(endpoint: Endpoint, group: Id, key: &SoftwareKey) -> Vec<u8> {
-    [&endpoint[..], &group[..], key.public_key().as_bytes()].concat()
-}
-
-pub(crate) struct Double;
-
-impl AccountVerifier for Double {
-    fn binding(&self, binding: &[u8], group: Id, device: PublicKey) -> Option<Endpoint> {
-        (binding.len() == 16 + 16 + 65
-            && binding[16..32] == group
-            && binding[32..] == device.as_bytes()[..])
-            .then(|| binding[..16].try_into().unwrap())
-    }
-}
 
 pub(crate) fn key(n: u8) -> SoftwareKey {
     SoftwareKey::from_secret_bytes(&[n; 32]).unwrap()
@@ -102,7 +87,7 @@ impl Fixture {
                 tag,
                 tag_key_id,
                 statement,
-                binding: binding(endpoint_of(k), self.group, k),
+                binding: binding(endpoint_of(k), self.group, k.public_key()),
             },
         )
     }
@@ -190,7 +175,7 @@ fn registration_needs_its_own_statement_and_binding() {
         device: [9; 16],
     }
     .signed(&k);
-    let bind = binding(endpoint_of(&k), f.group, &k);
+    let bind = binding(endpoint_of(&k), f.group, k.public_key());
     assert_eq!(
         policy(
             s.register_account_device(&Double, &good(other, bind.clone()))
@@ -219,7 +204,7 @@ fn registration_needs_its_own_statement_and_binding() {
         device,
     }
     .signed(&k);
-    let wrong = binding(endpoint_of(&k), [0; 16], &k);
+    let wrong = binding(endpoint_of(&k), [0; 16], k.public_key());
     assert_eq!(
         policy(
             s.register_account_device(&Double, &good(statement.clone(), wrong))
@@ -232,7 +217,7 @@ fn registration_needs_its_own_statement_and_binding() {
         policy(
             s.register_account_device(
                 &Unavailable,
-                &good(statement, binding(endpoint_of(&k), f.group, &k))
+                &good(statement, binding(endpoint_of(&k), f.group, k.public_key()))
             )
             .unwrap_err()
         ),
@@ -372,4 +357,47 @@ fn rule_1_2_same_display_name_without_linkage_stays_separate() {
     let (_, da) = f.device_of(&a);
     sb.remove_account_device([50; 16]).unwrap();
     assert!(!f.revoked(da));
+}
+
+/// The base clock of list tests, Unix ms.
+pub(crate) const T0: u64 = 1_000_000_000_000;
+pub(crate) const HOUR: u64 = 3_600_000;
+pub(crate) const ACCOUNT: [u8; 16] = [0xAA; 16];
+
+pub(crate) fn chain() -> Vec<Vec<u8>> {
+    vec![b"generation 1".to_vec()]
+}
+
+/// A list at `sequence` (epoch 1) naming `computers`, signed under [`chain`].
+pub(crate) fn list(sequence: u64, not_after: u64, computers: &[&SoftwareKey]) -> Vec<u8> {
+    super::testing::TestList {
+        signer: chain()[0].clone(),
+        account: ACCOUNT,
+        epoch: 1,
+        sequence,
+        not_after,
+        endpoints: computers
+            .iter()
+            .map(|k| (endpoint_of(k), COMPUTER))
+            .collect(),
+    }
+    .encode()
+}
+
+impl Fixture {
+    pub fn refresh(&self, k: &SoftwareKey, list: &[u8], now: u64) -> Result<()> {
+        self.session(k)
+            .refresh_account_device(&Double, list, &chain(), now)
+    }
+
+    pub fn fresh_until(&self, k: &SoftwareKey) -> Option<i64> {
+        let (_, device) = self.device_of(k);
+        self.db()
+            .query_row(
+                "SELECT fresh_until FROM account_devices WHERE device=?",
+                [device],
+                |r| r.get(0),
+            )
+            .unwrap()
+    }
 }
