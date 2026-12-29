@@ -87,8 +87,9 @@ pub(crate) const MARGIN_MS: u64 = 5_000;
 const RENEW_MS: u64 = 60_000;
 pub(crate) const PASS_REQUIRED: crate::Failure = crate::Failure("pass_required");
 
-/// Maximum cached live bot sessions per hosted Group (well below the server's
-/// 16-connection limit so member logins and admin commands are never starved).
+/// Live bot sessions kept open per hosted Group, so a bot can `reauth` in
+/// place. A cache, not a limit: the least recently used session is closed
+/// first, and a bot without one opens a new session on its next request.
 pub(crate) const MAX_BOT_SESSIONS: usize = 4;
 
 /// One live hosted bot session, kept across requests so it can `reauth` in place.
@@ -429,6 +430,8 @@ pub(crate) struct Candidate {
     pub code: zeroize::Zeroizing<String>,
     /// The private server the link names, if this profile has it.
     pub server: Option<Arc<Endpoint>>,
+    /// Unix ms after which the next `groups.connect` drops it.
+    pub expires: u64,
 }
 
 /// One exclusively opened database and its trusted Group bindings.
@@ -460,8 +463,9 @@ pub struct Profile {
     pub(crate) issuer_generation: Option<u64>,
     /// Optional platform keystore used only for *new* hosted enrollments.
     pub(crate) hosted_key_store: Option<Arc<dyn HostedKeyStore>>,
-    /// One-use protected inputs. Never written to disk or logged.
-    pub(crate) secrets: Vec<(String, zeroize::Zeroizing<String>)>,
+    /// One-use protected inputs: handle, value and the Unix ms after which
+    /// they are dropped. Never written to disk or logged.
+    pub(crate) secrets: Vec<(String, zeroize::Zeroizing<String>, u64)>,
     pub(crate) candidates: Vec<Candidate>,
     /// Servers reviewed from links (`groups.server.review`), memory only.
     pub(crate) server_candidates: Vec<ServerCandidate>,

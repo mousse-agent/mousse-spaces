@@ -19,9 +19,9 @@ use spaces_client::{
 };
 use std::sync::Arc;
 
-/// Reviewed servers held for confirmation; the oldest goes first.
-const MAX_HELD: usize = 8;
 /// How long a reviewed server may be trusted without reviewing it again.
+/// Expired candidates are dropped at the next review, so what is held stays
+/// bounded by time, not by count.
 const REVIEWED_MS: u64 = 300_000;
 /// The server did not prove the link's key or pin, or nothing could vouch
 /// for its certificate.
@@ -179,23 +179,31 @@ pub(super) async fn review(profile: &mut Profile, input: &str) -> Result<Value> 
         }
     };
     let id = hex::encode(spaces_client::random::<16>()?);
-    let expires = spaces_client::now()?.saturating_add(REVIEWED_MS);
-    if profile.server_candidates.len() >= MAX_HELD {
-        profile.server_candidates.remove(0);
-    }
-    profile.server_candidates.push(ServerCandidate {
-        id: id.clone(),
-        origin: c.origin.clone(),
-        fingerprint: c.fingerprint,
-        pin: link_pin(&c.trust),
-        reviewed: Some(reviewed),
-        private,
-        expires,
-    });
+    let now = spaces_client::now()?;
+    let expires = now.saturating_add(REVIEWED_MS);
+    hold(
+        &mut profile.server_candidates,
+        ServerCandidate {
+            id: id.clone(),
+            origin: c.origin.clone(),
+            fingerprint: c.fingerprint,
+            pin: link_pin(&c.trust),
+            reviewed: Some(reviewed),
+            private,
+            expires,
+        },
+        now,
+    );
     // The same host string groups.join.preview shows for the link.
     Ok(json!({"candidateId":id,"host":c.origin.https(),
         "fingerprint":hex::encode(c.fingerprint),
         "network":if private { "private" } else { "public" },"expires":expires}))
+}
+
+/// Hold a reviewed server for confirmation, dropping the expired ones first.
+fn hold(held: &mut Vec<ServerCandidate>, candidate: ServerCandidate, now: u64) {
+    held.retain(|c| c.expires > now);
+    held.push(candidate);
 }
 
 #[derive(Deserialize)]
@@ -345,4 +353,39 @@ pub(super) fn remove(profile: &mut Profile, input: &str) -> Result<Value> {
     profile.groups.retain(|g| !g.on(&server.server));
     profile.servers.retain(|s| !Arc::ptr_eq(s, &server));
     Ok(json!({}))
+}
+
+#[cfg(test)]
+mod hold_tests {
+    use super::*;
+
+    fn candidate(n: u32, expires: u64) -> ServerCandidate {
+        ServerCandidate {
+            id: n.to_string(),
+            origin: "https://example.com".parse().unwrap(),
+            fingerprint: [1; 32],
+            pin: None,
+            reviewed: None,
+            private: false,
+            expires,
+        }
+    }
+
+    #[test]
+    fn reviewed_servers_are_held_until_they_expire_however_many_there_are() {
+        let mut held = Vec::new();
+        // Well past the old eight: none is dropped while unexpired.
+        for n in 0..20 {
+            hold(&mut held, candidate(n, 1_000 + u64::from(n)), 500);
+        }
+        let ids: Vec<String> = held.iter().map(|c| c.id.clone()).collect();
+        assert_eq!(ids, (0..20).map(|n| n.to_string()).collect::<Vec<_>>());
+        // Past the first five deadlines, the next review drops exactly those.
+        hold(&mut held, candidate(20, 9_000), 1_004);
+        assert_eq!(held.len(), 16);
+        assert_eq!(held[0].id, "5");
+        // Once all of them expire only the newest is held.
+        hold(&mut held, candidate(21, 20_000), 10_000);
+        assert_eq!(held.len(), 1);
+    }
 }

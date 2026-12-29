@@ -960,10 +960,9 @@ fn truncate(row: &mut Value, fits: impl Fn(&Value) -> Result<bool>) -> Result<()
 }
 
 /// Final reply receipts kept for retries and status reads; older ones are
-/// dropped. A reply still in flight is never dropped.
+/// dropped. A reply still in flight is never dropped, and any number of
+/// replies may be in flight at once.
 const RECEIPTS: i64 = 1024;
-/// Replies in flight, each with its outline.
-const IN_FLIGHT: i64 = 4096;
 
 /// One reply's journal row: its outline (never its text) while in flight, and
 /// only a small receipt once it has a final outcome.
@@ -1020,6 +1019,30 @@ fn saved(
             },
         )
         .optional()?)
+}
+
+/// Journal a reply before it is first sent: its outline, never its text.
+fn hold(
+    db: &rusqlite::Connection,
+    scope: &str,
+    bot: &[u8; 16],
+    op: &str,
+    saved: &Saved,
+) -> Result<()> {
+    db.execute(
+        "INSERT INTO bot_replies(scope,bot,op_id,channel,digest,message,draft)
+         VALUES(?,?,?,?,?,?,?)",
+        params![
+            scope,
+            bot,
+            op,
+            saved.channel,
+            saved.digest,
+            saved.message,
+            saved.draft
+        ],
+    )?;
+    Ok(())
 }
 
 /// Keep only the receipt of a reply with a final outcome, and prune the
@@ -1137,23 +1160,15 @@ pub(super) async fn reply(profile: &mut Profile, input: &str) -> Result<Value> {
         }
         None => {
             let draft = conn.client().prepare_reply(channel, &req.text, vec![])?;
-            let inserted = db.execute(
-                "INSERT INTO bot_replies(scope,bot,op_id,channel,digest,message,draft)
-                 SELECT ?,?,?,?,?,?,? WHERE (SELECT count(*) FROM bot_replies WHERE draft IS NOT NULL)<?",
-                params![
-                    req.group_id,
-                    bot,
-                    req.op_id,
-                    channel,
-                    kept,
-                    draft.id(),
-                    draft.outline().encode(),
-                    IN_FLIGHT
-                ],
-            )?;
-            if inserted != 1 {
-                return Err(crate::FULL);
-            }
+            let saved = Saved {
+                channel,
+                digest: kept,
+                message: draft.id(),
+                draft: Some(draft.outline().encode()),
+                seq: None,
+                purged: false,
+            };
+            hold(db, &req.group_id, &bot, &req.op_id, &saved)?;
             draft
         }
     };
@@ -1224,4 +1239,75 @@ pub(super) async fn reply_status(profile: &mut Profile, input: &str) -> Result<V
             json!({"state":"purged","messageId":id,"sequence":ack.seq.to_string()})
         }
     })
+}
+
+#[cfg(test)]
+mod journal_tests {
+    use super::*;
+
+    fn in_flight(db: &rusqlite::Connection) -> i64 {
+        db.query_row(
+            "SELECT count(*) FROM bot_replies WHERE draft IS NOT NULL",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn replies_past_the_old_in_flight_cap_are_all_held_and_finish() {
+        let root = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let profile = Profile::open_hosted(root.path(), [9; 16]).unwrap();
+        let db = &profile.db;
+        let bot = [4; 16];
+        // The old journal refused the 4,097th reply in flight.
+        let n = 5_000u32;
+        let tx = rusqlite::Transaction::new_unchecked(db, rusqlite::TransactionBehavior::Immediate)
+            .unwrap();
+        for i in 0..n {
+            let mut message = [0; 16];
+            message[12..].copy_from_slice(&i.to_be_bytes());
+            let saved = Saved {
+                channel: [5; 16],
+                digest: [6; 32],
+                message,
+                draft: Some(vec![1; 64]),
+                seq: None,
+                purged: false,
+            };
+            hold(db, "g", &bot, &format!("op{i}"), &saved).unwrap();
+        }
+        tx.commit().unwrap();
+        assert_eq!(in_flight(db), i64::from(n));
+        // The same opId again is still one reply, never a second.
+        let again = saved(db, "g", &bot, "op0").unwrap().unwrap();
+        assert!(hold(db, "g", &bot, "op0", &again).is_err());
+        // Every one finishes; only the newest final receipts are kept.
+        let tx = rusqlite::Transaction::new_unchecked(db, rusqlite::TransactionBehavior::Immediate)
+            .unwrap();
+        for i in 0..n {
+            let mut id = [0; 16];
+            id[12..].copy_from_slice(&i.to_be_bytes());
+            let ack = spaces_client::Ack {
+                id,
+                seq: u64::from(i) + 1,
+                committed: 1,
+            };
+            finish(db, "g", &bot, &format!("op{i}"), &ack, false).unwrap();
+        }
+        tx.commit().unwrap();
+        assert_eq!(in_flight(db), 0);
+        let kept: i64 = db
+            .query_row("SELECT count(*) FROM bot_replies", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(kept, RECEIPTS);
+        assert!(saved(db, "g", &bot, &format!("op{}", n - 1))
+            .unwrap()
+            .is_some());
+    }
 }
