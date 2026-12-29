@@ -98,14 +98,16 @@ fn readable(db: &Connection, channel: Id, message: Id, now: u64) -> Result<bool>
     Ok(seq > retention::floor(db, channel, now)?)
 }
 
-fn read_one(db: &Connection, message: Id) -> Result<Reactions> {
-    let mut out = Reactions {
-        message,
-        version: 0,
-        reactions: Vec::new(),
-    };
+/// The version of `message` and its reaction rows in order, from row
+/// `skip` on, at most `take` of them (all when `None`).
+fn read_rows(
+    db: &Connection,
+    message: Id,
+    skip: u64,
+    take: Option<u64>,
+) -> Result<(u64, Vec<(String, Id)>)> {
     if !tracked(db)? {
-        return Ok(out);
+        return Ok((0, Vec::new()));
     }
     let version: Option<i64> = db
         .query_row(
@@ -114,28 +116,54 @@ fn read_one(db: &Connection, message: Id) -> Result<Reactions> {
             |r| r.get(0),
         )
         .optional()?;
-    out.version = version
+    let version = version
         .map_or(Ok(0), u64::try_from)
         .map_err(|_| crate::Error::Invalid)?;
+    let bound = |n: u64| i64::try_from(n).map_err(|_| crate::Error::Invalid);
+    let (skip, take) = (bound(skip)?, take.map(bound).transpose()?.unwrap_or(-1));
     // Row IDs only grow among live rows, so they order reactions even if
-    // the clock stepped back.
+    // the clock stepped back. Each emoji's rows stay together.
     let mut q = db.prepare(
-        "SELECT emoji,member_id FROM reactions WHERE message_id=?
+        "SELECT emoji,member_id FROM reactions WHERE message_id=?1
          ORDER BY (SELECT min(f.rowid) FROM reactions f
                    WHERE f.message_id=reactions.message_id AND f.emoji=reactions.emoji),
-                  rowid",
+                  rowid
+         LIMIT ?3 OFFSET ?2",
     )?;
-    let rows = q.query_map([message], |r| {
+    let rows = q.query_map(rusqlite::params![message, skip, take], |r| {
         Ok((r.get::<_, String>(0)?, r.get::<_, Id>(1)?))
     })?;
-    for row in rows {
-        let (emoji, member) = row?;
-        match out.reactions.last_mut() {
+    Ok((version, rows.collect::<rusqlite::Result<_>>()?))
+}
+
+/// Rows of one message grouped by emoji, in order.
+pub fn group_rows(rows: Vec<(String, Id)>) -> Vec<(String, Vec<Id>)> {
+    let mut out: Vec<(String, Vec<Id>)> = Vec::new();
+    for (emoji, member) in rows {
+        match out.last_mut() {
             Some((last, members)) if *last == emoji => members.push(member),
-            _ => out.reactions.push((emoji, vec![member])),
+            _ => out.push((emoji, vec![member])),
         }
     }
-    Ok(out)
+    out
+}
+
+fn read_one(db: &Connection, message: Id) -> Result<Reactions> {
+    let (version, rows) = read_rows(db, message, 0, None)?;
+    Ok(Reactions {
+        message,
+        version,
+        reactions: group_rows(rows),
+    })
+}
+
+/// Part of one message's reactions, for a reply that pages: its version and
+/// rows `skip..skip+take` in order, with whether more follow.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RowPage {
+    pub version: u64,
+    pub rows: Vec<(String, Id)>,
+    pub more: bool,
 }
 
 /// Raise the version of `message`, creating it at 1, and stamp it with the
@@ -307,6 +335,33 @@ impl Session<'_> {
                 }
             }
             Ok(out)
+        })
+    }
+
+    /// Rows `skip..skip+take` of `message`'s reactions in `channel`, in the
+    /// order [`Session::reactions`] groups them. `None` when the message is
+    /// gone or hidden by retention.
+    pub fn reaction_rows(
+        &self,
+        channel: Id,
+        message: Id,
+        skip: u64,
+        take: u64,
+        now: u64,
+    ) -> Result<Option<RowPage>> {
+        self.transaction(TransactionBehavior::Deferred, |db, actor| {
+            actor.channel(db, channel)?;
+            if !readable(db, channel, message, now)? {
+                return Ok(None);
+            }
+            let (version, mut rows) = read_rows(db, message, skip, Some(take.saturating_add(1)))?;
+            let more = rows.len() as u64 > take;
+            rows.truncate(usize::try_from(take).unwrap_or(usize::MAX));
+            Ok(Some(RowPage {
+                version,
+                rows,
+                more,
+            }))
         })
     }
 

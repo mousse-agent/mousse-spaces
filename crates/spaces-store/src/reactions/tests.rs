@@ -494,3 +494,25 @@ fn cleanup_looks_reactions_up_by_member_never_scans_them() {
         "{plans:?}"
     );
 }
+
+#[test]
+fn rows_page_in_the_same_order_as_a_whole_read() {
+    let a = atlas();
+    let t = now();
+    let m = a.post(a.general, 10, t);
+    one(a.person(2).react(a.general, m, Some("👍"), t).unwrap());
+    one(a.person(1).react(a.general, m, Some("🎉"), t).unwrap());
+    let mina = a.person(1);
+    let first = mina.reaction_rows(a.general, m, 0, 1, t).unwrap().unwrap();
+    assert_eq!((first.version, first.rows.len(), first.more), (2, 1, true));
+    let rest = mina.reaction_rows(a.general, m, 1, 5, t).unwrap().unwrap();
+    assert_eq!((rest.rows.len(), rest.more), (1, false));
+    let mut rows = first.rows;
+    rows.extend(rest.rows);
+    let whole = mina.reactions(a.general, &[m], t).unwrap();
+    assert_eq!(super::group_rows(rows), whole[0].reactions);
+    assert_eq!(
+        mina.reaction_rows(a.general, [9; 16], 0, 5, t).unwrap(),
+        None
+    );
+}
