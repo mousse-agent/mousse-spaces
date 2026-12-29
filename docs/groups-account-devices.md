@@ -72,6 +72,29 @@ any other text in this document.
    (new endpoint id, new tag) and a fresh ticket; nothing from the earlier
    link is reused.
 
+### Outage boundaries (normative)
+
+The server cannot observe whether Plus is reachable. The only enforceable
+notion of current account authorization is a Plus-signed list within its
+own lifetime (`now ≤ not after`, at most 24 h after the list's issue). A
+list past `not after` is stale and authorizes nothing new. Revocations,
+removals and suspensions already recorded on the server always take
+precedence over any list or ticket.
+
+| Case | Allowed only when | Never |
+|---|---|---|
+| First redemption while Plus is unreachable | all pre-existing: (a) a verified list naming this device, within its lifetime; (b) a ticket the device read from its slot earlier, while online (reading a slot needs Plus); (c) at redemption the server finds the issuer active, the ticket open (not withdrawn, void or consumed), the member active and the tag not removed | with a list past `not after`, in the grace or not; with a withdrawn, void or consumed ticket; for a removed tag |
+| Retry of a consumed ticket (same key and secret) | always answers with the original device identity only; a session follows only if the device is active and fresh now | refreshes `fresh until`, restores a suspended or revoked device, or links again |
+| Continued access of a linked device | until `fresh until = not after + 24 h` of the newest list the server accepted for it, so at most 48 h after that list's issue | extended by a restart, a retry, a replayed older list (refused by the order rule) or a list past `not after` |
+| Restart of the client or helper | a stored verified list is reused only while `now ≤ not after`, and is verified again on load | extends `not after`, `fresh until` or any ticket |
+
+**Residual window.** A computer removed from the account list that still
+holds an unexpired list naming it and an open ticket can redeem until that
+list's `not after` (at most 24 h), unless another device of the member has
+already withdrawn the ticket or removed the tag. Its access then ends by
+`not after` + grace, at most 48 h after the list's issue. This is the same
+48 h bound that applies to existing access (rule 6), not an extension of it.
+
 ## What exists today
 
 ### Spaces (this repository)
@@ -714,6 +737,19 @@ Linking-rule regression tests (each names the rule it guards):
   list still within its lifetime (`now ≤ not after`) succeeds; the same
   redemption after `not after`, while already-linked devices are still in
   their grace, is refused and stores nothing.
+- **Outage boundaries:** with Plus unreachable, a first redemption with a
+  verified list within its lifetime, a ticket read earlier and an open
+  ticket from an active issuer succeeds; the same with a list past
+  `not after` is refused and stores nothing; a redemption after the ticket
+  was withdrawn or the tag removed is refused, also with Plus unreachable.
+- **Outage boundaries:** a client or helper restart reuses a stored list
+  only while `now ≤ not after` and never extends `fresh until`; presenting an
+  older list after a newer one was accepted is refused by the order rule and
+  changes nothing.
+- **Outage boundaries:** a computer removed from the account list that holds
+  an unexpired list and an open ticket, with no other device online, can
+  redeem only until that list's `not after`, and its access ends no later
+  than 48 h after that list's issue.
 - **Rule 4:** a Plus outage longer than the grace suspends account devices
   in every Group; while suspended they get no session and no later epoch
   key, and no other path (add-device approval without a code, matching
