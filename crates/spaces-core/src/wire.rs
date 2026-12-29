@@ -4,6 +4,7 @@ pub mod answer;
 pub mod approvals;
 pub mod bot_keys;
 pub mod directory;
+pub mod files;
 pub mod genesis;
 pub mod identity;
 pub mod legacy;
@@ -110,6 +111,12 @@ pub const OLD_HELLO_NAMES: usize = 16;
 /// `mentions` row field 8). A server echoes it only once every part of Stage W
 /// is in; a client writes over an old cap only on a connection that got it.
 pub const FEATURE_UNBOUNDED: &str = "unbounded-v1";
+/// Files in Group channel messages (`wire::files`): declared in `hello`
+/// field 3 and echoed in `challenge` field 2 by servers that keep them. Only
+/// with the echo may a client send `file.begin`, `file.part`, `file.read` or
+/// a `send` with files, and only a declared connection gets file records on
+/// history and mention rows.
+pub const FEATURE_FILES: &str = "files-v1";
 pub type Hash = [u8; 32];
 #[derive(Debug, thiserror::Error)]
 #[error("invalid_record")]
@@ -249,7 +256,8 @@ impl Frame {
     }
 
     /// Decode a frame, taking the `send` bound from the caller's session
-    /// ([`send_bound`]); `event` frames always keep [`SEND`].
+    /// ([`send_bound`]), which also bounds a `file.part`; `event` frames always
+    /// keep [`SEND`].
     pub fn decode_with(raw: &[u8], send: usize) -> Result<Self> {
         ensure(raw.len() <= FRAME)?;
         let mut f = Fields::decode(raw)?;
@@ -259,7 +267,7 @@ impl Frame {
             kind.len() <= 32
                 && (raw.len() <= CONTROL
                     || kind == "ok"
-                    || (kind == "send" && raw.len() <= send)
+                    || ((kind == "send" || kind == "file.part") && raw.len() <= send)
                     || (kind == "event" && raw.len() <= SEND)),
         )?;
         let frame = Self {
