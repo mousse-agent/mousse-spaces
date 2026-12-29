@@ -6177,13 +6177,15 @@ async fn asking_about_sends_reads_a_page_as_before_and_changes_nothing() {
     newest["before"] = json!("15");
     let asked = p.call("groups.history", &asking(&newest, ids.clone()));
     assert_eq!(named(&asked), names(&[("14", "m-14")]));
-    assert_eq!(
-        p.call("groups.channels.info", &read)["result"]["unread"],
-        14
-    );
+    // Own sends are never unread. Nothing was marked as read: no shared
+    // position, and the journal below holds the sends and no position.
+    let info = p.call("groups.channels.info", &read)["result"].clone();
+    assert_eq!(info["unread"], 0);
+    assert!(info["maxRead"].as_str().is_none_or(|m| m == "0"), "{info}");
     close(p);
     let before = journal(dir);
     assert_eq!(before.len(), 15);
+    assert!(before.iter().all(|row| row.starts_with("draft ")));
 
     let mut p = Pipe::start(dir);
     p.hello();
@@ -6522,7 +6524,12 @@ async fn a_name_that_no_longer_fits_leaves_out_the_oldest_message() {
         p.call("groups.open", &asking(&all, asked.clone()))["error"],
         "limit"
     );
-    assert_eq!(p.call("groups.channels.info", &read)["result"]["unread"], 1);
+    // Own sends are never unread. The refused page marked nothing: this
+    // profile's own position is still 7.
+    assert_eq!(p.call("groups.channels.info", &read)["result"]["unread"], 0);
+    let (q, head) = local_head(p, dir, &read);
+    p = q;
+    assert_eq!(head, 7);
     let mut newest = read.clone();
     newest["before"] = json!("9");
     for (op, read) in [("groups.history", &newest), ("groups.open", &read)] {
@@ -6584,6 +6591,18 @@ fn fill(p: &mut Pipe, read: &Value, room: usize) {
     assert_eq!(send(p, 8, &last), (head + 1).to_string());
 }
 
+/// This profile's own read position in `read`'s channel, from its file: the
+/// child is closed for the read and started again.
+fn local_head(p: Pipe, dir: &Path, read: &Value) -> (Pipe, i64) {
+    close(p);
+    let channel = read["channelId"].as_str().unwrap();
+    let sql = format!("SELECT coalesce(max(head),0) FROM positions WHERE channel=x'{channel}'");
+    let head = count(dir, &sql);
+    let mut p = Pipe::start(dir);
+    p.hello();
+    (p, head)
+}
+
 /// The longest client message ID, of the n-th message of this channel.
 fn long_id(read: &Value, n: usize) -> String {
     let channel = read["channelId"].as_str().unwrap();
@@ -6626,14 +6645,17 @@ async fn a_page_is_marked_as_read_only_when_it_fits_with_its_read_position() {
     for ((name, room), id) in rooms.into_iter().zip(&ids) {
         let read = json!({"groupId":handle,"channelId":hex::encode(id)});
         fill(&mut p, &read, room);
-        // Both positions, the shared one as the server has it.
-        let position = |p: &mut Pipe| {
+        // Both positions: this profile's own, read from its file, and the
+        // shared one as the server has it. Own sends are never unread.
+        let position = |p: Pipe| {
+            let (mut p, local) = local_head(p, dir, &read);
             let info = p.call("groups.channels.info", &read)["result"].clone();
-            let local: i64 = info["unread"].as_i64().unwrap();
-            (local, info["maxRead"].as_str().map(str::to_owned))
+            assert_eq!(info["unread"], 0);
+            (p, (local, info["maxRead"].as_str().map(str::to_owned)))
         };
-        let before = position(&mut p);
-        assert_eq!(before.0, 1);
+        let (q, before) = position(p);
+        p = q;
+        assert_eq!(before.0, 7);
         let open = if name {
             asking(&read, json!([long_id(&read, 8)]))
         } else {
@@ -6647,12 +6669,9 @@ async fn a_page_is_marked_as_read_only_when_it_fits_with_its_read_position() {
             assert_eq!(rows(&whole), (1..=8).collect::<Vec<_>>(), "{name} {room}");
             assert_eq!(whole["result"]["maxRead"], "8");
         } else {
-            assert_eq!(
-                position(&mut p),
-                before,
-                "{name} {room}: {}",
-                whole["error"]
-            );
+            let (q, after) = position(p);
+            p = q;
+            assert_eq!(after, before, "{name} {room}: {}", whole["error"]);
             assert_eq!(whole["error"], "limit", "{name} {room}");
         }
         // Without `after` the oldest message gives way.
@@ -6660,7 +6679,9 @@ async fn a_page_is_marked_as_read_only_when_it_fits_with_its_read_position() {
         let first = if fits { 1 } else { 2 };
         assert_eq!(rows(&latest), (first..=8).collect::<Vec<_>>());
         assert_eq!(latest["result"]["maxRead"], "8");
-        assert_eq!(position(&mut p), (0, Some("8".into())));
+        let (q, after) = position(p);
+        p = q;
+        assert_eq!(after, (8, Some("8".into())));
         let named_rows = if name {
             vec![("8".into(), long_id(&read, 8))]
         } else {
