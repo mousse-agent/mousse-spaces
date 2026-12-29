@@ -2,10 +2,16 @@
 //! the HTTP session. The embedded profile talks directly to the WSS node.
 //!
 //! `group_probe <dir> <action>`. Requests to Plus are `<path> <hex>` lines on
-//! stdout; `invite` and `show` end with one JSON line that starts with `{`. A
-//! refused operation prints `{"error":"<code>"}` and exits with status 1.
+//! stdout; `invite`, `join <locator>` and `show` end with one JSON line that
+//! starts with `{`. A refused operation prints `{"error":"<code>"}` and exits
+//! with status 1.
+use mousse_net_core::cbor::{
+    self, Fields,
+    Value::{Bytes, Map, Text},
+};
 use mousse_spaces_client::{Operation, Profile};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::{
     env, fs,
     io::{self, Read, Write},
@@ -24,11 +30,11 @@ async fn post(path: &'static str, body: Vec<u8>) -> Option<(u16, Vec<u8>)> {
 }
 
 /// Print the result line, or the error code and exit non-zero.
-fn finish(result: mousse_spaces_client::Result<Value>) {
+fn finish(result: Result<Value, String>) {
     match result {
         Ok(value) => println!("{value}"),
-        Err(error) => {
-            println!("{}", json!({"error":error.code()}));
+        Err(code) => {
+            println!("{}", json!({"error":code}));
             io::stdout().flush().unwrap();
             std::process::exit(1);
         }
@@ -60,6 +66,113 @@ async fn invite(p: &mut Profile) -> mousse_spaces_client::Result<Value> {
         "purpose":"member","expires":expires});
     let issued = p.request(Operation::Invite, &input.to_string()).await?;
     Ok(json!({"inviteId":issued["inviteId"],"locator":issued["locator"]}))
+}
+
+/// Plus's `/v1/spaces/resolve` for the device key a pass event names, as the
+/// desktop asks for it. Returns the `groups.pass.supply` fields or Plus's code.
+async fn resolve(event: &Value, purpose: &str, invite: Option<&str>) -> Result<Value, String> {
+    let hex_field = |name: &str| {
+        hex::decode(event[name].as_str().unwrap_or_default()).map_err(|_| "invalid".to_owned())
+    };
+    let mut fields = vec![
+        (1, Bytes(spaces_client::random::<16>().unwrap().to_vec())),
+        (2, Bytes(hex_field("spaceId")?)),
+        (3, Bytes(hex_field("devicePublicKey")?)),
+        (4, Text(purpose.into())),
+    ];
+    if let Some(invite) = invite {
+        fields.push((7, Bytes(hex::decode(invite).map_err(|_| "invalid")?)));
+    }
+    let (status, body) = post("/v1/spaces/resolve", cbor::encode(&Map(fields)))
+        .await
+        .ok_or("offline")?;
+    let unavailable = |_| "unavailable".to_owned();
+    let mut reply = Fields::decode(&body).map_err(unavailable)?;
+    if status != 200 {
+        return Err(reply.text(1).unwrap_or_else(|_| "unavailable".into()));
+    }
+    let url = reply.text(1).map_err(unavailable)?;
+    let host = url.strip_prefix("wss://").ok_or("unavailable")?;
+    Ok(json!({"spaceId":event["spaceId"],"purpose":purpose,
+        "origin":format!("https://{}", host.strip_suffix('/').unwrap_or(host)),
+        "serverKey":hex::encode(reply.fixed::<65>(2).map_err(unavailable)?),
+        "pass":hex::encode(reply.bytes(4).map_err(unavailable)?),
+        "expires":reply.uint(5).map_err(unavailable)?}))
+}
+
+/// Supply a member pass the way the desktop does: refresh the pinned issuer
+/// keys once when the child refuses the pass as `pass_invalid`.
+async fn supply(p: &mut Profile, input: &Value) -> Result<(), String> {
+    let text = input.to_string();
+    match p.request(Operation::PassSupply, &text).await {
+        Err(e) if e.code() == "pass_invalid" => {}
+        other => return other.map(drop).map_err(|e| e.code().to_owned()),
+    }
+    let (status, body) = post("/v1/spaces/issuers", cbor::encode(&Map(vec![])))
+        .await
+        .ok_or("offline")?;
+    let unavailable = |_| "unavailable".to_owned();
+    let mut reply = Fields::decode(&body).map_err(unavailable)?;
+    if status != 200 {
+        return Err("pass_invalid".into());
+    }
+    let generation = reply.uint(1).map_err(unavailable)?;
+    let mut keys = vec![];
+    for entry in reply.array(2).map_err(unavailable)? {
+        let mut key = Fields::from_value(entry).map_err(unavailable)?;
+        keys.push(hex::encode(key.fixed::<65>(2).map_err(unavailable)?));
+    }
+    let set = json!({"issuers":keys,"generation":generation}).to_string();
+    for (op, input) in [
+        (Operation::IssuersSet, &set),
+        (Operation::PassSupply, &text),
+    ] {
+        p.request(op, input)
+            .await
+            .map_err(|e| e.code().to_owned())?;
+    }
+    Ok(())
+}
+
+/// Join with a hosted locator without the bridge, as the desktop does:
+/// `groups.join`, a `join` pass from Plus for each pass event (an `open` pass
+/// under the same join when Plus answers `conflict`), then the join again.
+/// The operation ID comes from the locator, so a rerun resumes the same join.
+async fn join(p: &mut Profile, locator: &str) -> Result<Value, String> {
+    let op = format!("probe-join-{}", hex::encode(&Sha256::digest(locator)[..16]));
+    let input = json!({"operationId":op,"locator":locator,"displayName":"Probe"}).to_string();
+    for _ in 0..4 {
+        p.take_events();
+        let failure = match p.request(Operation::Join, &input).await {
+            Ok(result) if result["state"] == "joined" => {
+                return Ok(json!({"groupId":result["groupId"],"memberId":result["memberId"]}));
+            }
+            Ok(result) => {
+                let code = result["errorCode"].as_str().or(result["state"].as_str());
+                return Err(code.unwrap_or("invalid").to_owned());
+            }
+            Err(failure) => failure,
+        };
+        if failure.code() != "pass_required" {
+            return Err(failure.code().to_owned());
+        }
+        let event = p
+            .take_events()
+            .into_iter()
+            .find(|e| e["devicePublicKey"].is_string() && e["joinOpId"] == op.as_str())
+            .ok_or("pass_required")?;
+        let mut pass = match event["purpose"].as_str() {
+            Some("join") => match resolve(&event, "join", event["inviteId"].as_str()).await {
+                Err(code) if code == "conflict" => resolve(&event, "open", None).await?,
+                other => other?,
+            },
+            Some("open") => resolve(&event, "open", None).await?,
+            _ => return Err("invalid".into()),
+        };
+        pass["joinOpId"] = json!(op);
+        supply(p, &pass).await?;
+    }
+    Err("pass_required".into())
 }
 
 /// This profile's member state in "Team". A channel is writable unless only
@@ -128,8 +241,12 @@ async fn main() {
                 json!([])
             );
         }
-        "invite" => finish(invite(&mut p).await),
-        "show" => finish(show(&mut p).await),
+        "invite" => finish(invite(&mut p).await.map_err(|e| e.code().into())),
+        "join" => {
+            let locator = env::args().nth(3).unwrap();
+            finish(join(&mut p, &locator).await)
+        }
+        "show" => finish(show(&mut p).await.map_err(|e| e.code().into())),
         _ => panic!(),
     }
 }
