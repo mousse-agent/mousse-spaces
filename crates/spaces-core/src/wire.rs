@@ -10,6 +10,7 @@ pub mod owner;
 pub mod private;
 pub mod requests;
 mod signer;
+pub mod unread;
 pub use signer::{Purpose, SpaceRecord, SpaceSigner};
 
 use crate::{label, Id, PublicKey, Selection};
@@ -53,6 +54,10 @@ pub const FEATURE_LARGE_ROSTERS: &str = "large-rosters";
 /// Echoed in `challenge` field 2 by servers that take a signed command too
 /// large for one frame as `command.part` frames, then run it by its digest.
 pub const FEATURE_LARGE_COMMANDS: &str = "large-commands";
+/// Echoed in `challenge` field 2 by servers that answer `channel.unread`
+/// ([`unread`]): unread counts that leave out the caller's own messages from
+/// every one of its devices. A client never declares it.
+pub const FEATURE_UNREAD: &str = "unread-own";
 /// Bytes of a signed command in one `command.part`.
 pub const COMMAND_PART: usize = 12 * 1024;
 /// Declared in `hello` field 3 (and echoed in `challenge` field 2 by capable
