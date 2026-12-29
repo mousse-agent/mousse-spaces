@@ -1359,8 +1359,10 @@ impl Session<'_> {
             // after a retry of an already committed message has been answered.
             // Bots never post in an admins-only channel.
             crate::channel_prefs::check_post(db, &actor, m.channel)?;
+            // A bot's reply invokes the bots it names under this root.
+            let mut root = None;
             if let Principal::Bot(me) = actor {
-                crate::rights::check_reply(
+                root = Some(crate::rights::check_reply(
                     db,
                     self.group,
                     me,
@@ -1369,7 +1371,7 @@ impl Session<'_> {
                     answers,
                     authorization,
                     now,
-                )?;
+                )?);
             }
             if let Some(a) = &annotation {
                 crate::bots::check_mentions(db, m.channel, &a.mentions)?;
@@ -1400,7 +1402,7 @@ impl Session<'_> {
                 ],
             )?;
             if let (Some(a), Some(raw)) = (&annotation, meta) {
-                crate::bots::record(db, a, raw, &actor, digest, seq, integer(now)?)?;
+                crate::bots::record(db, a, raw, &actor, digest, seq, integer(now)?, root)?;
             }
             if let Some(files) = &files {
                 crate::message_files::attach(db, &actor, &m, files, now)?;

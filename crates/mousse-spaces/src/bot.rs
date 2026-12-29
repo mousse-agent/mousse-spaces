@@ -1,5 +1,6 @@
 //! Requests on an authenticated `bot` socket. A bot lists and reads its
-//! channels, reads people's mentions of it and posts replies. Nothing else.
+//! channels, reads people's (and, when it asks, other bots') mentions of it
+//! and posts replies. Nothing else.
 use spaces_core::wire::{
     self, bytes, count, directory::List, ensure, pack, text, Fields, Frame, Value::*,
 };
@@ -76,8 +77,14 @@ pub(crate) fn respond(
                 _ => return Err(wire::Invalid.into()),
             };
             let limit = count(&mut f, 2)?;
+            // Bots' mentions too (`bot-asks-v1`): only for a bot that asks.
+            let bots = match f.optional(3) {
+                None => false,
+                Some(Uint(1)) => true,
+                _ => return Err(wire::Invalid.into()),
+            };
             f.finish()?;
-            let rows = fit(session.mentions(after, limit)?, |m| {
+            let rows = fit(session.mentions_with(after, limit, bots)?, |m| {
                 m.signed.len()
                     + m.meta.len()
                     + if files_ok {
@@ -85,6 +92,9 @@ pub(crate) fn respond(
                     } else {
                         0
                     }
+                    + m.ask
+                        .as_ref()
+                        .map_or(0, |a| a.root.len() + a.root_meta.len())
             });
             // The newest cursor lets a fresh runner skip catch-up mentions.
             let mut result = vec![(3, Uint(session.mention_head()?))];
@@ -109,6 +119,13 @@ pub(crate) fn respond(
                     // The file record, as on history rows (`files-v1`).
                     if let (true, Some(files)) = (files_ok, m.files) {
                         row.push((8, Bytes(files)));
+                    }
+                    // A bot's mention: the person's message it descends from.
+                    if let Some(ask) = m.ask {
+                        row.push((
+                            9,
+                            Map(vec![(1, Bytes(ask.root)), (2, Bytes(ask.root_meta))]),
+                        ));
                     }
                     Map(row)
                 })

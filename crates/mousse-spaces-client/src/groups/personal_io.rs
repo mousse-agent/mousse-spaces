@@ -742,8 +742,11 @@ const MENTION_PAGES: usize = 20;
 
 /// The owner's answer authorization for one reply of their personal bot
 /// (`spaces_core::wire::answer`): the mention's author must be allowed by
-/// the sealed record at the server's current rights version. Signed by the
-/// owner's device, valid for five minutes.
+/// the sealed record at the server's current rights version. For a mention
+/// in another bot's reply, the root's author (as this profile's verified
+/// feed showed it) and the calling bot's owner both must be, and the
+/// authorization names the root's author. Signed by the owner's device,
+/// valid for five minutes.
 pub(super) async fn authorize(
     profile: &mut Profile,
     group: &str,
@@ -762,7 +765,7 @@ pub(super) async fn authorize(
         for _ in 0..MENTION_PAGES {
             let page = client.history(channel, before).await?;
             if let Some(row) = page.rows.iter().find(|r| r.message.id == mention) {
-                found = Some(row.message.member);
+                found = Some((row.message.member, row.meta.as_ref().and_then(|m| m.bot)));
                 break;
             }
             match page.rows.iter().map(|r| r.seq).min() {
@@ -772,10 +775,22 @@ pub(super) async fn authorize(
         }
         found.ok_or(personal::NOT_AVAILABLE)?
     };
+    // A bot's mention: the root's author asks, and the calling bot's owner
+    // (the mention's member) must be allowed too.
+    let (asker, askers) = match asker {
+        (member, None) => (member, vec![member]),
+        (member, Some(_)) => {
+            let root = super::bots::ask_root(&live.profile.db, group, &bot, &mention)?
+                .ok_or(personal::NOT_AVAILABLE)?;
+            (root, vec![root, member])
+        }
+    };
     // `rights` read this bot as the owner's own and active (`mine`): never
     // a paused (inactive) bot.
-    if !super::personal_rights::may_answer(&body, &now, &hex::encode(asker), false) {
-        return Err(personal::ACCESS_DENIED);
+    for who in &askers {
+        if !super::personal_rights::may_answer(&body, &now, &hex::encode(who), false) {
+            return Err(personal::ACCESS_DENIED);
+        }
     }
     // After an ownership transfer, a grant of the earlier term holds nothing
     // until the bot's owner agrees to the new owner's term: it is never
@@ -786,7 +801,7 @@ pub(super) async fn authorize(
         .iter()
         .any(|g| g.ability == "answer" && g.to.iter().any(|t| t == "everyone"));
     if !open
-        && asker != live.me
+        && askers.iter().any(|who| *who != live.me)
         && super::agree::term(&live.profile.groups, group).await? != 0
         && super::agree::term_waits(&mut *live.profile, group, &hex::encode(bot), "answer").await?
     {

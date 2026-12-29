@@ -739,6 +739,7 @@ fn retire(
     for table in [
         "bot_keys",
         "bot_starts",
+        "bot_asks",
         "bot_replies",
         "transfers",
         "transfer_accepts",

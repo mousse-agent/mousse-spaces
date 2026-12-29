@@ -1042,6 +1042,12 @@ impl Profile {
                 start INTEGER NOT NULL CHECK(start>=0),
                 PRIMARY KEY(scope,bot)
             ) STRICT;
+            CREATE TABLE IF NOT EXISTS bot_asks (
+                scope TEXT NOT NULL, bot BLOB NOT NULL CHECK(length(bot)=16),
+                message BLOB NOT NULL CHECK(length(message)=16),
+                asker BLOB NOT NULL CHECK(length(asker)=16),
+                PRIMARY KEY(scope,bot,message)
+            ) STRICT;
             CREATE TABLE IF NOT EXISTS bot_replies (
                 scope TEXT NOT NULL, bot BLOB NOT NULL CHECK(length(bot)=16),
                 op_id TEXT NOT NULL,

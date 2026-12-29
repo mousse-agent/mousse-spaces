@@ -997,6 +997,8 @@ impl Engine {
                 echoed.push(Text(wire::owner::FEATURE_OWNER_STREAM.into()));
                 // Files: every server that keeps them echoes them.
                 echoed.push(Text(wire::FEATURE_FILES.into()));
+                // Always: only a bot that opts in per request gets bots' mentions.
+                echoed.push(Text(wire::FEATURE_BOT_ASKS.into()));
                 let body = pack(vec![
                     (1, Bytes(c.signed(&self.signing))),
                     (2, Array(echoed)),

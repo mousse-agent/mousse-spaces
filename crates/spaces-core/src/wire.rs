@@ -90,6 +90,11 @@ pub const FEATURE_HELLO_NAMES: &str = "hello-names-v1";
 /// The most `hello` field 3 names a server without
 /// [`FEATURE_HELLO_NAMES`] takes.
 pub const OLD_HELLO_NAMES: usize = 16;
+/// Echoed in `challenge` field 2 by servers that record a bot's mentions of
+/// other bots under a person's message (never declared by clients). Only
+/// then may a bot's `mentions` request carry field 3 = 1, which asks for
+/// those rows too, each with its root as row field 9.
+pub const FEATURE_BOT_ASKS: &str = "bot-asks-v1";
 pub type Hash = [u8; 32];
 #[derive(Debug, thiserror::Error)]
 #[error("invalid_record")]

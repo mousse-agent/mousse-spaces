@@ -120,7 +120,9 @@ async fn a_bot_logs_in_reads_mentions_and_replies() {
     ));
     // A refused send ends that socket; the runner logs in again.
     let mut bot = e.open_bot(&build_key, g.group).await.unwrap();
-    // The bot's reply mentions Notes, which must not invoke it.
+    // The bot's reply mentions Notes, which invokes it under Jo's message;
+    // a reader that does not ask for bots' mentions never sees it.
+    assert!(bot.bot_asks());
     let reply = bot.prepare_reply(g.general, "Done", vec![notes]).unwrap();
     bot.transmit_reply(&reply, Some(ask.id()))
         .await
@@ -130,11 +132,66 @@ async fn a_bot_logs_in_reads_mentions_and_replies() {
         .unwrap();
     let mut other = e.open_bot(&notes_key, g.group).await.unwrap();
     assert!(other.mentions(None).await.unwrap().rows.is_empty());
+    let asked = other.mentions_with(None, true).await.unwrap().rows;
+    assert_eq!(asked.len(), 1);
+    assert_eq!(asked[0].row.message.id, reply.id());
+    let origin = asked[0].ask.as_ref().unwrap();
+    assert_eq!((origin.caller, origin.root.id), (build, ask.id()));
+    assert_eq!(origin.root.member, jo_id);
+    // Read again from the start: the same row and cursor.
+    let again = other.mentions_with(None, true).await.unwrap().rows;
+    assert_eq!(again[0].cursor, asked[0].cursor);
+
     let history = person.history(g.general, None).await.unwrap();
     assert_eq!(history.rows[0].meta.as_ref().unwrap().bot, Some(build));
     let after = bot.mentions(Some(seen[0].cursor)).await.unwrap();
     assert!(after.rows.is_empty());
-    assert_eq!(after.head, seen[0].cursor);
+    // The head counts Notes's invocation too.
+    assert_eq!(after.head, again[0].cursor);
+
+    // A reply that names Notes, rebuilt from its outline after a lost
+    // acknowledgement, keeps its mentions and invokes Notes once.
+    let ask2 = person
+        .prepare_mentioning(g.general, "Build, once more", vec![build])
+        .unwrap();
+    person
+        .transmit(&ask2)
+        .await
+        .unwrap()
+        .acknowledge()
+        .await
+        .unwrap();
+    let relay = bot.prepare_reply(g.general, "Notes?", vec![notes]).unwrap();
+    let outline = relay.outline().encode();
+    let _ = bot.transmit_reply(&relay, Some(ask2.id())).await.unwrap();
+    drop(bot);
+    let mut bot = e.open_bot(&build_key, g.group).await.unwrap();
+    let outline = spaces_client::Outline::decode(&outline).unwrap();
+    let rebuilt = bot.rebuild_reply(outline, g.general, "Notes?").unwrap();
+    assert_eq!(rebuilt.id(), relay.id());
+    assert_eq!(rebuilt.mentions(), [notes]);
+    let mut status = ReplyStatus::NotCommitted;
+    for _ in 0..50 {
+        status = bot.reply_status(&rebuilt).await.unwrap();
+        if status != ReplyStatus::NotCommitted {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let ReplyStatus::Committed(first) = status else {
+        panic!("the relayed reply committed");
+    };
+    let resent = bot
+        .transmit_reply(&rebuilt, Some(ask2.id()))
+        .await
+        .unwrap()
+        .acknowledge()
+        .await
+        .unwrap();
+    assert_eq!(resent, first);
+    let asked = other.mentions_with(None, true).await.unwrap().rows;
+    assert_eq!(asked.len(), 2);
+    assert_eq!(asked[1].ask.as_ref().unwrap().root.id, ask2.id());
 
     // A lost acknowledgement is resolved by ID before any retry.
     let lost = bot.prepare_reply(g.general, "Again", vec![]).unwrap();
@@ -220,6 +277,19 @@ async fn deleting_a_group_clears_its_bots_and_their_accounting() {
         )
         .await
         .unwrap();
+    // Mina's Calc, which Build's reply invokes.
+    let calc = owner
+        .command(
+            [7; 16],
+            Action::RegisterBot {
+                name: "Calc".into(),
+                key: key(22).public_key(),
+                owner: g.owner,
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
     owner.command([6; 16], everyone(build)).await.unwrap();
     let ask = owner
         .prepare_mentioning(g.general, "Build, please run", vec![build])
@@ -232,7 +302,7 @@ async fn deleting_a_group_clears_its_bots_and_their_accounting() {
         .await
         .unwrap();
     let mut bot = e.open_bot(&build_key, g.group).await.unwrap();
-    let reply = bot.prepare_reply(g.general, "Done", vec![]).unwrap();
+    let reply = bot.prepare_reply(g.general, "Done", vec![calc]).unwrap();
     bot.transmit_reply(&reply, Some(ask.id()))
         .await
         .unwrap()
@@ -260,6 +330,7 @@ async fn deleting_a_group_clears_its_bots_and_their_accounting() {
         "pending_bots",
         "channel_bots",
         "bot_receipts",
+        "bot_asks",
         "mentions",
         "message_meta",
         "messages",

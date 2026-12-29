@@ -349,7 +349,7 @@ pub const PRIVATE_ONLY: [&str; 8] = [
 ];
 
 /// Every operation, advertised by a version 2 `hello`.
-pub const CAPABILITIES: [&str; 125] = [
+pub const CAPABILITIES: [&str; 126] = [
     "groups.list",
     "groups.info",
     "groups.channels.info",
@@ -455,6 +455,7 @@ pub const CAPABILITIES: [&str; 125] = [
     "groups.bots.mentions",
     "groups.bots.reply",
     "groups.bots.reply.status",
+    "groups.bots.asks",
     "groups.retention",
     "groups.channels.posting",
     "groups.channels.mute",
@@ -614,10 +615,11 @@ mod capability_names {
             "groups.files.read",
             "groups.reactions",
             "groups.react",
+            "groups.bots.asks",
         ] {
             assert_eq!(names.iter().filter(|n| **n == name).count(), 1, "{name}");
         }
-        assert_eq!(names.len(), 125);
+        assert_eq!(names.len(), 126);
         assert!(names.len() <= super::MAX_CAPABILITIES);
     }
 }
