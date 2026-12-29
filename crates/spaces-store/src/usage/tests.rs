@@ -234,6 +234,16 @@ fn every_change_keeps_the_total_equal_to_the_full_count() {
         Ok(())
     });
     check("replied");
+    a.with(|db| {
+        // A reply that invokes another bot under the mentioning message.
+        crate::bots::asks_table(db)?;
+        db.execute(
+            "INSERT INTO bot_asks VALUES(?,?,?,?)",
+            params![[9u8; 16], [8u8; 16], ack.id, build],
+        )?;
+        Ok(())
+    });
+    check("invoked");
 
     // Retention deletes the messages, and their triggers what hangs on them.
     a.apply(SetRetention { days: 1, now }).unwrap();
