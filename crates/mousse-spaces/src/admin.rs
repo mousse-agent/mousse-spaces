@@ -664,7 +664,8 @@ fn respond(engine: &Engine, body: &[u8], clock: &dyn Fn() -> u64) -> Value {
             };
             let from = match f.optional(5) {
                 None => None,
-                Some(Value::Uint(n)) if intent == "roster" => Some(n),
+                // A cursor is a position the roster gave, never above i64::MAX.
+                Some(Value::Uint(n)) if intent == "roster" && i64::try_from(n).is_ok() => Some(n),
                 Some(_) => return error("invalid_request"),
             };
             if f.finish().is_err() {

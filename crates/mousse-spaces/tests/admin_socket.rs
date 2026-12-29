@@ -1048,8 +1048,9 @@ async fn a_roster_of_any_size_is_read_whole_in_parts() {
     assert_eq!(people.len(), expected.len());
     assert!(people == expected, "complete, in order, without duplicates");
     assert!(parts > 1);
-    // A cursor the roster never gave is refused, never an empty roster.
-    for bad in [9_999_999] {
+    // A cursor the roster never gave is refused, never an empty roster, and
+    // so is one above i64::MAX, before the store is asked.
+    for bad in [9_999_999, 1 << 63, u64::MAX] {
         let past = roster_request_from(SPACE, Some(bad));
         assert_eq!(
             outcome(&admin_call(&r.admin, &past).await.unwrap()),
