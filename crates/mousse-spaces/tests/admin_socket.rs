@@ -965,6 +965,99 @@ async fn roster_lists_person_refs_after_initialization() {
     r.listener.abort();
 }
 
+/// The SQLite file of `SPACE` under the managed root in `root`.
+fn space_file(root: &Path) -> PathBuf {
+    let mut dirs = vec![root.join("managed")];
+    while let Some(d) = dirs.pop() {
+        for entry in std::fs::read_dir(d).unwrap() {
+            let path = entry.unwrap().path();
+            let of_space = path.to_string_lossy().contains(&hex::encode(SPACE));
+            if path.is_dir() {
+                dirs.push(path);
+            } else if of_space && path.extension().is_some_and(|e| e == "sqlite") {
+                return path;
+            }
+        }
+    }
+    panic!("the Space's file")
+}
+
+/// Far above the 256 KiB a whole roster reply once had to fit.
+const MEMBERS: u32 = 10_000;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_roster_of_any_size_is_read_whole_in_parts() {
+    let dir = tempfile::tempdir().unwrap();
+    let r = start(dir.path()).await;
+    initialize(&r).await;
+    let person = |n: u32| {
+        let mut p = [0x80; 32];
+        p[..4].copy_from_slice(&(0x8000_0000 | n).to_be_bytes());
+        p
+    };
+    {
+        let mut db = rusqlite::Connection::open(space_file(dir.path())).unwrap();
+        db.busy_timeout(std::time::Duration::from_secs(5)).unwrap();
+        let tx = db.transaction().unwrap();
+        for n in 0..MEMBERS {
+            let mut id = [0xa0; 16];
+            id[..4].copy_from_slice(&n.to_be_bytes());
+            tx.execute(
+                "INSERT INTO members(id,display,role) VALUES(?1,?2,'member')",
+                rusqlite::params![id.as_slice(), format!("Person {n}")],
+            )
+            .unwrap();
+            tx.execute(
+                "INSERT INTO person_refs(member_id,person_ref) VALUES(?1,?2)",
+                rusqlite::params![id.as_slice(), person(n).as_slice()],
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+    }
+    // Asked whole, it is too large for one reply and says so, never cut short.
+    let whole = admin_call(&r.admin, &roster_request(SPACE)).await.unwrap();
+    assert_eq!(outcome(&whole), "error:too_large");
+    // Read in parts, every member comes back once, in order.
+    let (mut people, mut from, mut seq, mut parts) = (vec![], 0, None, 0);
+    loop {
+        let reply = admin_call(&r.admin, &roster_request_from(SPACE, Some(from)))
+            .await
+            .unwrap();
+        // `admin_call` reads a part only within the reply bound.
+        let mut f = Fields::decode(&reply).unwrap();
+        assert_eq!(f.text(1).unwrap(), "roster");
+        f.fixed::<16>(2).unwrap();
+        f.uint(3).unwrap();
+        let s = f.uint(4).unwrap();
+        assert_eq!(*seq.get_or_insert(s), s, "one snapshot");
+        for m in f.array(5).unwrap() {
+            people.push(Fields::from_value(m).unwrap().fixed::<32>(1).unwrap());
+        }
+        assert!(f.array(6).unwrap().is_empty());
+        parts += 1;
+        match f.optional(7) {
+            Some(Value::Uint(next)) => from = next,
+            None => break,
+            Some(other) => panic!("next is {other:?}"),
+        }
+    }
+    let expected: Vec<[u8; 32]> = std::iter::once([7; 32])
+        .chain((0..MEMBERS).map(person))
+        .collect();
+    assert_eq!(people.len(), expected.len());
+    assert!(people == expected, "complete, in order, without duplicates");
+    assert!(parts > 1);
+    // A part past the end is refused, never an empty roster.
+    let past = roster_request_from(SPACE, Some(u64::from(MEMBERS) + 2));
+    assert_eq!(
+        outcome(&admin_call(&r.admin, &past).await.unwrap()),
+        "error:invalid_request"
+    );
+    r.server.abort();
+    r.listener.abort();
+}
+
 /// The supervisor never asks again by itself: it is told when a Space whose
 /// file could not be read was read for someone else.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -973,20 +1066,7 @@ async fn a_space_that_could_not_be_read_is_told_once_it_was() {
     let r = start(dir.path()).await;
     initialize(&r).await;
     let mut changes = mousse_spaces::admin_changes(&r.admin).await.unwrap();
-    let mut file = None;
-    let mut dirs = vec![dir.path().join("managed")];
-    while let Some(d) = dirs.pop() {
-        for entry in std::fs::read_dir(d).unwrap() {
-            let path = entry.unwrap().path();
-            let of_space = path.to_string_lossy().contains(&hex::encode(SPACE));
-            if path.is_dir() {
-                dirs.push(path);
-            } else if of_space && path.extension().is_some_and(|e| e == "sqlite") {
-                file = Some(path);
-            }
-        }
-    }
-    let file = file.expect("the Space's file");
+    let file = space_file(dir.path());
     let whole = std::fs::read(&file).unwrap();
     let mut broken = whole.clone();
     broken[..16].fill(0xff);
