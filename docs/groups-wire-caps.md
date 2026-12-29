@@ -547,6 +547,17 @@ Each of L, S1 and S2 needs its own approval.
   and a `groups.changed` with reason `capabilities` is sent when it flips.
 - **Authority.** The signal is a UI hint only. The send-time check on the sending connection decides (section 3),
   and the app treats a refusal as final for that draft.
+- **Mentions to the app (Stage W client contract).** The bundled client gives the app ONE `mentions` array per
+  message: the v1 annotation's mentions together with the `mousse-spaces-message-mentions-v1` extension's,
+  deduplicated, in a stable order. It applies to history rows (field 5), live events (field 7) and bot `mentions` rows
+  (field 8) alike, so the app never merges or sees the split.
+- **Idempotent retry.** The outbox keeps the signed annotation and extension bytes from the first attempt. A retry
+  with the same client message ID resends those exact bytes, so the message identity and receipt match and the
+  server commits once. A bot is invoked once per message, however many records name it.
+- **Test the app can rely on.** A client stdio test sends 40 mentions of distinct bots, retries the send after a
+  dropped reply, and asserts that each bot is notified exactly once and that every reader's merged array has all 40,
+  over both history and live delivery. The desktop and Android sending switch for more than 32 mentions stays off
+  until this test passes.
 - **Bridge bounds.**
   - `groups.open` answers `limit` when a continuation is more than one page behind, or when one message's JSON
     exceeds the 256 KiB stdio frame (`groups.rs:496-498`, `:521-538`). In Stage W it returns the pages it has
