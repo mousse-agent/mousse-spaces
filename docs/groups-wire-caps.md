@@ -57,12 +57,16 @@ the one before it is in.
 - Legacy admission checks go on every server path first (R0).
 - Over-cap writes happen only on a sending connection whose server echoed the feature. For sealed content, every
   key holder must also have declared it.
-- A monotonic format floor per Group file (W, L, S1, S2), raised with the first write that needs it and kept
-  through rights and limits initialisation, stops any older build from serving data it cannot read (section 7.4).
+- A monotonic format floor per Group file (W, L, S1, S2) stops any older build from serving data it cannot read
+  (section 7.4). It is raised with the first write an older build would read differently (for W, the first
+  extended message), and kept through rights and limits initialisation. Rollback after ordinary W traffic stays
+  safe.
 - Message identity covers every record a message carries from W on, so a retry never commits a different
-  version silently.
+  version silently. Records from before W keep today's retry rules, and extended content cannot be added to them.
+  Legacy digest columns are never changed; the new identity lives in a side table that old servers ignore.
 - Sealed content is written only into epochs whose every holder has the whole required ability set; losing an
-  ability advances the epoch in the same transaction.
+  ability advances the epoch in the same transaction. Device declarations are signed, counted and stored
+  unchanged; the server tracks withdrawals separately, so a replayed declaration cannot restore an ability.
 
 **Risks.**
 - `update_required` costs an old client the operation, and today the socket too (section 4, rule 6). An old bot
@@ -88,6 +92,10 @@ the one before it is in.
    updated (section 8.3).
 8. Whether Group bots should store descriptions at all (a new feature, not a cap removal).
 9. The 60-second upload progress deadline (a liveness rule, not a size limit).
+
+**Review status (third review).** W and S1: approve with changes, now applied. L: approve, on W's identity
+contract. S2: reworked (ciphertext-sized canonical parts, plaintext capacity 12,260 bytes per part, an outer
+upload descriptor checked by the server and verified by readers against the commitment inside the seal).
 
 **First PR and order.** PR 1 (#155) is R0 on `send` plus a relaxed `Meta::verify` for history and live, proven
 end to end with old-decoder fixtures; review judged it sound. Then R0/R one concern per PR, then W, pin bumps and writers, then L, S1 and S2
