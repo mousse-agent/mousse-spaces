@@ -2017,3 +2017,87 @@ async fn message_in_ninth_unopened_channel_during_lease_rollover() {
     ));
     r.shutdown().await;
 }
+
+/// A watch keeps at most `TRACKED` (1,024) visible channel IDs to tell what
+/// changed. Past that it is reset on the next change, and the client lists
+/// its channels again: no event names more channels than fit a frame.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_watch_over_many_channels_is_reset_instead_of_sent_a_huge_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("managed");
+    let r = initialized(&root).await;
+    let owner = key(0x33);
+    let mut writer =
+        r.e.open_managed(&owner, SPACE, pass(&key(0x11), &owner, "open"))
+            .await
+            .unwrap();
+    let directory = writer.group_directory().await.unwrap();
+    let general = directory.channels[0].id;
+    let me = directory.my_member_id;
+    // 1,100 channels Ada is in, written beside the running server.
+    {
+        let file = root.join("spaces").join(hex::encode(SPACE));
+        let mut db = rusqlite::Connection::open(file.join("space.sqlite")).unwrap();
+        db.busy_timeout(Duration::from_secs(5)).unwrap();
+        let tx = db.transaction().unwrap();
+        for n in 0..1100u64 {
+            let mut id = [0xc0; 16];
+            id[..8].copy_from_slice(&n.to_be_bytes());
+            tx.execute(
+                "INSERT INTO channels(id,name,is_general,creator) VALUES(?,?,0,?)",
+                rusqlite::params![id, format!("filled {n}"), me],
+            )
+            .unwrap();
+            tx.execute(
+                "INSERT INTO channel_members VALUES(?,?)",
+                rusqlite::params![id, me],
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+    }
+    let watch = |pass| async {
+        r.e.open_managed(&owner, SPACE, pass)
+            .await
+            .unwrap()
+            .subscribe_with(spaces_client::SubscribeOptions {
+                channels: &[(general, Some(0))],
+                revision: None,
+                read_marks: &[],
+            })
+            .await
+            .unwrap()
+            .0
+    };
+    let mut sub = watch(pass(&key(0x11), &owner, "open")).await;
+    writer
+        .command(
+            [0x41; 16],
+            spaces_core::wire::Action::CreateChannel(spaces_core::Selection {
+                name: "one more".into(),
+                members: vec![me],
+                bots: vec![],
+            }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let next = timeout(Duration::from_secs(5), sub.next_live())
+        .await
+        .expect("no answer to the change");
+    assert_eq!(next.err(), Some(Error::ResetRequired));
+    // Starting over works, and every channel can be listed to the end.
+    let _again = watch(pass(&key(0x11), &owner, "open")).await;
+    let mut seen = 0;
+    let mut after = None;
+    loop {
+        let page = writer.channel_list(after, 24).await.unwrap();
+        seen += page.items.len();
+        match page.next {
+            Some(next) => after = Some(next),
+            None => break,
+        }
+    }
+    assert_eq!(seen, 1 + 1100 + 1);
+    r.shutdown().await;
+}
