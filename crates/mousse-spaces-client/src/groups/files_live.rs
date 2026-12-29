@@ -283,3 +283,127 @@ async fn files_through_the_bridge_send_retry_and_read() {
     stop.send(()).unwrap();
     server.await.unwrap().unwrap();
 }
+
+/// Rows of `file_uploads` whose name holds `mark`; none once a send is
+/// acknowledged or the text is wiped.
+fn names(p: &Profile, mark: &str) -> i64 {
+    p.db.query_row(
+        "SELECT count(*) FROM file_uploads WHERE instr(name,?)>0",
+        [mark],
+        |r| r.get(0),
+    )
+    .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn upload_names_go_with_the_receipt_and_later_retries_need_no_server() {
+    let data = tempfile::tempdir().unwrap();
+    let mut store = Service::open(data.path()).unwrap();
+    let g = store.create(&key(3), [1; 16], "Atlas", "Mina").unwrap();
+    drop(store);
+    let (endpoint, stop, server) = serve(Service::open(data.path()).unwrap()).await;
+    let root = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    common::protect(root.path(), 0o700);
+    let open = || {
+        Profile::open(
+            root.path(),
+            [9; 16],
+            endpoint.clone(),
+            vec![Enrollment {
+                group: g.group,
+                signer: Box::new(key(3)),
+            }],
+        )
+        .unwrap()
+    };
+    let general = hex::encode(g.general);
+    let mut mina = open();
+    let listed = call(&mut mina, Operation::List, json!({})).await.unwrap();
+    let handle = listed["groups"][0]["groupId"].as_str().unwrap().to_owned();
+    const MARK: &str = "SENTINEL-7f3a";
+    let send = |token: &str, uploads: Vec<&str>| {
+        json!({"groupId": handle, "channelId": general, "clientMessageId": token,
+            "text": "", "mentions": [], "files": uploads})
+    };
+
+    // Acknowledged: no name of its files stays here.
+    let a = upload(&mut mina, &handle, &general, &format!("{MARK}-a.png"), b"a").await;
+    assert_eq!(names(&mina, MARK), 1);
+    let first = call(&mut mina, Operation::Send, send("names-1", vec![&a]))
+        .await
+        .unwrap();
+    assert_eq!(names(&mina, MARK), 0);
+
+    // The reply is lost before the receipt is saved: the rows stay, and the
+    // retry sends the same record again and gets the first receipt.
+    let b = upload(&mut mina, &handle, &general, &format!("{MARK}-b.png"), b"b").await;
+    mina.db
+        .execute_batch(
+            "CREATE TRIGGER interrupt_ack BEFORE UPDATE OF seq ON drafts
+             BEGIN SELECT RAISE(ABORT,'interrupted'); END;",
+        )
+        .unwrap();
+    assert_eq!(
+        call(&mut mina, Operation::Send, send("names-2", vec![&b])).await,
+        Err("storage_unavailable")
+    );
+    assert_eq!(names(&mina, MARK), 1);
+    mina.db.execute_batch("DROP TRIGGER interrupt_ack").unwrap();
+    let second = call(&mut mina, Operation::Send, send("names-2", vec![&b]))
+        .await
+        .unwrap();
+    assert_eq!(names(&mina, MARK), 0);
+    let opened = call(
+        &mut mina,
+        Operation::Open,
+        json!({"groupId": handle, "channelId": general}),
+    )
+    .await
+    .unwrap();
+    let ids: Vec<&Value> = opened["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| &m["messageId"])
+        .collect();
+    // One message each: the retry did not post twice.
+    assert_eq!(ids.len(), 2);
+    assert!(ids.contains(&&first["messageId"]) && ids.contains(&&second["messageId"]));
+
+    // An upload begun but not sent: its name is text for the wipe at open.
+    upload(&mut mina, &handle, &general, &format!("{MARK}-c.png"), b"c").await;
+    assert_eq!(names(&mina, MARK), 1);
+
+    // With the server gone, retries of acknowledged sends still answer their
+    // first receipts: nothing is sent. Another file list is still refused.
+    stop.send(()).unwrap();
+    server.await.unwrap().unwrap();
+    assert_eq!(
+        call(&mut mina, Operation::Send, send("names-1", vec![&a]))
+            .await
+            .unwrap(),
+        first
+    );
+    assert_eq!(
+        call(&mut mina, Operation::Send, send("names-2", vec![&b]))
+            .await
+            .unwrap(),
+        second
+    );
+    assert_eq!(
+        call(&mut mina, Operation::Send, send("names-1", vec![&b])).await,
+        Err("id_conflict")
+    );
+    let mut text = send("names-1", vec![&a]);
+    text["text"] = json!("other words");
+    assert_eq!(
+        call(&mut mina, Operation::Send, text).await,
+        Err("id_conflict")
+    );
+
+    // Opened again: the wipe removed the unsent upload's name.
+    drop(mina);
+    let mina = open();
+    assert_eq!(names(&mina, MARK), 0);
+}

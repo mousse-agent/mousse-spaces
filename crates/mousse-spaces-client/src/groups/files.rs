@@ -564,6 +564,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_row_idle_for_a_day_goes_and_a_fresh_one_stays() {
+        let db = Connection::open_in_memory().unwrap();
+        tables(&db).unwrap();
+        let now = now_ms();
+        for (id, touched) in [(1u8, now - IDLE - 1), (2, now - IDLE + 60_000)] {
+            db.execute(
+                "INSERT INTO file_uploads(upload,scope,channel,name,type,size,sha256,touched)
+                 VALUES(?,'g',?,'n.png','image/png',1,?,?)",
+                params![[id; 16], [0u8; 16], [0u8; 32], touched as i64],
+            )
+            .unwrap();
+        }
+        expire(&db, now).unwrap();
+        let left: Vec<Vec<u8>> = db
+            .prepare("SELECT upload FROM file_uploads")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(left, [vec![2u8; 16]]);
+    }
+
+    #[test]
     fn base64_round_trips_and_refuses_anything_not_canonical() {
         for len in 0..10 {
             let bytes: Vec<u8> = (0..len).map(|i| (i * 37) as u8).collect();
