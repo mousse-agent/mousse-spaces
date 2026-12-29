@@ -25,8 +25,7 @@ pub use dispatch::{Assignment, Assignments, Managed};
 use dispatch::{Backend, EffectiveDeadline, Engine, State, Subscription};
 use futures_util::{SinkExt, StreamExt};
 pub use live::{
-    seal, Denials, DenyError, Issuers, ASSIGNMENTS_FORMAT, DENY_MAX, DENY_MAX_MS,
-    ISSUER_KEYS_FORMAT,
+    seal, Denials, DenyError, Issuers, ASSIGNMENTS_FORMAT, DENY_MAX_MS, ISSUER_KEYS_FORMAT,
 };
 use spaces_core::{
     wire::{Frame, MESSAGE, PATH, PROTOCOL},
@@ -65,8 +64,6 @@ const SIGNING_IN: usize = 64;
 /// How long to wait before accepting again when the system has no room for
 /// another socket.
 const ACCEPT_AGAIN: Duration = Duration::from_millis(100);
-/// Requests one socket may send, besides pages of a list and parts of a command.
-const MESSAGES: usize = 256;
 /// How long one event may wait for a subscriber's socket. A subscriber that
 /// falls further behind loses its connection and resumes from its cursors.
 const EVENT_SEND: Duration = Duration::from_secs(2);
@@ -89,7 +86,6 @@ pub struct Server {
     fences: Fences,
     /// A managed server's deny list; a denied session closes at once.
     denials: Option<Denials>,
-    finds: Finds,
     /// Tells the supervisor which Spaces changed.
     hooks: hooks::Hooks,
 }
@@ -473,7 +469,6 @@ impl Server {
             read_wakes: ReadWakes::default(),
             live: LiveLimits::default(),
             fences: Fences::default(),
-            finds: Finds::default(),
         })
     }
     /// The owner-only local admin interface of a managed server.
@@ -577,9 +572,7 @@ impl Server {
                                 limits: self.live.clone(),
                                 fences: self.fences.clone(),
                                 denials: self.denials.clone(),
-                                finds: self.finds.clone(),
                                 hooks: self.hooks.clone(),
-                                peer: peer.ip(),
                                 place,
                             },
                         ));
@@ -595,36 +588,13 @@ impl Server {
 }
 
 /// Live-delivery state shared by every connection of a server.
-/// At most FIND_LIMIT request lookups per source address per minute. Each
-/// lookup also consumes the connection's only challenge.
-const FIND_LIMIT: u32 = 20;
-#[derive(Clone, Default)]
-struct Finds(
-    Arc<std::sync::Mutex<std::collections::HashMap<std::net::IpAddr, (std::time::Instant, u32)>>>,
-);
-impl Finds {
-    fn allow(&self, peer: std::net::IpAddr) -> bool {
-        let mut map = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        let now = std::time::Instant::now();
-        map.retain(|_, (start, _)| now.duration_since(*start) < Duration::from_secs(60));
-        if map.len() >= 4096 && !map.contains_key(&peer) {
-            return false;
-        }
-        let entry = map.entry(peer).or_insert((now, 0));
-        entry.1 += 1;
-        entry.1 <= FIND_LIMIT
-    }
-}
-
 struct Shared {
     changes: GroupWakes,
     read_wakes: ReadWakes,
     limits: LiveLimits,
     fences: Fences,
     denials: Option<Denials>,
-    finds: Finds,
     hooks: hooks::Hooks,
-    peer: std::net::IpAddr,
     /// This socket's place among those still signing in.
     place: OwnedSemaphorePermit,
 }
@@ -677,9 +647,7 @@ async fn session(
         limits,
         fences,
         denials,
-        finds,
         hooks,
-        peer,
         place,
     } = shared;
     let mut place = Some(place);
@@ -706,9 +674,7 @@ async fn session(
         Backend::Standalone { .. } => (None, None),
     };
     let mut closed = engine.closed.subscribe();
-    let mut left = MESSAGES;
-    while left > 0 {
-        left -= 1;
+    loop {
         let idle = tokio::time::Instant::now() + Duration::from_secs(60);
         let expiry = match state.effective_deadline(assignments.as_ref()) {
             EffectiveDeadline::None => None,
@@ -870,25 +836,6 @@ async fn session(
             .await;
             return;
         };
-        // Each page of a large roster, and part of a large save, is its own request.
-        if matches!(
-            frame.kind.as_str(),
-            "channel.list" | "group.roster" | "channel.roster" | "bot.pending" | "command.part"
-        ) {
-            left += 1;
-        }
-        if frame.kind == "pending.find" && !finds.allow(peer) {
-            use spaces_core::wire::{pack, text, Value::Uint};
-            let busy = Frame {
-                id: frame.id,
-                group: frame.group,
-                kind: "error".into(),
-                body: pack(vec![(1, text("busy")), (2, Uint(1))]),
-            };
-            let raw = Message::Binary(busy.encode().into());
-            let _ = timeout(DEADLINE, socket.send(raw)).await;
-            return;
-        }
         if frame.kind == "subscribe" {
             // Register before the first poll so no commit is missed.
             let group = established(&state, &frame);

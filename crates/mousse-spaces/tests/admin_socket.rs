@@ -537,6 +537,40 @@ async fn a_denied_endpoint_loses_its_sessions_and_passes() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn every_denial_holds_however_many_there_are() {
+    let dir = tempfile::tempdir().unwrap();
+    let r = start(dir.path()).await;
+    initialize(&r).await;
+    let owner = key(0x33);
+    let open = |endpoint: [u8; 32]| pass_by(&key(0x11), &owner, "open", endpoint);
+    let until = now().unwrap() + 60_000;
+    // Above the 4,096 a server once held, the session's own endpoint last.
+    let nth = |i: u64| {
+        let mut e = [2; 32];
+        e[..8].copy_from_slice(&i.to_be_bytes());
+        e
+    };
+    for i in 0..5_000 {
+        let reply = admin_call(&r.admin, &deny(nth(i), until)).await.unwrap();
+        assert_eq!(outcome(&reply), "denied", "denial {i}");
+    }
+    let reply = admin_call(&r.admin, &deny([0xe0; 32], until))
+        .await
+        .unwrap();
+    assert_eq!(outcome(&reply), "denied");
+    assert_eq!(r.denials.len(), 5_001);
+    assert!((0..5_000).all(|i| r.denials.denied(&nth(i), now().unwrap())));
+    // The denied endpoint is still refused.
+    assert!(r
+        .e
+        .open_managed(&owner, SPACE, open([0xe0; 32]))
+        .await
+        .is_err());
+    r.server.abort();
+    r.listener.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stage_while_serving_then_initialize() {
     let dir = tempfile::tempdir().unwrap();
     let r = start(dir.path()).await;
