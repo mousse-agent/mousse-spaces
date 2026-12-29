@@ -685,11 +685,13 @@ async fn watch_resume_handles_cursors_revision_read_marks_and_resets() {
         })
         .await
         .unwrap();
-    assert!(ack.revision > saved_rev);
+    // The checkpoint is the saved revision: the rename follows as a change.
+    assert_eq!(ack.revision, saved_rev);
     assert_eq!(ack.channels[0].head, 4);
     assert_eq!(ack.channels[0].max_read, Some(2));
     assert_eq!(message(&mut sub).await, (3, "m3".into()));
     assert_eq!(message(&mut sub).await, (4, "m4".into()));
+    assert!(sub.revision() > saved_rev);
     assert!(timeout(Duration::from_millis(200), sub.next())
         .await
         .is_err());

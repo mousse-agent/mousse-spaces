@@ -2278,7 +2278,7 @@ async fn a_watch_resumes_changes_from_its_revision() {
         .unwrap();
     drop(sub);
     let (mut sub, ack) = watch(Some(at)).await.unwrap();
-    assert_eq!(ack.revision, at + 1);
+    assert_eq!(ack.revision, at);
     let (revision, added, removed) = changed(&mut sub).await;
     assert_eq!(revision, at + 1);
     assert_eq!(added.len(), 601);
@@ -2299,5 +2299,105 @@ async fn a_watch_resumes_changes_from_its_revision() {
             .unwrap();
     }
     assert_eq!(watch(Some(at)).await.err(), Some(Error::ResetRequired));
+    r.shutdown().await;
+}
+
+/// The revision a caller is shown, in the subscribe reply and on each
+/// change, is one it may save: reconnecting from it, also after a watch
+/// stopped right after the first page of a change, skips no change and tells
+/// none twice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_saved_checkpoint_never_skips_or_repeats_a_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("managed");
+    let r = initialized(&root).await;
+    let owner = key(0x33);
+    let mut writer =
+        r.e.open_managed(&owner, SPACE, pass(&key(0x11), &owner, "open"))
+            .await
+            .unwrap();
+    let directory = writer.group_directory().await.unwrap();
+    let general = directory.channels[0].id;
+    let me = directory.my_member_id;
+    let watch = |revision: Option<u64>| {
+        let pass = pass(&key(0x11), &owner, "open");
+        let e = &r.e;
+        let owner = &owner;
+        async move {
+            e.open_managed(owner, SPACE, pass)
+                .await
+                .unwrap()
+                .subscribe_with(spaces_client::SubscribeOptions {
+                    channels: &[(general, Some(0))],
+                    revision,
+                    read_marks: &[],
+                })
+                .await
+                .unwrap()
+        }
+    };
+    // What the caller has applied, and the checkpoint it saved.
+    let mut applied: std::collections::BTreeSet<Id> = std::collections::BTreeSet::new();
+    let (sub, ack) = watch(None).await;
+    let mut saved = ack.revision;
+    drop(sub);
+
+    // A change of two pages: the watch stops right after decoding the first.
+    fill_channels(&root, me, 4000, 4600);
+    let first = writer
+        .command(
+            [0x80; 16],
+            spaces_core::wire::Action::CreateChannel(spaces_core::Selection {
+                name: "first".into(),
+                members: vec![me],
+                bots: vec![],
+            }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let (mut sub, ack) = watch(Some(saved)).await;
+    assert_eq!(ack.revision, saved, "the reply never runs ahead");
+    let page = timeout(Duration::from_secs(5), sub.next_frame())
+        .await
+        .expect("no page")
+        .unwrap();
+    assert!(page.is_none(), "the first of two pages is not a change yet");
+    assert_eq!(sub.revision(), saved);
+    saved = sub.revision();
+    drop(sub);
+
+    // Second reconnect, from what was shown: the whole change, once.
+    let second = writer
+        .command(
+            [0x81; 16],
+            spaces_core::wire::Action::CreateChannel(spaces_core::Selection {
+                name: "second".into(),
+                members: vec![me],
+                bots: vec![],
+            }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let (mut sub, ack) = watch(Some(saved)).await;
+    assert_eq!(ack.revision, saved);
+    let (revision, added, removed) = changed(&mut sub).await;
+    assert!(removed.is_empty());
+    for id in &added {
+        assert!(applied.insert(*id), "told twice");
+    }
+    assert_eq!(applied.len(), 602);
+    assert!(applied.contains(&first) && applied.contains(&second));
+    assert_eq!(sub.revision(), revision);
+    saved = revision;
+    drop(sub);
+
+    // Third reconnect, from the checkpoint after the change: nothing again.
+    let (mut sub, ack) = watch(Some(saved)).await;
+    assert_eq!(ack.revision, saved);
+    assert!(timeout(Duration::from_millis(300), sub.next_live())
+        .await
+        .is_err());
     r.shutdown().await;
 }

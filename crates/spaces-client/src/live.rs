@@ -304,8 +304,10 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
                 buffered: VecDeque::new(),
                 paged: None,
             },
+            // The checkpoint a caller may save: what this watch was told,
+            // never further than the changes it has yet to be told.
             SubscribeAck {
-                revision,
+                revision: at,
                 channels: ack_channels,
                 not_live,
             },
@@ -335,6 +337,14 @@ impl Subscription {
     }
 
     /// Last acknowledged Group revision.
+    /// Decode exactly one event frame: `None` for a page of a change that
+    /// more pages follow. For tests that stop a watch between pages.
+    #[cfg(feature = "test-hooks")]
+    pub async fn next_frame(&mut self) -> Result<Option<LiveEvent>> {
+        let f = self.transport.event(self.request).await?;
+        self.decode_live(f)
+    }
+
     pub fn revision(&self) -> u64 {
         self.revision
     }
