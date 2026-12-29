@@ -654,7 +654,8 @@ plus computers, not with their product:
   `Login::DeviceTicket` for its pending offers on that event, on start, on
   reconnect to the Group's server, and on every read of W's recipient slot,
   independently of book changes; there is no timer. `ticket_unknown` keeps
-  the offer pending; `void`,
+  the offer pending, and so does `issuer_suspended` (until W's recovery
+  republish, §6); `void`,
   `withdrawn` or `consumed` by another key drops this writer's offer (R
   tries the other writers' offers); success ends the retries for that
   membership. R drops a pending offer when W leaves its list, when W's book
@@ -857,8 +858,9 @@ Settled by §§1-7; listed here only to size the work.
 - **Plus service:** slot storage that grows with use, and the replayable
   `groups.slots.changed{writer, seq}` event: per writer and reader change
   counters, push on change, and a catch-up call returning the current
-  counters; and, for first linking, a freshly signed account list on
-  request (Plus otherwise serves a cached list, which may be hours old). It
+  counters; and, for first linking, `POST /v1/account/devices {fresh:true}`
+  signing a list on request (today Plus serves a stored list up to about
+  12 h old; see Risks). It
   never sees Group data.
 - **Android:** a client app, not a computer: it needs Allow on each computer (§15), and
   Groups slots are defined only between computers, so it is not included in
@@ -915,6 +917,13 @@ Linking-rule regression tests (each names the rule it guards):
   a list verified online 5 minutes earlier exists in the helper; a list
   issued within the window but fetched without `fresh:true` is still
   accepted by the server (the stated residual bound).
+- **Older Plus, fail-closed:** against a Plus stand-in that ignores
+  `fresh:true` and returns a stored list issued 6 hours earlier, the first
+  redemption answers `current_list_needed`, stores nothing, and no device is
+  added; the same stand-in still serves already-linked devices' refreshes.
+  Against a stand-in that implements `fresh:true`, `issued_at` is the
+  current time and the redemption succeeds; members and order are
+  unchanged and `not after` is no earlier than before.
 - **Outage boundaries:** a ticket cannot be issued by a suspended device;
   while the issuer of an open ticket is suspended, redemption answers
   `issuer_suspended` and stores nothing; after the issuer refreshes, the
@@ -1139,11 +1148,19 @@ decision and the linking rule.
 
 - Depends on Net changes (Groups slot derivations and operations; for F3 the
   typed record and list access) outside this repository.
-- **Depends on Plus signing a new account list on each fetch** for a
-  computer's first redemption (pending Plus's answer). If Plus serves stored
-  lists, first linking needs a Plus change: until then it fails with
-  `current_list_needed` whenever Plus's stored list is older than the link
-  window.
+- **First-time linking depends on Plus signing a list on request.** Plus
+  today serves a stored signed list from `/v1/account/devices` and re-signs
+  it only after half its lifetime, so a fetched list can be about 12 h old
+  and fails the 10-minute link window. First linking therefore depends on
+  Plus's planned `POST /v1/account/devices {fresh:true}`, which signs on
+  request with `issued_at = max(now, prior issued_at at this order)`, a
+  `not after` no earlier than before and at most 24 h after `issued_at`, and
+  the members and order unchanged. It is a draft pending owner approval.
+- **Fail-closed against an older Plus.** The helper always sends
+  `fresh:true`. An older Plus ignores it and returns its stored list with
+  its real, older `issued_at`; the server's link window refuses it with
+  `current_list_needed`, nothing is stored, and first linking fails closed.
+  Already-linked devices are unaffected.
 - **Depends on Plus providing the replayable `groups.slots.changed` event**
   (per writer and reader sequence, push, and catch-up on connect). Without
   catch-up, a missed push would stall inclusion until the next account
