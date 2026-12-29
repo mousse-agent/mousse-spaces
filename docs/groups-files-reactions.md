@@ -2,7 +2,7 @@
 
 **Status: proposal for owner approval. Nothing here is merged or deployed.** New wire records, client operations
 and storage tables are one-way doors: once a released app or node writes them, they stay readable forever.
-Read against `main` 3089b15 and the open wire proposal #152 (`30e5545`). The desktop side is
+Read against `main` 3089b15 and the wire contract #152, merged as `30a26de`: its `slot(files)`, `hello-names-v1` order and capability-name rule are settled. The desktop side is
 `docs/plans/groups-files.md` in mousse (`9d6fc949af`).
 
 Scope: Group **channels** only. Private conversations (sealed content, Stage S2) get neither files nor reactions in
