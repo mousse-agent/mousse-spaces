@@ -5,18 +5,23 @@ private-server) Groups only. Hosted Groups on Plus already bind every device
 of a Mousse ID to its member through the pass (`person_ref`); that stays as
 it is.
 
+Mousse Net references are to the revision the desktop pins, `c95069fe`
+(`mousse-agent/mousse-net`). That revision is not yet on Net `main`
+(`702422a2`): it adds `account.device.remove`, which `main` does not have.
+Nothing else this design relies on differs between the two.
+
 ## The rule
 
 Groups membership belongs to the account. When one computer joins a Group,
-every computer signed in to the same Mousse ID is a device of that member:
-the ones signed in now, the ones that sign in later, and offline ones once
-they reconnect. It is one member with the same roles and channel
+every computer signed in to the same Mousse ID becomes a device of that
+member: the ones signed in now, the ones that sign in later, and offline ones
+once they reconnect. It is one member with the same roles and channel
 permissions. There is no second join, no host approval and no rejoin by hand.
 
-Each device still authenticates with its own key, and each still enrolls its
-own seal key for private conversations. Signing out of a computer revokes it.
-Leaving a Group removes every device. A revoked device gets no key for any
-later private epoch.
+Each device still authenticates with its own key and enrolls its own seal key
+for private conversations. Signing out of a computer revokes it. Leaving a
+Group removes every device. A revoked device gets no key for any later
+private epoch.
 
 Standalone servers keep working with no Plus plan and with no Mousse ID.
 People with no Mousse ID keep today's add-device flow, with its link and
@@ -24,65 +29,97 @@ comparison code.
 
 ## What exists today
 
-Spaces (this repository):
+### Spaces (this repository)
 
 - A member is a person with several devices: `members` and `devices` in
   `crates/spaces-store/src/schema.sql:12-26`. Roles and channel membership
   hang off the member, so every device of a member has the same rights.
-- Add device (standalone): a device of the member shows a link
+- Add device: a device of the member shows a link
   (`spec/locators.md:41-43`). The new key sends `Login::AddDevice{member}`
-  (`crates/spaces-core/src/wire.rs:273-277`), the server records a request
-  for ten minutes (`crates/spaces-store/src/devices.rs:17`, `:122-180`), and
-  only an active device of the same member approves it
-  (`ApproveDevice`, `crates/spaces-store/src/apply.rs:101-102`, `:445-446`;
+  (`crates/spaces-core/src/wire.rs:273-277`); the server keeps the request
+  for ten minutes (`crates/spaces-store/src/devices.rs:17`, `:120-180`) and
+  only an active device of the same member approves it (`ApproveDevice`,
+  `crates/spaces-store/src/apply.rs:101-102`, `:445-446`;
   `devices::approve`, `devices.rs:89-117`) after both screens show the same
-  comparison code. The server never decides on its own.
+  comparison code. The server never adds a device on its own.
+- `MAX_LISTED` (`devices.rs:20`) is the page size of `groups.devices`
+  (`devices.rs:196-212`), not a limit on devices per member. Nothing caps
+  devices per member today.
 - Revocation: `RevokeDevice` is allowed for the owner and for the member's
   own devices (`apply.rs:94`). It marks the device revoked, drops the
-  member's open add-device requests, and calls `private::forget_device`
-  (`apply.rs:448-462`), which deletes its seal key and moves every private
-  conversation its member reads to a new epoch
-  (`crates/spaces-store/src/private.rs:1563-1580`). A revoked key stays bound
-  to its row, so it can never apply again (`new_key`). The owner always keeps
-  one active device.
-- `private.enroll` (`private.rs:1274`) enrolls a device's seal key; key
-  records for an epoch must be sealed to exactly the enrolled, unrevoked
-  devices of the readers.
-- Hosted binding: an unknown device key that presents a Plus pass for a
-  `person_ref` that maps to exactly one active member is bound to it
-  (`crates/spaces-store/src/managed/binding.rs:515-571`). Plus is the
-  authority; standalone files never get these columns
-  (`ensure_managed_binding`, `binding.rs:22-23`).
+  member's open add-device requests and calls `private::forget_device`
+  (`apply.rs:447-462`). An owner's last active device cannot be revoked
+  (`apply.rs:449-457`). A revoked key stays bound to its row, so it can never
+  apply again (`new_key`).
+- Every request of a session looks its principal up again and refuses a
+  revoked device or an inactive member (`crates/spaces-store/src/lib.rs:129-145`),
+  so a revoked device's open session fails on its next request.
+- `forget_device` (`crates/spaces-store/src/private.rs:1563-1580`) moves the
+  member's private conversations to a new epoch **only if the revoked device
+  had enrolled a seal key**. A device that never enrolled had no key record
+  sealed to it, so no epoch changes. Both cases need tests.
+- Hosted binding: an unknown key with a Plus pass for a `person_ref` that maps
+  to exactly one active member is bound to it
+  (`crates/spaces-store/src/managed/binding.rs:515-571`). Standalone files
+  never get these columns (`binding.rs:22-23`).
 - Signing out: `groups.hosted.clear` drops hosted bindings and leaves
   standalone Groups untouched
   (`crates/mousse-spaces-client/src/groups/hosted.rs:696-698`). Nothing
   revokes a standalone device on sign-out.
 - Features: a client lists optional features in `hello` field 3 and the
-  server echoes the ones it serves (`crates/mousse-spaces/src/dispatch.rs:376`,
-  constants in `crates/spaces-core/src/wire.rs:32-38`).
-- The access log (`crates/groups-log`) has a `Device` entry signed by one of
-  the member's confirmed devices, an admin or the owner
-  (`crates/groups-log/src/entry.rs:57-63`). No server path uses it yet.
+  server echoes the ones it serves (`crates/mousse-spaces/src/dispatch.rs:376`;
+  names in `crates/spaces-core/src/wire.rs:32-38`).
 
-Mousse (the desktop repository), Mousse Net:
+### Mousse Net at the pinned revision
 
-- Each person has a user root key. Root possession is user authority; one
-  computer, the authority, holds it and can hand it to another
-  (`src/mms/net/enrollment/authorityTransfer.ts`). The root signs the device
-  list (roster) of node delegations; revocations stay in every later roster
-  (`docs/net/protocol.md` §5, §8; `docs/net/threat-model.md`, "Assets").
-- Only the authority issues computer invitations. Signing in to Mousse ID on
-  a new computer uses a sponsored enrollment through the Mousse relay, but
-  the delegation itself is still root-signed inside Net
-  (`docs/net/PLUS_NATIVE_LOCAL_TRIAL.md:15`).
-- Same-user RPC: a registered method on one of the person's computers can be
-  called only by the same user's certified nodes, over pinned TLS, with
-  relays as untrusted carriers (`protocol.md` §7). This is the end-to-end
-  channel among an account's own devices.
+- **The account device list is signed by Plus.** A device signs a member
+  statement (its own consent, binding its identity and agreement keys);
+  Plus signs the list of an account's members with an account signing key
+  that devices pin on first use and follow through chained rotations
+  (`crates/mousse-net-core/src/account.rs:1-24`;
+  `docs/account-trust-design.md` §4.1-4.3). The module says plainly that
+  this is the one place Plus is a trust anchor.
+- The older device-rooted roster, where one computer was the authority, is
+  rejected (`account-trust-design.md:875-879`, §12). There is no authority
+  computer and no user root to build on.
+- **What Plus can do** (§6.1): its operator, or a thief of the account
+  signing key, can add a member it controls to any account; account takeover
+  gives the same power. A list names only devices that signed their own
+  statement, so Plus cannot put a real device into another account (§6.2).
+- **Freshness** (§5.3): a list lives at most 24 hours (`not after`). Removal
+  reaches an online computer within seconds; a computer that cannot reach
+  Plus fails closed at `not after`; after a restart nothing account-based is
+  granted until a fresh list verifies online.
+- **Recovery** (§4.3): if Plus loses its key or starts a new chain, devices
+  stop account access (`key_changed`) and recover by signing out and in again.
+- **Computer-to-computer access is not automatic for everything.** A
+  computer gets an automatic grant from another computer of the account only
+  when the receiving desktop has **Connect automatically to my other
+  computers** on (the default) and enforces the account computer policy;
+  otherwise only an explicit local choice or request counts
+  (`crates/mousse-net-core/src/grants.rs:1141-1201`; §17). Such a grant
+  starts at role `work`, with bot access off. A Groups design cannot assume
+  general Bridge access between a person's computers.
+- **Durable, sealed storage on Plus.** Plus keeps directory slots and inboxes
+  whose contents it cannot read: keys come from a pair secret both devices
+  derive by ECDH of their agreement keys
+  (`crates/mousse-net-core/src/pairmail.rs:1-18`; §7.1). An account pair of
+  computers gets a directory slot each way (§17), but account pairs get **no
+  inbox** today: the slot carries a zero inbox id and no deposit token
+  (§7.1-7.2, `account-trust-design.md:571-572`, `:600-603`). Inboxes exist
+  only for manual pairings, and the helper consumes their mail itself
+  (removals; `crates/mousse-helper/src/engine/mailbox.rs:1-22`). Mail is at
+  most 8 KiB (`MAIL_ENVELOPE_MAX`, `docs/limits.md:376`).
+- Phones are client apps (kind 0): each computer asks once before a phone
+  gets access (§15), and phones get no inbox.
 
-So "the computers signed in to one Mousse ID" are, cryptographically, the
-nodes in one root-signed device list. The Mousse ID service sponsors
-enrollment but does not sign the list.
+### What this means
+
+With a Mousse ID, "the computers signed in to this account" is exactly the
+Plus-signed list. There is nothing else to check it against. Any design that
+adds devices because they are on the account inherits Plus as the authority
+for which computers are the person's, with the exposure in §6.1. Without a
+Mousse ID there is no account, and today's add-device flow is the only way.
 
 ## Options
 
