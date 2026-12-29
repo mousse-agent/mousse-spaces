@@ -85,6 +85,16 @@ impl Loopback {
         self.run(self.bind(addr, store, Some(creator)).await)
     }
 
+    /// Serve at any port with account devices checked by the Net stand-in
+    /// (TODO(mousse-net#231)): the server echoes `account-devices`.
+    pub async fn serve_accounts(&self, store: Service, creator: PublicKey) -> Running {
+        let server = self
+            .bind(ANY_PORT, store, Some(creator))
+            .await
+            .with_account_verifier(Box::new(spaces_store::testing::Double));
+        self.run(server)
+    }
+
     /// Serve with no creator and one live creator code.
     pub async fn serve_unclaimed(&self, store: Service) -> (mousse_spaces::CreatorCode, Running) {
         let server = self.bind(ANY_PORT, store, None).await;
