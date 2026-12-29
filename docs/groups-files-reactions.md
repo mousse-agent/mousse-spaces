@@ -15,9 +15,11 @@ Neither feature may be offered (`files-v1`, `reactions-v1` echoed) until these h
    Uses #152's floor mechanism (W). Until it exists, the server does not echo `files-v1`.
 2. **`hello-names-v1` (R6).** A server release with either feature lifts the 16-name check and echoes it (#175).
 3. **Download integrity (R3).** The bridge hashes each file as it reads and refuses it on a mismatch with the signed
-   SHA-256; the last bytes are released only after the check.
+   SHA-256; the last bytes are released only after the check. A mismatch is `invalid_request` on the read that
+   completes the file; a client treats it as a corrupt file, not as a reason to read again.
 4. **Bot reply proof (R5), desktop.** The proof rechecked before a bot replies binds the file record digest beside
-   `textDigest`. Until then the desktop gives bots no files.
+   `textDigest`. The proof lives on the desktop, so no server field is needed. Met on the desktop branch
+   `mousse/feat-groups-reply-quote-selection` (`filesDigest`), pending its tests. Until it ships, bots get no files.
 
 Scope: Group **channels** only. Private conversations (sealed content, Stage S2) get neither files nor reactions in
 this version; the desktop keeps both hidden there.
