@@ -534,22 +534,26 @@ pub(crate) fn check_reply(
     let Some(message) = reply_to else {
         return Err(Denied.into());
     };
-    let author: Option<Id> = if crate::bots::has_table(db, "mentions")? {
+    // The mention's member, and the bot whose reply it is, if any.
+    let author: Option<(Id, Option<Id>)> = if crate::bots::has_table(db, "mentions")? {
         db.query_row(
-            "SELECT m.member FROM mentions x JOIN messages m ON m.id=x.message
+            "SELECT m.member,a.bot FROM mentions x JOIN messages m ON m.id=x.message
+             JOIN message_meta a ON a.message=m.id
              WHERE x.bot=? AND x.message=? AND m.channel=?",
             params![bot, message, channel],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?
     } else {
         None
     };
-    let Some(member) = author else {
+    let Some((member, by_bot)) = author else {
         return Err(Denied.into());
     };
     let (root, askers) = match crate::bots::ask_of(db, message, bot)? {
-        None => (message, vec![member]),
+        None if by_bot.is_none() => (message, vec![member]),
+        // A bot's mention with no origin kept invokes nothing.
+        None => return Err(Denied.into()),
         Some((root, caller)) => {
             let floor = crate::retention::floor(db, channel, now)?;
             let Some((asker, ..)) = crate::bots::live_root(db, root, channel, floor)? else {

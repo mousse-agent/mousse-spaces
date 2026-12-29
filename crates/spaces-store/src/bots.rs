@@ -289,10 +289,14 @@ impl BotSession<'_> {
                 (
                     "k.root,k.caller FROM mentions x
                      LEFT JOIN bot_asks k ON k.message=x.message AND k.bot=x.bot",
-                    if bots { "" } else { " AND k.root IS NULL" },
+                    if bots {
+                        " AND (k.root IS NOT NULL OR a.bot IS NULL)"
+                    } else {
+                        " AND k.root IS NULL AND a.bot IS NULL"
+                    },
                 )
             } else {
-                ("NULL,NULL FROM mentions x", "")
+                ("NULL,NULL FROM mentions x", " AND a.bot IS NULL")
             };
             let mut q = db.prepare(&format!(
                 "SELECT x.seq,m.channel,m.seq,m.committed,m.signed,a.signed,m.member,{asks}
@@ -564,9 +568,11 @@ pub(crate) fn record(
 
 /// Bot-origin invocations: the mention of `bot` in a bot's reply `message`,
 /// the person's message it descends from (`root`) and the bot that called.
-/// Added lazily with the first one. A row outlives its reply (and its
-/// `mentions` row), so a bot is never invoked twice under one root, and goes
-/// with its root: every root existed when its rows were written.
+/// Added lazily with the first one. A row goes with its reply, as its
+/// `mentions` row does, so a mention in a bot's reply never loses its origin.
+/// Messages leave only as a channel prefix or all at once, and a root
+/// precedes its replies in their channel, so the root is gone by then and no
+/// later hop can name the bot again under it.
 pub(crate) fn asks_table(db: &Connection) -> Result<()> {
     db.execute_batch(
         "CREATE TABLE IF NOT EXISTS bot_asks (
@@ -579,7 +585,7 @@ pub(crate) fn asks_table(db: &Connection) -> Result<()> {
          ) STRICT;
          CREATE TRIGGER IF NOT EXISTS forget_bot_asks AFTER DELETE ON messages
          BEGIN
-            DELETE FROM bot_asks WHERE root=OLD.id;
+            DELETE FROM bot_asks WHERE message=OLD.id;
          END;",
     )?;
     Ok(())
