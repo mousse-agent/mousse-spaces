@@ -313,12 +313,13 @@ meeting the rule costs something is in "Deviations the owner may choose".
 ### 1. Registration: every device of the member gets a tag
 
 A **membership record** is kept on every device of the member; there is no
-authority computer. It holds `{descriptor, tag key}`. The **descriptor**
-format is owned by Spaces (this document), not by Net; Net carries it as
-opaque bytes. It holds the server URL, the server key (its fingerprint, with
-the existing trust mode and optional TLS pin), the Group id and the member
-id, and nothing else: no names, display names or other display data, and
-never a bearer secret.
+authority computer. It holds `{group, member, descriptor, tag key}`, where
+`group` and `member` are typed 16-byte ids. The **descriptor** format is
+owned by Spaces (this document), not by Net; Net carries it as opaque bytes.
+It holds only the server URL and the server key (its fingerprint, with the
+existing trust mode and optional TLS pin): no ids, no names, display names
+or other display data, and never a bearer secret. Each id lives in exactly
+one place.
 
 The **tag** of a computer in one membership is
 `HKDF(tag key, "spaces/account-tag/v1" ‖ endpoint id ‖ identity key)`, 16
@@ -579,9 +580,10 @@ plus computers, not with their product:
   of generation `g` has id `HKDF(book key, "mousse-groups-book-v1" ‖ g ‖ i)`
   and key `HKDF(book key, "mousse-groups-book-key-v1")`. Sealed contents:
   `{v:1, purpose:"groups-book", writer endpoint, writer identity,
-  generation, index, count, entries}`, each entry `{descriptor, tag key}`
-  (about 250 bytes, so about 15 per 4 KiB chunk); the Group id and member id
-  used below are the descriptor's.
+  generation, index, count, entries}`, each entry `{group, member,
+  descriptor, tag key}` with `group` and `member` as typed 16-byte fields
+  (about 250 bytes, so about 15 per 4 KiB chunk). The helper derives ticket
+  ids and secrets from `group ‖ member` and never reads the descriptor.
 - **Tickets.** W's ticket for R in a membership has
   - ID `HKDF(ticket seed of R, "spaces/ticket-id/v1" ‖ group ‖ member)`,
     first 16 bytes, and
@@ -597,9 +599,15 @@ plus computers, not with their product:
   slot first, then issues the ticket, so an open ticket always has a stored
   offer. R may therefore read an offer whose ticket is not on the server
   yet, and issuance does not change the book. R keeps every offer it has not
-  redeemed in a durable **pending list**, per writer and membership. After
-  the issuance succeeds, W rewrites R's recipient slot with a higher
-  sequence, which raises `groups.slots.changed` at R. R retries
+  redeemed in a durable **pending list**, per writer and membership. Net's
+  publish is idempotent, so after the issuance succeeds W signals it
+  explicitly with `groups.slots.publish{entries, issued: [reader
+  endpoint…]}`: for each listed reader the helper bumps that reader's
+  recipient-slot sequence with the same book and generation, which raises
+  `groups.slots.changed` at R. There is no bump on withdrawal: R learns of
+  it from the server's `void` or `withdrawn` answer to its next redemption
+  attempt and drops that offer. A changed link (a new seed) changes the
+  generation, so it is an ordinary write. R retries
   `Login::DeviceTicket` for its pending offers on that event, on start, on
   reconnect to the Group's server, and on every read of W's recipient slot,
   independently of book changes; there is no timer. `ticket_unknown` keeps
@@ -641,6 +649,14 @@ Rules:
   and every device of the account shows
   "Plus couldn't store your Groups list; some of your computers can't be
   added to every Group yet".
+- **Publishing.** W publishes through the helper with
+  `groups.slots.publish{entries, issued}`. `entries` is W's full set of
+  `{group, member, descriptor, tag key}`; publishing the same entries again
+  writes nothing. A changed entry set or a changed link starts a new
+  generation (below). `issued` lists the readers for which a ticket was
+  just issued; for each, only the recipient-slot sequence rises (same book,
+  same generation), raising `groups.slots.changed` at that reader. A
+  withdrawal publishes nothing.
 - **Writing a new generation.** W writes every chunk of the new generation,
   then each recipient slot (pointing to it), then deletes the old chunks. A
   reader therefore sees either the old or the new book complete. A reader
@@ -980,7 +996,7 @@ Lifecycle, end to end with a Plus stand-in and helpers:
   revocation is still queued after a restart, it lands when the server
   returns, and the computer's delayed replies are refused.
 - Offer before ticket: R reads W's book before W issues; R retries on the
-  push raised by W's post-issuance slot write and joins with no change to
+  push raised by W's `groups.slots.publish{…, issued: [R]}` and joins with no change to
   the book; R stops retrying when W leaves its list or drops the entry.
 - Removal from another device revokes the computer everywhere; under F3, a
   removed computer kept away from the others is suspended within 24 h plus
