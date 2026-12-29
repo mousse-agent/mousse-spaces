@@ -52,7 +52,12 @@ any other text in this document.
    membership or rights. A suspended account device stays suspended until a
    fresh list verifies (F3) and never falls back to a looser rule. An
    expired, stale, inconsistent or foreign list is refused and changes
-   nothing.
+   nothing. **New linking** (`Login::DeviceTicket`) requires a list within
+   its own lifetime (`now ≤ not after`). A signed list within its lifetime
+   is verified data, not a fallback, so redemption with one is allowed even
+   while Plus cannot be reached. Past `not after`, redemption is refused and
+   nothing is stored. The F3 grace never applies to new linking; it only
+   keeps an already-linked device from being suspended.
 5. **Add-device is the only other link.** Today's add-device flow is an
    explicit, per-device, user-confirmed link: the new device asks to join a
    named member, and an active device of that member approves it after both
@@ -598,7 +603,7 @@ for that member and tag.
 |---|---|---|---|
 | `RegisterAccountDevice{tag, tag key id, revoke statement}` | session of an active device of the member; tag key id equals the member's (or none yet) | tag bound to the caller's device, statement stored | same answer |
 | `IssueDeviceTicket{tag, id, hash}` | session of an active registered device; tag not removed and not bound | open ticket under the given ID; replaces the issuer's earlier open ticket for that tag | same ID and hash: the same ticket; same ID, other hash: `denied` |
-| `Login::DeviceTicket{member, ticket, secret, list, chain, binding}` | ticket open; issuer active; member active; tag not removed and not bound; key new (`new_key`); the list verifies under the member's pinned chain, passes the order rule and names the identity that `binding` (`mousse-account-groups-device-v1`) ties to this key; otherwise nothing is stored | device inserted, fresh until `not after` + grace; tag bound to it; ticket `consumed` with `consumed by = key` and the device id; the tag's other open tickets `void` | same key and secret: the same device and session; another key: `denied`; no such ID: `ticket_unknown`, nothing stored |
+| `Login::DeviceTicket{member, ticket, secret, list, chain, binding}` | ticket open; issuer active; member active; tag not removed and not bound; key new (`new_key`); the list verifies under the member's pinned chain, passes the order rule, is within its own lifetime (`now ≤ not after`; the grace does not apply) and names the identity that `binding` (`mousse-account-groups-device-v1`) ties to this key; otherwise nothing is stored | device inserted, fresh until `not after` + grace; tag bound to it; ticket `consumed` with `consumed by = key` and the device id; the tag's other open tickets `void`; session opened | same key and secret (ticket consumed by that key): returns only the original device identity, idempotently, and changes nothing; a session opens only if that device is now active and fresh (F3), otherwise the answer is `suspended` or `revoked` with no session; another key: `denied`; no such ID: `ticket_unknown`, nothing stored |
 | `RemoveAccountDevice{tag}` | session of an active device of the member | open tickets for the tag `withdrawn`; the bound device revoked (`forget_device`); tag `removed` | no-op |
 | `Login::RevokeStatement{statement, handoff, check, plan}` | signature valid for that device's key; with `handoff: true`, the handoff condition holds after the revocation | with `check: true`: evaluates the state after `plan` (`none`, `transfer`, `delete`) and answers `ready` or why not, nothing changes; otherwise the device is revoked as `RevokeDevice` and its open tickets `void`, or `handoff_needed` and nothing changes | `revoked` |
 | `Login::AccountOpen{list, chain}` (F3) | signed login proof; device registered, not revoked; member active; list verifies under the pinned chain, passes the order rule and names the device | list applied; `fresh until` advanced; session opened only if fresh | same list: same result |
@@ -614,10 +619,13 @@ Orderings that matter:
   the same transaction. Either way the computer ends with no access.
 - **Lost reply.** R stores its new device key and the offer in its journal
   before it sends the redemption. After a restart it sends the same key and
-  secret and gets the original device; it never makes a second key for that
-  ticket.
+  secret and gets back only the original device identity; it never makes a
+  second key for that ticket. Whether that retry also opens a session
+  depends on the device's current state: active and fresh opens one;
+  suspended (F3) or revoked answers `suspended` or `revoked` with no
+  session. A retry never refreshes, restores or re-links the device.
 - **Duplicate delivery.** The same offer from two slots, or the same slot
-  twice, redeems once; the second redemption returns the first result.
+  twice, redeems once; a second redemption is a retry as above.
 - **Offer before ticket.** A redemption that arrives before the issuance
   gets `ticket_unknown` and stores nothing; R's pending list retries until
   the ticket exists.
@@ -701,6 +709,10 @@ Linking-rule regression tests (each names the rule it guards):
 - **Rules 3, 6:** a withdrawn, void or consumed ticket grants nothing and
   stores nothing (tickets have no time expiry, §2; a ticket ends only by
   being consumed, withdrawn or voided).
+- **Rule 4, new linking:** during a Plus outage, a redemption with a cached
+  list still within its lifetime (`now ≤ not after`) succeeds; the same
+  redemption after `not after`, while already-linked devices are still in
+  their grace, is refused and stores nothing.
 - **Rule 4:** a Plus outage longer than the grace suspends account devices
   in every Group; while suspended they get no session and no later epoch
   key, and no other path (add-device approval without a code, matching
@@ -732,8 +744,17 @@ Focused store and server tests, before broad runs:
   a device or bot or was ever revoked; a ticket issued a year earlier still
   redeems while its issuer is active.
 - Both orderings of removal and redemption leave the computer with no
-  access; duplicate redemption returns the first result; a restart after a
-  lost reply returns the original device and makes no second key.
+  access; a duplicate redemption returns the original device identity; a
+  restart after a lost reply returns the original device identity and makes
+  no second key.
+- Lost reply, then suspension: the redemption succeeds but its reply is
+  lost; the device passes `fresh until`; the retry with the same key and
+  secret returns the original device identity, answers `suspended`, opens no
+  session and does not extend `fresh until`.
+- Lost reply, then unlinking: the redemption succeeds but its reply is lost;
+  another device removes the computer (`RemoveAccountDevice`); the retry
+  returns the original device identity, answers `revoked` and opens no
+  session.
 - Revoke statement: accepted with no session, after the device's keys are
   deleted, and again on repeat; refused for another device; refused for the
   owner's last device and accepted once another owner device exists.
