@@ -53,18 +53,26 @@ any other text in this document.
    lifetime, as below; nothing else substitutes for one. A suspended account device stays suspended until a
    fresh list verifies (F3) and never falls back to a looser rule. An
    expired, stale, inconsistent or foreign list is refused and changes
-   nothing. **New linking** (`Login::DeviceTicket`) requires a list within
-   its own lifetime (`now ≤ not after`). A signed list within its lifetime
-   is verified data, not a fallback, so redemption with one is allowed even
-   while Plus cannot be reached. Past `not after`, redemption is refused and
-   nothing is stored. The F3 grace never applies to new linking; it only
-   keeps an already-linked device from being suspended.
+   nothing. **New linking** (`Login::DeviceTicket`, the first redemption on
+   a computer) requires **fresh online verification**: a list whose issue
+   time is within the server's link window of the server's clock (default
+   10 minutes, server setting `account_link_max_list_age`), so the device
+   must have fetched it from Plus just before; an issue time more than one
+   minute ahead of the server's clock is also refused. An older list, even one
+   within its 24 h lifetime, is refused with `current_list_needed` and
+   nothing is stored; new linking is therefore not possible while Plus
+   cannot be reached. The F3 grace never applies to new linking.
+   **Already-linked devices** (refresh and `Login::AccountOpen`) accept any
+   list within its lifetime, so existing access continues through an outage
+   up to the 48 h bound (rule 6).
 5. **Add-device is the only other link.** Today's add-device flow is an
    explicit, per-device, user-confirmed link: the new device asks to join a
    named member, and an active device of that member approves it after both
    show the same comparison code. It is not automatic and is unchanged by
    this design. It is the only way two devices share one member without a
-   Mousse ID.
+   Mousse ID. Add-device joins and invite joins never contact Plus and work
+   with Plus unreachable; standalone per-device joins stay independent of
+   Plus.
 6. **Unlinking ends sharing.** A device removed from the account list loses
    account-wide access within the F3 bound (at most 48 h offline: 24 h list
    lifetime plus 24 h grace) and is revoked by any other device of the
@@ -74,18 +82,21 @@ any other text in this document.
 
 ### Outage boundaries (normative)
 
-The server cannot observe whether Plus is reachable. The only enforceable
-notion of current account authorization is a Plus-signed list within its
-own lifetime (`now ≤ not after`, at most 24 h after the list's issue). A
-list past `not after` is stale and authorizes nothing new. Revocations,
+The server cannot observe whether Plus is reachable. Two notions of a
+current list are enforceable from the list alone: **fresh** (its issue time
+within the link window, default 10 minutes, of the server's clock), required
+for new linking; and **within lifetime** (`now ≤ not after`, at most 24 h
+after issue), sufficient for already-linked devices. A list past
+`not after` is stale and authorizes nothing. Revocations,
 removals and suspensions already recorded on the server always take
 precedence over any list or ticket.
 
 **First redemption needs all of:**
 
 1. R's Plus-signed list, verified under the member's pinned key chain,
-   within its own lifetime, naming R as a kind-1 (computer) member of the
-   same account;
+   **fresh** (issued within the link window of the server's clock; an older
+   list answers `current_list_needed`, nothing stored), naming R as a kind-1
+   (computer) member of the same account;
 2. a ticket issued by a device W of the member that was fresh (F3) and
    neither revoked nor suspended when it issued it, with W neither revoked
    nor suspended at redemption. A known suspension wins: while W is
@@ -96,8 +107,8 @@ precedence over any list or ticket.
 3. the ticket still open (not withdrawn, void or consumed), the member
    active and the tag not removed.
 
-Nothing else counts: no names, addresses, platforms, or lists past
-`not after`.
+Nothing else counts: no names, addresses, platforms, cached lists older
+than the link window, or lists past `not after`.
 
 **What redemption cannot override.** The server applies R's list by the
 order rule against the newest list it has accepted for that member, and
@@ -115,17 +126,21 @@ refused, and the grace never applies to new linking.
 
 | Case | Allowed only when | Never |
 |---|---|---|
-| First redemption while Plus is unreachable | conditions 1-3 above, with the list and the ticket obtained earlier while online (reading a slot needs Plus) | with a list past `not after`, in the grace or not; with a list older than one the server accepted that omits R; with a withdrawn, void or consumed ticket; while the issuer is suspended or revoked; with a stored newest list past its `not after`; for a removed tag |
+| First redemption | conditions 1-3 above, with a fresh list fetched from Plus just before; not possible while Plus is unreachable | with a list older than the link window, even within its lifetime (`current_list_needed`); with a list past `not after`, in the grace or not; with a list older than one the server accepted that omits R; with a withdrawn, void or consumed ticket; while the issuer is suspended or revoked; with a stored newest list past its `not after`; for a removed tag |
 | Retry of a consumed ticket (same key and secret) | always answers with the original device identity only; a session follows only if the device is active and fresh now | refreshes `fresh until`, restores a suspended or revoked device, or links again |
-| Continued access of any account device, linked before or during an outage | until `fresh until = not after + 24 h` of the newest list naming it that the server accepted, so at most 48 h after the issue of the newest Plus-signed list naming it | extended by a restart, a retry, a replayed list (a lower order, or the same order with an earlier `not after`, is refused) or a list past `not after` |
+| Continued access of an already-linked device (refresh, `AccountOpen`), also during an outage | until `fresh until = not after + 24 h` of the newest list naming it that the server accepted, so at most 48 h after the issue of the newest Plus-signed list naming it | extended by a restart, a retry, a replayed list (a lower order, or the same order with an earlier `not after`, is refused) or a list past `not after` |
 | Restart of the client or helper | a stored verified list is reused only while `now ≤ not after`, and is verified again on load | extends `not after`, `fresh until` or any ticket |
 
-**Residual window.** A computer R removed from the account just before an
-outage, while the server never received a newer list without R, can still
-redeem until its own list's `not after` (at most 24 h) unless another device
-of the member has already withdrawn the ticket or removed the tag, and keeps
-access until `not after` + 24 h. This is the accepted F3 bound (rule 6),
-not an extension of it.
+**Residual window.** A computer R removed from the account can link for the
+first time only with a list Plus signed within the link window, so at most
+10 minutes after the removal (by default), and only while another device of
+the member has not yet withdrawn the ticket or removed the tag. A computer
+that was already linked keeps access until `not after` + 24 h of the newest
+list naming it, the accepted F3 bound (rule 6).
+
+The alternative, letting a first redemption use any cached list within its
+lifetime (so new linking works during an outage), is an open owner decision
+(decision 7).
 
 ## What exists today
 
@@ -676,12 +691,19 @@ Rules:
 - **Change events, replayable.** For each pair of writer W and reader R,
   Plus keeps a change counter that rises on every write or delete of a
   Groups slot W keeps for R or of W's book. The push event is
-  `groups.slots.changed{writer, seq}`. R stores the last `seq` it fully
+  `groups.slots.changed{writer, seq}`: it carries only the writer's endpoint
+  id and the sequence, never Group ids, server addresses, names or slot
+  contents. Plus delivers it only to computers of the same account as the
+  writer, and it is replayable by sequence. R stores the last `seq` it fully
   processed per writer. On every connect or reconnect to Plus, and on an
   account or list change, R asks Plus for the current counters of all
   writers for it (catch-up) and processes every writer whose counter is
   above its stored one. A missed push is therefore recovered at the next
   connect or account event, and no event needs to be held by Plus forever.
+- **Rights after a refresh.** On every refresh trigger (push, catch-up,
+  reconnect, account or list change) the client re-reads its membership,
+  role and channel rights from the Group's server before acting, and never
+  reuses rights cached before the trigger.
 - **Cadence, with no periodic polling.** R reads a writer's recipient slot
   on start, on catch-up and on a push for that writer, and reads the book
   only when the generation or sequence changed. A healthy idle connection
@@ -704,7 +726,7 @@ for that member and tag.
 |---|---|---|---|
 | `RegisterAccountDevice{tag, tag key id, revoke statement}` | session of an active device of the member; tag key id equals the member's (or none yet) | tag bound to the caller's device, statement stored | same answer |
 | `IssueDeviceTicket{tag, id, hash}` | session of an active registered device that is fresh (F3) and not suspended; tag not removed and not bound | open ticket under the given ID; replaces the issuer's earlier open ticket for that tag | same ID and hash: the same ticket; same ID, other hash: `denied` |
-| `Login::DeviceTicket{member, ticket, secret, list, chain, binding}` | ticket open; issuer neither revoked nor suspended (suspended: `issuer_suspended`, ticket kept, nothing stored); member active; tag not removed and not bound; key new (`new_key`); the list verifies under the member's pinned chain, names this device as kind 1 of the same account, is applied by the order rule (a lower-order list defers to the server's stored newest list, which must be within its own stored `not after` and name the device by endpoint id; if the stored list is past its `not after`, `current_list_needed` and nothing stored), is within its own lifetime (`now ≤ not after`; the grace does not apply) and names the identity that `binding` (`mousse-account-groups-device-v1`) ties to this key; otherwise nothing is stored | device inserted, fresh until `not after` + grace; tag bound to it; ticket `consumed` with `consumed by = key` and the device id; the tag's other open tickets `void`; session opened | same key and secret (ticket consumed by that key): returns only the original device identity, idempotently, and changes nothing; a session opens only if that device is now active and fresh (F3), otherwise the answer is `suspended` or `revoked` with no session; another key: `denied`; no such ID: `ticket_unknown`, nothing stored |
+| `Login::DeviceTicket{member, ticket, secret, list, chain, binding}` | ticket open; issuer neither revoked nor suspended (suspended: `issuer_suspended`, ticket kept, nothing stored); member active; tag not removed and not bound; key new (`new_key`); the list verifies under the member's pinned chain, names this device as kind 1 of the same account, is applied by the order rule (a lower-order list defers to the server's stored newest list, which must be within its own stored `not after` and name the device by endpoint id; if the stored list is past its `not after`, `current_list_needed` and nothing stored), is fresh (issued within `account_link_max_list_age`, default 10 minutes, of the server's clock; otherwise `current_list_needed`, nothing stored; the grace does not apply) and names the identity that `binding` (`mousse-account-groups-device-v1`) ties to this key; otherwise nothing is stored | device inserted, fresh until `not after` + grace; tag bound to it; ticket `consumed` with `consumed by = key` and the device id; the tag's other open tickets `void`; session opened | same key and secret (ticket consumed by that key): returns only the original device identity, idempotently, and changes nothing; a session opens only if that device is now active and fresh (F3), otherwise the answer is `suspended` or `revoked` with no session; another key: `denied`; no such ID: `ticket_unknown`, nothing stored |
 | `RemoveAccountDevice{tag}` | session of an active device of the member | open tickets for the tag `withdrawn`; the bound device revoked (`forget_device`); tag `removed` | no-op |
 | `Login::RevokeStatement{statement, handoff, check, plan}` | signature valid for that device's key; with `handoff: true`, the handoff condition holds after the revocation | with `check: true`: evaluates the state after `plan` (`none`, `transfer`, `delete`) and answers `ready` or why not, nothing changes; otherwise the device is revoked as `RevokeDevice` and its open tickets `void`, or `handoff_needed` and nothing changes | `revoked` |
 | `Login::AccountOpen{list, chain}` (F3) | signed login proof; device registered, not revoked; member active; list verifies under the pinned chain, passes the order rule and names the device | list applied; `fresh until` advanced; session opened only if fresh | same list: same result |
@@ -743,14 +765,16 @@ Orderings that matter:
 
 ### Privacy (what is shown, not more)
 
-- Under F2 or F1 the Groups server learns per-Group tags, each device's
+- Under F3 (decided) the Groups server learns per-Group tags, each device's
   public key, which devices came from tickets, and timing; it receives no
-  account id, identity key or list. Under F3 it also receives the account id
-  and the full Plus list (see §4).
+  account id, identity key or list from tickets alone; through F3 it also
+  receives the account id and the full Plus list (see §4).
 - Plus learns how many Groups slots each computer keeps, their sizes and
   when they change; anonymous readers can read sealed slots by id. It cannot read the Group, server address or
   ticket.
 - Devices of the account learn each other's Groups, as the rule requires.
+- The change notification carries only a writer endpoint id and a sequence,
+  and reaches only the account's own computers.
 
 ### Wire and store
 
@@ -799,7 +823,9 @@ Settled by §§1-7; listed here only to size the work.
 - **Plus service:** slot storage that grows with use, and the replayable
   `groups.slots.changed{writer, seq}` event: per writer and reader change
   counters, push on change, and a catch-up call returning the current
-  counters. It never sees Group data.
+  counters; and, for first linking, a freshly signed account list on
+  request (Plus otherwise serves a cached list, which may be hours old). It
+  never sees Group data.
 - **Android:** a client app, not a computer: it needs Allow on each computer (§15), and
   Groups slots are defined only between computers, so it is not included in
   this design and keeps add-device (decision 4).
@@ -820,15 +846,22 @@ Linking-rule regression tests (each names the rule it guards):
 - **Rules 3, 6:** a withdrawn, void or consumed ticket grants nothing and
   stores nothing (tickets have no time expiry, §2; a ticket ends only by
   being consumed, withdrawn or voided).
-- **Rule 4, new linking:** during a Plus outage, a redemption with a cached
-  list still within its lifetime (`now ≤ not after`) succeeds; the same
-  redemption after `not after`, while already-linked devices are still in
-  their grace, is refused and stores nothing.
-- **Outage boundaries:** with Plus unreachable, a first redemption with a
-  verified list within its lifetime, a ticket read earlier and an open
-  ticket from an active issuer succeeds; the same with a list past
-  `not after` is refused and stores nothing; a redemption after the ticket
-  was withdrawn or the tag removed is refused, also with Plus unreachable.
+- **Rule 4, new linking:** a first redemption with a list issued within the
+  link window succeeds; the same with a list issued 1 hour earlier but
+  within its lifetime answers `current_list_needed` and stores nothing; a
+  list past `not after` is refused; a redemption after the ticket was
+  withdrawn or the tag removed is refused.
+- **Rule 4, existing access:** an already-linked device's refresh and
+  `AccountOpen` with a list issued 20 hours earlier (within its lifetime)
+  succeed, also with Plus unreachable.
+- **Rule 5:** an add-device join (comparison code) and an invite join both
+  complete with Plus unreachable.
+- **Notifications:** the `groups.slots.changed` payload contains only the
+  writer endpoint id and the sequence, no Group id, address, name or
+  content, and is delivered only to computers of the same account.
+- **Rights after refresh:** a role revoked while the device was offline is
+  not usable after the refresh trigger; the client re-reads rights and
+  refuses the action.
 - **Outage boundaries:** with a stored newest list past its own
   `not after`, a redemption with an older list answers `current_list_needed`
   and stores nothing; with a list at least as new, it proceeds. The stored
@@ -1046,11 +1079,20 @@ decision and the linking rule.
    that device (proposed), or have another device reseal that window to it.
 6. **Sign out now:** offer it while the handoff waits (proposed, with a
    warning), or allow only Wait and the §5 choices.
+7. **First linking during an outage:** keep fresh online verification for a
+   computer's first redemption (current default), or allow any cached list
+   within its lifetime, which lets new linking work during an outage and
+   widens the removed-computer window from about 10 minutes to up to
+   24 hours.
 
 ## Risks
 
 - Depends on Net changes (Groups slot derivations and operations; for F3 the
   typed record and list access) outside this repository.
+- **Depends on Plus signing a fresh account list on request** for a
+  computer's first redemption; without it, first linking fails with
+  `current_list_needed` whenever Plus's cached list is older than the link
+  window.
 - **Depends on Plus providing the replayable `groups.slots.changed` event**
   (per writer and reader sequence, push, and catch-up on connect). Without
   catch-up, a missed push would stall inclusion until the next account
