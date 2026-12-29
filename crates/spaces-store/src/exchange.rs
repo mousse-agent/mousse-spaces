@@ -919,9 +919,9 @@ impl RemoteSession<'_> {
             .transaction(Deferred, |db, _| crate::view::revision(db))
     }
 
-    /// Every channel ID currently visible to this session, sorted.
-    pub fn visible_channel_ids(&self) -> Result<Vec<Id>> {
-        self.0.visible_channel_ids()
+    /// The channel IDs visible to this session, sorted, or `None` past `most`.
+    pub fn visible_channel_ids(&self, most: usize) -> Result<Option<Vec<Id>>> {
+        self.0.visible_channel_ids(most)
     }
 
     /// Send with a signed annotation carrying bot mentions.
