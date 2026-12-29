@@ -748,6 +748,7 @@ fn retire(
         tx.execute(&format!("DELETE FROM {table} WHERE scope=?"), [scope])?;
     }
     super::private::forget(&tx, scope)?;
+    super::transfer_scan::forget(&tx, scope)?;
     tx.commit()?;
     if let Some(store) = &profile.hosted_key_store {
         for alias in deleted_aliases {
