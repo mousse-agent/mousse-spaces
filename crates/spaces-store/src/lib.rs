@@ -23,6 +23,7 @@ mod channel_prefs;
 mod exchange;
 mod files;
 mod genesis;
+mod identity;
 mod limits;
 mod managed;
 pub use exchange::{Ack, Entry, Lookup, Page, RemoteSession};

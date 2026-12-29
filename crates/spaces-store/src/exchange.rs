@@ -9,11 +9,24 @@ use rusqlite::{
     TransactionBehavior::{Deferred, Immediate},
 };
 use spaces_core::{
-    wire::{directory, Action, Login, Message, Mutation, Pending, PendingState, Proof, MAX},
+    wire::{
+        directory, identity::Records, Action, Login, Message, Mutation, Pending, PendingState,
+        Proof, MAX,
+    },
     Command,
     Error::*,
     PublicKey, Selection,
 };
+
+/// Signed records a send carries besides its lead-in and v1 annotation.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Extra<'a> {
+    /// `mousse-spaces-message-mentions-v1`.
+    pub extension: Option<&'a [u8]>,
+    /// Reserved for `mousse-spaces-message-files-v1`: refused until it exists.
+    /// The files and reactions work fills it in; the identity already has its slot.
+    pub files: Option<&'a [u8]>,
+}
 
 fn integer(n: u64) -> Result<i64> {
     i64::try_from(n).map_err(|_| Limit.into())
@@ -1158,6 +1171,46 @@ impl Session<'_> {
         authorization: Option<&[u8]>,
         now: u64,
     ) -> Result<Ack> {
+        self.send_records(
+            signed,
+            meta,
+            Extra::default(),
+            reply_to,
+            answers,
+            authorization,
+            now,
+        )
+    }
+
+    /// A send carrying signed records beyond the v1 annotation (Stage W).
+    /// Only tests reach it until the mentions extension is verified here.
+    #[cfg(test)]
+    pub(crate) fn send_extended(
+        &self,
+        signed: &[u8],
+        meta: Option<&[u8]>,
+        extra: Extra<'_>,
+        now: u64,
+    ) -> Result<Ack> {
+        self.send_records(signed, meta, extra, None, None, None, now)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn send_records(
+        &self,
+        signed: &[u8],
+        meta: Option<&[u8]>,
+        extra: Extra<'_>,
+        reply_to: Option<Id>,
+        answers: Option<&mut dyn crate::Answers>,
+        authorization: Option<&[u8]>,
+        now: u64,
+    ) -> Result<Ack> {
+        // The files slot is reserved until `files-v1` exists.
+        if extra.files.is_some() {
+            return Err(Denied.into());
+        }
+        let records = Records::of(meta, extra.extension, None, extra.files).map_err(|_| Denied)?;
         let (m, digest) = Message::verify(signed).map_err(|_| Denied)?;
         if m.group != self.group || m.author != self.key {
             return Err(Denied.into());
@@ -1177,7 +1230,9 @@ impl Session<'_> {
             // twice. Check it before the tombstone, which has no annotation.
             if let Principal::Bot(me) = actor {
                 if let Some((hash, ack)) = crate::bots::receipt(db, me, m.id)? {
-                    if hash != digest {
+                    if !crate::identity::retry_matches(db, m.id, &digest, &records, || {
+                        Ok(hash == digest)
+                    })? {
                         return Err(Conflict.into());
                     }
                     return Ok(ack);
@@ -1209,8 +1264,11 @@ impl Session<'_> {
                     return Err(Denied.into());
                 }
                 // The annotation is part of the message's identity: a retry
-                // that adds, drops or changes it never commits silently.
-                if hash != digest || crate::bots::stored_meta(db, &m, digest)? != annotation {
+                // that adds, drops or changes it never commits silently. An
+                // extended message compares its full identity instead.
+                if !crate::identity::retry_matches(db, m.id, &digest, &records, || {
+                    Ok(hash == digest && crate::bots::stored_meta(db, &m, digest)? == annotation)
+                })? {
                     return Err(Conflict.into());
                 }
                 return Ok(Ack {
@@ -1266,6 +1324,7 @@ impl Session<'_> {
             if let (Some(a), Some(raw)) = (&annotation, meta) {
                 crate::bots::record(db, a, raw, &actor, digest, seq, integer(now)?)?;
             }
+            crate::identity::record(db, m.id, &digest, &records)?;
             if let Some(policy) = policy {
                 policy.check(db)?;
             }
