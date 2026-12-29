@@ -1405,7 +1405,10 @@ impl Session<'_> {
             if let Some(files) = &files {
                 crate::message_files::attach(db, &actor, &m, files, now)?;
             }
-            if let Some(policy) = policy {
+            // No usage cap refuses a message with files (owner decision): its
+            // bytes are already stored and only reported. Text messages keep
+            // the configured check until the limits lane removes it.
+            if let (Some(policy), None) = (policy, &files) {
                 policy.check(db)?;
             }
             Ok(Ack {
