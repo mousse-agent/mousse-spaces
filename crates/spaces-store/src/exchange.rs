@@ -828,6 +828,18 @@ impl RemoteSession<'_> {
     ) -> Result<Ack> {
         self.0.send_files(signed, meta, record, uploads, now)
     }
+    pub fn send_files_with(
+        &self,
+        signed: &[u8],
+        meta: Option<&[u8]>,
+        extension: Option<&[u8]>,
+        record: &[u8],
+        uploads: &[Id],
+        now: u64,
+    ) -> Result<Ack> {
+        self.0
+            .send_files_with(signed, meta, extension, record, uploads, now)
+    }
 
     /// See [`Session::private_marks`].
     pub fn private_marks(&self) -> Result<Vec<crate::PrivateMark>> {
@@ -1435,8 +1447,25 @@ impl Session<'_> {
         uploads: &[Id],
         now: u64,
     ) -> Result<Ack> {
+        self.send_files_with(signed, meta, None, record, uploads, now)
+    }
+
+    /// [`Self::send_files`] with the mentions extension (Stage W) too.
+    pub fn send_files_with(
+        &self,
+        signed: &[u8],
+        meta: Option<&[u8]>,
+        extension: Option<&[u8]>,
+        record: &[u8],
+        uploads: &[Id],
+        now: u64,
+    ) -> Result<Ack> {
+        let extra = Extra {
+            extension,
+            files: None,
+        };
         let files = Some((record, uploads));
-        self.send_full(signed, meta, Extra::default(), files, None, None, None, now)
+        self.send_full(signed, meta, extra, files, None, None, None, now)
     }
 
     #[allow(clippy::too_many_arguments)]

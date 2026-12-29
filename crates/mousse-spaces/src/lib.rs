@@ -4,6 +4,7 @@ mod admin;
 mod approvals;
 mod bot;
 mod dispatch;
+mod files;
 mod gate;
 pub mod gate_config;
 mod genesis;
@@ -1430,6 +1431,10 @@ fn served(kind: &str) -> bool {
             | "read.advance"
             | "reactions"
             | "react"
+            // Files (`files-v1`).
+            | "file.begin"
+            | "file.part"
+            | "file.read"
             | "private.list"
             | "private.start"
             | "private.send"

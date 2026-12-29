@@ -413,6 +413,9 @@ pub(crate) struct Features {
     /// The client declared `unbounded-v1` and this server echoed it: it may
     /// send and is served the mentions extension (Stage W).
     pub(crate) unbounded: bool,
+    /// Files (`files-v1`): `file.*` frames, `send` fields 3 and 4, and the
+    /// file record on history and mention rows.
+    pub(crate) files: bool,
 }
 
 pub(crate) enum State {
@@ -1007,6 +1010,9 @@ impl Engine {
                             && names
                                 .iter()
                                 .any(|n| matches!(n, Text(t) if t == wire::FEATURE_UNBOUNDED)),
+                        files: names
+                            .iter()
+                            .any(|n| matches!(n, Text(t) if t == wire::FEATURE_FILES)),
                     },
                     _ => return Err(wire::Invalid.into()),
                 };
@@ -1057,6 +1063,8 @@ impl Engine {
                 if self.unbounded {
                     echoed.push(Text(wire::FEATURE_UNBOUNDED.into()));
                 }
+                // Files: every server that keeps them echoes them.
+                echoed.push(Text(wire::FEATURE_FILES.into()));
                 let body = pack(vec![
                     (1, Bytes(c.signed(&self.signing))),
                     (2, Array(echoed)),
@@ -1214,6 +1222,7 @@ impl Engine {
                                 features.floor,
                                 features.roles,
                                 features.unbounded,
+                                features.files,
                             )?;
                             return Ok(("ok", body));
                         }
@@ -1245,6 +1254,7 @@ impl Engine {
                             features.floor,
                             features.roles,
                             features.unbounded,
+                            features.files,
                         )?;
                         return Ok(("ok", body));
                     }
@@ -1733,14 +1743,26 @@ impl Engine {
                         pack(result)
                     }
                     "send" => {
-                        let (signed, meta, extension) =
+                        let (signed, meta, extension, files) =
                             crate::bot::send_body(&r.body, features.unbounded)?;
-                        let ack = session.send_extended(
-                            &signed,
-                            meta.as_deref(),
-                            extension.as_deref(),
-                            now,
-                        )?;
+                        let ack = match files {
+                            None => session.send_extended(
+                                &signed,
+                                meta.as_deref(),
+                                extension.as_deref(),
+                                now,
+                            )?,
+                            // Only a connection that declared files sends them.
+                            Some(_) if !features.files => return Err(wire::Invalid.into()),
+                            Some((record, uploads)) => session.send_files_with(
+                                &signed,
+                                meta.as_deref(),
+                                extension.as_deref(),
+                                &record,
+                                &uploads,
+                                now,
+                            )?,
+                        };
                         pack(vec![
                             (1, bytes(&ack.id)),
                             (2, Uint(ack.seq)),
@@ -1770,6 +1792,9 @@ impl Engine {
                             body
                         }
                     }
+                    "file.begin" | "file.part" | "file.read" if features.files => {
+                        crate::files::respond(&session, kind, &r.body, now)?
+                    }
                     "history" => {
                         let mut f = Fields::decode(&r.body)?;
                         let channel = f.fixed(1)?;
@@ -1780,7 +1805,10 @@ impl Engine {
                         };
                         let limit = count(&mut f, 3)?;
                         f.finish()?;
-                        let page = session.history(channel, before, limit)?;
+                        let mut page = session.history(channel, before, limit)?;
+                        page.rows = crate::bot::fit(page.rows, |r| {
+                            crate::bot::entry_size(r, features.unbounded, features.files)
+                        });
                         // A client that cannot read a page with a retention gap
                         // gets a clear error, never a page it rejects.
                         if page.floor > 0 && !features.floor {
@@ -1796,7 +1824,7 @@ impl Engine {
                         let rows = page
                             .rows
                             .into_iter()
-                            .map(|r| crate::bot::history_row(r, features.unbounded))
+                            .map(|r| crate::bot::history_row(r, features.unbounded, features.files))
                             .collect();
                         result.push((1, Array(rows)));
                         pack(result)
