@@ -3,6 +3,7 @@ pub mod answer;
 pub mod approvals;
 pub mod bot_keys;
 pub mod directory;
+pub mod files;
 pub mod genesis;
 pub mod local;
 pub mod owner;
@@ -74,6 +75,12 @@ pub const FEATURE_PRIVATE: &str = "private-v0";
 /// that record it: `bot.register` key 4 and `group.roster` bot key 7. Without
 /// the echo a client must refuse to register a personal bot.
 pub const FEATURE_PERSONAL: &str = "personal-v0";
+/// Files in Group channel messages (`wire::files`): declared in `hello`
+/// field 3 and echoed in `challenge` field 2 by servers that keep them. Only
+/// with the echo may a client send `file.begin`, `file.part`, `file.read` or
+/// a `send` with files, and only a declared connection gets file records on
+/// history and mention rows.
+pub const FEATURE_FILES: &str = "files-v1";
 pub type Hash = [u8; 32];
 #[derive(Debug, thiserror::Error)]
 #[error("invalid_record")]
@@ -182,7 +189,9 @@ impl Frame {
             kind.len() <= 32
                 && (raw.len() <= CONTROL
                     || kind == "ok"
-                    || (matches!(kind.as_str(), "send" | "event") && raw.len() <= MESSAGE + 2048)),
+                    || (kind == "event" && raw.len() <= MESSAGE + 2048)
+                    || (kind == "send" && raw.len() <= files::SEND)
+                    || kind == "file.part"),
         )?;
         let frame = Self {
             kind,
