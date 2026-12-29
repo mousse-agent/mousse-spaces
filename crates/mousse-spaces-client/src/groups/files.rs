@@ -64,14 +64,8 @@ fn tables(db: &Connection) -> Result<()> {
     if !has_column(db, "file_uploads", "touched")? {
         db.execute_batch("ALTER TABLE file_uploads ADD COLUMN touched INTEGER NOT NULL DEFAULT 0")?;
     }
-    // A name is text: a new row means the next open wipes the file
-    // (`scrub::remove_text`), as a stored message does.
-    if has_table(db, "wiped")? {
-        db.execute_batch(
-            "CREATE TRIGGER IF NOT EXISTS text_in_file_upload AFTER INSERT ON file_uploads
-             BEGIN UPDATE wiped SET clean=0; END;",
-        )?;
-    }
+    // Names of unsent uploads go at every profile open
+    // (`scrub::remove_upload_names`).
     expire(db, now_ms())
 }
 
@@ -87,14 +81,6 @@ fn now_ms() -> u64 {
 
 fn now_i64() -> i64 {
     i64::try_from(now_ms()).unwrap_or(i64::MAX)
-}
-
-fn has_table(db: &Connection, name: &str) -> Result<bool> {
-    Ok(db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?)",
-        [name],
-        |r| r.get(0),
-    )?)
 }
 
 /// Drop rows with no progress for [`IDLE`]. Rows of acknowledged sends are
@@ -532,7 +518,7 @@ pub(super) fn encode(bytes: &[u8]) -> String {
 /// Strict standard base64: padded, no whitespace, canonical last bits.
 pub(super) fn decode(s: &str) -> Option<Vec<u8>> {
     let raw = s.as_bytes();
-    if raw.len() % 4 != 0 {
+    if !raw.len().is_multiple_of(4) {
         return None;
     }
     let value = |c: u8| ALPHABET.iter().position(|a| *a == c).map(|p| p as u32);
