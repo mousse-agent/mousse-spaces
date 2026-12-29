@@ -465,3 +465,45 @@ fn a_table_added_by_an_older_server_is_counted() {
     mina.send(&next, 1).unwrap();
     assert_eq!(a.agree(), fits);
 }
+
+#[test]
+fn reactions_are_charged_and_the_total_follows_every_change() {
+    let a = atlas();
+    a.limit(1, ROOMY);
+    let jo = a
+        .apply(Admit {
+            display: "Jo".into(),
+            key: key(2).public_key(),
+            admin: false,
+        })
+        .unwrap();
+    let mina = a.person(1);
+    let now = crate::retention::now();
+    mina.send(&a.message(1, "Hej"), now).unwrap();
+    let before = a.agree();
+    // Created with the first reaction: one row and one version.
+    a.person(2)
+        .react(a.general, [1; 16], Some("👍"), now)
+        .unwrap();
+    let thumbs = "👍".len() as u64;
+    assert_eq!(a.agree(), before + 40 + thumbs + 32);
+    mina.react(a.general, [1; 16], Some("🎉"), now).unwrap();
+    a.agree();
+    // Removal by losing access, then by the message's purge.
+    a.apply(RemoveMember(jo)).unwrap();
+    a.agree();
+    a.apply(SetRetention {
+        days: 1,
+        now: now + 3 * DAY,
+    })
+    .unwrap();
+    a.agree();
+    let left: i64 = a.with(|db| {
+        Ok(db.query_row(
+            "SELECT (SELECT count(*) FROM reactions)+(SELECT count(*) FROM reaction_versions)",
+            [],
+            |r| r.get(0),
+        )?)
+    });
+    assert_eq!(left, 0);
+}
