@@ -466,9 +466,6 @@ impl PolicySource for Unavailable {
 
 // ——— The native source ———
 
-/// Most confirmed entries one fold reads.
-const MAX_LOG: usize = 64 * 1024;
-
 fn floors(db: &rusqlite::Connection) -> Result<()> {
     db.execute(
         "CREATE TABLE IF NOT EXISTS log_floor (scope TEXT NOT NULL, device BLOB NOT NULL,
@@ -586,7 +583,7 @@ impl PolicySource for NativeSource<'_> {
         let floor = load_floor(&self.profile.db, handle, &device)?;
         // Any refusal (a page this reader may not see, an unconfirmed
         // keeper) fails the whole catch-up: never an empty log or the head.
-        let entries = client.log_all(0, MAX_LOG).await?;
+        let entries = client.log_all(0).await?;
         let keeper = client.log_head().await?;
         let witness = witness_head(&mut client).await?;
         let ev = Evidence {

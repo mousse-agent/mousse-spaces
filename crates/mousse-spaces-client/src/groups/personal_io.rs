@@ -747,9 +747,6 @@ pub(super) async fn owner_read(profile: &mut Profile, group: &str, bot: &str) ->
     Ok(read)
 }
 
-/// How far back a reply's mention is looked for in its channel.
-const MENTION_PAGES: usize = 20;
-
 /// The owner's answer authorization for one reply of their personal bot
 /// (`spaces_core::wire::answer`): the mention's author must be allowed by
 /// the sealed record at the server's current rights version. Signed by the
@@ -766,21 +763,13 @@ pub(super) async fn authorize(
     let (version, body) = live.rights(bot).await?;
     let now = live.snapshot().await?;
     let asker = {
+        // However far back: the channel is read to its retention floor.
         let mut client = connect(&live.profile.groups, group).await?;
-        let mut before = None;
-        let mut found = None;
-        for _ in 0..MENTION_PAGES {
-            let page = client.history(channel, before).await?;
-            if let Some(row) = page.rows.iter().find(|r| r.message.id == mention) {
-                found = Some(row.message.member);
-                break;
-            }
-            match page.rows.iter().map(|r| r.seq).min() {
-                Some(oldest) if oldest > 1 => before = Some(oldest),
-                _ => break,
-            }
-        }
-        found.ok_or(personal::NOT_AVAILABLE)?
+        super::history::find_back(&mut client, channel, |r| {
+            (r.message.id == mention).then_some(r.message.member)
+        })
+        .await?
+        .ok_or(personal::NOT_AVAILABLE)?
     };
     // `rights` read this bot as the owner's own and active (`mine`): never
     // a paused (inactive) bot.

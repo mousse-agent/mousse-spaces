@@ -14,13 +14,57 @@ use spaces_core::wire::{
     approvals::{LookupPublication, Publication, Published, Sent},
     owner::{
         verify_page, Append, Appended, Current, Entry, Found, Head, Load, Lookup, Page, GENESIS,
-        MAX_ENTRIES,
     },
     pack,
     private::{enrolled_member, DeviceKey, DeviceKeys, Devices},
     Fields, Hash, SpaceSigner,
 };
 use spaces_core::Id;
+
+/// One owner stream read page by page from the empty head, each page
+/// checked to follow on from the one before. Every page that says more
+/// follow must hold an entry, so the read always moves on and ends.
+struct OwnerRead {
+    group: Id,
+    member: Id,
+    stream: Id,
+    at: (u64, Hash),
+    entries: Vec<Entry>,
+}
+
+impl OwnerRead {
+    fn new(group: Id, member: Id, stream: Id) -> Self {
+        Self {
+            group,
+            member,
+            stream,
+            at: (0, GENESIS),
+            entries: Vec::new(),
+        }
+    }
+
+    /// The position the next page is loaded after.
+    fn after(&self) -> u64 {
+        self.at.0
+    }
+
+    /// Add the next page: the head and every entry once the last page came.
+    fn push(&mut self, page: Page) -> Result<Option<(Head, Vec<Entry>)>> {
+        self.at = verify_page(self.group, self.member, self.stream, self.at, &page)?;
+        if page.more && page.entries.is_empty() {
+            return Err(Error::Invalid);
+        }
+        self.entries.extend(page.entries);
+        if page.more {
+            return Ok(None);
+        }
+        let head = Head {
+            seq: self.at.0,
+            head: self.at.1,
+        };
+        Ok(Some((head, std::mem::take(&mut self.entries))))
+    }
+}
 
 /// The reply's fields again as bytes, for decoders that take bytes. Only
 /// keys up to `max` are taken; any other key makes it invalid.
@@ -65,28 +109,13 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
 
     /// Every entry of one stream, each page checked to follow on from the
     /// one before, from the empty head. Returns the head and the entries.
+    /// No entry count stops the read: the stream is read to its head.
     pub async fn owner_entries(&mut self, stream: Id) -> Result<(Head, Vec<Entry>)> {
-        let mut at = (0, GENESIS);
-        let mut entries = Vec::new();
+        let mut read = OwnerRead::new(self.group, self.member, stream);
         loop {
-            let page = self.owner_load(stream, at.0).await?;
-            at = verify_page(self.group, self.member, stream, at, &page)?;
-            let more = page.more;
-            if more && page.entries.is_empty() {
-                return Err(Error::Invalid);
-            }
-            entries.extend(page.entries);
-            if entries.len() as u64 > MAX_ENTRIES {
-                return Err(Error::Invalid);
-            }
-            if !more {
-                return Ok((
-                    Head {
-                        seq: at.0,
-                        head: at.1,
-                    },
-                    entries,
-                ));
+            let page = self.owner_load(stream, read.after()).await?;
+            if let Some(done) = read.push(page)? {
+                return Ok(done);
             }
         }
     }
@@ -228,5 +257,91 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
             .exchange("approval.lookup", body, "ok")
             .await?;
         Ok(Sent::decode_lookup(&raw(f, 3)?)?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use spaces_core::wire::owner::{entry_hash, MAX_ENTRIES, PAGE};
+
+    const G: Id = [1; 16];
+    const M: Id = [2; 16];
+    const S: Id = [3; 16];
+
+    /// `n` linked entries from the empty head, in pages of `PAGE`.
+    fn pages(n: u64) -> Vec<Page> {
+        let (mut seq, mut head) = (0u64, GENESIS);
+        let mut all = Vec::new();
+        for _ in 0..n {
+            seq += 1;
+            let intent = [seq as u8; 32];
+            let sealed = seq.to_be_bytes().to_vec();
+            let hash = entry_hash(G, M, S, seq, &head, &intent, &sealed, false);
+            all.push(Entry {
+                seq,
+                prev: head,
+                intent,
+                sealed,
+                hash,
+                effect: false,
+                receipt: None,
+            });
+            head = hash;
+        }
+        let chunks: Vec<Vec<Entry>> = all.chunks(PAGE).map(|c| c.to_vec()).collect();
+        let last = chunks.len().saturating_sub(1);
+        chunks
+            .into_iter()
+            .enumerate()
+            .map(|(i, entries)| Page {
+                seq,
+                head,
+                entries,
+                more: i < last,
+            })
+            .collect()
+    }
+
+    fn read_all(pages: Vec<Page>) -> Result<(Head, Vec<Entry>)> {
+        let mut read = OwnerRead::new(G, M, S);
+        for page in pages {
+            assert_eq!(read.after(), page.entries.first().map_or(0, |e| e.seq - 1));
+            if let Some(done) = read.push(page)? {
+                return Ok(done);
+            }
+        }
+        panic!("the read did not end");
+    }
+
+    #[test]
+    fn a_stream_past_the_old_entry_cap_is_read_completely() {
+        // Past 4,096: the old client refused the whole stream.
+        for n in [MAX_ENTRIES + 1, 3 * MAX_ENTRIES] {
+            let (head, entries) = read_all(pages(n)).unwrap();
+            assert_eq!(head.seq, n);
+            assert_eq!(entries.len() as u64, n);
+            assert!(entries
+                .iter()
+                .enumerate()
+                .all(|(i, e)| e.seq == i as u64 + 1));
+        }
+    }
+
+    #[test]
+    fn a_broken_or_endless_stream_is_refused() {
+        let mut p = pages(200);
+        // A page that says more but holds nothing never loops.
+        let mut read = OwnerRead::new(G, M, S);
+        let empty = Page {
+            entries: Vec::new(),
+            more: true,
+            ..p[0].clone()
+        };
+        assert_eq!(read.push(empty), Err(Error::Invalid));
+        // A page that does not follow on from the one before.
+        let mut read = OwnerRead::new(G, M, S);
+        read.push(p.remove(0)).unwrap();
+        assert_eq!(read.push(p.remove(1)), Err(Error::Invalid));
     }
 }
