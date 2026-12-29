@@ -1,3 +1,5 @@
+#[cfg(test)]
+mod account_tests;
 mod live;
 use crate::turns::{Turn, Turns, Work};
 pub(crate) use live::Subscription;
@@ -44,6 +46,9 @@ pub(crate) enum Backend {
         store: Service,
         creator: OnceLock<PublicKey>,
         pairing: Mutex<Code>,
+        /// The Net checks behind account devices. Refuses everything until
+        /// the Net functions exist (TODO(mousse-net#231)).
+        account: Box<dyn spaces_store::AccountVerifier>,
     },
     /// Hosted by Mousse Plus: every session needs a pass from a pinned issuer.
     Managed(Managed),
@@ -395,6 +400,8 @@ pub(crate) struct Features {
     pub(crate) personal: bool,
     /// The client reads the `private` live event (`private-v0`).
     pub(crate) private: bool,
+    /// The client uses the account-device actions and logins.
+    pub(crate) account_devices: bool,
 }
 
 pub(crate) enum State {
@@ -619,6 +626,8 @@ fn failure(
         Some(Error::ReadersChanged) => ("readers_changed", 0),
         // Not released by the keeper to every reader; nothing was stored.
         Some(Error::Unconfirmed) => ("unconfirmed", 1),
+        // Account devices answer each refusal by name; nothing was stored.
+        Some(Error::Account(refusal)) => (refusal.code(), 0),
         // Preserve policy outcomes such as a valid invite reaching capacity.
         // Storage conditions are private until the session is established.
         // A lookup must never read a storage fault as proof of absence.
@@ -637,6 +646,25 @@ impl Backend {
             store,
             creator: creator.map_or_else(OnceLock::new, OnceLock::from),
             pairing: Default::default(),
+            account: Box::new(spaces_store::Unavailable),
+        }
+    }
+    /// Use `verifier` for account devices. Tests only until the Net
+    /// functions exist (TODO(mousse-net#231)).
+    #[cfg(test)]
+    pub fn with_account_verifier(
+        mut self,
+        verifier: Box<dyn spaces_store::AccountVerifier>,
+    ) -> Self {
+        if let Self::Standalone { account, .. } = &mut self {
+            *account = verifier;
+        }
+        self
+    }
+    fn account(&self) -> Result<&dyn spaces_store::AccountVerifier> {
+        match self {
+            Self::Standalone { account, .. } => Ok(account.as_ref()),
+            Self::Managed(_) => Err(wire::Invalid.into()),
         }
     }
     /// The creator code slot of a standalone server with no creator yet. The
@@ -847,6 +875,9 @@ impl Engine {
                         private: names
                             .iter()
                             .any(|n| matches!(n, Text(t) if t == wire::FEATURE_PRIVATE)),
+                        account_devices: names.iter().any(
+                            |n| matches!(n, Text(t) if t == wire::account::FEATURE_ACCOUNT_DEVICES),
+                        ),
                     },
                     _ => return Err(wire::Invalid.into()),
                 };
@@ -1066,6 +1097,12 @@ impl Engine {
                 // only for a session that declared `private-v0`; any other
                 // is refused as for a frame this server does not know.
                 if !features.private && private_kind(kind) {
+                    return Err(wire::Invalid.into());
+                }
+                // Account devices likewise, and only on a standalone server.
+                if kind.starts_with("account.")
+                    && (!features.account_devices || self.backend.account().is_err())
+                {
                     return Err(wire::Invalid.into());
                 }
                 let session = match (&self.backend, grant.as_deref().copied()) {
@@ -1463,6 +1500,27 @@ impl Engine {
                             }
                             _ => pack(vec![(1, rev)]),
                         }
+                    }
+                    "account.register" => {
+                        let request = wire::account::Register::decode(&r.body)?;
+                        session.register_account_device(self.backend.account()?, &request)?;
+                        pack(vec![])
+                    }
+                    "account.remove" => {
+                        let request = wire::account::Remove::decode(&r.body)?;
+                        // The gate refuses the revoked device at once, as for
+                        // `RevokeDevice`.
+                        if let Some(device) = session.remove_account_device(request.tag)? {
+                            if let Some((member, key)) = session.device_key(device)? {
+                                crate::gate::device_pending(
+                                    r.group.ok_or(wire::Invalid)?,
+                                    member,
+                                    key.fingerprint(),
+                                    false,
+                                );
+                            }
+                        }
+                        pack(vec![])
                     }
                     "device.list" => {
                         let mut f = Fields::decode(&r.body)?;
