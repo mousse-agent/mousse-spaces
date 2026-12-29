@@ -1196,7 +1196,13 @@ decision and the linking rule.
 - **Depends on Plus providing the replayable `groups.slots.changed` event**
   (per writer and reader sequence, push, and catch-up on connect). Without
   catch-up, a missed push would stall inclusion until the next account
-  change.
+  change. Plus draft mousse-plus#260 (pending owner approval) provides it as
+  frame `{1:"dir", 2:seq, 3:writer}` on `/v1/account/events`: `writer` is the
+  16-byte endpoint id, `seq` is that endpoint's count of committed directory
+  slot writes; after subscribing, one frame per linked writer with its
+  current value (the catch-up), then a frame on each increase; delivered only
+  to the same account's authenticated devices; no slot id or content. An
+  older Plus sends none, and the client then reads on every connect.
 - **Depends on Plus lifting or scaling the per-computer directory slot cap
   (`MOUSSE_PLUS_DIR_SLOTS_PER_ENDPOINT`)**, as part of removing Groups
   limits. Until it does, a person with many Groups can hit storage failures
