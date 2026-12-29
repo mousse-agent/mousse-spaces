@@ -756,9 +756,10 @@ when its owner is removed, it is disabled or its runner device is revoked.
 leave, removal, role change, bot registration or removal, device revocation,
 recording or removing a person reference)
 and never decreases; `epoch`, `seq` and both lists are read in one store
-transaction. A roster larger than 256 KiB answers `too_large`, never a
-truncated list. Read it in parts then: ask with key 5 set to 0, and again with
-the `next` at key 7 of each reply until a reply has none. A part holds up to
+transaction. A roster has no size limit. Asked whole, one whose reply would
+pass 256 KiB answers `too_large`, never a truncated list. Read it in parts
+then: ask with key 5 set to 0, and again with the `next` at key 7 of each
+reply until a reply has none; every row comes back once, in order. A part holds up to
 3,000 rows, members before bots. Parts with the same `seq` make up one
 snapshot; when `seq` changes in between, start again at 0. Person references are never shown to clients. Space files
 staged or initialized before this bookkeeping existed gain it the next time

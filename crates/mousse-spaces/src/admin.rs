@@ -33,7 +33,9 @@ use tokio::{
 
 pub const REQUEST_MAX: usize = 4096;
 pub const REPLY_MAX: usize = 1024;
-/// Largest `roster` reply; a larger roster answers `too_large`.
+/// Largest reply that carries roster rows. A roster has no size limit: one
+/// that does not fit a reply whole answers `too_large` when asked whole and
+/// is read in parts of `ROSTER_PART` rows, from the first row to the last.
 pub const ROSTER_REPLY_MAX: usize = 256 * 1024;
 /// The most members and bots together in one part of a roster. The longest
 /// row takes 71 bytes, so a part always fits a reply.
@@ -538,7 +540,8 @@ fn initialized(i: &spaces_store::Initialization) -> Value {
     Value::Map(v)
 }
 
-/// An oversized roster is refused whole, never truncated.
+/// A roster asked whole that does not fit one reply answers `too_large`,
+/// never a truncated list: the caller reads it in parts instead.
 fn bounded(reply: Value) -> Value {
     if cbor::encode(&reply).len() > ROSTER_REPLY_MAX {
         error("too_large")
