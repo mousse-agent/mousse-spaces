@@ -59,13 +59,16 @@ ends and replays), **connection** (socket closed), **stuck** (fails every time; 
 | `CONTROL` | 16 KiB | `Frame::decode` `wire.rs:183` for other kinds; `Frame::reply_limit` `wire.rs:157-161`; signed command `wire.rs:1194` | client `transport.rs:664`; command parts `lib.rs:1205-1222` | Reply: **reply**. Command over it to a server without `large-commands`: client returns `Limit` before sending. | Transport bound (kept, parts above it) |
 | `COMMAND_PART` | 12 KiB | server `Upload::add` `dispatch.rs:527` | client `lib.rs:1211` | Part over it: **connection** | Transport bound (kept) |
 | history page | 12 rows | `decode_history` `lib.rs:1631-1636` demands exactly `min(12, rows left)` rows | `spaces-store/src/exchange.rs:1292`, `:1330` | A short page fails the **reply**. So a server cannot shorten a page for an old reader. | Page size (cursor `before`) |
+| signed command over `CONTROL` | 16 KiB | `Command` decode `wire.rs:1192-1195`: only `channel.create` / `channel.update` may exceed it, even in parts | same code on the server | any other command (`role.save`, `bot.right` with many names) is refused: **connection** | Usage cap via a format check |
+| desktop/Android bridge `groups.open` | one 12-row page; 256 KiB stdio frame | `mousse-spaces-client/src/groups.rs:496-498` (a continuation more than one page behind), `:521-538` (a message whose JSON exceeds `FRAME`) | — | `limit` (`FULL`) to the app for that open | Bridge bound; must page or use reply parts |
+| bridge request input | 64 MiB | `mousse-spaces-client/src/lib.rs:25`, joined parts `main.rs:68` | — | `limit` for that operation | Memory guard on one JSON operation |
 | `hello` features | 16 names | server `dispatch.rs:820` | client sends 10 today (`transport.rs:573-588`) | A client declaring 17+ names to an old server gets `access_denied`, falls back to no features and is remembered as legacy (`transport.rs:606-611`, `:646-648`) | Format bound on the handshake |
 
 ### 2.2 Owner stream, requests, answers, directory
 
 | Cap | Value | Old reader's check | Server enforcement | Old reader receives more | Kind |
 |---|---|---|---|---|---|
-| owner `ENTRY` | 32 KiB | `sealed()` `spaces-core/src/wire/owner.rs:154` (via `Append::decode` :250, `Entry::from_value` :358) | `spaces-store/src/owner.rs:189-190` → `Limit` | Client: whole page and whole `owner_entries` read fail (**reply**; repeats, so **stuck**). Server: append refused, **connection**. | Usage cap per item |
+| owner `ENTRY` | 32 KiB | `sealed()` `spaces-core/src/wire/owner.rs:154` (via `Append::decode` :250, `Entry::from_value` :358); `SealedEntry::decode` :179-180 | `spaces-store/src/owner.rs:189-190` → `Limit` | Client: whole page and whole `owner_entries` read fail (**reply**; repeats, so **stuck**). Server: append refused, **connection**. | Usage cap per item |
 | owner `MAX_ENTRIES` | 4,096 | not in a decoder: `spaces-client/src/owner.rs:79` checks the running total of all pages; copy at `mousse-spaces-client/src/groups/requests.rs:46`, checked `:1032` | `spaces-store/src/owner.rs:212` → `Limit` | Client: every page decodes, then the total check fails the whole stream read (**stuck**: `read_stream`/`read`, `owner_stream.rs:239`). Server: append 4,097 refused, **connection**. | Usage cap (lifetime total per stream) |
 | `MAX_OWNER_ENTRIES` | 16,384 | none | `spaces-store/src/owner.rs:64`, `:212` | append refused, **connection** | Usage cap, server only |
 | owner `PAGE` | 64 | `Page::decode` `owner.rs:393` | `spaces-store/src/owner.rs:331-332` | **reply** | Page size (cursor `Load.after`, `Page.more`) |
@@ -96,13 +99,18 @@ ends and replays), **connection** (socket closed), **stuck** (fails every time; 
 | private `PAYLOAD` | `MESSAGE`·¾ − 64 | not checked on read | writer `private.rs:131` | follows `MESSAGE` | Follows `MESSAGE` (section 6) |
 | `MAX_ABOUT` / `MAX_SKILLS` | 2,000 UTF-16 units / 256 | **none** on read (`groups/personal_rights.rs:26`, `personal.rs:266`) | writer only, `groups/personal_io.rs:849-850` | accepted; only the owner `ENTRY` (32 KiB) applies, so beyond ~32 KiB the owner page fails as in 2.2 | Writer UI cap (desktop's own count). Group bots use other limits (`roles.rs:382-383`: 4,096 B / 64) |
 | approvals `MAX_CHARS` / `MAX_FILES` | 4,000 / 10 | none on read | `groups/approvals.rs:412` (card "too long"), `:1238` | accepted (bounded by owner `ENTRY`) | Writer UI cap |
-| receipt log `READERS` | 256 | `groups/receipt_log.rs:329` (checked before the `before` filter) | `:137` | every receipt page fails: **stuck** | Usage cap |
+| publication signed reply | `MESSAGE` × 2 | `spaces-core/src/wire/approvals.rs:130` | same | command refused: **connection** | Follows the message record size (section 6) |
+| Group bot about / skills | 4,096 B / 64 | none on read | `groups/roles.rs:382-383` | — | Writer cap (differs from personal bots) |
+| receipt log `READERS` | 256 | `groups/receipt_log.rs:137-138`, checked again on read `:321-330` (before the `before` filter) | writer `:137` | every receipt page fails: **stuck** | Usage cap in **shared** sealed data: each receipt is a sealed entry in the owner's stream (`receipt_log.rs:1-19`, `:415-423`), read by all the owner's devices, old ones included |
+| receipt `bot_ids` | 1..=3 | `groups/receipt_log.rs:123`; `groups/receipts.rs:228` | same | that receipt or the whole page refused | Follows the request chain length (`MAX_PASSES` + 1) |
 | requests `MAX_ENTRIES` | 4,096 | `groups/requests.rs:1032` | none (grows) | every requests operation fails `cannot_check`: **stuck** | Usage cap that grows with use |
 | policy `MAX_LOG` | 65,536 | `groups/policy_source.rs:470`, `:589` → `spaces-client/src/log.rs:90` | none (grows) | whole catch-up fails: **stuck** | Usage cap that grows with use |
 | handoff `MAX_READ` | 4,096 replies | `groups/handoff.rs:54`, `:328` | none (grows) | whole handoff lookup fails: **stuck** | Usage cap that grows with use |
 
-The last four are local to `mousse-spaces-client` (no wire peer), so they only need Stage R: page or stream
-instead of counting. The writer UI caps (`MAX_ABOUT`, `MAX_SKILLS`, `MAX_CHARS`, `MAX_FILES`) can go as soon as
+Requests `MAX_ENTRIES`, policy `MAX_LOG` and handoff `MAX_READ` are local to one `mousse-spaces-client` (no
+other reader), so they only need Stage R: page or stream instead of counting. The receipt log is not local: it is
+sealed owner-stream data that the owner's other devices read, so it is gated like other sealed content
+(section 5, sealed content). The writer UI caps (`MAX_ABOUT`, `MAX_SKILLS`, `MAX_CHARS`, `MAX_FILES`) can go as soon as
 readers take any owner entry size (Stage R) and the server takes it (Stage W); up to the old 32 KiB `ENTRY` they
 need no negotiation at all, because old readers do not count them.
 
