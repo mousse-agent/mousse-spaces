@@ -696,3 +696,103 @@ async fn a_server_without_reactions_answers_update_required() {
     stop.send(()).unwrap();
     server.await.unwrap().unwrap();
 }
+
+/// More people than one frame holds react to one message: reading it and
+/// reacting to it both give it back whole, paged under one bridge call.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_message_with_more_reactors_than_one_frame_comes_back_whole() {
+    const PEOPLE: u32 = 20_000;
+    let root = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    common::protect(dir.path(), 0o700);
+    let mut store = Service::open(root.path()).unwrap();
+    let a = store.create(&key(3), [1; 16], "First", "Mina").unwrap();
+    let message = [10u8; 16];
+    {
+        let mina = store.session(a.group, &key(3)).unwrap();
+        let raw = spaces_core::wire::Message {
+            group: a.group,
+            channel: a.general,
+            member: a.owner,
+            author: key(3).public_key(),
+            id: message,
+            created: spaces_client::now().unwrap(),
+            text: "Hej".into(),
+        }
+        .signed(&key(3))
+        .unwrap();
+        let now = spaces_client::now().unwrap();
+        mina.send(&raw, now).unwrap();
+        // Creates the reaction tables; the rest are written directly.
+        mina.react(a.general, message, Some("🎉"), now).unwrap();
+    }
+    drop(store);
+    let file = root
+        .path()
+        .join("spaces")
+        .join(hex::encode(a.group))
+        .join("space.sqlite");
+    let mut db = rusqlite::Connection::open(file).unwrap();
+    let tx = db.transaction().unwrap();
+    for n in 0..PEOPLE {
+        let mut id = [0u8; 16];
+        id[..4].copy_from_slice(&n.to_be_bytes());
+        id[15] = 0xaa;
+        tx.execute(
+            "INSERT INTO members(id,display,role,active) VALUES(?,'P','member',1)",
+            [id],
+        )
+        .unwrap();
+        tx.execute(
+            "INSERT INTO reactions VALUES(?,?,'👍',1)",
+            rusqlite::params![message, id],
+        )
+        .unwrap();
+    }
+    tx.commit().unwrap();
+    drop(db);
+
+    let (endpoint, stop, server) = serve(Service::open(root.path()).unwrap()).await;
+    let mut profile = Profile::open(
+        dir.path(),
+        [9; 16],
+        endpoint,
+        vec![Enrollment {
+            group: a.group,
+            signer: Box::new(key(3)),
+        }],
+    )
+    .unwrap();
+    let handle = profile.groups[0].handle.clone();
+    let general = hex::encode(a.general);
+    let read = json!({"groupId":handle,"channelId":general,"messageIds":[hex::encode(message)]});
+    let got = profile
+        .request(Operation::Reactions, &read.to_string())
+        .await
+        .unwrap();
+    let reactions = &got["messages"][0]["reactions"];
+    assert_eq!(reactions[0]["emoji"], "🎉");
+    assert_eq!(reactions[1]["emoji"], "👍");
+    let thumbs = reactions[1]["memberIds"].as_array().unwrap();
+    assert_eq!(thumbs.len(), PEOPLE as usize);
+    let distinct: std::collections::HashSet<_> = thumbs.iter().collect();
+    assert_eq!(distinct.len(), PEOPLE as usize);
+
+    // A write whose reply would not fit one frame is read back by pages.
+    let write = json!({"groupId":handle,"channelId":general,
+        "messageId":hex::encode(message),"emoji":"👍"});
+    let written = profile
+        .request(Operation::React, &write.to_string())
+        .await
+        .unwrap();
+    assert_eq!(written["version"], "2");
+    let all = written["reactions"].as_array().unwrap();
+    assert_eq!(all.len(), 1);
+    assert_eq!(
+        all[0]["memberIds"].as_array().unwrap().len(),
+        PEOPLE as usize + 1
+    );
+    stop.send(()).unwrap();
+    server.await.unwrap().unwrap();
+}
