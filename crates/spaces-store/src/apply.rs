@@ -589,6 +589,7 @@ impl Session<'_> {
                 crate::devices::prune(db, 0)?;
             }
             db.execute("UPDATE space SET revision=?", [stored_revision])?;
+            crate::visibility::prune(db, next)?;
             if owner_moved {
                 crate::genesis::set_owner_term(db, next)?;
                 let (previous, successor, acceptance, accepting) = transfer.ok_or(Denied)?;
