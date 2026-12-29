@@ -2,9 +2,10 @@
 //! the HTTP session. The embedded profile talks directly to the WSS node.
 //!
 //! `group_probe <dir> <action>`, where the action is `initialize`, `delete`,
-//! `invite [<spaceIdHex>]`, `show [<spaceIdHex>]` or `join <locator>`.
-//! Requests to Plus are `<path> <hex>` lines on stdout; `invite`, `show` and
-//! `join` end with one JSON line that starts with `{`. A refused operation
+//! `invite [<spaceIdHex>]`, `show [<spaceIdHex>]`, `join <locator>` or
+//! `approve [<spaceIdHex>|-] [<requestIdHex>]`. Requests to Plus are
+//! `<path> <hex>` lines on stdout; every action but `initialize` and `delete`
+//! ends with one JSON line that starts with `{`. A refused operation
 //! prints `{"error":"<code>"}` and exits with status 1; a short or missing
 //! reply from the driver prints `{"error":"bridge"}`.
 use mousse_net_core::cbor::{
@@ -328,6 +329,59 @@ async fn show(p: &mut Profile, group: Value) -> mousse_spaces_client::Result<Val
     )
 }
 
+/// Approve the Group's pending join requests, every one or the one named,
+/// with the desktop's `groups.pending.list` and `groups.pending.decide`. The
+/// list is followed to its end; a repeated cursor is a `paging` error.
+async fn approve(p: &mut Profile, group: Value, request: Option<&str>) -> Result<Value, String> {
+    let code = |e: mousse_spaces_client::Failure| e.code().to_owned();
+    let id = json!({"groupId":group["groupId"]}).to_string();
+    // The enrolled `groupId`, as `groups.info` answers for a discovered one.
+    let info = p
+        .plus_request("groups.info", &id, post)
+        .await
+        .map_err(code)?;
+    let group = info["groupId"].clone();
+    let (mut pending, mut input, mut seen) = (vec![], json!({"groupId":group}), vec![]);
+    loop {
+        let mut page = p
+            .plus_request("groups.pending.list", &input.to_string(), post)
+            .await
+            .map_err(code)?;
+        if let Value::Array(rows) = page["requests"].take() {
+            pending.extend(
+                rows.into_iter()
+                    .filter_map(|r| r["requestId"].as_str().map(str::to_owned)),
+            );
+        }
+        match page["next"].take() {
+            Value::Null => break,
+            Value::String(next) if !seen.contains(&next) => {
+                seen.push(next.clone());
+                input = json!({"groupId":group,"cursor":next});
+            }
+            _ => return Err("paging".into()),
+        }
+    }
+    if let Some(request) = request {
+        if !pending.iter().any(|r| r == request) {
+            return Err("not_found".into());
+        }
+        pending.retain(|r| r == request);
+    }
+    let mut revision = info["revision"].clone();
+    for request in &pending {
+        // Each decision moves the revision on; the next one expects it.
+        let input = json!({"groupId":group,"opId":format!("probe-approve-{request}"),
+            "expectedRevision":revision,"requestId":request,"approve":true});
+        let decided = p
+            .plus_request("groups.pending.decide", &input.to_string(), post)
+            .await
+            .map_err(code)?;
+        revision = decided["revision"].clone();
+    }
+    Ok(json!({"approved":pending}))
+}
+
 #[tokio::main]
 async fn main() {
     let dir = PathBuf::from(env::args_os().nth(1).unwrap());
@@ -377,13 +431,17 @@ async fn main() {
             };
             finish(join(&mut p, &locator).await)
         }
-        "invite" | "show" => {
-            let space = env::args().nth(3);
+        "invite" | "show" | "approve" => {
+            let space = env::args().nth(3).filter(|s| s != "-");
             let group = match discover(&mut p).await {
                 Ok(()) => target(&mut p, space.as_deref()).await,
                 Err(code) => Err(code),
             };
             let result = match group {
+                Ok(group) if action == "approve" => {
+                    let request = env::args().nth(4);
+                    return finish(approve(&mut p, group, request.as_deref()).await);
+                }
                 Ok(group) if action == "invite" => invite(&mut p, group).await,
                 Ok(group) => show(&mut p, group).await,
                 Err(code) => return finish(Err(code)),
