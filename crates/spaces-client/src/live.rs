@@ -101,6 +101,14 @@ pub enum LiveEvent {
         channel: Id,
         floor: u64,
     },
+    /// The reactions of `message` changed to `version`. Only servers with
+    /// `reactions-v1` send it, and never with emojis or people: read them
+    /// with [`Client::reactions`]. Changes while no watch ran are not sent.
+    Reaction {
+        channel: Id,
+        message: Id,
+        version: u64,
+    },
 }
 
 /// A socket dedicated to events. Send and read on another session.
@@ -364,7 +372,9 @@ impl Subscription {
     pub async fn next(&mut self) -> Result<Event> {
         loop {
             match self.next_live().await? {
-                LiveEvent::Floor { .. } | LiveEvent::Private { .. } => continue,
+                LiveEvent::Floor { .. }
+                | LiveEvent::Private { .. }
+                | LiveEvent::Reaction { .. } => continue,
                 LiveEvent::Message {
                     channel,
                     seq,
@@ -473,6 +483,17 @@ impl Subscription {
                 Ok(LiveEvent::Private {
                     channel,
                     conversation,
+                })
+            }
+            spaces_core::wire::reactions::EVENT if self.transport.server_reactions => {
+                let event = spaces_core::wire::reactions::Event::decode(f)?;
+                if !self.cursors.iter().any(|(id, _)| *id == event.channel) {
+                    return Err(Error::Invalid);
+                }
+                Ok(LiveEvent::Reaction {
+                    channel: event.channel,
+                    message: event.message,
+                    version: event.version,
                 })
             }
             "read" => {

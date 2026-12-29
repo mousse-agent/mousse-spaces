@@ -42,6 +42,8 @@ mod many_devices;
 mod no_caps;
 #[path = "standalone_roundtrip/public.rs"]
 mod public;
+#[path = "standalone_roundtrip/reactions.rs"]
+mod reactions;
 #[path = "standalone_roundtrip/side_by_side.rs"]
 mod side_by_side;
 
