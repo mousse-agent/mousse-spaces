@@ -14,10 +14,10 @@ this version; the desktop keeps both hidden there.
 |---|---|---|
 | D1 | Reaction records signed by the reacting person, or kept by the server like read marks | Kept by the server (v1). Reactions are not message content; the server already decides who may read |
 | D2 | May members react in channels where only admins post | Yes. Reacting is not posting |
-| D3 | Where file bytes live | In the Group's SQLite file, in 128 KiB chunks. Backup, move, restore, quota and deletion then cover them with no new path |
-| D4 | Transfer connection | Any connection may carry file operations. The bridge opens a second connection with the same sign-in for files, with up to 8 chunks in flight |
-| D5 | File record in the message identity | A fifth slot, `slot(files)`, after `body` in #152's identity. Settle **before Stage W ships**, or files need identity v2 |
-| D6 | Limits | No per-file protocol cap beyond the Group's byte quota (`max_bytes`). At most 32 files per message. Uploads with no progress for 24 hours go |
+| D3 | Where file bytes live | In the Group's SQLite file, in 128 KiB chunks. Whatever copies or deletes the Group file (move, deletion, any later backup) carries them with no new path. Spaces volumes have no backups today |
+| D4 | Transfer connection | Any connection may carry file operations. The bridge opens a second connection with the same sign-in for files and pipelines chunks; 8 in flight is only the client's default window, never enforced by the server, which applies backpressure instead |
+| D5 | File record in the message identity | A fifth slot, `slot(files)`, after `body` in #152's identity. Reserved in #152, so W ships with it and files need no identity v2 |
+| D6 | Limits | None (owner decision: no Groups usage caps). No per-file size, file count, reaction or byte quota. Only format bounds remain: a chunk fits one frame, and the signed file record fits one frame. Unattached uploads with no progress for 24 hours are reclaimed |
 
 ## Reactions
 
@@ -28,7 +28,7 @@ this version; the desktop keeps both hidden there.
 2. `version` is a decimal string that only grows, per message. It also grows when a reaction is removed, including
    by loss of access. `"0"` means only that nobody ever reacted: once raised, the version is kept when the last
    reaction goes (`"version":"4","reactions":[]`) and across restarts. The version row is deleted only with the
-   message. A restore from backup can lower it, so a client drops every version it holds for a Group on
+   message. A restore of an older Group file can lower it, so a client drops every version it holds for a Group on
    `reset_required` or a watch `reset`, and reads again.
 3. Who can read the channel may react (D2). Bots may not react in v1.
 4. A person's reactions go when they lose read access to the channel, are removed or leave. They go with the message
@@ -58,7 +58,7 @@ Group's server echoed the wire feature `reactions-v1`. Without it either call an
 
 Errors: `invalid_request` (bad emoji, bad IDs, more than 64 IDs), `access_denied` (no read access to the channel),
 `gone` (the message expired or does not exist), `update_required` (server without `reactions-v1`),
-`storage_unavailable` (disk or quota full).
+`storage_unavailable` (the disk is full or failing).
 
 ### Live
 
@@ -80,7 +80,7 @@ messages it shows, since events during the gap are not replayed.
 - Store: `reactions(message_id, member_id, emoji, at, PRIMARY KEY(message_id, member_id))` and
   `reaction_versions(message_id PRIMARY KEY, version)`, created lazily like `message_meta`. A version row stays when
   its message has no reactions left. A trigger removes both tables' rows with their message on purge. Member removal and loss of channel access delete that member's rows and raise the
-  versions in the same transaction. Both tables join `CHARGES` and `usage_v1.sql`.
+  versions in the same transaction. Both tables join `CHARGES` and `usage_v1.sql` for usage reporting only; nothing refuses a write on usage.
 - Each read and write checks `Principal::channel` inside its transaction.
 
 ## Files
@@ -103,7 +103,7 @@ mousse-spaces-message-files-v1, signed by the message author:
  1 "mousse-spaces-message-files-v1"  2 version 1
  3 group  4 channel  5 message ID  6 message digest  7 author
  8 files: [{1 name (1..255 bytes, no '/', '\\', NUL or control), 2 type (MIME, ≤ 127 bytes), 3 size (u64), 4 SHA-256}]
-   1..32 entries
+   at least 1 entry; no count cap, the signed record must fit one frame (a format bound)
  9 fallback: true when the message text is the fallback line and newer apps hide it
 ```
 
@@ -148,20 +148,23 @@ Live `message` events are unchanged; the client reads the page as today. Names a
 (they come from another member). The bridge verifies each file's hash at the end of a read and refuses the bytes
 on a mismatch.
 
-Errors: `invalid_request` (bad name, type, size, offset, hash mismatch, incomplete upload on send), `limit` (more than
-32 files), `access_denied`, `gone` (the message expired, or the upload expired), `storage_unavailable` (disk full or
-Group quota), `id_conflict` (a retry with different files), `update_required`.
+Errors: `invalid_request` (bad name, type, size, offset, hash mismatch, incomplete upload on send), `limit` (only the
+format bound: the file record does not fit one frame), `access_denied`, `gone` (the message expired, or the upload
+was reclaimed), `storage_unavailable` (the disk is full or failing), `id_conflict` (a retry with different files), `update_required`.
 
 ### Server
 
-- Wire feature `files-v1`. Commands `file.begin`, `file.part`, `file.read`; `send` body gains field 3: the signed file
+- Wire feature `files-v1`. With `reactions-v1` it follows #152's budget for `hello` names (old servers refuse more
+  than 16); if that budget asks, both join one name. Commands `file.begin`, `file.part`, `file.read`; `send` body gains field 3: the signed file
   record, and field 4: the upload IDs in record order. History rows, live events and bot mention rows carry the
   record as a new field only to connections with `files-v1`.
+- Backpressure: each `file.part` reply carries the bytes stored; the server reads the next frame only after
+  storing the last, so a slow disk slows the sender instead of growing memory.
 - Store (D3): `file_uploads(id, member, channel, sha256, size, name, type, received, touched)`,
   `file_chunks(upload_id, n, bytes)` with 128 KiB chunks, `message_files(message_id, idx, upload_id, …)`.
   `send` moves the uploads to the message in its transaction after checking size and SHA-256. Uploads with no
   message go after 24 hours. Rows go with their message on purge and with the Group on deletion. All three tables join
-  `CHARGES`, so the Plus quota counts them.
+  `CHARGES` for usage reporting only; no write is refused on usage.
 - `file.read` checks `Principal::channel` and that the message is above the floor, in each call's transaction.
 - Transfer (D4): file commands are allowed on any authenticated connection. The bridge keeps a second connection for
   them so a large upload never delays chat.
@@ -175,10 +178,10 @@ and type only. File content is untrusted.
 
 ## Needed from Plus
 
-- Nothing new for storage under D3: bytes live in the Group file, so backup, move, restore and deletion cover them.
-  Larger Group files are the cost.
+- Nothing new for storage under D3: bytes live in the Group file, so move and deletion cover them. Spaces volumes
+  have no backups today; a later backup of the Group file would carry them. Larger Group files are the cost.
 - Confirm the hosted route allows a second long-lived connection per device.
-- A full disk or quota answers `storage_unavailable`; the message stays unsent.
+- A full or failing disk answers `storage_unavailable` after sign-in; the message stays unsent. No quota refuses it.
 
 ## Order of work
 
