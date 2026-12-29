@@ -7,6 +7,14 @@
 //! linkage stays its own member.
 //!
 //! Every transition runs in one immediate transaction of the Group's file.
+mod fresh;
+mod list;
+#[cfg(any(test, feature = "test-verifier"))]
+pub mod testing;
+mod tickets;
+pub use list::{ListEvidence, COMPUTER, GRACE};
+pub use tickets::{Linked, Redemption, CHALLENGE_LIFETIME};
+
 use crate::{Connection, Error, Id, Principal, Result, Session};
 use rusqlite::{params, OptionalExtension, TransactionBehavior::Immediate};
 use spaces_core::{
@@ -22,6 +30,20 @@ pub enum Refusal {
     /// The member already has another tag key id: adopt it and register again.
     #[error("tag_key_mismatch")]
     TagKeyMismatch,
+    /// No ticket has this ID (yet): retry once it is issued.
+    #[error("ticket_unknown")]
+    TicketUnknown,
+    /// The ticket's issuer is past its `fresh until`; the ticket is kept.
+    #[error("issuer_suspended")]
+    IssuerSuspended,
+    /// No unused, unexpired challenge of this server for this ticket and
+    /// key, or a freshness proof that does not answer it for this endpoint.
+    #[error("fresh_proof_invalid")]
+    FreshProofInvalid,
+    /// The member's newest stored list is past its `not after`: present a
+    /// list at least as new.
+    #[error("current_list_needed")]
+    CurrentListNeeded,
 }
 
 impl Refusal {
@@ -29,6 +51,10 @@ impl Refusal {
     pub fn code(self) -> &'static str {
         match self {
             Self::TagKeyMismatch => "tag_key_mismatch",
+            Self::TicketUnknown => "ticket_unknown",
+            Self::IssuerSuspended => "issuer_suspended",
+            Self::FreshProofInvalid => "fresh_proof_invalid",
+            Self::CurrentListNeeded => "current_list_needed",
         }
     }
 }
@@ -45,14 +71,34 @@ pub type Endpoint = [u8; 16];
 /// The Mousse Net checks the store relies on.
 ///
 /// TODO(mousse-net#231): implement this with `mousse-net-core`'s
-/// `verify_groups_device` once that PR merges and the pin moves; until then
-/// the server uses [`Unavailable`], which refuses every binding, so no
-/// device registers.
+/// `verify_chain`/`KeyPin`, `verify_list`, `verify_groups_device` and
+/// `verify_fresh` once that PR merges and the pin moves; until then the
+/// server uses [`Unavailable`], which refuses everything, so no device
+/// registers, renews or links. Each method changes nothing and answers
+/// `None` for anything that does not verify.
 pub trait AccountVerifier: Send + Sync {
     /// `verify_groups_device`: the `mousse-account-groups-device-v1` record in
     /// which a Net identity key signs this Groups device key and Group id.
     /// Returns the endpoint id of that identity.
     fn binding(&self, binding: &[u8], group: Id, device: PublicKey) -> Option<Endpoint>;
+    /// `KeyPin::first_use` (no `pinned` chain yet) or `KeyPin::advance`:
+    /// the chain to keep pinned after `presented`. A new chain
+    /// (`key_changed`) answers `None`.
+    fn chain(&self, pinned: Option<&[Vec<u8>]>, presented: &[Vec<u8>]) -> Option<Vec<Vec<u8>>>;
+    /// `verify_list` steps 1, 2 and 5 under `chain`: the signature by a key
+    /// of the chain, the times at `now` (Unix ms) and every member
+    /// statement. The order rule and the account are the store's to check.
+    fn list(&self, chain: &[Vec<u8>], list: &[u8], now: u64) -> Option<ListEvidence>;
+    /// `verify_fresh(envelope, list envelope, challenge, pin)`: a
+    /// `mousse-plus-fresh-v1` envelope signed under `chain` over exactly
+    /// `challenge` and `SHA-256(list)`. Returns the endpoint it names.
+    fn fresh(
+        &self,
+        envelope: &[u8],
+        list: &[u8],
+        challenge: &[u8; 32],
+        chain: &[Vec<u8>],
+    ) -> Option<Endpoint>;
 }
 
 /// Refuses everything: the server's verifier until the Net functions exist.
@@ -60,6 +106,15 @@ pub struct Unavailable;
 
 impl AccountVerifier for Unavailable {
     fn binding(&self, _: &[u8], _: Id, _: PublicKey) -> Option<Endpoint> {
+        None
+    }
+    fn chain(&self, _: Option<&[Vec<u8>]>, _: &[Vec<u8>]) -> Option<Vec<Vec<u8>>> {
+        None
+    }
+    fn list(&self, _: &[Vec<u8>], _: &[u8], _: u64) -> Option<ListEvidence> {
+        None
+    }
+    fn fresh(&self, _: &[u8], _: &[u8], _: &[u8; 32], _: &[Vec<u8>]) -> Option<Endpoint> {
         None
     }
 }
@@ -327,7 +382,40 @@ impl Session<'_> {
     }
 }
 
+impl Session<'_> {
+    /// `RefreshAccountDevice{list, chain}`: the caller's registered device
+    /// presents the newest Plus list naming it. The list must verify under
+    /// the member's pinned chain (pinned now on first use), be within its
+    /// lifetime and pass the order rule; then it is kept and the device is
+    /// fresh until its `not after` plus the grace. Otherwise nothing changes.
+    pub fn refresh_account_device(
+        &self,
+        verifier: &dyn AccountVerifier,
+        list: &[u8],
+        chain: &[Vec<u8>],
+        now: u64,
+    ) -> Result<()> {
+        self.transaction(Immediate, |db, actor| {
+            let Principal::Person { id, device, .. } = actor else {
+                return Err(Denied.into());
+            };
+            fresh::renew(db, verifier, id, device, list, chain, now)
+        })
+    }
+}
+
 impl crate::RemoteSession<'_> {
+    /// See [`Session::refresh_account_device`].
+    pub fn refresh_account_device(
+        &self,
+        verifier: &dyn AccountVerifier,
+        list: &[u8],
+        chain: &[Vec<u8>],
+        now: u64,
+    ) -> Result<()> {
+        self.0.refresh_account_device(verifier, list, chain, now)
+    }
+
     /// See [`Session::register_account_device`].
     pub fn register_account_device(
         &self,

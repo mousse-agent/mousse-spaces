@@ -17,5 +17,10 @@ thiserror.workspace = true
 rusqlite = { version = "0.38", features = ["bundled"] }
 tempfile.workspace = true
 
+[features]
+# A stand-in for the Mousse Net account checks, for tests only
+# (TODO(mousse-net#231)). Never in a release build.
+test-verifier = []
+
 [target.'cfg(windows)'.dependencies]
 winapi-util = "0.1.11"

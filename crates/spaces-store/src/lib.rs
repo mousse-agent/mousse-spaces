@@ -2,7 +2,12 @@
 //! A local session requires a private key. Remote sessions require a verified
 //! socket proof and current membership in the selected Group.
 mod account;
-pub use account::{AccountVerifier, Endpoint, Refusal as AccountRefusal, Unavailable};
+#[cfg(any(test, feature = "test-verifier"))]
+pub use account::testing;
+pub use account::{
+    AccountVerifier, Endpoint, Linked, ListEvidence, Redemption, Refusal as AccountRefusal,
+    Unavailable, CHALLENGE_LIFETIME, COMPUTER, GRACE,
+};
 mod apply;
 mod approvals;
 pub use approvals::{Release, Releaser};
