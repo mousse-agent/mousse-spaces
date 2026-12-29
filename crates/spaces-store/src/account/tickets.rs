@@ -227,6 +227,10 @@ impl Service {
         let Login::DeviceTicket(r) = proof.login() else {
             return Err(Denied.into());
         };
+        // A list named by digest must be attached first (`Proof::attach_list`).
+        if r.list_digest.is_some() {
+            return Err(Denied.into());
+        }
         let group = proof.group().ok_or(Denied)?;
         let applicant: PublicKey = proof.actor();
         let key = applicant.as_bytes().as_slice();

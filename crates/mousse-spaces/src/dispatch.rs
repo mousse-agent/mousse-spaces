@@ -421,6 +421,14 @@ pub(crate) enum State {
         /// The parts so far of a command too large for one frame.
         upload: Option<Upload>,
     },
+    /// A verified account-device login whose list follows in `list.part`
+    /// frames, until the hello challenge's expiry.
+    Listing {
+        proof: Proof,
+        features: Features,
+        list: Vec<u8>,
+        expires: u64,
+    },
     /// A device revoked by its own leave or Group deletion: status only.
     /// A hosted one keeps the pass it was admitted under.
     Departed(Proof, Option<Box<Live>>),
@@ -932,188 +940,52 @@ impl Engine {
                 let State::Challenged(c, features) = std::mem::replace(state, State::Closed) else {
                     unreachable!()
                 };
+                let expires = c.expires;
                 let proof = Proof::verify(r, c, now)?;
                 ensure(proof.actor() != self.signing.public_key())?;
-                let (store, creator) = match &self.backend {
-                    Backend::Managed(m) => {
-                        let (body, grant) = managed_auth(m, &proof, now)?;
-                        if let (Login::Initialize { .. }, Some(space)) =
-                            (proof.login(), proof.group())
-                        {
-                            self.hooks.changed(space);
-                        }
-                        let kind = match proof.login() {
-                            Login::ManagedJoin { .. } => "pending",
-                            _ => "ok",
-                        };
-                        *state = match grant {
-                            Admitted::Session(grant) => State::Active {
-                                proof,
-                                grant: Some(grant),
-                                channel_cursor: None,
-                                features,
-                                read_member: None,
-                                upload: None,
-                            },
-                            Admitted::Once(endpoint, seq) => State::Finished(endpoint, seq),
-                            Admitted::Departed(live) => State::Departed(proof, Some(live)),
-                        };
-                        return Ok((kind, body));
-                    }
-                    Backend::Standalone { store, creator, .. } => (store, creator.get().copied()),
-                };
-                let body = match proof.login() {
-                    // A standalone server never accepts a hosted pass.
-                    Login::ManagedOpen { .. }
-                    | Login::ManagedBot { .. }
-                    | Login::Initialize { .. }
-                    | Login::ManagedJoin { .. }
-                    | Login::ManagedPending { .. } => return Err(wire::Invalid.into()),
-                    Login::Creator => {
-                        ensure(Some(proof.actor()) == creator)?;
-                        pack(vec![(7, text("creator"))])
-                    }
-                    Login::Join { .. } => {
-                        ensure(creator.is_none_or(|c| proof.actor() != c))?;
-                        let p = store.request_join(&proof, now)?;
-                        return Ok((
-                            "pending",
-                            pack(vec![(1, bytes(&p.id)), (2, Uint(p.expires))]),
-                        ));
-                    }
-                    Login::AddDevice { .. } => {
-                        ensure(creator.is_none_or(|c| proof.actor() != c))?;
-                        let request = store.request_device(&proof, now)?;
-                        // The new key gets no session until another device approves it.
-                        return Ok((
-                            "ok",
-                            pack(vec![(1, bytes(&request.id)), (2, Uint(request.expires))]),
-                        ));
-                    }
-                    Login::PendingStatus(id) | Login::PendingCancel(id) => {
-                        ensure(creator.is_none_or(|c| proof.actor() != c))?;
-                        let outcome = match store.pending_request(&proof, now)? {
-                            PendingState::Pending => "pending",
-                            PendingState::Closed => "closed",
-                            PendingState::Approved => "approved",
-                        };
-                        // Consume the challenge and close without a member session.
-                        return Ok(("ok", pack(vec![(1, bytes(id)), (2, text(outcome))])));
-                    }
-                    Login::PendingFind(_) => {
-                        ensure(creator.is_none_or(|c| proof.actor() != c))?;
-                        // An explicit answer: only "none" proves there is no request.
-                        let body = match store.find_pending(&proof, now)? {
-                            Lookup::None => pack(vec![(2, text("none"))]),
-                            Lookup::Unknown => pack(vec![(2, text("unknown"))]),
-                            Lookup::Request(id, state, expires) => {
-                                let outcome = match state {
-                                    PendingState::Pending => "pending",
-                                    PendingState::Closed => "closed",
-                                    PendingState::Approved => "approved",
-                                };
-                                let mut body = vec![(1, bytes(&id)), (2, text(outcome))];
-                                if let Some(expires) = expires {
-                                    body.push((3, Uint(expires)));
-                                }
-                                pack(body)
-                            }
-                        };
-                        return Ok(("ok", body));
-                    }
-                    Login::Open => {
-                        ensure(creator.is_none_or(|c| proof.actor() != c))?;
-                        match store.remote(&proof) {
-                            Ok(session) => opened(&session, "standalone")?,
-                            Err(denied) => {
-                                let Ok(d) = store.departed(&proof) else {
-                                    return Err(denied.into());
-                                };
-                                *state = State::Departed(proof, None);
-                                return Ok(("ok", departed_body(&d, "standalone")));
-                            }
-                        }
-                    }
-                    Login::Bot => {
-                        ensure(creator.is_none_or(|c| proof.actor() != c))?;
-                        crate::bot::opened(&store.bot(&proof)?)?
-                    }
-                    Login::TicketChallenge { .. } => {
-                        ensure(features.account_devices)?;
-                        ensure(creator.is_none_or(|c| proof.actor() != c))?;
-                        // Consume the hello challenge; no session.
-                        let c = store.ticket_challenge(&proof, now)?;
-                        return Ok(("ok", c.encode()));
-                    }
-                    Login::DeviceTicket(_) => {
-                        ensure(features.account_devices)?;
-                        ensure(creator.is_none_or(|c| proof.actor() != c))?;
-                        let group = proof.group().ok_or(wire::Invalid)?;
-                        let linked = store.redeem_ticket(self.backend.account()?, &proof, now)?;
-                        let status = match linked.state {
-                            spaces_store::Linked::Active => None,
-                            spaces_store::Linked::Suspended => Some("suspended"),
-                            spaces_store::Linked::Revoked => Some("revoked"),
-                        };
-                        if let Some(status) = status {
-                            // Only the original device identity, and no session.
-                            return Ok((
-                                "ok",
-                                pack(vec![
-                                    (1, bytes(&linked.member)),
-                                    (3, bytes(&linked.device)),
-                                    (8, text(status)),
-                                ]),
-                            ));
-                        }
-                        // As for an approved device: the keeper's head must
-                        // carry it before the gate serves it.
-                        crate::gate::device_pending(
-                            group,
-                            linked.member,
-                            proof.actor().fingerprint(),
-                            true,
-                        );
-                        opened(&store.remote(&proof)?, "standalone")?
-                    }
-                    Login::AccountOpen(_) => {
-                        ensure(features.account_devices)?;
-                        ensure(creator.is_none_or(|c| proof.actor() != c))?;
-                        let session = store.account_open(self.backend.account()?, &proof, now)?;
-                        opened(&session, "standalone")?
-                    }
-                    Login::RevokeStatement(_) => {
-                        ensure(features.account_devices)?;
-                        // The statement is the authority; the proof's key may
-                        // be any key, and no session follows.
-                        let body = match store.revoke_statement(&proof, now)? {
-                            spaces_store::Revoked::Ready => pack(vec![(1, text("ready"))]),
-                            spaces_store::Revoked::Revoked { member, key, .. } => {
-                                crate::gate::device_pending(
-                                    proof.group().ok_or(wire::Invalid)?,
-                                    member,
-                                    key.fingerprint(),
-                                    false,
-                                );
-                                pack(vec![(1, text("revoked"))])
-                            }
-                            spaces_store::Revoked::HandoffNeeded(tags) => pack(vec![
-                                (1, text("handoff_needed")),
-                                (2, Array(tags.iter().map(|t| bytes(t)).collect())),
-                            ]),
-                        };
-                        return Ok(("ok", body));
-                    }
-                };
-                *state = State::Active {
+                // An account list too large for this frame follows in
+                // `list.part` frames, before the login runs.
+                if proof.login().list_digest().is_some() {
+                    ensure(features.account_devices && self.backend.account().is_ok())?;
+                    *state = State::Listing {
+                        proof,
+                        features,
+                        list: Vec::new(),
+                        expires,
+                    };
+                    return Ok(("ok", pack(vec![(1, text("list"))])));
+                }
+                self.admit(state, proof, features, now)
+            }
+            // The parts of an account list, in order; the last one runs the
+            // login it belongs to, with the whole list.
+            (
+                "list.part",
+                State::Listing {
                     proof,
-                    grant: None,
-                    channel_cursor: None,
+                    list,
+                    expires,
+                    ..
+                },
+            ) if proof.group() == r.group => {
+                ensure(now < *expires)?;
+                let part = wire::account::ListPart::decode(&r.body)?;
+                ensure(part.offset == u64::try_from(list.len())?)?;
+                list.extend_from_slice(&part.bytes);
+                if !part.last {
+                    return Ok(("ok", pack(vec![(1, Uint(u64::try_from(list.len())?))])));
+                }
+                let State::Listing {
+                    mut proof,
                     features,
-                    read_member: None,
-                    upload: None,
+                    list,
+                    ..
+                } = std::mem::replace(state, State::Closed)
+                else {
+                    unreachable!()
                 };
-                Ok(("ok", body))
+                proof.attach_list(list)?;
+                self.admit(state, proof, features, now)
             }
             ("status", State::Departed(proof, live)) if proof.group() == r.group => {
                 self.departed_status(proof, live.as_deref(), &r.body, now)
@@ -1586,6 +1458,8 @@ impl Engine {
                     }
                     "account.refresh" => {
                         let request = wire::account::Refresh::decode(&r.body)?;
+                        // A list too large for this frame goes by `account.open`.
+                        ensure(request.list_digest.is_none())?;
                         session.refresh_account_device(
                             self.backend.account()?,
                             &request.list,
@@ -1761,6 +1635,196 @@ impl Engine {
 }
 
 /// The creator and operation ID of a signed create, or a question about one.
+impl Engine {
+    /// Run a verified login on a standalone or managed server.
+    fn admit(
+        &self,
+        state: &mut State,
+        proof: Proof,
+        features: Features,
+        now: u64,
+    ) -> Result<(&'static str, Vec<u8>)> {
+        let (store, creator) = match &self.backend {
+            Backend::Managed(m) => {
+                let (body, grant) = managed_auth(m, &proof, now)?;
+                if let (Login::Initialize { .. }, Some(space)) = (proof.login(), proof.group()) {
+                    self.hooks.changed(space);
+                }
+                let kind = match proof.login() {
+                    Login::ManagedJoin { .. } => "pending",
+                    _ => "ok",
+                };
+                *state = match grant {
+                    Admitted::Session(grant) => State::Active {
+                        proof,
+                        grant: Some(grant),
+                        channel_cursor: None,
+                        features,
+                        read_member: None,
+                        upload: None,
+                    },
+                    Admitted::Once(endpoint, seq) => State::Finished(endpoint, seq),
+                    Admitted::Departed(live) => State::Departed(proof, Some(live)),
+                };
+                return Ok((kind, body));
+            }
+            Backend::Standalone { store, creator, .. } => (store, creator.get().copied()),
+        };
+        let body = match proof.login() {
+            // A standalone server never accepts a hosted pass.
+            Login::ManagedOpen { .. }
+            | Login::ManagedBot { .. }
+            | Login::Initialize { .. }
+            | Login::ManagedJoin { .. }
+            | Login::ManagedPending { .. } => return Err(wire::Invalid.into()),
+            Login::Creator => {
+                ensure(Some(proof.actor()) == creator)?;
+                pack(vec![(7, text("creator"))])
+            }
+            Login::Join { .. } => {
+                ensure(creator.is_none_or(|c| proof.actor() != c))?;
+                let p = store.request_join(&proof, now)?;
+                return Ok((
+                    "pending",
+                    pack(vec![(1, bytes(&p.id)), (2, Uint(p.expires))]),
+                ));
+            }
+            Login::AddDevice { .. } => {
+                ensure(creator.is_none_or(|c| proof.actor() != c))?;
+                let request = store.request_device(&proof, now)?;
+                // The new key gets no session until another device approves it.
+                return Ok((
+                    "ok",
+                    pack(vec![(1, bytes(&request.id)), (2, Uint(request.expires))]),
+                ));
+            }
+            Login::PendingStatus(id) | Login::PendingCancel(id) => {
+                ensure(creator.is_none_or(|c| proof.actor() != c))?;
+                let outcome = match store.pending_request(&proof, now)? {
+                    PendingState::Pending => "pending",
+                    PendingState::Closed => "closed",
+                    PendingState::Approved => "approved",
+                };
+                // Consume the challenge and close without a member session.
+                return Ok(("ok", pack(vec![(1, bytes(id)), (2, text(outcome))])));
+            }
+            Login::PendingFind(_) => {
+                ensure(creator.is_none_or(|c| proof.actor() != c))?;
+                // An explicit answer: only "none" proves there is no request.
+                let body = match store.find_pending(&proof, now)? {
+                    Lookup::None => pack(vec![(2, text("none"))]),
+                    Lookup::Unknown => pack(vec![(2, text("unknown"))]),
+                    Lookup::Request(id, state, expires) => {
+                        let outcome = match state {
+                            PendingState::Pending => "pending",
+                            PendingState::Closed => "closed",
+                            PendingState::Approved => "approved",
+                        };
+                        let mut body = vec![(1, bytes(&id)), (2, text(outcome))];
+                        if let Some(expires) = expires {
+                            body.push((3, Uint(expires)));
+                        }
+                        pack(body)
+                    }
+                };
+                return Ok(("ok", body));
+            }
+            Login::Open => {
+                ensure(creator.is_none_or(|c| proof.actor() != c))?;
+                match store.remote(&proof) {
+                    Ok(session) => opened(&session, "standalone")?,
+                    Err(denied) => {
+                        let Ok(d) = store.departed(&proof) else {
+                            return Err(denied.into());
+                        };
+                        *state = State::Departed(proof, None);
+                        return Ok(("ok", departed_body(&d, "standalone")));
+                    }
+                }
+            }
+            Login::Bot => {
+                ensure(creator.is_none_or(|c| proof.actor() != c))?;
+                crate::bot::opened(&store.bot(&proof)?)?
+            }
+            Login::TicketChallenge { .. } => {
+                ensure(features.account_devices)?;
+                ensure(creator.is_none_or(|c| proof.actor() != c))?;
+                // Consume the hello challenge; no session.
+                let c = store.ticket_challenge(&proof, now)?;
+                return Ok(("ok", c.encode()));
+            }
+            Login::DeviceTicket(_) => {
+                ensure(features.account_devices)?;
+                ensure(creator.is_none_or(|c| proof.actor() != c))?;
+                let group = proof.group().ok_or(wire::Invalid)?;
+                let linked = store.redeem_ticket(self.backend.account()?, &proof, now)?;
+                let status = match linked.state {
+                    spaces_store::Linked::Active => None,
+                    spaces_store::Linked::Suspended => Some("suspended"),
+                    spaces_store::Linked::Revoked => Some("revoked"),
+                };
+                if let Some(status) = status {
+                    // Only the original device identity, and no session.
+                    return Ok((
+                        "ok",
+                        pack(vec![
+                            (1, bytes(&linked.member)),
+                            (3, bytes(&linked.device)),
+                            (8, text(status)),
+                        ]),
+                    ));
+                }
+                // As for an approved device: the keeper's head must
+                // carry it before the gate serves it.
+                crate::gate::device_pending(
+                    group,
+                    linked.member,
+                    proof.actor().fingerprint(),
+                    true,
+                );
+                opened(&store.remote(&proof)?, "standalone")?
+            }
+            Login::AccountOpen(_) => {
+                ensure(features.account_devices)?;
+                ensure(creator.is_none_or(|c| proof.actor() != c))?;
+                let session = store.account_open(self.backend.account()?, &proof, now)?;
+                opened(&session, "standalone")?
+            }
+            Login::RevokeStatement(_) => {
+                ensure(features.account_devices)?;
+                // The statement is the authority; the proof's key may
+                // be any key, and no session follows.
+                let body = match store.revoke_statement(&proof, now)? {
+                    spaces_store::Revoked::Ready => pack(vec![(1, text("ready"))]),
+                    spaces_store::Revoked::Revoked { member, key, .. } => {
+                        crate::gate::device_pending(
+                            proof.group().ok_or(wire::Invalid)?,
+                            member,
+                            key.fingerprint(),
+                            false,
+                        );
+                        pack(vec![(1, text("revoked"))])
+                    }
+                    spaces_store::Revoked::HandoffNeeded(tags) => pack(vec![
+                        (1, text("handoff_needed")),
+                        (2, Array(tags.iter().map(|t| bytes(t)).collect())),
+                    ]),
+                };
+                return Ok(("ok", body));
+            }
+        };
+        *state = State::Active {
+            proof,
+            grant: None,
+            channel_cursor: None,
+            features,
+            read_member: None,
+            upload: None,
+        };
+        Ok(("ok", body))
+    }
+}
+
 fn creation(state: &State, frame: &Frame) -> Option<(PublicKey, Id)> {
     let State::Active { proof, .. } = state else {
         return None;
