@@ -472,6 +472,56 @@ pub const CAPABILITIES: [&str; 123] = [
     "groups.wake.open",
 ];
 
+/// Every desktop refuses a bridge whose list has more than 128 names.
+const _: () = assert!(CAPABILITIES.len() <= 128);
+
+#[cfg(test)]
+mod capability_names {
+    /// Each name matches `^groups(\.[a-z][a-z0-9_]*)+$`, has at most 64
+    /// characters and is unique, or every desktop refuses the whole list.
+    fn valid(name: &str) -> bool {
+        let Some(rest) = name.strip_prefix("groups") else {
+            return false;
+        };
+        name.len() <= 64
+            && !rest.is_empty()
+            && rest.strip_prefix('.').is_some_and(|rest| {
+                rest.split('.').all(|part| {
+                    part.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
+                        && part
+                            .bytes()
+                            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+                })
+            })
+    }
+
+    #[test]
+    fn capability_names_fit_what_every_desktop_accepts() {
+        let mut seen = std::collections::HashSet::new();
+        for name in super::CAPABILITIES
+            .iter()
+            .chain(super::CAPABILITIES_V1.iter())
+        {
+            assert!(valid(name), "{name}");
+        }
+        for name in super::CAPABILITIES {
+            assert!(seen.insert(name), "{name} twice");
+        }
+        assert!(super::CAPABILITIES.len() <= 128);
+        for bad in [
+            "groups",
+            "groups.",
+            "groups.a-b",
+            "groups.A",
+            "groups..a",
+            "groups.1a",
+            "other.a",
+        ] {
+            assert!(!valid(bad), "{bad}");
+        }
+    }
+}
+
 impl Profile {
     /// Raise an approval card for each new request that reached this
     /// owner's personal bot in one of `group`'s private conversations
