@@ -1,4 +1,4 @@
-//! A Group, and a server, take any number of channels and Groups. Each test
+//! A Group, and a server, take any number of channels, Groups and mutes. Each test
 //! goes past a number the store used to stop at and checks that
 //! authorization still refuses whom it refused before.
 use rusqlite::{params, Connection};
@@ -224,6 +224,71 @@ fn a_server_takes_any_number_of_signed_creates() {
     let raw = create(&creator, &key(2), 2001);
     assert!(matches!(
         store.create_signed(&theirs, creator.public_key(), &raw, 1),
+        Err(Policy(Denied))
+    ));
+}
+
+fn mute(signer: &SoftwareKey, actor: Id, group: Id, channel: Id, n: u32) -> Vec<u8> {
+    let mut op = [0xbb; 16];
+    op[..4].copy_from_slice(&n.to_be_bytes());
+    Mutation {
+        op,
+        revision: Some(1),
+        action: Action::Mute {
+            channel,
+            muted: n.is_multiple_of(2),
+        },
+    }
+    .signed(signer, Some(group), Some(actor), 500)
+}
+
+/// The old limit was 16,384 mutes per device, tombstones included.
+#[test]
+fn a_device_makes_any_number_of_mutes() {
+    let root = tempfile::tempdir().unwrap();
+    let mut store = Service::open(root.path()).unwrap();
+    let g = store.create(&key(0), [1; 16], "Atlas", "Mina").unwrap();
+    let owner = store.session(g.group, &key(0)).unwrap();
+    owner
+        .apply_signed(&mute(&key(0), g.owner, g.group, g.general, 0), 20)
+        .unwrap();
+    drop(store);
+    // Tombstones of 16,384 earlier mutes, in one transaction.
+    let mut db = file(root.path(), g.group);
+    let tx = db.transaction().unwrap();
+    let actor = key(0).public_key();
+    for n in 0..16_384u32 {
+        let mut op = [0xaa; 16];
+        op[..4].copy_from_slice(&n.to_be_bytes());
+        tx.execute(
+            "INSERT INTO retired_ops VALUES(?,?,'channel.mute')",
+            params![actor.as_bytes().as_slice(), op],
+        )
+        .unwrap();
+    }
+    tx.commit().unwrap();
+    drop(db);
+
+    let store = Service::open(root.path()).unwrap();
+    let owner = store.session(g.group, &key(0)).unwrap();
+    for n in 1..=100 {
+        owner
+            .apply_signed(&mute(&key(0), g.owner, g.group, g.general, n), 20)
+            .unwrap();
+    }
+    let kept: i64 = file(root.path(), g.group)
+        .query_row(
+            "SELECT (SELECT count(*) FROM retired_ops)+(SELECT count(*) FROM mute_receipts)",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(kept, 16_384 + 101);
+    // An outsider's mute is refused, signed as a member or as itself.
+    let stranger = mute(&key(9), g.owner, g.group, g.general, 500);
+    assert!(owner.apply_signed(&stranger, 20).is_err());
+    assert!(matches!(
+        store.session(g.group, &key(9)),
         Err(Policy(Denied))
     ));
 }
