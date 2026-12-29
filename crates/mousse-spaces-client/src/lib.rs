@@ -549,6 +549,50 @@ pub fn runner_asked(input: &str) -> bool {
         .is_some_and(|v| v.get("includeRunner").is_some())
 }
 
+/// Desktops refuse a capability list longer than this.
+const MAX_CAPABILITIES: usize = 128;
+const _: () = assert!(CAPABILITIES.len() <= MAX_CAPABILITIES);
+
+#[cfg(test)]
+mod capability_names {
+    /// What every desktop takes: `^groups(\.[a-z][a-z0-9_]*)+$`, at most 64
+    /// characters, each name once. Otherwise it refuses the whole list.
+    fn accepted(name: &str) -> bool {
+        let mut parts = name.split('.');
+        name.len() <= 64
+            && parts.next() == Some("groups")
+            && name.contains('.')
+            && parts.all(|p| {
+                p.starts_with(|c: char| c.is_ascii_lowercase())
+                    && p.chars()
+                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+            })
+    }
+
+    #[test]
+    fn every_capability_is_a_name_desktops_take_and_the_list_fits() {
+        for list in [&super::CAPABILITIES[..], &super::CAPABILITIES_V1[..]] {
+            let mut seen = std::collections::HashSet::new();
+            for name in list {
+                assert!(accepted(name), "{name}");
+                assert!(seen.insert(name), "{name} twice");
+            }
+            assert!(list.len() <= super::MAX_CAPABILITIES);
+        }
+        for refused in [
+            "groups",
+            "groups.",
+            "groups.a-b",
+            "groups.A",
+            "groups.1a",
+            "other.a",
+        ] {
+            assert!(!accepted(refused), "{refused}");
+        }
+        assert!(!accepted(&format!("groups.{}", "a".repeat(58))));
+    }
+}
+
 #[cfg(test)]
 mod runner_tests {
     #[test]
