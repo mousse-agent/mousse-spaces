@@ -13,7 +13,7 @@ pub mod owner;
 mod pairing;
 pub mod private;
 mod renew;
-pub use bot::{BotClient, Mention, Mentions, ReplyStatus};
+pub use bot::{Ask, BotClient, Mention, Mentions, ReplyStatus};
 pub use outline::Outline;
 pub use pairing::{ClaimState, SetupCandidate};
 mod transport;

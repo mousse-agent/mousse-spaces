@@ -49,6 +49,9 @@ pub(crate) struct Transport {
     /// PENDING architecture review (D7): the server records a bot's signed
     /// kind (`personal-v0`).
     pub(crate) server_personal: bool,
+    /// The server serves bots' mentions of other bots on request
+    /// (`bot-asks-v1`).
+    pub(crate) server_bot_asks: bool,
     /// This session asked the server which features it has: without that,
     /// a missing feature says nothing.
     pub(crate) features_asked: bool,
@@ -532,6 +535,7 @@ impl Transport {
             server_private: false,
             server_owner_stream: false,
             server_personal: false,
+            server_bot_asks: false,
             features_asked: false,
         })
     }
@@ -567,6 +571,7 @@ impl Transport {
             server_private: false,
             server_owner_stream: false,
             server_personal: false,
+            server_bot_asks: false,
             features_asked: false,
         };
         let mut hello = vec![(1, bytes(&client)), (2, Array(vec![Uint(1)]))];
@@ -630,6 +635,7 @@ impl Transport {
         t.server_owner_stream =
             t.server_private && has_feature(spaces_core::wire::owner::FEATURE_OWNER_STREAM);
         t.server_personal = has_feature(spaces_core::wire::FEATURE_PERSONAL);
+        t.server_bot_asks = has_feature(spaces_core::wire::FEATURE_BOT_ASKS);
         // A known-legacy server, or one that refused the feature list, has no
         // private-v0: that is an answer too.
         t.features_asked = endpoint.declare_features;

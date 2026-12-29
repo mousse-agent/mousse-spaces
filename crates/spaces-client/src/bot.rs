@@ -1,4 +1,4 @@
-//! A registered bot's connection: its channels, people's mentions of it and replies.
+//! A registered bot's connection: its channels, mentions of it and replies.
 use crate::{
     decode_history, history_request, outline, random, transport::Transport, verified, Ack, Draft,
     Endpoint, Error, History, InFlight, Outline, Result, Row,
@@ -37,12 +37,26 @@ pub struct BotClient<'a> {
     server: PublicKey,
 }
 
-/// A person's mention of this bot. Pass `cursor` back to read later ones.
+/// A mention of this bot. Pass `cursor` back to read later ones.
 pub struct Mention {
     pub cursor: u64,
     pub row: Row,
     /// From a server with roles: whether its author may ask this bot now.
+    /// For a bot's mention: whether its root's author and the calling bot's
+    /// owner both may.
     pub allowed: Option<bool>,
+    /// Set for a mention in another bot's reply
+    /// ([`BotClient::mentions_with`]).
+    pub ask: Option<Ask>,
+}
+
+/// Where a bot's mention of this bot comes from.
+pub struct Ask {
+    /// The bot whose reply mentions this one.
+    pub caller: Id,
+    /// The person's message the chain started from, verified: in this
+    /// Group and channel, signed, and not a bot's.
+    pub root: Message,
 }
 
 /// One page of mentions and the newest mention cursor in the Group.
@@ -184,7 +198,7 @@ impl BotClient<'_> {
     }
 
     /// People's mentions of this bot after `after`, oldest first. A bot's
-    /// mention never appears here.
+    /// mention never appears here ([`Self::mentions_with`] reads those).
     ///
     /// Runners invoke only on live mentions: after the head they recorded at
     /// first start, and from senders they have authorized locally. The feed
@@ -193,9 +207,27 @@ impl BotClient<'_> {
     /// dedupe by cursor and message ID before invoking, so one mention never
     /// runs twice.
     pub async fn mentions(&mut self, after: Option<u64>) -> Result<Mentions> {
+        self.mentions_with(after, false).await
+    }
+
+    /// Whether [`Self::mentions_with`] can return bots' mentions: the server
+    /// echoed `bot-asks-v1`.
+    pub fn bot_asks(&self) -> bool {
+        self.transport.server_bot_asks
+    }
+
+    /// [`Self::mentions`], and with `bots`, on a server that has them
+    /// ([`Self::bot_asks`]), also other bots' mentions of this bot, each with
+    /// the person's message it descends from ([`Ask`]). Elsewhere it reads
+    /// people's mentions only.
+    pub async fn mentions_with(&mut self, after: Option<u64>, bots: bool) -> Result<Mentions> {
+        let bots = bots && self.transport.server_bot_asks;
         let mut body = vec![(2, Uint(12))];
         if let Some(cursor) = after {
             body.push((1, Uint(cursor)))
+        }
+        if bots {
+            body.push((3, Uint(1)));
         }
         let mut f = self
             .transport
@@ -220,15 +252,41 @@ impl BotClient<'_> {
                 Some(Uint(n)) if n <= 1 => Some(n == 1),
                 Some(_) => return Err(Error::Invalid),
             };
+            let root = match row.optional(9) {
+                None => None,
+                Some(value) if bots => {
+                    let mut f = Fields::from_value(value)?;
+                    let root = verified(&f.bytes(1)?, Some(f.bytes(2)?))?;
+                    f.finish()?;
+                    Some(root)
+                }
+                Some(_) => return Err(Error::Invalid),
+            };
             row.finish()?;
-            let invokes = meta
+            let named = meta
                 .as_ref()
-                .is_some_and(|m| m.bot.is_none() && m.mentions.contains(&self.bot));
+                .is_some_and(|m| m.mentions.contains(&self.bot));
+            let by = meta.as_ref().and_then(|m| m.bot);
+            let ask = match (by, root) {
+                (None, None) => None,
+                // A bot's mention descends from a person's message in this
+                // channel, and a bot never invokes itself.
+                (Some(caller), Some((root, root_meta)))
+                    if caller != self.bot
+                        && root.group == self.group
+                        && root.channel == channel
+                        && root.id != message.id
+                        && root_meta.as_ref().is_some_and(|m| m.bot.is_none()) =>
+                {
+                    Some(Ask { caller, root })
+                }
+                _ => return Err(Error::Invalid),
+            };
             if cursor <= last
                 || seq == 0
                 || message.group != self.group
                 || message.channel != channel
-                || !invokes
+                || !named
             {
                 return Err(Error::Invalid);
             }
@@ -239,6 +297,7 @@ impl BotClient<'_> {
             out.push(Mention {
                 cursor,
                 allowed,
+                ask,
                 row: Row {
                     message,
                     meta,
@@ -250,7 +309,9 @@ impl BotClient<'_> {
         Ok(Mentions { rows: out, head })
     }
 
-    /// Sign a reply as this bot. Its mentions are kept but never invoke another bot.
+    /// Sign a reply as this bot. On a server with [`Self::bot_asks`], each
+    /// bot it names is invoked once under the person's message the answered
+    /// mention descends from; elsewhere its mentions are only kept.
     pub fn prepare_reply(&self, channel: Id, text: &str, mut mentions: Vec<Id>) -> Result<Draft> {
         mentions.sort_unstable();
         mentions.dedup();
