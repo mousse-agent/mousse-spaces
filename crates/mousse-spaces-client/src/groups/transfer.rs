@@ -158,6 +158,25 @@ async fn offer_channels(client: &mut Client<'_, Binding>, d: &GroupDirectory) ->
     Ok(channels)
 }
 
+/// What a journaled draft's retry does once the lookup is done.
+#[derive(Debug, PartialEq)]
+enum Retry {
+    /// It committed at this sequence: never sent again.
+    Sent(u64),
+    /// Not committed, and its deadline passed during or before the lookup:
+    /// never sent.
+    Lapsed,
+    Send,
+}
+
+fn retry(found: Option<u64>, now: u64, expires: u64) -> Retry {
+    match found {
+        Some(seq) => Retry::Sent(seq),
+        None if now >= expires => Retry::Lapsed,
+        None => Retry::Send,
+    }
+}
+
 /// Look up whether a journaled draft already committed in channel history before
 /// retransmitting it (Rule 4), however far back: read to the channel floor.
 async fn find_sent_seq<P: Pages>(
@@ -270,9 +289,9 @@ async fn ensure_offer_sent(
     scope: &str,
     op_id: &str,
     row: &TransferRow,
-) -> Result<()> {
+) -> Result<bool> {
     if row.offer_seq.is_some() {
-        return Ok(());
+        return Ok(true);
     }
     let mut client = connect(&profile.groups, scope).await?;
     let draft = client
@@ -284,17 +303,17 @@ async fn ensure_offer_sent(
     let me = client.member();
     let db = &mut profile.db;
     let sent = find_sent_seq(&mut client, db, scope, me, row.channel, draft.id()).await?;
-    let seq = if let Some(found) = sent {
-        found
-    } else {
-        client.transmit(&draft).await?.acknowledge().await?.seq
+    let seq = match retry(sent, spaces_client::now()?, row.expires) {
+        Retry::Sent(seq) => seq,
+        Retry::Lapsed => return Ok(false),
+        Retry::Send => client.transmit(&draft).await?.acknowledge().await?.seq,
     };
     let seq = i64::try_from(seq).map_err(|_| STORAGE)?;
     profile.db.execute(
         "UPDATE transfers SET offer_seq=?1 WHERE scope=?2 AND op_id=?3 AND (offer_seq IS NULL OR offer_seq=?1)",
         params![seq, scope, op_id],
     )?;
-    Ok(())
+    Ok(true)
 }
 
 /// `groups.transfer.offer`: owner starts an in-band ownership transfer to one member.
@@ -329,12 +348,16 @@ pub(super) async fn offer(profile: &mut Profile, input: &str) -> Result<Value> {
                 row.expires,
             ));
         }
-        ensure_offer_sent(profile, &req.group_id, &req.op_id, &row).await?;
+        let state = if ensure_offer_sent(profile, &req.group_id, &req.op_id, &row).await? {
+            "offered"
+        } else {
+            "expired"
+        };
         return Ok(transfer_reply(
             &req.group_id,
             &req.op_id,
             &row,
-            "offered",
+            state,
             row.expires,
         ));
     }
@@ -530,10 +553,19 @@ pub(super) async fn accept(profile: &mut Profile, input: &str) -> Result<Value> 
                 })?;
             let (db, scope, me) = (&mut profile.db, req.group_id.as_str(), client.member());
             let sent = find_sent_seq(&mut client, db, scope, me, row.channel, draft.id()).await?;
-            let seq = if let Some(found) = sent {
-                found
-            } else {
-                client.transmit(&draft).await?.acknowledge().await?.seq
+            let seq = match retry(sent, spaces_client::now()?, row.expires) {
+                Retry::Sent(seq) => seq,
+                Retry::Send => client.transmit(&draft).await?.acknowledge().await?.seq,
+                Retry::Lapsed => {
+                    return Ok(json!({
+                        "opId": req.op_id,
+                        "groupId": req.group_id,
+                        "transferId": req.transfer_id,
+                        "expectedRevision": req.expected_revision,
+                        "expires": row.expires,
+                        "state": "expired"
+                    }))
+                }
             };
             let seq = i64::try_from(seq).map_err(|_| STORAGE)?;
             profile.db.execute(
@@ -868,6 +900,13 @@ mod scan_tests {
         };
         assert_eq!(sent(&mut c, &mut db, 150), Ok(None));
         assert_eq!(c.pages, 400usize.div_ceil(12));
+    }
+
+    #[test]
+    fn a_retry_never_sends_a_draft_whose_deadline_passed_during_the_lookup() {
+        assert_eq!(retry(Some(7), 1_000, 10), Retry::Sent(7));
+        assert_eq!(retry(None, 999, 1_000), Retry::Send);
+        assert_eq!(retry(None, 1_000, 1_000), Retry::Lapsed);
     }
 
     #[test]
