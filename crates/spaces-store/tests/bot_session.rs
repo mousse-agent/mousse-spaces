@@ -1349,6 +1349,95 @@ fn bots_mentions_replay_with_the_same_cursors_and_older_readers_page_past_them()
 }
 
 #[test]
+fn an_older_build_neither_delivers_nor_accepts_a_reply_to_a_bots_mention() {
+    let a = atlas();
+    let calc = a.calc(40);
+    a.grant(a.build, 30);
+    a.grant(a.notes, 31);
+    a.grant(calc, 32);
+    a.says(JO, a.general, 1, vec![a.build]).unwrap();
+    a.ask(BUILD, a.jo, a.build, a.general, 2, 1, vec![a.notes])
+        .unwrap();
+    a.ask(NOTES, a.jo, a.notes, a.general, 3, 2, vec![calc])
+        .unwrap();
+    let db = a.file();
+    for bot in [a.notes, calc] {
+        // The feed query of a build from before bots' mentions.
+        let rows: i64 = db
+            .query_row(
+                "SELECT count(*) FROM (SELECT x.seq,m.channel,m.seq,m.committed,m.signed,a.signed,
+                 m.member FROM mentions x JOIN messages m ON m.id=x.message
+                 JOIN message_meta a ON a.message=m.id WHERE x.bot=? AND x.seq>? ORDER BY x.seq)",
+                rusqlite::params![bot, 0],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(rows, 0);
+    }
+    // Its check_reply lookup finds no mention to answer.
+    for (bot, message) in [(a.notes, [2u8; 16]), (calc, [3u8; 16])] {
+        let found: Option<Id> = db
+            .query_row(
+                "SELECT m.member FROM mentions x JOIN messages m ON m.id=x.message
+                 WHERE x.bot=? AND x.message=? AND m.channel=?",
+                rusqlite::params![bot, message, a.general],
+                |r| r.get(0),
+            )
+            .ok();
+        assert_eq!(found, None);
+    }
+    // The person's mention is still there for it.
+    let people: i64 = db
+        .query_row(
+            "SELECT count(*) FROM mentions WHERE bot=?",
+            [a.build],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(people, 1);
+}
+
+#[test]
+fn people_and_bots_mentions_share_one_increasing_cursor() {
+    let a = atlas();
+    a.grant(a.build, 30);
+    a.grant(a.notes, 31);
+    a.says(MINA, a.general, 1, vec![a.notes]).unwrap();
+    a.says(JO, a.general, 2, vec![a.build]).unwrap();
+    a.ask(BUILD, a.jo, a.build, a.general, 3, 2, vec![a.notes])
+        .unwrap();
+    a.says(MINA, a.general, 4, vec![a.notes]).unwrap();
+    let notes = a.bot(NOTES);
+    let all = notes.mentions_with(0, 12, true).unwrap();
+    let ids: Vec<u8> = all
+        .iter()
+        .map(|m| Message::verify(&m.signed).unwrap().0.id[0])
+        .collect();
+    assert_eq!(ids, [1, 3, 4]);
+    let cursors: Vec<u64> = all.iter().map(|m| m.cursor).collect();
+    assert!(cursors.windows(2).all(|w| w[0] < w[1]), "{cursors:?}");
+    // The person's mention after the bot's has the higher cursor, and the
+    // head counts both.
+    assert_eq!(notes.mention_head().unwrap(), cursors[2]);
+    // Paging one row at a time across both tables keeps that order.
+    let mut after = 0;
+    let mut paged = Vec::new();
+    while let Some(m) = notes.mentions_with(after, 1, true).unwrap().pop() {
+        after = m.cursor;
+        paged.push(m.cursor);
+    }
+    assert_eq!(paged, cursors);
+    // Without bots: the people's rows with the same cursors.
+    let old: Vec<u64> = notes
+        .mentions(0, 12)
+        .unwrap()
+        .iter()
+        .map(|m| m.cursor)
+        .collect();
+    assert_eq!(old, [cursors[0], cursors[2]]);
+}
+
+#[test]
 fn both_the_roots_author_and_the_calling_bots_owner_must_be_allowed() {
     let a = atlas();
     let calc = a.calc(40);
