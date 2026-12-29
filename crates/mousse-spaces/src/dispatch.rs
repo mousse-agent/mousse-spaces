@@ -459,6 +459,10 @@ impl State {
             _ => None,
         }
     }
+    /// Whether this signed-in session negotiated `files-v1`.
+    pub fn files(&self) -> bool {
+        matches!(self, State::Active { features, .. } if features.files)
+    }
     /// Whether this session negotiated `reauth` on subscribed sockets.
     pub fn live_reauth(&self) -> bool {
         match self {

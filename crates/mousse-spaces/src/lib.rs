@@ -29,7 +29,7 @@ pub use live::{
     seal, Denials, DenyError, Issuers, ASSIGNMENTS_FORMAT, DENY_MAX_MS, ISSUER_KEYS_FORMAT,
 };
 use spaces_core::{
-    wire::{Frame, PATH, PROTOCOL},
+    wire::{Frame, FRAME, PATH, PROTOCOL},
     PublicKey,
 };
 use spaces_store::{Service, SoftwareKey};
@@ -65,6 +65,9 @@ const SIGNING_IN: usize = 64;
 /// How long to wait before accepting again when the system has no room for
 /// another socket.
 const ACCEPT_AGAIN: Duration = Duration::from_millis(100);
+/// Largest frame a socket reads, except a file chunk or a send with its file
+/// record (`files-v1`), which may fill a whole `FRAME`.
+const SMALL: usize = spaces_core::wire::SEND;
 /// How long one event may wait for a subscriber's socket. A subscriber that
 /// falls further behind loses its connection and resumes from its cursors.
 const EVENT_SEND: Duration = Duration::from_secs(2);
@@ -667,8 +670,8 @@ async fn session(
     let config = WebSocketConfig::default()
         .read_buffer_size(8192)
         .write_buffer_size(8192)
-        .max_frame_size(Some(spaces_core::wire::SEND))
-        .max_message_size(Some(spaces_core::wire::SEND))
+        .max_frame_size(Some(FRAME))
+        .max_message_size(Some(FRAME))
         .max_write_buffer_size(1024 * 1024);
     let Ok(Ok(tls)) = timeout(DEADLINE, tls.accept(stream)).await else {
         return;
@@ -781,7 +784,27 @@ async fn session(
             continue;
         }
         let frame = match msg {
-            Message::Binary(raw) => Frame::decode_with(&raw, spaces_core::wire::SEND).ok(),
+            Message::Binary(raw) => {
+                let frame =
+                    Frame::decode_with(&raw, spaces_core::wire::send_bound(state.files())).ok();
+                // Only a file chunk or a send with its file record may be
+                // larger than a message, and only once `files-v1` is agreed.
+                let large = frame.as_ref().is_some_and(|f| {
+                    state.files() && matches!(f.kind.as_str(), "file.part" | "send")
+                });
+                if raw.len() > SMALL && !large {
+                    let _ = timeout(
+                        DEADLINE,
+                        socket.close(Some(CloseFrame {
+                            code: CloseCode::Size,
+                            reason: "frame too large".into(),
+                        })),
+                    )
+                    .await;
+                    return;
+                }
+                frame
+            }
             _ => None,
         };
         let Some(frame) = frame.filter(|f| served(&f.kind)) else {
