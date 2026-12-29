@@ -2,7 +2,7 @@
 //! two desktop profiles (`Profile` with software keys) and one
 //! phone-equivalent client (`Profile` with a custom `HostedKeyStore` /
 //! `SpaceSigner`), running against a local managed Spaces node with two hosted
-//! Groups (`SPACE_A`, `SPACE_B`) and `auto_bind_devices = true`.
+//! Groups (`SPACE_A`, `SPACE_B`), with no setting needed to enroll devices.
 //!
 //! Covers:
 //! - Read-only discovery on Desktop 2 and Phone (no key created on sync)
@@ -235,7 +235,6 @@ async fn start_managed_node(
             assignments,
             node_id: key(1).public_key().fingerprint(),
             boot_id: BOOT,
-            auto_bind_devices: true,
         },
         cert.der().to_vec(),
         leaf_key.serialize_der(),

@@ -28,6 +28,8 @@ webpki-roots = "1"
 [features]
 # Tests of dependents only: name what a host name resolves to.
 test-names = []
+# Tests of dependents only: declare another list of hello feature names.
+test-hooks = []
 
 [dev-dependencies]
 data-encoding = "2"

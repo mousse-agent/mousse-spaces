@@ -80,6 +80,13 @@ pub const FEATURE_PRIVATE: &str = "private-v0";
 /// that record it: `bot.register` key 4 and `group.roster` bot key 7. Without
 /// the echo a client must refuse to register a personal bot.
 pub const FEATURE_PERSONAL: &str = "personal-v0";
+/// Echoed in `challenge` field 2 by servers that take any number of `hello`
+/// field 3 names within a `CONTROL` frame. Older servers refuse more than
+/// [`OLD_HELLO_NAMES`].
+pub const FEATURE_HELLO_NAMES: &str = "hello-names-v1";
+/// The most `hello` field 3 names a server without
+/// [`FEATURE_HELLO_NAMES`] takes.
+pub const OLD_HELLO_NAMES: usize = 16;
 pub type Hash = [u8; 32];
 #[derive(Debug, thiserror::Error)]
 #[error("invalid_record")]

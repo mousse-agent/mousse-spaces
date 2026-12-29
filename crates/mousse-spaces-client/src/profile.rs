@@ -87,8 +87,9 @@ pub(crate) const MARGIN_MS: u64 = 5_000;
 const RENEW_MS: u64 = 60_000;
 pub(crate) const PASS_REQUIRED: crate::Failure = crate::Failure("pass_required");
 
-/// Maximum cached live bot sessions per hosted Group (well below the server's
-/// 16-connection limit so member logins and admin commands are never starved).
+/// Live bot sessions kept open per hosted Group, so a bot can `reauth` in
+/// place. A cache, not a limit: the least recently used session is closed
+/// first, and a bot without one opens a new session on its next request.
 pub(crate) const MAX_BOT_SESSIONS: usize = 4;
 
 /// One live hosted bot session, kept across requests so it can `reauth` in place.
@@ -431,6 +432,64 @@ pub(crate) struct Candidate {
     pub server: Option<Arc<Endpoint>>,
 }
 
+/// Items held in memory for a while, oldest first. Deadlines are on the
+/// monotonic clock, so moving the wall clock never extends one. Each
+/// collection holds everything for one fixed lifetime, so the oldest item
+/// always expires first and dropping the expired ones pops from the front:
+/// a burst of additions costs time in proportion to its size.
+pub(crate) struct Held<T> {
+    pub(crate) items: std::collections::VecDeque<(std::time::Instant, T)>,
+}
+
+impl<T> Default for Held<T> {
+    fn default() -> Self {
+        Self {
+            items: std::collections::VecDeque::new(),
+        }
+    }
+}
+
+impl<T> Held<T> {
+    /// Drop everything whose deadline passed by `now`.
+    pub(crate) fn prune(&mut self, now: std::time::Instant) {
+        while self.items.front().is_some_and(|(d, _)| *d <= now) {
+            self.items.pop_front();
+        }
+    }
+
+    /// Hold `item` for `life` from `now`, after dropping the expired ones.
+    pub(crate) fn push(&mut self, item: T, now: std::time::Instant, life: std::time::Duration) {
+        self.prune(now);
+        self.items.push_back((now + life, item));
+    }
+
+    /// The first item `f` picks, with its deadline, expired or not.
+    pub(crate) fn get(&self, f: impl Fn(&T) -> bool) -> Option<(std::time::Instant, &T)> {
+        self.items.iter().find(|(_, t)| f(t)).map(|(d, t)| (*d, t))
+    }
+
+    /// Remove and return the first item `f` picks, with its deadline.
+    pub(crate) fn take(&mut self, f: impl Fn(&T) -> bool) -> Option<(std::time::Instant, T)> {
+        let at = self.items.iter().position(|(_, t)| f(t))?;
+        self.items.remove(at)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &T> {
+        self.items.iter().map(|(_, t)| t)
+    }
+}
+
 /// One exclusively opened database and its trusted Group bindings.
 pub struct Profile {
     /// The private servers to join and create on, each with its own signing
@@ -460,11 +519,12 @@ pub struct Profile {
     pub(crate) issuer_generation: Option<u64>,
     /// Optional platform keystore used only for *new* hosted enrollments.
     pub(crate) hosted_key_store: Option<Arc<dyn HostedKeyStore>>,
-    /// One-use protected inputs. Never written to disk or logged.
-    pub(crate) secrets: Vec<(String, zeroize::Zeroizing<String>)>,
-    pub(crate) candidates: Vec<Candidate>,
+    /// One-use protected inputs: handle and value. Never written to disk or
+    /// logged.
+    pub(crate) secrets: Held<(String, zeroize::Zeroizing<String>)>,
+    pub(crate) candidates: Held<Candidate>,
     /// Servers reviewed from links (`groups.server.review`), memory only.
-    pub(crate) server_candidates: Vec<ServerCandidate>,
+    pub(crate) server_candidates: Held<ServerCandidate>,
     /// The servers that did not answer the current listing in time.
     pub(crate) silent: Vec<Address>,
     /// `groups.changed` notices raised by the last request, written before its reply.
@@ -508,8 +568,6 @@ pub(crate) struct ServerCandidate {
     pub reviewed: Option<Arc<Endpoint>>,
     /// Whether review reached it on a private address.
     pub private: bool,
-    /// Unix ms after which a reviewed candidate is no longer trusted.
-    pub expires: u64,
 }
 
 /// How to reach a server a link names: its TLS leaf pin, or the public CA
@@ -1213,9 +1271,9 @@ impl Profile {
             floorless: false,
             issuer_generation: None,
             hosted_key_store: None,
-            secrets: Vec::new(),
-            candidates: Vec::new(),
-            server_candidates: Vec::new(),
+            secrets: Held::default(),
+            candidates: Held::default(),
+            server_candidates: Held::default(),
             silent: Vec::new(),
             permission_events: Vec::new(),
             login_epoch: spaces_client::random::<32>()?,
@@ -1515,5 +1573,33 @@ mod binding_tests {
         assert!(groups
             .iter()
             .all(|g| g.handle != groups[2].handle || g.hosts([5; 16])));
+    }
+}
+
+#[cfg(test)]
+mod held_tests {
+    use super::Held;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_large_burst_is_held_in_order_and_expires_from_the_front() {
+        let life = Duration::from_secs(600);
+        let t0 = Instant::now();
+        let mut held = Held::default();
+        // 100,000 additions in one burst: each drops only what expired.
+        for n in 0..100_000u32 {
+            held.push(n, t0 + Duration::from_micros(u64::from(n)), life);
+        }
+        assert_eq!(held.len(), 100_000);
+        assert!(held.iter().copied().eq(0..100_000));
+        // Halfway through the burst's deadlines, exactly the older half goes.
+        held.prune(t0 + life + Duration::from_micros(49_999));
+        assert_eq!(held.len(), 50_000);
+        assert_eq!(held.iter().next(), Some(&50_000));
+        // Taking one by value leaves the rest in order.
+        assert_eq!(held.take(|n| *n == 70_000).map(|(_, n)| n), Some(70_000));
+        assert_eq!(held.len(), 49_999);
+        held.prune(t0 + 2 * life);
+        assert!(held.is_empty());
     }
 }

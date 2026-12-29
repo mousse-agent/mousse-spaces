@@ -79,23 +79,6 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
         page(&answer_bytes(f)?, group, position)
     }
 
-    /// Every confirmed entry after `position`, page by page, at most `limit`.
-    pub async fn log_all(&mut self, position: u64, limit: usize) -> Result<Vec<(Entry, Receipt)>> {
-        let mut all = Vec::new();
-        let mut at = position;
-        loop {
-            let p = self.log_since(at).await?;
-            at += p.entries.len() as u64;
-            all.extend(p.entries);
-            if all.len() > limit {
-                return Err(Error::Invalid);
-            }
-            if !p.more {
-                return Ok(all);
-            }
-        }
-    }
-
     /// `log.head`: the keeper's head proof under a fresh nonce, with the nonce.
     pub async fn log_head(&mut self) -> Result<(HeadProof, [u8; 32])> {
         let nonce: [u8; 32] = random()?;

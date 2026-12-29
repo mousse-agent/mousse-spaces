@@ -236,16 +236,39 @@ impl<'a, 'b> OwnerIo<'a, 'b> {
 
     /// Every committed plaintext of a stream with its position, and its head.
     pub(crate) async fn read_stream(&mut self, stream: Id) -> Result<(Hash, Vec<(u64, Vec<u8>)>)> {
-        let (head, entries) = check(self.client.owner_entries(stream).await)?;
+        let mut out = Vec::new();
+        let head = self
+            .fold_stream(stream, |seq, plain| {
+                out.push((seq, plain));
+                Ok(())
+            })
+            .await?;
+        Ok((head, out))
+    }
+
+    /// Every committed plaintext of a stream, oldest first, handed to `f`
+    /// as each page is checked and opened; no sealed entry is kept. The
+    /// head is returned, and remembered, only once the whole stream was
+    /// checked: whatever `f` folded is the caller's to use only on `Ok`.
+    pub(crate) async fn fold_stream(
+        &mut self,
+        stream: Id,
+        mut f: impl FnMut(u64, Vec<u8>) -> Result<()>,
+    ) -> Result<Hash> {
         let authors = self.authors().await?;
-        let mut out = Vec::with_capacity(entries.len());
-        for e in &entries {
-            if let Some(plain) = self.open(stream, e, &authors)? {
-                out.push((e.seq, plain));
+        let mut pages = spaces_client::OwnerPages::new(self.group(), self.owner(), stream);
+        loop {
+            let (entries, head) = check(self.client.owner_page(&mut pages).await)?;
+            for e in &entries {
+                if let Some(plain) = self.open(stream, e, &authors)? {
+                    f(e.seq, plain)?;
+                }
+            }
+            if let Some(head) = head {
+                self.heads.insert(stream, head.head);
+                return Ok(head.head);
             }
         }
-        self.heads.insert(stream, head.head);
-        Ok((head.head, out))
     }
 
     /// The committed plaintext under `intent`, in any of this member's streams.
@@ -357,6 +380,16 @@ impl OwnerStreams for OwnerIo<'_, '_> {
     async fn load(&mut self, group: &str, name: &str) -> Result<(Hash, Vec<Vec<u8>>)> {
         self.bound(group)?;
         self.read(name).await
+    }
+    async fn fold(
+        &mut self,
+        group: &str,
+        name: &str,
+        f: &mut (dyn FnMut(&[u8]) -> Result<()> + Send),
+    ) -> Result<Hash> {
+        self.bound(group)?;
+        let stream = named_stream(self.group(), name);
+        self.fold_stream(stream, |_, plain| f(&plain)).await
     }
     async fn lookup(&mut self, group: &str, intent: &Hash) -> Result<Option<Vec<u8>>> {
         self.bound(group)?;

@@ -224,9 +224,6 @@ pub struct Managed {
     pub assignments: Assignments,
     pub node_id: [u8; 32],
     pub boot_id: Id,
-    /// Server-side feature flag gating automatic device binding on managed
-    /// `open`. Defaults to `false` until migration and revocation are ready.
-    pub auto_bind_devices: bool,
 }
 impl Managed {
     /// Turn a verified pass into a store grant bound to the proving device.
@@ -304,7 +301,7 @@ pub(crate) struct Live {
     pass_deadline: Instant,
     history_days: u64,
     endpoint_ref: [u8; 32],
-    /// The denial sequence when this session was admitted.
+    /// The denial sequence when this session was admitted or last renewed.
     denial_seq: u64,
     /// The admitting pass's purpose and expiry (Unix milliseconds).
     purpose: &'static str,
@@ -814,10 +811,12 @@ impl Engine {
                 let mut f = Fields::decode(&r.body)?;
                 let client = f.fixed(1)?;
                 ensure(f.array(2)? == [Uint(1)])?;
-                // Optional feature names; unknown ones are ignored.
+                // Optional feature names, as many as a `CONTROL` frame holds;
+                // unknown ones are ignored.
+                ensure(r.body.len() <= wire::CONTROL)?;
                 let features = match f.optional(3) {
                     None => Features::default(),
-                    Some(Array(names)) if names.len() <= 16 => Features {
+                    Some(Array(names)) => Features {
                         floor: names
                             .iter()
                             .any(|n| matches!(n, Text(t) if t == wire::FEATURE_RETENTION_FLOOR)),
@@ -866,6 +865,7 @@ impl Engine {
                     Text(wire::FEATURE_ROLES.into()),
                     Text(wire::FEATURE_PERSONAL.into()),
                     Text(wire::FEATURE_UNREAD.into()),
+                    Text(wire::FEATURE_HELLO_NAMES.into()),
                 ];
                 if features.live_reauth {
                     echoed.push(Text(wire::FEATURE_LIVE_REAUTH.into()));
@@ -1026,6 +1026,8 @@ impl Engine {
                 let Backend::Managed(m) = &self.backend else {
                     return Err(wire::Invalid.into());
                 };
+                // Read before any check, so no denial slips between.
+                let denial_seq = m.denials.seq();
                 // A session whose endpoint was denied since admission never renews.
                 ensure(!m.denials.denied_since(&live.endpoint_ref, live.denial_seq))?;
                 let raw = single(&r.body)?;
@@ -1043,6 +1045,10 @@ impl Engine {
                 )?;
                 let current_deadline = live.effective_grant(&assigned, now, now_inst).deadline;
                 let end = live.renew(&pass, fresh, end, current_deadline, now, now_inst)?;
+                // No denial up to that sequence names this endpoint: the
+                // session now only needs to hear of later ones, so denial
+                // history older than a pass lifetime is never needed.
+                live.denial_seq = denial_seq;
                 Ok(("ok", pack(vec![(1, Uint(end))])))
             }
             (
@@ -1719,7 +1725,7 @@ fn managed_auth(m: &Managed, proof: &Proof, now: u64) -> Result<(Vec<u8>, Admitt
                 now,
                 Instant::now(),
             ));
-            match m.store.open_or_bind(grant, m.auto_bind_devices, now) {
+            match m.store.open_or_bind(grant, now) {
                 Ok(session) => Ok((opened(&session, "managed")?, Admitted::Session(live))),
                 Err(denied) => match m.store.departed(grant) {
                     Ok(d) => Ok((departed_body(&d, "managed"), Admitted::Departed(live))),

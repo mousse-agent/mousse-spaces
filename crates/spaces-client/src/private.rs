@@ -76,6 +76,8 @@ pub struct NewKey {
 /// Replies after a position, opened, and the conversation's head.
 pub struct Opened {
     pub head: u64,
+    /// Replies up to this sequence were removed by retention: never served.
+    pub floor: u64,
     pub replies: Vec<Reply>,
     /// Sequences sealed under an epoch this device holds no key for: sent
     /// before this device was enrolled, or to devices other than this one.
@@ -614,6 +616,7 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
 
         Ok(Opened {
             head: opened.head,
+            floor: opened.floor,
             replies,
             readers,
             unreadable,

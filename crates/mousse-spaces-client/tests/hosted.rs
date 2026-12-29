@@ -150,24 +150,13 @@ fn claims(
 
 /// A managed node named `localhost`, trusted through a private root.
 async fn node(root: &Path) -> (u16, Vec<u8>, tokio::sync::oneshot::Sender<()>) {
-    node_with(root, false).await
-}
-
-async fn node_with(
-    root: &Path,
-    auto_bind_devices: bool,
-) -> (u16, Vec<u8>, tokio::sync::oneshot::Sender<()>) {
-    node_of(root, SPACE, auto_bind_devices).await
+    node_of(root, SPACE).await
 }
 
 /// A node that serves this Space.
-async fn node_of(
-    root: &Path,
-    space: Id,
-    auto_bind_devices: bool,
-) -> (u16, Vec<u8>, tokio::sync::oneshot::Sender<()>) {
+async fn node_of(root: &Path, space: Id) -> (u16, Vec<u8>, tokio::sync::oneshot::Sender<()>) {
     stage_node(root, space);
-    let (port, ca, stop, _) = serve_node(root, space, auto_bind_devices).await;
+    let (port, ca, stop, _) = serve_node(root, space).await;
     (port, ca, stop)
 }
 
@@ -192,7 +181,6 @@ fn stage_node(root: &Path, space: Id) {
 async fn serve_node(
     root: &Path,
     space: Id,
-    auto_bind_devices: bool,
 ) -> (
     u16,
     Vec<u8>,
@@ -231,7 +219,6 @@ async fn serve_node(
             assignments,
             node_id: key(1).public_key().fingerprint(),
             boot_id: BOOT,
-            auto_bind_devices,
         },
         cert.der().to_vec(),
         leaf_key.serialize_der(),
@@ -1865,7 +1852,7 @@ async fn hosted_discovery_lists_without_login_binds_on_open_and_manages_devices(
         protect(p1_dir.path(), 0o700);
         protect(p2_dir.path(), 0o700);
     }
-    let (port, ca, stop) = node_with(&data.path().join("node"), true).await;
+    let (port, ca, stop) = node(&data.path().join("node")).await;
     let issuer = key(0x11);
     let server_key = key(1).public_key();
     let origin = format!("https://localhost:{port}");
@@ -2224,7 +2211,7 @@ async fn hosted_new_enrollment_uses_keystore_signer_and_clears_alias() {
         protect(p1_dir.path(), 0o700);
         protect(p2_dir.path(), 0o700);
     }
-    let (port, ca, stop) = node_with(&data.path().join("node"), true).await;
+    let (port, ca, stop) = node(&data.path().join("node")).await;
     let issuer = key(0x11);
     let server_key = key(1).public_key();
     let origin = format!("https://localhost:{port}");
@@ -2362,7 +2349,7 @@ async fn hosted_create_uses_keystore_survives_restart_and_clears_alias() {
     let dir = tempfile::tempdir().unwrap();
     #[cfg(unix)]
     protect(dir.path(), 0o700);
-    let (port, ca, stop) = node_with(&data.path().join("node"), true).await;
+    let (port, ca, stop) = node(&data.path().join("node")).await;
     let issuer = key(0x11);
     let server_key = key(1).public_key();
     let origin = format!("https://localhost:{port}");
@@ -2495,7 +2482,7 @@ async fn managed_join_uses_keystore_survives_restart_while_pending_and_clears_al
         protect(owner_dir.path(), 0o700);
         protect(guest_dir.path(), 0o700);
     }
-    let (port, ca, stop) = node_with(&data.path().join("node"), true).await;
+    let (port, ca, stop) = node(&data.path().join("node")).await;
     let issuer = key(0x11);
     let server_key = key(1).public_key();
     let origin = format!("https://localhost:{port}");
@@ -2804,7 +2791,7 @@ async fn upgrade_keeps_existing_software_hosted_and_join_rows_working_with_keyst
         protect(owner_dir.path(), 0o700);
         protect(guest_dir.path(), 0o700);
     }
-    let (port, ca, stop) = node_with(&data.path().join("node"), true).await;
+    let (port, ca, stop) = node(&data.path().join("node")).await;
     let issuer = key(0x11);
     let server_key = key(1).public_key();
     let origin = format!("https://localhost:{port}");
@@ -3214,7 +3201,7 @@ async fn upgrade_keeps_existing_software_hosted_and_join_rows_working_with_keyst
     let _ = stop.send(());
 }
 
-/// A device the node refuses (here: enrollment is off) never fails or stalls
+/// A device the node refuses (here: signed in to another Mousse ID) never fails or stalls
 /// the directory. Its Group shows as discovered, the rest stays listed, and
 /// no further pass is asked for while listing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3228,7 +3215,7 @@ async fn refused_hosted_device_keeps_the_rest_of_the_directory() {
         protect(p1_dir.path(), 0o700);
         protect(p2_dir.path(), 0o700);
     }
-    let (port, ca, stop) = node_with(&data.path().join("node"), false).await;
+    let (port, ca, stop) = node(&data.path().join("node")).await;
     let issuer = key(0x11);
     let server_key = key(1).public_key();
     let origin = format!("https://localhost:{port}");
@@ -3238,9 +3225,10 @@ async fn refused_hosted_device_keeps_the_rest_of_the_directory() {
         p.set_hosted_roots(Some(vec![ca.clone()]));
         p
     };
-    let make_pass = |device: &PublicKey, purpose: &str, ep: [u8; 32]| {
+    let make_pass = |device: &PublicKey, purpose: &str, ep: [u8; 32], person: [u8; 32]| {
         let mut pass = claims(&issuer, &server_key, 1, device, purpose, 120_000);
         pass.endpoint_ref = ep;
+        pass.person_ref = person;
         let (bytes, expires) = sign(&issuer, pass);
         json!({
             "spaceId": hex::encode(SPACE),
@@ -3263,7 +3251,7 @@ async fn refused_hosted_device_keeps_the_rest_of_the_directory() {
             .unwrap();
     p1.request(
         Operation::PassSupply,
-        &make_pass(&dev1, "initialize", [0xe1; 32]),
+        &make_pass(&dev1, "initialize", [0xe1; 32], [7; 32]),
     )
     .await
     .unwrap();
@@ -3271,7 +3259,8 @@ async fn refused_hosted_device_keeps_the_rest_of_the_directory() {
     assert_eq!(created["state"], "created");
     let general = created["channelId"].as_str().unwrap().to_owned();
 
-    // Device 2 discovers Atlas and Beacon, then opens Atlas: the node refuses it.
+    // Device 2, signed in to another Mousse ID, discovers Atlas and Beacon,
+    // then opens Atlas: the node refuses it.
     const BEACON: [u8; 16] = [0x77; 16];
     let mut p2 = open_profile(p2_dir.path(), [2; 16]);
     p2.request(
@@ -3305,17 +3294,23 @@ async fn refused_hosted_device_keeps_the_rest_of_the_directory() {
             .unwrap();
     // The first refused fresh pass is asked for again (the Space may have
     // just moved); a second one in a row is final.
-    p2.request(Operation::PassSupply, &make_pass(&dev2, "open", [0xe2; 32]))
-        .await
-        .unwrap();
+    p2.request(
+        Operation::PassSupply,
+        &make_pass(&dev2, "open", [0xe2; 32], [8; 32]),
+    )
+    .await
+    .unwrap();
     assert_eq!(
         p2.request(Operation::Open, &open).await.unwrap_err().code(),
         "pass_required"
     );
     assert_eq!(p2.take_events().len(), 1);
-    p2.request(Operation::PassSupply, &make_pass(&dev2, "open", [0xe2; 32]))
-        .await
-        .unwrap();
+    p2.request(
+        Operation::PassSupply,
+        &make_pass(&dev2, "open", [0xe2; 32], [8; 32]),
+    )
+    .await
+    .unwrap();
     assert_eq!(
         p2.request(Operation::Open, &open).await.unwrap_err().code(),
         "access_denied"
@@ -3352,9 +3347,12 @@ async fn refused_hosted_device_keeps_the_rest_of_the_directory() {
         "pass_required"
     );
     p2.take_events();
-    p2.request(Operation::PassSupply, &make_pass(&dev2, "open", [0xe2; 32]))
-        .await
-        .unwrap();
+    p2.request(
+        Operation::PassSupply,
+        &make_pass(&dev2, "open", [0xe2; 32], [8; 32]),
+    )
+    .await
+    .unwrap();
     assert_eq!(
         p2.request(Operation::Open, &open).await.unwrap_err().code(),
         "access_denied"
@@ -3375,7 +3373,7 @@ async fn leaving_discovered_keystore_group_deletes_row_and_alias_across_restart(
         protect(owner_dir.path(), 0o700);
         protect(phone_dir.path(), 0o700);
     }
-    let (port, ca, stop) = node_with(&data.path().join("node"), true).await;
+    let (port, ca, stop) = node(&data.path().join("node")).await;
     let issuer = key(0x11);
     let server_key = key(1).public_key();
     let origin = format!("https://localhost:{port}");
@@ -3561,7 +3559,7 @@ async fn set_hosted_key_store_skips_unopenable_alias_and_keeps_discovered() {
         protect(owner_dir.path(), 0o700);
         protect(phone_dir.path(), 0o700);
     }
-    let (port, ca, stop) = node_with(&data.path().join("node"), true).await;
+    let (port, ca, stop) = node(&data.path().join("node")).await;
     let issuer = key(0x11);
     let server_key = key(1).public_key();
     let origin = format!("https://localhost:{port}");
@@ -3765,7 +3763,7 @@ async fn new_device_starts_with_history_read() {
         protect(p1_dir.path(), 0o700);
         protect(p2_dir.path(), 0o700);
     }
-    let (port, ca, stop) = node_with(&data.path().join("node"), true).await;
+    let (port, ca, stop) = node(&data.path().join("node")).await;
     let issuer = key(0x11);
     let server_key = key(1).public_key();
     let origin = format!("https://localhost:{port}");
@@ -3873,11 +3871,12 @@ async fn new_device_starts_with_history_read() {
     let _ = stop.send(());
 }
 
-/// A Group opened while enrollment was off keeps its saved key. Once the node
-/// enrolls devices, that same key joins the person's own member with the
-/// history intact. A device the owner then revokes stays refused.
+/// A Group opened while the device was signed in to another Mousse ID keeps
+/// its saved key. Once the device signs in to the member's Mousse ID, that same
+/// key joins the person's own member with the history intact. A device the
+/// owner then revokes stays refused.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_key_saved_while_enrollment_was_off_joins_once_it_is_on() {
+async fn a_key_saved_under_another_mousse_id_joins_once_signed_in() {
     use mousse_spaces_client::{Operation, Profile};
     let data = tempfile::tempdir().unwrap();
     let p1_dir = tempfile::tempdir().unwrap();
@@ -3896,11 +3895,13 @@ async fn a_key_saved_while_enrollment_was_off_joins_once_it_is_on() {
         p.set_hosted_roots(Some(vec![ca.clone()]));
         p
     };
-    let make_pass = |port: u16, device: &PublicKey, purpose: &str, ep: [u8; 32]| {
-        let mut pass = claims(&issuer, &server_key, 1, device, purpose, 120_000);
-        pass.endpoint_ref = ep;
-        let (bytes, expires) = sign(&issuer, pass);
-        json!({
+    let make_pass =
+        |port: u16, device: &PublicKey, purpose: &str, ep: [u8; 32], person: [u8; 32]| {
+            let mut pass = claims(&issuer, &server_key, 1, device, purpose, 120_000);
+            pass.endpoint_ref = ep;
+            pass.person_ref = person;
+            let (bytes, expires) = sign(&issuer, pass);
+            json!({
             "spaceId": hex::encode(SPACE),
             "purpose": purpose,
             "creationOpId": (purpose == "initialize").then_some("0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c"),
@@ -3910,15 +3911,15 @@ async fn a_key_saved_while_enrollment_was_off_joins_once_it_is_on() {
             "expires": expires,
         })
         .to_string()
-    };
+        };
     let public = |v: &serde_json::Value| {
         PublicKey::from_sec1(&hex::decode(v["devicePublicKey"].as_str().unwrap()).unwrap()).unwrap()
     };
     let (ep1, ep2) = ([0xe1; 32], [0xe2; 32]);
 
-    // Enrollment off. Device 1 creates the Group and writes in it.
+    // Device 1 creates the Group and writes in it.
     stage_node(&root, SPACE);
-    let (port, ca, stop, node) = serve_node(&root, SPACE, false).await;
+    let (port, ca, stop, node) = serve_node(&root, SPACE).await;
     let mut p1 = open_profile(p1_dir.path(), [1; 16], &ca);
     let create = json!({"target": "hosted", "opId": "0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c",
         "name": "testing", "displayName": "Ada"})
@@ -3926,16 +3927,19 @@ async fn a_key_saved_while_enrollment_was_off_joins_once_it_is_on() {
     let dev1 = public(&p1.request(Operation::Create, &create).await.unwrap());
     p1.request(
         Operation::PassSupply,
-        &make_pass(port, &dev1, "initialize", ep1),
+        &make_pass(port, &dev1, "initialize", ep1, [7; 32]),
     )
     .await
     .unwrap();
     let created = p1.request(Operation::Create, &create).await.unwrap();
     let g1 = json!({"groupId": created["groupId"]}).to_string();
     let general = created["channelId"].as_str().unwrap().to_owned();
-    p1.request(Operation::PassSupply, &make_pass(port, &dev1, "open", ep1))
-        .await
-        .unwrap();
+    p1.request(
+        Operation::PassSupply,
+        &make_pass(port, &dev1, "open", ep1, [7; 32]),
+    )
+    .await
+    .unwrap();
     let member = p1.request(Operation::Info, &g1).await.unwrap()["myMemberId"].clone();
     p1.request(
         Operation::Send,
@@ -3946,7 +3950,8 @@ async fn a_key_saved_while_enrollment_was_off_joins_once_it_is_on() {
     .await
     .unwrap();
 
-    // Device 2 lists it with no name, as Plus answers, and is refused.
+    // Device 2, signed in to another Mousse ID, lists it with no name, as Plus
+    // answers, and is refused.
     let mut p2 = open_profile(p2_dir.path(), [2; 16], &ca);
     p2.request(
         Operation::HostedSync,
@@ -3965,7 +3970,7 @@ async fn a_key_saved_while_enrollment_was_off_joins_once_it_is_on() {
         dev2 = Some(public(&p2.take_events()[0]));
         p2.request(
             Operation::PassSupply,
-            &make_pass(port, dev2.as_ref().unwrap(), "open", ep2),
+            &make_pass(port, dev2.as_ref().unwrap(), "open", ep2, [8; 32]),
         )
         .await
         .unwrap();
@@ -3985,16 +3990,20 @@ async fn a_key_saved_while_enrollment_was_off_joins_once_it_is_on() {
     let _ = stop.send(());
     node.await.unwrap();
 
-    // The node restarts with enrollment on, and both devices restart.
-    let (port, ca, stop, _) = serve_node(&root, SPACE, true).await;
+    // The node restarts, and both devices restart; device 2 is now signed in
+    // to the member's Mousse ID.
+    let (port, ca, stop, _) = serve_node(&root, SPACE).await;
     let mut p1 = open_profile(p1_dir.path(), [1; 16], &ca);
     let mut p2 = open_profile(p2_dir.path(), [2; 16], &ca);
     let error = p2.request(Operation::List, "{}").await.unwrap_err();
     assert_eq!(error.code(), "pass_required");
     assert_eq!(public(&p2.take_events()[0]).as_bytes(), dev2.as_bytes());
-    p2.request(Operation::PassSupply, &make_pass(port, &dev2, "open", ep2))
-        .await
-        .unwrap();
+    p2.request(
+        Operation::PassSupply,
+        &make_pass(port, &dev2, "open", ep2, [7; 32]),
+    )
+    .await
+    .unwrap();
     let joined = p2.request(Operation::List, "{}").await.unwrap()["groups"][0].clone();
     assert!(joined.get("discovered").is_none());
     assert_eq!(joined["name"], "testing");
@@ -4010,9 +4019,12 @@ async fn a_key_saved_while_enrollment_was_off_joins_once_it_is_on() {
     assert_eq!(opened["messages"][0]["text"], "before");
 
     // Device 1 revokes device 2: refused for good, and device 1 keeps working.
-    p1.request(Operation::PassSupply, &make_pass(port, &dev1, "open", ep1))
-        .await
-        .unwrap();
+    p1.request(
+        Operation::PassSupply,
+        &make_pass(port, &dev1, "open", ep1, [7; 32]),
+    )
+    .await
+    .unwrap();
     let revision = p1.request(Operation::Info, &g1).await.unwrap()["revision"].clone();
     let devices = p1
         .request(
@@ -4044,9 +4056,12 @@ async fn a_key_saved_while_enrollment_was_off_joins_once_it_is_on() {
             break;
         }
         p2.take_events();
-        p2.request(Operation::PassSupply, &make_pass(port, &dev2, "open", ep2))
-            .await
-            .unwrap();
+        p2.request(
+            Operation::PassSupply,
+            &make_pass(port, &dev2, "open", ep2, [7; 32]),
+        )
+        .await
+        .unwrap();
     }
     assert_eq!(last, "access_denied");
     p1.request(Operation::Info, &g1).await.unwrap();
@@ -4180,7 +4195,7 @@ fn hosted_profile(dir: &Path, id: Id, ca: &[u8]) -> mousse_spaces_client::Profil
 
 async fn atlas(maker: Id) -> Atlas {
     let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
-    let (port, ca, stop) = node_with(&dirs[0].path().join("node"), true).await;
+    let (port, ca, stop) = node(&dirs[0].path().join("node")).await;
     let mut maker = hosted_profile(dirs[1].path(), maker, &ca);
     let input = json!({"opId":OP,"target":"hosted","name":"Atlas","displayName":"Ada"});
     let made = maker
@@ -4737,7 +4752,7 @@ async fn a_hosted_group_and_a_private_one_with_its_id_stay_two_groups() {
     let local = store.create(&key(3), [1; 16], "Private", "Mina").unwrap();
     let space = local.group;
     let (e, stop, task) = serve(store).await;
-    let (port, ca, _stop) = node_of(&node.path().join("node"), space, true).await;
+    let (port, ca, _stop) = node_of(&node.path().join("node"), space).await;
     let known = phone_plus(port, |_| Space::Well);
     let plus = move |route: &'static str, body: Vec<u8>| match route {
         "/v1/spaces/reserve" => {

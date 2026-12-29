@@ -38,6 +38,8 @@ mod live;
 mod management;
 #[path = "standalone_roundtrip/many_devices.rs"]
 mod many_devices;
+#[path = "standalone_roundtrip/no_caps.rs"]
+mod no_caps;
 #[path = "standalone_roundtrip/public.rs"]
 mod public;
 #[path = "standalone_roundtrip/side_by_side.rs"]

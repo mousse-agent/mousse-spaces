@@ -8,6 +8,7 @@ mod log;
 mod member_keys;
 pub use genesis::{GenesisStatus, OwnerTransfer};
 pub use log::LogPage;
+pub use owner::OwnerPages;
 mod outline;
 pub mod owner;
 mod pairing;
@@ -110,6 +111,14 @@ pub fn random<const N: usize>() -> Result<[u8; N]> {
 /// minutes). Applies to the whole process.
 pub fn set_feature_probe_interval(interval: std::time::Duration) {
     transport::legacy::set_interval(interval);
+}
+
+/// Tests only (feature `test-hooks`): declare `names` in `hello` instead of
+/// this client's feature names, for connections made on the calling thread
+/// (`None` restores them).
+#[cfg(feature = "test-hooks")]
+pub fn set_hello_names_on_this_thread(names: Option<&'static [&'static str]>) {
+    transport::names::set_test_order(names);
 }
 
 pub fn now() -> Result<u64> {
@@ -235,7 +244,7 @@ impl Endpoint {
             reach: Reach::Any,
         };
         let client = random()?;
-        let (_, mut response) = Box::pin(Transport::hello_via(&probe, client, false, dial)).await?;
+        let (_, mut response) = Box::pin(Transport::hello_via(&probe, client, None, dial)).await?;
         let raw = response.bytes(1)?;
         let server = wire::Challenge::named_server(&raw).map_err(|_| Error::Trust)?;
         let named: [u8; 32] = Sha256::digest(server.as_bytes()).into();
@@ -1038,6 +1047,15 @@ pub struct History {
     pub head: u64,
     /// Sequences up to this one were purged by retention.
     pub floor: u64,
+}
+impl History {
+    /// The `before` cursor of the next older page, or `None` once this page
+    /// reaches the channel's first message or its retention floor. Paging
+    /// with it reads a channel to its floor, however long it is.
+    pub fn older(&self) -> Option<u64> {
+        let oldest = self.rows.iter().map(|r| r.seq).min()?;
+        (oldest > self.floor.saturating_add(1)).then_some(oldest)
+    }
 }
 pub struct InFlight<'s> {
     transport: &'s mut Transport,

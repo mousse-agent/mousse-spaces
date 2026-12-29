@@ -294,8 +294,7 @@ revision at key 3: pages of different revisions are not one list.
 `Client::channel_info` joins these pages; `Client::channel_state` reads the
 channel without them. Without key 2, `channel.info` and `bot.pending` answer
 `update_required` once a list passes 256 entries, the most an older client
-reads. A list is never cut short. Reading pages does not count toward a
-socket's 256 messages.
+reads. A list is never cut short.
 
 A server that names `unread-own` in `challenge` key 2 answers
 `channel.unread` `{1: [[channelId, after], ...]}` (1–512 entries) with
@@ -412,8 +411,8 @@ for a different Group. There is no fixed limit on signed-in or live devices.
 When sizing the file descriptor limit (`ulimit -n`, `LimitNOFILE=`), count
 one per socket and allow for each open database and its `-wal` and `-shm`
 files. If the system runs out of descriptors, new sockets wait and connected
-devices stay. Each socket allows 256 messages besides list pages, one outstanding
-request, a 60-second idle timeout and a 5-second write timeout.
+devices stay. A socket has no limit on how many requests it sends; it has one
+outstanding request at a time, a 60-second idle timeout and a 5-second write timeout.
 It caps creation at 64 catalog entries. A Group has no limit on people, bots,
 devices, messages or live invites. A standalone Group without an installed
 policy can be written in for as long as the disk has room; a host policy sets
@@ -614,8 +613,12 @@ short-lived `ManagedGrant` from the receipt, policy, device public key and
 monotonic deadline. Call `store.initialize(grant, op, name, display)` only
 for the verified creator. This commits the owner and `general` together.
 Retry the same operation to obtain the same IDs. After the host confirms
-activation it can use `store.authorized(grant)` for enrolled devices. Each
-transaction checks the grant deadline and current device permissions.
+activation it calls `store.open_or_bind(grant, now)` when a device opens a
+session. It binds a new key of the pass's Mousse ID (`person_ref`) to that
+person's one active member, as [`spec/pass.md`](spec/pass.md) describes;
+there is no setting to turn this off. `store.authorized(grant)` rechecks an
+enrolled device and never binds. Each transaction checks the grant deadline
+and current device permissions.
 
 After interruption, repeat the exact request. The store resumes the reserved
 slot, checks the file binding, policy and stage or creation receipt, and repeats pending
@@ -658,7 +661,7 @@ those that `listen`. Unknown fields in a request are refused.
 |---|---|
 | stage | `{1: "stage", 2: spaceId (16 bytes), 3: epoch (uint), 4: receipt (bytes, at most 2048)}` |
 | settle | `{1: "settle", 2: spaceId, 3: epoch, 4: "inspect" or "roster" or "cancel" or "expire"}` |
-| settle (roster part) | `{1: "settle", 2: spaceId, 3: epoch, 4: "roster", 5: from (uint)}` |
+| settle (roster part) | `{1: "settle", 2: spaceId, 3: epoch, 4: "roster", 5: cursor (uint)}` |
 | deny | `{1: "deny", 2: endpointRef (32 bytes), 3: untilMs (uint)}` |
 | undeny | `{1: "undeny", 2: endpointRef (32 bytes)}` |
 | listen | `{1: "listen"}` |
@@ -688,7 +691,7 @@ way, so an expired receipt gets `invalid_receipt`; ask Plus for a fresh one.
 
 Error codes: `invalid_request`, `invalid_receipt`, `stage_refused` (the
 store refused it, for example another epoch or job for this Space), `busy`,
-`storage_unavailable`, `deny_list_full`, `too_large`, `invalid_files` and `not_managed`.
+`storage_unavailable`, `too_large`, `invalid_files` and `not_managed`.
 Except for `deny` and `reload`, a request that could not start within 5 seconds, as its Space or every
 thread was in use, answers `busy`: it did nothing and won't later. One that
 started is answered when it ends. `reload` waits for a thread however long it takes. Retry `stage` with the same receipt
@@ -749,9 +752,10 @@ until it answers `denied`. `untilMs` must
 lie in the future and at most 30 days ahead. A later `deny` can only extend
 a denial; `undeny` lifts it for new passes only. Every `deny` gets a
 sequence number, and a session admitted before it closes even if the
-denial is lifted again before the session notices. At most 4096 denials are kept; expired ones are
-dropped first, and `deny_list_full` is returned when none can be. The list
-is held in memory: the supervisor re-sends live denials after a restart.
+denial is lifted again before the session notices. There is no limit on how
+many denials are held: each is dropped once it ends, and its sequence number
+11 minutes after it was made (a session renews its pass within 10 minutes and
+then needs only later denials). The list is held in memory: the supervisor re-sends live denials after a restart.
 
 The roster lists active
 members by the pass `personRef` (key 7) recorded when they were admitted (the
@@ -763,11 +767,17 @@ when its owner is removed, it is disabled or its runner device is revoked.
 leave, removal, role change, bot registration or removal, device revocation,
 recording or removing a person reference)
 and never decreases; `epoch`, `seq` and both lists are read in one store
-transaction. A roster larger than 256 KiB answers `too_large`, never a
-truncated list. Read it in parts then: ask with key 5 set to 0, and again with
-the `next` at key 7 of each reply until a reply has none. A part holds up to
-3,000 rows, members before bots. Parts with the same `seq` make up one
-snapshot; when `seq` changes in between, start again at 0. Person references are never shown to clients. Space files
+transaction. A roster has no size limit. Asked whole, one whose reply would
+pass 256 KiB answers `too_large`, never a truncated list. Read it in parts
+then: ask with key 5 set to 0, and again with the `next` at key 7 of each
+reply until a reply has none; every row comes back once, in order. A part holds up to
+3,000 rows, members before bots, and costs the same wherever it starts. The
+cursor is opaque: pass `next` back unchanged and never compute one (a row
+count is not a cursor). Any non-zero cursor may answer `invalid_request`:
+one the roster did not give, one from an older server, or one above
+2^63 − 1. Then start again at 0.
+Parts with the same `seq` make up one snapshot; when `seq` changes in
+between, or a cursor answers `invalid_request` after a change, start again at 0. Person references are never shown to clients. Space files
 staged or initialized before this bookkeeping existed gain it the next time
 the store opens them; their earlier members have no person reference.
 

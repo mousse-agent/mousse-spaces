@@ -27,6 +27,7 @@ mod approvals_live;
 mod asks_live;
 mod authority;
 mod handoff;
+mod history;
 mod outbox;
 mod owner;
 mod owner_ops;
@@ -47,6 +48,7 @@ mod requests_live;
 mod tests;
 mod tools;
 mod transfer;
+mod transfer_scan;
 mod unread;
 mod wake;
 

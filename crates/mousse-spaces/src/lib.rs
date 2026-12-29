@@ -25,8 +25,7 @@ pub use dispatch::{Assignment, Assignments, Managed};
 use dispatch::{Backend, EffectiveDeadline, Engine, State, Subscription};
 use futures_util::{SinkExt, StreamExt};
 pub use live::{
-    seal, Denials, DenyError, Issuers, ASSIGNMENTS_FORMAT, DENY_MAX, DENY_MAX_MS,
-    ISSUER_KEYS_FORMAT,
+    seal, Denials, DenyError, Issuers, ASSIGNMENTS_FORMAT, DENY_MAX_MS, ISSUER_KEYS_FORMAT,
 };
 use spaces_core::{
     wire::{Frame, MESSAGE, PATH, PROTOCOL},
@@ -65,8 +64,6 @@ const SIGNING_IN: usize = 64;
 /// How long to wait before accepting again when the system has no room for
 /// another socket.
 const ACCEPT_AGAIN: Duration = Duration::from_millis(100);
-/// Requests one socket may send, besides pages of a list and parts of a command.
-const MESSAGES: usize = 256;
 /// How long one event may wait for a subscriber's socket. A subscriber that
 /// falls further behind loses its connection and resumes from its cursors.
 const EVENT_SEND: Duration = Duration::from_secs(2);
@@ -89,7 +86,6 @@ pub struct Server {
     fences: Fences,
     /// A managed server's deny list; a denied session closes at once.
     denials: Option<Denials>,
-    finds: Finds,
     /// Tells the supervisor which Spaces changed.
     hooks: hooks::Hooks,
 }
@@ -473,7 +469,6 @@ impl Server {
             read_wakes: ReadWakes::default(),
             live: LiveLimits::default(),
             fences: Fences::default(),
-            finds: Finds::default(),
         })
     }
     /// The owner-only local admin interface of a managed server.
@@ -577,9 +572,7 @@ impl Server {
                                 limits: self.live.clone(),
                                 fences: self.fences.clone(),
                                 denials: self.denials.clone(),
-                                finds: self.finds.clone(),
                                 hooks: self.hooks.clone(),
-                                peer: peer.ip(),
                                 place,
                             },
                         ));
@@ -595,36 +588,13 @@ impl Server {
 }
 
 /// Live-delivery state shared by every connection of a server.
-/// At most FIND_LIMIT request lookups per source address per minute. Each
-/// lookup also consumes the connection's only challenge.
-const FIND_LIMIT: u32 = 20;
-#[derive(Clone, Default)]
-struct Finds(
-    Arc<std::sync::Mutex<std::collections::HashMap<std::net::IpAddr, (std::time::Instant, u32)>>>,
-);
-impl Finds {
-    fn allow(&self, peer: std::net::IpAddr) -> bool {
-        let mut map = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        let now = std::time::Instant::now();
-        map.retain(|_, (start, _)| now.duration_since(*start) < Duration::from_secs(60));
-        if map.len() >= 4096 && !map.contains_key(&peer) {
-            return false;
-        }
-        let entry = map.entry(peer).or_insert((now, 0));
-        entry.1 += 1;
-        entry.1 <= FIND_LIMIT
-    }
-}
-
 struct Shared {
     changes: GroupWakes,
     read_wakes: ReadWakes,
     limits: LiveLimits,
     fences: Fences,
     denials: Option<Denials>,
-    finds: Finds,
     hooks: hooks::Hooks,
-    peer: std::net::IpAddr,
     /// This socket's place among those still signing in.
     place: OwnedSemaphorePermit,
 }
@@ -677,9 +647,7 @@ async fn session(
         limits,
         fences,
         denials,
-        finds,
         hooks,
-        peer,
         place,
     } = shared;
     let mut place = Some(place);
@@ -706,9 +674,7 @@ async fn session(
         Backend::Standalone { .. } => (None, None),
     };
     let mut closed = engine.closed.subscribe();
-    let mut left = MESSAGES;
-    while left > 0 {
-        left -= 1;
+    loop {
         let idle = tokio::time::Instant::now() + Duration::from_secs(60);
         let expiry = match state.effective_deadline(assignments.as_ref()) {
             EffectiveDeadline::None => None,
@@ -871,25 +837,6 @@ async fn session(
             .await;
             return;
         };
-        // Each page of a large roster, and part of a large save, is its own request.
-        if matches!(
-            frame.kind.as_str(),
-            "channel.list" | "group.roster" | "channel.roster" | "bot.pending" | "command.part"
-        ) {
-            left += 1;
-        }
-        if frame.kind == "pending.find" && !finds.allow(peer) {
-            use spaces_core::wire::{pack, text, Value::Uint};
-            let busy = Frame {
-                id: frame.id,
-                group: frame.group,
-                kind: "error".into(),
-                body: pack(vec![(1, text("busy")), (2, Uint(1))]),
-            };
-            let raw = Message::Binary(busy.encode().into());
-            let _ = timeout(DEADLINE, socket.send(raw)).await;
-            return;
-        }
         if frame.kind == "subscribe" {
             // Register before the first poll so no commit is missed.
             let group = established(&state, &frame);
@@ -1814,6 +1761,78 @@ mod tests {
         );
         assert_eq!(auth.kind, "ok");
         state
+    }
+
+    /// A `hello` takes any number of feature names that fits a `CONTROL`
+    /// frame, still honours a known name after many unknown ones, and the
+    /// challenge says so with `hello-names-v1`. A larger `hello` is refused.
+    #[test]
+    fn hello_takes_more_than_sixteen_names_within_a_control_frame() {
+        use spaces_core::wire::{
+            bytes, pack, Fields, Value, CONTROL, FEATURE_HELLO_NAMES, FEATURE_LIVE_REAUTH,
+            OLD_HELLO_NAMES,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine {
+            backend: Backend::standalone(Service::open(dir.path()).unwrap(), None),
+            signing: SoftwareKey::from_secret_bytes(&[1; 32]).unwrap(),
+            closed: tokio::sync::broadcast::channel(4).0,
+            hooks: Default::default(),
+            turns: Default::default(),
+            work: Default::default(),
+        };
+        let hello = |names: Vec<Value>| {
+            let mut state = State::New;
+            let reply = engine.respond(
+                &mut state,
+                Frame {
+                    id: [1; 16],
+                    group: None,
+                    kind: "hello".into(),
+                    body: pack(vec![
+                        (1, bytes(&[9; 32])),
+                        (2, Value::Array(vec![Value::Uint(1)])),
+                        (3, Value::Array(names)),
+                    ]),
+                },
+            );
+            (reply, state)
+        };
+        let echoed = |reply: &Frame| -> Vec<String> {
+            let Some(Value::Array(names)) = Fields::decode(&reply.body).unwrap().optional(2) else {
+                panic!("challenge echoes features");
+            };
+            names
+                .into_iter()
+                .map(|n| match n {
+                    Value::Text(t) => t,
+                    other => panic!("feature name {other:?}"),
+                })
+                .collect()
+        };
+        for unknown in [OLD_HELLO_NAMES, OLD_HELLO_NAMES * 4] {
+            let mut names: Vec<Value> = (0..unknown)
+                .map(|i| Value::Text(format!("future-{i}")))
+                .collect();
+            names.push(Value::Text(FEATURE_LIVE_REAUTH.into()));
+            let (reply, state) = hello(names);
+            assert_eq!(reply.kind, "challenge", "{} names", unknown + 1);
+            let echoed = echoed(&reply);
+            assert!(echoed.iter().any(|n| n == FEATURE_HELLO_NAMES));
+            assert!(echoed.iter().any(|n| n == FEATURE_LIVE_REAUTH));
+            assert!(matches!(state, State::Challenged(_, f) if f.live_reauth));
+        }
+        // No names at all: still echoed, so a client learns it on any hello.
+        let (reply, _) = hello(Vec::new());
+        assert!(echoed(&reply).iter().any(|n| n == FEATURE_HELLO_NAMES));
+        // Past the frame bound: refused, as any oversized control frame.
+        let name = "x".repeat(64);
+        let over = (0..CONTROL / 64 + 1)
+            .map(|_| Value::Text(name.clone()))
+            .collect();
+        let (reply, state) = hello(over);
+        assert_eq!(reply.kind, "error");
+        assert!(!matches!(state, State::Challenged(..)));
     }
 
     /// Private frames and bot keys are served only to a session that

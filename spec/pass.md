@@ -74,7 +74,15 @@ A valid pass does not authorize by itself. The node then requires:
 - the auth proof's signed record to carry SHA-256 of the envelope bytes, so a pass works only with the proving device on this connection;
 - a staged assignment for spaceId at that epoch whose limits equal the pass's (policyVersion → version, members → max people, storageBytes → max bytes, mode `read_only` → read-only). A difference fails closed;
 - for `initialize`, the creationOpId to equal the operation ID in the request, and the staged file to be unclaimed or initialized by the same operation;
-- for `open`, the device to be an enrolled, active member of the Space;
+- for `open`, the device to be an enrolled, active member of the Space.
+  Membership belongs to the Mousse ID: a device key the Space does not know
+  yet is bound to the one active member whose personRef equals the pass's,
+  with that member's roles and channel access and no join request, approval
+  or member revision change. The node refuses the key instead when its
+  endpointRef was revoked or is already bound to another key, when it is a
+  bot key, or when no active member, or more than one, has that personRef.
+  Revoking an endpoint stops only that device; removing the member stops
+  every device;
 - for `join`, inviteId to equal the invite in the request. The node then
   decides admission from its own invite and roster state exactly as a
   standalone server does (a live invite, pending approval);

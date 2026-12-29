@@ -497,7 +497,7 @@ fn pre_lifecycle_foreign_binding_is_untouched() {
 }
 
 #[test]
-fn auto_bind_flag_reinstall_ambiguous_duplicates_backfill_and_cap() {
+fn auto_bind_reinstall_ambiguous_duplicates_backfill_and_cap() {
     use spaces_core::Command;
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("volume");
@@ -548,16 +548,16 @@ fn auto_bind_flag_reinstall_ambiguous_duplicates_backfill_and_cap() {
         .unwrap();
     drop(db);
 
-    // Flag OFF refuses unknown key even with valid person_ref.
+    // A per-request recheck never binds an unknown key, even of the same person.
     let dev2 = key(11);
     assert!(matches!(
-        store.open_or_bind(make_grant(&dev2, [0x70; 32], [0xe2; 32]), false, 1_000),
+        store.authorized(make_grant(&dev2, [0x70; 32], [0xe2; 32])),
         Err(Error::Policy(spaces_core::Error::Denied))
     ));
 
-    // Flag ON binds dev2 to the same member without bumping space.revision.
+    // Open binds dev2 to the same member without bumping space.revision.
     let s2 = store
-        .open_or_bind(make_grant(&dev2, [0x70; 32], [0xe2; 32]), true, 1_000)
+        .open_or_bind(make_grant(&dev2, [0x70; 32], [0xe2; 32]), 1_000)
         .unwrap();
     assert_eq!(s2.view().unwrap().people.unwrap().me, created.owner);
     let db = Connection::open(&path).unwrap();
@@ -587,11 +587,7 @@ fn auto_bind_flag_reinstall_ambiguous_duplicates_backfill_and_cap() {
     // Reinstall on the same active endpoint_ref with a new key is refused.
     let dev2_reinstall = key(12);
     assert!(matches!(
-        store.open_or_bind(
-            make_grant(&dev2_reinstall, [0x70; 32], [0xe2; 32]),
-            true,
-            1_001
-        ),
+        store.open_or_bind(make_grant(&dev2_reinstall, [0x70; 32], [0xe2; 32]), 1_001),
         Err(Error::Policy(spaces_core::Error::Denied))
     ));
 
@@ -629,15 +625,11 @@ fn auto_bind_flag_reinstall_ambiguous_duplicates_backfill_and_cap() {
     );
     drop(db);
     assert!(matches!(
-        store.open_or_bind(make_grant(&dev2, [0x70; 32], [0xe2; 32]), true, 1_002),
+        store.open_or_bind(make_grant(&dev2, [0x70; 32], [0xe2; 32]), 1_002),
         Err(Error::Policy(spaces_core::Error::Denied))
     ));
     assert!(matches!(
-        store.open_or_bind(
-            make_grant(&dev2_reinstall, [0x70; 32], [0xe2; 32]),
-            true,
-            1_002
-        ),
+        store.open_or_bind(make_grant(&dev2_reinstall, [0x70; 32], [0xe2; 32]), 1_002),
         Err(Error::Policy(spaces_core::Error::Denied))
     ));
 
@@ -667,12 +659,12 @@ fn auto_bind_flag_reinstall_ambiguous_duplicates_backfill_and_cap() {
     drop(db);
     // Backfill refuses endpoint_ref already bound to another row (dev2).
     assert!(matches!(
-        store.open_or_bind(make_grant(&legacy, [0x71; 32], [0xe2; 32]), false, 1_003),
+        store.open_or_bind(make_grant(&legacy, [0x71; 32], [0xe2; 32]), 1_003),
         Err(Error::Policy(spaces_core::Error::Denied))
     ));
-    // Backfill succeeds with fresh endpoint_ref even with auto_bind OFF.
+    // Backfill succeeds with a fresh endpoint_ref.
     assert!(store
-        .open_or_bind(make_grant(&legacy, [0x71; 32], [0xe3; 32]), false, 1_004)
+        .open_or_bind(make_grant(&legacy, [0x71; 32], [0xe3; 32]), 1_004)
         .is_ok());
 
     // Ambiguous duplicate active person_ref pauses auto-bind.
@@ -692,7 +684,7 @@ fn auto_bind_flag_reinstall_ambiguous_duplicates_backfill_and_cap() {
     .unwrap();
     drop(db);
     assert!(matches!(
-        store.open_or_bind(make_grant(&key(14), [0x71; 32], [0xe4; 32]), true, 1_005),
+        store.open_or_bind(make_grant(&key(14), [0x71; 32], [0xe4; 32]), 1_005),
         Err(Error::Policy(spaces_core::Error::Denied))
     ));
 
@@ -731,7 +723,6 @@ fn auto_bind_flag_reinstall_ambiguous_duplicates_backfill_and_cap() {
                 limits: ro_limits,
                 ..make_grant(&key(15), [0x70; 32], [0xe5; 32])
             },
-            true,
             1_006
         )
         .is_ok());
@@ -741,7 +732,6 @@ fn auto_bind_flag_reinstall_ambiguous_duplicates_backfill_and_cap() {
                 limits: ro_limits,
                 ..make_grant(&key(16), [0x70; 32], [0xe6; 32])
             },
-            true,
             1_007
         )
         .is_ok());
@@ -880,12 +870,12 @@ fn revoke_endpoint_cancels_pending_disables_bots_reports_legacy_and_recovers_own
     assert_eq!(out_owner.disabled_bots, 1);
     assert_eq!(out_owner.unmapped_legacy_devices, 1);
     assert!(matches!(
-        store.open_or_bind(make_grant(&owner, [0x70; 32], [0xe1; 32]), true, 4_001),
+        store.open_or_bind(make_grant(&owner, [0x70; 32], [0xe1; 32]), 4_001),
         Err(Error::Policy(spaces_core::Error::Denied))
     ));
     let recovered = key(24);
     let rec_session = store
-        .open_or_bind(make_grant(&recovered, [0x70; 32], [0xe9; 32]), true, 4_002)
+        .open_or_bind(make_grant(&recovered, [0x70; 32], [0xe9; 32]), 4_002)
         .unwrap();
     let me = rec_session.view().unwrap().people.unwrap();
     assert_eq!(me.me, created.owner);
@@ -984,7 +974,7 @@ fn person_refs_cleanup_rejoin_and_active_duplicate_migration() {
         .revoke_endpoint(req.space_id, [0xee; 32], 999)
         .unwrap();
     assert!(matches!(
-        store.open_or_bind(make_grant(&key(31), [0x77; 32], [0xe2; 32]), true, 1_000),
+        store.open_or_bind(make_grant(&key(31), [0x77; 32], [0xe2; 32]), 1_000),
         Err(Error::Policy(spaces_core::Error::Denied))
     ));
     let db = Connection::open(&path).unwrap();
@@ -1270,4 +1260,206 @@ fn a_staged_space_has_the_right_total_from_its_first_row() {
     assert_eq!(full, req.limits.max_bytes);
     let count = "SELECT count(*) FROM temp.sqlite_schema WHERE name='usage_stale'";
     assert_eq!(total(count), 0, "the full count agrees");
+}
+
+// A roster is read in parts of only their own rows, members in personRef
+// order before bots in key order, with no total cap and no part that loads
+// or sorts the whole roster.
+#[test]
+fn a_roster_part_reads_only_its_own_rows() {
+    const MEMBERS: u32 = 10_000;
+    const BOTS: u32 = 5;
+    const PART: usize = 3_000;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("volume");
+    fs::create_dir(&root).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let store = ManagedStore::open(&root).unwrap();
+    let req = request();
+    let receipt = store.stage(req).unwrap();
+    let owner = key(5);
+    let grant = ManagedGrant {
+        receipt,
+        limits: req.limits,
+        device: owner.public_key(),
+        deadline: std::time::Instant::now() + std::time::Duration::from_secs(60),
+        person_ref: [0x70; 32],
+        endpoint_ref: [1; 32],
+    };
+    store.initialize(grant, [3; 16], "Team", "Ada").unwrap();
+    // Person refs in reverse of insertion, so the order comes from the read.
+    let person = |n: u32| {
+        let mut p = [0x80; 32];
+        p[..4].copy_from_slice(&(u32::MAX - n).to_be_bytes());
+        p
+    };
+    let id = |tag: u8, n: u32| {
+        let mut id = [tag; 16];
+        id[..4].copy_from_slice(&n.to_be_bytes());
+        id
+    };
+    let bot_pub = |n: u32| {
+        let mut secret = [0x40; 32];
+        secret[..4].copy_from_slice(&n.to_be_bytes());
+        let k = crate::SoftwareKey::from_secret_bytes(&secret).unwrap();
+        k.public_key().as_bytes().to_vec()
+    };
+    store
+        .opened
+        .hold(req.space_id, |held| {
+            store.with_held(held, receipt, |db| {
+                let tx = db.transaction()?;
+                for n in 0..MEMBERS {
+                    tx.execute(
+                        "INSERT INTO members(id,display,role) VALUES(?1,'P','member')",
+                        [id(0xa0, n)],
+                    )?;
+                    tx.execute(
+                        "INSERT INTO person_refs(member_id,person_ref) VALUES(?1,?2)",
+                        rusqlite::params![id(0xa0, n), person(n)],
+                    )?;
+                }
+                for n in 0..BOTS {
+                    let mut device = [0xd0; 65];
+                    device[..4].copy_from_slice(&n.to_be_bytes());
+                    tx.execute(
+                        "INSERT INTO devices(id,member_id,pub) VALUES(?1,?2,?3)",
+                        rusqlite::params![id(0xd0, n), id(0xa0, n), device.as_slice()],
+                    )?;
+                    tx.execute(
+                        "INSERT INTO bots(id,name,pub,owner,runner) VALUES(?1,'b',?2,?3,?4)",
+                        rusqlite::params![id(0xb0, n), bot_pub(n), id(0xa0, n), id(0xd0, n)],
+                    )?;
+                }
+                tx.commit()?;
+                Ok(())
+            })
+        })
+        .unwrap();
+    let whole = store.roster(req.space_id).unwrap().unwrap();
+    assert_eq!(whole.members.len(), MEMBERS as usize + 1);
+    assert_eq!(whole.bots.len(), BOTS as usize);
+    let part = |cursor: u64| match store
+        .settle_roster_part(req.space_id, req.epoch, 0, cursor, PART)
+        .unwrap()
+    {
+        Settlement::RosterPart(p) => p,
+        _ => panic!("not a roster part"),
+    };
+    let cursor_part = |cursor: u64| match store
+        .settle_roster_part(req.space_id, req.epoch, 0, cursor, 2_001)
+        .unwrap()
+    {
+        Settlement::RosterPart(p) => p.unwrap(),
+        _ => panic!("not a roster part"),
+    };
+    // Every part, wherever it starts, seeks to its first row: its steps stay
+    // near those of the first part and never grow with what came before.
+    let read_all = || {
+        let (mut members, mut bots, mut cursor, mut steps) = (vec![], vec![], 0, vec![]);
+        let mut seq = None;
+        loop {
+            let p = part(cursor).unwrap();
+            assert_eq!(
+                *seq.get_or_insert(p.roster.seq),
+                p.roster.seq,
+                "one snapshot"
+            );
+            assert!(p.roster.members.len() + p.roster.bots.len() <= PART);
+            let (member_steps, sorts, returned) = part_reads::LAST.get();
+            assert_eq!(sorts, 0, "a part sorted the roster");
+            assert!(returned <= PART + 1);
+            steps.push(member_steps);
+            members.extend(p.roster.members);
+            bots.extend(p.roster.bots);
+            match p.next {
+                Some(next) => cursor = next,
+                None => break,
+            }
+        }
+        (members, bots, steps)
+    };
+    let (members, bots, steps) = read_all();
+    assert_eq!(steps.len(), 4);
+    assert_eq!(members, whole.members, "complete, in order, once each");
+    assert_eq!(bots, whole.bots);
+    // About 16 steps a row returned: the late parts cost no more than the
+    // first, where OFFSET paging cost the first plus every row before.
+    let first = steps[0];
+    assert!(
+        first < 20 * (PART as i32 + 1),
+        "{first} steps for the first part"
+    );
+    assert!(
+        steps[2] <= first + 100,
+        "a late part took {} steps",
+        steps[2]
+    );
+    // A part that starts among the bots seeks there too, without counting
+    // members, and the last part's bot read stays small.
+    let (bot_steps, bot_sorts) = part_reads::BOTS.get();
+    assert_eq!(bot_sorts, 0);
+    assert!(bot_steps < 2_000, "{bot_steps} steps to read {BOTS} bots");
+
+    // Parts of 2,001 rows end inside the bots: the last part holds one bot
+    // and starts from a bot cursor.
+    let (mut cursor, mut tail) = (0, None);
+    while let Some(next) = cursor_part(cursor).next {
+        cursor = next;
+        tail = Some(cursor_part(cursor));
+    }
+    let tail = tail.unwrap();
+    assert!(tail.roster.members.is_empty());
+    assert_eq!(tail.roster.bots, whole.bots[4..]);
+    assert_eq!(part_reads::BOTS.get().1, 0);
+
+    // Cursors this roster never gave are refused, never read as a position.
+    assert_eq!(part(1 << 63), None, "above i64::MAX");
+    assert_eq!(part(u64::MAX), None);
+    assert_eq!(part((1 << 62) | (1 << 61)), None, "bot row 0");
+    assert_eq!(part((1 << 61) | 9_999_999), None, "no such member row");
+    // A row index from an older server is refused, never read as a rowid,
+    // even where a member with that rowid exists: the reader restarts at 0.
+    for legacy in [1, 3_000, 6_000, 10_000, 1 << 62] {
+        assert_eq!(part(legacy), None, "old cursor {legacy}");
+    }
+
+    // The roster changes between parts: `seq` moves, the old cursor may name
+    // a row that has gone, and a read from 0 again is whole and consistent.
+    let first_part = part(0).unwrap();
+    let cursor = first_part.next.unwrap();
+    store
+        .opened
+        .hold(req.space_id, |held| {
+            store.with_held(held, receipt, |db| {
+                let tx = db.transaction()?;
+                // The row the cursor names leaves, and someone joins.
+                tx.execute(
+                    "DELETE FROM person_refs WHERE rowid=?",
+                    [i64::try_from(cursor & ((1 << 61) - 1)).unwrap()],
+                )?;
+                tx.execute(
+                    "INSERT INTO members(id,display,role) VALUES(?1,'P','member')",
+                    [id(0xa0, MEMBERS)],
+                )?;
+                tx.execute(
+                    "INSERT INTO person_refs(member_id,person_ref) VALUES(?1,?2)",
+                    rusqlite::params![id(0xa0, MEMBERS), person(MEMBERS)],
+                )?;
+                tx.commit()?;
+                Ok(())
+            })
+        })
+        .unwrap();
+    assert_eq!(part(cursor), None, "a cursor whose row went is refused");
+    let changed = store.roster(req.space_id).unwrap().unwrap();
+    assert!(changed.seq > first_part.roster.seq);
+    let (members, bots, _) = read_all();
+    assert_eq!(members, changed.members);
+    assert_eq!(bots, changed.bots);
+    assert_eq!(members.len(), MEMBERS as usize + 1);
 }
