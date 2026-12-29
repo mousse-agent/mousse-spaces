@@ -234,6 +234,10 @@ fn every_change_keeps_the_total_equal_to_the_full_count() {
         Ok(())
     });
     check("replied");
+    // A reaction, with the tables that come with the first one. Its message
+    // is purged below, and the reaction with it.
+    mina.react(a.general, [1; 16], Some("👍"), old).unwrap();
+    check("reacted");
     // Files: one sent with a message that retention purges, one left unsent.
     let file = "Grüße".as_bytes().to_vec();
     let sha: [u8; 32] = <sha2::Sha256 as sha2::Digest>::digest(&file).into();
