@@ -1,7 +1,7 @@
 //! Files in Group channel messages (`files-v1`): upload, send with a signed
 //! file record, and read back. Only when the server echoed `files-v1`;
 //! else each call answers `update_required` and sends nothing.
-use crate::{random, Client, Draft, Error, InFlight, Result};
+use crate::{random, transport::Transport, Client, Draft, Error, InFlight, Result};
 use spaces_core::{
     wire::{
         bytes, count,
@@ -43,6 +43,40 @@ fn upload(mut f: Fields, size: Option<u64>) -> Result<Upload> {
         return Err(Error::Invalid);
     }
     Ok(up)
+}
+
+/// One `file.read`, checked against the request.
+pub(crate) async fn read(
+    transport: &mut Transport,
+    channel: Id,
+    message: Id,
+    index: u64,
+    offset: u64,
+) -> Result<FileBytes> {
+    let body = pack(vec![
+        (1, bytes(&channel)),
+        (2, bytes(&message)),
+        (3, Uint(index)),
+        (4, Uint(offset)),
+    ]);
+    let mut f = transport.exchange("file.read", body, "ok").await?;
+    let out = FileBytes {
+        offset: count(&mut f, 1)?,
+        size: count(&mut f, 2)?,
+        sha256: f.fixed(3)?,
+        data: f.bytes(4)?,
+        more: flag(&mut f, 5)?,
+    };
+    f.finish()?;
+    let end = out.offset.checked_add(out.data.len() as u64);
+    if out.offset != offset
+        || out.data.len() > CHUNK
+        || end.is_none_or(|end| end > out.size || out.more != (end < out.size))
+        || (out.more && out.data.is_empty())
+    {
+        return Err(Error::Invalid);
+    }
+    Ok(out)
 }
 
 /// A history or mention row's file record, checked against its message.
@@ -127,34 +161,7 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
         offset: u64,
     ) -> Result<FileBytes> {
         self.files_ready()?;
-        let body = pack(vec![
-            (1, bytes(&channel)),
-            (2, bytes(&message)),
-            (3, Uint(index)),
-            (4, Uint(offset)),
-        ]);
-        let mut f = self
-            .ready()
-            .await?
-            .exchange("file.read", body, "ok")
-            .await?;
-        let out = FileBytes {
-            offset: count(&mut f, 1)?,
-            size: count(&mut f, 2)?,
-            sha256: f.fixed(3)?,
-            data: f.bytes(4)?,
-            more: flag(&mut f, 5)?,
-        };
-        f.finish()?;
-        let end = out.offset.checked_add(out.data.len() as u64);
-        if out.offset != offset
-            || out.data.len() > CHUNK
-            || end.is_none_or(|end| end > out.size || out.more != (end < out.size))
-            || (out.more && out.data.is_empty())
-        {
-            return Err(Error::Invalid);
-        }
-        Ok(out)
+        read(self.ready().await?, channel, message, index, offset).await
     }
 
     /// The signed file record for a prepared message. Any number of files;

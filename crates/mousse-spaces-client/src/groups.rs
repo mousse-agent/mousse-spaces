@@ -14,6 +14,7 @@ mod bots;
 mod commands;
 mod creation;
 mod devices;
+mod files;
 mod genesis;
 mod hosted;
 mod join;
@@ -26,6 +27,8 @@ mod approvals_live;
 #[cfg(test)]
 mod asks_live;
 mod authority;
+#[cfg(test)]
+mod files_live;
 mod handoff;
 mod history;
 mod outbox;
@@ -909,6 +912,9 @@ pub(crate) async fn dispatch(profile: &mut Profile, op: Operation, input: &str) 
         Operation::PrivateDraftsSave => Box::pin(drafts::save(profile, input)).await,
         Operation::Open => open(profile, object(input)?).await,
         Operation::Send => outbox::send(profile, input).await,
+        Operation::FilesBegin => Box::pin(files::begin(profile, input)).await,
+        Operation::FilesPart => Box::pin(files::part(profile, input)).await,
+        Operation::FilesRead => Box::pin(files::read(profile, input)).await,
         Operation::Invite => Box::pin(commands::invite(profile, input)).await,
         Operation::PendingList => Box::pin(commands::pending_list(profile, input)).await,
         Operation::PendingDecide => Box::pin(commands::pending_decide(profile, input)).await,
