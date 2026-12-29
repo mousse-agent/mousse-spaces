@@ -37,9 +37,11 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Securit
 # A keeper and witness in the test process, for integration tests only.
 # Enabled by dev-dependencies, never in a release build.
 test-keeper = []
+# Echo files-v1 before the format floor exists, for tests only.
+files-unfloored = ["spaces-store/files-unfloored"]
 
 [dev-dependencies]
-mousse-spaces = { path = ".", features = ["test-keeper"] }
+mousse-spaces = { path = ".", features = ["test-keeper", "files-unfloored"] }
 spaces-client = { path = "../spaces-client", features = ["test-hooks"] }
 tempfile.workspace = true
 rusqlite = { version = "0.38", features = ["bundled"] }

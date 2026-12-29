@@ -1407,7 +1407,10 @@ impl Session<'_> {
             if let Some(files) = &files {
                 crate::message_files::attach(db, &actor, &m, files, now)?;
             }
-            if let Some(policy) = policy {
+            // No usage cap refuses a message with files (owner decision): its
+            // bytes are already stored and only reported. Text messages keep
+            // the configured check until the limits lane removes it.
+            if let (Some(policy), None) = (policy, &files) {
                 policy.check(db)?;
             }
             Ok(Ack {
@@ -1443,7 +1446,7 @@ impl Session<'_> {
                 "SELECT seq,committed,signed,{},{} FROM messages
                 WHERE channel=? AND seq<? AND seq>? ORDER BY seq DESC LIMIT ?",
                 crate::bots::meta_column(db)?,
-                crate::message_files::record_column(db, "messages")?
+                crate::message_files::record_column_for(db, "messages", &actor)?
             ))?;
             let mut rows = q.query(params![
                 channel,
@@ -1483,7 +1486,7 @@ impl Session<'_> {
                 "SELECT seq,committed,signed,{},{} FROM messages
                 WHERE channel=? AND seq>? ORDER BY seq ASC LIMIT ?",
                 crate::bots::meta_column(db)?,
-                crate::message_files::record_column(db, "messages")?
+                crate::message_files::record_column_for(db, "messages", &actor)?
             ))?;
             let mut rows = q.query(params![
                 channel,

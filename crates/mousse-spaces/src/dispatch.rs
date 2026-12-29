@@ -954,9 +954,10 @@ impl Engine {
                         private: names
                             .iter()
                             .any(|n| matches!(n, Text(t) if t == wire::FEATURE_PRIVATE)),
-                        files: names
-                            .iter()
-                            .any(|n| matches!(n, Text(t) if t == wire::FEATURE_FILES)),
+                        files: crate::files::offered()
+                            && names
+                                .iter()
+                                .any(|n| matches!(n, Text(t) if t == wire::FEATURE_FILES)),
                         reactions: names.iter().any(
                             |n| matches!(n, Text(t) if t == wire::reactions::FEATURE_REACTIONS),
                         ),
@@ -995,8 +996,10 @@ impl Engine {
                 // verified genesis gets none of them.
                 echoed.push(Text(wire::FEATURE_PRIVATE.into()));
                 echoed.push(Text(wire::owner::FEATURE_OWNER_STREAM.into()));
-                // Files: every server that keeps them echoes them.
-                echoed.push(Text(wire::FEATURE_FILES.into()));
+                // Files, only where the store can raise its format floor.
+                if crate::files::offered() {
+                    echoed.push(Text(wire::FEATURE_FILES.into()));
+                }
                 // Always: only a bot that opts in per request gets bots' mentions.
                 echoed.push(Text(wire::FEATURE_BOT_ASKS.into()));
                 let body = pack(vec![

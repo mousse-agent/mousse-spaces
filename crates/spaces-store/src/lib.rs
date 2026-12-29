@@ -33,7 +33,7 @@ pub use managed::{
     Initialization, ManagedGrant, ManagedRoster, ManagedStore, RevokeEndpointOutcome, Settlement,
     StageReceipt, StageRequest,
 };
-pub use message_files::{FileBytes, Upload, UPLOAD_TTL};
+pub use message_files::{files_floor_available, FileBytes, Upload, UPLOAD_TTL};
 mod owner;
 pub use owner::{Commit, Confirm, ConfirmError};
 mod private;
