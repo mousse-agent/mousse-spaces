@@ -2,7 +2,8 @@
 //! the retention floor (c6900c3) does: `hello` decodes fields 1 and 2 and then
 //! requires the map to end, so field 3 is refused with `access_denied` and the
 //! socket closes. It records each `hello` it receives. Switches let it accept
-//! field 3 (a server upgraded in place) or sign its challenge with the wrong
+//! field 3 (a server upgraded in place), accept at most 16 names there (a
+//! server from before `hello-names-v1`) or sign its challenge with the wrong
 //! key (a downgrade attempt by something that is not the server).
 use super::*;
 use futures_util::{SinkExt, StreamExt};
@@ -31,6 +32,11 @@ struct Fixture {
     hellos: Mutex<Vec<Vec<u64>>>,
     /// Accept hello field 3, like a server upgraded in place.
     modern: AtomicBool,
+    /// Accept hello field 3 with at most 16 names, as servers from before
+    /// `hello-names-v1` do.
+    capped: AtomicBool,
+    /// The number of names each `hello` field 3 carried.
+    names: Mutex<Vec<usize>>,
     /// Sign the challenge with a key other than the pinned server key.
     forge: AtomicBool,
 }
@@ -107,7 +113,15 @@ async fn old_server(keys: &Keys) -> (Endpoint, Arc<Fixture>) {
                 let mut f = Fields::decode(&hello.body).unwrap();
                 let client = f.fixed(1).unwrap();
                 f.array(2).unwrap();
-                if !state.modern.load(SeqCst) && f.finish().is_err() {
+                let names = f.optional(3).map(|names| match names {
+                    Value::Array(names) => names.len(),
+                    other => panic!("hello field 3 {other:?}"),
+                });
+                if let Some(n) = names {
+                    state.names.lock().unwrap().push(n);
+                }
+                let fits = names.is_none_or(|n| state.capped.load(SeqCst) && n <= 16);
+                if !state.modern.load(SeqCst) && (!fits || f.finish().is_err()) {
                     let error = pack(vec![(1, text("access_denied")), (2, Value::Uint(0))]);
                     let _ = ws.send(reply(hello.id, None, "error", error)).await;
                     let _ = ws.close(None).await;
@@ -191,4 +205,16 @@ async fn an_unverified_fallback_is_not_remembered() {
     // Nothing was cached: the next session declares the feature again.
     assert!(endpoint.open(&device, [5; 16]).await.is_err());
     assert_eq!(server.hellos()[2], NEW);
+}
+
+#[tokio::test]
+async fn todays_client_opens_a_server_that_takes_sixteen_names() {
+    let keys = Keys::generate();
+    let (endpoint, server) = old_server(&keys).await;
+    server.capped.store(true, SeqCst);
+    let device = key(3);
+    endpoint.open(&device, [5; 16]).await.unwrap();
+    // One hello with every name today's client has, no retry, no reconnect.
+    assert_eq!(server.hellos(), [NEW.to_vec()]);
+    assert_eq!(*server.names.lock().unwrap(), [10]);
 }
