@@ -6,7 +6,8 @@
 //! What this profile keeps: for each upload begun here, its Group, channel,
 //! name, type, size and hash, so a send can build the signed file record
 //! from upload IDs alone, including a retry after a lost reply. The rows go
-//! with the Group. A draft keeps only a digest of its file list (no names), to tell
+//! in the transaction that saves the message's receipt: a later retry is
+//! answered from that receipt, so the names are no longer needed. A draft keeps only a digest of its file list (no names), to tell
 //! a true retry from another message under the same `clientMessageId`.
 use super::{connect, counter, object, Profile};
 use crate::{profile::fixed, Failure, Result, INVALID};
@@ -43,8 +44,85 @@ CREATE TABLE IF NOT EXISTS draft_files (
     PRIMARY KEY(scope,client_id)
 ) STRICT;";
 
+/// Columns added after the first test builds (never released): the signed
+/// text's digest, and once acknowledged, the upload IDs the send named.
+const DRAFT_COLUMNS: [(&str, &str); 2] = [
+    ("text", "BLOB CHECK(text IS NULL OR length(text)=32)"),
+    ("uploads", "BLOB"),
+];
+
 fn tables(db: &Connection) -> Result<()> {
-    Ok(db.execute_batch(TABLES)?)
+    db.execute_batch(TABLES)?;
+    for (column, kind) in DRAFT_COLUMNS {
+        if !has_column(db, "draft_files", column)? {
+            db.execute_batch(&format!(
+                "ALTER TABLE draft_files ADD COLUMN {column} {kind}"
+            ))?;
+        }
+    }
+    // When it was begun or last got bytes. Rows from before have 0 and go.
+    if !has_column(db, "file_uploads", "touched")? {
+        db.execute_batch("ALTER TABLE file_uploads ADD COLUMN touched INTEGER NOT NULL DEFAULT 0")?;
+    }
+    // A name is text: a new row means the next open wipes the file
+    // (`scrub::remove_text`), as a stored message does.
+    if has_table(db, "wiped")? {
+        db.execute_batch(
+            "CREATE TRIGGER IF NOT EXISTS text_in_file_upload AFTER INSERT ON file_uploads
+             BEGIN UPDATE wiped SET clean=0; END;",
+        )?;
+    }
+    expire(db, now_ms())
+}
+
+/// A row begun here with no progress for this long goes, as its upload
+/// does on the server.
+const IDLE: u64 = 24 * 60 * 60 * 1000;
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+fn now_i64() -> i64 {
+    i64::try_from(now_ms()).unwrap_or(i64::MAX)
+}
+
+fn has_table(db: &Connection, name: &str) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?)",
+        [name],
+        |r| r.get(0),
+    )?)
+}
+
+/// Drop rows with no progress for [`IDLE`]. Rows of acknowledged sends are
+/// already gone; these never got a message.
+pub(super) fn expire(db: &Connection, now: u64) -> Result<()> {
+    let cut = i64::try_from(now.saturating_sub(IDLE)).unwrap_or(i64::MAX);
+    db.execute("DELETE FROM file_uploads WHERE touched<?", [cut])?;
+    Ok(())
+}
+
+fn has_column(db: &Connection, table: &str, column: &str) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name=?2)",
+        params![table, column],
+        |r| r.get(0),
+    )?)
+}
+
+fn text_digest(text: &str) -> [u8; 32] {
+    Sha256::new()
+        .chain_update(b"mousse-bridge-draft-text-v1")
+        .chain_update(text)
+        .finalize()
+        .into()
+}
+
+fn joined(uploads: &[Id]) -> Vec<u8> {
+    uploads.concat()
 }
 
 /// The tables this module keeps per Group, for `private::forget`.
@@ -105,8 +183,9 @@ pub(super) async fn begin(profile: &mut Profile, input: &str) -> Result<Value> {
         .await?;
     tables(&profile.db)?;
     profile.db.execute(
-        "INSERT INTO file_uploads VALUES(?1,?2,?3,?4,?5,?6,?7)
-         ON CONFLICT(upload) DO NOTHING",
+        "INSERT INTO file_uploads(upload,scope,channel,name,type,size,sha256,touched)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8)
+         ON CONFLICT(upload) DO UPDATE SET touched=excluded.touched",
         params![
             up.id,
             req.group_id,
@@ -114,7 +193,8 @@ pub(super) async fn begin(profile: &mut Profile, input: &str) -> Result<Value> {
             req.name,
             req.r#type,
             i64::try_from(size).map_err(|_| INVALID)?,
-            sha256
+            sha256,
+            now_i64()
         ],
     )?;
     Ok(upload_json(up))
@@ -139,6 +219,10 @@ pub(super) async fn part(profile: &mut Profile, input: &str) -> Result<Value> {
         )
         .optional()?;
     let scope = scope.ok_or(GONE)?;
+    profile.db.execute(
+        "UPDATE file_uploads SET touched=? WHERE upload=?",
+        params![now_i64(), upload],
+    )?;
     let mut client = connect(&profile.groups, &scope).await?;
     if !client.supports_files() {
         return Err(Failure("update_required"));
@@ -290,21 +374,95 @@ impl SendFiles {
     }
 }
 
-/// Save a new draft's file list, beside its outline.
+/// Save a new draft's file list and the text it signs, beside its outline.
 pub(super) fn save(
     db: &Connection,
     scope: &str,
     token: &str,
     files: Option<&SendFiles>,
+    text: &str,
 ) -> Result<()> {
     if let Some(files) = files {
         tables(db)?;
         db.execute(
-            "INSERT INTO draft_files VALUES(?,?,?)",
-            params![scope, token, files.digest()],
+            "INSERT INTO draft_files(scope,client_id,digest,text) VALUES(?,?,?,?)",
+            params![scope, token, files.digest(), text_digest(text)],
         )?;
     }
     Ok(())
+}
+
+/// In the transaction that saves the receipt: keep which uploads the send
+/// named, and drop their names. A later retry is answered from the receipt.
+pub(super) fn acknowledged(
+    db: &Connection,
+    scope: &str,
+    token: &str,
+    files: &SendFiles,
+) -> Result<()> {
+    tables(db)?;
+    db.execute(
+        "UPDATE draft_files SET uploads=? WHERE scope=? AND client_id=?",
+        params![joined(&files.uploads), scope, token],
+    )?;
+    for id in &files.uploads {
+        db.execute("DELETE FROM file_uploads WHERE upload=?", [id])?;
+    }
+    Ok(())
+}
+
+/// Whether a retry of an acknowledged file send is that send: the same
+/// text, and either the very upload IDs it named or, after a restart, new
+/// uploads begun here for the same file list. Reads only `client.sqlite`.
+pub(super) fn same_acknowledged(
+    db: &Connection,
+    scope: &str,
+    token: &str,
+    channel: Id,
+    raw: &[String],
+    text: &str,
+) -> Result<bool> {
+    if raw.is_empty() || !same_table(db)? {
+        return Ok(false);
+    }
+    tables(db)?;
+    let stored = db
+        .query_row(
+            "SELECT digest,text,uploads FROM draft_files WHERE scope=? AND client_id=?",
+            params![scope, token],
+            |r| {
+                Ok((
+                    r.get::<_, [u8; 32]>(0)?,
+                    r.get::<_, Option<[u8; 32]>>(1)?,
+                    r.get::<_, Option<Vec<u8>>>(2)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((digest, signed_text, uploads)) = stored else {
+        return Ok(false);
+    };
+    let effective = if text.trim().is_empty() {
+        fallback_text(raw.len())
+    } else {
+        text.to_owned()
+    };
+    if signed_text.is_some_and(|t| t != text_digest(&effective)) {
+        return Ok(false);
+    }
+    let ids = raw
+        .iter()
+        .map(|entry| fixed::<16>(entry))
+        .collect::<Result<Vec<Id>>>()?;
+    if uploads.as_deref() == Some(&joined(&ids)[..]) {
+        return Ok(true);
+    }
+    // New uploads after a restart: the same file list.
+    match SendFiles::of(db, scope, channel, raw, text) {
+        Ok(Some(files)) => Ok(files.digest() == digest),
+        Ok(None) | Err(INVALID) => Ok(false),
+        Err(e) => Err(e),
+    }
 }
 
 /// Whether a retry carries the same file list (or none) as its draft.
@@ -404,6 +562,30 @@ pub(super) fn decode(s: &str) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_row_idle_for_a_day_goes_and_a_fresh_one_stays() {
+        let db = Connection::open_in_memory().unwrap();
+        tables(&db).unwrap();
+        let now = now_ms();
+        for (id, touched) in [(1u8, now - IDLE - 1), (2, now - IDLE + 60_000)] {
+            db.execute(
+                "INSERT INTO file_uploads(upload,scope,channel,name,type,size,sha256,touched)
+                 VALUES(?,'g',?,'n.png','image/png',1,?,?)",
+                params![[id; 16], [0u8; 16], [0u8; 32], touched as i64],
+            )
+            .unwrap();
+        }
+        expire(&db, now).unwrap();
+        let left: Vec<Vec<u8>> = db
+            .prepare("SELECT upload FROM file_uploads")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(left, [vec![2u8; 16]]);
+    }
 
     #[test]
     fn base64_round_trips_and_refuses_anything_not_canonical() {
