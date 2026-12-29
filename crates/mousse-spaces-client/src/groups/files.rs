@@ -60,6 +60,48 @@ fn tables(db: &Connection) -> Result<()> {
             ))?;
         }
     }
+    // When it was begun or last got bytes. Rows from before have 0 and go.
+    if !has_column(db, "file_uploads", "touched")? {
+        db.execute_batch("ALTER TABLE file_uploads ADD COLUMN touched INTEGER NOT NULL DEFAULT 0")?;
+    }
+    // A name is text: a new row means the next open wipes the file
+    // (`scrub::remove_text`), as a stored message does.
+    if has_table(db, "wiped")? {
+        db.execute_batch(
+            "CREATE TRIGGER IF NOT EXISTS text_in_file_upload AFTER INSERT ON file_uploads
+             BEGIN UPDATE wiped SET clean=0; END;",
+        )?;
+    }
+    expire(db, now_ms())
+}
+
+/// A row begun here with no progress for this long goes, as its upload
+/// does on the server.
+const IDLE: u64 = 24 * 60 * 60 * 1000;
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+fn now_i64() -> i64 {
+    i64::try_from(now_ms()).unwrap_or(i64::MAX)
+}
+
+fn has_table(db: &Connection, name: &str) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?)",
+        [name],
+        |r| r.get(0),
+    )?)
+}
+
+/// Drop rows with no progress for [`IDLE`]. Rows of acknowledged sends are
+/// already gone; these never got a message.
+pub(super) fn expire(db: &Connection, now: u64) -> Result<()> {
+    let cut = i64::try_from(now.saturating_sub(IDLE)).unwrap_or(i64::MAX);
+    db.execute("DELETE FROM file_uploads WHERE touched<?", [cut])?;
     Ok(())
 }
 
@@ -141,8 +183,9 @@ pub(super) async fn begin(profile: &mut Profile, input: &str) -> Result<Value> {
         .await?;
     tables(&profile.db)?;
     profile.db.execute(
-        "INSERT INTO file_uploads VALUES(?1,?2,?3,?4,?5,?6,?7)
-         ON CONFLICT(upload) DO NOTHING",
+        "INSERT INTO file_uploads(upload,scope,channel,name,type,size,sha256,touched)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8)
+         ON CONFLICT(upload) DO UPDATE SET touched=excluded.touched",
         params![
             up.id,
             req.group_id,
@@ -150,7 +193,8 @@ pub(super) async fn begin(profile: &mut Profile, input: &str) -> Result<Value> {
             req.name,
             req.r#type,
             i64::try_from(size).map_err(|_| INVALID)?,
-            sha256
+            sha256,
+            now_i64()
         ],
     )?;
     Ok(upload_json(up))
@@ -175,6 +219,10 @@ pub(super) async fn part(profile: &mut Profile, input: &str) -> Result<Value> {
         )
         .optional()?;
     let scope = scope.ok_or(GONE)?;
+    profile.db.execute(
+        "UPDATE file_uploads SET touched=? WHERE upload=?",
+        params![now_i64(), upload],
+    )?;
     let mut client = connect(&profile.groups, &scope).await?;
     if !client.supports_files() {
         return Err(Failure("update_required"));

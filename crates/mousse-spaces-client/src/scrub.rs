@@ -136,6 +136,16 @@ pub(crate) fn remove_text(db: &mut Connection) -> Result<()> {
         "UPDATE bot_replies SET text=NULL WHERE text IS NOT NULL",
         [],
     )?;
+    // File names of uploads begun but not yet sent (`groups/files.rs`). The
+    // desktop begins them again, and the server resumes each one.
+    let uploads: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='file_uploads')",
+        [],
+        |r| r.get(0),
+    )?;
+    if uploads {
+        tx.execute("DELETE FROM file_uploads", [])?;
+    }
     tx.commit()?;
     // Writes the whole file anew: what an earlier version deleted is still in its unused parts. A stop anywhere before
     // the mark is set has all of this done again.
