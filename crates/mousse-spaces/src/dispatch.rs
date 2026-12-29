@@ -619,14 +619,10 @@ fn failure(
         Some(Error::ReadersChanged) => ("readers_changed", 0),
         // Not released by the keeper to every reader; nothing was stored.
         Some(Error::Unconfirmed) => ("unconfirmed", 1),
-        // A full or failing disk is never a refusal, also before a session:
-        // an applicant or a joining device must retry, not give up. Only a
-        // Group file that opened reaches a write, so this tells nothing of
-        // Groups that do not exist.
-        Some(e) if e.is_disk_fault() => ("storage_unavailable", 1),
         // Preserve policy outcomes such as a valid invite reaching capacity.
-        // Other storage conditions are private until the session is
-        // established. A lookup must never read a storage fault as proof of
+        // Storage conditions (including disk faults) are private until the
+        // session is established so a fault cannot reveal whether a Group
+        // exists. A lookup must never read a storage fault as proof of
         // absence.
         _ if !established && !find => ("access_denied", 0),
         Some(Error::Busy) => ("busy", 1),
@@ -1934,19 +1930,38 @@ mod failure_tests {
     }
 
     #[test]
-    fn a_full_or_failing_disk_is_storage_unavailable_never_access_denied() {
-        for err in [
+    fn storage_faults_are_private_before_a_session_and_unavailable_after() {
+        let denied = Error::Policy(spaces_core::Error::Denied);
+        let mut disk_faults = vec![
             sqlite(ffi::SQLITE_FULL),
             sqlite(ffi::SQLITE_IOERR_WRITE),
+            sqlite(ffi::SQLITE_IOERR_FSYNC),
             Error::Io(std::io::ErrorKind::StorageFull.into()),
-        ] {
-            for (established, find) in [(true, false), (false, false), (false, true)] {
-                assert_eq!(
-                    failure(Some(&err), established, find),
-                    ("storage_unavailable", 1),
-                    "{err:?} {established} {find}"
-                );
-            }
+        ];
+        #[cfg(windows)]
+        disk_faults.push(Error::Io(std::io::Error::from_raw_os_error(1117)));
+        #[cfg(unix)]
+        disk_faults.push(Error::Io(std::io::Error::from_raw_os_error(5)));
+        // Pre-session: an unknown Group (Denied) and a known Group with a full
+        // or failing disk return the same answer to an unauthorized peer.
+        for err in &disk_faults {
+            assert!(err.is_disk_fault(), "{err:?}");
+            assert_eq!(
+                failure(Some(err), false, false),
+                failure(Some(&denied), false, false),
+                "{err:?}"
+            );
+            assert_eq!(failure(Some(err), false, false), ("access_denied", 0));
+            assert_eq!(
+                failure(Some(err), true, false),
+                ("storage_unavailable", 1),
+                "{err:?}"
+            );
+            assert_eq!(
+                failure(Some(err), false, true),
+                ("storage_unavailable", 1),
+                "{err:?}"
+            );
         }
         // Other storage faults stay private until a session is established.
         for err in [sqlite(ffi::SQLITE_CORRUPT), Error::Invalid, Error::Busy] {
@@ -1957,8 +1972,6 @@ mod failure_tests {
             ("storage_unavailable", 1)
         );
         assert_eq!(failure(Some(&Error::Busy), true, false), ("busy", 1));
-        let denied = Error::Policy(spaces_core::Error::Denied);
-        assert_eq!(failure(Some(&denied), false, false), ("access_denied", 0));
     }
 }
 
