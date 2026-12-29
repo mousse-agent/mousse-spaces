@@ -234,6 +234,10 @@ fn every_change_keeps_the_total_equal_to_the_full_count() {
         Ok(())
     });
     check("replied");
+    // A reaction, with the tables that come with the first one. Its message
+    // is purged below, and the reaction with it.
+    mina.react(a.general, [1; 16], Some("👍"), old).unwrap();
+    check("reacted");
 
     // Retention deletes the messages, and their triggers what hangs on them.
     a.apply(SetRetention { days: 1, now }).unwrap();
