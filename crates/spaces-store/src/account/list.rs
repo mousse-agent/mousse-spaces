@@ -4,7 +4,7 @@
 //! evidence of the newest list it accepted (order, members digest, the
 //! endpoints and kinds it names, and its original `not after`) and replaces
 //! it only with a list the order rule accepts.
-use super::{AccountVerifier, Endpoint};
+use super::{AccountVerifier, Endpoint, Last, ListRefusal};
 use crate::{Connection, Id, Result};
 use rusqlite::{params, OptionalExtension};
 use spaces_core::Error::*;
@@ -29,6 +29,16 @@ pub struct ListEvidence {
 }
 
 impl ListEvidence {
+    /// Net's `VerifiedList::last()`: the next order checkpoint.
+    pub fn last(&self) -> Last {
+        Last {
+            epoch: self.epoch,
+            sequence: self.sequence,
+            members_digest: self.members_digest,
+            not_after: self.not_after,
+        }
+    }
+
     /// Whether it names `endpoint` as a computer.
     pub fn names(&self, endpoint: &Endpoint) -> bool {
         self.endpoints
@@ -147,42 +157,64 @@ pub(crate) fn stored(db: &Connection, member: Id) -> Result<Option<Stored>> {
     }))
 }
 
+/// Net's order rule (`verify_list` step 4) between the stored checkpoint
+/// and a list verified without one. Only a redemption needs it here: an
+/// older list there defers to the stored one instead of being refused, and
+/// `verify_list_for_account` with a `last` gives no list to defer with.
+fn order(last: &Last, new: &ListEvidence) -> Order {
+    let (n, o) = ((new.epoch, new.sequence), (last.epoch, last.sequence));
+    if n < o {
+        Order::Stale
+    } else if n > o {
+        Order::Accepted
+    } else if new.members_digest != last.members_digest {
+        Order::Inconsistent
+    } else if new.not_after < last.not_after {
+        Order::Stale
+    } else {
+        Order::Accepted
+    }
+}
+
 /// Verify `list` under the member's pinned chain (advanced by `chain`, or
-/// pinned now on first use) and compare it with the stored newest list.
-/// Changes nothing; `None` when it does not verify, is past its `not after`
-/// or is for another account than the one pinned.
+/// pinned now on first use) and its pinned account. With `enforce`, Net
+/// applies the order rule through the stored checkpoint and refuses a stale
+/// or inconsistent list; without, the list is compared here. Changes
+/// nothing.
 pub(crate) fn present(
     verifier: &dyn AccountVerifier,
     stored: Option<&Stored>,
     list: &[u8],
     chain: &[Vec<u8>],
+    binding: &[u8],
+    enforce: bool,
     now: u64,
-) -> Option<Presented> {
-    let chain = verifier.chain(stored.map(|s| s.chain.as_slice()), chain)?;
-    let evidence = verifier.list(&chain, list, now)?;
-    if now >= evidence.not_after {
-        return None;
-    }
-    let order = match stored {
-        None => Order::Accepted,
-        Some(s) if s.list.account != evidence.account => return None,
-        Some(s) => {
-            let new = (evidence.epoch, evidence.sequence);
-            let old = (s.list.epoch, s.list.sequence);
-            if new < old {
-                Order::Stale
-            } else if new > old {
-                Order::Accepted
-            } else if evidence.members_digest != s.list.members_digest {
-                Order::Inconsistent
-            } else if evidence.not_after < s.list.not_after {
-                Order::Stale
-            } else {
-                Order::Accepted
-            }
-        }
+) -> std::result::Result<Presented, ListRefusal> {
+    let chain = verifier
+        .chain(stored.map(|s| s.chain.as_slice()), chain)
+        .ok_or(ListRefusal::Invalid)?;
+    let last = stored.map(|s| s.list.last());
+    // The member's pinned account; on its first list, the account of the
+    // presenting device's signed binding. The caller verifies the binding
+    // against the list before `keep` pins it.
+    let account = match stored {
+        Some(s) => s.list.account,
+        None => verifier
+            .binding_account(binding)
+            .ok_or(ListRefusal::Invalid)?,
     };
-    Some(Presented {
+    let evidence = verifier.list_for_account(
+        list,
+        &chain,
+        account,
+        last.as_ref().filter(|_| enforce),
+        now,
+    )?;
+    if now >= evidence.not_after || evidence.account != account {
+        return Err(ListRefusal::Invalid);
+    }
+    let order = last.map_or(Order::Accepted, |l| order(&l, &evidence));
+    Ok(Presented {
         chain,
         list: evidence,
         order,

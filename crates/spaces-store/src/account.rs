@@ -16,6 +16,7 @@ pub use signout::Revoked;
 pub mod testing;
 mod tickets;
 pub use list::{ListEvidence, COMPUTER, GRACE};
+
 pub use tickets::{Linked, Redemption, CHALLENGE_LIFETIME};
 
 use crate::{Connection, Error, Id, Principal, Result, Session};
@@ -71,42 +72,98 @@ impl From<Refusal> for Error {
 /// A Net endpoint id, as an account list names it.
 pub type Endpoint = [u8; 16];
 
-/// The Mousse Net checks the store relies on.
+/// The Mousse Net checks the store relies on, one method per
+/// `mousse-net-core` function of mousse-net#231 (head 9e64bc20), with the
+/// same inputs. Times are Unix ms here; Net's `UnixTime` is seconds.
 ///
-/// TODO(mousse-net#231): implement this with `mousse-net-core`'s
-/// `verify_chain`/`KeyPin`, `verify_list`, `verify_groups_device` and
-/// `verify_fresh` once that PR merges and the pin moves; until then the
-/// server uses [`Unavailable`], which refuses everything, so no device
-/// registers, renews or links. Each method changes nothing and answers
-/// `None` for anything that does not verify.
+/// TODO(mousse-net#231): implement this with those functions once the pin
+/// moves; until then the server uses [`Unavailable`], which refuses
+/// everything, so nothing renews or links and `account-devices` is not
+/// echoed. Each method is pure and changes nothing.
 pub trait AccountVerifier: Send + Sync {
     /// Whether these checks can verify anything: a server echoes
     /// `account-devices` only then.
     fn available(&self) -> bool {
         true
     }
-    /// `verify_groups_device`: the `mousse-account-groups-device-v1` record in
-    /// which a Net identity key signs this Groups device key and Group id.
-    /// Returns the endpoint id of that identity.
-    fn binding(&self, binding: &[u8], group: Id, device: PublicKey) -> Option<Endpoint>;
-    /// `KeyPin::first_use` (no `pinned` chain yet) or `KeyPin::advance`:
-    /// the chain to keep pinned after `presented`. A new chain
+    /// `KeyPin::first_use(chain)` with no `pinned` chain yet, else
+    /// `KeyPin::first_use(pinned)?.advance(presented)` (each over
+    /// `verify_chain`): the chain to keep pinned. A new chain
     /// (`key_changed`) answers `None`.
     fn chain(&self, pinned: Option<&[Vec<u8>]>, presented: &[Vec<u8>]) -> Option<Vec<Vec<u8>>>;
-    /// `verify_list` steps 1, 2 and 5 under `chain`: the signature by a key
-    /// of the chain, the times at `now` (Unix ms) and every member
-    /// statement. The order rule and the account are the store's to check.
-    fn list(&self, chain: &[Vec<u8>], list: &[u8], now: u64) -> Option<ListEvidence>;
-    /// `verify_fresh(envelope, list envelope, challenge, pin)`: a
-    /// `mousse-plus-fresh-v1` envelope signed under `chain` over exactly
-    /// `challenge` and `SHA-256(list)`. Returns the endpoint it names.
+    /// `groups_device::SignedGroupsDevice::decode(binding)`, which checks
+    /// the device identity's signature: the account of
+    /// `binding().account`. On a member's first list the store verifies
+    /// that list for this account, verifies the binding against it, and
+    /// only then pins the account; every later list goes through
+    /// [`Self::list_for_account`] with the pinned one.
+    fn binding_account(&self, binding: &[u8]) -> Option<[u8; 16]>;
+    /// `account::verify_list_for_account(list, pin, account, last, now,
+    /// skew)`: every check of a list but "names me", under the pin of
+    /// `chain`, for the member's pinned `account`. With `last`, Net's order
+    /// rule applies through it (`ListRefusal::Stale`,
+    /// `ListRefusal::Inconsistent`).
+    fn list_for_account(
+        &self,
+        list: &[u8],
+        chain: &[Vec<u8>],
+        account: [u8; 16],
+        last: Option<&Last>,
+        now: u64,
+    ) -> std::result::Result<ListEvidence, ListRefusal>;
+    /// `groups_device::verify_groups_device(binding, list, group,
+    /// device_key)` over the `VerifiedList` of `list` (verified as by
+    /// [`Self::list_for_account`] for `account`, without `last`): the identity signature,
+    /// the Group, the device key, and that the list names that computer as
+    /// kind 1. Returns its endpoint id.
+    // The inputs of `verify_list_for_account` and `verify_groups_device`.
+    #[allow(clippy::too_many_arguments)]
+    fn groups_device(
+        &self,
+        binding: &[u8],
+        list: &[u8],
+        chain: &[Vec<u8>],
+        account: [u8; 16],
+        now: u64,
+        group: Id,
+        device: PublicKey,
+    ) -> Option<Endpoint>;
+    /// `account::fresh::verify_fresh(proof, list_envelope, challenge, pin,
+    /// endpoint, now, skew)`: a `mousse-plus-fresh-v1 {challenge,
+    /// SHA-256(list), issued_at, endpoint}` envelope signed under the pin of
+    /// `chain`, for exactly this challenge, list and endpoint. Returns its
+    /// `issued_at`. Challenge age and single use are the store's.
     fn fresh(
         &self,
-        envelope: &[u8],
+        proof: &[u8],
         list: &[u8],
         challenge: &[u8; 32],
         chain: &[Vec<u8>],
-    ) -> Option<Endpoint>;
+        endpoint: Endpoint,
+        now: u64,
+    ) -> Option<u64>;
+}
+
+/// Net's `account::Last`: the checkpoint of the newest accepted list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Last {
+    pub epoch: u64,
+    pub sequence: u64,
+    pub members_digest: [u8; 32],
+    /// Unix ms.
+    pub not_after: u64,
+}
+
+/// Why a list was refused, as far as the store tells refusals apart.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ListRefusal {
+    /// `ListError::Stale`: a lower order, or the same with an earlier
+    /// `not after`.
+    Stale,
+    /// `ListError::Inconsistent`: the same order with other members.
+    Inconsistent,
+    /// Any other `ListError` or `ChainError`.
+    Invalid,
 }
 
 /// Refuses everything: the server's verifier until the Net functions exist.
@@ -116,16 +173,44 @@ impl AccountVerifier for Unavailable {
     fn available(&self) -> bool {
         false
     }
-    fn binding(&self, _: &[u8], _: Id, _: PublicKey) -> Option<Endpoint> {
-        None
-    }
     fn chain(&self, _: Option<&[Vec<u8>]>, _: &[Vec<u8>]) -> Option<Vec<Vec<u8>>> {
         None
     }
-    fn list(&self, _: &[Vec<u8>], _: &[u8], _: u64) -> Option<ListEvidence> {
+    fn binding_account(&self, _: &[u8]) -> Option<[u8; 16]> {
         None
     }
-    fn fresh(&self, _: &[u8], _: &[u8], _: &[u8; 32], _: &[Vec<u8>]) -> Option<Endpoint> {
+    fn list_for_account(
+        &self,
+        _: &[u8],
+        _: &[Vec<u8>],
+        _: [u8; 16],
+        _: Option<&Last>,
+        _: u64,
+    ) -> std::result::Result<ListEvidence, ListRefusal> {
+        Err(ListRefusal::Invalid)
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn groups_device(
+        &self,
+        _: &[u8],
+        _: &[u8],
+        _: &[Vec<u8>],
+        _: [u8; 16],
+        _: u64,
+        _: Id,
+        _: PublicKey,
+    ) -> Option<Endpoint> {
+        None
+    }
+    fn fresh(
+        &self,
+        _: &[u8],
+        _: &[u8],
+        _: &[u8; 32],
+        _: &[Vec<u8>],
+        _: Endpoint,
+        _: u64,
+    ) -> Option<u64> {
         None
     }
 }
@@ -144,6 +229,7 @@ pub(crate) fn ensure(db: &Connection) -> Result<()> {
             device BLOB UNIQUE REFERENCES devices(id),
             removed INTEGER NOT NULL DEFAULT 0 CHECK(removed IN (0,1)),
             statement BLOB,
+            binding BLOB,
             endpoint BLOB CHECK(endpoint IS NULL OR length(endpoint)=16),
             fresh_until INTEGER,
             PRIMARY KEY(member,tag)
@@ -273,12 +359,10 @@ pub(crate) fn bump(db: &Connection) -> Result<()> {
 
 impl Session<'_> {
     /// `RegisterAccountDevice{tag, tag key id, revoke statement}`: bind the
-    /// caller's own device to `tag`. The member's first tag key id wins.
-    pub fn register_account_device(
-        &self,
-        verifier: &dyn AccountVerifier,
-        r: &Register,
-    ) -> Result<()> {
+    /// caller's own device to `tag`. The member's first tag key id wins. Its
+    /// `mousse-account-groups-device-v1` binding is kept and verified against
+    /// a list at each refresh (`verify_groups_device` needs the list).
+    pub fn register_account_device(&self, r: &Register) -> Result<()> {
         self.transaction(Immediate, |db, actor| {
             let Principal::Person { id, device, .. } = actor else {
                 return Err(Denied.into());
@@ -293,9 +377,6 @@ impl Session<'_> {
             {
                 return Err(Denied.into());
             }
-            let endpoint = verifier
-                .binding(&r.binding, self.group, self.key)
-                .ok_or(Denied)?;
             ensure(db)?;
             let known: Option<Vec<u8>> = db
                 .query_row(
@@ -336,12 +417,12 @@ impl Session<'_> {
                 return Err(Denied.into());
             }
             db.execute(
-                "INSERT INTO account_devices(member,tag,device,statement,endpoint)
+                "INSERT INTO account_devices(member,tag,device,statement,binding)
                  VALUES(?1,?2,?3,?4,?5)
                  ON CONFLICT(member,tag) DO UPDATE
                  SET device=excluded.device,statement=excluded.statement,
-                     endpoint=excluded.endpoint",
-                params![id, r.tag, device, r.statement, endpoint],
+                     binding=excluded.binding",
+                params![id, r.tag, device, r.statement, r.binding],
             )?;
             // The tag is bound now: offers to it are done.
             db.execute(
@@ -410,7 +491,15 @@ impl Session<'_> {
             let Principal::Person { id, device, .. } = actor else {
                 return Err(Denied.into());
             };
-            fresh::renew(db, verifier, id, device, list, chain, now)
+            fresh::renew(
+                db,
+                verifier,
+                self.group,
+                (id, device, self.key),
+                list,
+                chain,
+                now,
+            )
         })
     }
 }
@@ -428,12 +517,8 @@ impl crate::RemoteSession<'_> {
     }
 
     /// See [`Session::register_account_device`].
-    pub fn register_account_device(
-        &self,
-        verifier: &dyn AccountVerifier,
-        r: &Register,
-    ) -> Result<()> {
-        self.0.register_account_device(verifier, r)
+    pub fn register_account_device(&self, r: &Register) -> Result<()> {
+        self.0.register_account_device(r)
     }
 
     /// See [`Session::remove_account_device`].

@@ -214,9 +214,10 @@ impl Service {
     ///    the original device identity, and changes nothing;
     /// 2. the issuer is neither revoked nor suspended;
     /// 3. this server's unused, unexpired challenge for the ticket and key;
-    /// 4. the freshness proof over that challenge and the list, the binding
-    ///    of this key to the endpoint, and the list by the order rule
-    ///    against the member's newest stored list.
+    /// 4. the list under the pinned chain and account, the binding of this
+    ///    key to a computer the list names, the freshness proof over that
+    ///    challenge, list and endpoint, and the order rule against the
+    ///    member's newest stored list.
     pub fn redeem_ticket(
         &self,
         verifier: &dyn AccountVerifier,
@@ -285,26 +286,36 @@ impl Service {
                 (Some((c, expires)), Some(_)) if integer(now)? < expires => c,
                 _ => return Err(Refusal::FreshProofInvalid.into()),
             };
-            // 4. The proof, the binding and the list.
+            // 4. The list, the binding and the proof. The list verifies under
+            // the pinned chain and account; the binding ties this key to a
+            // computer the list names; the proof answers this challenge for
+            // that computer's endpoint and this list.
             let stored = list::stored(&tx, t.member)?.ok_or(Denied)?;
-            let chain = verifier
-                .chain(Some(&stored.chain), &r.chain)
-                .ok_or(Denied)?;
-            let envelope = r.fresh.as_deref().unwrap_or_default();
-            let proved = verifier
-                .fresh(envelope, &r.list, &challenge, &chain)
-                .ok_or(Refusal::FreshProofInvalid)?;
+            let presented = list::present(
+                verifier,
+                Some(&stored),
+                &r.list,
+                &r.chain,
+                &r.binding,
+                false,
+                now,
+            )
+                .map_err(|_| Denied)?;
             let endpoint = verifier
-                .binding(&r.binding, group, applicant)
-                .ok_or(Denied)?;
-            if proved != endpoint {
-                return Err(Refusal::FreshProofInvalid.into());
-            }
-            let presented =
-                list::present(verifier, Some(&stored), &r.list, &r.chain, now).ok_or(Denied)?;
-            if !presented.list.names(&endpoint) {
-                return Err(Refusal::FreshProofInvalid.into());
-            }
+                .groups_device(
+                    &r.binding,
+                    &r.list,
+                    &presented.chain,
+                    presented.list.account,
+                    now,
+                    group,
+                    applicant,
+                )
+                .ok_or(Refusal::FreshProofInvalid)?;
+            let envelope = r.fresh.as_deref().unwrap_or_default();
+            verifier
+                .fresh(envelope, &r.list, &challenge, &presented.chain, endpoint, now)
+                .ok_or(Refusal::FreshProofInvalid)?;
             let not_after = match presented.order {
                 Order::Accepted => presented.list.not_after,
                 Order::Inconsistent => return Err(Denied.into()),
@@ -326,10 +337,11 @@ impl Service {
                 params![device, t.member, key],
             )?;
             tx.execute(
-                "UPDATE account_devices SET device=?,endpoint=?,fresh_until=?
+                "UPDATE account_devices SET device=?,binding=?,endpoint=?,fresh_until=?
                  WHERE member=? AND tag=?",
                 params![
                     device,
+                    r.binding,
                     endpoint,
                     list::fresh_until(not_after)?,
                     t.member,

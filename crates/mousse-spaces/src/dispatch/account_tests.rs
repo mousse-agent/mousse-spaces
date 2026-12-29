@@ -263,15 +263,27 @@ fn registration_and_removal_through_frames() {
 }
 
 #[test]
-fn the_server_verifier_refuses_every_binding_until_net_lands() {
+fn the_server_verifier_refuses_every_list_until_net_lands() {
     let h = Harness::new(Box::new(spaces_store::Unavailable));
     let k = key(1);
     let device = owner_device(&h, &k);
     let (mut state, _) = h.open(&k);
+    // The binding is kept at registration and verified against a list at
+    // refresh, which the server's verifier refuses.
     let reply = h.request(
         &mut state,
         "account.register",
         h.register_body(&k, device, [10; 16]),
+    );
+    assert_eq!(reply.kind, "ok");
+    let reply = h.request(
+        &mut state,
+        "account.refresh",
+        Refresh {
+            list: list(1, now_ms() + HOUR, &[&k]),
+            chain: chain(),
+        }
+        .encode(),
     );
     assert_eq!(code(&reply), "access_denied");
 }
@@ -311,14 +323,16 @@ impl Harness {
         assert_eq!(reply.kind, "ok");
         let mut named = vec![&owner];
         named.extend_from_slice(also);
-        let reply = self.request(
-            &mut state,
-            "account.refresh",
-            Refresh {
+        // Registered, the device has no access until a list verifies its
+        // binding, so it opens again with that list.
+        let reply = self.request(&mut state, "device.list", pack(vec![]));
+        assert_eq!(reply.kind, "error");
+        let (state, reply) = self.login(
+            &owner,
+            Login::AccountOpen(Refresh {
                 list: list(2, now_ms() + 20 * HOUR, &named),
                 chain: chain(),
-            }
-            .encode(),
+            }),
         );
         assert_eq!(reply.kind, "ok", "{}", code(&reply));
         state
@@ -479,14 +493,12 @@ fn a_revoke_statement_signs_out_with_no_session_and_any_key() {
         h.register_body(&w2, d2, [11; 16]),
     );
     assert_eq!(reply.kind, "ok");
-    let reply = h.request(
-        &mut s2,
-        "account.refresh",
-        Refresh {
+    let (mut s2, reply) = h.login(
+        &w2,
+        Login::AccountOpen(Refresh {
             list: list(2, now_ms() + 20 * HOUR, &[&key(1), &w2, &key(50)]),
             chain: chain(),
-        }
-        .encode(),
+        }),
     );
     assert_eq!(reply.kind, "ok", "{}", code(&reply));
     // W2 holds the only open ticket for R's tag: the handoff waits.

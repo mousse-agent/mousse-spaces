@@ -396,6 +396,30 @@ mod tests {
         assert_eq!(ticket_hash(&secret), <[u8; 32]>::from(h.finalize()));
     }
 
+    /// Net's `groups_slots::TicketSeed` vectors (mousse-net#231): the ticket
+    /// secrets an issuer and its recipient derive, and the hash the server
+    /// keeps of each.
+    #[test]
+    fn ticket_hash_vectors() {
+        for (secret, hash) in [
+            (
+                "57e104952e336a9e2b145fbd29e65af699ff58a862f62337bd679fc4adff13c3",
+                "da46af234bd3ad7a0a98e6e51cd12655549711ce8ab2b918ce86076f2367d0a5",
+            ),
+            (
+                "a8f320b0aaff0b1818f4ffcf2e54b88d006fd8f22f88a0ad68b54dfc444d1ce1",
+                "f52067ec0675015af4f204125684d86c86c8eda0bb74e34d70a348df35aae200",
+            ),
+            (
+                "c6e01e06c5364018ce711b35dfadce3f106b4ff81d52326f45290c289a166216",
+                "37930e8361fb757046b60366b6b32f9268d1e1c556618a70e70b688a15fbc93a",
+            ),
+        ] {
+            let secret = hex::decode(secret).unwrap();
+            assert_eq!(hex::encode(ticket_hash(&secret)), hash);
+        }
+    }
+
     #[test]
     fn a_revoke_statement_verifies_only_under_its_own_key() {
         let k = SoftwareKey::from_secret_bytes(&[1; 32]).unwrap();

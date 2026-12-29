@@ -170,3 +170,67 @@ fn a_chained_rotation_is_followed() {
         Some((T0 + 30 * HOUR + GRACE) as i64)
     );
 }
+
+/// On a member's first list the server takes the account of the device's
+/// signed binding, verifies the list for that account and the binding
+/// against the list, and only then pins it; every later list must be for
+/// that account. A list for another account, even newer and naming the
+/// device, is refused and changes nothing, including the pinned account.
+#[test]
+fn the_first_list_pins_the_members_account() {
+    let f = Fixture::new();
+    f.register(&key(1), [10; 16], [7; 16]).unwrap();
+    let pinned = |f: &Fixture| -> [u8; 16] {
+        f.db()
+            .query_row("SELECT account FROM member_account", [], |r| r.get(0))
+            .unwrap()
+    };
+    // The first list names account A: it is pinned.
+    f.refresh(&key(1), &list(2, T0 + 20 * HOUR, &[&key(1)]), T0)
+        .unwrap();
+    assert_eq!(pinned(&f), ACCOUNT);
+    let before = (
+        f.fresh_until(&key(1)),
+        f.count("SELECT list_sequence FROM member_account"),
+    );
+    let other = TestList {
+        signer: chain()[0].clone(),
+        account: [0xBB; 16],
+        epoch: 2,
+        sequence: 1,
+        not_after: T0 + 30 * HOUR,
+        endpoints: vec![(endpoint_of(&key(1)), COMPUTER)],
+    }
+    .encode();
+    assert_eq!(policy(f.refresh(&key(1), &other, T0).unwrap_err()), Denied);
+    assert_eq!(pinned(&f), ACCOUNT);
+    assert_eq!(
+        (
+            f.fresh_until(&key(1)),
+            f.count("SELECT list_sequence FROM member_account"),
+        ),
+        before
+    );
+    // A binding signed for account A with a first list for account B is
+    // refused, and nothing is stored.
+    let h = Fixture::new();
+    h.register(&key(1), [10; 16], [7; 16]).unwrap();
+    assert!(h.account_open(&key(1), &other, T0).is_err());
+    assert_eq!(h.count("SELECT count(*) FROM member_account"), 0);
+    assert_eq!(h.fresh_until(&key(1)), None);
+    assert!(h.service.session(h.group, &key(1)).is_err());
+    // A list the pin does not verify never pins anything on first use.
+    let g = Fixture::new();
+    g.register(&key(1), [10; 16], [7; 16]).unwrap();
+    let forged = TestList {
+        signer: b"forged".to_vec(),
+        account: ACCOUNT,
+        epoch: 1,
+        sequence: 1,
+        not_after: T0 + HOUR,
+        endpoints: vec![(endpoint_of(&key(1)), COMPUTER)],
+    }
+    .encode();
+    assert!(g.account_open(&key(1), &forged, T0).is_err());
+    assert_eq!(g.count("SELECT count(*) FROM member_account"), 0);
+}
