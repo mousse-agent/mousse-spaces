@@ -276,7 +276,8 @@ after every other key is gone.
   transaction the server revokes the device only if, **after** that
   revocation, every tag of the member that has any ticket and is neither
   bound nor removed still has an open ticket from an active issuer, and the
-  owner keeps an active device; otherwise it changes nothing and answers
+  Group still has an active owner device (the new owner's, after a
+  transfer); otherwise it changes nothing and answers
   `handoff_needed` with those tags. Two computers signing out at once are
   serialized: the second finds the first's tickets void and is refused, so
   an offline third computer is never stranded. Before sending, the client
@@ -292,8 +293,16 @@ after every other key is gone.
      (wait for another computer, transfer to a named member, delete a
      sole-member Group), collects the successor's signed acceptance for each
      transfer (acceptance alone changes nothing), and asks each server
-     `Login::RevokeStatement{statement, handoff: true, check: true}`, which
-     answers whether the handoff condition would hold, and changes nothing.
+     `Login::RevokeStatement{statement, handoff: true, check: true, plan}`.
+     `plan` is the confirmed plan for that Group: `none`, `transfer{successor,
+     acceptance}` or `delete`. The server evaluates the state **after** the
+     plan and answers `ready` or why not, changing nothing:
+     - `none`: the handoff condition holds after revoking this device.
+     - `transfer`: the acceptance is valid and current for this owner and
+       successor, the successor is an active member with an active device,
+       and the handoff condition holds with the successor as owner.
+     - `delete`: the caller is the owner and may delete the Group; no
+       handoff condition applies, since the Group ends.
      While any Group is not ready (`handoff_needed`, an unreachable server,
      an acceptance still missing), the computer stays fully signed in and
      shows "Waiting for <computer> to join <Group> before signing out", with
@@ -302,10 +311,19 @@ after every other key is gone.
   2. **Commit point.** When every Group is ready, the journal is marked
      `committed` and saved. From here sign-out only rolls forward; Cancel is
      no longer offered.
-  3. **Commit, per Group.** Run the decided transfer or deletion (each
-     idempotent by its operation id), then send the revocation with
-     `handoff: true`; once the server answers `revoked`, delete that Group's
-     local state (below) and mark the Group done. A Group refused at this
+  3. **Commit, per Group**, each step idempotent by its operation id:
+     - `delete`: run `DeleteGroup`. That is terminal: no revocation follows;
+       delete the Group's local state and mark it done.
+     - `transfer`: run `TransferOwner` first, record it in the journal, then
+       send the revocation with `handoff: true`. If the transfer is refused
+       at commit (the acceptance expired, the successor left or lost its
+       devices), that Group waits: the computer stays signed in for it, keeps
+       its keys, and asks for a new acceptance or another successor (or Sign
+       out now); Cancel is not offered.
+     - `none`: send the revocation with `handoff: true`.
+
+     Once the server answers `revoked`, delete that Group's local state
+     (below) and mark the Group done. A Group refused at this
      step (another device signed out between prepare and commit) keeps its
      keys and waits, retrying, with only Sign out now offered for it; the
      Groups already done stay done and the sign-out is still finishing, not
@@ -540,7 +558,7 @@ for that member and tag.
 | `IssueDeviceTicket{tag, id, hash}` | session of an active registered device; tag not removed and not bound | open ticket under the given ID; replaces the issuer's earlier open ticket for that tag | same ID and hash: the same ticket; same ID, other hash: `denied` |
 | `Login::DeviceTicket{member, ticket, secret}` | ticket open; issuer active; member active; tag not removed and not bound; key new (`new_key`) | device inserted; tag bound to it; ticket `consumed` with `consumed by = key` and the device id; the tag's other open tickets `void` | same key and secret: the same device and session; another key: `denied`; no such ID: `ticket_unknown`, nothing stored |
 | `RemoveAccountDevice{tag}` | session of an active device of the member | open tickets for the tag `withdrawn`; the bound device revoked (`forget_device`); tag `removed` | no-op |
-| `Login::RevokeStatement{statement, handoff, check}` | signature valid for that device's key; with `handoff: true`, the handoff condition holds after the revocation | with `check: true`: answers `ready` or `handoff_needed`, nothing changes; otherwise the device is revoked as `RevokeDevice` and its open tickets `void`, or `handoff_needed` and nothing changes | `revoked` |
+| `Login::RevokeStatement{statement, handoff, check, plan}` | signature valid for that device's key; with `handoff: true`, the handoff condition holds after the revocation | with `check: true`: evaluates the state after `plan` (`none`, `transfer`, `delete`) and answers `ready` or why not, nothing changes; otherwise the device is revoked as `RevokeDevice` and its open tickets `void`, or `handoff_needed` and nothing changes | `revoked` |
 | `Login::AccountOpen{list, chain}` (F3) | signed login proof; device registered, not revoked; member active; list verifies under the pinned chain, passes the order rule and names the device | list applied; `fresh until` advanced; session opened only if fresh | same list: same result |
 | `RefreshAccountDevice{list, chain}` (F3) | session; same checks as above | list applied; `fresh until` advanced | same list: no-op; same order, same members, later `not after`: renewal |
 | member departure | existing path | every ticket `void`, tags and statements deleted with the member | — |
@@ -653,6 +671,20 @@ Focused store and server tests, before broad runs:
   B's transfer and revocation without repeating A's, and then signs out of
   Plus; a crash between B's transfer and its revocation does not transfer
   twice.
+- Sole owner, transfer, end to end: the owner's only computer signs out of a
+  Group with other members; prepare collects the successor's acceptance and
+  the check with `plan: transfer` answers `ready`; at commit the transfer
+  runs, then the revocation succeeds, local state is deleted and Plus
+  sign-out completes. A crash between the transfer and the revocation
+  resumes without transferring twice and completes the revocation. An
+  acceptance that expires between prepare and commit makes only that Group
+  wait for a new one, then complete.
+- Sole owner, deletion, end to end: the owner is the only member; the check
+  with `plan: delete` answers `ready`; at commit the Group is deleted, no
+  revocation is sent, and sign-out completes; a crash right after the
+  deletion resumes with the Group marked done.
+- A check with `plan: none` for the owner's last device answers
+  `handoff_needed`.
 - Two-phase sign-out, race: another device signs out between prepare and
   commit and B is refused at commit; A stays done, B waits with only Sign
   out now offered, and completes once a remaining device issues a ticket.
