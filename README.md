@@ -412,10 +412,10 @@ request, a 60-second idle timeout and a 5-second write timeout.
 A server takes any number of Groups. A Group has no limit on people, bots,
 devices, messages or live invites. A Group can be written in for as long as
 the disk has room, with or without a host policy: the policy is reported,
-never enforced. Up to 4,096 applications may wait for a decision at once. Denial or cancellation frees
-an open slot and blocks that key on the same invite. Open applications and
-retained closures together have a hard limit of 8,192 rows per Group. At that limit
-withdraw an invite or wait for expiry before accepting more applications.
+never enforced. Any number of applications may wait for a decision, and
+moderators page through them. Denial or cancellation blocks that key on the
+same invite. Applications and denials go with their invite when it expires
+(at most a day after issue), is withdrawn or is used up by an approval.
 
 Approval, withdrawal and loss of issuer authority retire the invite and
 all its applications together. Issuing an invite or submitting, listing,
