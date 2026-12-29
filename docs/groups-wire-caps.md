@@ -1,6 +1,7 @@
 # Groups wire caps: removing them without breaking old peers (design)
 
-Status: design for owner review. Nothing here is implemented. Base: `main` @ 3089b15. Paths are under `crates/`.
+Status: design for owner review, revised after independent review. Nothing here is implemented. Base: `main` @
+3089b15. Paths are under `crates/` unless a desktop path is named.
 
 The owner's decision: remove every Groups usage limit, including those baked into the shared wire format.
 Constraints: readers on old code must not break; history is never silently truncated or broken; transport
@@ -10,26 +11,53 @@ Peers: the Rust server (`mousse-spaces`, also run by Plus as nodes), the Rust cl
 `mousse-spaces-client`), desktop (TypeScript over the bundled `mousse-spaces-client`, with its own composer caps),
 Android (TypeScript UI over the bundled Rust client; Kotlin only passes bytes) and Plus (signs passes, runs nodes).
 
-## 1. Decisions for the owner
+## 1. Owner approval packet
 
-1. **One new feature name, `unbounded-v1`**, declared in `hello` field 3 by clients whose decoders have no usage
-   caps (Stage R), and echoed in `challenge` field 2 by servers that store and send items over the old caps
-   (Stage W). No new handshake, no version bump (section 3).
-2. **Degrade rule for old readers**: a server never sends an old reader an item its decoder refuses. It leaves out
-   an optional field (an annotation an old reader can live without), or answers that one request with
-   `update_required`. It never shortens or skips a page silently (section 4).
-3. **Messages over 16 KiB** (section 6): recommended is to keep 16 KiB as the size of one signed message
-   *record* (a frame-format bound), and carry a longer body as a separate signed body record read in parts.
-   Old readers see the author's own signed lead-in with an explicit "continued" line. Alternatives: split into
-   several ordinary messages, or keep 16 KiB as the message limit.
-4. **New wire surface** (all behind `unbounded-v1`): relaxed decoders; a short `history` page; generic `part`
-   upload and `part.read`; a `mousse-spaces-message-body-v1` record; new optional row and event fields.
-5. **Sealed private content** cannot be degraded by the server. Proposed: the server records, per
-   conversation, whether every current reader's devices declared `unbounded-v1`, and a writer exceeds an old
-   cap inside the seal only when that holds (section 5).
-6. **Kept bounds** (section 9): the 256 KiB frame, the 16 KiB control frame and the server's ~18 KiB inbound
-   frame stay as transport bounds, with parts above them. Page sizes stay, with cursors. Auth, crypto and
-   identifier bounds stay.
+**Recommendation.** Approve stages R0 → R → W for plain (unsealed) Group data now, with two new feature names.
+Ship the first PR as one narrow reader change. Hold sealed content and long bodies (Stage L) for their own
+approvals. Keep 16 KiB as the size of one signed message *record*, and carry longer text as a separate body
+(Option A, section 6).
+
+**Compatibility.**
+- Old readers never get an item their decoder refuses. A server sends an old reader a legacy-readable form
+  (section 4), or answers `update_required`. It never shortens a page and never skips an item. Authorship (the
+  bot ID) always reaches old readers.
+- Before any decoder is relaxed, every server and store admission path gets an explicit legacy check (Stage R0).
+  So no server accepts more until Stage W turns it on.
+- Over-cap writes happen only on a connection whose server echoed the matching feature. The check is made on
+  that same connection when it sends. App flags are only hints for the UI.
+- Once a Group file holds an over-cap item, it carries a durable `user_version` mark, as roles already do
+  (`spaces-store/src/rights.rs:1-6`). Older server builds then refuse to open it instead of serving it wrongly.
+
+**Risks.**
+- `update_required` costs an old client its operation, and today the server also closes the socket
+  (`dispatch.rs:761-766`). Some old callers turn it into other errors (`owner_stream.rs:96-97` → `cannot_check`)
+  or retry once (`bots.rs:881-891`). An old bot mentioned only beyond the old 32 stays in `update_required` until
+  it updates.
+- Old readers see at most 32 mention chips on a message with more. The text, with its @names, is intact.
+- Rolling back a Group's server after its first over-cap write needs the newer build back. A build from before
+  the mark refuses the file.
+- More stored data per Group: avoided by streaming uploads to disk, expiring them, and applying retention to
+  bodies (section 7), not by caps.
+
+**Exceptions (limits that stay, section 10).** These are transport frames (256 KiB, the 16 KiB control frame,
+the server's ~18 KiB inbound frame, 12 KiB parts); the one signed message record; page sizes with cursors;
+pass, auth and crypto bounds; identifier formats; version markers. Sealed content (private replies, owner-stream
+entries, receipts) keeps its old caps until its own design (section 8).
+
+**Decisions needed.**
+1. Feature names `unbounded-v1` (over-cap counts and sizes, parts, paging) and `long-body-v1` (Stage L). Each is
+   echoed only once its stage is complete on that server.
+2. The degrade rule (section 4), including the 32-chip view on old readers and `update_required` for old bots.
+3. Messages over 16 KiB: Option A (recommended), B (split into ordinary messages) or C (keep 16 KiB).
+4. Durable `user_version` mark and its rollback consequence.
+5. Whether the 120-character visible name and 64-character role name are product rules (stay) or caps (go).
+6. Sealed content: defer to a separate design (recommended), with the requirements in section 8.
+
+**Order and first PR.** R0 + R for annotations is one PR: legacy admission on the send path, unchanged behaviour,
+plus a relaxed `Meta::verify` for history and live. It is proven end to end, with old-decoder fixtures. Then the
+other R decoders, one concern per PR. Then the server's Stage W. Then pin bumps and writers. Adjacent defects
+(section 11) are tracked separately.
 
 ## 2. Failure modes today
 
@@ -371,6 +399,8 @@ A later design must cover each of these:
     exceeds the 256 KiB stdio frame (`groups.rs:496-498`, `:521-538`). In Stage W it returns the pages it has
     with a cursor, and sends large replies through `groups.reply.parts`.
   - Bodies are read with a paged op over `part.read`.
+  - Desktop's `SPACES_MAX_BODY` 16 KiB (`src/mms/groups/hosted/engineTransport.ts:7` in the desktop repo) bounds
+    only Plus control calls, never Group traffic, so it needs no change.
   - The 64 MiB input bound (`lib.rs:25`, `main.rs:68`) stays as a memory guard on one JSON operation. A long body
     is sent by a streamed op whose parts go straight to the spool upload, so no message is bounded by it.
 
