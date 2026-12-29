@@ -742,3 +742,58 @@ fn the_same_bytes_twice_in_one_message_under_one_name_or_two() {
         ack
     );
 }
+
+#[test]
+fn a_purged_file_message_still_answers_its_exact_retry_and_refuses_a_changed_one() {
+    let root = tempfile::tempdir().unwrap();
+    let mut store = Service::open(root.path()).unwrap();
+    let g = setup(&mut store);
+    let owner = store.session(g.group, &key(1)).unwrap();
+    let jo = store.session(g.group, &key(2)).unwrap();
+    let t = now();
+    let old = t - 3 * 86_400_000;
+    let a = photo();
+    let ua = upload(&jo, g.general, "p.jpg", &a, old);
+    let signed = message(&g, g.general, 3, "old", old);
+    let files = record(&signed, &[("p.jpg", &a)], false);
+    let first = jo.send_files(&signed, None, &files, &[ua], old).unwrap();
+    let revision = owner.view().unwrap().revision;
+    owner
+        .apply([7; 16], revision, Command::SetRetention { days: 1, now: t })
+        .unwrap();
+    assert!(matches!(
+        owner.file_read(g.general, [3; 16], 0, 0, t),
+        Err(Error::Gone)
+    ));
+    // The same message and file list, signed again, with an upload the
+    // server never saw: the first receipt, though the message is purged.
+    let resigned = record(&signed, &[("p.jpg", &a)], false);
+    assert_eq!(
+        jo.send_files(&signed, None, &resigned, &[[0xee; 16]], t)
+            .unwrap(),
+        first
+    );
+    // Without its files, or with another list: id_conflict, never a match.
+    assert!(matches!(jo.send(&signed, t), Err(Policy(Conflict))));
+    let other = record(&signed, &[("q.jpg", &a)], false);
+    assert!(matches!(
+        jo.send_files(&signed, None, &other, &[[0xee; 16]], t),
+        Err(Policy(Conflict))
+    ));
+    // A plain message purged the same way never matches a retry with files.
+    let plain = message(&g, g.general, 4, "plain", old);
+    let plain_ack = jo.send(&plain, old);
+    assert!(plain_ack.is_ok());
+    owner
+        .apply(
+            [8; 16],
+            owner.view().unwrap().revision,
+            Command::SetRetention { days: 2, now: t },
+        )
+        .unwrap();
+    let late = record(&plain, &[("p.jpg", &a)], false);
+    assert!(matches!(
+        jo.send_files(&plain, None, &late, &[[0xee; 16]], t),
+        Err(Policy(Conflict))
+    ));
+}
