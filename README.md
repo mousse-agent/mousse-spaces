@@ -294,8 +294,7 @@ revision at key 3: pages of different revisions are not one list.
 `Client::channel_info` joins these pages; `Client::channel_state` reads the
 channel without them. Without key 2, `channel.info` and `bot.pending` answer
 `update_required` once a list passes 256 entries, the most an older client
-reads. A list is never cut short. Reading pages does not count toward a
-socket's 256 messages.
+reads. A list is never cut short.
 
 A summary is `(channelId, name, isGeneral, head)`. The head is the latest
 channel sequence, zero when empty. It advances independently of the Group
@@ -405,8 +404,8 @@ for a different Group. There is no fixed limit on signed-in or live devices.
 When sizing the file descriptor limit (`ulimit -n`, `LimitNOFILE=`), count
 one per socket and allow for each open database and its `-wal` and `-shm`
 files. If the system runs out of descriptors, new sockets wait and connected
-devices stay. Each socket allows 256 messages besides list pages, one outstanding
-request, a 60-second idle timeout and a 5-second write timeout.
+devices stay. A socket has no limit on how many requests it sends; it has one
+outstanding request at a time, a 60-second idle timeout and a 5-second write timeout.
 It caps creation at 64 catalog entries. A Group has no limit on people, bots,
 devices, messages or live invites. A standalone Group without an installed
 policy can be written in for as long as the disk has room; a host policy sets

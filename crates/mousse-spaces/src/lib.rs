@@ -65,8 +65,6 @@ const SIGNING_IN: usize = 64;
 /// How long to wait before accepting again when the system has no room for
 /// another socket.
 const ACCEPT_AGAIN: Duration = Duration::from_millis(100);
-/// Requests one socket may send, besides pages of a list and parts of a command.
-const MESSAGES: usize = 256;
 /// How long one event may wait for a subscriber's socket. A subscriber that
 /// falls further behind loses its connection and resumes from its cursors.
 const EVENT_SEND: Duration = Duration::from_secs(2);
@@ -706,9 +704,7 @@ async fn session(
         Backend::Standalone { .. } => (None, None),
     };
     let mut closed = engine.closed.subscribe();
-    let mut left = MESSAGES;
-    while left > 0 {
-        left -= 1;
+    loop {
         let idle = tokio::time::Instant::now() + Duration::from_secs(60);
         let expiry = match state.effective_deadline(assignments.as_ref()) {
             EffectiveDeadline::None => None,
@@ -870,13 +866,6 @@ async fn session(
             .await;
             return;
         };
-        // Each page of a large roster, and part of a large save, is its own request.
-        if matches!(
-            frame.kind.as_str(),
-            "channel.list" | "group.roster" | "channel.roster" | "bot.pending" | "command.part"
-        ) {
-            left += 1;
-        }
         if frame.kind == "pending.find" && !finds.allow(peer) {
             use spaces_core::wire::{pack, text, Value::Uint};
             let busy = Frame {
