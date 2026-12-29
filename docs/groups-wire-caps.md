@@ -217,12 +217,13 @@ Added, beside the other names in `spaces-core/src/wire.rs:30-75`:
   echo `unbounded-v1` without it, never the reverse.
 
 **Hello name budget.** Old servers refuse a `hello` with more than 16 names (`dispatch.rs:820`).
-- **Count once all planned features exist: 18.**
+- **Count once all planned features exist: 19.**
   - 10 declared today (`spaces-client/src/transport.rs:573-588`).
   - 4 from this plan: `unbounded-v1`, `long-body-v1`, `sealed-unbounded-v1`, `sealed-long-v1`.
   - `device-request-pages` (store PR #165).
   - 1 watch-changes feature (being designed).
   - `files-v1` and `reactions-v1` (#166).
+  - `account-devices` (#156, `docs/groups-account-devices.md`).
 - **Rule: never send more than 16 to a server that has not just echoed `hello-names-v1`.**
   - **Relaxed bound ships first.** The first server release that adds any new name also replaces the 16-name
     check with the `CONTROL` frame bound (Stage R list), and echoes `hello-names-v1`. Echoes have no count limit on
@@ -238,8 +239,9 @@ Added, beside the other names in `spaces-core/src/wire.rs:30-75`:
     4. `long-body-v1`
     5. `files-v1`
     6. `reactions-v1`
-    7. `sealed-unbounded-v1`
-    8. `sealed-long-v1`
+    7. `account-devices`
+    8. `sealed-unbounded-v1`
+    9. `sealed-long-v1`
   - **Echo on that same `hello`:** if names were dropped and its challenge echoes `hello-names-v1`, the client
     reconnects once at once with the full list, so a dropped feature costs one handshake, not a session. If that
     second `hello` is refused (a rollback in between), the client uses the first connection's answer, with 16

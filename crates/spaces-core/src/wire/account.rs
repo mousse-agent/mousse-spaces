@@ -24,6 +24,18 @@ use Value::*;
 /// actions and logins.
 pub const FEATURE_ACCOUNT_DEVICES: &str = "account-devices";
 
+/// The refusals an account-device action or login answers by name.
+pub const CODES: &[&str] = &[
+    "tag_key_mismatch",
+    "ticket_unknown",
+    "issuer_suspended",
+    "fresh_proof_invalid",
+    "current_list_needed",
+    "handoff_needed",
+    "suspended",
+    "revoked",
+];
+
 /// Bytes of a tag and of a tag key id.
 pub const TAG: usize = 16;
 
@@ -58,6 +70,17 @@ impl RevokeStatement {
 
     pub fn signed(&self, k: &SoftwareKey) -> Vec<u8> {
         sign(self.record(), k)
+    }
+
+    /// Sign with any enrolled device signer, such as a platform key.
+    pub fn signed_with(&self, k: &(impl super::SpaceSigner + ?Sized)) -> Result<Vec<u8>> {
+        super::signer::envelope(
+            k,
+            k.public_key(),
+            self.group,
+            super::Purpose::Command,
+            self.record(),
+        )
     }
 
     /// The statement as it claims to be, before its signature is checked
