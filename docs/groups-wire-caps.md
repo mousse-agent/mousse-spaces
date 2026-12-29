@@ -37,9 +37,10 @@ the one before it is in.
 | Mentions per message (32) | W (extension record) |
 | Message length (16 KiB) | L |
 | Roles (64), people per role or right (1,024), signed command size outside channel create/update | W |
-| Private conversation people (1,024), devices (16,384) | W |
+| Private conversation people (1,024), devices (16,384), one-frame device lists and key records | W (paging, references) |
 | Channels (256), owner entries per stream / owner (4,096 / 16,384), publication readers (4,096), local receipt readers (4,096) | W |
-| Request chain: passes (2), steps (8), receivers (8), values (32) | W |
+| Request chain, server-checked: passes (2), steps (8), receivers (8) | W |
+| Request chain inside sealed handoffs: values (32), steps (8) | S1 (larger handoff bodies: S2) |
 | Bridge: catch-up more than one page behind | W |
 | Client-local logs: requests (4,096), policy (65,536), handoff (4,096) | R |
 | Approval card text (4,000) and files (10) | now, up to one entry; beyond it, S2 |
@@ -56,7 +57,12 @@ the one before it is in.
 - Legacy admission checks go on every server path first (R0).
 - Over-cap writes happen only on a sending connection whose server echoed the feature. For sealed content, every
   key holder must also have declared it.
-- A durable `user_version` mark stops older server builds from serving a Group file that holds over-cap data.
+- A monotonic format floor per Group file (W, L, S1, S2), raised with the first write that needs it and kept
+  through rights and limits initialisation, stops any older build from serving data it cannot read (section 7.4).
+- Message identity covers every record a message carries from W on, so a retry never commits a different
+  version silently.
+- Sealed content is written only into epochs whose every holder has the whole required ability set; losing an
+  ability advances the epoch in the same transaction.
 
 **Risks.**
 - `update_required` costs an old client the operation, and today the socket too (section 4, rule 6). An old bot
@@ -64,23 +70,27 @@ the one before it is in.
 - Old readers see at most 32 mention chips, a lead-in with a "continued" line, or a description with a marker
   line.
 - Rolling back after the first over-cap write needs the newer server build.
-- Storage growth is handled by streaming, expiry and retention (section 7), not caps.
+- No size caps and no free-disk floor (owner decision): members who may write can fill a server's shared disk.
+  Writers then get `storage_unavailable`; committed data and reads are unaffected; clients back off with jitter
+  (section 7.5).
+- A device that flips between old and new builds advances its conversations' epochs each time.
 
 **Decisions needed.**
 1. Feature names: `unbounded-v1`, `long-body-v1`, `sealed-unbounded-v1` and `sealed-long-v1`, each echoed only
    once its stage is complete.
 2. The degrade rule (section 4).
 3. Messages over 16 KiB: Option A (recommended), B or C (section 6).
-4. The `user_version` mark and its rollback consequence.
+4. The format floor per stage and its rollback consequence (section 7.4).
 5. 120-character names and 64-character role names: product rule (stay) or cap (go).
 6. Sealed records: device and epoch abilities records, with an epoch-level marker and no per-reply marker
    (section 8.1).
 7. Recovery policy for old devices in sealed conversations: rekey to legacy (recommended) or exclude until
    updated (section 8.3).
 8. Whether Group bots should store descriptions at all (a new feature, not a cap removal).
+9. The 60-second upload progress deadline (a liveness rule, not a size limit).
 
-**First PR and order.** PR 1 is R0 on `send` plus a relaxed `Meta::verify` for history and live, proven end to
-end with old-decoder fixtures. Then R0/R one concern per PR, then W, pin bumps and writers, then L, S1 and S2
+**First PR and order.** PR 1 (#155) is R0 on `send` plus a relaxed `Meta::verify` for history and live, proven
+end to end with old-decoder fixtures; review judged it sound. Then R0/R one concern per PR, then W, pin bumps and writers, then L, S1 and S2
 (section 9.1). Adjacent defects are tracked separately (section 11).
 
 ## 2. Failure modes today
@@ -624,7 +634,7 @@ Facts this rests on:
    is proven end to end with old-decoder fixtures. No server behaviour change.
 2. R0 for the other accept paths, then the other Stage R decoders, one concern per PR.
 3. Desktop and Android pin bumps to the Stage R client (no UI change).
-4. Server Stage W (store caps, degrade paths, paging, parts, `user_version` mark, echo). Plus deploys it to its
+4. Server Stage W (store caps, degrade paths, paging, parts, format floor, echo). Plus deploys it to its
    nodes (no deployment here).
 5. Writers: client crates lift caps on echoing connections; apps lift composer caps in the same pin bump.
 6. Stage L.
