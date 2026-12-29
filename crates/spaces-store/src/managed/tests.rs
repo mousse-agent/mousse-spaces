@@ -1621,3 +1621,222 @@ fn revoke_endpoint_starts_a_private_epoch_without_the_device() {
         .unwrap();
     assert_eq!(logged, 1);
 }
+
+fn raw_disk_io_error() -> std::io::Error {
+    #[cfg(windows)]
+    {
+        std::io::Error::from_raw_os_error(1117)
+    }
+    #[cfg(unix)]
+    {
+        std::io::Error::from_raw_os_error(5)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        std::io::Error::from(std::io::ErrorKind::StorageFull)
+    }
+}
+
+fn open_managed(root: &Path) -> ManagedStore {
+    if !root.exists() {
+        fs::create_dir(root).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(root, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+    }
+    ManagedStore::open(root).unwrap()
+}
+
+#[test]
+fn initialize_recovers_after_post_commit_durability_failures() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("volume");
+    let store = open_managed(&root);
+    let make_grant = |receipt: StageReceipt, limits: GroupLimits| ManagedGrant {
+        receipt,
+        limits,
+        device: key(5).public_key(),
+        deadline: std::time::Instant::now() + std::time::Duration::from_secs(60),
+        person_ref: [0x70; 32],
+        endpoint_ref: [0x80; 32],
+    };
+
+    // Case 1: fail after tx.commit() before checkpoint/flush.
+    let req1 = request();
+    let receipt1 = store.stage(req1).unwrap();
+    let grant1 = make_grant(receipt1, req1.limits);
+    let err = store
+        .initialize_with_barriers(
+            grant1,
+            [3; 16],
+            "Team",
+            "Ada",
+            |_db, _dir| Err(Error::Io(raw_disk_io_error())),
+            files::sync_directory,
+        )
+        .unwrap_err();
+    assert!(err.is_disk_fault(), "{err:?}");
+    let init1 = store.initialization(req1.space_id).unwrap().unwrap();
+    drop(store);
+
+    let store = open_managed(&root);
+    let mut synced = false;
+    let mut flushed = false;
+    let created1 = store
+        .initialize_with_barriers(
+            grant1,
+            [3; 16],
+            "Team",
+            "Ada",
+            |db, dir| {
+                flushed = true;
+                files::flush_group(db, dir)
+            },
+            |dir| {
+                synced = true;
+                files::sync_directory(dir)
+            },
+        )
+        .unwrap();
+    assert!(flushed && synced);
+    assert_eq!(created1.general, init1.general);
+    assert_eq!(
+        store
+            .initialization(req1.space_id)
+            .unwrap()
+            .unwrap()
+            .initialized_at,
+        init1.initialized_at
+    );
+
+    // Case 2: fail after checkpoint/flush before directory sync.
+    let req2 = StageRequest {
+        space_id: [17; 16],
+        epoch: 12,
+        job_id: [18; 16],
+        limits: req1.limits,
+    };
+    let receipt2 = store.stage(req2).unwrap();
+    let grant2 = make_grant(receipt2, req2.limits);
+    let mut flushed_before_fail = false;
+    let err = store
+        .initialize_with_barriers(
+            grant2,
+            [4; 16],
+            "Team2",
+            "Ada",
+            |db, dir| {
+                flushed_before_fail = true;
+                files::flush_group(db, dir)
+            },
+            |_dir| Err(Error::Io(raw_disk_io_error())),
+        )
+        .unwrap_err();
+    assert!(flushed_before_fail);
+    assert!(err.is_disk_fault(), "{err:?}");
+    let init2 = store.initialization(req2.space_id).unwrap().unwrap();
+    drop(store);
+
+    let store = open_managed(&root);
+    let created2 = store.initialize(grant2, [4; 16], "Team2", "Ada").unwrap();
+    assert_eq!(created2.general, init2.general);
+    assert_eq!(
+        store
+            .initialization(req2.space_id)
+            .unwrap()
+            .unwrap()
+            .initialized_at,
+        init2.initialized_at
+    );
+}
+
+#[test]
+fn stage_recovers_after_post_commit_durability_failures() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("volume");
+    let spaces = root.join("spaces");
+    let store = open_managed(&root);
+    let req = request();
+    let space_dir = spaces.join(hex::encode(req.space_id));
+
+    // Case 1: fail after file commit before checkpoint/flush.
+    let err = store
+        .stage_with_barriers(
+            req,
+            |_db, _dir| Err(Error::Io(raw_disk_io_error())),
+            files::sync_directory,
+        )
+        .unwrap_err();
+    assert!(err.is_disk_fault(), "{err:?}");
+    let (handle, complete) = state(&store);
+    assert!(!complete);
+    assert!(space_dir.join("space.sqlite").exists());
+    drop(store);
+
+    // Case 2: fail after checkpoint/flush before group directory sync.
+    let store = open_managed(&root);
+    let mut flushed = false;
+    let err = store
+        .stage_with_barriers(
+            req,
+            |db, path| {
+                flushed = true;
+                files::flush_group(db, path)
+            },
+            |path| {
+                if path == space_dir {
+                    return Err(Error::Io(raw_disk_io_error()));
+                }
+                files::sync_directory(path)
+            },
+        )
+        .unwrap_err();
+    assert!(flushed);
+    assert!(err.is_disk_fault(), "{err:?}");
+    assert_eq!(state(&store), (handle, false));
+    drop(store);
+
+    // Case 3: fail after file commit and directory sync before catalog completes
+    // via a real SQLITE_FULL on the catalog database.
+    let store = open_managed(&root);
+    {
+        let catalog = store.catalog();
+        catalog
+            .execute_batch(
+                "CREATE TEMP TABLE ballast(b BLOB);
+                 CREATE TEMP TRIGGER full_stages AFTER UPDATE ON main.stages
+                 BEGIN INSERT INTO ballast VALUES(zeroblob(65536)); END;",
+            )
+            .unwrap();
+        for schema in ["main", "temp"] {
+            let pages: i64 = catalog
+                .query_row(&format!("PRAGMA {schema}.page_count"), [], |r| r.get(0))
+                .unwrap();
+            catalog
+                .pragma_update(Some(schema), "max_page_count", pages)
+                .unwrap();
+        }
+    }
+    let mut synced = Vec::new();
+    let err = store
+        .stage_with_sync(req, |path| {
+            synced.push(path.to_owned());
+            files::sync_directory(path)
+        })
+        .unwrap_err();
+    assert!(err.is_disk_fault(), "{err:?}");
+    assert_eq!(synced, [root.clone(), space_dir.clone(), spaces.clone()]);
+    assert_eq!(state(&store), (handle, false));
+    assert_eq!(store.assignment(req.space_id).unwrap(), None);
+    drop(store);
+
+    // Restart and replay: original receipt recovered, catalog completed once.
+    let store = open_managed(&root);
+    let receipt = store.stage(req).unwrap();
+    assert_eq!(receipt.handle, handle);
+    assert_eq!(state(&store), (handle, true));
+    assert_eq!(store.assignment(req.space_id).unwrap(), Some(receipt));
+    assert_eq!(store.stage(req).unwrap(), receipt);
+}

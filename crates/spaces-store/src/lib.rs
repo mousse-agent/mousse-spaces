@@ -88,17 +88,64 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 impl Error {
     /// A full disk or a failing one: SQLite's `SQLITE_FULL` or `SQLITE_IOERR`,
-    /// or a file operation that ran out of space. The write it hit was rolled
-    /// back and may be retried with the same operation ID once there is room.
+    /// or a file operation that failed with a disk-full, quota, or I/O error.
+    /// A failure inside a transaction rolls back; one during a post-commit
+    /// flush or sync leaves the outcome unknown, so retry the same operation.
     pub fn is_disk_fault(&self) -> bool {
         use rusqlite::ErrorCode::{DiskFull, SystemIoFailure};
         match self {
             Self::Storage(rusqlite::Error::SqliteFailure(e, _)) => {
                 matches!(e.code, DiskFull | SystemIoFailure)
             }
-            Self::Io(e) => e.kind() == std::io::ErrorKind::StorageFull,
+            Self::Io(e) => is_disk_io(e),
             _ => false,
         }
+    }
+}
+
+fn is_disk_io(err: &std::io::Error) -> bool {
+    if err.kind() == std::io::ErrorKind::StorageFull {
+        return true;
+    }
+    let Some(code) = err.raw_os_error() else {
+        return false;
+    };
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        // EIO, ENOSPC, EDQUOT.
+        matches!(code, 5 | 28 | 122)
+    }
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly",
+    ))]
+    {
+        // EIO, ENOSPC, EDQUOT.
+        matches!(code, 5 | 28 | 69)
+    }
+    #[cfg(windows)]
+    {
+        // ERROR_HANDLE_DISK_FULL, ERROR_DISK_FULL, ERROR_IO_DEVICE.
+        matches!(code, 39 | 112 | 1117)
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly",
+        windows,
+    )))]
+    {
+        let _ = code;
+        false
     }
 }
 

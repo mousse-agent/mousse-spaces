@@ -201,12 +201,107 @@ fn only_a_full_or_failing_disk_is_a_disk_fault() {
     assert!(sqlite(ffi::SQLITE_IOERR_FSYNC).is_disk_fault());
     let space = std::io::Error::from(std::io::ErrorKind::StorageFull);
     assert!(Error::Io(space).is_disk_fault());
+    #[cfg(windows)]
+    {
+        for code in [39, 112, 1117] {
+            let err = Error::Io(std::io::Error::from_raw_os_error(code));
+            assert!(err.is_disk_fault(), "windows code {code}");
+        }
+        for code in [2, 5] {
+            let err = Error::Io(std::io::Error::from_raw_os_error(code));
+            assert!(!err.is_disk_fault(), "windows code {code}");
+        }
+    }
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        for code in [5, 28, 122] {
+            let err = Error::Io(std::io::Error::from_raw_os_error(code));
+            assert!(err.is_disk_fault(), "linux/android code {code}");
+        }
+        for code in [2, 13] {
+            let err = Error::Io(std::io::Error::from_raw_os_error(code));
+            assert!(!err.is_disk_fault(), "linux/android code {code}");
+        }
+    }
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly",
+    ))]
+    {
+        for code in [5, 28, 69] {
+            let err = Error::Io(std::io::Error::from_raw_os_error(code));
+            assert!(err.is_disk_fault(), "bsd/darwin code {code}");
+        }
+        for code in [2, 13] {
+            let err = Error::Io(std::io::Error::from_raw_os_error(code));
+            assert!(!err.is_disk_fault(), "bsd/darwin code {code}");
+        }
+    }
     assert!(!sqlite(ffi::SQLITE_CORRUPT).is_disk_fault());
     assert!(!sqlite(ffi::SQLITE_CANTOPEN).is_disk_fault());
     let missing = std::io::Error::from(std::io::ErrorKind::NotFound);
     assert!(!Error::Io(missing).is_disk_fault());
     assert!(!Error::Busy.is_disk_fault());
     assert!(!Error::Policy(Denied).is_disk_fault());
+}
+
+fn raw_disk_io_error() -> std::io::Error {
+    // ERROR_IO_DEVICE on Windows, EIO on Unix: neither maps to StorageFull.
+    #[cfg(windows)]
+    {
+        std::io::Error::from_raw_os_error(1117)
+    }
+    #[cfg(unix)]
+    {
+        std::io::Error::from_raw_os_error(5)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        std::io::Error::from(std::io::ErrorKind::StorageFull)
+    }
+}
+
+#[test]
+fn sync_os_disk_error_propagates_and_create_recovers() {
+    let root = tempfile::tempdir().unwrap();
+    let mut store = Service::open(root.path()).unwrap();
+    let spaces = store.spaces.clone();
+    let boundary = spaces.parent().unwrap().to_owned();
+    let op = [44; 16];
+
+    // Fail at the root directory sync before creating the Group file.
+    let err = store
+        .create_with_sync(&key(1), op, "Atlas", "Mina", |path| {
+            if path == boundary {
+                return Err(Error::Io(raw_disk_io_error()));
+            }
+            crate::files::sync_directory(path)
+        })
+        .unwrap_err();
+    assert!(err.is_disk_fault(), "{err:?}");
+    let group = store.reserved(key(1).public_key(), op).unwrap().unwrap();
+    let dir = spaces.join(hex::encode(group));
+
+    // Fail at the Group directory sync after the Group file has committed.
+    let err = store
+        .create_with_sync(&key(1), op, "Atlas", "Mina", |path| {
+            if path == dir {
+                return Err(Error::Io(raw_disk_io_error()));
+            }
+            crate::files::sync_directory(path)
+        })
+        .unwrap_err();
+    assert!(err.is_disk_fault(), "{err:?}");
+    assert!(dir.join("space.sqlite").exists());
+
+    // Retrying the same operation finishes the barriers and recovers the receipt.
+    let created = store.create(&key(1), op, "Atlas", "Mina").unwrap();
+    assert_eq!(created.group, group);
+    assert_eq!(store.create(&key(1), op, "Atlas", "Mina").unwrap(), created);
 }
 
 fn proof(group: Id, device: &SoftwareKey, login: Login) -> Proof {
