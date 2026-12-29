@@ -2,9 +2,9 @@
 //! the HTTP session. The embedded profile talks directly to the WSS node.
 //!
 //! `group_probe <dir> <action>`. Requests to Plus are `<path> <hex>` lines on
-//! stdout; `show` ends with one JSON line that starts with `{`. A
+//! stdout; `invite` and `show` end with one JSON line that starts with `{`. A
 //! refused operation prints `{"error":"<code>"}` and exits with status 1.
-use mousse_spaces_client::Profile;
+use mousse_spaces_client::{Operation, Profile};
 use serde_json::{json, Value};
 use std::{
     env, fs,
@@ -43,6 +43,23 @@ async fn team(p: &mut Profile) -> mousse_spaces_client::Result<Value> {
         .into_iter()
         .find(|g| g["name"] == "Team")
         .unwrap_or(Value::Null))
+}
+
+/// An invitation to "Team". The bridge cannot carry `groups.invite`, so the
+/// `open` pass comes through `groups.info` and the invite reuses it.
+async fn invite(p: &mut Profile) -> mousse_spaces_client::Result<Value> {
+    let group = team(p).await?;
+    let id = json!({"groupId":group["groupId"]}).to_string();
+    p.plus_request("groups.info", &id, post).await?;
+    let expires = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+        + 3_600_000;
+    let input = json!({"groupId":group["groupId"],"opId":format!("probe-invite-{expires}"),"action":"invite.issue",
+        "purpose":"member","expires":expires});
+    let issued = p.request(Operation::Invite, &input.to_string()).await?;
+    Ok(json!({"inviteId":issued["inviteId"],"locator":issued["locator"]}))
 }
 
 /// This profile's member state in "Team". A channel is writable unless only
@@ -111,6 +128,7 @@ async fn main() {
                 json!([])
             );
         }
+        "invite" => finish(invite(&mut p).await),
         "show" => finish(show(&mut p).await),
         _ => panic!(),
     }
