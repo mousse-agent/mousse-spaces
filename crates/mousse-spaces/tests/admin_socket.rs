@@ -146,7 +146,6 @@ async fn start(dir: &Path) -> Running {
             assignments: assignments.clone(),
             node_id: node_id(),
             boot_id: BOOT,
-            auto_bind_devices: false,
         },
         cert.clone(),
         leaf_key.serialize_der(),
@@ -906,7 +905,6 @@ async fn a_node_id_that_is_not_the_signing_key_hash_refuses_to_start() {
         assignments: Assignments::default(),
         node_id,
         boot_id: BOOT,
-        auto_bind_devices: false,
     };
     let bind = |node_id| {
         Server::bind_managed(

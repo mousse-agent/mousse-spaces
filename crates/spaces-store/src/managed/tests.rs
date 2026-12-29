@@ -497,7 +497,7 @@ fn pre_lifecycle_foreign_binding_is_untouched() {
 }
 
 #[test]
-fn auto_bind_flag_reinstall_ambiguous_duplicates_backfill_and_cap() {
+fn auto_bind_reinstall_ambiguous_duplicates_backfill_and_cap() {
     use spaces_core::Command;
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("volume");
@@ -548,16 +548,16 @@ fn auto_bind_flag_reinstall_ambiguous_duplicates_backfill_and_cap() {
         .unwrap();
     drop(db);
 
-    // Flag OFF refuses unknown key even with valid person_ref.
+    // A per-request recheck never binds an unknown key, even of the same person.
     let dev2 = key(11);
     assert!(matches!(
-        store.open_or_bind(make_grant(&dev2, [0x70; 32], [0xe2; 32]), false, 1_000),
+        store.authorized(make_grant(&dev2, [0x70; 32], [0xe2; 32])),
         Err(Error::Policy(spaces_core::Error::Denied))
     ));
 
-    // Flag ON binds dev2 to the same member without bumping space.revision.
+    // Open binds dev2 to the same member without bumping space.revision.
     let s2 = store
-        .open_or_bind(make_grant(&dev2, [0x70; 32], [0xe2; 32]), true, 1_000)
+        .open_or_bind(make_grant(&dev2, [0x70; 32], [0xe2; 32]), 1_000)
         .unwrap();
     assert_eq!(s2.view().unwrap().people.unwrap().me, created.owner);
     let db = Connection::open(&path).unwrap();
@@ -587,11 +587,7 @@ fn auto_bind_flag_reinstall_ambiguous_duplicates_backfill_and_cap() {
     // Reinstall on the same active endpoint_ref with a new key is refused.
     let dev2_reinstall = key(12);
     assert!(matches!(
-        store.open_or_bind(
-            make_grant(&dev2_reinstall, [0x70; 32], [0xe2; 32]),
-            true,
-            1_001
-        ),
+        store.open_or_bind(make_grant(&dev2_reinstall, [0x70; 32], [0xe2; 32]), 1_001),
         Err(Error::Policy(spaces_core::Error::Denied))
     ));
 
@@ -629,15 +625,11 @@ fn auto_bind_flag_reinstall_ambiguous_duplicates_backfill_and_cap() {
     );
     drop(db);
     assert!(matches!(
-        store.open_or_bind(make_grant(&dev2, [0x70; 32], [0xe2; 32]), true, 1_002),
+        store.open_or_bind(make_grant(&dev2, [0x70; 32], [0xe2; 32]), 1_002),
         Err(Error::Policy(spaces_core::Error::Denied))
     ));
     assert!(matches!(
-        store.open_or_bind(
-            make_grant(&dev2_reinstall, [0x70; 32], [0xe2; 32]),
-            true,
-            1_002
-        ),
+        store.open_or_bind(make_grant(&dev2_reinstall, [0x70; 32], [0xe2; 32]), 1_002),
         Err(Error::Policy(spaces_core::Error::Denied))
     ));
 
@@ -667,12 +659,12 @@ fn auto_bind_flag_reinstall_ambiguous_duplicates_backfill_and_cap() {
     drop(db);
     // Backfill refuses endpoint_ref already bound to another row (dev2).
     assert!(matches!(
-        store.open_or_bind(make_grant(&legacy, [0x71; 32], [0xe2; 32]), false, 1_003),
+        store.open_or_bind(make_grant(&legacy, [0x71; 32], [0xe2; 32]), 1_003),
         Err(Error::Policy(spaces_core::Error::Denied))
     ));
-    // Backfill succeeds with fresh endpoint_ref even with auto_bind OFF.
+    // Backfill succeeds with a fresh endpoint_ref.
     assert!(store
-        .open_or_bind(make_grant(&legacy, [0x71; 32], [0xe3; 32]), false, 1_004)
+        .open_or_bind(make_grant(&legacy, [0x71; 32], [0xe3; 32]), 1_004)
         .is_ok());
 
     // Ambiguous duplicate active person_ref pauses auto-bind.
@@ -692,7 +684,7 @@ fn auto_bind_flag_reinstall_ambiguous_duplicates_backfill_and_cap() {
     .unwrap();
     drop(db);
     assert!(matches!(
-        store.open_or_bind(make_grant(&key(14), [0x71; 32], [0xe4; 32]), true, 1_005),
+        store.open_or_bind(make_grant(&key(14), [0x71; 32], [0xe4; 32]), 1_005),
         Err(Error::Policy(spaces_core::Error::Denied))
     ));
 
@@ -731,7 +723,6 @@ fn auto_bind_flag_reinstall_ambiguous_duplicates_backfill_and_cap() {
                 limits: ro_limits,
                 ..make_grant(&key(15), [0x70; 32], [0xe5; 32])
             },
-            true,
             1_006
         )
         .is_ok());
@@ -741,7 +732,6 @@ fn auto_bind_flag_reinstall_ambiguous_duplicates_backfill_and_cap() {
                 limits: ro_limits,
                 ..make_grant(&key(16), [0x70; 32], [0xe6; 32])
             },
-            true,
             1_007
         )
         .is_ok());
@@ -880,12 +870,12 @@ fn revoke_endpoint_cancels_pending_disables_bots_reports_legacy_and_recovers_own
     assert_eq!(out_owner.disabled_bots, 1);
     assert_eq!(out_owner.unmapped_legacy_devices, 1);
     assert!(matches!(
-        store.open_or_bind(make_grant(&owner, [0x70; 32], [0xe1; 32]), true, 4_001),
+        store.open_or_bind(make_grant(&owner, [0x70; 32], [0xe1; 32]), 4_001),
         Err(Error::Policy(spaces_core::Error::Denied))
     ));
     let recovered = key(24);
     let rec_session = store
-        .open_or_bind(make_grant(&recovered, [0x70; 32], [0xe9; 32]), true, 4_002)
+        .open_or_bind(make_grant(&recovered, [0x70; 32], [0xe9; 32]), 4_002)
         .unwrap();
     let me = rec_session.view().unwrap().people.unwrap();
     assert_eq!(me.me, created.owner);
@@ -984,7 +974,7 @@ fn person_refs_cleanup_rejoin_and_active_duplicate_migration() {
         .revoke_endpoint(req.space_id, [0xee; 32], 999)
         .unwrap();
     assert!(matches!(
-        store.open_or_bind(make_grant(&key(31), [0x77; 32], [0xe2; 32]), true, 1_000),
+        store.open_or_bind(make_grant(&key(31), [0x77; 32], [0xe2; 32]), 1_000),
         Err(Error::Policy(spaces_core::Error::Denied))
     ));
     let db = Connection::open(&path).unwrap();

@@ -193,7 +193,6 @@ async fn start_with(root: &Path, live: mousse_spaces::LiveLimits) -> Running {
             assignments: assignments.clone(),
             node_id: node_id(),
             boot_id: BOOT,
-            auto_bind_devices: false,
         },
         t.cert.clone(),
         t.key.clone(),
@@ -573,7 +572,6 @@ async fn public_managed_round_trip(bind: IpAddr, host: &str) {
         assignments: assignments.clone(),
         node_id: node_id(),
         boot_id: BOOT,
-        auto_bind_devices: false,
     };
     let t = tls_for(host);
     if !bind.is_loopback() {

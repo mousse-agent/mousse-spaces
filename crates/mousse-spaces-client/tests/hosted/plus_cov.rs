@@ -144,7 +144,7 @@ async fn hosted() -> Hosted {
     #[cfg(unix)]
     protect(data.path(), 0o700);
     stage_node(&data.path().join("managed"), SPACE);
-    let (port, root, stop, node) = serve_node(&data.path().join("managed"), SPACE, false).await;
+    let (port, root, stop, node) = serve_node(&data.path().join("managed"), SPACE).await;
     let dir = tempfile::tempdir().unwrap();
     write_profile(dir.path(), &root, 9);
     let mut p = start_diag(dir.path());
@@ -1806,7 +1806,7 @@ async fn hosted_bot_keys_are_discovered_across_members_and_end_with_removal_or_r
     let stop = std::mem::replace(&mut h.stop, tokio::sync::oneshot::channel().0);
     let _ = stop.send(());
     (&mut h.node).await.unwrap();
-    let (port, ca, stop, node) = serve_node(&h._data.path().join("managed"), SPACE, false).await;
+    let (port, ca, stop, node) = serve_node(&h._data.path().join("managed"), SPACE).await;
     h.stop = stop;
     h.node = node;
     let (restarted, _) = owner_book(&owner, port, &ca).await;
