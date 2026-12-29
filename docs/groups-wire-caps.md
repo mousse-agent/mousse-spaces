@@ -199,6 +199,12 @@ Existing, reused:
 - **Per-connection degrade precedents**:
   - live annotations are left out unless declared (`mousse-spaces/src/dispatch/live.rs:371`, `:436-447`);
   - `mentions` row field 7 is sent only when `roles_ok` (`mousse-spaces/src/bot.rs:91`);
+  - a bot's `mentions` request gets mentions in other bots' replies only with request field 3 = 1, which a
+    client sends only after the `bot-asks-v1` echo; each such row carries its root as row field 9 (a map:
+    1 = the root's signed message, 2 = its signed annotation). Without field 3 those rows are left out in
+    SQL, so an old bot never sees one and pages past them (this is not an item an old reader could
+    decode, so rule 5 below does not apply). **Row field 9 is claimed by `bot-asks-v1`**; field 8 stays
+    with the mention extension and `files-v1` (#173);
   - `max_read` is stripped without `read-sync` (`dispatch.rs:1192`);
   - a retention floor without `retention-floor` gets `update_required` (`dispatch.rs:1583`);
   - large rosters page, or get `update_required` (`dispatch.rs:1221`).
