@@ -722,6 +722,7 @@ pub(super) fn clear(profile: &mut Profile, input: &str) -> Result<Value> {
             "departures",
             "bot_keys",
             "bot_starts",
+            "bot_asks",
             "bot_replies",
             "transfers",
             "transfer_accepts",
