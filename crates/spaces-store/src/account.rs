@@ -435,3 +435,5 @@ impl crate::RemoteSession<'_> {
 mod fresh_tests;
 #[cfg(test)]
 pub(crate) mod tests;
+#[cfg(test)]
+mod ticket_tests;
