@@ -135,6 +135,55 @@ pub(super) fn prune_expired(db: &Connection, now: u64, applicant: Option<&[u8]>)
     Ok(())
 }
 
+/// A page of open join requests by ID. A next page is its own statement:
+/// with a cursor that may be NULL, SQLite would read the pages before it
+/// again.
+pub(crate) fn pending_page_sql(continued: bool) -> String {
+    let from = if continued { "AND p.id>?3" } else { "" };
+    format!(
+        "SELECT p.id,p.applicant,p.display,i.expires FROM pending p
+        JOIN live_invites i ON p.invite=i.id WHERE NOT p.denied AND i.expires>?1
+        AND NOT EXISTS(SELECT 1 FROM devices WHERE pub=p.applicant)
+        AND NOT EXISTS(SELECT 1 FROM bots WHERE pub=p.applicant)
+        {from} ORDER BY p.id LIMIT ?2"
+    )
+}
+
+/// A key was just bound to a device or bot: its join and device requests go,
+/// by the applicant indexes, instead of a sweep of every request.
+pub(crate) fn forget_applicant(db: &Connection, key: &[u8]) -> Result<()> {
+    if supports_enrollment(db)? {
+        db.execute_batch("CREATE INDEX IF NOT EXISTS pending_by_applicant ON pending(applicant);")?;
+        forget_pending(db, "applicant=?", key)?;
+    }
+    if crate::bots::has_table(db, "device_requests")? {
+        db.execute("DELETE FROM device_requests WHERE applicant=?", [key])?;
+    }
+    Ok(())
+}
+
+/// An invitation was used up: it goes with its requests and denials.
+pub(crate) fn forget_invite(db: &Connection, invite: Id) -> Result<()> {
+    forget_pending(db, "invite=?", &invite)?;
+    db.execute("DELETE FROM invites WHERE id=?", [invite])?;
+    Ok(())
+}
+
+fn forget_pending(db: &Connection, which: &str, arg: &[u8]) -> Result<()> {
+    for refs in ["pending_person_refs", "pending_endpoint_refs"] {
+        if crate::bots::has_table(db, refs)? {
+            db.execute(
+                &format!(
+                    "DELETE FROM {refs} WHERE pending IN (SELECT id FROM pending WHERE {which})"
+                ),
+                [arg],
+            )?;
+        }
+    }
+    db.execute(&format!("DELETE FROM pending WHERE {which}"), [arg])?;
+    Ok(())
+}
+
 // Call inside a write transaction. Registered keys can never apply again,
 // including after revocation. Keep all other denials until the invite dies.
 pub(super) fn prune(db: &Connection, now: u64) -> Result<()> {
@@ -1002,14 +1051,11 @@ impl Session<'_> {
             moderator(actor)?;
             prune_expired(db, now, None)?;
             // A key bound since it asked is no longer waiting.
-            let mut query = db.prepare(
-                "SELECT p.id,p.applicant,p.display,i.expires FROM pending p
-                JOIN live_invites i ON p.invite=i.id WHERE NOT p.denied AND i.expires>?1
-                AND NOT EXISTS(SELECT 1 FROM devices WHERE pub=p.applicant)
-                AND NOT EXISTS(SELECT 1 FROM bots WHERE pub=p.applicant)
-                AND (?2 IS NULL OR p.id>?2) ORDER BY p.id LIMIT ?3",
-            )?;
-            let mut rows = query.query(params![integer(now)?, after, integer(limit)?])?;
+            let mut query = db.prepare(&pending_page_sql(after.is_some()))?;
+            let mut rows = match after {
+                Some(after) => query.query(params![integer(now)?, integer(limit)?, after])?,
+                None => query.query(params![integer(now)?, integer(limit)?])?,
+            };
             let mut out = Vec::new();
             while let Some(row) = rows.next()? {
                 out.push(Pending {

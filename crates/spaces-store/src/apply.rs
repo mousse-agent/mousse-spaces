@@ -197,12 +197,24 @@ impl Session<'_> {
             let next = expected.checked_add(1).ok_or(Limit)?;
             let stored_revision = i64::try_from(next).map_err(|_| Limit)?;
 
+            // A command that binds a key cleans up only that key's requests;
+            // one that ends invitations or access sweeps them all.
+            let bound = match &command {
+                Admit { key, .. }
+                | RegisterBot { key, .. }
+                | RegisterBotFor { key, .. }
+                | RegisterPersonalBot { key, .. }
+                | ApproveBotWithKey { key, .. } => Some(*key),
+                ApproveDevice { applicant, .. } | Decide { applicant, approve: true, .. } => {
+                    Some(*applicant)
+                }
+                _ => None,
+            };
             let invalidates_enrollment = matches!(
                 command,
-                Admit { .. } | RegisterBot { .. } | RegisterBotFor { .. } | RegisterPersonalBot { .. } | WithdrawPersonalBot(_) | ApproveBot(_) | ApproveBotWithKey { .. } | RemoveMember(_) | RevokeDevice(_)
-                    | ApproveDevice { .. }
+                WithdrawPersonalBot(_) | ApproveBot(_) | RemoveMember(_) | RevokeDevice(_)
                     | RevokeBound { .. } | SetAdmin { admin: false, .. } | Withdraw(_)
-                    | Decide { approve: true, .. } | DeleteGroup
+                    | DeleteGroup
             );
             // Ownership moves: the owner's term starts at this revision, and
             // the authenticated transfer is recorded with it (`genesis`).
@@ -437,6 +449,7 @@ impl Session<'_> {
                         record_approval(db, id, applicant)?;
                         record_person(db, id, member)?;
                         crate::managed::record_invite_endpoint(db, id, member, dev_id, now)?;
+                        crate::exchange::forget_invite(db, invite)?;
                         member
                     } else {
                         changed(db.execute("UPDATE pending SET denied=1,display='' WHERE id=?", [id])?)?;
@@ -566,6 +579,9 @@ impl Session<'_> {
                 Create(spec) => save_channel(db, id, None, spec)?,
                 Update(channel, spec) => save_channel(db, id, Some(channel), spec)?,
             };
+            if let Some(key) = bound {
+                crate::exchange::forget_applicant(db, key.as_bytes().as_slice())?;
+            }
             if invalidates_enrollment {
                 prune(db, 0)?;
                 crate::devices::prune(db, 0)?;

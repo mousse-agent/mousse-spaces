@@ -69,6 +69,28 @@ fn tracked(db: &Connection) -> Result<bool> {
     )?)
 }
 
+/// Open requests of one member: `None` for an older client's newest, else a
+/// page by ID, `Some(true)` for a next page. A next page is its own
+/// statement, so it starts at its cursor.
+pub(crate) fn requests_sql(paged: Option<bool>) -> String {
+    let unbound = "NOT EXISTS(SELECT 1 FROM devices WHERE pub=r.applicant)
+         AND NOT EXISTS(SELECT 1 FROM bots WHERE pub=r.applicant)";
+    match paged {
+        Some(true) => format!(
+            "SELECT id,applicant,expires FROM device_requests r WHERE member=?1
+             AND id>?3 AND {unbound} ORDER BY id LIMIT ?2"
+        ),
+        Some(false) => format!(
+            "SELECT id,applicant,expires FROM device_requests r WHERE member=?1
+             AND {unbound} ORDER BY id LIMIT ?2"
+        ),
+        None => format!(
+            "SELECT id,applicant,expires FROM (SELECT * FROM device_requests r
+             WHERE member=?1 AND {unbound} ORDER BY expires DESC,id LIMIT ?2) ORDER BY id"
+        ),
+    }
+}
+
 /// What a request or a listing cleans up: expired requests, by the expiry
 /// index. Requests of a member who left, or of a key bound since, go at the
 /// commands that do that ([`prune`]); listings skip them until then.
@@ -214,16 +236,25 @@ impl Session<'_> {
                 [],
                 |r| r.get(0),
             )?;
-            let sql = if has_added {
-                "SELECT id,revoked,added_at FROM devices WHERE member_id=?1 AND revoked=?2
-                 AND (?3 IS NULL OR id>?3) ORDER BY id LIMIT ?4"
-            } else {
-                "SELECT id,revoked,NULL FROM devices WHERE member_id=?1 AND revoked=?2
-                 AND (?3 IS NULL OR id>?3) ORDER BY id LIMIT ?4"
-            };
-            let mut query = db.prepare(sql)?;
+            // Each next page is its own statement, starting at its cursor.
+            let added = if has_added { "added_at" } else { "NULL" };
+            let from = if after.is_some() { "AND id>?4" } else { "" };
+            let mut query = db.prepare(&format!(
+                "SELECT id,revoked,{added} FROM devices WHERE member_id=?1 AND revoked=?2
+                 {from} ORDER BY id LIMIT ?3"
+            ))?;
+            let take = integer(MAX_LISTED + 1)?;
+            let args: Vec<rusqlite::types::Value> = [
+                Some(id.to_vec().into()),
+                Some(revoked.into()),
+                Some(take.into()),
+                after.map(|a| a.to_vec().into()),
+            ]
+            .into_iter()
+            .flatten()
+            .collect();
             let mut devices: Vec<Device> = query
-                .query_map(params![id, revoked, after, integer(MAX_LISTED + 1)?], |r| {
+                .query_map(rusqlite::params_from_iter(args), |r| {
                     let row: Id = r.get(0)?;
                     let added_at: Option<i64> = r.get(2)?;
                     Ok(Device {
@@ -250,18 +281,12 @@ impl Session<'_> {
                     requests_next: None,
                 });
             }
-            let mut query = db.prepare(if paged.is_some() {
-                "SELECT id,applicant,expires FROM device_requests r WHERE member=?1
-                 AND (?3 IS NULL OR id>?3) AND NOT EXISTS(SELECT 1 FROM devices WHERE pub=r.applicant)
-                 AND NOT EXISTS(SELECT 1 FROM bots WHERE pub=r.applicant) ORDER BY id LIMIT ?2"
-            } else {
-                "SELECT id,applicant,expires FROM (SELECT * FROM device_requests r WHERE member=?1
-                 AND NOT EXISTS(SELECT 1 FROM devices WHERE pub=r.applicant)
-                 AND NOT EXISTS(SELECT 1 FROM bots WHERE pub=r.applicant)
-                 ORDER BY expires DESC,id LIMIT ?2) WHERE ?3 IS NULL ORDER BY id"
-            })?;
-            let take = LISTED_REQUESTS + u64::from(paged.is_some());
-            let mut rows = query.query(params![id, integer(take)?, paged.flatten()])?;
+            let take = integer(LISTED_REQUESTS + u64::from(paged.is_some()))?;
+            let mut query = db.prepare(&requests_sql(paged.map(|p| p.is_some())))?;
+            let mut rows = match paged.flatten() {
+                Some(after) => query.query(params![id, take, after])?,
+                None => query.query(params![id, take])?,
+            };
             while let Some(row) = rows.next()? {
                 requests.push(DeviceRequest {
                     id: row.get(0)?,
