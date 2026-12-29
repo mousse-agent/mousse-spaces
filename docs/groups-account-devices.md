@@ -260,10 +260,8 @@ devices' tickets remain.
 Example: A joins, leaves a ticket for B in A's slot for B, and goes offline.
 B comes back 15 days, or 15 months, later with A still offline: the slot is
 still there (slots have no time limit), the ticket is still open (A is still
-an active device), and B enrolls. If A had signed out in between, A's
-ticket is void and A's slots are deleted, but A's sign-out did not finish
-until another device of the member held a ticket for B or A was the last
-device (§5).
+an active device), and B enrolls. A cannot sign out in between and strand
+B: sign-out waits for the handoff condition in §3.
 
 ### 3. Revocation that survives sign-out and restart
 
@@ -273,8 +271,19 @@ gives it to the server with `RegisterAccountDevice`; the device keeps its own
 copy. The statement can only revoke that one device, so it is safe to keep
 after every other key is gone.
 
-- **Signing out on this computer.** The computer, in this order and before
-  the Plus sign-out finishes: puts each Group's revoke statement in a durable
+- **Handoff condition.** Before signing out, the computer checks on each
+  Group's server that every computer on its list is either bound for that
+  membership or holds an open ticket from **another** active device of the
+  member (ticket rows name issuer and tag, and every device of the member
+  can read them). A device writes its slots before it issues the ticket, so
+  an open ticket means its offer is stored. Until the condition holds for a
+  Group, the computer stays signed in, keeps its keys for that Group and
+  shows "Waiting for <computer> to join <Group> before signing out", with
+  Wait, the choices in §5, and **Sign out now**, which strands that computer
+  and, for the owner's last device, loses the owner (as a forced unlink).
+- **Signing out on this computer.** Once the handoff condition holds, the
+  computer, in this order and before the Plus sign-out finishes (an unlink
+  deletes its slots): puts each Group's revoke statement in a durable
   outbox; deletes its Groups device keys, seal keys, membership records and
   unsent replies; deletes its Groups slots. From then on it cannot act in any
   Group, even before a server hears of it. The outbox survives restarts and
@@ -360,10 +369,11 @@ computer of the account is included, the owner normally has other devices.
 Sign-out handles the rest so that no access is kept:
 
 1. **Another computer of the account is listed but has not redeemed yet.**
-   Sign-out completes locally (keys deleted); the revoke statement waits in
-   the outbox and is accepted once that computer redeems its ticket. This
-   computer is still an active device on the server until then, so its
-   ticket for the other computer stays valid.
+   This computer is the only issuer, so the handoff condition does not hold:
+   sign-out waits, keys and slots kept, until the server shows that computer
+   bound (confirmed enrollment), then revokes this one, which now succeeds
+   because the owner has another device. The person can instead pick case 2
+   or 3, or Sign out now.
 2. **No other computer, and other members exist.** Sign-out asks for
    `TransferOwner` to another member first; it needs the successor's
    acceptance, so sign-out waits for it or is cancelled.
@@ -378,44 +388,74 @@ Sign-out handles the rest so that no access is kept:
 
 Offers travel in **Groups slots**: Plus directory slots with their own
 derivations. Plus needs no change beyond enough slots per endpoint; Net core
-and the helper need the derivations and two helper operations the desktop
-calls. Mail is not used: it expires after 30 days, slots do not.
+and the helper need the derivations and helper operations the desktop calls.
+Mail is not used: it expires after 30 days, slots do not.
 
-- **Keys and purpose separation.** For writer W and reader R, take the
-  account pair secret of the direction in which W is the calling computer
-  (§17 gives each direction its own). Slot `i` (0 to 7) has id
-  `HKDF(pair, "mousse-groups-slot-v1" ‖ i)` and key
-  `HKDF(pair, "mousse-groups-key-v1")`. These infos differ from the
-  directory, mail and caller derivations, so a Groups slot can never be read
-  as a manifest or mail, nor the reverse.
-- **Authenticated sender and recipient.** Only W and R can derive the key
-  (ECDH of agreement keys on the Plus-signed list; Plus holds public keys
-  only), and only the endpoint that created a slot can write it. Because
-  sealing has no associated data, the sealed bytes carry the bindings:
-  `{v:1, purpose:"groups-offers", account, writer endpoint, writer identity,
-  reader endpoint, reader identity, sequence, index, count, offers}`. The
-  reader refuses a slot whose fields do not name itself as reader and the
-  expected writer, or whose purpose differs. Plus cannot reflect a slot to
-  its own writer: the direction secret and the reader field both differ.
-- **Eligibility.** W writes slots only for kind-1 computers on its current
-  verified list that it has not blocked. R reads only slots of computers on
-  its own current verified list (`now < not after`); an expired list stops
-  reading, it does not delete records.
-- **Contents.** Each offer is `{group, member, descriptor, tag key, ticket
-  id, ticket secret}`, about 300 bytes; slot 0 also carries `count`. Eight
-  slots of 4 KiB hold about 100 memberships per pair; past that, W writes
-  the offers R has not redeemed first (open decision on Plus's slot quota).
-- **Retention.** A slot lasts until W rewrites or deletes it, or W unlinks.
-  W drops an offer once the server shows the ticket consumed, and deletes
-  R's slots when R leaves the list.
-- **Acknowledgement and duplicates.** None needed: a slot is state, not a
-  message. W learns of redemption from the server (ticket consumed). R keeps
-  the highest `sequence` seen per writer and ignores older slots, and
-  deduplicates offers by `(group, member, ticket id)`. Redeeming an offer
-  twice gives the same result (§7).
-- **Cadence.** R reads index 0 of every listed computer's Groups slot at
-  start, when the list changes, and every 15 minutes; then indexes 1 to
-  `count - 1`. W rewrites R's slots when its offers for R change.
+Each writer W keeps two kinds of slot, so storage grows with memberships
+plus computers, not with their product:
+
+- **One recipient slot per reader R**, fixed size. Take the account pair
+  secret of the direction in which W is the calling computer (§17 gives each
+  direction its own). Id `HKDF(pair, "mousse-groups-recipient-v1")`, key
+  `HKDF(pair, "mousse-groups-recipient-key-v1")`. Sealed contents:
+  `{v:1, purpose:"groups-recipient", account, writer endpoint, writer
+  identity, reader endpoint, reader identity, sequence, book key, book
+  generation, chunk count, ticket seed}`. The ticket seed (32 random bytes)
+  is for R alone.
+- **A book of chunks**, one per writer, shared by all its readers. Chunk `i`
+  of generation `g` has id `HKDF(book key, "mousse-groups-book-v1" ‖ g ‖ i)`
+  and key `HKDF(book key, "mousse-groups-book-key-v1")`. Sealed contents:
+  `{v:1, purpose:"groups-book", writer endpoint, writer identity,
+  generation, index, count, entries}`, each entry `{group, member,
+  descriptor, tag key}` (about 250 bytes, so about 15 per 4 KiB chunk).
+- **Tickets.** W's ticket for R in a membership has secret
+  `HKDF(ticket seed of R, "spaces/ticket/v1" ‖ group ‖ member)`; W registers
+  its hash with `IssueDeviceTicket`. Only W and R know R's seed, so no other
+  reader of the book can redeem R's tickets.
+
+Rules:
+
+- **Purpose separation.** All infos above differ from each other and from
+  the directory, mail and caller derivations, so no slot of one kind parses
+  as another.
+- **Authenticated sender and recipient.** Only W and R can derive the
+  recipient slot's key (ECDH of agreement keys on the Plus-signed list; Plus
+  holds public keys only), and only the endpoint that created a slot can
+  write it. Sealing has no associated data, so the sealed bytes carry the
+  bindings; R refuses a recipient slot that does not name itself as reader
+  and the expected writer, and a chunk whose writer, generation or purpose
+  differs from the recipient slot that pointed to it. Plus cannot reflect a
+  slot to its writer: the direction secret and the reader field differ.
+- **Eligibility.** W writes a recipient slot only for kind-1 computers on its
+  current verified list that it has not blocked. R reads only slots of
+  computers on its own current verified list; an expired list stops reading,
+  it does not delete records.
+- **Capacity.** The protocol has no fixed limit. W uses `ceil(memberships /
+  15)` chunks plus one slot per other computer (at most 63). Plus's
+  per-endpoint slot cap must cover the supported number of memberships
+  (decision 3: 2,000 memberships need about 197 slots). If Plus answers
+  `quota`, W writes nothing partial: it keeps the previous generation, and
+  every device of the account shows "Plus storage is full; some of your
+  computers can't be added to every Group".
+- **Writing a new generation.** W writes every chunk of the new generation,
+  then each recipient slot (pointing to it), then deletes the old chunks. A
+  reader therefore sees either the old or the new book complete. A reader
+  that finds a chunk missing (a write in progress) keeps what it has and
+  reads again on the next pass.
+- **Rotation.** When a computer leaves W's list, W moves to a new generation
+  under a new book key and deletes that computer's recipient slot. The
+  removed computer keeps the old book, which holds only what it already
+  knew as a device of the member, and it never had another reader's seed.
+- **Retention.** Slots last until W rewrites or deletes them, or W unlinks.
+  W drops an entry once every listed computer is bound for it on the server.
+- **Acknowledgement and duplicates.** None needed: slots are state, not
+  messages. W learns of redemption from the server (ticket consumed). R
+  keeps the highest `sequence` per writer and ignores older recipient
+  slots, and deduplicates by `(group, member)`. Redeeming twice gives the
+  same result (§7).
+- **Cadence.** R reads every listed computer's recipient slot at start, when
+  the list changes, and every 15 minutes, and reads the book only when the
+  generation or sequence changed.
 
 ### 7. Ticket and device transitions (authoritative)
 
@@ -460,8 +500,8 @@ Orderings that matter:
   public key, which devices came from tickets, and timing; it receives no
   account id, identity key or list. Under F3 it also receives the account id
   and the full Plus list (see §4).
-- Plus learns that two computers of one account keep Groups slots of some
-  size, and when they change. It cannot read the Group, server address or
+- Plus learns how many Groups slots each computer keeps, their sizes and
+  when they change; anonymous readers can read sealed slots by id. It cannot read the Group, server address or
   ticket.
 - Devices of the account learn each other's Groups, as the rule requires.
 
@@ -477,8 +517,8 @@ Settled by §§1-7; listed here only to size the work.
   fresh until NULL)` and `device_tickets(id, member, issuer, tag, hash,
   state, consumed by, device)`; all follow the member's departure.
 - F3 adds `member_account(member, account id, pinned key chain, list order)`.
-- Net: the Groups slot derivations, helper operations to write and read
-  Groups slots, and (F3) the typed record
+- Net: the recipient slot and book derivations, helper operations to write
+  and read them, and (F3) the typed record
   `mousse-account-groups-device-v1` and access to the current signed list.
   Helper feature `groups-slots`.
 
@@ -554,6 +594,13 @@ Groups slot and Net tests:
   refused.
 - A reader with an expired list reads nothing; a writer never writes for a
   computer off its list or blocked.
+- Capacity: a book of more than one chunk (16+ memberships) and one past
+  200 memberships delivers every entry; a reader that finds a chunk missing
+  mid-write keeps the old book and completes on the next pass; Plus answering
+  `quota` leaves the previous generation intact and shows the warning.
+- Rotation: after a computer leaves, the new generation is under a new key,
+  its recipient slot is gone, and its seed cannot compute another reader's
+  ticket.
 - Interoperability: offers written by one helper version are read by the
   next; a helper without `groups-slots` leaves add-device unchanged.
 
@@ -571,7 +618,12 @@ Lifecycle, end to end with a Plus stand-in and helpers:
   removed computer kept away from the others is suspended within 24 h plus
   the grace.
 - Last owner device: each of the four sign-out cases ends with no access
-  kept and no half-revoked state.
+  kept and no half-revoked state; in case 1, sign-out waits while B is
+  offline, B later reads A's still-present slot, redeems, and A's revocation
+  then succeeds.
+- Handoff: a non-owner computer signing out while another listed computer
+  has no ticket from a remaining device waits; once a remaining device
+  issues one, sign-out completes and the other computer still joins.
 - Mixed versions: old server, old helper, old client, mixed devices of one
   member.
 - No Mousse ID: add-device with the code is unchanged, and no slot is
@@ -601,13 +653,18 @@ Each relaxes the rule; none is in the default.
    account list and trusts Plus for freshness; a long Plus outage suspends
    account devices), F2 with N days, or F1. If F3: the grace after `not
    after` (proposed 24 h, so at most 48 h in all).
-3. **Plus slot quota.** Confirm `MOUSSE_PLUS_DIR_SLOTS_PER_ENDPOINT` allows
-   eight Groups slots per account computer pair, or set the number.
+3. **Supported memberships per person and Plus's slot cap.** Proposed: 2,000
+   memberships, so `MOUSSE_PLUS_DIR_SLOTS_PER_ENDPOINT` must allow about 200
+   Groups slots per computer on top of today's slots.
 4. **Owner's last device on forced unlink:** delete its keys and lose the
    Group's owner (default, no access kept), or keep the owner device.
 5. **Any other deviation** from the table above.
 6. **Phones:** keep add-device for Android (proposed), or design phone
    inclusion separately.
+7. **Private replies missed while suspended (F3):** leave them unreadable on
+   that device (proposed), or have another device reseal that window to it.
+8. **Sign out now:** offer it while the handoff waits (proposed, with a
+   warning), or allow only Wait and the §5 choices.
 
 ## Risks
 
