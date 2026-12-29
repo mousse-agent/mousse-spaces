@@ -5,10 +5,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use spaces_client::{Client, Error, Outline, Row};
-use spaces_core::{
-    wire::{MAX_MENTIONS, MESSAGE},
-    Id,
-};
+use spaces_core::{wire::MESSAGE, Id};
 use std::collections::{HashMap, HashSet};
 
 /// The most sends one page is checked for.
@@ -29,10 +26,10 @@ struct SendText {
     mentions: Vec<String>,
 }
 
+/// Any number of distinct bots. Past the annotation's 32 the draft needs a
+/// server that echoed `unbounded-v1`, which the send checks on its own
+/// connection (`update_required` otherwise, before anything is sent).
 fn parse_mentions(raw: &[String]) -> Result<Vec<Id>> {
-    if raw.len() > MAX_MENTIONS {
-        return Err(INVALID);
-    }
     let mut ids = Vec::with_capacity(raw.len());
     for entry in raw {
         ids.push(fixed::<16>(entry)?);

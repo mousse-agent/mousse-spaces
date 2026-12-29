@@ -505,9 +505,10 @@ fn message_json(row: &spaces_client::Row, include_meta: bool, sent: Option<&&str
             if let Some(bot) = meta.bot {
                 message["botId"] = json!(hex::encode(bot));
             }
-            if !meta.mentions.is_empty() {
-                message["mentions"] =
-                    json!(meta.mentions.iter().map(hex::encode).collect::<Vec<_>>());
+            // One list: the annotation's mentions and the extension's.
+            let mentions = row.mentions();
+            if !mentions.is_empty() {
+                message["mentions"] = json!(mentions.iter().map(hex::encode).collect::<Vec<_>>());
             }
         }
     }
@@ -1153,6 +1154,7 @@ impl Watch {
                     seq,
                     message,
                     meta,
+                    extension,
                     ..
                 } => {
                     let mut event = json!({
@@ -1160,9 +1162,12 @@ impl Watch {
                         "reason":"message","head":seq.to_string()
                     });
                     if self.mentions {
-                        if let Some(meta) = meta.filter(|m| !m.mentions.is_empty()) {
+                        // One list: the annotation's mentions and the extension's.
+                        let mentions = meta
+                            .map(|m| spaces_core::wire::mentions::merged(&m, extension.as_deref()));
+                        if let Some(mentions) = mentions.filter(|m| !m.is_empty()) {
                             event["mentions"] =
-                                json!(meta.mentions.iter().map(hex::encode).collect::<Vec<_>>());
+                                json!(mentions.iter().map(hex::encode).collect::<Vec<_>>());
                             // The annotation was verified against this message; the parent
                             // matches highlights by ID, not by sequence alone.
                             event["messageId"] = json!(hex::encode(message.id));
@@ -1358,6 +1363,8 @@ pub(crate) async fn watch(profile: &mut Profile, input: &str) -> Result<(Value, 
             (*id, after)
         })
         .collect();
+    // Read before the connection becomes the subscription.
+    let unbounded = client.supports_unbounded();
     let subscribed = client
         .subscribe_with(spaces_client::SubscribeOptions {
             channels: &opts_channels,
@@ -1394,6 +1401,17 @@ pub(crate) async fn watch(profile: &mut Profile, input: &str) -> Result<(Value, 
     let mut reply = json!({"groupId":req.group_id,"channels":listed});
     if has_private {
         reply["private"] = json!(true);
+    }
+    // What this watch's own connection allows (docs/groups-wire-caps.md 9.3):
+    // a hint for the composer; the send on its connection decides.
+    reply["limits"] = json!({"unbounded": unbounded, "longBody": false});
+    if profile
+        .unbounded
+        .insert(req.group_id.clone(), unbounded)
+        .is_some_and(|before| before != unbounded)
+    {
+        profile.permission_events.push(json!({"ev":"groups.changed",
+            "reason":"capabilities","groupId":req.group_id}));
     }
     if resumable {
         reply["revision"] = json!(ack.revision.to_string());
