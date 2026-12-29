@@ -345,6 +345,7 @@ pub(crate) fn revoke_device(db: &Connection, device: Id) -> Result<bool> {
     crate::devices::drop_requests_of(db, device)?;
     crate::managed::record_device_revoked(db, device)?;
     crate::private::forget_device(db, device)?;
+    crate::channel_prefs::forget_signer(db, "id=?", device)?;
     device_revoked(db, device)?;
     crate::devices::prune(db, 0)?;
     bump(db)?;

@@ -170,7 +170,8 @@ impl Session<'_> {
                     intent BLOB NOT NULL CHECK(length(intent)=32),
                     at INTEGER NOT NULL,
                     PRIMARY KEY(actor,op)
-                 ) STRICT;",
+                 ) STRICT;
+                 CREATE INDEX IF NOT EXISTS mute_receipts_by_age ON mute_receipts(actor,at);",
             )?;
             if muted {
                 db.execute(
@@ -195,24 +196,45 @@ impl Session<'_> {
                 "INSERT INTO mute_receipts VALUES(?,?,?,?)",
                 params![key, op, intent, i64::try_from(now).map_err(|_| Limit)?],
             )?;
-            // Only receipts whose signatures have long expired may go, and
-            // each leaves a tombstone of its operation ID.
-            let pruned = "actor=?1 AND at<?3 AND rowid NOT IN
-                 (SELECT rowid FROM mute_receipts WHERE actor=?1 ORDER BY rowid DESC LIMIT ?2)";
-            let bounds = params![
-                key,
-                KEPT,
-                i64::try_from(now.saturating_sub(REPLAY_MS)).map_err(|_| Limit)?
-            ];
-            db.execute(
-                &format!(
+            // Only receipts whose signatures have long expired may go, never
+            // the device's newest, and each leaves a tombstone of its
+            // operation ID. Both lookups go by the age index, so a mute costs
+            // what it removes, however many came just before it.
+            let newest: Option<i64> = db
+                .query_row(
+                    "SELECT at FROM mute_receipts WHERE actor=? ORDER BY at DESC LIMIT 1 OFFSET ?",
+                    params![key, KEPT - 1],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(newest) = newest {
+                let expired = i64::try_from(now.saturating_sub(REPLAY_MS)).map_err(|_| Limit)?;
+                let bounds = params![key, newest.min(expired)];
+                db.execute(
                     "INSERT OR IGNORE INTO retired_ops
-                     SELECT actor,op,'channel.mute' FROM mute_receipts WHERE {pruned}"
-                ),
-                bounds,
-            )?;
-            db.execute(&format!("DELETE FROM mute_receipts WHERE {pruned}"), bounds)?;
+                     SELECT actor,op,'channel.mute' FROM mute_receipts WHERE actor=?1 AND at<?2",
+                    bounds,
+                )?;
+                db.execute("DELETE FROM mute_receipts WHERE actor=?1 AND at<?2", bounds)?;
+            }
             receipt(db)
         })
     }
+}
+
+/// A device's mute receipts and tombstones, once it can sign no more: its
+/// key is revoked for good, so no command can reuse one of its operation
+/// IDs. `devices` selects the `devices` rows by `arg`.
+pub(crate) fn forget_signer(db: &Connection, devices: &str, arg: Id) -> Result<()> {
+    for table in ["mute_receipts", "retired_ops"] {
+        if self::table(db, table)? {
+            db.execute(
+                &format!(
+                    "DELETE FROM {table} WHERE actor IN (SELECT pub FROM devices WHERE {devices})"
+                ),
+                [arg],
+            )?;
+        }
+    }
+    Ok(())
 }

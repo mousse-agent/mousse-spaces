@@ -379,7 +379,9 @@ and a retry of a message that already committed still gets its receipt.
 caller's preference, never the Group revision, and replies `{1:muted}`.
 `channel.info` keys 6 and 7 report both. Mutes and other commands share one
 operation ID space per device; pruned mute receipts leave a permanent
-tombstone. A device may make any number of mutes.
+tombstone. A device may make any number of mutes. A device keeps its last
+64 mute receipts and those of the last ten minutes; tombstones last while
+the device can sign, and go when it is revoked or its member removed.
 
 ### Sending messages
 

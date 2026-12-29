@@ -311,6 +311,7 @@ impl Session<'_> {
                     db.execute("DELETE FROM channel_members WHERE member_id=?", [target])?;
                     db.execute("UPDATE channels SET creator=NULL WHERE creator=?", [target])?;
                     db.execute("UPDATE devices SET revoked=1 WHERE member_id=?", [target])?;
+                    crate::channel_prefs::forget_signer(db, "member_id=?", target)?;
                     // Their pending bots are withdrawn and stop counting toward the limit.
                     pending_table(db)?;
                     db.execute(
@@ -461,6 +462,7 @@ impl Session<'_> {
                     crate::managed::record_device_revoked(db, target)?;
                     crate::private::forget_device(db, target)?;
                     crate::account::device_revoked(db, target)?;
+                    crate::channel_prefs::forget_signer(db, "id=?", target)?;
                     target
                 }
                 SetAdmin { member, admin } => {
