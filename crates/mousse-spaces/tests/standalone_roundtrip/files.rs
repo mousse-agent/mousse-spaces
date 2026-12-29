@@ -136,3 +136,62 @@ async fn files_upload_resume_send_retry_and_read_over_the_socket() {
     );
     server.shutdown().await;
 }
+
+/// What a correct client never sends, on the raw request path: file frames
+/// and a send with a file record before `files-v1`, and a record past the
+/// format bound after it.
+#[tokio::test]
+async fn the_server_refuses_file_frames_before_files_v1_and_an_oversized_record() {
+    use spaces_core::wire::{files::RECORD, pack, Value::*};
+    let root = tempfile::tempdir().unwrap();
+    let mina = key(3);
+    let mut store = Service::open(root.path()).unwrap();
+    let g = store.create(&mina, [1; 16], "Atlas", "Mina").unwrap();
+    drop(store);
+    let server = Keys::generate().start(root.path()).await;
+    let e = &server.endpoint;
+    // The message bytes are never reached: both checks come first.
+    let send = |record: Vec<u8>| {
+        pack(vec![
+            (1, Bytes(vec![0])),
+            (3, Bytes(record)),
+            (4, Array(vec![Bytes(vec![7; 16])])),
+        ])
+    };
+    let begin = pack(vec![
+        (1, Bytes(g.general.to_vec())),
+        (2, Text("a.png".into())),
+        (3, Text("image/png".into())),
+        (4, Uint(1)),
+        (5, Bytes(vec![0; 32])),
+    ]);
+
+    // Any refusal ends its session, so each case opens its own.
+    let mut old = e.clone();
+    old.declare_features = false;
+    for (kind, body) in [("file.begin", begin.clone()), ("send", send(vec![0; 64]))] {
+        let mut legacy = old.open(&mina, g.group).await.unwrap();
+        assert_eq!(
+            legacy.raw_exchange_for_tests(kind, body).await.err(),
+            Some(Error::Request),
+            "{kind}"
+        );
+    }
+
+    let mut client = e.open(&mina, g.group).await.unwrap();
+    assert!(client.supports_files());
+    assert_eq!(
+        client
+            .raw_exchange_for_tests("send", send(vec![0; RECORD + 1]))
+            .await
+            .err(),
+        Some(Error::Limit)
+    );
+    // A connection with files-v1 takes the same file frame.
+    let mut fresh = e.open(&mina, g.group).await.unwrap();
+    assert!(fresh
+        .raw_exchange_for_tests("file.begin", begin)
+        .await
+        .is_ok());
+    server.shutdown().await;
+}
