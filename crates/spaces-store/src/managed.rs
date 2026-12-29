@@ -199,6 +199,28 @@ pub struct ManagedRoster {
     pub bots: Vec<(Vec<u8>, [u8; 32])>,
 }
 
+/// One part of a managed Space's roster and where the next part starts,
+/// when rows follow. Parts with the same `seq` make up one snapshot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RosterPart {
+    pub roster: ManagedRoster,
+    pub next: Option<u64>,
+}
+
+/// What reading one roster part asked of SQLite, for tests.
+#[cfg(test)]
+pub(crate) mod part_reads {
+    use std::cell::Cell;
+    thread_local! {
+        /// (virtual machine steps, sorts, member rows returned).
+        pub(crate) static LAST: Cell<(i32, i32, usize)> = const { Cell::new((0, 0, 0)) };
+    }
+    pub(super) fn record(q: &rusqlite::Statement<'_>, rows: usize) {
+        use rusqlite::StatementStatus::{Sort, VmStep};
+        LAST.set((q.get_status(VmStep), q.get_status(Sort), rows));
+    }
+}
+
 impl ManagedStore {
     /// The stored genesis of an initialized Space, without a session: for
     /// the server's own private gate. `None` for a Space without one.
@@ -227,6 +249,112 @@ impl ManagedStore {
                     crate::view::revision(db)?,
                 )))
             })
+        })
+    }
+
+    /// Rows `from..from + limit` of an initialized Space's roster, members
+    /// before bots, each in roster order, read in one transaction, and where
+    /// the next part starts when rows follow. Only the rows of the part are
+    /// read and decoded: members walk an index in `personRef` order, so the
+    /// whole roster is never loaded or sorted. `None` when `from` lies past
+    /// the end.
+    fn roster_part_held(
+        &self,
+        held: &Held<'_>,
+        space_id: Id,
+        from: u64,
+        limit: usize,
+    ) -> Result<Option<RosterPart>> {
+        self.initialization_held(held, space_id)?
+            .ok_or(Error::Invalid)?;
+        let receipt = self.assignment(space_id)?.ok_or(Error::Invalid)?;
+        let from = i64::try_from(from).map_err(|_| Error::Invalid)?;
+        let limit = i64::try_from(limit.max(1)).map_err(|_| Error::Invalid)?;
+        self.with_held(held, receipt, |db| {
+            // Files from before this read lack the index: build it once.
+            db.execute_batch(
+                "CREATE INDEX IF NOT EXISTS person_refs_order ON person_refs(person_ref);",
+            )?;
+            let tx = db.transaction()?;
+            let (epoch, seq) = tx.query_row(
+                "SELECT s.epoch,r.seq FROM stage s, roster_seq r WHERE s.singleton=1 AND r.singleton=1",
+                [],
+                |r| {
+                    Ok((
+                        crate::view::read_revision(r, 0)?,
+                        crate::view::read_revision(r, 1)?,
+                    ))
+                },
+            )?;
+            // One row more than asked says whether more follow.
+            let mut members = {
+                let mut q = tx.prepare(
+                    "SELECT p.person_ref,m.role
+                     FROM person_refs p INDEXED BY person_refs_order
+                     CROSS JOIN members m ON m.id=p.member_id
+                     WHERE m.active ORDER BY p.person_ref LIMIT ?1 OFFSET ?2",
+                )?;
+                let rows = q
+                    .query_map([limit + 1, from], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect::<rusqlite::Result<Vec<([u8; 32], String)>>>()?;
+                #[cfg(test)]
+                part_reads::record(&q, rows.len());
+                rows
+            };
+            let taken = i64::try_from(members.len()).map_err(|_| Error::Invalid)?;
+            // Where the bots start among the rows: after every member. Counted
+            // only when this part starts past the members.
+            let bots_from = if taken > 0 {
+                0
+            } else {
+                let total: i64 = tx.query_row(
+                    "SELECT count(*) FROM person_refs p JOIN members m ON m.id=p.member_id
+                     WHERE m.active",
+                    [],
+                    |r| r.get(0),
+                )?;
+                from - total
+            };
+            if bots_from < 0 {
+                return Ok(None);
+            }
+            let room = limit + 1 - taken.min(limit + 1);
+            let mut bots = if room > 0 {
+                tx.prepare(
+                    "SELECT b.pub,p.person_ref FROM active_bots b JOIN person_refs p ON p.member_id=b.owner
+                     ORDER BY b.pub LIMIT ?1 OFFSET ?2",
+                )?
+                .query_map([room, bots_from], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<Vec<(Vec<u8>, [u8; 32])>>>()?
+            } else {
+                Vec::new()
+            };
+            // Past the end unless the part starts exactly there.
+            if members.is_empty() && bots.is_empty() && bots_from > 0 {
+                let total: i64 = tx.query_row(
+                    "SELECT count(*) FROM active_bots b JOIN person_refs p ON p.member_id=b.owner",
+                    [],
+                    |r| r.get(0),
+                )?;
+                if bots_from > total {
+                    return Ok(None);
+                }
+            }
+            tx.finish()?;
+            let limit = usize::try_from(limit).map_err(|_| Error::Invalid)?;
+            let more = members.len() + bots.len() > limit;
+            members.truncate(limit);
+            bots.truncate(limit - members.len());
+            let read = (members.len() + bots.len()) as u64;
+            Ok(Some(RosterPart {
+                roster: ManagedRoster {
+                    epoch,
+                    seq,
+                    members,
+                    bots,
+                },
+                next: more.then(|| from as u64 + read),
+            }))
         })
     }
 
@@ -480,6 +608,8 @@ pub enum Settlement {
     Pending,
     Active(Initialization),
     Roster(ManagedRoster),
+    /// One part of the roster; `None` when it starts past the end.
+    RosterPart(Option<RosterPart>),
     /// Its files may be removed from this time on (Unix milliseconds).
     Deleted(u64),
     Purged(String),
@@ -487,8 +617,24 @@ pub enum Settlement {
 
 impl ManagedStore {
     pub fn settle(&self, id: Id, epoch: u64, intent: &str, now: u64) -> Result<Settlement> {
-        self.opened
-            .hold(id, |held| self.settle_held(held, id, epoch, intent, now))
+        self.opened.hold(id, |held| {
+            self.settle_held(held, id, epoch, intent, now, None)
+        })
+    }
+
+    /// [`Self::settle`] for `roster`, answering with rows `from..from +
+    /// limit` of an active Space's roster as [`Settlement::RosterPart`].
+    pub fn settle_roster_part(
+        &self,
+        id: Id,
+        epoch: u64,
+        now: u64,
+        from: u64,
+        limit: usize,
+    ) -> Result<Settlement> {
+        self.opened.hold(id, |held| {
+            self.settle_held(held, id, epoch, "roster", now, Some((from, limit)))
+        })
     }
 
     fn settle_held(
@@ -498,6 +644,7 @@ impl ManagedStore {
         epoch: u64,
         intent: &str,
         now: u64,
+        part: Option<(u64, usize)>,
     ) -> Result<Settlement> {
         use rusqlite::OptionalExtension;
         if epoch == 0 {
@@ -563,9 +710,14 @@ impl ManagedStore {
                 })?;
                 match state.as_str() {
                     "active" if intent == "roster" => {
-                        return Ok(Settlement::Roster(
-                            self.roster_held(held, id)?.ok_or(Error::Invalid)?,
-                        ))
+                        return Ok(match part {
+                            None => Settlement::Roster(
+                                self.roster_held(held, id)?.ok_or(Error::Invalid)?,
+                            ),
+                            Some((from, limit)) => Settlement::RosterPart(
+                                self.roster_part_held(held, id, from, limit)?,
+                            ),
+                        })
                     }
                     "active" => {
                         return Ok(Settlement::Active(

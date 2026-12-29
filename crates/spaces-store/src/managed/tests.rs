@@ -1271,3 +1271,135 @@ fn a_staged_space_has_the_right_total_from_its_first_row() {
     let count = "SELECT count(*) FROM temp.sqlite_schema WHERE name='usage_stale'";
     assert_eq!(total(count), 0, "the full count agrees");
 }
+
+// A roster is read in parts of only their own rows, members in personRef
+// order before bots in key order, with no total cap and no part that loads
+// or sorts the whole roster.
+#[test]
+fn a_roster_part_reads_only_its_own_rows() {
+    const MEMBERS: u32 = 10_000;
+    const BOTS: u32 = 5;
+    const PART: usize = 3_000;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("volume");
+    fs::create_dir(&root).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let store = ManagedStore::open(&root).unwrap();
+    let req = request();
+    let receipt = store.stage(req).unwrap();
+    let owner = key(5);
+    let grant = ManagedGrant {
+        receipt,
+        limits: req.limits,
+        device: owner.public_key(),
+        deadline: std::time::Instant::now() + std::time::Duration::from_secs(60),
+        person_ref: [0x70; 32],
+        endpoint_ref: [1; 32],
+    };
+    store.initialize(grant, [3; 16], "Team", "Ada").unwrap();
+    // Person refs in reverse of insertion, so the order comes from the read.
+    let person = |n: u32| {
+        let mut p = [0x80; 32];
+        p[..4].copy_from_slice(&(u32::MAX - n).to_be_bytes());
+        p
+    };
+    let id = |tag: u8, n: u32| {
+        let mut id = [tag; 16];
+        id[..4].copy_from_slice(&n.to_be_bytes());
+        id
+    };
+    let bot_pub = |n: u32| {
+        let mut secret = [0x40; 32];
+        secret[..4].copy_from_slice(&n.to_be_bytes());
+        let k = crate::SoftwareKey::from_secret_bytes(&secret).unwrap();
+        k.public_key().as_bytes().to_vec()
+    };
+    store
+        .opened
+        .hold(req.space_id, |held| {
+            store.with_held(held, receipt, |db| {
+                let tx = db.transaction()?;
+                for n in 0..MEMBERS {
+                    tx.execute(
+                        "INSERT INTO members(id,display,role) VALUES(?1,'P','member')",
+                        [id(0xa0, n)],
+                    )?;
+                    tx.execute(
+                        "INSERT INTO person_refs(member_id,person_ref) VALUES(?1,?2)",
+                        rusqlite::params![id(0xa0, n), person(n)],
+                    )?;
+                }
+                for n in 0..BOTS {
+                    let mut device = [0xd0; 65];
+                    device[..4].copy_from_slice(&n.to_be_bytes());
+                    tx.execute(
+                        "INSERT INTO devices(id,member_id,pub) VALUES(?1,?2,?3)",
+                        rusqlite::params![id(0xd0, n), id(0xa0, n), device.as_slice()],
+                    )?;
+                    tx.execute(
+                        "INSERT INTO bots(id,name,pub,owner,runner) VALUES(?1,'b',?2,?3,?4)",
+                        rusqlite::params![id(0xb0, n), bot_pub(n), id(0xa0, n), id(0xd0, n)],
+                    )?;
+                }
+                tx.commit()?;
+                Ok(())
+            })
+        })
+        .unwrap();
+    let whole = store.roster(req.space_id).unwrap().unwrap();
+    assert_eq!(whole.members.len(), MEMBERS as usize + 1);
+    assert_eq!(whole.bots.len(), BOTS as usize);
+    let part = |from: u64| match store
+        .settle_roster_part(req.space_id, req.epoch, 0, from, PART)
+        .unwrap()
+    {
+        Settlement::RosterPart(p) => p,
+        _ => panic!("not a roster part"),
+    };
+    let (mut members, mut bots, mut from, mut parts) = (vec![], vec![], 0, 0);
+    loop {
+        let p = part(from).unwrap();
+        assert_eq!((p.roster.epoch, p.roster.seq), (whole.epoch, whole.seq));
+        let rows = p.roster.members.len() + p.roster.bots.len();
+        assert!(rows <= PART);
+        // Only this part's rows (and one to look ahead) were returned, and
+        // nothing sorted the roster: the read walked an index.
+        let (_, sorts, returned) = part_reads::LAST.get();
+        assert_eq!(sorts, 0, "part {parts} sorted the roster");
+        assert!(
+            returned <= PART + 1,
+            "part {parts} returned {returned} rows"
+        );
+        members.extend(p.roster.members);
+        bots.extend(p.roster.bots);
+        parts += 1;
+        match p.next {
+            Some(next) => {
+                assert_eq!(next, from + rows as u64);
+                from = next;
+            }
+            None => break,
+        }
+    }
+    assert_eq!(parts, 4);
+    assert_eq!(members, whole.members, "complete, in order, once each");
+    assert_eq!(bots, whole.bots);
+    // The first part stops after its own rows (about 12 steps a row), far
+    // short of walking all 10,001 members. A later part also steps over the
+    // rows before it in the index, without reading them out.
+    part(0).unwrap();
+    let (steps, _, returned) = part_reads::LAST.get();
+    assert_eq!(returned, PART + 1);
+    assert!(steps < 15 * (PART as i32 + 1), "{steps} steps for one part");
+    // A part that starts among the bots, at the end, or past it.
+    let first_bot = MEMBERS as u64 + 1;
+    assert_eq!(part(first_bot + 2).unwrap().roster.bots, whole.bots[2..]);
+    let end = part(first_bot + u64::from(BOTS)).unwrap();
+    assert!(end.roster.members.is_empty() && end.roster.bots.is_empty());
+    assert_eq!(end.next, None);
+    assert_eq!(part(first_bot + u64::from(BOTS) + 1), None);
+}
