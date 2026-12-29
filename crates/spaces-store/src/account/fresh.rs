@@ -82,8 +82,11 @@ pub(crate) fn renew(
     Ok(())
 }
 
-/// Whether `device` is an account device past its `fresh until`: suspended.
-/// A device that never presented a list is not under F3 yet.
+/// Whether `device` is a registered account device without access: past
+/// its `fresh until` (suspended), or registered with a binding no list has
+/// verified yet. Either way it opens no ordinary session, so it reads,
+/// sends and issues nothing; `Login::AccountOpen` with a list that verifies
+/// its binding is the only way in.
 pub(crate) fn suspended(db: &Connection, device: Id, now: u64) -> Result<bool> {
     if !super::tracked(db)? {
         return Ok(false);
@@ -95,7 +98,11 @@ pub(crate) fn suspended(db: &Connection, device: Id, now: u64) -> Result<bool> {
             |r| r.get(0),
         )
         .optional()?;
-    Ok(matches!(until, Some(Some(t)) if u64::try_from(t).map_or(true, |t| now >= t)))
+    Ok(match until {
+        None => false,
+        Some(None) => true,
+        Some(Some(t)) => u64::try_from(t).map_or(true, |t| now >= t),
+    })
 }
 
 /// An SQL condition on `devices d` that leaves out suspended account
@@ -106,7 +113,7 @@ pub(crate) fn unsuspended(db: &Connection, now: u64) -> Result<String> {
     }
     Ok(format!(
         " AND d.id NOT IN (SELECT device FROM account_devices
-           WHERE device IS NOT NULL AND fresh_until IS NOT NULL AND fresh_until<={})",
+           WHERE device IS NOT NULL AND (fresh_until IS NULL OR fresh_until<={}))",
         i64::try_from(now).map_err(|_| Limit)?
     ))
 }

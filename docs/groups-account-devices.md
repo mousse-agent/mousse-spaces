@@ -874,10 +874,18 @@ Settled by §§1-7; listed here only to size the work.
   collides with another's, and it keeps the endpoint id from the binding.
   The pinned chain lives in `member_account`. Challenges live in
   `ticket_challenges(ticket, applicant, challenge, expires)`.
+- `verify_groups_device` needs a verified list, so registration keeps the
+  binding and every refresh verifies it against the presented list; the
+  endpoint it names is then fixed for that device. Until a list verifies
+  it, a registered device has no access at all (no session, so no reads,
+  sends or tickets, and nothing is sealed to it); it gets in with
+  `account.open` and a list that names it.
 - The server echoes `account-devices` only when its Net checks are in place.
-  Until `mousse-net-core` has `verify_groups_device` and `verify_fresh`
-  (mousse-net#231), they sit behind `spaces_store::AccountVerifier`, whose
-  server implementation refuses everything, so nothing is echoed.
+  `spaces_store::AccountVerifier` has one method per `mousse-net-core`
+  function of mousse-net#231 (`KeyPin::first_use`/`advance`,
+  `verify_list_for_account` with the member's `Last`,
+  `verify_groups_device`, `verify_fresh`). Until the pin moves, the server's
+  implementation refuses everything, so nothing is echoed.
 
 ### Compatibility
 

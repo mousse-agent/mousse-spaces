@@ -152,12 +152,9 @@ fn only_a_fresh_registered_device_issues() {
         policy(f.issue(&key(1), TAG_R, TICKET, &SECRET, T0).unwrap_err()),
         Denied
     );
-    // Registered, never fresh.
+    // Registered, never verified: no session at all, so no ticket.
     f.register(&key(1), [10; 16], [7; 16]).unwrap();
-    assert_eq!(
-        policy(f.issue(&key(1), TAG_R, TICKET, &SECRET, T0).unwrap_err()),
-        Denied
-    );
+    assert!(f.service.session(f.group, &key(1)).is_err());
     f.refresh(&key(1), &list(1, T0 + HOUR, &[&key(1)]), T0)
         .unwrap();
     // Suspended: past `fresh until`.
