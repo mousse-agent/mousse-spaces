@@ -4,8 +4,8 @@
 //!
 //! Both tables are created with the first reaction, so older Group files
 //! need no migration. A trigger drops a message's reactions and version with
-//! the message, and [`prune`] drops those of people who can no longer read
-//! the channel. Both tables are counted in usage, for reporting only: no
+//! the message, and [`forget_member`] and [`forget_left_channel`] drop those
+//! of people who can no longer read the channel, where access changes. Both tables are counted in usage, for reporting only: no
 //! reaction is ever refused for `max_bytes` or `read_only`.
 //!
 //! A message's version row stays while the message exists, also after its
@@ -48,6 +48,7 @@ fn ensure_tables(db: &Connection) -> Result<()> {
             at INTEGER NOT NULL CHECK(at>=0),
             PRIMARY KEY(message_id,member_id)
          ) STRICT;
+         CREATE INDEX IF NOT EXISTS reactions_by_member ON reactions(member_id);
          CREATE TABLE IF NOT EXISTS reaction_versions (
             message_id BLOB PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
             version INTEGER NOT NULL CHECK(version>0),
@@ -97,14 +98,16 @@ fn readable(db: &Connection, channel: Id, message: Id, now: u64) -> Result<bool>
     Ok(seq > retention::floor(db, channel, now)?)
 }
 
-fn read_one(db: &Connection, message: Id) -> Result<Reactions> {
-    let mut out = Reactions {
-        message,
-        version: 0,
-        reactions: Vec::new(),
-    };
+/// The version of `message` and its reaction rows in order, from row
+/// `skip` on, at most `take` of them (all when `None`).
+fn read_rows(
+    db: &Connection,
+    message: Id,
+    skip: u64,
+    take: Option<u64>,
+) -> Result<(u64, Vec<(String, Id)>)> {
     if !tracked(db)? {
-        return Ok(out);
+        return Ok((0, Vec::new()));
     }
     let version: Option<i64> = db
         .query_row(
@@ -113,28 +116,54 @@ fn read_one(db: &Connection, message: Id) -> Result<Reactions> {
             |r| r.get(0),
         )
         .optional()?;
-    out.version = version
+    let version = version
         .map_or(Ok(0), u64::try_from)
         .map_err(|_| crate::Error::Invalid)?;
+    let bound = |n: u64| i64::try_from(n).map_err(|_| crate::Error::Invalid);
+    let (skip, take) = (bound(skip)?, take.map(bound).transpose()?.unwrap_or(-1));
     // Row IDs only grow among live rows, so they order reactions even if
-    // the clock stepped back.
+    // the clock stepped back. Each emoji's rows stay together.
     let mut q = db.prepare(
-        "SELECT emoji,member_id FROM reactions WHERE message_id=?
+        "SELECT emoji,member_id FROM reactions WHERE message_id=?1
          ORDER BY (SELECT min(f.rowid) FROM reactions f
                    WHERE f.message_id=reactions.message_id AND f.emoji=reactions.emoji),
-                  rowid",
+                  rowid
+         LIMIT ?3 OFFSET ?2",
     )?;
-    let rows = q.query_map([message], |r| {
+    let rows = q.query_map(rusqlite::params![message, skip, take], |r| {
         Ok((r.get::<_, String>(0)?, r.get::<_, Id>(1)?))
     })?;
-    for row in rows {
-        let (emoji, member) = row?;
-        match out.reactions.last_mut() {
+    Ok((version, rows.collect::<rusqlite::Result<_>>()?))
+}
+
+/// Rows of one message grouped by emoji, in order.
+pub fn group_rows(rows: Vec<(String, Id)>) -> Vec<(String, Vec<Id>)> {
+    let mut out: Vec<(String, Vec<Id>)> = Vec::new();
+    for (emoji, member) in rows {
+        match out.last_mut() {
             Some((last, members)) if *last == emoji => members.push(member),
-            _ => out.reactions.push((emoji, vec![member])),
+            _ => out.push((emoji, vec![member])),
         }
     }
-    Ok(out)
+    out
+}
+
+fn read_one(db: &Connection, message: Id) -> Result<Reactions> {
+    let (version, rows) = read_rows(db, message, 0, None)?;
+    Ok(Reactions {
+        message,
+        version,
+        reactions: group_rows(rows),
+    })
+}
+
+/// Part of one message's reactions, for a reply that pages: its version and
+/// rows `skip..skip+take` in order, with whether more follow.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RowPage {
+    pub version: u64,
+    pub rows: Vec<(String, Id)>,
+    pub more: bool,
 }
 
 /// Raise the version of `message`, creating it at 1, and stamp it with the
@@ -150,36 +179,71 @@ fn bump(db: &Connection, message: Id) -> Result<()> {
     Ok(())
 }
 
-/// Rows of people who can no longer read the message's channel: removed,
-/// left, or taken out of the channel. Matches `Principal::channels`.
-const LOST: &str = "NOT EXISTS(
-    SELECT 1 FROM messages m
-    JOIN channels c ON c.id=m.channel
-    JOIN members p ON p.id=reactions.member_id AND p.active
-    WHERE m.id=reactions.message_id
-      AND (c.is_general OR EXISTS(SELECT 1 FROM channel_members cm
-                                  WHERE cm.channel_id=c.id AND cm.member_id=reactions.member_id)))";
+/// One member's reactions, by the member index.
+pub(crate) const MEMBER_ROWS: &str = "SELECT message_id FROM reactions WHERE member_id=?1";
+/// One member's reactions on messages of one channel, by the member index.
+pub(crate) const MEMBER_CHANNEL_ROWS: &str = "SELECT r.message_id FROM reactions r
+     JOIN messages m ON m.id=r.message_id WHERE r.member_id=?1 AND m.channel=?2";
 
-/// Drop the reactions of everyone who lost read access to their channel and
-/// raise those messages' versions. Call inside every Group command that may
-/// take access away, in its transaction.
-pub(crate) fn prune(db: &Connection) -> Result<()> {
+#[cfg(test)]
+thread_local! {
+    /// Cleanups run on this thread, so tests can see a command left the
+    /// reaction tables alone.
+    pub(crate) static CLEANUPS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Drop `member`'s reactions on the messages `sql` finds for them and raise
+/// those messages' versions. Indexed by member: never a whole-table scan.
+fn forget(db: &Connection, sql: &str, args: &[&dyn rusqlite::ToSql]) -> Result<()> {
+    #[cfg(test)]
+    CLEANUPS.with(|c| c.set(c.get() + 1));
+    let messages: Vec<Id> = {
+        let mut q = db.prepare(sql)?;
+        let rows = q.query_map(args, |r| r.get(0))?;
+        rows.collect::<rusqlite::Result<_>>()?
+    };
+    let member = args[0];
+    for message in messages {
+        db.execute(
+            "DELETE FROM reactions WHERE message_id=?1 AND member_id=?2",
+            rusqlite::params![message, member],
+        )?;
+        bump(db, message)?;
+    }
+    Ok(())
+}
+
+/// A member removed or gone: none of their reactions stay. Call in the
+/// removal's transaction.
+pub(crate) fn forget_member(db: &Connection, member: Id) -> Result<()> {
     if !tracked(db)? {
         return Ok(());
     }
-    let messages: Vec<Id> = {
-        let mut q = db.prepare(&format!(
-            "SELECT DISTINCT message_id FROM reactions WHERE {LOST}"
-        ))?;
-        let rows = q.query_map([], |r| r.get(0))?;
-        rows.collect::<rusqlite::Result<_>>()?
-    };
-    if messages.is_empty() {
+    forget(db, MEMBER_ROWS, &[&member])
+}
+
+/// Who can read `channel` by membership now, before a save may change it.
+/// Nothing is read while no reaction was ever kept.
+pub(crate) fn channel_readers(db: &Connection, channel: Id) -> Result<Vec<Id>> {
+    if !tracked(db)? {
+        return Ok(Vec::new());
+    }
+    let mut q = db.prepare("SELECT member_id FROM channel_members WHERE channel_id=?")?;
+    let rows = q.query_map([channel], |r| r.get(0))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// After a channel save: drop the reactions in `channel` of each of
+/// `before` who is no longer a member. Call in the save's transaction. The
+/// general channel is read by every active member and never saved.
+pub(crate) fn forget_left_channel(db: &Connection, channel: Id, before: &[Id]) -> Result<()> {
+    if before.is_empty() || !tracked(db)? {
         return Ok(());
     }
-    db.execute(&format!("DELETE FROM reactions WHERE {LOST}"), [])?;
-    for message in messages {
-        bump(db, message)?;
+    let now = channel_readers(db, channel)?;
+    let now: std::collections::HashSet<Id> = now.into_iter().collect();
+    for member in before.iter().filter(|m| !now.contains(*m)) {
+        forget(db, MEMBER_CHANNEL_ROWS, &[member, &channel])?;
     }
     Ok(())
 }
@@ -271,6 +335,33 @@ impl Session<'_> {
                 }
             }
             Ok(out)
+        })
+    }
+
+    /// Rows `skip..skip+take` of `message`'s reactions in `channel`, in the
+    /// order [`Session::reactions`] groups them. `None` when the message is
+    /// gone or hidden by retention.
+    pub fn reaction_rows(
+        &self,
+        channel: Id,
+        message: Id,
+        skip: u64,
+        take: u64,
+        now: u64,
+    ) -> Result<Option<RowPage>> {
+        self.transaction(TransactionBehavior::Deferred, |db, actor| {
+            actor.channel(db, channel)?;
+            if !readable(db, channel, message, now)? {
+                return Ok(None);
+            }
+            let (version, mut rows) = read_rows(db, message, skip, Some(take.saturating_add(1)))?;
+            let more = rows.len() as u64 > take;
+            rows.truncate(usize::try_from(take).unwrap_or(usize::MAX));
+            Ok(Some(RowPage {
+                version,
+                rows,
+                more,
+            }))
         })
     }
 
