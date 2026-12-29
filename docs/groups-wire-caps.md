@@ -13,51 +13,75 @@ Android (TypeScript UI over the bundled Rust client; Kotlin only passes bytes) a
 
 ## 1. Owner approval packet
 
-**Recommendation.** Approve stages R0 → R → W for plain (unsealed) Group data now, with two new feature names.
-Ship the first PR as one narrow reader change. Hold sealed content and long bodies (Stage L) for their own
-approvals. Keep 16 KiB as the size of one signed message *record*, and carry longer text as a separate body
-(Option A, section 6).
+**Recommendation.** Approve R0 → R → W for unsealed Group data now, with the narrow first PR below. Approve L
+(long messages, Option A), S1 (sealed counts) and S2 (large sealed items) as designed. Each ships only after
+the one before it is in.
+
+**What remains a limit.**
+
+*Transport constraints.* They bound one frame, page or record, never what a person can say or store in total:
+
+| Constraint | Above it |
+|---|---|
+| Frames: 256 KiB, 16 KiB control, ~18 KiB server inbound, 256 KiB stdio | parts (`part`, `command.part`, reply parts) |
+| Parts: 12 KiB up, `FRAME - 1024` down | more parts |
+| Pages: history 12, owner 64, channel/roster/bot/receipt pages | cursors |
+| Records: message 16.5 KiB, owner `ENTRY` 32 KiB, sealed payload, publication reply | body record or sealed parts (L, S2) |
+| Bridge: 64 MiB per JSON operation | streamed body upload |
+| Auth, crypto, identifier and version formats; old servers' 16 `hello` names | not user-facing |
+
+*User limits*, each with the stage that removes it:
+
+| User limit (old value) | Removed by |
+|---|---|
+| Mentions per message (32) | W (extension record) |
+| Message length (16 KiB) | L |
+| Roles (64), people per role or right (1,024), signed command size outside channel create/update | W |
+| Private conversation people (1,024), devices (16,384) | W |
+| Channels (256), owner entries per stream / owner (4,096 / 16,384), publication readers (4,096), local receipt readers (4,096) | W |
+| Request chain: passes (2), steps (8), receivers (8), values (32) | W |
+| Bridge: catch-up more than one page behind | W |
+| Client-local logs: requests (4,096), policy (65,536), handoff (4,096) | R |
+| Approval card text (4,000) and files (10) | now, up to one entry; beyond it, S2 |
+| Private reply mentions (32) | S1 |
+| Receipt readers (256) and bot IDs (3) | S1 |
+| Personal bot about (2,000) and skills (256) | S1 within one entry; beyond it, S2 |
+| Private reply length inside the seal (16 KiB), owner entry size (32 KiB) | S2 |
+| Group bot about / skills (4,096 B / 64) | R (dead check; Group bot descriptions are not stored, decision 8) |
+| **Visible names (120 characters), role names (64)** | **Remain: product rule or cap? (decision 5)** |
 
 **Compatibility.**
-- Old readers never get an item their decoder refuses. A server sends an old reader a legacy-readable form
-  (section 4), or answers `update_required`. It never shortens a page and never skips an item. Authorship (the
-  bot ID) always reaches old readers.
-- Before any decoder is relaxed, every server and store admission path gets an explicit legacy check (Stage R0).
-  So no server accepts more until Stage W turns it on.
-- Over-cap writes happen only on a connection whose server echoed the matching feature. The check is made on
-  that same connection when it sends. App flags are only hints for the UI.
-- Once a Group file holds an over-cap item, it carries a durable `user_version` mark, as roles already do
-  (`spaces-store/src/rights.rs:1-6`). Older server builds then refuse to open it instead of serving it wrongly.
+- Old readers never get an item their decoder refuses. They get a legacy-readable form, "unreadable", or
+  `update_required`. Nothing is skipped, no page is shortened, and authorship always arrives.
+- Legacy admission checks go on every server path first (R0).
+- Over-cap writes happen only on a sending connection whose server echoed the feature. For sealed content, every
+  key holder must also have declared it.
+- A durable `user_version` mark stops older server builds from serving a Group file that holds over-cap data.
 
 **Risks.**
-- `update_required` costs an old client its operation, and today the server also closes the socket
-  (`dispatch.rs:761-766`). Some old callers turn it into other errors (`owner_stream.rs:96-97` → `cannot_check`)
-  or retry once (`bots.rs:881-891`). An old bot mentioned only beyond the old 32 stays in `update_required` until
-  it updates.
-- Old readers see at most 32 mention chips on a message with more. The text, with its @names, is intact.
-- Rolling back a Group's server after its first over-cap write needs the newer build back. A build from before
-  the mark refuses the file.
-- More stored data per Group: avoided by streaming uploads to disk, expiring them, and applying retention to
-  bodies (section 7), not by caps.
-
-**Exceptions (limits that stay, section 10).** These are transport frames (256 KiB, the 16 KiB control frame,
-the server's ~18 KiB inbound frame, 12 KiB parts); the one signed message record; page sizes with cursors;
-pass, auth and crypto bounds; identifier formats; version markers. Sealed content (private replies, owner-stream
-entries, receipts) keeps its old caps until its own design (section 8).
+- `update_required` costs an old client the operation, and today the socket too (section 4, rule 6). An old bot
+  mentioned beyond the old 32 stays in `update_required` until it updates.
+- Old readers see at most 32 mention chips, a lead-in with a "continued" line, or a description with a marker
+  line.
+- Rolling back after the first over-cap write needs the newer server build.
+- Storage growth is handled by streaming, expiry and retention (section 7), not caps.
 
 **Decisions needed.**
-1. Feature names `unbounded-v1` (over-cap counts and sizes, parts, paging) and `long-body-v1` (Stage L). Each is
-   echoed only once its stage is complete on that server.
-2. The degrade rule (section 4), including the 32-chip view on old readers and `update_required` for old bots.
-3. Messages over 16 KiB: Option A (recommended), B (split into ordinary messages) or C (keep 16 KiB).
-4. Durable `user_version` mark and its rollback consequence.
-5. Whether the 120-character visible name and 64-character role name are product rules (stay) or caps (go).
-6. Sealed content: defer to a separate design (recommended), with the requirements in section 8.
+1. Feature names: `unbounded-v1`, `long-body-v1`, `sealed-unbounded-v1` and `sealed-long-v1`, each echoed only
+   once its stage is complete.
+2. The degrade rule (section 4).
+3. Messages over 16 KiB: Option A (recommended), B or C (section 6).
+4. The `user_version` mark and its rollback consequence.
+5. 120-character names and 64-character role names: product rule (stay) or cap (go).
+6. Sealed records: device and epoch abilities records, with an epoch-level marker and no per-reply marker
+   (section 8.1).
+7. Recovery policy for old devices in sealed conversations: rekey to legacy (recommended) or exclude until
+   updated (section 8.3).
+8. Whether Group bots should store descriptions at all (a new feature, not a cap removal).
 
-**Order and first PR.** R0 + R for annotations is one PR: legacy admission on the send path, unchanged behaviour,
-plus a relaxed `Meta::verify` for history and live. It is proven end to end, with old-decoder fixtures. Then the
-other R decoders, one concern per PR. Then the server's Stage W. Then pin bumps and writers. Adjacent defects
-(section 11) are tracked separately.
+**First PR and order.** PR 1 is R0 on `send` plus a relaxed `Meta::verify` for history and live, proven end to
+end with old-decoder fixtures. Then R0/R one concern per PR, then W, pin bumps and writers, then L, S1 and S2
+(section 9.1). Adjacent defects are tracked separately (section 11).
 
 ## 2. Failure modes today
 
