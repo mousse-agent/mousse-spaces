@@ -38,6 +38,8 @@ pub(crate) struct Transport {
     pub(crate) large_rosters: bool,
     /// The server takes a large signed command in parts.
     pub(crate) large_commands: bool,
+    /// The server counts unread messages without the member's own.
+    pub(crate) unread_own: bool,
     pub(crate) server_live_reauth: bool,
     pub(crate) server_watch_resume: bool,
     /// The server keeps roles and answer rights (`roles-v1`).
@@ -526,6 +528,7 @@ impl Transport {
             server_read_sync: false,
             large_rosters: false,
             large_commands: false,
+            unread_own: false,
             server_live_reauth: false,
             server_watch_resume: false,
             server_roles: false,
@@ -561,6 +564,7 @@ impl Transport {
             server_read_sync: false,
             large_rosters: false,
             large_commands: false,
+            unread_own: false,
             server_live_reauth: false,
             server_watch_resume: false,
             server_roles: false,
@@ -635,6 +639,7 @@ impl Transport {
         t.features_asked = endpoint.declare_features;
         t.large_rosters = has_feature(spaces_core::wire::FEATURE_LARGE_ROSTERS);
         t.large_commands = has_feature(spaces_core::wire::FEATURE_LARGE_COMMANDS);
+        t.unread_own = has_feature(spaces_core::wire::FEATURE_UNREAD);
         t.group = group;
         let request = random()?;
         let body = proof(&login, &challenge, request)?;
