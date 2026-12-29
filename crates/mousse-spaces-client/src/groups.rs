@@ -27,6 +27,7 @@ mod approvals_live;
 mod asks_live;
 mod authority;
 mod handoff;
+mod history;
 mod outbox;
 mod owner;
 mod owner_ops;

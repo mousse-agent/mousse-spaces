@@ -1036,6 +1036,15 @@ pub struct History {
     /// Sequences up to this one were purged by retention.
     pub floor: u64,
 }
+impl History {
+    /// The `before` cursor of the next older page, or `None` once this page
+    /// reaches the channel's first message or its retention floor. Paging
+    /// with it reads a channel to its floor, however long it is.
+    pub fn older(&self) -> Option<u64> {
+        let oldest = self.rows.iter().map(|r| r.seq).min()?;
+        (oldest > self.floor.saturating_add(1)).then_some(oldest)
+    }
+}
 pub struct InFlight<'s> {
     transport: &'s mut Transport,
     request: Id,

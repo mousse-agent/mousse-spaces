@@ -3,6 +3,7 @@
 //! is admins-only for a regular member), the successor signs an `Acceptance`
 //! with its own device key and posts it back, and the owner submits
 //! `Action::TransferOwner` within the 60-second acceptance window.
+use super::history::{find_back, Back, Pages};
 use super::{commands::token, connect, counter, fixed, object, Profile};
 use crate::{profile::Binding, Failure, Result, DENIED, INVALID, STORAGE};
 use rusqlite::{params, OptionalExtension};
@@ -21,7 +22,6 @@ const ACCEPT_PREFIX: &str = "[mousse:transfer:accept:v1] ";
 /// Once accepted, the signed `Acceptance` itself expires in 60 seconds.
 const OFFER_TTL_MS: u64 = 300_000;
 const SETTLED_MS: u64 = 61_000;
-const SCAN_PAGES: usize = 4;
 const UNKNOWN: Failure = Failure("unknown_operation");
 const UNCERTAIN: Failure = Failure("uncertain");
 
@@ -154,36 +154,17 @@ async fn offer_channels(client: &mut Client<'_, Binding>, d: &GroupDirectory) ->
     Ok(channels)
 }
 
-async fn scan_channel(client: &mut Client<'_, Binding>, channel: Id) -> Result<Vec<Row>> {
-    let mut rows = Vec::new();
-    let mut before = None;
-    for _ in 0..SCAN_PAGES {
-        let page = client.history(channel, before).await?;
-        if page.rows.is_empty() {
-            break;
-        }
-        let lowest = page.rows.last().map(|r| r.seq);
-        rows.extend(page.rows);
-        match lowest {
-            Some(seq) if seq > 1 && seq > page.floor => before = Some(seq),
-            _ => break,
-        }
-    }
-    Ok(rows)
-}
-
 /// Look up whether a journaled draft already committed in channel history before
-/// retransmitting it (Rule 4).
-async fn find_sent_seq(
-    client: &mut Client<'_, Binding>,
+/// retransmitting it (Rule 4), however far back: read to the channel floor.
+async fn find_sent_seq<P: Pages>(
+    client: &mut P,
     channel: Id,
     message_id: Id,
 ) -> Result<Option<u64>> {
-    let rows = scan_channel(client, channel).await?;
-    Ok(rows
-        .into_iter()
-        .find(|r| r.message.id == message_id)
-        .map(|r| r.seq))
+    find_back(client, channel, |r| {
+        (r.message.id == message_id).then_some(r.seq)
+    })
+    .await
 }
 
 fn load_transfer(
@@ -433,33 +414,37 @@ pub(super) async fn pending(profile: &mut Profile, input: &str) -> Result<Value>
     let mut seen = HashSet::new();
     let mut offers = Vec::new();
     for channel in channels {
-        let rows = scan_channel(&mut client, channel).await?;
-        for row in rows {
-            if is_bot_message(&row) || row.message.member != owner.id {
-                continue;
-            }
-            let Some(raw) = row.message.text.strip_prefix(OFFER_PREFIX) else {
-                continue;
-            };
-            let Ok(payload) = serde_json::from_str::<OfferPayload>(raw) else {
-                continue;
-            };
-            let Ok(transfer_op) = fixed::<16>(&payload.transfer_id) else {
-                continue;
-            };
-            let Ok(successor) = fixed::<16>(&payload.successor_id) else {
-                continue;
-            };
-            let Ok(rev) = counter(&payload.revision) else {
-                continue;
-            };
-            if successor != d.my_member_id || rev != d.settings.revision || payload.expires <= now {
-                continue;
-            }
-            if !seen.insert(transfer_op) {
-                continue;
-            }
-            let accepted_expires: Option<i64> = profile
+        let mut back = Back::new(channel);
+        while let Some(page) = back.next(&mut client).await? {
+            for row in page.rows {
+                if is_bot_message(&row) || row.message.member != owner.id {
+                    continue;
+                }
+                let Some(raw) = row.message.text.strip_prefix(OFFER_PREFIX) else {
+                    continue;
+                };
+                let Ok(payload) = serde_json::from_str::<OfferPayload>(raw) else {
+                    continue;
+                };
+                let Ok(transfer_op) = fixed::<16>(&payload.transfer_id) else {
+                    continue;
+                };
+                let Ok(successor) = fixed::<16>(&payload.successor_id) else {
+                    continue;
+                };
+                let Ok(rev) = counter(&payload.revision) else {
+                    continue;
+                };
+                if successor != d.my_member_id
+                    || rev != d.settings.revision
+                    || payload.expires <= now
+                {
+                    continue;
+                }
+                if !seen.insert(transfer_op) {
+                    continue;
+                }
+                let accepted_expires: Option<i64> = profile
                 .db
                 .query_row(
                     "SELECT max(expires) FROM transfer_accepts WHERE scope=? AND transfer_op=? AND expected=?",
@@ -468,27 +453,28 @@ pub(super) async fn pending(profile: &mut Profile, input: &str) -> Result<Value>
                 )
                 .optional()?
                 .flatten();
-            if let Some(exp) = accepted_expires {
-                let exp = exp as u64;
-                if now >= exp {
-                    continue;
+                if let Some(exp) = accepted_expires {
+                    let exp = exp as u64;
+                    if now >= exp {
+                        continue;
+                    }
+                    offers.push(json!({
+                        "transferId": payload.transfer_id,
+                        "fromMemberId": hex::encode(owner.id),
+                        "expectedRevision": payload.revision,
+                        "expires": payload.expires,
+                        "state": "accepted",
+                        "acceptanceExpires": exp
+                    }));
+                } else {
+                    offers.push(json!({
+                        "transferId": payload.transfer_id,
+                        "fromMemberId": hex::encode(owner.id),
+                        "expectedRevision": payload.revision,
+                        "expires": payload.expires,
+                        "state": "pending"
+                    }));
                 }
-                offers.push(json!({
-                    "transferId": payload.transfer_id,
-                    "fromMemberId": hex::encode(owner.id),
-                    "expectedRevision": payload.revision,
-                    "expires": payload.expires,
-                    "state": "accepted",
-                    "acceptanceExpires": exp
-                }));
-            } else {
-                offers.push(json!({
-                    "transferId": payload.transfer_id,
-                    "fromMemberId": hex::encode(owner.id),
-                    "expectedRevision": payload.revision,
-                    "expires": payload.expires,
-                    "state": "pending"
-                }));
             }
         }
     }
@@ -574,8 +560,7 @@ pub(super) async fn accept(profile: &mut Profile, input: &str) -> Result<Value> 
     let now = spaces_client::now()?;
     let mut matching = None;
     for ch in channels {
-        let rows = scan_channel(&mut client, ch).await?;
-        if let Some(payload) = rows.iter().find_map(|row| {
+        if let Some(payload) = find_back(&mut client, ch, |row| {
             if is_bot_message(row) || row.message.member != owner.id {
                 return None;
             }
@@ -589,7 +574,9 @@ pub(super) async fn accept(profile: &mut Profile, input: &str) -> Result<Value> 
             } else {
                 None
             }
-        }) {
+        })
+        .await?
+        {
             matching = Some((ch, payload));
             break;
         }
@@ -675,9 +662,8 @@ pub(super) async fn status(profile: &mut Profile, input: &str) -> Result<Value> 
     }
 
     let group_id = client.group();
-    let rows = scan_channel(&mut client, row.channel).await?;
     // Verify the signed Acceptance against the message author key before journaling.
-    let accepted = rows.iter().find_map(|msg| {
+    let accepted = find_back(&mut client, row.channel, |msg| {
         if is_bot_message(msg) || msg.message.member != row.successor {
             return None;
         }
@@ -700,7 +686,8 @@ pub(super) async fn status(profile: &mut Profile, input: &str) -> Result<Value> 
             return None;
         }
         Some((acceptance, verified.expires))
-    });
+    })
+    .await?;
 
     let Some((acceptance, signed_expires)) = accepted else {
         let state = if now >= row.expires {
@@ -787,5 +774,53 @@ pub(super) async fn status(profile: &mut Profile, input: &str) -> Result<Value> 
             ))
         }
         Err(other) => Err(other.into()),
+    }
+}
+
+#[cfg(test)]
+mod scan_tests {
+    use super::*;
+    use crate::groups::history::tests::{id, Channel};
+
+    fn block<T>(f: impl std::future::Future<Output = T>) -> T {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(f)
+    }
+
+    #[test]
+    fn a_draft_committed_far_back_is_found_before_it_is_sent_again() {
+        // The old scan read 4 pages (about 48 messages).
+        let mut c = Channel::new(600);
+        for back in [49, 100, 599] {
+            let seq = 600 - back;
+            assert_eq!(
+                block(find_sent_seq(&mut c, [3; 16], id(seq))),
+                Ok(Some(seq))
+            );
+        }
+        // Not committed: the whole channel was read, down to its floor.
+        let mut c = Channel {
+            floor: 200,
+            ..Channel::new(600)
+        };
+        assert_eq!(block(find_sent_seq(&mut c, [3; 16], id(150))), Ok(None));
+        assert_eq!(c.pages, 400usize.div_ceil(12));
+    }
+
+    #[test]
+    fn a_lost_page_is_an_error_never_not_sent() {
+        let mut c = Channel {
+            fail_at: Some(5),
+            ..Channel::new(600)
+        };
+        assert!(block(find_sent_seq(&mut c, [3; 16], id(100))).is_err());
+        // The retry reads again from the newest page.
+        c.pages = 0;
+        assert_eq!(
+            block(find_sent_seq(&mut c, [3; 16], id(100))),
+            Ok(Some(100))
+        );
     }
 }
