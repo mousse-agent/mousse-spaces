@@ -199,12 +199,58 @@ pub struct ManagedRoster {
     pub bots: Vec<(Vec<u8>, [u8; 32])>,
 }
 
-/// One part of a managed Space's roster and where the next part starts,
-/// when rows follow. Parts with the same `seq` make up one snapshot.
+/// One part of a managed Space's roster and, when rows follow, the opaque
+/// cursor the next part starts after. Parts with the same `seq` make up one
+/// snapshot.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RosterPart {
     pub roster: ManagedRoster,
     pub next: Option<u64>,
+}
+
+/// Where a roster part starts, as one integer: 0 for the first row,
+/// otherwise just after a row, named by its SQLite rowid in the low 61
+/// bits. Bit 61 is always set on such a cursor, so a row index from an
+/// older server (a small number) is never read as a rowid: it is refused
+/// and the reader starts again at 0. Bit 62 marks a bot row; bit 63 is
+/// never set, so every cursor fits an `i64`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RosterCursor {
+    Start,
+    Member(i64),
+    Bot(i64),
+}
+impl RosterCursor {
+    const TAG: u64 = 1 << 61;
+    const BOT: u64 = 1 << 62;
+    const ROWID: u64 = Self::TAG - 1;
+    fn decode(c: u64) -> Option<Self> {
+        if c == 0 {
+            return Some(Self::Start);
+        }
+        if c & Self::TAG == 0 || c >> 63 != 0 {
+            return None;
+        }
+        let rowid = i64::try_from(c & Self::ROWID).ok().filter(|r| *r != 0)?;
+        Some(if c & Self::BOT != 0 {
+            Self::Bot(rowid)
+        } else {
+            Self::Member(rowid)
+        })
+    }
+    fn encode(self) -> Option<u64> {
+        let rowid = |r: i64| {
+            u64::try_from(r)
+                .ok()
+                .filter(|r| *r != 0 && *r <= Self::ROWID)
+                .map(|r| r | Self::TAG)
+        };
+        match self {
+            Self::Start => Some(0),
+            Self::Member(r) => rowid(r),
+            Self::Bot(r) => rowid(r).map(|r| r | Self::BOT),
+        }
+    }
 }
 
 /// What reading one roster part asked of SQLite, for tests.
@@ -214,10 +260,16 @@ pub(crate) mod part_reads {
     thread_local! {
         /// (virtual machine steps, sorts, member rows returned).
         pub(crate) static LAST: Cell<(i32, i32, usize)> = const { Cell::new((0, 0, 0)) };
+        /// (virtual machine steps, sorts) of the bot read.
+        pub(crate) static BOTS: Cell<(i32, i32)> = const { Cell::new((0, 0)) };
     }
     pub(super) fn record(q: &rusqlite::Statement<'_>, rows: usize) {
         use rusqlite::StatementStatus::{Sort, VmStep};
         LAST.set((q.get_status(VmStep), q.get_status(Sort), rows));
+    }
+    pub(super) fn record_bots(q: &rusqlite::Statement<'_>) {
+        use rusqlite::StatementStatus::{Sort, VmStep};
+        BOTS.set((q.get_status(VmStep), q.get_status(Sort)));
     }
 }
 
@@ -252,24 +304,28 @@ impl ManagedStore {
         })
     }
 
-    /// Rows `from..from + limit` of an initialized Space's roster, members
-    /// before bots, each in roster order, read in one transaction, and where
-    /// the next part starts when rows follow. Only the rows of the part are
-    /// read and decoded: members walk an index in `personRef` order, so the
-    /// whole roster is never loaded or sorted. `None` when `from` lies past
-    /// the end.
+    /// Up to `limit` rows of an initialized Space's roster after `cursor`,
+    /// members before bots, each in roster order, read in one transaction,
+    /// and the cursor of the next part when rows follow. A part seeks
+    /// straight to its first row (keyset paging), so it reads only its own
+    /// rows wherever it starts. `None` when the cursor is not one this
+    /// roster gave: malformed, or its row has gone since (the roster `seq`
+    /// changed, and reading starts again at 0).
     fn roster_part_held(
         &self,
         held: &Held<'_>,
         space_id: Id,
-        from: u64,
+        cursor: u64,
         limit: usize,
     ) -> Result<Option<RosterPart>> {
         self.initialization_held(held, space_id)?
             .ok_or(Error::Invalid)?;
         let receipt = self.assignment(space_id)?.ok_or(Error::Invalid)?;
-        let from = i64::try_from(from).map_err(|_| Error::Invalid)?;
-        let limit = i64::try_from(limit.max(1)).map_err(|_| Error::Invalid)?;
+        let Some(after) = RosterCursor::decode(cursor) else {
+            return Ok(None);
+        };
+        let limit = limit.max(1);
+        let ask = i64::try_from(limit + 1).map_err(|_| Error::Invalid)?;
         self.with_held(held, receipt, |db| {
             // Files from before this read lack the index: build it once.
             db.execute_batch(
@@ -286,74 +342,96 @@ impl ManagedStore {
                     ))
                 },
             )?;
+            use rusqlite::OptionalExtension;
             // One row more than asked says whether more follow.
-            let mut members = {
+            let mut members: Vec<(i64, [u8; 32], String)> = Vec::new();
+            if !matches!(after, RosterCursor::Bot(_)) {
+                let key = match after {
+                    RosterCursor::Member(rowid) => {
+                        let key: Option<[u8; 32]> = tx
+                            .query_row(
+                                "SELECT person_ref FROM person_refs WHERE rowid=?",
+                                [rowid],
+                                |r| r.get(0),
+                            )
+                            .optional()?;
+                        let Some(key) = key else {
+                            return Ok(None);
+                        };
+                        Some((key, rowid))
+                    }
+                    _ => None,
+                };
                 let mut q = tx.prepare(
-                    "SELECT p.person_ref,m.role
+                    "SELECT p.rowid,p.person_ref,m.role
                      FROM person_refs p INDEXED BY person_refs_order
                      CROSS JOIN members m ON m.id=p.member_id
-                     WHERE m.active ORDER BY p.person_ref LIMIT ?1 OFFSET ?2",
+                     WHERE m.active AND (p.person_ref,p.rowid) > (?1,?2)
+                     ORDER BY p.person_ref,p.rowid LIMIT ?3",
                 )?;
-                let rows = q
-                    .query_map([limit + 1, from], |r| Ok((r.get(0)?, r.get(1)?)))?
-                    .collect::<rusqlite::Result<Vec<([u8; 32], String)>>>()?;
+                let (from_key, from_rowid) = key.unwrap_or(([0; 32], i64::MIN));
+                let first = if key.is_some() { from_key.to_vec() } else { Vec::new() };
+                members = q
+                    .query_map(rusqlite::params![first, from_rowid, ask], |r| {
+                        Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                    })?
+                    .collect::<rusqlite::Result<_>>()?;
                 #[cfg(test)]
-                part_reads::record(&q, rows.len());
-                rows
-            };
-            let taken = i64::try_from(members.len()).map_err(|_| Error::Invalid)?;
-            // Where the bots start among the rows: after every member. Counted
-            // only when this part starts past the members.
-            let bots_from = if taken > 0 {
-                0
-            } else {
-                let total: i64 = tx.query_row(
-                    "SELECT count(*) FROM person_refs p JOIN members m ON m.id=p.member_id
-                     WHERE m.active",
-                    [],
-                    |r| r.get(0),
-                )?;
-                from - total
-            };
-            if bots_from < 0 {
-                return Ok(None);
+                part_reads::record(&q, members.len());
             }
-            let room = limit + 1 - taken.min(limit + 1);
-            let mut bots = if room > 0 {
-                tx.prepare(
-                    "SELECT b.pub,p.person_ref FROM active_bots b JOIN person_refs p ON p.member_id=b.owner
-                     ORDER BY b.pub LIMIT ?1 OFFSET ?2",
-                )?
-                .query_map([room, bots_from], |r| Ok((r.get(0)?, r.get(1)?)))?
-                .collect::<rusqlite::Result<Vec<(Vec<u8>, [u8; 32])>>>()?
-            } else {
-                Vec::new()
-            };
-            // Past the end unless the part starts exactly there.
-            if members.is_empty() && bots.is_empty() && bots_from > 0 {
-                let total: i64 = tx.query_row(
-                    "SELECT count(*) FROM active_bots b JOIN person_refs p ON p.member_id=b.owner",
-                    [],
-                    |r| r.get(0),
+            let room = (limit + 1).saturating_sub(members.len());
+            let mut bots: Vec<(i64, Vec<u8>, [u8; 32])> = Vec::new();
+            if room > 0 {
+                let from_pub = match after {
+                    RosterCursor::Bot(rowid) => {
+                        let key: Option<Vec<u8>> = tx
+                            .query_row("SELECT pub FROM bots WHERE rowid=?", [rowid], |r| {
+                                r.get(0)
+                            })
+                            .optional()?;
+                        let Some(key) = key else {
+                            return Ok(None);
+                        };
+                        key
+                    }
+                    // A blob sorts after every empty blob: all bots.
+                    _ => Vec::new(),
+                };
+                let mut q = tx.prepare(
+                    "SELECT (SELECT rowid FROM bots WHERE id=b.id),b.pub,p.person_ref
+                     FROM active_bots b JOIN person_refs p ON p.member_id=b.owner
+                     WHERE b.pub > ?1 ORDER BY b.pub LIMIT ?2",
                 )?;
-                if bots_from > total {
-                    return Ok(None);
-                }
+                bots = q
+                    .query_map(
+                        rusqlite::params![from_pub, i64::try_from(room).map_err(|_| Error::Invalid)?],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    )?
+                    .collect::<rusqlite::Result<_>>()?;
+                #[cfg(test)]
+                part_reads::record_bots(&q);
             }
             tx.finish()?;
-            let limit = usize::try_from(limit).map_err(|_| Error::Invalid)?;
             let more = members.len() + bots.len() > limit;
             members.truncate(limit);
             bots.truncate(limit - members.len());
-            let read = (members.len() + bots.len()) as u64;
+            let last = match (bots.last(), members.last()) {
+                (Some((rowid, ..)), _) => Some(RosterCursor::Bot(*rowid)),
+                (None, Some((rowid, ..))) => Some(RosterCursor::Member(*rowid)),
+                (None, None) => None,
+            };
+            let next = match last.filter(|_| more) {
+                Some(c) => Some(c.encode().ok_or(Error::Invalid)?),
+                None => None,
+            };
             Ok(Some(RosterPart {
                 roster: ManagedRoster {
                     epoch,
                     seq,
-                    members,
-                    bots,
+                    members: members.into_iter().map(|(_, p, r)| (p, r)).collect(),
+                    bots: bots.into_iter().map(|(_, k, o)| (k, o)).collect(),
                 },
-                next: more.then(|| from as u64 + read),
+                next,
             }))
         })
     }
@@ -608,7 +686,7 @@ pub enum Settlement {
     Pending,
     Active(Initialization),
     Roster(ManagedRoster),
-    /// One part of the roster; `None` when it starts past the end.
+    /// One part of the roster; `None` for a cursor this roster did not give.
     RosterPart(Option<RosterPart>),
     /// Its files may be removed from this time on (Unix milliseconds).
     Deleted(u64),
@@ -622,18 +700,19 @@ impl ManagedStore {
         })
     }
 
-    /// [`Self::settle`] for `roster`, answering with rows `from..from +
-    /// limit` of an active Space's roster as [`Settlement::RosterPart`].
+    /// [`Self::settle`] for `roster`, answering with up to `limit` rows of
+    /// an active Space's roster after `cursor` (0 for the first part, then
+    /// each part's `next`) as [`Settlement::RosterPart`].
     pub fn settle_roster_part(
         &self,
         id: Id,
         epoch: u64,
         now: u64,
-        from: u64,
+        cursor: u64,
         limit: usize,
     ) -> Result<Settlement> {
         self.opened.hold(id, |held| {
-            self.settle_held(held, id, epoch, "roster", now, Some((from, limit)))
+            self.settle_held(held, id, epoch, "roster", now, Some((cursor, limit)))
         })
     }
 

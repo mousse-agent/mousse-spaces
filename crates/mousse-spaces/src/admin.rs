@@ -590,9 +590,9 @@ fn roster(space: Id, r: &spaces_store::ManagedRoster) -> Value {
     ])
 }
 
-/// One part of a roster as the store read it, with where the next part
-/// starts (key 7) when there is one. Parts of one `seq` make up one snapshot.
-/// A part past the end is a bad request, never an empty roster.
+/// One part of a roster as the store read it, with the cursor of the next
+/// part (key 7) when there is one. Parts of one `seq` make up one snapshot.
+/// A cursor the roster did not give is a bad request, never an empty roster.
 fn roster_part(space: Id, part: Option<spaces_store::RosterPart>) -> Value {
     let Some(part) = part else {
         return error("invalid_request");

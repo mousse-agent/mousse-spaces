@@ -1353,53 +1353,123 @@ fn a_roster_part_reads_only_its_own_rows() {
     let whole = store.roster(req.space_id).unwrap().unwrap();
     assert_eq!(whole.members.len(), MEMBERS as usize + 1);
     assert_eq!(whole.bots.len(), BOTS as usize);
-    let part = |from: u64| match store
-        .settle_roster_part(req.space_id, req.epoch, 0, from, PART)
+    let part = |cursor: u64| match store
+        .settle_roster_part(req.space_id, req.epoch, 0, cursor, PART)
         .unwrap()
     {
         Settlement::RosterPart(p) => p,
         _ => panic!("not a roster part"),
     };
-    let (mut members, mut bots, mut from, mut parts) = (vec![], vec![], 0, 0);
-    loop {
-        let p = part(from).unwrap();
-        assert_eq!((p.roster.epoch, p.roster.seq), (whole.epoch, whole.seq));
-        let rows = p.roster.members.len() + p.roster.bots.len();
-        assert!(rows <= PART);
-        // Only this part's rows (and one to look ahead) were returned, and
-        // nothing sorted the roster: the read walked an index.
-        let (_, sorts, returned) = part_reads::LAST.get();
-        assert_eq!(sorts, 0, "part {parts} sorted the roster");
-        assert!(
-            returned <= PART + 1,
-            "part {parts} returned {returned} rows"
-        );
-        members.extend(p.roster.members);
-        bots.extend(p.roster.bots);
-        parts += 1;
-        match p.next {
-            Some(next) => {
-                assert_eq!(next, from + rows as u64);
-                from = next;
+    let cursor_part = |cursor: u64| match store
+        .settle_roster_part(req.space_id, req.epoch, 0, cursor, 2_001)
+        .unwrap()
+    {
+        Settlement::RosterPart(p) => p.unwrap(),
+        _ => panic!("not a roster part"),
+    };
+    // Every part, wherever it starts, seeks to its first row: its steps stay
+    // near those of the first part and never grow with what came before.
+    let read_all = || {
+        let (mut members, mut bots, mut cursor, mut steps) = (vec![], vec![], 0, vec![]);
+        let mut seq = None;
+        loop {
+            let p = part(cursor).unwrap();
+            assert_eq!(
+                *seq.get_or_insert(p.roster.seq),
+                p.roster.seq,
+                "one snapshot"
+            );
+            assert!(p.roster.members.len() + p.roster.bots.len() <= PART);
+            let (member_steps, sorts, returned) = part_reads::LAST.get();
+            assert_eq!(sorts, 0, "a part sorted the roster");
+            assert!(returned <= PART + 1);
+            steps.push(member_steps);
+            members.extend(p.roster.members);
+            bots.extend(p.roster.bots);
+            match p.next {
+                Some(next) => cursor = next,
+                None => break,
             }
-            None => break,
         }
-    }
-    assert_eq!(parts, 4);
+        (members, bots, steps)
+    };
+    let (members, bots, steps) = read_all();
+    assert_eq!(steps.len(), 4);
     assert_eq!(members, whole.members, "complete, in order, once each");
     assert_eq!(bots, whole.bots);
-    // The first part stops after its own rows (about 12 steps a row), far
-    // short of walking all 10,001 members. A later part also steps over the
-    // rows before it in the index, without reading them out.
-    part(0).unwrap();
-    let (steps, _, returned) = part_reads::LAST.get();
-    assert_eq!(returned, PART + 1);
-    assert!(steps < 15 * (PART as i32 + 1), "{steps} steps for one part");
-    // A part that starts among the bots, at the end, or past it.
-    let first_bot = MEMBERS as u64 + 1;
-    assert_eq!(part(first_bot + 2).unwrap().roster.bots, whole.bots[2..]);
-    let end = part(first_bot + u64::from(BOTS)).unwrap();
-    assert!(end.roster.members.is_empty() && end.roster.bots.is_empty());
-    assert_eq!(end.next, None);
-    assert_eq!(part(first_bot + u64::from(BOTS) + 1), None);
+    // About 16 steps a row returned: the late parts cost no more than the
+    // first, where OFFSET paging cost the first plus every row before.
+    let first = steps[0];
+    assert!(
+        first < 20 * (PART as i32 + 1),
+        "{first} steps for the first part"
+    );
+    assert!(
+        steps[2] <= first + 100,
+        "a late part took {} steps",
+        steps[2]
+    );
+    // A part that starts among the bots seeks there too, without counting
+    // members, and the last part's bot read stays small.
+    let (bot_steps, bot_sorts) = part_reads::BOTS.get();
+    assert_eq!(bot_sorts, 0);
+    assert!(bot_steps < 2_000, "{bot_steps} steps to read {BOTS} bots");
+
+    // Parts of 2,001 rows end inside the bots: the last part holds one bot
+    // and starts from a bot cursor.
+    let (mut cursor, mut tail) = (0, None);
+    while let Some(next) = cursor_part(cursor).next {
+        cursor = next;
+        tail = Some(cursor_part(cursor));
+    }
+    let tail = tail.unwrap();
+    assert!(tail.roster.members.is_empty());
+    assert_eq!(tail.roster.bots, whole.bots[4..]);
+    assert_eq!(part_reads::BOTS.get().1, 0);
+
+    // Cursors this roster never gave are refused, never read as a position.
+    assert_eq!(part(1 << 63), None, "above i64::MAX");
+    assert_eq!(part(u64::MAX), None);
+    assert_eq!(part((1 << 62) | (1 << 61)), None, "bot row 0");
+    assert_eq!(part((1 << 61) | 9_999_999), None, "no such member row");
+    // A row index from an older server is refused, never read as a rowid,
+    // even where a member with that rowid exists: the reader restarts at 0.
+    for legacy in [1, 3_000, 6_000, 10_000, 1 << 62] {
+        assert_eq!(part(legacy), None, "old cursor {legacy}");
+    }
+
+    // The roster changes between parts: `seq` moves, the old cursor may name
+    // a row that has gone, and a read from 0 again is whole and consistent.
+    let first_part = part(0).unwrap();
+    let cursor = first_part.next.unwrap();
+    store
+        .opened
+        .hold(req.space_id, |held| {
+            store.with_held(held, receipt, |db| {
+                let tx = db.transaction()?;
+                // The row the cursor names leaves, and someone joins.
+                tx.execute(
+                    "DELETE FROM person_refs WHERE rowid=?",
+                    [i64::try_from(cursor & ((1 << 61) - 1)).unwrap()],
+                )?;
+                tx.execute(
+                    "INSERT INTO members(id,display,role) VALUES(?1,'P','member')",
+                    [id(0xa0, MEMBERS)],
+                )?;
+                tx.execute(
+                    "INSERT INTO person_refs(member_id,person_ref) VALUES(?1,?2)",
+                    rusqlite::params![id(0xa0, MEMBERS), person(MEMBERS)],
+                )?;
+                tx.commit()?;
+                Ok(())
+            })
+        })
+        .unwrap();
+    assert_eq!(part(cursor), None, "a cursor whose row went is refused");
+    let changed = store.roster(req.space_id).unwrap().unwrap();
+    assert!(changed.seq > first_part.roster.seq);
+    let (members, bots, _) = read_all();
+    assert_eq!(members, changed.members);
+    assert_eq!(bots, changed.bots);
+    assert_eq!(members.len(), MEMBERS as usize + 1);
 }

@@ -1048,12 +1048,15 @@ async fn a_roster_of_any_size_is_read_whole_in_parts() {
     assert_eq!(people.len(), expected.len());
     assert!(people == expected, "complete, in order, without duplicates");
     assert!(parts > 1);
-    // A part past the end is refused, never an empty roster.
-    let past = roster_request_from(SPACE, Some(u64::from(MEMBERS) + 2));
-    assert_eq!(
-        outcome(&admin_call(&r.admin, &past).await.unwrap()),
-        "error:invalid_request"
-    );
+    // A cursor the roster never gave is refused, never an empty roster.
+    for bad in [9_999_999] {
+        let past = roster_request_from(SPACE, Some(bad));
+        assert_eq!(
+            outcome(&admin_call(&r.admin, &past).await.unwrap()),
+            "error:invalid_request",
+            "cursor {bad}"
+        );
+    }
     r.server.abort();
     r.listener.abort();
 }
