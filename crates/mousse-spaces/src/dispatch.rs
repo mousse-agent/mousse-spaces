@@ -401,6 +401,8 @@ pub(crate) struct Features {
     /// Files (`files-v1`): `file.*` frames, `send` fields 3 and 4, and the
     /// file record on history and mention rows.
     pub(crate) files: bool,
+    /// The client reads the `reaction` live event (`reactions-v1`).
+    pub(crate) reactions: bool,
 }
 
 pub(crate) enum State {
@@ -589,6 +591,94 @@ impl std::fmt::Display for UpdateRequired {
 }
 impl std::error::Error for UpdateRequired {}
 
+/// The message is gone: expired, deleted or never in that channel.
+#[derive(Debug)]
+pub(crate) struct Gone;
+impl std::fmt::Display for Gone {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("gone")
+    }
+}
+impl std::error::Error for Gone {}
+
+/// Encoded bytes of one `reactions` or `react` reply body, leaving room for
+/// the frame around it.
+const REACTION_PAGE: usize = wire::FRAME - 2048;
+
+/// As many whole messages as fit `budget` bytes, in the order asked, then
+/// the start of the next one by its rows, with where to go on. Each message
+/// is read in one transaction; the client checks its version across pages.
+pub(crate) fn reaction_page(
+    session: &spaces_store::RemoteSession<'_>,
+    read: &wire::reactions::Read,
+    budget: usize,
+    now: u64,
+) -> Result<wire::reactions::Page> {
+    use wire::reactions::{Entry, Page, EMOJI_BYTES, ENTRY_BYTES, PAGE_BYTES, ROW_BYTES};
+    let mut used = PAGE_BYTES;
+    let mut entries = Vec::new();
+    for (i, &message) in read.messages.iter().enumerate() {
+        let skip = if i == 0 { read.skip } else { 0 };
+        let room = budget.saturating_sub(used + ENTRY_BYTES);
+        if room < EMOJI_BYTES + ROW_BYTES {
+            return Ok(Page {
+                entries,
+                next: Some((message, skip)),
+            });
+        }
+        let take = u64::try_from(room / ROW_BYTES).unwrap_or(u64::MAX);
+        let Some(page) = session.reaction_rows(read.channel, message, skip, take, now)? else {
+            continue;
+        };
+        used += ENTRY_BYTES;
+        let mut taken = 0;
+        let mut last: Option<&str> = None;
+        for (emoji, _) in &page.rows {
+            let cost = ROW_BYTES + if last == Some(emoji) { 0 } else { EMOJI_BYTES };
+            if used + cost > budget {
+                break;
+            }
+            used += cost;
+            last = Some(emoji);
+            taken += 1;
+        }
+        let whole = taken == page.rows.len() && !page.more;
+        // A later message with no row that fits starts the next page.
+        if !whole && taken == 0 && skip == 0 {
+            return Ok(Page {
+                entries,
+                next: Some((message, 0)),
+            });
+        }
+        let mut rows = page.rows;
+        rows.truncate(taken);
+        entries.push(Entry {
+            message,
+            version: page.version,
+            reactions: spaces_store::group_reaction_rows(rows),
+        });
+        if !whole {
+            let given = skip + u64::try_from(taken).unwrap_or(u64::MAX);
+            return Ok(Page {
+                entries,
+                next: Some((message, given)),
+            });
+        }
+    }
+    Ok(Page {
+        entries,
+        next: None,
+    })
+}
+
+fn reaction_entry(r: spaces_store::Reactions) -> wire::reactions::Entry {
+    wire::reactions::Entry {
+        message: r.message,
+        version: r.version,
+        reactions: r.reactions,
+    }
+}
+
 /// The frames served only to a session that declared `private-v0`.
 fn private_kind(kind: &str) -> bool {
     kind.starts_with("private.") || matches!(kind, "bot.bind" | "bot.keys")
@@ -759,6 +849,8 @@ impl Engine {
                     ("update_required", 0)
                 } else if err.is::<ResetRequired>() {
                     ("reset_required", 0)
+                } else if err.is::<Gone>() {
+                    ("gone", 0)
                 } else if err.is::<crate::private::InvalidRecord>() {
                     ("invalid_record", 0)
                 } else {
@@ -767,7 +859,9 @@ impl Engine {
                 // A stale continuation can restart at page one on this socket.
                 // So can a private send after the readers changed.
                 let recoverable = (request.kind == "channel.list" && code == "stale_revision")
-                    || (request.kind == "private.send" && code == "readers_changed");
+                    || (request.kind == "private.send" && code == "readers_changed")
+                    // A reaction to a message that just expired.
+                    || (request.kind == "react" && code == "gone");
                 if !(established && recoverable) {
                     *state = State::Closed;
                 }
@@ -857,6 +951,9 @@ impl Engine {
                         files: names
                             .iter()
                             .any(|n| matches!(n, Text(t) if t == wire::FEATURE_FILES)),
+                        reactions: names.iter().any(
+                            |n| matches!(n, Text(t) if t == wire::reactions::FEATURE_REACTIONS),
+                        ),
                     },
                     _ => return Err(wire::Invalid.into()),
                 };
@@ -874,6 +971,9 @@ impl Engine {
                     Text(wire::FEATURE_LARGE_COMMANDS.into()),
                     Text(wire::FEATURE_ROLES.into()),
                     Text(wire::FEATURE_PERSONAL.into()),
+                    // `reactions` and `react` are served to every session;
+                    // the live event only to one that declared the feature.
+                    Text(wire::reactions::FEATURE_REACTIONS.into()),
                 ];
                 if features.live_reauth {
                     echoed.push(Text(wire::FEATURE_LIVE_REAUTH.into()));
@@ -1604,6 +1704,28 @@ impl Engine {
                     }
                     "file.begin" | "file.part" | "file.read" => {
                         return Err(spaces_store::Error::Request.into())
+                    }
+                    "reactions" => {
+                        let read = wire::reactions::Read::decode(&r.body)?;
+                        reaction_page(&session, &read, REACTION_PAGE, now)?.encode()
+                    }
+                    "react" => {
+                        let react = wire::reactions::React::decode(&r.body)?;
+                        let found = session.react(
+                            react.channel,
+                            react.message,
+                            react.emoji.as_deref(),
+                            now,
+                        )?;
+                        let entry = reaction_entry(found.ok_or(Gone)?);
+                        let body = entry.encode();
+                        // Too many people for one frame: the client reads
+                        // them by `reactions`, which pages.
+                        if body.len() > REACTION_PAGE {
+                            entry.encode_react(true)
+                        } else {
+                            body
+                        }
                     }
                     "history" => {
                         let mut f = Fields::decode(&r.body)?;

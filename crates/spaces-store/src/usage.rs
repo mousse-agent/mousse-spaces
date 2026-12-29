@@ -18,8 +18,8 @@ use rusqlite::OptionalExtension;
 
 /// Counted tables, the fixed bytes of a row and the column whose length is
 /// added. Must charge what `usage_v1.sql`, `bots::usage_bytes` and
-/// `message_files::usage_bytes` count.
-const CHARGES: [(&str, u32, Option<&str>); 18] = [
+/// `message_files::usage_bytes` and `reactions::usage_bytes` count.
+const CHARGES: [(&str, u32, Option<&str>); 20] = [
     ("space", 26, Some("name")),
     ("members", 18, Some("display")),
     ("devices", 98, None),
@@ -40,6 +40,8 @@ const CHARGES: [(&str, u32, Option<&str>); 18] = [
     ("file_uploads", 255, Some("name")),
     ("file_chunks", 24, Some("bytes")),
     ("message_files", 16, Some("signed")),
+    ("reactions", crate::reactions::REACTION_BYTES, Some("emoji")),
+    ("reaction_versions", crate::reactions::VERSION_BYTES, None),
 ];
 
 fn triggers(table: &str, fixed: u32, column: Option<&str>) -> String {

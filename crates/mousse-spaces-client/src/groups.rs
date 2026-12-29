@@ -41,6 +41,7 @@ mod policy;
 mod policy_local;
 mod policy_source;
 mod publication;
+mod reactions;
 mod receipt_log;
 mod receipts;
 mod requests;
@@ -820,6 +821,8 @@ pub(crate) async fn dispatch(profile: &mut Profile, op: Operation, input: &str) 
         Operation::ChannelCreate => Box::pin(commands::channel(profile, input, false)).await,
         Operation::ChannelUpdate => Box::pin(commands::channel(profile, input, true)).await,
         Operation::History => Box::pin(history(profile, object(input)?)).await,
+        Operation::Reactions => Box::pin(reactions::read(profile, input)).await,
+        Operation::React => Box::pin(reactions::react(profile, input)).await,
         Operation::Permissions => Box::pin(commands::permissions(profile, input)).await,
         Operation::Retention => Box::pin(commands::retention(profile, input)).await,
         Operation::ChannelPosting => Box::pin(commands::posting(profile, input)).await,
@@ -898,6 +901,10 @@ struct WatchRequest {
     mentions: bool,
     #[serde(default)]
     read_sync: bool,
+    /// Opt in to `reason: "reaction"` notices. Only a Group whose server
+    /// echoed `reactions-v1` sends any.
+    #[serde(default)]
+    reactions: bool,
     /// Opt in to the resumable watch reply shape (`revision`, per-channel
     /// `floor` / `maxRead`, and explicit `reason: "reset"` floor events).
     #[serde(default)]
@@ -967,6 +974,8 @@ pub struct Watch {
     subscription: spaces_client::Subscription,
     mentions: bool,
     read_sync: bool,
+    /// Opted in, on a server that offers reactions.
+    reactions: bool,
     resumable: bool,
     hosted_renewal: Option<HostedRenewal>,
     /// Notices already decided, written before reading the socket again.
@@ -1175,6 +1184,21 @@ impl Watch {
                         }));
                     }
                 }
+                spaces_client::LiveEvent::Reaction {
+                    channel,
+                    message,
+                    version,
+                } => {
+                    // Which message and its version only: the desktop reads
+                    // `groups.reactions` for it.
+                    if self.reactions {
+                        return Ok(json!({
+                            "ev":"groups.changed","groupId":self.handle,
+                            "channelId":hex::encode(channel),"reason":"reaction",
+                            "messageId":hex::encode(message),"version":version.to_string()
+                        }));
+                    }
+                }
             }
         }
     }
@@ -1289,6 +1313,7 @@ pub(crate) async fn watch(profile: &mut Profile, input: &str) -> Result<(Value, 
     if has_private {
         private::enroll(&profile.db, &req.group_id, &mut client).await;
     }
+    let reactions = req.reactions && reactions::offered(&client);
     let opts_channels: Vec<(Id, Option<u64>)> = channels
         .iter()
         .map(|id| {
@@ -1354,6 +1379,7 @@ pub(crate) async fn watch(profile: &mut Profile, input: &str) -> Result<(Value, 
             subscription,
             mentions: req.mentions,
             read_sync: req.read_sync,
+            reactions,
             resumable,
             hosted_renewal,
             pending: std::collections::VecDeque::new(),

@@ -14,6 +14,7 @@ mod outline;
 pub mod owner;
 mod pairing;
 pub mod private;
+mod reactions;
 mod renew;
 pub use bot::{BotClient, Mention, Mentions, ReplyStatus};
 pub use outline::Outline;
@@ -93,7 +94,8 @@ pub enum Error {
     /// hash mismatch, or a send naming an incomplete upload.
     #[error("invalid_request")]
     Request,
-    /// The upload expired, or the message and its files are gone.
+    /// The message expired, was deleted or is not in that channel, or the
+    /// upload expired.
     #[error("gone")]
     Gone,
 }

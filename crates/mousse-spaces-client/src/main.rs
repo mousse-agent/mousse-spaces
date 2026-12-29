@@ -514,6 +514,8 @@ async fn serve(
                                     | Operation::ServersRemove
                                     | Operation::ServerReview
                                     | Operation::ServerTrust
+                                    | Operation::Reactions
+                                    | Operation::React
                             ) =>
                     {
                         p.request(op, input).await.map_err(|e| e.code())
@@ -721,6 +723,24 @@ impl Queue {
                         && v.get("channelId").and_then(Value::as_str) == channel
                 }) {
                     if floor >= decimal_field(existing, "floor") {
+                        *existing = event.clone();
+                    }
+                    true
+                } else {
+                    false
+                }
+            }
+            // One notice per message, at its highest version: notices for
+            // different messages never replace each other.
+            (Some("groups.changed"), Some("reaction")) if channel.is_some() => {
+                let message = event.get("messageId").and_then(Value::as_str);
+                if let Some((_, existing)) = p.items.iter_mut().find(|(w, v)| {
+                    *w == watch
+                        && v.get("reason").and_then(Value::as_str) == Some("reaction")
+                        && v.get("channelId").and_then(Value::as_str) == channel
+                        && v.get("messageId").and_then(Value::as_str) == message
+                }) {
+                    if decimal_field(&event, "version") >= decimal_field(existing, "version") {
                         *existing = event.clone();
                     }
                     true

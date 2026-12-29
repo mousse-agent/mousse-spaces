@@ -935,6 +935,54 @@ impl RemoteSession<'_> {
         self.0.send(signed, now)
     }
 
+    /// See [`Session::reactions`].
+    pub fn reactions(
+        &self,
+        channel: Id,
+        messages: &[Id],
+        now: u64,
+    ) -> Result<Vec<crate::Reactions>> {
+        self.0.reactions(channel, messages, now)
+    }
+
+    /// See [`Session::react`].
+    pub fn react(
+        &self,
+        channel: Id,
+        message: Id,
+        emoji: Option<&str>,
+        now: u64,
+    ) -> Result<Option<crate::Reactions>> {
+        self.0.react(channel, message, emoji, now)
+    }
+
+    /// See [`Session::reaction_rows`].
+    pub fn reaction_rows(
+        &self,
+        channel: Id,
+        message: Id,
+        skip: u64,
+        take: u64,
+        now: u64,
+    ) -> Result<Option<crate::ReactionRows>> {
+        self.0.reaction_rows(channel, message, skip, take, now)
+    }
+
+    /// See [`Session::reaction_head`].
+    pub fn reaction_head(&self) -> Result<u64> {
+        self.0.reaction_head()
+    }
+
+    /// See [`Session::reaction_changes`].
+    pub fn reaction_changes(
+        &self,
+        channels: &[Id],
+        after: u64,
+        limit: u64,
+    ) -> Result<Vec<crate::ReactionChange>> {
+        self.0.reaction_changes(channels, after, limit)
+    }
+
     /// Messages after `after` in ascending order, for live delivery. Access
     /// to the channel is checked on every call.
     pub fn since(&self, channel: Id, after: u64, limit: u64) -> Result<Page> {

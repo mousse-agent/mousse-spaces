@@ -471,6 +471,10 @@ pub(super) async fn features(profile: &mut Profile, input: &str) -> Result<Value
     let runs = super::owner_ops::runs_personal(&profile.db, &req.group_id);
     let mut client = connect(&profile.groups, &req.group_id).await?;
     let mut methods = vec!["groups.features", "groups.audience"];
+    // Only when this Group's server echoed `reactions-v1`.
+    if super::reactions::offered(&client) {
+        methods.extend(super::reactions::METHODS);
+    }
     let mut personal = false;
     if client.supports_roles() {
         methods.extend(["groups.roles.list", "groups.rights.read"]);

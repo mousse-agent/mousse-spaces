@@ -51,6 +51,8 @@ pub(crate) struct Transport {
     pub(crate) server_personal: bool,
     /// The server keeps files in channel messages (`files-v1`).
     pub(crate) server_files: bool,
+    /// The server keeps reactions and sends their live event (`reactions-v1`).
+    pub(crate) server_reactions: bool,
     /// This session asked the server which features it has: without that,
     /// a missing feature says nothing.
     pub(crate) features_asked: bool,
@@ -535,6 +537,7 @@ impl Transport {
             server_owner_stream: false,
             server_personal: false,
             server_files: false,
+            server_reactions: false,
             features_asked: false,
         })
     }
@@ -571,6 +574,7 @@ impl Transport {
             server_owner_stream: false,
             server_personal: false,
             server_files: false,
+            server_reactions: false,
             features_asked: false,
         };
         let mut hello = vec![(1, bytes(&client)), (2, Array(vec![Uint(1)]))];
@@ -595,6 +599,7 @@ impl Transport {
                     // sealed-long-v1; at most 16 until the server echoes
                     // hello-names-v1 (#152 lane).
                     Text(spaces_core::wire::FEATURE_FILES.into()),
+                    Text(spaces_core::wire::reactions::FEATURE_REACTIONS.into()),
                 ]),
             ));
         }
@@ -642,6 +647,7 @@ impl Transport {
             t.server_private && has_feature(spaces_core::wire::owner::FEATURE_OWNER_STREAM);
         t.server_personal = has_feature(spaces_core::wire::FEATURE_PERSONAL);
         t.server_files = has_feature(spaces_core::wire::FEATURE_FILES);
+        t.server_reactions = has_feature(spaces_core::wire::reactions::FEATURE_REACTIONS);
         // A known-legacy server, or one that refused the feature list, has no
         // private-v0: that is an answer too.
         t.features_asked = endpoint.declare_features;
