@@ -1,7 +1,8 @@
 # One member per account on standalone servers
 
-Status: approved design, nothing built. The linking rule and the freshness
-decision below are normative. Covers self-hosted (standalone,
+Status: approved design. The server and store side is built (see "As built
+on the server" below); the client operations and the Net checks are not yet.
+The linking rule and the freshness decision below are normative. Covers self-hosted (standalone,
 private-server) Groups only. Hosted Groups on Plus already bind every device
 of a Mousse ID to its member through the pass (`person_ref`); that stays as
 it is.
@@ -854,6 +855,29 @@ Settled by §§1-7; listed here only to size the work.
   `mousse-account-groups-device-v1` and access to the current signed list;
   the Plus push event `groups.slots.changed{writer, seq}` and its catch-up
   call, delivered by the helper. Helper feature `groups-slots`.
+
+### As built on the server
+
+- Frames on a session, only after the client declared `account-devices`:
+  `account.register` (`RegisterAccountDevice`, which also carries the
+  `mousse-account-groups-device-v1` binding §4 asks for at registration),
+  `account.ticket` (`IssueDeviceTicket`), `account.refresh`
+  (`RefreshAccountDevice`) and `account.remove` (`RemoveAccountDevice`).
+- Logins (`auth`): `ticket.challenge`, `device.ticket`, `account.open` and
+  `revoke.statement`. Their fields travel in proof body field 15 and are
+  signed by SHA-256 in proof record field 19 (`spaces_core::wire::account`).
+  `revoke.statement` may be signed with any key, since the statement is the
+  authority; it answers `ready`, `revoked` or `handoff_needed` with the
+  stranded tags. The plan is only checked: a transfer or deletion runs as
+  its own command at commit, then the revocation with plan `none`.
+- `account_devices` is keyed by `(member, tag)`, so one member's tag never
+  collides with another's, and it keeps the endpoint id from the binding.
+  The pinned chain lives in `member_account`. Challenges live in
+  `ticket_challenges(ticket, applicant, challenge, expires)`.
+- The server echoes `account-devices` only when its Net checks are in place.
+  Until `mousse-net-core` has `verify_groups_device` and `verify_fresh`
+  (mousse-net#231), they sit behind `spaces_store::AccountVerifier`, whose
+  server implementation refuses everything, so nothing is echoed.
 
 ### Compatibility
 

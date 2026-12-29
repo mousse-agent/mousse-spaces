@@ -8,7 +8,10 @@
 //!
 //! Every transition runs in one immediate transaction of the Group's file.
 mod fresh;
+pub(crate) use fresh::{suspended, unsuspended};
 mod list;
+mod signout;
+pub use signout::Revoked;
 #[cfg(any(test, feature = "test-verifier"))]
 pub mod testing;
 mod tickets;
@@ -77,6 +80,11 @@ pub type Endpoint = [u8; 16];
 /// registers, renews or links. Each method changes nothing and answers
 /// `None` for anything that does not verify.
 pub trait AccountVerifier: Send + Sync {
+    /// Whether these checks can verify anything: a server echoes
+    /// `account-devices` only then.
+    fn available(&self) -> bool {
+        true
+    }
     /// `verify_groups_device`: the `mousse-account-groups-device-v1` record in
     /// which a Net identity key signs this Groups device key and Group id.
     /// Returns the endpoint id of that identity.
@@ -105,6 +113,9 @@ pub trait AccountVerifier: Send + Sync {
 pub struct Unavailable;
 
 impl AccountVerifier for Unavailable {
+    fn available(&self) -> bool {
+        false
+    }
     fn binding(&self, _: &[u8], _: Id, _: PublicKey) -> Option<Endpoint> {
         None
     }
@@ -433,6 +444,10 @@ impl crate::RemoteSession<'_> {
 
 #[cfg(test)]
 mod fresh_tests;
+#[cfg(test)]
+mod signout_tests;
+#[cfg(test)]
+mod suspension_tests;
 #[cfg(test)]
 pub(crate) mod tests;
 #[cfg(test)]

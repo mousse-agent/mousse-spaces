@@ -10,7 +10,10 @@
 //! `account.register` ([`Register`]), `account.remove` ([`Remove`]),
 //! `account.ticket` ([`Issue`]) and `account.refresh` ([`Refresh`]). Logins: `ticket.challenge`
 //! ([`super::Login::TicketChallenge`], answered by [`TicketChallenge`]) and
-//! `device.ticket` ([`super::Login::DeviceTicket`], carrying [`Redeem`]).
+//! `device.ticket` ([`super::Login::DeviceTicket`], carrying [`Redeem`]),
+//! `account.open` ([`super::Login::AccountOpen`], carrying [`Refresh`]) and
+//! `revoke.statement` ([`super::Login::RevokeStatement`], carrying
+//! [`Revocation`]).
 use super::{bytes, checked, ensure, pack, sign, text, Fields, Invalid, Result, Value};
 use crate::{Id, PublicKey};
 use mousse_net_core::identity::SoftwareKey;
@@ -282,9 +285,86 @@ impl Refresh {
 /// Whether an `auth` body is a login that adds a device when it succeeds
 /// (`device.ticket`), so the Group's watchers must read it again.
 pub fn adds_device(body: &[u8]) -> bool {
-    Fields::decode(body)
-        .and_then(|mut f| f.text(1))
-        .is_ok_and(|purpose| purpose == "device.ticket")
+    login_purpose(body).is_some_and(|p| p == "device.ticket")
+}
+
+/// Whether an `auth` body is a login that may revoke a device
+/// (`revoke.statement`): it narrows access like a command.
+pub fn revokes_device(body: &[u8]) -> bool {
+    login_purpose(body).is_some_and(|p| p == "revoke.statement")
+}
+
+fn login_purpose(body: &[u8]) -> Option<String> {
+    Fields::decode(body).and_then(|mut f| f.text(1)).ok()
+}
+
+/// What happens to a Group at sign-out, checked before anything changes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Plan {
+    /// The device is revoked; the handoff condition must hold after it.
+    None,
+    /// Ownership moves to `successor`, whose signed acceptance it is; the
+    /// handoff condition must hold with the successor as owner.
+    Transfer { successor: Id, acceptance: Vec<u8> },
+    /// The owner deletes the Group; no handoff applies.
+    Delete,
+}
+
+/// `Login::RevokeStatement{statement, handoff, check, plan}`: revoke the
+/// device the statement names, with no session and no other key. With
+/// `check`, only evaluate `plan` and answer whether it is ready.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Revocation {
+    pub statement: Vec<u8>,
+    pub handoff: bool,
+    pub check: bool,
+    pub plan: Plan,
+}
+
+impl Revocation {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut m = vec![
+            (1, bytes(&self.statement)),
+            (2, Uint(u64::from(self.handoff))),
+            (3, Uint(u64::from(self.check))),
+        ];
+        match &self.plan {
+            Plan::None => m.push((4, text("none"))),
+            Plan::Delete => m.push((4, text("delete"))),
+            Plan::Transfer {
+                successor,
+                acceptance,
+            } => m.extend([
+                (4, text("transfer")),
+                (5, bytes(successor)),
+                (6, bytes(acceptance)),
+            ]),
+        }
+        pack(m)
+    }
+
+    pub fn decode(raw: &[u8]) -> Result<Self> {
+        let mut f = Fields::decode(raw)?;
+        let statement = f.bytes(1)?;
+        let handoff = super::flag(&mut f, 2)?;
+        let check = super::flag(&mut f, 3)?;
+        let plan = match f.text(4)?.as_str() {
+            "none" => Plan::None,
+            "delete" => Plan::Delete,
+            "transfer" => Plan::Transfer {
+                successor: f.fixed(5)?,
+                acceptance: f.bytes(6)?,
+            },
+            _ => return Err(Invalid),
+        };
+        f.finish()?;
+        Ok(Self {
+            statement,
+            handoff,
+            check,
+            plan,
+        })
+    }
 }
 
 /// The member and ticket a `ticket.challenge` names.
@@ -370,5 +450,21 @@ mod tests {
             chain: vec![vec![2]],
         };
         assert_eq!(Refresh::decode(&r.encode()).unwrap(), r);
+        for plan in [
+            Plan::None,
+            Plan::Delete,
+            Plan::Transfer {
+                successor: [1; 16],
+                acceptance: vec![2],
+            },
+        ] {
+            let r = Revocation {
+                statement: vec![3],
+                handoff: true,
+                check: false,
+                plan,
+            };
+            assert_eq!(Revocation::decode(&r.encode()).unwrap(), r);
+        }
     }
 }

@@ -4,8 +4,8 @@
 use super::*;
 use spaces_core::wire::{
     account::{
-        ticket_hash, Issue, Redeem, Refresh, Register, Remove, RevokeStatement, TicketChallenge,
-        FEATURE_ACCOUNT_DEVICES,
+        ticket_hash, Issue, Plan, Redeem, Refresh, Register, Remove, Revocation, RevokeStatement,
+        TicketChallenge, FEATURE_ACCOUNT_DEVICES,
     },
     bytes, pack, Challenge, Fields, Frame, Login,
     Value::{self, Array, Uint},
@@ -205,8 +205,12 @@ fn owner_device(h: &Harness, k: &SoftwareKey) -> Id {
 }
 
 #[test]
-fn the_feature_is_not_echoed_before_the_stack_is_complete() {
+fn the_feature_is_echoed_only_with_the_net_checks_in_place() {
     let h = Harness::new(Box::new(Double));
+    let (_, echoed) = h.hello(&mut State::New, &[FEATURE_ACCOUNT_DEVICES]);
+    assert!(echoed.iter().any(|n| n == FEATURE_ACCOUNT_DEVICES));
+    // The server's verifier until Net lands (TODO(mousse-net#231)).
+    let h = Harness::new(Box::new(spaces_store::Unavailable));
     let (_, echoed) = h.hello(&mut State::New, &[FEATURE_ACCOUNT_DEVICES]);
     assert!(!echoed.iter().any(|n| n == FEATURE_ACCOUNT_DEVICES));
 }
@@ -426,4 +430,123 @@ fn an_unknown_ticket_is_named() {
         },
     );
     assert_eq!(code(&reply), "ticket_unknown");
+}
+
+#[test]
+fn account_open_renews_and_a_stale_list_opens_nothing() {
+    let h = Harness::new(Box::new(Double));
+    h.fresh_owner(&[]);
+    let owner = key(1);
+    let (mut state, reply) = h.login(
+        &owner,
+        Login::AccountOpen(Refresh {
+            list: list(3, now_ms() + 22 * HOUR, &[&owner]),
+            chain: chain(),
+        }),
+    );
+    assert_eq!(reply.kind, "ok", "{}", code(&reply));
+    assert_eq!(
+        h.request(&mut state, "device.list", pack(vec![])).kind,
+        "ok"
+    );
+    // An older list than the one accepted opens nothing.
+    let (_, reply) = h.login(
+        &owner,
+        Login::AccountOpen(Refresh {
+            list: list(2, now_ms() + 23 * HOUR, &[&owner]),
+            chain: chain(),
+        }),
+    );
+    assert_eq!(code(&reply), "access_denied");
+}
+
+#[test]
+fn a_revoke_statement_signs_out_with_no_session_and_any_key() {
+    let h = Harness::new(Box::new(Double));
+    let mut owner = h.fresh_owner(&[&key(2), &key(50)]);
+    let w2 = key(2);
+    let d2 = h.add_device(h.owner, &w2);
+    let statement = RevokeStatement {
+        group: h.group,
+        member: h.owner,
+        device: d2,
+    }
+    .signed(&w2);
+    let (mut s2, _) = h.open(&w2);
+    let reply = h.request(
+        &mut s2,
+        "account.register",
+        h.register_body(&w2, d2, [11; 16]),
+    );
+    assert_eq!(reply.kind, "ok");
+    let reply = h.request(
+        &mut s2,
+        "account.refresh",
+        Refresh {
+            list: list(2, now_ms() + 20 * HOUR, &[&key(1), &w2, &key(50)]),
+            chain: chain(),
+        }
+        .encode(),
+    );
+    assert_eq!(reply.kind, "ok", "{}", code(&reply));
+    // W2 holds the only open ticket for R's tag: the handoff waits.
+    let reply = h.request(
+        &mut s2,
+        "account.ticket",
+        Issue {
+            tag: [20; 16],
+            id: [30; 16],
+            hash: ticket_hash(&[31; 32]),
+        }
+        .encode(),
+    );
+    assert_eq!(reply.kind, "ok", "{}", code(&reply));
+    let revocation = |check: bool| {
+        Login::RevokeStatement(Revocation {
+            statement: statement.clone(),
+            handoff: true,
+            check,
+            plan: Plan::None,
+        })
+    };
+    // Any key may carry the statement: W2's own key is gone.
+    let (mut closed, reply) = h.login(&key(200), revocation(true));
+    assert_eq!(reply.kind, "ok");
+    let mut f = Fields::decode(&reply.body).unwrap();
+    assert_eq!(f.text(1).unwrap(), "handoff_needed");
+    assert_eq!(f.array(2).unwrap().len(), 1);
+    assert_eq!(
+        h.request(&mut closed, "device.list", pack(vec![])).kind,
+        "error"
+    );
+    // The owner issues R a ticket too; now the check is ready and the
+    // revocation lands, also on a repeat.
+    let reply = h.request(
+        &mut owner,
+        "account.ticket",
+        Issue {
+            tag: [20; 16],
+            id: [32; 16],
+            hash: ticket_hash(&[33; 32]),
+        }
+        .encode(),
+    );
+    assert_eq!(reply.kind, "ok", "{}", code(&reply));
+    let (_, reply) = h.login(&key(200), revocation(true));
+    assert_eq!(
+        Fields::decode(&reply.body).unwrap().text(1).unwrap(),
+        "ready"
+    );
+    assert_eq!(h.request(&mut s2, "device.list", pack(vec![])).kind, "ok");
+    for _ in 0..2 {
+        let (_, reply) = h.login(&key(200), revocation(false));
+        assert_eq!(
+            Fields::decode(&reply.body).unwrap().text(1).unwrap(),
+            "revoked"
+        );
+    }
+    assert_eq!(
+        h.request(&mut s2, "device.list", pack(vec![])).kind,
+        "error"
+    );
 }

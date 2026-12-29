@@ -6,7 +6,7 @@ mod account;
 pub use account::testing;
 pub use account::{
     AccountVerifier, Endpoint, Linked, ListEvidence, Redemption, Refusal as AccountRefusal,
-    Unavailable, CHALLENGE_LIFETIME, COMPUTER, GRACE,
+    Revoked, Unavailable, CHALLENGE_LIFETIME, COMPUTER, GRACE,
 };
 mod apply;
 mod approvals;
@@ -27,6 +27,7 @@ pub use private::{
 mod departure;
 pub use departure::Departed;
 mod channel_prefs;
+mod clock;
 mod exchange;
 mod files;
 mod genesis;
@@ -222,6 +223,13 @@ impl Session<'_> {
             )
             .optional()?;
         if let Some(person) = person {
+            // F3: an account device past its `fresh until` is suspended and
+            // opens no ordinary session (`Login::AccountOpen` recovers it).
+            if let Principal::Person { device, .. } = &person {
+                if account::suspended(db, *device, clock::now())? {
+                    return Err(Denied.into());
+                }
+            }
             return Ok(person);
         }
         db.query_row("SELECT id FROM active_bots WHERE pub=?", [key], |r| {

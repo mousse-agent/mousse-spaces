@@ -913,6 +913,11 @@ impl Engine {
                 // verified genesis gets none of them.
                 echoed.push(Text(wire::FEATURE_PRIVATE.into()));
                 echoed.push(Text(wire::owner::FEATURE_OWNER_STREAM.into()));
+                // Account devices: only a standalone server whose Net checks
+                // are in place (TODO(mousse-net#231)).
+                if self.backend.account().is_ok_and(|v| v.available()) {
+                    echoed.push(Text(wire::account::FEATURE_ACCOUNT_DEVICES.into()));
+                }
                 let body = pack(vec![
                     (1, Bytes(c.signed(&self.signing))),
                     (2, Array(echoed)),
@@ -1070,6 +1075,34 @@ impl Engine {
                             true,
                         );
                         opened(&store.remote(&proof)?, "standalone")?
+                    }
+                    Login::AccountOpen(_) => {
+                        ensure(features.account_devices)?;
+                        ensure(creator.is_none_or(|c| proof.actor() != c))?;
+                        let session = store.account_open(self.backend.account()?, &proof, now)?;
+                        opened(&session, "standalone")?
+                    }
+                    Login::RevokeStatement(_) => {
+                        ensure(features.account_devices)?;
+                        // The statement is the authority; the proof's key may
+                        // be any key, and no session follows.
+                        let body = match store.revoke_statement(&proof, now)? {
+                            spaces_store::Revoked::Ready => pack(vec![(1, text("ready"))]),
+                            spaces_store::Revoked::Revoked { member, key, .. } => {
+                                crate::gate::device_pending(
+                                    proof.group().ok_or(wire::Invalid)?,
+                                    member,
+                                    key.fingerprint(),
+                                    false,
+                                );
+                                pack(vec![(1, text("revoked"))])
+                            }
+                            spaces_store::Revoked::HandoffNeeded(tags) => pack(vec![
+                                (1, text("handoff_needed")),
+                                (2, Array(tags.iter().map(|t| bytes(t)).collect())),
+                            ]),
+                        };
+                        return Ok(("ok", body));
                     }
                 };
                 *state = State::Active {
