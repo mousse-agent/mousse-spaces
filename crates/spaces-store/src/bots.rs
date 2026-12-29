@@ -285,23 +285,21 @@ impl BotSession<'_> {
                 .into_iter()
                 .map(|c| Ok((c.id, crate::retention::floor(db, c.id, now)?)))
                 .collect::<Result<Vec<(Id, u64)>>>()?;
-            let (asks, only_people) = if has_table(db, "bot_asks")? {
-                (
-                    "k.root,k.caller FROM mentions x
-                     LEFT JOIN bot_asks k ON k.message=x.message AND k.bot=x.bot",
-                    if bots {
-                        " AND (k.root IS NOT NULL OR a.bot IS NULL)"
-                    } else {
-                        " AND k.root IS NULL AND a.bot IS NULL"
-                    },
-                )
+            // People's mentions are in `mentions`; other bots' are only in
+            // `bot_asks`, read only when asked. Both share one cursor sequence.
+            let asks = if bots && has_table(db, "bot_asks")? {
+                " UNION ALL
+                 SELECT k.seq,m.channel,m.seq,m.committed,m.signed,a.signed,m.member,k.root,k.caller
+                 FROM bot_asks k JOIN messages m ON m.id=k.message
+                 JOIN message_meta a ON a.message=m.id WHERE k.bot=?1 AND k.seq>?2"
             } else {
-                ("NULL,NULL FROM mentions x", " AND a.bot IS NULL")
+                ""
             };
             let mut q = db.prepare(&format!(
-                "SELECT x.seq,m.channel,m.seq,m.committed,m.signed,a.signed,m.member,{asks}
-                 JOIN messages m ON m.id=x.message JOIN message_meta a ON a.message=m.id
-                 WHERE x.bot=? AND x.seq>?{only_people} ORDER BY x.seq",
+                "SELECT x.seq,m.channel,m.seq,m.committed,m.signed,a.signed,m.member,NULL,NULL
+                 FROM mentions x JOIN messages m ON m.id=x.message
+                 JOIN message_meta a ON a.message=m.id WHERE x.bot=?1 AND x.seq>?2{asks}
+                 ORDER BY 1",
             ))?;
             let mut rows = q.query(params![bot, after])?;
             let mut out = Vec::new();
@@ -546,13 +544,18 @@ pub(crate) fn record(
                 continue;
             }
             asks_table(db)?;
+            // Take the next mention cursor and keep the row only in
+            // `bot_asks`: AUTOINCREMENT never hands that number out again,
+            // and a build that reads only `mentions` never sees it.
             db.execute(
                 "INSERT INTO mentions(message,bot) VALUES(?,?)",
                 params![meta.message, target],
             )?;
+            let seq = db.last_insert_rowid();
+            db.execute("DELETE FROM mentions WHERE seq=?", [seq])?;
             db.execute(
-                "INSERT INTO bot_asks(message,bot,root,caller) VALUES(?,?,?,?)",
-                params![meta.message, target, root, bot],
+                "INSERT INTO bot_asks(seq,message,bot,root,caller) VALUES(?,?,?,?,?)",
+                params![seq, meta.message, target, root, bot],
             )?;
         }
         return Ok(());
@@ -567,20 +570,23 @@ pub(crate) fn record(
 }
 
 /// Bot-origin invocations: the mention of `bot` in a bot's reply `message`,
-/// the person's message it descends from (`root`) and the bot that called.
-/// Added lazily with the first one. A row goes with its reply, as its
-/// `mentions` row does, so a mention in a bot's reply never loses its origin.
-/// Messages leave only as a channel prefix or all at once, and a root
+/// its cursor `seq` (from the `mentions` sequence, so cursors stay unique
+/// and increasing), the person's message it descends from (`root`) and the
+/// bot that called. Added lazily with the first one. These rows are never in
+/// `mentions`, so a build from before them, which reads only `mentions`,
+/// neither delivers one nor accepts a reply to one. A row goes with its
+/// reply. Messages leave only as a channel prefix or all at once, and a root
 /// precedes its replies in their channel, so the root is gone by then and no
 /// later hop can name the bot again under it.
 pub(crate) fn asks_table(db: &Connection) -> Result<()> {
     db.execute_batch(
         "CREATE TABLE IF NOT EXISTS bot_asks (
+            seq INTEGER PRIMARY KEY CHECK(seq>0),
             message BLOB NOT NULL CHECK(length(message)=16),
             bot BLOB NOT NULL CHECK(length(bot)=16),
             root BLOB NOT NULL CHECK(length(root)=16),
             caller BLOB NOT NULL CHECK(length(caller)=16),
-            PRIMARY KEY(root,bot),
+            UNIQUE(root,bot),
             UNIQUE(message,bot)
          ) STRICT;
          CREATE TRIGGER IF NOT EXISTS forget_bot_asks AFTER DELETE ON messages
@@ -608,17 +614,23 @@ fn invoked(db: &Connection, root: Id, bot: Id) -> Result<bool> {
             )?))
 }
 
-/// For a mention of `bot` in a bot's reply `message`: its root and the bot
-/// that called. `None` for a person's mention, whose root is the message.
-pub(crate) fn ask_of(db: &Connection, message: Id, bot: Id) -> Result<Option<(Id, Id)>> {
+/// A mention of `bot` in another bot's reply `message` in `channel`: the
+/// reply's member (the calling bot's owner), its root and the calling bot.
+pub(crate) fn ask_of(
+    db: &Connection,
+    message: Id,
+    bot: Id,
+    channel: Id,
+) -> Result<Option<(Id, Id, Id)>> {
     if !has_table(db, "bot_asks")? {
         return Ok(None);
     }
     Ok(db
         .query_row(
-            "SELECT root,caller FROM bot_asks WHERE message=? AND bot=?",
-            params![message, bot],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            "SELECT m.member,k.root,k.caller FROM bot_asks k JOIN messages m ON m.id=k.message
+             WHERE k.message=? AND k.bot=? AND m.channel=?",
+            params![message, bot, channel],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()?)
 }
@@ -697,7 +709,7 @@ pub(crate) fn receipt(db: &Connection, bot: Id, message: Id) -> Result<Option<(H
 
 /// Logical bytes of the bot tables a send writes: each annotation stores its
 /// message and bot IDs plus its signed bytes, each mention row 40 bytes, each
-/// reply receipt 80 bytes and each bot-origin invocation 64 bytes. Counted in
+/// reply receipt 80 bytes and each bot-origin invocation 72 bytes. Counted in
 /// storage admission and usage.
 pub(crate) fn usage_bytes(db: &Connection) -> Result<i64> {
     let mut total = 0;
@@ -708,7 +720,7 @@ pub(crate) fn usage_bytes(db: &Connection) -> Result<i64> {
             |r| r.get::<_, i64>(0),
         )?;
     }
-    for (table, size) in [("mentions", 40), ("bot_receipts", 80), ("bot_asks", 64)] {
+    for (table, size) in [("mentions", 40), ("bot_receipts", 80), ("bot_asks", 72)] {
         if has_table(db, table)? {
             total += size
                 * db.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| {

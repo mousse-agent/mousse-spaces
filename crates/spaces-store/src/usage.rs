@@ -35,7 +35,7 @@ const CHARGES: [(&str, u32, Option<&str>); 16] = [
     ("message_meta", 32, Some("signed")),
     ("mentions", 40, None),
     ("bot_receipts", 80, None),
-    ("bot_asks", 64, None),
+    ("bot_asks", 72, None),
 ];
 
 fn triggers(table: &str, fixed: u32, column: Option<&str>) -> String {
