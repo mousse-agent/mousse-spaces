@@ -1463,3 +1463,161 @@ fn a_roster_part_reads_only_its_own_rows() {
     assert_eq!(bots, changed.bots);
     assert_eq!(members.len(), MEMBERS as usize + 1);
 }
+
+/// Revoking a managed endpoint drops that device's seal key and moves every
+/// private conversation its member reads to a new epoch, as a standalone
+/// device revoke does. Nothing new is sealed to the revoked device.
+#[test]
+fn revoke_endpoint_starts_a_private_epoch_without_the_device() {
+    use spaces_core::wire::{owner::KeeperReceipt, Message};
+    struct Keeper;
+    impl crate::Releaser for Keeper {
+        fn release(
+            &mut self,
+            r: &crate::Release,
+        ) -> std::result::Result<Vec<u8>, crate::ConfirmError> {
+            Ok(KeeperReceipt {
+                group: r.group,
+                message: r.message,
+                content: r.content,
+                readers: r.readers.clone(),
+                head: [0; 32],
+                generation: 1,
+                position: 0,
+                signature: vec![0; 64],
+            }
+            .encode())
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("volume");
+    fs::create_dir(&root).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let store = ManagedStore::open(&root).unwrap();
+    let req = request();
+    let receipt = store.stage(req).unwrap();
+    let grant = |k: &crate::SoftwareKey, ep: [u8; 32]| ManagedGrant {
+        receipt,
+        limits: req.limits,
+        device: k.public_key(),
+        deadline: std::time::Instant::now() + std::time::Duration::from_secs(60),
+        person_ref: [0x70; 32],
+        endpoint_ref: ep,
+    };
+    let (one, two) = (key(40), key(41));
+    let (ep1, ep2) = ([0xe1; 32], [0xe2; 32]);
+    let created = store
+        .initialize(grant(&one, ep1), [1; 16], "Atlas", "Ada")
+        .unwrap();
+    store.open_or_bind(grant(&two, ep2), 1_000).unwrap();
+    let session = |k: &crate::SoftwareKey, ep: [u8; 32]| crate::Session {
+        source: crate::Source::Managed(&store, grant(k, ep)),
+        group: req.space_id,
+        key: k.public_key(),
+    };
+    session(&one, ep1)
+        .private_enroll(&[1; 65], &[1; 8])
+        .unwrap();
+    session(&two, ep2)
+        .private_enroll(&[2; 65], &[2; 8])
+        .unwrap();
+
+    // A conversation under a general message, sealed to both devices.
+    let signed = |channel: Id, id: Id, text: &str| {
+        Message {
+            group: req.space_id,
+            channel,
+            id,
+            member: created.owner,
+            author: one.public_key(),
+            created: 1,
+            text: text.into(),
+        }
+        .signed(&one)
+        .unwrap()
+    };
+    session(&one, ep1)
+        .send_with(&signed(created.general, [9; 16], "parent"), None, 1)
+        .unwrap();
+    let conv = [0x63; 16];
+    let sealed_to = || -> Vec<Vec<u8>> {
+        let mut keys: Vec<_> = session(&one, ep1)
+            .private_devices(crate::PrivatePlace::Conversation(conv), &[created.owner])
+            .unwrap()
+            .into_iter()
+            .map(|d| d.seal_key)
+            .collect();
+        keys.sort();
+        keys
+    };
+    session(&one, ep1)
+        .private_start(
+            conv,
+            created.general,
+            Some([9; 16]),
+            &[],
+            &signed(conv, conv, "sealed"),
+            &crate::EpochKey {
+                readers: vec![created.owner],
+                bots: vec![],
+                devices: vec![vec![1; 65], vec![2; 65]],
+                record: vec![1; 8],
+            },
+            Some(&mut Keeper),
+        )
+        .unwrap();
+    assert_eq!(sealed_to(), vec![vec![1; 65], vec![2; 65]]);
+    let path = root
+        .join("spaces")
+        .join(hex::encode(req.space_id))
+        .join("space.sqlite");
+    let epoch = || -> i64 {
+        Connection::open(&path)
+            .unwrap()
+            .query_row(
+                "SELECT epoch FROM private_conversations WHERE id=?",
+                [conv],
+                |r| r.get(0),
+            )
+            .unwrap()
+    };
+    let before = epoch();
+
+    let out = store.revoke_endpoint(req.space_id, ep2, 2_000).unwrap();
+    assert_eq!(out.revoked_devices, 1);
+    assert_eq!(epoch(), before + 1, "the revocation starts a new epoch");
+    assert_eq!(
+        sealed_to(),
+        vec![vec![1; 65]],
+        "the revoked device is left out"
+    );
+    // A record still sealed to the revoked device is refused under the new epoch.
+    assert!(matches!(
+        session(&one, ep1).private_rekey(
+            conv,
+            epoch() as u64,
+            &crate::EpochKey {
+                readers: vec![created.owner],
+                bots: vec![],
+                devices: vec![vec![1; 65], vec![2; 65]],
+                record: vec![2; 8],
+            },
+        ),
+        Err(Error::ReadersChanged)
+    ));
+    // The revocation is in the enrollment log, naming the device.
+    let logged: i64 = Connection::open(&path)
+        .unwrap()
+        .query_row(
+            "SELECT count(*) FROM enrollment_log WHERE event='revoke_endpoint'
+             AND device_id=(SELECT id FROM devices WHERE pub=?) AND endpoint_ref=?",
+            params![two.public_key().as_bytes().as_slice(), ep2],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(logged, 1);
+}
