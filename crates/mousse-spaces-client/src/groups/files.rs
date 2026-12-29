@@ -71,7 +71,7 @@ fn tables(db: &Connection) -> Result<()> {
 
 /// A row begun here with no progress for this long goes, as its upload
 /// does on the server.
-const IDLE: u64 = 24 * 60 * 60 * 1000;
+pub(super) const IDLE: u64 = 24 * 60 * 60 * 1000;
 
 fn now_ms() -> u64 {
     std::time::SystemTime::now()

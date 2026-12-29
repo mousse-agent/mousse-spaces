@@ -677,6 +677,143 @@ fn count(p: &Profile, table: &str) -> i64 {
         .unwrap()
 }
 
+/// The idle cleanup drops only names idle for a day; drafts and their file
+/// lists stay. Both kinds of pending send then recover with files begun
+/// again: one the server committed (its receipt never saved) answers its
+/// first receipt, and one the server refused sends once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_idle_cleanup_drops_only_names_and_pending_sends_still_recover() {
+    let data = tempfile::tempdir().unwrap();
+    let mut store = Service::open(data.path()).unwrap();
+    let g = store.create(&key(3), [1; 16], "Atlas", "Mina").unwrap();
+    drop(store);
+    let (endpoint, stop, server) = serve(Service::open(data.path()).unwrap()).await;
+    let root = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    common::protect(root.path(), 0o700);
+    let mut mina = Profile::open(
+        root.path(),
+        [9; 16],
+        endpoint,
+        vec![Enrollment {
+            group: g.group,
+            signer: Box::new(key(3)),
+        }],
+    )
+    .unwrap();
+    let general = hex::encode(g.general);
+    let listed = call(&mut mina, Operation::List, json!({})).await.unwrap();
+    let handle = listed["groups"][0]["groupId"].as_str().unwrap().to_owned();
+    let send = |token: &str, uploads: Vec<&str>| {
+        json!({"groupId": handle, "channelId": general, "clientMessageId": token,
+            "text": "", "mentions": [], "files": uploads})
+    };
+
+    // Committed by the server, its receipt never saved.
+    let a = upload(&mut mina, &handle, &general, "a.png", b"a").await;
+    mina.db
+        .execute_batch(
+            "CREATE TRIGGER interrupt_ack BEFORE UPDATE OF seq ON drafts
+             BEGIN SELECT RAISE(ABORT,'interrupted'); END;",
+        )
+        .unwrap();
+    assert_eq!(
+        call(&mut mina, Operation::Send, send("w-1", vec![&a])).await,
+        Err("storage_unavailable")
+    );
+    mina.db.execute_batch("DROP TRIGGER interrupt_ack").unwrap();
+    // Refused by the server: its upload was not complete.
+    let begun = call(
+        &mut mina,
+        Operation::FilesBegin,
+        json!({"groupId": handle, "channelId": general, "name": "b.png", "type": "image/png",
+            "size": "2", "sha256": hex::encode(Sha256::digest(b"bb"))}),
+    )
+    .await
+    .unwrap();
+    let half = begun["uploadId"].as_str().unwrap().to_owned();
+    call(
+        &mut mina,
+        Operation::FilesPart,
+        json!({"uploadId": half, "offset": "0", "data": super::files::encode(b"b")}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        call(&mut mina, Operation::Send, send("w-2", vec![&half])).await,
+        Err("invalid_request")
+    );
+    assert_eq!(
+        (count(&mina, "drafts"), count(&mina, "draft_files")),
+        (2, 2)
+    );
+    assert_eq!(count(&mina, "file_uploads"), 2);
+
+    // Within the day nothing goes; after it, only the names.
+    let now = u64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis(),
+    )
+    .unwrap();
+    let idle = super::files::IDLE;
+    super::files::expire(&mina.db, now + idle - 60_000).unwrap();
+    assert_eq!(count(&mina, "file_uploads"), 2);
+    super::files::expire(&mina.db, now + idle + 60_000).unwrap();
+    assert_eq!(count(&mina, "file_uploads"), 0);
+    assert_eq!(
+        (count(&mina, "drafts"), count(&mina, "draft_files")),
+        (2, 2)
+    );
+
+    // w-1: its file begun again (the first upload is attached there), the
+    // first receipt, then answered from it.
+    let again = upload(&mut mina, &handle, &general, "a.png", b"a").await;
+    assert_ne!(again, a);
+    let recovered = call(&mut mina, Operation::Send, send("w-1", vec![&again]))
+        .await
+        .unwrap();
+    assert_eq!(
+        call(&mut mina, Operation::Send, send("w-1", vec![&again]))
+            .await
+            .unwrap(),
+        recovered
+    );
+    // w-2: begun again, the server resumes its unattached upload; complete,
+    // it sends once, and a later retry with another upload is that send.
+    let resumed = upload(&mut mina, &handle, &general, "b.png", b"bb").await;
+    assert_eq!(resumed, half);
+    let sent = call(&mut mina, Operation::Send, send("w-2", vec![&resumed]))
+        .await
+        .unwrap();
+    let other = upload(&mut mina, &handle, &general, "b.png", b"bb").await;
+    assert_ne!(other, resumed);
+    assert_eq!(
+        call(&mut mina, Operation::Send, send("w-2", vec![&other]))
+            .await
+            .unwrap(),
+        sent
+    );
+    let page = call(
+        &mut mina,
+        Operation::Open,
+        json!({"groupId": handle, "channelId": general}),
+    )
+    .await
+    .unwrap();
+    let ids: Vec<&Value> = page["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| &m["messageId"])
+        .collect();
+    assert_eq!(ids.len(), 2);
+    assert!(ids.contains(&&recovered["messageId"]) && ids.contains(&&sent["messageId"]));
+    stop.send(()).unwrap();
+    server.await.unwrap().unwrap();
+}
+
 /// The wipe at open removes upload names and nothing else: drafts (sent
 /// and unsent), their file lists and receipts stay, the file is not marked
 /// for a whole rewrite, and an unsent file send still recovers.
