@@ -111,6 +111,14 @@ pub fn set_feature_probe_interval(interval: std::time::Duration) {
     transport::legacy::set_interval(interval);
 }
 
+/// Tests only (feature `test-hooks`): declare `names` in `hello` instead of
+/// this client's feature names, for connections made on the calling thread
+/// (`None` restores them).
+#[cfg(feature = "test-hooks")]
+pub fn set_hello_names_on_this_thread(names: Option<&'static [&'static str]>) {
+    transport::names::set_test_order(names);
+}
+
 pub fn now() -> Result<u64> {
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
