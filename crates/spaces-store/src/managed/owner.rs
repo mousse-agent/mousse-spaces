@@ -220,23 +220,24 @@ impl ManagedStore {
     }
 
     /// Open only an enrolled device. Every read and write rechecks the grant
-    /// and the current membership inside the assigned database.
+    /// and the current membership inside the assigned database. A key that
+    /// is not enrolled yet is refused here; only `open` binds one.
     pub fn authorized(&self, grant: ManagedGrant) -> Result<RemoteSession<'_>> {
-        self.open_or_bind(grant, false, now_ms())
+        self.open_with(grant, false, now_ms())
     }
 
-    /// Open an enrolled device, backfilling legacy `NULL` `endpoint_ref` rows
-    /// and (only when `auto_bind` is true) binding a fresh device key to the
-    /// single active member owning `grant.person_ref`.
-    pub fn open_or_bind(
-        &self,
-        grant: ManagedGrant,
-        auto_bind: bool,
-        now_ms: u64,
-    ) -> Result<RemoteSession<'_>> {
+    /// Open a device of the pass's Mousse ID. Membership belongs to the
+    /// account, so a fresh device key whose pass names the `person_ref` of
+    /// exactly one active member joins that member here, with no join request
+    /// or approval. Legacy `NULL` `endpoint_ref` rows are backfilled.
+    pub fn open_or_bind(&self, grant: ManagedGrant, now_ms: u64) -> Result<RemoteSession<'_>> {
+        self.open_with(grant, true, now_ms)
+    }
+
+    fn open_with(&self, grant: ManagedGrant, bind: bool, now_ms: u64) -> Result<RemoteSession<'_>> {
         // A bot key never gets a member session, whatever pass it holds.
         let principal = self.assigned(grant, |db| {
-            binding::open_or_bind_tx(db, grant, auto_bind, now_ms)
+            binding::open_or_bind_tx(db, grant, bind, now_ms)
         })?;
         if !matches!(principal, crate::Principal::Person { .. }) {
             return Err(spaces_core::Error::Denied.into());
