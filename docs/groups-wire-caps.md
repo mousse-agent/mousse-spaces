@@ -216,6 +216,35 @@ Added, beside the other names in `spaces-core/src/wire.rs:30-75`:
 - `FEATURE_LONG_BODY = "long-body-v1"`. Declared and echoed only once Stage L is complete on that end. A server may
   echo `unbounded-v1` without it, never the reverse.
 
+**Hello name budget.** Old servers refuse a `hello` with more than 16 names (`dispatch.rs:820`).
+- **Count once all planned features exist: 18.**
+  - 10 declared today (`spaces-client/src/transport.rs:573-588`).
+  - 4 from this plan: `unbounded-v1`, `long-body-v1`, `sealed-unbounded-v1`, `sealed-long-v1`.
+  - `device-request-pages` (store PR #165).
+  - 1 watch-changes feature (being designed).
+  - `files-v1` and `reactions-v1` (#166).
+- **Rule: never send more than 16 to a server not known to take more.**
+  - **Relaxed bound ships first.** The first server release that adds any new name also replaces the 16-name
+    check with the `CONTROL` frame bound (Stage R list), and echoes `hello-names-v1`. Echoes have no count limit on
+    the client.
+  - **Per-server memory.** The client remembers, per server key, whether that server echoed `hello-names-v1`,
+    as it already remembers legacy servers (`legacy::remember`, `transport.rs:646-648`).
+  - **Unknown server, or one without the echo:** the client sends today's 10 names, then new names in this fixed
+    priority order until 16 are sent:
+    1. `unbounded-v1`
+    2. `device-request-pages`
+    3. the watch-changes feature
+    4. `long-body-v1`
+    5. `files-v1`
+    6. `reactions-v1`
+    7. `sealed-unbounded-v1`
+    8. `sealed-long-v1`
+  - **Server that echoed `hello-names-v1`:** every name. If this connection dropped names and gets the echo, the
+    client reconnects once at once with the full list, so a dropped feature costs one handshake, not a session.
+  - An old server does not know any new name, so dropping names toward it loses nothing.
+- Every future name joins the end of that order. Then `hello-names-v1` is the only thing an old server needs to
+  have shipped first, and no client ever sends 17 names to an old server.
+
 **Where the decision is made.** `spaces-client` checks the echo on the transport that is about to send
 (`Transport` gains `unbounded` and `long_body`, set as `large_commands` is at `transport.rs:636-637`). If a
 reconnect lands on a server without the echo (for example after a rollback), the send is refused locally. The
@@ -326,9 +355,13 @@ Server (`mousse-spaces`, `spaces-store`):
   (retries) compare only the message digest and the stored v1 annotation, so an extension added in W would
   otherwise retry silently with different mentions. W stores and compares
   `identity = SHA-256("mousse-spaces-message-identity-v1" || lead-in digest || slot(annotation) ||
-  slot(extension) || slot(body record))`. In it, `slot(x)` is the byte `0x00` when the record is absent and
-  `0x01 || SHA-256(x)` when present, always in that order. A `send` carries at most one record of each kind (a
-  second one is `invalid_request`). The extension's mentions must be strictly increasing and disjoint from the v1
+  slot(extension) || slot(body record) || slot(files))`. In it, `slot(x)` is the byte `0x00` when the record is
+  absent and `0x01 || SHA-256(x)` when present, always in that order. A `send` carries at most one record of each
+  kind (a second one is `invalid_request`).
+  - `files` is reserved for the signed `mousse-spaces-message-files-v1` record of the files and reactions design
+    (draft PR #166, `docs/groups-files-reactions.md`). Until `files-v1` exists it is always absent (`0x00`), and a
+    `send` carrying it is `invalid_request`. Reserving it now means files need no identity v2 and no new format
+    floor. The extension's mentions must be strictly increasing and disjoint from the v1
   annotation's (a duplicate is `invalid_request`).
 - **Where identity is stored, so old servers keep working.** The legacy columns stay exactly as they are and keep
   the message digest: `messages.digest`, `purged_messages.digest` (`spaces-store/src/retention.rs:86-115`) and
@@ -799,6 +832,12 @@ Run focused tests first; reuse `spaces-store/tests/old_client.rs` (frozen old ch
   - a stale cursor after retention gets the floor;
   - an interrupted upload is gone after reconnect, idle expiry or restart;
   - a full disk returns `storage_unavailable` and commits nothing.
+- **Hello budget**: with all 18 names compiled in, the client sends exactly 16 (today's 10 plus the first 6 in
+  priority order) to an old-server fixture and to an unknown server. The old-server fixture accepts it. A server
+  that echoes `hello-names-v1` gets all 18 on the next connection, and on the same session through the single
+  immediate reconnect. A future 19th name still sends 16 to the old fixture.
+- **Reserved files slot**: identity with no files equals the identity with `0x00` in the fifth slot; a `send`
+  carrying a files record before `files-v1` is `invalid_request`.
 - **Mixed versions**: new client with an old-server fixture (refuses locally, keeps its socket and draft); old
   client with a new server (fixtures below); reconnect from an echoing to a non-echoing server between compose
   and send.
