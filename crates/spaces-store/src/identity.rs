@@ -82,13 +82,16 @@ pub(crate) fn record(
 mod tests {
     use crate::{exchange::Extra, Service, SoftwareKey};
     use spaces_core::{
-        wire::{Message, Meta},
+        wire::{mentions::Mentions, Message, Meta},
         Command,
         Error::*,
     };
-    use std::path::PathBuf;
+    use std::{cell::RefCell, collections::HashMap, path::PathBuf};
 
     const DAY: u64 = 86_400_000;
+
+    /// A signed annotation and extension.
+    type Signed = (Vec<u8>, Vec<u8>);
 
     /// A frozen copy of the Group file check of builds from before floors:
     /// they open only `user_version` 1 and 2..=5.
@@ -104,6 +107,10 @@ mod tests {
         group: [u8; 16],
         general: [u8; 16],
         owner: [u8; 16],
+        /// Bots A, B and C, sorted.
+        bots: Vec<[u8; 16]>,
+        /// Signed records by message and label, so a retry resends the same bytes.
+        records: RefCell<HashMap<(Vec<u8>, String), Signed>>,
     }
 
     fn group() -> Group {
@@ -112,6 +119,19 @@ mod tests {
         let mut store = Service::open(&root).unwrap();
         let key = SoftwareKey::from_secret_bytes(&[1; 32]).unwrap();
         let g = store.create(&key, [1; 16], "Atlas", "Mina").unwrap();
+        let owner = store.session(g.group, &key).unwrap();
+        let mut bots: Vec<[u8; 16]> = (0..3u8)
+            .map(|n| {
+                let rev = owner.view().unwrap().revision;
+                let bot = SoftwareKey::from_secret_bytes(&[20 + n; 32]).unwrap();
+                let register = Command::RegisterBot {
+                    name: format!("Bot {n}"),
+                    key: bot.public_key(),
+                };
+                owner.apply([40 + n; 16], rev, register).unwrap().id
+            })
+            .collect();
+        bots.sort();
         Group {
             _root: tmp,
             root,
@@ -120,6 +140,8 @@ mod tests {
             group: g.group,
             general: g.general,
             owner: g.owner,
+            bots,
+            records: RefCell::default(),
         }
     }
 
@@ -137,31 +159,37 @@ mod tests {
             .signed(&self.key)
             .unwrap()
         }
-        fn send(
-            &self,
-            raw: &[u8],
-            extension: Option<&[u8]>,
-            now: u64,
-        ) -> crate::Result<crate::Ack> {
+        /// Send `raw`: plain with no label, else with an annotation naming
+        /// bot A and an extension naming B ("mentions") or B and C (any
+        /// other label), signed once per message and label.
+        fn send(&self, raw: &[u8], label: Option<&[u8]>, now: u64) -> crate::Result<crate::Ack> {
             let session = self.store.session(self.group, &self.key).unwrap();
-            // Until the mentions extension exists, any signed record stands
-            // in for one: a label-dependent annotation-shaped record.
-            let stand_in = extension.map(|label| {
-                let bot = if label == b"mentions" {
-                    [1; 16]
-                } else {
-                    [2; 16]
-                };
-                Meta::for_message(raw, vec![], Some(bot))
-                    .unwrap()
-                    .signed_with(&self.key)
-                    .unwrap()
-            });
-            let extra = Extra {
-                extension: stand_in.as_deref(),
-                files: None,
+            let Some(label) = label else {
+                return session.send(raw, now);
             };
-            session.send_extended(raw, None, extra, now)
+            let label = String::from_utf8(label.to_vec()).unwrap();
+            let (meta, ext) = self
+                .records
+                .borrow_mut()
+                .entry((raw.to_vec(), label.clone()))
+                .or_insert_with(|| {
+                    let meta = Meta::for_message(raw, vec![self.bots[0]], None)
+                        .unwrap()
+                        .signed_with(&self.key)
+                        .unwrap();
+                    let rest = if label == "mentions" {
+                        vec![self.bots[1]]
+                    } else {
+                        vec![self.bots[1], self.bots[2]]
+                    };
+                    let ext = Mentions::for_message(raw, &meta, rest)
+                        .unwrap()
+                        .signed_with(&self.key)
+                        .unwrap();
+                    (meta, ext)
+                })
+                .clone();
+            session.send_extended(raw, Some(&meta), Some(&ext), now)
         }
         fn file(&self) -> rusqlite::Connection {
             let path = self
@@ -305,7 +333,7 @@ mod tests {
             extension: None,
             files: Some(b"files"),
         };
-        let refused = session.send_extended(&g.signed(1, 1), None, extra, 1);
+        let refused = session.send_records(&g.signed(1, 1), None, extra, None, None, None, 1);
         assert!(matches!(refused, Err(crate::Error::Policy(Denied))));
         assert_eq!((g.version(), g.identities()), (before, 0));
         assert!(g
