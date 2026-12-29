@@ -57,7 +57,9 @@ any other text in this document.
    a computer) requires **fresh online verification**: a list whose issue
    time is within the server's link window of the server's clock (default
    10 minutes, server setting `account_link_max_list_age`), so the device
-   must have fetched it from Plus just before; an issue time more than one
+   must have fetched it from Plus just before (the client calls
+   `account.groups.list{fresh:true}` immediately before each first
+   redemption attempt); an issue time more than one
    minute ahead of the server's clock is also refused. An older list, even one
    within its 24 h lifetime, is refused with `current_list_needed` and
    nothing is stored; new linking is therefore not possible while Plus
@@ -97,18 +99,30 @@ precedence over any list or ticket.
    **fresh** (issued within the link window of the server's clock; an older
    list answers `current_list_needed`, nothing stored), naming R as a kind-1
    (computer) member of the same account. Two independent checks apply:
-   the client presents only a list its helper verified online from Plus in
-   the current run (`account.groups.list` answers `ok` with
-   `verified_online_at`; after a helper restart it answers `none` until
-   Plus answers, and it never persists lists for serving), and the server
-   enforces the link window on the list's issue time;
+   - **Client and helper:** immediately before each first-redemption
+     attempt the client calls `account.groups.list{fresh:true}`. For
+     `fresh:true` the helper never returns a cached list: it fetches from
+     Plus and answers `ok` with the list and `verified_online_at`, or
+     `unavailable` when Plus cannot be reached, and the attempt is not
+     made. (Without `fresh:true` the helper serves only lists verified
+     online in its current run, never a list persisted across a restart.)
+   - **Server:** it enforces the link window on the list's issue time.
+
+   The server cannot tell a list fetched seconds ago from one fetched up to
+   the link window ago. A client that skipped `fresh:true` could therefore
+   redeem within at most the link window (10 minutes by default) after
+   losing Plus; that is the residual bound the server enforces. The window
+   also requires Plus to sign a new list on each fetch (see Risks);
 2. a ticket issued by a device W of the member that was fresh (F3) and
    neither revoked nor suspended when it issued it, with W neither revoked
    nor suspended at redemption. A known suspension wins: while W is
    suspended the redemption answers `issuer_suspended` and stores nothing.
    The ticket is kept, not voided, and redeems once W recovers; it is
    voided only when W is revoked. Meanwhile R can redeem a ticket from any
-   other device of the member that is not suspended;
+   other device of the member that is not suspended. When W recovers, it
+   republishes so that R retries (§6, Publishing). If every device of the
+   member that could issue is suspended or offline, a new computer waits
+   until one of them is fresh again;
 3. the ticket still open (not withdrawn, void or consumed), the member
    active and the tag not removed.
 
@@ -383,10 +397,16 @@ tickets (§3). Removal of the issuer voids the issuer's tickets; the other
 devices' tickets remain.
 
 Example: A joins, leaves a ticket for B in A's slot for B, and goes offline.
-B comes back 15 days, or 15 months, later with A still offline: the slot is
-still there (slots have no time limit), the ticket is still open (A is still
-an active device), and B enrolls. A cannot sign out in between and strand
-B: sign-out waits for the handoff condition in §3.
+After 48 h without a fresh list A is suspended (F3). B comes back 15 days,
+or 15 months, later: the slot is still there (slots have no time limit) and
+the ticket is still open (A is not revoked), but while A is suspended B's
+redemption answers `issuer_suspended` and B keeps the offer pending. B
+enrolls as soon as A refreshes (A's republish raises `groups.slots.changed`
+at B), or as soon as another device of the member that is not suspended
+issues B a ticket. If no device of the member that could issue is fresh, B
+waits; that is the availability cost of the suspended-issuer rule. A cannot
+sign out in between and strand B: sign-out waits for the handoff condition
+in §3.
 
 ### 3. Revocation that survives sign-out and restart
 
@@ -680,6 +700,12 @@ Rules:
   just issued; for each, only the recipient-slot sequence rises (same book,
   same generation), raising `groups.slots.changed` at that reader. A
   withdrawal publishes nothing.
+- **Republish on issuer recovery.** When W becomes fresh again after a
+  suspension (a refresh or `AccountOpen` accepted by the server), it calls
+  `groups.slots.publish{entries, issued: [every reader with an open ticket
+  from W]}`. Each listed reader's recipient-slot sequence rises, raising
+  `groups.slots.changed`, and R retries its offers pending on
+  `issuer_suspended` on that event. No polling is involved.
 - **Writing a new generation.** W writes every chunk of the new generation,
   then each recipient slot (pointing to it), then deletes the old chunks. A
   reader therefore sees either the old or the new book complete. A reader
@@ -879,6 +905,16 @@ Linking-rule regression tests (each names the rule it guards):
   R, R's redemption with its older list, still within its lifetime, is
   refused and stores nothing; with a newer accepted list that still names R,
   the same redemption succeeds.
+- **Issuer recovery:** with R's offer pending on `issuer_suspended`, W's
+  accepted refresh triggers `groups.slots.publish{…, issued: [R]}`; R gets
+  `groups.slots.changed`, retries and redeems; with no refresh of W, R makes
+  no attempts.
+- **Fresh list for first linking:** the client calls
+  `account.groups.list{fresh:true}` before each first redemption; with Plus
+  unreachable it gets `unavailable` and makes no redemption attempt, even if
+  a list verified online 5 minutes earlier exists in the helper; a list
+  issued within the window but fetched without `fresh:true` is still
+  accepted by the server (the stated residual bound).
 - **Outage boundaries:** a ticket cannot be issued by a suspended device;
   while the issuer of an open ticket is suspended, redemption answers
   `issuer_suspended` and stores nothing; after the issuer refreshes, the
@@ -1028,8 +1064,12 @@ Groups slot and Net tests:
 
 Lifecycle, end to end with a Plus stand-in and helpers:
 
-- A joins, leaves a ticket and goes offline; B comes online after more than
-  30 days with A still offline and enrolls.
+- A joins, leaves a ticket and goes offline until it is suspended; B
+  comes online after more than 30 days, finds the offer, and its redemption
+  answers `issuer_suspended` with nothing stored; B enrolls once A refreshes
+  (no polling: A's republish raises the event B retries on), or earlier if
+  another non-suspended device of the member issues B a ticket; with every
+  issuing device suspended or offline, B stays pending.
 - C links after the join while A and B are offline; the first of them to
   come online includes C.
 - Removing the original joining computer revokes it in every Group.
@@ -1099,9 +1139,10 @@ decision and the linking rule.
 
 - Depends on Net changes (Groups slot derivations and operations; for F3 the
   typed record and list access) outside this repository.
-- **Depends on Plus signing a fresh account list on request** for a
-  computer's first redemption; without it, first linking fails with
-  `current_list_needed` whenever Plus's cached list is older than the link
+- **Depends on Plus signing a new account list on each fetch** for a
+  computer's first redemption (pending Plus's answer). If Plus serves stored
+  lists, first linking needs a Plus change: until then it fails with
+  `current_list_needed` whenever Plus's stored list is older than the link
   window.
 - **Depends on Plus providing the replayable `groups.slots.changed` event**
   (per writer and reader sequence, push, and catch-up on connect). Without
