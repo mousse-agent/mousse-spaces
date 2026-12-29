@@ -210,7 +210,11 @@ fn the_feature_is_echoed_only_with_the_net_checks_in_place() {
     let h = Harness::new(Box::new(Double));
     let (_, echoed) = h.hello(&mut State::New, &[FEATURE_ACCOUNT_DEVICES]);
     assert!(echoed.iter().any(|n| n == FEATURE_ACCOUNT_DEVICES));
-    // The server's verifier until Net lands (TODO(mousse-net#231)).
+    // The server's own verifier: not ready until account lists of any size
+    // follow the login (#197).
+    let h = Harness::new(Box::new(spaces_store::NetVerifier));
+    let (_, echoed) = h.hello(&mut State::New, &[FEATURE_ACCOUNT_DEVICES]);
+    assert!(!echoed.iter().any(|n| n == FEATURE_ACCOUNT_DEVICES));
     let h = Harness::new(Box::new(spaces_store::Unavailable));
     let (_, echoed) = h.hello(&mut State::New, &[FEATURE_ACCOUNT_DEVICES]);
     assert!(!echoed.iter().any(|n| n == FEATURE_ACCOUNT_DEVICES));

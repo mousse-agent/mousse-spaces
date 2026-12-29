@@ -894,17 +894,19 @@ Settled by §§1-7; listed here only to size the work.
   after its own proof verified and only on a client that declared
   `account-devices`; any other caller, and any unknown key, gets
   `access_denied`.
-- The server echoes `account-devices` only when its Net checks are in place.
-  `spaces_store::AccountVerifier` has one method per `mousse-net-core`
-  function of mousse-net#231 (`KeyPin::first_use`/`advance`,
+- The server echoes `account-devices` only when its account checks are
+  ready. `spaces_store::AccountVerifier` has one method per `mousse-net-core`
+  function (`KeyPin::first_use`/`advance`,
   `verify_list_for_account` with the member's `Last`,
   `verify_groups_device`, `verify_fresh`, and `SignedGroupsDevice::decode`
   for the account). On a member's first list the server takes the account
   of the device's signed binding, verifies the list for that account and the
   binding against that list, and only then pins the account and the list's
-  checkpoint; every later list is checked for the pinned account. Until the
-  pin moves, the server's implementation refuses everything, so nothing is
-  echoed.
+  checkpoint; every later list is checked for the pinned account. The
+  server runs these through `NetVerifier` at the pinned Net revision,
+  tested against Net's `spec/vectors/groups.json`; it reports itself not
+  ready, so nothing is echoed, until account lists of any size follow the
+  login (#197).
 
 ### Compatibility
 
