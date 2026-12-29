@@ -52,14 +52,27 @@ fn write_profile(dir: &Path, root: &[u8], id: u8) {
 
 /// What the parent supplies for a pass Plus signed for `person`.
 fn supplied(port: u16, purpose: &str, person: u8, device: &PublicKey, extra: Value) -> Value {
-    let mut claim = claims(&issuer(), &key(1).public_key(), 1, device, purpose, 120_000);
-    claim.person_ref = [person; 32];
     // The owner's passes name the endpoint the other hosted tests use.
-    claim.endpoint_ref = if person == 7 {
+    let endpoint = if person == 7 {
         [0xe0; 32]
     } else {
         [person; 32]
     };
+    supplied_at(port, purpose, person, endpoint, device, extra)
+}
+
+/// [`supplied`] for a device of `person` linked as `endpoint`.
+fn supplied_at(
+    port: u16,
+    purpose: &str,
+    person: u8,
+    endpoint: [u8; 32],
+    device: &PublicKey,
+    extra: Value,
+) -> Value {
+    let mut claim = claims(&issuer(), &key(1).public_key(), 1, device, purpose, 120_000);
+    claim.person_ref = [person; 32];
+    claim.endpoint_ref = endpoint;
     if let Some(invite) = extra.get("inviteId").and_then(Value::as_str) {
         claim.invite_id = Some(hex::decode(invite).unwrap().try_into().unwrap());
     }
@@ -2465,5 +2478,141 @@ async fn a_cold_hello_asks_for_nothing_and_a_live_member_pass_announces_the_wait
     assert!(draft_needed(&events).is_empty(), "once: {events:?}");
     kill(jo.p);
     kill(h.p);
+    let _ = h.stop.send(());
+}
+
+/// Revoking one of the owner's devices (Plus's per-Space `revoke_endpoint`,
+/// no `deny`) moves her private conversation to a new epoch. Her other
+/// device's open watch is told, and it reseals and sends: the record for the
+/// new epoch leaves out the revoked device.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn revoking_a_device_reseals_private_conversations_for_the_other_devices() {
+    let mut h = hosted().await;
+    let jo = join(&mut h, 0x21, "Jo");
+    let (group, channel) = (h.group.clone(), h.channel.clone());
+
+    // The owner's second computer: same Mousse ID, its own endpoint.
+    const EP_SECOND: [u8; 32] = [0xe7; 32];
+    let second_dir = tempfile::tempdir().unwrap();
+    write_profile(
+        second_dir.path(),
+        &fs::read(h.dir.path().join("hosted.der")).unwrap(),
+        0x31,
+    );
+    let mut second = Pipe::start(second_dir.path());
+    second.call("hello", &json!({"version":2}));
+    let sync = json!({"spaces":[{"spaceId":hex::encode(SPACE),"state":"active","epoch":1,
+        "owned":true,"name":"Team"}],"complete":true});
+    let (_, synced) = second.call("groups.hosted.sync", &sync);
+    assert!(synced["result"].is_object(), "{synced}");
+    let (_, listed) = second.call("groups.list", &json!({}));
+    let found = listed["result"]["groups"][0]["groupId"].clone();
+    let (events, refused) = second.call("groups.info", &json!({"groupId":found}));
+    assert_eq!(refused["error"], "pass_required", "{refused}");
+    let device = PublicKey::from_sec1(
+        &hex::decode(needs(&events)[0]["devicePublicKey"].as_str().unwrap()).unwrap(),
+    )
+    .unwrap();
+    let open = supplied_at(h.port, "open", 7, EP_SECOND, &device, json!({}));
+    assert_eq!(
+        second.call("groups.pass.supply", &open).1["result"],
+        json!({})
+    );
+    let (_, info) = second.call("groups.info", &json!({"groupId":found}));
+    let second_group = info["result"]["groupId"].as_str().unwrap().to_owned();
+    watch(&mut second, &second_group, &channel);
+    let (_, enrolled) = second.call("groups.private.channels", &json!({"groupId":second_group}));
+    assert!(enrolled["result"].is_object(), "{enrolled}");
+
+    // The owner starts a conversation with Jo, sealed to all their devices.
+    let (_, preview) = h.p.call(
+        "groups.private.preview",
+        &json!({"groupId":group,"channelId":channel,"memberIds":[jo.id],"botIds":[]}),
+    );
+    let version = preview["result"]["version"].clone();
+    let start = json!({"groupId":group,"channelId":channel,"memberIds":[jo.id],"botIds":[],
+        "clientMessageId":"start-1","text":"Between us","mentions":[],"audienceVersion":version});
+    let (_, started) = h.p.call("groups.private.start", &start);
+    let conversation = started["result"]["conversationId"].clone();
+    assert!(conversation.is_string(), "{started}");
+    let path = h
+        ._data
+        .path()
+        .join("managed")
+        .join("spaces")
+        .join(hex::encode(SPACE))
+        .join("space.sqlite");
+    let conv: Vec<u8> = hex::decode(conversation.as_str().unwrap()).unwrap();
+    let epoch = || -> i64 {
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .query_row(
+                "SELECT epoch FROM private_conversations WHERE id=?",
+                [&conv],
+                |r| r.get(0),
+            )
+            .unwrap()
+    };
+    let before = epoch();
+    // Let the start's own notices pass.
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    h.p.call("groups.info", &json!({"groupId":group}));
+
+    let body = mousse_net_core::cbor::encode(&mousse_net_core::cbor::Value::Map(vec![
+        (
+            1,
+            mousse_net_core::cbor::Value::Text("revoke_endpoint".into()),
+        ),
+        (2, mousse_net_core::cbor::Value::Bytes(SPACE.to_vec())),
+        (3, mousse_net_core::cbor::Value::Bytes(EP_SECOND.to_vec())),
+    ]));
+    let reply = mousse_spaces::admin_call(&admin_of(&h._data.path().join("managed")), &body)
+        .await
+        .unwrap();
+    let mut f = mousse_net_core::cbor::Fields::decode(&reply).unwrap();
+    assert_eq!(f.text(1).unwrap(), "revoked");
+    assert_eq!(f.uint(4).unwrap(), 1);
+    assert_eq!(epoch(), before + 1, "the revocation starts a new epoch");
+
+    // The owner's surviving device is told on its open watch.
+    let told = (0..40).any(|_| {
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        let (events, _) = h.p.call("groups.info", &json!({"groupId":group}));
+        events
+            .iter()
+            .any(|e| e["what"] == "private" && e["conversationId"] == conversation)
+    });
+    assert!(told, "the surviving device was not told of the new epoch");
+
+    // It reseals for the new epoch and sends.
+    let send = json!({"groupId":group,"conversationId":conversation,
+        "clientMessageId":"after-1","text":"After the revoke","mentions":[],
+        "audienceVersion":version});
+    let (_, sent) = h.p.call("groups.private.send", &send);
+    assert_eq!(sent["result"]["receipt"]["sequence"], "2", "{sent}");
+    let resealed: i64 = rusqlite::Connection::open(&path)
+        .unwrap()
+        .query_row(
+            "SELECT count(*) FROM private_keys WHERE conversation=? AND epoch=?",
+            rusqlite::params![&conv, epoch()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(resealed, 1, "a record for the new epoch is stored");
+    // The store accepts a record only when it is sealed to exactly the
+    // current devices, and the revoked one has none left.
+    let kept: i64 = rusqlite::Connection::open(&path)
+        .unwrap()
+        .query_row(
+            "SELECT count(*) FROM private_seal_keys WHERE device IN
+             (SELECT id FROM devices WHERE endpoint_ref=?)",
+            [EP_SECOND],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(kept, 0);
+
+    kill(second);
+    kill(jo.p);
     let _ = h.stop.send(());
 }
