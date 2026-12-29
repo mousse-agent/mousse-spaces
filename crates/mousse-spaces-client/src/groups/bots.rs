@@ -891,6 +891,14 @@ pub(super) async fn mentions(profile: &mut Profile, input: &str) -> Result<Value
         Err(e) => return Err(conn.fail(e)),
     };
     conn.finish().await;
+    // The signed hashes of its mentions' files, for `groups.files.read`.
+    for m in &page.rows {
+        if let Some(record) = &m.row.files {
+            profile
+                .file_checks
+                .remember(&req.group_id, m.row.message.id, record);
+        }
+    }
     let mut rows: Vec<Value> = page
         .rows
         .iter()
