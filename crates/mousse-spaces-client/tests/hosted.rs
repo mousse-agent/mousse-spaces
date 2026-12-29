@@ -227,6 +227,22 @@ async fn serve_node(
     .await
     .unwrap();
     let port = server.address().unwrap().port();
+    // The owner-only admin endpoint, as the supervisor uses it; it stops
+    // with the node. [`admin_of`] finds it by the store's root.
+    let n: [u8; 8] = spaces_client::random().unwrap();
+    let admin: std::path::PathBuf = if cfg!(windows) {
+        format!(r"\\.\pipe\mousse-spaces-hosted-{}", hex::encode(n)).into()
+    } else {
+        root.parent()
+            .unwrap()
+            .join(format!("admin-{}.sock", hex::encode(n)))
+    };
+    let listener = server.admin().await.unwrap().bind(&admin).unwrap();
+    ADMINS.lock().unwrap().push((root.to_owned(), admin));
+    let (stop_admin, admin_rx) = tokio::sync::oneshot::channel::<()>();
+    let admin_task = tokio::spawn(listener.run(async move {
+        let _ = admin_rx.await;
+    }));
     let (stop, rx) = tokio::sync::oneshot::channel::<()>();
     let task = tokio::spawn(async move {
         let _ = server
@@ -234,8 +250,27 @@ async fn serve_node(
                 let _ = rx.await;
             })
             .await;
+        let _ = stop_admin.send(());
+        let _ = admin_task.await;
     });
     (port, ca_cert.der().to_vec(), stop, task)
+}
+
+/// The admin endpoint of each node served, by its store root.
+static ADMINS: std::sync::Mutex<Vec<(std::path::PathBuf, std::path::PathBuf)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// The admin endpoint of the node last served from `root`.
+fn admin_of(root: &Path) -> std::path::PathBuf {
+    ADMINS
+        .lock()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|(r, _)| r == root)
+        .unwrap()
+        .1
+        .clone()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

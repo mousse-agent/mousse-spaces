@@ -260,8 +260,9 @@ pub struct RevokeEndpointOutcome {
 /// Durably revoke `endpoint_ref` in one managed Space in a single `IMMEDIATE`
 /// transaction: record `revoked_endpoints`, revoke matching devices (including
 /// the owner's last device), disable orphan runner bots, drop device-add
-/// requests, cancel pending join requests for that endpoint, and append
-/// `enrollment_log` rows.
+/// requests, drop their private seal keys (a new private epoch for each
+/// conversation their member reads), cancel pending join requests for that
+/// endpoint, and append `enrollment_log` rows.
 pub(crate) fn revoke_endpoint_in(
     store: &super::ManagedStore,
     held: &crate::opened::Held<'_>,
@@ -304,6 +305,9 @@ pub(crate) fn revoke_endpoint_in(
         for &(dev_id, member_id) in &to_revoke {
             tx.execute("UPDATE devices SET revoked=1 WHERE id=?", [dev_id])?;
             crate::devices::drop_requests_of(&tx, dev_id)?;
+            // As a device revoke does: its seal key goes, and each private
+            // conversation its member reads moves to a new epoch without it.
+            crate::private::forget_device(&tx, dev_id)?;
             log_enrollment(
                 &tx,
                 "revoke_endpoint",
