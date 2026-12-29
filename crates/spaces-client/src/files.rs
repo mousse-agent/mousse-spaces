@@ -157,9 +157,14 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
         Ok(out)
     }
 
-    /// The signed file record for a prepared message.
+    /// The signed file record for a prepared message. Any number of files;
+    /// only a record too large for one frame is `limit`.
     pub fn sign_files(&self, draft: &Draft, files: Vec<File>, fallback: bool) -> Result<Vec<u8>> {
-        Ok(MessageFiles::for_message(&draft.signed, files, fallback)?.signed_with(self.device)?)
+        let record = MessageFiles::for_message(&draft.signed, files, fallback)?;
+        if !record.fits() {
+            return Err(Error::Limit);
+        }
+        Ok(record.signed_with(self.device)?)
     }
 
     /// [`Client::transmit`] with files: the signed record and the upload IDs

@@ -7,8 +7,13 @@
 //! | `file.part` | 1 upload, 2 offset, 3 bytes (at most `files::CHUNK`) | 1 upload, 2 offset, 3 complete |
 //! | `file.read` | 1 channel, 2 message, 3 index, 4 offset | 1 offset, 2 size, 3 SHA-256, 4 bytes, 5 more |
 //!
-//! Errors carry no path or name: `invalid_request`, `access_denied`, `gone`,
-//! `limit` or `storage_unavailable`.
+//! Errors carry no path or name: `invalid_request` (also any file frame
+//! before `files-v1` is negotiated), `access_denied`, `gone` or
+//! `storage_unavailable`. No quota or count refuses a file.
+//!
+//! Backpressure, not a window (D4): a connection reads its next frame only
+//! after answering the last, and each `file.part` reply names the bytes
+//! stored, so a client keeps as many parts in flight as it likes.
 use spaces_core::{
     wire::{self, bytes, count, files::CHUNK, pack, Fields, Value::*},
     Id,
