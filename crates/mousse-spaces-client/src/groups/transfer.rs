@@ -5,6 +5,11 @@
 //! `Action::TransferOwner` within the 60-second acceptance window.
 use super::history::Pages;
 use super::transfer_scan::{self as scan, Seen};
+
+/// The IDs of the Group's channels now, for [`scan::keep_channels`].
+fn channel_ids(d: &GroupDirectory) -> Vec<Id> {
+    d.channels.iter().map(|c| c.id).collect()
+}
 use super::{commands::token, connect, counter, fixed, object, Profile};
 use crate::{profile::Binding, Failure, Result, DENIED, INVALID, STORAGE};
 use rusqlite::{params, OptionalExtension};
@@ -153,16 +158,36 @@ async fn offer_channels(client: &mut Client<'_, Binding>, d: &GroupDirectory) ->
     Ok(channels)
 }
 
+/// What a journaled draft's retry does once the lookup is done.
+#[derive(Debug, PartialEq)]
+enum Retry {
+    /// It committed at this sequence: never sent again.
+    Sent(u64),
+    /// Not committed, and its deadline passed during or before the lookup:
+    /// never sent.
+    Lapsed,
+    Send,
+}
+
+fn retry(found: Option<u64>, now: u64, expires: u64) -> Retry {
+    match found {
+        Some(seq) => Retry::Sent(seq),
+        None if now >= expires => Retry::Lapsed,
+        None => Retry::Send,
+    }
+}
+
 /// Look up whether a journaled draft already committed in channel history before
 /// retransmitting it (Rule 4), however far back: read to the channel floor.
 async fn find_sent_seq<P: Pages>(
     client: &mut P,
     db: &mut rusqlite::Connection,
     scope: &str,
+    reader: Id,
     channel: Id,
     message_id: Id,
 ) -> Result<Option<u64>> {
-    scan::sync(client, db, scope, channel, &PREFIXES).await?;
+    scan::sync(client, db, scope, reader, channel, &PREFIXES).await?;
     scan::sent(db, scope, &channel, &message_id)
 }
 
@@ -264,9 +289,9 @@ async fn ensure_offer_sent(
     scope: &str,
     op_id: &str,
     row: &TransferRow,
-) -> Result<()> {
+) -> Result<bool> {
     if row.offer_seq.is_some() {
-        return Ok(());
+        return Ok(true);
     }
     let mut client = connect(&profile.groups, scope).await?;
     let draft = client
@@ -275,18 +300,20 @@ async fn ensure_offer_sent(
             spaces_client::Error::Invalid => STORAGE,
             other => other.into(),
         })?;
-    let sent = find_sent_seq(&mut client, &mut profile.db, scope, row.channel, draft.id()).await?;
-    let seq = if let Some(found) = sent {
-        found
-    } else {
-        client.transmit(&draft).await?.acknowledge().await?.seq
+    let me = client.member();
+    let db = &mut profile.db;
+    let sent = find_sent_seq(&mut client, db, scope, me, row.channel, draft.id()).await?;
+    let seq = match retry(sent, spaces_client::now()?, row.expires) {
+        Retry::Sent(seq) => seq,
+        Retry::Lapsed => return Ok(false),
+        Retry::Send => client.transmit(&draft).await?.acknowledge().await?.seq,
     };
     let seq = i64::try_from(seq).map_err(|_| STORAGE)?;
     profile.db.execute(
         "UPDATE transfers SET offer_seq=?1 WHERE scope=?2 AND op_id=?3 AND (offer_seq IS NULL OR offer_seq=?1)",
         params![seq, scope, op_id],
     )?;
-    Ok(())
+    Ok(true)
 }
 
 /// `groups.transfer.offer`: owner starts an in-band ownership transfer to one member.
@@ -321,12 +348,16 @@ pub(super) async fn offer(profile: &mut Profile, input: &str) -> Result<Value> {
                 row.expires,
             ));
         }
-        ensure_offer_sent(profile, &req.group_id, &req.op_id, &row).await?;
+        let state = if ensure_offer_sent(profile, &req.group_id, &req.op_id, &row).await? {
+            "offered"
+        } else {
+            "expired"
+        };
         return Ok(transfer_reply(
             &req.group_id,
             &req.op_id,
             &row,
-            "offered",
+            state,
             row.expires,
         ));
     }
@@ -342,6 +373,8 @@ pub(super) async fn offer(profile: &mut Profile, input: &str) -> Result<Value> {
 
     let mut client = connect(&profile.groups, &req.group_id).await?;
     let d = client.group_directory().await?;
+    // Before any early return: a removed channel's kept rows never linger.
+    scan::keep_channels(&profile.db, &req.group_id, &channel_ids(&d))?;
     if d.role != "owner" {
         return Err(DENIED);
     }
@@ -403,6 +436,8 @@ pub(super) async fn pending(profile: &mut Profile, input: &str) -> Result<Value>
     let req: PendingReq = object(input)?;
     let mut client = connect(&profile.groups, &req.group_id).await?;
     let d = client.group_directory().await?;
+    // Before any early return: a removed channel's kept rows never linger.
+    scan::keep_channels(&profile.db, &req.group_id, &channel_ids(&d))?;
     if d.role == "owner" {
         return Ok(json!({"groupId": req.group_id, "offers": []}));
     }
@@ -410,47 +445,43 @@ pub(super) async fn pending(profile: &mut Profile, input: &str) -> Result<Value>
         return Ok(json!({"groupId": req.group_id, "offers": []}));
     };
     let channels = offer_channels(&mut client, &d).await?;
+    let me = client.member();
     for channel in &channels {
-        scan::sync(
-            &mut client,
-            &mut profile.db,
-            &req.group_id,
-            *channel,
-            &PREFIXES,
-        )
-        .await?;
+        let db = &mut profile.db;
+        scan::sync(&mut client, db, &req.group_id, me, *channel, &PREFIXES).await?;
     }
     // After every scan, however long it took.
     let now = spaces_client::now()?;
     let mut seen = HashSet::new();
-    let mut offers = Vec::new();
+    // Only live offers to this member are kept while the scan is read.
+    let mut live = Vec::new();
     for channel in channels {
-        for row in scan::seen(&profile.db, &req.group_id, &channel, OFFER_PREFIX)? {
-            if row.member != owner.id {
-                continue;
-            }
-            let Some(raw) = row.text.strip_prefix(OFFER_PREFIX) else {
-                continue;
-            };
-            let Ok(payload) = serde_json::from_str::<OfferPayload>(raw) else {
-                continue;
-            };
-            let Ok(transfer_op) = fixed::<16>(&payload.transfer_id) else {
-                continue;
-            };
-            let Ok(successor) = fixed::<16>(&payload.successor_id) else {
-                continue;
-            };
-            let Ok(rev) = counter(&payload.revision) else {
-                continue;
-            };
-            if successor != d.my_member_id || rev != d.settings.revision || payload.expires <= now {
-                continue;
-            }
-            if !seen.insert(transfer_op) {
-                continue;
-            }
-            let accepted_expires: Option<i64> = profile
+        scan::find_map(
+            &profile.db,
+            &req.group_id,
+            &channel,
+            OFFER_PREFIX,
+            &owner.id,
+            |row| {
+                let raw = row.text.strip_prefix(OFFER_PREFIX)?;
+                let payload = serde_json::from_str::<OfferPayload>(raw).ok()?;
+                let transfer_op = fixed::<16>(&payload.transfer_id).ok()?;
+                let successor = fixed::<16>(&payload.successor_id).ok()?;
+                let rev = counter(&payload.revision).ok()?;
+                if successor == d.my_member_id
+                    && rev == d.settings.revision
+                    && payload.expires > now
+                    && seen.insert(transfer_op)
+                {
+                    live.push((payload, transfer_op, rev));
+                }
+                None::<()>
+            },
+        )?;
+    }
+    let mut offers = Vec::new();
+    for (payload, transfer_op, rev) in live {
+        let accepted_expires: Option<i64> = profile
                 .db
                 .query_row(
                     "SELECT max(expires) FROM transfer_accepts WHERE scope=? AND transfer_op=? AND expected=?",
@@ -459,28 +490,27 @@ pub(super) async fn pending(profile: &mut Profile, input: &str) -> Result<Value>
                 )
                 .optional()?
                 .flatten();
-            if let Some(exp) = accepted_expires {
-                let exp = exp as u64;
-                if now >= exp {
-                    continue;
-                }
-                offers.push(json!({
-                    "transferId": payload.transfer_id,
-                    "fromMemberId": hex::encode(owner.id),
-                    "expectedRevision": payload.revision,
-                    "expires": payload.expires,
-                    "state": "accepted",
-                    "acceptanceExpires": exp
-                }));
-            } else {
-                offers.push(json!({
-                    "transferId": payload.transfer_id,
-                    "fromMemberId": hex::encode(owner.id),
-                    "expectedRevision": payload.revision,
-                    "expires": payload.expires,
-                    "state": "pending"
-                }));
+        if let Some(exp) = accepted_expires {
+            let exp = exp as u64;
+            if now >= exp {
+                continue;
             }
+            offers.push(json!({
+                "transferId": payload.transfer_id,
+                "fromMemberId": hex::encode(owner.id),
+                "expectedRevision": payload.revision,
+                "expires": payload.expires,
+                "state": "accepted",
+                "acceptanceExpires": exp
+            }));
+        } else {
+            offers.push(json!({
+                "transferId": payload.transfer_id,
+                "fromMemberId": hex::encode(owner.id),
+                "expectedRevision": payload.revision,
+                "expires": payload.expires,
+                "state": "pending"
+            }));
         }
     }
     Ok(json!({"groupId": req.group_id, "offers": offers}))
@@ -524,12 +554,21 @@ pub(super) async fn accept(profile: &mut Profile, input: &str) -> Result<Value> 
                     spaces_client::Error::Invalid => STORAGE,
                     other => other.into(),
                 })?;
-            let (db, scope) = (&mut profile.db, req.group_id.as_str());
-            let sent = find_sent_seq(&mut client, db, scope, row.channel, draft.id()).await?;
-            let seq = if let Some(found) = sent {
-                found
-            } else {
-                client.transmit(&draft).await?.acknowledge().await?.seq
+            let (db, scope, me) = (&mut profile.db, req.group_id.as_str(), client.member());
+            let sent = find_sent_seq(&mut client, db, scope, me, row.channel, draft.id()).await?;
+            let seq = match retry(sent, spaces_client::now()?, row.expires) {
+                Retry::Sent(seq) => seq,
+                Retry::Send => client.transmit(&draft).await?.acknowledge().await?.seq,
+                Retry::Lapsed => {
+                    return Ok(json!({
+                        "opId": req.op_id,
+                        "groupId": req.group_id,
+                        "transferId": req.transfer_id,
+                        "expectedRevision": req.expected_revision,
+                        "expires": row.expires,
+                        "state": "expired"
+                    }))
+                }
             };
             let seq = i64::try_from(seq).map_err(|_| STORAGE)?;
             profile.db.execute(
@@ -555,6 +594,8 @@ pub(super) async fn accept(profile: &mut Profile, input: &str) -> Result<Value> 
         .public_key();
     let mut client = connect(&profile.groups, &req.group_id).await?;
     let d = client.group_directory().await?;
+    // Before any early return: a removed channel's kept rows never linger.
+    scan::keep_channels(&profile.db, &req.group_id, &channel_ids(&d))?;
     if d.role == "owner" {
         return Err(DENIED);
     }
@@ -563,25 +604,37 @@ pub(super) async fn accept(profile: &mut Profile, input: &str) -> Result<Value> 
     }
     let owner = d.members.iter().find(|m| m.role == "owner").ok_or(DENIED)?;
     let channels = offer_channels(&mut client, &d).await?;
+    let me = client.member();
     let mut matching = None;
     for ch in channels {
-        scan::sync(&mut client, &mut profile.db, &req.group_id, ch, &PREFIXES).await?;
-        let offers = scan::seen(&profile.db, &req.group_id, &ch, OFFER_PREFIX)?;
-        if let Some(payload) = offers.iter().find_map(|row| {
-            if row.member != owner.id {
-                return None;
-            }
-            let raw = row.text.strip_prefix(OFFER_PREFIX)?;
-            let payload = serde_json::from_str::<OfferPayload>(raw).ok()?;
-            if fixed::<16>(&payload.transfer_id).ok()? == transfer_op
-                && fixed::<16>(&payload.successor_id).ok()? == d.my_member_id
-                && counter(&payload.revision).ok()? == expected
-            {
-                Some(payload)
-            } else {
-                None
-            }
-        }) {
+        scan::sync(
+            &mut client,
+            &mut profile.db,
+            &req.group_id,
+            me,
+            ch,
+            &PREFIXES,
+        )
+        .await?;
+        if let Some(payload) = scan::find_map(
+            &profile.db,
+            &req.group_id,
+            &ch,
+            OFFER_PREFIX,
+            &owner.id,
+            |row| {
+                let raw = row.text.strip_prefix(OFFER_PREFIX)?;
+                let payload = serde_json::from_str::<OfferPayload>(raw).ok()?;
+                if fixed::<16>(&payload.transfer_id).ok()? == transfer_op
+                    && fixed::<16>(&payload.successor_id).ok()? == d.my_member_id
+                    && counter(&payload.revision).ok()? == expected
+                {
+                    Some(payload)
+                } else {
+                    None
+                }
+            },
+        )? {
             matching = Some((ch, payload));
             break;
         }
@@ -657,6 +710,8 @@ pub(super) async fn status(profile: &mut Profile, input: &str) -> Result<Value> 
 
     let mut client = connect(&profile.groups, &req.group_id).await?;
     let d = client.group_directory().await?;
+    // Before any early return: a removed channel's kept rows never linger.
+    scan::keep_channels(&profile.db, &req.group_id, &channel_ids(&d))?;
     if d.settings.revision != row.expected {
         return Ok(transfer_reply(
             &req.group_id,
@@ -671,42 +726,41 @@ pub(super) async fn status(profile: &mut Profile, input: &str) -> Result<Value> 
     }
 
     let group_id = client.group();
-    scan::sync(
-        &mut client,
-        &mut profile.db,
-        &req.group_id,
-        row.channel,
-        &PREFIXES,
-    )
-    .await?;
-    let replies = scan::seen(&profile.db, &req.group_id, &row.channel, ACCEPT_PREFIX)?;
+    let me = client.member();
+    let db = &mut profile.db;
+    scan::sync(&mut client, db, &req.group_id, me, row.channel, &PREFIXES).await?;
     // Read after the scan, however long it took.
     let now = spaces_client::now()?;
     // Verify the signed Acceptance against the message author key before journaling.
-    let accepted = replies.iter().find_map(|msg: &Seen| {
-        if msg.member != row.successor {
-            return None;
-        }
-        let raw = msg.text.strip_prefix(ACCEPT_PREFIX)?;
-        let payload = serde_json::from_str::<AcceptPayload>(raw).ok()?;
-        if fixed::<16>(&payload.transfer_id).ok()? != row.transfer_op
-            || counter(&payload.revision).ok()? != row.expected
-            || payload.acceptance.bytes().any(|b| b.is_ascii_uppercase())
-        {
-            return None;
-        }
-        let acceptance = hex::decode(&payload.acceptance).ok()?;
-        let verified = Acceptance::verify(&acceptance, msg.author).ok()?;
-        if verified.group != group_id
-            || verified.op != row.transfer_op
-            || verified.successor != row.successor
-            || verified.revision != row.expected
-            || verified.expires > now.saturating_add(300_000)
-        {
-            return None;
-        }
-        Some((acceptance, verified.expires))
-    });
+    let (scope, channel) = (&req.group_id, &row.channel);
+    let accepted = scan::find_map(
+        &profile.db,
+        scope,
+        channel,
+        ACCEPT_PREFIX,
+        &row.successor,
+        |msg: Seen| {
+            let raw = msg.text.strip_prefix(ACCEPT_PREFIX)?;
+            let payload = serde_json::from_str::<AcceptPayload>(raw).ok()?;
+            if fixed::<16>(&payload.transfer_id).ok()? != row.transfer_op
+                || counter(&payload.revision).ok()? != row.expected
+                || payload.acceptance.bytes().any(|b| b.is_ascii_uppercase())
+            {
+                return None;
+            }
+            let acceptance = hex::decode(&payload.acceptance).ok()?;
+            let verified = Acceptance::verify(&acceptance, msg.author).ok()?;
+            if verified.group != group_id
+                || verified.op != row.transfer_op
+                || verified.successor != row.successor
+                || verified.revision != row.expected
+                || verified.expires > now.saturating_add(300_000)
+            {
+                return None;
+            }
+            Some((acceptance, verified.expires))
+        },
+    )?;
 
     let Some((acceptance, signed_expires)) = accepted else {
         let state = if now >= row.expires {
@@ -820,7 +874,7 @@ mod scan_tests {
     }
 
     fn sent(c: &mut Channel, db: &mut rusqlite::Connection, seq: u64) -> Result<Option<u64>> {
-        block(find_sent_seq(c, db, "g", [3; 16], id(seq)))
+        block(find_sent_seq(c, db, "g", [9; 16], [3; 16], id(seq)))
     }
 
     /// A channel of `head` messages with offer drafts at `drafts`.
@@ -854,6 +908,13 @@ mod scan_tests {
     }
 
     #[test]
+    fn a_retry_never_sends_a_draft_whose_deadline_passed_during_the_lookup() {
+        assert_eq!(retry(Some(7), 1_000, 10), Retry::Sent(7));
+        assert_eq!(retry(None, 999, 1_000), Retry::Send);
+        assert_eq!(retry(None, 1_000, 1_000), Retry::Lapsed);
+    }
+
+    #[test]
     fn a_lost_page_is_an_error_never_not_sent_and_the_retry_goes_on() {
         let mut db = rusqlite::Connection::open_in_memory().unwrap();
         let mut c = Channel {
@@ -864,6 +925,7 @@ mod scan_tests {
         // The retry goes on from the page that failed, not from the top.
         c.pages = 0;
         assert_eq!(sent(&mut c, &mut db, 100), Ok(Some(100)));
-        assert_eq!(c.pages, 50 - 4);
+        // ...and then reads the head once more, to be no older than this call.
+        assert_eq!(c.pages, 50 - 4 + 1);
     }
 }

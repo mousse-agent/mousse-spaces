@@ -698,7 +698,8 @@ pub async fn record_asked<S: OwnerStreams>(s: &mut S, group: &str, stored: Store
         if s.lookup(group, &intent).await?.is_some() {
             return Ok(());
         }
-        let (head, _) = s.load(group, STREAM).await?;
+        // Only the head: the stream is checked as it is read, nothing kept.
+        let head = s.fold(group, STREAM, &mut |_| Ok(())).await?;
         match s.append(group, STREAM, &head, &intent, &plain, false).await {
             Appended::Recorded => {
                 s.changed(group);
@@ -1597,12 +1598,11 @@ pub(crate) async fn local_chain(
         general,
         super::authority::Authority::Unknown,
     );
-    let (_, raw) = io.read(STREAM).await?;
-    let entries = raw
-        .iter()
-        .map(|r| decode_entry(r))
-        .collect::<Result<Vec<_>>>()?;
-    let stored = fold(&entries)?
+    let mut folder = Folder::default();
+    io.fold(group, STREAM, &mut |raw| folder.push(&decode_entry(raw)?))
+        .await?;
+    let stored = folder
+        .finish()
         .into_iter()
         .find(|s| request_of(s) == Some(request))
         .ok_or(Failure("not_available"))?;
@@ -1673,9 +1673,16 @@ async fn journal_last<S: OwnerStreams>(
     if !is_digest(id) {
         return Err(crate::INVALID);
     }
-    let (head, raw) = s.load(group, &format!("{JOURNAL}{id}")).await?;
-    let last = match raw.last() {
-        Some(r) => Some(serde_json::from_slice(r).map_err(|_| CANNOT_CHECK)?),
+    // Only the last record is kept as the journal is read.
+    let mut raw: Option<Vec<u8>> = None;
+    let head = s
+        .fold(group, &format!("{JOURNAL}{id}"), &mut |r| {
+            raw = Some(r.to_vec());
+            Ok(())
+        })
+        .await?;
+    let last = match raw {
+        Some(r) => Some(serde_json::from_slice(&r).map_err(|_| CANNOT_CHECK)?),
         None => None,
     };
     Ok((head, last))

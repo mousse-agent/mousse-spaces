@@ -2118,6 +2118,7 @@ mod tests {
         assert_eq!(v["readsFrom"], json!({"reason":"added","at":"4"}));
         let opened = spaces_client::private::Opened {
             head: 9,
+            floor: 6,
             replies: vec![],
             readers: Default::default(),
             unreadable: vec![],
