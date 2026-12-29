@@ -201,13 +201,24 @@ async fn supply(p: &mut Profile, input: &Value) -> Result<(), String> {
         Err(e) if e.code() == "pass_invalid" => {}
         other => return other.map(drop).map_err(|e| e.code().to_owned()),
     }
+    pin_issuers(p).await.map_err(|_| "pass_invalid")?;
+    p.request(Operation::PassSupply, &text)
+        .await
+        .map(drop)
+        .map_err(|e| e.code().to_owned())
+}
+
+/// Plus's issuer keys from `/v1/spaces/issuers`, pinned with
+/// `groups.issuers.set`, as the desktop does when it starts. A hosted join
+/// is `unsupported` until the profile pins them.
+async fn pin_issuers(p: &mut Profile) -> Result<(), String> {
     let (status, body) = post("/v1/spaces/issuers", cbor::encode(&Map(vec![])))
         .await
         .ok_or("offline")?;
     let unavailable = |_| "unavailable".to_owned();
     let mut reply = Fields::decode(&body).map_err(unavailable)?;
     if status != 200 {
-        return Err("pass_invalid".into());
+        return Err(reply.text(1).unwrap_or_else(|_| "unavailable".into()));
     }
     let generation = reply.uint(1).map_err(unavailable)?;
     let mut keys = vec![];
@@ -216,15 +227,10 @@ async fn supply(p: &mut Profile, input: &Value) -> Result<(), String> {
         keys.push(hex::encode(key.fixed::<65>(2).map_err(unavailable)?));
     }
     let set = json!({"issuers":keys,"generation":generation}).to_string();
-    for (op, input) in [
-        (Operation::IssuersSet, &set),
-        (Operation::PassSupply, &text),
-    ] {
-        p.request(op, input)
-            .await
-            .map_err(|e| e.code().to_owned())?;
-    }
-    Ok(())
+    p.request(Operation::IssuersSet, &set)
+        .await
+        .map(drop)
+        .map_err(|e| e.code().to_owned())
 }
 
 /// Join with a hosted locator without the bridge, as the desktop does:
@@ -234,6 +240,9 @@ async fn supply(p: &mut Profile, input: &Value) -> Result<(), String> {
 async fn join(p: &mut Profile, locator: &str) -> Result<Value, String> {
     let op = format!("probe-join-{}", hex::encode(&Sha256::digest(locator)[..16]));
     let input = json!({"operationId":op,"locator":locator,"displayName":"Probe"}).to_string();
+    if !p.has_plus_issuers() {
+        pin_issuers(p).await?;
+    }
     for _ in 0..4 {
         p.take_events();
         let failure = match p.request(Operation::Join, &input).await {
