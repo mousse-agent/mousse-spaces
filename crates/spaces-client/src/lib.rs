@@ -18,6 +18,7 @@ pub use bot::{BotClient, Mention, Mentions, ReplyStatus};
 pub use outline::Outline;
 pub use pairing::{ClaimState, SetupCandidate};
 mod transport;
+mod unread;
 pub use directory::{
     Bot, ChannelInfo, ChannelSummary, GroupDirectory, Member, Page, PAGE_LIMIT, ROSTER_PAGE,
 };

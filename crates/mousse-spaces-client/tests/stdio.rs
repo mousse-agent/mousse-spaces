@@ -2598,7 +2598,7 @@ async fn say(c: &mut spaces_client::Client<'_>, channel: [u8; 16], text: &str) {
 
 /// What this profile sent itself is never unread for it; what someone else
 /// wrote, and what its own bot replied, is. The count stays after a restart,
-/// and a send whose receipt was lost counts until a retry recovers it.
+/// and a send whose receipt was lost is the server's to tell apart.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn own_sends_are_not_unread_but_others_and_bots_are() {
     let profile = tempfile::tempdir().unwrap();
@@ -2668,14 +2668,14 @@ async fn own_sends_are_not_unread_but_others_and_bots_are() {
     assert!(p.call("groups.open", &target)["result"].is_object());
     assert_eq!(unread(&mut p), 0);
 
-    // The server takes the send but its receipt is lost here: until a retry
-    // brings it back, this device cannot tell the message is its own.
+    // The server takes the send but its receipt is lost here. The server
+    // still knows the message is the member's own.
     close(p);
     lose(dir, "seq", "drafts");
     let mut p = Pipe::start(dir);
     p.hello();
     assert_eq!(send(&mut p, "own-3")["error"], "storage_unavailable");
-    assert_eq!(unread(&mut p), 1);
+    assert_eq!(unread(&mut p), 0);
     close(p);
     database(dir).execute_batch("DROP TRIGGER lost").unwrap();
     let mut p = Pipe::start(dir);
@@ -2684,6 +2684,232 @@ async fn own_sends_are_not_unread_but_others_and_bots_are() {
     assert_eq!(unread(&mut p), 0);
     say(&mut jo, g.general, "three").await;
     assert_eq!(unread(&mut p), 1);
+
+    drop(jo);
+    close(p);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+/// A server with `channel.unread` leaves out the member's own messages from
+/// every one of its devices. Someone else's, and another member's, count.
+/// A new device starts at the head and only later messages count.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn own_messages_from_other_devices_are_not_unread() {
+    let root = tempfile::tempdir().unwrap();
+    let mut store = Service::open(root.path()).unwrap();
+    let g = store.create(&key(3), [1; 16], "Atlas", "Mina").unwrap();
+    let owner = store.session(g.group, &key(3)).unwrap();
+    for (op, rev, name, n) in [(2, 1, "Jo", 4), (3, 2, "Sam", 5)] {
+        let admit = Command::Admit {
+            display: name.into(),
+            key: key(n).public_key(),
+            admin: false,
+        };
+        owner.apply([op; 16], rev, admit).unwrap();
+    }
+    let (e, stop, task) = serve(store).await;
+    // Mina's laptop: a second device of the same member.
+    let request = e.add_device(&key(6), g.group, g.owner).await.unwrap();
+    let mina_key = key(3);
+    let mut mina = e.open(&mina_key, g.group).await.unwrap();
+    let approve = Action::ApproveDevice {
+        request: request.id,
+        applicant: request.applicant,
+    };
+    mina.command([7; 16], approve).await.unwrap();
+    drop(mina);
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let (desk, laptop, sam) = (dirs[0].path(), dirs[1].path(), dirs[2].path());
+    #[cfg(unix)]
+    for dir in [desk, laptop, sam] {
+        protect(dir, 0o700);
+    }
+    provision(desk, &e, 9, &[(g.group, 3)]);
+    provision(laptop, &e, 8, &[(g.group, 6)]);
+    provision(sam, &e, 7, &[(g.group, 5)]);
+    let start = |dir: &Path| {
+        let mut p = Pipe::start(dir);
+        p.hello();
+        let handle = p.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
+        let target = json!({"groupId":handle,"channelId":hex::encode(g.general)});
+        assert!(p.call("groups.open", &target)["result"].is_object());
+        (p, target)
+    };
+    let unread = |(p, target): &mut (Pipe, Value)| {
+        p.call("groups.channels.info", target)["result"]["unread"].clone()
+    };
+    let send = |(p, target): &mut (Pipe, Value), id: &str| {
+        let mut send = target.clone();
+        send["clientMessageId"] = json!(id);
+        send["text"] = json!("mine");
+        send["mentions"] = json!([]);
+        assert!(p.call("groups.send", &send)["result"].is_object());
+    };
+    let jo_key = key(4);
+    let mut jo = e.open(&jo_key, g.group).await.unwrap();
+
+    let mut desk = start(desk);
+    let mut sam = start(sam);
+    // The laptop is newly enrolled: it has not seen the channel yet.
+    let (p, target) = start(laptop);
+    close(p);
+    let handle = target["groupId"].as_str().unwrap();
+    database(laptop)
+        .execute("DELETE FROM positions", [])
+        .unwrap();
+    database(laptop)
+        .execute("INSERT INTO baselines(scope) VALUES(?)", [handle])
+        .unwrap();
+
+    send(&mut desk, "desk-1");
+    say(&mut jo, g.general, "one").await;
+    assert_eq!(unread(&mut desk), 1);
+    assert_eq!(unread(&mut sam), 2);
+    // Its first look sets the laptop's baseline at the head: nothing unread.
+    let mut p = Pipe::start(laptop);
+    p.hello();
+    let listed = p.call("groups.list", &json!({}));
+    assert_eq!(listed["result"]["groups"][0]["channels"][0]["unread"], 0);
+    let mut laptop = (p, target);
+    assert_eq!(unread(&mut laptop), 0);
+
+    // Mina writes on her desk: never unread on her laptop.
+    send(&mut desk, "desk-2");
+    assert_eq!(unread(&mut laptop), 0);
+    assert_eq!(unread(&mut desk), 1);
+    // Someone else's message counts on both.
+    say(&mut jo, g.general, "two").await;
+    assert_eq!(unread(&mut laptop), 1);
+    assert_eq!(unread(&mut desk), 2);
+    // Another member's own message is theirs, not Mina's.
+    send(&mut sam, "sam-1");
+    assert_eq!(unread(&mut laptop), 2);
+    assert_eq!(unread(&mut sam), 4);
+    send(&mut laptop, "laptop-1");
+    assert_eq!(unread(&mut desk), 3);
+    assert_eq!(unread(&mut laptop), 2);
+    assert_eq!(unread(&mut sam), 5);
+    // Every way of reading the count agrees.
+    let (p, target) = &mut laptop;
+    let handle = target["groupId"].clone();
+    let info = p.call("groups.info", &json!({"groupId":handle}));
+    assert_eq!(info["result"]["channels"][0]["unread"], 2);
+    let listed = p.call("groups.list", &json!({}));
+    assert_eq!(listed["result"]["groups"][0]["channels"][0]["unread"], 2);
+
+    drop(jo);
+    for (p, _) in [desk, laptop, sam] {
+        close(p);
+    }
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+/// A server that offers `channel.unread` but fails it (here its Group file
+/// lost the column the count reads, while every other read still works):
+/// the Group stays listed and usable, and unread falls back to this
+/// device's own count, without moving any read position.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_count_falls_back_and_keeps_the_group() {
+    let profile = tempfile::tempdir().unwrap();
+    let dir = profile.path();
+    #[cfg(unix)]
+    protect(dir, 0o700);
+    let root = tempfile::tempdir().unwrap();
+    let mut store = Service::open(root.path()).unwrap();
+    let g = store.create(&key(3), [1; 16], "Atlas", "Mina").unwrap();
+    let admit = Command::Admit {
+        display: "Jo".into(),
+        key: key(4).public_key(),
+        admin: false,
+    };
+    store
+        .session(g.group, &key(3))
+        .unwrap()
+        .apply([2; 16], 1, admit)
+        .unwrap();
+    let (e, stop, task) = serve(store).await;
+    provision(dir, &e, 9, &[(g.group, 3)]);
+    let mut p = Pipe::start(dir);
+    p.hello();
+    let handle = p.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
+    let info = p.call("groups.info", &json!({"groupId":handle}))["result"].clone();
+    let register = json!({"groupId":handle,"opId":"bot-1","expectedRevision":info["revision"],
+        "name":"Helper"});
+    let bot = p.call("groups.bots.register", &register)["result"]["botId"].clone();
+    let bot_id: [u8; 16] = hex::decode(bot.as_str().unwrap())
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let feed = json!({"groupId":handle,"botId":bot});
+    assert!(p.call("groups.bots.mentions", &feed)["result"].is_object());
+    answer_everyone(&mut p, &handle, &bot);
+    let general = hex::encode(g.general);
+    let target = json!({"groupId":handle,"channelId":general});
+    assert!(p.call("groups.open", &target)["result"].is_object());
+
+    // Jo asks the bot, Mina writes here, Jo again, Mina's bot answers Jo.
+    let jo_key = key(4);
+    let mut jo = e.open(&jo_key, g.group).await.unwrap();
+    let ask = jo
+        .prepare_mentioning(g.general, "Helper?", vec![bot_id])
+        .unwrap();
+    jo.transmit(&ask)
+        .await
+        .unwrap()
+        .acknowledge()
+        .await
+        .unwrap();
+    let mut send = target.clone();
+    send["clientMessageId"] = json!("own-1");
+    send["text"] = json!("mine");
+    send["mentions"] = json!([]);
+    assert!(p.call("groups.send", &send)["result"].is_object());
+    say(&mut jo, g.general, "two").await;
+    let reply = json!({"groupId":handle,"botId":bot,"opId":"reply-1","channelId":general,
+        "text":"On it","replyTo":hex::encode(ask.id())});
+    assert!(p.call("groups.bots.reply", &reply)["result"].is_object());
+    close(p);
+
+    let file = root
+        .path()
+        .join("spaces")
+        .join(hex::encode(g.group))
+        .join("space.sqlite");
+    rusqlite::Connection::open(file)
+        .unwrap()
+        .execute_batch("ALTER TABLE message_meta RENAME COLUMN bot TO bot_before")
+        .unwrap();
+    // The server offers the count and fails it.
+    let mina_key = key(3);
+    let mut mina = e.open(&mina_key, g.group).await.unwrap();
+    assert!(mina.counts_unread());
+    assert_eq!(
+        mina.unread_counts(&[(g.general, 0)]).await,
+        Err(spaces_client::Error::StorageUnavailable)
+    );
+    drop(mina);
+
+    let mut p = Pipe::start(dir);
+    p.hello();
+    let listed = p.call("groups.list", &json!({}));
+    assert_eq!(listed["result"]["groups"][0]["groupId"], handle);
+    assert_eq!(listed["result"]["groups"][0]["channels"][0]["unread"], 3);
+    let info = p.call("groups.info", &json!({"groupId":handle}));
+    assert_eq!(info["result"]["channels"][0]["unread"], 3);
+    let channel = p.call("groups.channels.info", &target);
+    assert_eq!(channel["result"]["unread"], 3);
+    close(p);
+    assert_eq!(count(dir, "SELECT max(head) FROM positions"), 0);
+    // Still usable: opening reads the channel and marks it read.
+    let mut p = Pipe::start(dir);
+    p.hello();
+    assert_eq!(p.call("groups.open", &target)["result"]["head"], "4");
+    assert_eq!(
+        p.call("groups.channels.info", &target)["result"]["unread"],
+        0
+    );
 
     drop(jo);
     close(p);

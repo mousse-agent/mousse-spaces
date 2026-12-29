@@ -296,6 +296,13 @@ channel without them. Without key 2, `channel.info` and `bot.pending` answer
 `update_required` once a list passes 256 entries, the most an older client
 reads. A list is never cut short.
 
+A server that names `unread-own` in `challenge` key 2 answers
+`channel.unread` `{1: [[channelId, after], ...]}` (1–512 entries) with
+`{1: [count, ...]}` in the same order: the messages above both `after` and
+the retention floor that the caller's member did not write as a person, from
+any of its devices. A bot's message is never its owner's own. A channel the
+caller cannot see counts 0; bots are refused. Clients never declare the name.
+
 A summary is `(channelId, name, isGeneral, head)`. The head is the latest
 channel sequence, zero when empty. It advances independently of the Group
 revision. Unread counts require the application's read positions. Channel

@@ -864,6 +864,7 @@ impl Engine {
                     Text(wire::FEATURE_LARGE_COMMANDS.into()),
                     Text(wire::FEATURE_ROLES.into()),
                     Text(wire::FEATURE_PERSONAL.into()),
+                    Text(wire::FEATURE_UNREAD.into()),
                     Text(wire::FEATURE_HELLO_NAMES.into()),
                 ];
                 if features.live_reauth {
@@ -1357,6 +1358,10 @@ impl Engine {
                         session
                             .channel_roster(channel, list, after, limit)?
                             .encode()
+                    }
+                    wire::unread::KIND => {
+                        let asked = wire::unread::parse(&r.body)?;
+                        wire::unread::reply(&session.unread_counts(&asked)?)
                     }
                     "read.advance" => {
                         let mut f = Fields::decode(&r.body)?;

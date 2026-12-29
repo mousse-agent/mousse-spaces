@@ -789,6 +789,7 @@ async fn session(
                     | "right.read"
                     | "group.genesis"
                     | "channel.roster"
+                    | "channel.unread"
                     | "pending.list"
                     | "device.list"
                     | "pending.status"
