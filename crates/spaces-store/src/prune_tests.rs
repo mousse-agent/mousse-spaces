@@ -240,3 +240,127 @@ fn next_request_pages_search_by_cursor_and_approvals_clean_up_only_their_own() {
     assert_eq!(left.len(), 1);
     assert_eq!(left[0].applicant, key(20).public_key());
 }
+
+/// A join decision and a device approval clean up what expired, by index,
+/// and never sweep every request: a stale row elsewhere stays until its own
+/// cleanup. A refused stale decision still keeps the expiry it saw.
+#[test]
+fn decisions_and_device_approvals_remove_only_what_expired() {
+    use spaces_core::Command::{ApproveDevice, Decide};
+    let root = tempfile::tempdir().unwrap();
+    let mut store = Service::open(root.path()).unwrap();
+    let g = store.create(&key(1), [1; 16], "Atlas", "Mina").unwrap();
+    let owner = store.session(g.group, &key(1)).unwrap();
+    let soon = owner
+        .apply(
+            [2; 16],
+            1,
+            Issue {
+                expires: 100,
+                now: 1,
+            },
+        )
+        .unwrap()
+        .id;
+    let later = owner
+        .apply(
+            [3; 16],
+            2,
+            Issue {
+                expires: 1000,
+                now: 1,
+            },
+        )
+        .unwrap()
+        .id;
+    store.request_join(&join(g.group, 10, soon), 2).unwrap();
+    let waiting = store.request_join(&join(g.group, 20, later), 2).unwrap();
+    // Key 21 asks, then is bound outside an admission: a row only the
+    // full cleanup at an access change would remove.
+    store.request_join(&join(g.group, 21, later), 2).unwrap();
+    store
+        .with(g.group, |db| {
+            db.execute(
+                "INSERT INTO devices(id,member_id,pub) VALUES(?,?,?)",
+                rusqlite::params![
+                    [9u8; 16],
+                    g.owner,
+                    key(21).public_key().as_bytes().as_slice()
+                ],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(count(&store, g.group, "SELECT count(*) FROM pending"), 3);
+    // A stale decision at 100 is refused, and the expired invitation and
+    // its request are gone all the same.
+    let stale = Decide {
+        id: waiting.id,
+        applicant: key(20).public_key(),
+        approve: false,
+        expires: 1000,
+        now: 100,
+    };
+    assert!(owner.apply([4; 16], 1, stale).is_err());
+    assert_eq!(count(&store, g.group, "SELECT count(*) FROM invites"), 1);
+    assert_eq!(count(&store, g.group, "SELECT count(*) FROM pending"), 2);
+    // The bound key's row was not swept; listings already skip it.
+    assert!(owner
+        .pending(100, None, 16)
+        .unwrap()
+        .iter()
+        .all(|p| p.applicant != key(21).public_key()));
+
+    // A device approval: an expired request is not found, and other open
+    // requests stay.
+    let add = |n: u8| {
+        let challenge = Challenge {
+            client: [1; 32],
+            nonce: [2; 32],
+            expires: 60_000,
+        };
+        let login = Login::AddDevice { member: g.owner };
+        let frame = Frame {
+            kind: login.request_kind().into(),
+            id: [4; 16],
+            group: Some(g.group),
+            body: login.body(&challenge, Some(g.group), [4; 16], &key(n)),
+        };
+        Proof::verify(&frame, challenge, 1).unwrap()
+    };
+    let old = store.request_device(&add(30), 10).unwrap();
+    let fresh = store.request_device(&add(31), 500_000).unwrap();
+    let other = store.request_device(&add(32), 500_000).unwrap();
+    let late = 10 + crate::devices::REQUEST_LIFETIME;
+    let revision = owner.view().unwrap().revision;
+    assert!(owner
+        .apply(
+            [5; 16],
+            revision,
+            ApproveDevice {
+                id: old.id,
+                applicant: key(30).public_key(),
+                now: late,
+            },
+        )
+        .is_err());
+    owner
+        .apply(
+            [6; 16],
+            revision,
+            ApproveDevice {
+                id: fresh.id,
+                applicant: key(31).public_key(),
+                now: late,
+            },
+        )
+        .unwrap();
+    let left: Vec<Id> = store
+        .with(g.group, |db| {
+            let mut q = db.prepare("SELECT id FROM device_requests")?;
+            let rows = q.query_map([], |r| r.get(0))?;
+            Ok(rows.collect::<rusqlite::Result<Vec<Id>>>()?)
+        })
+        .unwrap();
+    assert_eq!(left, vec![other.id]);
+}

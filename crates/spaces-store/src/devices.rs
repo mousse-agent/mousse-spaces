@@ -136,7 +136,9 @@ pub(crate) fn approve(
     now: u64,
 ) -> Result<Id> {
     ensure_table(db)?;
-    prune(db, now)?;
+    // An expired request is not found. The key is checked as unbound below,
+    // and the command removes its other requests once bound.
+    prune_expired(db, now)?;
     let key = applicant.as_bytes().as_slice();
     let found: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM device_requests WHERE id=? AND applicant=? AND member=?)",

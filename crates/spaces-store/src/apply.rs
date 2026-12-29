@@ -20,8 +20,10 @@ pub struct Receipt {
 
 impl Session<'_> {
     pub fn apply(&self, op: Id, expected: u64, command: Command) -> Result<Receipt> {
-        // A rejected or stale decision must not undo observed expiry. The
-        // command below still rechecks authority and records its own receipt.
+        // A rejected or stale decision must not undo observed expiry. Only
+        // what expired goes here, by index; the command below still
+        // rechecks authority, cleans up after the key it binds and records
+        // its own receipt.
         if let Issue { now, .. } | Decide { now, .. } = &command {
             self.transaction(TransactionBehavior::Immediate, |db, actor| {
                 if matches!(command, Decide { .. }) {
@@ -29,7 +31,7 @@ impl Session<'_> {
                 } else if !can_invite(db, &actor)? {
                     return Err(Denied.into());
                 }
-                prune(db, *now)
+                crate::exchange::prune_expired(db, *now, None)
             })?;
         }
         self.resolve(op, expected, command, false)
