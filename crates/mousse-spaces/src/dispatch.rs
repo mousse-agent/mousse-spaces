@@ -2144,6 +2144,9 @@ mod failure_tests {
 }
 
 #[cfg(test)]
+mod unbounded_tests;
+
+#[cfg(test)]
 mod upload_tests {
     use super::*;
 
