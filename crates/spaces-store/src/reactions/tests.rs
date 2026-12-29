@@ -257,13 +257,12 @@ fn an_expired_message_is_gone_with_its_reactions() {
     one(jo.react(a.general, old, Some("👍"), t).unwrap());
     one(jo.react(a.general, fresh, Some("👍"), t).unwrap());
 
-    // Hidden by retention before the purge reached it: already gone.
-    a.store
-        .with(a.group, |db| {
-            db.execute("UPDATE space SET retention_days=1", [])?;
-            Ok(())
-        })
-        .unwrap();
+    // Hidden by retention before the purge reached it: already gone. Set at
+    // a time the old message was not yet expired, so nothing is purged.
+    a.apply(SetRetention {
+        days: 1,
+        now: t - 3 * DAY,
+    });
     assert_eq!(jo.react(a.general, old, None, t).unwrap(), None);
     let got = jo.reactions(a.general, &[old, fresh], t).unwrap();
     assert_eq!(
