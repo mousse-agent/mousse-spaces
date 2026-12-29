@@ -168,7 +168,8 @@ fn directory_json_omits_inactive_key_for_active_bots() {
     db.execute_batch(
         "CREATE TABLE positions (scope TEXT, channel BLOB, head INTEGER);
          CREATE TABLE baselines (scope TEXT PRIMARY KEY);
-         CREATE TABLE names (scope TEXT PRIMARY KEY, name TEXT);",
+         CREATE TABLE names (scope TEXT PRIMARY KEY, name TEXT);
+         CREATE TABLE drafts (scope TEXT, client_id TEXT, channel BLOB, record BLOB, seq INTEGER);",
     )
     .unwrap();
     let d = GroupDirectory {
@@ -223,6 +224,95 @@ fn directory_json_omits_inactive_key_for_active_bots() {
     assert_eq!(bots[0]["online"], json!(false));
     assert_eq!(bots[1]["inactive"], json!(true));
     assert_eq!(bots[1]["online"], json!(false));
+}
+
+/// A database with this device's acknowledged sends, by (scope, channel, seq).
+fn sends(rows: &[(&str, u8, Option<i64>)]) -> rusqlite::Connection {
+    let db = rusqlite::Connection::open_in_memory().unwrap();
+    db.execute_batch(
+        "CREATE TABLE positions (scope TEXT, channel BLOB, head INTEGER);
+         CREATE TABLE baselines (scope TEXT PRIMARY KEY);
+         CREATE TABLE drafts (scope TEXT, client_id TEXT, channel BLOB, record BLOB, seq INTEGER);",
+    )
+    .unwrap();
+    for (n, (scope, channel, seq)) in rows.iter().enumerate() {
+        db.execute(
+            "INSERT INTO drafts VALUES(?,?,?,x'00',?)",
+            rusqlite::params![scope, n.to_string(), [*channel; 16], seq],
+        )
+        .unwrap();
+    }
+    db
+}
+
+fn unread(
+    db: &rusqlite::Connection,
+    position: Option<i64>,
+    head: u64,
+    floor: u64,
+    max_read: Option<u64>,
+) -> serde_json::Value {
+    db.execute("DELETE FROM positions", []).unwrap();
+    if let Some(at) = position {
+        db.execute(
+            "INSERT INTO positions VALUES('g1',?,?)",
+            rusqlite::params![[3u8; 16], at],
+        )
+        .unwrap();
+    }
+    let c = spaces_client::ChannelSummary {
+        id: [3; 16],
+        name: "general".into(),
+        is_general: true,
+        head,
+        floor,
+        max_read,
+    };
+    super::summary(db, "g1", &c).unwrap()["unread"].clone()
+}
+
+/// Only this device's acknowledged sends after what was read are taken off,
+/// once each: never one at or before the position, the shared read or the
+/// floor, never one past the head, and never another Group's or channel's.
+#[test]
+fn unread_leaves_out_only_own_acknowledged_sends_after_the_read() {
+    let db = sends(&[
+        ("g1", 3, Some(3)),
+        ("g1", 3, Some(5)),
+        ("g1", 3, Some(7)),
+        ("g1", 3, Some(8)),
+        ("g1", 3, Some(11)),
+        ("g1", 3, None),
+        ("g2", 3, Some(9)),
+        ("g1", 4, Some(9)),
+    ]);
+    // Read to 5, floor 7, head 10: 8 is own; 9 and 10 are not.
+    assert_eq!(unread(&db, Some(5), 10, 7, None), 2);
+    // Read to 2: 3, 5, 7 and 8 are own.
+    assert_eq!(unread(&db, Some(2), 10, 0, None), 4);
+    // The shared read counts the same as the local one.
+    assert_eq!(unread(&db, Some(0), 10, 0, Some(7)), 2);
+    // A receipt past the head (another server, a stale head) is not taken off.
+    assert_eq!(unread(&db, Some(8), 10, 0, None), 2);
+    assert_eq!(unread(&db, Some(10), 10, 0, None), 0);
+    // Nothing read and nothing on the server.
+    assert_eq!(unread(&db, None, 0, 0, None), 0);
+}
+
+#[test]
+fn unread_never_goes_below_zero() {
+    // Two rows that claim one sequence (a damaged or copied journal) count once.
+    let db = sends(&[
+        ("g1", 3, Some(1)),
+        ("g1", 3, Some(2)),
+        ("g1", 3, Some(2)),
+        ("g1", 3, Some(3)),
+    ]);
+    assert_eq!(unread(&db, Some(0), 3, 0, None), 0);
+    assert_eq!(unread(&db, Some(0), 4, 0, None), 1);
+    assert_eq!(unread(&db, Some(1), 3, 0, None), 0);
+    // A position past the head is not unread either.
+    assert_eq!(unread(&db, Some(9), 3, 0, None), 0);
 }
 
 #[tokio::test]
