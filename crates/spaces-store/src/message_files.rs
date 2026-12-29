@@ -536,6 +536,27 @@ pub(crate) fn record_column(db: &Connection, alias: &str) -> Result<String> {
     })
 }
 
+/// [`record_column`] for a history read by `actor`. A bot gets a message's
+/// file record only when that message mentions it, the same rule as for
+/// its bytes ([`Session::file_read`]); people get every record.
+pub(crate) fn record_column_for(db: &Connection, alias: &str, actor: &Principal) -> Result<String> {
+    let Principal::Bot(bot) = actor else {
+        return record_column(db, alias);
+    };
+    Ok(
+        if has_table(db, "message_files")? && has_table(db, "mentions")? {
+            format!(
+                "(SELECT signed FROM message_files WHERE message={alias}.id AND EXISTS(
+                    SELECT 1 FROM mentions WHERE mentions.message={alias}.id
+                    AND mentions.bot=x'{}'))",
+                hex::encode(bot)
+            )
+        } else {
+            "NULL".into()
+        },
+    )
+}
+
 /// Drop every upload, for a deleted Group whose messages are gone.
 pub(crate) fn forget(db: &Connection) -> Result<()> {
     if has_table(db, "file_uploads")? {
