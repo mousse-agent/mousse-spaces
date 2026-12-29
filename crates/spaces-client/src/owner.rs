@@ -22,47 +22,44 @@ use spaces_core::wire::{
 use spaces_core::Id;
 
 /// One owner stream read page by page from the empty head, each page
-/// checked to follow on from the one before. Every page that says more
-/// follow must hold an entry, so the read always moves on and ends.
-struct OwnerRead {
+/// checked to follow on from the one before. Nothing is kept between
+/// pages: each page's entries go to the caller as they are checked, and
+/// the head comes only with the last page, once the whole stream followed
+/// on. Every page that says more follow must hold an entry, so the read
+/// always moves on and ends.
+pub struct OwnerPages {
     group: Id,
     member: Id,
     stream: Id,
     at: (u64, Hash),
-    entries: Vec<Entry>,
 }
 
-impl OwnerRead {
-    fn new(group: Id, member: Id, stream: Id) -> Self {
+impl OwnerPages {
+    pub fn new(group: Id, member: Id, stream: Id) -> Self {
         Self {
             group,
             member,
             stream,
             at: (0, GENESIS),
-            entries: Vec::new(),
         }
     }
 
     /// The position the next page is loaded after.
-    fn after(&self) -> u64 {
+    pub fn after(&self) -> u64 {
         self.at.0
     }
 
-    /// Add the next page: the head and every entry once the last page came.
-    fn push(&mut self, page: Page) -> Result<Option<(Head, Vec<Entry>)>> {
+    /// Check the next page: its entries, and the head once it was the last.
+    pub fn push(&mut self, page: Page) -> Result<(Vec<Entry>, Option<Head>)> {
         self.at = verify_page(self.group, self.member, self.stream, self.at, &page)?;
         if page.more && page.entries.is_empty() {
             return Err(Error::Invalid);
         }
-        self.entries.extend(page.entries);
-        if page.more {
-            return Ok(None);
-        }
-        let head = Head {
+        let head = (!page.more).then_some(Head {
             seq: self.at.0,
             head: self.at.1,
-        };
-        Ok(Some((head, std::mem::take(&mut self.entries))))
+        });
+        Ok((page.entries, head))
     }
 }
 
@@ -107,17 +104,13 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
         Ok(Page::decode(&raw(f, 4)?)?)
     }
 
-    /// Every entry of one stream, each page checked to follow on from the
-    /// one before, from the empty head. Returns the head and the entries.
-    /// No entry count stops the read: the stream is read to its head.
-    pub async fn owner_entries(&mut self, stream: Id) -> Result<(Head, Vec<Entry>)> {
-        let mut read = OwnerRead::new(self.group, self.member, stream);
-        loop {
-            let page = self.owner_load(stream, read.after()).await?;
-            if let Some(done) = read.push(page)? {
-                return Ok(done);
-            }
-        }
+    /// The next page of the stream `pages` reads, checked (`OwnerPages`).
+    pub async fn owner_page(
+        &mut self,
+        pages: &mut OwnerPages,
+    ) -> Result<(Vec<Entry>, Option<Head>)> {
+        let page = self.owner_load(pages.stream, pages.after()).await?;
+        pages.push(page)
     }
 
     /// `owner.append`: add after `expected`. An effect entry comes back
@@ -303,12 +296,20 @@ mod tests {
             .collect()
     }
 
-    fn read_all(pages: Vec<Page>) -> Result<(Head, Vec<Entry>)> {
-        let mut read = OwnerRead::new(G, M, S);
+    /// Read `pages` as a caller does: count each page's entries as they
+    /// come, keep none, and take the head from the last page.
+    fn read_all(pages: Vec<Page>) -> Result<(Head, u64)> {
+        let mut read = OwnerPages::new(G, M, S);
+        let mut seen = 0;
         for page in pages {
             assert_eq!(read.after(), page.entries.first().map_or(0, |e| e.seq - 1));
-            if let Some(done) = read.push(page)? {
-                return Ok(done);
+            let (entries, head) = read.push(page)?;
+            for e in &entries {
+                seen += 1;
+                assert_eq!(e.seq, seen);
+            }
+            if let Some(head) = head {
+                return Ok((head, seen));
             }
         }
         panic!("the read did not end");
@@ -318,13 +319,8 @@ mod tests {
     fn a_stream_past_the_old_entry_cap_is_read_completely() {
         // Past 4,096: the old client refused the whole stream.
         for n in [MAX_ENTRIES + 1, 3 * MAX_ENTRIES] {
-            let (head, entries) = read_all(pages(n)).unwrap();
-            assert_eq!(head.seq, n);
-            assert_eq!(entries.len() as u64, n);
-            assert!(entries
-                .iter()
-                .enumerate()
-                .all(|(i, e)| e.seq == i as u64 + 1));
+            let (head, seen) = read_all(pages(n)).unwrap();
+            assert_eq!((head.seq, seen), (n, n));
         }
     }
 
@@ -332,7 +328,7 @@ mod tests {
     fn a_broken_or_endless_stream_is_refused() {
         let mut p = pages(200);
         // A page that says more but holds nothing never loops.
-        let mut read = OwnerRead::new(G, M, S);
+        let mut read = OwnerPages::new(G, M, S);
         let empty = Page {
             entries: Vec::new(),
             more: true,
@@ -340,8 +336,18 @@ mod tests {
         };
         assert_eq!(read.push(empty), Err(Error::Invalid));
         // A page that does not follow on from the one before.
-        let mut read = OwnerRead::new(G, M, S);
-        read.push(p.remove(0)).unwrap();
+        let mut read = OwnerPages::new(G, M, S);
+        assert!(read.push(p.remove(0)).unwrap().1.is_none());
         assert_eq!(read.push(p.remove(1)), Err(Error::Invalid));
+        // A last page whose head is not where the chain ends: no head is
+        // ever given, though every earlier page was fine.
+        let mut p = pages(200);
+        let mut read = OwnerPages::new(G, M, S);
+        let last = p.len() - 1;
+        p[last].head = [9; 32];
+        for page in p.drain(..last) {
+            assert!(read.push(page).unwrap().1.is_none());
+        }
+        assert_eq!(read.push(p.remove(0)), Err(Error::Invalid));
     }
 }
