@@ -342,7 +342,7 @@ away from the person's other devices. Three modes:
     cannot read private replies from that window; it reads again from the
     first epoch after it recovers (the next send moves the epoch, as for any
     change in sealed devices). Whether to reseal the missed window to it is
-    decision 7. A dropped computer therefore
+    decision 6. A dropped computer therefore
   loses access at most one list lifetime (24 h) plus the grace after removal,
   even if no other device of the member ever comes online; a person who uses
   one computer alone keeps access as long as that computer reaches Plus.
@@ -430,13 +430,20 @@ Rules:
   current verified list that it has not blocked. R reads only slots of
   computers on its own current verified list; an expired list stops reading,
   it does not delete records.
-- **Capacity.** The protocol has no fixed limit. W uses `ceil(memberships /
-  15)` chunks plus one slot per other computer (at most 63). Plus's
-  per-endpoint slot cap must cover the supported number of memberships
-  (decision 3: 2,000 memberships need about 197 slots). If Plus answers
-  `quota`, W writes nothing partial: it keeps the previous generation, and
-  every device of the account shows "Plus storage is full; some of your
-  computers can't be added to every Group".
+- **Capacity: no limit.** All Groups limits are removed, so this design adds
+  no cap on memberships, chunks or offers. W uses `ceil(memberships / 15)`
+  chunks plus one recipient slot per other computer on its list (the list
+  is Net's, not a new bound), and the book grows with every membership.
+  The only outside bound is Plus's per-computer directory slot allowance
+  (`MOUSSE_PLUS_DIR_SLOTS_PER_ENDPOINT`), a Plus quota that the Plus work is
+  removing under the same owner decision. **Plus must provide** a slot
+  allowance that grows with use, or no per-endpoint slot cap, so the book
+  can always grow (a dependency, below).
+- **Storage failure.** If Plus still answers `quota`, that is a storage
+  failure, not a limit: W writes nothing partial, keeps the previous
+  generation, retries with back-off, and every device of the account shows
+  "Plus couldn't store your Groups list; some of your computers can't be
+  added to every Group yet".
 - **Writing a new generation.** W writes every chunk of the new generation,
   then each recipient slot (pointing to it), then deletes the old chunks. A
   reader therefore sees either the old or the new book complete. A reader
@@ -547,7 +554,7 @@ Settled by §§1-7; listed here only to size the work.
   Group data.
 - **Android:** a client app, not a computer: it needs Allow on each computer (§15), and
   Groups slots are defined only between computers, so it is not included in
-  this design and keeps add-device (decision 6).
+  this design and keeps add-device (decision 5).
 
 ## Tests
 
@@ -594,10 +601,13 @@ Groups slot and Net tests:
   refused.
 - A reader with an expired list reads nothing; a writer never writes for a
   computer off its list or blocked.
-- Capacity: a book of more than one chunk (16+ memberships) and one past
-  200 memberships delivers every entry; a reader that finds a chunk missing
-  mid-write keeps the old book and completes on the next pass; Plus answering
-  `quota` leaves the previous generation intact and shows the warning.
+- Capacity: a book of more than one chunk (16+ memberships) and a much
+  larger one (thousands of memberships, with a Plus stand-in that has no slot
+  cap) delivers every entry, with no count check anywhere in the client or
+  server; a reader that finds a chunk missing mid-write keeps the old book
+  and completes on the next pass; a Plus stand-in answering `quota` leaves
+  the previous generation intact, shows the storage-failure warning and
+  succeeds on retry once space is available.
 - Rotation: after a computer leaves, the new generation is under a new key,
   its recipient slot is gone, and its seed cannot compute another reader's
   ticket.
@@ -653,23 +663,24 @@ Each relaxes the rule; none is in the default.
    account list and trusts Plus for freshness; a long Plus outage suspends
    account devices), F2 with N days, or F1. If F3: the grace after `not
    after` (proposed 24 h, so at most 48 h in all).
-3. **Supported memberships per person and Plus's slot cap.** Proposed: 2,000
-   memberships, so `MOUSSE_PLUS_DIR_SLOTS_PER_ENDPOINT` must allow about 200
-   Groups slots per computer on top of today's slots.
-4. **Owner's last device on forced unlink:** delete its keys and lose the
+3. **Owner's last device on forced unlink:** delete its keys and lose the
    Group's owner (default, no access kept), or keep the owner device.
-5. **Any other deviation** from the table above.
-6. **Phones:** keep add-device for Android (proposed), or design phone
+4. **Any other deviation** from the table above.
+5. **Phones:** keep add-device for Android (proposed), or design phone
    inclusion separately.
-7. **Private replies missed while suspended (F3):** leave them unreadable on
+6. **Private replies missed while suspended (F3):** leave them unreadable on
    that device (proposed), or have another device reseal that window to it.
-8. **Sign out now:** offer it while the handoff waits (proposed, with a
+7. **Sign out now:** offer it while the handoff waits (proposed, with a
    warning), or allow only Wait and the §5 choices.
 
 ## Risks
 
 - Depends on Net changes (Groups slot derivations and operations; for F3 the
   typed record and list access) outside this repository.
+- **Depends on Plus lifting or scaling the per-computer directory slot cap
+  (`MOUSSE_PLUS_DIR_SLOTS_PER_ENDPOINT`)**, as part of removing Groups
+  limits. Until it does, a person with many Groups can hit storage failures
+  that delay inclusion.
 - Plus can admit a device into standalone Groups through the person's own
   computers; the notice is the main detection.
 - Under F3 the Groups server learns the account's whole device list, and
