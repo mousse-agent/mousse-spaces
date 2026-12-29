@@ -296,9 +296,9 @@ after every other key is gone.
   that Group's device key, seal key, membership record and unsent replies,
   and its offers for it; for Sign out now and forced unlink, it first puts
   the revoke statement (with `handoff: false`) in a durable outbox. Its
-  Groups slots go when the last Group is done. From then on it cannot act in any
-  Group, even before a server hears of it. The outbox survives restarts and
-  sends `Login::RevokeStatement{statement}` to each server until a definite
+  Groups slots go when the last Group is done. From then on it cannot act in
+  that Group, even before a server hears of a queued revocation. The outbox
+  survives restarts and sends the statement to each server until a definite
   answer. The server checks the signature against the device's stored key,
   then runs the same path as `RevokeDevice` (drop requests,
   `forget_device`), opens no session, and answers `revoked` again for any
@@ -318,7 +318,7 @@ after every other key is gone.
 
 ### 4. Freshness: how long a dropped computer can keep access
 
-Honest sign-out above leaves no access at once. The hard case is a computer
+Honest sign-out above leaves no access once each Group has handed off. The hard case is a computer
 removed from the account while someone else holds it (stolen) and keeps it
 away from the person's other devices. Three modes:
 
