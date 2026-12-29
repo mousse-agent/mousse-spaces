@@ -19,23 +19,44 @@ pub(super) struct Seen {
     pub text: String,
 }
 
+const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS transfer_scans (
+        scope TEXT NOT NULL, channel BLOB NOT NULL CHECK(length(channel)=16),
+        member BLOB NOT NULL CHECK(length(member)=16),
+        done INTEGER NOT NULL, top INTEGER, low INTEGER,
+        PRIMARY KEY(scope, channel)
+    ) STRICT;
+    CREATE TABLE IF NOT EXISTS transfer_seen (
+        scope TEXT NOT NULL, channel BLOB NOT NULL CHECK(length(channel)=16),
+        seq INTEGER NOT NULL, id BLOB NOT NULL CHECK(length(id)=16),
+        member BLOB NOT NULL CHECK(length(member)=16), author BLOB NOT NULL,
+        text TEXT NOT NULL,
+        PRIMARY KEY(scope, channel, seq)
+    ) STRICT;";
+
+/// Create the cache tables. Both are disposable: a scan table of an
+/// earlier shape (before it named the reader) is dropped with what it found
+/// and created again, in one savepoint, so it also works inside a caller's
+/// transaction.
 fn tables(db: &Connection) -> Result<()> {
-    db.execute_batch(
-        "CREATE TABLE IF NOT EXISTS transfer_scans (
-            scope TEXT NOT NULL, channel BLOB NOT NULL CHECK(length(channel)=16),
-            member BLOB NOT NULL CHECK(length(member)=16),
-            done INTEGER NOT NULL, top INTEGER, low INTEGER,
-            PRIMARY KEY(scope, channel)
-        ) STRICT;
-        CREATE TABLE IF NOT EXISTS transfer_seen (
-            scope TEXT NOT NULL, channel BLOB NOT NULL CHECK(length(channel)=16),
-            seq INTEGER NOT NULL, id BLOB NOT NULL CHECK(length(id)=16),
-            member BLOB NOT NULL CHECK(length(member)=16), author BLOB NOT NULL,
-            text TEXT NOT NULL,
-            PRIMARY KEY(scope, channel, seq)
-        ) STRICT;",
-    )?;
-    Ok(())
+    let columns: Vec<String> = db
+        .prepare("SELECT name FROM pragma_table_info('transfer_scans')")?
+        .query_map([], |r| r.get(0))?
+        .collect::<std::result::Result<_, _>>()?;
+    if columns.is_empty() || columns.iter().any(|c| c == "member") {
+        db.execute_batch(SCHEMA)?;
+        return Ok(());
+    }
+    let rebuilt = db.execute_batch(&format!(
+        "SAVEPOINT transfer_cache;
+         DROP TABLE IF EXISTS transfer_scans;
+         DROP TABLE IF EXISTS transfer_seen;
+         {SCHEMA}
+         RELEASE transfer_cache;"
+    ));
+    if rebuilt.is_err() {
+        let _ = db.execute_batch("ROLLBACK TO transfer_cache; RELEASE transfer_cache;");
+    }
+    Ok(rebuilt?)
 }
 
 fn int(n: u64) -> Result<i64> {
@@ -394,5 +415,51 @@ mod tests {
         assert!(found(&db).is_empty());
         let p = progress(&db, "g", &CH, &ME).unwrap();
         assert_eq!((p.done, p.top, p.low), (0, None, None));
+    }
+
+    #[test]
+    fn a_cache_of_the_earlier_shape_is_dropped_and_rebuilt_with_its_rows() {
+        let mut db = Connection::open_in_memory().unwrap();
+        // The schema a scan left on de3bf11, with a scan and a kept row.
+        db.execute_batch(
+            "CREATE TABLE transfer_scans (
+                scope TEXT NOT NULL, channel BLOB NOT NULL CHECK(length(channel)=16),
+                done INTEGER NOT NULL, top INTEGER, low INTEGER,
+                PRIMARY KEY(scope, channel)
+            ) STRICT;
+            CREATE TABLE transfer_seen (
+                scope TEXT NOT NULL, channel BLOB NOT NULL CHECK(length(channel)=16),
+                seq INTEGER NOT NULL, id BLOB NOT NULL CHECK(length(id)=16),
+                member BLOB NOT NULL CHECK(length(member)=16), author BLOB NOT NULL,
+                text TEXT NOT NULL,
+                PRIMARY KEY(scope, channel, seq)
+            ) STRICT;",
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO transfer_scans VALUES('g',?,30,NULL,NULL)",
+            params![CH],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO transfer_seen VALUES('g',?,7,?,?,x'00','[offer] 7')",
+            params![CH, id(7), AUTHOR],
+        )
+        .unwrap();
+        // Inside a caller's transaction, as leaving a Group runs it.
+        {
+            let tx = db.transaction().unwrap();
+            forget(&tx, "other").unwrap();
+            tx.commit().unwrap();
+        }
+        // The old scan and its row are gone; the channel is read afresh.
+        assert!(found(&db).is_empty());
+        let mut c = Channel::new(30);
+        offers(&mut c, &[20]);
+        assert_eq!(run(&mut c, &mut db), Ok(3));
+        assert_eq!(found(&db), [20]);
+        // Once rebuilt, the cache is kept.
+        assert_eq!(run(&mut c, &mut db), Ok(1));
+        assert_eq!(found(&db), [20]);
     }
 }

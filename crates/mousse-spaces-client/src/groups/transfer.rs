@@ -373,6 +373,8 @@ pub(super) async fn offer(profile: &mut Profile, input: &str) -> Result<Value> {
 
     let mut client = connect(&profile.groups, &req.group_id).await?;
     let d = client.group_directory().await?;
+    // Before any early return: a removed channel's kept rows never linger.
+    scan::keep_channels(&profile.db, &req.group_id, &channel_ids(&d))?;
     if d.role != "owner" {
         return Err(DENIED);
     }
@@ -434,13 +436,14 @@ pub(super) async fn pending(profile: &mut Profile, input: &str) -> Result<Value>
     let req: PendingReq = object(input)?;
     let mut client = connect(&profile.groups, &req.group_id).await?;
     let d = client.group_directory().await?;
+    // Before any early return: a removed channel's kept rows never linger.
+    scan::keep_channels(&profile.db, &req.group_id, &channel_ids(&d))?;
     if d.role == "owner" {
         return Ok(json!({"groupId": req.group_id, "offers": []}));
     }
     let Some(owner) = d.members.iter().find(|m| m.role == "owner") else {
         return Ok(json!({"groupId": req.group_id, "offers": []}));
     };
-    scan::keep_channels(&profile.db, &req.group_id, &channel_ids(&d))?;
     let channels = offer_channels(&mut client, &d).await?;
     let me = client.member();
     for channel in &channels {
@@ -591,6 +594,8 @@ pub(super) async fn accept(profile: &mut Profile, input: &str) -> Result<Value> 
         .public_key();
     let mut client = connect(&profile.groups, &req.group_id).await?;
     let d = client.group_directory().await?;
+    // Before any early return: a removed channel's kept rows never linger.
+    scan::keep_channels(&profile.db, &req.group_id, &channel_ids(&d))?;
     if d.role == "owner" {
         return Err(DENIED);
     }
@@ -598,7 +603,6 @@ pub(super) async fn accept(profile: &mut Profile, input: &str) -> Result<Value> 
         return Err(Failure("stale_revision"));
     }
     let owner = d.members.iter().find(|m| m.role == "owner").ok_or(DENIED)?;
-    scan::keep_channels(&profile.db, &req.group_id, &channel_ids(&d))?;
     let channels = offer_channels(&mut client, &d).await?;
     let me = client.member();
     let mut matching = None;
@@ -706,6 +710,8 @@ pub(super) async fn status(profile: &mut Profile, input: &str) -> Result<Value> 
 
     let mut client = connect(&profile.groups, &req.group_id).await?;
     let d = client.group_directory().await?;
+    // Before any early return: a removed channel's kept rows never linger.
+    scan::keep_channels(&profile.db, &req.group_id, &channel_ids(&d))?;
     if d.settings.revision != row.expected {
         return Ok(transfer_reply(
             &req.group_id,
@@ -720,7 +726,6 @@ pub(super) async fn status(profile: &mut Profile, input: &str) -> Result<Value> 
     }
 
     let group_id = client.group();
-    scan::keep_channels(&profile.db, &req.group_id, &channel_ids(&d))?;
     let me = client.member();
     let db = &mut profile.db;
     scan::sync(&mut client, db, &req.group_id, me, row.channel, &PREFIXES).await?;
