@@ -1,6 +1,7 @@
 # One member per account on standalone servers
 
-Status: design proposal, nothing built. Covers self-hosted (standalone,
+Status: approved design, nothing built. The linking rule and the freshness
+decision below are normative. Covers self-hosted (standalone,
 private-server) Groups only. Hosted Groups on Plus already bind every device
 of a Mousse ID to its member through the pass (`person_ref`); that stays as
 it is.
@@ -10,7 +11,7 @@ Mousse Net references are to the revision the desktop pins, `c95069fe`
 (`702422a2`): it adds `account.device.remove`, which `main` does not have.
 Nothing else this design relies on differs between the two.
 
-## The rule
+## Goal
 
 Groups membership belongs to the account. When one computer joins a Group,
 every computer signed in to the same Mousse ID becomes a device of that
@@ -26,6 +27,44 @@ private epoch.
 Standalone servers keep working with no Plus plan and with no Mousse ID.
 People with no Mousse ID keep today's add-device flow, with its link and
 comparison code.
+
+## The linking rule (normative)
+
+This rule governs every standalone (self-hosted) Spaces server and overrides
+any other text in this document.
+
+1. **A device without verified Mousse ID linkage is its own user.** On a
+   standalone server such a device is a separate member, unless it was
+   linked through add-device (rule 5).
+2. **Nothing is shared automatically.** Membership, roles, permissions and
+   bots are never shared between devices because any attribute matches:
+   not display names, device names, IP addresses, platforms or anything
+   else. The server never compares such attributes to decide membership.
+3. **Account-wide behavior needs explicit verified linkage.** A device
+   becomes a device of an existing member through the account only with
+   both: (a) a Plus-signed account list, verified under the pinned account
+   key chain, that names the device, as used for inclusion (§6) and for
+   freshness (F3, §4); and (b) a device ticket issued by an active device of
+   that same member and redeemed by this device (§2, §7). Neither alone is
+   enough.
+4. **No implicit linking and no fallback during outages.** When Plus or the
+   account list is unreachable, a device never gains another device's
+   membership or rights. A suspended account device stays suspended until a
+   fresh list verifies (F3) and never falls back to a looser rule. An
+   expired, stale, inconsistent or foreign list is refused and changes
+   nothing.
+5. **Add-device is the only other link.** Today's add-device flow is an
+   explicit, per-device, user-confirmed link: the new device asks to join a
+   named member, and an active device of that member approves it after both
+   show the same comparison code. It is not automatic and is unchanged by
+   this design. It is the only way two devices share one member without a
+   Mousse ID.
+6. **Unlinking ends sharing.** A device removed from the account list loses
+   account-wide access within the F3 bound (at most 48 h offline: 24 h list
+   lifetime plus 24 h grace) and is revoked by any other device of the
+   member as soon as one sees the change. Linking again needs a new link
+   (new endpoint id, new tag) and a fresh ticket; nothing from the earlier
+   link is reused.
 
 ## What exists today
 
@@ -180,7 +219,7 @@ The reviewer's direction, made concrete:
 - The Groups server never admits a device because of the account. It only
   adds a device that presents a ticket an active device of that member
   created, which is today's rule ("only the member's own device adds a
-  device") moved in time. Under the default freshness mode (F3, §4) it does
+  device") moved in time. Under F3 (decided, §4) it does
   see the account id and the account's device list, to bound access.
 - People with no Mousse ID keep add-device.
 
@@ -204,7 +243,7 @@ meeting the rule costs something is in "Deviations the owner may choose".
   finds out.
 - **Without a Mousse ID** nothing changes.
 - **Account recovery:** `key_changed` or a lost account stops new inclusions
-  until the person signs in again. Under the default freshness mode (F3,
+  until the person signs in again. Under F3 (decided,
   below) account-registered devices also stop being fresh and are suspended
   until a list verifies again.
 - **Malicious Groups server:** can refuse, withhold or add devices, as today
@@ -371,7 +410,9 @@ Honest sign-out above leaves no access once each Group has handed off. The hard 
 removed from the account while someone else holds it (stolen) and keeps it
 away from the person's other devices. Three modes:
 
-- **F3, the default: the server checks the account list.** Each
+- **F3, decided: the server checks the account list.** The grace is 24 h, so
+  a dropped computer keeps at most 48 h of offline access in total (24 h list
+  lifetime plus 24 h grace). Each
   account-registered device binds its Net identity at registration (a new
   Net typed record, `mousse-account-groups-device-v1`, in which the identity
   key signs the Groups device key and Group id) and then presents, on every
@@ -402,8 +443,8 @@ away from the person's other devices. Three modes:
     cannot read private replies from that window; it reads again from the
     first epoch after it recovers (the next send moves the epoch, as for any
     change in sealed devices). Whether to reseal the missed window to it is
-    decision 6. A dropped computer therefore
-  loses access at most one list lifetime (24 h) plus the grace after removal,
+    decision 5. A dropped computer therefore
+  loses access at most 48 h after removal (24 h list lifetime plus 24 h grace),
   even if no other device of the member ever comes online; a person who uses
   one computer alone keeps access as long as that computer reaches Plus.
   Cost: the server learns the account id and the whole Plus list (every
@@ -412,15 +453,16 @@ away from the person's other devices. Three modes:
   freshness (never for admission); a Plus outage longer than 24 h plus the
   grace suspends the member's account devices in every Group, as it ends
   account grants in Net (§5.3).
-- **F2: siblings renew a lease.** Another device of the member renews each
+- **F2 (not chosen): siblings renew a lease.** Another device of the member renews each
   account device at least every N days; the server learns nothing about the
   account. A person who uses one computer for longer than N days while the
   others stay off loses access on it.
-- **F1: no bound.** A dropped computer keeps access until another device of
+- **F1 (not chosen): no bound.** A dropped computer keeps access until another device of
   the member or a Group admin revokes it.
 
 F3 is the only mode that meets the rule both for a stolen computer and for a
-person who uses one computer alone. F2 and F1 are deviations (see below).
+person who uses one computer alone. The owner chose F3 with a 24 h grace.
+F2 and F1 are not part of the design.
 
 ### 5. Sign-out on the owner's last device
 
@@ -641,7 +683,7 @@ Settled by §§1-7; listed here only to size the work.
   Group data.
 - **Android:** a client app, not a computer: it needs Allow on each computer (§15), and
   Groups slots are defined only between computers, so it is not included in
-  this design and keeps add-device (decision 5).
+  this design and keeps add-device (decision 4).
 
 ## Tests
 
@@ -770,16 +812,20 @@ Lifecycle, end to end with a Plus stand-in and helpers:
 
 ## Deviations the owner may choose
 
-Each relaxes the rule; none is in the default.
+Each relaxes the rule; none is in the design. Freshness relaxations (F2, F1,
+or exempting a single computer from F3) are excluded by the owner's F3
+decision and the linking rule.
 
 | Deviation | What it buys | What it costs |
 |---|---|---|
-| F2 sibling lease instead of F3 | the server learns no account data and does not trust Plus for anything | a person using one computer alone for more than N days loses access on it |
-| F1 no bound | no account data, no outages | a stolen computer removed from the account keeps access until another device or an admin acts |
 | A per-computer switch for inclusion | the person can keep a computer out | that computer is not part of the member, against "every computer" |
 | A Group-owner opt-out | an owner can refuse account devices | members of that Group add devices by hand |
 | Keep the owner device on forced unlink | the Group keeps a working owner | the unlinked computer keeps owner access |
-| F3 exempt when the account has one computer | a single computer survives Plus outages | a stolen single computer removed from the account keeps access |
+
+## Decided
+
+- **Freshness:** F3, grace 24 h, so at most 48 h of offline access in total.
+- **Linking:** the linking rule above.
 
 ## Decisions for the owner
 
@@ -788,18 +834,14 @@ Each relaxes the rule; none is in the default.
    a computer that joins every Group of the member. Required by the rule;
    the alternative is one Allow on an existing computer per new computer
    (like phones, §15), which breaks "no extra approval".
-2. **Freshness mode.** F3 (default; meets the rule; the server sees the
-   account list and trusts Plus for freshness; a long Plus outage suspends
-   account devices), F2 with N days, or F1. If F3: the grace after `not
-   after` (proposed 24 h, so at most 48 h in all).
-3. **Owner's last device on forced unlink:** delete its keys and lose the
+2. **Owner's last device on forced unlink:** delete its keys and lose the
    Group's owner (default, no access kept), or keep the owner device.
-4. **Any other deviation** from the table above.
-5. **Phones:** keep add-device for Android (proposed), or design phone
+3. **Any other deviation** from the table above.
+4. **Phones:** keep add-device for Android (proposed), or design phone
    inclusion separately.
-6. **Private replies missed while suspended (F3):** leave them unreadable on
+5. **Private replies missed while suspended (F3):** leave them unreadable on
    that device (proposed), or have another device reseal that window to it.
-7. **Sign out now:** offer it while the handoff waits (proposed, with a
+6. **Sign out now:** offer it while the handoff waits (proposed, with a
    warning), or allow only Wait and the §5 choices.
 
 ## Risks
