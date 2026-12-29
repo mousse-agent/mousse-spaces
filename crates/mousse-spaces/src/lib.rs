@@ -920,7 +920,9 @@ async fn session(
         );
         let kind = frame.kind.clone();
         let frame_group = frame.group;
-        let linking = kind == "auth" && spaces_core::wire::account::adds_device(&frame.body);
+        let revoking = kind == "auth" && spaces_core::wire::account::revokes_device(&frame.body);
+        let linking =
+            revoking || (kind == "auth" && spaces_core::wire::account::adds_device(&frame.body));
         let reply_limit = Frame::reply_limit(&frame.kind);
         // Serialize response release with mutations. No successful revocation
         // can overtake an older authorized response queued for this socket.
@@ -931,6 +933,8 @@ async fn session(
         let fence = match (frame.kind.as_str(), group) {
             // Removing an account device revokes it, as a command may.
             ("command" | "account.remove", Some(group)) => Some(fences.get(group)),
+            // A revoke statement narrows access before any session exists.
+            ("auth", None) if revoking => frame.group.map(|g| fences.get(g)),
             _ => None,
         };
         let barrier = match &fence {
@@ -989,7 +993,8 @@ async fn session(
         {
             hooks.changed(group);
         }
-        // A redeemed device ticket added a device before any session existed.
+        // A redeemed device ticket or a revoke statement changed the Group's
+        // devices before any session existed.
         if let (true, true, Some(group)) = (linking, committed, frame_group) {
             changes.notify(group);
             hooks.changed(group);
