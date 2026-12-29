@@ -598,7 +598,7 @@ for that member and tag.
 |---|---|---|---|
 | `RegisterAccountDevice{tag, tag key id, revoke statement}` | session of an active device of the member; tag key id equals the member's (or none yet) | tag bound to the caller's device, statement stored | same answer |
 | `IssueDeviceTicket{tag, id, hash}` | session of an active registered device; tag not removed and not bound | open ticket under the given ID; replaces the issuer's earlier open ticket for that tag | same ID and hash: the same ticket; same ID, other hash: `denied` |
-| `Login::DeviceTicket{member, ticket, secret}` | ticket open; issuer active; member active; tag not removed and not bound; key new (`new_key`) | device inserted; tag bound to it; ticket `consumed` with `consumed by = key` and the device id; the tag's other open tickets `void` | same key and secret: the same device and session; another key: `denied`; no such ID: `ticket_unknown`, nothing stored |
+| `Login::DeviceTicket{member, ticket, secret, list, chain, binding}` | ticket open; issuer active; member active; tag not removed and not bound; key new (`new_key`); the list verifies under the member's pinned chain, passes the order rule and names the identity that `binding` (`mousse-account-groups-device-v1`) ties to this key; otherwise nothing is stored | device inserted, fresh until `not after` + grace; tag bound to it; ticket `consumed` with `consumed by = key` and the device id; the tag's other open tickets `void` | same key and secret: the same device and session; another key: `denied`; no such ID: `ticket_unknown`, nothing stored |
 | `RemoveAccountDevice{tag}` | session of an active device of the member | open tickets for the tag `withdrawn`; the bound device revoked (`forget_device`); tag `removed` | no-op |
 | `Login::RevokeStatement{statement, handoff, check, plan}` | signature valid for that device's key; with `handoff: true`, the handoff condition holds after the revocation | with `check: true`: evaluates the state after `plan` (`none`, `transfer`, `delete`) and answers `ready` or why not, nothing changes; otherwise the device is revoked as `RevokeDevice` and its open tickets `void`, or `handoff_needed` and nothing changes | `revoked` |
 | `Login::AccountOpen{list, chain}` (F3) | signed login proof; device registered, not revoked; member active; list verifies under the pinned chain, passes the order rule and names the device | list applied; `fresh until` advanced; session opened only if fresh | same list: same result |
@@ -686,6 +686,40 @@ Settled by §§1-7; listed here only to size the work.
   this design and keeps add-device (decision 4).
 
 ## Tests
+
+Linking-rule regression tests (each names the rule it guards):
+
+- **Rules 1-2:** two devices that join the same Group with the same display
+  name, the same device name, from the same IP address and with no linkage
+  are separate members: separate member IDs, roles and channel rights; a
+  role or right given to one does not reach the other; a bot of one is not
+  listed for, usable by or removable by the other.
+- **Rule 3:** a device named on a verified account list but holding no
+  ticket gets no session for the member; a ticket redeemed by a device whose
+  F3 list does not name it opens no session; a ticket for one member cannot
+  bind a device to another member.
+- **Rules 3, 6:** a withdrawn, void or consumed ticket grants nothing and
+  stores nothing (tickets have no time expiry, §2; a ticket ends only by
+  being consumed, withdrawn or voided).
+- **Rule 4:** a Plus outage longer than the grace suspends account devices
+  in every Group; while suspended they get no session and no later epoch
+  key, and no other path (add-device approval without a code, matching
+  attributes, a sibling's session) restores access; they recover only with
+  a fresh list through `Login::AccountOpen`.
+- **Rule 4:** an expired list, a stale list (lower order, or the same order
+  with an earlier `not after`), an inconsistent list (the same order with
+  other members) and a list for another account are refused and change
+  nothing.
+- **Rule 5:** add-device still requires the member's own active device to
+  approve after the comparison code; no account state lets a request skip
+  it.
+- **Rule 6:** a device unlinked from the account list, kept away from every
+  other device of the member, is suspended within 48 h (24 h list lifetime
+  plus 24 h grace) and never shares membership afterwards; once another
+  device sees the change it is revoked.
+- **Rule 6:** a computer that links again after removal has a new endpoint
+  id and tag; its old tickets and tag stay removed, and it joins only by
+  redeeming a fresh ticket.
 
 Focused store and server tests, before broad runs:
 
