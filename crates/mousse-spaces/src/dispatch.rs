@@ -1117,7 +1117,9 @@ impl Engine {
                     }
                     (Backend::Standalone { store, creator, .. }, None) => {
                         if !matches!(proof.login(), Login::Creator) {
-                            store.remote(proof)?
+                            store
+                                .remote(proof)
+                                .map_err(|e| standing(store, proof, *features, now, e))?
                         } else {
                             let signed = single(&r.body)?;
                             let creator = *creator.get().ok_or(wire::Invalid)?;
@@ -1735,7 +1737,7 @@ impl Engine {
                     Ok(session) => opened(&session, "standalone")?,
                     Err(denied) => {
                         let Ok(d) = store.departed(&proof) else {
-                            return Err(denied.into());
+                            return Err(standing(store, &proof, features, now, denied).into());
                         };
                         *state = State::Departed(proof, None);
                         return Ok(("ok", departed_body(&d, "standalone")));
@@ -1787,7 +1789,9 @@ impl Engine {
             Login::AccountOpen(_) => {
                 ensure(features.account_devices)?;
                 ensure(creator.is_none_or(|c| proof.actor() != c))?;
-                let session = store.account_open(self.backend.account()?, &proof, now)?;
+                let session = store
+                    .account_open(self.backend.account()?, &proof, now)
+                    .map_err(|e| standing(store, &proof, features, now, e))?;
                 opened(&session, "standalone")?
             }
             Login::RevokeStatement(_) => {
@@ -1856,6 +1860,30 @@ fn opened(session: &RemoteSession<'_>, mode: &str) -> Result<Vec<u8>> {
         (6, Uint(view.revision)),
         (7, text(mode)),
     ]))
+}
+
+/// A refused account device learns why, `suspended` or `revoked`, only on
+/// a client that declared `account-devices` and only after its own proof
+/// verified; every other caller keeps the original refusal
+/// (`access_denied`).
+fn standing(
+    store: &Service,
+    proof: &Proof,
+    features: Features,
+    now: u64,
+    refused: spaces_store::Error,
+) -> spaces_store::Error {
+    let named = match (features.account_devices, proof.group()) {
+        (true, Some(group)) => store
+            .device_standing(group, proof.actor(), now)
+            .ok()
+            .flatten(),
+        _ => None,
+    };
+    match named {
+        Some(refusal) => spaces_store::Error::Account(refusal),
+        None => refused,
+    }
 }
 
 /// Managed `initialize` and `open`. Every other login is refused here.

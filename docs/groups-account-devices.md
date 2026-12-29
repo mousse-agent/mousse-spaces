@@ -890,6 +890,10 @@ Settled by §§1-7; listed here only to size the work.
   close the socket with nothing stored. There is no total size cap.
   `account.refresh` takes its list inline only; a larger list renews through
   `account.open`.
+- A device refused a session learns why, `suspended` or `revoked`, only
+  after its own proof verified and only on a client that declared
+  `account-devices`; any other caller, and any unknown key, gets
+  `access_denied`.
 - The server echoes `account-devices` only when its Net checks are in place.
   `spaces_store::AccountVerifier` has one method per `mousse-net-core`
   function of mousse-net#231 (`KeyPin::first_use`/`advance`,
