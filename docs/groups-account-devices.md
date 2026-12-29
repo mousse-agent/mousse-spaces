@@ -49,7 +49,8 @@ any other text in this document.
    enough.
 4. **No implicit linking and no fallback during outages.** When Plus or the
    account list is unreachable, a device never gains another device's
-   membership or rights. A suspended account device stays suspended until a
+   membership or rights except through a verified list still within its own
+   lifetime, as below; nothing else substitutes for one. A suspended account device stays suspended until a
    fresh list verifies (F3) and never falls back to a looser rule. An
    expired, stale, inconsistent or foreign list is refused and changes
    nothing. **New linking** (`Login::DeviceTicket`) requires a list within
