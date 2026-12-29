@@ -5,7 +5,8 @@
 //! `invite [<spaceIdHex>]`, `show [<spaceIdHex>]` or `join <locator>`.
 //! Requests to Plus are `<path> <hex>` lines on stdout; `invite`, `show` and
 //! `join` end with one JSON line that starts with `{`. A refused operation
-//! prints `{"error":"<code>"}` and exits with status 1.
+//! prints `{"error":"<code>"}` and exits with status 1; a short or missing
+//! reply from the driver prints `{"error":"bridge"}`.
 use mousse_net_core::cbor::{
     self, Fields,
     Value::{Bytes, Map, Text, Uint},
@@ -17,21 +18,42 @@ use std::{
     env, fs,
     io::{self, Read, Write},
     path::PathBuf,
+    sync::atomic::{AtomicBool, Ordering},
 };
+
+/// Set when the driver's reply was short or missing: whatever the library
+/// makes of it, the probe reports `bridge`.
+static BRIDGE_FAILED: AtomicBool = AtomicBool::new(false);
+
+/// One driver reply: 2-byte status, 4-byte length, then that many bytes.
+/// The length is untrusted, so the body is read as it comes, never
+/// allocated up front. `None` on EOF or a short read.
+fn read_reply(input: &mut impl Read) -> Option<(u16, Vec<u8>)> {
+    let mut header = [0; 6];
+    input.read_exact(&mut header).ok()?;
+    let status = u16::from_be_bytes([header[0], header[1]]);
+    let len = u32::from_be_bytes([header[2], header[3], header[4], header[5]]);
+    let mut answer = Vec::new();
+    input.take(u64::from(len)).read_to_end(&mut answer).ok()?;
+    (answer.len() as u64 == u64::from(len)).then_some((status, answer))
+}
 
 async fn post(path: &'static str, body: Vec<u8>) -> Option<(u16, Vec<u8>)> {
     println!("{path} {}", hex::encode(body));
     io::stdout().flush().unwrap();
-    let mut header = [0; 6];
-    io::stdin().read_exact(&mut header).unwrap();
-    let status = u16::from_be_bytes(header[..2].try_into().unwrap());
-    let mut answer = vec![0; u32::from_be_bytes(header[2..].try_into().unwrap()) as usize];
-    io::stdin().read_exact(&mut answer).unwrap();
-    Some((status, answer))
+    let reply = read_reply(&mut io::stdin().lock());
+    if reply.is_none() {
+        BRIDGE_FAILED.store(true, Ordering::SeqCst);
+    }
+    reply
 }
 
 /// Print the result line, or the error code and exit non-zero.
 fn finish(result: Result<Value, String>) {
+    let result = match result {
+        _ if BRIDGE_FAILED.load(Ordering::SeqCst) => Err("bridge".to_owned()),
+        other => other,
+    };
     match result {
         Ok(value) => println!("{value}"),
         Err(code) => {
@@ -62,13 +84,19 @@ async fn target(p: &mut Profile, space: Option<&str>) -> Result<Value, String> {
             _ => break,
         }
     }
+    pick(&groups, space)
+}
+
+/// The listed Group a probe acts on. A given Space ID must match a listed
+/// row: no other Group stands in for it. Without one, the only Group, or
+/// else the one named "Team" (already-joined Groups list no Space ID).
+fn pick(groups: &[Value], space: Option<&str>) -> Result<Value, String> {
     let named = || groups.iter().find(|g| g["name"] == "Team").cloned();
     let picked = match space {
         Some(space) => groups
             .iter()
             .find(|g| g["spaceId"].as_str() == Some(space))
-            .cloned()
-            .or_else(named),
+            .cloned(),
         None if groups.len() == 1 => groups.first().cloned(),
         None if groups.is_empty() => None,
         None => Some(named().ok_or("ambiguous")?),
@@ -99,12 +127,15 @@ async fn invite(p: &mut Profile, group: Value) -> mousse_spaces_client::Result<V
 /// Discovery as the desktop runs it: page Plus's `/v1/spaces/list` and hand
 /// the active Spaces to `groups.hosted.sync`, which records them without a
 /// device key. A fresh profile on the same account then lists the Group
-/// (unnamed: Plus has no names), and opening it enrolls a key. Plus marks new-device enrollment with `3: 1` on
-/// the first page; without it the desktop syncs nothing, and so does this.
+/// (unnamed: Plus has no names), and opening it enrolls a key. Plus marks
+/// new-device enrollment with `3: 1` on the first page; without it the
+/// desktop syncs nothing, and so does this. The cursor is followed to the
+/// end; a repeated or malformed one is a `paging` error, never a partial
+/// sync.
 async fn discover(p: &mut Profile) -> Result<(), String> {
     let unavailable = |_| "unavailable".to_owned();
-    let (mut spaces, mut cursor, mut seen, mut complete) = (vec![], None, vec![], false);
-    for page in 0..32 {
+    let (mut spaces, mut cursor, mut seen) = (vec![], None, std::collections::HashSet::new());
+    for page in 0.. {
         let mut fields = vec![];
         if let Some(cursor) = &cursor {
             fields.push((1, Bytes(Vec::clone(cursor))));
@@ -118,7 +149,6 @@ async fn discover(p: &mut Profile) -> Result<(), String> {
             return Err(reply.text(1).unwrap_or_else(|_| "unavailable".into()));
         }
         if page == 0 && reply.optional(3) != Some(Uint(1)) {
-            complete = true;
             break;
         }
         for entry in reply.array(1).map_err(unavailable)? {
@@ -143,18 +173,14 @@ async fn discover(p: &mut Profile) -> Result<(), String> {
             spaces.push(space);
         }
         match reply.optional(2) {
-            None => {
-                complete = true;
-                break;
-            }
-            Some(Bytes(next)) if next.len() == 16 && !seen.contains(&next) => {
-                seen.push(next.clone());
+            None => break,
+            Some(Bytes(next)) if next.len() == 16 && seen.insert(next.clone()) => {
                 cursor = Some(next);
             }
-            Some(_) => break,
+            Some(_) => return Err("paging".into()),
         }
     }
-    let input = json!({"spaces":spaces,"complete":complete}).to_string();
+    let input = json!({"spaces":spaces,"complete":true}).to_string();
     p.request(Operation::HostedSync, &input)
         .await
         .map(drop)
@@ -346,7 +372,9 @@ async fn main() {
         }
 
         "join" => {
-            let locator = env::args().nth(3).unwrap();
+            let Some(locator) = env::args().nth(3) else {
+                return finish(Err("usage: group_probe <dir> join <locator>".into()));
+            };
             finish(join(&mut p, &locator).await)
         }
         "invite" | "show" => {
@@ -363,5 +391,46 @@ async fn main() {
             finish(result.map_err(|e| e.code().into()))
         }
         _ => panic!(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_given_space_id_never_falls_back_to_the_name() {
+        let team = json!({"groupId":"g1","name":"Team"});
+        let found = json!({"groupId":"g2","spaceId":"aa","name":"Group aa"});
+        let groups = [team.clone(), found.clone()];
+        assert_eq!(pick(&groups, Some("aa")), Ok(found));
+        assert_eq!(pick(&groups, Some("bb")), Err("not_found".into()));
+        assert_eq!(pick(&groups, None), Ok(team.clone()));
+        assert_eq!(
+            pick(std::slice::from_ref(&team), Some("bb")),
+            Err("not_found".into())
+        );
+        let other = json!({"groupId":"g3","name":"Other"});
+        let unnamed = [other.clone(), json!({"groupId":"g4"})];
+        assert_eq!(pick(&unnamed, None), Err("ambiguous".into()));
+        assert_eq!(pick(&[], None), Err("not_found".into()));
+    }
+
+    #[test]
+    fn a_short_reply_is_refused_without_trusting_its_length() {
+        let reply = |len: u32, body: &[u8]| {
+            let mut bytes = 200u16.to_be_bytes().to_vec();
+            bytes.extend(len.to_be_bytes());
+            bytes.extend(body);
+            bytes
+        };
+        let read = |bytes: Vec<u8>| read_reply(&mut io::Cursor::new(bytes));
+        assert_eq!(read(reply(2, b"ok")), Some((200, b"ok".to_vec())));
+        assert_eq!(read(reply(0, b"")), Some((200, vec![])));
+        assert_eq!(read(reply(3, b"ok")), None);
+        // A huge claimed length with nothing behind it: no allocation, no panic.
+        assert_eq!(read(reply(u32::MAX, b"x")), None);
+        assert_eq!(read(vec![0, 200, 0]), None);
+        assert_eq!(read(vec![]), None);
     }
 }
