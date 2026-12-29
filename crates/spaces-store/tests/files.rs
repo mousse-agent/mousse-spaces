@@ -797,3 +797,29 @@ fn a_purged_file_message_still_answers_its_exact_retry_and_refuses_a_changed_one
         Err(Policy(Conflict))
     ));
 }
+
+#[test]
+fn a_file_message_is_never_refused_on_usage() {
+    let root = tempfile::tempdir().unwrap();
+    let mut store = Service::open(root.path()).unwrap();
+    let g = setup(&mut store);
+    let jo = store.session(g.group, &key(2)).unwrap();
+    let t = now();
+    let a = photo();
+    let ua = upload(&jo, g.general, "p.jpg", &a, t);
+    // A policy far below what the Group holds, and read-only.
+    let policy = spaces_store::GroupLimits {
+        version: 1,
+        max_people: 10,
+        max_bytes: 1,
+        read_only: true,
+    };
+    store.set_limits(g.group, policy).unwrap();
+    let signed = message(&g, g.general, 3, &fallback_text(1), t);
+    let files = record(&signed, &[("p.jpg", &a)], true);
+    let before = store.usage(g.group).unwrap().logical_bytes;
+    let ack = jo.send_files(&signed, None, &files, &[ua], t).unwrap();
+    assert_eq!(ack.seq, 1);
+    assert!(store.usage(g.group).unwrap().logical_bytes > before);
+    assert_eq!(read_all(&jo, g.general, [3; 16], 0, t), a);
+}
