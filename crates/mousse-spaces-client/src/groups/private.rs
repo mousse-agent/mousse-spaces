@@ -92,7 +92,8 @@ fn with<T>(f: impl FnOnce(&mut BTreeMap<String, Authority>) -> T) -> Option<T> {
 }
 
 /// Held by a watch whose server echoed `private-v0`: a fresh offer, which
-/// verifies the Group. Dropped when the watch ends.
+/// verifies the Group once its owner is proven unchanged. Dropped when the
+/// watch ends.
 pub(super) struct Verified {
     handle: String,
     /// Changes when the Group's authority is revoked.
@@ -102,7 +103,11 @@ pub(super) struct Verified {
 }
 
 impl Verified {
-    pub(super) fn new(handle: &str) -> Self {
+    /// A watch began on a server that echoed `private-v0`. `proven`: its
+    /// owner was proven unchanged since the genesis on that session, which
+    /// verifies the Group now. Unproven, the watch only counts as live (as
+    /// after a revocation) until [`offered`] sees the proof.
+    pub(super) fn new(handle: &str, proven: bool) -> Self {
         // A watch start or resume: a new chance for the per-Group proof.
         next_proof(handle);
         let (revoked, features) = with(|map| {
@@ -113,7 +118,7 @@ impl Verified {
                 features: tokio::sync::watch::channel(0).0,
             });
             a.watches += 1;
-            a.verified = true;
+            a.verified |= proven;
             (a.revoked.subscribe(), a.features.subscribe())
         })
         .unwrap_or_else(|| {
@@ -2163,7 +2168,7 @@ mod tests {
     #[test]
     fn a_refused_proof_is_remembered_only_until_the_next_watch_event() {
         let h = "h-proof";
-        let mut w = Verified::new(h);
+        let mut w = Verified::new(h, true);
         assert!(!refused(h));
         proven(h, true);
         // Success is never remembered.
@@ -2180,7 +2185,7 @@ mod tests {
         revoke(h);
         assert!(!refused(h));
         proven(h, false);
-        let w2 = Verified::new(h);
+        let w2 = Verified::new(h, true);
         assert!(!refused(h));
         drop((w, w2));
     }
@@ -2211,7 +2216,7 @@ mod tests {
              INSERT INTO group_asks_received VALUES('left',x'00'), ('kept',x'00');",
         )
         .unwrap();
-        let w = Verified::new("left");
+        let w = Verified::new("left", true);
         assert!(verified("left"));
         forget(&db, "left").unwrap();
         for table in [
@@ -2241,7 +2246,7 @@ mod tests {
     #[test]
     fn watch_loss_hides_live_private_data_but_is_never_taken_for_an_outage() {
         let h = "h-loss";
-        let w = Verified::new(h);
+        let w = Verified::new(h, true);
         assert!(verified(h));
         // What a watch does when it ends with an error: revoke, then let go.
         revoke(h);
@@ -2251,7 +2256,7 @@ mod tests {
         // Nothing records the loss as a refused or unavailable proof: the
         // next verified watch proves availability afresh.
         assert!(!refused(h));
-        let again = Verified::new(h);
+        let again = Verified::new(h, true);
         assert!(verified(h) && !refused(h));
         drop(again);
     }
@@ -2260,8 +2265,8 @@ mod tests {
     fn private_is_offered_only_while_a_verified_watch_runs() {
         let h = "h-test";
         assert!(!verified(h));
-        let a = Verified::new(h);
-        let b = Verified::new(h);
+        let a = Verified::new(h, true);
+        let b = Verified::new(h, true);
         assert!(verified(h));
         drop(a);
         assert!(verified(h));
@@ -2272,7 +2277,7 @@ mod tests {
     #[test]
     fn a_revocation_refuses_until_a_fresh_offer_and_tells_every_watch() {
         let h = "h-revoke";
-        let mut w = Verified::new(h);
+        let mut w = Verified::new(h, true);
         w.revoked.borrow_and_update();
         revoke(h);
         assert!(!verified(h));
@@ -2296,12 +2301,35 @@ mod tests {
     }
 
     #[test]
+    fn a_watch_begun_before_the_genesis_verifies_once_the_owner_is_proven() {
+        let h = "h-early";
+        // The watch began while the server held no genesis: live, unverified.
+        let w = Verified::new(h, false);
+        assert!(!verified(h));
+        // Still no genesis (the owner counts as changed): nothing is granted.
+        assert_eq!(offered(h, true, false), Err(OWNER_CHANGED));
+        assert!(!verified(h));
+        // No longer echoed: nothing either.
+        assert_eq!(offered(h, false, true), Err(UNSUPPORTED));
+        assert!(!verified(h));
+        // The genesis is stored and the owner proven unchanged: verified.
+        assert_eq!(proven_offer(h), (&METHODS[..], Some(true)));
+        assert!(verified(h));
+        // A later unproven watch takes nothing from it.
+        let later = Verified::new(h, false);
+        assert!(verified(h));
+        drop(later);
+        drop(w);
+        assert!(!verified(h));
+    }
+
+    #[test]
     fn private_is_never_reported_without_its_methods() {
         let h = "h-unwatched";
         // Proven, but no live watch: neither the methods nor `private: true`.
         assert_eq!(proven_offer(h), (&[][..], None));
         assert!(!verified(h));
-        let w = Verified::new(h);
+        let w = Verified::new(h, true);
         assert_eq!(proven_offer(h), (&METHODS[..], Some(true)));
         drop(w);
         assert_eq!(proven_offer(h), (&[][..], None));
