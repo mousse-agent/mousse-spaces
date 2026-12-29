@@ -140,10 +140,10 @@ so identities of messages without files do not depend on this proposal shipping.
 Announced together, per Group, when the server echoed `files-v1`.
 
 ```jsonc
-// groups.files.begin: start or resume one file. Same group, channel, sha256 and size from the same device
-// returns the same upload and the bytes already stored.
+// groups.files.begin: start or resume one file. Same group, channel, sha256, size, name and type from the same
+// device returns the same upload and the bytes already stored. Another name or type gets its own upload.
 {"groupId":"…","channelId":"…","name":"photo.jpg","type":"image/jpeg","size":"1048576","sha256":"<hex>"}
-→ {"uploadId":"<hex>","offset":"262144"}
+→ {"uploadId":"<hex>","offset":"262144","complete":false}
 
 // An empty file (size "0") answers offset "0" and is complete with no part.
 
@@ -151,7 +151,7 @@ Announced together, per Group, when the server echoed `files-v1`.
 {"uploadId":"<hex>","offset":"262144","data":"<base64>"}
 → {"uploadId":"<hex>","offset":"393216","complete":false}
 
-// groups.send gains "files": uploadIds in order. "text" may be blank only when files is not empty.
+// groups.send gains "files": uploadIds in order; an ID may repeat (the same file attached twice). "text" may be blank only when files is not empty.
 {"groupId":"…","channelId":"…","clientMessageId":"…","text":"","mentions":[],"files":["<uploadId>", …]}
 → unchanged receipt. Every upload must be complete and match its hash, else "invalid_request" and nothing commits.
 
