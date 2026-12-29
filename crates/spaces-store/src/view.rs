@@ -77,10 +77,14 @@ const VISIBLE: &str = "(c.is_general
     OR EXISTS(SELECT 1 FROM channel_members WHERE channel_id=c.id AND member_id=?1)
     OR EXISTS(SELECT 1 FROM channel_bots WHERE channel_id=c.id AND bot_id=?2))";
 
-fn page_sql() -> String {
+/// A page of channels other than `general`, by name. The first page and
+/// the next ones are separate statements: a cursor that may be NULL would
+/// make SQLite read the name index from its start on every page.
+fn page_sql(continued: bool) -> String {
+    let from = if continued { "AND c.name>?3" } else { "" };
     format!(
         "SELECT c.id,c.name,c.is_general,c.creator FROM channels c
-         WHERE NOT c.is_general AND (?3 IS NULL OR c.name>?3) AND {VISIBLE}
+         WHERE NOT c.is_general {from} AND {VISIBLE}
          ORDER BY c.name LIMIT ?4"
     )
 }
@@ -146,14 +150,21 @@ impl Principal {
                 |r| self.row(r),
             )?);
         }
-        let from = after.filter(|c| !c.general).map(|c| c.name.as_str());
         let left = take - out.len() as i64;
-        out.extend(rows(
-            db,
-            &page_sql(),
-            params![member, bot, from, left],
-            |r| self.row(r),
-        )?);
+        out.extend(match after.filter(|c| !c.general) {
+            Some(c) => rows(
+                db,
+                &page_sql(true),
+                params![member, bot, c.name, left],
+                |r| self.row(r),
+            )?,
+            None => rows(
+                db,
+                &page_sql(false).replace("?4", "?3"),
+                params![member, bot, left],
+                |r| self.row(r),
+            )?,
+        });
         Ok(out)
     }
 
@@ -342,10 +353,22 @@ mod tests {
                 })
                 .unwrap()
         };
-        let page = plan(&page_sql());
-        assert!(page.iter().any(|p| p.contains("INDEX")), "{page:?}");
-        assert!(!page.iter().any(|p| p.contains("TEMP B-TREE")), "{page:?}");
-        assert!(!page.iter().any(|p| p == "SCAN c"), "{page:?}");
+        // A next page starts at its cursor: a range search, never a scan.
+        let next = plan(&page_sql(true));
+        assert!(
+            next.iter()
+                .any(|p| p.starts_with("SEARCH c USING INDEX") && p.contains("name>?")),
+            "{next:?}"
+        );
+        assert!(!next.iter().any(|p| p.starts_with("SCAN c")), "{next:?}");
+        assert!(!next.iter().any(|p| p.contains("TEMP B-TREE")), "{next:?}");
+        // The first page reads the index from its start, without sorting.
+        let first = plan(&page_sql(false));
+        assert!(first.iter().any(|p| p.contains("INDEX")), "{first:?}");
+        assert!(
+            !first.iter().any(|p| p.contains("TEMP B-TREE")),
+            "{first:?}"
+        );
         let one = plan(&one_sql().replace("?3", "?4"));
         assert!(one.iter().any(|p| p.starts_with("SEARCH c")), "{one:?}");
     }
