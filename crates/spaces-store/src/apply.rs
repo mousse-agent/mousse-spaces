@@ -8,7 +8,7 @@ use rusqlite::{params, OptionalExtension, TransactionBehavior};
 use spaces_core::{
     Command::{self, *},
     Error::*,
-    PublicKey, Selection, MAX_CHANNELS,
+    PublicKey, Selection,
 };
 
 #[derive(Debug, PartialEq)]
@@ -724,7 +724,6 @@ fn save_channel(db: &Connection, actor: Id, current: Option<Id>, spec: Selection
         db.execute("DELETE FROM channel_bots WHERE channel_id=?", [channel])?;
         channel
     } else {
-        capacity(db, "SELECT count(*) FROM channels", MAX_CHANNELS)?;
         let channel = random_id()?;
         db.execute(
             "INSERT INTO channels(id,name,is_general,creator) VALUES(?,?,0,?)",

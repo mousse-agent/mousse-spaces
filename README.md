@@ -561,8 +561,8 @@ owner "$group" apply "$revoke_op" "$rev" revoke "$device"
 - `show` and `info` return the current revision. After `stale_revision`, reload
   and review the selection before submitting a fresh operation. Channel edits
   replace the complete name, member list and bot list atomically. Include
-  yourself. Use `-` for no bots. A Group takes any number of members and bots,
-  and up to 256 channels including `general`.
+  yourself. Use `-` for no bots. A Group takes any number of members, bots
+  and channels.
 - Only an included creator or included owner/admin may change a private
   channel. A forced removal can leave it without a manager. The owner can
   promote an existing participant through `Command::SetAdmin` in the store API.
