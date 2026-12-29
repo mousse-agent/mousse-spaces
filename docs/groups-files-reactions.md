@@ -28,6 +28,13 @@ in this fixed order up to 16: `unbounded-v1`, `device-request-pages`, watch-chan
 once with all names. A server release that adds `files-v1` or `reactions-v1` also lifts the 16-name check and
 echoes `hello-names-v1`.
 
+## Bridge operation names
+
+Every desktop up to now refuses a bridge whose `CAPABILITIES` list has more than 128 names, and then no Groups work.
+`main` has 120. Reactions add 2 (`groups.reactions`, `groups.react`) and files add 3 (`groups.files.begin`, `.part`,
+`.read`): 125. #152's `groups.unbounded` and `groups.long-body` would make 127. New fields on existing operations
+(such as `files` on `groups.send`) add no name. More names need a raised desktop limit first.
+
 ## Reactions
 
 ### Rules
