@@ -1,10 +1,11 @@
 //! Loopback integration with Plus's account test. Only the parent holds
 //! the HTTP session. The embedded profile talks directly to the WSS node.
 //!
-//! `group_probe <dir> <action>`. Requests to Plus are `<path> <hex>` lines on
-//! stdout; `invite`, `join <locator>` and `show` end with one JSON line that
-//! starts with `{`. A refused operation prints `{"error":"<code>"}` and exits
-//! with status 1.
+//! `group_probe <dir> <action>`, where the action is `initialize`, `delete`,
+//! `invite [<spaceIdHex>]`, `show [<spaceIdHex>]` or `join <locator>`.
+//! Requests to Plus are `<path> <hex>` lines on stdout; `invite`, `show` and
+//! `join` end with one JSON line that starts with `{`. A refused operation
+//! prints `{"error":"<code>"}` and exits with status 1.
 use mousse_net_core::cbor::{
     self, Fields,
     Value::{Bytes, Map, Text, Uint},
@@ -41,29 +42,45 @@ fn finish(result: Result<Value, String>) {
     }
 }
 
-/// The Group named "Team" in this profile's list, after `discover`.
-async fn team(p: &mut Profile) -> mousse_spaces_client::Result<Value> {
+/// The target Group in this profile's list, after `discover`. Plus lists
+/// Spaces without names, so a discovered Group is picked by its Space ID, or
+/// as the only Group listed, never by name. Already-joined Groups list no
+/// Space ID: for them the name "Team" is the fallback.
+async fn target(p: &mut Profile, space: Option<&str>) -> Result<Value, String> {
     // The list comes a page at a time; discovered Groups are on the last.
-    let mut input = json!({});
+    let (mut groups, mut input) = (vec![], json!({}));
     loop {
-        let list = p
+        let mut list = p
             .plus_request("groups.list", &input.to_string(), post)
-            .await?;
-        let groups = list["groups"].as_array().into_iter().flatten();
-        if let Some(group) = groups.into_iter().find(|g| g["name"] == "Team") {
-            return Ok(group.clone());
+            .await
+            .map_err(|e| e.code().to_owned())?;
+        if let Value::Array(page) = list["groups"].take() {
+            groups.extend(page);
         }
         match &list["next"] {
             Value::String(next) => input = json!({"cursor":next}),
-            _ => return Ok(Value::Null),
+            _ => break,
         }
     }
+    let named = || groups.iter().find(|g| g["name"] == "Team").cloned();
+    let picked = match space {
+        Some(space) => groups
+            .iter()
+            .find(|g| g["spaceId"].as_str() == Some(space))
+            .cloned()
+            .or_else(named),
+        None if groups.len() == 1 => groups.first().cloned(),
+        None if groups.is_empty() => None,
+        None => Some(named().ok_or("ambiguous")?),
+    };
+    picked
+        .filter(|g| g["groupId"].is_string())
+        .ok_or_else(|| "not_found".to_owned())
 }
 
-/// An invitation to "Team". The bridge cannot carry `groups.invite`, so the
-/// `open` pass comes through `groups.info` and the invite reuses it.
-async fn invite(p: &mut Profile) -> mousse_spaces_client::Result<Value> {
-    let group = team(p).await?;
+/// An invitation to the Group. The bridge cannot carry `groups.invite`, so
+/// the `open` pass comes through `groups.info` and the invite reuses it.
+async fn invite(p: &mut Profile, group: Value) -> mousse_spaces_client::Result<Value> {
     let id = json!({"groupId":group["groupId"]}).to_string();
     p.plus_request("groups.info", &id, post).await?;
     let expires = std::time::SystemTime::now()
@@ -79,8 +96,8 @@ async fn invite(p: &mut Profile) -> mousse_spaces_client::Result<Value> {
 
 /// Discovery as the desktop runs it: page Plus's `/v1/spaces/list` and hand
 /// the active Spaces to `groups.hosted.sync`, which records them without a
-/// device key. A fresh profile on the same account then lists "Team", and
-/// opening it enrolls a key. Plus marks new-device enrollment with `3: 1` on
+/// device key. A fresh profile on the same account then lists the Group
+/// (unnamed: Plus has no names), and opening it enrolls a key. Plus marks new-device enrollment with `3: 1` on
 /// the first page; without it the desktop syncs nothing, and so does this.
 async fn discover(p: &mut Profile) -> Result<(), String> {
     let unavailable = |_| "unavailable".to_owned();
@@ -249,10 +266,9 @@ async fn join(p: &mut Profile, locator: &str) -> Result<Value, String> {
     Err("pass_required".into())
 }
 
-/// This profile's member state in "Team". A channel is writable unless only
+/// This profile's member state in the Group. A channel is writable unless only
 /// admins post there and this member is neither owner nor admin.
-async fn show(p: &mut Profile) -> mousse_spaces_client::Result<Value> {
-    let group = team(p).await?;
+async fn show(p: &mut Profile, group: Value) -> mousse_spaces_client::Result<Value> {
     let id = json!({"groupId":group["groupId"]}).to_string();
     let info = p.plus_request("groups.info", &id, post).await?;
     let admin = matches!(info["role"].as_str(), Some("owner" | "admin"));
@@ -321,12 +337,17 @@ async fn main() {
             finish(join(&mut p, &locator).await)
         }
         "invite" | "show" => {
-            let result = match discover(&mut p).await {
+            let space = env::args().nth(3);
+            let group = match discover(&mut p).await {
+                Ok(()) => target(&mut p, space.as_deref()).await,
                 Err(code) => Err(code),
-                Ok(()) if action == "invite" => invite(&mut p).await.map_err(|e| e.code().into()),
-                Ok(()) => show(&mut p).await.map_err(|e| e.code().into()),
             };
-            finish(result)
+            let result = match group {
+                Ok(group) if action == "invite" => invite(&mut p, group).await,
+                Ok(group) => show(&mut p, group).await,
+                Err(code) => return finish(Err(code)),
+            };
+            finish(result.map_err(|e| e.code().into()))
         }
         _ => panic!(),
     }
