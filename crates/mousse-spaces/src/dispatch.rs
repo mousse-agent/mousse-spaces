@@ -622,6 +622,9 @@ fn failure(
         Some(Error::ReadersChanged) => ("readers_changed", 0),
         // Not released by the keeper to every reader; nothing was stored.
         Some(Error::Unconfirmed) => ("unconfirmed", 1),
+        // Files (`files-v1`): a request to fix, or an upload or message gone.
+        Some(Error::Request) => ("invalid_request", 0),
+        Some(Error::Gone) => ("gone", 0),
         // Preserve policy outcomes such as a valid invite reaching capacity.
         // Storage conditions are private until the session is established.
         // A lookup must never read a storage fault as proof of absence.

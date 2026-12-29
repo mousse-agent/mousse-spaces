@@ -25,6 +25,7 @@ mod files;
 mod genesis;
 mod limits;
 mod managed;
+mod message_files;
 pub use exchange::{Ack, Entry, Lookup, Page, RemoteSession};
 pub use genesis::{Authority as GroupAuthority, StoredGenesis, Transfer as OwnerTransfer};
 pub use limits::{GroupLimits, GroupUsage};
@@ -32,6 +33,7 @@ pub use managed::{
     Initialization, ManagedGrant, ManagedRoster, ManagedStore, RevokeEndpointOutcome, Settlement,
     StageReceipt, StageRequest,
 };
+pub use message_files::{FileBytes, Upload, UPLOAD_TTL};
 mod owner;
 pub use owner::{Commit, Confirm, ConfirmError};
 mod private;
@@ -80,6 +82,14 @@ pub enum Error {
     /// nothing was stored. It may be retried with the same bytes.
     #[error("unconfirmed")]
     Unconfirmed,
+    /// A file request the caller can fix: a bad name, type, size or offset,
+    /// a hash mismatch, or a send naming an upload that is not complete.
+    /// Nothing was stored.
+    #[error("invalid_request")]
+    Request,
+    /// The upload expired, or the message (and so its files) is gone.
+    #[error("gone")]
+    Gone,
 }
 pub type Result<T> = std::result::Result<T, Error>;
 

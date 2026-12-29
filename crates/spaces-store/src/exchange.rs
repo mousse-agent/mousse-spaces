@@ -1158,10 +1158,48 @@ impl Session<'_> {
         authorization: Option<&[u8]>,
         now: u64,
     ) -> Result<Ack> {
+        self.send_full(signed, meta, None, reply_to, answers, authorization, now)
+    }
+
+    /// A person's send with files (`files-v1`): the signed file record and
+    /// the upload IDs in record order. The message commits only when every
+    /// upload is complete and matches its entry; else nothing does. A retry
+    /// with the same message and the same record answers the first receipt;
+    /// with another record (or none) it is `id_conflict`.
+    pub fn send_files(
+        &self,
+        signed: &[u8],
+        meta: Option<&[u8]>,
+        record: &[u8],
+        uploads: &[Id],
+        now: u64,
+    ) -> Result<Ack> {
+        self.send_full(signed, meta, Some((record, uploads)), None, None, None, now)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn send_full(
+        &self,
+        signed: &[u8],
+        meta: Option<&[u8]>,
+        files: Option<(&[u8], &[Id])>,
+        reply_to: Option<Id>,
+        answers: Option<&mut dyn crate::Answers>,
+        authorization: Option<&[u8]>,
+        now: u64,
+    ) -> Result<Ack> {
         let (m, digest) = Message::verify(signed).map_err(|_| Denied)?;
         if m.group != self.group || m.author != self.key {
             return Err(Denied.into());
         }
+        let files = files
+            .map(|(record, uploads)| {
+                crate::message_files::Attach::verify(record, uploads, &m, digest)
+            })
+            .transpose()?;
+        let files_digest = files
+            .as_ref()
+            .map(|f| spaces_core::wire::files::MessageFiles::digest(f.signed));
         let annotation = meta
             .map(|raw| Meta::verify(raw, &m, digest))
             .transpose()
@@ -1211,6 +1249,10 @@ impl Session<'_> {
                 // The annotation is part of the message's identity: a retry
                 // that adds, drops or changes it never commits silently.
                 if hash != digest || crate::bots::stored_meta(db, &m, digest)? != annotation {
+                    return Err(Conflict.into());
+                }
+                // So is the file record. D5: joins #152's identity as slot(files).
+                if crate::message_files::stored_digest(db, m.id)? != files_digest {
                     return Err(Conflict.into());
                 }
                 return Ok(Ack {
@@ -1265,6 +1307,9 @@ impl Session<'_> {
             )?;
             if let (Some(a), Some(raw)) = (&annotation, meta) {
                 crate::bots::record(db, a, raw, &actor, digest, seq, integer(now)?)?;
+            }
+            if let Some(files) = &files {
+                crate::message_files::attach(db, &actor, &m, files, now)?;
             }
             if let Some(policy) = policy {
                 policy.check(db)?;
