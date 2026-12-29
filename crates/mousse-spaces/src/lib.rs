@@ -30,7 +30,7 @@ pub use live::{
     ISSUER_KEYS_FORMAT,
 };
 use spaces_core::{
-    wire::{Frame, MESSAGE, PATH, PROTOCOL},
+    wire::{Frame, FRAME, MESSAGE, PATH, PROTOCOL},
     PublicKey,
 };
 use spaces_store::{Service, SoftwareKey};
@@ -66,6 +66,9 @@ const SIGNING_IN: usize = 64;
 /// How long to wait before accepting again when the system has no room for
 /// another socket.
 const ACCEPT_AGAIN: Duration = Duration::from_millis(100);
+/// Largest frame a socket reads, except a file chunk or a send with its file
+/// record (`files-v1`), which may fill a whole `FRAME`.
+const SMALL: usize = MESSAGE + 2048;
 /// Requests one socket may send, besides pages of a list and parts of a command.
 const MESSAGES: usize = 256;
 /// How long one event may wait for a subscriber's socket. A subscriber that
@@ -687,8 +690,8 @@ async fn session(
     let config = WebSocketConfig::default()
         .read_buffer_size(8192)
         .write_buffer_size(8192)
-        .max_frame_size(Some(MESSAGE + 2048))
-        .max_message_size(Some(MESSAGE + 2048))
+        .max_frame_size(Some(FRAME))
+        .max_message_size(Some(FRAME))
         .max_write_buffer_size(1024 * 1024);
     let Ok(Ok(tls)) = timeout(DEADLINE, tls.accept(stream)).await else {
         return;
@@ -803,7 +806,26 @@ async fn session(
             continue;
         }
         let frame = match msg {
-            Message::Binary(raw) => Frame::decode(&raw).ok(),
+            Message::Binary(raw) => {
+                let frame = Frame::decode(&raw).ok();
+                // Only a file chunk or a send with its file record may be
+                // larger than a message, and only once `files-v1` is agreed.
+                let large = frame.as_ref().is_some_and(|f| {
+                    state.files() && matches!(f.kind.as_str(), "file.part" | "send")
+                });
+                if raw.len() > SMALL && !large {
+                    let _ = timeout(
+                        DEADLINE,
+                        socket.close(Some(CloseFrame {
+                            code: CloseCode::Size,
+                            reason: "frame too large".into(),
+                        })),
+                    )
+                    .await;
+                    return;
+                }
+                frame
+            }
             _ => None,
         };
         let Some(frame) = frame.filter(|f| {
@@ -1407,7 +1429,13 @@ async fn live_with_keepalive<S>(
                 }
                 Some(Ok(Message::Binary(raw))) if state.live_reauth() => {
                     let frame = match Frame::decode(&raw) {
-                        Ok(f) if f.kind == "reauth" && f.group == Some(sub.group()) => f,
+                        Ok(f)
+                            if raw.len() <= SMALL
+                                && f.kind == "reauth"
+                                && f.group == Some(sub.group()) =>
+                        {
+                            f
+                        }
                         _ => {
                             let reason = close(CloseCode::Protocol, "subscribed");
                             let _ = timeout(DEADLINE, socket.close(Some(reason))).await;
