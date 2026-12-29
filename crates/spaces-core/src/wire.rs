@@ -190,7 +190,9 @@ impl Frame {
                 && (raw.len() <= CONTROL
                     || kind == "ok"
                     || (kind == "event" && raw.len() <= MESSAGE + 2048)
-                    || (kind == "send" && raw.len() <= files::SEND)
+                    // A send with files carries its record and upload IDs
+                    // (`files::RECORD`); a part carries one chunk.
+                    || kind == "send"
                     || kind == "file.part"),
         )?;
         let frame = Self {

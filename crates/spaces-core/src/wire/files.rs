@@ -19,22 +19,24 @@
 //! | 5 | bytes(16) message ID |
 //! | 6 | bytes(32) SHA-256 of the message record |
 //! | 7 | bytes(65) SEC1 public key of the author |
-//! | 8 | array of 1..=[`MAX_FILES`] maps `{1 name, 2 type, 3 size, 4 SHA-256}` |
+//! | 8 | array of one or more maps `{1 name, 2 type, 3 size, 4 SHA-256}` |
 //! | 9 | uint 0 or 1: the message text is the fallback line |
+//!
+//! There is no cap on how many files or how many bytes (owner decision, no
+//! usage caps). The only bound is the format's: the signed record, its
+//! message and its upload IDs must fit one `send` frame ([`RECORD`]).
 //!
 //! Names and types are checked by [`valid_name`] and [`valid_type`]. A name
 //! is only the file's own name: it never holds a folder, so no sender path
 //! can travel in a record.
 use super::{
     bytes, count, ensure, flag, key, pack, public, signer, text, Fields, Hash, Invalid, Message,
-    Purpose, Result, SignedEnvelope, SpaceSigner, Value::*, MESSAGE,
+    Purpose, Result, SignedEnvelope, SpaceSigner, Value::*,
 };
 use crate::{Id, PublicKey};
 use sha2::{Digest, Sha256};
 
 pub const DOMAIN: &str = "mousse-spaces-message-files-v1";
-/// Most files one message carries (D6).
-pub const MAX_FILES: usize = 32;
 /// Longest file name, in bytes.
 pub const MAX_NAME: usize = 255;
 /// Longest MIME type, in bytes.
@@ -42,12 +44,13 @@ pub const MAX_TYPE: usize = 127;
 /// Bytes of one stored chunk, and the most raw bytes one `file.part` or
 /// `file.read` carries (D3).
 pub const CHUNK: usize = 128 * 1024;
-/// Largest signed file record: 32 entries with the longest name and type
-/// fit with room to spare.
-pub const RECORD: usize = 15 * 1024;
-/// Largest `send` frame that carries files: the message envelope and
-/// annotation (`MESSAGE + 2048`), the file record, and its upload IDs.
-pub const SEND: usize = MESSAGE + 2048 + RECORD + 1024;
+/// Largest signed file record: the format bound, and the only case that
+/// answers `limit`. Each entry takes at least 46 bytes and adds one 17-byte
+/// upload ID to the `send`, so a record this size, its IDs, the largest
+/// message and its annotation still fit one frame (see the tests).
+pub const RECORD: usize = 160 * 1024;
+/// Bytes a signed envelope adds to its record, at most.
+const ENVELOPE: usize = 128;
 
 /// The line an author signs as the message text when they send files with
 /// no text. Newer apps hide it (field 9); older apps show it.
@@ -138,29 +141,32 @@ impl MessageFiles {
             fallback,
         })
     }
+    fn record(&self) -> Vec<u8> {
+        pack(vec![
+            (1, text(DOMAIN)),
+            (2, Uint(1)),
+            (3, bytes(&self.group)),
+            (4, bytes(&self.channel)),
+            (5, bytes(&self.message)),
+            (6, bytes(&self.digest)),
+            (7, key(self.author)),
+            (8, Array(self.files.iter().map(File::encode).collect())),
+            (9, Uint(self.fallback as u64)),
+        ])
+    }
+    /// Whether the signed record fits [`RECORD`]. A record that does not is
+    /// `limit`; anything else wrong with it is invalid.
+    pub fn fits(&self) -> bool {
+        self.record().len() + ENVELOPE <= RECORD
+    }
     pub fn signed_with(&self, k: &(impl SpaceSigner + ?Sized)) -> Result<Vec<u8>> {
         ensure(
             self.author == k.public_key()
-                && (1..=MAX_FILES).contains(&self.files.len())
-                && self.files.iter().all(File::valid),
+                && !self.files.is_empty()
+                && self.files.iter().all(File::valid)
+                && self.fits(),
         )?;
-        let signed = signer::envelope(
-            k,
-            self.author,
-            self.group,
-            Purpose::Message,
-            pack(vec![
-                (1, text(DOMAIN)),
-                (2, Uint(1)),
-                (3, bytes(&self.group)),
-                (4, bytes(&self.channel)),
-                (5, bytes(&self.message)),
-                (6, bytes(&self.digest)),
-                (7, key(self.author)),
-                (8, Array(self.files.iter().map(File::encode).collect())),
-                (9, Uint(self.fallback as u64)),
-            ]),
-        )?;
+        let signed = signer::envelope(k, self.author, self.group, Purpose::Message, self.record())?;
         ensure(signed.len() <= RECORD)?;
         Ok(signed)
     }
@@ -178,7 +184,7 @@ impl MessageFiles {
         let record_digest = f.fixed(6)?;
         let author = public(&mut f, 7)?;
         let entries = f.array(8)?;
-        ensure((1..=MAX_FILES).contains(&entries.len()))?;
+        ensure(!entries.is_empty())?;
         let files = entries
             .into_iter()
             .map(File::decode)
@@ -230,6 +236,7 @@ pub fn identity_slot(record: Option<&[u8]>) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::wire::MESSAGE;
     use mousse_net_core::identity::SoftwareKey;
 
     fn key(n: u8) -> SoftwareKey {
@@ -284,35 +291,76 @@ mod tests {
     }
 
     #[test]
-    fn only_the_author_signs_and_only_between_one_and_thirty_two_files() {
+    fn only_the_author_signs_and_at_least_one_file() {
         let k = key(1);
         let (signed, _, _) = message(&k, "hi");
         let with = |files: Vec<File>| MessageFiles::for_message(&signed, files, false).unwrap();
         assert!(with(vec![file("a")]).signed_with(&key(2)).is_err());
         assert!(with(vec![]).signed_with(&k).is_err());
-        assert!(with(vec![file("a"); MAX_FILES]).signed_with(&k).is_ok());
-        assert!(with(vec![file("a"); MAX_FILES + 1])
-            .signed_with(&k)
-            .is_err());
+        // No count cap: far more than the old 32 sign while the record fits.
+        assert!(with(vec![file("a"); 1000]).signed_with(&k).is_ok());
+    }
+
+    /// The most files of this kind whose record fits, signed, and the whole
+    /// `send` frame (largest message, annotation, record, one ID per file).
+    fn fullest(entry: File) -> (usize, usize) {
+        let k = key(1);
+        let (signed, _, _) = message(&k, &"x".repeat(MESSAGE));
+        let with = |n| MessageFiles::for_message(&signed, vec![entry.clone(); n], false).unwrap();
+        let mut n = 1;
+        while with(n * 2).fits() {
+            n *= 2;
+        }
+        let (mut lo, mut hi) = (n, n * 2);
+        while hi - lo > 1 {
+            let mid = (lo + hi) / 2;
+            if with(mid).fits() {
+                lo = mid
+            } else {
+                hi = mid
+            }
+        }
+        assert!(with(hi).signed_with(&k).is_err());
+        let record = with(lo).signed_with(&k).unwrap();
+        assert!(record.len() <= RECORD);
+        let body = pack(vec![
+            (1, bytes(&signed)),
+            (2, bytes(&[0; super::super::META])),
+            (3, bytes(&record)),
+            (4, Array(vec![bytes(&[7; 16]); lo])),
+        ]);
+        let frame = super::super::Frame {
+            kind: "send".into(),
+            id: [1; 16],
+            group: Some([2; 16]),
+            body,
+        }
+        .encode();
+        assert!(super::super::Frame::decode(&frame).is_ok());
+        (lo, frame.len())
     }
 
     #[test]
-    fn the_largest_record_fits_its_cap_and_one_send_frame() {
-        let k = key(1);
-        let (signed, _, _) = message(&k, &"x".repeat(MESSAGE));
+    fn the_largest_record_with_its_upload_ids_fits_one_send_frame() {
+        let small = File {
+            name: "n".into(),
+            r#type: "a/b".into(),
+            size: 0,
+            sha256: [9; 32],
+        };
         let big = File {
             name: "n".repeat(MAX_NAME),
             r#type: format!("a/{}", "b".repeat(MAX_TYPE - 2)),
             size: super::super::MAX,
             sha256: [9; 32],
         };
-        let record = MessageFiles::for_message(&signed, vec![big; MAX_FILES], false)
-            .unwrap()
-            .signed_with(&k)
-            .unwrap();
-        assert!(record.len() <= RECORD);
-        assert!(signed.len() + super::super::META + record.len() + MAX_FILES * 18 + 64 <= SEND);
-        assert!(SEND <= super::super::FRAME);
+        for entry in [small, big] {
+            let (n, len) = fullest(entry);
+            assert!(
+                n > 32 && len <= super::super::FRAME,
+                "{n} files, {len} bytes"
+            );
+        }
     }
 
     #[test]
@@ -328,8 +376,7 @@ mod tests {
             .encode()
         };
         assert!(Frame::decode(&frame("file.part", CHUNK + 1024)).is_ok());
-        assert!(Frame::decode(&frame("send", SEND - 64)).is_ok());
-        assert!(Frame::decode(&frame("send", SEND + 1)).is_err());
+        assert!(Frame::decode(&frame("send", super::super::FRAME - 64)).is_ok());
         assert!(Frame::decode(&frame("file.read", CONTROL)).is_err());
         assert!(Frame::decode(&frame("event", MESSAGE + 4096)).is_err());
     }
