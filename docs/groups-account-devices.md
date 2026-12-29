@@ -177,9 +177,11 @@ The reviewer's direction, made concrete:
   computers to include**, and leave the Group's address and a **device
   ticket** for each one in a **sealed Plus directory slot** that only the two
   computers can read and that has no time limit.
-- The Groups server learns nothing about accounts. It only adds a device
-  that presents a ticket an active device of that member created, which is
-  today's rule ("only the member's own device adds a device") moved in time.
+- The Groups server never admits a device because of the account. It only
+  adds a device that presents a ticket an active device of that member
+  created, which is today's rule ("only the member's own device adds a
+  device") moved in time. Under the default freshness mode (F3, §4) it does
+  see the account id and the account's device list, to bound access.
 - People with no Mousse ID keep add-device.
 
 ## Recommendation: (d)
@@ -306,10 +308,32 @@ away from the person's other devices. Three modes:
   key signs the Groups device key and Group id) and then presents, on every
   open and whenever it gets a newer one, a verified Plus list naming it
   (`RefreshAccountDevice{list, key chain}`). The server pins the account key
-  chain per member on first use, as Net devices do, refuses older orders,
-  and keeps `fresh until = not after + grace`. A device past `fresh until` is
-  **suspended**: no session, and no key record of a later private epoch is
-  sealed to it. A fresh list brings it back. A dropped computer therefore
+  chain per member on first use, as Net devices do, accepts lists by Net's
+  own order rule (below), and keeps `fresh until = not after + grace`. A
+  device past `fresh until` is **suspended**: no ordinary session, and no key
+  record of a later private epoch is sealed to it.
+  - **Order rule, the same as Net's** (`mousse-net-core/src/account.rs:889-900`,
+    `account-trust-design.md:305-312`). The server keeps per member the last
+    accepted `(epoch, sequence)`, the digest of its members array and its
+    `not after`. It refuses a lower order; at the same order it refuses a
+    different members digest (`inconsistent`) or an earlier `not after`, and
+    accepts the same members with the same or a later `not after`. Plus
+    refreshes a list at the same order every day when nothing changes, so
+    this is how a device renews with no change on the account.
+  - **Recovery after suspension.** A suspended device cannot open an
+    ordinary session, so it opens with `Login::AccountOpen{list, key chain}`:
+    the same signed login proof over a fresh challenge as `Login::Open`,
+    carrying the list. In one transaction the server checks the device is
+    registered, not revoked and its member active, applies the list by the
+    order rule, and opens the session only if the device is now fresh. A
+    revoked device is refused as before. Every account device may use this
+    login on every open, so renewal and recovery are one path.
+  - **During suspension** the device's seal key is kept. Key records of
+    epochs that began while it was suspended were not sealed to it, so it
+    cannot read private replies from that window; it reads again from the
+    first epoch after it recovers (the next send moves the epoch, as for any
+    change in sealed devices). Whether to reseal the missed window to it is
+    decision 7. A dropped computer therefore
   loses access at most one list lifetime (24 h) plus the grace after removal,
   even if no other device of the member ever comes online; a person who uses
   one computer alone keeps access as long as that computer reaches Plus.
@@ -407,7 +431,8 @@ for that member and tag.
 | `Login::DeviceTicket{member, ticket, secret}` | ticket open; issuer active; member active; tag not removed and not bound; key new (`new_key`) | device inserted; tag bound to it; ticket `consumed` with `consumed by = key` and the device id; the tag's other open tickets `void` | same key and secret: the same device and session; another key: `denied` |
 | `RemoveAccountDevice{tag}` | session of an active device of the member | open tickets for the tag `withdrawn`; the bound device revoked (`forget_device`); tag `removed` | no-op |
 | `Login::RevokeStatement{statement}` | signature valid for that device's key | device revoked as `RevokeDevice`; its open tickets `void` | `revoked` |
-| `RefreshAccountDevice{list, chain}` (F3) | session; list verifies, is newer, names the device | `fresh until` advanced | no-op |
+| `Login::AccountOpen{list, chain}` (F3) | signed login proof; device registered, not revoked; member active; list verifies under the pinned chain, passes the order rule and names the device | list applied; `fresh until` advanced; session opened only if fresh | same list: same result |
+| `RefreshAccountDevice{list, chain}` (F3) | session; same checks as above | list applied; `fresh until` advanced | same list: no-op; same order, same members, later `not after`: renewal |
 | member departure | existing path | every ticket `void`, tags and statements deleted with the member | — |
 | issuer revoked | any path | the issuer's open tickets `void` | — |
 
@@ -511,9 +536,15 @@ Focused store and server tests, before broad runs:
   and redemption give the new device the current ones; the member leaving
   between issue and redemption refuses it.
 - F3: an older list, a list for another account, a list not naming the
-  device, or one under an unpinned key changes nothing; past `fresh until`
-  the device is suspended and gets no later epoch key; a fresh list restores
-  it.
+  device, one under an unpinned key, a same-order list with other members,
+  or a same-order list with an earlier `not after` changes nothing; a
+  same-order list with the same members and a later `not after` renews the
+  device with no membership change; past `fresh until` the device is
+  suspended and gets no later epoch key.
+- F3 recovery: a device suspended through a Plus outage longer than the
+  grace opens with `Login::AccountOpen` and a fresh list once Plus answers,
+  without any other device online; a revoked device cannot recover this
+  way; a stale list at `AccountOpen` opens no session and changes nothing.
 
 Groups slot and Net tests:
 
