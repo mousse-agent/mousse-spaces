@@ -7,7 +7,7 @@
 //! with status 1.
 use mousse_net_core::cbor::{
     self, Fields,
-    Value::{Bytes, Map, Text},
+    Value::{Bytes, Map, Text, Uint},
 };
 use mousse_spaces_client::{Operation, Profile};
 use serde_json::{json, Value};
@@ -41,14 +41,23 @@ fn finish(result: Result<Value, String>) {
     }
 }
 
-/// The Group named "Team" in this profile's list.
+/// The Group named "Team" in this profile's list, after `discover`.
 async fn team(p: &mut Profile) -> mousse_spaces_client::Result<Value> {
-    let list = p.plus_request("groups.list", "{}", post).await?;
-    let groups = list["groups"].as_array().cloned().unwrap_or_default();
-    Ok(groups
-        .into_iter()
-        .find(|g| g["name"] == "Team")
-        .unwrap_or(Value::Null))
+    // The list comes a page at a time; discovered Groups are on the last.
+    let mut input = json!({});
+    loop {
+        let list = p
+            .plus_request("groups.list", &input.to_string(), post)
+            .await?;
+        let groups = list["groups"].as_array().into_iter().flatten();
+        if let Some(group) = groups.into_iter().find(|g| g["name"] == "Team") {
+            return Ok(group.clone());
+        }
+        match &list["next"] {
+            Value::String(next) => input = json!({"cursor":next}),
+            _ => return Ok(Value::Null),
+        }
+    }
 }
 
 /// An invitation to "Team". The bridge cannot carry `groups.invite`, so the
@@ -66,6 +75,71 @@ async fn invite(p: &mut Profile) -> mousse_spaces_client::Result<Value> {
         "purpose":"member","expires":expires});
     let issued = p.request(Operation::Invite, &input.to_string()).await?;
     Ok(json!({"inviteId":issued["inviteId"],"locator":issued["locator"]}))
+}
+
+/// Discovery as the desktop runs it: page Plus's `/v1/spaces/list` and hand
+/// the active Spaces to `groups.hosted.sync`, which records them without a
+/// device key. A fresh profile on the same account then lists "Team", and
+/// opening it enrolls a key. Plus marks new-device enrollment with `3: 1` on
+/// the first page; without it the desktop syncs nothing, and so does this.
+async fn discover(p: &mut Profile) -> Result<(), String> {
+    let unavailable = |_| "unavailable".to_owned();
+    let (mut spaces, mut cursor, mut seen, mut complete) = (vec![], None, vec![], false);
+    for page in 0..32 {
+        let mut fields = vec![];
+        if let Some(cursor) = &cursor {
+            fields.push((1, Bytes(Vec::clone(cursor))));
+        }
+        fields.push((2, Uint(64)));
+        let (status, body) = post("/v1/spaces/list", cbor::encode(&Map(fields)))
+            .await
+            .ok_or("offline")?;
+        let mut reply = Fields::decode(&body).map_err(unavailable)?;
+        if status != 200 {
+            return Err(reply.text(1).unwrap_or_else(|_| "unavailable".into()));
+        }
+        if page == 0 && reply.optional(3) != Some(Uint(1)) {
+            complete = true;
+            break;
+        }
+        for entry in reply.array(1).map_err(unavailable)? {
+            let Ok(mut entry) = Fields::from_value(entry) else {
+                continue;
+            };
+            let (Some(Bytes(space)), Some(Text(state))) = (entry.optional(1), entry.optional(2))
+            else {
+                continue;
+            };
+            if space.len() != 16 || state != "active" {
+                continue;
+            }
+            let mut space = json!({"spaceId":hex::encode(space),"state":"active",
+                "epoch":match entry.optional(4) { Some(Uint(epoch)) => epoch, _ => 0 },
+                "owned":entry.optional(3) == Some(Text("owner".into()))});
+            if let Some(Text(name)) = entry.optional(5) {
+                if !name.trim().is_empty() {
+                    space["name"] = json!(name.trim().chars().take(120).collect::<String>());
+                }
+            }
+            spaces.push(space);
+        }
+        match reply.optional(2) {
+            None => {
+                complete = true;
+                break;
+            }
+            Some(Bytes(next)) if next.len() == 16 && !seen.contains(&next) => {
+                seen.push(next.clone());
+                cursor = Some(next);
+            }
+            Some(_) => break,
+        }
+    }
+    let input = json!({"spaces":spaces,"complete":complete}).to_string();
+    p.request(Operation::HostedSync, &input)
+        .await
+        .map(drop)
+        .map_err(|e| e.code().to_owned())
 }
 
 /// Plus's `/v1/spaces/resolve` for the device key a pass event names, as the
@@ -241,12 +315,19 @@ async fn main() {
                 json!([])
             );
         }
-        "invite" => finish(invite(&mut p).await.map_err(|e| e.code().into())),
+
         "join" => {
             let locator = env::args().nth(3).unwrap();
             finish(join(&mut p, &locator).await)
         }
-        "show" => finish(show(&mut p).await.map_err(|e| e.code().into())),
+        "invite" | "show" => {
+            let result = match discover(&mut p).await {
+                Err(code) => Err(code),
+                Ok(()) if action == "invite" => invite(&mut p).await.map_err(|e| e.code().into()),
+                Ok(()) => show(&mut p).await.map_err(|e| e.code().into()),
+            };
+            finish(result)
+        }
         _ => panic!(),
     }
 }
