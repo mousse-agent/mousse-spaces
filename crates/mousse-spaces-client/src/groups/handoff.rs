@@ -50,8 +50,6 @@ const ENVELOPE: u64 = 1;
 /// PENDING review: how long a delegated step holds without a confirmation
 /// that sets its own expiry, from the asker's signed slip time.
 pub(crate) const STEP_LIFETIME_MS: u64 = 24 * 60 * 60 * 1000;
-/// Replies read from one conversation while looking for a handoff.
-const MAX_READ: usize = 4096;
 
 fn ensure(ok: bool) -> Result<()> {
     if ok {
@@ -290,8 +288,9 @@ pub(crate) async fn find(
         .ok_or(CANNOT_CHECK)?;
     let conversation = chain.slip.place;
     let now = super::private::find(&mut client, &d, conversation).await?;
+    // Read to the end, however long: each page starts past the last one
+    // (`private_open` checks the positions), so the read always ends.
     let mut after = 0;
-    let mut read = 0usize;
     let mut found: Option<Handoff> = None;
     loop {
         let opened = client.private_open(conversation, after, &seal).await?;
@@ -300,7 +299,6 @@ pub(crate) async fn find(
         }
         for r in &opened.replies {
             after = after.max(r.seq);
-            read += 1;
             let Some(data) = r.data.as_deref() else {
                 continue;
             };
@@ -325,7 +323,6 @@ pub(crate) async fn find(
                 found = Some(h);
             }
         }
-        ensure(read <= MAX_READ)?;
     }
     Ok(found.map(|h| (h, now)))
 }
@@ -488,7 +485,7 @@ pub(crate) async fn find_returned(
         out.sort();
         out
     };
-    let (mut after, mut read) = (0, 0usize);
+    let mut after = 0;
     let (mut mine, mut result) = (None::<Handoff>, None::<Value>);
     loop {
         let opened = client.private_open(conversation, after, &seal).await?;
@@ -497,7 +494,6 @@ pub(crate) async fn find_returned(
         }
         for r in &opened.replies {
             after = after.max(r.seq);
-            read += 1;
             let Some(data) = r.data.as_deref() else {
                 continue;
             };
@@ -535,7 +531,6 @@ pub(crate) async fn find_returned(
                 result = Some(out);
             }
         }
-        ensure(read <= MAX_READ)?;
     }
     let (Some(mine), Some(out)) = (mine, result) else {
         return Ok(None);
@@ -591,7 +586,7 @@ pub(crate) async fn open_result(
         out.sort();
         out
     };
-    let (mut after, mut read, mut found) = (0, 0usize, None::<Value>);
+    let (mut after, mut found) = (0, None::<Value>);
     loop {
         let opened = client.private_open(conversation, after, &seal).await?;
         if opened.replies.is_empty() {
@@ -599,7 +594,6 @@ pub(crate) async fn open_result(
         }
         for r in &opened.replies {
             after = after.max(r.seq);
-            read += 1;
             let Some(data) = r.data.as_deref() else {
                 continue;
             };
@@ -616,7 +610,6 @@ pub(crate) async fn open_result(
                 found = Some(out);
             }
         }
-        ensure(read <= MAX_READ)?;
     }
     found.ok_or(crate::UNAVAILABLE)
 }
