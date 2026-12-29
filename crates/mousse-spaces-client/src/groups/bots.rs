@@ -1422,7 +1422,8 @@ mod tests {
             ids(&over),
             ids(&[me]),
             ids(&[[1; 16], [1; 16]]),
-            vec![hex::encode([1u8; 16]).to_uppercase()],
+            // Letters in it, so upper case differs from the canonical form.
+            vec![hex::encode([0xabu8; 16]).to_uppercase()],
             vec!["01".into()],
         ] {
             assert_eq!(
