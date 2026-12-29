@@ -362,11 +362,11 @@ async fn another_device_of_the_mousse_id_is_the_same_member() {
     let _ = g.node.stop.send(());
 }
 
-/// Revoking B's endpoint (`revoke_endpoint` and `deny`, as Plus does on
-/// unlink) closes B's live stream and refuses its next request. B cannot bind
-/// again on that endpoint with any key, and A keeps working.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_revoked_device_is_cut_off_and_cannot_bind_again() {
+/// Signing B out (Plus's per-Space `revoke_endpoint`, with `deny` when
+/// asked) closes B's live stream and refuses its next request. B cannot bind
+/// again on that endpoint with any key. Only B loses access: Ada stays a
+/// member, A keeps posting, and another device of hers still binds.
+async fn sign_out_cuts_off_only_that_device(with_deny: bool) {
     let dir = tempfile::tempdir().unwrap();
     let g = group(&dir.path().join("managed")).await;
     let (a, b) = (key(0x44), key(0x45));
@@ -387,7 +387,9 @@ async fn a_revoked_device_is_cut_off_and_cannot_bind_again() {
         .unwrap();
 
     assert_eq!(revoke_endpoint(&g.node.admin, EP_B).await, 1);
-    deny(&g.node.admin, EP_B).await;
+    if with_deny {
+        deny(&g.node.admin, EP_B).await;
+    }
 
     let end = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
@@ -431,7 +433,28 @@ async fn a_revoked_device_is_cut_off_and_cannot_bind_again() {
         .acknowledge()
         .await
         .unwrap();
+    let c = key(0x46);
+    let cc = g
+        .node
+        .e
+        .open_managed(&c, SPACE, pass(&c, "open", ADA_ID, EP_C, None))
+        .await
+        .expect("Ada is still a member after one device signs out");
+    assert_eq!(cc.member(), g.ada);
     let _ = g.node.stop.send(());
+}
+
+/// Plus's sign-out or unlink of one computer: `deny` and `revoke_endpoint`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn signing_out_one_device_with_deny_cuts_off_only_that_device() {
+    sign_out_cuts_off_only_that_device(true).await;
+}
+
+/// The same with `revoke_endpoint` alone, as when Plus's `deny` is lost or
+/// has expired.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn signing_out_one_device_without_deny_cuts_off_only_that_device() {
+    sign_out_cuts_off_only_that_device(false).await;
 }
 
 /// A device signed in to another Mousse ID is not bound to Ada and gets no
@@ -466,7 +489,8 @@ async fn a_device_of_another_mousse_id_is_not_bound() {
     let _ = g.node.stop.send(());
 }
 
-/// Removing Ada removes every device of her Mousse ID: A, B and a device
+/// Leaving or being removed from the Group (the app's `RemoveMember`; Plus
+/// never sends it) removes every device of the Mousse ID: A, B and a device
 /// that never opened before.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn removing_the_member_removes_every_device() {
