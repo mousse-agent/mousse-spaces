@@ -257,13 +257,12 @@ fn an_expired_message_is_gone_with_its_reactions() {
     one(jo.react(a.general, old, Some("👍"), t).unwrap());
     one(jo.react(a.general, fresh, Some("👍"), t).unwrap());
 
-    // Hidden by retention before the purge reached it: already gone.
-    a.store
-        .with(a.group, |db| {
-            db.execute("UPDATE space SET retention_days=1", [])?;
-            Ok(())
-        })
-        .unwrap();
+    // Hidden by retention before the purge reached it: already gone. Set at
+    // a time the old message was not yet expired, so nothing is purged.
+    a.apply(SetRetention {
+        days: 1,
+        now: t - 3 * DAY,
+    });
     assert_eq!(jo.react(a.general, old, None, t).unwrap(), None);
     let got = jo.reactions(a.general, &[old, fresh], t).unwrap();
     assert_eq!(
@@ -514,5 +513,185 @@ fn rows_page_in_the_same_order_as_a_whole_read() {
     assert_eq!(
         mina.reaction_rows(a.general, [9; 16], 0, 5, t).unwrap(),
         None
+    );
+}
+
+/// What the store must return, kept the simple way: live rows in the order
+/// they were made. A change is a new row; a removal takes the row away.
+#[derive(Default)]
+struct Model(Vec<(Id, String)>);
+
+impl Model {
+    fn set(&mut self, member: Id, emoji: Option<&str>) {
+        let current = self
+            .0
+            .iter()
+            .find(|(m, _)| *m == member)
+            .map(|(_, e)| e.as_str());
+        if current == emoji {
+            return;
+        }
+        self.0.retain(|(m, _)| *m != member);
+        if let Some(emoji) = emoji {
+            self.0.push((member, emoji.to_owned()));
+        }
+    }
+
+    /// Emojis by first reaction, people by reaction time.
+    fn expected(&self) -> Vec<(String, Vec<Id>)> {
+        let mut out: Vec<(String, Vec<Id>)> = Vec::new();
+        for (member, emoji) in &self.0 {
+            match out.iter_mut().find(|(e, _)| e == emoji) {
+                Some((_, people)) => people.push(*member),
+                None => out.push((emoji.clone(), vec![*member])),
+            }
+        }
+        out
+    }
+}
+
+/// The whole read and the paged rows of `m` both equal `expected`, and
+/// nobody is under two emojis.
+fn agrees(s: &Session<'_>, channel: Id, m: Id, t: u64, page: u64, expected: &[(String, Vec<Id>)]) {
+    let whole = s.reactions(channel, &[m], t).unwrap().remove(0);
+    assert_eq!(whole.reactions, expected);
+    let mut seen = std::collections::HashSet::new();
+    assert!(whole
+        .reactions
+        .iter()
+        .flat_map(|(_, people)| people)
+        .all(|p| seen.insert(*p)));
+    let (mut rows, mut skip) = (Vec::new(), 0);
+    loop {
+        let part = s.reaction_rows(channel, m, skip, page, t).unwrap().unwrap();
+        assert_eq!(part.version, whole.version);
+        skip += part.rows.len() as u64;
+        rows.extend(part.rows);
+        if !part.more {
+            break;
+        }
+    }
+    assert_eq!(super::group_rows(rows), expected);
+}
+
+#[test]
+fn removals_and_re_reactions_reorder_emojis_by_first_reaction() {
+    let a = atlas();
+    let t = now();
+    let m = a.post(a.general, 10, t);
+    let mut people = vec![(1u8, a.owner), (2, a.jo)];
+    for n in 3..=9u8 {
+        let id = a.apply(Admit {
+            display: format!("P{n}"),
+            key: key(n).public_key(),
+            admin: false,
+        });
+        people.push((n, id));
+    }
+    let emojis = ["👍", "🎉", "❤️", "👀"];
+    let mut model = Model::default();
+    let step = |model: &mut Model, who: usize, emoji: Option<&str>| {
+        let (n, id) = people[who];
+        one(a.person(n).react(a.general, m, emoji, t).unwrap());
+        model.set(id, emoji);
+        agrees(&a.person(1), a.general, m, t, 3, &model.expected());
+    };
+    // 👍 first, then 🎉; the only early 👍 goes, so 🎉 leads, and coming
+    // back puts that person last under 👍.
+    step(&mut model, 0, Some("👍"));
+    step(&mut model, 1, Some("🎉"));
+    step(&mut model, 2, Some("👍"));
+    step(&mut model, 0, None);
+    step(&mut model, 2, None);
+    assert_eq!(model.expected()[0].0, "🎉");
+    step(&mut model, 0, Some("👍"));
+    // Switching emoji moves a person, and can empty and reorder groups.
+    step(&mut model, 1, Some("👍"));
+    assert_eq!(model.expected()[0].0, "👍");
+    // Then a long mixed run of sets, switches, repeats and removals.
+    let mut seed = 7u32;
+    for _ in 0..80 {
+        seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+        let who = (seed >> 16) as usize % people.len();
+        let pick = (seed >> 8) as usize % (emojis.len() + 1);
+        step(&mut model, who, emojis.get(pick).copied());
+    }
+}
+
+#[test]
+fn many_reactors_read_in_one_pass_and_in_order() {
+    const ROWS: u32 = 6_000;
+    let a = atlas();
+    let t = now();
+    let m = a.post(a.general, 10, t);
+    // The first reaction creates the tables; the rest are written directly.
+    one(a.person(1).react(a.general, m, Some("👀"), t).unwrap());
+    let mut model = Model::default();
+    model.set(a.owner, Some("👀"));
+    let emojis = ["👍", "🎉", "❤️", "👀", "🙏"];
+    let people: Vec<(Id, &str)> = (0..ROWS)
+        .map(|n| {
+            let mut id = [0xbb; 16];
+            id[..4].copy_from_slice(&n.to_be_bytes());
+            // Runs of one emoji, interleaved, so groups are not contiguous
+            // in row order.
+            (id, emojis[(n as usize / 7 + n as usize % 3) % emojis.len()])
+        })
+        .collect();
+    a.store
+        .with(a.group, |db| {
+            let tx = db.transaction()?;
+            for (id, emoji) in &people {
+                tx.execute(
+                    "INSERT INTO members(id,display,role,active) VALUES(?,'P','member',1)",
+                    [id],
+                )?;
+                tx.execute(
+                    "INSERT INTO reactions VALUES(?,?,?,1)",
+                    rusqlite::params![m, id, emoji],
+                )?;
+            }
+            // A few leave and come back, which moves them to the end.
+            for (id, emoji) in people.iter().step_by(997) {
+                tx.execute(
+                    "DELETE FROM reactions WHERE message_id=? AND member_id=?",
+                    rusqlite::params![m, id],
+                )?;
+                tx.execute(
+                    "INSERT INTO reactions VALUES(?,?,?,1)",
+                    rusqlite::params![m, id, emoji],
+                )?;
+            }
+            tx.commit()?;
+            Ok(())
+        })
+        .unwrap();
+    for (id, emoji) in &people {
+        model.set(*id, Some(emoji));
+    }
+    for (id, emoji) in people.iter().step_by(997) {
+        model.set(*id, None);
+        model.set(*id, Some(emoji));
+    }
+    agrees(&a.person(1), a.general, m, t, 1_000, &model.expected());
+
+    // One search by key, one grouping, one sort: no scan and no subquery
+    // run once per row.
+    let plan: Vec<String> = a
+        .store
+        .with(a.group, |db| {
+            let mut q = db.prepare(&format!("EXPLAIN QUERY PLAN {}", super::ROWS_IN_ORDER))?;
+            let rows = q.query_map(rusqlite::params![m, 0, -1], |r| r.get::<_, String>(3))?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+        .unwrap();
+    assert!(
+        plan.iter()
+            .all(|p| !p.contains("CORRELATED") && !p.starts_with("SCAN")),
+        "{plan:?}"
+    );
+    assert!(
+        plan.iter().any(|p| p.starts_with("SEARCH r USING")),
+        "{plan:?}"
     );
 }
