@@ -131,6 +131,57 @@ pub(super) fn sent<'t>(
     Ok(found)
 }
 
+/// The saved receipt of an acknowledged file send this request retries, or
+/// `None` when it is not one. Another message under its `clientMessageId`
+/// is `id_conflict`.
+fn acknowledged_files(profile: &Profile, req: &SendText, channel: Id) -> Result<Option<Value>> {
+    if req.files.is_empty() {
+        return Ok(None);
+    }
+    let token = &req.client_message_id;
+    let saved = profile
+        .db
+        .query_row(
+            "SELECT channel,record,seq FROM drafts WHERE scope=? AND client_id=? AND seq IS NOT NULL",
+            params![req.group_id, token],
+            |row| {
+                Ok((
+                    row.get::<_, Id>(0)?,
+                    row.get::<_, Vec<u8>>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((original, record, seq)) = saved else {
+        return Ok(None);
+    };
+    let outline = Outline::decode(&record).map_err(|_| STORAGE)?;
+    let mentions = parse_mentions(&req.mentions)?;
+    let other_time = req.created_at.is_some_and(|created| {
+        fixed(token).is_ok_and(|t| outline.id == recoverable_id(&req.group_id, t))
+            && outline.created != created
+    });
+    if original != channel
+        || outline.mentions != mentions
+        || other_time
+        || !super::files::same_acknowledged(
+            &profile.db,
+            &req.group_id,
+            token,
+            channel,
+            &req.files,
+            &req.text,
+        )?
+    {
+        return Err(Failure("id_conflict"));
+    }
+    Ok(Some(json!({
+        "groupId":req.group_id, "channelId":req.channel_id, "clientMessageId":token,
+        "messageId":hex::encode(outline.id), "sequence":u64::try_from(seq).map_err(|_| STORAGE)?.to_string()
+    })))
+}
+
 pub(super) async fn send(profile: &mut Profile, input: &str) -> Result<Value> {
     let req: SendText = object(input)?;
     let channel: Id = fixed(&req.channel_id)?;
@@ -140,6 +191,11 @@ pub(super) async fn send(profile: &mut Profile, input: &str) -> Result<Value> {
     }
     if req.text.len() > MESSAGE {
         return Err(FULL);
+    }
+    // A file send whose receipt is saved: answered from it, with no network,
+    // since its uploads' names were dropped with the receipt.
+    if let Some(receipt) = acknowledged_files(profile, &req, channel)? {
+        return Ok(receipt);
     }
     let files =
         super::files::SendFiles::of(&profile.db, &req.group_id, channel, &req.files, &req.text)?;
@@ -201,7 +257,7 @@ pub(super) async fn send(profile: &mut Profile, input: &str) -> Result<Value> {
              VALUES(?,?,?,?)",
             params![req.group_id, token, channel, draft.outline().encode()],
         )?;
-        super::files::save(&tx, &req.group_id, token, files.as_ref())?;
+        super::files::save(&tx, &req.group_id, token, files.as_ref(), &text)?;
         tx.commit()?;
         draft
     };
@@ -232,7 +288,10 @@ pub(super) async fn send(profile: &mut Profile, input: &str) -> Result<Value> {
         ack => ack?,
     };
     let seq = i64::try_from(ack.seq).map_err(|_| STORAGE)?;
-    if profile.db.execute(
+    // The receipt, and for a file send the end of its uploads' names, in one
+    // transaction: until it commits, a retry still sends the same record.
+    let tx = profile.db.transaction()?;
+    if tx.execute(
         "UPDATE drafts SET seq=?1 WHERE scope=?2 AND client_id=?3
          AND (seq IS NULL OR seq=?1)",
         params![seq, req.group_id, token],
@@ -240,6 +299,10 @@ pub(super) async fn send(profile: &mut Profile, input: &str) -> Result<Value> {
     {
         return Err(STORAGE);
     }
+    if let Some(f) = &files {
+        super::files::acknowledged(&tx, &req.group_id, token, f)?;
+    }
+    tx.commit()?;
     Ok(json!({
         "groupId":req.group_id, "channelId":req.channel_id, "clientMessageId":token,
         "messageId":hex::encode(ack.id), "sequence":ack.seq.to_string()

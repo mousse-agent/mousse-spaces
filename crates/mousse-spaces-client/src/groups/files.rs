@@ -6,7 +6,8 @@
 //! What this profile keeps: for each upload begun here, its Group, channel,
 //! name, type, size and hash, so a send can build the signed file record
 //! from upload IDs alone, including a retry after a lost reply. The rows go
-//! with the Group. A draft keeps only a digest of its file list (no names), to tell
+//! in the transaction that saves the message's receipt: a later retry is
+//! answered from that receipt, so the names are no longer needed. A draft keeps only a digest of its file list (no names), to tell
 //! a true retry from another message under the same `clientMessageId`.
 use super::{connect, counter, object, Profile};
 use crate::{profile::fixed, Failure, Result, INVALID};
@@ -43,8 +44,43 @@ CREATE TABLE IF NOT EXISTS draft_files (
     PRIMARY KEY(scope,client_id)
 ) STRICT;";
 
+/// Columns added after the first test builds (never released): the signed
+/// text's digest, and once acknowledged, the upload IDs the send named.
+const DRAFT_COLUMNS: [(&str, &str); 2] = [
+    ("text", "BLOB CHECK(text IS NULL OR length(text)=32)"),
+    ("uploads", "BLOB"),
+];
+
 fn tables(db: &Connection) -> Result<()> {
-    Ok(db.execute_batch(TABLES)?)
+    db.execute_batch(TABLES)?;
+    for (column, kind) in DRAFT_COLUMNS {
+        if !has_column(db, "draft_files", column)? {
+            db.execute_batch(&format!(
+                "ALTER TABLE draft_files ADD COLUMN {column} {kind}"
+            ))?;
+        }
+    }
+    Ok(())
+}
+
+fn has_column(db: &Connection, table: &str, column: &str) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name=?2)",
+        params![table, column],
+        |r| r.get(0),
+    )?)
+}
+
+fn text_digest(text: &str) -> [u8; 32] {
+    Sha256::new()
+        .chain_update(b"mousse-bridge-draft-text-v1")
+        .chain_update(text)
+        .finalize()
+        .into()
+}
+
+fn joined(uploads: &[Id]) -> Vec<u8> {
+    uploads.concat()
 }
 
 /// The tables this module keeps per Group, for `private::forget`.
@@ -290,21 +326,95 @@ impl SendFiles {
     }
 }
 
-/// Save a new draft's file list, beside its outline.
+/// Save a new draft's file list and the text it signs, beside its outline.
 pub(super) fn save(
     db: &Connection,
     scope: &str,
     token: &str,
     files: Option<&SendFiles>,
+    text: &str,
 ) -> Result<()> {
     if let Some(files) = files {
         tables(db)?;
         db.execute(
-            "INSERT INTO draft_files VALUES(?,?,?)",
-            params![scope, token, files.digest()],
+            "INSERT INTO draft_files(scope,client_id,digest,text) VALUES(?,?,?,?)",
+            params![scope, token, files.digest(), text_digest(text)],
         )?;
     }
     Ok(())
+}
+
+/// In the transaction that saves the receipt: keep which uploads the send
+/// named, and drop their names. A later retry is answered from the receipt.
+pub(super) fn acknowledged(
+    db: &Connection,
+    scope: &str,
+    token: &str,
+    files: &SendFiles,
+) -> Result<()> {
+    tables(db)?;
+    db.execute(
+        "UPDATE draft_files SET uploads=? WHERE scope=? AND client_id=?",
+        params![joined(&files.uploads), scope, token],
+    )?;
+    for id in &files.uploads {
+        db.execute("DELETE FROM file_uploads WHERE upload=?", [id])?;
+    }
+    Ok(())
+}
+
+/// Whether a retry of an acknowledged file send is that send: the same
+/// text, and either the very upload IDs it named or, after a restart, new
+/// uploads begun here for the same file list. Reads only `client.sqlite`.
+pub(super) fn same_acknowledged(
+    db: &Connection,
+    scope: &str,
+    token: &str,
+    channel: Id,
+    raw: &[String],
+    text: &str,
+) -> Result<bool> {
+    if raw.is_empty() || !same_table(db)? {
+        return Ok(false);
+    }
+    tables(db)?;
+    let stored = db
+        .query_row(
+            "SELECT digest,text,uploads FROM draft_files WHERE scope=? AND client_id=?",
+            params![scope, token],
+            |r| {
+                Ok((
+                    r.get::<_, [u8; 32]>(0)?,
+                    r.get::<_, Option<[u8; 32]>>(1)?,
+                    r.get::<_, Option<Vec<u8>>>(2)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((digest, signed_text, uploads)) = stored else {
+        return Ok(false);
+    };
+    let effective = if text.trim().is_empty() {
+        fallback_text(raw.len())
+    } else {
+        text.to_owned()
+    };
+    if signed_text.is_some_and(|t| t != text_digest(&effective)) {
+        return Ok(false);
+    }
+    let ids = raw
+        .iter()
+        .map(|entry| fixed::<16>(entry))
+        .collect::<Result<Vec<Id>>>()?;
+    if uploads.as_deref() == Some(&joined(&ids)[..]) {
+        return Ok(true);
+    }
+    // New uploads after a restart: the same file list.
+    match SendFiles::of(db, scope, channel, raw, text) {
+        Ok(Some(files)) => Ok(files.digest() == digest),
+        Ok(None) | Err(INVALID) => Ok(false),
+        Err(e) => Err(e),
+    }
 }
 
 /// Whether a retry carries the same file list (or none) as its draft.
