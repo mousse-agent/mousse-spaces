@@ -635,6 +635,9 @@ pub(crate) fn ask_of(
         .optional()?)
 }
 
+/// A root's author, signed bytes and annotation.
+pub(crate) type Root = (Id, Vec<u8>, Vec<u8>);
+
 /// A root still served in `channel`: its author, signed bytes and
 /// annotation. `None` once it is gone or under the retention floor `floor`.
 pub(crate) fn live_root(
@@ -642,7 +645,7 @@ pub(crate) fn live_root(
     root: Id,
     channel: Id,
     floor: u64,
-) -> Result<Option<(Id, Vec<u8>, Vec<u8>)>> {
+) -> Result<Option<Root>> {
     let row = db
         .query_row(
             "SELECT m.member,m.seq,m.signed,a.signed FROM messages m
