@@ -65,13 +65,20 @@ impl Session<'_> {
         self.channel_list_at(after, limit, None)
     }
 
-    /// Every channel ID currently visible to this session, sorted.
-    pub fn visible_channel_ids(&self) -> Result<Vec<Id>> {
+    /// The channel IDs currently visible to this session, sorted, or `None`
+    /// when there are more than `most`. Reads at most `most + 1` of them.
+    pub fn visible_channel_ids(&self, most: usize) -> Result<Option<Vec<Id>>> {
         self.transaction(Deferred, |db, actor| {
-            let mut ids: Vec<Id> = actor.channels(db)?.into_iter().map(|c| c.id).collect();
+            let mut ids: Vec<Id> = actor
+                .channels_after(db, None, most.saturating_add(1))?
+                .into_iter()
+                .map(|c| c.id)
+                .collect();
+            if ids.len() > most {
+                return Ok(None);
+            }
             ids.sort_unstable();
-            ids.dedup();
-            Ok(ids)
+            Ok(Some(ids))
         })
     }
 
@@ -82,12 +89,13 @@ impl Session<'_> {
         expected_revision: Option<u64>,
     ) -> Result<Page<ChannelSummary>> {
         self.read_page(limit, expected_revision, |db, actor, take| {
-            // Resolve the cursor in the same bounded, visible ordering used for local reads.
-            let mut visible = actor.channels(db)?.into_iter();
-            if let Some(id) = after {
-                visible.find(|c| c.id == id).ok_or(Denied)?;
-            }
-            visible.take(take).map(|c| summary(db, &actor, c)).collect()
+            // A cursor the session can no longer see is refused, as before.
+            let after = after.map(|id| actor.channel(db, id)).transpose()?;
+            actor
+                .channels_after(db, after.as_ref(), take)?
+                .into_iter()
+                .map(|c| summary(db, &actor, c))
+                .collect()
         })
     }
 
