@@ -1366,6 +1366,47 @@ impl Session<'_> {
         authorization: Option<&[u8]>,
         now: u64,
     ) -> Result<Ack> {
+        self.send_full(
+            signed,
+            meta,
+            extra,
+            None,
+            reply_to,
+            answers,
+            authorization,
+            now,
+        )
+    }
+
+    /// A person's send with files (`files-v1`): the signed file record and
+    /// the upload IDs in record order. The message commits only when every
+    /// upload is complete and matches its entry; else nothing does. A retry
+    /// with the same message and the same record answers the first receipt;
+    /// with another record (or none) it is `id_conflict`.
+    pub fn send_files(
+        &self,
+        signed: &[u8],
+        meta: Option<&[u8]>,
+        record: &[u8],
+        uploads: &[Id],
+        now: u64,
+    ) -> Result<Ack> {
+        let files = Some((record, uploads));
+        self.send_full(signed, meta, Extra::default(), files, None, None, None, now)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn send_full(
+        &self,
+        signed: &[u8],
+        meta: Option<&[u8]>,
+        extra: Extra<'_>,
+        files: Option<(&[u8], &[Id])>,
+        reply_to: Option<Id>,
+        answers: Option<&mut dyn crate::Answers>,
+        authorization: Option<&[u8]>,
+        now: u64,
+    ) -> Result<Ack> {
         // The files slot is reserved until `files-v1` exists.
         if extra.files.is_some() {
             return Err(Denied.into());
@@ -1375,6 +1416,14 @@ impl Session<'_> {
         if m.group != self.group || m.author != self.key {
             return Err(Denied.into());
         }
+        let files = files
+            .map(|(record, uploads)| {
+                crate::message_files::Attach::verify(record, uploads, &m, digest)
+            })
+            .transpose()?;
+        let files_digest = files
+            .as_ref()
+            .map(|f| spaces_core::wire::files::MessageFiles::digest(f.signed));
         let annotation = meta
             .map(|raw| spaces_core::wire::legacy::meta(raw, &m, digest))
             .transpose()
@@ -1440,6 +1489,10 @@ impl Session<'_> {
                 })? {
                     return Err(Conflict.into());
                 }
+                // So is the file record. D5: joins #152's identity as slot(files).
+                if crate::message_files::stored_digest(db, m.id)? != files_digest {
+                    return Err(Conflict.into());
+                }
                 return Ok(Ack {
                     id: m.id,
                     seq: counter(seq)?,
@@ -1499,6 +1552,9 @@ impl Session<'_> {
                 crate::bots::record_extension(db, x, raw, &actor)?;
             }
             crate::identity::record(db, m.id, &digest, &records)?;
+            if let Some(files) = &files {
+                crate::message_files::attach(db, &actor, &m, files, now)?;
+            }
             Ok(Ack {
                 id: m.id,
                 seq: counter(seq)?,

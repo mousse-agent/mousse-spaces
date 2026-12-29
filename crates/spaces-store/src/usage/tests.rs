@@ -254,6 +254,37 @@ fn every_change_keeps_the_total_equal_to_the_full_count() {
     // is purged below, and the reaction with it.
     mina.react(a.general, [1; 16], Some("👍"), old).unwrap();
     check("reacted");
+    // Files: one sent with a message that retention purges, one left unsent.
+    let file = "Grüße".as_bytes().to_vec();
+    let sha: [u8; 32] = <sha2::Sha256 as sha2::Digest>::digest(&file).into();
+    let up = mina
+        .file_begin(
+            a.general,
+            "grüße.txt",
+            "text/plain",
+            file.len() as u64,
+            sha,
+            old,
+        )
+        .unwrap();
+    mina.file_part(up.id, 0, &file, old).unwrap();
+    let left = mina
+        .file_begin(a.general, "left.txt", "text/plain", 2, [1; 32], old)
+        .unwrap();
+    mina.file_part(left.id, 0, b"x", old).unwrap();
+    let raw = a.message(6, "Datei");
+    let entry = spaces_core::wire::files::File {
+        name: "grüße.txt".into(),
+        r#type: "text/plain".into(),
+        size: file.len() as u64,
+        sha256: sha,
+    };
+    let record = spaces_core::wire::files::MessageFiles::for_message(&raw, vec![entry], false)
+        .unwrap()
+        .signed_with(&key(1))
+        .unwrap();
+    mina.send_files(&raw, None, &record, &[up.id], old).unwrap();
+    check("files");
 
     // Retention deletes the messages, and their triggers what hangs on them.
     a.apply(SetRetention { days: 1, now }).unwrap();

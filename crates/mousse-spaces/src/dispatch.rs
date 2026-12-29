@@ -735,6 +735,9 @@ fn failure(
         Some(Error::Unconfirmed) => ("unconfirmed", 1),
         // Account devices answer each refusal by name; nothing was stored.
         Some(Error::Account(refusal)) => (refusal.code(), 0),
+        // Files (`files-v1`): a request to fix, or an upload or message gone.
+        Some(Error::Request) => ("invalid_request", 0),
+        Some(Error::Gone) => ("gone", 0),
         // Preserve policy outcomes such as a valid invite reaching capacity.
         // Storage conditions (including disk faults) are private until the
         // session is established so a fault cannot reveal whether a Group

@@ -176,7 +176,9 @@ pub(crate) fn measure(db: &Connection) -> Result<GroupUsage> {
         include_str!("usage_v1.sql"),
         [
             approvals,
-            crate::bots::usage_bytes(db)? + crate::reactions::usage_bytes(db)?,
+            crate::bots::usage_bytes(db)?
+                + crate::message_files::usage_bytes(db)?
+                + crate::reactions::usage_bytes(db)?,
         ],
         |r| {
             Ok(GroupUsage {

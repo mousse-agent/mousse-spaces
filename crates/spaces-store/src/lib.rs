@@ -34,6 +34,7 @@ mod genesis;
 mod identity;
 mod limits;
 mod managed;
+mod message_files;
 pub use exchange::{Ack, Entry, Lookup, Page, RemoteSession};
 pub use genesis::{Authority as GroupAuthority, StoredGenesis, Transfer as OwnerTransfer};
 pub use limits::{GroupLimits, GroupUsage};
@@ -41,6 +42,7 @@ pub use managed::{
     Initialization, ManagedGrant, ManagedRoster, ManagedStore, RevokeEndpointOutcome, RosterPart,
     Settlement, StageReceipt, StageRequest,
 };
+pub use message_files::{FileBytes, Upload, UPLOAD_TTL};
 pub use visibility::Changes as VisibilityChanges;
 mod owner;
 pub use owner::{Commit, Confirm, ConfirmError};
@@ -104,6 +106,14 @@ pub enum Error {
     /// An account-device action or login refused by name; nothing was stored.
     #[error(transparent)]
     Account(account::Refusal),
+    /// A file request the caller can fix: a bad name, type, size or offset,
+    /// a hash mismatch, or a send naming an upload that is not complete.
+    /// Nothing was stored.
+    #[error("invalid_request")]
+    Request,
+    /// The upload expired, or the message (and so its files) is gone.
+    #[error("gone")]
+    Gone,
 }
 pub type Result<T> = std::result::Result<T, Error>;
 
