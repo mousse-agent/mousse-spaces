@@ -250,8 +250,15 @@ impl Inner {
     }
 }
 
+/// Most entries a map may hold when it gives back capacity.
+const SHRINK_MAX: usize = 256;
+
+/// Give back capacity once a map is far above its length. Shrinking rehashes
+/// every remaining entry under the lock, so it waits until at most
+/// `SHRINK_MAX` remain: every call stays bounded, and a map still holding
+/// more keeps its room, which it is a quarter or more of anyway, until then.
 fn shrink_map<V>(map: &mut HashMap<[u8; 32], V>) {
-    if map.capacity() > 4 * map.len() + 64 {
+    if map.len() <= SHRINK_MAX && map.capacity() > 4 * map.len() + 64 {
         map.shrink_to(2 * map.len());
     }
 }
@@ -613,6 +620,20 @@ mod tests {
         // A session from before them still closes; one from after does not.
         assert!(d.denied_since(&[7; 32], before));
         assert!(!d.denied_since(&[7; 32], after));
+    }
+
+    #[test]
+    fn a_map_shrinks_only_once_few_entries_remain() {
+        let mut map: HashMap<[u8; 32], ()> = (0..10_000).map(|i| (nth(i), ())).collect();
+        // Far above its length but still large: no rehash of what remains.
+        map.retain(|k, _| u64::from_be_bytes(k[..8].try_into().unwrap()) < 1_000);
+        shrink_map(&mut map);
+        assert!(map.capacity() > 4 * map.len(), "not shrunk to its length");
+        // Few enough left: the room goes back.
+        map.retain(|k, _| u64::from_be_bytes(k[..8].try_into().unwrap()) < SHRINK_MAX as u64);
+        shrink_map(&mut map);
+        assert!(map.capacity() < 4 * SHRINK_MAX + 64);
+        assert_eq!(map.len(), SHRINK_MAX);
     }
 
     #[test]
