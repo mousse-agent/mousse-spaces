@@ -75,6 +75,11 @@ pub const FEATURE_PRIVATE: &str = "private-v0";
 /// that record it: `bot.register` key 4 and `group.roster` bot key 7. Without
 /// the echo a client must refuse to register a personal bot.
 pub const FEATURE_PERSONAL: &str = "personal-v0";
+/// Echoed in `challenge` field 2 by servers that record a bot's mentions of
+/// other bots under a person's message (never declared by clients). Only
+/// then may a bot's `mentions` request carry field 3 = 1, which asks for
+/// those rows too, each with its root as row field 9.
+pub const FEATURE_BOT_ASKS: &str = "bot-asks-v1";
 pub type Hash = [u8; 32];
 #[derive(Debug, thiserror::Error)]
 #[error("invalid_record")]

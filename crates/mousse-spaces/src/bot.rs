@@ -1,5 +1,6 @@
 //! Requests on an authenticated `bot` socket. A bot lists and reads its
-//! channels, reads people's mentions of it and posts replies. Nothing else.
+//! channels, reads people's (and, when it asks, other bots') mentions of it
+//! and posts replies. Nothing else.
 use spaces_core::wire::{
     self, bytes, count, directory::List, ensure, pack, text, Fields, Frame, Value::*,
 };
@@ -70,8 +71,20 @@ pub(crate) fn respond(
                 _ => return Err(wire::Invalid.into()),
             };
             let limit = count(&mut f, 2)?;
+            // Bots' mentions too (`bot-asks-v1`): only for a bot that asks.
+            let bots = match f.optional(3) {
+                None => false,
+                Some(Uint(1)) => true,
+                _ => return Err(wire::Invalid.into()),
+            };
             f.finish()?;
-            let rows = session.mentions(after, limit)?;
+            let rows = fit(session.mentions_with(after, limit, bots)?, |m| {
+                m.signed.len()
+                    + m.meta.len()
+                    + m.ask
+                        .as_ref()
+                        .map_or(0, |a| a.root.len() + a.root_meta.len())
+            });
             // The newest cursor lets a fresh runner skip catch-up mentions.
             let mut result = vec![(3, Uint(session.mention_head()?))];
             if let Some(last) = rows.last() {
@@ -91,6 +104,13 @@ pub(crate) fn respond(
                     // Only for a client that reads it: older ones refuse unknown fields.
                     if roles_ok {
                         row.push((7, Uint(u64::from(m.allowed))));
+                    }
+                    // A bot's mention: the person's message it descends from.
+                    if let Some(ask) = m.ask {
+                        row.push((
+                            9,
+                            Map(vec![(1, Bytes(ask.root)), (2, Bytes(ask.root_meta))]),
+                        ));
                     }
                     Map(row)
                 })
@@ -194,6 +214,25 @@ pub(crate) fn send_body(body: &[u8]) -> Result<(Vec<u8>, Option<Vec<u8>>)> {
     };
     f.finish()?;
     Ok((signed, meta))
+}
+
+/// The longest prefix of a page's rows whose signed bytes fit one reply
+/// frame, and always the first row. With file records (up to
+/// `files::RECORD` each) twelve rows can outgrow a frame; the page's cursor
+/// then names the last row kept, so the next page goes on from there.
+pub(crate) fn fit<T>(mut rows: Vec<T>, size: impl Fn(&T) -> usize) -> Vec<T> {
+    let budget = wire::FRAME - 8 * 1024;
+    let mut used = 0;
+    let keep = rows
+        .iter()
+        .take_while(|r| {
+            used += size(r) + 64;
+            used <= budget
+        })
+        .count()
+        .max(1);
+    rows.truncate(keep);
+    rows
 }
 
 /// One history row. Older clients read fields 1-3 and ignore the annotation.

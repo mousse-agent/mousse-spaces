@@ -879,6 +879,8 @@ impl Engine {
                 // verified genesis gets none of them.
                 echoed.push(Text(wire::FEATURE_PRIVATE.into()));
                 echoed.push(Text(wire::owner::FEATURE_OWNER_STREAM.into()));
+                // Always: only a bot that opts in per request gets bots' mentions.
+                echoed.push(Text(wire::FEATURE_BOT_ASKS.into()));
                 let body = pack(vec![
                     (1, Bytes(c.signed(&self.signing))),
                     (2, Array(echoed)),
