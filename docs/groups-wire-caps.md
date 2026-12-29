@@ -778,14 +778,25 @@ Each of L, S1 and S2 needs its own approval.
 
 ### 9.3 The app signal and the bridge
 
-- **Capabilities.** The bundled `mousse-spaces-client` adds `groups.unbounded` (and later `groups.long-body`) to
-  the public `mousse_spaces_client::CAPABILITIES` array (`mousse-spaces-client/src/lib.rs:339`, beside
-  `groups.reply.parts`). The desktop reads it from the stdio hello, which lists that array. Android has no stdio hello
-  and reads the array directly, so the names must be in the array itself.
+- **Capabilities: one name, `groups.limits`.** The bundled `mousse-spaces-client` adds a single name,
+  `groups.limits`, to the public `mousse_spaces_client::CAPABILITIES` array (`mousse-spaces-client/src/lib.rs:339`,
+  beside `groups.reply.parts`).
+  - It means the client reports the per-Group watch field `limits: {unbounded, longBody}` and supports both send
+    paths: over-old-cap items (W) and long bodies (L).
+  - Which path a Group may use is decided per Group by the watch flags, from what that Group's server echoed.
+  - Before Stage L ships, the client may list `groups.limits` while always reporting `longBody: false`. No second
+    name is ever added for L.
+  - The desktop reads the array from the stdio hello. Android has no stdio hello and reads the array directly, so
+    the name must be in the array itself.
+- **Capability-name budget (a desktop limit).** Every desktop (mousse `origin/master`) refuses a bundled client
+  whose `CAPABILITIES` has more than 128 names, and then runs no Groups work at all. Main has 120, files and
+  reactions (#166) bring it to 125, and this plan adds one (126). That cap is a desktop limit, owned by the desktop
+  team; this plan does not change it. Future Groups abilities should extend `groups.limits` (new fields in
+  `limits`) rather than add names until the desktop raises or removes its cap.
 - **Per-Group signal.** EVERY `groups.watch` reply (first open, restarts and reopens) carries
-  `limits: {unbounded, longBody}` from that watch's own connection; each is `false` when that connection got no echo,
-  including after a server downgrade. Apps drop the signal when the watch ends. the same pattern as `private: true` (`groups.rs:1326`). It is re-sent whenever the watch reopens,
-  and a `groups.changed` with reason `capabilities` is sent when it flips.
+  `limits: {unbounded, longBody}` from that watch's own connection. Each flag is `false` when that connection got no
+  echo, including after a server downgrade. Apps drop the signal when the watch ends. It follows the same pattern as
+  `private: true` (`groups.rs:1326`), and a `groups.changed` with reason `capabilities` is sent when it flips.
 - **Authority.** The signal is a UI hint only. The send-time check on the sending connection decides (section 3),
   and the app treats a refusal as final for that draft.
 - **Mentions to the app (Stage W client contract).** The bundled client gives the app ONE `mentions` array per
@@ -832,6 +843,10 @@ Run focused tests first; reuse `spaces-store/tests/old_client.rs` (frozen old ch
   - a stale cursor after retention gets the floor;
   - an interrupted upload is gone after reconnect, idle expiry or restart;
   - a full disk returns `storage_unavailable` and commits nothing.
+- **App capability**: the `CAPABILITIES` array gains exactly one name, `groups.limits`, and holds no
+  `groups.unbounded` or `groups.long-body`; its length stays ≤ 128 with #166's names included (a unit test asserts
+  the count). Every `groups.watch` reply has `limits` with both flags. Against a W-only server, `unbounded` is true
+  and `longBody` false. Against an old server, both are false, and an over-cap send is refused locally.
 - **Hello budget**: with all 18 names compiled in, the client sends exactly 16 (today's 10 plus the first 6 in
   priority order) to an old-server fixture and to an unknown server. The old-server fixture accepts it. A server
   that echoes `hello-names-v1` gets all 18 on the next connection, and on the same session through the single
