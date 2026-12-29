@@ -54,16 +54,15 @@ any other text in this document.
    fresh list verifies (F3) and never falls back to a looser rule. An
    expired, stale, inconsistent or foreign list is refused and changes
    nothing. **New linking** (`Login::DeviceTicket`, the first redemption on
-   a computer) requires **fresh online verification**: a list whose issue
-   time is within the server's link window of the server's clock (default
-   10 minutes, server setting `account_link_max_list_age`), so the device
-   must have fetched it from Plus just before (the client calls
-   `account.groups.list{fresh:true}` immediately before each first
-   redemption attempt); an issue time more than one
-   minute ahead of the server's clock is also refused. An older list, even one
-   within its 24 h lifetime, is refused with `current_list_needed` and
-   nothing is stored; new linking is therefore not possible while Plus
-   cannot be reached. The F3 grace never applies to new linking.
+   a computer) requires a **freshness proof bound to a server challenge**:
+   the server issues a one-time challenge for that ticket and key, Plus signs
+   `mousse-plus-fresh-v1` over that challenge and the list, and the server
+   verifies and consumes the challenge in the redemption's transaction
+   (Outage boundaries). A list alone, however recent, is not enough, so a
+   re-signed list cannot be replayed. New linking is therefore not possible
+   while Plus cannot be reached, and an older Plus that cannot produce the
+   proof cannot link at all (fail-closed). The F3 grace never applies to new
+   linking.
    **Already-linked devices** (refresh and `Login::AccountOpen`) accept any
    list within its lifetime, so existing access continues through an outage
    up to the 48 h bound (rule 6).
@@ -84,11 +83,11 @@ any other text in this document.
 
 ### Outage boundaries (normative)
 
-The server cannot observe whether Plus is reachable. Two notions of a
-current list are enforceable from the list alone: **fresh** (its issue time
-within the link window, default 10 minutes, of the server's clock), required
-for new linking; and **within lifetime** (`now ≤ not after`, at most 24 h
-after issue), sufficient for already-linked devices. A list past
+The server cannot observe whether Plus is reachable. Two notions of
+currency are enforceable: a **freshness proof** answering a one-time
+challenge from this server, required for new linking; and a list **within
+lifetime** (`now ≤ not after`, at most 24 h after issue), sufficient for
+already-linked devices. A list past
 `not after` is stale and authorizes nothing. Revocations,
 removals and suspensions already recorded on the server always take
 precedence over any list or ticket.
@@ -96,23 +95,26 @@ precedence over any list or ticket.
 **First redemption needs all of:**
 
 1. R's Plus-signed list, verified under the member's pinned key chain,
-   **fresh** (issued within the link window of the server's clock; an older
-   list answers `current_list_needed`, nothing stored), naming R as a kind-1
-   (computer) member of the same account. Two independent checks apply:
-   - **Client and helper:** immediately before each first-redemption
-     attempt the client calls `account.groups.list{fresh:true}`. For
-     `fresh:true` the helper never returns a cached list: it fetches from
-     Plus and answers `ok` with the list and `verified_online_at`, or
-     `unavailable` when Plus cannot be reached, and the attempt is not
-     made. (Without `fresh:true` the helper serves only lists verified
-     online in its current run, never a list persisted across a restart.)
-   - **Server:** it enforces the link window on the list's issue time.
-
-   The server cannot tell a list fetched seconds ago from one fetched up to
-   the link window ago. A client that skipped `fresh:true` could therefore
-   redeem within at most the link window (10 minutes by default) after
-   losing Plus; that is the residual bound the server enforces. The window
-   also requires Plus to sign a new list on each fetch (see Risks);
+   within its lifetime, naming R as a kind-1 (computer) member of the same
+   account, **with a freshness proof**:
+   - R asks the server `TicketChallenge{member, ticket id}` and gets
+     `{challenge, expires}`: 32 random bytes, valid about 10 minutes, single
+     use, stored server-side and bound to that ticket id and R's key.
+   - R's helper calls `account.groups.list{fresh: challenge}`. Plus returns
+     the list and `mousse-plus-fresh-v1 {challenge, sha256(list envelope),
+     issued_at, endpoint}`, signed by the account key. The helper never
+     answers this call from a cache; with Plus unreachable it answers
+     `unavailable` and no attempt is made.
+   - The first `Login::DeviceTicket` carries `fresh_envelope`. The server
+     checks it with `mousse-net-core::verify_fresh(envelope, list envelope,
+     challenge, pin)`: the challenge is one it issued for this ticket and
+     key, unused and unexpired; the list hash matches; the signature verifies
+     under the member's pinned key; the endpoint is the redeeming identity's
+     endpoint on that list. It consumes the challenge in the same
+     transaction as the redemption, whatever the outcome after verification.
+     A replayed, expired, reused or foreign challenge, or an envelope for
+     another endpoint, is refused with `fresh_proof_invalid` and nothing is
+     stored;
 2. a ticket issued by a device W of the member that was fresh (F3) and
    neither revoked nor suspended when it issued it, with W neither revoked
    nor suspended at redemption. A known suspension wins: while W is
@@ -126,8 +128,8 @@ precedence over any list or ticket.
 3. the ticket still open (not withdrawn, void or consumed), the member
    active and the tag not removed.
 
-Nothing else counts: no names, addresses, platforms, cached lists older
-than the link window, or lists past `not after`.
+Nothing else counts: no names, addresses, platforms, lists without a
+freshness proof for this server's challenge, or lists past `not after`.
 
 **What redemption cannot override.** The server applies R's list by the
 order rule against the newest list it has accepted for that member, and
@@ -145,22 +147,21 @@ refused, and the grace never applies to new linking.
 
 | Case | Allowed only when | Never |
 |---|---|---|
-| First redemption | conditions 1-3 above, with a list the helper verified online in its current run and issued within the link window | with a list older than the link window, even within its lifetime (`current_list_needed`); with a list past `not after`, in the grace or not; with a list older than one the server accepted that omits R; with a withdrawn, void or consumed ticket; while the issuer is suspended or revoked; with a stored newest list past its `not after`; for a removed tag |
-| First redemption while Plus is unreachable | not allowed: the helper has no online-verified list to serve, and a cached list older than the link window is refused (one issued within the window was itself signed by Plus within the last 10 minutes and is accepted) | refused, with nothing stored |
+| First redemption | conditions 1-3 above: a list within its lifetime and a `fresh_envelope` answering this server's unused, unexpired challenge for that ticket and key | without an envelope, or with a replayed, expired, reused or foreign challenge, or an envelope for another endpoint (`fresh_proof_invalid`); with a list past `not after`, in the grace or not; with a list older than one the server accepted that omits R; with a withdrawn, void or consumed ticket; while the issuer is suspended or revoked; with a stored newest list past its `not after`; for a removed tag |
+| First redemption while Plus is unreachable | not allowed: Plus cannot sign a freshness proof, and no cached list substitutes for one | refused, with nothing stored |
 | Retry of a consumed ticket (same key and secret) | always answers with the original device identity only; a session follows only if the device is active and fresh now | refreshes `fresh until`, restores a suspended or revoked device, or links again |
 | Continued access of an already-linked device (refresh, `AccountOpen`), also during an outage | until `fresh until = not after + 24 h` of the newest list naming it that the server accepted, so at most 48 h after the issue of the newest Plus-signed list naming it | extended by a restart, a retry, a replayed list (a lower order, or the same order with an earlier `not after`, is refused) or a list past `not after` |
 | Restart of the client or helper | no list is available until Plus answers (the helper serves only lists verified online in its current run); an already-linked device keeps opening ordinary sessions while the server's `fresh until` holds, since that needs no list; only a refresh needs a list | extends or shortens existing access before the 48 h bound; serves a list stored before the restart |
 
-**Residual window.** A computer R removed from the account can link for the
-first time only with a list Plus signed within the link window, so at most
-10 minutes after the removal (by default), and only while another device of
-the member has not yet withdrawn the ticket or removed the tag. A computer
-that was already linked keeps access until `not after` + 24 h of the newest
-list naming it, the accepted F3 bound (rule 6).
+**No residual window for new linking.** A computer removed from the account
+cannot link for the first time: Plus signs freshness proofs only over its
+current list, which no longer names it, and a proof cannot be reused. A
+computer that was already linked keeps access until `not after` + 24 h of
+the newest list naming it, the accepted F3 bound (rule 6).
 
-The alternative, letting a first redemption use any cached list within its
-lifetime (so new linking works during an outage), is an open owner decision
-(decision 7).
+The alternative, letting a first redemption proceed without a freshness
+proof (any list within its lifetime, so new linking works during an
+outage), is an open owner decision (decision 7).
 
 ## What exists today
 
@@ -761,7 +762,8 @@ for that member and tag.
 |---|---|---|---|
 | `RegisterAccountDevice{tag, tag key id, revoke statement}` | session of an active device of the member; tag key id equals the member's (or none yet) | tag bound to the caller's device, statement stored | same answer |
 | `IssueDeviceTicket{tag, id, hash}` | session of an active registered device that is fresh (F3) and not suspended; tag not removed and not bound | open ticket under the given ID; replaces the issuer's earlier open ticket for that tag | same ID and hash: the same ticket; same ID, other hash: `denied` |
-| `Login::DeviceTicket{member, ticket, secret, list, chain, binding}` | ticket open; issuer neither revoked nor suspended (suspended: `issuer_suspended`, ticket kept, nothing stored); member active; tag not removed and not bound; key new (`new_key`); the list verifies under the member's pinned chain, names this device as kind 1 of the same account, is applied by the order rule (a lower-order list defers to the server's stored newest list, which must be within its own stored `not after` and name the device by endpoint id; if the stored list is past its `not after`, `current_list_needed` and nothing stored), is fresh (issued within `account_link_max_list_age`, default 10 minutes, of the server's clock; otherwise `current_list_needed`, nothing stored; the grace does not apply) and names the identity that `binding` (`mousse-account-groups-device-v1`) ties to this key; otherwise nothing is stored | device inserted, fresh until `not after` + grace; tag bound to it; ticket `consumed` with `consumed by = key` and the device id; the tag's other open tickets `void`; session opened | same key and secret (ticket consumed by that key): returns only the original device identity, idempotently, and changes nothing; a session opens only if that device is now active and fresh (F3), otherwise the answer is `suspended` or `revoked` with no session; another key: `denied`; no such ID: `ticket_unknown`, nothing stored |
+| `TicketChallenge{member, ticket id}` | the ticket is open and its tag not bound; the caller's key is new | a 32-byte challenge stored with the ticket id, the caller's key and `expires` (about 10 minutes); at most one open challenge per ticket and key (a new one replaces it) | a new challenge each time |
+| `Login::DeviceTicket{member, ticket, secret, list, chain, binding, fresh_envelope}` | ticket open; issuer neither revoked nor suspended (suspended: `issuer_suspended`, ticket kept, nothing stored); member active; tag not removed and not bound; key new (`new_key`); the list verifies under the member's pinned chain, names this device as kind 1 of the same account, is applied by the order rule (a lower-order list defers to the server's stored newest list, which must be within its own stored `not after` and name the device by endpoint id; if the stored list is past its `not after`, `current_list_needed` and nothing stored), is within its own lifetime (the grace does not apply); on a first redemption `fresh_envelope` passes `verify_fresh` against this server's unused, unexpired challenge for this ticket and key, with the endpoint of the redeeming identity (otherwise `fresh_proof_invalid`, nothing stored), and the challenge is consumed in this transaction; a retry of a ticket already consumed by this key needs no envelope; and names the identity that `binding` (`mousse-account-groups-device-v1`) ties to this key; otherwise nothing is stored | device inserted, fresh until `not after` + grace; tag bound to it; ticket `consumed` with `consumed by = key` and the device id; the tag's other open tickets `void`; session opened | same key and secret (ticket consumed by that key): returns only the original device identity, idempotently, and changes nothing; a session opens only if that device is now active and fresh (F3), otherwise the answer is `suspended` or `revoked` with no session; another key: `denied`; no such ID: `ticket_unknown`, nothing stored |
 | `RemoveAccountDevice{tag}` | session of an active device of the member | open tickets for the tag `withdrawn`; the bound device revoked (`forget_device`); tag `removed` | no-op |
 | `Login::RevokeStatement{statement, handoff, check, plan}` | signature valid for that device's key; with `handoff: true`, the handoff condition holds after the revocation | with `check: true`: evaluates the state after `plan` (`none`, `transfer`, `delete`) and answers `ready` or why not, nothing changes; otherwise the device is revoked as `RevokeDevice` and its open tickets `void`, or `handoff_needed` and nothing changes | `revoked` |
 | `Login::AccountOpen{list, chain}` (F3) | signed login proof; device registered, not revoked; member active; list verifies under the pinned chain, passes the order rule and names the device | list applied; `fresh until` advanced; session opened only if fresh | same list: same result |
@@ -858,9 +860,9 @@ Settled by §§1-7; listed here only to size the work.
 - **Plus service:** slot storage that grows with use, and the replayable
   `groups.slots.changed{writer, seq}` event: per writer and reader change
   counters, push on change, and a catch-up call returning the current
-  counters; and, for first linking, `POST /v1/account/devices {fresh:true}`
-  signing a list on request (today Plus serves a stored list up to about
-  12 h old; see Risks). It
+  counters; and, for first linking, `POST /v1/account/devices {fresh:
+  challenge}` returning the list and a `mousse-plus-fresh-v1` envelope
+  signed by the account key (see Risks). It
   never sees Group data.
 - **Android:** a client app, not a computer: it needs Allow on each computer (§15), and
   Groups slots are defined only between computers, so it is not included in
@@ -882,14 +884,14 @@ Linking-rule regression tests (each names the rule it guards):
 - **Rules 3, 6:** a withdrawn, void or consumed ticket grants nothing and
   stores nothing (tickets have no time expiry, §2; a ticket ends only by
   being consumed, withdrawn or voided).
-- **Rule 4, new linking:** a first redemption with a list issued within the
-  link window succeeds; the same with a list issued 1 hour earlier but
-  within its lifetime answers `current_list_needed` and stores nothing; a
-  list past `not after` is refused; a redemption after the ticket was
-  withdrawn or the tag removed is refused.
+- **Rule 4, new linking:** a first redemption with a list within its
+  lifetime and a valid `fresh_envelope` for this server's challenge
+  succeeds and consumes the challenge; the same list without an envelope is
+  refused; a list past `not after` is refused; a redemption after the ticket
+  was withdrawn or the tag removed is refused.
 - **Rule 4, existing access:** an already-linked device's refresh and
   `AccountOpen` with a list issued 20 hours earlier (within its lifetime)
-  succeed, also with Plus unreachable.
+  succeed with no freshness envelope, also with Plus unreachable.
 - **Rule 5:** an add-device join (comparison code) and an invite join both
   complete with Plus unreachable.
 - **Notifications:** the `groups.slots.changed` payload contains only the
@@ -911,19 +913,20 @@ Linking-rule regression tests (each names the rule it guards):
   accepted refresh triggers `groups.slots.publish{…, issued: [R]}`; R gets
   `groups.slots.changed`, retries and redeems; with no refresh of W, R makes
   no attempts.
-- **Fresh list for first linking:** the client calls
-  `account.groups.list{fresh:true}` before each first redemption; with Plus
-  unreachable it gets `unavailable` and makes no redemption attempt, even if
-  a list verified online 5 minutes earlier exists in the helper; a list
-  issued within the window but fetched without `fresh:true` is still
-  accepted by the server (the stated residual bound).
+- **Freshness proof:** a replayed envelope (a challenge already consumed),
+  an expired challenge, a challenge issued for another ticket or key, and a
+  challenge used a second time are each refused with `fresh_proof_invalid`,
+  storing nothing but the consumption; an envelope whose endpoint is not the
+  redeeming identity's endpoint is refused; an envelope whose list hash does
+  not match the presented list is refused; with Plus unreachable,
+  `account.groups.list{fresh: challenge}` answers `unavailable` and no
+  attempt is made.
 - **Older Plus, fail-closed:** against a Plus stand-in that ignores
-  `fresh:true` and returns a stored list issued 6 hours earlier, the first
-  redemption answers `current_list_needed`, stores nothing, and no device is
-  added; the same stand-in still serves already-linked devices' refreshes.
-  Against a stand-in that implements `fresh:true`, `issued_at` is the
-  current time and the redemption succeeds; members and order are
-  unchanged and `not after` is no earlier than before.
+  `fresh: challenge` and returns only a list (however recently signed), the
+  first redemption has no envelope and is refused; no device is added; the
+  same stand-in still serves already-linked devices' refreshes.
+- **Retry:** a retry of a ticket consumed by the same key needs no envelope
+  and returns only the original device identity.
 - **Outage boundaries:** a ticket cannot be issued by a suspended device;
   while the issuer of an open ticket is suspended, redemption answers
   `issuer_suspended` and stores nothing; after the issuer refreshes, the
@@ -1138,34 +1141,27 @@ decision and the linking rule.
    that device (proposed), or have another device reseal that window to it.
 6. **Sign out now:** offer it while the handoff waits (proposed, with a
    warning), or allow only Wait and the §5 choices.
-7. **First linking during an outage:** keep fresh online verification for a
-   computer's first redemption (current default), or allow any cached list
-   within its lifetime, which lets new linking work during an outage and
-   widens the removed-computer window from about 10 minutes to up to
-   24 hours.
+7. **First linking during an outage:** keep the challenge-bound freshness
+   proof for a computer's first redemption (current default), or allow any
+   list within its lifetime without a proof, which lets new linking work
+   during an outage and lets a computer removed from the account link for
+   up to 24 hours after its removal.
 
 ## Risks
 
 - Depends on Net changes (Groups slot derivations and operations; for F3 the
   typed record and list access) outside this repository.
-- **First-time linking depends on Plus signing a list on request.** Plus
-  today serves a stored signed list from `/v1/account/devices` and re-signs
-  it only after half its lifetime, so a fetched list can be about 12 h old
-  and fails the 10-minute link window. First linking therefore depends on
-  Plus's planned `POST /v1/account/devices {fresh:true}`, which signs on
-  request with `issued_at = max(now, prior issued_at at this order)`, a
-  `not after` no earlier than before and at most 24 h after `issued_at`, and
-  the members and order unchanged. It is a draft pending owner approval.
-- **Fail-closed against an older Plus.** The helper always sends
-  `fresh:true`. An older Plus ignores it and returns its stored list with
-  its real `issued_at`. The server enforces only the link window: a stored
-  list older than 10 minutes is refused with `current_list_needed` and
-  nothing is stored; a stored list that Plus happened to sign within the last
-  10 minutes is accepted, because it meets the same freshness bound. No
-  capability detection is needed: the guarantee is the issue-time bound, not
-  the request flag. Already-linked devices are unaffected. Tests cover both a
-  6-hour-old and a 5-minute-old stored list from a Plus that ignores
-  `fresh:true`.
+- **First-time linking depends on Plus's freshness proof:**
+  `POST /v1/account/devices {fresh: challenge}`, returning the list and
+  `mousse-plus-fresh-v1 {challenge, sha256(list envelope), issued_at,
+  endpoint}` signed by the account key. It is a draft pending owner
+  approval.
+- **Depends on Net's `mousse-net-core::verify_fresh(envelope, list
+  envelope, challenge, pin)`** and the helper call
+  `account.groups.list{fresh: challenge}`.
+- **Fail-closed against an older Plus.** An older Plus cannot produce the
+  envelope, so a first redemption is refused and nothing is stored, with no
+  residual window; already-linked devices are unaffected.
 - **Depends on Plus providing the replayable `groups.slots.changed` event**
   (per writer and reader sequence, push, and catch-up on connect). Without
   catch-up, a missed push would stall inclusion until the next account
