@@ -12,6 +12,7 @@ mod outline;
 pub mod owner;
 mod pairing;
 pub mod private;
+mod reactions;
 mod renew;
 pub use bot::{BotClient, Mention, Mentions, ReplyStatus};
 pub use outline::Outline;
@@ -87,6 +88,9 @@ pub enum Error {
     /// A trusted host name resolved to no address the link address rules allow.
     #[error("blocked_address")]
     Blocked,
+    /// The message expired, was deleted or is not in that channel.
+    #[error("gone")]
+    Gone,
 }
 impl From<wire::Invalid> for Error {
     fn from(_: wire::Invalid) -> Self {

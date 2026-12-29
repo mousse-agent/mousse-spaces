@@ -1168,6 +1168,8 @@ impl Watch {
                         }));
                     }
                 }
+                // Not yet told to the desktop.
+                spaces_client::LiveEvent::Reaction { .. } => {}
             }
         }
     }
