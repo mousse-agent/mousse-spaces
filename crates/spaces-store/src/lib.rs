@@ -327,13 +327,6 @@ impl Service {
                 if let Some(policy) = limits {
                     policy.validate()?;
                 }
-                if intent.is_some()
-                    && catalog
-                        .query_row("SELECT count(*) FROM groups", [], |r| r.get::<_, i64>(0))?
-                        >= 64
-                {
-                    return Err(Limit.into());
-                }
                 let id = random_id()?;
                 catalog.execute(
                     "INSERT INTO groups VALUES(?,?,?,?,0)",
