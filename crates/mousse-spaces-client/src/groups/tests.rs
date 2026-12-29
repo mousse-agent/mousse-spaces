@@ -217,13 +217,209 @@ fn directory_json_omits_inactive_key_for_active_bots() {
             },
         ],
     };
-    let out = directory(&db, "g1", d, true, false).unwrap();
+    let out = directory(&db, "g1", d, true, false, &Default::default()).unwrap();
     let bots = out["bots"].as_array().unwrap();
     assert_eq!(bots.len(), 2);
     assert!(bots[0].get("inactive").is_none());
     assert_eq!(bots[0]["online"], json!(false));
     assert_eq!(bots[1]["inactive"], json!(true));
     assert_eq!(bots[1]["online"], json!(false));
+}
+
+/// A Group of Alice (key 3) and Jo (key 4), with one message of Alice's in
+/// each of its `n` channels, which Jo can all read.
+fn alice_wrote(store: &mut Service, n: u8) -> ([u8; 16], Vec<[u8; 16]>, [u8; 16]) {
+    use spaces_core::{wire::Message, Selection};
+    let alice = key(3);
+    let a = store.create(&alice, [1; 16], "First", "Alice").unwrap();
+    let session = store.session(a.group, &alice).unwrap();
+    let admit = Command::Admit {
+        display: "Jo".into(),
+        key: key(4).public_key(),
+        admin: false,
+    };
+    let jo = session.apply([2; 16], 1, admit).unwrap().id;
+    let mut channels = vec![a.general];
+    for i in 1..n {
+        let selection = Selection {
+            name: format!("C{i}"),
+            members: vec![a.owner, jo],
+            bots: vec![],
+        };
+        let create = Command::Create(selection);
+        channels.push(
+            session
+                .apply([2 + i; 16], u64::from(i) + 1, create)
+                .unwrap()
+                .id,
+        );
+    }
+    let now = spaces_client::now().unwrap();
+    for (i, channel) in channels.iter().enumerate() {
+        let m = Message {
+            group: a.group,
+            channel: *channel,
+            id: [100 + i as u8; 16],
+            member: a.owner,
+            author: alice.public_key(),
+            created: now,
+            text: "Hello".into(),
+        };
+        session.send(&m.signed(&alice).unwrap(), now).unwrap();
+    }
+    (a.group, channels, jo)
+}
+
+fn as_jo(dir: &std::path::Path, endpoint: &spaces_client::Endpoint, group: [u8; 16]) -> Profile {
+    #[cfg(unix)]
+    common::protect(dir, 0o700);
+    Profile::open(
+        dir,
+        [9; 16],
+        endpoint.clone(),
+        vec![Enrollment {
+            group,
+            signer: Box::new(key(4)),
+        }],
+    )
+    .unwrap()
+}
+
+/// Jo is removed between the directory read and the count: the count is
+/// refused, a fresh login confirms it, and the answer is `access_denied`
+/// like a refused directory read, never a count of this device's own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn access_lost_before_the_count_is_denied_not_counted() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Service::open(root.path()).unwrap();
+    let (group, _, jo) = alice_wrote(&mut store, 1);
+    let (endpoint, stop, server) = serve(store).await;
+    let profile = as_jo(dir.path(), &endpoint, group);
+    let entry = &profile.groups[0];
+    let mut client = endpoint.open_with_signer(entry, group).await.unwrap();
+    let channels = client.channel_list(None, 24).await.unwrap().items;
+    let local = super::unread::Local::read(&profile.db, &entry.handle).unwrap();
+    // While Jo is a member the server counts Alice's message.
+    let counts = super::unread::ask(&mut client, entry, Some(&local), &channels)
+        .await
+        .unwrap();
+    assert_eq!(counts.values().copied().collect::<Vec<_>>(), vec![1]);
+    let alice_key = key(3);
+    let mut alice = endpoint.open(&alice_key, group).await.unwrap();
+    alice
+        .command([9; 16], Action::RemoveMember(jo))
+        .await
+        .unwrap();
+    let asked = super::unread::ask(&mut client, entry, Some(&local), &channels).await;
+    assert_eq!(asked.unwrap_err(), DENIED);
+    drop((client, alice));
+    stop.send(()).unwrap();
+    server.await.unwrap().unwrap();
+}
+
+/// The connection is lost at the second of three batches: the first count
+/// stays, a fresh login finds Jo still a member, and the other channels
+/// keep this device's own count.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_connection_lost_at_the_second_batch_keeps_the_first_count() {
+    let Some(ip) = common::lan_ip() else {
+        eprintln!("skipped: no non-loopback interface");
+        return;
+    };
+    let root = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Service::open(root.path()).unwrap();
+    let (group, _, _) = alice_wrote(&mut store, 3);
+    let (endpoint, stop, server, relay) = common::serve_lan_relayed(store, ip).await;
+    let profile = as_jo(dir.path(), &endpoint, group);
+    let entry = &profile.groups[0];
+    let mut client = endpoint.open_with_signer(entry, group).await.unwrap();
+    let channels = client.channel_list(None, 24).await.unwrap().items;
+    assert_eq!(channels.len(), 3);
+    let local = super::unread::Local::read(&profile.db, &entry.handle).unwrap();
+    // After the login and the channel page, the second batch's answer is
+    // held past the client's ten-second wait.
+    relay.hold(common::Relay::REPLY + 3, std::time::Duration::from_secs(15));
+    let counts = super::unread::ask_in(&mut client, entry, Some(&local), &channels, 1)
+        .await
+        .unwrap();
+    relay.held();
+    assert_eq!(counts.len(), 1, "{counts:?}");
+    assert_eq!(counts.get(&channels[0].id), Some(&1));
+    drop(client);
+    stop.send(()).unwrap();
+    server.await.unwrap().unwrap();
+}
+
+/// `groups.channels.info`'s unread count for the profile's first Group.
+async fn channel_unread(p: &mut Profile, channel: &str) -> serde_json::Value {
+    let handle = p.groups[0].handle.clone();
+    let input = json!({"groupId":handle,"channelId":channel}).to_string();
+    let info = p.request(Operation::ChannelInfo, &input).await.unwrap();
+    info["unread"].clone()
+}
+
+/// Without `channel.unread` a device knows only its own sends: those are not
+/// unread, but its member's sends from another device are. With it, neither is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn without_the_server_count_only_this_devices_sends_are_left_out() {
+    let root = tempfile::tempdir().unwrap();
+    let mut store = Service::open(root.path()).unwrap();
+    let a = store.create(&key(3), [1; 16], "First", "Alice").unwrap();
+    let (endpoint, stop, server) = serve(store).await;
+    let request = endpoint
+        .add_device(&key(6), a.group, a.owner)
+        .await
+        .unwrap();
+    let alice_key = key(3);
+    let mut alice = endpoint.open(&alice_key, a.group).await.unwrap();
+    alice
+        .command(
+            [7; 16],
+            Action::ApproveDevice {
+                request: request.id,
+                applicant: request.applicant,
+            },
+        )
+        .await
+        .unwrap();
+    drop(alice);
+    let mut older = endpoint.clone();
+    older.declare_features = false;
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let open = |n: usize, e: &spaces_client::Endpoint, signer: u8| {
+        #[cfg(unix)]
+        common::protect(dirs[n].path(), 0o700);
+        Profile::open(
+            dirs[n].path(),
+            [n as u8 + 1; 16],
+            e.clone(),
+            vec![Enrollment {
+                group: a.group,
+                signer: Box::new(key(signer)),
+            }],
+        )
+        .unwrap()
+    };
+    let mut desk = open(0, &older, 3);
+    let mut laptop = open(1, &older, 6);
+    let mut current = open(2, &endpoint, 6);
+    let channel = hex::encode(a.general);
+    for p in [&mut desk, &mut laptop, &mut current] {
+        assert_eq!(channel_unread(p, &channel).await, 0);
+    }
+    let handle = desk.groups[0].handle.clone();
+    let send = json!({"groupId":handle,"channelId":channel,"clientMessageId":"desk-1",
+        "text":"Hello","mentions":[]});
+    desk.request(Operation::Send, &send.to_string())
+        .await
+        .unwrap();
+    assert_eq!(channel_unread(&mut desk, &channel).await, 0);
+    assert_eq!(channel_unread(&mut laptop, &channel).await, 1);
+    assert_eq!(channel_unread(&mut current, &channel).await, 0);
+    stop.send(()).unwrap();
+    server.await.unwrap().unwrap();
 }
 
 /// A database with this device's acknowledged sends, by (scope, channel, seq).
@@ -268,7 +464,7 @@ fn unread(
         floor,
         max_read,
     };
-    super::summary(db, "g1", &c).unwrap()["unread"].clone()
+    super::summary(db, "g1", &c, None).unwrap()["unread"].clone()
 }
 
 /// Only this device's acknowledged sends after what was read are taken off,

@@ -3851,7 +3851,8 @@ async fn new_device_starts_with_history_read() {
         "history starts read: {seen}"
     );
 
-    // A genuinely new message is unread on device 2.
+    // A new message from device 1 is the person's own: the server leaves it
+    // out on device 2 as well.
     p1.request(
         Operation::Send,
         &json!({"groupId": g1, "channelId": general, "clientMessageId": "m3",
@@ -3861,7 +3862,7 @@ async fn new_device_starts_with_history_read() {
     .await
     .unwrap();
     let listed = p2.request(Operation::List, "{}").await.unwrap();
-    assert_eq!(listed["groups"][0]["channels"][0]["unread"], 1);
+    assert_eq!(listed["groups"][0]["channels"][0]["unread"], 0);
 
     // Device 1's shared read position never moved.
     let mine = p1

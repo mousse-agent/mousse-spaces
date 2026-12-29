@@ -740,8 +740,9 @@ async fn two_desktops_and_phone_multi_device_e2e() {
     assert_eq!(ph_reopen["messages"][1]["text"], "hello from d2");
     assert_eq!(ph_reopen["maxRead"], "2");
 
-    // R7: a new message in Beacon is unread on Desktop 2, and Desktop 2's
-    // baseline never moved the member's shared read position.
+    // R7: a new message in Beacon from Desktop 1 is the member's own, so it
+    // is not unread on Desktop 2, and Desktop 2's baseline never moved the
+    // member's shared read position.
     d1.request(
         Operation::Send,
         &json!({"groupId": g1_b, "channelId": ch_b, "clientMessageId": "m-b2", "text": "beacon news", "mentions": []})
@@ -752,7 +753,7 @@ async fn two_desktops_and_phone_multi_device_e2e() {
     let d2_groups = list_all(&mut d2, &issuer, &server_key, EP_DESKTOP_2, &origin).await;
     let beacon = named(&d2_groups, "Beacon");
     assert_eq!(beacon["groupId"], g2_b);
-    assert_eq!(beacon["channels"][0]["unread"], 1, "{beacon}");
+    assert_eq!(beacon["channels"][0]["unread"], 0, "{beacon}");
     let d1_info_b = d1
         .request(Operation::Info, &json!({"groupId": g1_b}).to_string())
         .await

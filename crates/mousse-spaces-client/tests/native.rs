@@ -220,12 +220,21 @@ async fn native_profiles_isolate_positions_and_retry_the_same_message() {
             .unwrap()["unread"],
         0
     );
+    // Both profiles are the same member, so the server counts a's message as
+    // b's own too. b's position is still its own: it has read nothing.
     assert_eq!(
         b.request(Operation::ChannelInfo, &target(second_handle))
             .await
             .unwrap()["unread"],
-        1
+        0
     );
+    drop(b);
+    let positions: i64 = Connection::open(second.path().join("client.sqlite"))
+        .unwrap()
+        .query_row("SELECT count(*) FROM positions", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(positions, 0);
+    let mut b = open(second.path(), 2, &endpoint).unwrap();
     let another = b
         .request(Operation::Send, &send(second_handle, "second"))
         .await
