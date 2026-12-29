@@ -529,6 +529,66 @@ fn a_send_over_the_old_annotation_bounds_is_refused_as_before() {
     assert_eq!(build.mentions(0, 12).unwrap().len(), 1);
 }
 
+/// What a client from before Stage R reads from this message and annotation.
+fn old_reader(signed: &[u8], meta: &[u8]) -> Option<(Vec<Id>, Option<Id>)> {
+    old_client::old_verify(signed)?;
+    let (m, digest) = Message::verify(signed).unwrap();
+    old_client::old_meta(meta, (m.group, m.channel, m.id, m.author), digest)
+}
+
+#[test]
+fn clients_from_before_relaxed_readers_read_every_annotation_a_server_stores() {
+    let a = atlas();
+    let build = a
+        .store
+        .bot(&proof(a.group, &key(BUILD), Login::Bot))
+        .unwrap();
+    a.grant(a.build, 30);
+    let bots = a.many_bots(40);
+    // `n` bots, Build among them.
+    let pick = |n: usize| {
+        let mut ids: Vec<Id> = bots.iter().copied().filter(|b| *b != a.build).collect();
+        ids.truncate(n - 1);
+        ids.push(a.build);
+        ids.sort_unstable();
+        ids
+    };
+    // The most a server admits: 32 mentions from a person, and a bot's reply
+    // with its bot ID and 32 mentions.
+    let mentions = pick(32);
+    let raw = a.message(JO, a.general, 1).signed(&key(JO)).unwrap();
+    let meta = annotation(&raw, JO, &mentions, None);
+    a.person(JO).send_with(&raw, Some(&meta), 1).unwrap();
+    let reply = Message {
+        member: a.jo,
+        ..a.message(BUILD, a.general, 2)
+    };
+    let raw = reply.signed(&key(BUILD)).unwrap();
+    let meta = annotation(&raw, BUILD, &mentions, Some(a.build));
+    answer(&build, (raw, meta), 1).unwrap();
+    // Over the old bounds: refused, so never served.
+    let raw = a.message(JO, a.general, 3).signed(&key(JO)).unwrap();
+    let over = annotation(&raw, JO, &pick(33), None);
+    assert!(denied(a.person(JO).send_with(&raw, Some(&over), 1)));
+    // The frozen decoder is faithful: it refuses what it always refused.
+    assert!(old_reader(&raw, &over).is_none());
+    // Every history row and every mention a bot reads decodes as before,
+    // and authorship reaches the old reader.
+    let page = a.person(MINA).history(a.general, None, 12).unwrap();
+    assert_eq!(page.rows.len(), 2);
+    for row in &page.rows {
+        let (seen, bot) = old_reader(&row.signed, row.meta.as_ref().unwrap()).unwrap();
+        assert_eq!(seen, mentions);
+        let by_bot = Message::verify(&row.signed).unwrap().0.id == [2; 16];
+        assert_eq!(bot, by_bot.then_some(a.build));
+    }
+    let inbox = build.mentions(0, 12).unwrap();
+    assert_eq!(inbox.len(), 1);
+    for m in &inbox {
+        assert_eq!(old_reader(&m.signed, &m.meta).unwrap().0, mentions);
+    }
+}
+
 #[test]
 fn retention_can_delete_messages_with_mentions_and_replies() {
     let a = atlas();
