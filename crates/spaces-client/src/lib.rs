@@ -234,7 +234,7 @@ impl Endpoint {
             reach: Reach::Any,
         };
         let client = random()?;
-        let (_, mut response) = Box::pin(Transport::hello_via(&probe, client, false, dial)).await?;
+        let (_, mut response) = Box::pin(Transport::hello_via(&probe, client, None, dial)).await?;
         let raw = response.bytes(1)?;
         let server = wire::Challenge::named_server(&raw).map_err(|_| Error::Trust)?;
         let named: [u8; 32] = Sha256::digest(server.as_bytes()).into();
