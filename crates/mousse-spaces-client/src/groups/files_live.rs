@@ -774,12 +774,19 @@ async fn the_open_wipe_removes_only_upload_names() {
     // file of the message again and sends under the same clientMessageId.
     // New upload IDs, the same file list: the first receipt, whether the
     // lost answer came before the receipt was saved (w-1) or after (w-2).
-    for (token, name, body, first) in [
-        ("w-1", "a.png", &b"a"[..], &recovered),
-        ("w-2", "b.png", &b"b"[..], &acked),
+    // The recovering send of w-1 was answered by its first receipt, which
+    // attaches nothing, so `again` is still unattached: the same file begun
+    // again from this device resumes it (`groups.files.begin`).
+    for (token, name, body, first, resumed) in [
+        ("w-1", "a.png", &b"a"[..], &recovered, Some(&again)),
+        ("w-2", "b.png", &b"b"[..], &acked, None),
     ] {
         let fresh = upload(&mut mina, &handle, &general, name, body).await;
-        assert!(fresh != a && fresh != again && fresh != b);
+        assert!(fresh != a && fresh != b, "{token}");
+        match resumed {
+            Some(unattached) => assert_eq!(&fresh, unattached, "{token}"),
+            None => assert_ne!(fresh, again, "{token}"),
+        }
         assert_eq!(
             call(&mut mina, Operation::Send, send(token, vec![&fresh]))
                 .await
