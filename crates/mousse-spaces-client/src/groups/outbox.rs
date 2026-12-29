@@ -134,7 +134,17 @@ pub(super) fn sent<'t>(
 /// The saved receipt of an acknowledged file send this request retries, or
 /// `None` when it is not one. Another message under its `clientMessageId`
 /// is `id_conflict`.
-fn acknowledged_files(profile: &Profile, req: &SendText, channel: Id) -> Result<Option<Value>> {
+///
+/// Only this profile's own draft for this Group and device key answers
+/// (`scope` is that handle), and only after the server confirms this
+/// device still reads the draft's channel now: a member taken out of the
+/// channel or the Group gets the server's refusal, never the receipt. No
+/// message is sent, so a replay after a lost reply stays one message.
+async fn acknowledged_files(
+    profile: &mut Profile,
+    req: &SendText,
+    channel: Id,
+) -> Result<Option<Value>> {
     if req.files.is_empty() {
         return Ok(None);
     }
@@ -156,6 +166,10 @@ fn acknowledged_files(profile: &Profile, req: &SendText, channel: Id) -> Result<
     let Some((original, record, seq)) = saved else {
         return Ok(None);
     };
+    // Current access first, through the server grant, as every other retry.
+    let mut client = connect(&profile.groups, &req.group_id).await?;
+    client.channel_state(original).await?;
+    drop(client);
     let outline = Outline::decode(&record).map_err(|_| STORAGE)?;
     let mentions = parse_mentions(&req.mentions)?;
     let other_time = req.created_at.is_some_and(|created| {
@@ -192,9 +206,10 @@ pub(super) async fn send(profile: &mut Profile, input: &str) -> Result<Value> {
     if req.text.len() > MESSAGE {
         return Err(FULL);
     }
-    // A file send whose receipt is saved: answered from it, with no network,
-    // since its uploads' names were dropped with the receipt.
-    if let Some(receipt) = acknowledged_files(profile, &req, channel)? {
+    // A file send whose receipt is saved: answered from it once the server
+    // confirms access, with nothing sent, since its uploads' names were
+    // dropped with the receipt.
+    if let Some(receipt) = acknowledged_files(profile, &req, channel).await? {
         return Ok(receipt);
     }
     let files =
