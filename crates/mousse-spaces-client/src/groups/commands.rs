@@ -557,20 +557,40 @@ struct Decide {
     approve: bool,
 }
 
-async fn find_pending(client: &mut Client<'_, Binding>, id: Id) -> Result<Pending> {
-    let mut after = None;
-    for _ in 0..256 {
-        let rows = client.pending(after).await?;
-        let last = rows.last().map(|p| p.id);
-        if let Some(found) = rows.into_iter().find(|p| p.id == id) {
-            return Ok(found);
+/// One page of a Group's waiting join requests after `after` (a live
+/// client, or a test's fake).
+pub(super) trait PendingPages {
+    async fn page(&mut self, after: Option<Id>) -> Result<Vec<Pending>>;
+}
+
+impl PendingPages for Client<'_, Binding> {
+    async fn page(&mut self, after: Option<Id>) -> Result<Vec<Pending>> {
+        Ok(self.pending(after).await?)
+    }
+}
+
+/// The waiting request `id`, however many wait before it: pages are walked
+/// to the end. The server orders them by ID, so every row must come past
+/// the cursor in order; one that doesn't is `cannot_check`, never a loop.
+async fn find_pending<P: PendingPages>(client: &mut P, id: Id) -> Result<Pending> {
+    let mut after: Option<Id> = None;
+    loop {
+        let rows = client.page(after).await?;
+        let mut prev = after;
+        for p in &rows {
+            if prev.is_some_and(|a| p.id <= a) {
+                return Err(Failure("cannot_check"));
+            }
+            prev = Some(p.id);
         }
-        match last {
-            Some(last) => after = Some(last),
-            None => break,
+        if let Some(found) = rows.iter().find(|p| p.id == id) {
+            return Ok(found.clone());
+        }
+        match prev {
+            Some(last) if prev != after => after = Some(last),
+            _ => return Err(Failure("not_found")),
         }
     }
-    Err(Failure("not_found"))
 }
 
 pub(super) async fn pending_decide(profile: &mut Profile, input: &str) -> Result<Value> {
@@ -1022,4 +1042,77 @@ pub(super) async fn depart(profile: &mut Profile, input: &str, delete: bool) -> 
     let result = output(profile, &req.group_id, &request, &receipt)?;
     retire(profile, &req.group_id, &req.op_id, &request, &result)?;
     Ok(result)
+}
+
+#[cfg(test)]
+mod pending_tests {
+    use super::*;
+
+    /// `n` waiting requests, IDs 1..=n in order, served 16 a page.
+    struct Waiting {
+        n: u32,
+        pages: usize,
+        /// Answer the first page again whatever is asked.
+        stale: bool,
+    }
+
+    fn rid(n: u32) -> Id {
+        let mut id = [0; 16];
+        id[12..].copy_from_slice(&n.to_be_bytes());
+        id
+    }
+
+    impl PendingPages for Waiting {
+        async fn page(&mut self, after: Option<Id>) -> Result<Vec<Pending>> {
+            self.pages += 1;
+            let after = if self.stale { None } else { after };
+            let from = after.map_or(1, |a| u32::from_be_bytes(a[12..].try_into().unwrap()) + 1);
+            let key = mousse_net_core::identity::SoftwareKey::from_secret_bytes(&[5; 32]).unwrap();
+            Ok((from..=self.n)
+                .take(16)
+                .map(|n| Pending {
+                    id: rid(n),
+                    applicant: key.public_key(),
+                    display: format!("Applicant {n}"),
+                    expires: 1,
+                })
+                .collect())
+        }
+    }
+
+    fn find(w: &mut Waiting, n: u32) -> Result<Id> {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(find_pending(w, rid(n)))
+            .map(|p| p.id)
+    }
+
+    #[test]
+    fn a_request_past_the_old_page_limit_is_found_to_decide() {
+        // The old walk stopped after 256 pages of 16: 4,096 requests.
+        let mut w = Waiting {
+            n: 5_000,
+            pages: 0,
+            stale: false,
+        };
+        assert_eq!(find(&mut w, 4_097), Ok(rid(4_097)));
+        assert_eq!(w.pages, 257);
+        assert_eq!(find(&mut w, 5_000), Ok(rid(5_000)));
+        // Absent: every page read once, then not_found.
+        w.pages = 0;
+        assert_eq!(find(&mut w, 5_001), Err(Failure("not_found")));
+        assert_eq!(w.pages, 5_000usize.div_ceil(16) + 1);
+    }
+
+    #[test]
+    fn a_page_that_does_not_move_on_is_cannot_check_not_a_loop() {
+        let mut w = Waiting {
+            n: 100,
+            pages: 0,
+            stale: true,
+        };
+        assert_eq!(find(&mut w, 90), Err(Failure("cannot_check")));
+        assert_eq!(w.pages, 2);
+    }
 }
