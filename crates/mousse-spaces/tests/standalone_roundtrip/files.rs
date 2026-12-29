@@ -195,3 +195,95 @@ async fn the_server_refuses_file_frames_before_files_v1_and_an_oversized_record(
         .is_ok());
     server.shutdown().await;
 }
+
+/// Pages trimmed to one frame for a `files-v1` connection skip nothing: the
+/// client follows the cursor through the shorter pages, and a message whose
+/// file record alone nearly fills a frame comes back on a page of its own.
+#[tokio::test]
+async fn trimmed_history_pages_skip_nothing_and_a_full_record_gets_its_own_page() {
+    use spaces_core::wire::files::{MAX_NAME, MAX_TYPE};
+    let root = tempfile::tempdir().unwrap();
+    let mina = key(3);
+    let mut store = Service::open(root.path()).unwrap();
+    let g = store.create(&mina, [1; 16], "Atlas", "Mina").unwrap();
+    drop(store);
+    let server = Keys::generate().start(root.path()).await;
+    let e = &server.endpoint;
+    let mut client = e.open(&mina, g.group).await.unwrap();
+    let bytes = b"one small file".to_vec();
+    let entry = File {
+        name: "n".repeat(MAX_NAME),
+        r#type: format!("a/{}", "b".repeat(MAX_TYPE - 2)),
+        size: bytes.len() as u64,
+        sha256: sha(&bytes),
+    };
+    // Sequences 11, 13 and 14 carry the fullest record that fits; the rest
+    // are plain messages.
+    let mut big = Vec::new();
+    for seq in 1..=14u64 {
+        let draft = client.prepare(g.general, &format!("m{seq}")).unwrap();
+        if [11, 13, 14].contains(&seq) {
+            // Its own upload: one attached to a message stands for no other.
+            let up = client
+                .file_begin(g.general, "s.bin", "a/b", bytes.len() as u64, sha(&bytes))
+                .await
+                .unwrap();
+            client.file_part(up.id, 0, &bytes).await.unwrap();
+            // The most entries (one upload named for each) that still sign.
+            let (mut lo, mut hi) = (1usize, 2000usize);
+            while hi - lo > 1 {
+                let mid = (lo + hi) / 2;
+                match client.sign_files(&draft, vec![entry.clone(); mid], false) {
+                    Ok(_) => lo = mid,
+                    Err(Error::Limit) => hi = mid,
+                    Err(other) => panic!("{other:?}"),
+                }
+            }
+            let record = client
+                .sign_files(&draft, vec![entry.clone(); lo], false)
+                .unwrap();
+            assert!(record.len() > 150 * 1024, "{}", record.len());
+            client
+                .transmit_files(&draft, &record, &vec![up.id; lo])
+                .await
+                .unwrap()
+                .acknowledge()
+                .await
+                .unwrap();
+            big.push(seq);
+        } else {
+            client
+                .transmit(&draft)
+                .await
+                .unwrap()
+                .acknowledge()
+                .await
+                .unwrap();
+        }
+    }
+    let mut seen = Vec::new();
+    let mut pages = Vec::new();
+    let mut before = None;
+    loop {
+        let page = client.history(g.general, before).await.unwrap();
+        assert_eq!(page.head, 14);
+        assert!(!page.rows.is_empty());
+        pages.push(page.rows.iter().map(|r| r.seq).collect::<Vec<_>>());
+        for row in &page.rows {
+            assert_eq!(row.files.is_some(), big.contains(&row.seq), "{}", row.seq);
+            seen.push(row.seq);
+        }
+        let last = page.rows.last().unwrap().seq;
+        if last == 1 {
+            break;
+        }
+        before = Some(last);
+    }
+    // Every message once, newest first, with no gap.
+    assert_eq!(seen, (1..=14).rev().collect::<Vec<_>>());
+    // Two full records never share a page: 14 comes back alone, and a page
+    // shorter than twelve rows was followed on.
+    assert_eq!(pages[0], [14]);
+    assert!(pages.len() >= 3, "{pages:?}");
+    server.shutdown().await;
+}
