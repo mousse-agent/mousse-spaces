@@ -96,7 +96,12 @@ precedence over any list or ticket.
 1. R's Plus-signed list, verified under the member's pinned key chain,
    **fresh** (issued within the link window of the server's clock; an older
    list answers `current_list_needed`, nothing stored), naming R as a kind-1
-   (computer) member of the same account;
+   (computer) member of the same account. Two independent checks apply:
+   the client presents only a list its helper verified online from Plus in
+   the current run (`account.groups.list` answers `ok` with
+   `verified_online_at`; after a helper restart it answers `none` until
+   Plus answers, and it never persists lists for serving), and the server
+   enforces the link window on the list's issue time;
 2. a ticket issued by a device W of the member that was fresh (F3) and
    neither revoked nor suspended when it issued it, with W neither revoked
    nor suspended at redemption. A known suspension wins: while W is
@@ -126,10 +131,11 @@ refused, and the grace never applies to new linking.
 
 | Case | Allowed only when | Never |
 |---|---|---|
-| First redemption | conditions 1-3 above, with a fresh list fetched from Plus just before; not possible while Plus is unreachable | with a list older than the link window, even within its lifetime (`current_list_needed`); with a list past `not after`, in the grace or not; with a list older than one the server accepted that omits R; with a withdrawn, void or consumed ticket; while the issuer is suspended or revoked; with a stored newest list past its `not after`; for a removed tag |
+| First redemption | conditions 1-3 above, with a list the helper verified online in its current run and issued within the link window | with a list older than the link window, even within its lifetime (`current_list_needed`); with a list past `not after`, in the grace or not; with a list older than one the server accepted that omits R; with a withdrawn, void or consumed ticket; while the issuer is suspended or revoked; with a stored newest list past its `not after`; for a removed tag |
+| First redemption while Plus is unreachable | not allowed: the helper has no online-verified list to serve, and any cached list fails the link window | refused, with nothing stored |
 | Retry of a consumed ticket (same key and secret) | always answers with the original device identity only; a session follows only if the device is active and fresh now | refreshes `fresh until`, restores a suspended or revoked device, or links again |
 | Continued access of an already-linked device (refresh, `AccountOpen`), also during an outage | until `fresh until = not after + 24 h` of the newest list naming it that the server accepted, so at most 48 h after the issue of the newest Plus-signed list naming it | extended by a restart, a retry, a replayed list (a lower order, or the same order with an earlier `not after`, is refused) or a list past `not after` |
-| Restart of the client or helper | a stored verified list is reused only while `now ≤ not after`, and is verified again on load | extends `not after`, `fresh until` or any ticket |
+| Restart of the client or helper | no list is available until Plus answers (the helper serves only lists verified online in its current run); an already-linked device keeps opening ordinary sessions while the server's `fresh until` holds, since that needs no list; only a refresh needs a list | extends or shortens existing access before the 48 h bound; serves a list stored before the restart |
 
 **Residual window.** A computer R removed from the account can link for the
 first time only with a list Plus signed within the link window, so at most
@@ -498,9 +504,10 @@ away from the person's other devices. Three modes:
   lifetime plus 24 h grace). Each
   account-registered device binds its Net identity at registration (a new
   Net typed record, `mousse-account-groups-device-v1`, in which the identity
-  key signs the Groups device key and Group id) and then presents, on every
-  open and whenever it gets a newer one, a verified Plus list naming it
-  (`RefreshAccountDevice{list, key chain}`). The server pins the account key
+  key signs the Groups device key and Group id) and then presents, whenever
+  its helper has a newer online-verified list, that Plus list naming it
+  (`RefreshAccountDevice{list, key chain}`); ordinary opens need no list
+  while the server's `fresh until` holds. The server pins the account key
   chain per member on first use, as Net devices do, accepts lists by Net's
   own order rule (below), and keeps `fresh until = not after + grace`. A
   device past `fresh until` is **suspended**: no ordinary session, and no key
@@ -519,8 +526,9 @@ away from the person's other devices. Three modes:
     carrying the list. In one transaction the server checks the device is
     registered, not revoked and its member active, applies the list by the
     order rule, and opens the session only if the device is now fresh. A
-    revoked device is refused as before. Every account device may use this
-    login on every open, so renewal and recovery are one path.
+    revoked device is refused as before. An account device that has an
+    online-verified list may use this login on any open, so renewal and
+    recovery are one path; without one, it opens ordinarily while fresh.
   - **During suspension** the device's seal key is kept. Key records of
     epochs that began while it was suspended were not sealed to it, so it
     cannot read private replies from that window; it reads again from the
@@ -886,10 +894,12 @@ Linking-rule regression tests (each names the rule it guards):
 - **Resumed read:** a book read cut off after some chunks (connection lost,
   crash) leaves the stored `seq` unchanged; the next trigger reads the
   remaining chunks and only then advances `seq`.
-- **Outage boundaries:** a client or helper restart reuses a stored list
-  only while `now ≤ not after` and never extends `fresh until`; presenting an
-  older list after a newer one was accepted is refused by the order rule and
-  changes nothing.
+- **Outage boundaries:** after a helper restart with Plus unreachable,
+  `account.groups.list` answers `none`; an already-linked device still opens
+  ordinary sessions until `fresh until`, and is suspended at `fresh until`
+  as without the restart; a first redemption is refused because no
+  online-verified list exists; presenting an older list after a newer one
+  was accepted is refused by the order rule and changes nothing.
 - **Outage boundaries:** a computer removed from the account list that holds
   an unexpired list and an open ticket, with no other device online, can
   redeem only until that list's `not after`, and its access ends no later
