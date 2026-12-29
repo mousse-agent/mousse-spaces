@@ -2638,7 +2638,8 @@ async fn own_sends_are_not_unread_but_others_and_bots_are() {
             "text":"mine","mentions":[]});
         p.call("groups.send", &send)
     };
-    let mut jo = e.open(&key(4), g.group).await.unwrap();
+    let jo_key = key(4);
+    let mut jo = e.open(&jo_key, g.group).await.unwrap();
 
     assert!(p.call("groups.open", &target)["result"].is_object());
     assert!(send(&mut p, "own-1")["result"].is_object());
