@@ -728,6 +728,24 @@ impl Queue {
                     false
                 }
             }
+            // One notice per message, at its highest version: notices for
+            // different messages never replace each other.
+            (Some("groups.changed"), Some("reaction")) if channel.is_some() => {
+                let message = event.get("messageId").and_then(Value::as_str);
+                if let Some((_, existing)) = p.items.iter_mut().find(|(w, v)| {
+                    *w == watch
+                        && v.get("reason").and_then(Value::as_str) == Some("reaction")
+                        && v.get("channelId").and_then(Value::as_str) == channel
+                        && v.get("messageId").and_then(Value::as_str) == message
+                }) {
+                    if decimal_field(&event, "version") >= decimal_field(existing, "version") {
+                        *existing = event.clone();
+                    }
+                    true
+                } else {
+                    false
+                }
+            }
             (Some("groups.changed"), Some("message")) if channel.is_some() => {
                 let has_mentions = event.get("mentions").is_some();
                 let over_soft_cap = p.items.iter().filter(|(w, _)| *w == watch).count() >= QUEUED;
