@@ -1356,6 +1356,8 @@ fn an_older_build_neither_delivers_nor_accepts_a_reply_to_a_bots_mention() {
     a.grant(a.notes, 31);
     a.grant(calc, 32);
     a.says(JO, a.general, 1, vec![a.build]).unwrap();
+    // A cursor Notes saved before the bots asked each other.
+    let before = a.bot(NOTES).mention_head().unwrap();
     a.ask(BUILD, a.jo, a.build, a.general, 2, 1, vec![a.notes])
         .unwrap();
     a.ask(NOTES, a.jo, a.notes, a.general, 3, 2, vec![calc])
@@ -1395,6 +1397,43 @@ fn an_older_build_neither_delivers_nor_accepts_a_reply_to_a_bots_mention() {
         )
         .unwrap();
     assert_eq!(people, 1);
+    drop(db);
+
+    // A person's mention of Notes after the chain works as before for it.
+    a.says(MINA, a.general, 4, vec![a.notes]).unwrap();
+    let db = a.file();
+    let old_feed = |after: u64| -> Vec<(Id, Id)> {
+        let mut q = db
+            .prepare(
+                "SELECT x.seq,m.channel,m.seq,m.committed,m.signed,a.signed,m.member FROM mentions x
+                 JOIN messages m ON m.id=x.message JOIN message_meta a ON a.message=m.id
+                 WHERE x.bot=? AND x.seq>? ORDER BY x.seq",
+            )
+            .unwrap();
+        q.query_map(rusqlite::params![a.notes, after as i64], |r| {
+            Ok((r.get::<_, Vec<u8>>(4)?, r.get::<_, Id>(6)?))
+        })
+        .unwrap()
+        .map(|row| {
+            let (signed, member) = row.unwrap();
+            (Message::verify(&signed).unwrap().0.id, member)
+        })
+        .collect()
+    };
+    assert_eq!(old_feed(0), [([4; 16], a.owner)]);
+    assert_eq!(old_feed(before), [([4; 16], a.owner)]);
+    let found: Option<Id> = db
+        .query_row(
+            "SELECT m.member FROM mentions x JOIN messages m ON m.id=x.message
+             WHERE x.bot=? AND x.message=? AND m.channel=?",
+            rusqlite::params![a.notes, [4u8; 16], a.general],
+            |r| r.get(0),
+        )
+        .ok();
+    assert_eq!(found, Some(a.owner));
+    // The current build answers it.
+    a.ask(NOTES, a.jo, a.notes, a.general, 5, 4, vec![])
+        .unwrap();
 }
 
 #[test]
