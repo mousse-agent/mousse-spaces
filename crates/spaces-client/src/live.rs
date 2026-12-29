@@ -712,7 +712,13 @@ mod tests {
                 })
                 .collect();
             let page = pack(vec![(1, Array(data)), (3, Uint(head)), (4, Uint(1))]);
-            crate::decode_history(Fields::decode(&page).unwrap(), [1; 16], [2; 16], None)
+            crate::decode_history(
+                Fields::decode(&page).unwrap(),
+                [1; 16],
+                [2; 16],
+                None,
+                false,
+            )
         };
         let rows = |counts: &[u16]| {
             counts
