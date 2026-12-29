@@ -65,6 +65,7 @@ pub(crate) struct Subscription {
     /// for a `watch-resume` subscription to tell what was added or removed.
     /// `None` when there are more than [`TRACKED`]: such a watch is reset on
     /// the next change instead, and the client lists its channels again.
+    /// Also `None` for a `watch-changes` watch, which needs no set.
     visible_channels: Option<BTreeSet<Id>>,
     /// For a `watch-changes` subscription: the Group's visibility log tells
     /// what changed, and no channel set is kept. While the changes up to a
@@ -310,14 +311,24 @@ impl Engine {
             }
             heads.push(Map(item));
         }
-        // With the log, changes are read from it from this revision on.
-        let log = if watch_changes {
-            session.visibility_floor()?;
-            Some(None)
+        // With the log, changes are read from it, from the client's
+        // revision when the log still has it, so changes it was not yet told
+        // of (also a change cut off between pages) are told again. Older
+        // than the log: start over. No channel set is kept.
+        let (log, since) = if watch_changes {
+            let floor = session.visibility_floor()?;
+            let since = match last_revision {
+                Some(r) if r < floor => return Err(super::ResetRequired.into()),
+                Some(r) => r,
+                None => revision,
+            };
+            (Some(None), since)
         } else {
-            None
+            (None, revision)
         };
-        let visible_channels = if log.is_some() || !watch_resume {
+        let visible_channels = if log.is_some() {
+            None
+        } else if !watch_resume {
             Some(BTreeSet::new())
         } else {
             session
@@ -347,7 +358,7 @@ impl Engine {
                 request: r.id,
                 group,
                 channels,
-                revision,
+                revision: since,
                 member_id,
                 last_reads,
                 read_sync,

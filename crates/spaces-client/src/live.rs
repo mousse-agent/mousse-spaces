@@ -109,6 +109,14 @@ pub enum LiveEvent {
     },
 }
 
+/// The pages of one `changed` event so far: the revision they run up to and
+/// the channels gained and lost. Each page names other channels.
+struct Paged {
+    revision: u64,
+    added: Vec<Id>,
+    removed: Vec<Id>,
+}
+
 /// A socket dedicated to events. Send and read on another session.
 pub struct Subscription {
     transport: Transport,
@@ -123,7 +131,7 @@ pub struct Subscription {
     buffered: VecDeque<LiveEvent>,
     /// Channels gained and lost in the pages of a `changed` event so far,
     /// from a server with `watch-changes`. Told as one event after the last.
-    paged: Option<(Vec<Id>, Vec<Id>)>,
+    paged: Option<Paged>,
 }
 
 impl<K: SpaceSigner + ?Sized> Client<'_, K> {
@@ -223,6 +231,12 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
         if opts.revision.is_some_and(|r| r > revision) {
             return Err(Error::ResetRequired);
         }
+        // A `watch-changes` server resumes from the baseline: the changes
+        // since it follow as events, so the watch is at the baseline now.
+        let at = match opts.revision {
+            Some(r) if watch_resume && transport.server_watch_changes => r,
+            _ => revision,
+        };
         // The server checked access only to the channels it watches. Something
         // changed since the others were listed, maybe access to one of them.
         if !not_live.is_empty() && revision != listed {
@@ -285,7 +299,7 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
                 group: self.group,
                 cursors,
                 read_marks,
-                revision,
+                revision: at,
                 pass_schedule: self.pass_schedule,
                 buffered: VecDeque::new(),
                 paged: None,
@@ -446,8 +460,8 @@ impl Subscription {
                 _ => Err(Error::Invalid),
             }
         };
-        let mut channels_added = parse_ids(f.optional(7))?;
-        let mut channels_removed = parse_ids(f.optional(8))?;
+        let channels_added = parse_ids(f.optional(7))?;
+        let channels_removed = parse_ids(f.optional(8))?;
         let more = match f.optional(9) {
             None => false,
             Some(Uint(1)) => true,
@@ -461,19 +475,27 @@ impl Subscription {
             self.cursors.retain(|(c, _)| c != id);
             self.read_marks.retain(|(c, _)| c != id);
         }
-        if let Some((added, removed)) = self.paged.take() {
-            channels_added.splice(0..0, added);
-            channels_removed.splice(0..0, removed);
-        }
+        // Every page of one change runs up to the same revision.
+        let mut paged = match self.paged.take() {
+            Some(p) if p.revision != revision => return Err(Error::Invalid),
+            Some(p) => p,
+            None => Paged {
+                revision,
+                added: Vec::new(),
+                removed: Vec::new(),
+            },
+        };
+        paged.added.extend(channels_added);
+        paged.removed.extend(channels_removed);
         if more {
-            self.paged = Some((channels_added, channels_removed));
+            self.paged = Some(paged);
             return Ok(None);
         }
         self.revision = revision;
         Ok(Some(LiveEvent::Changed {
             revision,
-            channels_added,
-            channels_removed,
+            channels_added: paged.added,
+            channels_removed: paged.removed,
         }))
     }
 

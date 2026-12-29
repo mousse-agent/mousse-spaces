@@ -2226,3 +2226,78 @@ async fn a_watch_over_many_channels_is_told_changes_from_the_log() {
     assert_eq!(seen, 1 + 1100 + 600 + 1);
     r.shutdown().await;
 }
+
+/// A `watch-changes` watch that went away before it was told a change (here
+/// with both pages unread) is told it in full when it subscribes again from
+/// its revision; from a revision older than the log keeps, it starts over.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_watch_resumes_changes_from_its_revision() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("managed");
+    let r = initialized(&root).await;
+    let owner = key(0x33);
+    let mut writer =
+        r.e.open_managed(&owner, SPACE, pass(&key(0x11), &owner, "open"))
+            .await
+            .unwrap();
+    let directory = writer.group_directory().await.unwrap();
+    let general = directory.channels[0].id;
+    let me = directory.my_member_id;
+    let watch = |revision: Option<u64>| {
+        let pass = pass(&key(0x11), &owner, "open");
+        let e = &r.e;
+        let owner = &owner;
+        async move {
+            e.open_managed(owner, SPACE, pass)
+                .await
+                .unwrap()
+                .subscribe_with(spaces_client::SubscribeOptions {
+                    channels: &[(general, Some(0))],
+                    revision,
+                    read_marks: &[],
+                })
+                .await
+        }
+    };
+    let (sub, ack) = watch(None).await.unwrap();
+    let at = ack.revision;
+    // 600 channels and one more are gained while the watch reads nothing,
+    // then it goes away.
+    fill_channels(&root, me, 3000, 3600);
+    let room = writer
+        .command(
+            [0x70; 16],
+            spaces_core::wire::Action::CreateChannel(spaces_core::Selection {
+                name: "after".into(),
+                members: vec![me],
+                bots: vec![],
+            }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    drop(sub);
+    let (mut sub, ack) = watch(Some(at)).await.unwrap();
+    assert_eq!(ack.revision, at + 1);
+    let (revision, added, removed) = changed(&mut sub).await;
+    assert_eq!(revision, at + 1);
+    assert_eq!(added.len(), 601);
+    assert!(added.contains(&room));
+    assert!(removed.is_empty());
+    // From the revision it was told: nothing more to tell.
+    drop(sub);
+    let (mut sub, _) = watch(Some(revision)).await.unwrap();
+    assert!(timeout(Duration::from_millis(300), sub.next_live())
+        .await
+        .is_err());
+    // Older than the log keeps: the watch starts over.
+    {
+        let file = root.join("spaces").join(hex::encode(SPACE));
+        let db = rusqlite::Connection::open(file.join("space.sqlite")).unwrap();
+        db.busy_timeout(Duration::from_secs(5)).unwrap();
+        db.execute("UPDATE visibility_floor SET rev=?", [revision as i64])
+            .unwrap();
+    }
+    assert_eq!(watch(Some(at)).await.err(), Some(Error::ResetRequired));
+    r.shutdown().await;
+}
