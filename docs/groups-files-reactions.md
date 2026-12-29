@@ -32,8 +32,10 @@ echoes `hello-names-v1`.
 
 Every desktop up to now refuses a bridge whose `CAPABILITIES` list has more than 128 names, and then no Groups work.
 `main` has 120. Reactions add 2 (`groups.reactions`, `groups.react`) and files add 3 (`groups.files.begin`, `.part`,
-`.read`): 125. #152's `groups.unbounded` and `groups.long-body` would make 127. New fields on existing operations
-(such as `files` on `groups.send`) add no name. More names need a raised desktop limit first.
+`.read`): 125. #152 adds one, `groups.limits`: 126. New fields on existing operations (such as `files` on
+`groups.send`) add no name. mousse#4370 removes the desktop cap, but stay at 128 or fewer until that desktop is the
+oldest in use. Every desktop also refuses the whole list unless each name matches `^groups(\.[a-z][a-z0-9_]*)+$`,
+has at most 64 characters and is unique: no hyphens. Server `hello` features (`files-v1`) are a separate namespace.
 
 ## Reactions
 
