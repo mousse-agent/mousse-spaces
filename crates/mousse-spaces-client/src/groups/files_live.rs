@@ -6,7 +6,10 @@ use crate::{Enrollment, Operation, Profile};
 use common::{key, serve};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use spaces_core::{wire::files::CHUNK, Command};
+use spaces_core::{
+    wire::{files::CHUNK, Action},
+    Command, Selection,
+};
 use spaces_store::Service;
 
 #[path = "../../tests/common/mod.rs"]
@@ -375,10 +378,8 @@ async fn upload_names_go_with_the_receipt_and_later_retries_need_no_server() {
     upload(&mut mina, &handle, &general, &format!("{MARK}-c.png"), b"c").await;
     assert_eq!(names(&mina, MARK), 1);
 
-    // With the server gone, retries of acknowledged sends still answer their
-    // first receipts: nothing is sent. Another file list is still refused.
-    stop.send(()).unwrap();
-    server.await.unwrap().unwrap();
+    // Retries of acknowledged sends answer their first receipts and post
+    // nothing more. Another file list or text is still refused.
     assert_eq!(
         call(&mut mina, Operation::Send, send("names-1", vec![&a]))
             .await
@@ -401,6 +402,20 @@ async fn upload_names_go_with_the_receipt_and_later_retries_need_no_server() {
         call(&mut mina, Operation::Send, text).await,
         Err("id_conflict")
     );
+    let opened = call(
+        &mut mina,
+        Operation::Open,
+        json!({"groupId": handle, "channelId": general}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(opened["messages"].as_array().unwrap().len(), 2);
+    // A replay asks the server for current access: with it gone, no receipt.
+    stop.send(()).unwrap();
+    server.await.unwrap().unwrap();
+    assert!(call(&mut mina, Operation::Send, send("names-1", vec![&a]))
+        .await
+        .is_err());
 
     // Opened again: the wipe removed the unsent upload's name.
     drop(mina);
@@ -485,6 +500,174 @@ async fn a_bot_reads_through_the_bridge_only_the_files_of_its_mention() {
     let mut own = read(&sent[1]);
     own.as_object_mut().unwrap().remove("botId");
     assert!(call(&mut mina, Operation::FilesRead, own).await.is_ok());
+    stop.send(()).unwrap();
+    server.await.unwrap().unwrap();
+}
+
+/// A confirmed receipt is replayed only to the same account, Group, channel
+/// and payload, and only while the server still lets this device read the
+/// channel.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_replayed_receipt_needs_current_access_and_the_same_account_and_payload() {
+    let data = tempfile::tempdir().unwrap();
+    let mut store = Service::open(data.path()).unwrap();
+    let g = store.create(&key(3), [1; 16], "Atlas", "Mina").unwrap();
+    let mina_session = store.session(g.group, &key(3)).unwrap();
+    let jo = mina_session
+        .apply(
+            [2; 16],
+            1,
+            Command::Admit {
+                display: "Jo".into(),
+                key: key(4).public_key(),
+                admin: false,
+            },
+        )
+        .unwrap()
+        .id;
+    let design = mina_session
+        .apply(
+            [3; 16],
+            2,
+            Command::Create(Selection {
+                name: "Design".into(),
+                members: vec![g.owner, jo],
+                bots: vec![],
+            }),
+        )
+        .unwrap()
+        .id;
+    drop(store);
+    let (endpoint, stop, server) = serve(Service::open(data.path()).unwrap()).await;
+    let root = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    common::protect(root.path(), 0o700);
+    let open = |id: u8, signer: u8| {
+        Profile::open(
+            root.path(),
+            [id; 16],
+            endpoint.clone(),
+            vec![Enrollment {
+                group: g.group,
+                signer: Box::new(key(signer)),
+            }],
+        )
+        .unwrap()
+    };
+    let (general, design_hex) = (hex::encode(g.general), hex::encode(design));
+    let mut jo_p = open(8, 4);
+    let listed = call(&mut jo_p, Operation::List, json!({})).await.unwrap();
+    let handle = listed["groups"][0]["groupId"].as_str().unwrap().to_owned();
+    let send = |token: &str, channel: &str, text: &str, uploads: Vec<&str>| {
+        json!({"groupId": handle, "channelId": channel, "clientMessageId": token,
+            "text": text, "mentions": [], "files": uploads})
+    };
+    let a = upload(&mut jo_p, &handle, &design_hex, "a.png", b"a").await;
+    let first = call(
+        &mut jo_p,
+        Operation::Send,
+        send("r-1", &design_hex, "", vec![&a]),
+    )
+    .await
+    .unwrap();
+    let g1 = upload(&mut jo_p, &handle, &general, "g.png", b"g").await;
+    let in_general = call(
+        &mut jo_p,
+        Operation::Send,
+        send("r-2", &general, "", vec![&g1]),
+    )
+    .await
+    .unwrap();
+
+    // Identical replays after a lost reply: the first receipt, one message.
+    for _ in 0..2 {
+        assert_eq!(
+            call(
+                &mut jo_p,
+                Operation::Send,
+                send("r-1", &design_hex, "", vec![&a])
+            )
+            .await
+            .unwrap(),
+            first
+        );
+    }
+    let page = call(
+        &mut jo_p,
+        Operation::Open,
+        json!({"groupId": handle, "channelId": design_hex}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(page["messages"].as_array().unwrap().len(), 1);
+
+    // Another text, file list, mentions or channel: id_conflict.
+    let other = upload(&mut jo_p, &handle, &design_hex, "other.png", b"o").await;
+    let mut mentioned = send("r-1", &design_hex, "", vec![&a]);
+    mentioned["mentions"] = json!([hex::encode([5u8; 16])]);
+    for changed in [
+        send("r-1", &design_hex, "words", vec![&a]),
+        send("r-1", &design_hex, "", vec![&other]),
+        send("r-1", &design_hex, "", vec![&a, &a]),
+        mentioned,
+        send("r-1", &general, "", vec![&a]),
+    ] {
+        assert_eq!(
+            call(&mut jo_p, Operation::Send, changed.clone()).await,
+            Err("id_conflict"),
+            "{changed}"
+        );
+    }
+
+    // Another account on the same profile files: its own scope, no receipt.
+    drop(jo_p);
+    let mut mina_p = open(7, 3);
+    let mina_handle = call(&mut mina_p, Operation::List, json!({})).await.unwrap()["groups"][0]
+        ["groupId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ne!(mina_handle, handle);
+    let mut theirs = send("r-1", &design_hex, "", vec![&a]);
+    theirs["groupId"] = json!(mina_handle);
+    let answer = call(&mut mina_p, Operation::Send, theirs).await;
+    assert!(!matches!(&answer, Ok(r) if *r == first), "{answer:?}");
+    drop(mina_p);
+
+    // Taken out of the channel: the replay is refused, not answered.
+    let owner_key = key(3);
+    let mut mina = endpoint.open(&owner_key, g.group).await.unwrap();
+    let narrowed = Action::UpdateChannel(
+        design,
+        Selection {
+            name: "Design".into(),
+            members: vec![g.owner],
+            bots: vec![],
+        },
+    );
+    mina.command([9; 16], narrowed).await.unwrap();
+    let mut jo_p = open(8, 4);
+    assert_eq!(
+        call(
+            &mut jo_p,
+            Operation::Send,
+            send("r-1", &design_hex, "", vec![&a])
+        )
+        .await,
+        Err("access_denied")
+    );
+    // Removed from the Group: refused too.
+    let mut mina = endpoint.open(&owner_key, g.group).await.unwrap();
+    mina.command([10; 16], Action::RemoveMember(jo))
+        .await
+        .unwrap();
+    let replay = call(
+        &mut jo_p,
+        Operation::Send,
+        send("r-2", &general, "", vec![&g1]),
+    )
+    .await;
+    assert!(replay.is_err() && replay != Ok(in_general), "{replay:?}");
     stop.send(()).unwrap();
     server.await.unwrap().unwrap();
 }
