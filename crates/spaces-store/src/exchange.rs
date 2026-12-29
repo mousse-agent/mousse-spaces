@@ -1444,7 +1444,7 @@ impl Session<'_> {
                 "SELECT seq,committed,signed,{},{} FROM messages
                 WHERE channel=? AND seq<? AND seq>? ORDER BY seq DESC LIMIT ?",
                 crate::bots::meta_column(db)?,
-                crate::message_files::record_column(db, "messages")?
+                crate::message_files::record_column_for(db, "messages", &actor)?
             ))?;
             let mut rows = q.query(params![
                 channel,
@@ -1484,7 +1484,7 @@ impl Session<'_> {
                 "SELECT seq,committed,signed,{},{} FROM messages
                 WHERE channel=? AND seq>? ORDER BY seq ASC LIMIT ?",
                 crate::bots::meta_column(db)?,
-                crate::message_files::record_column(db, "messages")?
+                crate::message_files::record_column_for(db, "messages", &actor)?
             ))?;
             let mut rows = q.query(params![
                 channel,
