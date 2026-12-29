@@ -49,6 +49,8 @@ pub(crate) struct Transport {
     /// PENDING architecture review (D7): the server records a bot's signed
     /// kind (`personal-v0`).
     pub(crate) server_personal: bool,
+    /// The server keeps files in channel messages (`files-v1`).
+    pub(crate) server_files: bool,
     /// This session asked the server which features it has: without that,
     /// a missing feature says nothing.
     pub(crate) features_asked: bool,
@@ -532,6 +534,7 @@ impl Transport {
             server_private: false,
             server_owner_stream: false,
             server_personal: false,
+            server_files: false,
             features_asked: false,
         })
     }
@@ -567,6 +570,7 @@ impl Transport {
             server_private: false,
             server_owner_stream: false,
             server_personal: false,
+            server_files: false,
             features_asked: false,
         };
         let mut hello = vec![(1, bytes(&client)), (2, Array(vec![Uint(1)]))];
@@ -584,6 +588,7 @@ impl Transport {
                     Text(spaces_core::wire::FEATURE_ROLES.into()),
                     Text(spaces_core::wire::FEATURE_PRIVATE.into()),
                     Text(spaces_core::wire::FEATURE_PERSONAL.into()),
+                    Text(spaces_core::wire::FEATURE_FILES.into()),
                 ]),
             ));
         }
@@ -630,6 +635,7 @@ impl Transport {
         t.server_owner_stream =
             t.server_private && has_feature(spaces_core::wire::owner::FEATURE_OWNER_STREAM);
         t.server_personal = has_feature(spaces_core::wire::FEATURE_PERSONAL);
+        t.server_files = has_feature(spaces_core::wire::FEATURE_FILES);
         // A known-legacy server, or one that refused the feature list, has no
         // private-v0: that is an answer too.
         t.features_asked = endpoint.declare_features;
@@ -703,6 +709,8 @@ impl Transport {
                 "pairing_failed" => Error::Pairing,
                 "update_required" => Error::UpdateRequired,
                 "reset_required" => Error::ResetRequired,
+                "invalid_request" => Error::Request,
+                "gone" => Error::Gone,
                 _ => Error::Invalid,
             }),
             kind if kind == expected => Ok(fields),

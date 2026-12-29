@@ -211,6 +211,7 @@ mod tests {
             let signed = message.signed(&device).unwrap();
             Row {
                 meta: Some(Meta::for_message(&signed, vec![], bot).unwrap()),
+                files: None,
                 message,
                 seq: 1,
                 committed: 6,
