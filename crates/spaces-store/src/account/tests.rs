@@ -19,6 +19,8 @@ pub(crate) struct Fixture {
 
 impl Fixture {
     pub fn new() -> Self {
+        // Sessions check F3 suspension against this thread's clock.
+        crate::clock::set(Some(T0));
         let dir = tempfile::tempdir().unwrap();
         let mut service = Service::open(dir.path()).unwrap();
         let g = service.create(&key(1), [1; 16], "Atlas", "Mina").unwrap();
@@ -390,12 +392,13 @@ impl Fixture {
             .refresh_account_device(&Double, list, &chain(), now)
     }
 
+    /// Read without a session: a suspended device has none.
     pub fn fresh_until(&self, k: &SoftwareKey) -> Option<i64> {
-        let (_, device) = self.device_of(k);
         self.db()
             .query_row(
-                "SELECT fresh_until FROM account_devices WHERE device=?",
-                [device],
+                "SELECT a.fresh_until FROM account_devices a JOIN devices d ON d.id=a.device
+                 WHERE d.pub=?",
+                [k.public_key().as_bytes().as_slice()],
                 |r| r.get(0),
             )
             .unwrap()

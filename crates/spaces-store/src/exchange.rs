@@ -388,7 +388,10 @@ impl Service {
     pub fn remote(&self, proof: &Proof) -> Result<RemoteSession<'_>> {
         // A redeemed device ticket opens a session like `Login::Open`; every
         // request still looks its device up again.
-        if !matches!(proof.login(), Login::Open | Login::DeviceTicket(_)) {
+        if !matches!(
+            proof.login(),
+            Login::Open | Login::DeviceTicket(_) | Login::AccountOpen(_)
+        ) {
             return Err(Denied.into());
         }
         let group = proof.group().ok_or(Denied)?;
