@@ -121,6 +121,7 @@ impl Fixture {
             secret: [id[0]; 32],
             list: l.clone(),
             chain: chain(),
+            list_digest: None,
             binding: binding(endpoint_of(&r), self.group, r.public_key()),
             fresh: Some(fresh_envelope(&chain()[0], &c, &l, endpoint_of(&r))),
         };

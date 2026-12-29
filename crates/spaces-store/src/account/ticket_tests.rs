@@ -105,6 +105,7 @@ impl Fixture {
             secret: SECRET,
             list: l.to_vec(),
             chain: chain(),
+            list_digest: None,
             binding: binding(endpoint_of(k), self.group, k.public_key()),
             fresh: challenge.map(|c| fresh_envelope(&chain()[0], &c, l, endpoint_of(k))),
         }

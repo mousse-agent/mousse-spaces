@@ -45,6 +45,7 @@ fn account_open(f: &Fixture, k: &SoftwareKey, list: Vec<u8>, now: u64) -> Result
         Login::AccountOpen(Refresh {
             list,
             chain: chain(),
+            list_digest: None,
         }),
     );
     f.service.account_open(&Double, &p, now).map(|_| ())

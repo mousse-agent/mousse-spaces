@@ -216,7 +216,11 @@ pub struct Redeem {
     pub member: Id,
     pub ticket: Id,
     pub secret: [u8; 32],
+    /// The list envelope; empty while it follows by `list_digest`.
     pub list: Vec<u8>,
+    /// [`list_digest`] of a list sent after the login in `list.part`
+    /// frames instead of in `list`.
+    pub list_digest: Option<[u8; 32]>,
     pub chain: Vec<Vec<u8>>,
     pub binding: Vec<u8>,
     pub fresh: Option<Vec<u8>>,
@@ -228,10 +232,10 @@ impl Redeem {
             (1, bytes(&self.member)),
             (2, bytes(&self.ticket)),
             (3, bytes(&self.secret)),
-            (4, bytes(&self.list)),
             (5, chain_value(&self.chain)),
             (6, bytes(&self.binding)),
         ];
+        m.push(list_field(&self.list, self.list_digest, 4, 8));
         if let Some(fresh) = &self.fresh {
             m.push((7, bytes(fresh)));
         }
@@ -244,7 +248,8 @@ impl Redeem {
             member: f.fixed(1)?,
             ticket: f.fixed(2)?,
             secret: f.fixed(3)?,
-            list: f.bytes(4)?,
+            list: Vec::new(),
+            list_digest: None,
             chain: read_chain(&mut f, 5)?,
             binding: f.bytes(6)?,
             fresh: match f.optional(7) {
@@ -253,8 +258,13 @@ impl Redeem {
                 Some(_) => return Err(Invalid),
             },
         };
+        let (list, digest) = read_list(&mut f, 4, 8)?;
         f.finish()?;
-        Ok(r)
+        Ok(Self {
+            list,
+            list_digest: digest,
+            ..r
+        })
     }
 }
 
@@ -262,23 +272,32 @@ impl Redeem {
 /// list naming this device and the account key chain it verifies under.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Refresh {
+    /// The list envelope; empty while it follows by `list_digest`.
     pub list: Vec<u8>,
     pub chain: Vec<Vec<u8>>,
+    /// As [`Redeem::list_digest`]. Only `account.open` takes a list this
+    /// way; `account.refresh` takes it inline.
+    pub list_digest: Option<[u8; 32]>,
 }
 
 impl Refresh {
     pub fn encode(&self) -> Vec<u8> {
-        pack(vec![(1, bytes(&self.list)), (2, chain_value(&self.chain))])
+        pack(vec![
+            list_field(&self.list, self.list_digest, 1, 3),
+            (2, chain_value(&self.chain)),
+        ])
     }
 
     pub fn decode(raw: &[u8]) -> Result<Self> {
         let mut f = Fields::decode(raw)?;
-        let r = Self {
-            list: f.bytes(1)?,
-            chain: read_chain(&mut f, 2)?,
-        };
+        let chain = read_chain(&mut f, 2)?;
+        let (list, list_digest) = read_list(&mut f, 1, 3)?;
         f.finish()?;
-        Ok(r)
+        Ok(Self {
+            list,
+            chain,
+            list_digest,
+        })
     }
 }
 
@@ -364,6 +383,86 @@ impl Revocation {
             check,
             plan,
         })
+    }
+}
+
+/// SHA-256 of a list envelope's exact bytes: what a login signs when its
+/// list follows in `list.part` frames.
+pub fn list_digest(list: &[u8]) -> [u8; 32] {
+    Sha256::digest(list).into()
+}
+
+/// Bytes of a list in one `list.part`, within a `CONTROL` frame.
+pub const LIST_PART: usize = super::COMMAND_PART;
+
+/// The list inline at `inline`, or its digest at `by_digest`.
+fn list_field(list: &[u8], digest: Option<[u8; 32]>, inline: u64, by_digest: u64) -> (u64, Value) {
+    match digest {
+        Some(d) => (by_digest, bytes(&d)),
+        None => (inline, bytes(list)),
+    }
+}
+
+/// Exactly one of the inline list and its digest.
+fn read_list(f: &mut Fields, inline: u64, by_digest: u64) -> Result<(Vec<u8>, Option<[u8; 32]>)> {
+    match (f.optional(inline), f.optional(by_digest)) {
+        (Some(Bytes(list)), None) => Ok((list, None)),
+        (None, Some(Bytes(d))) => Ok((Vec::new(), Some(d.try_into().map_err(|_| Invalid)?))),
+        _ => Err(Invalid),
+    }
+}
+
+/// `list.part`: the next bytes of the list a verified login named by
+/// digest, at `offset`; `last` runs the login.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ListPart {
+    pub offset: u64,
+    pub bytes: Vec<u8>,
+    pub last: bool,
+}
+
+impl ListPart {
+    pub fn encode(&self) -> Vec<u8> {
+        pack(vec![
+            (1, Uint(self.offset)),
+            (2, bytes(&self.bytes)),
+            (3, Uint(u64::from(self.last))),
+        ])
+    }
+
+    pub fn decode(raw: &[u8]) -> Result<Self> {
+        let mut f = Fields::decode(raw)?;
+        let r = Self {
+            offset: super::count(&mut f, 1)?,
+            bytes: f.bytes(2)?,
+            last: super::flag(&mut f, 3)?,
+        };
+        f.finish()?;
+        Ok(r)
+    }
+
+    /// `list` as the parts a client sends, in order.
+    pub fn split(list: &[u8]) -> Vec<Self> {
+        let chunks: Vec<&[u8]> = if list.is_empty() {
+            vec![&[]]
+        } else {
+            list.chunks(LIST_PART).collect()
+        };
+        let n = chunks.len();
+        let mut offset = 0;
+        chunks
+            .into_iter()
+            .enumerate()
+            .map(|(i, c)| {
+                let part = Self {
+                    offset,
+                    bytes: c.to_vec(),
+                    last: i + 1 == n,
+                };
+                offset += c.len() as u64;
+                part
+            })
+            .collect()
     }
 }
 
@@ -463,15 +562,32 @@ mod tests {
             secret: [3; 32],
             list: vec![4],
             chain: vec![vec![5], vec![6]],
+            list_digest: None,
             binding: vec![7],
             fresh: Some(vec![8]),
         };
         assert_eq!(Redeem::decode(&r.encode()).unwrap(), r);
         r.fresh = None;
         assert_eq!(Redeem::decode(&r.encode()).unwrap(), r);
+        // A list by digest round-trips, and exactly one form is accepted.
+        let by_digest = Refresh {
+            list: Vec::new(),
+            chain: vec![vec![2]],
+            list_digest: Some([9; 32]),
+        };
+        assert_eq!(Refresh::decode(&by_digest.encode()).unwrap(), by_digest);
+        let both = pack(vec![
+            (1, bytes(&[1])),
+            (2, chain_value(&[vec![2]])),
+            (3, bytes(&[9; 32])),
+        ]);
+        assert!(Refresh::decode(&both).is_err());
+        let neither = pack(vec![(2, chain_value(&[vec![2]]))]);
+        assert!(Refresh::decode(&neither).is_err());
         let r = Refresh {
             list: vec![1],
             chain: vec![vec![2]],
+            list_digest: None,
         };
         assert_eq!(Refresh::decode(&r.encode()).unwrap(), r);
         for plan in [
@@ -490,5 +606,55 @@ mod tests {
             };
             assert_eq!(Revocation::decode(&r.encode()).unwrap(), r);
         }
+    }
+
+    #[test]
+    fn list_parts_cover_the_list_once_in_order() {
+        for len in [0, 1, LIST_PART, LIST_PART + 1, 5 * LIST_PART + 7] {
+            let list: Vec<u8> = (0..len).map(|i| i as u8).collect();
+            let parts = ListPart::split(&list);
+            assert!(parts.iter().all(|p| p.bytes.len() <= LIST_PART));
+            assert_eq!(parts.iter().filter(|p| p.last).count(), 1);
+            assert!(parts.last().unwrap().last);
+            let mut joined = Vec::new();
+            for p in &parts {
+                assert_eq!(p.offset, joined.len() as u64);
+                assert_eq!(ListPart::decode(&p.encode()).unwrap(), *p);
+                joined.extend_from_slice(&p.bytes);
+            }
+            assert_eq!(joined, list);
+        }
+    }
+
+    #[test]
+    fn a_list_attaches_only_when_it_matches_the_signed_digest() {
+        use super::super::{Challenge, Frame, Login, Proof};
+        let k = SoftwareKey::from_secret_bytes(&[1; 32]).unwrap();
+        let list = vec![7u8; 40_000];
+        let login = Login::AccountOpen(Refresh {
+            list: Vec::new(),
+            chain: vec![vec![1]],
+            list_digest: Some(list_digest(&list)),
+        });
+        let c = Challenge {
+            client: [1; 32],
+            nonce: [2; 32],
+            expires: 60_000,
+        };
+        let frame = Frame {
+            kind: login.request_kind().into(),
+            id: [3; 16],
+            group: Some([4; 16]),
+            body: login.body(&c, Some([4; 16]), [3; 16], &k),
+        };
+        let mut proof = Proof::verify(&frame, c, 1).unwrap();
+        assert!(proof.attach_list(vec![7u8; 39_999]).is_err());
+        proof.attach_list(list.clone()).unwrap();
+        let Login::AccountOpen(r) = proof.login() else {
+            panic!()
+        };
+        assert_eq!((r.list.as_slice(), r.list_digest), (list.as_slice(), None));
+        // Once attached, there is nothing more to attach.
+        assert!(proof.attach_list(list).is_err());
     }
 }

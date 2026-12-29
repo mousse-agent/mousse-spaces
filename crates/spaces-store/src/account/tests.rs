@@ -402,6 +402,7 @@ impl Fixture {
         let login = Login::AccountOpen(Refresh {
             list: list.to_vec(),
             chain: chain(),
+            list_digest: None,
         });
         let challenge = Challenge {
             client: [1; 32],
