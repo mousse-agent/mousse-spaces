@@ -161,8 +161,9 @@ pub(crate) fn intent(group: &str, request: &str, step: &str) -> Hash {
 
 #[allow(async_fn_in_trait)]
 pub(crate) trait Ports {
-    /// Committed rows of [`STREAM`], oldest first, with their positions, and the head.
-    async fn load(&mut self) -> Result<(Hash, Vec<(u64, Row)>)>;
+    /// Every committed row of [`STREAM`], oldest first, with its position,
+    /// handed to `f` as it is read; the head once all of it was checked.
+    async fn fold(&mut self, f: &mut (dyn FnMut(u64, Row) -> Result<()> + Send)) -> Result<Hash>;
     async fn find(&mut self, intent: &Hash) -> Result<Option<Row>>;
     async fn append(&mut self, expected: &Hash, intent: &Hash, row: &Row) -> Appended;
     /// Whether this profile runs `bot` in this Group.
@@ -197,7 +198,7 @@ pub(crate) async fn record<P: Ports>(p: &mut P, input: &str) -> Result<Value> {
         receipt: r,
     };
     for _ in 0..3 {
-        let (head, _) = p.load().await?;
+        let head = p.fold(&mut |_, _| Ok(())).await?;
         match p.append(&head, &key, &row).await {
             Appended::Recorded => return Ok(json!({})),
             Appended::Stale => continue,
@@ -325,19 +326,28 @@ pub(crate) async fn list<P: Ports>(
     if !state.current || !owned {
         return Err(NOT_AVAILABLE);
     }
-    let (_, rows) = p.load().await?;
-    let mut previous = u64::MAX;
-    let mut lines = Vec::new();
-    for (seq, row) in rows.iter().rev() {
-        if *seq >= previous {
-            return Err(CANNOT_CHECK);
+    // Read oldest first as the stream is folded, keeping only the newest
+    // page and one more matching row: never the whole log. A row this
+    // reader would have reached newest first (anything newer than the row
+    // after the page) is checked as before.
+    let mut kept: std::collections::VecDeque<(u64, Row)> = std::collections::VecDeque::new();
+    let mut bad: Option<u64> = None;
+    let mut previous = 0u64;
+    let mut order = true;
+    let mut shown = |seq: u64, row: Row| -> Result<()> {
+        if seq <= previous {
+            order = false;
         }
-        previous = *seq;
-        if row.kind != KIND || row.version != 0 || row.receipt.group_id != i.group_id {
-            return Err(CANNOT_CHECK);
+        previous = seq;
+        if row.kind != KIND
+            || row.version != 0
+            || row.receipt.group_id != i.group_id
+            || valid(&row.receipt).is_err()
+        {
+            bad = Some(seq);
+            return Ok(());
         }
-        valid(&row.receipt).map_err(|_| CANNOT_CHECK)?;
-        if *seq >= before
+        if seq >= before
             || !row.receipt.bot_ids.contains(&i.bot_id)
             || row.at > now
             || row.at + LIFETIME <= now
@@ -345,27 +355,45 @@ pub(crate) async fn list<P: Ports>(
             || !row.receipt.readers.iter().any(|r| r == me)
             || !reads_now(&state, &row.receipt.place, me)
         {
-            continue;
+            return Ok(());
         }
-        if lines.len() == PAGE {
-            let last = lines.last().map(|(s, _)| *s).unwrap_or(*seq);
-            let page: Vec<Value> = lines.into_iter().map(|(_, l)| l).collect();
-            return Ok(json!({"receipts": page, "next": cursor(&binding, last)}));
+        kept.push_back((seq, row));
+        if kept.len() > PAGE + 1 {
+            kept.pop_front();
         }
+        Ok(())
+    };
+    p.fold(&mut shown).await?;
+    let more = kept.len() > PAGE;
+    // The newest-first read stopped at the row after the page.
+    let reached = if more {
+        kept.front().map_or(0, |(s, _)| *s)
+    } else {
+        0
+    };
+    if !order || bad.is_some_and(|b| b > reached || !more) {
+        return Err(CANNOT_CHECK);
+    }
+    if more {
+        kept.pop_front();
+    }
+    let mut lines = Vec::with_capacity(kept.len());
+    for (seq, row) in kept.iter().rev() {
         let r = &row.receipt;
         let id = Sha256::new()
             .chain_update(b"mousse receipt line v0")
             .chain_update(binding)
             .chain_update(seq.to_be_bytes())
             .finalize();
-        lines.push((
-            *seq,
+        lines.push(
             json!({"id": hex::encode(&id[..16]), "at": row.at, "askerId": r.asker_id,
-                "botIds": r.bot_ids, "ability": r.ability, "result": r.result}),
-        ));
+            "botIds": r.bot_ids, "ability": r.ability, "result": r.result}),
+        );
     }
-    let page: Vec<Value> = lines.into_iter().map(|(_, l)| l).collect();
-    Ok(json!({ "receipts": page }))
+    match (more, kept.front()) {
+        (true, Some((last, _))) => Ok(json!({"receipts": lines, "next": cursor(&binding, *last)})),
+        _ => Ok(json!({ "receipts": lines })),
+    }
 }
 
 /// Which verified authority this Group's genesis names.
@@ -423,14 +451,9 @@ fn decode(plain: &[u8]) -> Result<Row> {
 }
 
 impl Ports for Native<'_> {
-    async fn load(&mut self) -> Result<(Hash, Vec<(u64, Row)>)> {
+    async fn fold(&mut self, f: &mut (dyn FnMut(u64, Row) -> Result<()> + Send)) -> Result<Hash> {
         let stream = spaces_core::wire::owner::named_stream(self.group()?, STREAM);
-        let (head, rows) = with_io!(self, io => io.read_stream(stream).await?);
-        let rows = rows
-            .into_iter()
-            .map(|(seq, p)| Ok((seq, decode(&p)?)))
-            .collect::<Result<_>>()?;
-        Ok((head, rows))
+        Ok(with_io!(self, io => io.fold_stream(stream, |seq, p| f(seq, decode(&p)?)).await?))
     }
     async fn find(&mut self, intent: &Hash) -> Result<Option<Row>> {
         let found = with_io!(self, io => io.find(intent).await?);
@@ -592,14 +615,14 @@ mod tests {
     }
 
     impl Ports for Fake {
-        async fn load(&mut self) -> Result<(Hash, Vec<(u64, Row)>)> {
-            let rows = self
-                .entries
-                .iter()
-                .enumerate()
-                .map(|(i, (_, p))| (i as u64 + 1, serde_json::from_slice(p).unwrap()))
-                .collect();
-            Ok((head(self.entries.len()), rows))
+        async fn fold(
+            &mut self,
+            f: &mut (dyn FnMut(u64, Row) -> Result<()> + Send),
+        ) -> Result<Hash> {
+            for (i, (_, p)) in self.entries.iter().enumerate() {
+                f(i as u64 + 1, serde_json::from_slice(p).unwrap())?;
+            }
+            Ok(head(self.entries.len()))
         }
         async fn find(&mut self, intent: &Hash) -> Result<Option<Row>> {
             Ok(self
@@ -814,6 +837,36 @@ mod tests {
             .collect();
         // Not among a wide row's readers: still not shown.
         assert_eq!(ids.len(), 3, "{read}");
+    }
+
+    #[test]
+    fn a_long_log_pages_to_its_end_and_a_bad_row_fails_only_once_reached() {
+        let mut f = Fake {
+            now: 100 * DAY,
+            ..Fake::default()
+        };
+        // A row no reader accepts, oldest in the log.
+        let bad = json!({"kind": "other", "version": 0, "at": 100 * DAY,
+            "receipt": receipt("s-bad", "read")});
+        f.entries
+            .push(([0xbb; 32], serde_json::to_vec(&bad).unwrap()));
+        for n in 0..(3 * PAGE + 7) {
+            f.now = 100 * DAY + n as u64;
+            futures_lite(record(
+                &mut f,
+                &receipt(&format!("s{n}"), "done").to_string(),
+            ))
+            .unwrap();
+        }
+        let (mut seen, mut cursor) = (0, None::<String>);
+        for _ in 0..3 {
+            let got = page(&mut f, cursor.as_deref()).unwrap();
+            seen += got["receipts"].as_array().unwrap().len();
+            cursor = got["next"].as_str().map(str::to_owned);
+        }
+        assert_eq!(seen, 3 * PAGE);
+        // The last page reaches the bad row: never a short answer.
+        assert_eq!(page(&mut f, cursor.as_deref()), Err(CANNOT_CHECK));
     }
 
     #[test]
