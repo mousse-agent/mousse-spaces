@@ -193,6 +193,8 @@ async fn acknowledged_files(
     {
         return Err(Failure("id_conflict"));
     }
+    // Fresh uploads a restart began for this retry: their names go too.
+    super::files::drop_names(&profile.db, &req.group_id, &req.files)?;
     Ok(Some(json!({
         "groupId":req.group_id, "channelId":req.channel_id, "clientMessageId":token,
         "messageId":hex::encode(outline.id), "sequence":u64::try_from(seq).map_err(|_| STORAGE)?.to_string()

@@ -1303,3 +1303,69 @@ async fn page_rules_hold_when_large_file_records_trim_the_server_pages() {
     stop.send(()).unwrap();
     server.await.unwrap().unwrap();
 }
+
+/// Two replay checks of an acknowledged file send: blank text sent with a
+/// file and the fallback sentence typed out are different messages, even
+/// with the same upload IDs; and a replay with uploads begun anew leaves
+/// none of their names behind.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_replay_keeps_the_fallback_flag_and_leaves_no_fresh_names() {
+    let data = tempfile::tempdir().unwrap();
+    let mut store = Service::open(data.path()).unwrap();
+    let g = store.create(&key(3), [1; 16], "Atlas", "Mina").unwrap();
+    drop(store);
+    let (endpoint, stop, server) = serve(Service::open(data.path()).unwrap()).await;
+    let root = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    common::protect(root.path(), 0o700);
+    let mut mina = Profile::open(
+        root.path(),
+        [9; 16],
+        endpoint.clone(),
+        vec![Enrollment {
+            group: g.group,
+            signer: Box::new(key(3)),
+        }],
+    )
+    .unwrap();
+    let general = hex::encode(g.general);
+    let listed = call(&mut mina, Operation::List, json!({})).await.unwrap();
+    let handle = listed["groups"][0]["groupId"].as_str().unwrap().to_owned();
+    const MARK: &str = "FRESH-9c1e";
+    let name = format!("{MARK}.png");
+    let send = |text: &str, uploads: Vec<&str>| {
+        json!({"groupId": handle, "channelId": general, "clientMessageId": "fb-1",
+            "text": text, "mentions": [], "files": uploads})
+    };
+    let first_upload = upload(&mut mina, &handle, &general, &name, b"f").await;
+    let first = call(&mut mina, Operation::Send, send("", vec![&first_upload]))
+        .await
+        .unwrap();
+    // The fallback sentence typed out, with the very same upload IDs.
+    assert_eq!(
+        call(
+            &mut mina,
+            Operation::Send,
+            send(
+                &spaces_core::wire::files::fallback_text(1),
+                vec![&first_upload]
+            )
+        )
+        .await,
+        Err("id_conflict")
+    );
+    // A restart begins the file anew: the replay answers, and the fresh
+    // upload's name does not stay.
+    let fresh = upload(&mut mina, &handle, &general, &name, b"f").await;
+    assert_ne!(fresh, first_upload);
+    assert_eq!(names(&mina, MARK), 1);
+    assert_eq!(
+        call(&mut mina, Operation::Send, send("", vec![&fresh]))
+            .await
+            .unwrap(),
+        first
+    );
+    assert_eq!(names(&mina, MARK), 0);
+    stop.send(()).unwrap();
+    server.await.unwrap().unwrap();
+}
