@@ -917,3 +917,123 @@ async fn a_resent_part_is_stored_once_and_an_upload_resumes_after_a_refusal() {
     stop.send(()).unwrap();
     server.await.unwrap().unwrap();
 }
+
+/// A message whose `files` list alone serialises past one bridge frame
+/// (thousands of small entries) comes back whole on a page of its own,
+/// for the parts layer to split, and paging goes on past it both ways.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_message_larger_than_a_frame_comes_back_alone_and_paging_moves_past_it() {
+    let data = tempfile::tempdir().unwrap();
+    let mut store = Service::open(data.path()).unwrap();
+    let g = store.create(&key(3), [1; 16], "Atlas", "Mina").unwrap();
+    drop(store);
+    let (endpoint, stop, server) = serve(Service::open(data.path()).unwrap()).await;
+    let root = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    common::protect(root.path(), 0o700);
+    let mut mina = Profile::open(
+        root.path(),
+        [9; 16],
+        endpoint.clone(),
+        vec![Enrollment {
+            group: g.group,
+            signer: Box::new(key(3)),
+        }],
+    )
+    .unwrap();
+    let general = hex::encode(g.general);
+    let listed = call(&mut mina, Operation::List, json!({})).await.unwrap();
+    let handle = listed["groups"][0]["groupId"].as_str().unwrap().to_owned();
+    let text = |token: &str, words: &str| {
+        json!({"groupId": handle, "channelId": general, "clientMessageId": token,
+            "text": words, "mentions": []})
+    };
+    let older = call(&mut mina, Operation::Send, text("m-1", "before"))
+        .await
+        .unwrap();
+    // One small file named 2,600 times: about 340 KiB of `files` JSON.
+    const COPIES: usize = 2600;
+    let up = upload(&mut mina, &handle, &general, "n", b"x").await;
+    let big = call(
+        &mut mina,
+        Operation::Send,
+        json!({"groupId": handle, "channelId": general, "clientMessageId": "m-2",
+            "text": "", "mentions": [], "files": vec![up.as_str(); COPIES]}),
+    )
+    .await
+    .unwrap();
+    let newer = call(&mut mina, Operation::Send, text("m-3", "after"))
+        .await
+        .unwrap();
+
+    // The first open keeps what fits: the newest message.
+    let opened = call(
+        &mut mina,
+        Operation::Open,
+        json!({"groupId": handle, "channelId": general}),
+    )
+    .await
+    .unwrap();
+    let ids = |page: &Value| -> Vec<Value> {
+        page["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["messageId"].clone())
+            .collect()
+    };
+    assert_eq!(ids(&opened), [newer["messageId"].clone()]);
+    // Older from there: the large message, whole and alone.
+    let page = call(
+        &mut mina,
+        Operation::History,
+        json!({"groupId": handle, "channelId": general, "before": newer["sequence"]}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(ids(&page), [big["messageId"].clone()]);
+    assert_eq!(
+        page["messages"][0]["files"].as_array().unwrap().len(),
+        COPIES
+    );
+    assert!(serde_json::to_vec(&page).unwrap().len() > crate::FRAME);
+    // And on past it.
+    let page = call(
+        &mut mina,
+        Operation::History,
+        json!({"groupId": handle, "channelId": general, "before": big["sequence"]}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(ids(&page), [older["messageId"].clone()]);
+
+    // Newest of all, the large message opens alone too, never `limit`.
+    let up = upload(&mut mina, &handle, &general, "n", b"x").await;
+    let newest = call(
+        &mut mina,
+        Operation::Send,
+        json!({"groupId": handle, "channelId": general, "clientMessageId": "m-4",
+            "text": "", "mentions": [], "files": vec![up.as_str(); COPIES]}),
+    )
+    .await
+    .unwrap();
+    let opened = call(
+        &mut mina,
+        Operation::Open,
+        json!({"groupId": handle, "channelId": general}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(ids(&opened), [newest["messageId"].clone()]);
+    // A continuation whose only unread message is the large one gets it.
+    let next = call(
+        &mut mina,
+        Operation::Open,
+        json!({"groupId": handle, "channelId": general, "after": newer["sequence"]}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(ids(&next), [newest["messageId"].clone()]);
+    stop.send(()).unwrap();
+    server.await.unwrap().unwrap();
+}
