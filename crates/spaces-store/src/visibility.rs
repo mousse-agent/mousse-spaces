@@ -22,8 +22,16 @@ pub(crate) fn ensure(db: &Connection) -> Result<()> {
     }
     let row = |table: &str, who: &str, column: &str, event: &str, visible: u8| {
         let rec = if event == "INSERT" { "NEW" } else { "OLD" };
+        // A disabled bot can never sign in or watch again: the grants taken
+        // from it then (by a revocation, which may not move the revision)
+        // are told to nobody.
+        let when = if table == "channel_bots" && event == "DELETE" {
+            " WHEN EXISTS(SELECT 1 FROM bots WHERE id=OLD.bot_id AND enabled)"
+        } else {
+            ""
+        };
         format!(
-            "CREATE TRIGGER visibility_{table}_{e} AFTER {event} ON {table} BEGIN
+            "CREATE TRIGGER visibility_{table}_{e} AFTER {event} ON {table}{when} BEGIN
              INSERT INTO visibility_log(rev,{who},channel,visible)
              VALUES((SELECT revision FROM space),{rec}.{column},{rec}.channel_id,{visible});
              END;",
@@ -305,5 +313,55 @@ mod tests {
         // A range past the floor is still answered.
         let tail = member.visibility_changes(start + 1, None, None).unwrap();
         assert!(tail.is_some());
+    }
+
+    /// Grants taken from a bot that was just disabled, as a revocation does
+    /// without moving the revision, are told to nobody: it can never watch.
+    /// Taken from an enabled bot, they are logged.
+    #[test]
+    fn a_disabled_bots_lost_grants_are_not_logged() {
+        let root = tempfile::tempdir().unwrap();
+        let mut store = Service::open(root.path()).unwrap();
+        let g = store.create(&key(1), [1; 16], "Atlas", "Mina").unwrap();
+        let owner = store.session(g.group, &key(1)).unwrap();
+        owner.visibility_floor().unwrap();
+        let bots = [[0xb1u8; 16], [0xb2; 16]];
+        store
+            .with(g.group, |db| {
+                let runner: Id =
+                    db.query_row("SELECT id FROM devices LIMIT 1", [], |r| r.get(0))?;
+                for (n, bot) in bots.iter().enumerate() {
+                    db.execute(
+                        "INSERT INTO bots(id,name,pub,owner,runner) VALUES(?,?,?,?,?)",
+                        params![
+                            bot,
+                            format!("Bot {n}"),
+                            key(40 + n as u8).public_key().as_bytes().as_slice(),
+                            g.owner,
+                            runner
+                        ],
+                    )?;
+                    db.execute(
+                        "INSERT INTO channel_bots VALUES(?,?)",
+                        params![g.general, bot],
+                    )?;
+                }
+                // The first is disabled, then loses its grant; the second
+                // loses it while enabled.
+                db.execute("UPDATE bots SET enabled=0 WHERE id=?", [bots[0]])?;
+                db.execute("DELETE FROM channel_bots WHERE bot_id=?", [bots[0]])?;
+                db.execute("DELETE FROM channel_bots WHERE bot_id=?", [bots[1]])?;
+                let lost = |bot: Id| -> Result<i64> {
+                    Ok(db.query_row(
+                        "SELECT count(*) FROM visibility_log WHERE bot=? AND visible=0",
+                        [bot],
+                        |r| r.get(0),
+                    )?)
+                };
+                assert_eq!(lost(bots[0])?, 0);
+                assert_eq!(lost(bots[1])?, 1);
+                Ok(())
+            })
+            .unwrap();
     }
 }
