@@ -19,6 +19,15 @@ this version; the desktop keeps both hidden there.
 | D5 | File record in the message identity | A fifth slot, `slot(files)`, after `body` in #152's identity. Reserved in #152, so W ships with it and files need no identity v2 |
 | D6 | Limits | None (owner decision: no Groups usage caps). No per-file size, file count, reaction or byte quota. Only format bounds remain: a chunk fits one frame, and the signed file record fits one frame. Unattached uploads with no progress for 24 hours are reclaimed |
 
+## Hello names (#152 §3, commit 1095fc8)
+
+Old servers refuse a `hello` with more than 16 names. `files-v1` and `reactions-v1` stay separate names and follow
+#152's rule: toward a server that has not echoed `hello-names-v1`, the client sends today's 10 names plus new ones
+in this fixed order up to 16: `unbounded-v1`, `device-request-pages`, watch-changes, `long-body-v1`, `files-v1`,
+`reactions-v1`, `sealed-unbounded-v1`, `sealed-long-v1`. Once a server echoes `hello-names-v1`, the client reconnects
+once with all names. A server release that adds `files-v1` or `reactions-v1` also lifts the 16-name check and
+echoes `hello-names-v1`.
+
 ## Reactions
 
 ### Rules
@@ -74,7 +83,7 @@ messages it shows, since events during the gap are not replayed.
 
 ### Server
 
-- Wire feature `reactions-v1` in `hello`/`challenge`.
+- Wire feature `reactions-v1` in `hello`/`challenge`, sent per the hello-name rule below.
 - Commands `reactions` {1: channel, 2: [message IDs]} and `react` {1: channel, 2: message ID, 3: emoji or nil},
   live event {1: "reaction", 2: channel, 3: message ID, 4: version} only to connections with the feature.
 - Store: `reactions(message_id, member_id, emoji, at, PRIMARY KEY(message_id, member_id))` and
@@ -111,7 +120,8 @@ When a message has files and no text, the author's bridge signs the text
 `Sent a file. Update Mousse to see it.` (or `Sent N files. Update Mousse to see them.`) and sets `fallback`.
 
 Identity (D5): `identity = SHA-256("mousse-spaces-message-identity-v1" || lead-in || slot(annotation) ||
-slot(extension) || slot(body) || slot(files))`. Coordinated with #152; with no file record `slot(files)` is `0x00`,
+slot(extension) || slot(body) || slot(files))`. Reserved in #152 (1095fc8); with no file record `slot(files)` is `0x00`, a send carrying it
+before `files-v1` is `invalid_request`,
 so identities of messages without files do not depend on this proposal shipping.
 
 ### Bridge operations
@@ -154,8 +164,7 @@ was reclaimed), `storage_unavailable` (the disk is full or failing), `id_conflic
 
 ### Server
 
-- Wire feature `files-v1`. With `reactions-v1` it follows #152's budget for `hello` names (old servers refuse more
-  than 16); if that budget asks, both join one name. Commands `file.begin`, `file.part`, `file.read`; `send` body gains field 3: the signed file
+- Wire feature `files-v1`. Commands `file.begin`, `file.part`, `file.read`; `send` body gains field 3: the signed file
   record, and field 4: the upload IDs in record order. History rows, live events and bot mention rows carry the
   record as a new field only to connections with `files-v1`.
 - Backpressure: each `file.part` reply carries the bytes stored; the server reads the next frame only after
