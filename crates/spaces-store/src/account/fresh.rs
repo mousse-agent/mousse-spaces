@@ -52,13 +52,21 @@ pub(crate) fn renew(
         return Err(Denied.into());
     };
     let stored = list::stored(db, member)?;
-    let presented =
-        list::present(verifier, stored.as_ref(), list, chain, true, now).map_err(|_| Denied)?;
+    let presented = list::present(verifier, stored.as_ref(), list, chain, &binding, true, now)
+        .map_err(|_| Denied)?;
     if presented.order != Order::Accepted {
         return Err(Denied.into());
     }
     let endpoint = verifier
-        .groups_device(&binding, list, &presented.chain, now, group, key)
+        .groups_device(
+            &binding,
+            list,
+            &presented.chain,
+            presented.list.account,
+            now,
+            group,
+            key,
+        )
         .ok_or(Denied)?;
     // A device keeps the endpoint it was first bound to.
     if known.is_some_and(|k| k != endpoint) {

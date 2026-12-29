@@ -21,10 +21,21 @@ fn sha256(b: &[u8]) -> [u8; 32] {
     Sha256::digest(b).into()
 }
 
-/// Binding bytes the stand-in accepts: `endpoint ‖ group ‖ device key`.
+/// The account the stand-in's bindings name unless a test asks otherwise.
+pub const ACCOUNT: [u8; 16] = [0xAA; 16];
+
+/// Binding bytes the stand-in accepts, signed for [`ACCOUNT`]:
+/// `endpoint ‖ account ‖ group ‖ device key`.
 pub fn binding(endpoint: Endpoint, group: Id, device: PublicKey) -> Vec<u8> {
-    [&endpoint[..], &group[..], device.as_bytes()].concat()
+    binding_for(ACCOUNT, endpoint, group, device)
 }
+
+/// A binding signed for `account`.
+pub fn binding_for(account: [u8; 16], endpoint: Endpoint, group: Id, device: PublicKey) -> Vec<u8> {
+    [&endpoint[..], &account[..], &group[..], device.as_bytes()].concat()
+}
+
+const BINDING: usize = 16 + 16 + 16 + 65;
 
 /// A Plus list as the stand-in reads it.
 #[derive(Clone, Debug)]
@@ -88,6 +99,42 @@ pub fn fresh_envelope(
     fresh_envelope_at(signer, challenge, list, 0, endpoint)
 }
 
+/// The stand-in's list format: signer link, account, order, `not after`
+/// and `(endpoint, kind)` entries. `None` unless it verifies.
+fn parse(
+    list: &[u8],
+    chain: &[Vec<u8>],
+    account: Option<[u8; 16]>,
+    now: u64,
+) -> Option<ListEvidence> {
+    let mut f = Fields::decode(list).ok()?;
+    let signer = f.bytes(1).ok()?;
+    let named: [u8; 16] = f.fixed(2).ok()?;
+    let epoch = f.uint(3).ok()?;
+    let sequence = f.uint(4).ok()?;
+    let not_after = f.uint(5).ok()?;
+    let mut endpoints = Vec::new();
+    let mut raw = Vec::new();
+    for v in f.array(6).ok()? {
+        let Value::Bytes(b) = v else { return None };
+        if b.len() != 17 {
+            return None;
+        }
+        raw.extend_from_slice(&b);
+        endpoints.push((b[..16].try_into().ok()?, u64::from(b[16])));
+    }
+    f.finish().ok()?;
+    let ok = chain.contains(&signer) && now < not_after && account.is_none_or(|a| a == named);
+    ok.then(|| ListEvidence {
+        account: named,
+        epoch,
+        sequence,
+        members_digest: sha256(&raw),
+        not_after,
+        endpoints,
+    })
+}
+
 pub struct Double;
 
 impl AccountVerifier for Double {
@@ -109,44 +156,19 @@ impl AccountVerifier for Double {
         })
     }
 
+    fn binding_account(&self, binding: &[u8]) -> Option<[u8; 16]> {
+        (binding.len() == BINDING).then(|| binding[16..32].try_into().expect("16 bytes"))
+    }
+
     fn list_for_account(
         &self,
         list: &[u8],
         chain: &[Vec<u8>],
-        account: Option<[u8; 16]>,
+        account: [u8; 16],
         last: Option<&Last>,
         now: u64,
     ) -> Result<ListEvidence, ListRefusal> {
-        let parse = || -> Option<ListEvidence> {
-            let mut f = Fields::decode(list).ok()?;
-            let signer = f.bytes(1).ok()?;
-            let named: [u8; 16] = f.fixed(2).ok()?;
-            let epoch = f.uint(3).ok()?;
-            let sequence = f.uint(4).ok()?;
-            let not_after = f.uint(5).ok()?;
-            let mut endpoints = Vec::new();
-            let mut raw = Vec::new();
-            for v in f.array(6).ok()? {
-                let Value::Bytes(b) = v else { return None };
-                if b.len() != 17 {
-                    return None;
-                }
-                raw.extend_from_slice(&b);
-                endpoints.push((b[..16].try_into().ok()?, u64::from(b[16])));
-            }
-            f.finish().ok()?;
-            let ok =
-                chain.contains(&signer) && now < not_after && account.is_none_or(|a| a == named);
-            ok.then(|| ListEvidence {
-                account: named,
-                epoch,
-                sequence,
-                members_digest: sha256(&raw),
-                not_after,
-                endpoints,
-            })
-        };
-        let list = parse().ok_or(ListRefusal::Invalid)?;
+        let list = parse(list, chain, Some(account), now).ok_or(ListRefusal::Invalid)?;
         if let Some(last) = last {
             let (n, o) = ((list.epoch, list.sequence), (last.epoch, last.sequence));
             if n < o
@@ -163,20 +185,23 @@ impl AccountVerifier for Double {
         Ok(list)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn groups_device(
         &self,
         binding: &[u8],
         list: &[u8],
         chain: &[Vec<u8>],
+        account: [u8; 16],
         now: u64,
         group: Id,
         device: PublicKey,
     ) -> Option<Endpoint> {
-        let list = self.list_for_account(list, chain, None, None, now).ok()?;
+        let list = parse(list, chain, Some(account), now)?;
         let endpoint: Endpoint = binding.get(..16)?.try_into().ok()?;
-        (binding.len() == 16 + 16 + 65
-            && binding[16..32] == group
-            && binding[32..] == device.as_bytes()[..]
+        (binding.len() == BINDING
+            && binding[16..32] == account
+            && binding[32..48] == group
+            && binding[48..] == device.as_bytes()[..]
             && list
                 .endpoints
                 .iter()

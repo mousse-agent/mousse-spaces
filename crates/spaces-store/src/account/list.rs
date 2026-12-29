@@ -186,6 +186,7 @@ pub(crate) fn present(
     stored: Option<&Stored>,
     list: &[u8],
     chain: &[Vec<u8>],
+    binding: &[u8],
     enforce: bool,
     now: u64,
 ) -> std::result::Result<Presented, ListRefusal> {
@@ -193,14 +194,23 @@ pub(crate) fn present(
         .chain(stored.map(|s| s.chain.as_slice()), chain)
         .ok_or(ListRefusal::Invalid)?;
     let last = stored.map(|s| s.list.last());
+    // The member's pinned account; on its first list, the account of the
+    // presenting device's signed binding. The caller verifies the binding
+    // against the list before `keep` pins it.
+    let account = match stored {
+        Some(s) => s.list.account,
+        None => verifier
+            .binding_account(binding)
+            .ok_or(ListRefusal::Invalid)?,
+    };
     let evidence = verifier.list_for_account(
         list,
         &chain,
-        stored.map(|s| s.list.account),
+        account,
         last.as_ref().filter(|_| enforce),
         now,
     )?;
-    if now >= evidence.not_after || stored.is_some_and(|s| s.list.account != evidence.account) {
+    if now >= evidence.not_after || evidence.account != account {
         return Err(ListRefusal::Invalid);
     }
     let order = last.map_or(Order::Accepted, |l| order(&l, &evidence));

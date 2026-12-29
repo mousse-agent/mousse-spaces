@@ -91,30 +91,39 @@ pub trait AccountVerifier: Send + Sync {
     /// `verify_chain`): the chain to keep pinned. A new chain
     /// (`key_changed`) answers `None`.
     fn chain(&self, pinned: Option<&[Vec<u8>]>, presented: &[Vec<u8>]) -> Option<Vec<Vec<u8>>>;
+    /// `groups_device::SignedGroupsDevice::decode(binding)`, which checks
+    /// the device identity's signature: the account of
+    /// `binding().account`. On a member's first list the store verifies
+    /// that list for this account, verifies the binding against it, and
+    /// only then pins the account; every later list goes through
+    /// [`Self::list_for_account`] with the pinned one.
+    fn binding_account(&self, binding: &[u8]) -> Option<[u8; 16]>;
     /// `account::verify_list_for_account(list, pin, account, last, now,
     /// skew)`: every check of a list but "names me", under the pin of
-    /// `chain`. `account` is the member's pinned account; on first use
-    /// (`None`) it is the account the list itself names. With `last`, Net's
-    /// order rule applies through it (`ListRefusal::Stale`,
+    /// `chain`, for the member's pinned `account`. With `last`, Net's order
+    /// rule applies through it (`ListRefusal::Stale`,
     /// `ListRefusal::Inconsistent`).
     fn list_for_account(
         &self,
         list: &[u8],
         chain: &[Vec<u8>],
-        account: Option<[u8; 16]>,
+        account: [u8; 16],
         last: Option<&Last>,
         now: u64,
     ) -> std::result::Result<ListEvidence, ListRefusal>;
     /// `groups_device::verify_groups_device(binding, list, group,
     /// device_key)` over the `VerifiedList` of `list` (verified as by
-    /// [`Self::list_for_account`] without `last`): the identity signature,
+    /// [`Self::list_for_account`] for `account`, without `last`): the identity signature,
     /// the Group, the device key, and that the list names that computer as
     /// kind 1. Returns its endpoint id.
+    // The inputs of `verify_list_for_account` and `verify_groups_device`.
+    #[allow(clippy::too_many_arguments)]
     fn groups_device(
         &self,
         binding: &[u8],
         list: &[u8],
         chain: &[Vec<u8>],
+        account: [u8; 16],
         now: u64,
         group: Id,
         device: PublicKey,
@@ -167,21 +176,26 @@ impl AccountVerifier for Unavailable {
     fn chain(&self, _: Option<&[Vec<u8>]>, _: &[Vec<u8>]) -> Option<Vec<Vec<u8>>> {
         None
     }
+    fn binding_account(&self, _: &[u8]) -> Option<[u8; 16]> {
+        None
+    }
     fn list_for_account(
         &self,
         _: &[u8],
         _: &[Vec<u8>],
-        _: Option<[u8; 16]>,
+        _: [u8; 16],
         _: Option<&Last>,
         _: u64,
     ) -> std::result::Result<ListEvidence, ListRefusal> {
         Err(ListRefusal::Invalid)
     }
+    #[allow(clippy::too_many_arguments)]
     fn groups_device(
         &self,
         _: &[u8],
         _: &[u8],
         _: &[Vec<u8>],
+        _: [u8; 16],
         _: u64,
         _: Id,
         _: PublicKey,

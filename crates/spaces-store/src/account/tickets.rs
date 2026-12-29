@@ -291,10 +291,26 @@ impl Service {
             // computer the list names; the proof answers this challenge for
             // that computer's endpoint and this list.
             let stored = list::stored(&tx, t.member)?.ok_or(Denied)?;
-            let presented = list::present(verifier, Some(&stored), &r.list, &r.chain, false, now)
+            let presented = list::present(
+                verifier,
+                Some(&stored),
+                &r.list,
+                &r.chain,
+                &r.binding,
+                false,
+                now,
+            )
                 .map_err(|_| Denied)?;
             let endpoint = verifier
-                .groups_device(&r.binding, &r.list, &presented.chain, now, group, applicant)
+                .groups_device(
+                    &r.binding,
+                    &r.list,
+                    &presented.chain,
+                    presented.list.account,
+                    now,
+                    group,
+                    applicant,
+                )
                 .ok_or(Refusal::FreshProofInvalid)?;
             let envelope = r.fresh.as_deref().unwrap_or_default();
             verifier

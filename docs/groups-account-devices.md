@@ -884,8 +884,13 @@ Settled by §§1-7; listed here only to size the work.
   `spaces_store::AccountVerifier` has one method per `mousse-net-core`
   function of mousse-net#231 (`KeyPin::first_use`/`advance`,
   `verify_list_for_account` with the member's `Last`,
-  `verify_groups_device`, `verify_fresh`). Until the pin moves, the server's
-  implementation refuses everything, so nothing is echoed.
+  `verify_groups_device`, `verify_fresh`, and `SignedGroupsDevice::decode`
+  for the account). On a member's first list the server takes the account
+  of the device's signed binding, verifies the list for that account and the
+  binding against that list, and only then pins the account and the list's
+  checkpoint; every later list is checked for the pinned account. Until the
+  pin moves, the server's implementation refuses everything, so nothing is
+  echoed.
 
 ### Compatibility
 
