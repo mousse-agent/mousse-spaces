@@ -37,6 +37,8 @@ pub(crate) struct Engine {
     pub hooks: crate::hooks::Hooks,
     pub turns: Turns,
     pub work: Work,
+    /// Echo `unbounded-v1` (Stage W). Off until every part of Stage W is in.
+    pub unbounded: bool,
 }
 pub(crate) enum Backend {
     /// Self-hosted: a provisioned or paired creator key; never accepts a
@@ -402,6 +404,9 @@ pub(crate) struct Features {
     pub(crate) private: bool,
     /// The client uses the account-device actions and logins.
     pub(crate) account_devices: bool,
+    /// The client declared `unbounded-v1` and this server echoed it: it may
+    /// send and is served the mentions extension (Stage W).
+    pub(crate) unbounded: bool,
 }
 
 pub(crate) enum State {
@@ -880,6 +885,10 @@ impl Engine {
                         account_devices: names.iter().any(
                             |n| matches!(n, Text(t) if t == wire::account::FEATURE_ACCOUNT_DEVICES),
                         ),
+                        unbounded: self.unbounded
+                            && names
+                                .iter()
+                                .any(|n| matches!(n, Text(t) if t == wire::FEATURE_UNBOUNDED)),
                     },
                     _ => return Err(wire::Invalid.into()),
                 };
@@ -917,6 +926,9 @@ impl Engine {
                 // are in place (TODO(mousse-net#231)).
                 if self.backend.account().is_ok_and(|v| v.available()) {
                     echoed.push(Text(wire::account::FEATURE_ACCOUNT_DEVICES.into()));
+                }
+                if self.unbounded {
+                    echoed.push(Text(wire::FEATURE_UNBOUNDED.into()));
                 }
                 let body = pack(vec![
                     (1, Bytes(c.signed(&self.signing))),
@@ -1210,6 +1222,7 @@ impl Engine {
                                 now,
                                 features.floor,
                                 features.roles,
+                                features.unbounded,
                             )?;
                             return Ok(("ok", body));
                         }
@@ -1240,6 +1253,7 @@ impl Engine {
                             now,
                             features.floor,
                             features.roles,
+                            features.unbounded,
                         )?;
                         return Ok(("ok", body));
                     }
@@ -1715,8 +1729,14 @@ impl Engine {
                         pack(result)
                     }
                     "send" => {
-                        let (signed, meta) = crate::bot::send_body(&r.body)?;
-                        let ack = session.send_with(&signed, meta.as_deref(), now)?;
+                        let (signed, meta, extension) =
+                            crate::bot::send_body(&r.body, features.unbounded)?;
+                        let ack = session.send_extended(
+                            &signed,
+                            meta.as_deref(),
+                            extension.as_deref(),
+                            now,
+                        )?;
                         pack(vec![
                             (1, bytes(&ack.id)),
                             (2, Uint(ack.seq)),
@@ -1747,7 +1767,11 @@ impl Engine {
                         if let Some(row) = page.rows.last().filter(|r| r.seq > page.floor + 1) {
                             result.push((2, Uint(row.seq)))
                         }
-                        let rows = page.rows.into_iter().map(crate::bot::history_row).collect();
+                        let rows = page
+                            .rows
+                            .into_iter()
+                            .map(|r| crate::bot::history_row(r, features.unbounded))
+                            .collect();
                         result.push((1, Array(rows)));
                         pack(result)
                     }

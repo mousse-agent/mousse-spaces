@@ -933,6 +933,17 @@ impl RemoteSession<'_> {
         self.0.send_with(signed, meta, now)
     }
 
+    /// Send with the annotation and the mentions extension (Stage W).
+    pub fn send_extended(
+        &self,
+        signed: &[u8],
+        meta: Option<&[u8]>,
+        extension: Option<&[u8]>,
+        now: u64,
+    ) -> Result<Ack> {
+        self.0.send_extended(signed, meta, extension, now)
+    }
+
     /// Look up a message this device already sent, by ID. Never sends.
     pub fn sent(&self, id: Id) -> Result<Option<Ack>> {
         self.0.sent(id)

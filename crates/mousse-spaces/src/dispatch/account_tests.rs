@@ -44,6 +44,7 @@ impl Harness {
             hooks: Default::default(),
             turns: Default::default(),
             work: Default::default(),
+            unbounded: false,
         };
         Self {
             _dir: dir,
