@@ -42,6 +42,8 @@ pub(crate) struct Transport {
     pub(crate) unread_own: bool,
     pub(crate) server_live_reauth: bool,
     pub(crate) server_watch_resume: bool,
+    /// The server pages `device.list` requests.
+    pub(crate) server_device_request_pages: bool,
     /// The server keeps roles and answer rights (`roles-v1`).
     pub(crate) server_roles: bool,
     /// The server echoed `unbounded-v1` on this connection: a send may carry
@@ -535,6 +537,7 @@ impl Transport {
             server_unbounded: false,
             server_live_reauth: false,
             server_watch_resume: false,
+            server_device_request_pages: false,
             server_roles: false,
             server_private: false,
             server_owner_stream: false,
@@ -572,6 +575,7 @@ impl Transport {
             server_unbounded: false,
             server_live_reauth: false,
             server_watch_resume: false,
+            server_device_request_pages: false,
             server_roles: false,
             server_private: false,
             server_owner_stream: false,
@@ -624,6 +628,8 @@ impl Transport {
         t.server_read_sync = has_feature(spaces_core::wire::FEATURE_READ_SYNC);
         t.server_live_reauth = has_feature(spaces_core::wire::FEATURE_LIVE_REAUTH);
         t.server_watch_resume = has_feature(spaces_core::wire::FEATURE_WATCH_RESUME);
+        t.server_device_request_pages =
+            has_feature(spaces_core::wire::FEATURE_DEVICE_REQUEST_PAGES);
         t.server_roles = has_feature(spaces_core::wire::FEATURE_ROLES);
         t.server_private = has_feature(spaces_core::wire::FEATURE_PRIVATE);
         t.server_owner_stream =
@@ -873,6 +879,7 @@ pub(crate) mod names {
         wire::FEATURE_PRIVATE,
         wire::FEATURE_PERSONAL,
         wire::FEATURE_UNBOUNDED,
+        wire::FEATURE_DEVICE_REQUEST_PAGES,
     ];
 
     #[cfg(feature = "test-hooks")]

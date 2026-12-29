@@ -386,6 +386,8 @@ pub(crate) struct Features {
     pub(crate) live_annotations: bool,
     /// The client accepts optional `addedAt` timestamps on `device.list` items.
     pub(crate) device_added_at: bool,
+    /// The client pages `device.list` requests (cursor field 3, next field 4).
+    pub(crate) device_request_pages: bool,
     /// Mutual read-sync negotiation (`read.advance`, `maxRead`, `"read"` event).
     pub(crate) read_sync: bool,
     /// The client accepts inactive bot entries (`inactive` field 6) in `group.roster`.
@@ -861,6 +863,9 @@ impl Engine {
                         device_added_at: names
                             .iter()
                             .any(|n| matches!(n, Text(t) if t == wire::FEATURE_DEVICE_ADDED_AT)),
+                        device_request_pages: names.iter().any(
+                            |n| matches!(n, Text(t) if t == wire::FEATURE_DEVICE_REQUEST_PAGES),
+                        ),
                         read_sync: names
                             .iter()
                             .any(|n| matches!(n, Text(t) if t == wire::FEATURE_READ_SYNC)),
@@ -914,6 +919,9 @@ impl Engine {
                 }
                 if features.watch_resume {
                     echoed.push(Text(wire::FEATURE_WATCH_RESUME.into()));
+                }
+                if features.device_request_pages {
+                    echoed.push(Text(wire::FEATURE_DEVICE_REQUEST_PAGES.into()));
                 }
                 // Offered by every server now: a Group whose owner chose
                 // local authority uses them on this server alone, and a
@@ -1632,8 +1640,14 @@ impl Engine {
                             Some(Uint(1)) => true,
                             _ => return Err(wire::Invalid.into()),
                         };
+                        // Paged requests only for a client that asked for them.
+                        let requests = if features.device_request_pages {
+                            Some(optional_id(&mut f, 3)?)
+                        } else {
+                            None
+                        };
                         f.finish()?;
-                        let list = session.devices(now, after, revoked)?;
+                        let list = session.devices_with(now, after, revoked, requests)?;
                         let devices = list
                             .devices
                             .into_iter()
@@ -1665,6 +1679,9 @@ impl Engine {
                         let mut out = vec![(1, Array(devices)), (2, Array(requests))];
                         if let Some(next) = list.next {
                             out.push((3, bytes(&next)));
+                        }
+                        if let Some(next) = list.requests_next {
+                            out.push((4, bytes(&next)));
                         }
                         pack(out)
                     }

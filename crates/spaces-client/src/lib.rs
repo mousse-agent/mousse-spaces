@@ -290,6 +290,9 @@ pub struct Devices {
     pub requests: Vec<DeviceRequest>,
     /// Pass as `after` to list the next page of the same kind.
     pub next: Option<Id>,
+    /// From a server that pages requests: pass to [`Client::devices_with`]
+    /// for the next page of them.
+    pub requests_next: Option<Id>,
 }
 pub struct Created {
     pub group: Id,
@@ -1489,15 +1492,27 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
     /// One page of the caller's own active (or revoked) devices after `after`,
     /// and the new keys waiting for its approval. Follow `next` until absent.
     pub async fn devices(&mut self, after: Option<Id>, revoked: bool) -> Result<Devices> {
+        self.devices_with(after, revoked, None).await
+    }
+
+    /// [`Self::devices`], with the waiting keys paged by ID after `requests`
+    /// on a server that pages them; follow `requests_next` until absent. An
+    /// older server lists only the newest, and `requests_next` stays absent.
+    pub async fn devices_with(
+        &mut self,
+        after: Option<Id>,
+        revoked: bool,
+        requests: Option<Id>,
+    ) -> Result<Devices> {
         let mut body = vec![(2, Uint(u64::from(revoked)))];
         if let Some(id) = after {
             body.push((1, bytes(&id)));
         }
-        let mut f = self
-            .ready()
-            .await?
-            .exchange("device.list", pack(body), "ok")
-            .await?;
+        let transport = self.ready().await?;
+        if let (true, Some(id)) = (transport.server_device_request_pages, requests) {
+            body.push((3, bytes(&id)));
+        }
+        let mut f = transport.exchange("device.list", pack(body), "ok").await?;
         let devices = f
             .array(1)?
             .into_iter()
@@ -1532,11 +1547,13 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
             })
             .collect::<Result<_>>()?;
         let next = wire::optional_id(&mut f, 3)?;
+        let requests_next = wire::optional_id(&mut f, 4)?;
         f.finish()?;
         Ok(Devices {
             devices,
             requests,
             next,
+            requests_next,
         })
     }
 
