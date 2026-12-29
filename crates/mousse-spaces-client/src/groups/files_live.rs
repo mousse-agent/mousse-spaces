@@ -138,10 +138,17 @@ async fn files_through_the_bridge_send_retry_and_read() {
 
     // Jo reads it back in two pieces and checks the hash.
     let mut jo = open(roots[1].path(), 8, 4);
+    // Each profile names the Group by a handle of its own.
+    let jo_listed = call(&mut jo, Operation::List, json!({})).await.unwrap();
+    let jo_handle = jo_listed["groups"][0]["groupId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ne!(jo_handle, handle);
     let opened = call(
         &mut jo,
         Operation::Open,
-        json!({"groupId": handle, "channelId": general}),
+        json!({"groupId": jo_handle, "channelId": general}),
     )
     .await
     .unwrap();
@@ -161,7 +168,7 @@ async fn files_through_the_bridge_send_retry_and_read() {
         let piece = call(
             &mut jo,
             Operation::FilesRead,
-            json!({"groupId": handle, "channelId": general, "messageId": message,
+            json!({"groupId": jo_handle, "channelId": general, "messageId": message,
                 "index": 0, "offset": got.len().to_string()}),
         )
         .await
@@ -216,7 +223,7 @@ async fn files_through_the_bridge_send_retry_and_read() {
     let opened = call(
         &mut jo,
         Operation::Open,
-        json!({"groupId": handle, "channelId": general}),
+        json!({"groupId": jo_handle, "channelId": general}),
     )
     .await
     .unwrap();
@@ -240,7 +247,7 @@ async fn files_through_the_bridge_send_retry_and_read() {
         let piece = call(
             &mut jo,
             Operation::FilesRead,
-            json!({"groupId": handle, "channelId": general,
+            json!({"groupId": jo_handle, "channelId": general,
                 "messageId": receipt["messageId"], "index": 1, "offset": "0"}),
         )
         .await
