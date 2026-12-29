@@ -1381,7 +1381,7 @@ mod tests {
             ids(&over),
             ids(&[me]),
             ids(&[[1; 16], [1; 16]]),
-            vec![hex::encode([1u8; 16]).to_uppercase()],
+            vec![hex::encode([0xabu8; 16]).to_uppercase()],
             vec!["01".into()],
         ] {
             assert_eq!(

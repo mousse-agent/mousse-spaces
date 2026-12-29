@@ -2711,7 +2711,8 @@ async fn a_bots_reply_invokes_the_bots_it_names_for_a_desktop_that_asks() {
         json!({"groupId":handle,"botId":helper,"opId":op,"channelId":channel,
             "text":"Second, over to you","replyTo":asked,"mentions":mentions})
     };
-    let upper = second.as_str().unwrap().to_uppercase();
+    // Uppercase with letters in it, whatever digits the random IDs have.
+    let upper = hex::encode([0xabu8; 16]).to_uppercase();
     let many: Vec<String> = (0..33u8).map(|n| hex::encode([n; 16])).collect();
     for bad in [
         json!([helper]),
