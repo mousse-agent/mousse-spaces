@@ -164,6 +164,14 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
         read(self.ready().await?, channel, message, index, offset).await
     }
 
+    /// Test only: one request of any kind on this session, as built, with
+    /// none of this client's checks. Lets server tests send what a correct
+    /// client never would.
+    #[doc(hidden)]
+    pub async fn raw_exchange_for_tests(&mut self, kind: &str, body: Vec<u8>) -> Result<Fields> {
+        self.ready().await?.exchange(kind, body, "ok").await
+    }
+
     /// The signed file record for a prepared message. Any number of files;
     /// only a record too large for one frame is `limit`.
     pub fn sign_files(&self, draft: &Draft, files: Vec<File>, fallback: bool) -> Result<Vec<u8>> {
