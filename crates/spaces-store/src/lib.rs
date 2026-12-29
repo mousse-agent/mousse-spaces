@@ -322,8 +322,10 @@ impl Service {
             Some((group, intent)) if intent == hash => group,
             Some(_) => return Err(Conflict.into()),
             None => {
+                // Never reserve an unpublished catalog slot for a policy
+                // the file cannot store.
                 if let Some(policy) = limits {
-                    policy.check_initial(&name, &display)?;
+                    policy.validate()?;
                 }
                 if intent.is_some()
                     && catalog
@@ -377,7 +379,6 @@ impl Service {
                 seed(&tx, group, actor, op, hash, &name, &display)?;
                 if let Some(policy) = limits {
                     policy.install(&tx)?;
-                    policy.check(&tx)?;
                 }
                 tx.commit()?;
             }

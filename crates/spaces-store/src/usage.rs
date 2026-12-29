@@ -6,13 +6,15 @@
 //! transaction of the change. They are part of the file, so an older server
 //! that writes to it runs them too.
 //!
+//! No write reads the total: the policy decides nothing, and
+//! [`crate::Service::usage`] reports the full count. It is kept for older
+//! servers that open the file and still enforce a budget with it.
+//!
 //! An older server can also add one of the tables that come with first use,
 //! and that table has no triggers then. That is seen before the total is used,
 //! and all is counted once more. When a file is opened, the full count checks
-//! the total. If they differ, the next admitted write replaces it.
-//!
-//! Only a write that commits changes any of this: a refused one is rolled
-//! back, and reads and replays never get here.
+//! the total. If they differ, it is set aside until a policy refresh replaces
+//! it.
 use crate::{limits::measure, Connection, Result};
 use rusqlite::OptionalExtension;
 

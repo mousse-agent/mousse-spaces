@@ -224,7 +224,6 @@ impl Session<'_> {
                 bounds,
             )?;
             db.execute(&format!("DELETE FROM mute_receipts WHERE {pruned}"), bounds)?;
-            crate::limits::check_growth(db)?;
             receipt(db)
         })
     }
