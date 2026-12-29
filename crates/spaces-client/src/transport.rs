@@ -588,6 +588,12 @@ impl Transport {
                     Text(spaces_core::wire::FEATURE_ROLES.into()),
                     Text(spaces_core::wire::FEATURE_PRIVATE.into()),
                     Text(spaces_core::wire::FEATURE_PERSONAL.into()),
+                    // New names go after today's ten in the fixed order of
+                    // "Hello names" (docs/groups-files-reactions.md, with #152):
+                    // unbounded-v1, device-request-pages, watch-changes,
+                    // long-body-v1, files-v1, reactions-v1, sealed-unbounded-v1,
+                    // sealed-long-v1; at most 16 until the server echoes
+                    // hello-names-v1 (#152 lane).
                     Text(spaces_core::wire::FEATURE_FILES.into()),
                 ]),
             ));

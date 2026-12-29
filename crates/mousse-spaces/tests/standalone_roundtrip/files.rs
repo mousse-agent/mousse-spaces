@@ -75,6 +75,14 @@ async fn files_upload_resume_send_retry_and_read_over_the_socket() {
         size: bytes.len() as u64,
         sha256: sha(&bytes),
     };
+    // Any number of files, until the record would outgrow one frame.
+    assert!(jo_client
+        .sign_files(&draft, vec![entry.clone(); 64], true)
+        .is_ok());
+    assert_eq!(
+        jo_client.sign_files(&draft, vec![entry.clone(); 5000], true),
+        Err(Error::Limit)
+    );
     let record = jo_client.sign_files(&draft, vec![entry], true).unwrap();
     let ack = jo_client
         .transmit_files(&draft, &record, &[up.id])

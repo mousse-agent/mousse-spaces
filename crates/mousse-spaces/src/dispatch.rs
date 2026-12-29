@@ -1574,8 +1574,16 @@ impl Engine {
                         let (signed, meta, files) = crate::bot::send_body(&r.body)?;
                         let ack = match files {
                             None => session.send_with(&signed, meta.as_deref(), now)?,
-                            // Only a connection that declared files sends them.
-                            Some(_) if !features.files => return Err(wire::Invalid.into()),
+                            // Only a connection that negotiated files sends them.
+                            Some(_) if !features.files => {
+                                return Err(spaces_store::Error::Request.into())
+                            }
+                            // The format bound, and the only `limit` for files.
+                            Some((record, _)) if record.len() > wire::files::RECORD => {
+                                return Err(
+                                    spaces_store::Error::from(spaces_core::Error::Limit).into()
+                                )
+                            }
                             Some((record, uploads)) => session.send_files(
                                 &signed,
                                 meta.as_deref(),
@@ -1593,6 +1601,9 @@ impl Engine {
                     }
                     "file.begin" | "file.part" | "file.read" if features.files => {
                         crate::files::respond(&session, kind, &r.body, now)?
+                    }
+                    "file.begin" | "file.part" | "file.read" => {
+                        return Err(spaces_store::Error::Request.into())
                     }
                     "history" => {
                         let mut f = Fields::decode(&r.body)?;

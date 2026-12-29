@@ -228,9 +228,9 @@ pub(crate) fn send_body(body: &[u8]) -> Result<PersonSend> {
     };
     let files = match (f.optional(3), f.optional(4)) {
         (None, None) => None,
-        (Some(Bytes(record)), Some(Array(ids)))
-            if record.len() <= wire::files::RECORD && ids.len() <= wire::files::MAX_FILES =>
-        {
+        // No count cap: the frame bounds the IDs, and the caller checks the
+        // record against `files::RECORD` once files are negotiated.
+        (Some(Bytes(record)), Some(Array(ids))) => {
             let uploads = ids
                 .into_iter()
                 .map(|v| match v {
