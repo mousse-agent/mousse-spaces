@@ -98,7 +98,10 @@ impl Mentions {
                 && ext.annotation == annotation
                 && ext.author == message.author
                 && !ext.mentions.is_empty()
-                && ext.mentions.iter().all(|id| meta.mentions.binary_search(id).is_err())
+                && ext
+                    .mentions
+                    .iter()
+                    .all(|id| meta.mentions.binary_search(id).is_err())
                 && env.verify(&ext.author).is_ok(),
         )?;
         Ok(ext)
@@ -181,7 +184,13 @@ mod tests {
                 .unwrap()
         }
         fn verify(&self, ext: &[u8]) -> Result<Mentions> {
-            Mentions::verify(ext, &self.message, self.digest, &self.annotation, &self.meta)
+            Mentions::verify(
+                ext,
+                &self.message,
+                self.digest,
+                &self.annotation,
+                &self.meta,
+            )
         }
     }
 
