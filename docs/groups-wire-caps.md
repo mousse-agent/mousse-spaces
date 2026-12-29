@@ -468,8 +468,23 @@ Facts this rests on:
   copy is the **marker outside the seal**: an epoch either is capable or is not. There is no per-reply marker, so
   no single reply reveals that it is large or has many mentions.
 - **Owner entries**: an owner-stream entry is its own one-entry epoch (a fresh key sealed to the owner's devices,
-  `spaces-core/src/wire/owner.rs:16-20`). `owner.append` gets an optional field 6 = the same epoch abilities
-  record. The server stores it as the entry's marker.
+  `spaces-core/src/wire/owner.rs:16-20`). `owner.append` gets a new optional **field 7** carrying the same
+  epoch abilities record. Field 6 is already the approval-effect flag (`wire/owner.rs:232-253`). The server
+  stores it as the entry's marker.
+- **Required ability set.** The `abilities` of an epoch or entry record is the full set its content needs:
+  `{sealed-unbounded-v1}` for S1 content, `{sealed-unbounded-v1, sealed-long-v1}` for S2 content. Every
+  comparison below is "the device's abilities ⊇ the required set". It is never one feature name alone. An S1
+  device declares `sealed-unbounded-v1` but refuses S2 payload field 4 (`spaces-client/src/private.rs:149-155`,
+  `finish()`), so it must never be sealed into an epoch that requires `sealed-long-v1`.
+- **Device lists and key records at any size.**
+  - Today `private.devices` and `private.open` each answer in one frame (`mousse-spaces/src/private.rs:305-330`),
+    and key records are never cut (`:265-273`).
+  - From W, `private.devices` pages by (member, device) cursor. Each page carries a `devices_version` that moves
+    on every enrollment, removal or abilities change. A client pages with one version; if it moves mid-paging, the
+    next page answers `stale_revision` and the client restarts. That gives a consistent snapshot for sealing.
+  - A key record too large for the frame (sealed to thousands of devices) is uploaded with `part` and returned in
+    `private.open` as a typed reference (kind 4, section 7.2) instead of inline.
+  - Old readers get today's inline forms, or `update_required` when those cannot fit.
 
 ### 8.2 Rules
 
@@ -479,15 +494,15 @@ Facts this rests on:
 - **Recheck at commit**, in the same store transaction as the write:
   - `private.rekey` / `private.start` / `owner.append` with an epoch record are refused unless field 5 matches
     the key record and field 7 matches its sealed list;
-  - every sealed-to device must currently hold an abilities record with each listed ability;
+  - every sealed-to device's current abilities must contain the record's whole required set;
   - the sealed list must cover every currently enrolled device of every reader, minus devices the conversation's
     recovery policy excludes (8.3).
   - `private.send` into a capable epoch is refused with the existing `readers_changed` if any of that has changed
     since (a reader or device added or removed, or a device downgraded). The client already rekeys on
     `readers_changed`.
-- **Serving a connection without `sealed-unbounded-v1`:**
-  - a device that is not sealed to a capable epoch gets the entries as today and shows them as unreadable;
-  - a device that is sealed to it (a downgrade) gets `update_required` for that page;
+- **Serving a connection that lacks any ability in an epoch's required set** (old, S1-only, or downgraded):
+  - a device that is not sealed to that epoch gets the entries as today and shows them as unreadable;
+  - a device that is sealed to it (a downgrade, S2→S1 or S1→legacy) gets `update_required` for that page;
   - owner-stream pages with a marked entry get `update_required` on the first page (the stream is a hash chain
     and cannot skip, `owner.rs:130-147`).
 - **Reading on a capable device.** Over-cap content found in an epoch without the ability is shown as one
@@ -495,15 +510,24 @@ Facts this rests on:
 
 ### 8.3 Recovery
 
-- **Downgraded device** (connects without declaring): the server drops that device's abilities record and sends
-  the existing `private` live event. The next send into a capable epoch gets `readers_changed`, and the writer
-  rekeys by the policy below. Pages of capable epochs sealed to that device get `update_required` ("update to
-  read"). Nothing is lost.
+- **Advance the epoch atomically when its ability set breaks.** Today a client reuses the current epoch's key
+  when it has one (`mousse-spaces-client/src/groups/private.rs:1309-1318`), and the store treats a second record
+  for the same epoch as a conflict (`spaces-store/src/private.rs:1110-1123`). So "refuse and rekey" alone would
+  loop on the same epoch. Instead, in the same transaction that changes any device's effective abilities, the
+  server calls the existing `advance` (as `private_add` does) for every conversation whose current epoch's
+  required set is no longer covered by its sealed-to devices. The triggers are: an abilities record replaced
+  with fewer names, a device that connects without declaring them, and enrollment of a device without them.
+  Senders then see a new epoch with no record, so the first sender stores one. A concurrent sender that loses the
+  race gets the conflict, re-reads the stored record and uses it (`current_key` finds it), with no loop.
+- **Downgraded device** (S2→S1, or S1→legacy): the server drops the missing names from that device's abilities
+  record, advances the affected epochs as above, and sends the existing `private` live event. Pages of earlier
+  capable epochs sealed to that device get `update_required` ("update to read"). The next epoch follows the
+  policy below. Nothing is lost.
 - **Offline device**: nothing changes. It holds the epoch keys and catches up through legacy and capable epochs.
   If it returns on an old build, it is a downgraded device.
-- **Newly enrolled device**: same as today for epochs sealed before it enrolled (unreadable). Its enrollment
-  moves the device set, so the next send gets `readers_changed` and a rekey: capable if it declared, otherwise
-  by the policy.
+- **Newly enrolled device**: same as today for epochs sealed before it enrolled (unreadable). If it lacks the
+  current epoch's required set, its enrollment advances the epoch (above). The next epoch is capable if it
+  declared the abilities, and otherwise follows the policy.
 - **Policy per conversation** (owner decision 7):
   - **rekey to legacy** (recommended default): the new epoch has no abilities record and is sealed to every
     device, and over-cap content is refused locally ("a reader's device must update");
@@ -538,6 +562,7 @@ Facts this rests on:
 | Owner `ENTRY` 32 KiB (`wire/owner.rs:34`) | S2 | sealed lead plus parts; `ENTRY` becomes a record bound |
 | Receipt readers 256, bot IDs 3 (`groups/receipt_log.rs:123`, `:137`; `groups/receipts.rs:228`) | S1 | receipt `Row` version 1, written only in entries whose epoch record lists the ability; marked, so old owner devices get `update_required` for the receipt stream, never a page they reject |
 | Personal bot `MAX_ABOUT` 2,000 / `MAX_SKILLS` 256 (`groups/personal_io.rs:817-850`) | S1 up to one entry, S2 beyond | see below |
+| Request-chain values 32 and steps 8 inside sealed handoffs (`spaces-core/src/wire/requests.rs:157`, `:594`; `groups/handoff.rs:5-10`, `:295-297`) | S1 | A handoff is a sealed private reply, read by the receiving bot's runner. The server-visible checks (`requests.check`: passes, steps, receivers, `spaces-store/src/requests.rs:346`, `:415`) move in W. The sealed `Handoff` / `Return` values and steps move only in epochs whose required set holds `sealed-unbounded-v1`; a larger sealed handoff body needs `sealed-long-v1` (S2). |
 | Group bot about / skills 4,096 B / 64 (`groups/roles.rs:382-383`) | R (removal) | not a storage cap. Any non-empty Group bot about or skills is refused right after (`roles.rs:403-411`: "Nothing native keeps a Group bot's about or skills"), so the check is dead and can go. Storing Group bot descriptions at all is a new feature (owner decision 8). |
 
 **Personal bot descriptions** need no device gating, because the legacy entry stays readable by everyone:
@@ -550,8 +575,17 @@ Facts this rests on:
   (`owner::named_stream`). Its entry is {admission entry hash, about, skills}, written after the admission entry.
   A Stage S1 reader shows the full version when the profile entry names the current admission entry's hash, and
   the legacy one otherwise. S2 parts remove the 32 KiB bound on that entry.
-- **Editing.** An edit writes both entries again. A reader that sees a profile entry for an older admission
-  ignores it.
+- **Editing without a partial-commit hole.** Today the save is a record step and then a publish step
+  (`groups/personal_io.rs:873-900`), and a two-stream edit adds a second append.
+  - First, the client persists the whole intended edit (both plaintexts and both intents; the profile intent is
+    derived from the admission intent) in the profile's local journal.
+  - Then it appends the admission entry, appends the profile entry, and publishes. Each step is idempotent by its
+    intent, so an exact retry replays.
+  - On restart, or after `uncertain`, it resumes from the journal at the first step not yet confirmed, and
+    removes the journal entry only after the publish.
+  - A reader in between sees the new admission's marked legacy text, never a wrong full description, because a
+    profile entry counts only when it names the current admission hash. A reader that sees a profile entry for an
+    older admission ignores it.
 
 ### 8.6 Tests (focused first)
 
@@ -564,6 +598,16 @@ Facts this rests on:
   an epoch record whose digests do not match → refused; an outsider or non-reader asking `part.read` → denied.
 - **Revocation mid-epoch**: removing a reader during a capable epoch moves the epoch; the removed device reads
   nothing after it.
+- **Ability downgrades**: S2→S1→legacy on one device. Each step advances every affected epoch atomically. The
+  device gets `update_required` only for epochs it can no longer read and is never sealed into one whose required
+  set it lacks. Two concurrent senders after the advance store one record between them and both send, with no
+  loop.
+- **Device paging**: 16,385 and 163,840 devices page to the end; an enrollment mid-paging gives `stale_revision`
+  and a clean restart; a key record over the frame round-trips by reference.
+- **Profile edit interrupted** after each step (journal written, admission appended, profile appended): restart
+  resumes and finishes with one admission, one profile and one publish.
+- **Sealed handoffs**: 33 and 320 values, 9 and 80 steps in capable epochs; an old receiving bot in a legacy
+  epoch never gets one.
 - **Rekey**: an old device enrolls → the next send rekeys to legacy (default policy) and over-cap content is
   refused locally; with the exclude policy, the old device sees the new replies as unreadable.
 - **Downgrade and offline**: a downgraded device holding a capable key gets `update_required` and its abilities
