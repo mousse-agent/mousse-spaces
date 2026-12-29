@@ -1155,6 +1155,27 @@ async fn renewal_keeps_an_idle_session_past_the_first_expiry() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_renewed_session_still_closes_on_a_later_denial() {
+    let dir = tempfile::tempdir().unwrap();
+    let r = initialized(&dir.path().join("managed")).await;
+    let owner = key(0x33);
+    let mut client =
+        r.e.open_managed(&owner, SPACE, short_pass(0x33, 60_000))
+            .await
+            .unwrap();
+    let until = now().unwrap() + 60_000;
+    // A denial of someone else before the renewal leaves this session open.
+    assert_eq!(admin_deny(&r.admin, [0x01; 32], until).await, "denied");
+    client.reauth(short_pass(0x33, 120_000)).await.unwrap();
+    client.group_info().await.unwrap();
+    // A denial of its own endpoint after the renewal closes it.
+    assert_eq!(admin_deny(&r.admin, [0xe0; 32], until).await, "denied");
+    assert!(client.group_info().await.is_err());
+    drop(client);
+    r.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reauth_refuses_a_wrong_pass() {
     let dir = tempfile::tempdir().unwrap();
     let r = initialized(&dir.path().join("managed")).await;

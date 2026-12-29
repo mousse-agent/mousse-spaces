@@ -304,7 +304,7 @@ pub(crate) struct Live {
     pass_deadline: Instant,
     history_days: u64,
     endpoint_ref: [u8; 32],
-    /// The denial sequence when this session was admitted.
+    /// The denial sequence when this session was admitted or last renewed.
     denial_seq: u64,
     /// The admitting pass's purpose and expiry (Unix milliseconds).
     purpose: &'static str,
@@ -1025,6 +1025,8 @@ impl Engine {
                 let Backend::Managed(m) = &self.backend else {
                     return Err(wire::Invalid.into());
                 };
+                // Read before any check, so no denial slips between.
+                let denial_seq = m.denials.seq();
                 // A session whose endpoint was denied since admission never renews.
                 ensure(!m.denials.denied_since(&live.endpoint_ref, live.denial_seq))?;
                 let raw = single(&r.body)?;
@@ -1042,6 +1044,10 @@ impl Engine {
                 )?;
                 let current_deadline = live.effective_grant(&assigned, now, now_inst).deadline;
                 let end = live.renew(&pass, fresh, end, current_deadline, now, now_inst)?;
+                // No denial up to that sequence names this endpoint: the
+                // session now only needs to hear of later ones, so denial
+                // history older than a pass lifetime is never needed.
+                live.denial_seq = denial_seq;
                 Ok(("ok", pack(vec![(1, Uint(end))])))
             }
             (
