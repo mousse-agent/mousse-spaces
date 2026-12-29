@@ -98,7 +98,9 @@ messages it shows, since events during the gap are not replayed.
 
 1. Only who can read the message can read its files. The server checks on every read.
 2. A message commits only when all its files are stored and match their hashes.
-3. A retry sends the same message ID and the same bytes and never posts twice.
+3. A retry sends the same message ID and the same bytes and never posts twice. A known `clientMessageId` is answered
+   with its first receipt before any upload is checked. Retries compare the file record (name, type, size, SHA-256,
+   order), never upload IDs: after a restart the client sends new uploads of the same bytes.
 4. No sender path leaves the sender's computer: not in a record, name, error, log or bot prompt.
 5. An older app shows a readable line in place of the files and still verifies the message.
 6. A bot gets the files of the message that asked it, and no others.
@@ -134,6 +136,8 @@ Announced together, per Group, when the server echoed `files-v1`.
 {"groupId":"…","channelId":"…","name":"photo.jpg","type":"image/jpeg","size":"1048576","sha256":"<hex>"}
 → {"uploadId":"<hex>","offset":"262144"}
 
+// An empty file (size "0") answers offset "0" and is complete with no part.
+
 // groups.files.part: next bytes, at most 131072 raw bytes, base64 in "data". Offsets must follow on.
 {"uploadId":"<hex>","offset":"262144","data":"<base64>"}
 → {"uploadId":"<hex>","offset":"393216","complete":false}
@@ -143,7 +147,8 @@ Announced together, per Group, when the server echoed `files-v1`.
 → unchanged receipt. Every upload must be complete and match its hash, else "invalid_request" and nothing commits.
 
 // groups.files.read: bytes of one file of one message, by index. Access is checked on every call.
-{"groupId":"…","channelId":"…","messageId":"<hex>","index":0,"offset":"0"}
+// With "botId" (a bot of this owner answering a mention), the bot's access is checked as well.
+{"groupId":"…","channelId":"…","messageId":"<hex>","index":0,"offset":"0","botId":"<hex>"?}
 → {"offset":"0","size":"1048576","sha256":"<hex>","data":"<base64 ≤ 131072 bytes>","more":true}
 ```
 
@@ -160,7 +165,7 @@ on a mismatch.
 
 Errors: `invalid_request` (bad name, type, size, offset, hash mismatch, incomplete upload on send), `limit` (only the
 format bound: the file record does not fit one frame), `access_denied`, `gone` (the message expired, or the upload
-was reclaimed), `storage_unavailable` (the disk is full or failing), `id_conflict` (a retry with different files), `update_required`.
+was reclaimed), `storage_unavailable` (the disk is full or failing), `id_conflict` (a retry whose file record differs), `update_required`.
 
 ### Server
 
