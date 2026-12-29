@@ -1497,6 +1497,22 @@ mod tests {
     }
 
     use super::*;
+
+    /// The account-device frames reach the server over a real socket; a
+    /// socket that sends a kind the server does not serve still closes.
+    #[test]
+    fn the_socket_serves_the_account_frames() {
+        for kind in [
+            "account.register",
+            "account.ticket",
+            "account.refresh",
+            "account.remove",
+        ] {
+            assert!(served(kind), "{kind}");
+        }
+        assert!(served("auth") && served("device.list"));
+        assert!(!served("account.unknown") && !served(""));
+    }
     use tokio::time::Instant;
 
     #[test]
