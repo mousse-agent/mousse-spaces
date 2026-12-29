@@ -823,3 +823,93 @@ fn a_file_message_is_never_refused_on_usage() {
     assert!(store.usage(g.group).unwrap().logical_bytes > before);
     assert_eq!(read_all(&jo, g.general, [3; 16], 0, t), a);
 }
+
+#[test]
+fn an_upload_belongs_to_one_device_of_a_member() {
+    use spaces_core::wire::{Challenge, Frame, Login, Proof};
+    let root = tempfile::tempdir().unwrap();
+    let mut store = Service::open(root.path()).unwrap();
+    let g = setup(&mut store);
+    let jo = store.session(g.group, &key(2)).unwrap();
+    // Jo's laptop (key 5), approved from Jo's first device.
+    let challenge = Challenge {
+        client: [1; 32],
+        nonce: [2; 32],
+        expires: 60_000,
+    };
+    let login = Login::AddDevice { member: g.jo };
+    let frame = Frame {
+        kind: login.request_kind().into(),
+        id: [5; 16],
+        group: Some(g.group),
+        body: login.body(&challenge, Some(g.group), [5; 16], &key(5)),
+    };
+    let proof = Proof::verify(&frame, challenge, 10).unwrap();
+    let request = store.request_device(&proof, 10).unwrap();
+    jo.apply(
+        [9; 16],
+        jo.view().unwrap().revision,
+        Command::ApproveDevice {
+            id: request.id,
+            applicant: key(5).public_key(),
+            now: 10,
+        },
+    )
+    .unwrap();
+    let laptop = store.session(g.group, &key(5)).unwrap();
+    let t = now();
+    let a = photo();
+    let begin = |s: &Session| {
+        s.file_begin(g.general, "p.jpg", "image/jpeg", a.len() as u64, sha(&a), t)
+            .unwrap()
+    };
+    let phone_upload = begin(&jo);
+    jo.file_part(phone_upload.id, 0, &a[..CHUNK], t).unwrap();
+    // The laptop never resumes the phone's upload, nor writes to it.
+    let laptop_upload = begin(&laptop);
+    assert!(laptop_upload.id != phone_upload.id && laptop_upload.offset == 0);
+    assert!(matches!(
+        laptop.file_part(phone_upload.id, CHUNK as u64, &a[CHUNK..2 * CHUNK], t),
+        Err(Policy(Denied))
+    ));
+    // Nor sends it: the phone finishes it, the laptop's send naming it is
+    // refused, and the phone's own send of it commits.
+    let finished = upload(&jo, g.general, "p.jpg", &a, t);
+    assert_eq!(finished, phone_upload.id);
+    let from_laptop = Message {
+        group: g.group,
+        channel: g.general,
+        id: [7; 16],
+        member: g.jo,
+        author: key(5).public_key(),
+        created: t,
+        text: "from the laptop".into(),
+    }
+    .signed(&key(5))
+    .unwrap();
+    let files = MessageFiles::for_message(
+        &from_laptop,
+        vec![File {
+            name: "p.jpg".into(),
+            r#type: "image/jpeg".into(),
+            size: a.len() as u64,
+            sha256: sha(&a),
+        }],
+        false,
+    )
+    .unwrap()
+    .signed_with(&key(5))
+    .unwrap();
+    assert!(matches!(
+        laptop.send_files(&from_laptop, None, &files, &[phone_upload.id], t),
+        Err(Error::Request)
+    ));
+    let signed = message(&g, g.general, 3, "from the phone", t);
+    let mine = record(&signed, &[("p.jpg", &a)], false);
+    assert_eq!(
+        jo.send_files(&signed, None, &mine, &[phone_upload.id], t)
+            .unwrap()
+            .seq,
+        1
+    );
+}
