@@ -69,6 +69,19 @@ fn tracked(db: &Connection) -> Result<bool> {
     )?)
 }
 
+/// What a request or a listing cleans up: expired requests, by the expiry
+/// index. Requests of a member who left, or of a key bound since, go at the
+/// commands that do that ([`prune`]); listings skip them until then.
+fn prune_expired(db: &Connection, now: u64) -> Result<()> {
+    if tracked(db)? {
+        db.execute(
+            "DELETE FROM device_requests WHERE expires<=?",
+            [integer(now)?],
+        )?;
+    }
+    Ok(())
+}
+
 pub(crate) fn prune(db: &Connection, now: u64) -> Result<()> {
     if tracked(db)? {
         db.execute(
@@ -130,7 +143,7 @@ impl Service {
         self.with_remote(proof.group().ok_or(Denied)?, |db| {
             let tx = db.transaction_with_behavior(Immediate)?;
             ensure_table(&tx)?;
-            prune(&tx, now)?;
+            prune_expired(&tx, now)?;
             let applicant = proof.actor();
             // Revoked keys stay bound to their old device, so they can never reapply.
             new_key(&tx, applicant)?;
@@ -195,7 +208,7 @@ impl Session<'_> {
                 return Err(Denied.into());
             };
             // A read never adds the table to an older file.
-            prune(db, now)?;
+            prune_expired(db, now)?;
             let has_added: bool = db.query_row(
                 "SELECT EXISTS(SELECT 1 FROM pragma_table_info('devices') WHERE name='added_at')",
                 [],
@@ -238,10 +251,13 @@ impl Session<'_> {
                 });
             }
             let mut query = db.prepare(if paged.is_some() {
-                "SELECT id,applicant,expires FROM device_requests WHERE member=?1
-                 AND (?3 IS NULL OR id>?3) ORDER BY id LIMIT ?2"
+                "SELECT id,applicant,expires FROM device_requests r WHERE member=?1
+                 AND (?3 IS NULL OR id>?3) AND NOT EXISTS(SELECT 1 FROM devices WHERE pub=r.applicant)
+                 AND NOT EXISTS(SELECT 1 FROM bots WHERE pub=r.applicant) ORDER BY id LIMIT ?2"
             } else {
-                "SELECT id,applicant,expires FROM (SELECT * FROM device_requests WHERE member=?1
+                "SELECT id,applicant,expires FROM (SELECT * FROM device_requests r WHERE member=?1
+                 AND NOT EXISTS(SELECT 1 FROM devices WHERE pub=r.applicant)
+                 AND NOT EXISTS(SELECT 1 FROM bots WHERE pub=r.applicant)
                  ORDER BY expires DESC,id LIMIT ?2) WHERE ?3 IS NULL ORDER BY id"
             })?;
             let take = LISTED_REQUESTS + u64::from(paged.is_some());

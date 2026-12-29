@@ -41,6 +41,8 @@ mod retention;
 mod rights;
 pub use rights::Answers;
 #[cfg(test)]
+mod prune_tests;
+#[cfg(test)]
 mod side_by_side;
 pub use retention::MAX_DAYS as MAX_RETENTION_DAYS;
 mod usage;
