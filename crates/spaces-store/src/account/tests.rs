@@ -15,6 +15,7 @@ pub(crate) struct Fixture {
     pub service: Service,
     pub group: Id,
     pub owner: Id,
+    pub general: Id,
 }
 
 impl Fixture {
@@ -29,6 +30,7 @@ impl Fixture {
             service,
             group: g.group,
             owner: g.owner,
+            general: g.general,
         }
     }
 
