@@ -306,10 +306,10 @@ async fn prove(client: &mut Session<'_>, handle: &str, d: &GroupDirectory) -> bo
 /// since its genesis.
 ///
 /// `private`, for the handover warning only and never for a decision: `true`
-/// when this session's server echoed `private-v0`, no owner change fences the
-/// Group, and this Group's last proof succeeded; `false` only when the server
-/// definitively did not echo it or the Group is fenced; `None` when that is
-/// not known, including a refused, unavailable or slow proof.
+/// exactly when the methods are offered (never without them); `false` only
+/// when the server definitively did not echo it or the Group is fenced;
+/// `None` when that is not known, including a refused, unavailable or slow
+/// proof, or no verified watch.
 pub(super) async fn features(
     client: &mut Session<'_>,
     handle: &str,
@@ -337,11 +337,17 @@ pub(super) async fn features(
     if !prove(client, handle, &d).await {
         return Ok((&[], None));
     }
-    let methods: &'static [&'static str] = match offered(handle, true, true) {
-        Ok(()) => &METHODS,
-        Err(_) => &[],
-    };
-    Ok((methods, Some(true)))
+    Ok(proven_offer(handle))
+}
+
+/// The owner is unchanged and the Group's proof held: the methods and
+/// `private: true` together, only while a live watch verifies it (renewed
+/// here); with none, neither, and `private` is not known.
+fn proven_offer(handle: &str) -> (&'static [&'static str], Option<bool>) {
+    match offered(handle, true, true) {
+        Ok(()) => (&METHODS, Some(true)),
+        Err(_) => (&[], None),
+    }
 }
 
 /// Whether the Group's owner is unchanged since its genesis, by the server's
@@ -2287,6 +2293,18 @@ mod tests {
         drop(w);
         // No live watch: a fresh echo alone does not verify.
         assert_eq!(offered(h, true, true), Err(UNSUPPORTED));
+    }
+
+    #[test]
+    fn private_is_never_reported_without_its_methods() {
+        let h = "h-unwatched";
+        // Proven, but no live watch: neither the methods nor `private: true`.
+        assert_eq!(proven_offer(h), (&[][..], None));
+        assert!(!verified(h));
+        let w = Verified::new(h);
+        assert_eq!(proven_offer(h), (&METHODS[..], Some(true)));
+        drop(w);
+        assert_eq!(proven_offer(h), (&[][..], None));
     }
 
     #[test]
