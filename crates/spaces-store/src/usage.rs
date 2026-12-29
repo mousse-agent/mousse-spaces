@@ -37,7 +37,7 @@ const CHARGES: [(&str, u32, Option<&str>); 20] = [
     ("mentions", 40, None),
     ("bot_receipts", 80, None),
     // Files (`message_files::usage_bytes`), added with first use.
-    ("file_uploads", 255, Some("name")),
+    ("file_uploads", 271, Some("name")),
     ("file_chunks", 24, Some("bytes")),
     ("message_files", 16, Some("signed")),
     ("reactions", crate::reactions::REACTION_BYTES, Some("emoji")),
