@@ -173,7 +173,8 @@ impl BotClient<'_> {
             .transport
             .exchange("history", history_request(channel, before), "ok")
             .await?;
-        decode_history(f, self.group, channel, before)
+        let files = self.transport.server_files;
+        decode_history(f, self.group, channel, before, files)
     }
 
     /// The newest mention cursor. A runner starting for the first time reads
@@ -214,6 +215,7 @@ impl BotClient<'_> {
             let channel: Id = row.fixed(2)?;
             let seq = count(&mut row, 3)?;
             let committed = count(&mut row, 4)?;
+            let signed = row.bytes(5)?;
             let allowed = match row.optional(7) {
                 None => None,
                 Some(Uint(n)) if n <= 1 => Some(n == 1),
@@ -221,7 +223,14 @@ impl BotClient<'_> {
             };
             let extension = crate::optional_bytes(&mut row, 8)?;
             let (message, meta, extension) =
-                crate::verified_extended(&row.bytes(5)?, Some(row.bytes(6)?), extension)?;
+                crate::verified_extended(&signed, Some(row.bytes(6)?), extension)?;
+            // The mention's file record (`files-v1`), read with `file_read`.
+            let record = match (self.transport.server_files, row.optional(10)) {
+                (_, None) => None,
+                (true, Some(Bytes(raw))) => Some(raw),
+                _ => return Err(Error::Invalid),
+            };
+            let files = crate::files::verified_files(&signed, record)?;
             row.finish()?;
             let invokes = meta.as_ref().is_some_and(|m| {
                 m.bot.is_none()
@@ -247,6 +256,7 @@ impl BotClient<'_> {
                     message,
                     meta,
                     extension,
+                    files,
                     seq,
                     committed,
                 },

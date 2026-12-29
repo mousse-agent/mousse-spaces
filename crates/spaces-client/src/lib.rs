@@ -3,6 +3,8 @@
 mod bot;
 mod bot_keys;
 mod directory;
+mod files;
+pub use files::{FileBytes, Upload};
 mod genesis;
 mod log;
 mod member_keys;
@@ -91,7 +93,12 @@ pub enum Error {
     /// A trusted host name resolved to no address the link address rules allow.
     #[error("blocked_address")]
     Blocked,
-    /// The message expired, was deleted or is not in that channel.
+    /// A file request to fix (`files-v1`): bad name, type, size or offset, a
+    /// hash mismatch, or a send naming an incomplete upload.
+    #[error("invalid_request")]
+    Request,
+    /// The message expired, was deleted or is not in that channel, or the
+    /// upload expired.
     #[error("gone")]
     Gone,
 }
@@ -1177,6 +1184,8 @@ pub struct Row {
     /// Mentions beyond the annotation's (Stage W), from a server that echoed
     /// `unbounded-v1`.
     pub extension: Option<Extension>,
+    /// The verified file record (`files-v1`), if the message has files.
+    pub files: Option<wire::files::MessageFiles>,
     pub seq: u64,
     pub committed: u64,
 }
@@ -1765,7 +1774,8 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
             .await?
             .exchange("history", history_request(channel, before), "ok")
             .await?;
-        decode_history(f, self.group, channel, before)
+        let files = self.transport.server_files;
+        decode_history(f, self.group, channel, before, files)
     }
 }
 
@@ -1807,7 +1817,15 @@ pub(crate) fn optional_bytes(f: &mut Fields, n: u64) -> Result<Option<Vec<u8>>> 
     }
 }
 
-fn decode_history(mut f: Fields, group: Id, channel: Id, before: Option<u64>) -> Result<History> {
+/// With `files-v1` a page may hold fewer rows than asked, so that each fits
+/// one frame, and its rows carry file records (field 7).
+pub(crate) fn decode_history(
+    mut f: Fields,
+    group: Id,
+    channel: Id,
+    before: Option<u64>,
+    files: bool,
+) -> Result<History> {
     let head = count(&mut f, 3)?;
     // Sequences up to the floor were purged by retention.
     let floor = match f.optional(5) {
@@ -1820,7 +1838,9 @@ fn decode_history(mut f: Fields, group: Id, channel: Id, before: Option<u64>) ->
         return Err(Error::Invalid);
     }
     let mut expected = head.min(before.unwrap_or(wire::MAX).saturating_sub(1));
-    if data.len() as u64 != expected.saturating_sub(floor).min(12) {
+    let full = expected.saturating_sub(floor).min(12);
+    let size = data.len() as u64;
+    if size != full && !(files && size >= 1 && size < full) {
         return Err(Error::Invalid);
     }
     let mut rows = Vec::new();
@@ -1833,8 +1853,15 @@ fn decode_history(mut f: Fields, group: Id, channel: Id, before: Option<u64>) ->
             Some(Bytes(raw)) => Some(raw),
             Some(_) => return Err(Error::Invalid),
         };
+        let signed = row.bytes(3)?;
         let extension = optional_bytes(&mut row, 5)?;
-        let (message, meta, extension) = verified_extended(&row.bytes(3)?, meta, extension)?;
+        let record = match (files, row.optional(7)) {
+            (_, None) => None,
+            (true, Some(Bytes(raw))) => Some(raw),
+            _ => return Err(Error::Invalid),
+        };
+        let attached = files::verified_files(&signed, record)?;
+        let (message, meta, extension) = verified_extended(&signed, meta, extension)?;
         if seq == 0 || seq != expected || message.group != group || message.channel != channel {
             return Err(Error::Invalid);
         }
@@ -1842,6 +1869,7 @@ fn decode_history(mut f: Fields, group: Id, channel: Id, before: Option<u64>) ->
             message,
             meta,
             extension,
+            files: attached,
             seq,
             committed,
         });

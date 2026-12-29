@@ -22,6 +22,8 @@ mod channel_selections;
 mod devices;
 #[path = "standalone_roundtrip/directory.rs"]
 mod directory;
+#[path = "standalone_roundtrip/files.rs"]
+mod files;
 #[path = "standalone_roundtrip/interrupted.rs"]
 mod interrupted;
 #[path = "standalone_roundtrip/large_rosters.rs"]
