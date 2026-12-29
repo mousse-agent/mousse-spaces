@@ -87,9 +87,12 @@ precedence over any list or ticket.
    within its own lifetime, naming R as a kind-1 (computer) member of the
    same account;
 2. a ticket issued by a device W of the member that was fresh (F3) and
-   neither revoked nor suspended when it issued it, with W not revoked at
-   redemption (a suspension of W after issuance does not void its tickets,
-   so an offline recipient can still join);
+   neither revoked nor suspended when it issued it, with W neither revoked
+   nor suspended at redemption. A known suspension wins: while W is
+   suspended the redemption answers `issuer_suspended` and stores nothing.
+   The ticket is kept, not voided, and redeems once W recovers; it is
+   voided only when W is revoked. Meanwhile R can redeem a ticket from any
+   other device of the member that is not suspended;
 3. the ticket still open (not withdrawn, void or consumed), the member
    active and the tag not removed.
 
@@ -97,17 +100,22 @@ Nothing else counts: no names, addresses, platforms, or lists past
 `not after`.
 
 **What redemption cannot override.** The server applies R's list by the
-order rule against the newest list it has accepted for that member. If R's
-list is of lower order, the server decides on its own newest list instead,
-which must itself be within its lifetime and name R; if it does not name R,
-or has expired, the redemption is refused and nothing is stored. A
+order rule against the newest list it has accepted for that member, and
+stores the evidence of that list: its order, the members digest, the
+endpoint ids and kinds it names, and its original `not after` (store, §7).
+If R's list is of lower order, the server decides on that stored list
+instead, and only while it is within its own stored `not after`: R must be
+named in it as kind 1, or the redemption is refused and nothing is stored.
+If the stored list is past its `not after`, the answer is
+`current_list_needed` and nothing is stored; R joins after presenting a list
+at least as new as the stored one. A
 revocation the server knows of, through any device's newer list or an
 explicit removal, therefore always wins. Revoked and suspended devices stay
 refused, and the grace never applies to new linking.
 
 | Case | Allowed only when | Never |
 |---|---|---|
-| First redemption while Plus is unreachable | conditions 1-3 above, with the list and the ticket obtained earlier while online (reading a slot needs Plus) | with a list past `not after`, in the grace or not; with a list older than one the server accepted that omits R; with a withdrawn, void or consumed ticket; for a removed tag |
+| First redemption while Plus is unreachable | conditions 1-3 above, with the list and the ticket obtained earlier while online (reading a slot needs Plus) | with a list past `not after`, in the grace or not; with a list older than one the server accepted that omits R; with a withdrawn, void or consumed ticket; while the issuer is suspended or revoked; with a stored newest list past its `not after`; for a removed tag |
 | Retry of a consumed ticket (same key and secret) | always answers with the original device identity only; a session follows only if the device is active and fresh now | refreshes `fresh until`, restores a suspended or revoked device, or links again |
 | Continued access of any account device, linked before or during an outage | until `fresh until = not after + 24 h` of the newest list naming it that the server accepted, so at most 48 h after the issue of the newest Plus-signed list naming it | extended by a restart, a retry, a replayed list (a lower order, or the same order with an earlier `not after`, is refused) or a list past `not after` |
 | Restart of the client or helper | a stored verified list is reused only while `now ≤ not after`, and is verified again on load | extends `not after`, `fresh until` or any ticket |
@@ -550,8 +558,10 @@ Sign-out handles the rest so that no access is kept:
 ### 6. The Groups slot contract (the transport)
 
 Offers travel in **Groups slots**: Plus directory slots with their own
-derivations. Plus needs no change beyond enough slots per endpoint; Net core
-and the helper need the derivations and helper operations the desktop calls.
+derivations. Plus needs slot storage that grows with use and a replayable
+`groups.slots.changed` event with a per-writer sequence and catch-up (below);
+Net core and the helper need the derivations and helper operations the
+desktop calls.
 Mail is not used: it expires after 30 days, slots do not.
 
 Each writer W keeps two kinds of slot, so storage grows with memberships
@@ -635,7 +645,7 @@ Rules:
   then each recipient slot (pointing to it), then deletes the old chunks. A
   reader therefore sees either the old or the new book complete. A reader
   that finds a chunk missing (a write in progress) keeps what it has and
-  reads again on the next pass.
+  resumes on the next trigger (see Resumable reads).
 - **Rotation.** When a computer leaves W's list, W moves to a new generation
   under a new book key and deletes that computer's recipient slot. The
   removed computer keeps the old book, which holds only what it already
@@ -647,11 +657,25 @@ Rules:
   keeps the highest `sequence` per writer and ignores older recipient
   slots, and deduplicates by `(group, member)`. Redeeming twice gives the
   same result (§7).
-- **Cadence, with no periodic polling.** R reads a listed computer's
-  recipient slot on start, on reconnect, on an account or list change, and
-  when the helper reports the Plus push event
-  `groups.slots.changed{writer}`, and reads the book only when the
-  generation or sequence changed.
+- **Change events, replayable.** For each pair of writer W and reader R,
+  Plus keeps a change counter that rises on every write or delete of a
+  Groups slot W keeps for R or of W's book. The push event is
+  `groups.slots.changed{writer, seq}`. R stores the last `seq` it fully
+  processed per writer. On every connect or reconnect to Plus, and on an
+  account or list change, R asks Plus for the current counters of all
+  writers for it (catch-up) and processes every writer whose counter is
+  above its stored one. A missed push is therefore recovered at the next
+  connect or account event, and no event needs to be held by Plus forever.
+- **Cadence, with no periodic polling.** R reads a writer's recipient slot
+  on start, on catch-up and on a push for that writer, and reads the book
+  only when the generation or sequence changed. A healthy idle connection
+  with no events does no work.
+- **Resumable reads.** R advances its stored `seq` for a writer only after it
+  has read that writer's recipient slot and every chunk of the generation it
+  points to, and stored the offers. A read cut short (a chunk missing during
+  a write, a lost connection, a crash) leaves the writer pending at the old
+  `seq`, and the next trigger for that writer, or the next catch-up, resumes
+  it.
 
 ### 7. Ticket and device transitions (authoritative)
 
@@ -664,13 +688,14 @@ for that member and tag.
 |---|---|---|---|
 | `RegisterAccountDevice{tag, tag key id, revoke statement}` | session of an active device of the member; tag key id equals the member's (or none yet) | tag bound to the caller's device, statement stored | same answer |
 | `IssueDeviceTicket{tag, id, hash}` | session of an active registered device that is fresh (F3) and not suspended; tag not removed and not bound | open ticket under the given ID; replaces the issuer's earlier open ticket for that tag | same ID and hash: the same ticket; same ID, other hash: `denied` |
-| `Login::DeviceTicket{member, ticket, secret, list, chain, binding}` | ticket open; issuer active; member active; tag not removed and not bound; key new (`new_key`); the list verifies under the member's pinned chain, names this device as kind 1 of the same account, is applied by the order rule (a lower-order list defers to the server's newest accepted list, which must be within its lifetime and name the device), is within its own lifetime (`now ≤ not after`; the grace does not apply) and names the identity that `binding` (`mousse-account-groups-device-v1`) ties to this key; otherwise nothing is stored | device inserted, fresh until `not after` + grace; tag bound to it; ticket `consumed` with `consumed by = key` and the device id; the tag's other open tickets `void`; session opened | same key and secret (ticket consumed by that key): returns only the original device identity, idempotently, and changes nothing; a session opens only if that device is now active and fresh (F3), otherwise the answer is `suspended` or `revoked` with no session; another key: `denied`; no such ID: `ticket_unknown`, nothing stored |
+| `Login::DeviceTicket{member, ticket, secret, list, chain, binding}` | ticket open; issuer neither revoked nor suspended (suspended: `issuer_suspended`, ticket kept, nothing stored); member active; tag not removed and not bound; key new (`new_key`); the list verifies under the member's pinned chain, names this device as kind 1 of the same account, is applied by the order rule (a lower-order list defers to the server's stored newest list, which must be within its own stored `not after` and name the device by endpoint id; if the stored list is past its `not after`, `current_list_needed` and nothing stored), is within its own lifetime (`now ≤ not after`; the grace does not apply) and names the identity that `binding` (`mousse-account-groups-device-v1`) ties to this key; otherwise nothing is stored | device inserted, fresh until `not after` + grace; tag bound to it; ticket `consumed` with `consumed by = key` and the device id; the tag's other open tickets `void`; session opened | same key and secret (ticket consumed by that key): returns only the original device identity, idempotently, and changes nothing; a session opens only if that device is now active and fresh (F3), otherwise the answer is `suspended` or `revoked` with no session; another key: `denied`; no such ID: `ticket_unknown`, nothing stored |
 | `RemoveAccountDevice{tag}` | session of an active device of the member | open tickets for the tag `withdrawn`; the bound device revoked (`forget_device`); tag `removed` | no-op |
 | `Login::RevokeStatement{statement, handoff, check, plan}` | signature valid for that device's key; with `handoff: true`, the handoff condition holds after the revocation | with `check: true`: evaluates the state after `plan` (`none`, `transfer`, `delete`) and answers `ready` or why not, nothing changes; otherwise the device is revoked as `RevokeDevice` and its open tickets `void`, or `handoff_needed` and nothing changes | `revoked` |
 | `Login::AccountOpen{list, chain}` (F3) | signed login proof; device registered, not revoked; member active; list verifies under the pinned chain, passes the order rule and names the device | list applied; `fresh until` advanced; session opened only if fresh | same list: same result |
 | `RefreshAccountDevice{list, chain}` (F3) | session; same checks as above | list applied; `fresh until` advanced | same list: no-op; same order, same members, later `not after`: renewal |
 | member departure | existing path | every ticket `void`, tags and statements deleted with the member | — |
 | issuer revoked | any path | the issuer's open tickets `void` | — |
+| issuer suspended | F3 lapse | the issuer's open tickets stay open and are not redeemable until it recovers | — |
 
 Orderings that matter:
 
@@ -695,7 +720,8 @@ Orderings that matter:
   without an open ticket from an active issuer.
 - **Interrupted registration or issue.** Every step is idempotent, and every
   device that sees a listed computer with no bound tag issues again, so a
-  crash at any point resolves on the next pass by any device.
+  crash at any point resolves on the next trigger (start, reconnect,
+  catch-up, push or account change) of any device.
 - Consumed, withdrawn, void and removed rows are kept (a few hundred bytes
   each) so retries keep their answers; they go with the member.
 
@@ -721,13 +747,17 @@ Settled by §§1-7; listed here only to size the work.
   `account_devices(tag PK, member, device NULL, removed, revoke statement,
   fresh until NULL)` and `device_tickets(id, member, issuer, tag, hash,
   state, consumed by, device)`; all follow the member's departure.
-- F3 adds `member_account(member, account id, pinned key chain, list order)`.
+- F3 adds `member_account(member PK, account id, pinned key chain,
+  list_epoch, list_sequence, list_members_digest, list_endpoints,
+  list_not_after)`: the evidence of the newest accepted list, where
+  `list_endpoints` is the sorted array of `(endpoint id, kind)` it names and
+  `list_not_after` its original `not after`. It is replaced only by a list
+  the order rule accepts.
 - Net: the recipient slot and book derivations, helper operations to write
   and read them, and (F3) the typed record
   `mousse-account-groups-device-v1` and access to the current signed list;
-  the Plus push event `groups.slots.changed{writer}` when a writer changes a
-  Groups slot for this computer, delivered by the helper. Helper feature
-  `groups-slots`.
+  the Plus push event `groups.slots.changed{writer, seq}` and its catch-up
+  call, delivered by the helper. Helper feature `groups-slots`.
 
 ### Compatibility
 
@@ -750,8 +780,10 @@ Settled by §§1-7; listed here only to size the work.
   ticket devices in `groups.devices`.
 - **Net helper and core:** Groups slot derivations and operations; F3 typed
   record and list access.
-- **Plus service:** enough slots per endpoint; nothing else. It never sees
-  Group data.
+- **Plus service:** slot storage that grows with use, and the replayable
+  `groups.slots.changed{writer, seq}` event: per writer and reader change
+  counters, push on change, and a catch-up call returning the current
+  counters. It never sees Group data.
 - **Android:** a client app, not a computer: it needs Allow on each computer (§15), and
   Groups slots are defined only between computers, so it is not included in
   this design and keeps add-device (decision 4).
@@ -781,17 +813,30 @@ Linking-rule regression tests (each names the rule it guards):
   ticket from an active issuer succeeds; the same with a list past
   `not after` is refused and stores nothing; a redemption after the ticket
   was withdrawn or the tag removed is refused, also with Plus unreachable.
+- **Outage boundaries:** with a stored newest list past its own
+  `not after`, a redemption with an older list answers `current_list_needed`
+  and stores nothing; with a list at least as new, it proceeds. The stored
+  `list_endpoints` and `list_not_after` are used, not recomputed from R's
+  list.
 - **Outage boundaries:** after the server accepted a newer list that omits
   R, R's redemption with its older list, still within its lifetime, is
   refused and stores nothing; with a newer accepted list that still names R,
   the same redemption succeeds.
-- **Outage boundaries:** a ticket issued by a device that was suspended at
-  issuance is refused at issue; a ticket issued while the issuer was fresh
-  still redeems after the issuer is suspended, and is void once the issuer
-  is revoked.
-- **No polling:** with no Plus push, no account change and no reconnect, a
-  client makes no slot reads and no redemption attempts; a push after the
-  issuance triggers exactly the retry that redeems.
+- **Outage boundaries:** a ticket cannot be issued by a suspended device;
+  while the issuer of an open ticket is suspended, redemption answers
+  `issuer_suspended` and stores nothing; after the issuer refreshes, the
+  same ticket redeems; once the issuer is revoked, the ticket is void.
+- **No polling:** a healthy idle connection with no push, no account change
+  and no reconnect makes no slot reads, no catch-up calls and no redemption
+  attempts, and loses nothing: a change made meanwhile is processed at the
+  next push, connect or account event. A push after the issuance triggers
+  exactly the retry that redeems.
+- **Catch-up:** a push dropped while R is disconnected is recovered by the
+  catch-up on reconnect, and R redeems; a push dropped on a live connection
+  is recovered at the next connect or account event.
+- **Resumed read:** a book read cut off after some chunks (connection lost,
+  crash) leaves the stored `seq` unchanged; the next trigger reads the
+  remaining chunks and only then advances `seq`.
 - **Outage boundaries:** a client or helper restart reuses a stored list
   only while `now ≤ not after` and never extends `fresh until`; presenting an
   older list after a newer one was accepted is refused by the order rule and
@@ -913,7 +958,7 @@ Groups slot and Net tests:
   larger one (thousands of memberships, with a Plus stand-in that has no slot
   cap) delivers every entry, with no count check anywhere in the client or
   server; a reader that finds a chunk missing mid-write keeps the old book
-  and completes on the next pass; a Plus stand-in answering `quota` leaves
+  and completes on the next trigger; a Plus stand-in answering `quota` leaves
   the previous generation intact, shows the storage-failure warning and
   succeeds on retry once space is available.
 - Rotation: after a computer leaves, the new generation is under a new key,
@@ -990,6 +1035,10 @@ decision and the linking rule.
 
 - Depends on Net changes (Groups slot derivations and operations; for F3 the
   typed record and list access) outside this repository.
+- **Depends on Plus providing the replayable `groups.slots.changed` event**
+  (per writer and reader sequence, push, and catch-up on connect). Without
+  catch-up, a missed push would stall inclusion until the next account
+  change.
 - **Depends on Plus lifting or scaling the per-computer directory slot cap
   (`MOUSSE_PLUS_DIR_SLOTS_PER_ENDPOINT`)**, as part of removing Groups
   limits. Until it does, a person with many Groups can hit storage failures
