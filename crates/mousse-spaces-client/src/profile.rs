@@ -87,8 +87,9 @@ pub(crate) const MARGIN_MS: u64 = 5_000;
 const RENEW_MS: u64 = 60_000;
 pub(crate) const PASS_REQUIRED: crate::Failure = crate::Failure("pass_required");
 
-/// Maximum cached live bot sessions per hosted Group (well below the server's
-/// 16-connection limit so member logins and admin commands are never starved).
+/// Live bot sessions kept open per hosted Group, so a bot can `reauth` in
+/// place. A cache, not a limit: the least recently used session is closed
+/// first, and a bot without one opens a new session on its next request.
 pub(crate) const MAX_BOT_SESSIONS: usize = 4;
 
 /// One live hosted bot session, kept across requests so it can `reauth` in place.
