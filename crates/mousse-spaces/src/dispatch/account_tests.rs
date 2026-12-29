@@ -1150,3 +1150,40 @@ mod real_list {
         assert_eq!(code(replies.last().unwrap()), "fresh_proof_invalid");
     }
 }
+
+/// `account.open` and `account.refresh` answer the server's `fresh until`
+/// (not after plus 24 h), so a client never computes or extends it.
+#[test]
+fn account_answers_carry_fresh_until() {
+    let h = Harness::new(Box::new(Double));
+    h.fresh_owner(&[]);
+    let owner = key(1);
+    let not_after = now_ms() + 21 * HOUR;
+    let (mut state, reply) = h.login(
+        &owner,
+        Login::AccountOpen(Refresh {
+            list: list(3, not_after, &[&owner]),
+            chain: chain(),
+            list_digest: None,
+        }),
+    );
+    assert_eq!(reply.kind, "ok", "{}", code(&reply));
+    let mut f = Fields::decode(&reply.body).unwrap();
+    assert_eq!(f.uint(9).unwrap(), not_after + spaces_store::GRACE);
+    let later = now_ms() + 22 * HOUR;
+    let reply = h.request(
+        &mut state,
+        "account.refresh",
+        Refresh {
+            list: list(4, later, &[&owner]),
+            chain: chain(),
+            list_digest: None,
+        }
+        .encode(),
+    );
+    assert_eq!(reply.kind, "ok", "{}", code(&reply));
+    assert_eq!(
+        Fields::decode(&reply.body).unwrap().uint(1).unwrap(),
+        later + spaces_store::GRACE
+    );
+}

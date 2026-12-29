@@ -330,6 +330,20 @@ fn chain(raw: &[u8]) -> Result<Vec<CertificateDer<'static>>, rustls::Error> {
 }
 
 impl Server {
+    /// Use `verifier` for account devices on this not yet running server.
+    /// Tests only until the Net functions exist (TODO(mousse-net#231)).
+    #[cfg(feature = "test-verifier")]
+    pub fn with_account_verifier(
+        mut self,
+        verifier: Box<dyn spaces_store::AccountVerifier>,
+    ) -> Self {
+        Arc::get_mut(&mut self.engine)
+            .expect("a server that is not running yet")
+            .backend
+            .set_account_verifier(verifier);
+        self
+    }
+
     pub async fn bind(
         addr: SocketAddr,
         store: Service,
