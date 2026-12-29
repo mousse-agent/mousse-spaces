@@ -16,8 +16,10 @@ use spaces_core::{wire::Owner, Id};
 use std::sync::Arc;
 use zeroize::Zeroizing;
 
-/// In-memory handles and candidates kept per process.
-const MAX_HELD: usize = 8;
+/// How long a protected input or reviewed candidate is held in memory: a
+/// setup code's lifetime. Expired ones are dropped when the next is added,
+/// so what is held stays bounded by time, not by count.
+const HELD_MS: u64 = 600_000;
 
 fn fresh_key() -> Result<SoftwareKey> {
     loop {
@@ -45,11 +47,12 @@ pub(super) fn protect(profile: &mut Profile, input: &str) -> Result<Value> {
     if value.len() > 4096 {
         return Err(INVALID);
     }
-    if profile.secrets.len() >= MAX_HELD {
-        profile.secrets.remove(0);
-    }
+    let now = spaces_client::now()?;
+    profile.secrets.retain(|(_, _, expires)| *expires > now);
     let handle = opaque()?;
-    profile.secrets.push((handle.clone(), value));
+    profile
+        .secrets
+        .push((handle.clone(), value, now.saturating_add(HELD_MS)));
     Ok(json!({ "codeHandle": handle }))
 }
 
@@ -67,12 +70,14 @@ pub(super) fn connect(profile: &mut Profile, input: &str) -> Result<Value> {
     if req.intent != "create" || req.locator != "server_link" {
         return Err(Failure("unsupported"));
     }
+    let now = spaces_client::now()?;
+    profile.secrets.retain(|(_, _, expires)| *expires > now);
     let at = profile
         .secrets
         .iter()
-        .position(|(h, _)| *h == req.code_handle)
+        .position(|(h, _, _)| *h == req.code_handle)
         .ok_or(INVALID)?;
-    let (_, value) = profile.secrets.remove(at);
+    let (_, value, _) = profile.secrets.remove(at);
     let mut parts = value.split_whitespace();
     let (Some(link), Some(code), None) = (parts.next(), parts.next(), parts.next()) else {
         return Err(INVALID);
@@ -99,14 +104,13 @@ pub(super) fn connect(profile: &mut Profile, input: &str) -> Result<Value> {
         (None, other) => other,
     };
     let candidate_id = opaque()?;
-    if profile.candidates.len() >= MAX_HELD {
-        profile.candidates.remove(0);
-    }
+    profile.candidates.retain(|c| c.expires > now);
     profile.candidates.push(Candidate {
         id: candidate_id.clone(),
         link: link.to_owned(),
         code: Zeroizing::new(code.to_owned()),
         server,
+        expires: now.saturating_add(HELD_MS),
     });
     Ok(
         json!({"candidateId":candidate_id,"host":format!("{}:{}", named.origin.host(), named.origin.port()),
@@ -125,7 +129,7 @@ struct Confirm {
 
 /// How long a delayed finish may still commit on the server: the code
 /// lifetime plus the attempt window. Until then a saved claim is never dropped.
-const CLAIM_WINDOW_MS: u64 = 600_000 + 60_000;
+const CLAIM_WINDOW_MS: u64 = HELD_MS + 60_000;
 
 /// A saved claim: handle, state, creator secret and start time (Unix ms).
 type SavedClaim = (String, String, [u8; 32], u64);
@@ -461,4 +465,72 @@ fn finish(
         params![created.group, op_id],
     )?;
     Ok(json!({"state":"created","groupId":handle,"channelId":hex::encode(created.general)}))
+}
+
+#[cfg(test)]
+mod held_tests {
+    use super::*;
+    use spaces_client::locator::{Connection, Context, Format, Locator, Trust};
+
+    fn profile(root: &std::path::Path) -> Profile {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        Profile::open_hosted(root, [9; 16]).unwrap()
+    }
+
+    fn handle(p: &mut Profile, n: u8) -> String {
+        let link = Locator::Setup(Connection {
+            origin: format!("https://s{n}.example.com").parse().unwrap(),
+            fingerprint: [n; 32],
+            trust: Trust::Ca,
+        })
+        .encode(
+            Format::Paste,
+            spaces_client::now().unwrap(),
+            Context::Remote,
+        )
+        .unwrap();
+        let value = json!({ "value": format!("{} CODE-1234", link.as_str()) });
+        protect(p, &value.to_string()).unwrap()["codeHandle"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    }
+
+    fn connected(p: &mut Profile, handle: &str) -> Result<Value> {
+        let req = json!({"intent":"create","locator":"server_link","codeHandle":handle});
+        connect(p, &req.to_string())
+    }
+
+    #[test]
+    fn twenty_setups_are_all_held_until_they_expire() {
+        let root = tempfile::tempdir().unwrap();
+        let mut p = profile(root.path());
+        // Well past the old eight: every input and candidate is kept.
+        let handles: Vec<String> = (1..=20).map(|n| handle(&mut p, n)).collect();
+        assert_eq!(p.secrets.len(), 20);
+        let mut ids = Vec::new();
+        for h in &handles {
+            ids.push(connected(&mut p, h).unwrap()["candidateId"].clone());
+        }
+        assert!(p.secrets.is_empty());
+        let held: Vec<Value> = p.candidates.iter().map(|c| json!(c.id)).collect();
+        assert_eq!(held, ids);
+
+        // Expired ones are dropped when the next is added, and an expired
+        // handle no longer connects.
+        for c in &mut p.candidates[..5] {
+            c.expires = 0;
+        }
+        let (stale, fresh) = (handle(&mut p, 21), handle(&mut p, 22));
+        p.secrets[0].2 = 0;
+        assert_eq!(connected(&mut p, &stale), Err(INVALID));
+        connected(&mut p, &fresh).unwrap();
+        assert!(p.secrets.is_empty());
+        assert_eq!(p.candidates.len(), 16);
+        assert_eq!(json!(p.candidates[0].id), ids[5]);
+    }
 }

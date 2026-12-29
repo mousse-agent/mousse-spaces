@@ -429,6 +429,8 @@ pub(crate) struct Candidate {
     pub code: zeroize::Zeroizing<String>,
     /// The private server the link names, if this profile has it.
     pub server: Option<Arc<Endpoint>>,
+    /// Unix ms after which the next `groups.connect` drops it.
+    pub expires: u64,
 }
 
 /// One exclusively opened database and its trusted Group bindings.
@@ -460,8 +462,9 @@ pub struct Profile {
     pub(crate) issuer_generation: Option<u64>,
     /// Optional platform keystore used only for *new* hosted enrollments.
     pub(crate) hosted_key_store: Option<Arc<dyn HostedKeyStore>>,
-    /// One-use protected inputs. Never written to disk or logged.
-    pub(crate) secrets: Vec<(String, zeroize::Zeroizing<String>)>,
+    /// One-use protected inputs: handle, value and the Unix ms after which
+    /// they are dropped. Never written to disk or logged.
+    pub(crate) secrets: Vec<(String, zeroize::Zeroizing<String>, u64)>,
     pub(crate) candidates: Vec<Candidate>,
     /// Servers reviewed from links (`groups.server.review`), memory only.
     pub(crate) server_candidates: Vec<ServerCandidate>,
