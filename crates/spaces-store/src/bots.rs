@@ -302,12 +302,14 @@ impl BotSession<'_> {
                 .collect::<Result<Vec<(Id, u64)>>>()?;
             // People's mentions are in `mentions`; other bots' are only in
             // `bot_asks`, read only when asked. Both share one cursor sequence.
-            // Each select carries the message's file record (`files-v1`).
+            // Each select carries the message's file record (`files-v1`), as
+            // a bot's history does: only for a message that mentions it.
             let record = crate::message_files::record_column(db, "m")?;
+            let asked = crate::message_files::record_column_for(db, "m", &actor)?;
             let asks = if bots && has_table(db, "bot_asks")? {
                 format!(
                     " UNION ALL
-                 SELECT k.seq,m.channel,m.seq,m.committed,m.signed,a.signed,m.member,{record},k.root,k.caller
+                 SELECT k.seq,m.channel,m.seq,m.committed,m.signed,a.signed,m.member,{asked},k.root,k.caller
                  FROM bot_asks k JOIN messages m ON m.id=k.message
                  JOIN message_meta a ON a.message=m.id WHERE k.bot=?1 AND k.seq>?2"
                 )

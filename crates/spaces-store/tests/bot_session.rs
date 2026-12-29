@@ -1353,6 +1353,12 @@ fn a_bot_asked_by_a_bot_cannot_read_the_files_of_the_root_message() {
     let asked = a.asks(NOTES);
     assert_eq!(asked.len(), 1);
     assert_eq!(asked[0].1.map(|(_, _, root)| root), Some([20; 16]));
+    // Its feed row carries no file record, and neither does its history.
+    let notes = a.bot(NOTES);
+    assert!(notes.mentions_with(0, 12, true).unwrap()[0].files.is_none());
+    let history = notes.history(a.general, None, 12).unwrap().rows;
+    assert!(history.iter().all(|r| r.files.is_none()));
+    assert!(a.bot(BUILD).mentions(0, 12).unwrap()[0].files.is_some());
     let now = 2;
     assert!(a
         .bot(BUILD)
