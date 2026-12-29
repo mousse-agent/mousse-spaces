@@ -680,7 +680,7 @@ way, so an expired receipt gets `invalid_receipt`; ask Plus for a fresh one.
 
 Error codes: `invalid_request`, `invalid_receipt`, `stage_refused` (the
 store refused it, for example another epoch or job for this Space), `busy`,
-`storage_unavailable`, `deny_list_full`, `too_large`, `invalid_files` and `not_managed`.
+`storage_unavailable`, `too_large`, `invalid_files` and `not_managed`.
 Except for `deny` and `reload`, a request that could not start within 5 seconds, as its Space or every
 thread was in use, answers `busy`: it did nothing and won't later. One that
 started is answered when it ends. `reload` waits for a thread however long it takes. Retry `stage` with the same receipt
@@ -741,9 +741,10 @@ until it answers `denied`. `untilMs` must
 lie in the future and at most 30 days ahead. A later `deny` can only extend
 a denial; `undeny` lifts it for new passes only. Every `deny` gets a
 sequence number, and a session admitted before it closes even if the
-denial is lifted again before the session notices. At most 4096 denials are kept; expired ones are
-dropped first, and `deny_list_full` is returned when none can be. The list
-is held in memory: the supervisor re-sends live denials after a restart.
+denial is lifted again before the session notices. There is no limit on how
+many denials are held: each is dropped once it ends, and its sequence number
+11 minutes after it was made (a session renews its pass within 10 minutes and
+then needs only later denials). The list is held in memory: the supervisor re-sends live denials after a restart.
 
 The roster lists active
 members by the pass `personRef` (key 7) recorded when they were admitted (the

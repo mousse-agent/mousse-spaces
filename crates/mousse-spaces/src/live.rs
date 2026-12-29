@@ -1,6 +1,9 @@
 //! Supervisor-controlled state a managed server re-reads while running:
 //! the pinned issuer keys and the endpoint deny list.
-use spaces_core::{pass::IssuerKeys, wire, PublicKey};
+use spaces_core::{
+    pass::{IssuerKeys, MAX_LIFETIME_MS},
+    wire, PublicKey,
+};
 use std::{
     collections::HashMap,
     path::Path,
@@ -180,8 +183,6 @@ impl Issuers {
     }
 }
 
-/// Most endpoint references denied at once.
-pub const DENY_MAX: usize = 4096;
 /// Longest denial, in milliseconds (30 days).
 pub const DENY_MAX_MS: u64 = 30 * 24 * 3600 * 1000;
 
@@ -189,20 +190,21 @@ pub const DENY_MAX_MS: u64 = 30 * 24 * 3600 * 1000;
 pub enum DenyError {
     /// `until` is not in the future or lies beyond `DENY_MAX_MS`.
     Invalid,
-    /// `DENY_MAX` live entries already.
-    Full,
 }
 
-/// Most endpoints whose latest denial sequence is remembered.
-const HISTORY_MAX: usize = 4 * DENY_MAX;
+/// How long an endpoint's latest denial sequence is remembered: a pass
+/// lifetime and a minute. A session renews within its pass lifetime and then
+/// records a newer sequence, so no open session needs an older entry.
+const HISTORY_MS: u64 = MAX_LIFETIME_MS + 60_000;
 
 #[derive(Default)]
 struct Inner {
     /// Live denials: endpoint to until (Unix ms).
     active: HashMap<[u8; 32], u64>,
-    /// Sequence number of each endpoint's latest denial, kept after undeny.
-    last: HashMap<[u8; 32], u64>,
-    /// Highest sequence evicted from `last`: older sessions close.
+    /// Sequence number and time (Unix ms) of each endpoint's latest
+    /// denial, kept after undeny for `HISTORY_MS`.
+    last: HashMap<[u8; 32], (u64, u64)>,
+    /// Highest sequence expired from `last`: older sessions close.
     floor: u64,
     seq: u64,
 }
@@ -239,21 +241,23 @@ impl Denials {
         }
         let seq = {
             let mut g = self.lock();
+            // Memory follows time, not a count: a denial is gone once it
+            // ends (at most 30 days on), and its history a pass lifetime on.
             g.active.retain(|_, u| *u > now);
-            if !g.active.contains_key(&endpoint) && g.active.len() >= DENY_MAX {
-                return Err(DenyError::Full);
-            }
+            let mut expired = 0;
+            g.last.retain(|_, (seq, at)| {
+                let keep = now.saturating_sub(*at) < HISTORY_MS;
+                if !keep {
+                    expired = expired.max(*seq);
+                }
+                keep
+            });
+            g.floor = g.floor.max(expired);
             let entry = g.active.entry(endpoint).or_insert(until);
             *entry = (*entry).max(until);
             g.seq += 1;
             let seq = g.seq;
-            g.last.insert(endpoint, seq);
-            if g.last.len() > HISTORY_MAX {
-                if let Some((&e, &oldest)) = g.last.iter().min_by_key(|(_, s)| **s) {
-                    g.last.remove(&e);
-                    g.floor = g.floor.max(oldest);
-                }
-            }
+            g.last.insert(endpoint, (seq, now));
             seq
         };
         self.changed.send_replace(seq);
@@ -274,7 +278,7 @@ impl Denials {
     /// Whether `endpoint` was denied after sequence `seen`.
     pub fn denied_since(&self, endpoint: &[u8; 32], seen: u64) -> bool {
         let g = self.lock();
-        g.floor > seen || g.last.get(endpoint).is_some_and(|s| *s > seen)
+        g.floor > seen || g.last.get(endpoint).is_some_and(|(s, _)| *s > seen)
     }
     pub fn len(&self) -> usize {
         self.lock().active.len()
@@ -386,7 +390,7 @@ mod tests {
     }
 
     #[test]
-    fn denials_expire_and_are_bounded() {
+    fn denials_expire_and_have_no_count() {
         let d = Denials::default();
         assert_eq!(d.deny([1; 32], 100, 100), Err(DenyError::Invalid));
         assert_eq!(
@@ -396,18 +400,51 @@ mod tests {
         d.deny([1; 32], 200, 100).unwrap();
         assert!(d.denied(&[1; 32], 199));
         assert!(!d.denied(&[1; 32], 200));
-        for i in 0..DENY_MAX - 1 {
+        // Above the 4,096 a server once held: every one holds.
+        let nth = |i: u64| {
             let mut e = [2; 32];
-            e[..8].copy_from_slice(&(i as u64).to_be_bytes());
-            d.deny(e, 1000, 100).unwrap();
+            e[..8].copy_from_slice(&i.to_be_bytes());
+            e
+        };
+        for i in 0..5_000 {
+            d.deny(nth(i), 1000, 100).unwrap();
         }
-        assert_eq!(d.deny([3; 32], 1000, 100), Err(DenyError::Full));
-        // An expired entry makes room; undeny frees one too.
-        d.deny([3; 32], 1000, 300).unwrap();
-        assert_eq!(d.len(), DENY_MAX);
+        assert_eq!(d.len(), 5_001);
+        assert!((0..5_000).all(|i| d.denied(&nth(i), 999)));
+        assert!(!d.denied(&[3; 32], 999));
+        // Once they end, the next denial drops them all.
+        d.deny([3; 32], 2000, 1000).unwrap();
+        assert_eq!(d.len(), 1);
         assert!(d.undeny(&[3; 32]));
-        d.deny([4; 32], 1000, 300).unwrap();
         assert!(!d.undeny(&[9; 32]));
+    }
+
+    #[test]
+    fn denial_history_expires_after_a_pass_lifetime() {
+        let d = Denials::default();
+        let before = d.seq();
+        for i in 0..5_000u64 {
+            let mut e = [2; 32];
+            e[..8].copy_from_slice(&i.to_be_bytes());
+            d.deny(e, 200, 100).unwrap();
+        }
+        let between = d.seq();
+        d.deny([1; 32], 200 + HISTORY_MS, 100 + HISTORY_MS - 1)
+            .unwrap();
+        assert_eq!(d.lock().last.len(), 5_001, "all still within a lifetime");
+        let after = d.seq();
+        d.deny([3; 32], 200 + HISTORY_MS, 100 + HISTORY_MS).unwrap();
+        // The 5,000 from a lifetime ago are forgotten ...
+        assert_eq!(d.lock().last.len(), 2);
+        // ... and a session from before them still closes, as any session
+        // admitted that long ago has renewed or ended.
+        assert!(d.denied_since(&[7; 32], before));
+        // A session admitted after them is untouched by them,
+        assert!(!d.denied_since(&[7; 32], between));
+        // and still hears of the later ones.
+        assert!(d.denied_since(&[1; 32], between));
+        assert!(!d.denied_since(&[1; 32], after));
+        assert!(d.denied_since(&[3; 32], after));
     }
 
     #[test]

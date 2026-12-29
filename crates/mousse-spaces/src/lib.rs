@@ -25,8 +25,7 @@ pub use dispatch::{Assignment, Assignments, Managed};
 use dispatch::{Backend, EffectiveDeadline, Engine, State, Subscription};
 use futures_util::{SinkExt, StreamExt};
 pub use live::{
-    seal, Denials, DenyError, Issuers, ASSIGNMENTS_FORMAT, DENY_MAX, DENY_MAX_MS,
-    ISSUER_KEYS_FORMAT,
+    seal, Denials, DenyError, Issuers, ASSIGNMENTS_FORMAT, DENY_MAX_MS, ISSUER_KEYS_FORMAT,
 };
 use spaces_core::{
     wire::{Frame, MESSAGE, PATH, PROTOCOL},

@@ -642,7 +642,6 @@ fn respond_denial(denials: &crate::Denials, body: &[u8], now: u64) -> Value {
     match denials.deny(endpoint, until, now) {
         Ok(()) => reply("denied", Some(until)),
         Err(crate::DenyError::Invalid) => invalid(),
-        Err(crate::DenyError::Full) => error("deny_list_full"),
     }
 }
 
