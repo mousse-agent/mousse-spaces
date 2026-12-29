@@ -803,6 +803,8 @@ async fn session(
                     | "mentions"
                     | "send.status"
                     | "read.advance"
+                    | "reactions"
+                    | "react"
                     | "private.list"
                     | "private.start"
                     | "private.send"
@@ -909,6 +911,7 @@ async fn session(
             frame.kind.as_str(),
             "send"
                 | "command"
+                | "react"
                 | "private.start"
                 | "private.send"
                 | "private.add"
