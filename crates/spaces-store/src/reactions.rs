@@ -98,6 +98,20 @@ fn readable(db: &Connection, channel: Id, message: Id, now: u64) -> Result<bool>
     Ok(seq > retention::floor(db, channel, now)?)
 }
 
+/// One message's reaction rows in order: emojis by their first live row,
+/// people by their row. Row IDs only grow among live rows, so they order
+/// reactions even if the clock stepped back, and each emoji's rows stay
+/// together. Each emoji's first row is found once, not once per row, so a
+/// message with many reactors reads in one pass: a search by the primary
+/// key, one grouping, one sort. Parameters: message, skip, take.
+pub(crate) const ROWS_IN_ORDER: &str = "WITH firsts(emoji,first) AS (
+        SELECT emoji,min(rowid) FROM reactions WHERE message_id=?1 GROUP BY emoji
+     )
+     SELECT r.emoji,r.member_id FROM reactions r JOIN firsts f ON f.emoji=r.emoji
+     WHERE r.message_id=?1
+     ORDER BY f.first,r.rowid
+     LIMIT ?3 OFFSET ?2";
+
 /// The version of `message` and its reaction rows in order, from row
 /// `skip` on, at most `take` of them (all when `None`).
 fn read_rows(
@@ -121,19 +135,7 @@ fn read_rows(
         .map_err(|_| crate::Error::Invalid)?;
     let bound = |n: u64| i64::try_from(n).map_err(|_| crate::Error::Invalid);
     let (skip, take) = (bound(skip)?, take.map(bound).transpose()?.unwrap_or(-1));
-    // Row IDs only grow among live rows, so they order reactions even if
-    // the clock stepped back. Each emoji's rows stay together. Each emoji's
-    // first row is found once, not once per row, so a message with many
-    // reactors reads in one pass.
-    let mut q = db.prepare(
-        "WITH firsts(emoji,first) AS (
-            SELECT emoji,min(rowid) FROM reactions WHERE message_id=?1 GROUP BY emoji
-         )
-         SELECT r.emoji,r.member_id FROM reactions r JOIN firsts f ON f.emoji=r.emoji
-         WHERE r.message_id=?1
-         ORDER BY f.first,r.rowid
-         LIMIT ?3 OFFSET ?2",
-    )?;
+    let mut q = db.prepare(ROWS_IN_ORDER)?;
     let rows = q.query_map(rusqlite::params![message, skip, take], |r| {
         Ok((r.get::<_, String>(0)?, r.get::<_, Id>(1)?))
     })?;
