@@ -41,6 +41,8 @@ mod retention;
 mod rights;
 pub use rights::Answers;
 #[cfg(test)]
+mod disk_full_tests;
+#[cfg(test)]
 mod side_by_side;
 mod unread;
 pub use retention::MAX_DAYS as MAX_RETENTION_DAYS;
@@ -83,6 +85,22 @@ pub enum Error {
     Unconfirmed,
 }
 pub type Result<T> = std::result::Result<T, Error>;
+
+impl Error {
+    /// A full disk or a failing one: SQLite's `SQLITE_FULL` or `SQLITE_IOERR`,
+    /// or a file operation that ran out of space. The write it hit was rolled
+    /// back and may be retried with the same operation ID once there is room.
+    pub fn is_disk_fault(&self) -> bool {
+        use rusqlite::ErrorCode::{DiskFull, SystemIoFailure};
+        match self {
+            Self::Storage(rusqlite::Error::SqliteFailure(e, _)) => {
+                matches!(e.code, DiskFull | SystemIoFailure)
+            }
+            Self::Io(e) => e.kind() == std::io::ErrorKind::StorageFull,
+            _ => false,
+        }
+    }
+}
 
 pub fn random_id() -> Result<Id> {
     let mut id = [0; 16];
