@@ -1168,6 +1168,12 @@ async fn a_renewed_session_still_closes_on_a_later_denial() {
     assert_eq!(admin_deny(&r.admin, [0x01; 32], until).await, "denied");
     client.reauth(short_pass(0x33, 120_000)).await.unwrap();
     client.group_info().await.unwrap();
+    // Past the 660,000 ms history window (read with a later clock), that
+    // denial is forgotten and older sessions close. Renewed after it, this
+    // one is not older, and stays open.
+    let later = now().unwrap() + 660_000 + 60_000;
+    assert!(!r.denials.denied(&[0x01; 32], later));
+    client.group_info().await.unwrap();
     // A denial of its own endpoint after the renewal closes it.
     assert_eq!(admin_deny(&r.admin, [0xe0; 32], until).await, "denied");
     assert!(client.group_info().await.is_err());

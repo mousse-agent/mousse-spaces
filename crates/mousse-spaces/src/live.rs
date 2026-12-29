@@ -5,7 +5,7 @@ use spaces_core::{
     wire, PublicKey,
 };
 use std::{
-    collections::{BTreeSet, HashMap, VecDeque},
+    collections::{BTreeSet, HashMap},
     path::Path,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -206,49 +206,59 @@ struct Inner {
     active: HashMap<[u8; 32], u64>,
     /// `active` ordered by when each ends, to drop only those that ended.
     ends: BTreeSet<(u64, [u8; 32])>,
-    /// Sequence number of each endpoint's latest denial, kept after undeny
-    /// for `HISTORY_MS`.
-    last: HashMap<[u8; 32], u64>,
-    /// Every denial of the last `HISTORY_MS` as (time in Unix ms, sequence,
-    /// endpoint), in sequence order, to drop only those that are too old.
-    made: VecDeque<(u64, u64, [u8; 32])>,
+    /// Sequence number and time (Unix ms) of each endpoint's latest
+    /// denial, kept after undeny for `HISTORY_MS`.
+    last: HashMap<[u8; 32], (u64, u64)>,
+    /// `last` ordered by time, one entry per endpoint, to drop only those
+    /// that are too old. A repeated denial replaces its endpoint's entry.
+    made: BTreeSet<(u64, u64, [u8; 32])>,
     /// Highest sequence expired from `last`: older sessions close.
     floor: u64,
     seq: u64,
 }
+/// Most expired entries one call drops, so no call holds the lock for a
+/// whole burst. Each call adds at most one entry, so expiry keeps up.
+const EXPIRE_STEP: usize = 32;
+
 impl Inner {
-    /// Drop denials that ended and history older than `HISTORY_MS`. Each
-    /// entry is visited once when it goes, so a burst costs its own size.
+    /// Drop up to `EXPIRE_STEP` denials that ended and history entries older
+    /// than `HISTORY_MS`, oldest first. Each entry is visited once when it
+    /// goes. Keeping an entry a little longer never lets a session through:
+    /// checks compare `until` with the time, and history only closes.
     fn expire(&mut self, now: u64) {
-        while let Some(&(until, endpoint)) = self.ends.first() {
+        let mut left = EXPIRE_STEP;
+        while let Some(&(until, endpoint)) = self.ends.first().filter(|_| left > 0) {
             if until > now {
                 break;
             }
+            left -= 1;
             self.ends.pop_first();
             self.active.remove(&endpoint);
         }
-        while let Some(&(at, seq, endpoint)) = self.made.front() {
-            // An earlier clock reading keeps a later entry a little longer.
+        while let Some(&(at, seq, endpoint)) = self.made.first().filter(|_| left > 0) {
             if now.saturating_sub(at) < HISTORY_MS {
                 break;
             }
-            self.made.pop_front();
-            if self.last.get(&endpoint) == Some(&seq) {
-                self.last.remove(&endpoint);
-            }
+            left -= 1;
+            self.made.pop_first();
+            self.last.remove(&endpoint);
             self.floor = self.floor.max(seq);
         }
         // After a burst, give back what is no longer used.
         shrink_map(&mut self.active);
         shrink_map(&mut self.last);
-        if self.made.capacity() > 4 * self.made.len() + 64 {
-            self.made.shrink_to(2 * self.made.len());
-        }
     }
 }
 
+/// Most entries a map may hold when it gives back capacity.
+const SHRINK_MAX: usize = 256;
+
+/// Give back capacity once a map is far above its length. Shrinking rehashes
+/// every remaining entry under the lock, so it waits until at most
+/// `SHRINK_MAX` remain: every call stays bounded, and a map still holding
+/// more keeps its room, which it is a quarter or more of anyway, until then.
 fn shrink_map<V>(map: &mut HashMap<[u8; 32], V>) {
-    if map.capacity() > 4 * map.len() + 64 {
+    if map.len() <= SHRINK_MAX && map.capacity() > 4 * map.len() + 64 {
         map.shrink_to(2 * map.len());
     }
 }
@@ -265,17 +275,29 @@ pub struct Denials {
     /// denial sequence and writes; `deny` holds it for writing until its
     /// reply is sent, so no send authorized before a denial leaves after it.
     gate: Arc<tokio::sync::RwLock<()>>,
+    /// Unix milliseconds, for expiry on checks that are not given a time.
+    clock: Arc<dyn Fn() -> u64 + Send + Sync>,
 }
 impl Default for Denials {
     fn default() -> Self {
+        Self::with_clock(Arc::new(|| {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()
+                .and_then(|d| u64::try_from(d.as_millis()).ok())
+                .unwrap_or(0)
+        }))
+    }
+}
+impl Denials {
+    fn with_clock(clock: Arc<dyn Fn() -> u64 + Send + Sync>) -> Self {
         Self {
             inner: Arc::default(),
             changed: Arc::new(watch::channel(0).0),
             gate: Arc::default(),
+            clock,
         }
     }
-}
-impl Denials {
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -297,8 +319,11 @@ impl Denials {
             g.ends.insert((until, endpoint));
             g.seq += 1;
             let seq = g.seq;
-            g.last.insert(endpoint, seq);
-            g.made.push_back((now, seq, endpoint));
+            // The newer denial covers every session the older one did.
+            if let Some((old, at)) = g.last.insert(endpoint, (seq, now)) {
+                g.made.remove(&(at, old, endpoint));
+            }
+            g.made.insert((now, seq, endpoint));
             seq
         };
         self.changed.send_replace(seq);
@@ -314,7 +339,7 @@ impl Denials {
         true
     }
     /// Whether new passes for `endpoint` are refused now. Every admission
-    /// asks, so this also drops what has expired.
+    /// asks, so this also drops a few expired entries.
     pub fn denied(&self, endpoint: &[u8; 32], now: u64) -> bool {
         let mut g = self.lock();
         g.expire(now);
@@ -324,10 +349,13 @@ impl Denials {
     pub fn seq(&self) -> u64 {
         self.lock().seq
     }
-    /// Whether `endpoint` was denied after sequence `seen`.
+    /// Whether `endpoint` was denied after sequence `seen`. Open sessions
+    /// ask on every request, so this also drops a few expired entries.
     pub fn denied_since(&self, endpoint: &[u8; 32], seen: u64) -> bool {
-        let g = self.lock();
-        g.floor > seen || g.last.get(endpoint).is_some_and(|s| *s > seen)
+        let now = (self.clock)();
+        let mut g = self.lock();
+        g.expire(now);
+        g.floor > seen || g.last.get(endpoint).is_some_and(|(s, _)| *s > seen)
     }
     pub fn len(&self) -> usize {
         self.lock().active.len()
@@ -444,9 +472,35 @@ mod tests {
         e
     }
 
+    /// Denials whose own clock stays at 0, so only the times a test passes
+    /// expire anything.
+    fn frozen() -> Denials {
+        Denials::with_clock(Arc::new(|| 0))
+    }
+
+    /// Check `n` until nothing more expires; every call drops at most
+    /// `EXPIRE_STEP`. Returns the number of calls.
+    fn drain(d: &Denials, mut check: impl FnMut()) -> usize {
+        let size = |d: &Denials| {
+            let g = d.lock();
+            g.ends.len() + g.made.len()
+        };
+        let mut calls = 0;
+        loop {
+            let before = size(d);
+            check();
+            calls += 1;
+            let after = size(d);
+            assert!(before - after <= EXPIRE_STEP);
+            if after == before {
+                return calls;
+            }
+        }
+    }
+
     #[test]
     fn active_denials_have_no_count_and_expire_on_check() {
-        let d = Denials::default();
+        let d = frozen();
         assert_eq!(d.deny([1; 32], 100, 100), Err(DenyError::Invalid));
         assert_eq!(
             d.deny([1; 32], 101 + DENY_MAX_MS, 100),
@@ -468,8 +522,9 @@ mod tests {
         assert!(d.undeny(&nth(2)));
         assert!(!d.undeny(&nth(2)));
         assert!(!d.denied(&nth(2), 300));
-        // Once they end, a check alone drops them and gives the room back.
-        assert!(d.denied(&nth(1), 1000));
+        // Once they end, checks alone drop them, a few at a time, and give
+        // the room back.
+        drain(&d, || assert!(d.denied(&nth(1), 1000)));
         assert_eq!(d.len(), 1);
         assert!(d.lock().active.capacity() < 1024);
         assert_eq!(d.lock().ends.len(), 1);
@@ -479,7 +534,7 @@ mod tests {
 
     #[test]
     fn denial_history_has_no_count_and_expires_after_its_window() {
-        let d = Denials::default();
+        let d = frozen();
         let before = d.seq();
         // Above the 16,384 entries of history a server once kept, each
         // denial short so that few are active at once.
@@ -491,14 +546,17 @@ mod tests {
         let end = 100 + 19_999;
         assert_eq!(d.lock().last.len(), 20_000, "all within the window");
         assert!((0..20_000).all(|i| d.denied_since(&nth(i), before)));
-        // A check alone forgets what is older than the window, and only that.
-        assert!(!d.denied(&[1; 32], 100 + HISTORY_MS + 9_999));
+        // Checks alone forget what is older than the window, and only that.
+        drain(
+            &d,
+            || assert!(!d.denied(&[1; 32], 100 + HISTORY_MS + 9_999)),
+        );
         assert_eq!(d.lock().last.len(), 10_000);
-        assert!(!d.denied(&[1; 32], end + HISTORY_MS));
+        drain(&d, || assert!(!d.denied(&[1; 32], end + HISTORY_MS)));
         {
             let g = d.lock();
             assert!(g.last.is_empty() && g.made.is_empty());
-            assert!(g.last.capacity() < 1024 && g.made.capacity() < 1024);
+            assert!(g.last.capacity() < 1024);
         }
         d.deny([1; 32], end + HISTORY_MS + 100, end + HISTORY_MS)
             .unwrap();
@@ -514,8 +572,73 @@ mod tests {
     }
 
     #[test]
+    fn a_repeated_denial_keeps_one_history_entry() {
+        let d = frozen();
+        let before = d.seq();
+        for n in 0..10_000u64 {
+            d.deny([1; 32], 200 + n, 100 + n).unwrap();
+        }
+        let between = d.seq();
+        {
+            let g = d.lock();
+            assert_eq!((g.last.len(), g.made.len()), (1, 1));
+        }
+        // Sessions from before any of them still close.
+        assert!(d.denied_since(&[1; 32], before));
+        assert!(d.denied_since(&[1; 32], between - 1));
+        assert!(!d.denied_since(&[1; 32], between));
+        // Once the latest is older than the window, one step forgets it.
+        assert!(!d.denied(&[2; 32], 100 + 9_999 + HISTORY_MS));
+        let g = d.lock();
+        assert!(g.last.is_empty() && g.made.is_empty());
+        assert_eq!(g.floor, between);
+    }
+
+    #[test]
+    fn open_session_checks_reclaim_a_few_expired_entries_each() {
+        let clock = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let time = clock.clone();
+        let d = Denials::with_clock(Arc::new(move || time.load(Ordering::Relaxed)));
+        let before = d.seq();
+        for i in 0..100 {
+            d.deny(nth(i), 200, 100).unwrap();
+        }
+        let after = d.seq();
+        // Still within the window: a session check keeps every entry.
+        clock.store(100 + HISTORY_MS - 1, Ordering::Relaxed);
+        assert!(d.denied_since(&nth(0), before));
+        assert_eq!(d.lock().made.len(), 100);
+        // Past it, with no deny or admission, the checks of open sessions
+        // drop them, at most EXPIRE_STEP per check, until none are left.
+        clock.store(100 + HISTORY_MS, Ordering::Relaxed);
+        let calls = drain(&d, || assert!(!d.denied_since(&[7; 32], after)));
+        // 100 ended denials and 100 history entries, never all in one call.
+        assert!(calls > 1 && calls <= 200usize.div_ceil(EXPIRE_STEP) + 1);
+        let g = d.lock();
+        assert!(g.made.is_empty() && g.last.is_empty() && g.active.is_empty());
+        drop(g);
+        // A session from before them still closes; one from after does not.
+        assert!(d.denied_since(&[7; 32], before));
+        assert!(!d.denied_since(&[7; 32], after));
+    }
+
+    #[test]
+    fn a_map_shrinks_only_once_few_entries_remain() {
+        let mut map: HashMap<[u8; 32], ()> = (0..10_000).map(|i| (nth(i), ())).collect();
+        // Far above its length but still large: no rehash of what remains.
+        map.retain(|k, _| u64::from_be_bytes(k[..8].try_into().unwrap()) < 1_000);
+        shrink_map(&mut map);
+        assert!(map.capacity() > 4 * map.len(), "not shrunk to its length");
+        // Few enough left: the room goes back.
+        map.retain(|k, _| u64::from_be_bytes(k[..8].try_into().unwrap()) < SHRINK_MAX as u64);
+        shrink_map(&mut map);
+        assert!(map.capacity() < 4 * SHRINK_MAX + 64);
+        assert_eq!(map.len(), SHRINK_MAX);
+    }
+
+    #[test]
     fn a_lifted_denial_still_closes_older_sessions() {
-        let d = Denials::default();
+        let d = frozen();
         let before = d.seq();
         d.deny([1; 32], 900, 100).unwrap();
         assert!(d.undeny(&[1; 32]));
@@ -527,7 +650,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_session_wakes_for_a_denial_lifted_before_it_ran() {
-        let d = Denials::default();
+        let d = frozen();
         let seen = d.seq();
         d.deny([1; 32], u64::MAX - 1, u64::MAX - 2).unwrap();
         d.undeny(&[1; 32]);
@@ -537,7 +660,7 @@ mod tests {
 
     #[test]
     fn expired_denials_are_purged_on_insert() {
-        let d = Denials::default();
+        let d = frozen();
         d.deny([1; 32], 200, 100).unwrap();
         d.deny([2; 32], 900, 300).unwrap();
         assert_eq!(d.len(), 1);
