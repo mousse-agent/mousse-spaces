@@ -17,6 +17,7 @@ this version; the desktop keeps both hidden there.
 | D3 | Where file bytes live | In the Group's SQLite file, in 128 KiB chunks. Whatever copies or deletes the Group file (move, deletion, any later backup) carries them with no new path. Spaces volumes have no backups today |
 | D4 | Transfer connection | Any connection may carry file operations. The bridge opens a second connection with the same sign-in for files and pipelines chunks; 8 in flight is only the client's default window, never enforced by the server, which applies backpressure instead |
 | D5 | File record in the message identity | A fifth slot, `slot(files)`, after `body` in #152's identity. Reserved in #152, so W ships with it and files need no identity v2 |
+| D7 | What an older app shows for a message with text and files | Only the text. The fallback line is added only when there is no text, so text is never changed for newer apps |
 | D6 | Limits | None (owner decision: no Groups usage caps). No per-file size, file count, reaction or byte quota. Only format bounds remain: a chunk fits one frame, and the signed file record fits one frame. Unattached uploads with no progress for 24 hours are reclaimed |
 
 ## Hello names (#152 §3, commit 1095fc8)
@@ -111,7 +112,8 @@ messages it shows, since events during the gap are not replayed.
    with its first receipt before any upload is checked. Retries compare the file record (name, type, size, SHA-256,
    order), never upload IDs: after a restart the client sends new uploads of the same bytes.
 4. No sender path leaves the sender's computer: not in a record, name, error, log or bot prompt.
-5. An older app shows a readable line in place of the files and still verifies the message.
+5. An older app still verifies the message and shows its text, or the fallback line when the message has no text.
+   With text, an older app shows only the text (decision D7).
 6. A bot gets the files of the message that asked it, and no others.
 
 ### Signed file record
@@ -131,7 +133,8 @@ When a message has files and no text, the author's bridge signs the text
 `Sent a file. Update Mousse to see it.` (or `Sent N files. Update Mousse to see them.`) and sets `fallback`.
 
 Identity (D5): `identity = SHA-256("mousse-spaces-message-identity-v1" || lead-in || slot(annotation) ||
-slot(extension) || slot(body) || slot(files))`. Reserved in #152 (1095fc8); with no file record `slot(files)` is `0x00`, a send carrying it
+slot(extension) || slot(body) || slot(files))`. Every slot digests the record's content with its signature excluded (#152, W), so a
+re-signed retry keeps the identity. Reserved in #152 (1095fc8); with no file record `slot(files)` is `0x00`, a send carrying it
 before `files-v1` is `invalid_request`,
 so identities of messages without files do not depend on this proposal shipping.
 
@@ -178,6 +181,8 @@ was reclaimed), `storage_unavailable` (the disk is full or failing), `id_conflic
 
 ### Server
 
+- Format floor: the first stored file record raises the Group file's format floor (#152's mechanism, the next value
+  when files land), so an older server build never serves a message without its files.
 - Wire feature `files-v1`. Commands `file.begin`, `file.part`, `file.read`; `send` body gains field 3: the signed file
   record, and field 4: the upload IDs in record order. History rows, live events and bot mention rows carry the
   record as a new field only to connections with `files-v1`.
