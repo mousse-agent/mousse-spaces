@@ -27,6 +27,7 @@ use mousse_net_core::identity::SoftwareKey;
 use renew::Renewal;
 pub use renew::{PassFuture, PassProvider};
 pub use spaces_core::locator;
+pub use spaces_core::wire::mentions::Mentions as Extension;
 pub use spaces_core::wire::{DeviceRequest, Meta, PendingState, SpaceSigner};
 use spaces_core::{
     wire::{
@@ -857,32 +858,97 @@ pub struct Draft {
     signed: Vec<u8>,
     /// Signed mentions or bot annotation, sent with the message.
     meta: Option<(Meta, Vec<u8>)>,
+    /// The mentions beyond the annotation's (Stage W), signed once. A retry
+    /// resends these exact bytes, so the message identity stays the same.
+    extension: Option<(Extension, Vec<u8>)>,
 }
 impl Draft {
+    /// Sign the annotation and, past the old 32 mentions, the extension of
+    /// a signed message.
+    fn sign(
+        server: PublicKey,
+        message: Message,
+        signed: Vec<u8>,
+        mentions: Vec<Id>,
+        bot: Option<Id>,
+        key: &(impl SpaceSigner + ?Sized),
+    ) -> Result<Self> {
+        let (head, rest) = wire::mentions::split(mentions);
+        let meta = if head.is_empty() && bot.is_none() {
+            None
+        } else {
+            let meta = Meta::for_message(&signed, head, bot)?;
+            let raw = meta.signed_with(key)?;
+            Some((meta, raw))
+        };
+        let extension = match (&meta, rest.is_empty()) {
+            (_, true) => None,
+            (Some((_, annotation)), false) => {
+                let ext = Extension::for_message(&signed, annotation, rest)?;
+                let raw = ext.signed_with(key)?;
+                Some((ext, raw))
+            }
+            (None, false) => return Err(Error::Invalid),
+        };
+        Ok(Self {
+            server,
+            message,
+            signed,
+            meta,
+            extension,
+        })
+    }
     pub fn id(&self) -> Id {
         self.message.id
     }
-    pub fn mentions(&self) -> &[Id] {
-        self.meta
-            .as_ref()
-            .map_or(&[], |(meta, _)| meta.mentions.as_slice())
+    /// Every bot this message mentions, from both records, sorted.
+    pub fn mentions(&self) -> Vec<Id> {
+        match &self.meta {
+            Some((meta, _)) => {
+                wire::mentions::merged(meta, self.extension.as_ref().map(|(x, _)| x))
+            }
+            None => Vec::new(),
+        }
     }
     fn annotation(&self) -> Option<&[u8]> {
         self.meta.as_ref().map(|(_, raw)| raw.as_slice())
     }
+    fn extension(&self) -> Option<&[u8]> {
+        self.extension.as_ref().map(|(_, raw)| raw.as_slice())
+    }
+    /// Whether this draft needs a server that echoed `unbounded-v1`.
+    pub fn needs_unbounded(&self) -> bool {
+        self.extension.is_some()
+    }
     /// Store this private record transactionally before the first transmission.
     pub fn record(&self) -> Vec<u8> {
-        encode_record(self.server, &self.signed, self.annotation())
+        encode_record(
+            self.server,
+            &self.signed,
+            self.annotation(),
+            self.extension(),
+        )
     }
     /// Use one new file per message in a private, profile-specific outbox.
     pub fn save(&self, path: &Path) -> Result<()> {
-        save_record(path, self.server, &self.signed, self.annotation())
+        save_record(
+            path,
+            self.server,
+            &self.signed,
+            self.annotation(),
+            self.extension(),
+        )
     }
     pub fn load(path: &Path) -> Result<Self> {
-        let (server, signed, meta) = load_record(path, RECORD)?;
-        Self::open(server, signed, meta)
+        let (server, signed, meta, extension) = load_record(path, RECORD)?;
+        Self::open(server, signed, meta, extension)
     }
-    fn open(server: PublicKey, signed: Vec<u8>, meta: Option<Vec<u8>>) -> Result<Self> {
+    fn open(
+        server: PublicKey,
+        signed: Vec<u8>,
+        meta: Option<Vec<u8>>,
+        extension: Option<Vec<u8>>,
+    ) -> Result<Self> {
         let (message, digest) = Message::verify(&signed)?;
         // A draft is outbound: its annotation goes to the server as saved,
         // so it keeps the bounds every server admits, unlike a reader's.
@@ -890,11 +956,20 @@ impl Draft {
             Some(raw) => Some((wire::legacy::meta(&raw, &message, digest)?, raw)),
             None => None,
         };
+        let extension = match (extension, &meta) {
+            (None, _) => None,
+            (Some(raw), Some((a, annotation))) => Some((
+                Extension::verify(&raw, &message, digest, annotation, a)?,
+                raw,
+            )),
+            (Some(_), None) => return Err(Error::Invalid),
+        };
         Ok(Self {
             server,
             message,
             signed,
             meta,
+            extension,
         })
     }
     fn send_body(&self) -> Vec<u8> {
@@ -902,24 +977,64 @@ impl Draft {
         if let Some(raw) = self.annotation() {
             body.push((2, bytes(raw)));
         }
+        if let Some(raw) = self.extension() {
+            body.push((5, bytes(raw)));
+        }
         pack(body)
     }
 }
 
-/// The largest outbox record: one message, one annotation and the server key.
-const RECORD: usize = 19_000;
+/// Refuse locally a draft with the mentions extension on a connection whose
+/// server did not echo `unbounded-v1`: an older server would close the
+/// socket on it. The draft stays in the outbox; its Group's server must update.
+pub(crate) fn check_unbounded(transport: &Transport, draft: &Draft) -> Result<()> {
+    if draft.needs_unbounded() && !transport.server_unbounded {
+        return Err(Error::UpdateRequired);
+    }
+    Ok(())
+}
+
+/// Refuse locally a `send` whose whole encoded frame would pass
+/// [`wire::SEND`]: a server closes the socket on it before reading it. A
+/// format bound, so `limit`, and nothing is sent.
+pub(crate) fn check_send_frame(group: Id, body: &[u8]) -> Result<()> {
+    // No session negotiates a wider `send` bound before files exist.
+    if !wire::send_fits(group, body, wire::send_bound(false)) {
+        return Err(Error::Limit);
+    }
+    Ok(())
+}
+
+/// The largest outbox record: one message, its annotation, its mentions
+/// extension and the server key. The extension is bounded by the `send`
+/// frame a server takes, so a transport frame bounds the record.
+const RECORD: usize = wire::FRAME;
 /// The most read of a saved command, which names everyone a channel is for.
 const COMMAND_RECORD: usize = 64 << 20;
 
-fn encode_record(server: PublicKey, signed: &[u8], meta: Option<&[u8]>) -> Vec<u8> {
+fn encode_record(
+    server: PublicKey,
+    signed: &[u8],
+    meta: Option<&[u8]>,
+    extension: Option<&[u8]>,
+) -> Vec<u8> {
     let mut fields = vec![(1, wire::key(server)), (2, bytes(signed))];
     if let Some(raw) = meta {
         fields.push((3, bytes(raw)));
     }
+    if let Some(raw) = extension {
+        fields.push((4, bytes(raw)));
+    }
     pack(fields)
 }
 
-fn save_record(path: &Path, server: PublicKey, signed: &[u8], meta: Option<&[u8]>) -> Result<()> {
+fn save_record(
+    path: &Path,
+    server: PublicKey,
+    signed: &[u8],
+    meta: Option<&[u8]>,
+    extension: Option<&[u8]>,
+) -> Result<()> {
     let mut options = File::options();
     options.create_new(true).write(true);
     #[cfg(unix)]
@@ -928,7 +1043,7 @@ fn save_record(path: &Path, server: PublicKey, signed: &[u8], meta: Option<&[u8]
         options.mode(0o600);
     }
     let mut file = options.open(path).map_err(|_| Error::Outbox)?;
-    file.write_all(&encode_record(server, signed, meta))
+    file.write_all(&encode_record(server, signed, meta, extension))
         .and_then(|_| file.sync_all())
         .map_err(|_| Error::Outbox)?;
     #[cfg(unix)]
@@ -941,7 +1056,8 @@ fn save_record(path: &Path, server: PublicKey, signed: &[u8], meta: Option<&[u8]
     .map_err(|_| Error::Outbox)?;
     Ok(())
 }
-type Record = (PublicKey, Vec<u8>, Option<Vec<u8>>);
+/// A record's server key, signed message, annotation and mentions extension.
+type Record = (PublicKey, Vec<u8>, Option<Vec<u8>>, Option<Vec<u8>>);
 
 fn load_record(path: &Path, limit: usize) -> Result<Record> {
     let mut data = Vec::new();
@@ -963,8 +1079,13 @@ fn decode_record(data: &[u8], limit: usize) -> Result<Record> {
         Some(Bytes(raw)) => Some(raw),
         Some(_) => return Err(Error::Invalid),
     };
+    let extension = match f.optional(4) {
+        None => None,
+        Some(Bytes(raw)) => Some(raw),
+        Some(_) => return Err(Error::Invalid),
+    };
     f.finish()?;
-    Ok((server, signed, meta))
+    Ok((server, signed, meta, extension))
 }
 
 /// A signed member command, including its original revision and expiry.
@@ -976,10 +1097,10 @@ pub struct PreparedCommand {
 impl PreparedCommand {
     /// The exact signed record, for a caller-owned durable journal.
     pub fn record(&self) -> Vec<u8> {
-        encode_record(self.server, &self.signed, None)
+        encode_record(self.server, &self.signed, None, None)
     }
     pub fn save(&self, path: &Path) -> Result<()> {
-        save_record(path, self.server, &self.signed, None)
+        save_record(path, self.server, &self.signed, None, None)
     }
 }
 
@@ -1039,8 +1160,19 @@ pub struct Row {
     pub message: Message,
     /// Mentions, and the bot ID when a bot wrote this message.
     pub meta: Option<Meta>,
+    /// Mentions beyond the annotation's (Stage W), from a server that echoed
+    /// `unbounded-v1`.
+    pub extension: Option<Extension>,
     pub seq: u64,
     pub committed: u64,
+}
+impl Row {
+    /// Every bot this message mentions, from both records, sorted.
+    pub fn mentions(&self) -> Vec<Id> {
+        self.meta.as_ref().map_or_else(Vec::new, |m| {
+            wire::mentions::merged(m, self.extension.as_ref())
+        })
+    }
 }
 pub struct History {
     pub rows: Vec<Row>,
@@ -1180,8 +1312,8 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
 
     /// Restore a command saved with [`PreparedCommand::record`] for this session.
     pub fn restore_command(&self, record: &[u8]) -> Result<PreparedCommand> {
-        let (server, signed, meta) = decode_record(record, COMMAND_RECORD)?;
-        if meta.is_some() {
+        let (server, signed, meta, extension) = decode_record(record, COMMAND_RECORD)?;
+        if meta.is_some() || extension.is_some() {
             return Err(Error::Invalid);
         }
         let saved = PreparedCommand { server, signed };
@@ -1190,8 +1322,8 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
     }
 
     pub fn load_command(&self, path: &Path) -> Result<PreparedCommand> {
-        let (server, signed, meta) = load_record(path, COMMAND_RECORD)?;
-        if meta.is_some() {
+        let (server, signed, meta, extension) = load_record(path, COMMAND_RECORD)?;
+        if meta.is_some() || extension.is_some() {
             return Err(Error::Invalid);
         }
         let saved = PreparedCommand { server, signed };
@@ -1520,25 +1652,13 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
             created,
         };
         let signed = message.signed_with(self.device)?;
-        let meta = if mentions.is_empty() {
-            None
-        } else {
-            let meta = Meta::for_message(&signed, mentions, None)?;
-            let raw = meta.signed_with(self.device)?;
-            Some((meta, raw))
-        };
-        Ok(Draft {
-            server: self.server,
-            message,
-            signed,
-            meta,
-        })
+        Draft::sign(self.server, message, signed, mentions, None, self.device)
     }
 
     /// Recover only the original signed intent for this authenticated session.
     pub fn restore_draft(&self, record: &[u8], channel: Id, text: &str) -> Result<Draft> {
-        let (server, signed, meta) = decode_record(record, RECORD)?;
-        let draft = Draft::open(server, signed, meta)?;
+        let (server, signed, meta, extension) = decode_record(record, RECORD)?;
+        let draft = Draft::open(server, signed, meta, extension)?;
         self.check_draft(&draft)?;
         if draft.message.channel != channel || draft.message.text != text {
             return Err(Error::Conflict);
@@ -1593,10 +1713,11 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
     pub async fn transmit(&mut self, draft: &Draft) -> Result<InFlight<'_>> {
         self.check_draft(draft)?;
         let request = random()?;
-        self.ready()
-            .await?
-            .write("send", request, draft.send_body())
-            .await?;
+        let body = draft.send_body();
+        check_send_frame(self.group, &body)?;
+        let transport = self.ready().await?;
+        check_unbounded(transport, draft)?;
+        transport.write("send", request, body).await?;
         Ok(InFlight {
             transport: &mut self.transport,
             request,
@@ -1622,14 +1743,34 @@ fn history_request(channel: Id, before: Option<u64>) -> Vec<u8> {
     pack(body)
 }
 
-/// One message and its annotation, checked against each other.
-pub(crate) fn verified(signed: &[u8], meta: Option<Vec<u8>>) -> Result<(Message, Option<Meta>)> {
+/// One message, its annotation and its mentions extension, each checked
+/// against the others. An extension needs the annotation it extends.
+pub(crate) fn verified_extended(
+    signed: &[u8],
+    meta: Option<Vec<u8>>,
+    extension: Option<Vec<u8>>,
+) -> Result<(Message, Option<Meta>, Option<Extension>)> {
     let (message, digest) = Message::verify(signed)?;
-    let meta = match meta {
-        Some(raw) => Some(Meta::verify(&raw, &message, digest)?),
-        None => None,
+    let (meta, extension) = match (meta, extension) {
+        (None, None) => (None, None),
+        (Some(raw), None) => (Some(Meta::verify(&raw, &message, digest)?), None),
+        (Some(raw), Some(ext)) => {
+            let meta = Meta::verify(&raw, &message, digest)?;
+            let ext = Extension::verify(&ext, &message, digest, &raw, &meta)?;
+            (Some(meta), Some(ext))
+        }
+        (None, Some(_)) => return Err(Error::Invalid),
     };
-    Ok((message, meta))
+    Ok((message, meta, extension))
+}
+
+/// An optional bytes field.
+pub(crate) fn optional_bytes(f: &mut Fields, n: u64) -> Result<Option<Vec<u8>>> {
+    match f.optional(n) {
+        None => Ok(None),
+        Some(Bytes(raw)) => Ok(Some(raw)),
+        Some(_) => Err(Error::Invalid),
+    }
 }
 
 fn decode_history(mut f: Fields, group: Id, channel: Id, before: Option<u64>) -> Result<History> {
@@ -1658,13 +1799,15 @@ fn decode_history(mut f: Fields, group: Id, channel: Id, before: Option<u64>) ->
             Some(Bytes(raw)) => Some(raw),
             Some(_) => return Err(Error::Invalid),
         };
-        let (message, meta) = verified(&row.bytes(3)?, meta)?;
+        let extension = optional_bytes(&mut row, 5)?;
+        let (message, meta, extension) = verified_extended(&row.bytes(3)?, meta, extension)?;
         if seq == 0 || seq != expected || message.group != group || message.channel != channel {
             return Err(Error::Invalid);
         }
         rows.push(Row {
             message,
             meta,
+            extension,
             seq,
             committed,
         });

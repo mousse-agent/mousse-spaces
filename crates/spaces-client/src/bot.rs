@@ -1,14 +1,14 @@
 //! A registered bot's connection: its channels, people's mentions of it and replies.
 use crate::{
-    decode_history, history_request, outline, random, transport::Transport, verified, Ack, Draft,
-    Endpoint, Error, History, InFlight, Outline, Result, Row,
+    decode_history, history_request, outline, random, transport::Transport, Ack, Draft, Endpoint,
+    Error, History, InFlight, Outline, Result, Row,
 };
 use mousse_net_core::identity::SoftwareKey;
 use spaces_core::{
     wire::{
         bytes, count,
         directory::{ChannelSummary, Item, Page, PAGE_LIMIT},
-        pack, Fields, Login, Message, Meta,
+        pack, Fields, Login, Message,
         Value::*,
     },
     Id, PublicKey,
@@ -214,16 +214,20 @@ impl BotClient<'_> {
             let channel: Id = row.fixed(2)?;
             let seq = count(&mut row, 3)?;
             let committed = count(&mut row, 4)?;
-            let (message, meta) = verified(&row.bytes(5)?, Some(row.bytes(6)?))?;
             let allowed = match row.optional(7) {
                 None => None,
                 Some(Uint(n)) if n <= 1 => Some(n == 1),
                 Some(_) => return Err(Error::Invalid),
             };
+            let extension = crate::optional_bytes(&mut row, 8)?;
+            let (message, meta, extension) =
+                crate::verified_extended(&row.bytes(5)?, Some(row.bytes(6)?), extension)?;
             row.finish()?;
-            let invokes = meta
-                .as_ref()
-                .is_some_and(|m| m.bot.is_none() && m.mentions.contains(&self.bot));
+            let invokes = meta.as_ref().is_some_and(|m| {
+                m.bot.is_none()
+                    && spaces_core::wire::mentions::merged(m, extension.as_ref())
+                        .contains(&self.bot)
+            });
             if cursor <= last
                 || seq == 0
                 || message.group != self.group
@@ -242,6 +246,7 @@ impl BotClient<'_> {
                 row: Row {
                     message,
                     meta,
+                    extension,
                     seq,
                     committed,
                 },
@@ -265,14 +270,7 @@ impl BotClient<'_> {
             text: text.into(),
         };
         let signed = message.signed(key)?;
-        let meta = Meta::for_message(&signed, mentions, Some(self.bot))?;
-        let raw = meta.signed_with(key)?;
-        Ok(Draft {
-            server: self.server,
-            message,
-            signed,
-            meta: Some((meta, raw)),
-        })
+        Draft::sign(self.server, message, signed, mentions, Some(self.bot), key)
     }
 
     fn check(&self, draft: &Draft) -> Result<()> {
@@ -291,8 +289,8 @@ impl BotClient<'_> {
     /// ([`Draft::record`]), to read its status or send it again. The record
     /// must be this bot's, for the same channel and text.
     pub fn restore_reply(&self, record: &[u8], channel: Id, text: &str) -> Result<Draft> {
-        let (server, signed, meta) = crate::decode_record(record, crate::RECORD)?;
-        let draft = Draft::open(server, signed, meta)?;
+        let (server, signed, meta, extension) = crate::decode_record(record, crate::RECORD)?;
+        let draft = Draft::open(server, signed, meta, extension)?;
         self.check(&draft)?;
         if draft.message.channel != channel || draft.message.text != text {
             return Err(Error::Conflict);
@@ -343,6 +341,7 @@ impl BotClient<'_> {
         authorization: Option<&[u8]>,
     ) -> Result<InFlight<'_>> {
         self.check(draft)?;
+        crate::check_unbounded(&self.transport, draft)?;
         let request = random()?;
         if authorization.is_some_and(|a| a.len() > spaces_core::wire::answer::MAX) {
             return Err(Error::Invalid);
@@ -365,9 +364,13 @@ impl BotClient<'_> {
                 if let Some(a) = authorization {
                     fields.push((4, bytes(a)));
                 }
+                if let Some(Bytes(raw)) = f.optional(5) {
+                    fields.push((5, bytes(&raw)));
+                }
                 pack(fields)
             }
         };
+        crate::check_send_frame(self.group, &body)?;
         self.transport.write("send", request, body).await?;
         Ok(InFlight {
             transport: &mut self.transport,

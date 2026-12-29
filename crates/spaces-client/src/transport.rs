@@ -44,6 +44,9 @@ pub(crate) struct Transport {
     pub(crate) server_watch_resume: bool,
     /// The server keeps roles and answer rights (`roles-v1`).
     pub(crate) server_roles: bool,
+    /// The server echoed `unbounded-v1` on this connection: a send may carry
+    /// the mentions extension (Stage W).
+    pub(crate) server_unbounded: bool,
     /// The server keeps sealed private conversations (`private-v0`).
     pub(crate) server_private: bool,
     /// The server echoed `owner-stream-v0` (with private, gate open).
@@ -529,6 +532,7 @@ impl Transport {
             large_rosters: false,
             large_commands: false,
             unread_own: false,
+            server_unbounded: false,
             server_live_reauth: false,
             server_watch_resume: false,
             server_roles: false,
@@ -565,6 +569,7 @@ impl Transport {
             large_rosters: false,
             large_commands: false,
             unread_own: false,
+            server_unbounded: false,
             server_live_reauth: false,
             server_watch_resume: false,
             server_roles: false,
@@ -630,6 +635,7 @@ impl Transport {
         t.large_rosters = has_feature(spaces_core::wire::FEATURE_LARGE_ROSTERS);
         t.large_commands = has_feature(spaces_core::wire::FEATURE_LARGE_COMMANDS);
         t.unread_own = has_feature(spaces_core::wire::FEATURE_UNREAD);
+        t.server_unbounded = has_feature(spaces_core::wire::FEATURE_UNBOUNDED);
         t.group = group;
         let request = random()?;
         let body = proof(&login, &challenge, request)?;
@@ -866,6 +872,7 @@ pub(crate) mod names {
         wire::FEATURE_ROLES,
         wire::FEATURE_PRIVATE,
         wire::FEATURE_PERSONAL,
+        wire::FEATURE_UNBOUNDED,
     ];
 
     #[cfg(feature = "test-hooks")]
