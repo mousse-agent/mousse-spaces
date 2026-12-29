@@ -241,6 +241,8 @@ fn every_change_keeps_the_total_equal_to_the_full_count() {
             "INSERT INTO bot_asks VALUES(?,?,?,?)",
             params![[9u8; 16], [8u8; 16], ack.id, build],
         )?;
+        // As the write that adds the table does: count again, with triggers.
+        total(db)?;
         Ok(())
     });
     check("invoked");
