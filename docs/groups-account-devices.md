@@ -349,3 +349,137 @@ Sign-out handles the rest so that no access is kept:
    cannot ask: the computer deletes its keys as in sign-out. In cases 2 and 3
    the Group is left with no usable owner device and no recovery. That loss
    is the cost of keeping no access; keeping the owner key is a deviation.
+
+### 6. The Groups slot contract (the transport)
+
+Offers travel in **Groups slots**: Plus directory slots with their own
+derivations. Plus needs no change beyond enough slots per endpoint; Net core
+and the helper need the derivations and two helper operations the desktop
+calls. Mail is not used: it expires after 30 days, slots do not.
+
+- **Keys and purpose separation.** For writer W and reader R, take the
+  account pair secret of the direction in which W is the calling computer
+  (§17 gives each direction its own). Slot `i` (0 to 7) has id
+  `HKDF(pair, "mousse-groups-slot-v1" ‖ i)` and key
+  `HKDF(pair, "mousse-groups-key-v1")`. These infos differ from the
+  directory, mail and caller derivations, so a Groups slot can never be read
+  as a manifest or mail, nor the reverse.
+- **Authenticated sender and recipient.** Only W and R can derive the key
+  (ECDH of agreement keys on the Plus-signed list; Plus holds public keys
+  only), and only the endpoint that created a slot can write it. Because
+  sealing has no associated data, the sealed bytes carry the bindings:
+  `{v:1, purpose:"groups-offers", account, writer endpoint, writer identity,
+  reader endpoint, reader identity, sequence, index, count, offers}`. The
+  reader refuses a slot whose fields do not name itself as reader and the
+  expected writer, or whose purpose differs. Plus cannot reflect a slot to
+  its own writer: the direction secret and the reader field both differ.
+- **Eligibility.** W writes slots only for kind-1 computers on its current
+  verified list that it has not blocked. R reads only slots of computers on
+  its own current verified list (`now < not after`); an expired list stops
+  reading, it does not delete records.
+- **Contents.** Each offer is `{group, member, descriptor, tag key, ticket
+  id, ticket secret}`, about 300 bytes; slot 0 also carries `count`. Eight
+  slots of 4 KiB hold about 100 memberships per pair; past that, W writes
+  the offers R has not redeemed first (open decision on Plus's slot quota).
+- **Retention.** A slot lasts until W rewrites or deletes it, or W unlinks.
+  W drops an offer once the server shows the ticket consumed, and deletes
+  R's slots when R leaves the list.
+- **Acknowledgement and duplicates.** None needed: a slot is state, not a
+  message. W learns of redemption from the server (ticket consumed). R keeps
+  the highest `sequence` seen per writer and ignores older slots, and
+  deduplicates offers by `(group, member, ticket id)`. Redeeming an offer
+  twice gives the same result (§7).
+- **Cadence.** R reads index 0 of every listed computer's Groups slot at
+  start, when the list changes, and every 15 minutes; then indexes 1 to
+  `count - 1`. W rewrites R's slots when its offers for R change.
+
+### 7. Ticket and device transitions (authoritative)
+
+All transitions run in one immediate SQLite transaction on the Group's
+server, so each has exactly one outcome. Every row names its Group (the
+file), member, issuer device and recipient tag; a ticket is redeemable only
+for that member and tag.
+
+| Action | Precondition | Effect | Repeat |
+|---|---|---|---|
+| `RegisterAccountDevice{tag, tag key id, revoke statement}` | session of an active device of the member; tag key id equals the member's (or none yet) | tag bound to the caller's device, statement stored | same answer |
+| `IssueDeviceTicket{tag, hash}` | session of an active registered device; tag not removed and not bound | open ticket; replaces the issuer's earlier open ticket for that tag | same id for the same hash |
+| `Login::DeviceTicket{member, ticket, secret}` | ticket open; issuer active; member active; tag not removed and not bound; key new (`new_key`) | device inserted; tag bound to it; ticket `consumed` with `consumed by = key` and the device id; the tag's other open tickets `void` | same key and secret: the same device and session; another key: `denied` |
+| `RemoveAccountDevice{tag}` | session of an active device of the member | open tickets for the tag `withdrawn`; the bound device revoked (`forget_device`); tag `removed` | no-op |
+| `Login::RevokeStatement{statement}` | signature valid for that device's key | device revoked as `RevokeDevice`; its open tickets `void` | `revoked` |
+| `RefreshAccountDevice{list, chain}` (F3) | session; list verifies, is newer, names the device | `fresh until` advanced | no-op |
+| member departure | existing path | every ticket `void`, tags and statements deleted with the member | — |
+| issuer revoked | any path | the issuer's open tickets `void` | — |
+
+Orderings that matter:
+
+- **Removal and redemption at once.** Whichever commits first wins.
+  Removal first: the redemption finds the tag removed and is refused.
+  Redemption first: removal finds the tag bound and revokes that device in
+  the same transaction. Either way the computer ends with no access.
+- **Lost reply.** R stores its new device key and the offer in its journal
+  before it sends the redemption. After a restart it sends the same key and
+  secret and gets the original device; it never makes a second key for that
+  ticket.
+- **Duplicate delivery.** The same offer from two slots, or the same slot
+  twice, redeems once; the second redemption returns the first result.
+- **Interrupted registration or issue.** Every step is idempotent, and every
+  device that sees a listed computer with no bound tag issues again, so a
+  crash at any point resolves on the next pass by any device.
+- Consumed, withdrawn, void and removed rows are kept (a few hundred bytes
+  each) so retries keep their answers; they go with the member.
+
+### Privacy (what is shown, not more)
+
+- Under F2 or F1 the Groups server learns per-Group tags, each device's
+  public key, which devices came from tickets, and timing; it receives no
+  account id, identity key or list. Under F3 it also receives the account id
+  and the full Plus list (see §4).
+- Plus learns that two computers of one account keep Groups slots of some
+  size, and when they change. It cannot read the Group, server address or
+  ticket.
+- Devices of the account learn each other's Groups, as the rule requires.
+
+### Wire and store
+
+Settled by §§1-7; listed here only to size the work.
+
+- Spaces feature `account-devices` in `hello` field 3, covering the actions
+  and logins in §7.
+- Store, created lazily so existing v2 files need no migration:
+  `member_tag_keys(member, tag key id)`,
+  `account_devices(tag PK, member, device NULL, removed, revoke statement,
+  fresh until NULL)` and `device_tickets(id, member, issuer, tag, hash,
+  state, consumed by, device)`; all follow the member's departure.
+- F3 adds `member_account(member, account id, pinned key chain, list order)`.
+- Net: the Groups slot derivations, helper operations to write and read
+  Groups slots, and (F3) the typed record
+  `mousse-account-groups-device-v1` and access to the current signed list.
+  Helper feature `groups-slots`.
+
+### Compatibility
+
+- **Old Groups server** (no `account-devices`): no automatic inclusion.
+  Add-device with the comparison code stays; a live, code-free sibling
+  approval could not be made to converge, so it is not offered.
+- **Helper without `groups-slots`:** same as an old server.
+- **New server, old client:** the old client never registers or issues;
+  ticket devices look like ordinary devices and can be listed and revoked.
+  A member whose devices are mixed keeps working; only the new devices take
+  part in inclusion.
+- **No Mousse ID:** nothing changes. **Hosted Groups:** unchanged.
+
+### What each part must do
+
+- **Desktop:** membership records, the outbox, tags, registration, slot
+  writing and reading, revocation on list changes, the sign-out flow with
+  the last-owner cases, notices.
+- **mousse-spaces-client:** the actions and logins in §7, F3 refresh,
+  ticket devices in `groups.devices`.
+- **Net helper and core:** Groups slot derivations and operations; F3 typed
+  record and list access.
+- **Plus service:** enough slots per endpoint; nothing else. It never sees
+  Group data.
+- **Android:** a client app, not a computer: it needs Allow on each computer (§15), and
+  Groups slots are defined only between computers, so it is not included in
+  this design and keeps add-device (decision 6).
