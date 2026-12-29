@@ -4186,6 +4186,154 @@ async fn a_late_event_from_the_same_mousse_ids_other_device_adds_no_unread() {
     let _ = stop.send(());
 }
 
+/// On the same Mousse ID's second computer, the handle `groups.list` gives a
+/// discovered Group works for every op, before opening enrolls the Group
+/// under its binding's handle and after. Either handle works then. A handle
+/// the client never gave out is still refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_discovered_groups_listed_handle_works_for_every_op() {
+    use mousse_spaces_client::{Operation, Profile};
+    let data = tempfile::tempdir().unwrap();
+    let desk_dir = tempfile::tempdir().unwrap();
+    let laptop_dir = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    {
+        protect(desk_dir.path(), 0o700);
+        protect(laptop_dir.path(), 0o700);
+    }
+    let (port, ca, stop) = node(&data.path().join("node")).await;
+    let issuer = key(0x11);
+    let server_key = key(1).public_key();
+    let open_profile = |dir: &Path, pid: Id| {
+        let mut p = Profile::open_hosted(dir, pid).unwrap();
+        p.set_plus_issuers(vec![issuer.public_key()]);
+        p.set_hosted_roots(Some(vec![ca.clone()]));
+        p
+    };
+    let make_pass = |device: &PublicKey, purpose: &str, ep: [u8; 32]| {
+        let mut pass = claims(&issuer, &server_key, 1, device, purpose, 120_000);
+        pass.endpoint_ref = ep;
+        let (bytes, expires) = sign(&issuer, pass);
+        json!({
+            "spaceId": hex::encode(SPACE),
+            "purpose": purpose,
+            "creationOpId": (purpose == "initialize").then_some(OP),
+            "origin": format!("https://localhost:{port}"),
+            "serverKey": hex::encode(server_key.as_bytes()),
+            "pass": bytes,
+            "expires": expires,
+        })
+        .to_string()
+    };
+    let public = |v: &Value| {
+        PublicKey::from_sec1(&hex::decode(v["devicePublicKey"].as_str().unwrap()).unwrap()).unwrap()
+    };
+    let mut desk = open_profile(desk_dir.path(), [1; 16]);
+    let create =
+        json!({"target": "hosted", "opId": OP, "name": "Atlas", "displayName": "Ada"}).to_string();
+    let dev1 = public(&desk.request(Operation::Create, &create).await.unwrap());
+    desk.request(
+        Operation::PassSupply,
+        &make_pass(&dev1, "initialize", [0xe1; 32]),
+    )
+    .await
+    .unwrap();
+    let created = desk.request(Operation::Create, &create).await.unwrap();
+    let group = created["groupId"].as_str().unwrap().to_owned();
+    let general = created["channelId"].as_str().unwrap().to_owned();
+    desk.request(Operation::PassSupply, &make_pass(&dev1, "open", [0xe1; 32]))
+        .await
+        .unwrap();
+
+    // The laptop lists the Group and watches it with the listed handle,
+    // with no groups.info first.
+    let mut laptop = open_profile(laptop_dir.path(), [2; 16]);
+    laptop
+        .request(
+            Operation::HostedSync,
+            &json!({"spaces": [{"spaceId": hex::encode(SPACE), "state": "active", "epoch": 1,
+                "owned": true, "name": "Atlas"}], "complete": true})
+            .to_string(),
+        )
+        .await
+        .unwrap();
+    let listed = laptop.request(Operation::List, "{}").await.unwrap();
+    let old = listed["groups"][0]["groupId"].as_str().unwrap().to_owned();
+    let watch = |handle: &str| json!({"groupId": handle, "channelIds": [general]}).to_string();
+    let refused = |r: mousse_spaces_client::Result<(Value, _)>| r.map(|_| ()).unwrap_err();
+    // A malformed watch enrolls nothing.
+    let empty = json!({"groupId": old, "channelIds": []}).to_string();
+    assert_eq!(
+        refused(laptop.watch(&empty).await).code(),
+        "invalid_request"
+    );
+    let still = laptop.request(Operation::List, "{}").await.unwrap();
+    assert_eq!(still["groups"][0]["discovered"], true, "{still}");
+    assert_eq!(
+        refused(laptop.watch(&watch(&old)).await).code(),
+        "pass_required"
+    );
+    let dev2 = public(&laptop.take_events()[0]);
+    laptop
+        .request(Operation::PassSupply, &make_pass(&dev2, "open", [0xe2; 32]))
+        .await
+        .unwrap();
+    let (watching, mut live) = laptop.watch(&watch(&old)).await.unwrap();
+    // Replies name the binding's handle, as groups.info does.
+    let bound = watching["groupId"].as_str().unwrap().to_owned();
+    assert_ne!(bound, old);
+    assert_eq!(laptop.watched_handle(&old), bound);
+    let say = |id: &str| {
+        json!({"groupId": group, "channelId": general, "clientMessageId": id,
+            "text": "hi", "mentions": []})
+        .to_string()
+    };
+    let sent = desk.request(Operation::Send, &say("d1")).await.unwrap();
+    let event = live.next().await.unwrap();
+    assert_eq!(event["reason"], "message", "{event}");
+    assert_eq!(event["head"], sent["sequence"]);
+    assert_eq!(event["groupId"], bound.as_str());
+
+    // Other ops take the listed handle too, and groups.info then names the
+    // binding: either handle works for a watch.
+    let channel = json!({"groupId": old, "channelId": general}).to_string();
+    assert_eq!(
+        laptop
+            .request(Operation::ChannelInfo, &channel)
+            .await
+            .unwrap()["groupId"],
+        bound.as_str()
+    );
+    let mine = json!({"groupId": old, "channelId": general, "clientMessageId": "l1",
+        "text": "from the laptop", "mentions": []})
+    .to_string();
+    assert!(laptop.request(Operation::Send, &mine).await.unwrap()["sequence"].is_string());
+    for handle in [&old, &bound] {
+        let info = json!({"groupId": handle}).to_string();
+        let seen = laptop.request(Operation::Info, &info).await.unwrap();
+        assert_eq!(seen["groupId"], bound.as_str());
+        laptop.watch(&watch(handle)).await.unwrap();
+    }
+
+    // A handle this client never gave out is refused, as before.
+    let forged = hex::encode([0x42; 16]);
+    assert_eq!(laptop.watched_handle(&forged), forged);
+    assert_eq!(
+        refused(laptop.watch(&watch(&forged)).await).code(),
+        "access_denied"
+    );
+    let info = json!({"groupId": forged}).to_string();
+    let error = laptop.request(Operation::Info, &info).await.unwrap_err();
+    assert_eq!(error.code(), "access_denied");
+    let channel = json!({"groupId": forged, "channelId": general}).to_string();
+    let error = laptop
+        .request(Operation::ChannelInfo, &channel)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), "access_denied");
+    let _ = stop.send(());
+}
+
 /// A Group opened while the device was signed in to another Mousse ID keeps
 /// its saved key. Once the device signs in to the member's Mousse ID, that same
 /// key joins the person's own member with the history intact. A device the
