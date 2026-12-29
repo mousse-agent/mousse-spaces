@@ -98,9 +98,6 @@ fn retired(db: &Connection, key: &[u8], op: Id) -> Result<bool> {
     )?)
 }
 
-/// Mutes one device may make in total; each leaves a 16-byte tombstone.
-const MAX_MUTES: i64 = 16_384;
-
 impl Session<'_> {
     /// A personal preference: it never changes the Group revision.
     pub(crate) fn mute(
@@ -194,15 +191,6 @@ impl Session<'_> {
                     PRIMARY KEY(actor,op)
                  ) STRICT;",
             )?;
-            let used: i64 = db.query_row(
-                "SELECT (SELECT count(*) FROM retired_ops WHERE actor=?1)
-                      + (SELECT count(*) FROM mute_receipts WHERE actor=?1)",
-                [key],
-                |r| r.get(0),
-            )?;
-            if used >= MAX_MUTES {
-                return Err(Limit.into());
-            }
             db.execute(
                 "INSERT INTO mute_receipts VALUES(?,?,?,?)",
                 params![key, op, intent, i64::try_from(now).map_err(|_| Limit)?],
