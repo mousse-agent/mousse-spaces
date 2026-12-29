@@ -1,7 +1,11 @@
 //! Loopback integration with Plus's account test. Only the parent holds
 //! the HTTP session. The embedded profile talks directly to the WSS node.
+//!
+//! `group_probe <dir> <action>`. Requests to Plus are `<path> <hex>` lines on
+//! stdout; `show` ends with one JSON line that starts with `{`. A
+//! refused operation prints `{"error":"<code>"}` and exits with status 1.
 use mousse_spaces_client::Profile;
-use serde_json::json;
+use serde_json::{json, Value};
 use std::{
     env, fs,
     io::{self, Read, Write},
@@ -17,6 +21,52 @@ async fn post(path: &'static str, body: Vec<u8>) -> Option<(u16, Vec<u8>)> {
     let mut answer = vec![0; u32::from_be_bytes(header[2..].try_into().unwrap()) as usize];
     io::stdin().read_exact(&mut answer).unwrap();
     Some((status, answer))
+}
+
+/// Print the result line, or the error code and exit non-zero.
+fn finish(result: mousse_spaces_client::Result<Value>) {
+    match result {
+        Ok(value) => println!("{value}"),
+        Err(error) => {
+            println!("{}", json!({"error":error.code()}));
+            io::stdout().flush().unwrap();
+            std::process::exit(1);
+        }
+    }
+}
+
+/// The Group named "Team" in this profile's list.
+async fn team(p: &mut Profile) -> mousse_spaces_client::Result<Value> {
+    let list = p.plus_request("groups.list", "{}", post).await?;
+    let groups = list["groups"].as_array().cloned().unwrap_or_default();
+    Ok(groups
+        .into_iter()
+        .find(|g| g["name"] == "Team")
+        .unwrap_or(Value::Null))
+}
+
+/// This profile's member state in "Team". A channel is writable unless only
+/// admins post there and this member is neither owner nor admin.
+async fn show(p: &mut Profile) -> mousse_spaces_client::Result<Value> {
+    let group = team(p).await?;
+    let id = json!({"groupId":group["groupId"]}).to_string();
+    let info = p.plus_request("groups.info", &id, post).await?;
+    let admin = matches!(info["role"].as_str(), Some("owner" | "admin"));
+    let (mut read, mut write) = (vec![], vec![]);
+    for channel in info["channels"].as_array().into_iter().flatten() {
+        let input = json!({"groupId":group["groupId"],"channelId":channel["channelId"]});
+        let state = p
+            .plus_request("groups.channels.info", &input.to_string(), post)
+            .await?;
+        read.push(channel["channelId"].clone());
+        if admin || state["adminsOnly"] != true {
+            write.push(channel["channelId"].clone());
+        }
+    }
+    Ok(
+        json!({"groupId":group["groupId"],"memberId":info["myMemberId"],"roles":[info["role"]],
+        "read":read,"write":write}),
+    )
 }
 
 #[tokio::main]
@@ -61,6 +111,7 @@ async fn main() {
                 json!([])
             );
         }
+        "show" => finish(show(&mut p).await),
         _ => panic!(),
     }
 }
