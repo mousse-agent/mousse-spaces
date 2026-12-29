@@ -282,6 +282,7 @@ fn the_server_verifier_refuses_every_list_until_net_lands() {
         Refresh {
             list: list(1, now_ms() + HOUR, &[&k]),
             chain: chain(),
+            list_digest: None,
         }
         .encode(),
     );
@@ -332,6 +333,7 @@ impl Harness {
             Login::AccountOpen(Refresh {
                 list: list(2, now_ms() + 20 * HOUR, &named),
                 chain: chain(),
+                list_digest: None,
             }),
         );
         assert_eq!(reply.kind, "ok", "{}", code(&reply));
@@ -346,6 +348,7 @@ fn redeem(h: &Harness, k: &SoftwareKey, l: &[u8], challenge: Option<[u8; 32]>) -
         secret: [31; 32],
         list: l.to_vec(),
         chain: chain(),
+        list_digest: None,
         binding: binding(endpoint_of(k), h.group, k.public_key()),
         fresh: challenge.map(|c| fresh_envelope(&chain()[0], &c, l, endpoint_of(k))),
     }
@@ -456,6 +459,7 @@ fn account_open_renews_and_a_stale_list_opens_nothing() {
         Login::AccountOpen(Refresh {
             list: list(3, now_ms() + 22 * HOUR, &[&owner]),
             chain: chain(),
+            list_digest: None,
         }),
     );
     assert_eq!(reply.kind, "ok", "{}", code(&reply));
@@ -469,6 +473,7 @@ fn account_open_renews_and_a_stale_list_opens_nothing() {
         Login::AccountOpen(Refresh {
             list: list(2, now_ms() + 23 * HOUR, &[&owner]),
             chain: chain(),
+            list_digest: None,
         }),
     );
     assert_eq!(code(&reply), "access_denied");
@@ -498,6 +503,7 @@ fn a_revoke_statement_signs_out_with_no_session_and_any_key() {
         Login::AccountOpen(Refresh {
             list: list(2, now_ms() + 20 * HOUR, &[&key(1), &w2, &key(50)]),
             chain: chain(),
+            list_digest: None,
         }),
     );
     assert_eq!(reply.kind, "ok", "{}", code(&reply));
@@ -561,4 +567,236 @@ fn a_revoke_statement_signs_out_with_no_session_and_any_key() {
         h.request(&mut s2, "device.list", pack(vec![])).kind,
         "error"
     );
+}
+
+/// `n` computers besides `named`, as distinct endpoints: a list far above
+/// what one `CONTROL` frame holds.
+fn big_list(sequence: u64, named: &[&SoftwareKey], n: usize) -> Vec<u8> {
+    let mut endpoints: Vec<(Endpoint, u64)> =
+        named.iter().map(|k| (endpoint_of(k), COMPUTER)).collect();
+    endpoints.extend((0..n).map(|i| {
+        let mut e = [0xEE; 16];
+        e[..8].copy_from_slice(&(i as u64).to_be_bytes());
+        (e, COMPUTER)
+    }));
+    TestList {
+        signer: chain()[0].clone(),
+        account: [0xAA; 16],
+        epoch: 1,
+        sequence,
+        not_after: now_ms() + 20 * HOUR,
+        endpoints,
+    }
+    .encode()
+}
+
+impl Harness {
+    /// A login whose list follows by digest, then its parts. Returns the
+    /// socket and every reply in order.
+    fn login_in_parts(&self, k: &SoftwareKey, login: Login, list: &[u8]) -> (State, Vec<Frame>) {
+        let (mut state, reply) = self.login(k, login);
+        let mut replies = vec![reply];
+        if replies[0].kind != "ok" {
+            return (state, replies);
+        }
+        for part in wire::account::ListPart::split(list) {
+            let reply = self.request(&mut state, "list.part", part.encode());
+            let stop = reply.kind != "ok";
+            replies.push(reply);
+            if stop {
+                break;
+            }
+        }
+        (state, replies)
+    }
+}
+
+/// 3,000 computers do not fit in a login frame; by digest and parts,
+/// `account.open` takes the whole list and opens the session.
+#[test]
+fn account_open_takes_a_list_of_any_size_in_parts() {
+    let h = Harness::new(Box::new(Double));
+    h.fresh_owner(&[]);
+    let owner = key(1);
+    let list = big_list(3, &[&owner], 3000);
+    assert!(list.len() > 2 * wire::CONTROL);
+    // Inline, the login frame is refused before it reaches the server.
+    let inline = Login::AccountOpen(Refresh {
+        list: list.clone(),
+        chain: chain(),
+        list_digest: None,
+    });
+    let mut state = State::New;
+    let (c, _) = h.hello(&mut state, &[FEATURE_ACCOUNT_DEVICES]);
+    let frame = Frame {
+        id: [2; 16],
+        group: Some(h.group),
+        kind: "auth".into(),
+        body: inline.body(&c, Some(h.group), [2; 16], &owner),
+    };
+    assert!(Frame::decode(&frame.encode()).is_err());
+    // By digest and parts.
+    let login = Login::AccountOpen(Refresh {
+        list: Vec::new(),
+        chain: chain(),
+        list_digest: Some(wire::account::list_digest(&list)),
+    });
+    let (mut state, replies) = h.login_in_parts(&owner, login, &list);
+    assert!(replies.len() >= 4, "a login and three or more parts");
+    for r in &replies {
+        assert_eq!(r.kind, "ok", "{}", code(r));
+        assert!(Frame::decode(&r.encode()).is_ok());
+    }
+    assert_eq!(
+        Fields::decode(&replies[0].body).unwrap().text(1).unwrap(),
+        "list"
+    );
+    assert_eq!(
+        h.request(&mut state, "device.list", pack(vec![])).kind,
+        "ok"
+    );
+}
+
+/// A first redemption with a list of 3,000 computers links by parts.
+#[test]
+fn a_ticket_redeems_with_a_list_of_any_size_in_parts() {
+    let h = Harness::new(Box::new(Double));
+    let r = key(50);
+    let mut owner = h.fresh_owner(&[&r]);
+    let reply = h.request(
+        &mut owner,
+        "account.ticket",
+        Issue {
+            tag: [20; 16],
+            id: [30; 16],
+            hash: ticket_hash(&[31; 32]),
+        }
+        .encode(),
+    );
+    assert_eq!(reply.kind, "ok");
+    let list = big_list(3, &[&key(1), &r], 3000);
+    let (_, reply) = h.login(
+        &r,
+        Login::TicketChallenge {
+            member: h.owner,
+            ticket: [30; 16],
+        },
+    );
+    let challenge = TicketChallenge::decode(&reply.body).unwrap().challenge;
+    let mut body = redeem(&h, &r, &list, Some(challenge));
+    body.list = Vec::new();
+    body.list_digest = Some(wire::account::list_digest(&list));
+    let (mut state, replies) = h.login_in_parts(&r, Login::DeviceTicket(body), &list);
+    let last = replies.last().unwrap();
+    assert_eq!(last.kind, "ok", "{}", code(last));
+    assert_eq!(
+        Fields::decode(&last.body).unwrap().fixed::<16>(1).unwrap(),
+        h.owner
+    );
+    assert_eq!(
+        h.request(&mut state, "device.list", pack(vec![])).kind,
+        "ok"
+    );
+}
+
+/// Parts that do not add up to the signed digest, parts out of order and
+/// parts after the hello challenge expired are refused; nothing is stored
+/// and the socket closes.
+#[test]
+fn list_parts_must_match_their_digest_in_order_and_in_time() {
+    let h = Harness::new(Box::new(Double));
+    h.fresh_owner(&[]);
+    let owner = key(1);
+    let list = big_list(3, &[&owner], 3000);
+    let by_digest = |digest: [u8; 32]| {
+        Login::AccountOpen(Refresh {
+            list: Vec::new(),
+            chain: chain(),
+            list_digest: Some(digest),
+        })
+    };
+    let parts = wire::account::ListPart::split(&list);
+    // Another list's digest.
+    let (_, replies) = h.login_in_parts(
+        &owner,
+        by_digest(wire::account::list_digest(b"other")),
+        &list,
+    );
+    assert_eq!(code(replies.last().unwrap()), "access_denied");
+    // Out of order.
+    let (mut state, reply) = h.login(&owner, by_digest(wire::account::list_digest(&list)));
+    assert_eq!(reply.kind, "ok");
+    let reply = h.request(&mut state, "list.part", parts[1].encode());
+    assert_eq!(reply.kind, "error");
+    assert_eq!(
+        h.request(&mut state, "list.part", parts[0].encode()).kind,
+        "error"
+    );
+    // Past the hello challenge's expiry.
+    let (mut state, reply) = h.login(&owner, by_digest(wire::account::list_digest(&list)));
+    assert_eq!(reply.kind, "ok");
+    if let State::Listing { expires, .. } = &mut state {
+        *expires = 0;
+    }
+    assert_eq!(
+        h.request(&mut state, "list.part", parts[0].encode()).kind,
+        "error"
+    );
+    // The stored list is still the one from before.
+    let (_, reply) = h.login(
+        &owner,
+        Login::AccountOpen(Refresh {
+            list: super::account_tests::list(2, now_ms() + 21 * HOUR, &[&owner]),
+            chain: chain(),
+            list_digest: None,
+        }),
+    );
+    assert_eq!(reply.kind, "ok", "{}", code(&reply));
+}
+
+/// Only a client that declared `account-devices` may send a list in parts,
+/// and only for `device.ticket` and `account.open`; no `list.part` outside
+/// such a login.
+#[test]
+fn list_parts_need_the_declaration_and_a_pending_login() {
+    let h = Harness::new(Box::new(Double));
+    h.fresh_owner(&[]);
+    let owner = key(1);
+    let list = big_list(3, &[&owner], 100);
+    let login = Login::AccountOpen(Refresh {
+        list: Vec::new(),
+        chain: chain(),
+        list_digest: Some(wire::account::list_digest(&list)),
+    });
+    let mut state = State::New;
+    let (c, _) = h.hello(&mut state, &[]);
+    let reply = h.engine.respond(
+        &mut state,
+        Frame {
+            id: [2; 16],
+            group: Some(h.group),
+            kind: "auth".into(),
+            body: login.body(&c, Some(h.group), [2; 16], &owner),
+        },
+    );
+    assert_eq!(reply.kind, "error");
+    let (mut open, _) = h.open(&owner);
+    let part = &wire::account::ListPart::split(&list)[0];
+    assert_eq!(
+        h.request(&mut open, "list.part", part.encode()).kind,
+        "error"
+    );
+    // account.refresh takes its list inline only.
+    let (mut open, _) = h.open(&owner);
+    let reply = h.request(
+        &mut open,
+        "account.refresh",
+        Refresh {
+            list: Vec::new(),
+            chain: chain(),
+            list_digest: Some(wire::account::list_digest(&list)),
+        }
+        .encode(),
+    );
+    assert_eq!(reply.kind, "error");
 }
