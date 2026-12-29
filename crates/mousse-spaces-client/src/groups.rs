@@ -1341,7 +1341,8 @@ pub(crate) async fn watch(profile: &mut Profile, input: &str) -> Result<(Value, 
     };
     // Offered on this session and not fenced by an owner change. Settings that
     // cannot be read leave it unoffered: fail closed.
-    let has_private = client.supports_private()
+    let echoes = client.supports_private();
+    let has_private = echoes
         && match client.group_directory().await {
             Ok(d) => private::owner_unchanged(&mut client, &d).await,
             Err(_) => false,
@@ -1401,8 +1402,12 @@ pub(crate) async fn watch(profile: &mut Profile, input: &str) -> Result<(Value, 
             reply["notLive"] = json!({"channelIds":ids,"reason":"server_update"});
         }
     }
-    // Verified once subscribed on a server that echoed `private-v0`.
-    let verified = has_private.then(|| private::Verified::new(&req.group_id));
+    // Verified once subscribed on a server that echoed `private-v0`. When the
+    // owner could not be proven unchanged yet (a hosted Group's genesis is
+    // sent by the first list, which may come after this watch), the watch
+    // still holds the Group's authority, unverified: the next features read
+    // or private session that proves it, as after a revocation, renews it.
+    let verified = echoes.then(|| private::Verified::new(&req.group_id, has_private));
     // Asks lost after their send, checked afresh once this watch makes
     // private work available (before it, the session is not offered and
     // nothing could be recorded); never fails the watch.
