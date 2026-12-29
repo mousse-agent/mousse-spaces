@@ -793,6 +793,12 @@ Each of L, S1 and S2 needs its own approval.
   reactions (#166) bring it to 125, and this plan adds one (126). That cap is a desktop limit, owned by the desktop
   team; this plan does not change it. Future Groups abilities should extend `groups.limits` (new fields in
   `limits`) rather than add names until the desktop raises or removes its cap.
+  Desktop PR mousse#4370 removes the cap (the stdio frame and parts bound the list instead); the client stays at
+  128 names or fewer until a desktop build with it is the oldest in use.
+- **Capability-name format.** Every desktop, old or new, refuses the whole hello unless each client capability
+  matches `^groups(\.[a-z][a-z0-9_]*)+$`, is at most 64 characters and is unique. So client capabilities never
+  contain hyphens (`groups.limits`, never `groups.long-body`). Server `hello` feature names (`unbounded-v1`,
+  `long-body-v1`, ...) are a separate namespace and are not affected.
 - **Per-Group signal.** EVERY `groups.watch` reply (first open, restarts and reopens) carries
   `limits: {unbounded, longBody}` from that watch's own connection. Each flag is `false` when that connection got no
   echo, including after a server downgrade. Apps drop the signal when the watch ends. It follows the same pattern as
