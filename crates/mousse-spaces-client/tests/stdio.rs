@@ -2685,6 +2685,98 @@ async fn removing_a_bot_forgets_its_start_and_replies_also_through_status() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_bots_reply_invokes_the_bots_it_names_for_a_desktop_that_asks() {
+    let profile = tempfile::tempdir().unwrap();
+    let dir = profile.path();
+    #[cfg(unix)]
+    protect(dir, 0o700);
+    let (_e, stop, task, _group, ids, mut p, handle, helper, _) = bot_group(dir).await;
+    assert!(mousse_spaces_client::CAPABILITIES.contains(&"groups.bots.asks"));
+    let channel = hex::encode(ids[0]);
+    let info = p.call("groups.info", &json!({"groupId":handle}))["result"].clone();
+    let register = json!({"groupId":handle,"opId":"bot-2","expectedRevision":info["revision"],
+        "name":"Second"});
+    let second = p.call("groups.bots.register", &register)["result"]["botId"].clone();
+    let feed = json!({"groupId":handle,"botId":second});
+    assert_eq!(
+        p.call("groups.bots.mentions", &feed)["result"]["mentions"],
+        json!([])
+    );
+    answer_everyone(&mut p, &handle, &helper);
+    answer_everyone(&mut p, &handle, &second);
+    let asked = mention(&mut p, &handle, &channel, &helper, "ask-1");
+
+    // Mentions are unique bot IDs, at most 32, never the bot itself.
+    let reply = |op: &str, mentions: Value| {
+        json!({"groupId":handle,"botId":helper,"opId":op,"channelId":channel,
+            "text":"Second, over to you","replyTo":asked,"mentions":mentions})
+    };
+    let upper = second.as_str().unwrap().to_uppercase();
+    let many: Vec<String> = (0..33u8).map(|n| hex::encode([n; 16])).collect();
+    for bad in [
+        json!([helper]),
+        json!([second, second]),
+        json!([upper]),
+        json!(["00"]),
+        json!(many),
+    ] {
+        assert_eq!(
+            p.call("groups.bots.reply", &reply("bad", bad.clone()))["error"],
+            "invalid_request",
+            "{bad}"
+        );
+    }
+    let sent = p.call("groups.bots.reply", &reply("reply-1", json!([second])))["result"].clone();
+    assert!(sent["messageId"].is_string(), "{sent}");
+    // The kept digest covers the mentions: an exact retry answers its
+    // receipt, other mentions (or none) are another reply.
+    assert_eq!(
+        p.call("groups.bots.reply", &reply("reply-1", json!([second])))["result"],
+        sent
+    );
+    for other in [json!([]), json!([hex::encode([9u8; 16])])] {
+        assert_eq!(
+            p.call("groups.bots.reply", &reply("reply-1", other))["error"],
+            "id_conflict"
+        );
+    }
+
+    // Without `bots`, the feed is as before; with it, the row names the
+    // calling bot and the root's author, and memberId stays the reply's.
+    assert_eq!(
+        p.call("groups.bots.mentions", &feed)["result"]["mentions"],
+        json!([])
+    );
+    let mut asks = feed.clone();
+    asks["bots"] = json!(true);
+    let rows = p.call("groups.bots.mentions", &asks)["result"]["mentions"].clone();
+    let rows = rows.as_array().unwrap();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["messageId"], sent["messageId"]);
+    assert_eq!(rows[0]["botId"], helper);
+    assert_eq!(rows[0]["askerId"], info["myMemberId"]);
+    assert_eq!(rows[0]["memberId"], info["myMemberId"]);
+    assert_eq!(rows[0]["allowed"], true);
+    // A person's mention has neither field.
+    let mut helper_feed = json!({"groupId":handle,"botId":helper,"bots":true});
+    helper_feed["after"] = json!("0");
+    let own = p.call("groups.bots.mentions", &helper_feed)["result"]["mentions"].clone();
+    assert!(own
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|r| r.get("botId").is_none() && r.get("askerId").is_none()));
+
+    // Second answers the bot's mention.
+    let answer = json!({"groupId":handle,"botId":second,"opId":"reply-2","channelId":channel,
+        "text":"Done","replyTo":sent["messageId"]});
+    assert!(p.call("groups.bots.reply", &answer)["result"].is_object());
+    close(p);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_reply_journal_keeps_only_small_receipts_and_never_fills_up() {
     let profile = tempfile::tempdir().unwrap();
     let dir = profile.path();

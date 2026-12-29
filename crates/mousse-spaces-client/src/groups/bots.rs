@@ -1333,3 +1333,62 @@ pub(super) async fn reply_status(profile: &mut Profile, input: &str) -> Result<V
         }
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_reply_without_mentions_keeps_its_old_digest() {
+        use sha2::{Digest, Sha256};
+        let to = [7u8; 16];
+        assert_eq!(reply_digest("hi", None, &[]), digest("hi"));
+        let old: [u8; 32] = Sha256::new()
+            .chain_update(b"mousse reply to v1")
+            .chain_update(to)
+            .chain_update(b"hi")
+            .finalize()
+            .into();
+        assert_eq!(reply_digest("hi", Some(&to), &[]), old);
+        // Mentions, and which mention is answered, each change it.
+        let one = reply_digest("hi", Some(&to), &[[1; 16]]);
+        assert_ne!(one, old);
+        assert_ne!(one, reply_digest("hi", None, &[[1; 16]]));
+        assert_ne!(one, reply_digest("hi", Some(&to), &[[1; 16], [2; 16]]));
+        assert_ne!(one, reply_digest("hi", Some(&to), &[[2; 16]]));
+    }
+
+    #[test]
+    fn reply_mentions_are_unique_bots_other_than_itself() {
+        let me = [5u8; 16];
+        let ids = |v: &[[u8; 16]]| v.iter().map(hex::encode).collect::<Vec<_>>();
+        assert_eq!(reply_mentions(&me, None), Ok(vec![]));
+        assert_eq!(
+            reply_mentions(&me, Some(ids(&[[2; 16], [1; 16]]).as_slice())),
+            Ok(vec![[1; 16], [2; 16]])
+        );
+        let max: Vec<[u8; 16]> = (10..10 + MAX_REPLY_MENTIONS as u8)
+            .map(|n| [n; 16])
+            .collect();
+        assert_eq!(
+            reply_mentions(&me, Some(ids(&max).as_slice())).map(|v| v.len()),
+            Ok(32)
+        );
+        let over: Vec<[u8; 16]> = (10..=10 + MAX_REPLY_MENTIONS as u8)
+            .map(|n| [n; 16])
+            .collect();
+        for bad in [
+            ids(&over),
+            ids(&[me]),
+            ids(&[[1; 16], [1; 16]]),
+            vec![hex::encode([1u8; 16]).to_uppercase()],
+            vec!["01".into()],
+        ] {
+            assert_eq!(
+                reply_mentions(&me, Some(bad.as_slice())),
+                Err(INVALID),
+                "{bad:?}"
+            );
+        }
+    }
+}
