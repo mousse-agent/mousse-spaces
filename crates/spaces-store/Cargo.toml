@@ -8,6 +8,11 @@ publish = false
 [lints]
 workspace = true
 
+[features]
+# Offer files before the format floor exists (`files_floor_available`), for
+# tests only. Enabled by dev-dependencies, never in a release build.
+files-unfloored = []
+
 [dependencies]
 spaces-core.workspace = true
 mousse-net-core.workspace = true
