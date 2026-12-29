@@ -408,9 +408,9 @@ files. If the system runs out of descriptors, new sockets wait and connected
 devices stay. Each socket allows 256 messages besides list pages, one outstanding
 request, a 60-second idle timeout and a 5-second write timeout.
 It caps creation at 64 catalog entries. A Group has no limit on people, bots,
-devices, messages or live invites. A standalone Group without an installed
-policy can be written in for as long as the disk has room; a host policy sets
-a logical byte budget. Up to 4,096 applications may wait for a decision at once. Denial or cancellation frees
+devices, messages or live invites. A Group can be written in for as long as
+the disk has room, with or without a host policy: the policy is reported,
+never enforced. Up to 4,096 applications may wait for a decision at once. Denial or cancellation frees
 an open slot and blocks that key on the same invite. Open applications and
 retained closures together have a hard limit of 8,192 rows per Group. At that limit
 withdraw an invite or wait for expiry before accepting more applications.
@@ -594,7 +594,8 @@ let receipt = store.stage(StageRequest {
 
 Space and job IDs are externally assigned 16-byte arrays. Epoch and policy
 version are positive `u64` values. All counters fit signed 64-bit SQLite
-integers. Zero capacity and read-only policies can stage an empty file.
+integers. Any policy can stage an empty file, including zero capacity,
+read-only, and the largest values Plus signs for an unlimited Group.
 The first reservation binds the Space, epoch, volume-unique job and all
 policy fields. A lower epoch returns `stale_revision`. Changed intent,
 including a higher epoch, returns `id_conflict`. Staging cannot reassign
@@ -803,9 +804,10 @@ sealed file has been accepted, later unsealed files are refused for the rest
 of the run, so a torn file can never downgrade the server. Plus's supervisor
 will switch to sealed files; unsealed support will then be removed.
 
-### Optional per-Group admission limits
+### Optional per-Group host policy
 
 An embedding host can install a `spaces_store::GroupLimits` policy. The
+store keeps and reports it, and decides no write with it. The
 host authenticates the owner and verifies device possession before creation.
 Resolve limits for the Group as a whole through a trusted host source.
 Never accept policy or a claimed identity from a client.
@@ -828,31 +830,23 @@ host policy before resuming writes. Opening a file does not install limits.
 Ordinary creation stays v2. Legacy v1 stays local-only and cannot opt in.
 
 An early v3 file may lack the message size index or the running total.
-A successful write that checks the byte limit adds the missing parts in
-the same transaction. On a standalone `Service`, calling `set_limits`
-also does this, even with identical limits. Neither the index nor the
-total counts toward the byte limit.
+Calling `set_limits` adds the missing parts, even with identical limits.
+Writes never need them. Neither the index nor the total counts as usage.
 
 Send a complete new policy to the owning `Service` on each refresh. Versions
 start at 1 and increase independently of the Group revision. Identical
 updates succeed, older versions return `stale_revision`, and a different
 policy at the same version returns `id_conflict`. Numeric values must fit
-nonnegative signed 64-bit integers. `max_people` is kept and reported but
-never enforced, in new and existing Groups alike. Zero bytes is enforced. The last
-installed policy persists until replaced. The host owns freshness and must
-fence writes if current authority cannot be established. A v3 file missing
-its policy cannot admit writes. There is no policy-setting wire command.
+nonnegative signed 64-bit integers; Plus sends 2^63−1 for a Group without
+limits. `max_people`, `max_bytes` and `read_only` are kept and reported but
+never enforced, in new and existing Groups alike: a Group takes any number of
+people and bytes, and a read-only policy freezes nothing. The last installed
+policy persists until replaced. There is no policy-setting wire command.
 
-Limits and content writes serialize through immediate SQLite transactions.
-Current authorization and receipt checks precede admission. A new write
-must fit the inclusive byte limit, including its receipt and related rows,
-or the transaction rolls back with `limit`. Pending joins consume bytes,
-and the separate application cap still applies.
-Downgrading below current usage or setting `read_only` freezes ordinary writes
-without evicting people or deleting history. Reads, authorized retries,
-revocations, removals, strict permission reductions, invite withdrawals,
-denials, cancellations and expiry cleanup remain available. Required cleanup
-receipts still count and may increase usage above the limit.
+Authorization, validation and receipt checks decide every write as in any
+other Group. Usage above `max_bytes` is reported by `Service::usage` and
+refuses nothing. Retention, invite and request expiry bound what a Group
+keeps.
 
 #### Logical accounting v1
 
@@ -887,8 +881,8 @@ is 319 bytes plus Group and owner names. Catalog, policy, schema, indexes,
 page overhead, journals and backups are outside this measure. Budget disk
 space separately.
 
-`Service::usage` counts the retained rows. To check a write against the
-byte limit, the store uses the logical byte total in `usage_total`. SQLite
+`Service::usage` counts the retained rows. The store also keeps the logical
+byte total in `usage_total`, which no write reads. SQLite
 triggers (`usage_v1_*`) update it in the transaction that changes the rows.
 The rows and the total commit or roll back together. The file stays v3.
 
@@ -896,15 +890,12 @@ The rows and the total commit or roll back together. The file stays v3.
   checks an existing total against a full count. If they disagree, the
   store ignores the total until it can rebuild it.
 - An older server also runs the triggers stored in the file. If it creates
-  a table without them, for example on the first bot mention, the next
-  byte limit check counts all rows again.
-- A successful write that checks the byte limit saves the rebuilt total
-  and triggers. A standalone host can also call `Service::set_limits`.
-  Managed Spaces have no policy refresh. A full older Space can therefore
-  need a recount on every size refusal until a write fits.
-- Reads, receipt replays and refused writes leave the schema unchanged.
-  Cleanup commands that skip the limit check still update an existing
-  total but do not install a missing one.
+  a table without them, for example on the first bot mention, the total is
+  set aside until `Service::set_limits` rebuilds it. Managed Spaces have no
+  policy refresh, so theirs can stay set aside; nothing reads it there.
+- Writes, reads and receipt replays never install a missing total or its
+  triggers, and leave the schema unchanged. They still update an existing
+  total.
 
 Deleting many rows at once, by retention or with the Group, updates an
 existing total for each row.
