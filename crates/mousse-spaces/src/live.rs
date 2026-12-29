@@ -216,21 +216,30 @@ struct Inner {
     floor: u64,
     seq: u64,
 }
+/// Most expired entries one call drops, so no call holds the lock for a
+/// whole burst. Each call adds at most one entry, so expiry keeps up.
+const EXPIRE_STEP: usize = 32;
+
 impl Inner {
-    /// Drop denials that ended and history older than `HISTORY_MS`. Each
-    /// entry is visited once when it goes, so a burst costs its own size.
+    /// Drop up to `EXPIRE_STEP` denials that ended and history entries older
+    /// than `HISTORY_MS`, oldest first. Each entry is visited once when it
+    /// goes. Keeping an entry a little longer never lets a session through:
+    /// checks compare `until` with the time, and history only closes.
     fn expire(&mut self, now: u64) {
-        while let Some(&(until, endpoint)) = self.ends.first() {
+        let mut left = EXPIRE_STEP;
+        while let Some(&(until, endpoint)) = self.ends.first().filter(|_| left > 0) {
             if until > now {
                 break;
             }
+            left -= 1;
             self.ends.pop_first();
             self.active.remove(&endpoint);
         }
-        while let Some(&(at, seq, endpoint)) = self.made.first() {
+        while let Some(&(at, seq, endpoint)) = self.made.first().filter(|_| left > 0) {
             if now.saturating_sub(at) < HISTORY_MS {
                 break;
             }
+            left -= 1;
             self.made.pop_first();
             self.last.remove(&endpoint);
             self.floor = self.floor.max(seq);
@@ -259,17 +268,29 @@ pub struct Denials {
     /// denial sequence and writes; `deny` holds it for writing until its
     /// reply is sent, so no send authorized before a denial leaves after it.
     gate: Arc<tokio::sync::RwLock<()>>,
+    /// Unix milliseconds, for expiry on checks that are not given a time.
+    clock: Arc<dyn Fn() -> u64 + Send + Sync>,
 }
 impl Default for Denials {
     fn default() -> Self {
+        Self::with_clock(Arc::new(|| {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()
+                .and_then(|d| u64::try_from(d.as_millis()).ok())
+                .unwrap_or(0)
+        }))
+    }
+}
+impl Denials {
+    fn with_clock(clock: Arc<dyn Fn() -> u64 + Send + Sync>) -> Self {
         Self {
             inner: Arc::default(),
             changed: Arc::new(watch::channel(0).0),
             gate: Arc::default(),
+            clock,
         }
     }
-}
-impl Denials {
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -311,7 +332,7 @@ impl Denials {
         true
     }
     /// Whether new passes for `endpoint` are refused now. Every admission
-    /// asks, so this also drops what has expired.
+    /// asks, so this also drops a few expired entries.
     pub fn denied(&self, endpoint: &[u8; 32], now: u64) -> bool {
         let mut g = self.lock();
         g.expire(now);
@@ -321,9 +342,12 @@ impl Denials {
     pub fn seq(&self) -> u64 {
         self.lock().seq
     }
-    /// Whether `endpoint` was denied after sequence `seen`.
+    /// Whether `endpoint` was denied after sequence `seen`. Open sessions
+    /// ask on every request, so this also drops a few expired entries.
     pub fn denied_since(&self, endpoint: &[u8; 32], seen: u64) -> bool {
-        let g = self.lock();
+        let now = (self.clock)();
+        let mut g = self.lock();
+        g.expire(now);
         g.floor > seen || g.last.get(endpoint).is_some_and(|(s, _)| *s > seen)
     }
     pub fn len(&self) -> usize {
@@ -441,9 +465,35 @@ mod tests {
         e
     }
 
+    /// Denials whose own clock stays at 0, so only the times a test passes
+    /// expire anything.
+    fn frozen() -> Denials {
+        Denials::with_clock(Arc::new(|| 0))
+    }
+
+    /// Check `n` until nothing more expires; every call drops at most
+    /// `EXPIRE_STEP`. Returns the number of calls.
+    fn drain(d: &Denials, mut check: impl FnMut()) -> usize {
+        let size = |d: &Denials| {
+            let g = d.lock();
+            g.ends.len() + g.made.len()
+        };
+        let mut calls = 0;
+        loop {
+            let before = size(d);
+            check();
+            calls += 1;
+            let after = size(d);
+            assert!(before - after <= EXPIRE_STEP);
+            if after == before {
+                return calls;
+            }
+        }
+    }
+
     #[test]
     fn active_denials_have_no_count_and_expire_on_check() {
-        let d = Denials::default();
+        let d = frozen();
         assert_eq!(d.deny([1; 32], 100, 100), Err(DenyError::Invalid));
         assert_eq!(
             d.deny([1; 32], 101 + DENY_MAX_MS, 100),
@@ -465,8 +515,9 @@ mod tests {
         assert!(d.undeny(&nth(2)));
         assert!(!d.undeny(&nth(2)));
         assert!(!d.denied(&nth(2), 300));
-        // Once they end, a check alone drops them and gives the room back.
-        assert!(d.denied(&nth(1), 1000));
+        // Once they end, checks alone drop them, a few at a time, and give
+        // the room back.
+        drain(&d, || assert!(d.denied(&nth(1), 1000)));
         assert_eq!(d.len(), 1);
         assert!(d.lock().active.capacity() < 1024);
         assert_eq!(d.lock().ends.len(), 1);
@@ -476,7 +527,7 @@ mod tests {
 
     #[test]
     fn denial_history_has_no_count_and_expires_after_its_window() {
-        let d = Denials::default();
+        let d = frozen();
         let before = d.seq();
         // Above the 16,384 entries of history a server once kept, each
         // denial short so that few are active at once.
@@ -488,10 +539,13 @@ mod tests {
         let end = 100 + 19_999;
         assert_eq!(d.lock().last.len(), 20_000, "all within the window");
         assert!((0..20_000).all(|i| d.denied_since(&nth(i), before)));
-        // A check alone forgets what is older than the window, and only that.
-        assert!(!d.denied(&[1; 32], 100 + HISTORY_MS + 9_999));
+        // Checks alone forget what is older than the window, and only that.
+        drain(
+            &d,
+            || assert!(!d.denied(&[1; 32], 100 + HISTORY_MS + 9_999)),
+        );
         assert_eq!(d.lock().last.len(), 10_000);
-        assert!(!d.denied(&[1; 32], end + HISTORY_MS));
+        drain(&d, || assert!(!d.denied(&[1; 32], end + HISTORY_MS)));
         {
             let g = d.lock();
             assert!(g.last.is_empty() && g.made.is_empty());
@@ -512,7 +566,7 @@ mod tests {
 
     #[test]
     fn a_repeated_denial_keeps_one_history_entry() {
-        let d = Denials::default();
+        let d = frozen();
         let before = d.seq();
         for n in 0..10_000u64 {
             d.deny([1; 32], 200 + n, 100 + n).unwrap();
@@ -534,8 +588,36 @@ mod tests {
     }
 
     #[test]
+    fn open_session_checks_reclaim_a_few_expired_entries_each() {
+        let clock = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let time = clock.clone();
+        let d = Denials::with_clock(Arc::new(move || time.load(Ordering::Relaxed)));
+        let before = d.seq();
+        for i in 0..100 {
+            d.deny(nth(i), 200, 100).unwrap();
+        }
+        let after = d.seq();
+        // Still within the window: a session check keeps every entry.
+        clock.store(100 + HISTORY_MS - 1, Ordering::Relaxed);
+        assert!(d.denied_since(&nth(0), before));
+        assert_eq!(d.lock().made.len(), 100);
+        // Past it, with no deny or admission, the checks of open sessions
+        // drop them, at most EXPIRE_STEP per check, until none are left.
+        clock.store(100 + HISTORY_MS, Ordering::Relaxed);
+        let calls = drain(&d, || assert!(!d.denied_since(&[7; 32], after)));
+        // 100 ended denials and 100 history entries, never all in one call.
+        assert!(calls > 1 && calls <= 200usize.div_ceil(EXPIRE_STEP) + 1);
+        let g = d.lock();
+        assert!(g.made.is_empty() && g.last.is_empty() && g.active.is_empty());
+        drop(g);
+        // A session from before them still closes; one from after does not.
+        assert!(d.denied_since(&[7; 32], before));
+        assert!(!d.denied_since(&[7; 32], after));
+    }
+
+    #[test]
     fn a_lifted_denial_still_closes_older_sessions() {
-        let d = Denials::default();
+        let d = frozen();
         let before = d.seq();
         d.deny([1; 32], 900, 100).unwrap();
         assert!(d.undeny(&[1; 32]));
@@ -547,7 +629,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_session_wakes_for_a_denial_lifted_before_it_ran() {
-        let d = Denials::default();
+        let d = frozen();
         let seen = d.seq();
         d.deny([1; 32], u64::MAX - 1, u64::MAX - 2).unwrap();
         d.undeny(&[1; 32]);
@@ -557,7 +639,7 @@ mod tests {
 
     #[test]
     fn expired_denials_are_purged_on_insert() {
-        let d = Denials::default();
+        let d = frozen();
         d.deny([1; 32], 200, 100).unwrap();
         d.deny([2; 32], 900, 300).unwrap();
         assert_eq!(d.len(), 1);
