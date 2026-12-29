@@ -650,7 +650,7 @@ those that `listen`. Unknown fields in a request are refused.
 |---|---|
 | stage | `{1: "stage", 2: spaceId (16 bytes), 3: epoch (uint), 4: receipt (bytes, at most 2048)}` |
 | settle | `{1: "settle", 2: spaceId, 3: epoch, 4: "inspect" or "roster" or "cancel" or "expire"}` |
-| settle (roster part) | `{1: "settle", 2: spaceId, 3: epoch, 4: "roster", 5: from (uint)}` |
+| settle (roster part) | `{1: "settle", 2: spaceId, 3: epoch, 4: "roster", 5: cursor (uint)}` |
 | deny | `{1: "deny", 2: endpointRef (32 bytes), 3: untilMs (uint)}` |
 | undeny | `{1: "undeny", 2: endpointRef (32 bytes)}` |
 | listen | `{1: "listen"}` |
@@ -756,11 +756,17 @@ when its owner is removed, it is disabled or its runner device is revoked.
 leave, removal, role change, bot registration or removal, device revocation,
 recording or removing a person reference)
 and never decreases; `epoch`, `seq` and both lists are read in one store
-transaction. A roster larger than 256 KiB answers `too_large`, never a
-truncated list. Read it in parts then: ask with key 5 set to 0, and again with
-the `next` at key 7 of each reply until a reply has none. A part holds up to
-3,000 rows, members before bots. Parts with the same `seq` make up one
-snapshot; when `seq` changes in between, start again at 0. Person references are never shown to clients. Space files
+transaction. A roster has no size limit. Asked whole, one whose reply would
+pass 256 KiB answers `too_large`, never a truncated list. Read it in parts
+then: ask with key 5 set to 0, and again with the `next` at key 7 of each
+reply until a reply has none; every row comes back once, in order. A part holds up to
+3,000 rows, members before bots, and costs the same wherever it starts. The
+cursor is opaque: pass `next` back unchanged and never compute one (a row
+count is not a cursor). Any non-zero cursor may answer `invalid_request`:
+one the roster did not give, one from an older server, or one above
+2^63 − 1. Then start again at 0.
+Parts with the same `seq` make up one snapshot; when `seq` changes in
+between, or a cursor answers `invalid_request` after a change, start again at 0. Person references are never shown to clients. Space files
 staged or initialized before this bookkeeping existed gain it the next time
 the store opens them; their earlier members have no person reference.
 
