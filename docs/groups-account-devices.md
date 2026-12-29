@@ -54,6 +54,14 @@ comparison code.
 - Every request of a session looks its principal up again and refuses a
   revoked device or an inactive member (`crates/spaces-store/src/lib.rs:129-145`),
   so a revoked device's open session fails on its next request.
+- Every action, `RevokeDevice` included, needs a session, and a session
+  needs a login proof signed by the device key over a fresh server challenge
+  (`crates/spaces-core/src/wire.rs:378-405`;
+  `crates/mousse-spaces/src/dispatch.rs:886-1007`). A device that has deleted
+  its key cannot revoke itself today.
+- `TransferOwner` needs the successor's signed acceptance
+  (`spec/local-owner-transfer.md`), so it cannot complete with the successor
+  offline. Standalone Groups have no owner recovery.
 - `forget_device` (`crates/spaces-store/src/private.rs:1563-1580`) moves the
   member's private conversations to a new epoch **only if the revoked device
   had enrolled a seal key**. A device that never enrolled had no key record
@@ -108,8 +116,16 @@ comparison code.
   inbox** today: the slot carries a zero inbox id and no deposit token
   (§7.1-7.2, `account-trust-design.md:571-572`, `:600-603`). Inboxes exist
   only for manual pairings, and the helper consumes their mail itself
-  (removals; `crates/mousse-helper/src/engine/mailbox.rs:1-22`). Mail is at
-  most 8 KiB (`MAIL_ENVELOPE_MAX`, `docs/limits.md:376`).
+  (removals; `crates/mousse-helper/src/engine/mailbox.rs:1-22`).
+- **Plus storage rules** (`docs/phase34-design.md` §A.5-A.6). Mail is at
+  most 8 KiB and **expires after 30 days**. A directory slot holds one sealed
+  value of at most 4 KiB, can be written only by the endpoint that created
+  it, has **no time limit**, and goes only when its writer deletes it or
+  unlinks; deletions are durable and a deleted slot id never comes back.
+  Slots per endpoint are capped by a Plus setting
+  (`MOUSSE_PLUS_DIR_SLOTS_PER_ENDPOINT`). Slot reads are anonymous. Sealing
+  has no associated data (`pairmail.rs:13-15`), so any binding must be inside
+  the sealed bytes.
 - Phones are client apps (kind 0): each computer asks once before a phone
   gets access (§15), and phones get no inbox.
 
@@ -143,7 +159,9 @@ and adds any device a current list names.
   account identifier on every self-hosted server that opts in, and makes the
   server fetch or receive lists that expire every 24 hours. A self-hosted
   owner who chose a private server now trusts Plus for membership directly.
-  Rejected.
+  Rejected **for admission**. The same list check is reused below only to
+  bound how long a device the account dropped keeps access (freshness mode
+  F3), because nothing weaker meets the owner's rule for a stolen computer.
 
 ### (c) An account key on the person's devices
 
@@ -156,9 +174,9 @@ rejected that model (§12). Rejected.
 The reviewer's direction, made concrete:
 
 - The person's devices use the existing verified list to decide **which
-  computers to include**, and send the Group's address and a one-time
-  **device ticket** to each one through a **sealed, durable Plus mailbox**
-  between the two computers.
+  computers to include**, and leave the Group's address and a **device
+  ticket** for each one in a **sealed Plus directory slot** that only the two
+  computers can read and that has no time limit.
 - The Groups server learns nothing about accounts. It only adds a device
   that presents a ticket an active device of that member created, which is
   today's rule ("only the member's own device adds a device") moved in time.
@@ -166,279 +184,168 @@ The reviewer's direction, made concrete:
 
 ## Recommendation: (d)
 
+The default below is meant to meet the owner's rule as stated: every
+computer of the account is included, with no switch, and no computer keeps
+access after it signs out or is removed from the account. Each place where
+meeting the rule costs something is in "Deviations the owner may choose".
+
 ### Trust model, stated plainly
 
 - **With a Mousse ID, Plus decides which computers are the person's.** Plus,
   its operator, a thief of the account signing key, or whoever takes over
-  the account can add a computer it controls to the list. Every computer of
-  the member then sends that computer a ticket, and it joins every
-  account-included Group as that member, including private conversations
-  once it enrolls a seal key. This is the same exposure Net already accepts
-  for work access (§6.1), now extended to Groups content.
-- **Mitigations:** a separate per-computer setting, **Include my other
-  computers in my Groups** (decision 2), that a computer must have on before
-  it sends tickets; a notice on every device of the member and an entry in
-  the Group's device list ("added from your Mousse ID"); a Group owner can
-  turn tickets off for the whole Group; and the self-hosted server never
-  trusts Plus itself.
+  the account can add a computer it controls to the list. The person's
+  computers then leave it a ticket, and it joins every Group of that member,
+  including private conversations once it enrolls a seal key. This is the
+  exposure Net already accepts for work access (§6.1), extended to Groups
+  content. Every device of the member shows a notice and the Group's device
+  list marks the device "added from your Mousse ID"; that is how the person
+  finds out.
 - **Without a Mousse ID** nothing changes.
-- **Account recovery:** `key_changed` or a lost account stops new
-  inclusions until the person signs in again. Devices already added keep
-  working, because Groups keys do not depend on Plus. A malicious member
-  inserted before recovery stays a device until someone revokes it; the
-  notice is how the person learns of it.
+- **Account recovery:** `key_changed` or a lost account stops new inclusions
+  until the person signs in again. Under the default freshness mode (F3,
+  below) account-registered devices also stop being fresh and are suspended
+  until a list verifies again.
 - **Malicious Groups server:** can refuse, withhold or add devices, as today
-  (the server is already trusted with standalone membership). It learns no
-  account identifier.
+  (the server is already trusted with standalone membership).
 
-### Pieces
+### 1. Registration: every device of the member gets a tag
 
-**Membership record**, kept on every device of the member (no authority
-computer): `{group, member, connection descriptor, tag key, state}`. The
-descriptor is the existing connection record (origin, server fingerprint,
-trust mode, optional pin), never a bearer secret. The tag key is 32 random
-bytes made by the first device that turns inclusion on for that membership.
+A **membership record** is kept on every device of the member; there is no
+authority computer. It holds `{group, member, connection descriptor, tag
+key}`. The descriptor is the existing connection record (origin, server
+fingerprint, trust mode, optional pin), never a bearer secret.
 
-**Tag**: `HKDF(tag key, "spaces/account-tag/v1" ‖ endpoint id ‖ identity
-key)`, 16 bytes, for one computer of the list. Every device of the member
-computes the same tag for the same computer, so any of them can find,
-withdraw or revoke what another one did. The server sees only random-looking
-tags, different in every Group.
+The **tag** of a computer in one membership is
+`HKDF(tag key, "spaces/account-tag/v1" ‖ endpoint id ‖ identity key)`, 16
+bytes. Any device that holds the record computes the same tag for the same
+computer, so it can find, withdraw or remove what any other device did,
+even after that computer's own slots are gone.
 
-**Device ticket** (server): an active device of the member creates
-`IssueDeviceTicket{tag, hash, expires}`, with `hash = SHA-256(secret)` of a
-32-byte random secret. At most four open tickets per tag; expiry at most 14
-days (decision 5). The new computer opens with
-`Login::DeviceTicket{member, ticket, secret}` inside the signed proof; the
-server checks the hash, expiry, that the member is active and that tickets
-are allowed in the Group, binds the login key with `new_key`, records
-`tag → device`, consumes every ticket of that tag and opens the session. A
-retry with the same key and secret after a lost answer returns the same
-device.
+Registration, for the device that joins (or creates) the Group and for every
+device the member already has:
 
-**Account mail** (Net and Plus): a deposit token and mail key for each
-account pair of computers, as manual pairings have (`pairmail.rs`
-derivations, same pair secret), plus a typed purpose `groups` that the
-helper hands to the desktop instead of acting on itself. Plus stores the
-sealed bytes and cannot read them; only the two devices can derive the mail
-key, which also authenticates the sender as the other device of that pair.
-A Groups mail is `{group, member, descriptor, tag key, ticket, secret,
-issued by}` and fits well under 8 KiB.
+1. Right after a join or creation, the device makes the tag key (32 random
+   bytes) and calls `RegisterAccountDevice{tag, tag key id, revoke
+   statement}` on its session, where `tag key id = SHA-256(tag key)[..16]`.
+2. The server keeps one tag key id per member, **first registration wins**.
+   A device whose tag key id differs gets `tag_key_mismatch`: it takes the
+   tag key from another device's slot (§6) and registers again. Until then
+   it is an ordinary device, revocable by session as today.
+3. **Migration:** a member that already has several devices from add-device,
+   or a device that joined before this feature, registers the same way the
+   first time it runs with the feature and the server echoes it. A device
+   that is not on the person's account list (added by hand from a computer
+   with no Mousse ID) never registers and stays an ordinary device.
 
-This mail is the Groups-specific transport. It needs no Bridge grant and no
-work access, so it works when **Connect automatically to my other
-computers** is off. Eligibility: the sender and receiver are both kind 1 on
-the sender's current verified list; the sender's inclusion setting is on;
-the receiver is not blocked on the sender; the receiver accepts `groups`
-mail only from a computer on its own current list.
+So the original joining computer has a server-side tag like every other, and
+removing it from the account revokes it exactly like any other computer.
 
-### Flows
+### 2. Tickets that wait as long as the recipient needs
 
-1. **Turn inclusion on (once per membership).** After a join, or later from
-   the Group's device list, the device makes the tag key and the membership
-   record. Nothing goes to the server yet.
-2. **Include the others.** For each other computer X on the verified list
-   with no device for its tag: issue a ticket, then deposit a Groups mail to
-   X. Both steps go through a durable local outbox and retry until Plus or
-   the server accepts; issuing again for the same tag is harmless.
-3. **Redeem.** X reads its inbox on its next poll (default 300 s, and after a
-   network change), checks the sender is on its own list, stores the record
-   and redeems the ticket with a fresh key. It enrolls its seal key, then
-   repeats step 2 for any computer it sees with no device (so the record
-   spreads with no single source).
-4. **Later sign-ins.** The first device of the member that sees a new
-   computer on a list runs step 2 for it. Nobody needs to be online at the
-   same time: the mail waits on Plus, the ticket waits on the server.
+A ticket is a server row: `{id, member, issuer device, recipient tag,
+SHA-256(secret), state}`. There is **no time expiry**. It stays redeemable
+while all of these hold: the issuer device is active, the member is active,
+the recipient tag is not removed, and the ticket is not consumed or
+withdrawn. Each device of the member issues at most one open ticket per
+recipient tag, so a recipient that comes back after a year still finds one
+from any device that is still active.
 
-### Sign-out, removal and freshness
+The ticket secret travels only in the sealed slot from the issuer to that
+recipient (§6). Removal of the recipient from the account withdraws its
+tickets (§3). Removal of the issuer voids the issuer's tickets; the other
+devices' tickets remain.
 
-- **Signing out on this computer.** Before the Plus sign-out finishes, the
-  computer puts `RevokeDevice(self)` for every account-included Group in a
-  durable outbox, deletes its Groups keys, membership records and unsent
-  replies at once, and retries the revocations until each server answers.
-  Once the keys are deleted the computer cannot act in the Group, even while
-  a revocation is still undelivered.
+Example: A joins, leaves a ticket for B in A's slot for B, and goes offline.
+B comes back 15 days, or 15 months, later with A still offline: the slot is
+still there (slots have no time limit), the ticket is still open (A is still
+an active device), and B enrolls. If A had signed out in between, A's
+ticket is void and A's slots are deleted, but A's sign-out did not finish
+until another device of the member held a ticket for B or A was the last
+device (§5).
+
+### 3. Revocation that survives sign-out and restart
+
+At registration each device signs a **revoke statement**
+`{v:1, "spaces/revoke/v1", group, member, device}` with its device key and
+gives it to the server with `RegisterAccountDevice`; the device keeps its own
+copy. The statement can only revoke that one device, so it is safe to keep
+after every other key is gone.
+
+- **Signing out on this computer.** The computer, in this order and before
+  the Plus sign-out finishes: puts each Group's revoke statement in a durable
+  outbox; deletes its Groups device keys, seal keys, membership records and
+  unsent replies; deletes its Groups slots. From then on it cannot act in any
+  Group, even before a server hears of it. The outbox survives restarts and
+  sends `Login::RevokeStatement{statement}` to each server until a definite
+  answer. The server checks the signature against the device's stored key,
+  then runs the same path as `RevokeDevice` (drop requests,
+  `forget_device`), opens no session, and answers `revoked` again for any
+  repeat.
 - **Removed from another device** (`account.device.remove` at the pin, or
-  the dashboard). Any other device of the member that sees a list without X
-  revokes the device of X's tag and withdraws X's open tickets; the outbox
-  retries until done. X itself, when it sees it has been unlinked, does the
-  sign-out steps above.
-- **The gap, stated honestly.** If X is stolen and kept away from Plus, and
-  no other device of the member reaches the Group's server, X keeps access
-  until one does. Groups access does not depend on Plus being reachable, so
-  the 24-hour list deadline does not cover it. An enforceable bound needs a
-  **lease** (decision 4): an account-included device stays active only while
-  another device of the member renews it at least every N days
-  (`RenewDevices{tags, until}`, refused from the device itself). A lapsed
-  lease suspends the device like a revocation (sessions refused, private
-  epochs moved) until renewed. The cost: a person who uses one computer for
-  weeks while the others stay off loses that Group on it.
+  the dashboard). Every other device of the member that sees a verified list
+  without X calls `RemoveAccountDevice{tag of X}` on its session. That one
+  action withdraws X's open tickets and revokes the device bound to that
+  tag, atomically, and marks the tag removed. It is idempotent. X itself,
+  once it sees it was unlinked, runs the sign-out steps above.
+- **Private conversations.** `forget_device` moves the member's
+  conversations to a new epoch when the revoked device had enrolled a seal
+  key; a device that never enrolled had nothing sealed to it and changes no
+  epoch. Either way no later key reaches it.
 - **Existing sessions.** Each request rechecks the device, so a revoked
-  device's next request fails; live streams must close on revocation too
-  (to verify, see Tests). Replies X queued before sign-out are deleted
-  locally; any that reach the server later are refused.
-- **Private conversations.** Revoking a device that had enrolled a seal key
-  moves its member's conversations to a new epoch; one that never enrolled
-  had nothing sealed to it. Either way no later key reaches it.
-- **Leaving** uses the existing member departure: every device goes, open
-  tickets are dropped (as `device_requests` are pruned for inactive
-  members), and the next mail or open tells the other devices to delete the
-  record.
-- **The owner's last device.** The server refuses to revoke it. Sign-out
-  first lists every Group where this computer is the owner's only device and
-  asks for one of: include another computer of the account first (it then
-  holds a device, and the revocation goes through), transfer ownership
-  (`spec/local-owner-transfer.md`), delete the Group, or keep this computer
-  in the Group (it stays a device after sign-out; the person is told). A
-  Group whose owner is its only member works the same way.
+  device's next request fails; its live streams must close too.
 
-### State contract
+### 4. Freshness: how long a dropped computer can keep access
 
-Per membership and computer tag, on every device of the member:
+Honest sign-out above leaves no access at once. The hard case is a computer
+removed from the account while someone else holds it (stolen) and keeps it
+away from the person's other devices. Three modes:
 
-| State | Entered when | Next |
-|---|---|---|
-| none | X is not on the list, or inclusion is off | offered |
-| offered | a device issued a ticket and queued mail | redeemed, expired, withdrawn |
-| redeemed | the server bound X's key (`tag → device`) | revoked, suspended |
-| expired | the ticket passed `expires` unredeemed | offered (any device reissues while X is listed) |
-| withdrawn | X left the list before redeeming | none |
-| revoked | X left the list, signed out or was removed | none; a new link has a new endpoint id, so a new tag |
-| suspended | lease lapsed (only with leases) | redeemed (renewed), revoked |
-| departed | the member left the Group | terminal; the record is deleted |
+- **F3, the default: the server checks the account list.** Each
+  account-registered device binds its Net identity at registration (a new
+  Net typed record, `mousse-account-groups-device-v1`, in which the identity
+  key signs the Groups device key and Group id) and then presents, on every
+  open and whenever it gets a newer one, a verified Plus list naming it
+  (`RefreshAccountDevice{list, key chain}`). The server pins the account key
+  chain per member on first use, as Net devices do, refuses older orders,
+  and keeps `fresh until = not after + grace`. A device past `fresh until` is
+  **suspended**: no session, and no key record of a later private epoch is
+  sealed to it. A fresh list brings it back. A dropped computer therefore
+  loses access at most one list lifetime (24 h) plus the grace after removal,
+  even if no other device of the member ever comes online; a person who uses
+  one computer alone keeps access as long as that computer reaches Plus.
+  Cost: the server learns the account id and the whole Plus list (every
+  member statement and platform of the account, up to 64 devices), which
+  links the person across Groups and servers, and trusts Plus's key for
+  freshness (never for admission); a Plus outage longer than 24 h plus the
+  grace suspends the member's account devices in every Group, as it ends
+  account grants in Net (§5.3).
+- **F2: siblings renew a lease.** Another device of the member renews each
+  account device at least every N days; the server learns nothing about the
+  account. A person who uses one computer for longer than N days while the
+  others stay off loses access on it.
+- **F1: no bound.** A dropped computer keeps access until another device of
+  the member or a Group admin revokes it.
 
-Rules: every server action is idempotent by tag (issuing again adds a ticket
-up to the cap; withdrawing or revoking twice is a no-op). A redemption retry
-with the same key and secret returns the original device. Mail is
-deduplicated by `(group, member, ticket)`. A device that receives a mail for
-a membership it already holds only merges the tag key it lacks. Every
-outbox entry survives restarts and is dropped only on a definite answer. An
-interrupted binding (ticket issued, mail not sent; or mail sent, redemption
-lost) resolves by the next device that sees X listed with no device.
+F3 is the only mode that meets the rule both for a stolen computer and for a
+person who uses one computer alone. F2 and F1 are deviations (see below).
 
-### Privacy (what is shown, not more)
+### 5. Sign-out on the owner's last device
 
-- The Groups server learns: per-Group tags, each device's public key, which
-  devices came from tickets, ticket timing. It does not receive a Mousse ID,
-  account id, identity key or list. It can still correlate a person by
-  network address and timing, as today.
-- Plus learns that two computers of one account exchanged a mail of some
-  size at some time. It cannot read the Group, server address or ticket.
-- Devices of the account learn each other's Groups, as the rule requires.
+The server refuses to revoke the owner's last active device. Since every
+computer of the account is included, the owner normally has other devices.
+Sign-out handles the rest so that no access is kept:
 
-### Wire and store
-
-- Spaces feature `device-tickets` in `hello` field 3.
-- Wire (`spaces-core`): `Login::DeviceTicket{member, ticket, secret}`;
-  actions `IssueDeviceTicket`, `WithdrawDeviceTicket{tag}`, and, with
-  leases, `RenewDevices`. A Group setting `account_devices` (on by default,
-  decision 3) and, with leases, `device_lease_days`.
-- Store, created lazily so existing v2 files need no migration:
-  `device_tickets(id, member, tag, hash, expires)` and
-  `account_devices(device, tag UNIQUE, lease_until)`, both following the
-  member's departure.
-- Net (`mousse-net-core`, helper) and Plus: account mail for account computer
-  pairs, with purpose `groups`, behind a helper feature (`account-mail`).
-  This is the one change outside Spaces and the desktop.
-
-### Compatibility
-
-- **Old Groups server** (no `device-tickets`): no automatic inclusion. Keep
-  add-device with the comparison code. A live, code-free sibling approval
-  could never be guaranteed to converge, so it is not offered.
-- **Helper or Plus without `account-mail`:** same as an old server.
-- **New server, old client:** the old client never issues tickets; ticket
-  devices look like ordinary devices and can be listed and revoked.
-- **No Mousse ID:** nothing changes. **Hosted Groups:** unchanged.
-
-### What each part must do
-
-- **Desktop:** the setting, membership records, outbox, tags, sign-out flow
-  with the last-owner choices, notices, and revocation on list changes.
-- **mousse-spaces-client:** issue, redeem, withdraw and revoke tickets;
-  show ticket devices in `groups.devices`.
-- **Net helper:** account mail deposit, inbox and the `groups` purpose
-  handed to the desktop.
-- **Plus service:** accept deposit tokens for account computer pairs. It
-  never sees Group data.
-- **Android:** a client app, not a computer: it gets no inbox and needs
-  Allow per computer, so it is not included automatically in this design and
-  keeps add-device (decision 6).
-
-## Tests
-
-Focused, before broad runs:
-
-- Store: a ticket adds one device with the member's roles and channels;
-  refused when expired, withdrawn, consumed, over the cap, member inactive,
-  key already a device or bot or ever revoked, or tickets off in the Group;
-  a retry with the same key and secret returns the same device; another key
-  with a consumed secret is refused.
-- Revocation of a ticket device that had enrolled a seal key moves its
-  member's private conversations to a new epoch, and a key record sealed to
-  it is refused; one that never enrolled changes no epoch and still cannot
-  open.
-- Existing sessions: a revoked device's next request and its live stream
-  both stop.
-- Permission changes during enrollment: the member's role or channels change
-  between issue and redemption, and the new device gets the current ones;
-  tickets turned off in the Group between issue and redemption refuse it;
-  the member leaves between issue and redemption, and redemption fails.
-- Last owner: sign-out of the owner's only device offers the choices and
-  never leaves a half-revoked state.
-
-Client and end to end, with a Plus stand-in and helpers:
-
-- Disconnected: A joins and goes offline before B is online; B comes online
-  later, reads the mail and is added with A still offline.
-- Later sign-in: C links after the join while A and B are offline, then B
-  comes online and includes C.
-- Interrupted binding: crash after issue before mail, and after redemption
-  before the answer; both resolve without a duplicate device.
-- Sign-out: the signed-out computer's delayed replies are refused, its keys
-  are gone at once, and its revocations go through when the server returns.
-- Removal from another device revokes X in every included Group.
-- Mixed versions: old server, helper without account mail, old client.
-- No Mousse ID: add-device with the code is unchanged, and no mail is sent.
-- Inclusion setting off on a computer: it sends no tickets.
-
-## Decisions for the owner
-
-1. **Accept Plus as the authority for "which computers are mine" in
-   standalone Groups.** Plus, its operator or an account takeover could add
-   a computer that joins every included Group. This is required by the rule
-   as written; the alternative is one Allow on an existing computer per new
-   computer (like phones, §15), which breaks "no extra approval".
-2. **The inclusion setting:** on by default (proposed), separate from
-   **Connect automatically to my other computers**.
-3. **Group owners may turn account devices off for their Group** (proposed:
-   yes, on by default).
-4. **Leases:** off (proposed for the first version, with the stolen-computer
-   gap stated in the UI), or on with N days.
-5. **Ticket lifetime:** 14 days proposed; any device reissues while the
-   computer stays listed.
-6. **Phones:** keep add-device for Android (proposed), or design phone
-   inclusion separately.
-7. **Sign-out with the owner's last device:** the four choices above, with
-   "keep this computer in the Group" allowed.
-
-## Risks
-
-- Depends on a Net and Plus change (account mail) outside this repository.
-- Plus becomes able to admit a device into standalone Groups through the
-  person's own computers; the notice is the main detection.
-- Without leases, a stolen computer kept off Plus keeps access until another
-  device of the member reaches the server.
-- Two ways to add a device (tickets and add-device) to keep
-  revocation-correct.
-
-## Adjacent defects (not designed here)
-
-- Signing out of Mousse ID revokes nothing in standalone Groups
-  (`groups/hosted.rs:696-698`); a small fix on its own.
-- Live streams on revocation are not shown to close; covered by a test above
-  and worth checking separately.
-- The access log's `Device` entry (`crates/groups-log/src/entry.rs:57-63`)
-  cannot be authorized by a ticket yet; needed before the log gates content.
-- The pinned Net revision is not on Net `main`.
-- Closed-account cleanup is tracked separately in issue i408.
+1. **Another computer of the account is listed but has not redeemed yet.**
+   Sign-out completes locally (keys deleted); the revoke statement waits in
+   the outbox and is accepted once that computer redeems its ticket. This
+   computer is still an active device on the server until then, so its
+   ticket for the other computer stays valid.
+2. **No other computer, and other members exist.** Sign-out asks for
+   `TransferOwner` to another member first; it needs the successor's
+   acceptance, so sign-out waits for it or is cancelled.
+3. **No other computer, and the owner is the only member.** Sign-out deletes
+   the Group (with a confirmation), or is cancelled.
+4. **Forced unlink** (dashboard, account deleted, `key_changed`), which
+   cannot ask: the computer deletes its keys as in sign-out. In cases 2 and 3
+   the Group is left with no usable owner device and no recovery. That loss
+   is the cost of keeping no access; keeping the owner key is a deviation.
