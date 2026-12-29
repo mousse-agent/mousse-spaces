@@ -7,6 +7,7 @@ pub mod genesis;
 pub mod local;
 pub mod owner;
 pub mod private;
+pub mod reactions;
 pub mod requests;
 mod signer;
 pub use signer::{Purpose, SpaceRecord, SpaceSigner};
