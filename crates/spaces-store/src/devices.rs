@@ -2,9 +2,8 @@
 //! of the same member approves. Requests are short-lived and never grant
 //! access on their own.
 use crate::{
-    apply::{capacity, new_key},
-    exchange::RemoteSession,
-    Connection, Error, Id, Principal, Result, Service, Session,
+    apply::new_key, exchange::RemoteSession, Connection, Error, Id, Principal, Result, Service,
+    Session,
 };
 use rusqlite::{params, OptionalExtension, TransactionBehavior::Immediate};
 use spaces_core::{
@@ -15,9 +14,13 @@ use spaces_core::{
 
 /// A request is open for ten minutes.
 pub const REQUEST_LIFETIME: u64 = 600_000;
-const MAX_REQUESTS: usize = 64;
 /// Devices listed for one member, including revoked ones.
 pub const MAX_LISTED: u64 = 64;
+/// Open requests in one `device.list` reply: the member's newest. A Group
+/// keeps any number, but the reply has no cursor for them and must fit one
+/// frame for older clients too. Older ones show as newer ones are approved
+/// or expire, which every request does within ten minutes.
+pub const LISTED_REQUESTS: u64 = 64;
 
 /// One of the caller's own devices.
 #[derive(Clone, Debug, PartialEq)]
@@ -148,7 +151,6 @@ impl Service {
                 Some((id, owner, expires)) if owner == *member => (id, expires),
                 Some(_) => return Err(Denied.into()),
                 None => {
-                    capacity(&tx, "SELECT count(*) FROM device_requests", MAX_REQUESTS)?;
                     let id = crate::random_id()?;
                     let expires = integer(now.checked_add(REQUEST_LIFETIME).ok_or(Limit)?)?;
                     tx.execute(
@@ -218,9 +220,10 @@ impl Session<'_> {
                 });
             }
             let mut query = db.prepare(
-                "SELECT id,applicant,expires FROM device_requests WHERE member=? ORDER BY id",
+                "SELECT id,applicant,expires FROM (SELECT * FROM device_requests WHERE member=?
+                 ORDER BY expires DESC,id LIMIT ?) ORDER BY id",
             )?;
-            let mut rows = query.query([id])?;
+            let mut rows = query.query(params![id, integer(LISTED_REQUESTS)?])?;
             while let Some(row) = rows.next()? {
                 requests.push(DeviceRequest {
                     id: row.get(0)?,
