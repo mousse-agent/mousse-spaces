@@ -292,7 +292,17 @@ Server (`mousse-spaces`, `spaces-store`):
 - Rule 5 on every read path (table below).
 - Page `role.list`, `right.read` and `private.list` instead of `Limit` (`dispatch.rs:1241`, `:1254`).
 - Parts upload and read (section 7).
-- Set the `user_version` mark on the first over-cap write.
+- **Message identity from W on**, not only from L. `exchange.rs:1178-1183` (bot receipts) and `:1211-1216`
+  (retries) compare only the message digest and the stored v1 annotation, so an extension added in W would
+  otherwise retry silently with different mentions. W stores and compares
+  `identity = SHA-256("mousse-spaces-message-identity-v1" || lead-in digest || slot(annotation) ||
+  slot(extension) || slot(body record))`. In it, `slot(x)` is the byte `0x00` when the record is absent and
+  `0x01 || SHA-256(x)` when present, always in that order. A `send` carries at most one record of each kind (a
+  second one is `invalid_request`). The extension's mentions must be strictly increasing and disjoint from the v1
+  annotation's (a duplicate is `invalid_request`). Rows stored before W have no extension or body, so their
+  identity is computed with absent slots and nothing is backfilled. The same identity goes into bot receipts,
+  retention tombstones (`retention::purged`) and outbox reconciliation.
+- **Format floor** (section 7.4) raised to `W` in the same transaction as the first over-cap write.
 - Echo `unbounded-v1` only when all of this is in.
 
 Writers (`spaces-client`, `mousse-spaces-client`, then the apps) go over an old cap only on a connection with the
@@ -319,19 +329,18 @@ fit one `send` frame, and 12 of them must fit one history page.
 - **Lead-in.** The author signs a `mousse-spaces-message-v1` record whose text is a lead-in: the start of the
   body, cut at a character boundary, plus a final line such as "… continued (update Mousse to read the rest)".
   It is ≤ 16 KiB and every old reader verifies it.
-- **Body record.** The author also signs a `mousse-spaces-message-body-v1` record containing group, channel,
-  message ID, the lead-in digest, the body length and `head`. `head` is the start of a hash chain over the
-  body's parts: `h_n = SHA-256(part_n)` and `h_i = SHA-256(part_i || h_{i+1})`. Each part is checked as it
-  arrives, so a missing, swapped, reordered or truncated part fails at that part.
-- **Identity.** The message's identity becomes `SHA-256(lead-in digest || annotation digest || extension digest
-  || body record digest)`, and it is stored and compared wherever the message digest is today:
-  - retry conflicts (`spaces-store/src/exchange.rs:1207-1216`, which already treat the annotation as identity);
-  - bot reply receipts (`:1175-1184`);
-  - retention tombstones (`retention::purged`);
-  - client outbox reconciliation (`outbox::sent`).
-
-  The outbox record (`RECORD` 19,000 B, `spaces-client/src/lib.rs:897`) keeps the body by reference to a file
-  beside it. A retry with another body is `id_conflict`, never a silent second version.
+- **Body record.** The author also signs a `mousse-spaces-message-body-v1` record {group, channel, message ID,
+  lead-in digest, length, count, head}.
+  - **Signer:** a reader and the server accept the body record only if it is signed by the lead-in's author
+    (`Message.author`) and names the lead-in's group, channel and ID and its SHA-256.
+  - **Lead-in matches body:** the lead-in text must be exactly a prefix of the body, cut at a character
+    boundary, followed by the fixed continuation line. The server checks this at commit and readers check it on
+    load, so a lead-in cannot say something other than the body.
+- **Parts and chain** (section 7.3 gives the exact rules): the body's UTF-8 bytes in canonical parts, chained
+  from the last part back to `head`. The sender computes the chain before uploading, the server recomputes it
+  before commit, and readers check each part as it arrives.
+- **Identity**: the W identity (section 5, Stage W) with the body slot filled. A retry with another body is
+  `id_conflict`, including after retention purged the original.
 - **Who sees what.**
   - The body record is sent only to `long-body-v1` connections (history row field 6, event field 8).
   - Old readers and `unbounded-v1`-only readers see one row: the author's signed lead-in, with its explicit line.
@@ -346,28 +355,80 @@ It also costs N sequences, N notifications and N retry identities.
 
 ## 7. Parts: upload, read, lifetime and resources
 
-**Upload** (generalizes `command.part`; Stage W for large annotations, extensions and commands, Stage L for
-bodies):
-- `part` {1: digest or chain head, 2: offset, 3: ≤ `COMMAND_PART` bytes}.
-- Each reply carries the bytes held. That is the backpressure: a client sends the next part only after the reply.
+### 7.1 Upload
+
+Upload generalizes `command.part`. It is used from Stage W for large annotations, extensions, commands and key
+records, from Stage L for bodies, and from S2 for sealed parts.
+- `part` {1: upload ID (the digest, or the chain head for bodies), 2: offset, 3: ≤ `COMMAND_PART` bytes}.
 - An upload is bound to its connection, its Group and the signed item that will name it. Using it for anything
   else is `invalid_request`.
 
-**Read** is object-bound, not a digest fetch:
-- `part.read` {channel, sequence, which record, offset} returns up to `FRAME - 1024` bytes.
-- On every read the server checks again that this connection's member may read that channel now, that the
-  sequence is above the retention floor and not deleted, and that the record exists.
-- Gone or purged answers the floor reply, never stale bytes.
-- Parts are never shared across Groups, and nothing is looked up by digest alone, so a digest leaks nothing.
+### 7.2 Typed references and reads
 
-**Lifetime and resources.** Runaway use is prevented by design, not by caps:
-- Uploads stream to a per-Group spool file on disk, never into memory.
-- An upload is deleted when its connection closes, when it is idle longer than the pass lifetime, or when it is
+A large record is named by a typed reference, never fetched by bare digest. Every `part.read` rechecks the
+reference's own rule:
+
+| Kind | Reference | Authorization, rechecked on every read |
+|---|---|---|
+| 1 message record (annotation, extension, body) | {channel, sequence, record, identity} | the member may read the channel now; the sequence is above the floor and not deleted |
+| 2 private reply record or sealed part (S2) | {conversation, sequence, record, identity} | the member reads the conversation at that sequence (as `private.open`) |
+| 3 owner entry part (S2) | {owner, stream, sequence, entry hash} | the connection's member is the owner (as `owner.load`, `spaces-core/src/wire/owner.rs:191-207`) |
+| 4 key record | {conversation, epoch, record digest} | the member reads the conversation (as `private.open`) |
+
+- `part.read` {reference, offset} returns up to `FRAME - 1024` bytes. Body parts are returned whole, with the
+  next link (section 7.3).
+- **Deletion during download:** if the object is deleted, purged or no longer readable between two reads, the next
+  read answers the floor reply or `access_denied`. The reader discards what it holds and shows the item as
+  removed. A reference whose identity no longer matches is `gone`.
+- Nothing is shared or looked up across Groups, so a digest leaks nothing.
+
+### 7.3 Canonical parts and the chain
+
+- **Boundaries:** the body's UTF-8 bytes (length ≥ 1) are cut into parts of exactly `COMMAND_PART` bytes, the
+  last one 1..`COMMAND_PART`. Then `count = ceil(length / COMMAND_PART)`. Any other split is refused. Parts are
+  byte slices; only the lead-in is cut at a character boundary.
+- **Chain:** `h_i = SHA-256("mousse-spaces-body-part-v1" || i || count || part_i || h_{i+1})` for `i < count-1`,
+  and the last link is `h_{count-1} = SHA-256(domain || count-1 || count || part_{count-1})`. The index and count
+  in every link stop truncation and reordering. `head = h_0`.
+- **The sender** holds the whole body locally (the outbox file), computes the links back to front once, then
+  uploads front to back.
+- **The server**, after the last part, recomputes the chain from the spool. It commits only if `head`, `count`
+  and `length` match the signed body record, and stores each `h_{i+1}` beside its part.
+- **Next-link delivery:** the reply for part `i` carries `part_i` and `h_{i+1}`. The reader checks
+  `h_i = SHA-256(domain || i || count || part_i || h_{i+1})` and keeps `h_{i+1}` for the next part.
+- **Terminal check:** at `i = count-1` there is no next link, and the bytes received must equal `length`.
+
+### 7.4 Format floor (rollback safety)
+
+`files.rs:110-117` accepts only `user_version` 1 and 2..=5. `rights.rs:61` and the limits initialisation
+(`limits.rs:155-157`) rewrite it while keeping only the rights mark. So one mark cannot protect each later format.
+- **A monotonic minimum reader format per Group file**: legacy 0, W 1, L 2, S1 3, S2 4. It is stored as
+  `user_version = base + 16 × floor`; `base` is today's value, keeping the rights mark.
+- It is raised in the same transaction as the first write that needs it, and never lowered.
+- Every code path that writes `user_version` (file creation, `rights::ensure`, limits initialisation, admission
+  setup) goes through one helper that keeps `max(floor)` and the rights mark.
+- A build refuses a file whose floor is above what it reads. Builds from before this plan refuse any value with a
+  floor, because `files.rs` already refuses unknown versions.
+
+### 7.5 Lifetime and resources (owner decision: no size caps, no free-disk floor)
+
+- **Streaming:** uploads stream to a spool file per upload on disk, never into memory. Parts are separate small
+  writes, so uploads from different connections progress independently (fair staging) and one large upload never
+  blocks another.
+- **Backpressure:** each `part` reply carries the bytes held, and a client sends the next part only after it.
+- **Progress deadline:** an upload that makes no progress for 60 seconds is dropped (a liveness deadline, not a
+  size limit). Uploads are also dropped when the connection closes, when they are cancelled, or when they are
   committed or refused.
-- On server start, every spool file left over from a crash is deleted; only committed data counts.
-- If the disk is full, the reply is `storage_unavailable` (an existing code), the upload is discarded and nothing
-  is committed.
-- Committed bodies and extensions follow the message's retention and deletion.
+- **Crash recovery:** on start, every spool file is deleted; only committed data counts.
+- **Disk full:**
+  - the current part is answered `storage_unavailable` and that upload is discarded;
+  - committed data is untouched, because the spool is separate from the store and store writes are transactional;
+  - the client keeps the draft and retries with jittered exponential backoff, so there is no retry storm and no
+    data loss.
+- **Committed data:** bodies, extensions and parts follow the message's retention and deletion.
+- **Remaining risk, accepted by the owner:** with no caps, members who may write can fill the server's shared
+  disk. The effect is `storage_unavailable` for every writer of that server until space is freed (retention,
+  deletion, or more disk). Reads keep working.
 
 ## 8. Sealed content: stages S1 and S2
 
@@ -568,8 +629,14 @@ Each of L, S1 and S2 needs its own approval.
   - Bodies are read with a paged op over `part.read`.
   - Desktop's `SPACES_MAX_BODY` 16 KiB (`src/mms/groups/hosted/engineTransport.ts:7` in the desktop repo) bounds
     only Plus control calls, never Group traffic, so it needs no change.
-  - The 64 MiB input bound (`lib.rs:25`, `main.rs:68`) stays as a memory guard on one JSON operation. A long body
-    is sent by a streamed op whose parts go straight to the spool upload, so no message is bounded by it.
+  - The 64 MiB input bound (`lib.rs:25`, `main.rs:68`; refused at `lib.rs:505`, `:520`) stays as a memory guard
+    on one JSON operation. Every input that can grow without bound gets a streamed op and a durable reference:
+    `groups.draft.begin` / `groups.draft.part` / `groups.draft.commit`. They write a field (mentions first in W,
+    then role and right members, private readers, bodies in L) into a draft file in the profile's outbox
+    directory, and the ordinary op names that draft by ID.
+  - The outbox record (`RECORD` 19,000 B, `spaces-client/src/lib.rs:898`, read at `:942-955`) keeps the signed
+    lead-in and v1 annotation inline. It holds the extension, body and other large signed records by reference
+    {kind, digest, length} to files beside it. A retry resends the referenced bytes exactly (same identity).
 
 ### 9.4 Tests
 
@@ -591,9 +658,19 @@ Run focused tests first; reuse `spaces-store/tests/old_client.rs` (frozen old ch
 - **Mixed versions**: new client with an old-server fixture (refuses locally, keeps its socket and draft); old
   client with a new server (fixtures below); reconnect from an echoing to a non-echoing server between compose
   and send.
-- **Downgrade**: an older store build refuses a Group file with the over-cap mark; a file without it still opens.
-- **Retry**: a resend after reconnect with the same body commits once; one with a changed annotation, extension or
-  body is `id_conflict`, including after retention purged the original.
+- **Rollback pairs**: for every pair (file at floor k, build that reads floor j), the build opens the file only
+  when j ≥ k; a pre-plan build refuses every floored file. Rights and limits initialisation keep the floor (open a
+  floored file, add a role, reinitialise limits, check the floor is unchanged).
+- **Retry identity (from W)**: a resend after reconnect with the same records commits once. A resend that adds,
+  drops or changes the extension (or, in L, the body) is `id_conflict`, including after retention purged the
+  original, and for a bot's reply receipt. Two extensions in one `send`, or a mention in both records, is
+  `invalid_request`.
+- **Parts**: a non-canonical split, a wrong index or count in a link, a missing terminal or a length mismatch is
+  refused; deletion or loss of access between two `part.read` calls stops the next one; an owner-entry or
+  key-record reference is refused for a non-owner or non-reader.
+- **Resources**: a stalled upload is dropped at its deadline; a cancelled or crashed upload leaves no spool file;
+  a full disk returns `storage_unavailable` to the uploader, keeps committed data intact, and the client backs off
+  with jitter; two concurrent large uploads both progress.
 - **L**: a 16 KiB + 1 and a 1 MiB body round trip. A swapped, missing, reordered or truncated part fails at that
   part. Old and `unbounded-v1`-only decoders read the lead-in row.
 - **Old-decoder fixtures in CI**: encoded replies of a Stage W server for an undeclared connection (history page,
