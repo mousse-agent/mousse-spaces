@@ -2,7 +2,7 @@ mod common;
 
 #[cfg(unix)]
 use common::protect;
-use common::{key, lan_ip, serve, serve_lan, serve_lan_as, serve_lan_relayed, Relay};
+use common::{key, lan_ip, serve, serve_lan, serve_lan_as, serve_lan_relayed, Loopback, Relay};
 use serde_json::{json, Value};
 use spaces_client::Trust;
 use spaces_core::{wire::Action, Command, Selection};
@@ -2802,6 +2802,223 @@ async fn own_messages_from_other_devices_are_not_unread() {
     for (p, _) in [desk, laptop, sam] {
         close(p);
     }
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+/// A Group with Mina (key 3) and Jo (key 4), in a store that outlives its
+/// server so the server can stop and start again at the same address.
+fn atlas_with_jo(data: &Path) -> spaces_store::Created {
+    let mut store = Service::open(data).unwrap();
+    let g = store.create(&key(3), [1; 16], "Atlas", "Mina").unwrap();
+    let admit = Command::Admit {
+        display: "Jo".into(),
+        key: key(4).public_key(),
+        admin: false,
+    };
+    store
+        .session(g.group, &key(3))
+        .unwrap()
+        .apply([2; 16], 1, admit)
+        .unwrap();
+    g
+}
+
+/// The reply to one request, and the pushed events written before it.
+fn answer(p: &mut Pipe, op: &str, input: &Value) -> (Vec<Value>, Value) {
+    tokio::task::block_in_place(|| {
+        p.write(op, input);
+        let mut events = Vec::new();
+        loop {
+            let frame = p.next_frame();
+            if frame.get("ev").is_some() {
+                events.push(frame);
+            } else {
+                assert_eq!(frame["re"], p.1, "{frame}");
+                return (events, frame);
+            }
+        }
+    })
+}
+
+/// Pushed events up to and including the first that `last` accepts.
+fn events_until(p: &mut Pipe, last: impl Fn(&Value) -> bool) -> Vec<Value> {
+    tokio::task::block_in_place(|| {
+        let mut events = Vec::new();
+        loop {
+            let frame = p.next_frame();
+            assert!(frame.get("ev").is_some(), "{frame}");
+            let done = last(&frame);
+            events.push(frame);
+            if done {
+                return events;
+            }
+        }
+    })
+}
+
+/// The channel's unread count read three ways: `groups.channels.info`,
+/// `groups.info` and `groups.list`. Pushed events in between are skipped.
+fn unread_everywhere(p: &mut Pipe, target: &Value) -> [Value; 3] {
+    let channel = answer(p, "groups.channels.info", target).1;
+    let info = answer(p, "groups.info", &json!({"groupId":target["groupId"]})).1;
+    let listed = answer(p, "groups.list", &json!({})).1;
+    [
+        channel["result"]["unread"].clone(),
+        info["result"]["channels"][0]["unread"].clone(),
+        listed["result"]["groups"][0]["channels"][0]["unread"].clone(),
+    ]
+}
+
+fn is_message(head: &'static str) -> impl Fn(&Value) -> bool {
+    move |ev| ev["reason"] == "message" && ev["head"] == head
+}
+
+fn ended(ev: &Value) -> bool {
+    ev["reason"] == "ended"
+}
+
+/// The member's own message never adds to unread, however late its event
+/// comes: when the connection drops before the event is written and a
+/// reconnect replays it, or when the read has already moved past it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_late_event_for_an_own_message_adds_no_unread() {
+    let profile = tempfile::tempdir().unwrap();
+    let dir = profile.path();
+    #[cfg(unix)]
+    protect(dir, 0o700);
+    let data = tempfile::tempdir().unwrap();
+    let g = atlas_with_jo(data.path());
+    let server = Loopback::new();
+    let store = || Service::open(data.path()).unwrap();
+    let (e, stop, task) = server
+        .serve("127.0.0.1:0".parse().unwrap(), store(), key(2).public_key())
+        .await;
+    let addr = e.address.loopback().unwrap();
+    provision(dir, &e, 9, &[(g.group, 3)]);
+    // Each pushed event waits 1.5 s before it is written.
+    let mut p = Pipe::start_with_env(
+        dir,
+        &[("MOUSSE_SPACES_STDIO_TEST_EVENT_DELAY_MS", "1500".into())],
+    );
+    p.hello();
+    let handle =
+        answer(&mut p, "groups.list", &json!({})).1["result"]["groups"][0]["groupId"].clone();
+    let general = hex::encode(g.general);
+    let target = json!({"groupId":handle,"channelId":general});
+    assert!(answer(&mut p, "groups.open", &target).1["result"].is_object());
+    let watch = |after: &str| {
+        json!({"groupId":handle,"channelIds":[general],"resume":true,"readSync":true,
+            "cursors":{general.clone(): after}})
+    };
+    assert!(answer(&mut p, "groups.watch", &watch("0")).1["result"].is_object());
+    let send = |p: &mut Pipe, id: &str| {
+        let send = json!({"groupId":handle,"channelId":general,"clientMessageId":id,
+            "text":"mine","mentions":[]});
+        answer(p, "groups.send", &send).1
+    };
+
+    // The send is taken; the connection drops before its event is written.
+    assert_eq!(send(&mut p, "own-1")["result"]["sequence"], "1");
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    let lost = events_until(&mut p, ended);
+    assert!(!lost.iter().any(|ev| ev["reason"] == "message"), "{lost:?}");
+
+    // Back online: the catch-up and the replayed event add nothing.
+    let (_, stop, task) = server.serve(addr, store(), key(2).public_key()).await;
+    assert_eq!(unread_everywhere(&mut p, &target), [0, 0, 0]);
+    assert!(answer(&mut p, "groups.watch", &watch("0")).1["result"].is_object());
+    events_until(&mut p, is_message("1"));
+    assert_eq!(unread_everywhere(&mut p, &target), [0, 0, 0]);
+
+    // The read moves past the next own message (on another of Mina's
+    // sessions) before its event is written here.
+    assert_eq!(send(&mut p, "own-2")["result"]["sequence"], "2");
+    let mina_key = key(3);
+    let mut mina = e.open(&mina_key, g.group).await.unwrap();
+    assert_eq!(mina.advance_read(g.general, 2).await.unwrap(), Some(2));
+    events_until(&mut p, is_message("2"));
+    assert_eq!(unread_everywhere(&mut p, &target), [0, 0, 0]);
+
+    // Someone else's message still counts.
+    let jo_key = key(4);
+    let mut jo = e.open(&jo_key, g.group).await.unwrap();
+    say(&mut jo, g.general, "one").await;
+    events_until(&mut p, is_message("3"));
+    assert_eq!(unread_everywhere(&mut p, &target), [1, 1, 1]);
+
+    drop((mina, jo));
+    close(p);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+/// Another member's message written while this device was disconnected
+/// counts exactly once: the catch-up, the replayed event, a second replay
+/// and later live events never add it again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_message_missed_during_a_disconnect_counts_once() {
+    let profile = tempfile::tempdir().unwrap();
+    let dir = profile.path();
+    #[cfg(unix)]
+    protect(dir, 0o700);
+    let data = tempfile::tempdir().unwrap();
+    let g = atlas_with_jo(data.path());
+    let server = Loopback::new();
+    let store = || Service::open(data.path()).unwrap();
+    let (e, stop, task) = server
+        .serve("127.0.0.1:0".parse().unwrap(), store(), key(2).public_key())
+        .await;
+    let addr = e.address.loopback().unwrap();
+    provision(dir, &e, 9, &[(g.group, 3)]);
+    let mut p = Pipe::start(dir);
+    p.hello();
+    let handle =
+        answer(&mut p, "groups.list", &json!({})).1["result"]["groups"][0]["groupId"].clone();
+    let general = hex::encode(g.general);
+    let target = json!({"groupId":handle,"channelId":general});
+    assert!(answer(&mut p, "groups.open", &target).1["result"].is_object());
+    let watch = |after: &str| {
+        json!({"groupId":handle,"channelIds":[general],"resume":true,"readSync":true,
+            "cursors":{general.clone(): after}})
+    };
+    assert!(answer(&mut p, "groups.watch", &watch("0")).1["result"].is_object());
+    assert_eq!(unread_everywhere(&mut p, &target), [0, 0, 0]);
+
+    // The server restarts; Jo writes before this device reconnects.
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    events_until(&mut p, ended);
+    let (_, stop, task) = server.serve(addr, store(), key(2).public_key()).await;
+    let jo_key = key(4);
+    let mut jo = e.open(&jo_key, g.group).await.unwrap();
+    say(&mut jo, g.general, "one").await;
+    assert_eq!(unread_everywhere(&mut p, &target), [1, 1, 1]);
+
+    // The reconnect replays it: still one.
+    assert!(answer(&mut p, "groups.watch", &watch("0")).1["result"].is_object());
+    events_until(&mut p, is_message("1"));
+    assert_eq!(unread_everywhere(&mut p, &target), [1, 1, 1]);
+    // A second watch replays it again alongside the first: still one.
+    assert!(answer(&mut p, "groups.watch", &watch("0")).1["result"].is_object());
+    events_until(&mut p, is_message("1"));
+    assert_eq!(unread_everywhere(&mut p, &target), [1, 1, 1]);
+
+    // One more live event, for an own message: still one.
+    let send = json!({"groupId":handle,"channelId":general,"clientMessageId":"own-1",
+        "text":"mine","mentions":[]});
+    assert_eq!(
+        answer(&mut p, "groups.send", &send).1["result"]["sequence"],
+        "2"
+    );
+    assert_eq!(unread_everywhere(&mut p, &target), [1, 1, 1]);
+    // Jo's next message adds exactly one.
+    say(&mut jo, g.general, "two").await;
+    assert_eq!(unread_everywhere(&mut p, &target), [2, 2, 2]);
+
+    drop(jo);
+    close(p);
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
 }
