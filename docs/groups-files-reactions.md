@@ -176,12 +176,18 @@ The mention row carries the file record. The proof rechecked before a reply bind
 again. Images go to the model as images where the model supports it; text files as quoted text; other files by name
 and type only. File content is untrusted.
 
-## Needed from Plus
+## Plus (answered, mousse-plus main 367d8c5 with #257)
 
-- Nothing new for storage under D3: bytes live in the Group file, so move and deletion cover them. Spaces volumes
-  have no backups today; a later backup of the Group file would carry them. Larger Group files are the cost.
-- Confirm the hosted route allows a second long-lived connection per device.
-- A full or failing disk answers `storage_unavailable` after sign-in; the message stays unsent. No quota refuses it.
+- **Storage (D3):** no Plus code change. Plus never opens, copies or size-checks Group files. A host move copies the
+  whole Spaces volume (`cp -a`, services stopped), so it needs target disk in proportion to all Group bytes. Placement
+  reads only the volume's free disk, so a host fills by use.
+- **Backups:** Plus backs up Postgres only. Spaces volumes have no backup, and restoring an older Group file is
+  unsupported (it could revive revoked access). Whether larger files need a backup is an owner and operations
+  decision, not part of this contract.
+- **Second connection (D4):** the hosted route is a plain reverse proxy with no connection, size or timeout limits,
+  and Plus does not track connections. **The node** must let one device hold two sessions at once.
+- **Full disk:** answers `storage_unavailable` after sign-in, and the message stays unsent. No quota refuses it. Where
+  the Spaces volume shares a disk with Postgres, a full disk also stops Plus; that is an operator risk.
 
 ## Order of work
 
