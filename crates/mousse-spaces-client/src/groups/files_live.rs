@@ -1181,3 +1181,118 @@ async fn a_message_larger_than_a_frame_comes_back_alone_and_paging_moves_past_it
     stop.send(()).unwrap();
     server.await.unwrap().unwrap();
 }
+
+/// The desktop's page rules hold when files-v1 trims the server's pages:
+/// an `open` with `after` answers every new message up to `head` or
+/// `limit`, never part; `open` and `history` are contiguous up to `head` or
+/// `before - 1` and never empty while older messages remain; at most 12.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn page_rules_hold_when_large_file_records_trim_the_server_pages() {
+    let data = tempfile::tempdir().unwrap();
+    let mut store = Service::open(data.path()).unwrap();
+    let g = store.create(&key(3), [1; 16], "Atlas", "Mina").unwrap();
+    drop(store);
+    let (endpoint, stop, server) = serve(Service::open(data.path()).unwrap()).await;
+    let root = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    common::protect(root.path(), 0o700);
+    let mut mina = Profile::open(
+        root.path(),
+        [9; 16],
+        endpoint.clone(),
+        vec![Enrollment {
+            group: g.group,
+            signer: Box::new(key(3)),
+        }],
+    )
+    .unwrap();
+    let general = hex::encode(g.general);
+    let listed = call(&mut mina, Operation::List, json!({})).await.unwrap();
+    let handle = listed["groups"][0]["groupId"].as_str().unwrap().to_owned();
+    // 1-5 and 8-9 plain; 6 and 7 each with about 150 KiB of signed record
+    // (long names, so its JSON still fits one bridge frame): no server page
+    // holds both.
+    const COPIES: usize = 480;
+    let long = "n".repeat(255);
+    for seq in 1..=9u64 {
+        let token = format!("p-{seq}");
+        let body = if seq == 6 || seq == 7 {
+            let up = upload(&mut mina, &handle, &general, &long, b"x").await;
+            json!({"groupId": handle, "channelId": general, "clientMessageId": token,
+                "text": "", "mentions": [], "files": vec![up.as_str(); COPIES]})
+        } else {
+            json!({"groupId": handle, "channelId": general, "clientMessageId": token,
+                "text": format!("m{seq}"), "mentions": []})
+        };
+        let sent = call(&mut mina, Operation::Send, body).await.unwrap();
+        assert_eq!(sent["sequence"], json!(seq.to_string()));
+    }
+    let seqs = |page: &Value| -> Vec<u64> {
+        let rows = page["messages"].as_array().unwrap();
+        assert!(rows.len() <= 12, "{} rows", rows.len());
+        rows.iter()
+            .map(|m| m["sequence"].as_str().unwrap().parse().unwrap())
+            .collect()
+    };
+    let open = |after: Option<&str>| {
+        let mut req = json!({"groupId": handle, "channelId": general});
+        if let Some(after) = after {
+            req["after"] = json!(after);
+        }
+        req
+    };
+
+    // Without `after`: short (the server page stops before 6) but contiguous
+    // up to head and not empty.
+    let first = call(&mut mina, Operation::Open, open(None)).await.unwrap();
+    assert_eq!(first["head"], json!("9"));
+    let shown = seqs(&first);
+    assert!(!shown.is_empty() && shown.len() < 9, "{shown:?}");
+    assert_eq!(*shown.last().unwrap(), 9);
+    assert!(shown.windows(2).all(|w| w[1] == w[0] + 1), "{shown:?}");
+
+    // With `after`: every new message up to head, or limit; never part.
+    for after in 0..=9u64 {
+        let answer = call(&mut mina, Operation::Open, open(Some(&after.to_string()))).await;
+        match answer {
+            Ok(page) => assert_eq!(seqs(&page), (after + 1..=9).collect::<Vec<_>>(), "{after}"),
+            Err(code) => {
+                assert_eq!(code, "limit", "{after}");
+                // Refused only when the new messages outrun one server page.
+                assert!(after < *shown.first().unwrap() - 1, "{after}");
+            }
+        }
+    }
+
+    // `history`: contiguous down from `before - 1`, never empty while older
+    // messages remain, and every message once when followed to the start.
+    let mut seen = shown.clone();
+    let mut before = *shown.first().unwrap();
+    while before > 1 {
+        let page = call(
+            &mut mina,
+            Operation::History,
+            json!({"groupId": handle, "channelId": general, "before": before.to_string()}),
+        )
+        .await
+        .unwrap();
+        let got = seqs(&page);
+        assert!(!got.is_empty(), "empty before {before}");
+        assert_eq!(*got.last().unwrap(), before - 1, "{got:?}");
+        assert!(got.windows(2).all(|w| w[1] == w[0] + 1), "{got:?}");
+        before = got[0];
+        seen.splice(0..0, got);
+    }
+    assert_eq!(seen, (1..=9).collect::<Vec<_>>());
+    // Before the first message: nothing older, an empty page.
+    let none = call(
+        &mut mina,
+        Operation::History,
+        json!({"groupId": handle, "channelId": general, "before": "1"}),
+    )
+    .await
+    .unwrap();
+    assert!(seqs(&none).is_empty());
+    stop.send(()).unwrap();
+    server.await.unwrap().unwrap();
+}
