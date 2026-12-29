@@ -501,3 +501,298 @@ async fn local_drafts_stay_through_an_outage_and_lock_on_an_owner_change() {
         .unwrap();
     assert_eq!(kept, 1);
 }
+
+/// One Group of Mina's (key 3) on a fresh server, opened by a profile.
+/// `older` acts as a client that never hears `reactions-v1` echoed.
+async fn reaction_group(
+    older: bool,
+) -> (
+    tempfile::TempDir,
+    tempfile::TempDir,
+    Profile,
+    spaces_client::Endpoint,
+    spaces_store::Created,
+    common::Running,
+) {
+    let root = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    common::protect(dir.path(), 0o700);
+    let mut store = Service::open(root.path()).unwrap();
+    let a = store.create(&key(3), [1; 16], "First", "Mina").unwrap();
+    let running = serve(store).await;
+    let mut endpoint = running.0.clone();
+    endpoint.declare_features = !older;
+    let profile = Profile::open(
+        dir.path(),
+        [9; 16],
+        endpoint.clone(),
+        vec![Enrollment {
+            group: a.group,
+            signer: Box::new(key(3)),
+        }],
+    )
+    .unwrap();
+    (root, dir, profile, endpoint, a, running)
+}
+
+/// The next notice of `reason`, skipping any other.
+async fn notice(watch: &mut super::Watch, reason: &str) -> serde_json::Value {
+    loop {
+        let event = tokio::time::timeout(std::time::Duration::from_secs(10), watch.next())
+            .await
+            .expect("a notice arrives")
+            .unwrap();
+        if event["reason"] == reason {
+            return event;
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reactions_are_offered_written_read_and_told_to_watches_that_opted_in() {
+    let (_root, _dir, mut profile, endpoint, a, running) = reaction_group(false).await;
+    let (endpoint_ok, stop, server) = running;
+    drop(endpoint_ok);
+    let handle = profile.groups[0].handle.clone();
+    let general = hex::encode(a.general);
+    let features = profile
+        .request(Operation::Features, &json!({"groupId":handle}).to_string())
+        .await
+        .unwrap();
+    let methods = features["methods"].as_array().unwrap();
+    assert!(methods.contains(&json!("groups.reactions")));
+    assert!(methods.contains(&json!("groups.react")));
+
+    let watch_input = |reactions: bool| {
+        json!({"groupId":handle,"channelIds":[general],"reactions":reactions}).to_string()
+    };
+    let (_, mut told) = profile.watch(&watch_input(true)).await.unwrap();
+    let (_, mut quiet) = profile.watch(&watch_input(false)).await.unwrap();
+
+    let mina_key = key(3);
+    let mut mina = endpoint.open(&mina_key, a.group).await.unwrap();
+    let draft = mina.prepare(a.general, "Hej").unwrap();
+    let message = hex::encode(draft.id());
+    mina.transmit(&draft)
+        .await
+        .unwrap()
+        .acknowledge()
+        .await
+        .unwrap();
+
+    let react = |emoji: serde_json::Value| {
+        json!({"groupId":handle,"channelId":general,"messageId":message,"emoji":emoji}).to_string()
+    };
+    let written = profile
+        .request(Operation::React, &react(json!("👍")))
+        .await
+        .unwrap();
+    let owner = hex::encode(a.owner);
+    assert_eq!(written["version"], "1");
+    assert_eq!(
+        written["reactions"],
+        json!([{"emoji":"👍","memberIds":[owner]}])
+    );
+    let event = notice(&mut told, "reaction").await;
+    assert_eq!(
+        event,
+        json!({"ev":"groups.changed","groupId":handle,"channelId":general,
+            "reason":"reaction","messageId":message,"version":"1"})
+    );
+    // The watch that did not opt in hears the message, never the reaction.
+    notice(&mut quiet, "message").await;
+    while let Ok(event) =
+        tokio::time::timeout(std::time::Duration::from_millis(300), quiet.next()).await
+    {
+        assert_ne!(event.unwrap()["reason"], "reaction");
+    }
+
+    // Removing is a change; reading returns only messages that exist.
+    let removed = profile
+        .request(Operation::React, &react(json!(null)))
+        .await
+        .unwrap();
+    assert_eq!(
+        (removed["version"].clone(), removed["reactions"].clone()),
+        (json!("2"), json!([]))
+    );
+    let missing = hex::encode([7u8; 16]);
+    let read = |ids: serde_json::Value| {
+        json!({"groupId":handle,"channelId":general,"messageIds":ids}).to_string()
+    };
+    let got = profile
+        .request(Operation::Reactions, &read(json!([missing, message])))
+        .await
+        .unwrap();
+    assert_eq!(
+        got["messages"],
+        json!([{"messageId":message,"version":"2","reactions":[]}])
+    );
+
+    // Refusals.
+    let gone = json!({"groupId":handle,"channelId":general,"messageId":missing,"emoji":"👍"});
+    let code = |r: crate::Result<serde_json::Value>| r.unwrap_err().code();
+    assert_eq!(
+        code(profile.request(Operation::React, &gone.to_string()).await),
+        "gone"
+    );
+    for bad in [json!("ok"), json!("👍👍"), json!(""), json!(5)] {
+        assert_eq!(
+            code(profile.request(Operation::React, &react(bad)).await),
+            "invalid_request"
+        );
+    }
+    let no_emoji = json!({"groupId":handle,"channelId":general,"messageId":message});
+    assert_eq!(
+        code(
+            profile
+                .request(Operation::React, &no_emoji.to_string())
+                .await
+        ),
+        "invalid_request"
+    );
+    let many: Vec<String> = (0..65u8).map(|n| hex::encode([n; 16])).collect();
+    for ids in [json!([]), json!(many), json!([message, message])] {
+        assert_eq!(
+            code(profile.request(Operation::Reactions, &read(ids)).await),
+            "invalid_request"
+        );
+    }
+    drop((told, quiet, mina));
+    stop.send(()).unwrap();
+    server.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_server_without_reactions_answers_update_required() {
+    let (_root, _dir, mut profile, _endpoint, a, running) = reaction_group(true).await;
+    let (_, stop, server) = running;
+    let handle = profile.groups[0].handle.clone();
+    let general = hex::encode(a.general);
+    let features = profile
+        .request(Operation::Features, &json!({"groupId":handle}).to_string())
+        .await
+        .unwrap();
+    let methods = features["methods"].as_array().unwrap();
+    assert!(!methods.contains(&json!("groups.reactions")));
+    assert!(!methods.contains(&json!("groups.react")));
+    let message = hex::encode([7u8; 16]);
+    let read = json!({"groupId":handle,"channelId":general,"messageIds":[message]});
+    let write = json!({"groupId":handle,"channelId":general,"messageId":message,"emoji":"👍"});
+    for (op, input) in [(Operation::Reactions, read), (Operation::React, write)] {
+        assert_eq!(
+            profile
+                .request(op, &input.to_string())
+                .await
+                .unwrap_err()
+                .code(),
+            "update_required"
+        );
+    }
+    // A watch may still opt in; it is simply never told.
+    let input = json!({"groupId":handle,"channelIds":[general],"reactions":true});
+    profile.watch(&input.to_string()).await.unwrap();
+    stop.send(()).unwrap();
+    server.await.unwrap().unwrap();
+}
+
+/// More people than one frame holds react to one message: reading it and
+/// reacting to it both give it back whole, paged under one bridge call.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_message_with_more_reactors_than_one_frame_comes_back_whole() {
+    const PEOPLE: u32 = 20_000;
+    let root = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    common::protect(dir.path(), 0o700);
+    let mut store = Service::open(root.path()).unwrap();
+    let a = store.create(&key(3), [1; 16], "First", "Mina").unwrap();
+    let message = [10u8; 16];
+    {
+        let mina = store.session(a.group, &key(3)).unwrap();
+        let raw = spaces_core::wire::Message {
+            group: a.group,
+            channel: a.general,
+            member: a.owner,
+            author: key(3).public_key(),
+            id: message,
+            created: spaces_client::now().unwrap(),
+            text: "Hej".into(),
+        }
+        .signed(&key(3))
+        .unwrap();
+        let now = spaces_client::now().unwrap();
+        mina.send(&raw, now).unwrap();
+        // Creates the reaction tables; the rest are written directly.
+        mina.react(a.general, message, Some("🎉"), now).unwrap();
+    }
+    drop(store);
+    let file = root
+        .path()
+        .join("spaces")
+        .join(hex::encode(a.group))
+        .join("space.sqlite");
+    let mut db = rusqlite::Connection::open(file).unwrap();
+    let tx = db.transaction().unwrap();
+    for n in 0..PEOPLE {
+        let mut id = [0u8; 16];
+        id[..4].copy_from_slice(&n.to_be_bytes());
+        id[15] = 0xaa;
+        tx.execute(
+            "INSERT INTO members(id,display,role,active) VALUES(?,'P','member',1)",
+            [id],
+        )
+        .unwrap();
+        tx.execute(
+            "INSERT INTO reactions VALUES(?,?,'👍',1)",
+            rusqlite::params![message, id],
+        )
+        .unwrap();
+    }
+    tx.commit().unwrap();
+    drop(db);
+
+    let (endpoint, stop, server) = serve(Service::open(root.path()).unwrap()).await;
+    let mut profile = Profile::open(
+        dir.path(),
+        [9; 16],
+        endpoint,
+        vec![Enrollment {
+            group: a.group,
+            signer: Box::new(key(3)),
+        }],
+    )
+    .unwrap();
+    let handle = profile.groups[0].handle.clone();
+    let general = hex::encode(a.general);
+    let read = json!({"groupId":handle,"channelId":general,"messageIds":[hex::encode(message)]});
+    let got = profile
+        .request(Operation::Reactions, &read.to_string())
+        .await
+        .unwrap();
+    let reactions = &got["messages"][0]["reactions"];
+    assert_eq!(reactions[0]["emoji"], "🎉");
+    assert_eq!(reactions[1]["emoji"], "👍");
+    let thumbs = reactions[1]["memberIds"].as_array().unwrap();
+    assert_eq!(thumbs.len(), PEOPLE as usize);
+    let distinct: std::collections::HashSet<_> = thumbs.iter().collect();
+    assert_eq!(distinct.len(), PEOPLE as usize);
+
+    // A write whose reply would not fit one frame is read back by pages.
+    let write = json!({"groupId":handle,"channelId":general,
+        "messageId":hex::encode(message),"emoji":"👍"});
+    let written = profile
+        .request(Operation::React, &write.to_string())
+        .await
+        .unwrap();
+    assert_eq!(written["version"], "2");
+    let all = written["reactions"].as_array().unwrap();
+    assert_eq!(all.len(), 1);
+    assert_eq!(
+        all[0]["memberIds"].as_array().unwrap().len(),
+        PEOPLE as usize + 1
+    );
+    stop.send(()).unwrap();
+    server.await.unwrap().unwrap();
+}

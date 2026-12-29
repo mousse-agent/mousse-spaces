@@ -49,6 +49,7 @@ impl From<Error> for Failure {
             Error::ReadersNotReady => Self("readers_not_ready"),
             Error::ReadersChanged => Self("readers_changed"),
             Error::Blocked => Self("blocked_address"),
+            Error::Gone => Self("gone"),
             Error::StorageUnavailable | Error::Outbox => STORAGE,
             _ => Self("unavailable"),
         }
@@ -227,6 +228,10 @@ pub enum Operation {
     ChannelCreate,
     #[serde(rename = "groups.channels.update")]
     ChannelUpdate,
+    #[serde(rename = "groups.reactions")]
+    Reactions,
+    #[serde(rename = "groups.react")]
+    React,
     #[serde(rename = "groups.history")]
     History,
     #[serde(rename = "groups.permissions")]
@@ -336,7 +341,7 @@ pub const PRIVATE_ONLY: [&str; 8] = [
 ];
 
 /// Every operation, advertised by a version 2 `hello`.
-pub const CAPABILITIES: [&str; 120] = [
+pub const CAPABILITIES: [&str; 122] = [
     "groups.list",
     "groups.info",
     "groups.channels.info",
@@ -401,6 +406,9 @@ pub const CAPABILITIES: [&str; 120] = [
     "groups.channels.create",
     "groups.channels.update",
     "groups.history",
+    // Per Group only where its server echoed `reactions-v1` (`groups.features`).
+    "groups.reactions",
+    "groups.react",
     "groups.permissions",
     "groups.join.preview",
     "groups.join",
@@ -539,6 +547,50 @@ pub fn runner_asked(input: &str) -> bool {
     serde_json::from_str::<serde_json::Value>(input)
         .ok()
         .is_some_and(|v| v.get("includeRunner").is_some())
+}
+
+/// Desktops refuse a capability list longer than this.
+const MAX_CAPABILITIES: usize = 128;
+const _: () = assert!(CAPABILITIES.len() <= MAX_CAPABILITIES);
+
+#[cfg(test)]
+mod capability_names {
+    /// What every desktop takes: `^groups(\.[a-z][a-z0-9_]*)+$`, at most 64
+    /// characters, each name once. Otherwise it refuses the whole list.
+    fn accepted(name: &str) -> bool {
+        let mut parts = name.split('.');
+        name.len() <= 64
+            && parts.next() == Some("groups")
+            && name.contains('.')
+            && parts.all(|p| {
+                p.starts_with(|c: char| c.is_ascii_lowercase())
+                    && p.chars()
+                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+            })
+    }
+
+    #[test]
+    fn every_capability_is_a_name_desktops_take_and_the_list_fits() {
+        for list in [&super::CAPABILITIES[..], &super::CAPABILITIES_V1[..]] {
+            let mut seen = std::collections::HashSet::new();
+            for name in list {
+                assert!(accepted(name), "{name}");
+                assert!(seen.insert(name), "{name} twice");
+            }
+            assert!(list.len() <= super::MAX_CAPABILITIES);
+        }
+        for refused in [
+            "groups",
+            "groups.",
+            "groups.a-b",
+            "groups.A",
+            "groups.1a",
+            "other.a",
+        ] {
+            assert!(!accepted(refused), "{refused}");
+        }
+        assert!(!accepted(&format!("groups.{}", "a".repeat(58))));
+    }
 }
 
 #[cfg(test)]

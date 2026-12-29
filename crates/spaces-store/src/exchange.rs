@@ -912,6 +912,18 @@ impl RemoteSession<'_> {
         self.0.react(channel, message, emoji, now)
     }
 
+    /// See [`Session::reaction_rows`].
+    pub fn reaction_rows(
+        &self,
+        channel: Id,
+        message: Id,
+        skip: u64,
+        take: u64,
+        now: u64,
+    ) -> Result<Option<crate::ReactionRows>> {
+        self.0.reaction_rows(channel, message, skip, take, now)
+    }
+
     /// See [`Session::reaction_head`].
     pub fn reaction_head(&self) -> Result<u64> {
         self.0.reaction_head()
