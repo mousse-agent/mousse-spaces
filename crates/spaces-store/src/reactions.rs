@@ -122,12 +122,16 @@ fn read_rows(
     let bound = |n: u64| i64::try_from(n).map_err(|_| crate::Error::Invalid);
     let (skip, take) = (bound(skip)?, take.map(bound).transpose()?.unwrap_or(-1));
     // Row IDs only grow among live rows, so they order reactions even if
-    // the clock stepped back. Each emoji's rows stay together.
+    // the clock stepped back. Each emoji's rows stay together. Each emoji's
+    // first row is found once, not once per row, so a message with many
+    // reactors reads in one pass.
     let mut q = db.prepare(
-        "SELECT emoji,member_id FROM reactions WHERE message_id=?1
-         ORDER BY (SELECT min(f.rowid) FROM reactions f
-                   WHERE f.message_id=reactions.message_id AND f.emoji=reactions.emoji),
-                  rowid
+        "WITH firsts(emoji,first) AS (
+            SELECT emoji,min(rowid) FROM reactions WHERE message_id=?1 GROUP BY emoji
+         )
+         SELECT r.emoji,r.member_id FROM reactions r JOIN firsts f ON f.emoji=r.emoji
+         WHERE r.message_id=?1
+         ORDER BY f.first,r.rowid
          LIMIT ?3 OFFSET ?2",
     )?;
     let rows = q.query_map(rusqlite::params![message, skip, take], |r| {
