@@ -110,243 +110,327 @@ ends and replays), **connection** (socket closed), **stuck** (fails every time; 
 Requests `MAX_ENTRIES`, policy `MAX_LOG` and handoff `MAX_READ` are local to one `mousse-spaces-client` (no
 other reader), so they only need Stage R: page or stream instead of counting. The receipt log is not local: it is
 sealed owner-stream data that the owner's other devices read, so it is gated like other sealed content
-(section 5, sealed content). The writer UI caps (`MAX_ABOUT`, `MAX_SKILLS`, `MAX_CHARS`, `MAX_FILES`) can go as soon as
-readers take any owner entry size (Stage R) and the server takes it (Stage W); up to the old 32 KiB `ENTRY` they
-need no negotiation at all, because old readers do not count them.
+(section 8). The writer UI caps (`MAX_ABOUT`, `MAX_SKILLS`, `MAX_CHARS`, `MAX_FILES`) can be lifted
+now up to the old 32 KiB `ENTRY` with no negotiation, because old readers do not count them; beyond it they wait
+for sealed owner entries (section 8).
 
-## 3. Negotiation that already exists (reused, nothing new invented)
+## 3. Negotiation: what exists and what is added
 
-- **`hello` field 2** must be exactly `[1]` (`dispatch.rs:816`). It cannot carry a new version: an old server
-  refuses `[1, 2]`. Not used.
-- **`hello` field 3**: optional feature names, per connection, unknown ones ignored (`dispatch.rs:818-853`),
-  stored in `State::Challenged(c, features)` then `State::Active { features }` (`:884`, `:917`).
-- **`challenge` field 2**: the server's echo (`dispatch.rs:856-881`); the client matches only names it knows
-  (`transport.rs:615-637`) and ignores echoes when it did not declare.
-- **Precedents for degrading an old reader per connection**: live annotations left out unless declared
-  (`mousse-spaces/src/dispatch/live.rs:371`, `:436-447`); `mentions` row field 7 only when `roles_ok`
-  (`mousse-spaces/src/bot.rs:91`); `max_read` stripped without `read-sync` (`dispatch.rs:1192`); history with a
-  retention floor answers `update_required` without `retention-floor` (`dispatch.rs:1583`); large rosters
-  page or answer `update_required` (`dispatch.rs:1221`).
-- **Precedent for parts**: `large-commands` + `command.part` {1: digest, 2: offset, 3: ≤12 KiB}, then
-  `command` {2: digest}; the server checks offset continuity and SHA-256 and uses the upload once
-  (`dispatch.rs:509-566`; client `lib.rs:1203-1222`).
-- `private-v0` is not offered per Group after a proof: it is echoed to everyone and each request is decided for
+Existing, reused:
+- **`hello` field 2** must be exactly `[1]` (`dispatch.rs:816`). An old server refuses `[1, 2]`, so it cannot
+  carry a new version. Not used.
+- **`hello` field 3**: optional feature names, per connection; unknown names are ignored (`dispatch.rs:818-853`).
+  They are stored in `State::Challenged` and then `State::Active { features }` (`:884`, `:917`). An old server
+  refuses more than 16 names. Clients send 10 today; this plan adds 2.
+- **`challenge` field 2**: the server's echo (`dispatch.rs:856-881`). The client matches only names it knows and
+  ignores echoes when it did not declare (`transport.rs:615-637`).
+- **Per-connection degrade precedents**:
+  - live annotations are left out unless declared (`mousse-spaces/src/dispatch/live.rs:371`, `:436-447`);
+  - `mentions` row field 7 is sent only when `roles_ok` (`mousse-spaces/src/bot.rs:91`);
+  - `max_read` is stripped without `read-sync` (`dispatch.rs:1192`);
+  - a retention floor without `retention-floor` gets `update_required` (`dispatch.rs:1583`);
+  - large rosters page, or get `update_required` (`dispatch.rs:1221`).
+- **Parts precedent**: `large-commands` + `command.part` {digest, offset, ≤12 KiB}, then `command` {digest}. The
+  server checks offset continuity and SHA-256, and uses an upload once (`dispatch.rs:509-566`; client
+  `spaces-client/src/lib.rs:1203-1222`).
+- **Durable format mark precedent**: roles add to the Group file's `user_version`, and older builds refuse it
+  (`spaces-store/src/rights.rs:1-6`, `:12`, `:61`).
+- `private-v0` is not offered per Group after a proof. It is echoed to everyone, and each request is decided for
   its own Group (`dispatch.rs:874-879`).
 
-**Decision:** add `FEATURE_UNBOUNDED = "unbounded-v1"` beside the others in `spaces-core/src/wire.rs:30-75`.
-The client declares it (11 names, under the old server's 16) only once its decoders are Stage R. A server
-echoes it only once it is Stage W. A client sends over-old-cap items only when the server echoed it. A server
-sends over-old-cap items only to a connection that declared it. No per-Group step: the feature is a property of
-the code on each end.
+Added, beside the other names in `spaces-core/src/wire.rs:30-75`:
+- `FEATURE_UNBOUNDED = "unbounded-v1"`. A client declares it once all its Stage R decoders are in. A server echoes
+  it only once all of Stage W is in: admission lifted, every read path degrading, parts, paging.
+- `FEATURE_LONG_BODY = "long-body-v1"`. Declared and echoed only once Stage L is complete on that end. A server may
+  echo `unbounded-v1` without it, never the reverse.
+
+**Where the decision is made.** `spaces-client` checks the echo on the transport that is about to send
+(`Transport` gains `unbounded` and `long_body`, set as `large_commands` is at `transport.rs:636-637`). If a
+reconnect lands on a server without the echo (for example after a rollback), the send is refused locally. The
+draft stays in the outbox and the error says the Group's server must update. Nothing over a cap is sent to a
+server that would close the socket on it.
 
 ## 4. Design rules
 
-1. **Split the decode bound from the write policy.** Today one constant serves both, so relaxing a decoder in
-   `spaces-core` would also relax the server that links it. Stage R moves every old cap to a `legacy` module
-   (`spaces-core/src/wire/legacy.rs`: `MENTIONS = 32`, `META = 1024`, `ENTRIES = 4096`, ...) used only by write
-   policy and by the degrade checks. Decoders lose the count checks.
-2. **A decoder's bound is the container it arrived in**: the frame (`FRAME`, or the per-kind frame), a page
-   with a cursor, or a part stream with a digest. Never a count.
-3. **`legacy::readable(item)`**: one function per item kind that answers "would a peer on old code accept
-   this?". It is a frozen copy of the old check, as `spaces-store/tests/old_client.rs` already does for
-   messages. The server calls it at store time and keeps a flag per row, so serving stays cheap.
-4. **Serving an item to a connection without `unbounded-v1`**, in this order:
-   - If `legacy::readable`: send as today.
-   - Else, if the field is optional for the old reader: leave it out (history row field 4, live event field 6).
-   - Else: answer that request with `update_required`. Never skip the item and never shorten the page.
-5. **Sending to a server without the echo**: the client refuses locally with a clear error
-   (`update_required`-style "this Group's server must update"), never sends and loses its socket.
+1. **Admission is separate from decoding.** Today one function does both, and the server and store call it
+   when they accept data. Examples: `Message::verify`/`Meta::verify` in `Session::send`
+   (`spaces-store/src/exchange.rs:1161-1169`, called through `mousse-spaces/src/bot.rs:187-196`), and
+   `Check::decode`/`verify_chain` (`mousse-spaces/src/requests.rs:20`, `spaces-store/src/requests.rs:346`).
+   Stage R0 adds a `legacy` module (`spaces-core/src/wire/legacy.rs`) of frozen admission checks with the old
+   constants. Every server and store accept path calls it explicitly, so a relaxed decoder can never widen
+   admission. Stage W replaces each call with "legacy, unless this connection declared `unbounded-v1`".
+2. **A decoder's bound is its container**: the frame, a page with a cursor, or a part stream bound to an object.
+   Never a count.
+3. **Readability is decided per response, not per row.** `legacy::readable_<reply>(...)` is a frozen copy of the
+   old client's check for that whole reply, like `spaces-store/tests/old_client.rs` does for messages. It covers:
+   - each row;
+   - the page's row count (`decode_history` demands exactly `min(12, left)`, `spaces-client/src/lib.rs:1632-1636`);
+   - aggregate counts across pages (the owner stream's total, `spaces-client/src/owner.rs:74-81`; private listings,
+     `spaces-core/src/wire/private.rs:345`, `:363-364`);
+   - the frame size.
+
+   The server keeps per-row and per-stream flags written at store time (for example, "this stream has more than
+   4,096 entries"), so the check stays cheap. For an aggregate it answers on the first page, so an old client
+   fails at once rather than after paging.
+4. **Annotations stay legacy-readable, always.** The v1 annotation (`mousse-spaces-message-meta-v1`) keeps the
+   bot ID and at most 32 mentions (`wire.rs:1292-1295`). Old apps show authorship from it
+   (`mousse-spaces-client/src/groups.rs:444-464`), so it is never dropped. Mentions beyond 32 go in a new signed
+   `mousse-spaces-message-mentions-v1` record. It is bound to the message digest and to the annotation's digest,
+   and travels in a new optional field (history row field 5, live event field 7, `mentions` row field 8) only to
+   `unbounded-v1` connections. The server invokes bots from both records together.
+5. **Serving a connection without the feature.** If the whole reply is legacy-readable, send it. Else, leave out
+   only fields that old decoder treats as optional (the extension field is never sent to them in the first place).
+   Else, answer `update_required`. Never skip an item, never shorten a page.
+6. **`update_required` is not request-local today, so it is the last resort.**
+   - The server closes the socket on every error (`dispatch.rs:761-766`). Stage W keeps the socket open after an
+     `update_required` reply (a server-only change), but old callers still drop their client on error.
+   - What each old caller does with it:
+     - history → `update_required` to the app (`mousse-spaces-client/src/lib.rs:47`);
+     - owner stream → `cannot_check` (`owner_stream.rs:96-97`, `:238-239`), not "update";
+     - bot `mentions` → one retry on a fresh connection, then the error (`bots.rs:881-891`), each poll.
+
+   Where it is unavoidable, the old app shows a failure it already knows, and nothing is lost.
 
 ## 5. Stages
 
-### Stage R — readers accept more (ships alone, now)
+### Stage R0: legacy admission (server and store), no behaviour change
 
-No sender, store or server-policy change. Every check below stops counting; the bound comes from the frame,
-the page or the parts.
+Install the frozen legacy checks on every accept path, before any decoder changes:
+- `send` and bot `send` (message, annotation);
+- `requests.check`;
+- `role.save` / `bot.right` (roles, names);
+- `private.start` / `private.devices`;
+- publications;
+- owner `append` (`ENTRY`, totals);
+- local receipts;
+- the signed-command size rule (`wire.rs:1192-1195`);
+- `hello`.
+
+Test each at old cap + 1 and 10× old cap: still refused with today's error code. Members without the right and
+outsiders are refused as before.
+
+### Stage R: readers accept more (ships alone)
+
+Each check stops counting; the bound comes from the container. Client and shared decoders only. Admission is
+untouched because of R0.
 
 | Check today | Becomes |
 |---|---|
-| `Meta::verify`: `raw.len() <= META`, `read_ids(.., MAX_MENTIONS)` (`wire.rs:1336`, `:1346`) | no length or count check; bounded by the frame it came in (row or event), or by its part stream |
-| `Frame::decode`: `send`/`event` ≤ `MESSAGE + 2048` (`wire.rs:185`) | `event` ≤ `FRAME` on the client side. The server's inbound limit (`lib.rs:689`) stays: inbound large items arrive in parts |
-| `decode_history`: exactly `min(12, left)` rows (`lib.rs:1632-1636`) | when the connection declared `unbounded-v1`: 1..12 rows, contiguous, cursor from the last row (a page shortened to fit `FRAME`) |
-| `owner_entries` total ≤ `MAX_ENTRIES` (`spaces-client/src/owner.rs:79`; `requests.rs:1032`) | no total; pages until `more` is false |
-| `sealed()` ≤ `ENTRY` (`wire/owner.rs:154`) | bounded by the page frame; a larger entry by reference (Stage W) |
-| `KeeperReceipt::decode` ≤ `MAX_RECEIPT_READERS` (`owner.rs:559`, `approvals.rs:119`) | bounded by `FRAME` (already checked at `approvals.rs:111`) |
-| `requests.rs` `MAX_STEPS`, `MAX_VALUES`, `MAX_RECEIVERS`, `MAX_PASSES`/`MAX_CONFIRMATIONS` on decode | no count; bounded by the frame. Chain verification stays (each step links to the one before) |
-| server `hello` ≤ 16 names (`dispatch.rs:820`) | bounded by `CONTROL` |
-| `role.list` / `right.read` `MAX_ROLES`, `MAX_NAMED` (`wire.rs:1733`, `:1739`, `:1846-1847`) | no count; bounded by the frame, plus a decoder for the paged form (Stage W) |
-| local receipt `read_ids` (`wire/local.rs:62`), private `MAX_PEOPLE`/`MAX_DEVICES` (`wire/private.rs:345`, `:363-364`, `:644`), publications `MAX_READERS` (`approvals.rs:119`) | no count; bounded by the frame |
-| private `MENTIONS` on open (`spaces-client/src/private.rs:155`) | no count (bounded by the sealed payload) |
-| client-local `READERS` 256, requests `MAX_ENTRIES`, policy `MAX_LOG`, handoff `MAX_READ` (section 2.3) | no total; page or stream to the end |
+| `Meta::verify` length and `read_ids(.., MAX_MENTIONS)` (`wire.rs:1336`, `:1346`) | no count; bounded by the frame (inbound admission stays legacy via R0) |
+| `Frame::decode` `event` ≤ `MESSAGE + 2048` (`wire.rs:185`) | `event` ≤ `FRAME` on clients; the server's inbound limit (`lib.rs:689`) stays |
+| `decode_history` exact row count (`lib.rs:1632-1636`) | on an `unbounded-v1` connection: 1..12 contiguous rows (a page shortened to fit `FRAME`) |
+| owner stream total (`spaces-client/src/owner.rs:79`; `mousse-spaces-client/src/groups/requests.rs:1032`) | no total; page until `more` is false |
+| `sealed()` / `SealedEntry::decode` ≤ `ENTRY` (`wire/owner.rs:154`, `:179-180`) | unchanged until section 8 (sealed) |
+| `KeeperReceipt::decode` (`owner.rs:559`, `approvals.rs:119`) | bounded by `FRAME` (`approvals.rs:111`) |
+| request chain `MAX_STEPS`/`MAX_VALUES`/`MAX_RECEIVERS`/`MAX_PASSES` on decode | no count; chain linking and signatures stay |
+| `role.list` / `right.read` `MAX_ROLES`, `MAX_NAMED` (`wire.rs:1733-1739`, `:1846-1847`) | no count, plus a decoder for the paged form |
+| local receipt `read_ids` (`wire/local.rs:62`), publications `MAX_READERS` (`approvals.rs:119`) | no count |
+| server `hello` ≤ 16 names (`dispatch.rs:820`) | bounded by `CONTROL` (server decoder; admission is the same thing here, so it ships in Stage W) |
+| client-local requests `MAX_ENTRIES`, policy `MAX_LOG`, handoff `MAX_READ` | page or stream to the end |
 
-Also in Stage R: decoders for the Stage W additions (short history pages, `part.read`, the body record and the
-new optional fields), so a Stage R client is ready the day a server echoes. Declare `unbounded-v1` in the same
-release. Nothing changes on the wire until a server echoes it.
+Also in R: decoders for the Stage W shapes (the mentions extension, paged rosters, short history pages,
+object-bound `part.read`), and `unbounded-v1` declared. Nothing changes on the wire until a server echoes.
 
-### Stage N — negotiation
+### Stage W: the server and writers allow more, only toward declared peers
 
-`unbounded-v1` in `hello` field 3 and `challenge` field 2 (section 3). Server side, one bool on `Features`
-(`dispatch.rs:378-400`) and a `legacy::readable` flag per stored row (rule 3). This is small enough to ship with
-Stage W on the server and with Stage R on the client.
+Server (`mousse-spaces`, `spaces-store`):
+- Lift the store caps (`MAX_ENTRIES`, `MAX_OWNER_ENTRIES`, `MAX_CHANNELS`, `MAX_RECEIVERS`, `MAX_STEPS`,
+  `MAX_PASSES`, roles and names, the command-size rule) for `unbounded-v1` connections. Legacy admission stays for
+  the rest.
+- Rule 5 on every read path (table below).
+- Page `role.list`, `right.read` and `private.list` instead of `Limit` (`dispatch.rs:1241`, `:1254`).
+- Parts upload and read (section 7).
+- Set the `user_version` mark on the first over-cap write.
+- Echo `unbounded-v1` only when all of this is in.
 
-Does a server ever have to send an over-old-cap item to an old client? Yes, through history: a new writer's
-message stays in history and an old reader scrolls to it. What it sends instead:
+Writers (`spaces-client`, `mousse-spaces-client`, then the apps) go over an old cap only on a connection with the
+echo (section 3).
+
+What the server sends a connection without `unbounded-v1`:
 
 | Item | To an old reader |
 |---|---|
-| History row with an annotation over 32 mentions / 1 KiB | row without field 4 (old `decode_history` reads field 4 as optional and does not `finish` the row, `lib.rs:1631-1640`). The text is intact; the old reader shows no mention chips. |
-| Live `message` event with such an annotation | event without field 6 (already optional, `live.rs:499-506`) |
-| History row / event for a long message (section 6) | the author's signed lead-in message as today; the new body field left out |
-| Bot `mentions` row whose annotation an old bot refuses | `update_required` for that `mentions` request (field 6 is required and the row is `finish`ed, `bot.rs:217-223`). Skipping it would silently lose a request for that bot. |
-| Owner stream over 4,096 entries, or an entry over 32 KiB | `update_required` for that read (the old client's total check fails anyway, so this turns a silent `CHECK` into a clear message) |
-| Requests chain over old step/receiver counts | `update_required` for that request |
-| `role.list` / `right.read` over 64 roles or 1,024 names; `private.list` over 1,024 people | `update_required` for that request (declared readers get the paged form) |
-| Sealed private reply with 33+ mentions | cannot be degraded (the server cannot see inside the seal). The writer sends it only when every reader's device declared `unbounded-v1`; otherwise the client refuses locally. The server keeps, per conversation, whether all current readers' devices are Stage R and returns it with the key record. |
-| `channel.info` lists / unpaged `bot.pending` over 256 | unchanged: `update_required` (already) |
+| Message with more than 32 mentions | the row as today, with its v1 annotation (bot ID and 32 mentions); the extension record is not sent |
+| Bot `mentions` page with a row whose v1 annotation does not name that bot (named only in the extension) | `update_required` (field 6 is required and the row is `finish`ed, `spaces-client/src/bot.rs:217-223`; skipping would lose the request silently) |
+| History page whose rows would exceed `FRAME` | cannot occur: rows to old readers stay ≤ 16.5 KiB + 1 KiB, and 12 fit |
+| Owner stream with more than 4,096 entries | `update_required` on the first page (the old total check would fail anyway) |
+| Requests chain over the old step or receiver counts | `update_required` |
+| `role.list` / `right.read` over 64 roles or 1,024 names; `private.list` over 1,024 people | `update_required`; declared readers get the paged form |
+| `channel.info` lists or unpaged `bot.pending` over 256 | unchanged: `update_required` (already) |
 
-### Stage W — writers and stores allow more, only toward declared peers
+## 6. Messages over 16 KiB (Stage L, `long-body-v1`)
 
-- **Server**: removes the usage caps in the store and policy (`MAX_ENTRIES`, `MAX_OWNER_ENTRIES`, `ENTRY`,
-  `MAX_CHANNELS`, `MAX_RECEIVERS`, `MAX_STEPS`, `MAX_PASSES`, mentions...). An item over the old cap is accepted
-  only on a connection that declared `unbounded-v1` (an old writer cannot produce one anyway). It echoes
-  `unbounded-v1`, applies rule 4 on every read path (history, live, `mentions`, owner stream, requests, rosters),
-  pages `role.list` and `right.read` instead of answering `Limit` (`dispatch.rs:1241`, `:1254`), and shortens
-  history pages for declared readers so a page fits `FRAME`.
-- **Large signed items** (an annotation with thousands of mentions, a big owner entry, a long body) use one
-  generic **part** mechanism, generalizing `command.part`: `part` {1: digest, 2: offset, 3: ≤ `COMMAND_PART`
-  bytes} to upload, then the carrying frame names {digest, length} in place of the bytes; `part.read`
-  {1: digest, 2: offset} returns up to `FRAME - 1024` bytes. Uploads stream to disk keyed by digest and expire
-  with the connection, so memory stays flat with no size cap. Pages that would carry such an item inline carry
-  the reference instead.
-- **Clients** lift their writer caps only when the server echoed `unbounded-v1`; otherwise they refuse locally.
-- **Mentions and about text live in signed or sealed content in history.** A stored message with 40 mentions is
-  served to an old reader as the same row without its annotation (rule 4). Page gating by capability was
-  rejected: one new message would make every older page unreadable for old clients. Splitting the annotation
-  was rejected: a message has one annotation, and old readers refuse 33+ anyway.
+Today 16 KiB is both what a person may write in one message and the size of one signed record. The record must
+fit one `send` frame, and 12 of them must fit one history page.
 
-### Stage L — messages over 16 KiB (recommended option)
+**Option A (recommended): a separate signed body, read in parts.**
+- **Lead-in.** The author signs a `mousse-spaces-message-v1` record whose text is a lead-in: the start of the
+  body, cut at a character boundary, plus a final line such as "… continued (update Mousse to read the rest)".
+  It is ≤ 16 KiB and every old reader verifies it.
+- **Body record.** The author also signs a `mousse-spaces-message-body-v1` record containing group, channel,
+  message ID, the lead-in digest, the body length and `head`. `head` is the start of a hash chain over the
+  body's parts: `h_n = SHA-256(part_n)` and `h_i = SHA-256(part_i || h_{i+1})`. Each part is checked as it
+  arrives, so a missing, swapped, reordered or truncated part fails at that part.
+- **Identity.** The message's identity becomes `SHA-256(lead-in digest || annotation digest || extension digest
+  || body record digest)`, and it is stored and compared wherever the message digest is today:
+  - retry conflicts (`spaces-store/src/exchange.rs:1207-1216`, which already treat the annotation as identity);
+  - bot reply receipts (`:1175-1184`);
+  - retention tombstones (`retention::purged`);
+  - client outbox reconciliation (`outbox::sent`).
 
-See section 6. Ships after Stage W, behind the same feature.
+  The outbox record (`RECORD` 19,000 B, `spaces-client/src/lib.rs:897`) keeps the body by reference to a file
+  beside it. A retry with another body is `id_conflict`, never a silent second version.
+- **Who sees what.**
+  - The body record is sent only to `long-body-v1` connections (history row field 6, event field 8).
+  - Old readers and `unbounded-v1`-only readers see one row: the author's signed lead-in, with its explicit line.
+  - Search and notifications use the full body on Stage L clients and the lead-in elsewhere.
+- Private replies follow section 8: deferred.
 
-## 6. Messages over 16 KiB
+**Option B: split into several ordinary messages.** No new record kind. Old readers see N messages with an
+unmarked cut. Each part must be non-blank (`wire.rs:1269`), so whitespace runs across a split cannot be signed.
+It also costs N sequences, N notifications and N retry identities.
 
-Today 16 KiB is the limit on what a person can say in one message, and also the size of one signed record that
-must fit one `send` frame and 12 per history page. The owner asked to remove usage caps and keep transport
-integrity, so:
+**Option C: keep 16 KiB.** Smallest. It is then a product limit, contrary to the owner's decision.
 
-**Option A (recommended): long body as a separate signed record, read in parts.**
-- The author signs, as today, a `mousse-spaces-message-v1` record whose text is a lead-in: the first part of
-  the body cut at a character boundary, plus a final line such as "… continued (update Mousse to read the
-  rest)". It is ≤ 16 KiB and every old reader verifies it.
-- The author also signs a `mousse-spaces-message-body-v1` record {group, channel, message id, digest of the
-  lead-in record, body length, `head`}. `head` is the start of a hash chain over parts of the full body:
-  `h_n = SHA-256(part_n)`, `h_i = SHA-256(part_i || h_{i+1})`. A reader checks each part as it arrives, so it can
-  show a long message as it loads without holding all of it, and a missing, reordered or swapped part fails.
-- Upload: the body parts go up with `part` (section 5, Stage W); `send` carries the lead-in, the annotation and
-  the body record, and the server checks the chain before it commits the message. Read: history rows and live
-  events carry the body record in a new optional field (history row field 5, event field 7) only for
-  `unbounded-v1` connections; the reader fetches parts with `part.read`.
-- Old readers see one row: the author's signed lead-in with the explicit "continued" line. Never a broken page,
-  never a silent cut.
-- Search and notifications on new clients use the full body; on old clients, the lead-in.
-- Private (sealed) replies: the writer seals the lead-in as today and seals the body record and parts with the
-  same conversation key. The server cannot degrade sealed content, so the gate in section 5 (every reader's
-  device declared `unbounded-v1`) applies.
+## 7. Parts: upload, read, lifetime and resources
 
-**Option B: split into several ordinary messages.** No new record kind; old readers see N consecutive messages,
-new readers join them through an annotation field. Costs: N sequence numbers and N notifications, a body that is
-all whitespace across a split cannot be signed (each message must be non-blank, `wire.rs:1269`), and old
-readers see an unmarked cut between parts.
+**Upload** (generalizes `command.part`; Stage W for large annotations, extensions and commands, Stage L for
+bodies):
+- `part` {1: digest or chain head, 2: offset, 3: ≤ `COMMAND_PART` bytes}.
+- Each reply carries the bytes held. That is the backpressure: a client sends the next part only after the reply.
+- An upload is bound to its connection, its Group and the signed item that will name it. Using it for anything
+  else is `invalid_request`.
 
-**Option C: keep 16 KiB as a format bound.** Smallest. It is then a product limit, not a transport limit,
-which conflicts with the owner's decision; listed only so the choice is explicit.
+**Read** is object-bound, not a digest fetch:
+- `part.read` {channel, sequence, which record, offset} returns up to `FRAME - 1024` bytes.
+- On every read the server checks again that this connection's member may read that channel now, that the
+  sequence is above the retention floor and not deleted, and that the record exists.
+- Gone or purged answers the floor reply, never stale bytes.
+- Parts are never shared across Groups, and nothing is looked up by digest alone, so a digest leaks nothing.
 
-## 7. Order across peers
+**Lifetime and resources.** Runaway use is prevented by design, not by caps:
+- Uploads stream to a per-Group spool file on disk, never into memory.
+- An upload is deleted when its connection closes, when it is idle longer than the pass lifetime, or when it is
+  committed or refused.
+- On server start, every spool file left over from a crash is deleted; only committed data counts.
+- If the disk is full, the reply is `storage_unavailable` (an existing code), the upload is discarded and nothing
+  is committed.
+- Committed bodies and extensions follow the message's retention and deletion.
 
-1. **Rust crates, Stage R** (`spaces-core`, `spaces-client`, `mousse-spaces-client`): relaxed decoders, the
-   `legacy` module, decoders for the Stage W shapes, `unbounded-v1` declared. One PR per concern (mentions/meta,
-   history short pages, owner stream, requests, rosters/private, approvals/personal), each with old-decoder
-   fixtures.
-2. **Desktop and Android pin bumps** to the Stage R client. No UI change; they now read anything a Stage W server
-   might send. This must reach most of the field before step 4 matters; until then old clients just get the
-   degraded forms.
-3. **Server, Stage N + W** (`mousse-spaces`, `spaces-store`): store caps removed, rule 4 on all read paths,
-   `part`/`part.read`, paged `role.list`/`right.read`, echo `unbounded-v1`. Plus deploys it to its nodes (no
-   deployment here).
-4. **Writers**: `spaces-client`/`mousse-spaces-client` lift writer caps when echoed; desktop and Android lift
-   their composer and form caps in the same pin bump, reading the echo through the bundled client.
-5. **Stage L** (long bodies): crates, then server, then pin bumps, as above.
+## 8. Sealed content: deferred, with requirements
 
-What each peer does:
+Private replies (`spaces-client/src/private.rs:122`, `:155`, `:591-602`), owner-stream entries (`ENTRY`) and
+receipts (`groups/receipt_log.rs:137-138`, `:321-330`, `:415-423`) are sealed, so the server cannot see inside
+or degrade them. Their old readers are the owner's or the conversation readers' other devices, some of them old.
+They keep their old caps in this plan.
 
-| Peer | Stage R | Stage N/W | Stage L |
+A later design must cover each of these:
+- bind "may exceed" to the conversation epoch and its enrolled devices, inside the signed key record;
+- recheck at commit, because readers change (`private_add`, `spaces-store/src/private.rs:1036-1062`, moves the
+  epoch);
+- mark an over-cap sealed record outside the seal, so the server can withhold it from old devices and they can
+  show "update to read";
+- recover when a device is downgraded, offline or newly enrolled: rekey to a legacy epoch, or keep it out until
+  it updates.
+
+## 9. Order, peers and tests
+
+### 9.1 Order
+
+1. **PR 1 (narrow)**: R0 for `send` (legacy annotation admission, tests prove 33 and 320 mentions are still
+   refused by the server), plus a relaxed `Meta::verify` and `Frame::decode` for history and live on clients. It
+   is proven end to end with old-decoder fixtures. No server behaviour change.
+2. R0 for the other accept paths, then the other Stage R decoders, one concern per PR.
+3. Desktop and Android pin bumps to the Stage R client (no UI change).
+4. Server Stage W (store caps, degrade paths, paging, parts, `user_version` mark, echo). Plus deploys it to its
+   nodes (no deployment here).
+5. Writers: client crates lift caps on echoing connections; apps lift composer caps in the same pin bump.
+6. Stage L, then sealed content, each after its own approval.
+
+### 9.2 What each peer does
+
+| Peer | R0 + R | W | L |
 |---|---|---|---|
-| Rust server (`mousse-spaces`) | nothing (keeps write policy via `legacy`) | feature bool, readable flags, degrade paths, part upload/read, paging, echo | body record check, chain check, part store |
-| Rust client crates | relaxed decoders, new-shape decoders, declare | writer caps lifted when echoed; refuse locally otherwise | body upload, chained reads |
-| Desktop | pin bump only | pin bump; lift Groups composer/form caps only for a Group whose watch reply says `unbounded: true` (see "How desktop and Android learn the echo" below). The stdio pipe's 256 KiB frame already has `groups.request.parts` / `groups.reply.parts` above it, so large bodies need no desktop transport change. (`SPACES_MAX_BODY` 16 KiB only bounds Plus control calls, never Group traffic.) | pin bump; show the lead-in, then load the rest |
-| Android | pin bump only (Kotlin passes bytes) | pin bump; lift UI caps as desktop | pin bump; same UI |
-| Plus | nothing | deploy the Stage W server to nodes; pass format unchanged (`PURPOSE_MAX`, `ENVELOPE_MAX` stay) | deploy |
+| Rust server | legacy admission everywhere | flags, degrade, paging, parts, mark, echo | body record, identity, chain checks |
+| Rust client crates | relaxed decoders, new-shape decoders, declare | writer caps lifted per sending connection | body upload, chained reads, outbox by reference |
+| Desktop | pin bump | pin bump, composer caps lifted by the app signal (9.3), Group bot about/skills (`groups/roles.rs:382-383`) | pin bump, lead-in then rest |
+| Android | pin bump (Kotlin passes bytes) | as desktop | as desktop |
+| Plus | nothing | deploy to nodes; pass format unchanged | deploy |
 
-**How desktop and Android learn the echo.** The bundled `mousse-spaces-client` advertises the capability
-`groups.unbounded` in its stdio hello `capabilities` list (`mousse-spaces-client/src/lib.rs`, beside
-`groups.reply.parts`) once it is Stage W on the writer side. For each Group, the `groups.watch` reply carries
-`unbounded: true` only when that Group's server echoed `unbounded-v1` (the same pattern as `private: true`,
-`mousse-spaces-client/src/groups.rs:1326`). An app lifts a composer cap for a Group only when both hold; a missing
-capability or a missing field means "keep the old caps".
+### 9.3 The app signal and the bridge
 
-## 8. Tests per stage
+- **Capabilities.** The bundled `mousse-spaces-client` lists `groups.unbounded` (and later `groups.long-body`) in
+  its stdio hello `capabilities` (`mousse-spaces-client/src/lib.rs`, beside `groups.reply.parts` at `:449`).
+- **Per-Group signal.** The `groups.watch` reply carries `limits: {unbounded, longBody}` from that watch's own
+  connection, the same pattern as `private: true` (`groups.rs:1326`). It is re-sent whenever the watch reopens,
+  and a `groups.changed` with reason `capabilities` is sent when it flips.
+- **Authority.** The signal is a UI hint only. The send-time check on the sending connection decides (section 3),
+  and the app treats a refusal as final for that draft.
+- **Bridge bounds.**
+  - `groups.open` answers `limit` when a continuation is more than one page behind, or when one message's JSON
+    exceeds the 256 KiB stdio frame (`groups.rs:496-498`, `:521-538`). In Stage W it returns the pages it has
+    with a cursor, and sends large replies through `groups.reply.parts`.
+  - Bodies are read with a paged op over `part.read`.
+  - The 64 MiB input bound (`lib.rs:25`, `main.rs:68`) stays as a memory guard on one JSON operation. A long body
+    is sent by a streamed op whose parts go straight to the spool upload, so no message is bounded by it.
 
-Reuse the frozen-decoder pattern of `spaces-store/tests/old_client.rs` (a copy of the old check that never
-changes) and the existing stdio tests in `mousse-spaces-client/tests/stdio.rs`.
+### 9.4 Tests
 
-- **Stage R** (unit, per decoder): accept old cap + 1 and 10× old cap (33 and 320 mentions; 4,097 and 40,960
-  owner entries across pages; 9 and 80 steps/receivers; 257 and 2,560 roster IDs); a history page of 1..11 rows
-  for a declared connection; still refuse malformed input (unsorted IDs, wrong digest, a broken chain step, a
-  frame over `FRAME`); still refuse a short history page on an undeclared connection.
-- **Stage N** (server dispatch): `unbounded-v1` echoed only by a Stage W server; 11 declared names accepted by
-  an old-server fixture (≤ 16); a client that did not get the echo refuses locally and keeps its socket.
-- **Stage W** (server + store): bursts at old cap + 1 and 10× for every removed cap; for each, an undeclared
-  connection reads it through the frozen old decoder and gets the degraded form (row without field 4, event
-  without field 6, or `update_required` for that request only) and never a page the old decoder refuses;
-  outsiders and members without the right are still refused; a permission change mid-paging stops the next page;
-  a stale cursor after retention gets the floor or `update_required`; a reconnect mid-upload starts over and an
-  expired upload is gone; a history page of rows that would exceed `FRAME` comes back shortened for a declared
-  reader and still full-size (≤ 12 rows, all old-readable) for an old one.
-- **Stage L**: a 16 KiB + 1 and a 1 MiB body round trip; a swapped, missing, reordered or truncated part fails at
-  that part; the old decoder reads the lead-in row and its "continued" line; a live event for a long message
-  stays under the old event frame for an undeclared watch.
-- **Old-decoder fixtures**: commit the encoded replies of a Stage W server (history page, live event, `mentions`
-  page, owner page, roster page) for an undeclared connection and decode them with the frozen old decoders in
-  CI, so a later server change cannot silently break old readers.
+Run focused tests first; reuse `spaces-store/tests/old_client.rs` (frozen old checks) and
+`mousse-spaces-client/tests/stdio.rs`.
 
-## 9. Limits that stay, and why
+- **R0**: every accept path at old cap + 1 and 10× old cap is still refused with today's code. Outsiders and
+  members without the right are still refused.
+- **R**: decoders accept old cap + 1 and 10× old cap (33/320 mentions; 4,097/40,960 owner entries across pages;
+  9/80 steps and receivers; 257/2,560 roster IDs). Malformed input is still refused (unsorted IDs, wrong digest,
+  broken chain link, a frame over `FRAME`). A short history page is refused on an undeclared connection.
+- **W**: bursts at old cap + 1 and 10× for each removed cap. For each, an undeclared connection reads it through
+  the frozen old decoder and gets the legacy form or `update_required`, never a reply the old decoder refuses.
+  Authorship survives (bot replies with 40 mentions keep their bot ID for old readers). Also covered:
+  - a permission change between pages stops the next page and the next `part.read`;
+  - a stale cursor after retention gets the floor;
+  - an interrupted upload is gone after reconnect, idle expiry or restart;
+  - a full disk returns `storage_unavailable` and commits nothing.
+- **Mixed versions**: new client with an old-server fixture (refuses locally, keeps its socket and draft); old
+  client with a new server (fixtures below); reconnect from an echoing to a non-echoing server between compose
+  and send.
+- **Downgrade**: an older store build refuses a Group file with the over-cap mark; a file without it still opens.
+- **Retry**: a resend after reconnect with the same body commits once; one with a changed annotation, extension or
+  body is `id_conflict`, including after retention purged the original.
+- **L**: a 16 KiB + 1 and a 1 MiB body round trip. A swapped, missing, reordered or truncated part fails at that
+  part. Old and `unbounded-v1`-only decoders read the lead-in row.
+- **Old-decoder fixtures in CI**: encoded replies of a Stage W server for an undeclared connection (history page,
+  live event, `mentions` page, owner page, roster page), decoded with the frozen old decoders.
+
+## 10. Limits that stay, and why
 
 | Limit | Why it stays |
 |---|---|
-| `FRAME` 256 KiB, server inbound `MESSAGE + 2048`, `CONTROL` 16 KiB, `COMMAND_PART` 12 KiB | Transport bounds: one WebSocket message must be bounded to read safely. Anything larger goes in parts with a digest. |
-| One signed message record ≤ 16.5 KiB (Option A) | Record format bound so every old reader verifies it; bodies above it use the body record. |
-| History 12 rows, owner `PAGE` 64, `channel.list`/roster/bot pages | Page sizes with cursors; a caller can page to the end. |
-| `PURPOSE_MAX`, `ENVELOPE_MAX` (`pass.rs`), pass lifetime and clock skew | Auth bounds on a pass signed by the issuer. |
-| `answer::MAX` 1,024 B | Fixed fields of one signed envelope; nothing a user adds grows it. |
-| `MAX_ABILITY` 32 B, `BOT_LOOK_MAX` 64 B, `MAX_LABEL_BYTES` 4,096 B, `MAX_ROLE_NAME` | Identifier and name formats (the visible name limit is 120 characters). |
-| Locator `MAX_INPUT` 4,096 B | Input format of a locator, not part of the protocol. |
-| `hello` field 2 `[1]`, Frame field 1 = 1, `mousse.spaces.v1` | Version markers; new behaviour goes through feature names. |
-| Creator pairing `MAX_ATTEMPTS` 5 | Anti-guessing bound on a short secret (crypto), not usage. |
+| `FRAME` 256 KiB, server inbound `MESSAGE + 2048`, `CONTROL` 16 KiB, `COMMAND_PART` 12 KiB, stdio 256 KiB frame | Transport bounds: one WebSocket or stdio message must be bounded to read safely; anything larger goes in parts |
+| One signed message record ≤ 16.5 KiB; publication reply ≤ `MESSAGE` × 2 (`approvals.rs:130`) | Record bounds that every old reader verifies; longer text uses the body record (Option A) |
+| Bridge input 64 MiB (`lib.rs:25`) | Memory guard on one JSON operation; long bodies stream around it |
+| History 12 rows, owner `PAGE` 64, `channel.list`/roster/bot/receipt pages | Page sizes with cursors |
+| `PURPOSE_MAX`, `ENVELOPE_MAX`, pass lifetime and skew | Auth bounds on a pass signed by the issuer |
+| `answer::MAX` 1,024 B | Fixed fields of one signed envelope |
+| `MAX_ABILITY` 32 B, `BOT_LOOK_MAX` 64 B, `MAX_LABEL_BYTES` 4,096 B | Identifier formats |
+| 120-character visible name, 64-character role name | Owner decision 5: product rule or cap |
+| Locator `MAX_INPUT` 4,096 B | Input format, not protocol |
+| `hello` field 2 `[1]`, Frame field 1 = 1, `mousse.spaces.v1` | Version markers; behaviour changes go through feature names |
+| Creator pairing `MAX_ATTEMPTS` 5 | Anti-guessing bound on a short secret |
+| Sealed content caps (private mentions, `ENTRY`, receipt `READERS`) | Until section 8 is designed and approved |
+| Receipt `bot_ids` 1..=3 | Follows the request chain length; goes with `MAX_PASSES` |
 
-## 10. Adjacent defects (not fixed here)
+## 11. Adjacent defects (not fixed here)
 
 1. Non-store errors are reported as `access_denied` (`dispatch.rs:633`, `:759`), including the boxed bare
-   `spaces_core::Error::Limit` at `dispatch.rs:1242`, `:1255`. An oversize command looks like a permission change.
-2. A `limit` error closes the session (`dispatch.rs:764-766`); any refused request costs the connection.
-3. History always sends the annotation (row field 4) and never checks its size (`mousse-spaces/src/bot.rs:206-208`);
-   only the inbound frame bounds it today.
+   `spaces_core::Error::Limit` at `dispatch.rs:1242`, `:1255`.
+2. Every server error closes the session (`dispatch.rs:764-766`).
+3. History always sends the annotation and never checks its size (`mousse-spaces/src/bot.rs:206-208`).
 4. `MAX_ENTRIES` is defined twice (`mousse-spaces-client/src/groups/requests.rs:46`).
-5. The live-socket close map has no `reset_required` arm for replies (`transport.rs:815-830`).
-6. `MAX_RECEIVERS` is checked against the Group's current receivers (`spaces-store/src/requests.rs:415`); older
-   confirmations stop matching when receivers change. Needs a focused test.
-7. `private_add` (`spaces-store/src/private.rs:1039`) has no reader cap, so a conversation can pass 1,024 readers;
-   then `private.list` fails to decode for every reader of the channel.
-8. The local receipt signer (`mousse-spaces/src/local.rs:82`) can sign more than 4,096 readers, which its own
-   `open` (`spaces-core/src/wire/local.rs:62`) refuses.
-9. A role list at its full allowed size (64 × 1,024) cannot fit one frame (`dispatch.rs:1241`).
-10. Personal bots and Group bots have different about/skills limits (2,000 UTF-16 units / 256 vs 4,096 B / 64).
+5. The live-socket close map has no `reset_required` arm for replies (`spaces-client/src/transport.rs:815-830`).
+6. `MAX_RECEIVERS` is checked against the Group's current receivers (`spaces-store/src/requests.rs:415`).
+7. `private_add` (`spaces-store/src/private.rs:1039`) has no reader cap, so `private.list` can stop decoding for
+   every reader.
+8. The local receipt signer (`mousse-spaces/src/local.rs:82`) can sign more readers than its own `open` accepts.
+9. A full-size role list (64 × 1,024) cannot fit one frame (`dispatch.rs:1241`).
+10. Personal and Group bots have different about/skills limits.
