@@ -42,8 +42,6 @@ use spaces_core::{
 pub const STREAM: &str = "requests";
 /// Action journal streams: `named_stream(group, JOURNAL + id)`.
 pub const JOURNAL: &str = "action:";
-/// Entries read from one stream.
-const MAX_ENTRIES: usize = 4096;
 const MAX_TOKEN: usize = 256;
 
 const APPROVAL_VOID: Failure = Failure("approval_void");
@@ -1028,10 +1026,8 @@ async fn snapshot<S: OwnerStreams>(
     if !actor_ok(&actor) {
         return fail();
     }
+    // However long the stream is: every entry is read and folded.
     let (head, raw) = s.load(group, STREAM).await?;
-    if raw.len() > MAX_ENTRIES {
-        return fail();
-    }
     let entries = raw
         .iter()
         .map(|r| decode_entry(r))
@@ -2162,6 +2158,26 @@ mod stream_tests {
         assert_eq!(commit(&mut f, "g", id, &snap, &write, 10).await, Ok(None));
         assert_eq!(f.writes(), 0);
         assert_eq!(f.events, 0);
+    }
+
+    #[tokio::test]
+    async fn a_stream_past_the_old_entry_cap_is_read_completely() {
+        // The old reader refused a stream of more than 4,096 entries.
+        let mut f = Fake::default();
+        for _ in 0..5_000 {
+            f.seed(vec![]);
+        }
+        f.seed(vec![waiting()]);
+        // Someone else still may not cancel the asker's request.
+        f.actor = Some(Actor {
+            member_id: "0000000000000000000000000000aa02".into(),
+            stay: "0000000000000000000000000000bb02".into(),
+        });
+        assert!(cancel(&mut f, CANCEL, 10).await.is_err());
+        assert_eq!(f.writes(), 0);
+        f.actor = None;
+        assert_eq!(cancel(&mut f, CANCEL, 10).await, Ok(json!({})));
+        assert_eq!(f.writes(), 1);
     }
 
     #[tokio::test]
