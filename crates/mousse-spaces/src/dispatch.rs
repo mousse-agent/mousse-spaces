@@ -918,10 +918,12 @@ impl Engine {
                 let mut f = Fields::decode(&r.body)?;
                 let client = f.fixed(1)?;
                 ensure(f.array(2)? == [Uint(1)])?;
-                // Optional feature names; unknown ones are ignored.
+                // Optional feature names, as many as a `CONTROL` frame holds;
+                // unknown ones are ignored.
+                ensure(r.body.len() <= wire::CONTROL)?;
                 let features = match f.optional(3) {
                     None => Features::default(),
-                    Some(Array(names)) if names.len() <= 16 => Features {
+                    Some(Array(names)) => Features {
                         floor: names
                             .iter()
                             .any(|n| matches!(n, Text(t) if t == wire::FEATURE_RETENTION_FLOOR)),
@@ -978,6 +980,7 @@ impl Engine {
                     // `reactions` and `react` are served to every session;
                     // the live event only to one that declared the feature.
                     Text(wire::reactions::FEATURE_REACTIONS.into()),
+                    Text(wire::FEATURE_HELLO_NAMES.into()),
                 ];
                 if features.live_reauth {
                     echoed.push(Text(wire::FEATURE_LIVE_REAUTH.into()));

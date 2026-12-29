@@ -1975,6 +1975,78 @@ mod tests {
         assert!(chunk.len() > SMALL && chunk.len() <= FRAME);
     }
 
+    /// A `hello` takes any number of feature names that fits a `CONTROL`
+    /// frame, still honours a known name after many unknown ones, and the
+    /// challenge says so with `hello-names-v1`. A larger `hello` is refused.
+    #[test]
+    fn hello_takes_more_than_sixteen_names_within_a_control_frame() {
+        use spaces_core::wire::{
+            bytes, pack, Fields, Value, CONTROL, FEATURE_HELLO_NAMES, FEATURE_LIVE_REAUTH,
+            OLD_HELLO_NAMES,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine {
+            backend: Backend::standalone(Service::open(dir.path()).unwrap(), None),
+            signing: SoftwareKey::from_secret_bytes(&[1; 32]).unwrap(),
+            closed: tokio::sync::broadcast::channel(4).0,
+            hooks: Default::default(),
+            turns: Default::default(),
+            work: Default::default(),
+        };
+        let hello = |names: Vec<Value>| {
+            let mut state = State::New;
+            let reply = engine.respond(
+                &mut state,
+                Frame {
+                    id: [1; 16],
+                    group: None,
+                    kind: "hello".into(),
+                    body: pack(vec![
+                        (1, bytes(&[9; 32])),
+                        (2, Value::Array(vec![Value::Uint(1)])),
+                        (3, Value::Array(names)),
+                    ]),
+                },
+            );
+            (reply, state)
+        };
+        let echoed = |reply: &Frame| -> Vec<String> {
+            let Some(Value::Array(names)) = Fields::decode(&reply.body).unwrap().optional(2) else {
+                panic!("challenge echoes features");
+            };
+            names
+                .into_iter()
+                .map(|n| match n {
+                    Value::Text(t) => t,
+                    other => panic!("feature name {other:?}"),
+                })
+                .collect()
+        };
+        for unknown in [OLD_HELLO_NAMES, OLD_HELLO_NAMES * 4] {
+            let mut names: Vec<Value> = (0..unknown)
+                .map(|i| Value::Text(format!("future-{i}")))
+                .collect();
+            names.push(Value::Text(FEATURE_LIVE_REAUTH.into()));
+            let (reply, state) = hello(names);
+            assert_eq!(reply.kind, "challenge", "{} names", unknown + 1);
+            let echoed = echoed(&reply);
+            assert!(echoed.iter().any(|n| n == FEATURE_HELLO_NAMES));
+            assert!(echoed.iter().any(|n| n == FEATURE_LIVE_REAUTH));
+            assert!(matches!(state, State::Challenged(_, f) if f.live_reauth));
+        }
+        // No names at all: still echoed, so a client learns it on any hello.
+        let (reply, _) = hello(Vec::new());
+        assert!(echoed(&reply).iter().any(|n| n == FEATURE_HELLO_NAMES));
+        // Past the frame bound: refused, as any oversized control frame.
+        let name = "x".repeat(64);
+        let over = (0..CONTROL / 64 + 1)
+            .map(|_| Value::Text(name.clone()))
+            .collect();
+        let (reply, state) = hello(over);
+        assert_eq!(reply.kind, "error");
+        assert!(!matches!(state, State::Challenged(..)));
+    }
+
     /// Private frames and bot keys are served only to a session that
     /// declared `private-v0`; any other gets the unknown-frame refusal.
     #[test]
