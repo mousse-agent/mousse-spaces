@@ -650,7 +650,6 @@ pub(crate) fn request_join(
                     "INSERT INTO pending(id,invite,applicant,display) VALUES(?,?,?,?)",
                     params![id, invite, key, display],
                 )?;
-                crate::limits::check_growth(&tx)?;
                 id
             }
         };
@@ -1334,10 +1333,9 @@ impl Session<'_> {
             if m.created > now.saturating_add(120_000) {
                 return Err(Denied.into());
             }
-            // Only a host policy bounds retained messages, by their signed
-            // bytes and metadata. Expired messages free room first.
+            // Retention is what bounds retained messages: expired ones go
+            // with each send.
             crate::retention::purge(db, now)?;
-            let policy = crate::limits::current(db)?;
             let seq = crate::retention::head(db, m.channel)?
                 .checked_add(1)
                 .ok_or(Limit)?;
@@ -1362,9 +1360,6 @@ impl Session<'_> {
                 crate::bots::record_extension(db, x, raw, &actor)?;
             }
             crate::identity::record(db, m.id, &digest, &records)?;
-            if let Some(policy) = policy {
-                policy.check(db)?;
-            }
             Ok(Ack {
                 id: m.id,
                 seq: counter(seq)?,

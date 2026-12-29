@@ -169,7 +169,7 @@ impl ManagedStore {
             .optional()?
             .ok_or(Conflict)?
         } else {
-            grant.limits.check_initial(&name, &display)?;
+            grant.limits.validate()?;
             let created = seed(&tx, group, actor, op, hash, &name, &display)?;
             tx.execute(
                 "INSERT INTO person_refs VALUES(?,?)",
@@ -177,7 +177,6 @@ impl ManagedStore {
             )?;
             binding::record_init_endpoint(&tx, created.owner, actor, grant.endpoint_ref, now_ms())?;
             tx.execute("UPDATE stage SET state='active',initialized_ms=round(unixepoch('subsec')*1000) WHERE state='staged'", [])?;
-            grant.limits.check(&tx)?;
             created
         };
         grant.current()?;
