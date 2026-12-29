@@ -607,8 +607,12 @@ short-lived `ManagedGrant` from the receipt, policy, device public key and
 monotonic deadline. Call `store.initialize(grant, op, name, display)` only
 for the verified creator. This commits the owner and `general` together.
 Retry the same operation to obtain the same IDs. After the host confirms
-activation it can use `store.authorized(grant)` for enrolled devices. Each
-transaction checks the grant deadline and current device permissions.
+activation it calls `store.open_or_bind(grant, now)` when a device opens a
+session. It binds a new key of the pass's Mousse ID (`person_ref`) to that
+person's one active member, as [`spec/pass.md`](spec/pass.md) describes;
+there is no setting to turn this off. `store.authorized(grant)` rechecks an
+enrolled device and never binds. Each transaction checks the grant deadline
+and current device permissions.
 
 After interruption, repeat the exact request. The store resumes the reserved
 slot, checks the file binding, policy and stage or creation receipt, and repeats pending
