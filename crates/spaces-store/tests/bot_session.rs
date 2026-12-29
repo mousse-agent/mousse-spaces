@@ -658,6 +658,40 @@ fn a_retry_must_carry_the_same_annotation() {
     assert_eq!(build.mentions(0, 12).unwrap().len(), 1);
 }
 
+/// Owner decision 10 (`docs/groups-wire-caps.md`, Stage W): purging drops a
+/// person's annotation, so after retention an exact retry without it resolves
+/// to the original receipt and a byte-identical annotated retry is
+/// `id_conflict`, as before message identities.
+#[test]
+fn purged_annotated_retries_keep_todays_rules() {
+    let a = atlas();
+    let jo = a.person(JO);
+    let conflict = |r: spaces_store::Result<spaces_store::Ack>| matches!(r, Err(Policy(Conflict)));
+    let (raw, meta) = a.signed(a.message(JO, a.general, 1), JO, vec![a.build], None);
+    let ack = jo.send_with(&raw, meta.as_deref(), 1).unwrap();
+    let later = 3 * 86_400_000;
+    a.by(
+        MINA,
+        40,
+        SetRetention {
+            days: 1,
+            now: later,
+        },
+    )
+    .unwrap();
+    // The next write purges the message and its annotation.
+    let next = Message {
+        created: later,
+        ..a.message(JO, a.general, 2)
+    };
+    jo.send(&next.signed(&key(JO)).unwrap(), later).unwrap();
+    let page = jo.history_at(a.general, None, 12, later).unwrap();
+    assert_eq!((page.rows.len(), page.floor), (1, 1));
+    assert_eq!(jo.send_with(&raw, None, later).unwrap(), ack);
+    assert!(conflict(jo.send_with(&raw, meta.as_deref(), later)));
+    assert_eq!(jo.history_at(a.general, None, 12, later).unwrap().head, 2);
+}
+
 #[test]
 fn mention_cursors_are_never_reused_after_a_purge() {
     let a = atlas();

@@ -23,6 +23,7 @@ mod channel_prefs;
 mod exchange;
 mod files;
 mod genesis;
+mod identity;
 mod limits;
 mod managed;
 pub use exchange::{Ack, Entry, Lookup, Page, RemoteSession};
@@ -47,6 +48,7 @@ mod side_by_side;
 mod unread;
 pub use retention::MAX_DAYS as MAX_RETENTION_DAYS;
 mod usage;
+mod version;
 mod view;
 
 pub use apply::{PendingBot, Receipt};
