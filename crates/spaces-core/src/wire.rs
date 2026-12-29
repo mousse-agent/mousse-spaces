@@ -4,6 +4,7 @@ pub mod approvals;
 pub mod bot_keys;
 pub mod directory;
 pub mod genesis;
+pub mod legacy;
 pub mod local;
 pub mod owner;
 pub mod private;
