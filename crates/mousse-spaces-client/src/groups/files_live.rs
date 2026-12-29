@@ -671,3 +671,120 @@ async fn a_replayed_receipt_needs_current_access_and_the_same_account_and_payloa
     stop.send(()).unwrap();
     server.await.unwrap().unwrap();
 }
+
+fn count(p: &Profile, table: &str) -> i64 {
+    p.db.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
+        .unwrap()
+}
+
+/// The wipe at open removes upload names and nothing else: drafts (sent
+/// and unsent), their file lists and receipts stay, the file is not marked
+/// for a whole rewrite, and an unsent file send still recovers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_open_wipe_removes_only_upload_names() {
+    let data = tempfile::tempdir().unwrap();
+    let mut store = Service::open(data.path()).unwrap();
+    let g = store.create(&key(3), [1; 16], "Atlas", "Mina").unwrap();
+    drop(store);
+    let (endpoint, stop, server) = serve(Service::open(data.path()).unwrap()).await;
+    let root = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    common::protect(root.path(), 0o700);
+    let open = || {
+        Profile::open(
+            root.path(),
+            [9; 16],
+            endpoint.clone(),
+            vec![Enrollment {
+                group: g.group,
+                signer: Box::new(key(3)),
+            }],
+        )
+        .unwrap()
+    };
+    let general = hex::encode(g.general);
+    let mut mina = open();
+    let listed = call(&mut mina, Operation::List, json!({})).await.unwrap();
+    let handle = listed["groups"][0]["groupId"].as_str().unwrap().to_owned();
+    let send = |token: &str, uploads: Vec<&str>| {
+        json!({"groupId": handle, "channelId": general, "clientMessageId": token,
+            "text": "", "mentions": [], "files": uploads})
+    };
+    // Sent, but its receipt never saved: an unsent draft here.
+    let a = upload(&mut mina, &handle, &general, "a.png", b"a").await;
+    mina.db
+        .execute_batch(
+            "CREATE TRIGGER interrupt_ack BEFORE UPDATE OF seq ON drafts
+             BEGIN SELECT RAISE(ABORT,'interrupted'); END;",
+        )
+        .unwrap();
+    assert_eq!(
+        call(&mut mina, Operation::Send, send("w-1", vec![&a])).await,
+        Err("storage_unavailable")
+    );
+    mina.db.execute_batch("DROP TRIGGER interrupt_ack").unwrap();
+    // Sent and acknowledged.
+    let b = upload(&mut mina, &handle, &general, "b.png", b"b").await;
+    let acked = call(&mut mina, Operation::Send, send("w-2", vec![&b]))
+        .await
+        .unwrap();
+    // Begun, never sent.
+    upload(&mut mina, &handle, &general, "c.png", b"c").await;
+    let receipts = |p: &Profile| -> Vec<(String, Option<i64>)> {
+        p.db.prepare("SELECT client_id,seq FROM drafts ORDER BY client_id")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    };
+    let before = receipts(&mina);
+    assert_eq!(before.len(), 2);
+    assert_eq!(
+        (count(&mina, "draft_files"), count(&mina, "file_uploads")),
+        (2, 2)
+    );
+    let clean = |p: &Profile| -> i64 {
+        p.db.query_row("SELECT clean FROM wiped", [], |r| r.get(0))
+            .unwrap()
+    };
+    assert_eq!(clean(&mina), 1, "a name never marks the file for a rewrite");
+
+    drop(mina);
+    let mut mina = open();
+    assert_eq!(receipts(&mina), before);
+    assert_eq!(count(&mina, "draft_files"), 2);
+    assert_eq!(count(&mina, "file_uploads"), 0);
+    assert_eq!(clean(&mina), 1);
+
+    // The unsent one recovers: its bytes begun again (a new upload, as the
+    // first is attached), the same clientMessageId, the first receipt.
+    let again = upload(&mut mina, &handle, &general, "a.png", b"a").await;
+    assert_ne!(again, a);
+    let recovered = call(&mut mina, Operation::Send, send("w-1", vec![&again]))
+        .await
+        .unwrap();
+    assert_eq!(
+        call(&mut mina, Operation::Send, send("w-2", vec![&b]))
+            .await
+            .unwrap(),
+        acked
+    );
+    let page = call(
+        &mut mina,
+        Operation::Open,
+        json!({"groupId": handle, "channelId": general}),
+    )
+    .await
+    .unwrap();
+    let ids: Vec<&Value> = page["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| &m["messageId"])
+        .collect();
+    assert_eq!(ids.len(), 2);
+    assert!(ids.contains(&&recovered["messageId"]) && ids.contains(&&acked["messageId"]));
+    stop.send(()).unwrap();
+    server.await.unwrap().unwrap();
+}
