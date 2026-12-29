@@ -59,7 +59,9 @@ any other text in this document.
    `mousse-plus-fresh-v1` over that challenge and the list, and the server
    verifies and consumes the challenge in the redemption's transaction
    (Outage boundaries). A list alone, however recent, is not enough, so a
-   re-signed list cannot be replayed. New linking is therefore not possible
+   re-signed list cannot be replayed. A computer can link for the first time
+   only if Plus signed a proof over a list naming it within that challenge's
+   lifetime (about 10 minutes). New linking is therefore not possible
    while Plus cannot be reached, and an older Plus that cannot produce the
    proof cannot link at all (fail-closed). The F3 grace never applies to new
    linking.
@@ -110,11 +112,23 @@ precedence over any list or ticket.
      challenge, pin)`: the challenge is one it issued for this ticket and
      key, unused and unexpired; the list hash matches; the signature verifies
      under the member's pinned key; the endpoint is the redeeming identity's
-     endpoint on that list. It consumes the challenge in the same
-     transaction as the redemption, whatever the outcome after verification.
-     A replayed, expired, reused or foreign challenge, or an envelope for
-     another endpoint, is refused with `fresh_proof_invalid` and nothing is
-     stored;
+     endpoint on that list. A successful redemption consumes the challenge
+     in its own transaction. A replayed, expired, replaced, reused or
+     foreign challenge, an envelope for another endpoint, or a correctly
+     signed envelope over a list that does not name the redeeming endpoint
+     is refused with `fresh_proof_invalid` and nothing is stored.
+   - **Order of checks.** If the ticket is already consumed by this key with
+     the same secret, the server answers the retry (original device
+     identity only, §7) before any challenge or envelope check. Otherwise
+     the ticket, challenge and list checks apply, so a replayed or used
+     challenge is refused.
+   - **Serialization and recovery.** The client serializes attempts per
+     (ticket, key). A new `TicketChallenge` replaces the open one, so a late
+     envelope for the replaced challenge gets `fresh_proof_invalid`. If the
+     Plus round-trip outlasts the challenge, the redemption gets
+     `fresh_proof_invalid` and the client requests a new challenge on its
+     next trigger (start, reconnect, catch-up, push or account change); no
+     polling;
 2. a ticket issued by a device W of the member that was fresh (F3) and
    neither revoked nor suspended when it issued it, with W neither revoked
    nor suspended at redemption. A known suspension wins: while W is
@@ -153,11 +167,16 @@ refused, and the grace never applies to new linking.
 | Continued access of an already-linked device (refresh, `AccountOpen`), also during an outage | until `fresh until = not after + 24 h` of the newest list naming it that the server accepted, so at most 48 h after the issue of the newest Plus-signed list naming it | extended by a restart, a retry, a replayed list (a lower order, or the same order with an earlier `not after`, is refused) or a list past `not after` |
 | Restart of the client or helper | no list is available until Plus answers (the helper serves only lists verified online in its current run); an already-linked device keeps opening ordinary sessions while the server's `fresh until` holds, since that needs no list; only a refresh needs a list | extends or shortens existing access before the 48 h bound; serves a list stored before the restart |
 
-**No residual window for new linking.** A computer removed from the account
-cannot link for the first time: Plus signs freshness proofs only over its
-current list, which no longer names it, and a proof cannot be reused. A
-computer that was already linked keeps access until `not after` + 24 h of
-the newest list naming it, the accepted F3 bound (rule 6).
+**Residual window for new linking.** A computer can link for the first
+time only with a proof Plus signed over a list naming it within that
+challenge's lifetime. A removal Plus had already applied before signing
+prevents linking: the signed list no longer names the computer. A removal
+applied after signing but before redemption is bounded by the challenge
+lifetime (at most about 10 minutes); after that the computer's access
+follows the usual F3 bound, ending by `not after` + 24 h of the newest list
+naming it, and any other device of the member revokes it once it sees the
+removal (rule 6). A computer that was already linked keeps access until
+`not after` + 24 h of the newest list naming it.
 
 The alternative, letting a first redemption proceed without a freshness
 proof (any list within its lifetime, so new linking works during an
@@ -762,8 +781,8 @@ for that member and tag.
 |---|---|---|---|
 | `RegisterAccountDevice{tag, tag key id, revoke statement}` | session of an active device of the member; tag key id equals the member's (or none yet) | tag bound to the caller's device, statement stored | same answer |
 | `IssueDeviceTicket{tag, id, hash}` | session of an active registered device that is fresh (F3) and not suspended; tag not removed and not bound | open ticket under the given ID; replaces the issuer's earlier open ticket for that tag | same ID and hash: the same ticket; same ID, other hash: `denied` |
-| `TicketChallenge{member, ticket id}` | the ticket is open and its tag not bound; the caller's key is new | a 32-byte challenge stored with the ticket id, the caller's key and `expires` (about 10 minutes); at most one open challenge per ticket and key (a new one replaces it) | a new challenge each time |
-| `Login::DeviceTicket{member, ticket, secret, list, chain, binding, fresh_envelope}` | ticket open; issuer neither revoked nor suspended (suspended: `issuer_suspended`, ticket kept, nothing stored); member active; tag not removed and not bound; key new (`new_key`); the list verifies under the member's pinned chain, names this device as kind 1 of the same account, is applied by the order rule (a lower-order list defers to the server's stored newest list, which must be within its own stored `not after` and name the device by endpoint id; if the stored list is past its `not after`, `current_list_needed` and nothing stored), is within its own lifetime (the grace does not apply); on a first redemption `fresh_envelope` passes `verify_fresh` against this server's unused, unexpired challenge for this ticket and key, with the endpoint of the redeeming identity (otherwise `fresh_proof_invalid`, nothing stored), and the challenge is consumed in this transaction; a retry of a ticket already consumed by this key needs no envelope; and names the identity that `binding` (`mousse-account-groups-device-v1`) ties to this key; otherwise nothing is stored | device inserted, fresh until `not after` + grace; tag bound to it; ticket `consumed` with `consumed by = key` and the device id; the tag's other open tickets `void`; session opened | same key and secret (ticket consumed by that key): returns only the original device identity, idempotently, and changes nothing; a session opens only if that device is now active and fresh (F3), otherwise the answer is `suspended` or `revoked` with no session; another key: `denied`; no such ID: `ticket_unknown`, nothing stored |
+| `TicketChallenge{member, ticket id}` | the ticket is open and its tag not bound; the caller's key is new | a 32-byte challenge stored with the ticket id, the caller's key and `expires` (about 10 minutes); at most one open challenge per ticket and key: a new one replaces it, and the replaced challenge is refused afterwards | a new challenge each time |
+| `Login::DeviceTicket{member, ticket, secret, list, chain, binding, fresh_envelope}` | ticket open; issuer neither revoked nor suspended (suspended: `issuer_suspended`, ticket kept, nothing stored); member active; tag not removed and not bound; key new (`new_key`); the list verifies under the member's pinned chain, names this device as kind 1 of the same account, is applied by the order rule (a lower-order list defers to the server's stored newest list, which must be within its own stored `not after` and name the device by endpoint id; if the stored list is past its `not after`, `current_list_needed` and nothing stored), is within its own lifetime (the grace does not apply); checks run in this order: (1) if the ticket is already consumed by this key with the same secret, the retry answer below applies and no envelope or challenge is checked; (2) otherwise, on a first redemption `fresh_envelope` passes `verify_fresh` against this server's unused, unexpired challenge for this ticket and key, with the endpoint of the redeeming identity (otherwise, including a replaced, expired or used challenge or a list that omits the redeeming endpoint, `fresh_proof_invalid`, nothing stored), and the challenge is consumed only by a successful redemption, in this transaction; a retry of a ticket already consumed by this key needs no envelope; and names the identity that `binding` (`mousse-account-groups-device-v1`) ties to this key; otherwise nothing is stored | device inserted, fresh until `not after` + grace; tag bound to it; ticket `consumed` with `consumed by = key` and the device id; the tag's other open tickets `void`; session opened | same key and secret (ticket consumed by that key): returns only the original device identity, idempotently, and changes nothing; a session opens only if that device is now active and fresh (F3), otherwise the answer is `suspended` or `revoked` with no session; another key: `denied`; no such ID: `ticket_unknown`, nothing stored |
 | `RemoveAccountDevice{tag}` | session of an active device of the member | open tickets for the tag `withdrawn`; the bound device revoked (`forget_device`); tag `removed` | no-op |
 | `Login::RevokeStatement{statement, handoff, check, plan}` | signature valid for that device's key; with `handoff: true`, the handoff condition holds after the revocation | with `check: true`: evaluates the state after `plan` (`none`, `transfer`, `delete`) and answers `ready` or why not, nothing changes; otherwise the device is revoked as `RevokeDevice` and its open tickets `void`, or `handoff_needed` and nothing changes | `revoked` |
 | `Login::AccountOpen{list, chain}` (F3) | signed login proof; device registered, not revoked; member active; list verifies under the pinned chain, passes the order rule and names the device | list applied; `fresh until` advanced; session opened only if fresh | same list: same result |
@@ -915,8 +934,10 @@ Linking-rule regression tests (each names the rule it guards):
   no attempts.
 - **Freshness proof:** a replayed envelope (a challenge already consumed),
   an expired challenge, a challenge issued for another ticket or key, and a
-  challenge used a second time are each refused with `fresh_proof_invalid`,
-  storing nothing but the consumption; an envelope whose endpoint is not the
+  challenge used a second time are each refused with `fresh_proof_invalid`
+  and store nothing; a correctly signed envelope over a list that omits the
+  redeeming endpoint is refused with `fresh_proof_invalid` and stores
+  nothing; an envelope whose endpoint is not the
   redeeming identity's endpoint is refused; an envelope whose list hash does
   not match the presented list is refused; with Plus unreachable,
   `account.groups.list{fresh: challenge}` answers `unavailable` and no
@@ -925,6 +946,16 @@ Linking-rule regression tests (each names the rule it guards):
   `fresh: challenge` and returns only a list (however recently signed), the
   first redemption has no envelope and is refused; no device is added; the
   same stand-in still serves already-linked devices' refreshes.
+- **Challenge replacement:** two concurrent attempts for one ticket and key
+  each obtain a challenge; only the latest challenge's envelope redeems, the
+  replaced one gets `fresh_proof_invalid` and stores nothing.
+- **Challenge expiry:** a challenge that expires during the Plus round-trip
+  gets `fresh_proof_invalid`; on the next trigger the client obtains a new
+  challenge and the retry succeeds.
+- **Check order:** a retry of a ticket already consumed by this key with the
+  same secret returns the original identity even when it carries a used or
+  no envelope; a redemption that is not such a retry and carries an already
+  used challenge is refused with `fresh_proof_invalid`.
 - **Retry:** a retry of a ticket consumed by the same key needs no envelope
   and returns only the original device identity.
 - **Outage boundaries:** a ticket cannot be issued by a suspended device;
