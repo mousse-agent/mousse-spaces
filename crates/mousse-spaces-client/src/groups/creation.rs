@@ -219,8 +219,12 @@ pub(super) async fn confirm(profile: &mut Profile, input: &str) -> Result<Value>
         }
     }
     let id = req.candidate_id.ok_or(INVALID)?;
-    // A candidate is single use, whatever the outcome.
-    let (_, candidate) = profile.candidates.take(|c| c.id == id).ok_or(INVALID)?;
+    // A candidate is single use, whatever the outcome. A journaled claim
+    // was resumed above; a new one never starts from an expired candidate.
+    let (deadline, candidate) = profile.candidates.take(|c| c.id == id).ok_or(INVALID)?;
+    if std::time::Instant::now() >= deadline {
+        return Err(Failure("expired"));
+    }
     if candidate.server.is_none() {
         return Ok(json!({"state":"failed","errorCode":"trust_failed"}));
     }
@@ -494,6 +498,73 @@ mod held_tests {
             .as_str()
             .unwrap()
             .to_owned()
+    }
+
+    fn block<T>(f: impl std::future::Future<Output = T>) -> T {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(f)
+    }
+
+    /// A server nothing answers at, as a reviewed candidate names it.
+    fn held(p: &mut Profile, id: &str, deadline: std::time::Instant) -> Arc<crate::Endpoint> {
+        let server = Arc::new(crate::Endpoint {
+            address: spaces_client::Address::Socket("127.0.0.1:9".parse().unwrap()),
+            trust: spaces_client::Trust::Pinned {
+                ca: Vec::new(),
+                spki: [7; 32],
+            },
+            server: fresh_key().unwrap().public_key(),
+            declare_features: true,
+            reach: spaces_client::Reach::Any,
+        });
+        p.candidates.items.push_back((
+            deadline,
+            Candidate {
+                id: id.into(),
+                link: "link".into(),
+                code: Zeroizing::new("CODE-1234".into()),
+                server: Some(server.clone()),
+            },
+        ));
+        server
+    }
+
+    #[test]
+    fn an_expired_candidate_never_starts_a_claim_but_a_journaled_one_resumes() {
+        let root = tempfile::tempdir().unwrap();
+        let mut p = profile(root.path());
+        let past = std::time::Instant::now();
+        held(&mut p, "c1", past);
+        let confirm_with = |id: &str| {
+            json!({"operationId":"op1","decision":"connect","candidateId":id}).to_string()
+        };
+        assert_eq!(
+            block(confirm(&mut p, &confirm_with("c1"))),
+            Err(Failure("expired"))
+        );
+        // Spent, and nothing was journaled or sent.
+        assert!(p.candidates.is_empty());
+        let claims = |p: &Profile| -> i64 {
+            p.db.query_row("SELECT count(*) FROM servers", [], |r| r.get(0))
+                .unwrap()
+        };
+        assert_eq!(claims(&p), 0);
+        // A claim already journaled ready for that server still answers,
+        // even from an expired candidate.
+        let server = held(&mut p, "c2", past);
+        p.db.execute(
+            "INSERT INTO servers(handle,op_id,creator,claim,state,started,destination)
+             VALUES('h1','op0',?,?,'ready',1,?)",
+            params![[1u8; 32], [2u8; 16], destination(&server).unwrap()],
+        )
+        .unwrap();
+        assert_eq!(
+            block(confirm(&mut p, &confirm_with("c2"))),
+            Ok(json!({"state":"ready","serverHandle":"h1"}))
+        );
     }
 
     fn connected(p: &mut Profile, handle: &str) -> Result<Value> {
