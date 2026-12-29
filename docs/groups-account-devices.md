@@ -365,3 +365,80 @@ lost) resolves by the next device that sees X listed with no device.
   Allow per computer, so it is not included automatically in this design and
   keeps add-device (decision 6).
 
+## Tests
+
+Focused, before broad runs:
+
+- Store: a ticket adds one device with the member's roles and channels;
+  refused when expired, withdrawn, consumed, over the cap, member inactive,
+  key already a device or bot or ever revoked, or tickets off in the Group;
+  a retry with the same key and secret returns the same device; another key
+  with a consumed secret is refused.
+- Revocation of a ticket device that had enrolled a seal key moves its
+  member's private conversations to a new epoch, and a key record sealed to
+  it is refused; one that never enrolled changes no epoch and still cannot
+  open.
+- Existing sessions: a revoked device's next request and its live stream
+  both stop.
+- Permission changes during enrollment: the member's role or channels change
+  between issue and redemption, and the new device gets the current ones;
+  tickets turned off in the Group between issue and redemption refuse it;
+  the member leaves between issue and redemption, and redemption fails.
+- Last owner: sign-out of the owner's only device offers the choices and
+  never leaves a half-revoked state.
+
+Client and end to end, with a Plus stand-in and helpers:
+
+- Disconnected: A joins and goes offline before B is online; B comes online
+  later, reads the mail and is added with A still offline.
+- Later sign-in: C links after the join while A and B are offline, then B
+  comes online and includes C.
+- Interrupted binding: crash after issue before mail, and after redemption
+  before the answer; both resolve without a duplicate device.
+- Sign-out: the signed-out computer's delayed replies are refused, its keys
+  are gone at once, and its revocations go through when the server returns.
+- Removal from another device revokes X in every included Group.
+- Mixed versions: old server, helper without account mail, old client.
+- No Mousse ID: add-device with the code is unchanged, and no mail is sent.
+- Inclusion setting off on a computer: it sends no tickets.
+
+## Decisions for the owner
+
+1. **Accept Plus as the authority for "which computers are mine" in
+   standalone Groups.** Plus, its operator or an account takeover could add
+   a computer that joins every included Group. This is required by the rule
+   as written; the alternative is one Allow on an existing computer per new
+   computer (like phones, §15), which breaks "no extra approval".
+2. **The inclusion setting:** on by default (proposed), separate from
+   **Connect automatically to my other computers**.
+3. **Group owners may turn account devices off for their Group** (proposed:
+   yes, on by default).
+4. **Leases:** off (proposed for the first version, with the stolen-computer
+   gap stated in the UI), or on with N days.
+5. **Ticket lifetime:** 14 days proposed; any device reissues while the
+   computer stays listed.
+6. **Phones:** keep add-device for Android (proposed), or design phone
+   inclusion separately.
+7. **Sign-out with the owner's last device:** the four choices above, with
+   "keep this computer in the Group" allowed.
+
+## Risks
+
+- Depends on a Net and Plus change (account mail) outside this repository.
+- Plus becomes able to admit a device into standalone Groups through the
+  person's own computers; the notice is the main detection.
+- Without leases, a stolen computer kept off Plus keeps access until another
+  device of the member reaches the server.
+- Two ways to add a device (tickets and add-device) to keep
+  revocation-correct.
+
+## Adjacent defects (not designed here)
+
+- Signing out of Mousse ID revokes nothing in standalone Groups
+  (`groups/hosted.rs:696-698`); a small fix on its own.
+- Live streams on revocation are not shown to close; covered by a test above
+  and worth checking separately.
+- The access log's `Device` entry (`crates/groups-log/src/entry.rs:57-63`)
+  cannot be authorized by a ticket yet; needed before the log gates content.
+- The pinned Net revision is not on Net `main`.
+- Closed-account cleanup is tracked separately in issue i408.
