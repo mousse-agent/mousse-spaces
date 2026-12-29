@@ -427,8 +427,54 @@ pub(crate) fn stored_digest(db: &Connection, message: Id) -> Result<Option<Hash>
             |r| r.get(0),
         )
         .optional()?;
-    raw.map(|raw| MessageFiles::digest(&raw).map_err(|_| Error::Invalid))
-        .transpose()
+    if let Some(raw) = raw {
+        return Ok(Some(
+            MessageFiles::digest(&raw).map_err(|_| Error::Invalid)?,
+        ));
+    }
+    // Purged: the digest kept for it, so a retry still compares.
+    if !has_table(db, "purged_file_records")? {
+        return Ok(None);
+    }
+    Ok(db
+        .query_row(
+            "SELECT digest FROM purged_file_records WHERE message=?",
+            [message],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
+/// Before retention deletes a channel's messages up to `upto`: keep each
+/// file record's content digest beside the message's tombstone
+/// (`purged_messages`), so an exact retry of a purged file message still
+/// answers its first receipt and a changed one still conflicts. The record
+/// and the bytes go with the message.
+pub(crate) fn keep_purged(db: &Connection, channel: Id, upto: i64) -> Result<()> {
+    if !has_table(db, "message_files")? {
+        return Ok(());
+    }
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS purged_file_records (
+            message BLOB PRIMARY KEY CHECK(length(message)=16),
+            digest BLOB NOT NULL CHECK(length(digest)=32)
+         ) STRICT;",
+    )?;
+    let rows: Vec<(Id, Vec<u8>)> = db
+        .prepare(
+            "SELECT f.message,f.signed FROM message_files f JOIN messages m ON m.id=f.message
+             WHERE m.channel=? AND m.seq<=?",
+        )?
+        .query_map(params![channel, upto], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    for (message, signed) in rows {
+        let digest = MessageFiles::digest(&signed).map_err(|_| Error::Invalid)?;
+        db.execute(
+            "INSERT OR IGNORE INTO purged_file_records VALUES(?,?)",
+            params![message, digest],
+        )?;
+    }
+    Ok(())
 }
 
 /// Move the uploads to a just inserted message, in the send transaction.
@@ -496,6 +542,9 @@ pub(crate) fn forget(db: &Connection) -> Result<()> {
         db.execute_batch(
             "DELETE FROM file_chunks; DELETE FROM file_uploads; DELETE FROM message_files;",
         )?;
+    }
+    if has_table(db, "purged_file_records")? {
+        db.execute("DELETE FROM purged_file_records", [])?;
     }
     Ok(())
 }
