@@ -418,3 +418,79 @@ fn every_change_gets_a_later_sequence_for_live_delivery() {
         vec![(a.general, fresh, 1, 4)]
     );
 }
+
+fn cleanups() -> u32 {
+    super::CLEANUPS.with(|c| c.get())
+}
+
+#[test]
+fn cleanup_runs_only_where_access_changes() {
+    let a = atlas();
+    let t = now();
+    let plans = a.apply(Create(a.room(vec![a.owner, a.jo])));
+    let m = a.post(plans, 10, t);
+    let g = a.post(a.general, 11, t);
+    one(a.person(2).react(plans, m, Some("👍"), t).unwrap());
+    one(a.person(2).react(a.general, g, Some("👍"), t).unwrap());
+
+    // Commands that change no one's access leave the reaction tables alone.
+    let start = cleanups();
+    a.apply(Rename("Atlas 2".into()));
+    a.apply(SetPosting {
+        channel: plans,
+        admins_only: true,
+    });
+    a.apply(Update(plans, a.room(vec![a.owner, a.jo])));
+    assert_eq!(cleanups(), start);
+
+    // Jo taken out of the channel: only that channel's reactions go.
+    a.apply(Update(plans, a.room(vec![a.owner])));
+    assert_eq!(cleanups(), start + 1);
+    let mina = a.person(1);
+    let r = mina.reactions(plans, &[m], t).unwrap();
+    assert_eq!((r[0].version, r[0].reactions.len()), (2, 0));
+    assert_eq!(a.rows(a.jo), 1);
+
+    // Jo removed: the rest goes too.
+    a.apply(RemoveMember(a.jo));
+    assert_eq!(cleanups(), start + 2);
+    let r = mina.reactions(a.general, &[g], t).unwrap();
+    assert_eq!((r[0].version, r[0].reactions.len()), (2, 0));
+    assert_eq!(a.rows(a.jo), 0);
+}
+
+#[test]
+fn cleanup_looks_reactions_up_by_member_never_scans_them() {
+    let a = atlas();
+    let t = now();
+    let m = a.post(a.general, 10, t);
+    one(a.person(2).react(a.general, m, Some("👍"), t).unwrap());
+    let plans: Vec<String> = a
+        .store
+        .with(a.group, |db| {
+            let mut out = Vec::new();
+            let jo: &dyn rusqlite::ToSql = &a.jo;
+            let general: &dyn rusqlite::ToSql = &a.general;
+            let asked: [(&str, Vec<&dyn rusqlite::ToSql>); 2] = [
+                (super::MEMBER_ROWS, vec![jo]),
+                (super::MEMBER_CHANNEL_ROWS, vec![jo, general]),
+            ];
+            for (sql, args) in asked {
+                let mut q = db.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
+                let rows = q.query_map(args.as_slice(), |r| r.get::<_, String>(3))?;
+                out.extend(rows.collect::<rusqlite::Result<Vec<_>>>()?);
+            }
+            Ok(out)
+        })
+        .unwrap();
+    assert!(
+        plans.iter().any(|p| p.contains("reactions_by_member")),
+        "{plans:?}"
+    );
+    assert!(
+        !plans
+            .iter()
+            .any(|p| p.starts_with("SCAN r") || p.starts_with("SCAN reactions")),
+        "{plans:?}"
+    );
+}

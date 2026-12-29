@@ -4,8 +4,8 @@
 //!
 //! Both tables are created with the first reaction, so older Group files
 //! need no migration. A trigger drops a message's reactions and version with
-//! the message, and [`prune`] drops those of people who can no longer read
-//! the channel. Both tables are counted in usage, for reporting only: no
+//! the message, and [`forget_member`] and [`forget_left_channel`] drop those
+//! of people who can no longer read the channel, where access changes. Both tables are counted in usage, for reporting only: no
 //! reaction is ever refused for `max_bytes` or `read_only`.
 //!
 //! A message's version row stays while the message exists, also after its
@@ -48,6 +48,7 @@ fn ensure_tables(db: &Connection) -> Result<()> {
             at INTEGER NOT NULL CHECK(at>=0),
             PRIMARY KEY(message_id,member_id)
          ) STRICT;
+         CREATE INDEX IF NOT EXISTS reactions_by_member ON reactions(member_id);
          CREATE TABLE IF NOT EXISTS reaction_versions (
             message_id BLOB PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
             version INTEGER NOT NULL CHECK(version>0),
@@ -150,36 +151,71 @@ fn bump(db: &Connection, message: Id) -> Result<()> {
     Ok(())
 }
 
-/// Rows of people who can no longer read the message's channel: removed,
-/// left, or taken out of the channel. Matches `Principal::channels`.
-const LOST: &str = "NOT EXISTS(
-    SELECT 1 FROM messages m
-    JOIN channels c ON c.id=m.channel
-    JOIN members p ON p.id=reactions.member_id AND p.active
-    WHERE m.id=reactions.message_id
-      AND (c.is_general OR EXISTS(SELECT 1 FROM channel_members cm
-                                  WHERE cm.channel_id=c.id AND cm.member_id=reactions.member_id)))";
+/// One member's reactions, by the member index.
+pub(crate) const MEMBER_ROWS: &str = "SELECT message_id FROM reactions WHERE member_id=?1";
+/// One member's reactions on messages of one channel, by the member index.
+pub(crate) const MEMBER_CHANNEL_ROWS: &str = "SELECT r.message_id FROM reactions r
+     JOIN messages m ON m.id=r.message_id WHERE r.member_id=?1 AND m.channel=?2";
 
-/// Drop the reactions of everyone who lost read access to their channel and
-/// raise those messages' versions. Call inside every Group command that may
-/// take access away, in its transaction.
-pub(crate) fn prune(db: &Connection) -> Result<()> {
+#[cfg(test)]
+thread_local! {
+    /// Cleanups run on this thread, so tests can see a command left the
+    /// reaction tables alone.
+    pub(crate) static CLEANUPS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Drop `member`'s reactions on the messages `sql` finds for them and raise
+/// those messages' versions. Indexed by member: never a whole-table scan.
+fn forget(db: &Connection, sql: &str, args: &[&dyn rusqlite::ToSql]) -> Result<()> {
+    #[cfg(test)]
+    CLEANUPS.with(|c| c.set(c.get() + 1));
+    let messages: Vec<Id> = {
+        let mut q = db.prepare(sql)?;
+        let rows = q.query_map(args, |r| r.get(0))?;
+        rows.collect::<rusqlite::Result<_>>()?
+    };
+    let member = args[0];
+    for message in messages {
+        db.execute(
+            "DELETE FROM reactions WHERE message_id=?1 AND member_id=?2",
+            rusqlite::params![message, member],
+        )?;
+        bump(db, message)?;
+    }
+    Ok(())
+}
+
+/// A member removed or gone: none of their reactions stay. Call in the
+/// removal's transaction.
+pub(crate) fn forget_member(db: &Connection, member: Id) -> Result<()> {
     if !tracked(db)? {
         return Ok(());
     }
-    let messages: Vec<Id> = {
-        let mut q = db.prepare(&format!(
-            "SELECT DISTINCT message_id FROM reactions WHERE {LOST}"
-        ))?;
-        let rows = q.query_map([], |r| r.get(0))?;
-        rows.collect::<rusqlite::Result<_>>()?
-    };
-    if messages.is_empty() {
+    forget(db, MEMBER_ROWS, &[&member])
+}
+
+/// Who can read `channel` by membership now, before a save may change it.
+/// Nothing is read while no reaction was ever kept.
+pub(crate) fn channel_readers(db: &Connection, channel: Id) -> Result<Vec<Id>> {
+    if !tracked(db)? {
+        return Ok(Vec::new());
+    }
+    let mut q = db.prepare("SELECT member_id FROM channel_members WHERE channel_id=?")?;
+    let rows = q.query_map([channel], |r| r.get(0))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// After a channel save: drop the reactions in `channel` of each of
+/// `before` who is no longer a member. Call in the save's transaction. The
+/// general channel is read by every active member and never saved.
+pub(crate) fn forget_left_channel(db: &Connection, channel: Id, before: &[Id]) -> Result<()> {
+    if before.is_empty() || !tracked(db)? {
         return Ok(());
     }
-    db.execute(&format!("DELETE FROM reactions WHERE {LOST}"), [])?;
-    for message in messages {
-        bump(db, message)?;
+    let now = channel_readers(db, channel)?;
+    let now: std::collections::HashSet<Id> = now.into_iter().collect();
+    for member in before.iter().filter(|m| !now.contains(*m)) {
+        forget(db, MEMBER_CHANNEL_ROWS, &[member, &channel])?;
     }
     Ok(())
 }
