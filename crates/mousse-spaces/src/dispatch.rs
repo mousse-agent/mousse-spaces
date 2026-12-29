@@ -398,6 +398,8 @@ pub(crate) struct Features {
     pub(crate) personal: bool,
     /// The client reads the `private` live event (`private-v0`).
     pub(crate) private: bool,
+    /// The client reads the `reaction` live event (`reactions-v1`).
+    pub(crate) reactions: bool,
 }
 
 pub(crate) enum State {
@@ -586,6 +588,24 @@ impl std::fmt::Display for UpdateRequired {
 }
 impl std::error::Error for UpdateRequired {}
 
+/// The message is gone: expired, deleted or never in that channel.
+#[derive(Debug)]
+pub(crate) struct Gone;
+impl std::fmt::Display for Gone {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("gone")
+    }
+}
+impl std::error::Error for Gone {}
+
+fn reaction_entry(r: spaces_store::Reactions) -> wire::reactions::Entry {
+    wire::reactions::Entry {
+        message: r.message,
+        version: r.version,
+        reactions: r.reactions,
+    }
+}
+
 /// The frames served only to a session that declared `private-v0`.
 fn private_kind(kind: &str) -> bool {
     kind.starts_with("private.") || matches!(kind, "bot.bind" | "bot.keys")
@@ -753,6 +773,8 @@ impl Engine {
                     ("update_required", 0)
                 } else if err.is::<ResetRequired>() {
                     ("reset_required", 0)
+                } else if err.is::<Gone>() {
+                    ("gone", 0)
                 } else if err.is::<crate::private::InvalidRecord>() {
                     ("invalid_record", 0)
                 } else {
@@ -761,7 +783,9 @@ impl Engine {
                 // A stale continuation can restart at page one on this socket.
                 // So can a private send after the readers changed.
                 let recoverable = (request.kind == "channel.list" && code == "stale_revision")
-                    || (request.kind == "private.send" && code == "readers_changed");
+                    || (request.kind == "private.send" && code == "readers_changed")
+                    // A reaction to a message that just expired.
+                    || (request.kind == "react" && code == "gone");
                 if !(established && recoverable) {
                     *state = State::Closed;
                 }
@@ -848,6 +872,9 @@ impl Engine {
                         private: names
                             .iter()
                             .any(|n| matches!(n, Text(t) if t == wire::FEATURE_PRIVATE)),
+                        reactions: names.iter().any(
+                            |n| matches!(n, Text(t) if t == wire::reactions::FEATURE_REACTIONS),
+                        ),
                     },
                     _ => return Err(wire::Invalid.into()),
                 };
@@ -865,6 +892,9 @@ impl Engine {
                     Text(wire::FEATURE_LARGE_COMMANDS.into()),
                     Text(wire::FEATURE_ROLES.into()),
                     Text(wire::FEATURE_PERSONAL.into()),
+                    // `reactions` and `react` are served to every session;
+                    // the live event only to one that declared the feature.
+                    Text(wire::reactions::FEATURE_REACTIONS.into()),
                 ];
                 if features.live_reauth {
                     echoed.push(Text(wire::FEATURE_LIVE_REAUTH.into()));
@@ -1566,6 +1596,32 @@ impl Engine {
                             (3, Uint(ack.seq)),
                             (4, Uint(ack.committed)),
                         ])
+                    }
+                    "reactions" => {
+                        let read = wire::reactions::Read::decode(&r.body)?;
+                        let found = session.reactions(read.channel, &read.messages, now)?;
+                        let entries: Vec<_> = found.into_iter().map(reaction_entry).collect();
+                        let body = wire::reactions::encode_entries(&entries);
+                        // Refused rather than cut short; fewer IDs fit.
+                        if body.len() > wire::FRAME - 1024 {
+                            return Err(spaces_core::Error::Limit.into());
+                        }
+                        body
+                    }
+                    "react" => {
+                        let react = wire::reactions::React::decode(&r.body)?;
+                        let found = session.react(
+                            react.channel,
+                            react.message,
+                            react.emoji.as_deref(),
+                            now,
+                        )?;
+                        let entry = reaction_entry(found.ok_or(Gone)?);
+                        let body = entry.encode();
+                        if body.len() > wire::FRAME - 1024 {
+                            return Err(spaces_core::Error::Limit.into());
+                        }
+                        body
                     }
                     "history" => {
                         let mut f = Fields::decode(&r.body)?;
