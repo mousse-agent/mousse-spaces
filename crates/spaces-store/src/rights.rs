@@ -14,12 +14,12 @@ pub(crate) const RIGHTS: i64 = 2;
 
 /// The file's format without the rights mark: 1, 2 or 3.
 pub(crate) fn base_version(db: &Connection) -> Result<i64> {
-    let v = db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?;
+    let (v, _) = crate::version::read(db)?;
     Ok(if matches!(v, 4 | 5) { v - RIGHTS } else { v })
 }
 
 pub(crate) fn marked(db: &Connection) -> Result<bool> {
-    let v = db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?;
+    let (v, _) = crate::version::read(db)?;
     Ok(matches!(v, 4 | 5))
 }
 
@@ -58,8 +58,7 @@ fn ensure(db: &Connection) -> Result<()> {
             PRIMARY KEY(bot,member)
          ) STRICT;",
     )?;
-    db.execute_batch(&format!("PRAGMA user_version={};", base + RIGHTS))?;
-    Ok(())
+    crate::version::set_base(db, base + RIGHTS)
 }
 
 fn active_member(db: &Connection, member: &Id) -> Result<bool> {

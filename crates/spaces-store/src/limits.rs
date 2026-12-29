@@ -154,7 +154,7 @@ impl GroupLimits {
                 )?;
                 // Keep the rights mark: 3, or 5 when roles or rights exist.
                 let version = if crate::rights::marked(tx)? { 5 } else { 3 };
-                tx.execute_batch(&format!("PRAGMA user_version={version};"))?;
+                crate::version::set_base(tx, version)?;
             }
         }
         ensure_message_sizes(tx)?;

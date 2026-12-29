@@ -45,6 +45,7 @@ mod side_by_side;
 mod unread;
 pub use retention::MAX_DAYS as MAX_RETENTION_DAYS;
 mod usage;
+mod version;
 mod view;
 
 pub use apply::{PendingBot, Receipt};
