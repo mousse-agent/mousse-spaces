@@ -172,16 +172,16 @@ impl Session<'_> {
             let prior = db
                 .query_row(
                     "SELECT id,received FROM file_uploads WHERE message IS NULL
-                     AND member=? AND channel=? AND sha256=? AND size=?",
-                    params![member, channel, sha256, integer(size)?],
+                     AND member=? AND channel=? AND sha256=? AND size=? AND name=? AND type=?",
+                    params![member, channel, sha256, integer(size)?, name, r#type],
                     |r| Ok((r.get::<_, Id>(0)?, r.get::<_, i64>(1)?)),
                 )
                 .optional()?;
             let (id, received) = match prior {
                 Some((id, received)) => {
                     db.execute(
-                        "UPDATE file_uploads SET name=?,type=?,touched=? WHERE id=?",
-                        params![name, r#type, integer(now)?, id],
+                        "UPDATE file_uploads SET touched=? WHERE id=?",
+                        params![integer(now)?, id],
                     )?;
                     (id, counter(received)?)
                 }
@@ -337,23 +337,28 @@ impl Session<'_> {
                     return Err(Denied.into());
                 }
             }
-            let file = db
+            // Entry `index` of the record names the bytes; any upload of this
+            // message with that hash and size holds them, since one upload
+            // may stand for several entries (the same file twice).
+            let record: Vec<u8> = db.query_row(
+                "SELECT signed FROM message_files WHERE message=?",
+                [message],
+                |r| r.get(0),
+            )?;
+            let entries = MessageFiles::stored_files(&record).map_err(|_| Error::Invalid)?;
+            let entry = usize::try_from(index)
+                .ok()
+                .and_then(|i| entries.get(i))
+                .ok_or(Error::Request)?;
+            let (size, sha256) = (entry.size, entry.sha256);
+            let upload: Id = db
                 .query_row(
-                    "SELECT id,size,sha256 FROM file_uploads WHERE message=? AND idx=?",
-                    params![message, integer(index)?],
-                    |r| {
-                        Ok((
-                            r.get::<_, Id>(0)?,
-                            r.get::<_, i64>(1)?,
-                            r.get::<_, Hash>(2)?,
-                        ))
-                    },
+                    "SELECT id FROM file_uploads WHERE message=? AND sha256=? AND size=? LIMIT 1",
+                    params![message, sha256, integer(size)?],
+                    |r| r.get(0),
                 )
-                .optional()?;
-            let Some((upload, size, sha256)) = file else {
-                return Err(Error::Request);
-            };
-            let size = counter(size)?;
+                .optional()?
+                .ok_or(Error::Invalid)?;
             if offset > size {
                 return Err(Error::Request);
             }
@@ -396,10 +401,9 @@ impl<'a> Attach<'a> {
         digest: Hash,
     ) -> Result<Self> {
         let record = MessageFiles::verify(signed, message, digest).map_err(|_| Error::Request)?;
-        let mut sorted = uploads.to_vec();
-        sorted.sort_unstable();
-        sorted.dedup();
-        if uploads.len() != record.files.len() || sorted.len() != uploads.len() {
+        // The same upload may stand for several entries: the same file
+        // attached twice, each entry with its own name and type.
+        if uploads.len() != record.files.len() {
             return Err(Error::Request);
         }
         Ok(Self {
@@ -443,14 +447,16 @@ pub(crate) fn attach(
     }
     expire(db, now)?;
     for (idx, (upload, file)) in files.uploads.iter().zip(&files.record.files).enumerate() {
+        // Unattached, or attached to this message by an earlier entry.
         let ok: Option<bool> = db
             .query_row(
-                "SELECT member=? AND channel=? AND message IS NULL
-                        AND received=size AND size=? AND sha256=?
-                 FROM file_uploads WHERE id=?",
+                "SELECT member=?1 AND channel=?2 AND (message IS NULL OR message=?3)
+                        AND received=size AND size=?4 AND sha256=?5
+                 FROM file_uploads WHERE id=?6",
                 params![
                     member,
                     message.channel,
+                    message.id,
                     integer(file.size)?,
                     file.sha256,
                     upload
@@ -461,8 +467,9 @@ pub(crate) fn attach(
         if ok != Some(true) {
             return Err(Error::Request);
         }
+        // `idx` is the first entry the upload stands for.
         db.execute(
-            "UPDATE file_uploads SET message=?,idx=? WHERE id=?",
+            "UPDATE file_uploads SET message=?,idx=? WHERE id=? AND message IS NULL",
             params![message.id, integer(idx as u64)?, upload],
         )?;
     }

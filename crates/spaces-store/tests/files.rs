@@ -212,12 +212,12 @@ fn an_upload_resumes_after_restart_from_its_stored_offset() {
     };
     let store = Service::open(root.path()).unwrap();
     let jo = store.session(g.group, &key(2)).unwrap();
-    // The same member, channel, hash and size: the same upload and offset,
-    // even under a new name.
+    // The same member, channel, hash, size, name and type: the same upload
+    // and offset. Another name or type is another upload.
     let up = jo
         .file_begin(
             g.general,
-            "renamed.jpg",
+            "photo.jpg",
             "image/jpeg",
             a.len() as u64,
             sha(&a),
@@ -225,6 +225,12 @@ fn an_upload_resumes_after_restart_from_its_stored_offset() {
         )
         .unwrap();
     assert_eq!((up.id, up.offset), (id, CHUNK as u64));
+    for (name, r#type) in [("renamed.jpg", "image/jpeg"), ("photo.jpg", "image/png")] {
+        let other = jo
+            .file_begin(g.general, name, r#type, a.len() as u64, sha(&a), t + 1)
+            .unwrap();
+        assert!(other.id != id && other.offset == 0);
+    }
     // A part sent again after a lost reply stores nothing and answers the
     // current offset; a different part at an old offset, or a gap, is refused.
     assert_eq!(
@@ -314,7 +320,8 @@ fn a_hash_mismatch_or_incomplete_upload_commits_nothing() {
         jo.send_files(&signed, None, &mismatched, &[ub], t),
         Err(Error::Request)
     ));
-    let two = record(&signed, &[("b.txt", &b), ("b.txt", &b)], false);
+    // A repeated upload must match every entry it stands for.
+    let two = record(&signed, &[("b.txt", &b), ("p.jpg", &a)], false);
     assert!(matches!(
         jo.send_files(&signed, None, &two, &[ub, ub], t),
         Err(Error::Request)
@@ -614,4 +621,48 @@ fn an_empty_file_is_complete_at_begin_and_sends_and_reads_with_no_part() {
         (0, 0, 0, false)
     );
     assert_eq!(read.sha256, sha(b""));
+}
+
+#[test]
+fn the_same_bytes_twice_in_one_message_under_one_name_or_two() {
+    let root = tempfile::tempdir().unwrap();
+    let mut store = Service::open(root.path()).unwrap();
+    let g = setup(&mut store);
+    let jo = store.session(g.group, &key(2)).unwrap();
+    let owner = store.session(g.group, &key(1)).unwrap();
+    let t = now();
+    let a = photo();
+    // Twice under one name: one upload, named twice.
+    let u = upload(&jo, g.general, "same.jpg", &a, t);
+    assert_eq!(upload(&jo, g.general, "same.jpg", &a, t), u);
+    let first = message(&g, g.general, 3, "twice", t);
+    let twice = record(&first, &[("same.jpg", &a), ("same.jpg", &a)], false);
+    let ack = jo.send_files(&first, None, &twice, &[u, u], t).unwrap();
+    // Under two names: two uploads of the same bytes.
+    let (x, y) = (
+        upload(&jo, g.general, "one.jpg", &a, t),
+        upload(&jo, g.general, "two.jpg", &a, t),
+    );
+    assert_ne!(x, y);
+    let second = message(&g, g.general, 4, "named", t);
+    let named = record(&second, &[("one.jpg", &a), ("two.jpg", &a)], false);
+    jo.send_files(&second, None, &named, &[x, y], t).unwrap();
+    // Each is read back by index.
+    for id in [[3; 16], [4; 16]] {
+        for index in 0..2 {
+            assert_eq!(read_all(&owner, g.general, id, index, t), a);
+        }
+        assert!(matches!(
+            owner.file_read(g.general, id, 2, 0, t),
+            Err(Error::Request)
+        ));
+    }
+    // Names come from each record entry (rows: bridge files_live test).
+    // A retry of the first message gets its first receipt.
+    let resigned = record(&first, &[("same.jpg", &a), ("same.jpg", &a)], false);
+    assert_eq!(
+        jo.send_files(&first, None, &resigned, &[u, u], t + 1)
+            .unwrap(),
+        ack
+    );
 }
