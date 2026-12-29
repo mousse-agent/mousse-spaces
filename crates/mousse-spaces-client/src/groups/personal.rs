@@ -597,6 +597,18 @@ fn cas(
 }
 
 /// End `r` for good, from exactly `from`.
+/// End every reservation of `origin` in `scope` whose deadline passed by
+/// `now`, as `expired`: an abandoned one never holds its bot or stays
+/// listed. Only reservations; a confirmed add has its own checks.
+fn expire_overdue(db: &Connection, scope: &str, origin: &str, now: u64) -> Result<()> {
+    db.execute(
+        "UPDATE personal_admissions SET state='terminal', reason='expired'
+         WHERE scope=? AND origin=? AND state='reserved' AND deadline IS NOT NULL AND deadline<=?",
+        params![scope, origin, i64::try_from(now).map_err(|_| INVALID)?],
+    )?;
+    Ok(())
+}
+
 fn end(db: &Connection, scope: &str, r: &Row, from: &str, reason: &str) -> Result<bool> {
     Ok(db.execute(
         "UPDATE personal_admissions SET state='terminal', reason=?
@@ -1175,6 +1187,7 @@ pub(super) async fn phone_reserve<P: Ports>(
     }
     let tx =
         rusqlite::Transaction::new_unchecked(ports.db(), rusqlite::TransactionBehavior::Immediate)?;
+    expire_overdue(&tx, scope, &origin, now)?;
     let (mine_for_bot, joined): (bool, bool) = tx.query_row(
         "SELECT
            EXISTS(SELECT 1 FROM personal_admissions WHERE origin=?1 AND scope=?2 AND mousse_bot=?3 AND state!='terminal' AND state!='committed'),
@@ -1388,18 +1401,53 @@ pub(super) async fn phone_status<P: Ports>(
 }
 
 /// This phone's unresolved requests in `scope` under this binding, one per bot.
-pub(super) fn phone_pending(db: &Connection, scope: &str, caller: &Origin) -> Result<Vec<Value>> {
+pub(super) fn phone_pending(
+    db: &Connection,
+    scope: &str,
+    caller: &Origin,
+    now: u64,
+    after: Option<&str>,
+) -> Result<Value> {
     tables(db)?;
     let (origin, binding) = phone(caller)?;
-    let mut q = db.prepare(
+    let tx = rusqlite::Transaction::new_unchecked(db, rusqlite::TransactionBehavior::Immediate)?;
+    expire_overdue(&tx, scope, &origin, now)?;
+    // One page in bot order after the cursor; one more row says there is more.
+    let mut q = tx.prepare(
         "SELECT op_id,mousse_bot FROM personal_admissions WHERE scope=? AND origin=? AND binding=?
-         AND state NOT IN ('terminal','committed') ORDER BY mousse_bot",
+         AND state NOT IN ('terminal','committed') AND mousse_bot>? ORDER BY mousse_bot,op_id LIMIT ?",
     )?;
-    let rows = q.query_map(params![scope, origin, binding], |r| {
-        Ok(json!({"opId": r.get::<_, String>(0)?, "mousseBotId": r.get::<_, String>(1)?}))
-    })?;
-    Ok(rows.collect::<std::result::Result<_, _>>()?)
+    let rows = q.query_map(
+        params![
+            scope,
+            origin,
+            binding,
+            after.unwrap_or(""),
+            PENDING_PAGE + 1
+        ],
+        |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+    )?;
+    let mut rows = rows.collect::<std::result::Result<Vec<_>, _>>()?;
+    drop(q);
+    tx.commit()?;
+    let more = rows.len() > PENDING_PAGE as usize;
+    rows.truncate(PENDING_PAGE as usize);
+    let next = more
+        .then(|| rows.last().map(|(_, bot)| bot.clone()))
+        .flatten();
+    let pending: Vec<Value> = rows
+        .into_iter()
+        .map(|(op, bot)| json!({"opId": op, "mousseBotId": bot}))
+        .collect();
+    let mut out = json!({ "pending": pending });
+    if let Some(next) = next {
+        out["next"] = json!(next);
+    }
+    Ok(out)
 }
+
+/// Pending phone requests listed per page; `next` pages on.
+pub(super) const PENDING_PAGE: i64 = 100;
 
 #[cfg(test)]
 #[path = "personal_tests.rs"]

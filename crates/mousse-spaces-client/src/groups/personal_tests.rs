@@ -547,6 +547,19 @@ fn reserve(
     ))
 }
 
+/// Every pending request of `who`, page by page.
+fn pending(db: &Connection, who: &Origin, now: u64) -> Vec<Value> {
+    let (mut all, mut after) = (Vec::new(), None::<String>);
+    loop {
+        let page = phone_pending(db, GROUP, who, now, after.as_deref()).unwrap();
+        all.extend(page["pending"].as_array().unwrap().iter().cloned());
+        match page["next"].as_str() {
+            Some(next) => after = Some(next.to_owned()),
+            None => return all,
+        }
+    }
+}
+
 fn confirm(db: &Connection, w: &mut World, who: &Origin, input: AddInput, now: u64) -> Result<Id> {
     block(phone_confirm(&mut fake(db, w), GROUP, who, input, now))
 }
@@ -773,7 +786,7 @@ fn a_phone_queues_any_number_of_bots_but_one_request_per_bot_and_reservations_ex
             "confirm_on_computer"
         );
     }
-    assert_eq!(phone_pending(&db, GROUP, &phone(1)).unwrap().len(), 30);
+    assert_eq!(pending(&db, &phone(1), T0).len(), 30);
     // A revoked phone still gets nothing, however short its queue.
     block(phone_revoke(&mut fake(&db, &mut w), &phone(2), T0)).unwrap();
     input.op_id = "op-revoked".into();
@@ -798,6 +811,57 @@ fn a_phone_queues_any_number_of_bots_but_one_request_per_bot_and_reservations_ex
         "expired"
     );
     assert!(w.registered.is_empty());
+}
+
+#[test]
+fn an_abandoned_reservation_expires_and_frees_its_bot_and_long_lists_page() {
+    let db = db();
+    let mut w = World::new();
+    let mut input = consent(&mut w, "op1");
+    reserve(&db, &mut w, &phone(1), &input, T0).unwrap();
+    // Before the deadline the same bot is still one pending request.
+    input.op_id = "op2".into();
+    let late = T0 + RESERVATION_MS - 1;
+    assert_eq!(
+        reserve(&db, &mut w, &phone(1), &input, late),
+        Err(Failure("limit"))
+    );
+    // Abandoned past its deadline: no longer listed, and the bot is free.
+    assert!(pending(&db, &phone(1), T0 + RESERVATION_MS).is_empty());
+    assert_eq!(
+        pstatus(&db, &mut w, &phone(1), "op1", T0 + RESERVATION_MS)["reason"],
+        "expired"
+    );
+    let again = T0 + RESERVATION_MS + 1;
+    assert_eq!(
+        reserve(&db, &mut w, &phone(1), &input, again).unwrap()["state"],
+        "confirm_on_computer"
+    );
+    // The expired one still never confirms.
+    let expired = consent(&mut w, "op1");
+    assert_eq!(
+        confirm(&db, &mut w, &phone(1), expired, again),
+        Err(NOT_AVAILABLE)
+    );
+    // 250 pending requests come back complete over pages of 100.
+    for n in 0..249 {
+        input.op_id = format!("many{n}");
+        input.mousse_bot_id = format!("bot-{n:03}");
+        reserve(&db, &mut w, &phone(1), &input, again).unwrap();
+    }
+    let first = phone_pending(&db, GROUP, &phone(1), again, None).unwrap();
+    assert_eq!(first["pending"].as_array().unwrap().len(), 100);
+    assert!(first["next"].is_string());
+    let all = pending(&db, &phone(1), again);
+    assert_eq!(all.len(), 250);
+    let mut bots: Vec<&str> = all
+        .iter()
+        .map(|p| p["mousseBotId"].as_str().unwrap())
+        .collect();
+    bots.dedup();
+    assert_eq!(bots.len(), 250);
+    // Another phone sees none of them.
+    assert!(pending(&db, &phone(2), again).is_empty());
 }
 
 #[test]
@@ -942,7 +1006,7 @@ fn the_deadline_is_returned_and_never_moves() {
         first["expires"]
     );
     assert_eq!(
-        phone_pending(&db, GROUP, &phone(1)).unwrap(),
+        pending(&db, &phone(1), T0 + 9_000),
         [json!({"opId": "op1", "mousseBotId": "bot-notes"})]
     );
 }
@@ -980,7 +1044,7 @@ fn a_regrant_gets_a_full_queue_and_stale_requests_end_with_one_final_admission()
         );
         fresh.push(i);
     }
-    assert!(phone_pending(&db, GROUP, &old).unwrap().is_empty());
+    assert!(pending(&db, &old, T0).is_empty());
     // The same bot again: exactly one final admission, the stuck one withdrawn.
     let bot = confirm(&db, &mut w, &new, fresh.remove(0), T0).unwrap();
     assert_eq!(w.visible(), [bot]);
