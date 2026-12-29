@@ -499,6 +499,82 @@ fn idle_uploads_and_expired_messages_take_their_files_with_them() {
     assert!(store.usage(g.group).unwrap().logical_bytes < baseline + a.len() as u64);
 }
 
+/// The daily cleanup takes only idle unattached uploads. An attached file is
+/// kept at any age, an upload resumed within the day stays, and a retry
+/// whose files are begun again after the cleanup answers its first receipt,
+/// or commits once when the first attempt never arrived.
+#[test]
+fn the_daily_cleanup_takes_only_idle_unattached_uploads() {
+    let root = tempfile::tempdir().unwrap();
+    let mut store = Service::open(root.path()).unwrap();
+    let g = setup(&mut store);
+    let jo = store.session(g.group, &key(2)).unwrap();
+    let t0 = now();
+    let a = photo();
+    let begin = |name: &str, at: u64| {
+        jo.file_begin(g.general, name, "image/jpeg", a.len() as u64, sha(&a), at)
+            .unwrap()
+    };
+
+    // Attached: sent with a message.
+    let sent = upload(&jo, g.general, "s.jpg", &a, t0);
+    let signed = message(&g, g.general, 3, "sent", t0);
+    let files = record(&signed, &[("s.jpg", &a)], false);
+    let first = jo.send_files(&signed, None, &files, &[sent], t0).unwrap();
+    // Resumed just inside the day, idle since the start, and complete but
+    // never sent (its send was lost before the server got it).
+    let resumed = begin("r.jpg", t0);
+    jo.file_part(resumed.id, 0, &a[..CHUNK], t0).unwrap();
+    let idle = begin("i.jpg", t0);
+    jo.file_part(idle.id, 0, &a[..CHUNK], t0).unwrap();
+    let unsent = upload(&jo, g.general, "p.jpg", &a, t0);
+    let again = begin("r.jpg", t0 + UPLOAD_TTL - 1);
+    assert_eq!((again.id, again.offset), (resumed.id, CHUNK as u64));
+
+    // Past the day, the next file request runs the cleanup.
+    let later = t0 + UPLOAD_TTL + 1;
+    let next = jo
+        .file_part(resumed.id, CHUNK as u64, &a[CHUNK..2 * CHUNK], later)
+        .unwrap();
+    assert_eq!(next.offset, 2 * CHUNK as u64);
+    assert!(matches!(
+        jo.file_part(idle.id, CHUNK as u64, &a[CHUNK..2 * CHUNK], later),
+        Err(Error::Gone)
+    ));
+    for (name, gone) in [("i.jpg", idle.id), ("p.jpg", unsent)] {
+        let fresh = begin(name, later);
+        assert!(fresh.id != gone && fresh.offset == 0, "{name}");
+    }
+
+    // The attached file, a month on and after another cleanup.
+    let month = t0 + 30 * UPLOAD_TTL;
+    begin("x.jpg", month);
+    assert_eq!(read_all(&jo, g.general, [3; 16], 0, month), a);
+
+    // A retry of the sent message with its file begun again: the first
+    // receipt, and the new upload is left unattached.
+    let redo = upload(&jo, g.general, "s.jpg", &a, month);
+    assert_ne!(redo, sent);
+    let ack = jo
+        .send_files(&signed, None, &files, &[redo], month)
+        .unwrap();
+    assert_eq!(
+        (ack.id, ack.seq, ack.committed),
+        (first.id, first.seq, first.committed)
+    );
+    assert_eq!(begin("s.jpg", month).id, redo);
+
+    // The lost send, its upload reclaimed: begun again, it commits once.
+    let lost = message(&g, g.general, 4, "lost", t0);
+    let files = record(&lost, &[("p.jpg", &a)], false);
+    let up = upload(&jo, g.general, "p.jpg", &a, month);
+    let once = jo.send_files(&lost, None, &files, &[up], month).unwrap();
+    assert_eq!(once.seq, first.seq + 1);
+    let up = upload(&jo, g.general, "p.jpg", &a, month);
+    let twice = jo.send_files(&lost, None, &files, &[up], month).unwrap();
+    assert_eq!((twice.seq, twice.committed), (once.seq, once.committed));
+}
+
 #[test]
 fn names_types_and_empty_files_are_checked_before_anything_is_stored() {
     let root = tempfile::tempdir().unwrap();
