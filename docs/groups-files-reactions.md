@@ -5,6 +5,20 @@ and storage tables are one-way doors: once a released app or node writes them, t
 Read against `main` 3089b15 and the wire contract #152, merged as `30a26de`: its `slot(files)`, `hello-names-v1` order and capability-name rule are settled. The desktop side is
 `docs/plans/groups-files.md` in mousse (`9d6fc949af`).
 
+## Before release
+
+Neither feature may be offered (`files-v1`, `reactions-v1` echoed) until these hold. Review of this contract,
+2026-12-30, findings R1–R15:
+
+1. **Format floor (R1).** The first stored file record raises the Group file's format floor, so an older server build
+   refuses to open it (today's builds accept only known `user_version` values, `spaces-store/src/files.rs` `format`).
+   Uses #152's floor mechanism (W). Until it exists, the server does not echo `files-v1`.
+2. **`hello-names-v1` (R6).** A server release with either feature lifts the 16-name check and echoes it (#175).
+3. **Download integrity (R3).** The bridge hashes each file as it reads and refuses it on a mismatch with the signed
+   SHA-256; the last bytes are released only after the check.
+4. **Bot reply proof (R5), desktop.** The proof rechecked before a bot replies binds the file record digest beside
+   `textDigest`. Until then the desktop gives bots no files.
+
 Scope: Group **channels** only. Private conversations (sealed content, Stage S2) get neither files nor reactions in
 this version; the desktop keeps both hidden there.
 
@@ -15,10 +29,14 @@ this version; the desktop keeps both hidden there.
 | D1 | Reaction records signed by the reacting person, or kept by the server like read marks | Kept by the server (v1). Reactions are not message content; the server already decides who may read |
 | D2 | May members react in channels where only admins post | Yes. Reacting is not posting |
 | D3 | Where file bytes live | In the Group's SQLite file, in 128 KiB chunks. Whatever copies or deletes the Group file (move, deletion, any later backup) carries them with no new path. Spaces volumes have no backups today |
-| D4 | Transfer connection | Any connection may carry file operations. The bridge opens a second connection with the same sign-in for files and pipelines chunks; 8 in flight is only the client's default window, never enforced by the server, which applies backpressure instead |
+| D4 | Transfer connection | File commands are allowed on any signed-in request connection (not a subscribed live socket). v1 bridge: one operation at a time. Later client work may open a second connection and pipeline chunks (8 as a client default); the server never enforces a window and applies backpressure |
 | D5 | File record in the message identity | A fifth slot, `slot(files)`, after `body` in #152's identity. Reserved in #152, so W ships with it and files need no identity v2 |
-| D7 | What an older app shows for a message with text and files | Only the text. The fallback line is added only when there is no text, so text is never changed for newer apps |
 | D6 | Limits | None (owner decision: no Groups usage caps). No per-file size, file count, reaction or byte quota. Only format bounds remain: a chunk fits one frame, and the signed file record fits one frame. Unattached uploads with no progress for 24 hours are reclaimed |
+| D7 | What an older app shows for a message with text and files | Only the text. The fallback line is added only when there is no text, so text is never changed for newer apps. An older app cannot show a file sign by itself, since it never receives the record. Alternative: the author appends a short "📎 N files" line to the signed text and newer apps hide it, marked like the fallback line; signatures still verify |
+| D8 | Backups of Group files, now holding file bytes | Accept no backup for now: Spaces volumes have none, and restoring an older Group file is unsupported because it can revive revoked access. A shared disk with Postgres is an operator risk. Revisit as an operations decision |
+| D9 | Who may resume a pending upload | The same member on the same device. Two devices of one member never share an upload |
+| D10 | What file metadata a bot sees | Only on messages that mention that bot, as for file bytes. Ordinary bot history carries no file records |
+
 
 ## Hello names (#152 §3, commit 1095fc8)
 
@@ -52,8 +70,11 @@ has at most 64 characters and is unique: no hyphens. Server `hello` features (`f
 3. Who can read the channel may react (D2). Bots may not react in v1.
 4. A person's reactions go when they lose read access to the channel, are removed or leave. They go with the message
    when it expires or the Group is deleted.
-5. An emoji is 1 to 32 bytes of UTF-8, one extended grapheme cluster, with no ASCII letters, digits, spaces or
-   control characters. Anything else is `invalid_request`.
+5. An emoji is 1 to 32 bytes of UTF-8 with no ASCII letters or digits, whitespace, control or format characters,
+   and is one of: a pair of regional indicators, or parts joined by U+200D where each part is one character followed
+   only by variation selectors, skin tones, the keycap mark, tag characters or combining marks. This is
+   `spaces_core::wire::reactions::valid_emoji`; it never accepts two clusters and may refuse rare single ones (Hangul
+   jamo sequences, Indic conjuncts). Clients use the same rule. Anything else is `invalid_request`.
 
 ### Bridge operations (stdio, desktop to `mousse-spaces-client`)
 
@@ -69,6 +90,8 @@ Group's server echoed the wire feature `reactions-v1`. Without it either call an
 // Every message asked about that is still readable is returned, also with "reactions":[] and "version":"0".
 // One left out is gone or no longer readable. memberIds is never empty; a member appears under one emoji at most.
 // Reactions are ordered by first reaction time, memberIds by reaction time.
+// The bridge pages the server reply (by message, then by rows) and returns it whole. A version change between
+// pages re-reads that message; if changes keep restarting the read the call answers `busy`, which may be retried.
 
 // groups.react: write
 {"groupId":"…","channelId":"…","messageId":"<hex>","emoji":"👍"}     // or "emoji":null to remove
@@ -84,7 +107,7 @@ Errors: `invalid_request` (bad emoji, bad IDs, more than 64 IDs), `access_denied
 `groups.watch` input gains `"reactions": true`. Only then, and only for channels the watch covers:
 
 ```jsonc
-{"ev":"groups.changed","groupId":"…","channelId":"…","reason":"reaction","messageId":"<hex>","version":"8","watchId":7}
+{"ev":"groups.changed","groupId":"…","channelId":"…","reason":"reaction","messageId":"<hex>","version":"8","watchId":"7"}
 ```
 
 The event carries no emoji or members: the client reads `groups.reactions` for that message. A watch that did not opt
@@ -94,7 +117,9 @@ messages it shows, since events during the gap are not replayed.
 ### Server
 
 - Wire feature `reactions-v1` in `hello`/`challenge`, sent per the hello-name rule below.
-- Commands `reactions` {1: channel, 2: [message IDs]} and `react` {1: channel, 2: message ID, 3: emoji or nil},
+- Commands `reactions` {1: channel, 2: [message IDs], continuation: skip cursor} and `react` {1: channel,
+  2: message ID, 3: emoji, absent to remove}; a `react` reply too large for one frame is marked incomplete and the
+  client reads the rest through `reactions`,
   live event {1: "reaction", 2: channel, 3: message ID, 4: version} only to connections with the feature.
 - Store: `reactions(message_id, member_id, emoji, at, PRIMARY KEY(message_id, member_id))` and
   `reaction_versions(message_id PRIMARY KEY, version)`, created lazily like `message_meta`. A version row stays when
@@ -124,8 +149,11 @@ Beside the message, as `Meta` is. Field 11 of the message stays empty, so every 
 mousse-spaces-message-files-v1, signed by the message author:
  1 "mousse-spaces-message-files-v1"  2 version 1
  3 group  4 channel  5 message ID  6 message digest  7 author
- 8 files: [{1 name (1..255 bytes, no '/', '\\', NUL or control), 2 type (MIME, ≤ 127 bytes), 3 size (u64), 4 SHA-256}]
-   at least 1 entry; no count cap, the signed record must fit one frame (a format bound)
+ 8 files: [{1 name (1..255 bytes, no '/', '\\', NUL or control, not "." or ".."),
+            2 type (`type/subtype`, 3..127 bytes of visible ASCII, one '/', no ';'), 3 size (u64, at most 2^63-1),
+            4 SHA-256}]
+   at least 1 entry; no count cap. The signed record is at most `wire::files::RECORD` (160 KiB), so the record, its
+   upload IDs, the largest message and a 1024-byte annotation fit one 256 KiB frame. Over that is `limit`
  9 fallback: true when the message text is the fallback line and newer apps hide it
 ```
 
@@ -171,7 +199,7 @@ Messages in `groups.open`, `groups.history` and bot `groups.bots.mentions` rows 
 "fallback":true   // only when the text is the fallback line
 ```
 
-Live `message` events are unchanged; the client reads the page as today. Names are re-sanitised by every reader
+Live `message` events are unchanged and carry no file record; the client reads the page as today. Names are re-sanitised by every reader
 (they come from another member). The bridge verifies each file's hash at the end of a read and refuses the bytes
 on a mismatch.
 
@@ -184,22 +212,27 @@ was reclaimed), `storage_unavailable` (the disk is full or failing), `id_conflic
 - Format floor: the first stored file record raises the Group file's format floor (#152's mechanism, the next value
   when files land), so an older server build never serves a message without its files.
 - Wire feature `files-v1`. Commands `file.begin`, `file.part`, `file.read`; `send` body gains field 3: the signed file
-  record, and field 4: the upload IDs in record order. History rows, live events and bot mention rows carry the
-  record as a new field only to connections with `files-v1`.
+  record, and field 4: the upload IDs in record order. History rows and bot mention rows carry the
+  record as a new field only to connections with `files-v1`; bot history carries it only on messages that mention
+  that bot (D10). Live events do not carry it.
 - Backpressure: each `file.part` reply carries the bytes stored; the server reads the next frame only after
   storing the last, so a slow disk slows the sender instead of growing memory.
-- Store (D3): `file_uploads(id, member, channel, sha256, size, name, type, received, touched)`,
-  `file_chunks(upload_id, n, bytes)` with 128 KiB chunks, `message_files(message_id, idx, upload_id, …)`.
-  `send` moves the uploads to the message in its transaction after checking size and SHA-256. Uploads with no
+- Store (D3): `file_uploads` (one row per upload: member, device, channel, sha256, size, name, type, bytes received,
+  last touched, and the message once attached), `file_chunks(upload, n, bytes)` with 128 KiB chunks, and
+  `message_files` holding each message's signed record once. `send` attaches the uploads to the message in its
+  transaction after checking size and SHA-256. A purged message keeps its record's content digest beside the
+  message digest, so a retry after purge is judged as #152 says. Uploads with no
   message go after 24 hours. Rows go with their message on purge and with the Group on deletion. All three tables join
   `CHARGES` for usage reporting only; no write is refused on usage.
 - `file.read` checks `Principal::channel` and that the message is above the floor, in each call's transaction.
-- Transfer (D4): file commands are allowed on any authenticated connection. The bridge keeps a second connection for
-  them so a large upload never delays chat.
+- Transfer (D4): file commands are allowed on any signed-in request connection, not on a subscribed live socket.
+  Frames up to 256 KiB are read only for `file.part` and `send` on a `files-v1` connection; every other frame keeps
+  its earlier bound.
 
 ### Bots
 
-The mention row carries the file record. The proof rechecked before a reply binds the file record digest beside
+The mention row carries the file record; a bot sees file records only on messages that mention it (D10), and a bot
+asked by another bot cannot read the files of the person's message that started it. The proof rechecked before a reply binds the file record digest beside
 `textDigest`. A bot reads its mention's files through `groups.files.read` with its own principal, so access is checked
 again. Images go to the model as images where the model supports it; text files as quoted text; other files by name
 and type only. File content is untrusted.
@@ -219,7 +252,7 @@ and type only. File content is untrusted.
 
 ## Order of work
 
-1. This contract, then the owner's decisions D1–D6.
+1. This contract, then the owner's decisions D1–D10, then the "Before release" list.
 2. Reactions: store, server commands, bridge operations, live event. Independent of #152.
 3. Files: store and upload, then send and read, then history and bots. `slot(files)` lands with #152's identity.
 4. Private conversations, after sealed parts (S2).
