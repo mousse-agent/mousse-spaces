@@ -130,6 +130,13 @@ pub fn set_hello_names_on_this_thread(names: Option<&'static [&'static str]>) {
     transport::names::set_test_order(names);
 }
 
+/// Tests only (feature `test-hooks`): every feature name this client
+/// declares in `hello`, in order.
+#[cfg(feature = "test-hooks")]
+pub fn hello_names() -> &'static [&'static str] {
+    transport::names::ORDER
+}
+
 pub fn now() -> Result<u64> {
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
