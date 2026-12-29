@@ -19,6 +19,9 @@ pub struct Mention {
     pub committed: u64,
     pub signed: Vec<u8>,
     pub meta: Vec<u8>,
+    /// The signed file record (`files-v1`), if the message has files. The
+    /// bot reads them with [`BotSession::file_read`].
+    pub files: Option<Vec<u8>>,
     /// Whether its author may ask this bot now. A reply to it is refused
     /// otherwise; with no right saved, always true.
     pub allowed: bool,
@@ -90,6 +93,18 @@ impl BotSession<'_> {
 
     pub fn history(&self, channel: Id, before: Option<u64>, limit: u64) -> Result<Page> {
         self.0.history(channel, before, limit)
+    }
+
+    /// Files of a message that mentions this bot, and no others.
+    pub fn file_read(
+        &self,
+        channel: Id,
+        message: Id,
+        index: u64,
+        offset: u64,
+        now: u64,
+    ) -> Result<crate::FileBytes> {
+        self.0.file_read(channel, message, index, offset, now)
     }
 
     /// A bot's reply must carry an annotation naming the bot, and names the
@@ -264,10 +279,11 @@ impl BotSession<'_> {
                 .into_iter()
                 .map(|c| Ok((c.id, crate::retention::floor(db, c.id, now)?)))
                 .collect::<Result<Vec<(Id, u64)>>>()?;
-            let mut q = db.prepare(
-                "SELECT x.seq,m.channel,m.seq,m.committed,m.signed,a.signed,m.member FROM mentions x
+            let mut q = db.prepare(&format!(
+                "SELECT x.seq,m.channel,m.seq,m.committed,m.signed,a.signed,m.member,{} FROM mentions x
                  JOIN messages m ON m.id=x.message JOIN message_meta a ON a.message=m.id WHERE x.bot=? AND x.seq>? ORDER BY x.seq",
-            )?;
+                crate::message_files::record_column(db, "m")?
+            ))?;
             let mut rows = q.query(params![bot, after])?;
             let mut out = Vec::new();
             while let Some(r) = rows.next()? {
@@ -283,6 +299,7 @@ impl BotSession<'_> {
                     committed: counter(r.get(3)?)?,
                     signed: r.get(4)?,
                     meta: r.get(5)?,
+                    files: r.get(7)?,
                     allowed: crate::rights::may_ask(db, bot, r.get(6)?)?,
                 });
                 if out.len() as u64 == limit {
