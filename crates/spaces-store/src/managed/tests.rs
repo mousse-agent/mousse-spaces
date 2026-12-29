@@ -1271,3 +1271,124 @@ fn a_staged_space_has_the_right_total_from_its_first_row() {
     let count = "SELECT count(*) FROM temp.sqlite_schema WHERE name='usage_stale'";
     assert_eq!(total(count), 0, "the full count agrees");
 }
+
+/// A managed Group staged with a small policy, frozen or not, initializes,
+/// takes many more people than `max_people` and far more bytes than
+/// `max_bytes`, and keeps its policy as staged. The grant must still name it.
+#[test]
+fn a_managed_group_takes_people_and_bytes_past_its_staged_policy() {
+    use spaces_core::{wire::Message, Command};
+    for (n, limits) in [
+        // The old Free plan's 3 people, with 1 KiB standing in for 100 MB.
+        GroupLimits {
+            version: 1,
+            max_people: 3,
+            max_bytes: 1024,
+            read_only: false,
+        },
+        GroupLimits {
+            version: 1,
+            max_people: 0,
+            max_bytes: 0,
+            read_only: true,
+        },
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("volume");
+        fs::create_dir(&root).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let store = ManagedStore::open(&root).unwrap();
+        let req = StageRequest {
+            limits,
+            ..request()
+        };
+        let receipt = store.stage(req).unwrap();
+        let grant = |k: &crate::SoftwareKey, limits| ManagedGrant {
+            receipt,
+            limits,
+            device: k.public_key(),
+            deadline: std::time::Instant::now() + std::time::Duration::from_secs(60),
+            person_ref: [0x70; 32],
+            endpoint_ref: [k.public_key().as_bytes()[1]; 32],
+        };
+        let owner = key(5);
+        let created = store
+            .initialize(grant(&owner, limits), [3; 16], "Team", "Ada")
+            .unwrap();
+        let session = |k: &crate::SoftwareKey| crate::Session {
+            source: crate::Source::Managed(&store, grant(k, limits)),
+            group: req.space_id,
+            key: k.public_key(),
+        };
+        let mut revision = 1;
+        for p in 0..10u8 {
+            let admit = Command::Admit {
+                display: format!("Person {p}"),
+                key: key(20 + p).public_key(),
+                admin: false,
+            };
+            revision = session(&owner)
+                .apply([40 + p; 16], revision, admit)
+                .unwrap()
+                .revision;
+        }
+        for m in 0..60u8 {
+            let raw = Message {
+                group: req.space_id,
+                channel: created.general,
+                member: created.owner,
+                author: owner.public_key(),
+                id: [m; 16],
+                created: 1,
+                text: "x".repeat(2000),
+            }
+            .signed(&owner)
+            .unwrap();
+            session(&owner).send(&raw, 1).unwrap();
+        }
+        let path = root
+            .join("spaces")
+            .join(hex::encode(req.space_id))
+            .join("space.sqlite");
+        let db = Connection::open(&path).unwrap();
+        let (people, messages): (i64, i64) = db
+            .query_row(
+                "SELECT (SELECT count(*) FROM members WHERE active),
+                        (SELECT sum(length(signed)) FROM messages)",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(people, 11, "{n}");
+        assert!(messages > 100 * 1024, "{n}");
+        // No policy rewrite: the file keeps what was staged.
+        assert_eq!(super::limits::current(&db).unwrap(), Some(limits), "{n}");
+        drop(db);
+        // A grant naming another policy is still refused, and so is a key
+        // that is nobody's.
+        let other = GroupLimits {
+            max_bytes: limits.max_bytes + 1,
+            ..limits
+        };
+        let stray = crate::Session {
+            source: crate::Source::Managed(&store, grant(&owner, other)),
+            group: req.space_id,
+            key: owner.public_key(),
+        };
+        assert!(matches!(
+            stray.apply([90; 16], revision, Command::Rename("Other".into())),
+            Err(crate::Error::Policy(spaces_core::Error::Denied))
+        ));
+        assert!(matches!(
+            session(&key(99)).apply([91; 16], revision, Command::Rename("Other".into())),
+            Err(crate::Error::Policy(spaces_core::Error::Denied))
+        ));
+    }
+}
