@@ -788,3 +788,113 @@ async fn the_open_wipe_removes_only_upload_names() {
     stop.send(()).unwrap();
     server.await.unwrap().unwrap();
 }
+
+/// A part sent twice (the reply lost, the part resent) is stored once; after
+/// a refused part ends the session, `begin` names the stored offset and the
+/// upload goes on from there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_resent_part_is_stored_once_and_an_upload_resumes_after_a_refusal() {
+    let data = tempfile::tempdir().unwrap();
+    let mut store = Service::open(data.path()).unwrap();
+    let g = store.create(&key(3), [1; 16], "Atlas", "Mina").unwrap();
+    drop(store);
+    let (endpoint, stop, server) = serve(Service::open(data.path()).unwrap()).await;
+    let root = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    common::protect(root.path(), 0o700);
+    let mut mina = Profile::open(
+        root.path(),
+        [9; 16],
+        endpoint.clone(),
+        vec![Enrollment {
+            group: g.group,
+            signer: Box::new(key(3)),
+        }],
+    )
+    .unwrap();
+    let general = hex::encode(g.general);
+    let listed = call(&mut mina, Operation::List, json!({})).await.unwrap();
+    let handle = listed["groups"][0]["groupId"].as_str().unwrap().to_owned();
+    let bytes: Vec<u8> = (0..2 * CHUNK + 7).map(|i| (i % 241) as u8).collect();
+    let begin = json!({"groupId": handle, "channelId": general, "name": "big.bin",
+        "type": "application/octet-stream", "size": bytes.len().to_string(),
+        "sha256": hex::encode(Sha256::digest(&bytes))});
+    let part = |id: &str, at: usize, piece: &[u8]| json!({"uploadId": id, "offset": at.to_string(), "data": super::files::encode(piece)});
+    let up = call(&mut mina, Operation::FilesBegin, begin.clone())
+        .await
+        .unwrap();
+    let id = up["uploadId"].as_str().unwrap().to_owned();
+    let first = &bytes[..CHUNK];
+    let stored = call(&mut mina, Operation::FilesPart, part(&id, 0, first))
+        .await
+        .unwrap();
+    assert_eq!(stored["offset"], json!(CHUNK.to_string()));
+    // The same part again: the stored offset, nothing appended.
+    let again = call(&mut mina, Operation::FilesPart, part(&id, 0, first))
+        .await
+        .unwrap();
+    assert_eq!(
+        (again["offset"].clone(), again["complete"].clone()),
+        (json!(CHUNK.to_string()), json!(false))
+    );
+    // Other bytes at an old offset, or a gap: refused (the session ends).
+    assert_eq!(
+        call(
+            &mut mina,
+            Operation::FilesPart,
+            part(&id, 0, &bytes[1..CHUNK + 1])
+        )
+        .await,
+        Err("invalid_request")
+    );
+    assert_eq!(
+        call(
+            &mut mina,
+            Operation::FilesPart,
+            part(&id, 2 * CHUNK, &bytes[2 * CHUNK..])
+        )
+        .await,
+        Err("invalid_request")
+    );
+    // A fresh begin names the stored offset; the rest follows from it.
+    let resumed = call(&mut mina, Operation::FilesBegin, begin).await.unwrap();
+    assert_eq!(
+        (resumed["uploadId"].clone(), resumed["offset"].clone()),
+        (json!(id), json!(CHUNK.to_string()))
+    );
+    for (at, end) in [(CHUNK, 2 * CHUNK), (2 * CHUNK, bytes.len())] {
+        call(
+            &mut mina,
+            Operation::FilesPart,
+            part(&id, at, &bytes[at..end]),
+        )
+        .await
+        .unwrap();
+    }
+    let receipt = call(
+        &mut mina,
+        Operation::Send,
+        json!({"groupId": handle, "channelId": general, "clientMessageId": "big",
+            "text": "", "mentions": [], "files": [id]}),
+    )
+    .await
+    .unwrap();
+    let mut got = Vec::new();
+    loop {
+        let piece = call(
+            &mut mina,
+            Operation::FilesRead,
+            json!({"groupId": handle, "channelId": general, "messageId": receipt["messageId"],
+                "index": 0, "offset": got.len().to_string()}),
+        )
+        .await
+        .unwrap();
+        got.extend(super::files::decode(piece["data"].as_str().unwrap()).unwrap());
+        if piece["more"] == json!(false) {
+            break;
+        }
+    }
+    assert_eq!(got, bytes, "each byte once, in order");
+    stop.send(()).unwrap();
+    server.await.unwrap().unwrap();
+}
