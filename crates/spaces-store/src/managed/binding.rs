@@ -308,6 +308,7 @@ pub(crate) fn revoke_endpoint_in(
             // As a device revoke does: its seal key goes, and each private
             // conversation its member reads moves to a new epoch without it.
             crate::private::forget_device(&tx, dev_id)?;
+            crate::channel_prefs::forget_signer(&tx, "id=?", dev_id)?;
             log_enrollment(
                 &tx,
                 "revoke_endpoint",
