@@ -1,7 +1,8 @@
 //! A bot session reads and posts only in its channels, sees only people's
 //! mentions of it and loses access as soon as it or its owner is removed.
+use mousse_net_core::relay_hosted::records::SignedEnvelope;
 use spaces_core::{
-    wire::{Challenge, Frame, Login, Message, Meta, Proof},
+    wire::{self, pack, Challenge, Frame, Login, Message, Meta, Proof, Value},
     Command::{self, *},
     Error::*,
     Id, Selection,
@@ -434,6 +435,98 @@ fn clients_from_before_bots_still_read_every_message() {
     for m in build.mentions(0, 12).unwrap() {
         assert!(old_client::old_verify(&m.signed).is_some());
     }
+}
+
+/// An annotation signed by device `n` as `Meta::signed_with` signs one, but
+/// without the writer's bounds, so tests can send what an old server refused.
+fn annotation(signed: &[u8], n: u8, mentions: &[Id], bot: Option<Id>) -> Vec<u8> {
+    let (m, digest) = Message::verify(signed).unwrap();
+    let ids = mentions
+        .iter()
+        .map(|id| Value::Bytes(id.to_vec()))
+        .collect();
+    let mut fields = vec![
+        (1, wire::text("mousse-spaces-message-meta-v1")),
+        (2, Value::Uint(1)),
+        (3, wire::bytes(&m.group)),
+        (4, wire::bytes(&m.channel)),
+        (5, wire::bytes(&m.id)),
+        (6, wire::bytes(&digest)),
+        (7, wire::key(m.author)),
+        (8, Value::Array(ids)),
+    ];
+    if let Some(bot) = bot {
+        fields.push((9, wire::bytes(&bot)));
+    }
+    let record = pack(fields);
+    let signature = key(n).sign_raw(&record);
+    SignedEnvelope { record, signature }.encode()
+}
+
+impl Atlas {
+    /// Jo registers `count` more bots; every bot may be mentioned in General.
+    fn many_bots(&self, count: u16) -> Vec<Id> {
+        let jo = self.person(JO);
+        let mut ids: Vec<Id> = (0..count)
+            .map(|n| {
+                let mut secret = [0x40; 32];
+                secret[..2].copy_from_slice(&n.to_be_bytes());
+                let mut op = [0x70; 16];
+                op[..2].copy_from_slice(&n.to_be_bytes());
+                let bot = RegisterBot {
+                    name: format!("Bot {n}"),
+                    key: SoftwareKey::from_secret_bytes(&secret)
+                        .unwrap()
+                        .public_key(),
+                };
+                jo.apply(op, self.revision(), bot).unwrap().id
+            })
+            .collect();
+        ids.push(self.build);
+        ids.sort_unstable();
+        ids
+    }
+}
+
+#[test]
+fn a_send_over_the_old_annotation_bounds_is_refused_as_before() {
+    let a = atlas();
+    let build = a
+        .store
+        .bot(&proof(a.group, &key(BUILD), Login::Bot))
+        .unwrap();
+    a.grant(a.build, 30);
+    // The unbounded encoder matches the real one where both apply.
+    let raw = a.message(JO, a.general, 1).signed(&key(JO)).unwrap();
+    let meta = annotation(&raw, JO, &[a.build], None);
+    assert_eq!(
+        Some(meta.clone()),
+        a.signed(a.message(JO, a.general, 1), JO, vec![a.build], None)
+            .1
+    );
+    a.person(JO).send_with(&raw, Some(&meta), 1).unwrap();
+    // Old cap + 1 (still under 1,024 bytes), past 1,024 bytes, and 10 times
+    // the old cap: refused the way the server always refused them, for a
+    // person and for a bot, and nothing is stored.
+    // Real bots, so only the old bounds can refuse these sends.
+    let bots = a.many_bots(320);
+    for (id, count) in [(2u8, 33), (3, 64), (4, 320)] {
+        let mentions = bots[..count].to_vec();
+        let raw = a.message(JO, a.general, id).signed(&key(JO)).unwrap();
+        let meta = annotation(&raw, JO, &mentions, None);
+        assert_eq!(meta.len() <= 1024, count == 33, "{count} mentions");
+        assert!(denied(a.person(JO).send_with(&raw, Some(&meta), 1)));
+        let reply = Message {
+            member: a.jo,
+            ..a.message(BUILD, a.general, id + 10)
+        };
+        let raw = reply.signed(&key(BUILD)).unwrap();
+        let meta = annotation(&raw, BUILD, &mentions, Some(a.build));
+        assert!(denied(build.send(&raw, &meta, Some([1; 16]), 1)));
+    }
+    let page = a.person(MINA).history(a.general, None, 12).unwrap();
+    assert_eq!(page.rows.len(), 1);
+    assert_eq!(build.mentions(0, 12).unwrap().len(), 1);
 }
 
 #[test]
