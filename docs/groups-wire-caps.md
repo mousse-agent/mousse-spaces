@@ -92,10 +92,12 @@ the one before it is in.
    updated (section 8.3).
 8. Whether Group bots should store descriptions at all (a new feature, not a cap removal).
 9. The 60-second upload progress deadline (a liveness rule, not a size limit).
+10. Purged annotated retries: keep today's `id_conflict` (recommended) or keep annotations past retention
+    (section 5, Stage W).
 
-**Review status (third review).** W and S1: approve with changes, now applied. L: approve, on W's identity
-contract. S2: reworked (ciphertext-sized canonical parts, plaintext capacity 12,260 bytes per part, an outer
-upload descriptor checked by the server and verified by readers against the commitment inside the seal).
+**Review status (fourth review, final).** W: approve with changes, applied here (publication receipt
+references, `private.keys` for empty reads, purged-retry behaviour stated and kept). L, S1 and S2: approve,
+contingent on W.
 
 **First PR and order.** PR 1 (#155) is R0 on `send` plus a relaxed `Meta::verify` for history and live, proven
 end to end with old-decoder fixtures; review judged it sound. Then R0/R one concern per PR, then W, pin bumps and writers, then L, S1 and S2
@@ -313,6 +315,12 @@ Server (`mousse-spaces`, `spaces-store`):
   name every reader of an epoch. From W a publication larger than the frame is uploaded with `part` and decoded
   from the assembled upload. The `FRAME` check becomes a check on the upload's declared length. Its signed reply
   stays bounded by the message record (≤ `MESSAGE` × 2, `:130`), which is a record bound.
+- **Publication receipts.** The keeper receipt lists every reader (`KeeperReceipt`, `spaces-core/src/wire/owner.rs:532-546`),
+  and both `approval.publish` (`Published::Sent`, `wire/approvals.rs:184-187`) and `approval.lookup`
+  (`Sent::encode_lookup`, `:236-240`) embed it inline. So a 40,960-reader receipt would exceed the reply frame.
+  From W, for a declared connection, both replies carry the receipt inline when it fits and otherwise a typed
+  reference (kind 5, section 7.2) read in parts. Old connections get the inline form, or `update_required` when
+  it cannot fit.
 - Parts upload and read (section 7).
 - **Message identity from W on**, not only from L. `exchange.rs:1178-1183` (bot receipts) and `:1211-1216`
   (retries) compare only the message digest and the stored v1 annotation, so an extension added in W would
@@ -331,8 +339,16 @@ Server (`mousse-spaces`, `spaces-store`):
   committed`, `retention.rs:110-115`), which would fail on a seventh column. Old servers ignore the extra table.
 - **Retry rules** (`exchange.rs:1175-1216`):
   - **Legacy record** (no `message_identity` row: everything written before W, and every W message without an
-    extension or body): today's rules, unchanged. A live row matches on digest plus stored annotation; a purged
-    row and a bot receipt match on digest only.
+    extension or body): today's rules, unchanged.
+    - A live row matches on digest plus stored annotation.
+    - A bot's reply receipt matches on digest only (`exchange.rs:1177-1184`).
+    - A purged person-authored row compares digest **and** stored annotation (`exchange.rs:1213`), but purging
+      deletes the annotation (`forget_message_meta` trigger, `spaces-store/src/bots.rs:463-466`). So an exact
+      retry *without* an annotation matches, and a retry *with* one is `id_conflict` today, even when it is
+      byte-identical to the original.
+    - **Decision: keep today's behaviour** (recommended, smallest; owner decision 10). W changes no legacy retry
+      rule. A client whose annotated draft gets `id_conflict` after retention reconciles from history as it does
+      today. Changing it would mean keeping annotations of purged messages, which retention exists to remove.
   - A retry that **adds** an extension or body to a legacy record is `id_conflict`. Extended content can never be
     attached to a message that was first committed without it.
   - **Extended record**: matches only on the full identity, live or purged, including a bot's reply receipt.
@@ -411,6 +427,7 @@ reference's own rule:
 | 2 private reply record or sealed part (S2) | {conversation, sequence, record, identity} | the member reads the conversation at that sequence (as `private.open`) |
 | 3 owner entry part (S2) | {owner, stream, sequence, entry hash} | the connection's member is the owner (as `owner.load`, `spaces-core/src/wire/owner.rs:191-207`) |
 | 4 key record | {conversation, epoch, record digest} | the member reads the conversation (as `private.open`) |
+| 5 keeper receipt of a publication | {owner, publication ID, receipt digest} | the same rule as `approval.lookup` for that owner and ID, rechecked per read |
 
 - `part.read` {reference, offset} returns up to `FRAME - 1024` bytes. Body parts are returned whole, with the
   next link (section 7.3).
@@ -533,10 +550,16 @@ Facts this rests on:
     next page answers `stale_revision` and the client restarts. That gives a consistent snapshot for sealing.
   - A key record too large for the frame (sealed to thousands of devices) is uploaded with `part` and returned in
     `private.open` as a typed reference (kind 4, section 7.2) instead of inline.
-  - **Epoch keys page too.** `private_epoch_keys` reads every key record of a conversation in one reply
-    (`spaces-client/src/private.rs:554-565`, via `private_read(id, MAX - 1)`), which grows with the number of
-    epochs. From W, `private.open` carries only the key records of the epochs its entries use. A new
-    `private.keys` {conversation, after_epoch} pages the rest by epoch, with large records by reference.
+  - **Epoch keys page too.** Three client calls read every key record of a conversation with an empty
+    `private_read(id, MAX - 1)`, which returns no entries:
+    - `private_epoch_keys` (`spaces-client/src/private.rs:554-565`);
+    - `private_check_sealed` (`:330-339`, run before every send under an epoch);
+    - `private_epoch_record` (`:369-376`).
+
+    From W, `private.open` carries only the key records of the epochs its entries use. So all three move to a new
+    `private.keys` {conversation, after_epoch, or one epoch}. It pages by epoch, with large records by reference,
+    and can ask for just the current epoch. Without the move, an empty read would return no keys and sending after
+    a rekey would fail.
   - Old readers get today's inline forms, or `update_required` when those cannot fit.
 
 ### 8.2 Rules
@@ -782,10 +805,19 @@ Run focused tests first; reuse `spaces-store/tests/old_client.rs` (frozen old ch
 - **Rollback pairs**: for every pair (file at floor k, build that reads floor j), the build opens the file only
   when j ≥ k; a pre-plan build refuses every floored file. Rights and limits initialisation keep the floor (open a
   floored file, add a role, reinitialise limits, check the floor is unchanged).
-- **Historical retries across upgrade and retention**: a message written before W, retried exactly after W, live
-  and after purge, returns its original receipt; the same for a bot's reply receipt. A retry that adds an
-  extension to such a message is `id_conflict`. A W extended message purged and then retried exactly returns its
-  receipt, and with a changed extension it is `id_conflict`.
+- **Historical retries across upgrade and retention**: a message written before W, retried exactly after W
+  while live, returns its original receipt; the same for a bot's reply receipt, live and purged. A retry that adds
+  an extension to such a message is `id_conflict`. A W extended message purged and then retried exactly returns
+  its receipt, and with a changed extension it is `id_conflict`.
+- **Purged annotated person messages (today's behaviour, kept)**, as a separate test: after retention purges an
+  annotated message, an exact retry without the annotation returns the original receipt; a byte-identical retry
+  with the annotation is `id_conflict`, on both the pre-W and the W build.
+- **Publication receipts**: a 4,097- and a 40,960-reader publication. `approval.publish` and `approval.lookup`
+  both return a reference that reads back in parts to a receipt verifying against the keeper's key. A
+  non-owner's read of the reference is refused. An undeclared connection gets the inline form or
+  `update_required`.
+- **Send after rekey**: a reader is added (epoch moves), a new record is stored, and the next send passes
+  `private_check_sealed` through `private.keys` and commits. The same happens with 1,000 earlier epochs.
 - **Rollback after ordinary W writes**: a file with only ordinary W messages (no extended ones) has no raised floor.
   It opens on the pre-W build, which serves those messages and resolves their exact retries; its retention still
   runs (positional copy into `purged_messages`). After the first extended message the floor is W and the pre-W
