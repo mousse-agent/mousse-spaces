@@ -28,7 +28,7 @@ pub use live::{
     seal, Denials, DenyError, Issuers, ASSIGNMENTS_FORMAT, DENY_MAX_MS, ISSUER_KEYS_FORMAT,
 };
 use spaces_core::{
-    wire::{Frame, MESSAGE, PATH, PROTOCOL},
+    wire::{Frame, PATH, PROTOCOL},
     PublicKey,
 };
 use spaces_store::{Service, SoftwareKey};
@@ -462,6 +462,7 @@ impl Server {
                 hooks,
                 turns: Default::default(),
                 work: Default::default(),
+                unbounded: false,
             }),
             public,
             pin,
@@ -481,6 +482,17 @@ impl Server {
             hooks: self.hooks.clone(),
             files: None,
         })
+    }
+    /// Echo `unbounded-v1` and serve the mentions extension to connections
+    /// that declare it. A server echoes the feature only once all of Stage W
+    /// is in (`docs/groups-wire-caps.md`, section 3), so until then only
+    /// integration tests turn it on.
+    #[cfg(feature = "unbounded-preview")]
+    pub fn with_unbounded_echo(mut self) -> Self {
+        Arc::get_mut(&mut self.engine)
+            .expect("before serving")
+            .unbounded = true;
+        self
     }
     /// Tighten or relax the slow-subscriber bounds.
     pub fn with_live_limits(mut self, live: LiveLimits) -> Self {
@@ -654,8 +666,8 @@ async fn session(
     let config = WebSocketConfig::default()
         .read_buffer_size(8192)
         .write_buffer_size(8192)
-        .max_frame_size(Some(MESSAGE + 2048))
-        .max_message_size(Some(MESSAGE + 2048))
+        .max_frame_size(Some(spaces_core::wire::SEND))
+        .max_message_size(Some(spaces_core::wire::SEND))
         .max_write_buffer_size(1024 * 1024);
     let Ok(Ok(tls)) = timeout(DEADLINE, tls.accept(stream)).await else {
         return;
@@ -768,7 +780,7 @@ async fn session(
             continue;
         }
         let frame = match msg {
-            Message::Binary(raw) => Frame::decode(&raw).ok(),
+            Message::Binary(raw) => Frame::decode_with(&raw, spaces_core::wire::SEND).ok(),
             _ => None,
         };
         let Some(frame) = frame.filter(|f| {
@@ -1357,7 +1369,7 @@ async fn live_with_keepalive<S>(
                     ping = tokio::time::Instant::now() + keepalive;
                 }
                 Some(Ok(Message::Binary(raw))) if state.live_reauth() => {
-                    let frame = match Frame::decode(&raw) {
+                    let frame = match Frame::decode_with(&raw, spaces_core::wire::SEND) {
                         Ok(f) if f.kind == "reauth" && f.group == Some(sub.group()) => f,
                         _ => {
                             let reason = close(CloseCode::Protocol, "subscribed");
@@ -1626,6 +1638,7 @@ mod tests {
             hooks: Default::default(),
             turns: Default::default(),
             work: Default::default(),
+            unbounded: false,
         };
         let mut state = State::New;
         let client_id = [9u8; 32];
@@ -1795,6 +1808,7 @@ mod tests {
             hooks: Default::default(),
             turns: Default::default(),
             work: Default::default(),
+            unbounded: false,
         };
         let hello = |names: Vec<Value>| {
             let mut state = State::New;
@@ -1885,6 +1899,7 @@ mod tests {
             hooks: Default::default(),
             turns: Default::default(),
             work: Default::default(),
+            unbounded: false,
         };
         let ask = |state: &mut State, n: u8, kind: &str, body: Vec<u8>| {
             engine.respond(
