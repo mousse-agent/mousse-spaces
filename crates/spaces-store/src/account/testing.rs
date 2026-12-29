@@ -1,7 +1,6 @@
-//! A deterministic stand-in for the Mousse Net checks of mousse-net#231,
-//! with the contracts of the functions it replaces, for tests of the store
-//! and the server (TODO(mousse-net#231): replace with the real functions
-//! and Net's vectors).
+//! A deterministic stand-in for the Mousse Net checks, with the contracts
+//! of the functions `NetVerifier` runs, for tests of the store and the
+//! server. The real path is tested against Net's vectors in `account::net`.
 //!
 //! A chain is any non-empty list of links; a later chain must extend the
 //! pinned one. A list and a freshness envelope name the chain link that

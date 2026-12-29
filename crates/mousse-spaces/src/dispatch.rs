@@ -48,8 +48,7 @@ pub(crate) enum Backend {
         store: Service,
         creator: OnceLock<PublicKey>,
         pairing: Mutex<Code>,
-        /// The Net checks behind account devices. Refuses everything until
-        /// the Net functions exist (TODO(mousse-net#231)).
+        /// The Net checks behind account devices (`NetVerifier`).
         account: Box<dyn spaces_store::AccountVerifier>,
     },
     /// Hosted by Mousse Plus: every session needs a pass from a pinned issuer.
@@ -661,11 +660,10 @@ impl Backend {
             store,
             creator: creator.map_or_else(OnceLock::new, OnceLock::from),
             pairing: Default::default(),
-            account: Box::new(spaces_store::Unavailable),
+            account: Box::new(spaces_store::NetVerifier),
         }
     }
-    /// Use `verifier` for account devices. Tests only until the Net
-    /// functions exist (TODO(mousse-net#231)).
+    /// Use `verifier` for account devices instead of `NetVerifier` (tests).
     #[cfg(test)]
     pub fn with_account_verifier(
         mut self,
@@ -930,8 +928,8 @@ impl Engine {
                 // verified genesis gets none of them.
                 echoed.push(Text(wire::FEATURE_PRIVATE.into()));
                 echoed.push(Text(wire::owner::FEATURE_OWNER_STREAM.into()));
-                // Account devices: only a standalone server whose Net checks
-                // are in place (TODO(mousse-net#231)).
+                // Account devices: only a standalone server whose account
+                // checks say they are ready (`NetVerifier::available`).
                 if self.backend.account().is_ok_and(|v| v.available()) {
                     echoed.push(Text(wire::account::FEATURE_ACCOUNT_DEVICES.into()));
                 }

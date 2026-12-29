@@ -10,6 +10,8 @@
 mod fresh;
 pub(crate) use fresh::{suspended, unsuspended};
 mod list;
+mod net;
+pub use net::NetVerifier;
 mod signout;
 pub use signout::Revoked;
 #[cfg(any(test, feature = "test-verifier"))]
@@ -83,13 +85,10 @@ impl From<Refusal> for Error {
 pub type Endpoint = [u8; 16];
 
 /// The Mousse Net checks the store relies on, one method per
-/// `mousse-net-core` function of mousse-net#231 (head 9e64bc20), with the
-/// same inputs. Times are Unix ms here; Net's `UnixTime` is seconds.
-///
-/// TODO(mousse-net#231): implement this with those functions once the pin
-/// moves; until then the server uses [`Unavailable`], which refuses
-/// everything, so nothing renews or links and `account-devices` is not
-/// echoed. Each method is pure and changes nothing.
+/// `mousse-net-core` function, with the same inputs. Times are Unix ms
+/// here; Net's `UnixTime` is seconds. The server runs [`NetVerifier`]; tests
+/// may run the deterministic `testing::Double`. Each method is pure and
+/// changes nothing.
 pub trait AccountVerifier: Send + Sync {
     /// Whether these checks can verify anything: a server echoes
     /// `account-devices` only then.
@@ -176,7 +175,7 @@ pub enum ListRefusal {
     Invalid,
 }
 
-/// Refuses everything: the server's verifier until the Net functions exist.
+/// Refuses everything: a server with no account checks at all.
 pub struct Unavailable;
 
 impl AccountVerifier for Unavailable {
