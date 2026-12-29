@@ -1,4 +1,5 @@
-//! A Group, and a server, take any number of channels, Groups and mutes. Each test
+//! A Group, and a server, take any number of channels, Groups, mutes and
+//! device requests. Each test
 //! goes past a number the store used to stop at and checks that
 //! authorization still refuses whom it refused before.
 use rusqlite::{params, Connection};
@@ -289,6 +290,98 @@ fn a_device_makes_any_number_of_mutes() {
     assert!(owner.apply_signed(&stranger, 20).is_err());
     assert!(matches!(
         store.session(g.group, &key(9)),
+        Err(Policy(Denied))
+    ));
+}
+
+fn add_device(group: Id, applicant: &SoftwareKey, member: Id) -> Proof {
+    let challenge = Challenge {
+        client: [1; 32],
+        nonce: [2; 32],
+        expires: 60_000,
+    };
+    let login = Login::AddDevice { member };
+    let frame = Frame {
+        kind: login.request_kind().into(),
+        id: [4; 16],
+        group: Some(group),
+        body: login.body(&challenge, Some(group), [4; 16], applicant),
+    };
+    Proof::verify(&frame, challenge, 1).unwrap()
+}
+
+/// The old limit was 64 open device requests in a Group.
+#[test]
+fn a_member_may_have_any_number_of_open_device_requests() {
+    let root = tempfile::tempdir().unwrap();
+    let mut store = Service::open(root.path()).unwrap();
+    let g = store.create(&key(0), [1; 16], "Atlas", "Mina").unwrap();
+    let owner = store.session(g.group, &key(0)).unwrap();
+    let jo = owner
+        .apply(
+            op(1),
+            1,
+            Admit {
+                display: "Jo".into(),
+                key: key(1).public_key(),
+                admin: false,
+            },
+        )
+        .unwrap()
+        .id;
+    // 130 new keys ask to join Jo, one each millisecond, and 5 for Mina.
+    let requests: Vec<_> = (0..130u16)
+        .map(|n| {
+            let proof = add_device(g.group, &key(100 + n), jo);
+            store.request_device(&proof, 10 + u64::from(n)).unwrap()
+        })
+        .collect();
+    for n in 0..5u16 {
+        let proof = add_device(g.group, &key(300 + n), g.owner);
+        store.request_device(&proof, 10).unwrap();
+    }
+    let open: i64 = file(root.path(), g.group)
+        .query_row("SELECT count(*) FROM device_requests", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(open, 135);
+    // A retry is the same request.
+    let again = add_device(g.group, &key(100), jo);
+    assert_eq!(
+        store.request_device(&again, 200).unwrap().id,
+        requests[0].id
+    );
+
+    // One reply lists Jo's newest, the latest among them, and none of Mina's.
+    let member = store.session(g.group, &key(1)).unwrap();
+    let listed = member.devices(200, None, false).unwrap().requests;
+    assert_eq!(listed.len(), 64);
+    let newest = &requests[129];
+    assert!(listed.iter().any(|r| r.id == newest.id));
+    assert!(listed.iter().all(|r| r.expires >= requests[66].expires));
+    assert_eq!(owner.devices(200, None, false).unwrap().requests.len(), 5);
+
+    // Only Jo's own device approves, an unlisted request too.
+    let approve = |n: usize| ApproveDevice {
+        id: requests[n].id,
+        applicant: key(100 + n as u16).public_key(),
+        now: 200,
+    };
+    assert!(matches!(
+        owner.apply(op(2), 2, approve(129)),
+        Err(Policy(Denied))
+    ));
+    let revision = member.apply(op(3), 2, approve(129)).unwrap().revision;
+    member.apply(op(4), revision, approve(0)).unwrap();
+    assert!(store.session(g.group, &key(100)).is_ok());
+    assert!(store.session(g.group, &key(229)).is_ok());
+    // A request alone never opens a session, and needs an active member.
+    assert!(matches!(
+        store.session(g.group, &key(101)),
+        Err(Policy(Denied))
+    ));
+    let nobody = add_device(g.group, &key(400), [7; 16]);
+    assert!(matches!(
+        store.request_device(&nobody, 200),
         Err(Policy(Denied))
     ));
 }

@@ -179,7 +179,9 @@ A member can add another device. On the new device, call
 existing device. It returns a `DeviceRequest` that lasts ten minutes and
 opens no session. On an existing active device of the same member,
 `Client::devices(after, revoked)` lists one page of up to 64 of that member's
-active (or revoked) devices, and its open requests. Follow `next` until absent. Compare
+active (or revoked) devices, and up to 64 of its newest open requests. A
+member may have any number of open requests; older ones show as newer ones
+are approved or expire. Follow `next` until absent. Compare
 `DeviceRequest::comparison(group, member)` on both devices, then send
 `Action::ApproveDevice { request, applicant }`. The reply carries the new
 device ID. The new key can then `open`. Nobody else can approve, including
