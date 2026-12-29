@@ -815,8 +815,6 @@ pub(crate) fn verify(
     let until = f.uint(10).ok()?;
     if epoch != 1
         || version != 1
-        || max_people == 0
-        || max_bytes == 0
         || now == 0
         || !(1..=30_000).contains(&until.checked_sub(now)?)
         || f.uint(11).ok()? != 1
