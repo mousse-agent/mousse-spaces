@@ -1,0 +1,375 @@
+//! Store tests for account devices. The Net checks run through [`Double`], a
+//! stand-in with the same contract as the `mousse-net-core` functions it
+//! replaces (TODO(mousse-net#231)).
+use super::*;
+use crate::{random_id, Service, SoftwareKey};
+use spaces_core::{wire::account::Register, Command};
+
+/// Binding bytes the double accepts: `endpoint ‖ group ‖ device key`.
+pub(crate) fn binding(endpoint: Endpoint, group: Id, key: &SoftwareKey) -> Vec<u8> {
+    [&endpoint[..], &group[..], key.public_key().as_bytes()].concat()
+}
+
+pub(crate) struct Double;
+
+impl AccountVerifier for Double {
+    fn binding(&self, binding: &[u8], group: Id, device: PublicKey) -> Option<Endpoint> {
+        (binding.len() == 16 + 16 + 65
+            && binding[16..32] == group
+            && binding[32..] == device.as_bytes()[..])
+            .then(|| binding[..16].try_into().unwrap())
+    }
+}
+
+pub(crate) fn key(n: u8) -> SoftwareKey {
+    SoftwareKey::from_secret_bytes(&[n; 32]).unwrap()
+}
+
+pub(crate) struct Fixture {
+    _dir: tempfile::TempDir,
+    pub service: Service,
+    pub group: Id,
+    pub owner: Id,
+}
+
+impl Fixture {
+    pub fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let mut service = Service::open(dir.path()).unwrap();
+        let g = service.create(&key(1), [1; 16], "Atlas", "Mina").unwrap();
+        Self {
+            _dir: dir,
+            service,
+            group: g.group,
+            owner: g.owner,
+        }
+    }
+
+    pub fn session(&self, k: &SoftwareKey) -> Session<'_> {
+        self.service.session(self.group, k).unwrap()
+    }
+
+    pub fn db(&self) -> rusqlite::Connection {
+        self.service.database(self.group).unwrap()
+    }
+
+    /// Another device of `member`, as add-device would have bound it.
+    pub fn add_device(&self, member: Id, k: &SoftwareKey) -> Id {
+        let device = random_id().unwrap();
+        self.db()
+            .execute(
+                "INSERT INTO devices(id,member_id,pub) VALUES(?,?,?)",
+                params![device, member, k.public_key().as_bytes().as_slice()],
+            )
+            .unwrap();
+        self.service.close(self.group);
+        device
+    }
+
+    /// A new member admitted by the owner under `display`.
+    pub fn admit(&self, k: &SoftwareKey, display: &str) -> Id {
+        let s = self.session(&key(1));
+        let revision = s.view().unwrap().revision;
+        s.apply(
+            random_id().unwrap(),
+            revision,
+            Command::Admit {
+                display: display.into(),
+                key: k.public_key(),
+                admin: false,
+            },
+        )
+        .unwrap()
+        .id
+    }
+
+    pub fn device_of(&self, k: &SoftwareKey) -> (Id, Id) {
+        let roster = self.session(k).view().unwrap().people.unwrap();
+        (roster.me, roster.device)
+    }
+
+    pub fn register(&self, k: &SoftwareKey, tag: [u8; 16], tag_key_id: [u8; 16]) -> Result<()> {
+        let (member, device) = self.device_of(k);
+        let statement = RevokeStatement {
+            group: self.group,
+            member,
+            device,
+        }
+        .signed(k);
+        self.session(k).register_account_device(
+            &Double,
+            &Register {
+                tag,
+                tag_key_id,
+                statement,
+                binding: binding(endpoint_of(k), self.group, k),
+            },
+        )
+    }
+
+    pub fn count(&self, sql: &str) -> i64 {
+        self.db().query_row(sql, [], |r| r.get(0)).unwrap()
+    }
+
+    pub fn revoked(&self, device: Id) -> bool {
+        self.db()
+            .query_row("SELECT revoked FROM devices WHERE id=?", [device], |r| {
+                r.get(0)
+            })
+            .unwrap()
+    }
+}
+
+/// A distinct endpoint id per test key.
+pub(crate) fn endpoint_of(k: &SoftwareKey) -> Endpoint {
+    k.public_key().as_bytes()[1..17].try_into().unwrap()
+}
+
+fn policy(e: Error) -> spaces_core::Error {
+    match e {
+        Error::Policy(p) => p,
+        other => panic!("expected a policy refusal, got {other:?}"),
+    }
+}
+
+#[test]
+fn the_first_registration_wins_and_another_tag_key_id_must_adopt_it() {
+    let f = Fixture::new();
+    let second = key(2);
+    f.add_device(f.owner, &second);
+    f.register(&key(1), [10; 16], [7; 16]).unwrap();
+    // The same registration again answers the same.
+    f.register(&key(1), [10; 16], [7; 16]).unwrap();
+    assert!(matches!(
+        f.register(&second, [11; 16], [8; 16]),
+        Err(Error::Account(Refusal::TagKeyMismatch))
+    ));
+    assert_eq!(f.count("SELECT count(*) FROM account_devices"), 1);
+    // After adopting the member's tag key, the second device registers.
+    f.register(&second, [11; 16], [7; 16]).unwrap();
+    assert_eq!(
+        f.count("SELECT count(*) FROM account_devices WHERE device IS NOT NULL"),
+        2
+    );
+}
+
+#[test]
+fn a_device_from_before_the_feature_registers_on_first_run() {
+    let f = Fixture::new();
+    // Added by hand (add-device) long before account devices existed.
+    let old = key(3);
+    let device = f.add_device(f.owner, &old);
+    f.register(&old, [12; 16], [7; 16]).unwrap();
+    let bound: Id = f
+        .db()
+        .query_row(
+            "SELECT device FROM account_devices WHERE tag=?",
+            [[12u8; 16]],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(bound, device);
+}
+
+#[test]
+fn registration_needs_its_own_statement_and_binding() {
+    let f = Fixture::new();
+    let k = key(1);
+    let (member, device) = f.device_of(&k);
+    let s = f.session(&k);
+    let good = |statement: Vec<u8>, binding: Vec<u8>| Register {
+        tag: [10; 16],
+        tag_key_id: [7; 16],
+        statement,
+        binding,
+    };
+    // A statement for another device.
+    let other = RevokeStatement {
+        group: f.group,
+        member,
+        device: [9; 16],
+    }
+    .signed(&k);
+    let bind = binding(endpoint_of(&k), f.group, &k);
+    assert_eq!(
+        policy(
+            s.register_account_device(&Double, &good(other, bind.clone()))
+                .unwrap_err()
+        ),
+        Denied
+    );
+    // A statement signed by another key.
+    let foreign = RevokeStatement {
+        group: f.group,
+        member,
+        device,
+    }
+    .signed(&key(9));
+    assert_eq!(
+        policy(
+            s.register_account_device(&Double, &good(foreign, bind))
+                .unwrap_err()
+        ),
+        Denied
+    );
+    // A binding for another Group or key.
+    let statement = RevokeStatement {
+        group: f.group,
+        member,
+        device,
+    }
+    .signed(&k);
+    let wrong = binding(endpoint_of(&k), [0; 16], &k);
+    assert_eq!(
+        policy(
+            s.register_account_device(&Double, &good(statement.clone(), wrong))
+                .unwrap_err()
+        ),
+        Denied
+    );
+    // The server's verifier until Net lands refuses every binding.
+    assert_eq!(
+        policy(
+            s.register_account_device(
+                &Unavailable,
+                &good(statement, binding(endpoint_of(&k), f.group, &k))
+            )
+            .unwrap_err()
+        ),
+        Denied
+    );
+    assert!(!tracked(&f.db()).unwrap() || f.count("SELECT count(*) FROM account_devices") == 0);
+}
+
+#[test]
+fn removal_revokes_the_bound_device_once_and_marks_the_tag_removed() {
+    let f = Fixture::new();
+    let second = key(2);
+    let device = f.add_device(f.owner, &second);
+    f.register(&second, [11; 16], [7; 16]).unwrap();
+    let s = f.session(&key(1));
+    let before = s.view().unwrap().revision;
+    assert_eq!(s.remove_account_device([11; 16]).unwrap(), Some(device));
+    assert!(f.revoked(device));
+    assert!(s.view().unwrap().revision > before);
+    // Idempotent.
+    assert_eq!(s.remove_account_device([11; 16]).unwrap(), None);
+    // The removed device has no session, and its tag never binds again.
+    assert!(f.service.session(f.group, &second).is_err());
+    assert_eq!(
+        f.count(
+            "SELECT removed FROM account_devices WHERE tag=x'0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b'"
+        ),
+        1
+    );
+}
+
+#[test]
+fn removing_an_unknown_tag_marks_it_removed_for_later() {
+    let f = Fixture::new();
+    let s = f.session(&key(1));
+    assert_eq!(s.remove_account_device([20; 16]).unwrap(), None);
+    let late = key(5);
+    f.add_device(f.owner, &late);
+    assert_eq!(
+        policy(f.register(&late, [20; 16], [7; 16]).unwrap_err()),
+        Denied
+    );
+}
+
+#[test]
+fn the_owners_last_device_cannot_be_removed_and_nothing_changes() {
+    let f = Fixture::new();
+    f.register(&key(1), [10; 16], [7; 16]).unwrap();
+    let s = f.session(&key(1));
+    assert_eq!(
+        policy(s.remove_account_device([10; 16]).unwrap_err()),
+        Denied
+    );
+    assert_eq!(
+        f.count("SELECT count(*) FROM account_devices WHERE removed"),
+        0
+    );
+    assert!(f.service.session(f.group, &key(1)).is_ok());
+}
+
+#[test]
+fn a_departing_member_takes_its_tags_and_statements_along() {
+    let f = Fixture::new();
+    let bob = key(2);
+    let member = f.admit(&bob, "Bob");
+    f.register(&bob, [30; 16], [8; 16]).unwrap();
+    let s = f.session(&bob);
+    let revision = s.view().unwrap().revision;
+    s.apply([40; 16], revision, Command::RemoveMember(member))
+        .unwrap();
+    assert_eq!(f.count("SELECT count(*) FROM account_devices"), 0);
+    assert_eq!(f.count("SELECT count(*) FROM member_tag_keys"), 0);
+}
+
+/// Rules 1-2: devices with the same display name, the same device name and
+/// the same address but no linkage stay separate members, and nothing one is
+/// given reaches the other.
+#[test]
+fn rule_1_2_same_display_name_without_linkage_stays_separate() {
+    let f = Fixture::new();
+    let a = key(2);
+    let b = key(3);
+    let ma = f.admit(&a, "Sam");
+    let mb = f.admit(&b, "Sam");
+    assert_ne!(ma, mb);
+    // Registering one under the account does not touch the other, even
+    // with the same tag and tag key id.
+    f.register(&a, [50; 16], [9; 16]).unwrap();
+    f.register(&b, [50; 16], [9; 16]).unwrap();
+    assert_eq!(
+        f.count("SELECT count(DISTINCT member) FROM account_devices"),
+        2
+    );
+    // A right given to one does not reach the other.
+    let owner = f.session(&key(1));
+    let revision = owner.view().unwrap().revision;
+    owner
+        .apply(
+            [41; 16],
+            revision,
+            Command::SetAdmin {
+                member: ma,
+                admin: true,
+            },
+        )
+        .unwrap();
+    let people = owner.view().unwrap().people.unwrap().members;
+    let role = |m: Id| people.iter().find(|p| p.id == m).unwrap().role.clone();
+    assert_eq!(role(ma), "admin");
+    assert_eq!(role(mb), "member");
+    // A bot of one is neither removable by nor owned by the other.
+    let sa = f.session(&a);
+    let revision = sa.view().unwrap().revision;
+    let bot = sa
+        .apply(
+            [42; 16],
+            revision,
+            Command::RegisterBot {
+                name: "Helper".into(),
+                key: key(60).public_key(),
+            },
+        )
+        .unwrap()
+        .id;
+    let sb = f.session(&b);
+    let revision = sb.view().unwrap().revision;
+    assert_eq!(
+        policy(
+            sb.apply([43; 16], revision, Command::RemoveBot(bot))
+                .unwrap_err()
+        ),
+        Denied
+    );
+    let bots = sb.view().unwrap().people.unwrap().bots;
+    assert!(bots.iter().all(|x| x.id != bot || x.owner == ma));
+    // B removing "its" tag never revokes A's device.
+    let (_, da) = f.device_of(&a);
+    sb.remove_account_device([50; 16]).unwrap();
+    assert!(!f.revoked(da));
+}

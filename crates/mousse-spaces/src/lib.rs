@@ -910,6 +910,7 @@ async fn session(
             frame.kind.as_str(),
             "send"
                 | "command"
+                | "account.remove"
                 | "private.start"
                 | "private.send"
                 | "private.add"
@@ -926,7 +927,8 @@ async fn session(
         // Only an established session's own Group gets a fence entry.
         let group = established(&state, &frame);
         let fence = match (frame.kind.as_str(), group) {
-            ("command", Some(group)) => Some(fences.get(group)),
+            // Removing an account device revokes it, as a command may.
+            ("command" | "account.remove", Some(group)) => Some(fences.get(group)),
             _ => None,
         };
         let barrier = match &fence {
@@ -981,7 +983,8 @@ async fn session(
             changes.notify(group);
         }
         // Members, bots, the owner or the Group itself may have changed.
-        if let ("command", true, Some(group)) = (kind.as_str(), committed, group) {
+        if let ("command" | "account.remove", true, Some(group)) = (kind.as_str(), committed, group)
+        {
             hooks.changed(group);
         }
         if kind == "read.advance" && committed {

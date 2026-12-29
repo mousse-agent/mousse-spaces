@@ -1,6 +1,8 @@
 //! Local, synchronous service. The caller controls a private data root.
 //! A local session requires a private key. Remote sessions require a verified
 //! socket proof and current membership in the selected Group.
+mod account;
+pub use account::{AccountVerifier, Endpoint, Refusal as AccountRefusal, Unavailable};
 mod apply;
 mod approvals;
 pub use approvals::{Release, Releaser};
@@ -85,6 +87,9 @@ pub enum Error {
     /// nothing was stored. It may be retried with the same bytes.
     #[error("unconfirmed")]
     Unconfirmed,
+    /// An account-device action or login refused by name; nothing was stored.
+    #[error(transparent)]
+    Account(account::Refusal),
 }
 pub type Result<T> = std::result::Result<T, Error>;
 

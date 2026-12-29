@@ -1,0 +1,347 @@
+//! Account devices on standalone servers (`docs/groups-account-devices.md`).
+//!
+//! The linking rule holds here: a device joins an existing member only by
+//! verified Mousse ID linkage (a ticket from an active device of that member
+//! plus a Plus-signed list naming it). Nothing is ever matched by display
+//! name, device name, address or any other attribute; a device without that
+//! linkage stays its own member.
+//!
+//! Every transition runs in one immediate transaction of the Group's file.
+use crate::{Connection, Error, Id, Principal, Result, Session};
+use rusqlite::{params, OptionalExtension, TransactionBehavior::Immediate};
+use spaces_core::{
+    wire::account::{Register, RevokeStatement},
+    Error::*,
+    PublicKey,
+};
+
+/// A refusal the account-device actions answer by name. Each one stores
+/// nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum Refusal {
+    /// The member already has another tag key id: adopt it and register again.
+    #[error("tag_key_mismatch")]
+    TagKeyMismatch,
+}
+
+impl Refusal {
+    /// The wire code.
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::TagKeyMismatch => "tag_key_mismatch",
+        }
+    }
+}
+
+impl From<Refusal> for Error {
+    fn from(r: Refusal) -> Self {
+        Error::Account(r)
+    }
+}
+
+/// A Net endpoint id, as an account list names it.
+pub type Endpoint = [u8; 16];
+
+/// The Mousse Net checks the store relies on.
+///
+/// TODO(mousse-net#231): implement this with `mousse-net-core`'s
+/// `verify_groups_device` once that PR merges and the pin moves; until then
+/// the server uses [`Unavailable`], which refuses every binding, so no
+/// device registers.
+pub trait AccountVerifier: Send + Sync {
+    /// `verify_groups_device`: the `mousse-account-groups-device-v1` record in
+    /// which a Net identity key signs this Groups device key and Group id.
+    /// Returns the endpoint id of that identity.
+    fn binding(&self, binding: &[u8], group: Id, device: PublicKey) -> Option<Endpoint>;
+}
+
+/// Refuses everything: the server's verifier until the Net functions exist.
+pub struct Unavailable;
+
+impl AccountVerifier for Unavailable {
+    fn binding(&self, _: &[u8], _: Id, _: PublicKey) -> Option<Endpoint> {
+        None
+    }
+}
+
+// Created lazily so existing v2 Groups need no migration. Every row follows
+// its member's departure (`forget_member`).
+pub(crate) fn ensure(db: &Connection) -> Result<()> {
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS member_tag_keys (
+            member BLOB PRIMARY KEY REFERENCES members(id),
+            tag_key_id BLOB NOT NULL CHECK(length(tag_key_id)=16)
+         ) STRICT;
+         CREATE TABLE IF NOT EXISTS account_devices (
+            member BLOB NOT NULL REFERENCES members(id),
+            tag BLOB NOT NULL CHECK(length(tag)=16),
+            device BLOB UNIQUE REFERENCES devices(id),
+            removed INTEGER NOT NULL DEFAULT 0 CHECK(removed IN (0,1)),
+            statement BLOB,
+            endpoint BLOB CHECK(endpoint IS NULL OR length(endpoint)=16),
+            fresh_until INTEGER,
+            PRIMARY KEY(member,tag)
+         ) STRICT;
+         CREATE TABLE IF NOT EXISTS device_tickets (
+            id BLOB PRIMARY KEY CHECK(length(id)=16),
+            member BLOB NOT NULL REFERENCES members(id),
+            issuer BLOB NOT NULL REFERENCES devices(id),
+            tag BLOB NOT NULL CHECK(length(tag)=16),
+            hash BLOB NOT NULL CHECK(length(hash)=32),
+            state TEXT NOT NULL CHECK(state IN ('open','consumed','withdrawn','void')),
+            consumed_by BLOB CHECK(consumed_by IS NULL OR length(consumed_by)=65),
+            device BLOB REFERENCES devices(id)
+         ) STRICT;
+         CREATE UNIQUE INDEX IF NOT EXISTS one_open_ticket
+            ON device_tickets(issuer,tag) WHERE state='open';
+         CREATE INDEX IF NOT EXISTS tickets_by_tag ON device_tickets(member,tag);
+         CREATE TABLE IF NOT EXISTS ticket_challenges (
+            ticket BLOB NOT NULL REFERENCES device_tickets(id),
+            applicant BLOB NOT NULL CHECK(length(applicant)=65),
+            challenge BLOB NOT NULL UNIQUE CHECK(length(challenge)=32),
+            expires INTEGER NOT NULL CHECK(expires>0),
+            PRIMARY KEY(ticket,applicant)
+         ) STRICT;
+         CREATE TABLE IF NOT EXISTS member_account (
+            member BLOB PRIMARY KEY REFERENCES members(id),
+            account BLOB NOT NULL CHECK(length(account)=16),
+            chain BLOB NOT NULL,
+            list_epoch INTEGER NOT NULL,
+            list_sequence INTEGER NOT NULL,
+            list_members_digest BLOB NOT NULL CHECK(length(list_members_digest)=32),
+            list_endpoints BLOB NOT NULL,
+            list_not_after INTEGER NOT NULL
+         ) STRICT;",
+    )?;
+    Ok(())
+}
+
+pub(crate) fn tracked(db: &Connection) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='account_devices')",
+        [],
+        |r| r.get(0),
+    )?)
+}
+
+/// A device was revoked by any path: the tickets it issued are void.
+pub(crate) fn device_revoked(db: &Connection, device: Id) -> Result<()> {
+    if tracked(db)? {
+        db.execute(
+            "UPDATE device_tickets SET state='void' WHERE issuer=? AND state='open'",
+            [device],
+        )?;
+    }
+    Ok(())
+}
+
+/// The member left: every ticket is void, and its tags, statements, tag key
+/// and list evidence go with it.
+pub(crate) fn forget_member(db: &Connection, member: Id) -> Result<()> {
+    if tracked(db)? {
+        db.execute(
+            "UPDATE device_tickets SET state='void' WHERE member=? AND state='open'",
+            [member],
+        )?;
+        db.execute(
+            "DELETE FROM ticket_challenges WHERE ticket IN
+             (SELECT id FROM device_tickets WHERE member=?)",
+            [member],
+        )?;
+        db.execute("DELETE FROM account_devices WHERE member=?", [member])?;
+        db.execute("DELETE FROM member_tag_keys WHERE member=?", [member])?;
+        db.execute("DELETE FROM member_account WHERE member=?", [member])?;
+    }
+    Ok(())
+}
+
+/// The Group was deleted: no ticket redeems any more.
+pub(crate) fn forget_all(db: &Connection) -> Result<()> {
+    if tracked(db)? {
+        db.execute_batch(
+            "UPDATE device_tickets SET state='void' WHERE state='open';
+             DELETE FROM ticket_challenges;",
+        )?;
+    }
+    Ok(())
+}
+
+/// Revoke `device` as `RevokeDevice` does: an owner keeps at least one active
+/// device. Returns whether this call revoked it (false: it already was).
+pub(crate) fn revoke_device(db: &Connection, device: Id) -> Result<bool> {
+    let revoked: Option<bool> = db
+        .query_row("SELECT revoked FROM devices WHERE id=?", [device], |r| {
+            r.get(0)
+        })
+        .optional()?;
+    match revoked {
+        None => return Err(Denied.into()),
+        Some(true) => return Ok(false),
+        Some(false) => {}
+    }
+    let changed = db.execute(
+        "UPDATE devices SET revoked=1 WHERE id=?1 AND NOT revoked
+         AND (member_id NOT IN (SELECT id FROM members WHERE role='owner')
+           OR EXISTS(SELECT 1 FROM devices o
+               WHERE o.member_id=devices.member_id AND o.id!=?1 AND NOT o.revoked))",
+        [device],
+    )?;
+    if changed != 1 {
+        return Err(Denied.into());
+    }
+    crate::apply::disable_orphans(db)?;
+    crate::devices::drop_requests_of(db, device)?;
+    crate::managed::record_device_revoked(db, device)?;
+    crate::private::forget_device(db, device)?;
+    device_revoked(db, device)?;
+    crate::devices::prune(db, 0)?;
+    bump(db)?;
+    Ok(true)
+}
+
+/// Devices came or went outside a command: watchers read the Group again.
+pub(crate) fn bump(db: &Connection) -> Result<()> {
+    db.execute("UPDATE space SET revision=revision+1", [])?;
+    Ok(())
+}
+
+impl Session<'_> {
+    /// `RegisterAccountDevice{tag, tag key id, revoke statement}`: bind the
+    /// caller's own device to `tag`. The member's first tag key id wins.
+    pub fn register_account_device(
+        &self,
+        verifier: &dyn AccountVerifier,
+        r: &Register,
+    ) -> Result<()> {
+        self.transaction(Immediate, |db, actor| {
+            let Principal::Person { id, device, .. } = actor else {
+                return Err(Denied.into());
+            };
+            let statement = RevokeStatement::verify(&r.statement, self.key).map_err(|_| Denied)?;
+            if statement
+                != (RevokeStatement {
+                    group: self.group,
+                    member: id,
+                    device,
+                })
+            {
+                return Err(Denied.into());
+            }
+            let endpoint = verifier
+                .binding(&r.binding, self.group, self.key)
+                .ok_or(Denied)?;
+            ensure(db)?;
+            let known: Option<Vec<u8>> = db
+                .query_row(
+                    "SELECT tag_key_id FROM member_tag_keys WHERE member=?",
+                    [id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            match known {
+                Some(k) if k != r.tag_key_id => return Err(Refusal::TagKeyMismatch.into()),
+                Some(_) => {}
+                None => {
+                    db.execute(
+                        "INSERT INTO member_tag_keys VALUES(?,?)",
+                        params![id, r.tag_key_id],
+                    )?;
+                }
+            }
+            let row: Option<(Option<Id>, bool)> = db
+                .query_row(
+                    "SELECT device,removed FROM account_devices WHERE member=? AND tag=?",
+                    params![id, r.tag],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            match row {
+                Some((_, true)) => return Err(Denied.into()),
+                Some((Some(bound), false)) if bound == device => return Ok(()),
+                Some((Some(_), false)) => return Err(Denied.into()),
+                _ => {}
+            }
+            let elsewhere: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM account_devices WHERE device=?)",
+                [device],
+                |r| r.get(0),
+            )?;
+            if elsewhere {
+                return Err(Denied.into());
+            }
+            db.execute(
+                "INSERT INTO account_devices(member,tag,device,statement,endpoint)
+                 VALUES(?1,?2,?3,?4,?5)
+                 ON CONFLICT(member,tag) DO UPDATE
+                 SET device=excluded.device,statement=excluded.statement,
+                     endpoint=excluded.endpoint",
+                params![id, r.tag, device, r.statement, endpoint],
+            )?;
+            // The tag is bound now: offers to it are done.
+            db.execute(
+                "UPDATE device_tickets SET state='void'
+                 WHERE member=? AND tag=? AND state='open'",
+                params![id, r.tag],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// `RemoveAccountDevice{tag}`: the computer with `tag` left the account.
+    /// Its open tickets are withdrawn, the device bound to it is revoked and
+    /// the tag is removed for good. Returns the device this call revoked.
+    pub fn remove_account_device(&self, tag: [u8; 16]) -> Result<Option<Id>> {
+        self.transaction(Immediate, |db, actor| {
+            let Principal::Person { id, .. } = actor else {
+                return Err(Denied.into());
+            };
+            ensure(db)?;
+            let row: Option<(Option<Id>, bool)> = db
+                .query_row(
+                    "SELECT device,removed FROM account_devices WHERE member=? AND tag=?",
+                    params![id, tag],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            if matches!(row, Some((_, true))) {
+                return Ok(None);
+            }
+            db.execute(
+                "INSERT INTO account_devices(member,tag,removed) VALUES(?,?,1)
+                 ON CONFLICT(member,tag) DO UPDATE SET removed=1",
+                params![id, tag],
+            )?;
+            db.execute(
+                "UPDATE device_tickets SET state='withdrawn'
+                 WHERE member=? AND tag=? AND state='open'",
+                params![id, tag],
+            )?;
+            let mut revoked = None;
+            if let Some((Some(device), _)) = row {
+                if revoke_device(db, device)? {
+                    revoked = Some(device);
+                }
+            }
+            Ok(revoked)
+        })
+    }
+}
+
+impl crate::RemoteSession<'_> {
+    /// See [`Session::register_account_device`].
+    pub fn register_account_device(
+        &self,
+        verifier: &dyn AccountVerifier,
+        r: &Register,
+    ) -> Result<()> {
+        self.0.register_account_device(verifier, r)
+    }
+
+    /// See [`Session::remove_account_device`].
+    pub fn remove_account_device(&self, tag: [u8; 16]) -> Result<Option<Id>> {
+        self.0.remove_account_device(tag)
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests;
