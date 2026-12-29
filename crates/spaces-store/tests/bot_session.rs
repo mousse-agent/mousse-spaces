@@ -1402,6 +1402,8 @@ fn an_older_build_neither_delivers_nor_accepts_a_reply_to_a_bots_mention() {
     // A person's mention of Notes after the chain works as before for it.
     a.says(MINA, a.general, 4, vec![a.notes]).unwrap();
     let db = a.file();
+    // The rows are bound before the statement they borrow from is dropped.
+    #[allow(clippy::let_and_return)]
     let old_feed = |after: u64| -> Vec<(Id, Id)> {
         let mut q = db
             .prepare(
@@ -1410,15 +1412,17 @@ fn an_older_build_neither_delivers_nor_accepts_a_reply_to_a_bots_mention() {
                  WHERE x.bot=? AND x.seq>? ORDER BY x.seq",
             )
             .unwrap();
-        q.query_map(rusqlite::params![a.notes, after as i64], |r| {
-            Ok((r.get::<_, Vec<u8>>(4)?, r.get::<_, Id>(6)?))
-        })
-        .unwrap()
-        .map(|row| {
-            let (signed, member) = row.unwrap();
-            (Message::verify(&signed).unwrap().0.id, member)
-        })
-        .collect()
+        let rows = q
+            .query_map(rusqlite::params![a.notes, after as i64], |r| {
+                Ok((r.get::<_, Vec<u8>>(4)?, r.get::<_, Id>(6)?))
+            })
+            .unwrap()
+            .map(|row| {
+                let (signed, member) = row.unwrap();
+                (Message::verify(&signed).unwrap().0.id, member)
+            })
+            .collect();
+        rows
     };
     assert_eq!(old_feed(0), [([4; 16], a.owner)]);
     assert_eq!(old_feed(before), [([4; 16], a.owner)]);
