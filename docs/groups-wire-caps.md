@@ -540,10 +540,13 @@ Each of L, S1 and S2 needs its own approval.
 
 ### 9.3 The app signal and the bridge
 
-- **Capabilities.** The bundled `mousse-spaces-client` lists `groups.unbounded` (and later `groups.long-body`) in
-  its stdio hello `capabilities` (`mousse-spaces-client/src/lib.rs`, beside `groups.reply.parts` at `:449`).
-- **Per-Group signal.** The `groups.watch` reply carries `limits: {unbounded, longBody}` from that watch's own
-  connection, the same pattern as `private: true` (`groups.rs:1326`). It is re-sent whenever the watch reopens,
+- **Capabilities.** The bundled `mousse-spaces-client` adds `groups.unbounded` (and later `groups.long-body`) to
+  the public `mousse_spaces_client::CAPABILITIES` array (`mousse-spaces-client/src/lib.rs:339`, beside
+  `groups.reply.parts`). The desktop reads it from the stdio hello, which lists that array. Android has no stdio hello
+  and reads the array directly, so the names must be in the array itself.
+- **Per-Group signal.** EVERY `groups.watch` reply (first open, restarts and reopens) carries
+  `limits: {unbounded, longBody}` from that watch's own connection; each is `false` when that connection got no echo,
+  including after a server downgrade. Apps drop the signal when the watch ends. the same pattern as `private: true` (`groups.rs:1326`). It is re-sent whenever the watch reopens,
   and a `groups.changed` with reason `capabilities` is sent when it flips.
 - **Authority.** The signal is a UI hint only. The send-time check on the sending connection decides (section 3),
   and the app treats a refusal as final for that draft.
@@ -595,6 +598,10 @@ Run focused tests first; reuse `spaces-store/tests/old_client.rs` (frozen old ch
   part. Old and `unbounded-v1`-only decoders read the lead-in row.
 - **Old-decoder fixtures in CI**: encoded replies of a Stage W server for an undeclared connection (history page,
   live event, `mentions` page, owner page, roster page), decoded with the frozen old decoders.
+
+- **Private conversations (Stage S1).** The key record reply for a private conversation carries
+  `limits: {unbounded}` for that conversation's current epoch, true only when every current reader's devices
+  declared the ability (section 8). Apps keep the private caps until it is true, and re-read it on every epoch change.
 
 ## 10. Limits that stay, and why
 
