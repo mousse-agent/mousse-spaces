@@ -530,3 +530,46 @@ async fn removing_the_member_removes_every_device() {
     }
     let _ = g.node.stop.send(());
 }
+
+/// Two new devices of Ada's Mousse ID open for the first time at once. Both
+/// bind to Ada as distinct devices; the member count and the Group revision
+/// stay as they were.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_new_devices_opening_at_once_both_bind_to_the_same_member() {
+    let dir = tempfile::tempdir().unwrap();
+    let g = group(&dir.path().join("managed")).await;
+    let (owner, b, c) = (key(0x33), key(0x45), key(0x46));
+    let mut o = g
+        .node
+        .e
+        .open_managed(
+            &owner,
+            SPACE,
+            pass(&owner, "open", OWNER_ID, [0xe0; 32], None),
+        )
+        .await
+        .unwrap();
+    let before = o.group_directory().await.unwrap();
+
+    let (eb, ec) = (g.node.e.clone(), g.node.e.clone());
+    let (pb, pc) = (
+        pass(&b, "open", ADA_ID, EP_B, None),
+        pass(&c, "open", ADA_ID, EP_C, None),
+    );
+    let (cb, cc) = tokio::join!(
+        eb.open_managed(&b, SPACE, pb),
+        ec.open_managed(&c, SPACE, pc)
+    );
+    let (mut cb, mut cc) = (cb.expect("B binds"), cc.expect("C binds"));
+    assert_eq!(cb.member(), g.ada);
+    assert_eq!(cc.member(), g.ada);
+    assert_ne!(cb.device_id(), cc.device_id());
+    assert_eq!(cb.group_directory().await.unwrap().my_member_id, g.ada);
+    assert_eq!(cc.group_directory().await.unwrap().my_member_id, g.ada);
+
+    let after = o.group_directory().await.unwrap();
+    assert_eq!(after.settings.revision, before.settings.revision);
+    assert_eq!(after.members.len(), before.members.len(), "no new member");
+    assert!(o.pending(None).await.unwrap().is_empty(), "no join request");
+    let _ = g.node.stop.send(());
+}
