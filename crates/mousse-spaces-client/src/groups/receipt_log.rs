@@ -26,8 +26,10 @@
 //! - Expiry. Rows older than 90 days by this device's clock are not shown.
 //!   They are not erased (an owner stream can't be), and without trusted
 //!   time the clock is this device's own.
-//! - The reader list is kept up to [`READERS`] people; a larger audience is
-//!   `limit`.
+//! - A receipt is written with up to [`READERS`] readers; a larger audience
+//!   is `limit`. Older devices refuse more, so the write cap stays until
+//!   every reader accepts more. Reading accepts any number: a receipt is
+//!   bounded by the owner entry size, not by a reader count.
 use super::policy::{PlaceKind, PolicyState};
 use super::requests::Appended;
 use crate::{Failure, Result, INVALID};
@@ -101,6 +103,7 @@ fn token(s: &str) -> bool {
 }
 
 /// Exactly the receipt shapes the desktop reader accepts, and nothing else.
+/// Any number of readers: the write cap is [`writable`]'s.
 fn valid(r: &Receipt) -> Result<()> {
     let unique = |v: &[String]| {
         let mut s = v.to_vec();
@@ -134,6 +137,13 @@ fn valid(r: &Receipt) -> Result<()> {
     if !ok {
         return Err(INVALID);
     }
+    Ok(())
+}
+
+/// A receipt this device may write: older devices refuse a page with more
+/// than [`READERS`] readers.
+fn writable(r: &Receipt) -> Result<()> {
+    valid(r)?;
     if r.readers.len() > READERS {
         return Err(LIMIT);
     }
@@ -165,7 +175,7 @@ pub(crate) trait Ports {
 /// `groups.owner.receipt`: record one receipt. Answers `{}`.
 pub(crate) async fn record<P: Ports>(p: &mut P, input: &str) -> Result<Value> {
     let r: Receipt = crate::object(input)?;
-    valid(&r)?;
+    writable(&r)?;
     // Only a bot this profile runs leaves a receipt in its owner's stream.
     if !r.bot_ids.iter().any(|b| p.runs(b).unwrap_or(false)) {
         return Err(NOT_AVAILABLE);
@@ -765,6 +775,45 @@ mod tests {
         let mut forged = next.clone();
         forged.replace_range(16.., &"0".repeat(32));
         assert_eq!(page(&mut f, Some(&forged)), Err(NOT_AVAILABLE));
+    }
+
+    #[test]
+    fn a_receipt_with_more_readers_than_this_device_writes_is_still_read() {
+        let mut f = Fake {
+            now: 10 * DAY,
+            ..Fake::default()
+        };
+        // This device still writes at most 256 readers.
+        let wide = |step: &str, n: usize, me: bool| {
+            let mut r = receipt(step, "read");
+            let mut readers: Vec<String> = (0..n).map(|n| format!("{n:032x}")).collect();
+            if me {
+                readers[0] = ME.into();
+            }
+            r["readers"] = json!(readers);
+            r["visibility"] = json!("owner_only");
+            r
+        };
+        let at_cap = wide("s1", READERS, true).to_string();
+        assert_eq!(futures_lite(record(&mut f, &at_cap)), Ok(json!({})));
+        let over = wide("s2", READERS + 1, true).to_string();
+        assert_eq!(futures_lite(record(&mut f, &over)), Err(LIMIT));
+        // A newer device wrote rows with 300 and 1,000 readers: both are read.
+        for (step, n, me) in [("s3", 300, true), ("s4", 1_000, true), ("s5", 300, false)] {
+            let row = json!({"kind": "receipt", "version": 0, "at": 10 * DAY,
+                "receipt": wide(step, n, me)});
+            let intent = intent("g", "r1", step);
+            f.entries.push((intent, serde_json::to_vec(&row).unwrap()));
+        }
+        let read = page(&mut f, None).unwrap();
+        let ids: Vec<&str> = read["receipts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|l| l["id"].as_str().unwrap())
+            .collect();
+        // Not among a wide row's readers: still not shown.
+        assert_eq!(ids.len(), 3, "{read}");
     }
 
     #[test]
