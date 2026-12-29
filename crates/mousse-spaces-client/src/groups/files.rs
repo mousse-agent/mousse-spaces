@@ -99,9 +99,13 @@ fn has_column(db: &Connection, table: &str, column: &str) -> Result<bool> {
     )?)
 }
 
-fn text_digest(text: &str) -> [u8; 32] {
+/// The signed text and whether it is the fallback line (blank text sent
+/// with files): blank text with a file, and the same sentence typed out,
+/// are two different messages.
+fn text_digest(text: &str, fallback: bool) -> [u8; 32] {
     Sha256::new()
-        .chain_update(b"mousse-bridge-draft-text-v1")
+        .chain_update(b"mousse-bridge-draft-text-v2")
+        .chain_update([u8::from(fallback)])
         .chain_update(text)
         .finalize()
         .into()
@@ -372,7 +376,12 @@ pub(super) fn save(
         tables(db)?;
         db.execute(
             "INSERT INTO draft_files(scope,client_id,digest,text) VALUES(?,?,?,?)",
-            params![scope, token, files.digest(), text_digest(text)],
+            params![
+                scope,
+                token,
+                files.digest(),
+                text_digest(text, files.fallback)
+            ],
         )?;
     }
     Ok(())
@@ -428,12 +437,13 @@ pub(super) fn same_acknowledged(
     let Some((digest, signed_text, uploads)) = stored else {
         return Ok(false);
     };
-    let effective = if text.trim().is_empty() {
+    let fallback = text.trim().is_empty();
+    let effective = if fallback {
         fallback_text(raw.len())
     } else {
         text.to_owned()
     };
-    if signed_text.is_some_and(|t| t != text_digest(&effective)) {
+    if signed_text.is_some_and(|t| t != text_digest(&effective, fallback)) {
         return Ok(false);
     }
     let ids = raw
@@ -449,6 +459,20 @@ pub(super) fn same_acknowledged(
         Ok(None) | Err(INVALID) => Ok(false),
         Err(e) => Err(e),
     }
+}
+
+/// After a retry of an acknowledged send is answered: drop the names of
+/// the uploads it named, which a restart may have begun anew.
+pub(super) fn drop_names(db: &Connection, scope: &str, raw: &[String]) -> Result<()> {
+    tables(db)?;
+    for entry in raw {
+        let id: Id = fixed(entry)?;
+        db.execute(
+            "DELETE FROM file_uploads WHERE upload=? AND scope=?",
+            params![id, scope],
+        )?;
+    }
+    Ok(())
 }
 
 /// Whether a retry carries the same file list (or none) as its draft.
