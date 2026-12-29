@@ -1353,9 +1353,21 @@ fn a_bot_asked_by_a_bot_cannot_read_the_files_of_the_root_message() {
     let asked = a.asks(NOTES);
     assert_eq!(asked.len(), 1);
     assert_eq!(asked[0].1.map(|(_, _, root)| root), Some([20; 16]));
-    // Its feed row carries no file record, and neither does its history.
+    // Its feed row (Build's reply) carries no file record, and neither does
+    // its history; the root it carries is the person's signed message and
+    // annotation alone, with no record beside them.
     let notes = a.bot(NOTES);
-    assert!(notes.mentions_with(0, 12, true).unwrap()[0].files.is_none());
+    let row = &notes.mentions_with(0, 12, true).unwrap()[0];
+    assert!(row.files.is_none());
+    let root = row.ask.as_ref().unwrap();
+    assert_eq!((&root.root, Some(&root.root_meta)), (&raw, meta.as_ref()));
+    // Build's reply has no file record for anyone, a person included.
+    let rows = jo.history(a.general, None, 12).unwrap().rows;
+    let reply = rows
+        .iter()
+        .find(|r| Message::verify(&r.signed).unwrap().0.id == [21; 16])
+        .unwrap();
+    assert!(reply.files.is_none());
     let history = notes.history(a.general, None, 12).unwrap().rows;
     assert!(history.iter().all(|r| r.files.is_none()));
     assert!(a.bot(BUILD).mentions(0, 12).unwrap()[0].files.is_some());
