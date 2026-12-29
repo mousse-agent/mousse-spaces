@@ -1,8 +1,8 @@
 //! The listener owns challenges and creator provisioning. No remote path
 //! accepts an acting member id, a local key file, or an arbitrary store command.
 use crate::{
-    apply::{capacity, new_key},
-    files, random_id, Connection, Created, Error, Id, Principal, Receipt, Result, Service, Session,
+    apply::new_key, files, random_id, Connection, Created, Error, Id, Principal, Receipt, Result,
+    Service, Session,
 };
 use rusqlite::{
     params, OptionalExtension,
@@ -642,9 +642,6 @@ pub(crate) fn request_join(
             Some((id, prior, false)) if prior == display => id,
             Some(_) => return Err(Denied.into()),
             None => {
-                capacity(&tx, "SELECT count(*) FROM pending WHERE NOT denied", 4096)?;
-                // Never evict a denial to make room for another applicant.
-                capacity(&tx, "SELECT count(*) FROM pending", 8192)?;
                 let id = random_id()?;
                 tx.execute(
                     "INSERT INTO pending(id,invite,applicant,display) VALUES(?,?,?,?)",

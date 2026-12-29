@@ -684,14 +684,6 @@ pub(crate) fn disable_orphans(db: &Connection) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn capacity(db: &Connection, query: &str, max: usize) -> Result<()> {
-    let count: i64 = db.query_row(query, [], |r| r.get(0))?;
-    if usize::try_from(count).map_err(|_| crate::Error::Invalid)? >= max {
-        return Err(Limit.into());
-    }
-    Ok(())
-}
-
 pub(super) fn new_key(db: &Connection, key: PublicKey) -> Result<()> {
     let used: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM devices WHERE pub=?1
