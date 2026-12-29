@@ -271,21 +271,32 @@ gives it to the server with `RegisterAccountDevice`; the device keeps its own
 copy. The statement can only revoke that one device, so it is safe to keep
 after every other key is gone.
 
-- **Handoff condition.** Before signing out, the computer checks on each
-  Group's server that every computer on its list is either bound for that
-  membership or holds an open ticket from **another** active device of the
-  member (ticket rows name issuer and tag, and every device of the member
-  can read them). A device writes its slots before it issues the ticket, so
-  an open ticket means its offer is stored. Until the condition holds for a
-  Group, the computer stays signed in, keeps its keys for that Group and
-  shows "Waiting for <computer> to join <Group> before signing out", with
-  Wait, the choices in §5, and **Sign out now**, which strands that computer
-  and, for the owner's last device, loses the owner (as a forced unlink).
-- **Signing out on this computer.** Once the handoff condition holds, the
-  computer, in this order and before the Plus sign-out finishes (an unlink
-  deletes its slots): puts each Group's revoke statement in a durable
-  outbox; deletes its Groups device keys, seal keys, membership records and
-  unsent replies; deletes its Groups slots. From then on it cannot act in any
+- **Handoff condition, checked atomically by the server.** Signing out
+  sends `Login::RevokeStatement{statement, handoff: true}`. In one immediate
+  transaction the server revokes the device only if, **after** that
+  revocation, every tag of the member that has any ticket and is neither
+  bound nor removed still has an open ticket from an active issuer, and the
+  owner keeps an active device; otherwise it changes nothing and answers
+  `handoff_needed` with those tags. Two computers signing out at once are
+  serialized: the second finds the first's tickets void and is refused, so
+  an offline third computer is never stranded. Before sending, the client
+  also checks that every computer on its list has a ticket row or is bound
+  (the server does not know the list); a computer that appears later is
+  served by the devices that remain. A device writes its slots before it
+  issues a ticket, so an open ticket means its offer is stored.
+- **While the handoff waits** (`handoff_needed`, or that Group's server is
+  unreachable), the computer stays signed in, keeps its keys and slots for
+  that Group and shows "Waiting for <computer> to join <Group> before
+  signing out", with Wait, the choices in §5, and **Sign out now**, which
+  strands that computer and, for the owner's last device, loses the owner
+  (as a forced unlink). The Plus sign-out finishes only after every Group
+  has handed off, because an unlink deletes this computer's slots.
+- **Signing out on this computer.** When a Group's server has accepted the
+  handoff, or after Sign out now or a forced unlink, the computer: deletes
+  that Group's device key, seal key, membership record and unsent replies,
+  and its offers for it; for Sign out now and forced unlink, it first puts
+  the revoke statement (with `handoff: false`) in a durable outbox. Its
+  Groups slots go when the last Group is done. From then on it cannot act in any
   Group, even before a server hears of it. The outbox survives restarts and
   sends `Login::RevokeStatement{statement}` to each server until a definite
   answer. The server checks the signature against the device's stored key,
@@ -408,10 +419,29 @@ plus computers, not with their product:
   `{v:1, purpose:"groups-book", writer endpoint, writer identity,
   generation, index, count, entries}`, each entry `{group, member,
   descriptor, tag key}` (about 250 bytes, so about 15 per 4 KiB chunk).
-- **Tickets.** W's ticket for R in a membership has secret
-  `HKDF(ticket seed of R, "spaces/ticket/v1" ‖ group ‖ member)`; W registers
-  its hash with `IssueDeviceTicket`. Only W and R know R's seed, so no other
-  reader of the book can redeem R's tickets.
+- **Tickets.** W's ticket for R in a membership has
+  - ID `HKDF(ticket seed of R, "spaces/ticket-id/v1" ‖ group ‖ member)`,
+    first 16 bytes, and
+  - secret `HKDF(ticket seed of R, "spaces/ticket/v1" ‖ group ‖ member)`.
+
+  Both come from the seed W gave R alone, so R derives the ID and secret of
+  W's ticket for every entry of W's book with nothing else delivered, and no
+  other reader of the book can derive them. The seed is per writer and
+  recipient, so the ID also names the issuer. W registers both with
+  `IssueDeviceTicket{tag, id, hash}`; issuing the same ID and hash again
+  returns the same ticket. A new seed (a new link of R) gives new IDs.
+- **Publication, then issuance.** W writes the book entry and R's recipient
+  slot first, then issues the ticket, so an open ticket always has a stored
+  offer. R may therefore read an offer whose ticket is not on the server
+  yet, and issuance does not change the book. R keeps every offer it has not
+  redeemed in a durable **pending list**, per writer and membership, and
+  retries `Login::DeviceTicket` independently of book changes: at once, then
+  with back-off from one minute up to one hour, and again on every read of
+  W's recipient slot. `ticket_unknown` keeps the offer pending; `void`,
+  `withdrawn` or `consumed` by another key drops this writer's offer (R
+  tries the other writers' offers); success ends the retries for that
+  membership. R drops a pending offer when W leaves its list, when W's book
+  no longer holds the entry, or when the server shows R bound.
 
 Rules:
 
@@ -474,10 +504,10 @@ for that member and tag.
 | Action | Precondition | Effect | Repeat |
 |---|---|---|---|
 | `RegisterAccountDevice{tag, tag key id, revoke statement}` | session of an active device of the member; tag key id equals the member's (or none yet) | tag bound to the caller's device, statement stored | same answer |
-| `IssueDeviceTicket{tag, hash}` | session of an active registered device; tag not removed and not bound | open ticket; replaces the issuer's earlier open ticket for that tag | same id for the same hash |
-| `Login::DeviceTicket{member, ticket, secret}` | ticket open; issuer active; member active; tag not removed and not bound; key new (`new_key`) | device inserted; tag bound to it; ticket `consumed` with `consumed by = key` and the device id; the tag's other open tickets `void` | same key and secret: the same device and session; another key: `denied` |
+| `IssueDeviceTicket{tag, id, hash}` | session of an active registered device; tag not removed and not bound | open ticket under the given ID; replaces the issuer's earlier open ticket for that tag | same ID and hash: the same ticket; same ID, other hash: `denied` |
+| `Login::DeviceTicket{member, ticket, secret}` | ticket open; issuer active; member active; tag not removed and not bound; key new (`new_key`) | device inserted; tag bound to it; ticket `consumed` with `consumed by = key` and the device id; the tag's other open tickets `void` | same key and secret: the same device and session; another key: `denied`; no such ID: `ticket_unknown`, nothing stored |
 | `RemoveAccountDevice{tag}` | session of an active device of the member | open tickets for the tag `withdrawn`; the bound device revoked (`forget_device`); tag `removed` | no-op |
-| `Login::RevokeStatement{statement}` | signature valid for that device's key | device revoked as `RevokeDevice`; its open tickets `void` | `revoked` |
+| `Login::RevokeStatement{statement, handoff}` | signature valid for that device's key; with `handoff: true`, the handoff condition holds after the revocation | device revoked as `RevokeDevice`; its open tickets `void`; otherwise `handoff_needed` and nothing changes | `revoked` |
 | `Login::AccountOpen{list, chain}` (F3) | signed login proof; device registered, not revoked; member active; list verifies under the pinned chain, passes the order rule and names the device | list applied; `fresh until` advanced; session opened only if fresh | same list: same result |
 | `RefreshAccountDevice{list, chain}` (F3) | session; same checks as above | list applied; `fresh until` advanced | same list: no-op; same order, same members, later `not after`: renewal |
 | member departure | existing path | every ticket `void`, tags and statements deleted with the member | — |
@@ -495,6 +525,12 @@ Orderings that matter:
   ticket.
 - **Duplicate delivery.** The same offer from two slots, or the same slot
   twice, redeems once; the second redemption returns the first result.
+- **Offer before ticket.** A redemption that arrives before the issuance
+  gets `ticket_unknown` and stores nothing; R's pending list retries until
+  the ticket exists.
+- **Concurrent handoffs.** Two devices' `RevokeStatement` with handoff are
+  serialized; at most one succeeds while it would leave a pending tag
+  without an open ticket from an active issuer.
 - **Interrupted registration or issue.** Every step is idempotent, and every
   device that sees a listed computer with no bound tag issues again, so a
   crash at any point resolves on the next pass by any device.
@@ -574,6 +610,15 @@ Focused store and server tests, before broad runs:
 - Revoke statement: accepted with no session, after the device's keys are
   deleted, and again on repeat; refused for another device; refused for the
   owner's last device and accepted once another owner device exists.
+- Handoff check: with `handoff: true`, refused (`handoff_needed`, nothing
+  changed) when the caller holds the only open ticket for a pending tag;
+  accepted once another active device issues one; two devices that each
+  hold one of the two open tickets for an offline computer's tag sign out
+  concurrently, in both commit orders: exactly one succeeds, and the
+  offline computer later joins with the other's ticket.
+- Ticket IDs: the recipient derives the same ID and secret as the issuer
+  from the seed (shared vectors); an ID issued again with another hash is
+  refused; an unknown ID answers `ticket_unknown` and stores nothing.
 - Private conversations: revoking a device that had enrolled a seal key moves
   the member's conversations to a new epoch and a key record sealed to it is
   refused; one that never enrolled changes no epoch and still cannot open.
@@ -621,9 +666,14 @@ Lifecycle, end to end with a Plus stand-in and helpers:
 - C links after the join while A and B are offline; the first of them to
   come online includes C.
 - Removing the original joining computer revokes it in every Group.
-- Sign-out while the Group's server is unreachable: keys are gone at once;
-  after a restart the revocation is still queued; it lands when the server
-  returns; the computer's delayed replies are refused.
+- Sign-out while a Group's server is unreachable: the computer waits for
+  that Group, signed in, and completes when the server returns; after Sign
+  out now (or a forced unlink) instead, keys are gone at once, the
+  revocation is still queued after a restart, it lands when the server
+  returns, and the computer's delayed replies are refused.
+- Offer before ticket: R reads W's book before W issues; R retries with
+  back-off and joins after the issuance with no change to the book; R stops
+  retrying when W leaves its list or drops the entry.
 - Removal from another device revokes the computer everywhere; under F3, a
   removed computer kept away from the others is suspended within 24 h plus
   the grace.
