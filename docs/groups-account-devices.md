@@ -483,3 +483,123 @@ Settled by §§1-7; listed here only to size the work.
 - **Android:** a client app, not a computer: it needs Allow on each computer (§15), and
   Groups slots are defined only between computers, so it is not included in
   this design and keeps add-device (decision 6).
+
+## Tests
+
+Focused store and server tests, before broad runs:
+
+- Registration: first registration wins; a second device with another tag
+  key id gets `tag_key_mismatch` and succeeds after adopting the key; a
+  device registered before the feature registers on first run with it.
+- Tickets: a ticket adds one device with the member's current roles and
+  channels; refused when consumed, withdrawn, void, the issuer is revoked,
+  the member is inactive, the tag is removed or bound, or the key is already
+  a device or bot or was ever revoked; a ticket issued a year earlier still
+  redeems while its issuer is active.
+- Both orderings of removal and redemption leave the computer with no
+  access; duplicate redemption returns the first result; a restart after a
+  lost reply returns the original device and makes no second key.
+- Revoke statement: accepted with no session, after the device's keys are
+  deleted, and again on repeat; refused for another device; refused for the
+  owner's last device and accepted once another owner device exists.
+- Private conversations: revoking a device that had enrolled a seal key moves
+  the member's conversations to a new epoch and a key record sealed to it is
+  refused; one that never enrolled changes no epoch and still cannot open.
+- Existing sessions: a revoked or suspended device's next request and its
+  live stream both stop.
+- Permission changes during enrollment: role or channel changes between issue
+  and redemption give the new device the current ones; the member leaving
+  between issue and redemption refuses it.
+- F3: an older list, a list for another account, a list not naming the
+  device, or one under an unpinned key changes nothing; past `fresh until`
+  the device is suspended and gets no later epoch key; a fresh list restores
+  it.
+
+Groups slot and Net tests:
+
+- A slot sealed for another reader, from an unexpected writer, with another
+  purpose, or with a lower sequence is refused; a manifest slot never parses
+  as a Groups slot and the reverse; a slot written by the reader itself is
+  refused.
+- A reader with an expired list reads nothing; a writer never writes for a
+  computer off its list or blocked.
+- Interoperability: offers written by one helper version are read by the
+  next; a helper without `groups-slots` leaves add-device unchanged.
+
+Lifecycle, end to end with a Plus stand-in and helpers:
+
+- A joins, leaves a ticket and goes offline; B comes online after more than
+  30 days with A still offline and enrolls.
+- C links after the join while A and B are offline; the first of them to
+  come online includes C.
+- Removing the original joining computer revokes it in every Group.
+- Sign-out while the Group's server is unreachable: keys are gone at once;
+  after a restart the revocation is still queued; it lands when the server
+  returns; the computer's delayed replies are refused.
+- Removal from another device revokes the computer everywhere; under F3, a
+  removed computer kept away from the others is suspended within 24 h plus
+  the grace.
+- Last owner device: each of the four sign-out cases ends with no access
+  kept and no half-revoked state.
+- Mixed versions: old server, old helper, old client, mixed devices of one
+  member.
+- No Mousse ID: add-device with the code is unchanged, and no slot is
+  written.
+
+## Deviations the owner may choose
+
+Each relaxes the rule; none is in the default.
+
+| Deviation | What it buys | What it costs |
+|---|---|---|
+| F2 sibling lease instead of F3 | the server learns no account data and does not trust Plus for anything | a person using one computer alone for more than N days loses access on it |
+| F1 no bound | no account data, no outages | a stolen computer removed from the account keeps access until another device or an admin acts |
+| A per-computer switch for inclusion | the person can keep a computer out | that computer is not part of the member, against "every computer" |
+| A Group-owner opt-out | an owner can refuse account devices | members of that Group add devices by hand |
+| Keep the owner device on forced unlink | the Group keeps a working owner | the unlinked computer keeps owner access |
+| F3 exempt when the account has one computer | a single computer survives Plus outages | a stolen single computer removed from the account keeps access |
+
+## Decisions for the owner
+
+1. **Accept Plus as the authority for "which computers are mine" in
+   standalone Groups.** Plus, its operator or an account takeover could add
+   a computer that joins every Group of the member. Required by the rule;
+   the alternative is one Allow on an existing computer per new computer
+   (like phones, §15), which breaks "no extra approval".
+2. **Freshness mode.** F3 (default; meets the rule; the server sees the
+   account list and trusts Plus for freshness; a long Plus outage suspends
+   account devices), F2 with N days, or F1. If F3: the grace after `not
+   after` (proposed 24 h, so at most 48 h in all).
+3. **Plus slot quota.** Confirm `MOUSSE_PLUS_DIR_SLOTS_PER_ENDPOINT` allows
+   eight Groups slots per account computer pair, or set the number.
+4. **Owner's last device on forced unlink:** delete its keys and lose the
+   Group's owner (default, no access kept), or keep the owner device.
+5. **Any other deviation** from the table above.
+6. **Phones:** keep add-device for Android (proposed), or design phone
+   inclusion separately.
+
+## Risks
+
+- Depends on Net changes (Groups slot derivations and operations; for F3 the
+  typed record and list access) outside this repository.
+- Plus can admit a device into standalone Groups through the person's own
+  computers; the notice is the main detection.
+- Under F3 the Groups server learns the account's whole device list, and
+  Groups access on account devices depends on reaching Plus at least once a
+  day.
+- A forced unlink of the owner's only device leaves its Group without an
+  owner.
+- Two ways to add a device (tickets and add-device) to keep
+  revocation-correct.
+
+## Adjacent defects (not designed here)
+
+- Signing out of Mousse ID revokes nothing in standalone Groups
+  (`groups/hosted.rs:696-698`); a small fix on its own.
+- Live streams on revocation are not shown to close.
+- Standalone Groups have no owner recovery, so losing the owner's only device
+  loses the Group's owner in every design.
+- The access log's `Device` entry (`crates/groups-log/src/entry.rs:57-63`)
+  cannot be authorized by a ticket yet; needed before the log gates content.
+- The pinned Net revision is not on Net `main`.
+- Closed-account cleanup is tracked separately in issue i408.
