@@ -1300,6 +1300,61 @@ impl Atlas {
     }
 }
 
+/// A bot asked by another bot reads no files of the person's message the
+/// chain started from: file reads follow people's mentions only.
+#[test]
+fn a_bot_asked_by_a_bot_cannot_read_the_files_of_the_root_message() {
+    use sha2::{Digest, Sha256};
+    use spaces_core::wire::files::{File, MessageFiles};
+    let a = atlas();
+    a.grant(a.build, 30);
+    a.grant(a.notes, 31);
+    let jo = a.person(JO);
+    let bytes = b"secret plan".to_vec();
+    let sha: [u8; 32] = Sha256::digest(&bytes).into();
+    let up = jo
+        .file_begin(
+            a.general,
+            "plan.txt",
+            "text/plain",
+            bytes.len() as u64,
+            sha,
+            1,
+        )
+        .unwrap();
+    jo.file_part(up.id, 0, &bytes, 1).unwrap();
+    let (raw, meta) = a.signed(a.message(JO, a.general, 20), JO, vec![a.build], None);
+    let file = File {
+        name: "plan.txt".into(),
+        r#type: "text/plain".into(),
+        size: bytes.len() as u64,
+        sha256: sha,
+    };
+    let record = MessageFiles::for_message(&raw, vec![file], false)
+        .unwrap()
+        .signed_with(&key(JO))
+        .unwrap();
+    jo.send_files(&raw, meta.as_deref(), &record, &[up.id], 1)
+        .unwrap();
+    // Build, mentioned by Jo, asks Notes in its reply.
+    a.ask(BUILD, a.jo, a.build, a.general, 21, 20, vec![a.notes])
+        .unwrap();
+    let asked = a.asks(NOTES);
+    assert_eq!(asked.len(), 1);
+    assert_eq!(asked[0].1.map(|(_, _, root)| root), Some([20; 16]));
+    let now = 2;
+    assert!(a
+        .bot(BUILD)
+        .file_read(a.general, [20; 16], 0, 0, now)
+        .is_ok());
+    assert!(denied(
+        a.bot(NOTES).file_read(a.general, [20; 16], 0, 0, now)
+    ));
+    assert!(denied(
+        a.bot(NOTES).file_read(a.general, [21; 16], 0, 0, now)
+    ));
+}
+
 #[test]
 fn loops_and_self_mentions_end_without_any_limit() {
     let a = atlas();
