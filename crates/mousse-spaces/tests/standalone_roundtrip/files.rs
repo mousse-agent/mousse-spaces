@@ -199,7 +199,9 @@ async fn the_server_refuses_file_frames_before_files_v1_and_an_oversized_record(
 /// Over the socket, the frame bound by peer and kind: a legacy peer's frame
 /// over `MESSAGE + 2048` ends its session as before, whatever its kind; with
 /// `files-v1` a whole chunk is read, and any other kind over that bound still
-/// ends the session. Just under the bound, a frame is read and answered.
+/// ends the session. Just under the bound, a send is read and answered.
+/// (Other request kinds were already limited to `CONTROL` by
+/// `Frame::decode`, below this bound.)
 #[tokio::test]
 async fn only_a_files_session_sends_a_chunk_past_the_old_frame_bound() {
     use spaces_core::wire::{pack, Value::*, MESSAGE};
@@ -217,7 +219,7 @@ async fn only_a_files_session_sends_a_chunk_past_the_old_frame_bound() {
     let mut old = e.clone();
     old.declare_features = false;
     for (kind, body) in [
-        ("history", padded(MESSAGE)),
+        ("send", padded(MESSAGE)),
         ("history", padded(over)),
         ("send", padded(over)),
         ("file.part", padded(CHUNK)),
