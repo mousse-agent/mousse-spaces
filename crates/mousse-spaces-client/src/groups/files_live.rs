@@ -770,6 +770,24 @@ async fn the_open_wipe_removes_only_upload_names() {
             .unwrap(),
         acked
     );
+    // The desktop's restart path (since its 61f932ee0a): it begins every
+    // file of the message again and sends under the same clientMessageId.
+    // New upload IDs, the same file list: the first receipt, whether the
+    // lost answer came before the receipt was saved (w-1) or after (w-2).
+    for (token, name, body, first) in [
+        ("w-1", "a.png", &b"a"[..], &recovered),
+        ("w-2", "b.png", &b"b"[..], &acked),
+    ] {
+        let fresh = upload(&mut mina, &handle, &general, name, body).await;
+        assert!(fresh != a && fresh != again && fresh != b);
+        assert_eq!(
+            call(&mut mina, Operation::Send, send(token, vec![&fresh]))
+                .await
+                .unwrap(),
+            *first,
+            "{token}"
+        );
+    }
     let page = call(
         &mut mina,
         Operation::Open,
@@ -783,6 +801,7 @@ async fn the_open_wipe_removes_only_upload_names() {
         .iter()
         .map(|m| &m["messageId"])
         .collect();
+    // One message each, however many times it was sent.
     assert_eq!(ids.len(), 2);
     assert!(ids.contains(&&recovered["messageId"]) && ids.contains(&&acked["messageId"]));
     stop.send(()).unwrap();
