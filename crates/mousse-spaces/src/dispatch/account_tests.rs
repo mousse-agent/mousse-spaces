@@ -1,29 +1,19 @@
-//! Account devices through the server's frames. The Net checks run through a
-//! stand-in with the contract of the `mousse-net-core` functions it replaces
-//! (TODO(mousse-net#231)).
+//! Account devices through the server's frames. The Net checks run through
+//! `spaces_store::testing::Double`, a stand-in with the contract of the
+//! `mousse-net-core` functions it replaces (TODO(mousse-net#231)).
 use super::*;
 use spaces_core::wire::{
-    account::{Register, Remove, RevokeStatement, FEATURE_ACCOUNT_DEVICES},
+    account::{
+        ticket_hash, Issue, Redeem, Refresh, Register, Remove, RevokeStatement, TicketChallenge,
+        FEATURE_ACCOUNT_DEVICES,
+    },
     bytes, pack, Challenge, Fields, Frame, Login,
     Value::{self, Array, Uint},
 };
-use spaces_store::{AccountVerifier, Endpoint, Service};
-
-/// Binding bytes the stand-in accepts: `endpoint ‖ group ‖ device key`.
-pub(super) fn binding(endpoint: Endpoint, group: Id, key: &SoftwareKey) -> Vec<u8> {
-    [&endpoint[..], &group[..], key.public_key().as_bytes()].concat()
-}
-
-pub(super) struct Double;
-
-impl AccountVerifier for Double {
-    fn binding(&self, binding: &[u8], group: Id, device: PublicKey) -> Option<Endpoint> {
-        (binding.len() == 16 + 16 + 65
-            && binding[16..32] == group
-            && binding[32..] == device.as_bytes()[..])
-            .then(|| binding[..16].try_into().unwrap())
-    }
-}
+use spaces_store::{
+    testing::{binding, fresh_envelope, Double, TestList},
+    AccountVerifier, Endpoint, Service, COMPUTER,
+};
 
 pub(super) fn key(n: u8) -> SoftwareKey {
     SoftwareKey::from_secret_bytes(&[n; 32]).unwrap()
@@ -113,6 +103,23 @@ impl Harness {
         (state, reply)
     }
 
+    /// A login on a fresh socket that declared account devices.
+    pub fn login(&self, k: &SoftwareKey, login: Login) -> (State, Frame) {
+        let mut state = State::New;
+        let (c, _) = self.hello(&mut state, &[FEATURE_ACCOUNT_DEVICES]);
+        let body = login.body(&c, Some(self.group), [2; 16], k);
+        let reply = self.engine.respond(
+            &mut state,
+            Frame {
+                id: [2; 16],
+                group: Some(self.group),
+                kind: login.request_kind().into(),
+                body,
+            },
+        );
+        (state, reply)
+    }
+
     pub fn request(&self, state: &mut State, kind: &str, body: Vec<u8>) -> Frame {
         self.engine.respond(
             state,
@@ -162,7 +169,7 @@ impl Harness {
                 device,
             }
             .signed(k),
-            binding: binding(endpoint_of(k), self.group, k),
+            binding: binding(endpoint_of(k), self.group, k.public_key()),
         }
         .encode()
     }
@@ -263,4 +270,160 @@ fn the_server_verifier_refuses_every_binding_until_net_lands() {
         h.register_body(&k, device, [10; 16]),
     );
     assert_eq!(code(&reply), "access_denied");
+}
+
+pub(super) fn chain() -> Vec<Vec<u8>> {
+    vec![b"generation 1".to_vec()]
+}
+
+pub(super) fn list(sequence: u64, not_after: u64, computers: &[&SoftwareKey]) -> Vec<u8> {
+    TestList {
+        signer: chain()[0].clone(),
+        account: [0xAA; 16],
+        epoch: 1,
+        sequence,
+        not_after,
+        endpoints: computers
+            .iter()
+            .map(|k| (endpoint_of(k), COMPUTER))
+            .collect(),
+    }
+    .encode()
+}
+
+pub(super) const HOUR: u64 = 3_600_000;
+
+impl Harness {
+    /// The owner's device, registered and fresh under a list naming `also`.
+    pub fn fresh_owner(&self, also: &[&SoftwareKey]) -> State {
+        let owner = key(1);
+        let device = owner_device(self, &owner);
+        let (mut state, _) = self.open(&owner);
+        let reply = self.request(
+            &mut state,
+            "account.register",
+            self.register_body(&owner, device, [10; 16]),
+        );
+        assert_eq!(reply.kind, "ok");
+        let mut named = vec![&owner];
+        named.extend_from_slice(also);
+        let reply = self.request(
+            &mut state,
+            "account.refresh",
+            Refresh {
+                list: list(2, now_ms() + 20 * HOUR, &named),
+                chain: chain(),
+            }
+            .encode(),
+        );
+        assert_eq!(reply.kind, "ok", "{}", code(&reply));
+        state
+    }
+}
+
+fn redeem(h: &Harness, k: &SoftwareKey, l: &[u8], challenge: Option<[u8; 32]>) -> Redeem {
+    Redeem {
+        member: h.owner,
+        ticket: [30; 16],
+        secret: [31; 32],
+        list: l.to_vec(),
+        chain: chain(),
+        binding: binding(endpoint_of(k), h.group, k.public_key()),
+        fresh: challenge.map(|c| fresh_envelope(&chain()[0], &c, l, endpoint_of(k))),
+    }
+}
+
+#[test]
+fn a_ticket_links_a_new_computer_through_frames() {
+    let h = Harness::new(Box::new(Double));
+    let r = key(50);
+    let mut owner = h.fresh_owner(&[&r]);
+    let reply = h.request(
+        &mut owner,
+        "account.ticket",
+        Issue {
+            tag: [20; 16],
+            id: [30; 16],
+            hash: ticket_hash(&[31; 32]),
+        }
+        .encode(),
+    );
+    assert_eq!(reply.kind, "ok", "{}", code(&reply));
+    let l = list(2, now_ms() + 20 * HOUR, &[&key(1), &r]);
+
+    // A list alone (no envelope) opens nothing.
+    let (_, reply) = h.login(&r, Login::DeviceTicket(redeem(&h, &r, &l, None)));
+    assert_eq!(code(&reply), "fresh_proof_invalid");
+
+    // The challenge login answers and closes: no session.
+    let (mut closed, reply) = h.login(
+        &r,
+        Login::TicketChallenge {
+            member: h.owner,
+            ticket: [30; 16],
+        },
+    );
+    assert_eq!(reply.kind, "ok");
+    let challenge = TicketChallenge::decode(&reply.body).unwrap().challenge;
+    assert_eq!(
+        h.request(&mut closed, "device.list", pack(vec![])).kind,
+        "error"
+    );
+
+    // The redemption opens a session of the owner's member.
+    let (mut linked, reply) = h.login(&r, Login::DeviceTicket(redeem(&h, &r, &l, Some(challenge))));
+    assert_eq!(reply.kind, "ok", "{}", code(&reply));
+    let mut f = Fields::decode(&reply.body).unwrap();
+    assert_eq!(f.fixed::<16>(1).unwrap(), h.owner);
+    assert_eq!(
+        h.request(&mut linked, "device.list", pack(vec![])).kind,
+        "ok"
+    );
+
+    // A retry with the same key and secret answers the same identity.
+    let (_, again) = h.login(&r, Login::DeviceTicket(redeem(&h, &r, &l, None)));
+    assert_eq!(again.kind, "ok");
+    assert_eq!(
+        Fields::decode(&again.body).unwrap().fixed::<16>(3).unwrap(),
+        {
+            let mut f = Fields::decode(&reply.body).unwrap();
+            f.fixed::<16>(3).unwrap()
+        }
+    );
+
+    // Unlinked: the retry answers `revoked` with no session.
+    let reply = h.request(
+        &mut owner,
+        "account.remove",
+        Remove { tag: [20; 16] }.encode(),
+    );
+    assert_eq!(reply.kind, "ok");
+    let (mut state, reply) = h.login(&r, Login::DeviceTicket(redeem(&h, &r, &l, None)));
+    assert_eq!(reply.kind, "ok");
+    assert_eq!(
+        Fields::decode(&reply.body).unwrap().text(8).unwrap(),
+        "revoked"
+    );
+    assert_eq!(
+        h.request(&mut state, "device.list", pack(vec![])).kind,
+        "error"
+    );
+    assert_eq!(
+        h.request(&mut linked, "device.list", pack(vec![])).kind,
+        "error"
+    );
+}
+
+#[test]
+fn an_unknown_ticket_is_named() {
+    let h = Harness::new(Box::new(Double));
+    h.fresh_owner(&[]);
+    let (_, reply) = h.login(
+        &key(50),
+        Login::TicketChallenge {
+            member: h.owner,
+            ticket: [99; 16],
+        },
+    );
+    assert_eq!(code(&reply), "ticket_unknown");
 }

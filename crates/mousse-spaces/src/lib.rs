@@ -919,6 +919,8 @@ async fn session(
                 | "private.enroll"
         );
         let kind = frame.kind.clone();
+        let frame_group = frame.group;
+        let linking = kind == "auth" && spaces_core::wire::account::adds_device(&frame.body);
         let reply_limit = Frame::reply_limit(&frame.kind);
         // Serialize response release with mutations. No successful revocation
         // can overtake an older authorized response queued for this socket.
@@ -985,6 +987,11 @@ async fn session(
         // Members, bots, the owner or the Group itself may have changed.
         if let ("command" | "account.remove", true, Some(group)) = (kind.as_str(), committed, group)
         {
+            hooks.changed(group);
+        }
+        // A redeemed device ticket added a device before any session existed.
+        if let (true, true, Some(group)) = (linking, committed, frame_group) {
+            changes.notify(group);
             hooks.changed(group);
         }
         if kind == "read.advance" && committed {
