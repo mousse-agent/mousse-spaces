@@ -602,6 +602,24 @@ mod capability_names {
         }
         assert!(!accepted(&format!("groups.{}", "a".repeat(58))));
     }
+
+    /// The joined list with files and reactions, as a desktop without the
+    /// raised limit reads it at startup: the exact count, still within 128.
+    #[test]
+    fn files_and_reactions_together_still_fit_every_desktop() {
+        let names = super::CAPABILITIES;
+        for name in [
+            "groups.files.begin",
+            "groups.files.part",
+            "groups.files.read",
+            "groups.reactions",
+            "groups.react",
+        ] {
+            assert_eq!(names.iter().filter(|n| **n == name).count(), 1, "{name}");
+        }
+        assert_eq!(names.len(), 125);
+        assert!(names.len() <= super::MAX_CAPABILITIES);
+    }
 }
 
 #[cfg(test)]
