@@ -1574,7 +1574,7 @@ impl Engine {
                     }
                     "account.register" => {
                         let request = wire::account::Register::decode(&r.body)?;
-                        session.register_account_device(self.backend.account()?, &request)?;
+                        session.register_account_device(&request)?;
                         pack(vec![])
                     }
                     "account.ticket" => {

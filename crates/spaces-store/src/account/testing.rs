@@ -1,16 +1,25 @@
-//! A stand-in for the Mousse Net checks, with the contract of the
-//! `mousse-net-core` functions it replaces, for tests of the store and the
-//! server (TODO(mousse-net#231): replace with the real functions).
+//! A deterministic stand-in for the Mousse Net checks of mousse-net#231,
+//! with the contracts of the functions it replaces, for tests of the store
+//! and the server (TODO(mousse-net#231): replace with the real functions
+//! and Net's vectors).
 //!
 //! A chain is any non-empty list of links; a later chain must extend the
 //! pinned one. A list and a freshness envelope name the chain link that
 //! "signed" them, and verify only when that link is in the pinned chain.
-use super::{AccountVerifier, Endpoint, ListEvidence};
+use super::{AccountVerifier, Endpoint, Last, ListEvidence, ListRefusal, COMPUTER};
 use crate::Id;
+use sha2::{Digest, Sha256};
 use spaces_core::{
-    wire::{account::ticket_hash, bytes, pack, Fields, Value},
+    wire::{bytes, pack, text, Fields, Value},
     PublicKey,
 };
+
+/// The clock skew Net allows for `issued_at`, in ms.
+pub const SKEW: u64 = 30_000;
+
+fn sha256(b: &[u8]) -> [u8; 32] {
+    Sha256::digest(b).into()
+}
 
 /// Binding bytes the stand-in accepts: `endpoint ‖ group ‖ device key`.
 pub fn binding(endpoint: Endpoint, group: Id, device: PublicKey) -> Vec<u8> {
@@ -50,31 +59,38 @@ impl TestList {
     }
 }
 
-/// A `mousse-plus-fresh-v1` envelope as the stand-in reads it.
+/// `mousse-plus-fresh-v1 {challenge, sha256(list envelope), issued_at,
+/// endpoint}`, "signed" by chain link `signer`. `issued_at` is Unix ms.
+pub fn fresh_envelope_at(
+    signer: &[u8],
+    challenge: &[u8; 32],
+    list: &[u8],
+    issued_at: u64,
+    endpoint: Endpoint,
+) -> Vec<u8> {
+    pack(vec![
+        (1, text("mousse-plus-fresh-v1")),
+        (2, bytes(signer)),
+        (3, bytes(challenge)),
+        (4, bytes(&sha256(list))),
+        (5, Value::Uint(issued_at)),
+        (6, bytes(&endpoint)),
+    ])
+}
+
+/// [`fresh_envelope_at`] issued at time 0.
 pub fn fresh_envelope(
     signer: &[u8],
     challenge: &[u8; 32],
     list: &[u8],
     endpoint: Endpoint,
 ) -> Vec<u8> {
-    pack(vec![
-        (1, bytes(signer)),
-        (2, bytes(challenge)),
-        (3, bytes(&ticket_hash(list))),
-        (4, bytes(&endpoint)),
-    ])
+    fresh_envelope_at(signer, challenge, list, 0, endpoint)
 }
 
 pub struct Double;
 
 impl AccountVerifier for Double {
-    fn binding(&self, binding: &[u8], group: Id, device: PublicKey) -> Option<Endpoint> {
-        (binding.len() == 16 + 16 + 65
-            && binding[16..32] == group
-            && binding[32..] == device.as_bytes()[..])
-            .then(|| binding[..16].try_into().expect("16 bytes"))
-    }
-
     fn chain(&self, pinned: Option<&[Vec<u8>]>, presented: &[Vec<u8>]) -> Option<Vec<Vec<u8>>> {
         if presented.is_empty() {
             return None;
@@ -93,48 +109,104 @@ impl AccountVerifier for Double {
         })
     }
 
-    fn list(&self, chain: &[Vec<u8>], list: &[u8], now: u64) -> Option<ListEvidence> {
-        let mut f = Fields::decode(list).ok()?;
-        let signer = f.bytes(1).ok()?;
-        let account = f.fixed(2).ok()?;
-        let epoch = f.uint(3).ok()?;
-        let sequence = f.uint(4).ok()?;
-        let not_after = f.uint(5).ok()?;
-        let mut endpoints = Vec::new();
-        let mut raw = Vec::new();
-        for v in f.array(6).ok()? {
-            let Value::Bytes(b) = v else { return None };
-            if b.len() != 17 {
-                return None;
+    fn list_for_account(
+        &self,
+        list: &[u8],
+        chain: &[Vec<u8>],
+        account: Option<[u8; 16]>,
+        last: Option<&Last>,
+        now: u64,
+    ) -> Result<ListEvidence, ListRefusal> {
+        let parse = || -> Option<ListEvidence> {
+            let mut f = Fields::decode(list).ok()?;
+            let signer = f.bytes(1).ok()?;
+            let named: [u8; 16] = f.fixed(2).ok()?;
+            let epoch = f.uint(3).ok()?;
+            let sequence = f.uint(4).ok()?;
+            let not_after = f.uint(5).ok()?;
+            let mut endpoints = Vec::new();
+            let mut raw = Vec::new();
+            for v in f.array(6).ok()? {
+                let Value::Bytes(b) = v else { return None };
+                if b.len() != 17 {
+                    return None;
+                }
+                raw.extend_from_slice(&b);
+                endpoints.push((b[..16].try_into().ok()?, u64::from(b[16])));
             }
-            raw.extend_from_slice(&b);
-            endpoints.push((b[..16].try_into().ok()?, u64::from(b[16])));
+            f.finish().ok()?;
+            let ok =
+                chain.contains(&signer) && now < not_after && account.is_none_or(|a| a == named);
+            ok.then(|| ListEvidence {
+                account: named,
+                epoch,
+                sequence,
+                members_digest: sha256(&raw),
+                not_after,
+                endpoints,
+            })
+        };
+        let list = parse().ok_or(ListRefusal::Invalid)?;
+        if let Some(last) = last {
+            let (n, o) = ((list.epoch, list.sequence), (last.epoch, last.sequence));
+            if n < o
+                || (n == o
+                    && list.not_after < last.not_after
+                    && list.members_digest == last.members_digest)
+            {
+                return Err(ListRefusal::Stale);
+            }
+            if n == o && list.members_digest != last.members_digest {
+                return Err(ListRefusal::Inconsistent);
+            }
         }
-        f.finish().ok()?;
-        (chain.contains(&signer) && now < not_after).then(|| ListEvidence {
-            account,
-            epoch,
-            sequence,
-            members_digest: ticket_hash(&raw),
-            not_after,
-            endpoints,
-        })
+        Ok(list)
+    }
+
+    fn groups_device(
+        &self,
+        binding: &[u8],
+        list: &[u8],
+        chain: &[Vec<u8>],
+        now: u64,
+        group: Id,
+        device: PublicKey,
+    ) -> Option<Endpoint> {
+        let list = self.list_for_account(list, chain, None, None, now).ok()?;
+        let endpoint: Endpoint = binding.get(..16)?.try_into().ok()?;
+        (binding.len() == 16 + 16 + 65
+            && binding[16..32] == group
+            && binding[32..] == device.as_bytes()[..]
+            && list
+                .endpoints
+                .iter()
+                .any(|(e, k)| *e == endpoint && *k == COMPUTER))
+        .then_some(endpoint)
     }
 
     fn fresh(
         &self,
-        envelope: &[u8],
+        proof: &[u8],
         list: &[u8],
         challenge: &[u8; 32],
         chain: &[Vec<u8>],
-    ) -> Option<Endpoint> {
-        let mut f = Fields::decode(envelope).ok()?;
-        let signer = f.bytes(1).ok()?;
-        let signed: [u8; 32] = f.fixed(2).ok()?;
-        let digest: [u8; 32] = f.fixed(3).ok()?;
-        let endpoint = f.fixed(4).ok()?;
+        endpoint: Endpoint,
+        now: u64,
+    ) -> Option<u64> {
+        let mut f = Fields::decode(proof).ok()?;
+        let domain = f.text(1).ok()?;
+        let signer = f.bytes(2).ok()?;
+        let signed: [u8; 32] = f.fixed(3).ok()?;
+        let digest: [u8; 32] = f.fixed(4).ok()?;
+        let issued_at = f.uint(5).ok()?;
+        let named: Endpoint = f.fixed(6).ok()?;
         f.finish().ok()?;
-        (chain.contains(&signer) && signed == *challenge && digest == ticket_hash(list))
-            .then_some(endpoint)
+        (domain == "mousse-plus-fresh-v1"
+            && chain.contains(&signer)
+            && signed == *challenge
+            && digest == sha256(list)
+            && named == endpoint
+            && issued_at <= now.saturating_add(SKEW))
+        .then_some(issued_at)
     }
 }

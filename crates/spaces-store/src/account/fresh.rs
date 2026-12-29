@@ -6,7 +6,7 @@ use super::{
 };
 use crate::{Connection, Id, Result};
 use rusqlite::{params, OptionalExtension};
-use spaces_core::Error::*;
+use spaces_core::{Error::*, PublicKey};
 
 /// Whether `device` is a registered account device that is fresh at `now`.
 pub(crate) fn is_fresh(db: &Connection, device: Id, now: u64) -> Result<bool> {
@@ -23,42 +23,56 @@ pub(crate) fn is_fresh(db: &Connection, device: Id, now: u64) -> Result<bool> {
     Ok(matches!(until, Some(Some(t)) if u64::try_from(t).is_ok_and(|t| now < t)))
 }
 
-/// Apply `list` for the registered, active `device` of `member`: it must
-/// verify under the pinned chain, pass the order rule and name the device as
-/// a computer. On success the list is kept and the device's `fresh until`
-/// follows it. Otherwise nothing changes.
+/// Apply `list` for the registered, active `device` of `member` in
+/// `group`: it must verify under the pinned chain and pass Net's order rule
+/// through the stored checkpoint, and the device's binding must verify
+/// against it (`verify_groups_device`: the list names that computer). On
+/// success the list is kept, its checkpoint becomes the next one, and the
+/// device's `fresh until` follows it. Otherwise nothing changes.
 pub(crate) fn renew(
     db: &Connection,
     verifier: &dyn AccountVerifier,
-    member: Id,
-    device: Id,
+    group: Id,
+    (member, device, key): (Id, Id, PublicKey),
     list: &[u8],
     chain: &[Vec<u8>],
     now: u64,
 ) -> Result<()> {
     super::ensure(db)?;
-    let endpoint: Option<Option<Endpoint>> = db
+    let row: Option<(Option<Vec<u8>>, Option<Endpoint>)> = db
         .query_row(
-            "SELECT a.endpoint FROM account_devices a JOIN devices d ON d.id=a.device
+            "SELECT a.binding,a.endpoint FROM account_devices a JOIN devices d ON d.id=a.device
              JOIN members m ON m.id=d.member_id
              WHERE a.device=? AND a.member=? AND NOT a.removed AND NOT d.revoked AND m.active",
             params![device, member],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
-    let Some(Some(endpoint)) = endpoint else {
+    let Some((Some(binding), known)) = row else {
         return Err(Denied.into());
     };
     let stored = list::stored(db, member)?;
-    let presented = list::present(verifier, stored.as_ref(), list, chain, now).ok_or(Denied)?;
-    if presented.order != Order::Accepted || !presented.list.names(&endpoint) {
+    let presented =
+        list::present(verifier, stored.as_ref(), list, chain, true, now).map_err(|_| Denied)?;
+    if presented.order != Order::Accepted {
+        return Err(Denied.into());
+    }
+    let endpoint = verifier
+        .groups_device(&binding, list, &presented.chain, now, group, key)
+        .ok_or(Denied)?;
+    // A device keeps the endpoint it was first bound to.
+    if known.is_some_and(|k| k != endpoint) {
         return Err(Denied.into());
     }
     let was_suspended = suspended(db, device, now)?;
     list::keep(db, member, &presented)?;
     db.execute(
-        "UPDATE account_devices SET fresh_until=? WHERE device=?",
-        params![list::fresh_until(presented.list.not_after)?, device],
+        "UPDATE account_devices SET fresh_until=?,endpoint=? WHERE device=?",
+        params![
+            list::fresh_until(presented.list.not_after)?,
+            endpoint,
+            device
+        ],
     )?;
     // Back from suspension: the member's sealed devices changed, so its
     // private conversations move to a new epoch that includes it again.
@@ -124,7 +138,15 @@ impl crate::Service {
                 )
                 .optional()?;
             let (member, device) = found.ok_or(Denied)?;
-            renew(&tx, verifier, member, device, &r.list, &r.chain, now)?;
+            renew(
+                &tx,
+                verifier,
+                group,
+                (member, device, proof.actor()),
+                &r.list,
+                &r.chain,
+                now,
+            )?;
             if !is_fresh(&tx, device, now)? {
                 return Err(Denied.into());
             }

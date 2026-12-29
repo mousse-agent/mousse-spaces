@@ -1376,6 +1376,7 @@ dependencies = [
  "hex",
  "mousse-net-core",
  "rusqlite",
+ "sha2",
  "spaces-core",
  "tempfile",
  "thiserror",

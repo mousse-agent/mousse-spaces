@@ -85,15 +85,12 @@ impl Fixture {
             device,
         }
         .signed(k);
-        self.session(k).register_account_device(
-            &Double,
-            &Register {
-                tag,
-                tag_key_id,
-                statement,
-                binding: binding(endpoint_of(k), self.group, k.public_key()),
-            },
-        )
+        self.session(k).register_account_device(&Register {
+            tag,
+            tag_key_id,
+            statement,
+            binding: binding(endpoint_of(k), self.group, k.public_key()),
+        })
     }
 
     pub fn count(&self, sql: &str) -> i64 {
@@ -182,7 +179,7 @@ fn registration_needs_its_own_statement_and_binding() {
     let bind = binding(endpoint_of(&k), f.group, k.public_key());
     assert_eq!(
         policy(
-            s.register_account_device(&Double, &good(other, bind.clone()))
+            s.register_account_device(&good(other, bind.clone()))
                 .unwrap_err()
         ),
         Denied
@@ -195,13 +192,11 @@ fn registration_needs_its_own_statement_and_binding() {
     }
     .signed(&key(9));
     assert_eq!(
-        policy(
-            s.register_account_device(&Double, &good(foreign, bind))
-                .unwrap_err()
-        ),
+        policy(s.register_account_device(&good(foreign, bind)).unwrap_err()),
         Denied
     );
-    // A binding for another Group or key.
+    // A binding for another Group registers, but never verifies against a
+    // list: the device cannot renew, so it never becomes fresh.
     let statement = RevokeStatement {
         group: f.group,
         member,
@@ -209,25 +204,19 @@ fn registration_needs_its_own_statement_and_binding() {
     }
     .signed(&k);
     let wrong = binding(endpoint_of(&k), [0; 16], k.public_key());
+    s.register_account_device(&good(statement, wrong)).unwrap();
+    let l = list(1, T0 + HOUR, &[&k]);
+    assert_eq!(policy(f.refresh(&k, &l, T0).unwrap_err()), Denied);
+    assert_eq!(f.fresh_until(&k), None);
+    // The server's verifier until Net lands refuses every list.
+    let s = f.session(&k);
     assert_eq!(
         policy(
-            s.register_account_device(&Double, &good(statement.clone(), wrong))
+            s.refresh_account_device(&Unavailable, &l, &chain(), T0)
                 .unwrap_err()
         ),
         Denied
     );
-    // The server's verifier until Net lands refuses every binding.
-    assert_eq!(
-        policy(
-            s.register_account_device(
-                &Unavailable,
-                &good(statement, binding(endpoint_of(&k), f.group, k.public_key()))
-            )
-            .unwrap_err()
-        ),
-        Denied
-    );
-    assert!(!tracked(&f.db()).unwrap() || f.count("SELECT count(*) FROM account_devices") == 0);
 }
 
 #[test]

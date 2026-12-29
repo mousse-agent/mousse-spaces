@@ -263,15 +263,27 @@ fn registration_and_removal_through_frames() {
 }
 
 #[test]
-fn the_server_verifier_refuses_every_binding_until_net_lands() {
+fn the_server_verifier_refuses_every_list_until_net_lands() {
     let h = Harness::new(Box::new(spaces_store::Unavailable));
     let k = key(1);
     let device = owner_device(&h, &k);
     let (mut state, _) = h.open(&k);
+    // The binding is kept at registration and verified against a list at
+    // refresh, which the server's verifier refuses.
     let reply = h.request(
         &mut state,
         "account.register",
         h.register_body(&k, device, [10; 16]),
+    );
+    assert_eq!(reply.kind, "ok");
+    let reply = h.request(
+        &mut state,
+        "account.refresh",
+        Refresh {
+            list: list(1, now_ms() + HOUR, &[&k]),
+            chain: chain(),
+        }
+        .encode(),
     );
     assert_eq!(code(&reply), "access_denied");
 }
