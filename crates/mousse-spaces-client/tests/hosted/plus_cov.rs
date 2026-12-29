@@ -153,6 +153,22 @@ fn watch(p: &mut Pipe, group: &str, channel: &str) {
 /// an open pass, the first list (which sends the local genesis), a watch,
 /// and this device's seal key announced.
 async fn hosted() -> Hosted {
+    let mut h = created().await;
+    let (_, listed) = h.p.call("groups.list", &json!({}));
+    assert_eq!(
+        listed["result"]["groups"][0]["groupId"], h.group,
+        "{listed}"
+    );
+    watch(&mut h.p, &h.group, &h.channel);
+    let (_, enrolled) =
+        h.p.call("groups.private.channels", &json!({"groupId":h.group}));
+    assert!(enrolled["result"].is_object(), "{enrolled}");
+    h
+}
+
+/// Creates the Group through Plus and supplies the owner's open pass; no
+/// list yet, so the server holds no genesis.
+async fn created() -> Hosted {
     let data = tempfile::tempdir().unwrap();
     #[cfg(unix)]
     protect(data.path(), 0o700);
@@ -187,15 +203,6 @@ async fn hosted() -> Hosted {
     };
     let open = open_pass(&h);
     assert_eq!(h.p.call("groups.pass.supply", &open).1["result"], json!({}));
-    let (_, listed) = h.p.call("groups.list", &json!({}));
-    assert_eq!(
-        listed["result"]["groups"][0]["groupId"], h.group,
-        "{listed}"
-    );
-    watch(&mut h.p, &h.group, &h.channel);
-    let (_, enrolled) =
-        h.p.call("groups.private.channels", &json!({"groupId":h.group}));
-    assert!(enrolled["result"].is_object(), "{enrolled}");
     h
 }
 
@@ -411,6 +418,54 @@ async fn hosted_private_conversations_refuse_non_readers_and_removed_readers() {
     for m in [jo.p, sam.p, h.p] {
         kill(m);
     }
+    let _ = h.stop.send(());
+}
+
+/// Right after a hosted create the server holds no genesis: the first list
+/// sends it. A watch begun before then offers nothing private, and features
+/// never says `private: true` without the private methods; once the list has
+/// stored the genesis, the same watch verifies and features offers them all.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_watch_begun_before_the_hosted_genesis_offers_private_once_it_is_stored() {
+    const PRIVATE: [&str; 9] = [
+        "groups.private.channels",
+        "groups.private.list",
+        "groups.private.start",
+        "groups.private.open",
+        "groups.private.history",
+        "groups.private.send",
+        "groups.private.people",
+        "groups.private.preview",
+        "groups.private.status",
+    ];
+    let mut h = created().await;
+    let group = h.group.clone();
+    let (_, watched) = h.p.call(
+        "groups.watch",
+        &json!({"groupId":group,"channelIds":[h.channel]}),
+    );
+    assert!(watched["result"].is_object(), "{watched}");
+    assert_eq!(watched["result"]["private"], Value::Null, "{watched}");
+    let (_, before) = h.p.call("groups.features", &json!({"groupId":group}));
+    let listed_before = before["result"]["methods"].as_array().unwrap();
+    assert!(
+        !listed_before.iter().any(|m| m == "groups.private.start"),
+        "no genesis yet: {before}"
+    );
+    assert_ne!(before["result"]["private"], json!(true), "{before}");
+
+    let (_, listed) = h.p.call("groups.list", &json!({}));
+    assert_eq!(listed["result"]["groups"][0]["groupId"], group, "{listed}");
+    let (_, after) = h.p.call("groups.features", &json!({"groupId":group}));
+    assert_eq!(after["result"]["private"], json!(true), "{after}");
+    let offered = methods(&mut h.p, &group);
+    for m in PRIVATE {
+        assert!(has(&offered, m), "{m}: {offered:?}");
+    }
+    let (_, channels) =
+        h.p.call("groups.private.channels", &json!({"groupId":group}));
+    assert!(channels["result"].is_object(), "{channels}");
+    kill(h.p);
     let _ = h.stop.send(());
 }
 
