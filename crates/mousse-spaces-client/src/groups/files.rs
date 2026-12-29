@@ -532,7 +532,7 @@ pub(super) fn encode(bytes: &[u8]) -> String {
 /// Strict standard base64: padded, no whitespace, canonical last bits.
 pub(super) fn decode(s: &str) -> Option<Vec<u8>> {
     let raw = s.as_bytes();
-    if raw.len() % 4 != 0 {
+    if !raw.len().is_multiple_of(4) {
         return None;
     }
     let value = |c: u8| ALPHABET.iter().position(|a| *a == c).map(|p| p as u32);
