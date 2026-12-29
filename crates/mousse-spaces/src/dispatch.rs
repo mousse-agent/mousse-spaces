@@ -619,9 +619,15 @@ fn failure(
         Some(Error::ReadersChanged) => ("readers_changed", 0),
         // Not released by the keeper to every reader; nothing was stored.
         Some(Error::Unconfirmed) => ("unconfirmed", 1),
+        // A full or failing disk is never a refusal, also before a session:
+        // an applicant or a joining device must retry, not give up. Only a
+        // Group file that opened reaches a write, so this tells nothing of
+        // Groups that do not exist.
+        Some(e) if e.is_disk_fault() => ("storage_unavailable", 1),
         // Preserve policy outcomes such as a valid invite reaching capacity.
-        // Storage conditions are private until the session is established.
-        // A lookup must never read a storage fault as proof of absence.
+        // Other storage conditions are private until the session is
+        // established. A lookup must never read a storage fault as proof of
+        // absence.
         _ if !established && !find => ("access_denied", 0),
         Some(Error::Busy) => ("busy", 1),
         Some(Error::Storage(_) | Error::Io(_) | Error::Invalid | Error::Random) => {
@@ -1914,6 +1920,45 @@ mod tests {
                 t
             )
             .is_err());
+    }
+}
+
+#[cfg(test)]
+mod failure_tests {
+    use super::failure;
+    use rusqlite::ffi;
+    use spaces_store::Error;
+
+    fn sqlite(code: i32) -> Error {
+        Error::Storage(rusqlite::Error::SqliteFailure(ffi::Error::new(code), None))
+    }
+
+    #[test]
+    fn a_full_or_failing_disk_is_storage_unavailable_never_access_denied() {
+        for err in [
+            sqlite(ffi::SQLITE_FULL),
+            sqlite(ffi::SQLITE_IOERR_WRITE),
+            Error::Io(std::io::ErrorKind::StorageFull.into()),
+        ] {
+            for (established, find) in [(true, false), (false, false), (false, true)] {
+                assert_eq!(
+                    failure(Some(&err), established, find),
+                    ("storage_unavailable", 1),
+                    "{err:?} {established} {find}"
+                );
+            }
+        }
+        // Other storage faults stay private until a session is established.
+        for err in [sqlite(ffi::SQLITE_CORRUPT), Error::Invalid, Error::Busy] {
+            assert_eq!(failure(Some(&err), false, false), ("access_denied", 0));
+        }
+        assert_eq!(
+            failure(Some(&sqlite(ffi::SQLITE_CORRUPT)), true, false),
+            ("storage_unavailable", 1)
+        );
+        assert_eq!(failure(Some(&Error::Busy), true, false), ("busy", 1));
+        let denied = Error::Policy(spaces_core::Error::Denied);
+        assert_eq!(failure(Some(&denied), false, false), ("access_denied", 0));
     }
 }
 
