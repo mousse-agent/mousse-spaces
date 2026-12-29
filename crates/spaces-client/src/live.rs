@@ -598,4 +598,134 @@ mod tests {
             Some(Error::Invalid)
         );
     }
+
+    /// An annotation with `mentions`, signed as `Meta::signed_with` signs one
+    /// but without the writer's bound of 32: what a newer server may serve.
+    fn wide_annotation(key: &SoftwareKey, signed: &[u8], mentions: Vec<Id>) -> Vec<u8> {
+        use mousse_net_core::relay_hosted::records::SignedEnvelope;
+        let (m, digest) = Message::verify(signed).unwrap();
+        let ids = mentions.iter().map(|id| Bytes(id.to_vec())).collect();
+        let record = pack(vec![
+            (1, text("mousse-spaces-message-meta-v1")),
+            (2, Uint(1)),
+            (3, bytes(&m.group)),
+            (4, bytes(&m.channel)),
+            (5, bytes(&m.id)),
+            (6, bytes(&digest)),
+            (7, spaces_core::wire::key(m.author)),
+            (8, Array(ids)),
+        ]);
+        let signature = key.sign_raw(&record);
+        SignedEnvelope { record, signature }.encode()
+    }
+    fn ids(count: u16) -> Vec<Id> {
+        (0..count)
+            .map(|n| {
+                let mut id = [0x33; 16];
+                id[..2].copy_from_slice(&n.to_be_bytes());
+                id
+            })
+            .collect()
+    }
+    fn wide_message(key: &SoftwareKey, seq: u8) -> (Message, Vec<u8>) {
+        let m = Message {
+            group: [1; 16],
+            channel: [2; 16],
+            id: [seq; 16],
+            member: [5; 16],
+            author: key.public_key(),
+            created: 1_700_000_000_000,
+            text: format!("Message {seq}"),
+        };
+        let signed = m.signed(key).unwrap();
+        (m, signed)
+    }
+
+    #[test]
+    fn live_events_and_history_rows_with_more_than_32_mentions_decode() {
+        use spaces_core::wire::Frame;
+        let key = SoftwareKey::from_secret_bytes(&[7; 32]).unwrap();
+        let event = |signed: &[u8], meta: Vec<u8>| {
+            let body = pack(vec![
+                (1, text("message")),
+                (2, bytes(&[2; 16])),
+                (3, Uint(1)),
+                (4, Uint(1_700_000_000_100)),
+                (5, Bytes(signed.to_vec())),
+                (6, Bytes(meta)),
+            ]);
+            // The event frame the annotation arrives in is its only bound.
+            let frame = Frame {
+                kind: "event".into(),
+                id: [9; 16],
+                group: Some([1; 16]),
+                body,
+            }
+            .encode();
+            let frame = Frame::decode(&frame).unwrap();
+            let mut f = Fields::decode(&frame.body).unwrap();
+            assert_eq!(f.text(1).unwrap(), "message");
+            decode_message(f)
+        };
+        // Old cap + 1 and 10 times the old cap.
+        for count in [33, 320] {
+            let (m, signed) = wide_message(&key, 1);
+            let meta = wide_annotation(&key, &signed, ids(count));
+            let (_, _, _, message, got) = event(&signed, meta).unwrap();
+            assert_eq!((message.id, message.text), (m.id, m.text));
+            assert_eq!(got.unwrap().mentions, ids(count));
+        }
+        // A history page with such rows decodes whole.
+        let history = |rows: Vec<(Vec<u8>, Vec<u8>)>| {
+            let head = rows.len() as u64;
+            let data = rows
+                .into_iter()
+                .enumerate()
+                .map(|(n, (signed, meta))| {
+                    Map(vec![
+                        (1, Uint(head - n as u64)),
+                        (2, Uint(1)),
+                        (3, Bytes(signed)),
+                        (4, Bytes(meta)),
+                    ])
+                })
+                .collect();
+            let page = pack(vec![(1, Array(data)), (3, Uint(head)), (4, Uint(1))]);
+            crate::decode_history(Fields::decode(&page).unwrap(), [1; 16], [2; 16], None)
+        };
+        let rows = |counts: &[u16]| {
+            counts
+                .iter()
+                .enumerate()
+                .map(|(n, &count)| {
+                    let (_, signed) = wide_message(&key, n as u8 + 1);
+                    let meta = wide_annotation(&key, &signed, ids(count));
+                    (signed, meta)
+                })
+                .collect::<Vec<_>>()
+        };
+        let page = history(rows(&[1, 32, 33, 320])).unwrap();
+        let counts: Vec<usize> = page
+            .rows
+            .iter()
+            .map(|r| r.meta.as_ref().unwrap().mentions.len())
+            .collect();
+        assert_eq!(counts, [1, 32, 33, 320]);
+        // Malformed annotations still fail the event and the whole page.
+        let (_, signed) = wide_message(&key, 1);
+        let mut unsorted = ids(40);
+        unsorted.swap(3, 4);
+        let mut duplicate = ids(40);
+        duplicate[5] = duplicate[4];
+        for bad in [unsorted, duplicate] {
+            let meta = wide_annotation(&key, &signed, bad);
+            assert_eq!(event(&signed, meta.clone()).err(), Some(Error::Invalid));
+            let mut page = rows(&[33]);
+            page[0].1 = meta;
+            assert!(history(page).is_err());
+        }
+        let other = SoftwareKey::from_secret_bytes(&[8; 32]).unwrap();
+        let forged = wide_annotation(&other, &signed, ids(320));
+        assert_eq!(event(&signed, forged).err(), Some(Error::Invalid));
+    }
 }
