@@ -106,7 +106,7 @@ pub(super) async fn begin(profile: &mut Profile, input: &str) -> Result<Value> {
     tables(&profile.db)?;
     profile.db.execute(
         "INSERT INTO file_uploads VALUES(?1,?2,?3,?4,?5,?6,?7)
-         ON CONFLICT(upload) DO UPDATE SET name=excluded.name, type=excluded.type",
+         ON CONFLICT(upload) DO NOTHING",
         params![
             up.id,
             req.group_id,
@@ -236,10 +236,9 @@ impl SendFiles {
         let mut uploads = Vec::with_capacity(raw.len());
         let mut files = Vec::with_capacity(raw.len());
         for entry in raw {
+            // The same upload may be named again: the same file attached
+            // twice. A resumed upload always has this name and type.
             let id: Id = fixed(entry)?;
-            if uploads.contains(&id) {
-                return Err(INVALID);
-            }
             let file = db
                 .query_row(
                     "SELECT name,type,size,sha256 FROM file_uploads

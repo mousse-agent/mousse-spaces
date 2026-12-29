@@ -171,6 +171,83 @@ async fn files_through_the_bridge_send_retry_and_read() {
     }
     assert_eq!(got, bytes);
 
+    // The same bytes twice under one name (one upload, named twice), and
+    // under two names (two uploads), each in one message.
+    let small = b"same bytes".to_vec();
+    let same = upload(&mut mina, &handle, &general, "same.png", &small).await;
+    assert_eq!(
+        upload(&mut mina, &handle, &general, "same.png", &small).await,
+        same
+    );
+    let one = upload(&mut mina, &handle, &general, "one.png", &small).await;
+    let two = upload(&mut mina, &handle, &general, "two.png", &small).await;
+    assert_ne!(one, two);
+    let twice = |token: &str, uploads: Vec<&str>| {
+        json!({"groupId": handle, "channelId": general, "clientMessageId": token,
+            "text": "", "mentions": [], "files": uploads})
+    };
+    let r1 = call(
+        &mut mina,
+        Operation::Send,
+        twice("twice-1", vec![&same, &same]),
+    )
+    .await
+    .unwrap();
+    let r2 = call(
+        &mut mina,
+        Operation::Send,
+        twice("twice-2", vec![&one, &two]),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        call(
+            &mut mina,
+            Operation::Send,
+            twice("twice-1", vec![&same, &same])
+        )
+        .await
+        .unwrap(),
+        r1
+    );
+    let opened = call(
+        &mut jo,
+        Operation::Open,
+        json!({"groupId": handle, "channelId": general}),
+    )
+    .await
+    .unwrap();
+    let names = |receipt: &Value| -> Vec<Value> {
+        let row = opened["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["messageId"] == receipt["messageId"])
+            .unwrap();
+        row["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f["name"].clone())
+            .collect()
+    };
+    assert_eq!(names(&r1), [json!("same.png"), json!("same.png")]);
+    assert_eq!(names(&r2), [json!("one.png"), json!("two.png")]);
+    for receipt in [&r1, &r2] {
+        let piece = call(
+            &mut jo,
+            Operation::FilesRead,
+            json!({"groupId": handle, "channelId": general,
+                "messageId": receipt["messageId"], "index": 1, "offset": "0"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            super::files::decode(piece["data"].as_str().unwrap()).unwrap(),
+            small
+        );
+    }
+
     // An empty file: offset 0 and complete at begin, no part.
     let empty = call(
         &mut mina,
