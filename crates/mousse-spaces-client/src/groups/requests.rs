@@ -717,22 +717,41 @@ pub async fn record_asked<S: OwnerStreams>(s: &mut S, group: &str, stored: Store
 
 /// Fold entries: the latest version of every request.
 pub fn fold(entries: &[Entry]) -> Result<Vec<Stored>> {
-    let mut out: Vec<Stored> = Vec::new();
+    let mut f = Folder::default();
     for e in entries {
+        f.push(e)?;
+    }
+    Ok(f.finish())
+}
+
+/// [`fold`] one entry at a time, as a stream is read: only the latest
+/// version of each request is kept, never the entries.
+#[derive(Default)]
+pub struct Folder {
+    out: Vec<Stored>,
+    at: std::collections::HashMap<String, usize>,
+}
+
+impl Folder {
+    pub fn push(&mut self, e: &Entry) -> Result<()> {
         for s in &e.records {
             checked(s)?;
-            match out
-                .iter_mut()
-                .find(|o| o.record.request_id == s.record.request_id)
-            {
+            match self.at.get(&s.record.request_id).map(|i| &mut self.out[*i]) {
                 Some(o) if s.record.version > o.record.version => *o = s.clone(),
                 Some(o) if s.record.version == o.record.version && *o != *s => return fail(),
                 Some(_) => {}
-                None => out.push(s.clone()),
+                None => {
+                    self.at.insert(s.record.request_id.clone(), self.out.len());
+                    self.out.push(s.clone());
+                }
             }
         }
+        Ok(())
     }
-    Ok(out)
+
+    pub fn finish(self) -> Vec<Stored> {
+        self.out
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -995,6 +1014,20 @@ pub trait OwnerStreams {
     async fn actor(&mut self, group: &str) -> Result<(Actor, Id)>;
     /// The head and every entry of a named stream, opened, oldest first.
     async fn load(&mut self, group: &str, name: &str) -> Result<(Hash, Vec<Vec<u8>>)>;
+    /// Every opened entry of a stream, oldest first, handed to `f` as it is
+    /// read, and the stream's head once all of it was checked.
+    async fn fold(
+        &mut self,
+        group: &str,
+        name: &str,
+        f: &mut (dyn FnMut(&[u8]) -> Result<()> + Send),
+    ) -> Result<Hash> {
+        let (head, raw) = self.load(group, name).await?;
+        for r in &raw {
+            f(r)?;
+        }
+        Ok(head)
+    }
     /// The opened entry under `intent`, in any stream, if any.
     async fn lookup(&mut self, group: &str, intent: &Hash) -> Result<Option<Vec<u8>>>;
     /// Seal `plain` and append it at exactly `expected`.
@@ -1026,13 +1059,14 @@ async fn snapshot<S: OwnerStreams>(
     if !actor_ok(&actor) {
         return fail();
     }
-    // However long the stream is: every entry is read and folded.
-    let (head, raw) = s.load(group, STREAM).await?;
-    let entries = raw
-        .iter()
-        .map(|r| decode_entry(r))
-        .collect::<Result<Vec<_>>>()?;
-    let records = fold(&entries)?
+    // However long the stream is: every entry is folded as it is read, and
+    // the result is used only once the whole stream was checked.
+    let mut folder = Folder::default();
+    let head = s
+        .fold(group, STREAM, &mut |raw| folder.push(&decode_entry(raw)?))
+        .await?;
+    let records = folder
+        .finish()
         .into_iter()
         .filter(|r| r.record.group_id == group)
         .collect();

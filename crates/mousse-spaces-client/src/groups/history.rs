@@ -37,6 +37,15 @@ impl Back {
         }
     }
 
+    /// A read that goes on from `before`, as an earlier one left it.
+    pub(crate) fn from(channel: Id, before: u64) -> Self {
+        Self {
+            channel,
+            before: Some(before),
+            done: false,
+        }
+    }
+
     /// The next older page, or `None` once the floor was read.
     pub(crate) async fn next<P: Pages>(&mut self, p: &mut P) -> Result<Option<History>> {
         if self.done {
@@ -87,6 +96,8 @@ pub(crate) mod tests {
         pub fail_at: Option<usize>,
         pub stale: bool,
         pub pages: usize,
+        /// Text of chosen messages; the rest say `message <seq>`.
+        pub texts: std::collections::HashMap<u64, String>,
     }
 
     impl Channel {
@@ -97,6 +108,7 @@ pub(crate) mod tests {
                 fail_at: None,
                 stale: false,
                 pages: 0,
+                texts: std::collections::HashMap::new(),
             }
         }
     }
@@ -123,7 +135,11 @@ pub(crate) mod tests {
                         member: [2; 16],
                         author: key.public_key(),
                         created: seq,
-                        text: format!("message {seq}"),
+                        text: self
+                            .texts
+                            .get(&seq)
+                            .cloned()
+                            .unwrap_or_else(|| format!("message {seq}")),
                     },
                     meta: None,
                     seq,

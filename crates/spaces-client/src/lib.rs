@@ -8,6 +8,7 @@ mod log;
 mod member_keys;
 pub use genesis::{GenesisStatus, OwnerTransfer};
 pub use log::LogPage;
+pub use owner::OwnerPages;
 mod outline;
 pub mod owner;
 mod pairing;

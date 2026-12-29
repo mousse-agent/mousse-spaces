@@ -747,6 +747,55 @@ pub(super) async fn owner_read(profile: &mut Profile, group: &str, bot: &str) ->
     Ok(read)
 }
 
+/// What an answer authorization is decided on.
+pub(super) trait Standing {
+    /// The author of `mention` in `channel`, looked for back to its floor.
+    async fn author(&mut self, channel: Id, mention: Id) -> Result<Option<Id>>;
+    /// The bot's sealed rights at the server's current rights version, and
+    /// the live membership.
+    async fn standing(&mut self, bot: Id) -> Result<(u64, personal::Admission, Snapshot)>;
+}
+
+impl Standing for Live<'_> {
+    async fn author(&mut self, channel: Id, mention: Id) -> Result<Option<Id>> {
+        let mut client = connect(&self.profile.groups, &self.scope).await?;
+        super::history::find_back(&mut client, channel, |r| {
+            (r.message.id == mention).then_some(r.message.member)
+        })
+        .await
+    }
+    async fn standing(&mut self, bot: Id) -> Result<(u64, personal::Admission, Snapshot)> {
+        // `rights` reads this bot as the owner's own and active (`mine`).
+        let (version, body) = self.rights(bot).await?;
+        let now = self.snapshot().await?;
+        Ok((version, body, now))
+    }
+}
+
+/// The asker of `mention` and the rights its answer is authorized on. The
+/// bot is checked first, so nothing is searched for a bot that is not
+/// this owner's; the rights and membership that decide are read again
+/// after the search, so a revocation or a departure during a long search
+/// is what counts.
+async fn asker_standing<S: Standing>(
+    s: &mut S,
+    bot: Id,
+    channel: Id,
+    mention: Id,
+) -> Result<(Id, u64, personal::Admission)> {
+    s.standing(bot).await?;
+    let asker = s
+        .author(channel, mention)
+        .await?
+        .ok_or(personal::NOT_AVAILABLE)?;
+    let (version, body, now) = s.standing(bot).await?;
+    // Never a paused (inactive) bot: `standing` read it as active.
+    if !super::personal_rights::may_answer(&body, &now, &hex::encode(asker), false) {
+        return Err(personal::ACCESS_DENIED);
+    }
+    Ok((asker, version, body))
+}
+
 /// The owner's answer authorization for one reply of their personal bot
 /// (`spaces_core::wire::answer`): the mention's author must be allowed by
 /// the sealed record at the server's current rights version. Signed by the
@@ -760,22 +809,7 @@ pub(super) async fn authorize(
 ) -> Result<Vec<u8>> {
     use spaces_core::wire::SpaceSigner;
     let mut live = Live::open(profile, group).await?;
-    let (version, body) = live.rights(bot).await?;
-    let now = live.snapshot().await?;
-    let asker = {
-        // However far back: the channel is read to its retention floor.
-        let mut client = connect(&live.profile.groups, group).await?;
-        super::history::find_back(&mut client, channel, |r| {
-            (r.message.id == mention).then_some(r.message.member)
-        })
-        .await?
-        .ok_or(personal::NOT_AVAILABLE)?
-    };
-    // `rights` read this bot as the owner's own and active (`mine`): never
-    // a paused (inactive) bot.
-    if !super::personal_rights::may_answer(&body, &now, &hex::encode(asker), false) {
-        return Err(personal::ACCESS_DENIED);
-    }
+    let (asker, version, body) = asker_standing(&mut live, bot, channel, mention).await?;
     // After an ownership transfer, a grant of the earlier term holds nothing
     // until the bot's owner agrees to the new owner's term: it is never
     // silently reused. A grant to everyone needs no such agreement, and the
@@ -1045,5 +1079,92 @@ pub(crate) async fn agree_join(
         Step::Done(()) => Ok(()),
         Step::Uncertain => Err(personal::UNCERTAIN),
         Step::Refused(f) => Err(f),
+    }
+}
+
+#[cfg(test)]
+mod standing_tests {
+    use super::*;
+    use crate::groups::history::tests::{id, Channel};
+    use personal::Member;
+
+    const BOT: Id = [7; 16];
+    /// Message `seq` of the fake channel is written by member [2; 16].
+    const ASKER: Id = [2; 16];
+
+    struct Fake {
+        channel: Channel,
+        /// After this many history pages the grant is revoked.
+        revoke_at: Option<usize>,
+        /// After this many history pages the asker has left the Group.
+        leave_at: Option<usize>,
+        reads: usize,
+    }
+
+    impl Standing for Fake {
+        async fn author(&mut self, channel: Id, mention: Id) -> Result<Option<Id>> {
+            super::super::history::find_back(&mut self.channel, channel, |r| {
+                (r.message.id == mention).then_some(r.message.member)
+            })
+            .await
+        }
+        async fn standing(&mut self, _: Id) -> Result<(u64, personal::Admission, Snapshot)> {
+            self.reads += 1;
+            let pages = self.channel.pages;
+            let revoked = self.revoke_at.is_some_and(|n| pages >= n);
+            let left = self.leave_at.is_some_and(|n| pages >= n);
+            let to = if revoked {
+                json!([])
+            } else {
+                json!([{"person": hex::encode(ASKER), "stay": hex::encode(ASKER)}])
+            };
+            let body = serde_json::from_value(json!({
+                "owner": hex::encode([1; 16]), "name": "Notes", "about": "", "skills": [],
+                "grants": [{"ability": "answer", "abilityVersion": 1, "scope": [], "to": to,
+                    "groupOwner": hex::encode([1; 16])}]
+            }))
+            .unwrap();
+            let members = [[1u8; 16], ASKER]
+                .iter()
+                .filter(|m| !(left && **m == ASKER))
+                .map(|m| Member {
+                    member_id: hex::encode(m),
+                    admin: false,
+                })
+                .collect();
+            let now = Snapshot {
+                group_id: "g".into(),
+                roles_version: 1,
+                owner: hex::encode([1; 16]),
+                group_owner: hex::encode([1; 16]),
+                members,
+                roles: Vec::new(),
+            };
+            Ok((u64::try_from(self.reads).unwrap(), body, now))
+        }
+    }
+
+    fn decide(revoke_at: Option<usize>, leave_at: Option<usize>) -> Result<(Id, u64)> {
+        let mut f = Fake {
+            channel: Channel::new(1_000),
+            revoke_at,
+            leave_at,
+            reads: 0,
+        };
+        // The mention is 500 messages back: about 42 pages of search.
+        let found = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(asker_standing(&mut f, BOT, [3; 16], id(500)));
+        found.map(|(asker, version, _)| (asker, version))
+    }
+
+    #[test]
+    fn a_mention_far_back_is_decided_on_rights_read_after_the_search() {
+        // Unchanged: authorized, at the version read after the search.
+        assert_eq!(decide(None, None), Ok((ASKER, 2)));
+        // Revoked, or the asker left, while the search was on page 10.
+        assert_eq!(decide(Some(10), None), Err(personal::ACCESS_DENIED));
+        assert_eq!(decide(None, Some(10)), Err(personal::ACCESS_DENIED));
     }
 }
