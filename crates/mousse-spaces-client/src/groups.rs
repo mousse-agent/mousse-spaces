@@ -702,6 +702,37 @@ async fn create(profile: &mut Profile, input: &str) -> Result<Value> {
     }
 }
 
+/// `groups.list` names a discovered hosted Group by a handle of its own until
+/// this device enrolls in it (`groups.info`, `groups.open` or `groups.watch`),
+/// and by its binding's handle after. Once enrolled, every op takes either:
+/// the listed handle in `groupId` becomes the binding's. Nothing is enrolled
+/// here, and any other handle is left as it is. `None` when nothing changes.
+fn bind_named(profile: &Profile, input: &str) -> Option<String> {
+    if !profile.hosted_visible {
+        return None;
+    }
+    let mut value = serde_json::from_str::<Value>(input).ok()?;
+    let handle = value.get("groupId")?.as_str()?;
+    let bound = bound_handle(profile, handle);
+    if bound == handle {
+        return None;
+    }
+    value["groupId"] = json!(bound);
+    Some(value.to_string())
+}
+
+/// The binding a discovered handle names once this device has enrolled in
+/// its Group, without enrolling; otherwise `handle` itself.
+pub(crate) fn bound_handle(profile: &Profile, handle: &str) -> String {
+    profile
+        .groups
+        .iter()
+        .find(|g| {
+            g.hosted().is_some() && hosted::discovered_handle(profile.profile_id, g.group) == handle
+        })
+        .map_or_else(|| handle.to_owned(), |g| g.handle.clone())
+}
+
 pub(crate) async fn dispatch(profile: &mut Profile, op: Operation, input: &str) -> Result<Value> {
     // Setup (protect, connect, confirm, status) works before the first
     // trusted server: connect answers `new` and confirm needs a trusted
@@ -734,6 +765,8 @@ pub(crate) async fn dispatch(profile: &mut Profile, op: Operation, input: &str) 
             }
         }
     }
+    let bound = bind_named(profile, input);
+    let input = bound.as_deref().unwrap_or(input);
     match op {
         Operation::List => list(profile, object(input)?).await,
         Operation::Info => {
@@ -1278,7 +1311,7 @@ pub(crate) async fn announce_drafts(profile: &mut Profile, group: &str) -> Resul
 }
 
 pub(crate) async fn watch(profile: &mut Profile, input: &str) -> Result<(Value, Watch)> {
-    let req: WatchRequest = object(input)?;
+    let mut req: WatchRequest = object(input)?;
     let channels = req
         .channel_ids
         .iter()
@@ -1310,6 +1343,11 @@ pub(crate) async fn watch(profile: &mut Profile, input: &str) -> Result<(Value, 
     let cursor_map = parse_map(req.cursors)?;
     let read_marks = parse_map(req.read_marks)?;
     let last_revision = req.revision.as_deref().map(counter).transpose()?;
+    // Watching opens the Group: a discovered one is enrolled, as by
+    // `groups.open`, once the request is known to be well formed.
+    if profile.hosted_visible {
+        req.group_id = hosted::resolve_or_enroll_discovered(profile, &req.group_id)?;
+    }
     let hosted_renewal = {
         let entry = profile
             .groups

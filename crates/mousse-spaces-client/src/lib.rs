@@ -499,6 +499,12 @@ impl Profile {
         let _ = tokio::time::timeout(Duration::from_secs(20), all).await;
     }
 
+    /// The Group handle a watch of `handle` runs under: a discovered hosted
+    /// Group's listed handle names its binding once this device enrolled.
+    pub fn watched_handle(&self, handle: &str) -> String {
+        groups::bound_handle(self, handle)
+    }
+
     /// Start a `groups.watch`: subscribe to channels of one Group from their
     /// current heads. Drive the returned [`Watch`] for `groups.changed` events.
     pub async fn watch(&mut self, input: &str) -> Result<(Value, Watch)> {
