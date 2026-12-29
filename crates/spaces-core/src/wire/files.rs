@@ -210,6 +210,17 @@ impl MessageFiles {
             fallback,
         })
     }
+    /// The files of a record this server verified when it stored it, in
+    /// order, for reading by index. Never for a record from elsewhere: it
+    /// checks neither the signature nor the message.
+    pub fn stored_files(raw: &[u8]) -> Result<Vec<File>> {
+        let env = SignedEnvelope::decode(raw).map_err(|_| Invalid)?;
+        let mut f = Fields::decode(&env.record)?;
+        ensure(f.text(1)? == DOMAIN && f.uint(2)? == 1)?;
+        let _: (Id, Id, Id, Hash) = (f.fixed(3)?, f.fixed(4)?, f.fixed(5)?, f.fixed(6)?);
+        public(&mut f, 7)?;
+        f.array(8)?.into_iter().map(File::decode).collect()
+    }
     /// SHA-256 of a signed file record's content (name, type, size and
     /// hash of each file, in order, and everything else it binds), not of
     /// its signature. A retry re-signs the same record, and a platform
