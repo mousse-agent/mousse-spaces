@@ -423,7 +423,8 @@ pub(crate) fn stored_digest(db: &Connection, message: Id) -> Result<Option<Hash>
             |r| r.get(0),
         )
         .optional()?;
-    Ok(raw.map(|raw| MessageFiles::digest(&raw)))
+    raw.map(|raw| MessageFiles::digest(&raw).map_err(|_| Error::Invalid))
+        .transpose()
 }
 
 /// Move the uploads to a just inserted message, in the send transaction.

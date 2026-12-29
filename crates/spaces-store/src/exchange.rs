@@ -1423,7 +1423,9 @@ impl Session<'_> {
             .transpose()?;
         let files_digest = files
             .as_ref()
-            .map(|f| spaces_core::wire::files::MessageFiles::digest(f.signed));
+            .map(|f| spaces_core::wire::files::MessageFiles::digest(f.signed))
+            .transpose()
+            .map_err(|_| Error::Request)?;
         let annotation = meta
             .map(|raw| spaces_core::wire::legacy::meta(raw, &m, digest))
             .transpose()

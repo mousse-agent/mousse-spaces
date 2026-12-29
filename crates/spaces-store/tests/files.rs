@@ -540,3 +540,78 @@ fn no_quota_refuses_file_bytes_and_usage_still_counts_them() {
     upload(&jo, g.general, "p.jpg", &a, t);
     assert!(store.usage(g.group).unwrap().logical_bytes >= before + a.len() as u64);
 }
+
+#[test]
+fn a_retry_with_new_upload_ids_answers_the_first_receipt_and_only_the_record_counts() {
+    let root = tempfile::tempdir().unwrap();
+    let mut store = Service::open(root.path()).unwrap();
+    let g = setup(&mut store);
+    let jo = store.session(g.group, &key(2)).unwrap();
+    let t = now();
+    let (a, b) = (photo(), b"second".to_vec());
+    let ua = upload(&jo, g.general, "a.jpg", &a, t);
+    let ub = upload(&jo, g.general, "b.txt", &b, t);
+    let signed = message(&g, g.general, 3, "two", t);
+    let files = record(&signed, &[("a.jpg", &a), ("b.txt", &b)], false);
+    let first = jo.send_files(&signed, None, &files, &[ua, ub], t).unwrap();
+    // After a restart the sender uploads the same bytes again under new IDs,
+    // and signs the same record again: the first receipt, before any upload
+    // is looked at. IDs the server never saw are not looked at either.
+    let ua2 = upload(&jo, g.general, "a.jpg", &a, t);
+    assert_ne!(ua2, ua);
+    let resigned = record(&signed, &[("a.jpg", &a), ("b.txt", &b)], false);
+    assert_eq!(
+        jo.send_files(&signed, None, &resigned, &[ua2, [0xee; 16]], t + 1)
+            .unwrap(),
+        first
+    );
+    assert_eq!(jo.history(g.general, None, 12).unwrap().rows.len(), 1);
+    // The new upload stays unattached and resumable.
+    let again = jo
+        .file_begin(g.general, "a.jpg", "image/jpeg", a.len() as u64, sha(&a), t)
+        .unwrap();
+    assert!(again.id == ua2 && again.complete);
+    // Another order, name or fallback flag is another record: id_conflict.
+    for other in [
+        record(&signed, &[("b.txt", &b), ("a.jpg", &a)], false),
+        record(&signed, &[("a.jpg", &a), ("c.txt", &b)], false),
+    ] {
+        assert!(matches!(
+            jo.send_files(&signed, None, &other, &[ua2, ub], t),
+            Err(Policy(Conflict))
+        ));
+    }
+}
+
+#[test]
+fn an_empty_file_is_complete_at_begin_and_sends_and_reads_with_no_part() {
+    let root = tempfile::tempdir().unwrap();
+    let mut store = Service::open(root.path()).unwrap();
+    let g = setup(&mut store);
+    let jo = store.session(g.group, &key(2)).unwrap();
+    let owner = store.session(g.group, &key(1)).unwrap();
+    let t = now();
+    let up = jo
+        .file_begin(g.general, "empty.txt", "text/plain", 0, sha(b""), t)
+        .unwrap();
+    assert_eq!((up.offset, up.complete), (0, true));
+    // Beginning it again answers the same upload, still complete.
+    let again = jo
+        .file_begin(g.general, "empty.txt", "text/plain", 0, sha(b""), t)
+        .unwrap();
+    assert_eq!(again, up);
+    // No part fits an empty file.
+    assert!(matches!(
+        jo.file_part(up.id, 0, b"x", t),
+        Err(Error::Request)
+    ));
+    let signed = message(&g, g.general, 3, &fallback_text(1), t);
+    let files = record(&signed, &[("empty.txt", b"")], true);
+    jo.send_files(&signed, None, &files, &[up.id], t).unwrap();
+    let read = owner.file_read(g.general, [3; 16], 0, 0, t).unwrap();
+    assert_eq!(
+        (read.offset, read.size, read.data.len(), read.more),
+        (0, 0, 0, false)
+    );
+    assert_eq!(read.sha256, sha(b""));
+}
