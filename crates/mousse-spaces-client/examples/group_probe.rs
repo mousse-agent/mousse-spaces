@@ -82,7 +82,9 @@ async fn target(p: &mut Profile, space: Option<&str>) -> Result<Value, String> {
 /// the `open` pass comes through `groups.info` and the invite reuses it.
 async fn invite(p: &mut Profile, group: Value) -> mousse_spaces_client::Result<Value> {
     let id = json!({"groupId":group["groupId"]}).to_string();
-    p.plus_request("groups.info", &id, post).await?;
+    // A discovered Group enrolls on `groups.info`, which answers with the
+    // enrolled `groupId`; only `info` and `open` accept the discovered one.
+    let group = p.plus_request("groups.info", &id, post).await?;
     let expires = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
@@ -271,6 +273,8 @@ async fn join(p: &mut Profile, locator: &str) -> Result<Value, String> {
 async fn show(p: &mut Profile, group: Value) -> mousse_spaces_client::Result<Value> {
     let id = json!({"groupId":group["groupId"]}).to_string();
     let info = p.plus_request("groups.info", &id, post).await?;
+    // A discovered Group enrolls here: use the enrolled `groupId` it answers.
+    let group = json!({"groupId":info["groupId"]});
     let admin = matches!(info["role"].as_str(), Some("owner" | "admin"));
     let (mut read, mut write) = (vec![], vec![]);
     for channel in info["channels"].as_array().into_iter().flatten() {
