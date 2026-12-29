@@ -1382,6 +1382,7 @@ fn served(kind: &str) -> bool {
         kind,
         "hello"
             | "auth"
+            | "list.part"
             | "command"
             | "command.part"
             | "status"
@@ -1513,7 +1514,7 @@ mod tests {
         ] {
             assert!(served(kind), "{kind}");
         }
-        assert!(served("auth") && served("device.list"));
+        assert!(served("auth") && served("device.list") && served("list.part"));
         assert!(!served("account.unknown") && !served(""));
     }
     use tokio::time::Instant;
