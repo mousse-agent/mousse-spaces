@@ -407,3 +407,84 @@ async fn upload_names_go_with_the_receipt_and_later_retries_need_no_server() {
     let mina = open();
     assert_eq!(names(&mina, MARK), 0);
 }
+
+/// `groups.files.read` with `botId`: the bot this profile runs reads the
+/// files of the message that mentions it, and no other message's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_bot_reads_through_the_bridge_only_the_files_of_its_mention() {
+    let data = tempfile::tempdir().unwrap();
+    let mut store = Service::open(data.path()).unwrap();
+    let g = store
+        .create(&key(3), [1; 16], "Harbour Bakery", "Mina")
+        .unwrap();
+    drop(store);
+    let (endpoint, stop, server) = serve(Service::open(data.path()).unwrap()).await;
+    let root = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    common::protect(root.path(), 0o700);
+    let mut mina = Profile::open(
+        root.path(),
+        [9; 16],
+        endpoint.clone(),
+        vec![Enrollment {
+            group: g.group,
+            signer: Box::new(key(3)),
+        }],
+    )
+    .unwrap();
+    let general = hex::encode(g.general);
+    let listed = call(&mut mina, Operation::List, json!({})).await.unwrap();
+    let handle = listed["groups"][0]["groupId"].as_str().unwrap().to_owned();
+    // As the personal-bot tests do: a live watch and her seal key first.
+    let watch = json!({"groupId": handle, "channelIds": [general]}).to_string();
+    let (_, _watch) = super::watch(&mut mina, &watch).await.unwrap();
+    call(
+        &mut mina,
+        Operation::PrivateChannels,
+        json!({"groupId": handle}),
+    )
+    .await
+    .unwrap();
+    let (bot, _) =
+        super::approvals_live::admit_personal(&mut mina, &handle, &general, "notes").await;
+    let bot = hex::encode(bot);
+
+    let bytes = b"the plan".to_vec();
+    let mut sent = Vec::new();
+    for (token, name, mentions) in [
+        ("asked", "asked.png", vec![bot.clone()]),
+        ("other", "other.png", vec![]),
+    ] {
+        let up = upload(&mut mina, &handle, &general, name, &bytes).await;
+        let receipt = call(
+            &mut mina,
+            Operation::Send,
+            json!({"groupId": handle, "channelId": general, "clientMessageId": token,
+                "text": "look", "mentions": mentions, "files": [up]}),
+        )
+        .await
+        .unwrap();
+        sent.push(receipt["messageId"].clone());
+    }
+    let read = |message: &Value| {
+        json!({"groupId": handle, "channelId": general, "messageId": message,
+            "index": 0, "offset": "0", "botId": bot})
+    };
+    let asked = call(&mut mina, Operation::FilesRead, read(&sent[0]))
+        .await
+        .unwrap();
+    assert_eq!(
+        super::files::decode(asked["data"].as_str().unwrap()).unwrap(),
+        bytes
+    );
+    assert_eq!(
+        call(&mut mina, Operation::FilesRead, read(&sent[1])).await,
+        Err("access_denied")
+    );
+    // Mina herself reads both.
+    let mut own = read(&sent[1]);
+    own.as_object_mut().unwrap().remove("botId");
+    assert!(call(&mut mina, Operation::FilesRead, own).await.is_ok());
+    stop.send(()).unwrap();
+    server.await.unwrap().unwrap();
+}
