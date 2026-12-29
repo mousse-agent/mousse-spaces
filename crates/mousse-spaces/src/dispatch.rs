@@ -595,6 +595,76 @@ impl std::fmt::Display for Gone {
 }
 impl std::error::Error for Gone {}
 
+/// Encoded bytes of one `reactions` or `react` reply body, leaving room for
+/// the frame around it.
+const REACTION_PAGE: usize = wire::FRAME - 2048;
+
+/// As many whole messages as fit `budget` bytes, in the order asked, then
+/// the start of the next one by its rows, with where to go on. Each message
+/// is read in one transaction; the client checks its version across pages.
+pub(crate) fn reaction_page(
+    session: &spaces_store::RemoteSession<'_>,
+    read: &wire::reactions::Read,
+    budget: usize,
+    now: u64,
+) -> Result<wire::reactions::Page> {
+    use wire::reactions::{Entry, Page, EMOJI_BYTES, ENTRY_BYTES, PAGE_BYTES, ROW_BYTES};
+    let mut used = PAGE_BYTES;
+    let mut entries = Vec::new();
+    for (i, &message) in read.messages.iter().enumerate() {
+        let skip = if i == 0 { read.skip } else { 0 };
+        let room = budget.saturating_sub(used + ENTRY_BYTES);
+        if room < EMOJI_BYTES + ROW_BYTES {
+            return Ok(Page {
+                entries,
+                next: Some((message, skip)),
+            });
+        }
+        let take = u64::try_from(room / ROW_BYTES).unwrap_or(u64::MAX);
+        let Some(page) = session.reaction_rows(read.channel, message, skip, take, now)? else {
+            continue;
+        };
+        used += ENTRY_BYTES;
+        let mut taken = 0;
+        let mut last: Option<&str> = None;
+        for (emoji, _) in &page.rows {
+            let cost = ROW_BYTES + if last == Some(emoji) { 0 } else { EMOJI_BYTES };
+            if used + cost > budget {
+                break;
+            }
+            used += cost;
+            last = Some(emoji);
+            taken += 1;
+        }
+        let whole = taken == page.rows.len() && !page.more;
+        // A later message with no row that fits starts the next page.
+        if !whole && taken == 0 && skip == 0 {
+            return Ok(Page {
+                entries,
+                next: Some((message, 0)),
+            });
+        }
+        let mut rows = page.rows;
+        rows.truncate(taken);
+        entries.push(Entry {
+            message,
+            version: page.version,
+            reactions: spaces_store::group_reaction_rows(rows),
+        });
+        if !whole {
+            let given = skip + u64::try_from(taken).unwrap_or(u64::MAX);
+            return Ok(Page {
+                entries,
+                next: Some((message, given)),
+            });
+        }
+    }
+    Ok(Page {
+        entries,
+        next: None,
+    })
+}
+
 fn reaction_entry(r: spaces_store::Reactions) -> wire::reactions::Entry {
     wire::reactions::Entry {
         message: r.message,
@@ -1605,14 +1675,7 @@ impl Engine {
                     }
                     "reactions" => {
                         let read = wire::reactions::Read::decode(&r.body)?;
-                        let found = session.reactions(read.channel, &read.messages, now)?;
-                        let entries: Vec<_> = found.into_iter().map(reaction_entry).collect();
-                        let body = wire::reactions::encode_entries(&entries);
-                        // Refused rather than cut short; fewer IDs fit.
-                        if body.len() > wire::FRAME - 1024 {
-                            return Err(spaces_core::Error::Limit.into());
-                        }
-                        body
+                        reaction_page(&session, &read, REACTION_PAGE, now)?.encode()
                     }
                     "react" => {
                         let react = wire::reactions::React::decode(&r.body)?;
@@ -1624,10 +1687,13 @@ impl Engine {
                         )?;
                         let entry = reaction_entry(found.ok_or(Gone)?);
                         let body = entry.encode();
-                        if body.len() > wire::FRAME - 1024 {
-                            return Err(spaces_core::Error::Limit.into());
+                        // Too many people for one frame: the client reads
+                        // them by `reactions`, which pages.
+                        if body.len() > REACTION_PAGE {
+                            entry.encode_react(true)
+                        } else {
+                            body
                         }
-                        body
                     }
                     "history" => {
                         let mut f = Fields::decode(&r.body)?;
