@@ -320,6 +320,12 @@ pub enum Login {
     },
     /// A new key redeems a device ticket of an account computer.
     DeviceTicket(account::Redeem),
+    /// An account device opens with the newest Plus list naming it (F3):
+    /// renewal and recovery from suspension in one path.
+    AccountOpen(account::Refresh),
+    /// Revoke the device a signed revoke statement names. The proof's key
+    /// may be any key: the statement is the authority. Never opens a session.
+    RevokeStatement(account::Revocation),
 }
 impl Login {
     pub fn request_kind(&self) -> &'static str {
@@ -347,6 +353,8 @@ impl Login {
             Self::ManagedPending { cancel: true, .. } => "pending.cancel",
             Self::TicketChallenge { .. } => "ticket.challenge",
             Self::DeviceTicket(_) => "device.ticket",
+            Self::AccountOpen(_) => "account.open",
+            Self::RevokeStatement(_) => "revoke.statement",
         }
     }
     /// The account-device fields a login carries, signed by digest.
@@ -356,6 +364,8 @@ impl Login {
                 Some(account::challenge_payload(member, ticket))
             }
             Self::DeviceTicket(r) => Some(r.encode()),
+            Self::AccountOpen(r) => Some(r.encode()),
+            Self::RevokeStatement(r) => Some(r.encode()),
             _ => None,
         }
     }
@@ -525,6 +535,12 @@ impl Proof {
             }
             ("device.ticket", Some(_)) => {
                 Login::DeviceTicket(account::Redeem::decode(&f.bytes(15)?)?)
+            }
+            ("account.open", Some(_)) => {
+                Login::AccountOpen(account::Refresh::decode(&f.bytes(15)?)?)
+            }
+            ("revoke.statement", Some(_)) => {
+                Login::RevokeStatement(account::Revocation::decode(&f.bytes(15)?)?)
             }
             (kind @ ("pending.status" | "pending.cancel"), Some(_)) => {
                 let id = f.fixed(8)?;
