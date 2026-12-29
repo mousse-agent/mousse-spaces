@@ -2585,6 +2585,111 @@ fn count(dir: &Path, sql: &str) -> i64 {
         .unwrap()
 }
 
+/// A message from someone with this client session.
+async fn say(c: &mut spaces_client::Client<'_>, channel: [u8; 16], text: &str) {
+    let draft = c.prepare(channel, text).unwrap();
+    c.transmit(&draft)
+        .await
+        .unwrap()
+        .acknowledge()
+        .await
+        .unwrap();
+}
+
+/// What this profile sent itself is never unread for it; what someone else
+/// wrote, and what its own bot replied, is. The count stays after a restart,
+/// and a send whose receipt was lost counts until a retry recovers it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn own_sends_are_not_unread_but_others_and_bots_are() {
+    let profile = tempfile::tempdir().unwrap();
+    let dir = profile.path();
+    #[cfg(unix)]
+    protect(dir, 0o700);
+    let root = tempfile::tempdir().unwrap();
+    let mut store = Service::open(root.path()).unwrap();
+    let g = store.create(&key(3), [1; 16], "Atlas", "Mina").unwrap();
+    let admit = Command::Admit {
+        display: "Jo".into(),
+        key: key(4).public_key(),
+        admin: false,
+    };
+    store
+        .session(g.group, &key(3))
+        .unwrap()
+        .apply([2; 16], 1, admit)
+        .unwrap();
+    let (e, stop, task) = serve(store).await;
+    provision(dir, &e, 9, &[(g.group, 3)]);
+    let mut p = Pipe::start(dir);
+    p.hello();
+    let handle = p.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
+    let info = p.call("groups.info", &json!({"groupId":handle}))["result"].clone();
+    let register = json!({"groupId":handle,"opId":"bot-1","expectedRevision":info["revision"],
+        "name":"Helper"});
+    let bot = p.call("groups.bots.register", &register)["result"]["botId"].clone();
+    let feed = json!({"groupId":handle,"botId":bot});
+    assert!(p.call("groups.bots.mentions", &feed)["result"].is_object());
+    answer_everyone(&mut p, &handle, &bot);
+    let general = hex::encode(g.general);
+    let target = json!({"groupId":handle,"channelId":general});
+    let unread = |p: &mut Pipe| p.call("groups.channels.info", &target)["result"]["unread"].clone();
+    let send = |p: &mut Pipe, id: &str| {
+        let send = json!({"groupId":handle,"channelId":general,"clientMessageId":id,
+            "text":"mine","mentions":[]});
+        p.call("groups.send", &send)
+    };
+    let mut jo = e.open(&key(4), g.group).await.unwrap();
+
+    assert!(p.call("groups.open", &target)["result"].is_object());
+    assert!(send(&mut p, "own-1")["result"].is_object());
+    assert_eq!(unread(&mut p), 0);
+    // Someone else's message stays unread through an own send after it.
+    say(&mut jo, g.general, "one").await;
+    assert_eq!(unread(&mut p), 1);
+    assert!(send(&mut p, "own-2")["result"].is_object());
+    assert_eq!(unread(&mut p), 1);
+    say(&mut jo, g.general, "two").await;
+    assert_eq!(unread(&mut p), 2);
+    // A mention is an own send; the bot's reply to it is not.
+    let asked = mention(&mut p, &handle, &general, &bot, "ask-1");
+    assert_eq!(unread(&mut p), 2);
+    let reply = json!({"groupId":handle,"botId":bot,"opId":"reply-1","channelId":general,
+        "text":"On it","replyTo":asked});
+    assert!(p.call("groups.bots.reply", &reply)["result"].is_object());
+    assert_eq!(unread(&mut p), 3);
+
+    let mut p = reopen(p, dir);
+    assert_eq!(unread(&mut p), 3);
+    let listed = p.call("groups.list", &json!({}));
+    assert_eq!(listed["result"]["groups"][0]["channels"][0]["unread"], 3);
+    let info = p.call("groups.info", &json!({"groupId":handle}));
+    assert_eq!(info["result"]["channels"][0]["unread"], 3);
+    assert!(p.call("groups.open", &target)["result"].is_object());
+    assert_eq!(unread(&mut p), 0);
+
+    // The server takes the send but its receipt is lost here: until a retry
+    // brings it back, this device cannot tell the message is its own.
+    close(p);
+    lose(dir, "seq", "drafts");
+    let mut p = Pipe::start(dir);
+    p.hello();
+    assert_eq!(send(&mut p, "own-3")["error"], "storage_unavailable");
+    assert_eq!(unread(&mut p), 1);
+    close(p);
+    database(dir).execute_batch("DROP TRIGGER lost").unwrap();
+    let mut p = Pipe::start(dir);
+    p.hello();
+    assert_eq!(send(&mut p, "own-3")["result"]["sequence"], "7");
+    assert_eq!(unread(&mut p), 0);
+    say(&mut jo, g.general, "three").await;
+    assert_eq!(unread(&mut p), 1);
+
+    drop(jo);
+    close(p);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_full_mention_page_is_cut_to_fit_one_frame() {
     let profile = tempfile::tempdir().unwrap();
