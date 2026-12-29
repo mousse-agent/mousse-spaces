@@ -428,7 +428,7 @@ one per socket and allow for each open database and its `-wal` and `-shm`
 files. If the system runs out of descriptors, new sockets wait and connected
 devices stay. A socket has no limit on how many requests it sends; it has one
 outstanding request at a time, a 60-second idle timeout and a 5-second write timeout.
-It caps creation at 64 catalog entries. A Group has no limit on people, bots,
+A server takes any number of Groups. A Group has no limit on people, bots,
 devices, messages or live invites. A Group can be written in for as long as
 the disk has room, with or without a host policy: the policy is reported,
 never enforced. Up to 4,096 applications may wait for a decision at once. Denial or cancellation frees

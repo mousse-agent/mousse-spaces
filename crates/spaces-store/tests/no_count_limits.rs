@@ -1,8 +1,13 @@
-//! A Group takes any number of channels. Each test
+//! A Group, and a server, take any number of channels and Groups. Each test
 //! goes past a number the store used to stop at and checks that
 //! authorization still refuses whom it refused before.
 use rusqlite::{params, Connection};
-use spaces_core::{Command::*, Error::*, Id, Selection};
+use spaces_core::{
+    wire::{Action, Challenge, Frame, Login, Mutation, Owner, Proof},
+    Command::*,
+    Error::*,
+    Id, Selection,
+};
 use spaces_store::{Error::Policy, Service, SoftwareKey};
 use std::path::Path;
 
@@ -150,4 +155,75 @@ fn a_group_takes_any_number_of_channels() {
         Err(Policy(Denied))
     ));
     assert_eq!(channels(root.path(), g.group), 603);
+}
+
+fn creator_proof(creator: &SoftwareKey, login: Login) -> Proof {
+    let challenge = Challenge {
+        client: [1; 32],
+        nonce: [2; 32],
+        expires: 60_000,
+    };
+    let frame = Frame {
+        kind: login.request_kind().into(),
+        id: [3; 16],
+        group: None,
+        body: login.body(&challenge, None, [3; 16], creator),
+    };
+    Proof::verify(&frame, challenge, 1).unwrap()
+}
+
+fn create(creator: &SoftwareKey, owner: &SoftwareKey, n: u64) -> Vec<u8> {
+    let op = op(n);
+    Mutation {
+        op,
+        revision: None,
+        action: Action::Create(Owner::new(op, format!("Group {n}"), "Mina".into(), owner)),
+    }
+    .signed(creator, None, None, 60_000)
+}
+
+/// The old limit refused a signed create once the catalog held 64 Groups.
+#[test]
+fn a_server_takes_any_number_of_signed_creates() {
+    let root = tempfile::tempdir().unwrap();
+    let mut store = Service::open(root.path()).unwrap();
+    for n in 0..64u64 {
+        store
+            .create(&key(0), op(n), &format!("Local {n}"), "Mina")
+            .unwrap();
+    }
+    let creator = key(1);
+    let proof = creator_proof(&creator, Login::Creator);
+    let mut made = Vec::new();
+    for n in 1000..1070u64 {
+        let raw = create(&creator, &key(2), n);
+        let g = store
+            .create_signed(&proof, creator.public_key(), &raw, 1)
+            .unwrap();
+        // A retry returns the same Group.
+        if n == 1000 {
+            let again = store
+                .create_signed(&proof, creator.public_key(), &raw, 2)
+                .unwrap();
+            assert_eq!(again, g);
+        }
+        made.push(g);
+    }
+    assert_eq!(made.len(), 70);
+    let last = made.last().unwrap();
+    assert!(store.session(last.group, &key(2)).is_ok());
+
+    // Only the creator, with its own login and signature.
+    let other = key(3);
+    let raw = create(&other, &key(2), 2000);
+    assert!(matches!(
+        store.create_signed(&proof, creator.public_key(), &raw, 1),
+        Err(Policy(Denied))
+    ));
+    let theirs = creator_proof(&other, Login::Creator);
+    let raw = create(&creator, &key(2), 2001);
+    assert!(matches!(
+        store.create_signed(&theirs, creator.public_key(), &raw, 1),
+        Err(Policy(Denied))
+    ));
 }
