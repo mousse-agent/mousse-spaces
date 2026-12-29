@@ -679,6 +679,104 @@ async fn a_replayed_receipt_needs_current_access_and_the_same_account_and_payloa
     server.await.unwrap().unwrap();
 }
 
+/// A pending file send the server committed, its receipt never saved here,
+/// is refused once the sender is taken out of the channel: no receipt is
+/// given or saved, and the channel still holds the one message.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pending_resend_after_access_is_revoked_stays_denied() {
+    let data = tempfile::tempdir().unwrap();
+    let mut store = Service::open(data.path()).unwrap();
+    let g = store.create(&key(3), [1; 16], "Atlas", "Mina").unwrap();
+    let mina_session = store.session(g.group, &key(3)).unwrap();
+    let jo = mina_session
+        .apply(
+            [2; 16],
+            1,
+            Command::Admit {
+                display: "Jo".into(),
+                key: key(4).public_key(),
+                admin: false,
+            },
+        )
+        .unwrap()
+        .id;
+    let design = mina_session
+        .apply(
+            [3; 16],
+            2,
+            Command::Create(Selection {
+                name: "Design".into(),
+                members: vec![g.owner, jo],
+                bots: vec![],
+            }),
+        )
+        .unwrap()
+        .id;
+    drop(store);
+    let (endpoint, stop, server) = serve(Service::open(data.path()).unwrap()).await;
+    let root = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    common::protect(root.path(), 0o700);
+    let mut jo_p = Profile::open(
+        root.path(),
+        [8; 16],
+        endpoint.clone(),
+        vec![Enrollment {
+            group: g.group,
+            signer: Box::new(key(4)),
+        }],
+    )
+    .unwrap();
+    let design_hex = hex::encode(design);
+    let listed = call(&mut jo_p, Operation::List, json!({})).await.unwrap();
+    let handle = listed["groups"][0]["groupId"].as_str().unwrap().to_owned();
+    let send = |uploads: Vec<&str>| {
+        json!({"groupId": handle, "channelId": design_hex, "clientMessageId": "p-1",
+            "text": "", "mentions": [], "files": uploads})
+    };
+    let a = upload(&mut jo_p, &handle, &design_hex, "a.png", b"a").await;
+    jo_p.db
+        .execute_batch(
+            "CREATE TRIGGER interrupt_ack BEFORE UPDATE OF seq ON drafts
+             BEGIN SELECT RAISE(ABORT,'interrupted'); END;",
+        )
+        .unwrap();
+    assert_eq!(
+        call(&mut jo_p, Operation::Send, send(vec![&a])).await,
+        Err("storage_unavailable")
+    );
+    jo_p.db.execute_batch("DROP TRIGGER interrupt_ack").unwrap();
+
+    let owner_key = key(3);
+    let mut mina = endpoint.open(&owner_key, g.group).await.unwrap();
+    let narrowed = Action::UpdateChannel(
+        design,
+        Selection {
+            name: "Design".into(),
+            members: vec![g.owner],
+            bots: vec![],
+        },
+    );
+    mina.command([9; 16], narrowed).await.unwrap();
+    for _ in 0..2 {
+        assert_eq!(
+            call(&mut jo_p, Operation::Send, send(vec![&a])).await,
+            Err("access_denied")
+        );
+    }
+    let saved: Option<i64> = jo_p
+        .db
+        .query_row("SELECT seq FROM drafts WHERE client_id='p-1'", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(saved, None, "no receipt saved");
+    let mut reader = endpoint.open(&owner_key, g.group).await.unwrap();
+    assert_eq!(reader.history(design, None).await.unwrap().rows.len(), 1);
+    stop.send(()).unwrap();
+    server.await.unwrap().unwrap();
+}
+
 fn count(p: &Profile, table: &str) -> i64 {
     p.db.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
         .unwrap()
