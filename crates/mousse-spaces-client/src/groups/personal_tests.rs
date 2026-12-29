@@ -753,7 +753,7 @@ fn a_phone_retry_after_a_restart_finds_its_original_bot() {
 }
 
 #[test]
-fn phone_queues_are_bounded_and_reservations_expire_without_extension() {
+fn a_phone_queues_any_number_of_bots_but_one_request_per_bot_and_reservations_expire() {
     let db = db();
     let mut w = World::new();
     let mut input = consent(&mut w, "op1");
@@ -764,16 +764,23 @@ fn phone_queues_are_bounded_and_reservations_expire_without_extension() {
         reserve(&db, &mut w, &phone(1), &input, T0),
         Err(Failure("limit"))
     );
-    for n in 2..=3 {
+    // Well past the old three-request queue: 30 bots wait at once.
+    for n in 2..=30 {
         input.op_id = format!("op{}", n + 1);
         input.mousse_bot_id = format!("bot-{n}");
-        reserve(&db, &mut w, &phone(1), &input, T0).unwrap();
+        assert_eq!(
+            reserve(&db, &mut w, &phone(1), &input, T0).unwrap()["state"],
+            "confirm_on_computer"
+        );
     }
-    input.op_id = "op9".into();
-    input.mousse_bot_id = "bot-9".into();
+    assert_eq!(phone_pending(&db, GROUP, &phone(1)).unwrap().len(), 30);
+    // A revoked phone still gets nothing, however short its queue.
+    block(phone_revoke(&mut fake(&db, &mut w), &phone(2), T0)).unwrap();
+    input.op_id = "op-revoked".into();
+    input.mousse_bot_id = "bot-revoked".into();
     assert_eq!(
-        reserve(&db, &mut w, &phone(1), &input, T0),
-        Err(Failure("limit"))
+        reserve(&db, &mut w, &phone(2), &input, T0),
+        Err(NOT_AVAILABLE)
     );
     // A changed digest under a reserved opId conflicts.
     let mut changed = consent(&mut w, "op1");

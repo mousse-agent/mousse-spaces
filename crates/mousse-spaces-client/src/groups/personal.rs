@@ -520,8 +520,8 @@ impl Origin {
     }
 }
 
-/// Phone requests queue at most one per bot in a Group, and this many in all.
-pub(super) const PHONE_QUEUE: i64 = 3;
+/// A phone queues at most one request per bot in a Group; any number of
+/// bots can wait at once, each until its reservation deadline.
 /// A phone reservation's fixed deadline.
 pub(super) const RESERVATION_MS: u64 = 10 * 60 * 1000;
 const LIMIT: Failure = Failure("limit");
@@ -1175,18 +1175,17 @@ pub(super) async fn phone_reserve<P: Ports>(
     }
     let tx =
         rusqlite::Transaction::new_unchecked(ports.db(), rusqlite::TransactionBehavior::Immediate)?;
-    let (mine_for_bot, mine, joined): (i64, i64, bool) = tx.query_row(
+    let (mine_for_bot, joined): (bool, bool) = tx.query_row(
         "SELECT
-           (SELECT count(*) FROM personal_admissions WHERE origin=?1 AND scope=?2 AND mousse_bot=?3 AND state!='terminal' AND state!='committed'),
-           (SELECT count(*) FROM personal_admissions WHERE origin=?1 AND state!='terminal' AND state!='committed'),
+           EXISTS(SELECT 1 FROM personal_admissions WHERE origin=?1 AND scope=?2 AND mousse_bot=?3 AND state!='terminal' AND state!='committed'),
            EXISTS(SELECT 1 FROM personal_admissions WHERE scope=?2 AND mousse_bot=?3 AND state='committed')",
         params![origin, scope, bot],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
     if joined {
         return Err(NOT_AVAILABLE);
     }
-    if mine_for_bot > 0 || mine >= PHONE_QUEUE {
+    if mine_for_bot {
         return Err(LIMIT);
     }
     tx.execute(
