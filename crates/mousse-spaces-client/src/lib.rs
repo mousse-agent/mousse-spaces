@@ -49,6 +49,7 @@ impl From<Error> for Failure {
             Error::ReadersNotReady => Self("readers_not_ready"),
             Error::ReadersChanged => Self("readers_changed"),
             Error::Blocked => Self("blocked_address"),
+            Error::Gone => Self("gone"),
             Error::StorageUnavailable | Error::Outbox => STORAGE,
             _ => Self("unavailable"),
         }
@@ -227,6 +228,10 @@ pub enum Operation {
     ChannelCreate,
     #[serde(rename = "groups.channels.update")]
     ChannelUpdate,
+    #[serde(rename = "groups.reactions")]
+    Reactions,
+    #[serde(rename = "groups.react")]
+    React,
     #[serde(rename = "groups.history")]
     History,
     #[serde(rename = "groups.permissions")]
@@ -336,7 +341,7 @@ pub const PRIVATE_ONLY: [&str; 8] = [
 ];
 
 /// Every operation, advertised by a version 2 `hello`.
-pub const CAPABILITIES: [&str; 120] = [
+pub const CAPABILITIES: [&str; 122] = [
     "groups.list",
     "groups.info",
     "groups.channels.info",
@@ -401,6 +406,9 @@ pub const CAPABILITIES: [&str; 120] = [
     "groups.channels.create",
     "groups.channels.update",
     "groups.history",
+    // Per Group only where its server echoed `reactions-v1` (`groups.features`).
+    "groups.reactions",
+    "groups.react",
     "groups.permissions",
     "groups.join.preview",
     "groups.join",

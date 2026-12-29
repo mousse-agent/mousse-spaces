@@ -514,6 +514,8 @@ async fn serve(
                                     | Operation::ServersRemove
                                     | Operation::ServerReview
                                     | Operation::ServerTrust
+                                    | Operation::Reactions
+                                    | Operation::React
                             ) =>
                     {
                         p.request(op, input).await.map_err(|e| e.code())
