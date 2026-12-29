@@ -898,6 +898,8 @@ pub(super) async fn mentions(profile: &mut Profile, input: &str) -> Result<Value
             let mut row = json!({"cursor":m.cursor.to_string(),"channelId":hex::encode(m.row.message.channel),
                 "messageId":hex::encode(m.row.message.id),"memberId":hex::encode(m.row.message.member),
                 "sequence":m.row.seq.to_string(),"text":m.row.message.text});
+            // The files of the message that asked this bot (`files-v1`).
+            super::files::annotate(&mut row, m.row.files.as_ref());
             // From a server with roles: whether its author may ask this bot now.
             match &personal {
                 Some(Some((body, live))) => {

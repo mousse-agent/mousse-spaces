@@ -135,6 +135,23 @@ async fn files_through_the_bridge_send_retry_and_read() {
 
     // Jo reads it back in two pieces and checks the hash.
     let mut jo = open(roots[1].path(), 8, 4);
+    let opened = call(
+        &mut jo,
+        Operation::Open,
+        json!({"groupId": handle, "channelId": general}),
+    )
+    .await
+    .unwrap();
+    let row = opened["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["messageId"] == receipt["messageId"])
+        .unwrap()
+        .clone();
+    assert_eq!(row["fallback"], json!(true));
+    assert_eq!(row["files"][0]["name"], json!("plan.png"));
+    assert_eq!(row["files"][0]["size"], json!(bytes.len().to_string()));
     let message = receipt["messageId"].as_str().unwrap().to_owned();
     let mut got = Vec::new();
     loop {

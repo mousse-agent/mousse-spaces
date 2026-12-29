@@ -15,7 +15,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use spaces_core::{
-    wire::files::{fallback_text, valid_name, valid_type, File, CHUNK},
+    wire::files::{fallback_text, valid_name, valid_type, File, MessageFiles, CHUNK},
     Id,
 };
 
@@ -186,6 +186,30 @@ pub(super) async fn read(profile: &mut Profile, input: &str) -> Result<Value> {
         json!({"offset":out.offset.to_string(),"size":out.size.to_string(),
         "sha256":hex::encode(out.sha256),"data":encode(&out.data),"more":out.more}),
     )
+}
+
+/// `files` and, when the text is the fallback line, `fallback` on a message
+/// of `groups.open`, `groups.history` or `groups.bots.mentions`. The record
+/// was verified against its message, names included (no path, no control
+/// character), when the row was read.
+pub(super) fn annotate(message: &mut Value, files: Option<&MessageFiles>) {
+    let Some(record) = files else {
+        return;
+    };
+    message["files"] = Value::Array(
+        record
+            .files
+            .iter()
+            .enumerate()
+            .map(|(index, f)| {
+                json!({"index":index,"name":f.name,"type":f.r#type,"size":f.size.to_string(),
+                    "sha256":hex::encode(f.sha256)})
+            })
+            .collect(),
+    );
+    if record.fallback {
+        message["fallback"] = json!(true);
+    }
 }
 
 /// The files of a send, from uploads begun here in this Group and channel,

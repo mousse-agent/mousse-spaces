@@ -454,6 +454,7 @@ fn message_json(row: &spaces_client::Row, include_meta: bool, sent: Option<&&str
     if let Some(token) = sent {
         message["clientMessageId"] = json!(token);
     }
+    files::annotate(&mut message, row.files.as_ref());
     if include_meta {
         if let Some(meta) = &row.meta {
             if let Some(bot) = meta.bot {
