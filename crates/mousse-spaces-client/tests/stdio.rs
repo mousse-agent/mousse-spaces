@@ -279,9 +279,10 @@ async fn pinned_child_reconciles_lost_reply_and_rechecks_access() {
     assert_eq!(receipt["result"]["sequence"], "1");
     assert_eq!(receipt["result"]["messageId"], message);
     assert_eq!(p.call("groups.send", &request)["result"], receipt["result"]);
+    // The profile's own send is never unread for it.
     assert_eq!(
         p.call("groups.channels.info", &target)["result"]["unread"],
-        1
+        0
     );
     let opened = p.call("groups.open", &target);
     assert_eq!(

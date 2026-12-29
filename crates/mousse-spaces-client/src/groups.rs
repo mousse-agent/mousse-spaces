@@ -186,6 +186,25 @@ fn awaiting_baseline(db: &Connection, handle: &str) -> Result<bool> {
     )?)
 }
 
+/// How many of the messages after `read` this device sent itself, by the
+/// sequences the server acknowledged. A send without a receipt yet is not
+/// known here, and still counts as unread until its receipt is.
+fn own_sends(db: &Connection, handle: &str, c: &ChannelSummary, read: u64) -> Result<u64> {
+    if c.head <= read {
+        return Ok(0);
+    }
+    let (Ok(after), Ok(head)) = (i64::try_from(read), i64::try_from(c.head)) else {
+        return Ok(0);
+    };
+    let own: i64 = db.query_row(
+        "SELECT count(DISTINCT seq) FROM drafts
+         WHERE scope=? AND channel=? AND seq>? AND seq<=?",
+        params![handle, c.id, after, head],
+        |row| row.get(0),
+    )?;
+    Ok(u64::try_from(own).unwrap_or(0))
+}
+
 fn summary(db: &Connection, handle: &str, c: &ChannelSummary) -> Result<Value> {
     let mut seen: Option<i64> = db
         .query_row(
@@ -206,9 +225,11 @@ fn summary(db: &Connection, handle: &str, c: &ChannelSummary) -> Result<Value> {
     }
     let read = (seen.unwrap_or_default() as u64).max(c.max_read.unwrap_or(0));
     // Purged messages are never unread.
+    let read = read.max(c.floor);
     let unread = c
         .head
-        .saturating_sub(read.max(c.floor))
+        .saturating_sub(read)
+        .saturating_sub(own_sends(db, handle, c, read)?)
         .min(u32::MAX as u64);
     let mut out = json!({"channelId":hex::encode(c.id),"name":c.name,"isGeneral":c.is_general,"unread":unread});
     if let Some(max_read) = c.max_read {
