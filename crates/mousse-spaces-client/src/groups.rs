@@ -535,6 +535,15 @@ async fn open(profile: &mut Profile, req: Open) -> Result<Value> {
             + serde_json::to_vec(&message).map_err(|_| FULL)?.len()
             + usize::from(!messages.is_empty());
         if with > crate::FRAME {
+            // One message larger than a frame by itself (thousands of files)
+            // goes out alone, and the reply goes in parts (`groups.reply.parts`).
+            // It is never refused while it is the only message left to cover,
+            // or no page would ever get past it.
+            if messages.is_empty() && after.is_none_or(|seq| row.seq == seq + 1) {
+                size = with;
+                messages.push(message);
+                break;
+            }
             // Only an initial open may omit older messages. An explicit
             // continuation must cover every sequence or leave unread intact.
             if after.is_some() || messages.is_empty() {
@@ -609,8 +618,10 @@ async fn history(profile: &mut Profile, req: Older) -> Result<Value> {
         size += serde_json::to_vec(&message).map_err(|_| FULL)?.len()
             + usize::from(!messages.is_empty());
         if size > crate::FRAME {
+            // A message larger than a frame by itself goes out alone, in
+            // parts (`groups.reply.parts`), so the next page goes on past it.
             if messages.is_empty() {
-                return Err(FULL);
+                messages.push(message);
             }
             break;
         }
