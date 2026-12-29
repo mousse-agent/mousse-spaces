@@ -312,6 +312,14 @@ pub enum Login {
         name: String,
         display: String,
     },
+    /// A new key asks for a one-time challenge for one device ticket
+    /// (`account::TicketChallenge`). Never opens a session.
+    TicketChallenge {
+        member: Id,
+        ticket: Id,
+    },
+    /// A new key redeems a device ticket of an account computer.
+    DeviceTicket(account::Redeem),
 }
 impl Login {
     pub fn request_kind(&self) -> &'static str {
@@ -337,6 +345,18 @@ impl Login {
             Self::PendingFind(_) => "pending.find",
             Self::ManagedPending { cancel: false, .. } => "pending.status",
             Self::ManagedPending { cancel: true, .. } => "pending.cancel",
+            Self::TicketChallenge { .. } => "ticket.challenge",
+            Self::DeviceTicket(_) => "device.ticket",
+        }
+    }
+    /// The account-device fields a login carries, signed by digest.
+    fn account_payload(&self) -> Option<Vec<u8>> {
+        match self {
+            Self::TicketChallenge { member, ticket } => {
+                Some(account::challenge_payload(member, ticket))
+            }
+            Self::DeviceTicket(r) => Some(r.encode()),
+            _ => None,
         }
     }
     fn record(&self, c: &Challenge, g: Option<Id>, id: Id, k: PublicKey) -> Vec<u8> {
@@ -386,6 +406,9 @@ impl Login {
         } = self
         {
             m.extend([(14, bytes(op)), (15, text(name)), (16, text(display))])
+        }
+        if let Some(payload) = self.account_payload() {
+            m.push((19, bytes(&Sha256::digest(payload))))
         }
         pack(m)
     }
@@ -459,6 +482,9 @@ impl Login {
         {
             m.extend([(10, bytes(op)), (11, text(name)), (12, text(display))])
         }
+        if let Some(payload) = self.account_payload() {
+            m.push((15, Bytes(payload)))
+        }
         pack(m)
     }
 }
@@ -493,6 +519,13 @@ impl Proof {
             ("device.add", Some(_)) => Login::AddDevice {
                 member: f.fixed(14)?,
             },
+            ("ticket.challenge", Some(_)) => {
+                let (member, ticket) = account::read_challenge_payload(&f.bytes(15)?)?;
+                Login::TicketChallenge { member, ticket }
+            }
+            ("device.ticket", Some(_)) => {
+                Login::DeviceTicket(account::Redeem::decode(&f.bytes(15)?)?)
+            }
             (kind @ ("pending.status" | "pending.cancel"), Some(_)) => {
                 let id = f.fixed(8)?;
                 let cancel = kind == "pending.cancel";
