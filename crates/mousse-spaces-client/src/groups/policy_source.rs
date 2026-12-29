@@ -34,7 +34,7 @@ use super::policy::{
 use super::requests::Actor;
 use crate::{Failure, Result};
 use groups_log::entry::{Entry, Subject as LogSubject};
-use groups_log::fold::{fold, AccessState};
+use groups_log::fold::AccessState;
 use groups_log::keeper::{HeadProof, Receipt};
 use groups_log::{DeviceId, Hash};
 use sha2::{Digest, Sha256};
@@ -79,49 +79,165 @@ fn proves(proof: &HeadProof, nonce: &[u8; 32], key: &PublicKey, state: &AccessSt
         && proof.head == state.head
 }
 
-/// Catch up from the anchor and check it (see the module doc). Returns the
-/// state, its last receipt and the new floor to save.
+/// Authenticated catch-up one page at a time (see the module doc). Each
+/// entry is checked against its keeper receipt and folded as it arrives;
+/// only the folded state and each member's join and tenure positions are
+/// kept, never the log. `upto` is the position of the head the keeper
+/// proved before the read began: the read stops there, so entries
+/// confirmed meanwhile never move it, and [`Catchup::finish`] checks both
+/// proofs against exactly that state.
+pub struct Catchup {
+    keeper: PublicKey,
+    witness: PublicKey,
+    start: Hash,
+    state: AccessState,
+    upto: u64,
+    floor: Option<Floor>,
+    floor_seen: bool,
+    last: Option<Receipt>,
+    joins: Joins,
+    since: BTreeMap<String, u64>,
+}
+
+/// A checked catch-up: the state, its last receipt, the floor to save, and
+/// where each role member joined and each member's membership started.
+pub struct Caught {
+    pub state: AccessState,
+    pub last: Receipt,
+    pub next: Floor,
+    pub joins: Joins,
+    pub since: BTreeMap<String, u64>,
+}
+
+impl Catchup {
+    pub fn new(genesis: &GenesisRecord, floor: Option<&Floor>, upto: u64) -> Result<Self> {
+        let keepers = genesis.keepers.ok_or(CANNOT_CHECK)?;
+        // One authority can't stand in for both.
+        ensure(keepers.keeper != keepers.witness)?;
+        let state = AccessState::genesis(
+            genesis.group,
+            &genesis.owner_device,
+            genesis.owner_stay,
+            genesis.writer,
+        );
+        Ok(Self {
+            keeper: keepers.keeper,
+            witness: keepers.witness,
+            start: state.head,
+            state,
+            upto,
+            floor: floor.copied(),
+            floor_seen: false,
+            last: None,
+            joins: BTreeMap::new(),
+            since: BTreeMap::from([(stay(&genesis.owner_stay), 0)]),
+        })
+    }
+
+    /// The position the next page is read after.
+    pub fn position(&self) -> u64 {
+        self.state.position
+    }
+
+    /// Whether the read reached the proved head.
+    pub fn done(&self) -> bool {
+        self.state.position >= self.upto
+    }
+
+    /// Check and fold one page. Entries past the proved head are not read.
+    pub fn push(&mut self, page: &[(Entry, Receipt)]) -> Result<()> {
+        for (e, r) in page {
+            if self.done() {
+                break;
+            }
+            // As `groups_log::fold`, one entry at a time.
+            r.verify(&self.keeper).map_err(|_| CANNOT_CHECK)?;
+            let s = &self.state;
+            ensure(
+                r.group == s.group
+                    && r.prev == s.head
+                    && r.position == s.position + 1
+                    && r.generation == s.generation
+                    && r.entry == e.hash(),
+            )?;
+            let next = s.apply(e).map_err(|_| CANNOT_CHECK)?;
+            ensure(next.head == r.head)?;
+            // Role joins: a removal from the role, the role's removal or a
+            // membership end drops one, so coming back is a new join.
+            self.joins.retain(|(role, m), _| {
+                next.roles
+                    .get(role)
+                    .is_some_and(|(_, held)| held.contains(m))
+            });
+            for (role, (_, held)) in &next.roles {
+                for m in held {
+                    self.joins.entry((*role, *m)).or_insert(r.position);
+                }
+            }
+            if let groups_log::entry::Change::Member { stay: m, present } = &e.change {
+                if *present {
+                    self.since.entry(stay(m)).or_insert(r.position);
+                } else {
+                    self.since.remove(&stay(m));
+                }
+            }
+            // The same history up to the saved floor, or it is a fork.
+            if let Some(f) = &self.floor {
+                if f.position == r.position {
+                    ensure(r.generation <= f.generation && r.head == f.head)?;
+                    self.floor_seen = true;
+                }
+            }
+            self.state = next;
+            self.last = Some(r.clone());
+        }
+        Ok(())
+    }
+
+    /// Require both fresh proofs for exactly the folded state, and the floor.
+    pub fn finish(self, ev: &Evidence) -> Result<Caught> {
+        ensure(ev.keeper.1 != ev.witness.1)?;
+        let state = self.state;
+        // A Group with no confirmed entry has no receipt to pin: hold.
+        let last = self.last.ok_or(CANNOT_CHECK)?;
+        ensure(last.position == state.position && last.head == state.head)?;
+        ensure(proves(ev.keeper.0, ev.keeper.1, &self.keeper, &state))?;
+        ensure(proves(ev.witness.0, ev.witness.1, &self.witness, &state))?;
+        if let Some(f) = self.floor {
+            ensure(state.generation >= f.generation && state.position >= f.position)?;
+            ensure(if f.position == 0 {
+                self.start == f.head
+            } else {
+                self.floor_seen
+            })?;
+        }
+        let next = Floor {
+            generation: state.generation,
+            position: state.position,
+            head: state.head,
+        };
+        Ok(Caught {
+            state,
+            last,
+            next,
+            joins: self.joins,
+            since: self.since,
+        })
+    }
+}
+
+/// Catch up from the anchor over entries already read, and check it (see
+/// the module doc). Returns the state, its last receipt and the new floor.
 pub fn confirmed(
     genesis: &GenesisRecord,
     entries: &[(Entry, Receipt)],
     ev: &Evidence,
     floor: Option<&Floor>,
 ) -> Result<(AccessState, Receipt, Floor)> {
-    let keepers = genesis.keepers.ok_or(CANNOT_CHECK)?;
-    // One authority can't stand in for both.
-    ensure(keepers.keeper != keepers.witness && ev.keeper.1 != ev.witness.1)?;
-    let start = AccessState::genesis(
-        genesis.group,
-        &genesis.owner_device,
-        genesis.owner_stay,
-        genesis.writer,
-    );
-    let state = fold(&start, entries, &keepers.keeper).map_err(|_| CANNOT_CHECK)?;
-    // A Group with no confirmed entry has no receipt to pin: hold.
-    let (_, last) = entries.last().ok_or(CANNOT_CHECK)?;
-    ensure(last.position == state.position && last.head == state.head)?;
-    ensure(proves(ev.keeper.0, ev.keeper.1, &keepers.keeper, &state))?;
-    ensure(proves(ev.witness.0, ev.witness.1, &keepers.witness, &state))?;
-    if let Some(f) = floor {
-        ensure(state.generation >= f.generation && state.position >= f.position)?;
-        // The same history up to the floor, or it is a fork.
-        let at = match f.position {
-            0 => start.head,
-            n => {
-                let i = usize::try_from(n - 1).map_err(|_| CANNOT_CHECK)?;
-                let (_, r) = entries.get(i).ok_or(CANNOT_CHECK)?;
-                ensure(r.position == n && r.generation <= f.generation)?;
-                r.head
-            }
-        };
-        ensure(at == f.head)?;
-    }
-    let next = Floor {
-        generation: state.generation,
-        position: state.position,
-        head: state.head,
-    };
-    Ok((state, last.clone(), next))
+    let mut c = Catchup::new(genesis, floor, u64::MAX)?;
+    c.push(entries)?;
+    let caught = c.finish(ev)?;
+    Ok((caught.state, caught.last, caught.next))
 }
 
 /// A stay in the log is the membership's member ID (`GenesisRecord.owner_stay`).
@@ -211,9 +327,22 @@ pub fn access(
     reader: Actor,
     device: &DeviceId,
 ) -> Result<Access> {
-    ensure(state.group == genesis.group && state.members.contains(&genesis.owner_stay))?;
-    ensure(entries.last().map(|(_, r)| r) == Some(last) && last.head == state.head)?;
+    ensure(entries.last().map(|(_, r)| r) == Some(last))?;
     let joins = role_joins(genesis, entries)?;
+    access_with(state, genesis, &joins, last, reader, device)
+}
+
+/// [`access`] with the role join positions a [`Catchup`] kept.
+pub fn access_with(
+    state: &AccessState,
+    genesis: &GenesisRecord,
+    joins: &Joins,
+    last: &Receipt,
+    reader: Actor,
+    device: &DeviceId,
+) -> Result<Access> {
+    ensure(state.group == genesis.group && state.members.contains(&genesis.owner_stay))?;
+    ensure(last.head == state.head)?;
     let editor = *device == state.owner || state.admins.contains(device);
     let members = state
         .members
@@ -581,24 +710,42 @@ impl PolicySource for NativeSource<'_> {
         let genesis = client.genesis_status().await?.ok_or(CANNOT_CHECK)?;
         ensure(!genesis.owner_changed && genesis.record.group == group)?;
         let floor = load_floor(&self.profile.db, handle, &device)?;
-        // Any refusal (a page this reader may not see, an unconfirmed
-        // keeper) fails the whole catch-up: never an empty log or the head.
-        let entries = client.log_all(0).await?;
+        // The head both authorities prove comes first; the log is then read
+        // up to it a page at a time, each page checked and folded on
+        // arrival. Any refusal (a page this reader may not see, an
+        // unconfirmed keeper) fails the whole catch-up: never an empty log
+        // or the head, and nothing is saved before every check passed.
         let keeper = client.log_head().await?;
         let witness = witness_head(&mut client).await?;
+        let mut catchup = Catchup::new(&genesis.record, floor.as_ref(), keeper.0.position)?;
+        while !catchup.done() {
+            let page = client.log_since(catchup.position()).await?;
+            catchup.push(&page.entries)?;
+            if !page.more {
+                break;
+            }
+        }
         let ev = Evidence {
             keeper: (&keeper.0, &keeper.1),
             witness: (&witness.0, &witness.1),
         };
-        let (state, last, next) = confirmed(&genesis.record, &entries, &ev, floor.as_ref())?;
-        save_floor(&self.profile.db, handle, &device, &next)?;
+        let caught = catchup.finish(&ev)?;
+        save_floor(&self.profile.db, handle, &device, &caught.next)?;
         let me = hex::encode(client.member());
         let reader = Actor {
             member_id: me.clone(),
             stay: me,
         };
-        let mut a = access(&state, &genesis.record, &entries, &last, reader, &device)?;
-        a.since = tenures(&genesis.record.owner_stay, &entries);
+        let joins = &caught.joins;
+        let mut a = access_with(
+            &caught.state,
+            &genesis.record,
+            joins,
+            &caught.last,
+            reader,
+            &device,
+        )?;
+        a.since = caught.since;
         a.group = handle.to_owned();
         Ok(a)
     }
@@ -767,6 +914,59 @@ mod tests {
     }
 
     const NO: Option<Failure> = Some(CANNOT_CHECK);
+
+    #[test]
+    fn a_long_log_is_checked_page_by_page_up_to_the_proved_head() {
+        let mut w = World::new();
+        // 150 joins and 30 leaves (op IDs stay below 256).
+        for n in 0..150u8 {
+            w.change(member([100 + n; 16]));
+        }
+        for n in 0..30u8 {
+            w.change(Change::Member {
+                stay: [100 + n; 16],
+                present: false,
+            });
+        }
+        let (k, wit) = (w.keeper.head(K).unwrap(), w.witness.head(W).unwrap());
+        // Confirmed after both proofs were taken: never read.
+        for n in 0..20u8 {
+            w.change(member([30 + n; 16]));
+        }
+        let all = w.all();
+        let ev = Evidence {
+            keeper: (&k, &K),
+            witness: (&wit, &W),
+        };
+        let whole = {
+            let (state, last, next) =
+                confirmed(&genesis(), &all[..k.position as usize], &ev, None).unwrap();
+            (state.head, last, next)
+        };
+        for size in [1, 7, groups_log::net::PAGE] {
+            let mut c = Catchup::new(&genesis(), None, k.position).unwrap();
+            let mut read = 0;
+            while !c.done() {
+                let at = c.position() as usize;
+                let page = &all[at..(at + size).min(all.len())];
+                read += page.len();
+                c.push(page).unwrap();
+            }
+            assert!(read <= k.position as usize + size);
+            let caught = c.finish(&ev).unwrap();
+            assert_eq!((caught.state.head, caught.last, caught.next), whole);
+            // The kept join and tenure positions are the replayed ones.
+            let upto = &all[..k.position as usize];
+            assert_eq!(caught.joins, role_joins(&genesis(), upto).unwrap());
+            assert_eq!(caught.since, tenures(&OWNER, upto));
+        }
+        // A forged receipt in a later page fails the whole catch-up.
+        let mut c = Catchup::new(&genesis(), None, k.position).unwrap();
+        c.push(&all[..50]).unwrap();
+        let mut bad = all[50].clone();
+        bad.1.head = [0; 32];
+        assert_eq!(c.push(&[bad]), Err(CANNOT_CHECK));
+    }
 
     #[test]
     fn a_fresh_device_needs_both_authorities_now() {
