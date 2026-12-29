@@ -7,6 +7,7 @@ pub mod genesis;
 pub mod identity;
 pub mod legacy;
 pub mod local;
+pub mod mentions;
 pub mod owner;
 pub mod private;
 pub mod requests;
@@ -88,6 +89,11 @@ pub const FEATURE_HELLO_NAMES: &str = "hello-names-v1";
 /// The most `hello` field 3 names a server without
 /// [`FEATURE_HELLO_NAMES`] takes.
 pub const OLD_HELLO_NAMES: usize = 16;
+/// Stage W (`docs/groups-wire-caps.md`, section 3). Declared by clients that
+/// read the mentions extension (history row field 5, live event field 7, bot
+/// `mentions` row field 8). A server echoes it only once every part of Stage W
+/// is in; a client writes over an old cap only on a connection that got it.
+pub const FEATURE_UNBOUNDED: &str = "unbounded-v1";
 pub type Hash = [u8; 32];
 #[derive(Debug, thiserror::Error)]
 #[error("invalid_record")]
@@ -160,6 +166,40 @@ fn checked(raw: &[u8], k: PublicKey) -> Result<Vec<u8>> {
     env.verify(&k).map_err(|_| Invalid)?;
     Ok(env.record)
 }
+/// The default most one `send` (or `event`) frame holds, encoded: the message
+/// (at most `MESSAGE + 512`), its annotation and every other record that rides
+/// inline (the mentions extension). A server refuses a larger frame before
+/// decoding or verifying anything in it (its socket limit and
+/// [`Frame::decode_with`]); a record that can grow past what fits goes by
+/// reference or in parts instead (`docs/groups-wire-caps.md` 7). Events and
+/// every session without a wider bound keep it.
+pub const SEND: usize = MESSAGE + 2048;
+
+/// The `send` bound of a session: [`SEND`], or [`FRAME`] once the session
+/// negotiated files (`files-v1`), whose `send` carries the files record.
+/// Callers pass `false` until files exist.
+pub fn send_bound(files: bool) -> usize {
+    if files {
+        FRAME
+    } else {
+        SEND
+    }
+}
+
+/// Whether a `send` frame for `group` with this body fits `bound` (from
+/// [`send_bound`]). Generic over what the body carries: a sender checks the
+/// whole encoded frame and refuses an oversized one locally (a format bound,
+/// `limit`).
+pub fn send_fits(group: Id, body: &[u8], bound: usize) -> bool {
+    let frame = Frame {
+        kind: "send".into(),
+        id: [0; 16],
+        group: Some(group),
+        body: body.to_vec(),
+    };
+    frame.encode().len() <= bound
+}
+
 pub struct Frame {
     pub kind: String,
     pub id: Id,
@@ -187,7 +227,14 @@ impl Frame {
         }
         pack(m)
     }
+    /// [`Self::decode_with`] at the default `send` bound, [`SEND`].
     pub fn decode(raw: &[u8]) -> Result<Self> {
+        Self::decode_with(raw, SEND)
+    }
+
+    /// Decode a frame, taking the `send` bound from the caller's session
+    /// ([`send_bound`]); `event` frames always keep [`SEND`].
+    pub fn decode_with(raw: &[u8], send: usize) -> Result<Self> {
         ensure(raw.len() <= FRAME)?;
         let mut f = Fields::decode(raw)?;
         ensure(f.uint(1)? == 1)?;
@@ -196,7 +243,8 @@ impl Frame {
             kind.len() <= 32
                 && (raw.len() <= CONTROL
                     || kind == "ok"
-                    || (matches!(kind.as_str(), "send" | "event") && raw.len() <= MESSAGE + 2048)),
+                    || (kind == "send" && raw.len() <= send)
+                    || (kind == "event" && raw.len() <= SEND)),
         )?;
         let frame = Self {
             kind,
@@ -1384,6 +1432,40 @@ mod management_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A `send` frame of exactly [`SEND`] encoded bytes passes the sender's
+    /// check and a server's decoder; one byte more fails both, whatever it
+    /// carries.
+    #[test]
+    fn a_send_frame_just_over_the_bound_is_refused() {
+        let group = [7; 16];
+        let frame = |n: usize| Frame {
+            kind: "send".into(),
+            id: [1; 16],
+            group: Some(group),
+            body: vec![0; n],
+        };
+        let n = (0..SEND)
+            .rev()
+            .find(|n| frame(*n).encode().len() == SEND)
+            .unwrap();
+        let bound = send_bound(false);
+        assert_eq!(bound, SEND);
+        assert!(send_fits(group, &frame(n).body, bound));
+        assert!(Frame::decode_with(&frame(n).encode(), bound).is_ok());
+        assert_eq!(frame(n + 1).encode().len(), SEND + 1);
+        assert!(!send_fits(group, &frame(n + 1).body, bound));
+        assert!(Frame::decode_with(&frame(n + 1).encode(), bound).is_err());
+        assert!(Frame::decode(&frame(n + 1).encode()).is_err());
+        // A session's wider bound applies to `send` only; events keep SEND.
+        assert!(Frame::decode_with(&frame(n + 1).encode(), send_bound(true)).is_ok());
+        let event = Frame {
+            kind: "event".into(),
+            ..frame(n + 2)
+        };
+        assert!(event.encode().len() > SEND);
+        assert!(Frame::decode_with(&event.encode(), send_bound(true)).is_err());
+    }
 
     #[test]
     fn a_challenge_is_accepted_from_a_server_whose_clock_runs_ahead() {
