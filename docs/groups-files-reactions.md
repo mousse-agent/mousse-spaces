@@ -26,7 +26,10 @@ this version; the desktop keeps both hidden there.
 1. One reaction per person per message. A write sets that person's state: an emoji, or none. Repeating a write
    changes nothing and does not raise the version.
 2. `version` is a decimal string that only grows, per message. It also grows when a reaction is removed, including
-   by loss of access.
+   by loss of access. `"0"` means only that nobody ever reacted: once raised, the version is kept when the last
+   reaction goes (`"version":"4","reactions":[]`) and across restarts. The version row is deleted only with the
+   message. A restore from backup can lower it, so a client drops every version it holds for a Group on
+   `reset_required` or a watch `reset`, and reads again.
 3. Who can read the channel may react (D2). Bots may not react in v1.
 4. A person's reactions go when they lose read access to the channel, are removed or leave. They go with the message
    when it expires or the Group is deleted.
@@ -75,8 +78,8 @@ messages it shows, since events during the gap are not replayed.
 - Commands `reactions` {1: channel, 2: [message IDs]} and `react` {1: channel, 2: message ID, 3: emoji or nil},
   live event {1: "reaction", 2: channel, 3: message ID, 4: version} only to connections with the feature.
 - Store: `reactions(message_id, member_id, emoji, at, PRIMARY KEY(message_id, member_id))` and
-  `reaction_versions(message_id PRIMARY KEY, version)`, created lazily like `message_meta`. A trigger removes rows
-  with their message on purge. Member removal and loss of channel access delete that member's rows and raise the
+  `reaction_versions(message_id PRIMARY KEY, version)`, created lazily like `message_meta`. A version row stays when
+  its message has no reactions left. A trigger removes both tables' rows with their message on purge. Member removal and loss of channel access delete that member's rows and raise the
   versions in the same transaction. Both tables join `CHARGES` and `usage_v1.sql`.
 - Each read and write checks `Principal::channel` inside its transaction.
 
