@@ -837,8 +837,9 @@ fn echoes(features: &Option<spaces_core::wire::Value>, name: &str) -> bool {
 /// gets, decided per connection: the first `hello` carries at most
 /// [`OLD_HELLO_NAMES`] of [`ORDER`], as older servers refuse more. Only when
 /// that same `hello`'s challenge echoes `hello-names-v1` does a second one
-/// carry all of them, so an older server never sees more than
-/// [`OLD_HELLO_NAMES`].
+/// carry all of them, so an older server sees more than [`OLD_HELLO_NAMES`]
+/// only if it was rolled back between those two hellos, which costs one
+/// refused `hello` and no retry.
 pub(crate) mod names {
     use crate::Result;
     use spaces_core::wire::{self, OLD_HELLO_NAMES};

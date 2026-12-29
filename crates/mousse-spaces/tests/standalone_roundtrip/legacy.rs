@@ -8,7 +8,9 @@
 use super::*;
 use futures_util::{SinkExt, StreamExt};
 use mousse_net_core::cbor::{Fields, Value};
-use spaces_core::wire::{pack, text, Challenge, Frame, PATH, PROTOCOL};
+use spaces_core::wire::{
+    pack, text, Challenge, Frame, FEATURE_HELLO_NAMES, FEATURE_READ_SYNC, PATH, PROTOCOL,
+};
 use std::sync::{
     atomic::{AtomicBool, Ordering::SeqCst},
     Arc, Mutex,
@@ -37,6 +39,8 @@ struct Fixture {
     capped: AtomicBool,
     /// The number of names each `hello` field 3 carried.
     names: Mutex<Vec<usize>>,
+    /// Feature names the challenge echoes in field 2.
+    echo: Mutex<Vec<&'static str>>,
     /// Sign the challenge with a key other than the pinned server key.
     forge: AtomicBool,
 }
@@ -137,7 +141,12 @@ async fn old_server(keys: &Keys) -> (Endpoint, Arc<Fixture>) {
                 } else {
                     key(1)
                 };
-                let body = pack(vec![(1, Value::Bytes(challenge.signed(&signer)))]);
+                let mut body = vec![(1, Value::Bytes(challenge.signed(&signer)))];
+                let echo = state.echo.lock().unwrap().clone();
+                if !echo.is_empty() {
+                    body.push((2, Value::Array(echo.into_iter().map(text).collect())));
+                }
+                let body = pack(body);
                 ws.send(reply(hello.id, None, "challenge", body))
                     .await
                     .unwrap();
@@ -217,4 +226,78 @@ async fn todays_client_opens_a_server_that_takes_sixteen_names() {
     // One hello with every name today's client has, no retry, no reconnect.
     assert_eq!(server.hellos(), [NEW.to_vec()]);
     assert_eq!(*server.names.lock().unwrap(), [10]);
+}
+
+/// Eighteen names: 16 unknown ones, then `read-sync`, which is echoed in
+/// these tests and so shows whether the client counts it as negotiated.
+const EIGHTEEN: [&str; 18] = [
+    "n01",
+    "n02",
+    "n03",
+    "n04",
+    "n05",
+    "n06",
+    "n07",
+    "n08",
+    "n09",
+    "n10",
+    "n11",
+    "n12",
+    "n13",
+    "n14",
+    "n15",
+    "n16",
+    FEATURE_READ_SYNC,
+    "n18",
+];
+
+/// Through the real transport with 18 names declared: the names each
+/// connection's hellos carried, and whether `read-sync` was negotiated.
+async fn open_with_eighteen(
+    capped: bool,
+    echo: &[&'static str],
+    connections: usize,
+) -> (Vec<usize>, Vec<bool>) {
+    spaces_client::set_hello_names_on_this_thread(Some(&EIGHTEEN));
+    let keys = Keys::generate();
+    let (endpoint, server) = old_server(&keys).await;
+    server.capped.store(capped, SeqCst);
+    server.modern.store(!capped, SeqCst);
+    *server.echo.lock().unwrap() = echo.to_vec();
+    let device = key(3);
+    let mut read_sync = Vec::new();
+    for _ in 0..connections {
+        let session = endpoint.open(&device, [5; 16]).await.unwrap();
+        read_sync.push(session.supports_read_sync());
+    }
+    spaces_client::set_hello_names_on_this_thread(None);
+    let names = server.names.lock().unwrap().clone();
+    (names, read_sync)
+}
+
+#[tokio::test]
+async fn an_old_server_never_gets_more_than_sixteen_names() {
+    // It echoes read-sync though the client did not send it: still off.
+    let (names, read_sync) = open_with_eighteen(true, &[FEATURE_READ_SYNC], 3).await;
+    assert_eq!(names, [16, 16, 16]);
+    assert_eq!(read_sync, [false, false, false]);
+}
+
+#[tokio::test]
+async fn a_new_server_gets_every_name_after_its_echo() {
+    let (names, read_sync) =
+        open_with_eighteen(false, &[FEATURE_HELLO_NAMES, FEATURE_READ_SYNC], 2).await;
+    // Per connection: 16, then all 18 once; nothing carried over.
+    assert_eq!(names, [16, 18, 16, 18]);
+    assert_eq!(read_sync, [true, true]);
+}
+
+#[tokio::test]
+async fn a_rollback_between_the_two_hellos_keeps_sixteen_names() {
+    // Echoes hello-names-v1 but refuses more than 16: as if rolled back
+    // between the two hellos. The first answer is used, with no third hello.
+    let (names, read_sync) =
+        open_with_eighteen(true, &[FEATURE_HELLO_NAMES, FEATURE_READ_SYNC], 2).await;
+    assert_eq!(names, [16, 18, 16, 18]);
+    assert_eq!(read_sync, [false, false]);
 }
