@@ -606,15 +606,25 @@ struct PendingCall {
     phone_identity: String,
     binding: String,
     group_id: String,
+    /// The `next` of the page before.
+    #[serde(default)]
+    after: Option<String>,
 }
 
 /// `groups.personal.phone.pending`: this binding's unresolved requests in
-/// one Group, as recorded. No status is made up and nothing expires here.
+/// one Group, as recorded, a page at a time (`next` pages on). Overdue
+/// reservations are first ended as expired, as a status read would.
 pub(super) async fn phone_pending(profile: &mut Profile, input: &str) -> Result<Value> {
     let req: PendingCall = object(input)?;
     let who = caller(&req.phone_identity, &req.binding)?;
     let live = Live::open(profile, &req.group_id).await?;
-    Ok(json!({"pending": personal::phone_pending(&live.profile.db, &req.group_id, &who)?}))
+    personal::phone_pending(
+        &live.profile.db,
+        &req.group_id,
+        &who,
+        now_ms()?,
+        req.after.as_deref(),
+    )
 }
 
 /// Whether `groups.personal.*` may be offered for this Group to this member:
