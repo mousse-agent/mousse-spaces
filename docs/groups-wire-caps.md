@@ -301,6 +301,10 @@ Server (`mousse-spaces`, `spaces-store`):
   the rest.
 - Rule 5 on every read path (table below).
 - Page `role.list`, `right.read` and `private.list` instead of `Limit` (`dispatch.rs:1241`, `:1254`).
+- **Publications** (`Publication::decode`, `spaces-core/src/wire/approvals.rs:111`, checks `raw.len() <= FRAME`)
+  name every reader of an epoch. From W a publication larger than the frame is uploaded with `part` and decoded
+  from the assembled upload. The `FRAME` check becomes a check on the upload's declared length. Its signed reply
+  stays bounded by the message record (≤ `MESSAGE` × 2, `:130`), which is a record bound.
 - Parts upload and read (section 7).
 - **Message identity from W on**, not only from L. `exchange.rs:1178-1183` (bot receipts) and `:1211-1216`
   (retries) compare only the message digest and the stored v1 annotation, so an extension added in W would
@@ -309,10 +313,25 @@ Server (`mousse-spaces`, `spaces-store`):
   slot(extension) || slot(body record))`. In it, `slot(x)` is the byte `0x00` when the record is absent and
   `0x01 || SHA-256(x)` when present, always in that order. A `send` carries at most one record of each kind (a
   second one is `invalid_request`). The extension's mentions must be strictly increasing and disjoint from the v1
-  annotation's (a duplicate is `invalid_request`). Rows stored before W have no extension or body, so their
-  identity is computed with absent slots and nothing is backfilled. The same identity goes into bot receipts,
-  retention tombstones (`retention::purged`) and outbox reconciliation.
-- **Format floor** (section 7.4) raised to `W` in the same transaction as the first over-cap write.
+  annotation's (a duplicate is `invalid_request`).
+- **Where identity is stored, so old servers keep working.** The legacy columns stay exactly as they are and keep
+  the message digest: `messages.digest`, `purged_messages.digest` (`spaces-store/src/retention.rs:86-115`) and
+  `bot_receipts.digest` (`spaces-store/src/bots.rs:491-506`). The versioned identity goes in a new side table,
+  `message_identity(id PRIMARY KEY, identity, extended)`, written only for messages that carry an extension or a
+  body (`extended = 1`). Retention keeps those rows when it moves a message to `purged_messages`. It cannot be a
+  new column: an old server's retention copies rows positionally (`INSERT … SELECT id,channel,seq,author,digest,
+  committed`, `retention.rs:110-115`), which would fail on a seventh column. Old servers ignore the extra table.
+- **Retry rules** (`exchange.rs:1175-1216`):
+  - **Legacy record** (no `message_identity` row: everything written before W, and every W message without an
+    extension or body): today's rules, unchanged. A live row matches on digest plus stored annotation; a purged
+    row and a bot receipt match on digest only.
+  - A retry that **adds** an extension or body to a legacy record is `id_conflict`. Extended content can never be
+    attached to a message that was first committed without it.
+  - **Extended record**: matches only on the full identity, live or purged, including a bot's reply receipt.
+- **Format floor** (section 7.4) raised to `W` in the same transaction as the first *extended* write: the first
+  row in `message_identity`, or the first over-cap item. Until then a W server writes nothing an older server
+  reads differently, so rollback after ordinary W traffic is safe. An exact retry of an ordinary message still
+  matches on the old server's digest comparison.
 - Echo `unbounded-v1` only when all of this is in.
 
 Writers (`spaces-client`, `mousse-spaces-client`, then the apps) go over an old cap only on a connection with the
@@ -414,7 +433,9 @@ reference's own rule:
 (`limits.rs:155-157`) rewrite it while keeping only the rights mark. So one mark cannot protect each later format.
 - **A monotonic minimum reader format per Group file**: legacy 0, W 1, L 2, S1 3, S2 4. It is stored as
   `user_version = base + 16 × floor`; `base` is today's value, keeping the rights mark.
-- It is raised in the same transaction as the first write that needs it, and never lowered.
+- It is raised in the same transaction as the first write that an older build would read differently, and never
+  lowered. For W that is the first extended message or over-cap item, not the first W write (section 5, Stage W).
+  Legacy columns are never repurposed, so ordinary writes below the floor stay readable by older builds.
 - Every code path that writes `user_version` (file creation, `rights::ensure`, limits initialisation, admission
   setup) goes through one helper that keeps `max(floor)` and the rights mark.
 - A build refuses a file whose floor is above what it reads. Builds from before this plan refuse any value with a
@@ -466,11 +487,21 @@ Facts this rests on:
 
 ### 8.1 Records and frames (S1, feature and device ability `sealed-unbounded-v1`)
 
-- **Device abilities record**, signed by the device key, beside the enrollment proof (`private.rs:520-557`):
+- **Device abilities declaration**, signed by the device key, beside the enrollment proof (`private.rs:520-557`):
   `mousse.spaces.private.abilities.v1` {1 domain, 2 group, 3 member, 4 device, 5 seal, 6 abilities (sorted
-  names), 7 issued}. It is sent with a new `private.abilities` command and stored per device. `private.devices`
-  returns it as `DeviceKey` field 5, but only to `sealed-unbounded-v1` connections (old decoders `finish()` each
-  item, `:653`). The server cannot forge it. If the server withholds it, the writer falls back to legacy: safe.
+  names), 7 counter}. `counter` increases with every declaration that device signs.
+  - It is sent with a new `private.abilities` command. The server stores it **unchanged**: it cannot edit a
+    device-signed record, and does not try.
+  - The server accepts a declaration only if its counter is higher than the last one it accepted for that device.
+    A replayed older declaration is refused, so it can never restore withdrawn abilities.
+  - **Effective abilities** are server state, kept separately: the latest declaration's names, minus any name
+    withdrawn since. A name is withdrawn when the device connects without declaring it in `hello`. It is restored
+    only by a new declaration with a higher counter, which the device signs when it next connects declaring it.
+  - `private.devices` returns each device's declaration and effective set (`DeviceKey` fields 5 and 6), only to
+    `sealed-unbounded-v1` connections (old decoders `finish()` each item, `:653`).
+  - A writer seals into a required set only when both the declaration and the effective set contain it. The
+    server can lie about the effective set, but only toward legacy (safe) or toward sealing a device it already
+    holds a proof for (availability, not confidentiality).
 - **Epoch abilities record**, signed by the key record's author: `mousse.spaces.private.epoch.v1` {1 domain,
   2 group, 3 conversation, 4 epoch, 5 SHA-256 of the `KeyRecord`, 6 abilities, 7 SHA-256 of the sorted sealed-to
   device keys}. It is sent with `private.rekey` / `private.start` as a new optional field and stored beside the
@@ -494,6 +525,10 @@ Facts this rests on:
     next page answers `stale_revision` and the client restarts. That gives a consistent snapshot for sealing.
   - A key record too large for the frame (sealed to thousands of devices) is uploaded with `part` and returned in
     `private.open` as a typed reference (kind 4, section 7.2) instead of inline.
+  - **Epoch keys page too.** `private_epoch_keys` reads every key record of a conversation in one reply
+    (`spaces-client/src/private.rs:554-565`, via `private_read(id, MAX - 1)`), which grows with the number of
+    epochs. From W, `private.open` carries only the key records of the epochs its entries use. A new
+    `private.keys` {conversation, after_epoch} pages the rest by epoch, with large records by reference.
   - Old readers get today's inline forms, or `update_required` when those cannot fit.
 
 ### 8.2 Rules
@@ -504,7 +539,8 @@ Facts this rests on:
 - **Recheck at commit**, in the same store transaction as the write:
   - `private.rekey` / `private.start` / `owner.append` with an epoch record are refused unless field 5 matches
     the key record and field 7 matches its sealed list;
-  - every sealed-to device's current abilities must contain the record's whole required set;
+  - every sealed-to device's *effective* abilities (and its declaration) must contain the record's whole required
+    set;
   - the sealed list must cover every currently enrolled device of every reader, minus devices the conversation's
     recovery policy excludes (8.3).
   - `private.send` into a capable epoch is refused with the existing `readers_changed` if any of that has changed
@@ -525,12 +561,13 @@ Facts this rests on:
   for the same epoch as a conflict (`spaces-store/src/private.rs:1110-1123`). So "refuse and rekey" alone would
   loop on the same epoch. Instead, in the same transaction that changes any device's effective abilities, the
   server calls the existing `advance` (as `private_add` does) for every conversation whose current epoch's
-  required set is no longer covered by its sealed-to devices. The triggers are: an abilities record replaced
-  with fewer names, a device that connects without declaring them, and enrollment of a device without them.
+  required set is no longer covered by its sealed-to devices' effective abilities. The triggers are: a newer
+  declaration with fewer names, a device that connects without declaring them (withdrawal), and enrollment of a
+  device without them.
   Senders then see a new epoch with no record, so the first sender stores one. A concurrent sender that loses the
   race gets the conflict, re-reads the stored record and uses it (`current_key` finds it), with no loop.
-- **Downgraded device** (S2→S1, or S1→legacy): the server drops the missing names from that device's abilities
-  record, advances the affected epochs as above, and sends the existing `private` live event. Pages of earlier
+- **Downgraded device** (S2→S1, or S1→legacy): the server withdraws the missing names from that device's
+  effective abilities (the signed declaration stays as it was), advances the affected epochs as above, and sends the existing `private` live event. Pages of earlier
   capable epochs sealed to that device get `update_required` ("update to read"). The next epoch follows the
   policy below. Nothing is lost.
 - **Offline device**: nothing changes. It holds the epoch keys and catches up through legacy and capable epochs.
@@ -550,16 +587,29 @@ Facts this rests on:
 
 - **Private reply over 16 KiB.**
   - The outer v1 message stays ≤ 16 KiB, so old devices still pass `Message::verify`. Its sealed lead-in payload
-    gains field 4 `{length, head, count}`, allowed only in capable epochs.
-  - The parts are encrypted under the same epoch key, with the AEAD bound to (group, conversation, message id,
-    epoch, part index).
-  - `head` is the hash chain of section 6 over the part ciphertexts. It is committed inside the seal, so the
-    server can neither reorder parts nor cut them short.
+    gains field 4 `{length, count, head}`, allowed only in epochs whose required set holds `sealed-long-v1`.
+  - **Parts are canonical by ciphertext size.** Each sealed part is `nonce (12) || AEAD ciphertext || tag (16)`
+    (`spaces-seal/src/lib.rs:431-443`), so it is 28 bytes longer than its plaintext. The plaintext capacity per
+    part is `CAP = COMMAND_PART - 28` = 12,260 bytes, so every sealed part fits one `part` upload exactly.
+  - **Length and count:** `length` is the plaintext body length (≥ 1) and `count = ceil(length / CAP)`. Every
+    part but the last holds exactly `CAP` plaintext bytes (exactly `COMMAND_PART` sealed bytes). The last holds
+    `length - (count-1) × CAP` bytes (1..`CAP`). Any other split is refused by readers.
+  - Each part is encrypted under the epoch key with its own AAD (group, conversation, message id, epoch, part
+    index, count), so a part cannot move to another position or message.
+  - `head` is the section 7.3 chain over the sealed part bytes (index and count in every link), committed inside
+    the sealed payload.
+  - **What the server can and cannot check.** It cannot see `head`, `length` or `count`. So the sender also puts,
+    outside the seal, an unsigned upload descriptor {count, sealed length, chain head over the sealed bytes}. The
+    server checks the upload against that descriptor (canonical sizes, chain, terminal), stores the links, and
+    serves the next-link form. Readers then check the same chain against the `head` inside the seal and the
+    plaintext length and count. A server that altered the descriptor produces parts that fail the reader's check:
+    integrity is the reader's. The server sees only sizes, which it would see anyway.
   - Upload uses `part` and reading uses object-bound `part.read` (section 7). Access is rechecked as "reader of
     that epoch at that sequence".
   - Identity includes the body record (section 6).
-- **Owner entry over 32 KiB.** The entry stays ≤ `ENTRY` as a sealed lead plus field `{length, head, count}`.
-  The rest is parts under the entry's own key. A marked entry follows the serving rule above.
+- **Owner entry over 32 KiB.** The entry stays ≤ `ENTRY` as a sealed lead plus field `{length, count, head}`.
+  The rest is parts under the entry's own key, with the same `CAP`, descriptor and AAD rules (the stream, entry ID
+  and part index in the AAD). A marked entry follows the serving rule above.
 - After S2, `ENTRY` and the private payload size are record bounds like the 16 KiB message record, not limits
   on what a person can store.
 
@@ -612,6 +662,15 @@ Facts this rests on:
   device gets `update_required` only for epochs it can no longer read and is never sealed into one whose required
   set it lacks. Two concurrent senders after the advance store one record between them and both send, with no
   loop.
+- **Ability declarations**: a replayed older declaration is refused and cannot restore a withdrawn name; a
+  withdrawal followed by a new declaration with a higher counter restores it; the stored signed declaration is
+  byte-identical after withdrawal.
+- **Sealed part boundaries**: plaintext lengths 1, `CAP`-1, `CAP`, `CAP`+1, 2×`CAP` and 1 MiB: every non-final
+  sealed part is exactly `COMMAND_PART` bytes; a sealed part of `COMMAND_PART`+1 bytes, a short non-final part, a
+  wrong count or a moved part (AAD mismatch) is refused; a descriptor that disagrees with the sealed `head` fails
+  on the reader.
+- **Epoch keys**: a conversation with 1,000 epochs pages its key records to the end, with large records by
+  reference.
 - **Device paging**: 16,385 and 163,840 devices page to the end; an enrollment mid-paging gives `stale_revision`
   and a clean restart; a key record over the frame round-trips by reference.
 - **Profile edit interrupted** after each step (journal written, admission appended, profile appended): restart
@@ -715,6 +774,15 @@ Run focused tests first; reuse `spaces-store/tests/old_client.rs` (frozen old ch
 - **Rollback pairs**: for every pair (file at floor k, build that reads floor j), the build opens the file only
   when j ≥ k; a pre-plan build refuses every floored file. Rights and limits initialisation keep the floor (open a
   floored file, add a role, reinitialise limits, check the floor is unchanged).
+- **Historical retries across upgrade and retention**: a message written before W, retried exactly after W, live
+  and after purge, returns its original receipt; the same for a bot's reply receipt. A retry that adds an
+  extension to such a message is `id_conflict`. A W extended message purged and then retried exactly returns its
+  receipt, and with a changed extension it is `id_conflict`.
+- **Rollback after ordinary W writes**: a file with only ordinary W messages (no extended ones) has no raised floor.
+  It opens on the pre-W build, which serves those messages and resolves their exact retries; its retention still
+  runs (positional copy into `purged_messages`). After the first extended message the floor is W and the pre-W
+  build refuses the file.
+- **Publications**: 4,097 and 40,960 readers go up by parts and decode from the upload.
 - **Retry identity (from W)**: a resend after reconnect with the same records commits once. A resend that adds,
   drops or changes the extension (or, in L, the body) is `id_conflict`, including after retention purged the
   original, and for a bot's reply receipt. Two extensions in one `send`, or a mention in both records, is
