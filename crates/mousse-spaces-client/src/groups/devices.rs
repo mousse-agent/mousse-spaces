@@ -34,6 +34,13 @@ enum Request {
         /// Also name the server, for a new device that has several.
         #[serde(default)]
         include_server: bool,
+        /// The `requestsNext` of the page before: the waiting requests
+        /// after it. Asking with it, or with `pageRequests`, adds
+        /// `requestsNext` to the reply while more requests wait.
+        #[serde(default)]
+        requests_cursor: Option<String>,
+        #[serde(default)]
+        page_requests: bool,
     },
     #[serde(rename = "approve", rename_all = "camelCase")]
     Approve {
@@ -79,9 +86,13 @@ pub(super) async fn devices(profile: &mut Profile, input: &str) -> Result<Value>
             cursor,
             revoked,
             include_server,
+            requests_cursor,
+            page_requests,
         } => {
             let after = cursor.as_deref().map(fixed).transpose()?;
-            let mut out = list(profile, &group_id, after, revoked).await?;
+            let requests = requests_cursor.as_deref().map(fixed).transpose()?;
+            let paged = page_requests || requests.is_some();
+            let mut out = list(profile, &group_id, after, revoked, requests, paged).await?;
             // A parent that checks fields exactly gets a new one only when it
             // asked, or when it gave this profile several servers.
             if include_server || profile.servers.len() > 1 {
@@ -120,15 +131,11 @@ pub(super) async fn devices(profile: &mut Profile, input: &str) -> Result<Value>
             if journaled {
                 return replayed(profile, &group_id, &op_id, &text, &expected_revision).await;
             }
-            // Approve only a request this device just listed, with its exact key.
+            // Approve only a request this device just listed, with its exact
+            // key, however many wait before it.
             let applicant = {
                 let mut client = connect(&profile.groups, &group_id).await?;
-                let list = client.devices(None, false).await?;
-                list.requests
-                    .into_iter()
-                    .find(|r| r.id == request)
-                    .ok_or(crate::DENIED)?
-                    .applicant
+                find_request(&mut client, request).await?.applicant
             };
             command(
                 profile,
@@ -236,11 +243,44 @@ async fn command(
     Ok(output(&receipt))
 }
 
+/// One page of this member's waiting device requests after `after`, and
+/// the cursor of the next (a live client, or a test's fake).
+pub(super) trait RequestPages {
+    async fn requests(&mut self, after: Option<Id>) -> Result<(Vec<DeviceRequest>, Option<Id>)>;
+}
+
+impl RequestPages for spaces_client::Client<'_, crate::profile::Binding> {
+    async fn requests(&mut self, after: Option<Id>) -> Result<(Vec<DeviceRequest>, Option<Id>)> {
+        let list = self.devices_with(None, false, after).await?;
+        Ok((list.requests, list.requests_next))
+    }
+}
+
+/// The waiting request `id`, following the server's request pages to the
+/// end. They come in ID order, so each cursor must move on; one that does
+/// not is `cannot_check`, never a loop. Not waiting: `access_denied`.
+async fn find_request<P: RequestPages>(p: &mut P, id: Id) -> Result<DeviceRequest> {
+    let mut after: Option<Id> = None;
+    loop {
+        let (rows, next) = p.requests(after).await?;
+        if let Some(found) = rows.into_iter().find(|r| r.id == id) {
+            return Ok(found);
+        }
+        match next {
+            Some(n) if after.is_none_or(|a| n > a) => after = Some(n),
+            Some(_) => return Err(Failure("cannot_check")),
+            None => return Err(crate::DENIED),
+        }
+    }
+}
+
 async fn list(
     profile: &mut Profile,
     scope: &str,
     after: Option<Id>,
     revoked: bool,
+    requests_after: Option<Id>,
+    paged: bool,
 ) -> Result<Value> {
     let binding = profile
         .groups
@@ -250,7 +290,7 @@ async fn list(
     let group = binding.group;
     let mut client = connect(&profile.groups, scope).await?;
     let member = client.member();
-    let list = client.devices(after, revoked).await?;
+    let list = client.devices_with(after, revoked, requests_after).await?;
     let devices: Vec<Value> = list
         .devices
         .iter()
@@ -275,6 +315,11 @@ async fn list(
         "memberId":hex::encode(member),"devices":devices,"requests":requests});
     if let Some(next) = list.next {
         out["next"] = json!(hex::encode(next));
+    }
+    // Only for a caller that pages requests: a parent that checks fields
+    // exactly sees nothing new unless it asked.
+    if let (true, Some(next)) = (paged, list.requests_next) {
+        out["requestsNext"] = json!(hex::encode(next));
     }
     Ok(out)
 }
@@ -518,4 +563,27 @@ fn added(
         .db
         .execute("UPDATE device_adds SET state='added' WHERE op_id=?", [op])?;
     Ok(json!({"operationId":op,"state":"added","groupId":handle}))
+}
+
+#[cfg(test)]
+mod request_page_tests {
+    use super::*;
+
+    /// A server that hands back the same cursor it was given.
+    struct Stuck;
+
+    impl RequestPages for Stuck {
+        async fn requests(&mut self, _: Option<Id>) -> Result<(Vec<DeviceRequest>, Option<Id>)> {
+            Ok((Vec::new(), Some([1; 16])))
+        }
+    }
+
+    #[test]
+    fn a_request_cursor_that_does_not_move_on_is_cannot_check() {
+        let found = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(find_request(&mut Stuck, [9; 16]));
+        assert_eq!(found, Err(Failure("cannot_check")));
+    }
 }
