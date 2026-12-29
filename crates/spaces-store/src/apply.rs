@@ -562,6 +562,8 @@ impl Session<'_> {
                 Create(spec) => save_channel(db, id, None, spec)?,
                 Update(channel, spec) => save_channel(db, id, Some(channel), spec)?,
             };
+            // Whoever can no longer read a channel loses their reactions there.
+            crate::reactions::prune(db)?;
             if invalidates_enrollment {
                 prune(db, 0)?;
                 crate::devices::prune(db, 0)?;

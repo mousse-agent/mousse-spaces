@@ -35,6 +35,8 @@ pub use managed::{
 mod owner;
 pub use owner::{Commit, Confirm, ConfirmError};
 mod private;
+mod reactions;
+pub use reactions::{Change as ReactionChange, Reactions};
 mod read_state;
 mod recovery;
 mod retention;
