@@ -142,6 +142,7 @@ pub(crate) mod tests {
                             .unwrap_or_else(|| format!("message {seq}")),
                     },
                     meta: None,
+                    extension: None,
                     seq,
                     committed: seq,
                 })

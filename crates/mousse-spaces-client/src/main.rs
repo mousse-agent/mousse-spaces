@@ -434,7 +434,7 @@ async fn serve(
                         unwatched.clear();
                         // Same barrier as an ended watch: queued notices are
                         // dropped and `ended` is its last frame, after this reply.
-                        let ended = queue.unwatch(&u.group_id);
+                        let ended = queue.unwatch(&p.watched_handle(&u.group_id));
                         unwatched.extend(ended.iter().copied());
                         for id in &ended {
                             if let Some(task) = running.remove(id) {

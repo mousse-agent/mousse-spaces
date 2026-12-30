@@ -1278,6 +1278,7 @@ mod tests {
             hooks: hooks.clone(),
             turns: Default::default(),
             work: Default::default(),
+            unbounded: false,
         })
     }
 

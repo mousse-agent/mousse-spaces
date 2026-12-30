@@ -361,7 +361,10 @@ Server (`mousse-spaces`, `spaces-store`):
   otherwise retry silently with different mentions. W stores and compares
   `identity = SHA-256("mousse-spaces-message-identity-v1" || lead-in digest || slot(annotation) ||
   slot(extension) || slot(body record) || slot(files))`. In it, `slot(x)` is the byte `0x00` when the record is
-  absent and `0x01 || SHA-256(x)` when present, always in that order. A `send` carries at most one record of each
+  absent and `0x01 || SHA-256(content of x)` when present, always in that order. The content digest excludes the
+  signature: it is the record's signed fields, the record inside its envelope, as for the lead-in digest. A platform
+  signer gives another signature on every retry, so a digest over signed bytes would turn an identical retry into
+  `id_conflict`. Signatures are still verified on admission and on read. A `send` carries at most one record of each
   kind (a second one is `invalid_request`).
   - `files` is reserved for the signed `mousse-spaces-message-files-v1` record of the files and reactions design
     (draft PR #166, `docs/groups-files-reactions.md`). Until `files-v1` exists it is always absent (`0x00`), and a
@@ -494,7 +497,7 @@ reference's own rule:
 
 `files.rs:110-117` accepts only `user_version` 1 and 2..=5. `rights.rs:61` and the limits initialisation
 (`limits.rs:155-157`) rewrite it while keeping only the rights mark. So one mark cannot protect each later format.
-- **A monotonic minimum reader format per Group file**: legacy 0, W 1, L 2, S1 3, S2 4. It is stored as
+- **A monotonic minimum reader format per Group file**: legacy 0, W 1, L 2, S1 3, S2 4; floors are ordinal, and a later format (files, for one) takes the next value free when it lands. It is stored as
   `user_version = base + 16 × floor`; `base` is today's value, keeping the rights mark.
 - It is raised in the same transaction as the first write that an older build would read differently, and never
   lowered. For W that is the first extended message or over-cap item, not the first W write (section 5, Stage W).

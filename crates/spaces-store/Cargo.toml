@@ -16,6 +16,15 @@ hex.workspace = true
 thiserror.workspace = true
 rusqlite = { version = "0.38", features = ["bundled"] }
 tempfile.workspace = true
+sha2 = { workspace = true, optional = true }
+
+[features]
+# A stand-in for the Mousse Net account checks, for tests only
+# (TODO(mousse-net#231)). Never in a release build.
+test-verifier = ["dep:sha2"]
 
 [target.'cfg(windows)'.dependencies]
 winapi-util = "0.1.11"
+
+[dev-dependencies]
+sha2.workspace = true

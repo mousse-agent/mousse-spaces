@@ -134,7 +134,9 @@ async fn a_group_stays_on_its_server_through_reopens_and_an_outage() {
         let row = rows.iter().find(|r| r["groupId"] == *handle).unwrap();
         row["channels"][0]["unread"].clone()
     };
-    assert_eq!(unread(&rows, &first), 1);
+    // The cut send has no receipt here, but the server knows it is the
+    // member's own.
+    assert_eq!(unread(&rows, &first), 0);
     assert_eq!(unread(&rows, &second), 0);
     let retried = call(&mut p, Operation::Send, send(&first, "t-2", "two"))
         .await

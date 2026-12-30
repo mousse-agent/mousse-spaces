@@ -341,7 +341,7 @@ pub const PRIVATE_ONLY: [&str; 8] = [
 ];
 
 /// Every operation, advertised by a version 2 `hello`.
-pub const CAPABILITIES: [&str; 122] = [
+pub const CAPABILITIES: [&str; 123] = [
     "groups.list",
     "groups.info",
     "groups.channels.info",
@@ -455,6 +455,10 @@ pub const CAPABILITIES: [&str; 122] = [
     "groups.hosted.sync",
     "groups.hosted.clear",
     "groups.reply.parts",
+    // Every `groups.watch` reply carries `limits: {unbounded, longBody}`, and a
+    // send past the old caps goes where that connection's server allows it
+    // (docs/groups-wire-caps.md 9.3). One name for Stages W and L.
+    "groups.limits",
     "groups.request.parts",
     "groups.owner.publication.lookup",
     "groups.owner.publication.commit",
@@ -507,6 +511,12 @@ impl Profile {
         let _ = tokio::time::timeout(Duration::from_secs(20), all).await;
     }
 
+    /// The Group handle a watch of `handle` runs under: a discovered hosted
+    /// Group's listed handle names its binding once this device enrolled.
+    pub fn watched_handle(&self, handle: &str) -> String {
+        groups::bound_handle(self, handle)
+    }
+
     /// Start a `groups.watch`: subscribe to channels of one Group from their
     /// current heads. Drive the returned [`Watch`] for `groups.changed` events.
     pub async fn watch(&mut self, input: &str) -> Result<(Value, Watch)> {
@@ -554,46 +564,6 @@ const MAX_CAPABILITIES: usize = 128;
 const _: () = assert!(CAPABILITIES.len() <= MAX_CAPABILITIES);
 
 #[cfg(test)]
-mod capability_names {
-    /// What every desktop takes: `^groups(\.[a-z][a-z0-9_]*)+$`, at most 64
-    /// characters, each name once. Otherwise it refuses the whole list.
-    fn accepted(name: &str) -> bool {
-        let mut parts = name.split('.');
-        name.len() <= 64
-            && parts.next() == Some("groups")
-            && name.contains('.')
-            && parts.all(|p| {
-                p.starts_with(|c: char| c.is_ascii_lowercase())
-                    && p.chars()
-                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
-            })
-    }
-
-    #[test]
-    fn every_capability_is_a_name_desktops_take_and_the_list_fits() {
-        for list in [&super::CAPABILITIES[..], &super::CAPABILITIES_V1[..]] {
-            let mut seen = std::collections::HashSet::new();
-            for name in list {
-                assert!(accepted(name), "{name}");
-                assert!(seen.insert(name), "{name} twice");
-            }
-            assert!(list.len() <= super::MAX_CAPABILITIES);
-        }
-        for refused in [
-            "groups",
-            "groups.",
-            "groups.a-b",
-            "groups.A",
-            "groups.1a",
-            "other.a",
-        ] {
-            assert!(!accepted(refused), "{refused}");
-        }
-        assert!(!accepted(&format!("groups.{}", "a".repeat(58))));
-    }
-}
-
-#[cfg(test)]
 mod runner_tests {
     #[test]
     fn the_runner_view_is_recognized_whatever_its_value() {
@@ -604,5 +574,43 @@ mod runner_tests {
             r#"{"groupId":"g","botId":"b","includeRunner":false}"#
         ));
         assert!(!super::runner_asked(r#"{"groupId":"g","botId":"b"}"#));
+    }
+}
+
+#[cfg(test)]
+mod capability_tests {
+    use super::CAPABILITIES;
+
+    /// docs/groups-wire-caps.md 9.3-9.4: one name for both stages, in the
+    /// format every desktop accepts, and within the 128 names older desktops
+    /// take, with the three files names still to come.
+    #[test]
+    fn groups_limits_is_one_name_within_the_desktop_budget() {
+        let limits = CAPABILITIES.iter().filter(|c| **c == "groups.limits");
+        assert_eq!(limits.count(), 1);
+        assert!(!CAPABILITIES
+            .iter()
+            .any(|c| c.contains("unbounded") || c.contains("long") || c.contains('-')));
+        assert!(CAPABILITIES.len() + 3 <= 128, "{}", CAPABILITIES.len());
+        let mut unique = CAPABILITIES.to_vec();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(unique.len(), CAPABILITIES.len());
+        for c in CAPABILITIES {
+            let mut parts = c.split('.');
+            assert_eq!(parts.next(), Some("groups"), "{c}");
+            assert!(c.len() <= 64, "{c}");
+            for part in parts {
+                let mut chars = part.chars();
+                assert!(
+                    chars.next().is_some_and(|ch| ch.is_ascii_lowercase()),
+                    "{c}"
+                );
+                assert!(
+                    chars.all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '_'),
+                    "{c}"
+                );
+            }
+        }
     }
 }

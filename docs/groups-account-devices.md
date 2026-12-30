@@ -1,7 +1,8 @@
 # One member per account on standalone servers
 
-Status: approved design, nothing built. The linking rule and the freshness
-decision below are normative. Covers self-hosted (standalone,
+Status: approved design. The server and store side is built (see "As built
+on the server" below); the client operations and the Net checks are not yet.
+The linking rule and the freshness decision below are normative. Covers self-hosted (standalone,
 private-server) Groups only. Hosted Groups on Plus already bind every device
 of a Mousse ID to its member through the pass (`person_ref`); that stays as
 it is.
@@ -854,6 +855,56 @@ Settled by §§1-7; listed here only to size the work.
   `mousse-account-groups-device-v1` and access to the current signed list;
   the Plus push event `groups.slots.changed{writer, seq}` and its catch-up
   call, delivered by the helper. Helper feature `groups-slots`.
+
+### As built on the server
+
+- Frames on a session, only after the client declared `account-devices`:
+  `account.register` (`RegisterAccountDevice`, which also carries the
+  `mousse-account-groups-device-v1` binding §4 asks for at registration),
+  `account.ticket` (`IssueDeviceTicket`), `account.refresh`
+  (`RefreshAccountDevice`) and `account.remove` (`RemoveAccountDevice`).
+- Logins (`auth`): `ticket.challenge`, `device.ticket`, `account.open` and
+  `revoke.statement`. Their fields travel in proof body field 15 and are
+  signed by SHA-256 in proof record field 19 (`spaces_core::wire::account`).
+  `revoke.statement` may be signed with any key, since the statement is the
+  authority; it answers `ready`, `revoked` or `handoff_needed` with the
+  stranded tags. The plan is only checked: a transfer or deletion runs as
+  its own command at commit, then the revocation with plan `none`.
+- `account_devices` is keyed by `(member, tag)`, so one member's tag never
+  collides with another's, and it keeps the endpoint id from the binding.
+  The pinned chain lives in `member_account`. Challenges live in
+  `ticket_challenges(ticket, applicant, challenge, expires)`.
+- `verify_groups_device` needs a verified list, so registration keeps the
+  binding and every refresh verifies it against the presented list; the
+  endpoint it names is then fixed for that device. Until a list verifies
+  it, a registered device has no access at all (no session, so no reads,
+  sends or tickets, and nothing is sealed to it); it gets in with
+  `account.open` and a list that names it.
+- A list too large for a login frame (16 KiB) follows the login: the
+  `device.ticket` or `account.open` login carries `SHA-256(list envelope)`
+  in place of the list (signed with the rest of the login), the server
+  answers `{1: "list"}`, and the client sends `list.part {offset, bytes,
+  last}` frames in order, each within a control frame. The last part runs
+  the login with the whole list, once its digest matches; parts out of
+  order, a mismatched digest, or parts after the hello challenge's expiry
+  close the socket with nothing stored. There is no total size cap.
+  `account.refresh` takes its list inline only; a larger list renews through
+  `account.open`.
+- A device refused a session learns why, `suspended` or `revoked`, only
+  after its own proof verified and only on a client that declared
+  `account-devices`; any other caller, and any unknown key, gets
+  `access_denied`.
+- The server echoes `account-devices` only when its Net checks are in place.
+  `spaces_store::AccountVerifier` has one method per `mousse-net-core`
+  function of mousse-net#231 (`KeyPin::first_use`/`advance`,
+  `verify_list_for_account` with the member's `Last`,
+  `verify_groups_device`, `verify_fresh`, and `SignedGroupsDevice::decode`
+  for the account). On a member's first list the server takes the account
+  of the device's signed binding, verifies the list for that account and the
+  binding against that list, and only then pins the account and the list's
+  checkpoint; every later list is checked for the pinned account. Until the
+  pin moves, the server's implementation refuses everything, so nothing is
+  echoed.
 
 ### Compatibility
 

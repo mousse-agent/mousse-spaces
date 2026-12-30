@@ -334,6 +334,7 @@ impl Session<'_> {
                     crate::requests::forget_member(db, target)?;
                     crate::approvals::forget_member(db, target)?;
                     crate::owner::forget_member(db, target)?;
+                    crate::account::forget_member(db, target)?;
                     target
                 }
                 WithdrawPersonalBot(bot) => {
@@ -461,6 +462,7 @@ impl Session<'_> {
                     crate::devices::drop_requests_of(db, target)?;
                     crate::managed::record_device_revoked(db, target)?;
                     crate::private::forget_device(db, target)?;
+                    crate::account::device_revoked(db, target)?;
                     target
                 }
                 SetAdmin { member, admin } => {
@@ -529,6 +531,7 @@ impl Session<'_> {
                         db.execute("UPDATE stage SET state='deleted',purge_ms=(SELECT until FROM departures WHERE actor=?)", [self.key.as_bytes().as_slice()])?;
                     }
                     crate::read_state::clear(db, None)?;
+                    crate::account::forget_all(db)?;
                     self.group
                 }
                 SetRetention { days, now } => {

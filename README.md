@@ -296,6 +296,13 @@ channel without them. Without key 2, `channel.info` and `bot.pending` answer
 `update_required` once a list passes 256 entries, the most an older client
 reads. A list is never cut short.
 
+A server that names `unread-own` in `challenge` key 2 answers
+`channel.unread` `{1: [[channelId, after], ...]}` (1–512 entries) with
+`{1: [count, ...]}` in the same order: the messages above both `after` and
+the retention floor that the caller's member did not write as a person, from
+any of its devices. A bot's message is never its owner's own. A channel the
+caller cannot see counts 0; bots are refused. Clients never declare the name.
+
 A summary is `(channelId, name, isGeneral, head)`. The head is the latest
 channel sequence, zero when empty. It advances independently of the Group
 revision. Unread counts require the application's read positions. Channel
@@ -399,6 +406,21 @@ requires a temporary copy of the database and any journal or write-ahead
 log in the same directory. Allow disk space for several such copies when
 many Groups reconnect together.
 
+Watch disk use. The server reserves no disk space and does not stop a Group
+from filling the disk, so plan for the whole volume being used. A managed
+host's volume may share a disk with other services, such as the Plus
+database; a full disk then stops those too. When the disk is full or fails,
+a write that fails inside a transaction rolls back whole; if a failure happens
+after commit during flush, checkpoint, or directory sync (such as managed
+initialization or staging), the error reply means the outcome is unknown, and
+retrying the same operation recovers the original receipt and repeats the
+durability barriers. Established sessions (and `pending.find`) get
+`storage_unavailable` with retry 1; requests without an established session
+(such as join or device requests) still get `access_denied` so storage faults
+do not reveal whether a Group exists. Reads go on. The same operation ID
+commits once when retried after space returns. Clients do not retry by
+themselves.
+
 The server has 64 sign-in slots. Other connections wait, even if they are
 for a different Group. There is no fixed limit on signed-in or live devices.
 When sizing the file descriptor limit (`ulimit -n`, `LimitNOFILE=`), count
@@ -448,6 +470,33 @@ optional signed message annotations in field 6 of live `message` events (the
 same signed annotation record carried in `history` row field 4). Clients that
 do not declare `live-annotations` receive the five-field `message` event
 unchanged.
+
+### Mentions past 32 (`unbounded-v1`, Stage W)
+
+The v1 annotation keeps at most 32 mentions, so every older reader still
+verifies it and shows authorship. A message that mentions more bots carries
+the rest in a separate signed record, `mousse-spaces-message-mentions-v1`
+{1 domain, 2 version 1, 3 group, 4 channel, 5 message ID, 6 SHA-256 of the
+message record, 7 SHA-256 of the annotation record, 8 author key, 9 mentions},
+signed by the message's author. Its mentions are strictly increasing, not
+empty and disjoint from the annotation's; a server records and invokes each bot
+once per message. Digests are of the signed records, not of their envelopes.
+
+- A client declares `unbounded-v1` in `hello` field 3 (after today's names, in
+  the `hello-names-v1` order). A server echoes it only once all of Stage W is
+  in (`docs/groups-wire-caps.md`, section 3); until then only integration tests
+  turn it on (`Server::with_unbounded_echo`, feature `unbounded-preview`).
+- `send` field 5 (person or bot) carries the extension, accepted only on a
+  connection that declared the feature to a server that echoed it. Clients
+  refuse such a draft locally (`update_required`) on any other connection.
+- Declared connections receive it in `history` row field 5, live `message`
+  event field 7 and bot `mentions` row field 8. Others get the annotation only;
+  an undeclared bot named only in the extension gets `update_required`.
+- From the first message with an extension, the server keeps a message
+  identity over all of its records (`message_identity`) and raises the Group
+  file's reader floor (`user_version` + 16), so older builds refuse the file.
+  Messages without one keep today's retry rules and leave the file readable by
+  older builds.
 
 ### Invitation retirement across versions
 

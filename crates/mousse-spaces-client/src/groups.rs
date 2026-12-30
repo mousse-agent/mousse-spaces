@@ -50,6 +50,7 @@ mod tests;
 mod tools;
 mod transfer;
 mod transfer_scan;
+mod unread;
 mod wake;
 
 use crate::{
@@ -189,7 +190,33 @@ fn awaiting_baseline(db: &Connection, handle: &str) -> Result<bool> {
     )?)
 }
 
-fn summary(db: &Connection, handle: &str, c: &ChannelSummary) -> Result<Value> {
+/// How many of the messages after `read` this device sent itself, by the
+/// sequences the server acknowledged. A send without a receipt yet is not
+/// known here, and still counts as unread until its receipt is.
+fn own_sends(db: &Connection, handle: &str, c: &ChannelSummary, read: u64) -> Result<u64> {
+    if c.head <= read {
+        return Ok(0);
+    }
+    let (Ok(after), Ok(head)) = (i64::try_from(read), i64::try_from(c.head)) else {
+        return Ok(0);
+    };
+    let own: i64 = db.query_row(
+        "SELECT count(DISTINCT seq) FROM drafts
+         WHERE scope=? AND channel=? AND seq>? AND seq<=?",
+        params![handle, c.id, after, head],
+        |row| row.get(0),
+    )?;
+    Ok(u64::try_from(own).unwrap_or(0))
+}
+
+/// One channel's entry. `server` is the server's count of messages after the
+/// read that are not the member's own from any device, when it gave one.
+fn summary(
+    db: &Connection,
+    handle: &str,
+    c: &ChannelSummary,
+    server: Option<u64>,
+) -> Result<Value> {
     let mut seen: Option<i64> = db
         .query_row(
             "SELECT head FROM positions WHERE scope=? AND channel=?",
@@ -209,10 +236,14 @@ fn summary(db: &Connection, handle: &str, c: &ChannelSummary) -> Result<Value> {
     }
     let read = (seen.unwrap_or_default() as u64).max(c.max_read.unwrap_or(0));
     // Purged messages are never unread.
-    let unread = c
-        .head
-        .saturating_sub(read.max(c.floor))
-        .min(u32::MAX as u64);
+    let read = read.max(c.floor);
+    let after = c.head.saturating_sub(read);
+    let unread = match server {
+        // Never more than the head shows, should messages arrive in between.
+        Some(count) => count.min(after),
+        None => after.saturating_sub(own_sends(db, handle, c, read)?),
+    }
+    .min(u32::MAX as u64);
     let mut out = json!({"channelId":hex::encode(c.id),"name":c.name,"isGeneral":c.is_general,"unread":unread});
     if let Some(max_read) = c.max_read {
         out["maxRead"] = json!(max_read.to_string());
@@ -226,12 +257,13 @@ fn directory(
     d: GroupDirectory,
     detail: bool,
     include_look: bool,
+    counts: &unread::Counts,
 ) -> Result<Value> {
     let baseline = awaiting_baseline(db, handle)?;
     let channels = d
         .channels
         .iter()
-        .map(|c| summary(db, handle, c))
+        .map(|c| summary(db, handle, c, counts.get(&c.id).copied()))
         .collect::<Result<Vec<_>>>()?;
     if baseline {
         // Every channel now has a position: the baseline is complete.
@@ -311,8 +343,9 @@ async fn read_directory(client: &mut Client<'_, Binding>) -> Result<Option<Group
 /// `Send` (a shared database handle is not).
 async fn look(
     seal: Option<mousse_net_core::identity::SoftwareKey>,
+    local: Option<unread::Local>,
     entry: &Binding,
-) -> Result<Option<(GroupDirectory, genesis::Seen)>> {
+) -> Result<Option<(GroupDirectory, genesis::Seen, unread::Counts)>> {
     let now = spaces_client::now().map_err(|_| UNAVAILABLE)?;
     // A device the node just refused is not logged in again while listing.
     if let Some(hosted) = entry.hosted() {
@@ -337,7 +370,13 @@ async fn look(
             if let (Some(seal), genesis::Seen::Held(_)) = (seal.as_ref(), &seen) {
                 private::enroll_with(seal, &entry.handle, &mut client).await;
             }
-            Ok(Some((directory, seen)))
+            // Access that ended before the count is a refused directory read.
+            let Ok(counts) =
+                unread::ask(&mut client, entry, local.as_ref(), &directory.channels).await
+            else {
+                return Ok(None);
+            };
+            Ok(Some((directory, seen, counts)))
         }
         Login::Refused => Err(DENIED),
     }
@@ -402,7 +441,8 @@ async fn list(profile: &mut Profile, req: List) -> Result<Value> {
             Err(UNAVAILABLE)
         } else {
             let seal = private::seal_key(&profile.db, &entry.handle).ok();
-            tokio::time::timeout(GROUP_TIMEOUT, look(seal, entry))
+            let local = unread::Local::read(&profile.db, &entry.handle).ok();
+            tokio::time::timeout(GROUP_TIMEOUT, look(seal, local, entry))
                 .await
                 .unwrap_or(Err(UNAVAILABLE))
         };
@@ -410,10 +450,17 @@ async fn list(profile: &mut Profile, req: List) -> Result<Value> {
             profile.silent.extend(address);
         }
         match seen {
-            Ok(Some((d, seen))) => {
+            Ok(Some((d, seen, counts))) => {
                 reached = true;
                 genesis::observe(&profile.db, &entry.handle, &d, &seen);
-                Some(directory(&profile.db, &entry.handle, d, false, false)?)
+                Some(directory(
+                    &profile.db,
+                    &entry.handle,
+                    d,
+                    false,
+                    false,
+                    &counts,
+                )?)
             }
             Ok(None) => None,
             // Plus still lists the Space for this person: show it as discovered,
@@ -459,9 +506,10 @@ fn message_json(row: &spaces_client::Row, include_meta: bool, sent: Option<&&str
             if let Some(bot) = meta.bot {
                 message["botId"] = json!(hex::encode(bot));
             }
-            if !meta.mentions.is_empty() {
-                message["mentions"] =
-                    json!(meta.mentions.iter().map(hex::encode).collect::<Vec<_>>());
+            // One list: the annotation's mentions and the extension's.
+            let mentions = row.mentions();
+            if !mentions.is_empty() {
+                message["mentions"] = json!(mentions.iter().map(hex::encode).collect::<Vec<_>>());
             }
         }
     }
@@ -487,7 +535,14 @@ async fn open(profile: &mut Profile, req: Open) -> Result<Value> {
         .optional()?;
     if awaiting_baseline(&profile.db, &group_id)? {
         let view = client.group_directory().await?;
-        directory(&profile.db, &group_id, view, false, false)?;
+        directory(
+            &profile.db,
+            &group_id,
+            view,
+            false,
+            false,
+            &Default::default(),
+        )?;
     }
     let history = client.history(id, None).await?;
     // Purged sequences cannot be delivered; start after the retention floor.
@@ -649,6 +704,37 @@ async fn create(profile: &mut Profile, input: &str) -> Result<Value> {
     }
 }
 
+/// `groups.list` names a discovered hosted Group by a handle of its own until
+/// this device enrolls in it (`groups.info`, `groups.open` or `groups.watch`),
+/// and by its binding's handle after. Once enrolled, every op takes either:
+/// the listed handle in `groupId` becomes the binding's. Nothing is enrolled
+/// here, and any other handle is left as it is. `None` when nothing changes.
+fn bind_named(profile: &Profile, input: &str) -> Option<String> {
+    if !profile.hosted_visible {
+        return None;
+    }
+    let mut value = serde_json::from_str::<Value>(input).ok()?;
+    let handle = value.get("groupId")?.as_str()?;
+    let bound = bound_handle(profile, handle);
+    if bound == handle {
+        return None;
+    }
+    value["groupId"] = json!(bound);
+    Some(value.to_string())
+}
+
+/// The binding a discovered handle names once this device has enrolled in
+/// its Group, without enrolling; otherwise `handle` itself.
+pub(crate) fn bound_handle(profile: &Profile, handle: &str) -> String {
+    profile
+        .groups
+        .iter()
+        .find(|g| {
+            g.hosted().is_some() && hosted::discovered_handle(profile.profile_id, g.group) == handle
+        })
+        .map_or_else(|| handle.to_owned(), |g| g.handle.clone())
+}
+
 pub(crate) async fn dispatch(profile: &mut Profile, op: Operation, input: &str) -> Result<Value> {
     // Setup (protect, connect, confirm, status) works before the first
     // trusted server: connect answers `new` and confirm needs a trusted
@@ -681,6 +767,8 @@ pub(crate) async fn dispatch(profile: &mut Profile, op: Operation, input: &str) 
             }
         }
     }
+    let bound = bind_named(profile, input);
+    let input = bound.as_deref().unwrap_or(input);
     match op {
         Operation::List => list(profile, object(input)?).await,
         Operation::Info => {
@@ -688,12 +776,18 @@ pub(crate) async fn dispatch(profile: &mut Profile, op: Operation, input: &str) 
             let group_id = hosted::resolve_or_enroll_discovered(profile, &req.group_id)?;
             let mut client = connect(&profile.groups, &group_id).await?;
             let directory_view = client.group_directory().await?;
+            let local = unread::Local::read(&profile.db, &group_id)?;
+            let entry = profile.groups.iter().find(|g| g.handle == group_id);
+            let entry = entry.ok_or(DENIED)?;
+            let channels = &directory_view.channels;
+            let counts = unread::ask(&mut client, entry, Some(&local), channels).await?;
             directory(
                 &profile.db,
                 &group_id,
                 directory_view,
                 true,
                 req.include_look,
+                &counts,
             )
         }
         Operation::ChannelInfo => {
@@ -701,7 +795,13 @@ pub(crate) async fn dispatch(profile: &mut Profile, op: Operation, input: &str) 
             let id = fixed(&req.channel_id)?;
             let mut client = connect(&profile.groups, &req.group_id).await?;
             let info = client.channel_info(id).await?;
-            let mut result = summary(&profile.db, &req.group_id, &info.summary)?;
+            let local = unread::Local::read(&profile.db, &req.group_id)?;
+            let channel = std::slice::from_ref(&info.summary);
+            let entry = profile.groups.iter().find(|g| g.handle == req.group_id);
+            let entry = entry.ok_or(DENIED)?;
+            let counts = unread::ask(&mut client, entry, Some(&local), channel).await?;
+            let server = counts.get(&id).copied();
+            let mut result = summary(&profile.db, &req.group_id, &info.summary, server)?;
             result["groupId"] = json!(req.group_id);
             result["revision"] = json!(info.revision.to_string());
             result["memberIds"] =
@@ -1096,6 +1196,7 @@ impl Watch {
                     seq,
                     message,
                     meta,
+                    extension,
                     ..
                 } => {
                     let mut event = json!({
@@ -1103,9 +1204,12 @@ impl Watch {
                         "reason":"message","head":seq.to_string()
                     });
                     if self.mentions {
-                        if let Some(meta) = meta.filter(|m| !m.mentions.is_empty()) {
+                        // One list: the annotation's mentions and the extension's.
+                        let mentions = meta
+                            .map(|m| spaces_core::wire::mentions::merged(&m, extension.as_deref()));
+                        if let Some(mentions) = mentions.filter(|m| !m.is_empty()) {
                             event["mentions"] =
-                                json!(meta.mentions.iter().map(hex::encode).collect::<Vec<_>>());
+                                json!(mentions.iter().map(hex::encode).collect::<Vec<_>>());
                             // The annotation was verified against this message; the parent
                             // matches highlights by ID, not by sequence alone.
                             event["messageId"] = json!(hex::encode(message.id));
@@ -1236,7 +1340,7 @@ pub(crate) async fn announce_drafts(profile: &mut Profile, group: &str) -> Resul
 }
 
 pub(crate) async fn watch(profile: &mut Profile, input: &str) -> Result<(Value, Watch)> {
-    let req: WatchRequest = object(input)?;
+    let mut req: WatchRequest = object(input)?;
     let channels = req
         .channel_ids
         .iter()
@@ -1268,6 +1372,11 @@ pub(crate) async fn watch(profile: &mut Profile, input: &str) -> Result<(Value, 
     let cursor_map = parse_map(req.cursors)?;
     let read_marks = parse_map(req.read_marks)?;
     let last_revision = req.revision.as_deref().map(counter).transpose()?;
+    // Watching opens the Group: a discovered one is enrolled, as by
+    // `groups.open`, once the request is known to be well formed.
+    if profile.hosted_visible {
+        req.group_id = hosted::resolve_or_enroll_discovered(profile, &req.group_id)?;
+    }
     let hosted_renewal = {
         let entry = profile
             .groups
@@ -1299,7 +1408,8 @@ pub(crate) async fn watch(profile: &mut Profile, input: &str) -> Result<(Value, 
     };
     // Offered on this session and not fenced by an owner change. Settings that
     // cannot be read leave it unoffered: fail closed.
-    let has_private = client.supports_private()
+    let echoes = client.supports_private();
+    let has_private = echoes
         && match client.group_directory().await {
             Ok(d) => private::owner_unchanged(&mut client, &d).await,
             Err(_) => false,
@@ -1316,6 +1426,8 @@ pub(crate) async fn watch(profile: &mut Profile, input: &str) -> Result<(Value, 
             (*id, after)
         })
         .collect();
+    // Read before the connection becomes the subscription.
+    let unbounded = client.supports_unbounded();
     let subscribed = client
         .subscribe_with(spaces_client::SubscribeOptions {
             channels: &opts_channels,
@@ -1353,6 +1465,17 @@ pub(crate) async fn watch(profile: &mut Profile, input: &str) -> Result<(Value, 
     if has_private {
         reply["private"] = json!(true);
     }
+    // What this watch's own connection allows (docs/groups-wire-caps.md 9.3):
+    // a hint for the composer; the send on its connection decides.
+    reply["limits"] = json!({"unbounded": unbounded, "longBody": false});
+    if profile
+        .unbounded
+        .insert(req.group_id.clone(), unbounded)
+        .is_some_and(|before| before != unbounded)
+    {
+        profile.permission_events.push(json!({"ev":"groups.changed",
+            "reason":"capabilities","groupId":req.group_id}));
+    }
     if resumable {
         reply["revision"] = json!(ack.revision.to_string());
         if !ack.not_live.is_empty() {
@@ -1360,8 +1483,12 @@ pub(crate) async fn watch(profile: &mut Profile, input: &str) -> Result<(Value, 
             reply["notLive"] = json!({"channelIds":ids,"reason":"server_update"});
         }
     }
-    // Verified once subscribed on a server that echoed `private-v0`.
-    let verified = has_private.then(|| private::Verified::new(&req.group_id));
+    // Verified once subscribed on a server that echoed `private-v0`. When the
+    // owner could not be proven unchanged yet (a hosted Group's genesis is
+    // sent by the first list, which may come after this watch), the watch
+    // still holds the Group's authority, unverified: the next features read
+    // or private session that proves it, as after a revocation, renews it.
+    let verified = echoes.then(|| private::Verified::new(&req.group_id, has_private));
     // Asks lost after their send, checked afresh once this watch makes
     // private work available (before it, the session is not offered and
     // nothing could be recorded); never fails the watch.

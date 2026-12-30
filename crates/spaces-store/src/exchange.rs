@@ -9,11 +9,24 @@ use rusqlite::{
     TransactionBehavior::{Deferred, Immediate},
 };
 use spaces_core::{
-    wire::{directory, Action, Login, Message, Mutation, Pending, PendingState, Proof, MAX},
+    wire::{
+        directory, identity::Records, Action, Login, Message, Mutation, Pending, PendingState,
+        Proof, MAX,
+    },
     Command,
     Error::*,
     PublicKey, Selection,
 };
+
+/// Signed records a send carries besides its lead-in and v1 annotation.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Extra<'a> {
+    /// `mousse-spaces-message-mentions-v1`.
+    pub extension: Option<&'a [u8]>,
+    /// Reserved for `mousse-spaces-message-files-v1`: refused until it exists.
+    /// The files and reactions work fills it in; the identity already has its slot.
+    pub files: Option<&'a [u8]>,
+}
 
 fn integer(n: u64) -> Result<i64> {
     i64::try_from(n).map_err(|_| Limit.into())
@@ -386,7 +399,12 @@ impl Service {
     /// }
     /// ```
     pub fn remote(&self, proof: &Proof) -> Result<RemoteSession<'_>> {
-        if !matches!(proof.login(), Login::Open) {
+        // A redeemed device ticket opens a session like `Login::Open`; every
+        // request still looks its device up again.
+        if !matches!(
+            proof.login(),
+            Login::Open | Login::DeviceTicket(_) | Login::AccountOpen(_)
+        ) {
             return Err(Denied.into());
         }
         let group = proof.group().ok_or(Denied)?;
@@ -677,6 +695,8 @@ pub struct Entry {
     pub signed: Vec<u8>,
     /// The signed mentions and bot annotation, if the author sent one.
     pub meta: Option<Vec<u8>>,
+    /// The signed mentions extension (`wire::mentions`), if the author sent one.
+    pub extension: Option<Vec<u8>>,
 }
 pub struct Page {
     /// Sequences up to this one are purged or hidden by retention.
@@ -961,6 +981,17 @@ impl RemoteSession<'_> {
         self.0.send_with(signed, meta, now)
     }
 
+    /// Send with the annotation and the mentions extension (Stage W).
+    pub fn send_extended(
+        &self,
+        signed: &[u8],
+        meta: Option<&[u8]>,
+        extension: Option<&[u8]>,
+        now: u64,
+    ) -> Result<Ack> {
+        self.0.send_extended(signed, meta, extension, now)
+    }
+
     /// Look up a message this device already sent, by ID. Never sends.
     pub fn sent(&self, id: Id) -> Result<Option<Ack>> {
         self.0.sent(id)
@@ -1206,6 +1237,50 @@ impl Session<'_> {
         authorization: Option<&[u8]>,
         now: u64,
     ) -> Result<Ack> {
+        self.send_records(
+            signed,
+            meta,
+            Extra::default(),
+            reply_to,
+            answers,
+            authorization,
+            now,
+        )
+    }
+
+    /// A send with the mentions extension (`wire::mentions`, Stage W): the
+    /// mentions beyond the annotation's, bound to it. The server accepts one
+    /// only from a connection that declared `unbounded-v1`.
+    pub fn send_extended(
+        &self,
+        signed: &[u8],
+        meta: Option<&[u8]>,
+        extension: Option<&[u8]>,
+        now: u64,
+    ) -> Result<Ack> {
+        let extra = Extra {
+            extension,
+            files: None,
+        };
+        self.send_records(signed, meta, extra, None, None, None, now)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn send_records(
+        &self,
+        signed: &[u8],
+        meta: Option<&[u8]>,
+        extra: Extra<'_>,
+        reply_to: Option<Id>,
+        answers: Option<&mut dyn crate::Answers>,
+        authorization: Option<&[u8]>,
+        now: u64,
+    ) -> Result<Ack> {
+        // The files slot is reserved until `files-v1` exists.
+        if extra.files.is_some() {
+            return Err(Denied.into());
+        }
+        let records = Records::of(meta, extra.extension, None, extra.files).map_err(|_| Denied)?;
         let (m, digest) = Message::verify(signed).map_err(|_| Denied)?;
         if m.group != self.group || m.author != self.key {
             return Err(Denied.into());
@@ -1214,6 +1289,15 @@ impl Session<'_> {
             .map(|raw| spaces_core::wire::legacy::meta(raw, &m, digest))
             .transpose()
             .map_err(|_| Denied)?;
+        // An extension extends an annotation and never repeats its mentions.
+        let extension = match (extra.extension, meta, &annotation) {
+            (None, ..) => None,
+            (Some(raw), Some(meta), Some(a)) => Some(
+                spaces_core::wire::mentions::Mentions::verify(raw, &m, digest, meta, a)
+                    .map_err(|_| Denied)?,
+            ),
+            _ => return Err(Denied.into()),
+        };
         let bot = annotation.as_ref().and_then(|a| a.bot);
         self.transaction(Immediate, |db, actor| {
             let stored_author = crate::bots::stored_author(db, &actor, self.key, m.member, bot)?;
@@ -1225,7 +1309,9 @@ impl Session<'_> {
             // twice. Check it before the tombstone, which has no annotation.
             if let Principal::Bot(me) = actor {
                 if let Some((hash, ack)) = crate::bots::receipt(db, me, m.id)? {
-                    if hash != digest {
+                    if !crate::identity::retry_matches(db, m.id, &digest, &records, || {
+                        Ok(hash == digest)
+                    })? {
                         return Err(Conflict.into());
                     }
                     return Ok(ack);
@@ -1257,8 +1343,11 @@ impl Session<'_> {
                     return Err(Denied.into());
                 }
                 // The annotation is part of the message's identity: a retry
-                // that adds, drops or changes it never commits silently.
-                if hash != digest || crate::bots::stored_meta(db, &m, digest)? != annotation {
+                // that adds, drops or changes it never commits silently. An
+                // extended message compares its full identity instead.
+                if !crate::identity::retry_matches(db, m.id, &digest, &records, || {
+                    Ok(hash == digest && crate::bots::stored_meta(db, &m, digest)? == annotation)
+                })? {
                     return Err(Conflict.into());
                 }
                 return Ok(Ack {
@@ -1285,6 +1374,9 @@ impl Session<'_> {
             }
             if let Some(a) = &annotation {
                 crate::bots::check_mentions(db, m.channel, &a.mentions)?;
+            }
+            if let Some(x) = &extension {
+                crate::bots::check_mentions(db, m.channel, &x.mentions)?;
             }
             // A backward clock adjustment cannot invalidate an authorized retry.
             if m.created > now.saturating_add(120_000) {
@@ -1314,6 +1406,10 @@ impl Session<'_> {
             if let (Some(a), Some(raw)) = (&annotation, meta) {
                 crate::bots::record(db, a, raw, &actor, digest, seq, integer(now)?)?;
             }
+            if let (Some(x), Some(raw)) = (&extension, extra.extension) {
+                crate::bots::record_extension(db, x, raw, &actor)?;
+            }
+            crate::identity::record(db, m.id, &digest, &records)?;
             if let Some(policy) = policy {
                 policy.check(db)?;
             }
@@ -1347,9 +1443,10 @@ impl Session<'_> {
             // them. The floor is a prefix, shared with live delivery.
             let floor = crate::retention::floor(db, channel, now)?;
             let mut q = db.prepare(&format!(
-                "SELECT seq,committed,signed,{} FROM messages
+                "SELECT seq,committed,signed,{},{} FROM messages
                 WHERE channel=? AND seq<? AND seq>? ORDER BY seq DESC LIMIT ?",
-                crate::bots::meta_column(db)?
+                crate::bots::meta_column(db)?,
+                crate::bots::extension_column(db)?
             ))?;
             let mut rows = q.query(params![
                 channel,
@@ -1364,6 +1461,7 @@ impl Session<'_> {
                     committed: counter(r.get(1)?)?,
                     signed: r.get(2)?,
                     meta: r.get(3)?,
+                    extension: r.get(4)?,
                 });
             }
             Ok(Page {
@@ -1385,9 +1483,10 @@ impl Session<'_> {
             // Never deliver a message that retention purged or hides.
             let floor = crate::retention::floor(db, channel, now)?;
             let mut q = db.prepare(&format!(
-                "SELECT seq,committed,signed,{} FROM messages
+                "SELECT seq,committed,signed,{},{} FROM messages
                 WHERE channel=? AND seq>? ORDER BY seq ASC LIMIT ?",
-                crate::bots::meta_column(db)?
+                crate::bots::meta_column(db)?,
+                crate::bots::extension_column(db)?
             ))?;
             let mut rows = q.query(params![
                 channel,
@@ -1401,6 +1500,7 @@ impl Session<'_> {
                     committed: counter(r.get(1)?)?,
                     signed: r.get(2)?,
                     meta: r.get(3)?,
+                    extension: r.get(4)?,
                 });
             }
             Ok(Page {

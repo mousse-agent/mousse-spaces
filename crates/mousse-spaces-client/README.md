@@ -261,8 +261,13 @@ tell an old watch's frames from a new watch on the same Group.
 Use the opaque `groupId` from the list. It binds the profile, server signing
 key, Group and enrolled device. Other wire IDs use 32 lowercase hex digits.
 Revisions, sequences and heads are decimal strings. Unread is the channel
-head minus the last locally opened head, floored at zero. It is local to this
-profile and counts own messages too. An initial open shows the latest window
+head minus the last opened head (local or shared, and never below the
+retention floor), less the sends of this device the server acknowledged after
+that head. It never counts a send of this device whose receipt is known. A
+send without a receipt yet still counts until its receipt is known. A server
+that answers `channel.unread` counts instead, for the channels that look
+unread: then the member's own messages from its other devices are not
+unread either, while its bots' messages are. An initial open shows the latest window
 and marks through its head. It does not establish a complete archive.
 
 Use a durable client message ID (1â€“128 ASCII letters, digits or `-_:.`)

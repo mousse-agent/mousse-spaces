@@ -28,7 +28,7 @@ pub use live::{
     seal, Denials, DenyError, Issuers, ASSIGNMENTS_FORMAT, DENY_MAX_MS, ISSUER_KEYS_FORMAT,
 };
 use spaces_core::{
-    wire::{Frame, MESSAGE, PATH, PROTOCOL},
+    wire::{Frame, PATH, PROTOCOL},
     PublicKey,
 };
 use spaces_store::{Service, SoftwareKey};
@@ -462,6 +462,7 @@ impl Server {
                 hooks,
                 turns: Default::default(),
                 work: Default::default(),
+                unbounded: false,
             }),
             public,
             pin,
@@ -481,6 +482,17 @@ impl Server {
             hooks: self.hooks.clone(),
             files: None,
         })
+    }
+    /// Echo `unbounded-v1` and serve the mentions extension to connections
+    /// that declare it. A server echoes the feature only once all of Stage W
+    /// is in (`docs/groups-wire-caps.md`, section 3), so until then only
+    /// integration tests turn it on.
+    #[cfg(feature = "unbounded-preview")]
+    pub fn with_unbounded_echo(mut self) -> Self {
+        Arc::get_mut(&mut self.engine)
+            .expect("before serving")
+            .unbounded = true;
+        self
     }
     /// Tighten or relax the slow-subscriber bounds.
     pub fn with_live_limits(mut self, live: LiveLimits) -> Self {
@@ -654,8 +666,8 @@ async fn session(
     let config = WebSocketConfig::default()
         .read_buffer_size(8192)
         .write_buffer_size(8192)
-        .max_frame_size(Some(MESSAGE + 2048))
-        .max_message_size(Some(MESSAGE + 2048))
+        .max_frame_size(Some(spaces_core::wire::SEND))
+        .max_message_size(Some(spaces_core::wire::SEND))
         .max_write_buffer_size(1024 * 1024);
     let Ok(Ok(tls)) = timeout(DEADLINE, tls.accept(stream)).await else {
         return;
@@ -768,66 +780,10 @@ async fn session(
             continue;
         }
         let frame = match msg {
-            Message::Binary(raw) => Frame::decode(&raw).ok(),
+            Message::Binary(raw) => Frame::decode_with(&raw, spaces_core::wire::SEND).ok(),
             _ => None,
         };
-        let Some(frame) = frame.filter(|f| {
-            matches!(
-                f.kind.as_str(),
-                "hello"
-                    | "auth"
-                    | "command"
-                    | "command.part"
-                    | "status"
-                    | "send"
-                    | "history"
-                    | "group.info"
-                    | "group.roster"
-                    | "channel.list"
-                    | "channel.info"
-                    | "role.list"
-                    | "right.read"
-                    | "group.genesis"
-                    | "channel.roster"
-                    | "pending.list"
-                    | "device.list"
-                    | "pending.status"
-                    | "pending.cancel"
-                    | "pair.hello"
-                    | "pair.begin"
-                    | "pair.finish"
-                    | "subscribe"
-                    | "pending.find"
-                    | "reauth"
-                    | "bot.pending"
-                    | "mentions"
-                    | "send.status"
-                    | "read.advance"
-                    | "reactions"
-                    | "react"
-                    | "private.list"
-                    | "private.start"
-                    | "private.send"
-                    | "private.open"
-                    | "private.find"
-                    | "private.add"
-                    | "private.remove"
-                    | "private.rekey"
-                    | "private.devices"
-                    | "private.enroll"
-                    | "bot.bind"
-                    | "bot.keys"
-                    | "owner.load"
-                    | "owner.append"
-                    | "owner.current"
-                    | "owner.lookup"
-                    | "approval.publish"
-                    | "approval.lookup"
-                    | "requests.check"
-                    | "log.since"
-                    | "log.head"
-            )
-        }) else {
+        let Some(frame) = frame.filter(|f| served(&f.kind)) else {
             let _ = timeout(
                 DEADLINE,
                 socket.close(Some(CloseFrame {
@@ -912,6 +868,7 @@ async fn session(
             "send"
                 | "command"
                 | "react"
+                | "account.remove"
                 | "private.start"
                 | "private.send"
                 | "private.add"
@@ -920,6 +877,13 @@ async fn session(
                 | "private.enroll"
         );
         let kind = frame.kind.clone();
+        let frame_group = frame.group;
+        let revoking = kind == "auth" && spaces_core::wire::account::revokes_device(&frame.body);
+        // The last `list.part` of a `device.ticket` runs the login that adds
+        // the device.
+        let linking = revoking
+            || kind == "list.part"
+            || (kind == "auth" && spaces_core::wire::account::adds_device(&frame.body));
         let reply_limit = Frame::reply_limit(&frame.kind);
         // Serialize response release with mutations. No successful revocation
         // can overtake an older authorized response queued for this socket.
@@ -928,7 +892,10 @@ async fn session(
         // Only an established session's own Group gets a fence entry.
         let group = established(&state, &frame);
         let fence = match (frame.kind.as_str(), group) {
-            ("command", Some(group)) => Some(fences.get(group)),
+            // Removing an account device revokes it, as a command may.
+            ("command" | "account.remove", Some(group)) => Some(fences.get(group)),
+            // A revoke statement narrows access before any session exists.
+            ("auth", None) if revoking => frame.group.map(|g| fences.get(g)),
             _ => None,
         };
         let barrier = match &fence {
@@ -983,7 +950,14 @@ async fn session(
             changes.notify(group);
         }
         // Members, bots, the owner or the Group itself may have changed.
-        if let ("command", true, Some(group)) = (kind.as_str(), committed, group) {
+        if let ("command" | "account.remove", true, Some(group)) = (kind.as_str(), committed, group)
+        {
+            hooks.changed(group);
+        }
+        // A redeemed device ticket or a revoke statement changed the Group's
+        // devices before any session existed.
+        if let (true, true, Some(group)) = (linking, committed, frame_group) {
+            changes.notify(group);
             hooks.changed(group);
         }
         if kind == "read.advance" && committed {
@@ -1344,7 +1318,7 @@ async fn live_with_keepalive<S>(
                     ping = tokio::time::Instant::now() + keepalive;
                 }
                 Some(Ok(Message::Binary(raw))) if state.live_reauth() => {
-                    let frame = match Frame::decode(&raw) {
+                    let frame = match Frame::decode_with(&raw, spaces_core::wire::SEND) {
                         Ok(f) if f.kind == "reauth" && f.group == Some(sub.group()) => f,
                         _ => {
                             let reason = close(CloseCode::Protocol, "subscribed");
@@ -1415,6 +1389,71 @@ async fn live_with_keepalive<S>(
 }
 
 /// The Group of an established session, when `frame` is for it.
+/// The frame kinds a socket takes; any other closes it.
+fn served(kind: &str) -> bool {
+    matches!(
+        kind,
+        "hello"
+            | "auth"
+            | "list.part"
+            | "command"
+            | "command.part"
+            | "status"
+            | "send"
+            | "history"
+            | "group.info"
+            | "group.roster"
+            | "channel.list"
+            | "channel.info"
+            | "role.list"
+            | "right.read"
+            | "group.genesis"
+            | "channel.roster"
+            | "channel.unread"
+            | "pending.list"
+            | "device.list"
+            | "account.register"
+            | "account.ticket"
+            | "account.refresh"
+            | "account.remove"
+            | "pending.status"
+            | "pending.cancel"
+            | "pair.hello"
+            | "pair.begin"
+            | "pair.finish"
+            | "subscribe"
+            | "pending.find"
+            | "reauth"
+            | "bot.pending"
+            | "mentions"
+            | "send.status"
+            | "read.advance"
+            | "reactions"
+            | "react"
+            | "private.list"
+            | "private.start"
+            | "private.send"
+            | "private.open"
+            | "private.find"
+            | "private.add"
+            | "private.remove"
+            | "private.rekey"
+            | "private.devices"
+            | "private.enroll"
+            | "bot.bind"
+            | "bot.keys"
+            | "owner.load"
+            | "owner.append"
+            | "owner.current"
+            | "owner.lookup"
+            | "approval.publish"
+            | "approval.lookup"
+            | "requests.check"
+            | "log.since"
+            | "log.head"
+    )
+}
+
 fn established(state: &State, frame: &Frame) -> Option<spaces_core::Id> {
     state.group().filter(|g| frame.group == Some(*g))
 }
@@ -1477,6 +1516,22 @@ mod tests {
     }
 
     use super::*;
+
+    /// The account-device frames reach the server over a real socket; a
+    /// socket that sends a kind the server does not serve still closes.
+    #[test]
+    fn the_socket_serves_the_account_frames() {
+        for kind in [
+            "account.register",
+            "account.ticket",
+            "account.refresh",
+            "account.remove",
+        ] {
+            assert!(served(kind), "{kind}");
+        }
+        assert!(served("auth") && served("device.list") && served("list.part"));
+        assert!(!served("account.unknown") && !served(""));
+    }
     use tokio::time::Instant;
 
     #[test]
@@ -1613,6 +1668,7 @@ mod tests {
             hooks: Default::default(),
             turns: Default::default(),
             work: Default::default(),
+            unbounded: false,
         };
         let mut state = State::New;
         let client_id = [9u8; 32];
@@ -1782,6 +1838,7 @@ mod tests {
             hooks: Default::default(),
             turns: Default::default(),
             work: Default::default(),
+            unbounded: false,
         };
         let hello = |names: Vec<Value>| {
             let mut state = State::New;
@@ -1872,6 +1929,7 @@ mod tests {
             hooks: Default::default(),
             turns: Default::default(),
             work: Default::default(),
+            unbounded: false,
         };
         let ask = |state: &mut State, n: u8, kind: &str, body: Vec<u8>| {
             engine.respond(

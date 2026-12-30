@@ -386,9 +386,13 @@ impl Engine {
             ));
         }
         let mut bytes_out: usize = out.iter().map(|(f, _)| f.len()).sum();
-        let (floor_ok, annotations_ok) = match state {
-            State::Active { features, .. } => (features.floor, features.live_annotations),
-            _ => (false, false),
+        let (floor_ok, annotations_ok, unbounded) = match state {
+            State::Active { features, .. } => (
+                features.floor,
+                features.live_annotations,
+                features.unbounded,
+            ),
+            _ => (false, false, false),
         };
         let count = sub.channels.len();
         let start = if count == 0 {
@@ -463,6 +467,10 @@ impl Engine {
                     if let Some(meta) = row.meta {
                         fields.push((6, Bytes(meta)));
                     }
+                }
+                // The mentions extension only to a reader of it (Stage W).
+                if let (true, Some(extension)) = (unbounded, row.extension) {
+                    fields.push((7, Bytes(extension)));
                 }
                 let encoded = frame(pack(fields));
                 if bytes_out + encoded.len() > BATCH_BYTES && !out.is_empty() {

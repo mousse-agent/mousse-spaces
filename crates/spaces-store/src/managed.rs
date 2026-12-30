@@ -58,8 +58,11 @@ impl ManagedStore {
         self.catalog.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Reserve one assignment and persist its empty database. Retry the exact
-    /// request after any uncertain result. No epoch transition is implied.
+    /// Reserve one assignment and persist its empty database. A failure after
+    /// the file commit (during flush, directory sync, or updating the catalog)
+    /// returns an error whose outcome is unknown: retry the exact request to
+    /// recover the original receipt and finish every barrier. No epoch
+    /// transition is implied.
     pub fn stage(&self, request: StageRequest) -> Result<StageReceipt> {
         self.stage_with_sync(request, files::sync_directory)
     }
@@ -69,8 +72,17 @@ impl ManagedStore {
         request: StageRequest,
         sync: impl FnMut(&Path) -> Result<()>,
     ) -> Result<StageReceipt> {
+        self.stage_with_barriers(request, files::flush_group, sync)
+    }
+
+    fn stage_with_barriers(
+        &self,
+        request: StageRequest,
+        flush: impl FnOnce(Connection, &Path) -> Result<()>,
+        sync: impl FnMut(&Path) -> Result<()>,
+    ) -> Result<StageReceipt> {
         self.opened.hold(request.space_id, |held| {
-            self.stage_held(held, request, sync)
+            self.stage_held(held, request, flush, sync)
         })
     }
 
@@ -78,6 +90,7 @@ impl ManagedStore {
         &self,
         held: &Held<'_>,
         request: StageRequest,
+        flush: impl FnOnce(Connection, &Path) -> Result<()>,
         mut sync: impl FnMut(&Path) -> Result<()>,
     ) -> Result<StageReceipt> {
         if !(1..=MAX).contains(&request.epoch) {
@@ -136,7 +149,10 @@ impl ManagedStore {
         }
         receipt.verify(&db, request.limits)?;
         if !complete {
-            files::flush_group(db, &dir)?;
+            // File already committed: any error below leaves the outcome
+            // unknown, so retry the same request to recover the receipt and
+            // finish every durability barrier.
+            flush(db, &dir)?;
             sync(&dir)?;
             sync(&self.spaces)?;
             if self.catalog().execute(
@@ -778,7 +794,7 @@ impl ManagedStore {
                         job_id,
                         limits: self.policy(id)?,
                     };
-                    self.stage_held(held, request, files::sync_directory)?;
+                    self.stage_held(held, request, files::flush_group, files::sync_directory)?;
                 }
             }
             if let Some(receipt) = self.assignment(id)? {

@@ -529,6 +529,9 @@ pub struct Profile {
     pub(crate) silent: Vec<Address>,
     /// `groups.changed` notices raised by the last request, written before its reply.
     pub(crate) permission_events: Vec<serde_json::Value>,
+    /// Each Group's last watched `limits.unbounded`, to tell the parent when
+    /// it flips (`groups.changed` reason `capabilities`). Memory only.
+    pub(crate) unbounded: HashMap<String, bool>,
     /// Drawn when this runner loads the profile; memory only. A new login
     /// (hello) or a restart gives a new one (`groups.owner.session`).
     pub(crate) login_epoch: [u8; 32],
@@ -1274,6 +1277,7 @@ impl Profile {
             secrets: Held::default(),
             candidates: Held::default(),
             server_candidates: Held::default(),
+            unbounded: HashMap::new(),
             silent: Vec::new(),
             permission_events: Vec::new(),
             login_epoch: spaces_client::random::<32>()?,

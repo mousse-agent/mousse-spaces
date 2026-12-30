@@ -2042,3 +2042,46 @@ async fn message_in_ninth_unopened_channel_during_lease_rollover() {
     ));
     r.shutdown().await;
 }
+
+/// An admin `revoke_endpoint` alone, with no `deny`, closes the revoked
+/// device's open live stream and refuses its next open.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn revoke_endpoint_closes_the_device_stream_without_a_deny() {
+    use mousse_net_core::cbor::{self, Fields, Value};
+    let dir = tempfile::tempdir().unwrap();
+    let r = initialized(&dir.path().join("managed")).await;
+    let (issuer, owner) = (key(0x11), key(0x33));
+    let mut c =
+        r.e.open_managed(&owner, SPACE, pass(&issuer, &owner, "open"))
+            .await
+            .unwrap();
+    let general = c.group_directory().await.unwrap().channels[0].id;
+    let (mut sub, _) = c.subscribe(&[(general, 0)]).await.unwrap();
+
+    let body = cbor::encode(&Value::Map(vec![
+        (1, Value::Text("revoke_endpoint".into())),
+        (2, Value::Bytes(SPACE.to_vec())),
+        (3, Value::Bytes([0xe0; 32].to_vec())),
+    ]));
+    let reply = mousse_spaces::admin_call(&r.admin, &body).await.unwrap();
+    let mut f = Fields::decode(&reply).unwrap();
+    assert_eq!(f.text(1).unwrap(), "revoked");
+    assert_eq!(f.uint(4).unwrap(), 1);
+
+    let end = timeout(Duration::from_secs(5), async {
+        loop {
+            if let Err(e) = sub.next().await {
+                return e;
+            }
+        }
+    })
+    .await
+    .expect("the revoked device's stream stayed open");
+    assert!(matches!(end, Error::Denied), "{end:?}");
+    assert!(r
+        .e
+        .open_managed(&owner, SPACE, pass(&issuer, &owner, "open"))
+        .await
+        .is_err());
+    r.shutdown().await;
+}

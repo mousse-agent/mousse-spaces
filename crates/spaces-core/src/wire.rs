@@ -1,16 +1,20 @@
 //! The only signing entry points accept typed Space records.
+pub mod account;
 pub mod answer;
 pub mod approvals;
 pub mod bot_keys;
 pub mod directory;
 pub mod genesis;
+pub mod identity;
 pub mod legacy;
 pub mod local;
+pub mod mentions;
 pub mod owner;
 pub mod private;
 pub mod reactions;
 pub mod requests;
 mod signer;
+pub mod unread;
 pub use signer::{Purpose, SpaceRecord, SpaceSigner};
 
 use crate::{label, Id, PublicKey, Selection};
@@ -54,6 +58,10 @@ pub const FEATURE_LARGE_ROSTERS: &str = "large-rosters";
 /// Echoed in `challenge` field 2 by servers that take a signed command too
 /// large for one frame as `command.part` frames, then run it by its digest.
 pub const FEATURE_LARGE_COMMANDS: &str = "large-commands";
+/// Echoed in `challenge` field 2 by servers that answer `channel.unread`
+/// ([`unread`]): unread counts that leave out the caller's own messages from
+/// every one of its devices. A client never declares it.
+pub const FEATURE_UNREAD: &str = "unread-own";
 /// Bytes of a signed command in one `command.part`.
 pub const COMMAND_PART: usize = 12 * 1024;
 /// Declared in `hello` field 3 (and echoed in `challenge` field 2 by capable
@@ -83,6 +91,11 @@ pub const FEATURE_HELLO_NAMES: &str = "hello-names-v1";
 /// The most `hello` field 3 names a server without
 /// [`FEATURE_HELLO_NAMES`] takes.
 pub const OLD_HELLO_NAMES: usize = 16;
+/// Stage W (`docs/groups-wire-caps.md`, section 3). Declared by clients that
+/// read the mentions extension (history row field 5, live event field 7, bot
+/// `mentions` row field 8). A server echoes it only once every part of Stage W
+/// is in; a client writes over an old cap only on a connection that got it.
+pub const FEATURE_UNBOUNDED: &str = "unbounded-v1";
 pub type Hash = [u8; 32];
 #[derive(Debug, thiserror::Error)]
 #[error("invalid_record")]
@@ -155,6 +168,40 @@ fn checked(raw: &[u8], k: PublicKey) -> Result<Vec<u8>> {
     env.verify(&k).map_err(|_| Invalid)?;
     Ok(env.record)
 }
+/// The default most one `send` (or `event`) frame holds, encoded: the message
+/// (at most `MESSAGE + 512`), its annotation and every other record that rides
+/// inline (the mentions extension). A server refuses a larger frame before
+/// decoding or verifying anything in it (its socket limit and
+/// [`Frame::decode_with`]); a record that can grow past what fits goes by
+/// reference or in parts instead (`docs/groups-wire-caps.md` 7). Events and
+/// every session without a wider bound keep it.
+pub const SEND: usize = MESSAGE + 2048;
+
+/// The `send` bound of a session: [`SEND`], or [`FRAME`] once the session
+/// negotiated files (`files-v1`), whose `send` carries the files record.
+/// Callers pass `false` until files exist.
+pub fn send_bound(files: bool) -> usize {
+    if files {
+        FRAME
+    } else {
+        SEND
+    }
+}
+
+/// Whether a `send` frame for `group` with this body fits `bound` (from
+/// [`send_bound`]). Generic over what the body carries: a sender checks the
+/// whole encoded frame and refuses an oversized one locally (a format bound,
+/// `limit`).
+pub fn send_fits(group: Id, body: &[u8], bound: usize) -> bool {
+    let frame = Frame {
+        kind: "send".into(),
+        id: [0; 16],
+        group: Some(group),
+        body: body.to_vec(),
+    };
+    frame.encode().len() <= bound
+}
+
 pub struct Frame {
     pub kind: String,
     pub id: Id,
@@ -182,7 +229,14 @@ impl Frame {
         }
         pack(m)
     }
+    /// [`Self::decode_with`] at the default `send` bound, [`SEND`].
     pub fn decode(raw: &[u8]) -> Result<Self> {
+        Self::decode_with(raw, SEND)
+    }
+
+    /// Decode a frame, taking the `send` bound from the caller's session
+    /// ([`send_bound`]); `event` frames always keep [`SEND`].
+    pub fn decode_with(raw: &[u8], send: usize) -> Result<Self> {
         ensure(raw.len() <= FRAME)?;
         let mut f = Fields::decode(raw)?;
         ensure(f.uint(1)? == 1)?;
@@ -191,7 +245,8 @@ impl Frame {
             kind.len() <= 32
                 && (raw.len() <= CONTROL
                     || kind == "ok"
-                    || (matches!(kind.as_str(), "send" | "event") && raw.len() <= MESSAGE + 2048)),
+                    || (kind == "send" && raw.len() <= send)
+                    || (kind == "event" && raw.len() <= SEND)),
         )?;
         let frame = Self {
             kind,
@@ -307,6 +362,20 @@ pub enum Login {
         name: String,
         display: String,
     },
+    /// A new key asks for a one-time challenge for one device ticket
+    /// (`account::TicketChallenge`). Never opens a session.
+    TicketChallenge {
+        member: Id,
+        ticket: Id,
+    },
+    /// A new key redeems a device ticket of an account computer.
+    DeviceTicket(account::Redeem),
+    /// An account device opens with the newest Plus list naming it (F3):
+    /// renewal and recovery from suspension in one path.
+    AccountOpen(account::Refresh),
+    /// Revoke the device a signed revoke statement names. The proof's key
+    /// may be any key: the statement is the authority. Never opens a session.
+    RevokeStatement(account::Revocation),
 }
 impl Login {
     pub fn request_kind(&self) -> &'static str {
@@ -332,6 +401,31 @@ impl Login {
             Self::PendingFind(_) => "pending.find",
             Self::ManagedPending { cancel: false, .. } => "pending.status",
             Self::ManagedPending { cancel: true, .. } => "pending.cancel",
+            Self::TicketChallenge { .. } => "ticket.challenge",
+            Self::DeviceTicket(_) => "device.ticket",
+            Self::AccountOpen(_) => "account.open",
+            Self::RevokeStatement(_) => "revoke.statement",
+        }
+    }
+    /// The digest a `device.ticket` or `account.open` signs for a list that
+    /// follows in `list.part` frames.
+    pub fn list_digest(&self) -> Option<[u8; 32]> {
+        match self {
+            Self::DeviceTicket(r) => r.list_digest,
+            Self::AccountOpen(r) => r.list_digest,
+            _ => None,
+        }
+    }
+    /// The account-device fields a login carries, signed by digest.
+    fn account_payload(&self) -> Option<Vec<u8>> {
+        match self {
+            Self::TicketChallenge { member, ticket } => {
+                Some(account::challenge_payload(member, ticket))
+            }
+            Self::DeviceTicket(r) => Some(r.encode()),
+            Self::AccountOpen(r) => Some(r.encode()),
+            Self::RevokeStatement(r) => Some(r.encode()),
+            _ => None,
         }
     }
     fn record(&self, c: &Challenge, g: Option<Id>, id: Id, k: PublicKey) -> Vec<u8> {
@@ -381,6 +475,9 @@ impl Login {
         } = self
         {
             m.extend([(14, bytes(op)), (15, text(name)), (16, text(display))])
+        }
+        if let Some(payload) = self.account_payload() {
+            m.push((19, bytes(&Sha256::digest(payload))))
         }
         pack(m)
     }
@@ -454,6 +551,9 @@ impl Login {
         {
             m.extend([(10, bytes(op)), (11, text(name)), (12, text(display))])
         }
+        if let Some(payload) = self.account_payload() {
+            m.push((15, Bytes(payload)))
+        }
         pack(m)
     }
 }
@@ -488,6 +588,19 @@ impl Proof {
             ("device.add", Some(_)) => Login::AddDevice {
                 member: f.fixed(14)?,
             },
+            ("ticket.challenge", Some(_)) => {
+                let (member, ticket) = account::read_challenge_payload(&f.bytes(15)?)?;
+                Login::TicketChallenge { member, ticket }
+            }
+            ("device.ticket", Some(_)) => {
+                Login::DeviceTicket(account::Redeem::decode(&f.bytes(15)?)?)
+            }
+            ("account.open", Some(_)) => {
+                Login::AccountOpen(account::Refresh::decode(&f.bytes(15)?)?)
+            }
+            ("revoke.statement", Some(_)) => {
+                Login::RevokeStatement(account::Revocation::decode(&f.bytes(15)?)?)
+            }
             (kind @ ("pending.status" | "pending.cancel"), Some(_)) => {
                 let id = f.fixed(8)?;
                 let cancel = kind == "pending.cancel";
@@ -525,6 +638,19 @@ impl Proof {
     }
     pub fn login(&self) -> &Login {
         &self.login
+    }
+    /// Put the list a verified login named by digest in place, once its
+    /// bytes match that digest; the login then reads as if sent inline.
+    pub fn attach_list(&mut self, list: Vec<u8>) -> Result<()> {
+        let (slot, digest) = match &mut self.login {
+            Login::DeviceTicket(r) => (&mut r.list, &mut r.list_digest),
+            Login::AccountOpen(r) => (&mut r.list, &mut r.list_digest),
+            _ => return Err(Invalid),
+        };
+        ensure(*digest == Some(account::list_digest(&list)))?;
+        *slot = list;
+        *digest = None;
+        Ok(())
     }
     pub fn group(&self) -> Option<Id> {
         self.group
@@ -1379,6 +1505,40 @@ mod management_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A `send` frame of exactly [`SEND`] encoded bytes passes the sender's
+    /// check and a server's decoder; one byte more fails both, whatever it
+    /// carries.
+    #[test]
+    fn a_send_frame_just_over_the_bound_is_refused() {
+        let group = [7; 16];
+        let frame = |n: usize| Frame {
+            kind: "send".into(),
+            id: [1; 16],
+            group: Some(group),
+            body: vec![0; n],
+        };
+        let n = (0..SEND)
+            .rev()
+            .find(|n| frame(*n).encode().len() == SEND)
+            .unwrap();
+        let bound = send_bound(false);
+        assert_eq!(bound, SEND);
+        assert!(send_fits(group, &frame(n).body, bound));
+        assert!(Frame::decode_with(&frame(n).encode(), bound).is_ok());
+        assert_eq!(frame(n + 1).encode().len(), SEND + 1);
+        assert!(!send_fits(group, &frame(n + 1).body, bound));
+        assert!(Frame::decode_with(&frame(n + 1).encode(), bound).is_err());
+        assert!(Frame::decode(&frame(n + 1).encode()).is_err());
+        // A session's wider bound applies to `send` only; events keep SEND.
+        assert!(Frame::decode_with(&frame(n + 1).encode(), send_bound(true)).is_ok());
+        let event = Frame {
+            kind: "event".into(),
+            ..frame(n + 2)
+        };
+        assert!(event.encode().len() > SEND);
+        assert!(Frame::decode_with(&event.encode(), send_bound(true)).is_err());
+    }
 
     #[test]
     fn a_challenge_is_accepted_from_a_server_whose_clock_runs_ahead() {

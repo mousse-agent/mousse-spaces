@@ -28,6 +28,7 @@ pub(crate) fn respond(
     now: u64,
     floor_ok: bool,
     roles_ok: bool,
+    unbounded: bool,
 ) -> Result<Vec<u8>> {
     Ok(match kind {
         "channel.list" => {
@@ -58,7 +59,11 @@ pub(crate) fn respond(
             if let Some(row) = page.rows.last().filter(|r| r.seq > page.floor + 1) {
                 result.push((2, Uint(row.seq)))
             }
-            let rows = page.rows.into_iter().map(history_row).collect();
+            let rows = page
+                .rows
+                .into_iter()
+                .map(|r| history_row(r, unbounded))
+                .collect();
             result.push((1, Array(rows)));
             pack(result)
         }
@@ -72,6 +77,12 @@ pub(crate) fn respond(
             let limit = count(&mut f, 2)?;
             f.finish()?;
             let rows = session.mentions(after, limit)?;
+            // A bot named only in the extension can't see why in the v1
+            // annotation it reads (field 6 is required): it must update.
+            // Skipping the row would lose the request silently.
+            if !unbounded && rows.iter().any(|m| !m.in_annotation) {
+                return Err(crate::dispatch::UpdateRequired.into());
+            }
             // The newest cursor lets a fresh runner skip catch-up mentions.
             let mut result = vec![(3, Uint(session.mention_head()?))];
             if let Some(last) = rows.last() {
@@ -92,6 +103,9 @@ pub(crate) fn respond(
                     if roles_ok {
                         row.push((7, Uint(u64::from(m.allowed))));
                     }
+                    if let (true, Some(extension)) = (unbounded, m.extension) {
+                        row.push((8, Bytes(extension)));
+                    }
                     Map(row)
                 })
                 .collect();
@@ -99,7 +113,8 @@ pub(crate) fn respond(
             pack(result)
         }
         "send" => {
-            let (signed, meta, reply_to, authorization) = bot_send_body(&r.body)?;
+            let (signed, meta, reply_to, authorization, extension) =
+                bot_send_body(&r.body, unbounded)?;
             // A Group bot in a keeper-named Group: its right counts only as
             // confirmed at the gate's verified head (D5), asked at commit. A
             // personal bot: its owner's authorization (D2/D3).
@@ -107,9 +122,10 @@ pub(crate) fn respond(
             let mut answers = crate::gate::GateAnswers {
                 group: session.group(),
             };
-            let ack = session.send_full(
+            let ack = session.send_extended(
                 &signed,
                 &meta.ok_or(wire::Invalid)?,
+                extension.as_deref(),
                 reply_to,
                 Some(&mut answers),
                 authorization.as_deref(),
@@ -153,15 +169,27 @@ fn ack_body(ack: &spaces_store::Ack) -> Vec<u8> {
 /// A `send` body: the signed message and an optional signed annotation.
 /// A bot's `send`: the signed message, its annotation and, as field 3, the
 /// mention it answers.
-/// The signed message, its annotation and the mention it answers.
+/// The signed message, its annotation, the mention it answers, the owner's
+/// authorization and the mentions extension.
 type BotSend = (
     Vec<u8>,
     Option<Vec<u8>>,
     Option<spaces_core::Id>,
     Option<Vec<u8>>,
+    Option<Vec<u8>>,
 );
 
-fn bot_send_body(body: &[u8]) -> Result<BotSend> {
+/// The mentions extension in `send` field 5, only from a connection that
+/// negotiated `unbounded-v1`: any other keeps today's admission and refuses it.
+fn extension(f: &mut Fields, unbounded: bool) -> Result<Option<Vec<u8>>> {
+    match f.optional(5) {
+        None => Ok(None),
+        Some(Bytes(raw)) if unbounded => Ok(Some(raw)),
+        Some(_) => Err(wire::Invalid.into()),
+    }
+}
+
+fn bot_send_body(body: &[u8], unbounded: bool) -> Result<BotSend> {
     let mut f = Fields::decode(body)?;
     let signed = f.bytes(1)?;
     let meta = match f.optional(2) {
@@ -180,11 +208,16 @@ fn bot_send_body(body: &[u8]) -> Result<BotSend> {
         Some(Bytes(raw)) if raw.len() <= wire::answer::MAX => Some(raw),
         Some(_) => return Err(wire::Invalid.into()),
     };
+    let extension = extension(&mut f, unbounded)?;
     f.finish()?;
-    Ok((signed, meta, reply_to, authorization))
+    Ok((signed, meta, reply_to, authorization, extension))
 }
 
-pub(crate) fn send_body(body: &[u8]) -> Result<(Vec<u8>, Option<Vec<u8>>)> {
+/// A person's `send`: the signed message, its annotation and, from an
+/// `unbounded-v1` connection, the mentions extension.
+type PersonSend = (Vec<u8>, Option<Vec<u8>>, Option<Vec<u8>>);
+
+pub(crate) fn send_body(body: &[u8], unbounded: bool) -> Result<PersonSend> {
     let mut f = Fields::decode(body)?;
     let signed = f.bytes(1)?;
     let meta = match f.optional(2) {
@@ -192,12 +225,14 @@ pub(crate) fn send_body(body: &[u8]) -> Result<(Vec<u8>, Option<Vec<u8>>)> {
         Some(Bytes(raw)) => Some(raw),
         Some(_) => return Err(wire::Invalid.into()),
     };
+    let extension = extension(&mut f, unbounded)?;
     f.finish()?;
-    Ok((signed, meta))
+    Ok((signed, meta, extension))
 }
 
-/// One history row. Older clients read fields 1-3 and ignore the annotation.
-pub(crate) fn history_row(r: spaces_store::Entry) -> wire::Value {
+/// One history row. Older clients read fields 1-3 and ignore the annotation;
+/// the mentions extension (field 5) goes only to an `unbounded-v1` reader.
+pub(crate) fn history_row(r: spaces_store::Entry, unbounded: bool) -> wire::Value {
     let mut row = vec![
         (1, Uint(r.seq)),
         (2, Uint(r.committed)),
@@ -205,6 +240,9 @@ pub(crate) fn history_row(r: spaces_store::Entry) -> wire::Value {
     ];
     if let Some(meta) = r.meta {
         row.push((4, Bytes(meta)));
+    }
+    if let (true, Some(extension)) = (unbounded, r.extension) {
+        row.push((5, Bytes(extension)));
     }
     Map(row)
 }

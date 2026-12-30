@@ -526,11 +526,12 @@ fn recipients(db: &Connection, readers: &[Id]) -> Result<Vec<Vec<u8>>> {
     if !crate::bots::has_table(db, "private_seal_keys")? {
         return Ok(Vec::new());
     }
-    let mut q = db.prepare(
+    let mut q = db.prepare(&format!(
         "SELECT s.seal_key FROM devices d
          JOIN private_seal_keys s ON s.device=d.id AND s.member=d.member_id
-         WHERE d.member_id=? AND NOT d.revoked",
-    )?;
+         WHERE d.member_id=? AND NOT d.revoked{}",
+        crate::account::unsuspended(db, crate::clock::now())?
+    ))?;
     let mut out = Vec::new();
     for reader in readers {
         let rows = q.query_map([reader], |r| r.get::<_, Vec<u8>>(0))?;
@@ -1347,11 +1348,12 @@ impl Session<'_> {
             if !crate::bots::has_table(db, "private_seal_keys")? {
                 return Ok(out);
             }
-            let mut q = db.prepare(
+            let mut q = db.prepare(&format!(
                 "SELECT d.pub,s.seal_key,s.proof FROM devices d
                  JOIN private_seal_keys s ON s.device=d.id AND s.member=d.member_id
-                 WHERE d.member_id=? AND NOT d.revoked ORDER BY d.id",
-            )?;
+                 WHERE d.member_id=? AND NOT d.revoked{} ORDER BY d.id",
+                crate::account::unsuspended(db, crate::clock::now())?
+            ))?;
             for owner in sorted(&owners) {
                 let rows = q
                     .query_map([owner], |r| {
@@ -1564,6 +1566,22 @@ fn audience_version(db: &Connection, id: Id) -> Result<u64> {
 /// seal key, each conversation its member reads moves to a new epoch, so no
 /// later epoch's key ever reaches it. Earlier records stay as they were:
 /// history stays readable to the devices that held it.
+/// `device` of `member` became sealable again (F3 recovery): if it holds a
+/// seal key, the member's conversations move to a new epoch.
+pub(crate) fn seal_devices_changed(db: &Connection, member: Id, device: Id) -> Result<()> {
+    if crate::bots::has_table(db, "private_seal_keys")? {
+        let enrolled: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM private_seal_keys WHERE device=?)",
+            [device],
+            |r| r.get(0),
+        )?;
+        if enrolled {
+            devices_changed(db, member)?;
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn forget_device(db: &Connection, device: Id) -> Result<()> {
     if crate::bots::has_table(db, "private_seal_keys")? {
         let member: Option<Id> = db

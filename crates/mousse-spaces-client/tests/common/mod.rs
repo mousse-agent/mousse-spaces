@@ -105,6 +105,17 @@ pub async fn serve(store: Service) -> Running {
         .await
 }
 
+/// [`serve`] with a server that echoes `unbounded-v1` (Stage W, tests only).
+#[allow(dead_code)]
+pub async fn serve_unbounded(store: Service) -> Running {
+    let loopback = Loopback::new();
+    let server = loopback
+        .bind(ANY_PORT, store, Some(key(2).public_key()))
+        .await
+        .with_unbounded_echo();
+    loopback.run(server)
+}
+
 /// The address of the interface used for outbound traffic. No packet is sent.
 #[allow(dead_code)]
 pub fn lan_ip() -> Option<std::net::IpAddr> {
