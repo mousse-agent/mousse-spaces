@@ -31,8 +31,10 @@ pub(crate) const APPROVALS_UNCAPPED: &str = "approvals-uncapped";
 /// Personal bot names past 64 characters, about past 2,000 UTF-16 units,
 /// and more than 256 skills chosen.
 pub(crate) const BOT_TEXT_UNCAPPED: &str = "bot-text-uncapped";
+/// Bot receipts with more than 256 readers or more than 3 bot IDs.
+pub(crate) const RECEIPTS_UNCAPPED: &str = "receipts-uncapped";
 /// Every ability a device may announce.
-pub(crate) const KNOWN: [&str; 2] = [APPROVALS_UNCAPPED, BOT_TEXT_UNCAPPED];
+pub(crate) const KNOWN: [&str; 3] = [APPROVALS_UNCAPPED, BOT_TEXT_UNCAPPED, RECEIPTS_UNCAPPED];
 
 const KIND: &str = "device.abilities";
 
@@ -412,6 +414,20 @@ mod tests {
         // record names the old key, which is not enrolled now.
         let rekeyed = Announced::read(&devices(&[3]), vec![entry(1, 1, &[A], &[1])]);
         assert!(!rekeyed.all(A));
+    }
+
+    #[test]
+    fn receipts_past_the_caps_need_every_device_and_are_lost_with_one() {
+        const R: &str = RECEIPTS_UNCAPPED;
+        assert!(known(&[R.into()]).contains(R));
+        let both = || vec![entry(1, 1, &[R], &[1, 2]), entry(2, 2, &[R], &[1, 2])];
+        assert!(Announced::read(&devices(&[1, 2]), both()).all(R));
+        // Device 2 announces it, then withdraws it.
+        let mut withdrawn = both();
+        withdrawn.push(entry(3, 2, &[], &[1, 2]));
+        assert!(!Announced::read(&devices(&[1, 2]), withdrawn).all(R));
+        // A new device that has not announced it.
+        assert!(!Announced::read(&devices(&[1, 2, 3]), both()).all(R));
     }
 
     #[test]
