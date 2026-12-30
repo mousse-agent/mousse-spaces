@@ -48,6 +48,8 @@ mod no_caps;
 mod public;
 #[path = "standalone_roundtrip/reactions.rs"]
 mod reactions;
+#[path = "standalone_roundtrip/role_pages.rs"]
+mod role_pages;
 #[path = "standalone_roundtrip/side_by_side.rs"]
 mod side_by_side;
 #[path = "standalone_roundtrip/unbounded.rs"]

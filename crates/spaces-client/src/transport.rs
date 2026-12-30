@@ -74,6 +74,8 @@ pub(crate) struct Transport {
     /// The server serves bots' mentions of other bots on request
     /// (`bot-asks-v1`).
     pub(crate) server_bot_asks: bool,
+    /// The server echoed `role-pages`: `role.list` reads in pages.
+    pub(crate) server_role_pages: bool,
     /// This session asked the server which features it has: without that,
     /// a missing feature says nothing.
     pub(crate) features_asked: bool,
@@ -554,6 +556,7 @@ impl Transport {
             unread_own: false,
             server_unbounded: false,
             server_long_names: false,
+            server_role_pages: false,
             server_live_reauth: false,
             server_watch_resume: false,
             server_device_request_pages: false,
@@ -599,6 +602,7 @@ impl Transport {
             unread_own: false,
             server_unbounded: false,
             server_long_names: false,
+            server_role_pages: false,
             server_live_reauth: false,
             server_watch_resume: false,
             server_device_request_pages: false,
@@ -684,6 +688,7 @@ impl Transport {
         t.unread_own = has_feature(spaces_core::wire::FEATURE_UNREAD);
         t.server_unbounded = has_feature(spaces_core::wire::FEATURE_UNBOUNDED);
         t.server_long_names = has_feature(spaces_core::wire::FEATURE_LONG_NAMES);
+        t.server_role_pages = has_feature(spaces_core::wire::FEATURE_ROLE_PAGES);
         // A longer name only to a server that takes it: any other would
         // refuse the login and close the socket.
         if !t.server_long_names && login.within_name_limits().is_err() {
