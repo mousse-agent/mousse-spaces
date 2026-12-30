@@ -3,7 +3,8 @@ mod common;
 #[cfg(unix)]
 use common::protect;
 use common::{
-    key, lan_ip, serve, serve_lan, serve_lan_as, serve_lan_relayed, serve_legacy, Loopback, Relay,
+    key, lan_ip, serve, serve_lan, serve_lan_as, serve_lan_relayed, serve_legacy, serve_relayed,
+    Loopback, Relay,
 };
 use serde_json::{json, Value};
 use spaces_client::Trust;
@@ -8439,6 +8440,60 @@ async fn a_personal_bot_asked_by_another_bot_needs_both_people_in_its_grant() {
     drop(lee_client);
     drop(relay_client);
     close(m);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+/// The connections one `groups.rights.read` of the owner's own personal bot
+/// opens, its waiting agreements included. The agreements are judged at the
+/// rights version the read itself shows, so the bot's rights are not read a
+/// second time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_owners_rights_read_reads_the_bots_rights_once() {
+    let root = Box::leak(Box::new(tempfile::tempdir().unwrap()));
+    let (store, g, kim, lee, role) = agreement_group(root.path());
+    let (e, stop, task, relay) = serve_relayed(store).await;
+    let profile = tempfile::tempdir().unwrap();
+    let dir = profile.path();
+    #[cfg(unix)]
+    protect(dir, 0o700);
+    provision(dir, &e, 9, &[(g.group, 3)]);
+    let mut p = Pipe::start(dir);
+    p.hello();
+    let handle = p.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
+    let watched = p.call(
+        "groups.watch",
+        &json!({"groupId":handle,"channelIds":[hex::encode(g.general)]}),
+    );
+    assert!(watched["result"].is_object(), "{watched}");
+    let bot = admit_notes(&mut p, &handle, &g, kim, lee, role);
+    let enrolled = ask(
+        &mut p,
+        "groups.private.channels",
+        &json!({"groupId":handle}),
+    );
+    assert!(enrolled["result"].is_object(), "{enrolled}");
+    let at = json!({"groupId":handle,"botId":hex::encode(bot)});
+    // Whatever a first read does once is done before counting.
+    let first = ask(&mut p, "groups.rights.read", &at)["result"].clone();
+    assert_eq!(
+        first["agreements"].as_array().map(Vec::len),
+        Some(2),
+        "{first}"
+    );
+
+    let before = relay.connections();
+    let rights = ask(&mut p, "groups.rights.read", &at)["result"].clone();
+    let opened = relay.connections() - before;
+    assert_eq!(rights["personal"], true, "{rights}");
+    assert_eq!(rights["version"], first["version"], "{rights}");
+    assert_eq!(rights["agreements"], first["agreements"], "{rights}");
+    // The owner's sealed read (6), then its agreements: the owner stream (1),
+    // the owner's term on both sides of the policy read (2), and the policy
+    // read itself (5). Before, the sealed read ran again for the version (6).
+    assert_eq!(opened, 14, "connections opened by one groups.rights.read");
+
+    close(p);
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
 }
