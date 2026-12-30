@@ -78,6 +78,9 @@ pub(crate) struct Transport {
     pub(crate) server_bot_asks: bool,
     /// The server echoed `role-pages`: `role.list` reads in pages.
     pub(crate) server_role_pages: bool,
+    /// The server echoed `sealed-unbounded-v1` (S1): it takes device
+    /// abilities declarations and epoch abilities records on this connection.
+    pub(crate) server_sealed: bool,
     /// This session asked the server which features it has: without that,
     /// a missing feature says nothing.
     pub(crate) features_asked: bool,
@@ -559,6 +562,7 @@ impl Transport {
             server_unbounded: false,
             server_long_names: false,
             server_role_pages: false,
+            server_sealed: false,
             server_live_reauth: false,
             server_watch_resume: false,
             server_device_request_pages: false,
@@ -606,6 +610,7 @@ impl Transport {
             server_unbounded: false,
             server_long_names: false,
             server_role_pages: false,
+            server_sealed: false,
             server_live_reauth: false,
             server_watch_resume: false,
             server_device_request_pages: false,
@@ -694,6 +699,7 @@ impl Transport {
         t.server_unbounded = has_feature(spaces_core::wire::FEATURE_UNBOUNDED);
         t.server_long_names = has_feature(spaces_core::wire::FEATURE_LONG_NAMES);
         t.server_role_pages = has_feature(spaces_core::wire::FEATURE_ROLE_PAGES);
+        t.server_sealed = has_feature(spaces_core::wire::private::SEALED_UNBOUNDED);
         // A longer name only to a server that takes it: any other would
         // refuse the login and close the socket.
         if !t.server_long_names && login.within_name_limits().is_err() {
@@ -1025,11 +1031,64 @@ pub(crate) mod names {
         wire::FEATURE_LONG_NAMES,
     ];
 
+    /// [`ORDER_ALL`] and `sealed-unbounded-v1`, for a host that reads sealed
+    /// content past the old count caps.
+    pub(crate) const ORDER_SEALED: &[&str] = &[
+        wire::FEATURE_RETENTION_FLOOR,
+        wire::FEATURE_LIVE_ANNOTATIONS,
+        wire::FEATURE_DEVICE_ADDED_AT,
+        wire::FEATURE_READ_SYNC,
+        wire::FEATURE_INACTIVE_BOTS,
+        wire::FEATURE_LIVE_REAUTH,
+        wire::FEATURE_WATCH_RESUME,
+        wire::FEATURE_ROLES,
+        wire::FEATURE_PRIVATE,
+        wire::FEATURE_PERSONAL,
+        wire::FEATURE_UNBOUNDED,
+        wire::FEATURE_DEVICE_REQUEST_PAGES,
+        wire::FEATURE_WATCH_CHANGES,
+        wire::FEATURE_FILES,
+        wire::reactions::FEATURE_REACTIONS,
+        wire::account::FEATURE_ACCOUNT_DEVICES,
+        wire::FEATURE_PARTS,
+        wire::private::SEALED_UNBOUNDED,
+    ];
+
+    /// [`ORDER_LONG_NAMES`] and `sealed-unbounded-v1`.
+    pub(crate) const ORDER_LONG_SEALED: &[&str] = &[
+        wire::FEATURE_RETENTION_FLOOR,
+        wire::FEATURE_LIVE_ANNOTATIONS,
+        wire::FEATURE_DEVICE_ADDED_AT,
+        wire::FEATURE_READ_SYNC,
+        wire::FEATURE_INACTIVE_BOTS,
+        wire::FEATURE_LIVE_REAUTH,
+        wire::FEATURE_WATCH_RESUME,
+        wire::FEATURE_ROLES,
+        wire::FEATURE_PRIVATE,
+        wire::FEATURE_PERSONAL,
+        wire::FEATURE_UNBOUNDED,
+        wire::FEATURE_DEVICE_REQUEST_PAGES,
+        wire::FEATURE_WATCH_CHANGES,
+        wire::FEATURE_FILES,
+        wire::reactions::FEATURE_REACTIONS,
+        wire::account::FEATURE_ACCOUNT_DEVICES,
+        wire::FEATURE_PARTS,
+        wire::FEATURE_LONG_NAMES,
+        wire::private::SEALED_UNBOUNDED,
+    ];
+
     /// Set once this process's host reads long names (`declare_long_names`).
     static LONG_NAMES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    /// Set once this process's host reads sealed content past the old caps
+    /// (`declare_sealed_unbounded`).
+    static SEALED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
     pub(crate) fn declare_long_names() {
         LONG_NAMES.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub(crate) fn declare_sealed_unbounded() {
+        SEALED.store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
     #[cfg(feature = "test-hooks")]
@@ -1045,22 +1104,27 @@ pub(crate) mod names {
         TEST_ORDER.set(order);
     }
 
-    /// The names this connection declares: [`ORDER_ALL`], or
-    /// [`ORDER_LONG_NAMES`] once the host reads long names. Either begins
-    /// with [`ORDER`], all an old server gets.
+    /// The names this connection declares: [`ORDER_ALL`], with
+    /// `long-names-v1` once the host reads long names and
+    /// `sealed-unbounded-v1` once it reads sealed content past the old caps.
+    /// Each begins with [`ORDER`], all an old server gets.
     pub(crate) fn order() -> &'static [&'static str] {
         #[cfg(feature = "test-hooks")]
         if let Some(order) = TEST_ORDER.get() {
             return order;
         }
-        chosen(LONG_NAMES.load(std::sync::atomic::Ordering::Relaxed))
+        chosen(
+            LONG_NAMES.load(std::sync::atomic::Ordering::Relaxed),
+            SEALED.load(std::sync::atomic::Ordering::Relaxed),
+        )
     }
 
-    pub(crate) fn chosen(long_names: bool) -> &'static [&'static str] {
-        if long_names {
-            ORDER_LONG_NAMES
-        } else {
-            ORDER_ALL
+    pub(crate) fn chosen(long_names: bool, sealed: bool) -> &'static [&'static str] {
+        match (long_names, sealed) {
+            (false, false) => ORDER_ALL,
+            (true, false) => ORDER_LONG_NAMES,
+            (false, true) => ORDER_SEALED,
+            (true, true) => ORDER_LONG_SEALED,
         }
     }
 
@@ -1396,8 +1460,26 @@ mod tests {
             &names::ORDER_LONG_NAMES[..spaces_core::wire::OLD_HELLO_NAMES],
             names::ORDER
         );
-        assert_eq!(names::chosen(false), names::ORDER_ALL);
-        assert_eq!(names::chosen(true), names::ORDER_LONG_NAMES);
+        assert_eq!(names::chosen(false, false), names::ORDER_ALL);
+        assert_eq!(names::chosen(true, false), names::ORDER_LONG_NAMES);
+    }
+
+    /// `sealed-unbounded-v1` is the last name of either list, after
+    /// `long-names-v1` when both are declared, and never in the first
+    /// `hello`'s [`names::ORDER`].
+    #[test]
+    fn sealed_unbounded_adds_one_name_at_the_very_end() {
+        let sealed = spaces_core::wire::private::SEALED_UNBOUNDED;
+        for (list, base) in [
+            (names::ORDER_SEALED, names::ORDER_ALL),
+            (names::ORDER_LONG_SEALED, names::ORDER_LONG_NAMES),
+        ] {
+            let (last, rest) = list.split_last().unwrap();
+            assert_eq!((*last, rest), (sealed, base));
+        }
+        assert!(!names::ORDER.contains(&sealed));
+        assert_eq!(names::chosen(false, true), names::ORDER_SEALED);
+        assert_eq!(names::chosen(true, true), names::ORDER_LONG_SEALED);
     }
 
     #[tokio::test]
