@@ -504,6 +504,54 @@ fn sorted(ids: &[Id]) -> Vec<Id> {
     ids
 }
 
+/// The key records the caller may use in conversation `id`, oldest epoch
+/// first: the current epoch's and those of the epochs of the replies it
+/// reads from seq `from` on, each only if it was sealed for the caller.
+/// `private_open` and `private_keys_after` both give exactly these, so
+/// neither grants more than the other. A device sealed to a capable epoch it
+/// no longer reads gets `update_required`, never a record it can't use.
+fn usable_keys(db: &Connection, actor: &Principal, id: Id, from: u64) -> Result<Vec<PrivateKey>> {
+    let epoch = current_epoch(db, id)?;
+    let mut q = db.prepare(
+        "SELECT epoch,readers,bots,record FROM private_keys WHERE conversation=?1
+         AND (epoch=?2 OR epoch IN
+              (SELECT epoch FROM private_messages WHERE conversation=?1 AND seq>=?3))
+         ORDER BY epoch",
+    )?;
+    let rows = q.query_map(params![id, integer(epoch)?, integer(from)?], |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, Vec<u8>>(1)?,
+            r.get::<_, Vec<u8>>(2)?,
+            r.get::<_, Vec<u8>>(3)?,
+        ))
+    })?;
+    let mut keys: Vec<PrivateKey> = Vec::new();
+    for row in rows {
+        let (at, readers, bots, record) = row?;
+        let mine = match actor {
+            Principal::Person { id: me, .. } => ids(&readers)?.contains(me),
+            Principal::Bot(bot) => ids(&bots)?.contains(bot),
+        };
+        if mine {
+            let mark = crate::private_abilities::mark_of(db, id, at)?;
+            keys.push(PrivateKey {
+                epoch: counter(at)?,
+                record,
+                abilities: mark.map(|m| m.signed),
+            });
+        }
+    }
+    if let Principal::Person { device, .. } = actor {
+        for k in keys.iter().filter(|k| k.abilities.is_some()) {
+            if crate::private_abilities::downgraded(db, id, integer(k.epoch)?, *device)? {
+                return Err(crate::Error::UpdateRequired);
+            }
+        }
+    }
+    Ok(keys)
+}
+
 fn ids(blob: &[u8]) -> Result<Vec<Id>> {
     if !blob.len().is_multiple_of(16) {
         return Err(crate::Error::Invalid);
@@ -1239,45 +1287,7 @@ impl Session<'_> {
                 })
                 .collect::<Result<Vec<_>>>()?;
             let epoch = current_epoch(db, id)?;
-            let mut q = db.prepare(
-                "SELECT epoch,readers,bots,record FROM private_keys WHERE conversation=?1
-                 AND (epoch=?2 OR epoch IN
-                      (SELECT epoch FROM private_messages WHERE conversation=?1 AND seq>=?3))
-                 ORDER BY epoch",
-            )?;
-            let rows = q.query_map(params![id, integer(epoch)?, integer(from)?], |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, Vec<u8>>(1)?,
-                    r.get::<_, Vec<u8>>(2)?,
-                    r.get::<_, Vec<u8>>(3)?,
-                ))
-            })?;
-            let mut keys: Vec<PrivateKey> = Vec::new();
-            for row in rows {
-                let (at, readers, bots, record) = row?;
-                let mine = match &actor {
-                    Principal::Person { id: me, .. } => ids(&readers)?.contains(me),
-                    Principal::Bot(bot) => ids(&bots)?.contains(bot),
-                };
-                if mine {
-                    let mark = crate::private_abilities::mark_of(db, id, at)?;
-                    keys.push(PrivateKey {
-                        epoch: counter(at)?,
-                        record,
-                        abilities: mark.map(|m| m.signed),
-                    });
-                }
-            }
-            // A device sealed to a capable epoch it no longer reads gets
-            // `update_required` for the page, never a page it can't open.
-            if let Principal::Person { device, .. } = &actor {
-                for k in keys.iter().filter(|k| k.abilities.is_some()) {
-                    if crate::private_abilities::downgraded(db, id, integer(k.epoch)?, *device)? {
-                        return Err(crate::Error::UpdateRequired);
-                    }
-                }
-            }
+            let keys = usable_keys(db, &actor, id, from)?;
             Ok(PrivateOpen {
                 epoch,
                 entries,
@@ -1285,6 +1295,46 @@ impl Session<'_> {
                 head: head(db, id)?,
                 floor,
             })
+        })
+    }
+
+    /// The key records of conversation `id` the caller may use, for at most
+    /// `take` epochs past `after` (keyset, by epoch): exactly those
+    /// [`Self::private_open`] gives it, never more. Also the last epoch given
+    /// when more follow, to ask past next.
+    /// Only once `authority` clears the caller, in the same transaction.
+    pub fn private_keys_after(
+        &self,
+        id: Id,
+        after: u64,
+        take: usize,
+        authority: Option<&mut dyn Authority>,
+    ) -> Result<(Vec<PrivateKey>, Option<u64>)> {
+        self.private_keys_after_at(id, after, take, authority, crate::retention::now())
+    }
+
+    /// [`Self::private_keys_after`] as of `now`, for the retention floor.
+    pub fn private_keys_after_at(
+        &self,
+        id: Id,
+        after: u64,
+        take: usize,
+        authority: Option<&mut dyn Authority>,
+        now: u64,
+    ) -> Result<(Vec<PrivateKey>, Option<u64>)> {
+        self.transaction(Deferred, |db, actor| {
+            cleared(authority, reader(db, &actor)?.0)?;
+            // Where `private_open` reads from, the same way.
+            let floor = retention_floor(db, id, now)?;
+            let from = reads_from(db, &actor, id)?
+                .ok_or(Denied)?
+                .max(floor.saturating_add(1));
+            let mut keys = usable_keys(db, &actor, id, from)?;
+            keys.retain(|k| k.epoch > after);
+            let more = keys.len() > take;
+            keys.truncate(take);
+            let next = keys.last().map(|k| k.epoch).filter(|_| more);
+            Ok((keys, next))
         })
     }
 

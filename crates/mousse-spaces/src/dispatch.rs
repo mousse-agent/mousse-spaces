@@ -1187,6 +1187,8 @@ impl Engine {
                 echoed.push(Text(wire::FEATURE_ROLE_PAGES.into()));
                 // `private.devices` reads in pages (no client declares it).
                 echoed.push(Text(wire::FEATURE_PRIVATE_PAGES.into()));
+                // `private.keys` is served (no client declares it).
+                echoed.push(Text(wire::FEATURE_PRIVATE_KEYS.into()));
                 // Longer names are sent to and taken from this client.
                 if features.long_names {
                     echoed.push(Text(wire::FEATURE_LONG_NAMES.into()));
@@ -1599,6 +1601,13 @@ impl Engine {
                         ensure(features.sealed_unbounded)?;
                         crate::private::advance(&session, mode, &r.body)?
                     }
+                    "private.keys" => crate::private::keys(
+                        &session,
+                        mode,
+                        *features,
+                        proof.actor().fingerprint(),
+                        &r.body,
+                    )?,
                     "private.abilities" => {
                         let group = proof.group().ok_or(wire::Invalid)?;
                         ensure(features.sealed_unbounded)?;

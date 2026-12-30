@@ -12,7 +12,7 @@ use spaces_core::wire::{
     pack,
     private::{
         sign_abilities, sign_enrollment, Declare, DeviceCursor, DeviceKey, DeviceKeys, Devices,
-        DevicesPage, Enroll, DEVICE_PAGE,
+        DevicesPage, Enroll, Keys, DEVICE_PAGE,
     },
     Challenge, Fields, Login,
     Value::{self, Array, Text, Uint},
@@ -446,4 +446,29 @@ fn an_older_device_read_gets_the_whole_list_in_one_reply() {
     assert!(fields.optional(2).is_none());
     let keys = DeviceKeys::decode(Fields::decode(&reply.body).unwrap()).unwrap();
     assert_eq!(keys.devices.len(), 21);
+}
+
+/// `private.keys` is echoed and served, with `private.open`'s reader check:
+/// a conversation the caller does not read gives nothing, on any page.
+#[test]
+fn private_keys_are_served_only_to_a_conversations_readers() {
+    let f = fixture();
+    let echoed = f.echoed(&[]);
+    assert!(echoed.contains(&wire::FEATURE_PRIVATE_KEYS.to_owned()));
+    for after in [None, Some(3)] {
+        let mut s = f.connect(&[]);
+        let body = Keys {
+            id: [0x55; 16],
+            after,
+            limit: 2,
+        }
+        .encode();
+        let reply = f.ask(&mut s, "private.keys", body);
+        assert_eq!(error(&reply).as_deref(), Some("access_denied"));
+    }
+    // A request without a limit is not a page.
+    let mut s = f.connect(&[]);
+    let body = pack(vec![(1, bytes(&[0x55; 16]))]);
+    let reply = f.ask(&mut s, "private.keys", body);
+    assert!(error(&reply).is_some());
 }

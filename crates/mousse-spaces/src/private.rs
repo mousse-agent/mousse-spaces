@@ -318,6 +318,50 @@ pub(crate) fn open(
     fits(body)
 }
 
+/// `private.keys`: the key records of one conversation this reader may use,
+/// for the epochs past its cursor, filled to the frame. Its reader checks
+/// are those of `private.open`, on every page.
+pub(crate) fn keys(
+    session: &RemoteSession<'_>,
+    mode: Mode<'_>,
+    features: crate::dispatch::Features,
+    device: groups_log::DeviceId,
+    body: &[u8],
+) -> Result<Vec<u8>> {
+    open_gate(mode)?;
+    let r = wire::private::Keys::decode(body)?;
+    let mut reader = reader_for(session, device, mode)?;
+    let take = usize::try_from(r.limit)?;
+    let after = r.after.unwrap_or(0);
+    let (keys, next) = session.private_keys_after(r.id, after, take, Some(reader.as_mut()))?;
+    let mut records: Vec<wire::private::EpochRecord> = Vec::new();
+    let mut total = 64;
+    let mut cut = None;
+    for k in keys {
+        let record = wire::private::EpochRecord {
+            epoch: k.epoch,
+            record: k.record,
+            // Epoch abilities records only to a connection that reads them.
+            abilities: k.abilities.filter(|_| features.sealed_unbounded),
+        };
+        let item = wire::private::key_item(&record);
+        let size = mousse_net_core::cbor::encode(&item).len();
+        // Filled only as far as the frame holds; the page then goes on
+        // past its last record.
+        if !records.is_empty() && total + size > ROOM {
+            cut = records.last().map(|r| r.epoch);
+            break;
+        }
+        total += size;
+        records.push(record);
+    }
+    let page = wire::private::KeysPage {
+        records,
+        next: cut.or(next),
+    };
+    fits(page.encode())
+}
+
 pub(crate) fn add(session: &RemoteSession<'_>, mode: Mode<'_>, body: &[u8]) -> Result<Vec<u8>> {
     open_gate(mode)?;
     let r = Add::decode(body)?;
