@@ -529,6 +529,7 @@ async fn serve(
                                     | Operation::ServerTrust
                                     | Operation::Reactions
                                     | Operation::React
+                                    | Operation::Abilities
                             ) =>
                     {
                         p.request(op, input).await.map_err(|e| e.code())

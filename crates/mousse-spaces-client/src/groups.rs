@@ -1082,6 +1082,7 @@ pub(crate) async fn dispatch(profile: &mut Profile, op: Operation, input: &str) 
         }
         Operation::IssuersSet => hosted::issuers(profile, input),
         Operation::Names => names(input),
+        Operation::Abilities => abilities_declare(profile, input),
         Operation::HostedSync => hosted::sync(profile, input),
         Operation::HostedClear => hosted::clear(profile, input),
     }
@@ -1106,6 +1107,24 @@ fn names(input: &str) -> Result<Value> {
     }
     spaces_client::declare_long_names();
     Ok(json!({"long": true}))
+}
+
+/// `groups.abilities {"abilities":[...]}`: what the host's readers take past
+/// old caps, the same as `hello` `abilities` and
+/// [`crate::Profile::declare_abilities`]. The known names are announced at
+/// each Group's next watch, and an empty list withdraws them there. Returns
+/// `{"abilities": [...]}`, the known names taken, sorted.
+fn abilities_declare(profile: &mut Profile, input: &str) -> Result<Value> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Declare {
+        abilities: Vec<String>,
+    }
+    if !input.trim_start().starts_with('{') {
+        return Err(INVALID);
+    }
+    let req: Declare = serde_json::from_str(input).map_err(|_| INVALID)?;
+    Ok(json!({"abilities": profile.declare_abilities(&req.abilities)}))
 }
 
 #[derive(Deserialize)]

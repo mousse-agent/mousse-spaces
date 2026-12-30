@@ -706,7 +706,10 @@ values. So the gate is per owner, in the owner stream, ahead of the server-store
   take larger values; the helper announces the known ones and names them in its reply. A desktop that
   declares nothing writes nothing. A device writes on a Group's first verified watch in each process, and
   only when its latest record says something else or was sealed to other devices than the ones enrolled now.
-- **Host API.** A stdio host declares in `hello` (`abilities`, version 2); the reply names the known ones. A library
+- **Host API.** A stdio host declares with `groups.abilities {"abilities":[...]}` (version 2), which returns
+  `{"abilities":[...]}`, the known names it took. `hello`'s `abilities` field does the same and keeps working. Older
+  clients refuse unknown fields, so a host sends a plain `hello` first and uses the op only when `groups.abilities`
+  is in the reply's capabilities. `groups.uncapped` there means the watch's `uncapped` opt-in is understood. A library
   host (Android) calls `Profile::declare_abilities(&[String]) -> Vec<String>` with the same effect. The declaration
   belongs to that profile, is kept in memory only, and applies at each Group's next watch. Declaring an empty list
   withdraws at the next watch. A profile that never declared writes nothing.

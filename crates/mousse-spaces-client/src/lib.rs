@@ -286,6 +286,11 @@ pub enum Operation {
     /// The host reads names past the old limits (`long-names-v1`).
     #[serde(rename = "groups.names")]
     Names,
+    /// The host's readers take approval cards or personal bot text past the
+    /// old caps: announced in each Group's owner stream at its next watch,
+    /// as `hello` `abilities` and [`Profile::declare_abilities`] do.
+    #[serde(rename = "groups.abilities")]
+    Abilities,
     #[serde(rename = "groups.devices")]
     Devices,
     /// Account devices: registration, tickets and sign-out.
@@ -360,7 +365,7 @@ pub const PRIVATE_ONLY: [&str; 8] = [
 ];
 
 /// Every operation, advertised by a version 2 `hello`.
-pub const CAPABILITIES: [&str; 129] = [
+pub const CAPABILITIES: [&str; 131] = [
     "groups.list",
     "groups.info",
     "groups.channels.info",
@@ -487,6 +492,12 @@ pub const CAPABILITIES: [&str; 129] = [
     // `groups.names {"long":true}`: the host reads names of any length, and
     // connections opened from then on declare `long-names-v1`.
     "groups.names",
+    // `groups.abilities {"abilities":[...]}` declares what the host's readers
+    // take past old caps (owner device abilities), as `hello` `abilities`.
+    "groups.abilities",
+    // `groups.watch` understands `uncapped: true`: the reply's
+    // `uncapped: {approvals, botText}` and `groups.changed` reason `uncapped`.
+    "groups.uncapped",
     "groups.request.parts",
     "groups.owner.publication.lookup",
     "groups.owner.publication.commit",
@@ -619,6 +630,11 @@ mod capability_tests {
         unique.sort_unstable();
         unique.dedup();
         assert_eq!(unique.len(), CAPABILITIES.len());
+        // Markers for what older clients refuse: the watch `uncapped`
+        // opt-in, and the `groups.abilities` op.
+        for marker in ["groups.uncapped", "groups.abilities"] {
+            assert_eq!(CAPABILITIES.iter().filter(|c| **c == marker).count(), 1);
+        }
         for c in CAPABILITIES {
             let mut parts = c.split('.');
             assert_eq!(parts.next(), Some("groups"), "{c}");
