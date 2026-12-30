@@ -1401,3 +1401,175 @@ async fn page_rules_hold_when_large_file_records_trim_the_server_pages() {
     stop.send(()).unwrap();
     server.await.unwrap().unwrap();
 }
+
+/// Two replay checks of an acknowledged file send: blank text sent with a
+/// file and the fallback sentence typed out are different messages, even
+/// with the same upload IDs; and a replay with uploads begun anew leaves
+/// none of their names behind.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_replay_keeps_the_fallback_flag_and_leaves_no_fresh_names() {
+    let data = tempfile::tempdir().unwrap();
+    let mut store = Service::open(data.path()).unwrap();
+    let g = store.create(&key(3), [1; 16], "Atlas", "Mina").unwrap();
+    drop(store);
+    let (endpoint, stop, server) = serve(Service::open(data.path()).unwrap()).await;
+    let root = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    common::protect(root.path(), 0o700);
+    let mut mina = Profile::open(
+        root.path(),
+        [9; 16],
+        endpoint.clone(),
+        vec![Enrollment {
+            group: g.group,
+            signer: Box::new(key(3)),
+        }],
+    )
+    .unwrap();
+    let general = hex::encode(g.general);
+    let listed = call(&mut mina, Operation::List, json!({})).await.unwrap();
+    let handle = listed["groups"][0]["groupId"].as_str().unwrap().to_owned();
+    const MARK: &str = "FRESH-9c1e";
+    let name = format!("{MARK}.png");
+    let send = |text: &str, uploads: Vec<&str>| {
+        json!({"groupId": handle, "channelId": general, "clientMessageId": "fb-1",
+            "text": text, "mentions": [], "files": uploads})
+    };
+    let first_upload = upload(&mut mina, &handle, &general, &name, b"f").await;
+    let first = call(&mut mina, Operation::Send, send("", vec![&first_upload]))
+        .await
+        .unwrap();
+    // The fallback sentence typed out, with the very same upload IDs.
+    assert_eq!(
+        call(
+            &mut mina,
+            Operation::Send,
+            send(
+                &spaces_core::wire::files::fallback_text(1),
+                vec![&first_upload]
+            )
+        )
+        .await,
+        Err("id_conflict")
+    );
+    // A restart begins the file anew: the replay answers, and the fresh
+    // upload's name does not stay.
+    let fresh = upload(&mut mina, &handle, &general, &name, b"f").await;
+    assert_ne!(fresh, first_upload);
+    assert_eq!(names(&mina, MARK), 1);
+    assert_eq!(
+        call(&mut mina, Operation::Send, send("", vec![&fresh]))
+            .await
+            .unwrap(),
+        first
+    );
+    assert_eq!(names(&mina, MARK), 0);
+    stop.send(()).unwrap();
+    server.await.unwrap().unwrap();
+}
+
+/// A stored chunk changed under the server, same length: the bridge hashes
+/// what it reads and refuses the last piece, whether it read in order or
+/// starts at the end with nothing remembered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_corrupted_chunk_of_the_same_length_is_refused_at_the_end() {
+    let data = tempfile::tempdir().unwrap();
+    let mut store = Service::open(data.path()).unwrap();
+    let g = store.create(&key(3), [1; 16], "Atlas", "Mina").unwrap();
+    drop(store);
+    let root = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    common::protect(root.path(), 0o700);
+    let open = |endpoint: &spaces_client::Endpoint, root: &std::path::Path, id: u8| {
+        Profile::open(
+            root,
+            [id; 16],
+            endpoint.clone(),
+            vec![Enrollment {
+                group: g.group,
+                signer: Box::new(key(3)),
+            }],
+        )
+        .unwrap()
+    };
+    let general = hex::encode(g.general);
+    let bytes: Vec<u8> = (0..CHUNK + 500).map(|i| (i % 239) as u8).collect();
+    let (endpoint, stop, server) = serve(Service::open(data.path()).unwrap()).await;
+    let mut mina = open(&endpoint, root.path(), 9);
+    let listed = call(&mut mina, Operation::List, json!({})).await.unwrap();
+    let handle = listed["groups"][0]["groupId"].as_str().unwrap().to_owned();
+    let up = upload(&mut mina, &handle, &general, "plan.bin", &bytes).await;
+    let sent = call(
+        &mut mina,
+        Operation::Send,
+        json!({"groupId": handle, "channelId": general, "clientMessageId": "c-1",
+            "text": "", "mentions": [], "files": [up]}),
+    )
+    .await
+    .unwrap();
+    drop(mina);
+    stop.send(()).unwrap();
+    server.await.unwrap().unwrap();
+
+    // One byte of the stored last chunk flipped, its length unchanged.
+    let file = data
+        .path()
+        .join("spaces")
+        .join(hex::encode(g.group))
+        .join("space.sqlite");
+    let db = rusqlite::Connection::open(&file).unwrap();
+    let mut tail: Vec<u8> = db
+        .query_row(
+            "SELECT bytes FROM file_chunks WHERE start=?",
+            [CHUNK as i64],
+            |r| r.get(0),
+        )
+        .unwrap();
+    tail[0] ^= 1;
+    db.execute(
+        "UPDATE file_chunks SET bytes=? WHERE start=?",
+        rusqlite::params![tail, CHUNK as i64],
+    )
+    .unwrap();
+    drop(db);
+
+    let (endpoint, stop, server) = serve(Service::open(data.path()).unwrap()).await;
+    let read = |offset: usize| {
+        json!({"groupId": handle, "channelId": general, "messageId": sent["messageId"],
+            "index": 0, "offset": offset.to_string()})
+    };
+    // In order, after the page that carried the signed record.
+    let mut mina = open(&endpoint, root.path(), 9);
+    call(
+        &mut mina,
+        Operation::Open,
+        json!({"groupId": handle, "channelId": general}),
+    )
+    .await
+    .unwrap();
+    let first = call(&mut mina, Operation::FilesRead, read(0))
+        .await
+        .unwrap();
+    assert_eq!(first["more"], json!(true));
+    assert_eq!(
+        call(&mut mina, Operation::FilesRead, read(CHUNK)).await,
+        Err("invalid_request")
+    );
+    drop(mina);
+    // Straight to the last piece on a fresh profile: what came before is
+    // read again for the hash, and the piece is still refused.
+    let other = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    common::protect(other.path(), 0o700);
+    let mut fresh = open(&endpoint, other.path(), 7);
+    let fresh_handle =
+        call(&mut fresh, Operation::List, json!({})).await.unwrap()["groups"][0]["groupId"].clone();
+    let mut last = read(CHUNK);
+    last["groupId"] = fresh_handle;
+    assert_eq!(
+        call(&mut fresh, Operation::FilesRead, last).await,
+        Err("invalid_request")
+    );
+    stop.send(()).unwrap();
+    server.await.unwrap().unwrap();
+}

@@ -116,6 +116,8 @@ pub(crate) fn purge(db: &Connection, now: u64) -> Result<()> {
              WHERE channel=? AND seq<=?",
             params![channel, upto],
         )?;
+        // File records keep their digest the same way (`files-v1`).
+        crate::message_files::keep_purged(db, channel, upto)?;
         db.execute(
             "DELETE FROM messages WHERE channel=? AND seq<=?",
             params![channel, upto],
