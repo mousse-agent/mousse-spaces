@@ -1485,6 +1485,70 @@ fn a_downgrade_moves_the_epoch_and_asks_the_device_to_update() {
     assert!(open(&mina).is_ok());
 }
 
+/// `private.advance` moves a sealed legacy epoch on only for a reader, only
+/// once every device reads what the next send needs, and only once: a
+/// second caller with the same epoch gets `id_conflict` and uses the new
+/// one. An epoch with no record yet, or already capable, isn't moved. The
+/// legacy epochs keep reading as before.
+#[test]
+fn an_advance_moves_a_legacy_epoch_on_once_and_only_when_every_device_reads() {
+    use spaces_store::EpochMark;
+    let a = atlas();
+    a.parent(a.general, 1);
+    let conv = [72; 16];
+    a.start(JO, a.jo, conv, a.general, &[], &[]).unwrap();
+    let (jo, mina) = (a.person(JO), a.person(MINA));
+    jo.private_enroll(&[2; 65], &[2; 8]).unwrap();
+    mina.private_enroll(&[3; 65], &[3; 8]).unwrap();
+    let need = vec!["sealed-unbounded-v1".to_string()];
+    let conflict = |r: spaces_store::Result<u64>| matches!(r, Err(StoreError::Policy(Conflict)));
+    let update = |r: spaces_store::Result<u64>| matches!(r, Err(StoreError::UpdateRequired));
+    // A sealed legacy epoch with a reply in it.
+    let epoch = a.rekey_and_send(conv, 4, 10);
+    // Not a reader: refused, nothing moves.
+    assert!(denied(a.person(KIM).private_advance(conv, epoch, &need)));
+    // Mina's device hasn't declared it: update required, nothing moves.
+    let declared = jo.private_declare(&[2; 65], a.jo, &[1; 8], 1, &need);
+    assert!(declared.is_ok());
+    assert!(update(jo.private_advance(conv, epoch, &need)));
+    assert_eq!(a.epoch(conv), epoch);
+    // Every device reads it: one new epoch.
+    let declared = mina.private_declare(&[3; 65], a.owner, &[1; 8], 1, &need);
+    assert!(declared.is_ok());
+    let next = jo.private_advance(conv, epoch, &need).unwrap();
+    assert_eq!(next, epoch + 1);
+    // The other caller of the race names the old epoch: a conflict, and
+    // the conversation is at the one new epoch.
+    assert!(conflict(mina.private_advance(conv, epoch, &need)));
+    assert_eq!(a.epoch(conv), next);
+    // The new epoch has no record yet: seal it, don't move it.
+    assert!(conflict(jo.private_advance(conv, next, &need)));
+    // Readers see legacy key records only, and open as before.
+    let keys = jo.private_open(conv, 0, Some(&mut Cleared)).unwrap().keys;
+    assert!(keys.iter().all(|k| k.abilities.is_none()));
+    // Sealed capable, it covers what was asked: nothing to move.
+    let capable = EpochKey {
+        abilities: Some(EpochMark {
+            signed: vec![7; 8],
+            required: need.clone(),
+        }),
+        ..a.sealed_now(conv, a.general, 5)
+    };
+    jo.private_rekey(conv, next, &capable).unwrap();
+    assert!(conflict(jo.private_advance(conv, next, &need)));
+    assert_eq!(a.epoch(conv), next);
+    // Between the advance and the send, a device loses the ability: the
+    // send is refused, nothing is stored, and the epoch has moved on again.
+    let before = a.seqs(JO, conv).len();
+    assert!(mina.private_withdraw(&[]).unwrap());
+    let reply = a.reply(JO, a.jo, conv, 20);
+    let refused = jo.private_send(conv, next, &reply, Some(&mut Keeper));
+    assert!(readers_changed(refused));
+    assert_eq!(a.seqs(JO, conv).len(), before);
+    let moved = jo.private_open(conv, 0, Some(&mut Cleared)).unwrap().epoch;
+    assert_eq!(moved, next + 1);
+}
+
 /// Where a conversation stands is seen by its current readers only: the
 /// live `private` event tells no one else that it exists.
 #[test]

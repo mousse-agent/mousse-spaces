@@ -341,6 +341,46 @@ impl Session<'_> {
         })
     }
 
+    /// `private.advance` (8.1, on demand): move conversation `id` on from
+    /// its current `epoch`, so the next sender can seal it for content that
+    /// needs `required`. Only a person reading it now. Refused with:
+    /// - `id_conflict` when `epoch` is no longer current (someone moved it:
+    ///   use the current one), when it has no key record yet (seal that
+    ///   one), or when its abilities record already covers `required`;
+    /// - [`crate::Error::UpdateRequired`] when an enrolled device of a reader
+    ///   lacks any of them, and nothing changes.
+    ///
+    /// The new epoch is a device-only one, so the audience version stays.
+    /// Answers the new epoch.
+    pub fn private_advance(&self, id: Id, epoch: u64, required: &[String]) -> Result<u64> {
+        self.transaction(Immediate, |db, actor| {
+            if matches!(actor, Principal::Bot(_))
+                || required.is_empty()
+                || crate::private::reads_from(db, &actor, id)?.is_none()
+            {
+                return Err(Denied.into());
+            }
+            let current = crate::private::current_epoch(db, id)?;
+            let at = i64::try_from(current).map_err(|_| crate::Error::Invalid)?;
+            let sealed: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM private_keys WHERE conversation=? AND epoch=?)",
+                params![id, at],
+                |r| r.get(0),
+            )?;
+            let covers = |mark: &EpochMark| required.iter().all(|r| mark.required.contains(r));
+            if current != epoch || !sealed || mark_of(db, id, at)?.is_some_and(|m| covers(&m)) {
+                return Err(Conflict.into());
+            }
+            let (readers, _) = crate::private::members(db, id)?;
+            let devices = crate::private::recipients(db, &readers)?;
+            if devices.is_empty() || !covered(db, &devices, required)? {
+                return Err(crate::Error::UpdateRequired);
+            }
+            crate::private::advance_for_devices(db, id)?;
+            crate::private::current_epoch(db, id)
+        })
+    }
+
     /// The caller's device connected declaring `declared` in `hello`: every
     /// effective name it did not declare is withdrawn, until a newer
     /// declaration restores it. Answers whether anything was withdrawn. A
