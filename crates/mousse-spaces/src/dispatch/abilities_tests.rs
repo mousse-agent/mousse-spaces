@@ -271,3 +271,24 @@ fn the_server_echoes_sealed_unbounded_only_to_a_client_that_declared_it() {
     let long = SEALED_LONG.to_owned();
     assert!(!f.echoed(&[SEALED_UNBOUNDED, SEALED_LONG]).contains(&long));
 }
+
+#[test]
+fn only_a_declared_connection_may_ask_for_an_advance() {
+    use spaces_core::wire::private::Advance;
+    let f = fixture();
+    let body = Advance {
+        id: [5; 16],
+        epoch: 1,
+        abilities: names(&[SEALED_UNBOUNDED]),
+    }
+    .encode();
+    // An old client is refused before the store, and the socket closes.
+    let mut old = f.connect(&[]);
+    let reply = f.ask(&mut old, "private.advance", body.clone());
+    assert_eq!(error(&reply).as_deref(), Some("access_denied"));
+    assert!(matches!(old, State::Closed));
+    // A declared one reaches the store: Mina reads no such conversation.
+    let mut new = f.connect(&[SEALED_UNBOUNDED]);
+    let reply = f.ask(&mut new, "private.advance", body);
+    assert_eq!(error(&reply).as_deref(), Some("access_denied"));
+}

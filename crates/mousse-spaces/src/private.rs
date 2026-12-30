@@ -15,8 +15,8 @@ use spaces_core::{
     wire::{
         self,
         private::{
-            Add, Changed, Conversation, Declare, DeviceAbilities, DeviceKey, DeviceKeys, Devices,
-            Enroll, Enrolled, Entry, List, Listing, Open, Opened, Rekey, Remove, Replier,
+            Add, Advance, Changed, Conversation, Declare, DeviceAbilities, DeviceKey, DeviceKeys,
+            Devices, Enroll, Enrolled, Entry, List, Listing, Open, Opened, Rekey, Remove, Replier,
             Send as Reply, Sent, Start,
         },
     },
@@ -322,6 +322,16 @@ pub(crate) fn add(session: &RemoteSession<'_>, mode: Mode<'_>, body: &[u8]) -> R
     open_gate(mode)?;
     let r = Add::decode(body)?;
     let epoch = session.private_add(r.id, r.member)?;
+    Ok(Changed { epoch }.encode())
+}
+
+/// `private.advance`: move a conversation whose sealed current epoch lacks
+/// the abilities the next send needs to a new epoch, once every reader's
+/// device has them in effect (the store checks the caller reads it now).
+pub(crate) fn advance(session: &RemoteSession<'_>, mode: Mode<'_>, body: &[u8]) -> Result<Vec<u8>> {
+    open_gate(mode)?;
+    let r = Advance::decode(body)?;
+    let epoch = session.private_advance(r.id, r.epoch, &r.abilities)?;
     Ok(Changed { epoch }.encode())
 }
 

@@ -1593,6 +1593,10 @@ impl Engine {
                     "private.devices" => {
                         crate::private::devices(&session, mode, *features, &r.body)?
                     }
+                    "private.advance" => {
+                        ensure(features.sealed_unbounded)?;
+                        crate::private::advance(&session, mode, &r.body)?
+                    }
                     "private.abilities" => {
                         let group = proof.group().ok_or(wire::Invalid)?;
                         ensure(features.sealed_unbounded)?;
