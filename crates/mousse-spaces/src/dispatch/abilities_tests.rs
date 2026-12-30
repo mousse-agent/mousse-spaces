@@ -10,7 +10,10 @@ use spaces_core::wire::{
     bytes,
     genesis::GenesisRecord,
     pack,
-    private::{sign_abilities, sign_enrollment, Declare, DeviceKeys, Devices, Enroll},
+    private::{
+        sign_abilities, sign_enrollment, Declare, DeviceCursor, DeviceKey, DeviceKeys, Devices,
+        DevicesPage, Enroll, DEVICE_PAGE,
+    },
     Challenge, Fields, Login,
     Value::{self, Array, Text, Uint},
 };
@@ -291,4 +294,156 @@ fn only_a_declared_connection_may_ask_for_an_advance() {
     let mut new = f.connect(&[SEALED_UNBOUNDED]);
     let reply = f.ask(&mut new, "private.advance", body);
     assert_eq!(error(&reply).as_deref(), Some("access_denied"));
+}
+
+/// Mina's device enrolled, then `n` more of her devices written straight
+/// into the store, each with a seal key and a 4,000-byte proof: more than
+/// one frame of them. The server lists them; the client checks proofs.
+fn many_devices(f: &Fixture, n: u8) -> State {
+    let mut s = f.connect(&[]);
+    f.enroll(&mut s, 5);
+    let db = db_of(f);
+    for i in 0..n {
+        add_device(&db, f.owner, 100 + i);
+    }
+    s
+}
+
+fn add_device(db: &rusqlite::Connection, member: Id, n: u8) {
+    db.execute(
+        "INSERT INTO devices(id,member_id,pub) VALUES(?,?,?)",
+        rusqlite::params![[n; 16], member, key(n).public_key().as_bytes()],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO private_seal_keys(device,member,seal_key,proof) VALUES(?,?,?,?)",
+        rusqlite::params![[n; 16], member, seal(n).as_bytes(), vec![n; 4000]],
+    )
+    .unwrap();
+}
+
+fn db_of(f: &Fixture) -> rusqlite::Connection {
+    let path = f._dir.path().join("spaces");
+    let path = path.join(hex::encode(f.group)).join("space.sqlite");
+    rusqlite::Connection::open(path).unwrap()
+}
+
+impl Fixture {
+    /// One `private.devices` page past `after`: the reply and the page.
+    fn device_page(
+        &self,
+        state: &mut State,
+        members: Vec<Id>,
+        after: Option<DeviceCursor>,
+    ) -> (Frame, Option<(DeviceKeys, bool)>) {
+        let body = DevicesPage {
+            request: Devices {
+                place: self.general,
+                members,
+            },
+            after,
+            limit: DEVICE_PAGE,
+        }
+        .encode();
+        let reply = self.ask(state, "private.devices", body);
+        let page = (reply.kind == "ok").then(|| {
+            let fields = Fields::decode(&reply.body).unwrap();
+            DeviceKeys::decode_page(fields, after, DEVICE_PAGE).unwrap()
+        });
+        (reply, page)
+    }
+}
+
+/// 80 devices with 4,000-byte proofs: every page fits the frame and the
+/// next goes on past its last device. Devices added and removed between
+/// pages never make a later page skip or repeat one that stayed.
+#[test]
+fn device_pages_fill_the_frame_and_keyset_pages_survive_changes() {
+    let f = fixture();
+    let echoed = f.echoed(&[]);
+    assert!(echoed.contains(&wire::FEATURE_PRIVATE_PAGES.to_owned()));
+    let mut s = many_devices(&f, 80);
+    let db = db_of(&f);
+    let at = |d: &DeviceKey| (d.member, d.device);
+    let mut seen: Vec<DeviceCursor> = Vec::new();
+    let mut gone: Vec<spaces_core::PublicKey> = Vec::new();
+    let mut after = None;
+    let mut pages = 0u8;
+    loop {
+        let (reply, page) = f.device_page(&mut s, vec![f.owner], after);
+        assert!(reply.encode().len() <= wire::FRAME, "page {pages}");
+        let (keys, more) = page.unwrap_or_else(|| panic!("{:?}", error(&reply)));
+        seen.extend(keys.devices.iter().map(at));
+        pages += 1;
+        if !more {
+            break;
+        }
+        // Between pages: one more device, and one already read (never the
+        // device signed in here) and one still to come are revoked.
+        add_device(&db, f.owner, 200 + pages);
+        let mine = key(1).public_key();
+        let others: Vec<_> = keys.devices.iter().filter(|d| d.device != mine).collect();
+        let read = others[0].device;
+        let unread = (100..180u8)
+            .map(|n| key(n).public_key())
+            .find(|k| !seen.iter().any(|(_, d)| d == k) && !gone.contains(k))
+            .unwrap();
+        for k in [read, unread] {
+            revoke(&db, k);
+            gone.push(k);
+        }
+        after = keys.devices.last().map(at);
+    }
+    assert!(pages > 1, "{pages}");
+    // Nothing read twice; every device enrolled throughout was read.
+    let mut unique = seen.clone();
+    unique.sort_unstable();
+    unique.dedup();
+    assert_eq!(unique.len(), seen.len());
+    for k in (100..180u8).map(|n| key(n).public_key()) {
+        assert!(gone.contains(&k) || seen.iter().any(|(_, d)| *d == k));
+    }
+    let mine = key(1).public_key();
+    assert!(seen.iter().any(|(_, d)| *d == mine));
+}
+
+fn revoke(db: &rusqlite::Connection, device: spaces_core::PublicKey) {
+    let sql = "UPDATE devices SET revoked=1 WHERE pub=?";
+    db.execute(sql, [device.as_bytes()]).unwrap();
+}
+
+/// Every page checks who may read: someone the place does not have is
+/// refused on the first page and past a cursor alike.
+#[test]
+fn every_device_page_checks_the_reader() {
+    let f = fixture();
+    let mut s = many_devices(&f, 3);
+    let (_, first) = f.device_page(&mut s, vec![f.owner], None);
+    let (keys, _) = first.unwrap();
+    let cursor = keys.devices.first().map(|d| (d.member, d.device));
+    for after in [None, cursor] {
+        let mut s = f.connect(&[]);
+        let (reply, page) = f.device_page(&mut s, vec![[0x77; 16]], after);
+        assert!(page.is_none());
+        assert_eq!(error(&reply).as_deref(), Some("access_denied"));
+    }
+}
+
+/// An older client asks for the whole list and gets it in one reply, with
+/// no page field.
+#[test]
+fn an_older_device_read_gets_the_whole_list_in_one_reply() {
+    let f = fixture();
+    let mut s = many_devices(&f, 20);
+    let body = Devices {
+        place: f.general,
+        members: vec![f.owner],
+    }
+    .encode();
+    let reply = f.ask(&mut s, "private.devices", body);
+    assert_eq!(error(&reply), None);
+    let mut fields = Fields::decode(&reply.body).unwrap();
+    assert!(fields.optional(2).is_none());
+    let keys = DeviceKeys::decode(Fields::decode(&reply.body).unwrap()).unwrap();
+    assert_eq!(keys.devices.len(), 21);
 }
