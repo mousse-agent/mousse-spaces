@@ -196,6 +196,163 @@ async fn the_server_refuses_file_frames_before_files_v1_and_an_oversized_record(
     server.shutdown().await;
 }
 
+/// Over the socket, the frame bound by peer and kind: a legacy peer's frame
+/// over `MESSAGE + 2048` ends its session as before, whatever its kind; with
+/// `files-v1` a whole chunk is read, and any other kind over that bound still
+/// ends the session. Just under the bound, a send is read and answered.
+/// (Other request kinds were already limited to `CONTROL` by
+/// `Frame::decode`, below this bound.)
+#[tokio::test]
+async fn only_a_files_session_sends_a_chunk_past_the_old_frame_bound() {
+    use spaces_core::wire::{pack, Value::*, MESSAGE};
+    let root = tempfile::tempdir().unwrap();
+    let mina = key(3);
+    let mut store = Service::open(root.path()).unwrap();
+    let g = store.create(&mina, [1; 16], "Atlas", "Mina").unwrap();
+    drop(store);
+    let server = Keys::generate().start(root.path()).await;
+    let e = &server.endpoint;
+    let padded = |n: usize| pack(vec![(1, Bytes(vec![0; n]))]);
+    let over = MESSAGE + 4096;
+
+    // A refusal or a close ends its session, so each case opens its own.
+    let mut old = e.clone();
+    old.declare_features = false;
+    for (kind, body) in [
+        ("send", padded(MESSAGE)),
+        ("history", padded(over)),
+        ("send", padded(over)),
+        ("file.part", padded(CHUNK)),
+    ] {
+        let mut legacy = old.open(&mina, g.group).await.unwrap();
+        assert!(!legacy.supports_files());
+        let got = legacy
+            .raw_exchange_for_tests(kind, body.clone())
+            .await
+            .err();
+        if body.len() < MESSAGE + 1024 {
+            assert!(
+                got.is_some() && got != Some(Error::Transport),
+                "{kind}: {got:?}"
+            );
+        } else {
+            assert_eq!(got, Some(Error::Transport), "legacy {kind}");
+        }
+    }
+
+    for kind in [
+        "history",
+        "file.begin",
+        "file.read",
+        "command.part",
+        "react",
+    ] {
+        let mut client = e.open(&mina, g.group).await.unwrap();
+        assert!(client.supports_files());
+        assert_eq!(
+            client
+                .raw_exchange_for_tests(kind, padded(over))
+                .await
+                .err(),
+            Some(Error::Transport),
+            "files {kind}"
+        );
+    }
+
+    // The same session takes a whole chunk and goes on.
+    let bytes = vec![5u8; CHUNK];
+    let mut client = e.open(&mina, g.group).await.unwrap();
+    let up = client
+        .file_begin(
+            g.general,
+            "a.bin",
+            "application/octet-stream",
+            CHUNK as u64,
+            sha(&bytes),
+        )
+        .await
+        .unwrap();
+    let body = pack(vec![
+        (1, Bytes(up.id.to_vec())),
+        (2, Uint(0)),
+        (3, Bytes(bytes.clone())),
+    ]);
+    assert!(body.len() > MESSAGE + 2048);
+    client
+        .raw_exchange_for_tests("file.part", body)
+        .await
+        .unwrap();
+    let done = client
+        .file_begin(
+            g.general,
+            "a.bin",
+            "application/octet-stream",
+            CHUNK as u64,
+            sha(&bytes),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        (done.id, done.offset, done.complete),
+        (up.id, CHUNK as u64, true)
+    );
+    server.shutdown().await;
+}
+
+/// An oversized frame ends only its own connection: a fresh one from the
+/// same device then begins, sends parts, sends with files and reads history.
+#[tokio::test]
+async fn after_an_oversized_frame_a_fresh_connection_works() {
+    use spaces_core::wire::{pack, Value::*, MESSAGE};
+    let root = tempfile::tempdir().unwrap();
+    let mina = key(3);
+    let mut store = Service::open(root.path()).unwrap();
+    let g = store.create(&mina, [1; 16], "Atlas", "Mina").unwrap();
+    drop(store);
+    let server = Keys::generate().start(root.path()).await;
+    let e = &server.endpoint;
+    let mut closed = e.open(&mina, g.group).await.unwrap();
+    let over = pack(vec![(1, Bytes(vec![0; MESSAGE + 4096]))]);
+    assert_eq!(
+        closed.raw_exchange_for_tests("history", over).await.err(),
+        Some(Error::Transport)
+    );
+
+    let mut client = e.open(&mina, g.group).await.unwrap();
+    let bytes = b"after the close".to_vec();
+    let up = client
+        .file_begin(
+            g.general,
+            "a.txt",
+            "text/plain",
+            bytes.len() as u64,
+            sha(&bytes),
+        )
+        .await
+        .unwrap();
+    assert!(client.file_part(up.id, 0, &bytes).await.unwrap().complete);
+    let draft = client.prepare(g.general, "with a file").unwrap();
+    let entry = File {
+        name: "a.txt".into(),
+        r#type: "text/plain".into(),
+        size: bytes.len() as u64,
+        sha256: sha(&bytes),
+    };
+    let record = client.sign_files(&draft, vec![entry], false).unwrap();
+    let ack = client
+        .transmit_files(&draft, &record, &[up.id])
+        .await
+        .unwrap()
+        .acknowledge()
+        .await
+        .unwrap();
+    let page = client.history(g.general, None).await.unwrap();
+    assert_eq!(page.rows.len(), 1);
+    assert_eq!(page.rows[0].message.id, ack.id);
+    assert_eq!(page.rows[0].files.as_ref().unwrap().files[0].name, "a.txt");
+    server.shutdown().await;
+}
+
 /// Pages trimmed to one frame for a `files-v1` connection skip nothing: the
 /// client follows the cursor through the shorter pages, and a message whose
 /// file record alone nearly fills a frame comes back on a page of its own.
