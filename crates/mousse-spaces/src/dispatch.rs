@@ -1099,6 +1099,10 @@ impl Engine {
                 if self.unbounded {
                     echoed.push(Text(wire::FEATURE_UNBOUNDED.into()));
                 }
+                // Longer names are sent to and taken from this client.
+                if features.long_names {
+                    echoed.push(Text(wire::FEATURE_LONG_NAMES.into()));
+                }
                 let body = pack(vec![
                     (1, Bytes(c.signed(&self.signing))),
                     (2, Array(echoed)),

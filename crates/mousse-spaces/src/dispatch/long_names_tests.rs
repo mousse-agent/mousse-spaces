@@ -363,3 +363,30 @@ fn only_a_long_names_writer_saves_a_longer_name() {
         spaces_core::shortened(&longer, MAX_LABEL_CHARS)
     );
 }
+
+/// `long-names-v1` is echoed to a client that declared it, and only then.
+#[test]
+fn the_server_echoes_long_names_only_to_a_client_that_declared_it() {
+    let f = fixture();
+    for long in [true, false] {
+        let mut names = vec![Text(wire::FEATURE_ROLES.into())];
+        if long {
+            names.push(Text(wire::FEATURE_LONG_NAMES.into()));
+        }
+        let hello = pack(vec![
+            (1, bytes(&[9; 32])),
+            (2, Array(vec![Uint(1)])),
+            (3, Array(names)),
+        ]);
+        let reply = f
+            .engine
+            .respond(&mut State::New, frame(1, None, "hello", hello));
+        let Some(Array(echoed)) = Fields::decode(&reply.body).unwrap().optional(2) else {
+            panic!("no echo");
+        };
+        let echoes = echoed
+            .iter()
+            .any(|n| matches!(n, Text(t) if t == wire::FEATURE_LONG_NAMES));
+        assert_eq!(echoes, long);
+    }
+}
