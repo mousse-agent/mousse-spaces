@@ -648,6 +648,7 @@ impl Transport {
         let client = random()?;
         let server = legacy::Server::of(endpoint);
         let declare = endpoint.declare_features && !legacy::is_legacy(&server);
+        let known = declare && wide::knows(&server);
         let hello = |names: Option<&'static [&'static str]>| async move {
             // Boxed: the TLS connect future is large and debug builds on
             // Windows have small thread stacks.
@@ -664,7 +665,18 @@ impl Transport {
         let order = names::order();
         // Boxed: negotiating holds one connection while it opens the next,
         // which would double this future on small debug-build stacks.
-        let negotiated = Box::pin(names::negotiate(order, declare, hello)).await?;
+        let negotiating = names::negotiate(order, declare, known, hello);
+        let negotiated = Box::pin(negotiating).await?;
+        // Remember a server that took the whole list; forget one that no
+        // longer does. Kept by address and signing key, never across keys.
+        if declare && order.len() > spaces_core::wire::OLD_HELLO_NAMES {
+            let took_all = negotiated.sent.is_some_and(|s| s.len() == order.len());
+            if took_all {
+                wide::remember(legacy::Server::of(endpoint));
+            } else if known {
+                wide::forget(&server);
+            }
+        }
         let (mut t, challenge, server_features) = negotiated.value;
         let fell_back = declare && negotiated.sent.is_none();
         // A name this client declares counts only if this hello carried it.
@@ -947,12 +959,13 @@ fn echoes(features: &Option<spaces_core::wire::Value>, name: &str) -> bool {
 }
 
 /// The feature names declared in `hello` field 3, and how many a server
-/// gets, decided per connection: the first `hello` carries at most
-/// [`OLD_HELLO_NAMES`] of [`ORDER`], as older servers refuse more. Only when
-/// that same `hello`'s challenge echoes `hello-names-v1` does a second one
-/// carry all of them, so an older server sees more than [`OLD_HELLO_NAMES`]
-/// only if it was rolled back between those two hellos, which costs one
-/// refused `hello` and no retry.
+/// gets: the first `hello` carries at most [`OLD_HELLO_NAMES`] of [`ORDER`],
+/// as older servers refuse more. Only when that same `hello`'s challenge
+/// echoes `hello-names-v1` does a second one carry all of them. A server
+/// that took all of them is remembered ([`super::wide`]) and gets them in
+/// its first `hello` from then on, one connection each. An older server
+/// sees more than [`OLD_HELLO_NAMES`] only if it was rolled back since,
+/// which costs one refused `hello`, forgets it and falls back.
 pub(crate) mod names {
     use crate::Result;
     use spaces_core::wire::{self, OLD_HELLO_NAMES};
@@ -1149,6 +1162,9 @@ pub(crate) mod names {
 
     /// Say `hello` for one connection. Without `declare`, one `hello` with no
     /// field 3. Otherwise:
+    /// 0. if `known` (this server took the whole list before), a `hello`
+    ///    with all of `order`; if it is refused (rolled back since), the
+    ///    steps below, without asking for the whole list again;
     /// 1. a `hello` with the first [`OLD_HELLO_NAMES`] of `order`; if it is
     ///    refused (a server from before feature names), one `hello` with no
     ///    field 3;
@@ -1156,20 +1172,35 @@ pub(crate) mod names {
     ///    one immediate `hello` with all of them. If that one fails (a
     ///    rollback in between), the first answer is used.
     ///
-    /// So at most two `hello`s carry names, and the long list only follows a
-    /// fresh echo from the server that just answered.
+    /// So a known server takes one `hello`. The long list goes only to a
+    /// server known to take it or one whose fresh echo just said it does.
     pub(crate) async fn negotiate<T, F>(
         order: &'static [&'static str],
         declare: bool,
+        known: bool,
         mut hello: impl FnMut(Option<&'static [&'static str]>) -> F,
     ) -> Result<Negotiated<T>>
     where
         F: std::future::Future<Output = Result<Answer<T>>>,
     {
+        let mut wide_ok = true;
+        if declare && known && order.len() > OLD_HELLO_NAMES {
+            match hello(Some(order)).await {
+                Ok(a) => {
+                    return Ok(Negotiated {
+                        value: a.value,
+                        sent: Some(order),
+                    })
+                }
+                // Refused since: not asked again on this connection.
+                Err(crate::Error::Denied) => wide_ok = false,
+                Err(e) => return Err(e),
+            }
+        }
         if declare {
             let first = &order[..order.len().min(OLD_HELLO_NAMES)];
             match hello(Some(first)).await {
-                Ok(a) if a.wide && first.len() < order.len() => {
+                Ok(a) if wide_ok && a.wide && first.len() < order.len() => {
                     // Boxed: `a` holds the first connection meanwhile.
                     let (sent, value) = match Box::pin(hello(Some(order))).await {
                         Ok(all) => (order, all.value),
@@ -1244,6 +1275,33 @@ pub(crate) mod legacy {
         if servers.len() < 256 {
             servers.push((server, Instant::now()));
         }
+    }
+}
+
+/// Servers, by address and signing key, that took every feature name in one
+/// `hello` (after echoing `hello-names-v1`). Sessions send them the whole
+/// list first; one that refuses it is forgotten and negotiated afresh.
+pub(crate) mod wide {
+    use super::legacy::Server;
+    use std::sync::Mutex;
+
+    static SERVERS: Mutex<Vec<Server>> = Mutex::new(Vec::new());
+
+    pub(crate) fn knows(server: &Server) -> bool {
+        let servers = SERVERS.lock().unwrap_or_else(|e| e.into_inner());
+        servers.iter().any(|s| s == server)
+    }
+
+    pub(crate) fn remember(server: Server) {
+        let mut servers = SERVERS.lock().unwrap_or_else(|e| e.into_inner());
+        if !servers.contains(&server) && servers.len() < 256 {
+            servers.push(server);
+        }
+    }
+
+    pub(crate) fn forget(server: &Server) {
+        let mut servers = SERVERS.lock().unwrap_or_else(|e| e.into_inner());
+        servers.retain(|s| s != server);
     }
 }
 
@@ -1359,8 +1417,18 @@ mod tests {
         order: &'static [&'static str],
         fake: Fake,
     ) -> (Vec<Option<usize>>, names::Negotiated<usize>) {
+        negotiate_known(order, fake, false).await
+    }
+
+    /// [`negotiate_with`] for a server remembered (`known`) to take the whole
+    /// list, or not.
+    async fn negotiate_known(
+        order: &'static [&'static str],
+        fake: Fake,
+        known: bool,
+    ) -> (Vec<Option<usize>>, names::Negotiated<usize>) {
         let mut hellos = Vec::new();
-        let out = names::negotiate(order, true, |names: Option<&[&str]>| {
+        let out = names::negotiate(order, true, known, |names: Option<&[&str]>| {
             hellos.push(names.map(<[_]>::len));
             let n = names.map_or(0, <[_]>::len);
             let (takes, echo) = match fake {
@@ -1430,6 +1498,27 @@ mod tests {
         let (hellos, out) = negotiate_with(EIGHTEEN, Fake::BeforeNames).await;
         assert_eq!(hellos, [Some(16), None]);
         assert!(out.sent.is_none());
+    }
+
+    /// A remembered server gets every name in one `hello`, one connection.
+    /// Rolled back since, it refuses them and gets the steps a new one gets,
+    /// without the whole list again; nothing remembered for a list of 16.
+    #[tokio::test]
+    async fn a_known_server_gets_every_name_in_one_hello() {
+        let (hellos, out) = negotiate_known(EIGHTEEN, Fake::New, true).await;
+        assert_eq!(hellos, [Some(18)]);
+        assert_eq!((out.sent.unwrap(), out.value), (EIGHTEEN, 0));
+        for fake in [Fake::RolledBack, Fake::Old] {
+            let (hellos, out) = negotiate_known(EIGHTEEN, fake, true).await;
+            assert_eq!(hellos, [Some(18), Some(16)]);
+            assert_eq!((out.sent.unwrap(), out.value), (&EIGHTEEN[..16], 1));
+        }
+        let (hellos, out) = negotiate_known(EIGHTEEN, Fake::BeforeNames, true).await;
+        assert_eq!(hellos, [Some(18), Some(16), None]);
+        assert!(out.sent.is_none());
+        // Sixteen or fewer: one `hello` either way.
+        let (hellos, _) = negotiate_known(&NAMES[..16], Fake::New, true).await;
+        assert_eq!(hellos, [Some(16)]);
     }
 
     /// Today's names fit an old server unchanged: one `hello` with all of
