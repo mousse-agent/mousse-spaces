@@ -1277,6 +1277,7 @@ mod tests {
             turns: Default::default(),
             work: Default::default(),
             unbounded: false,
+            parts: true,
         })
     }
 

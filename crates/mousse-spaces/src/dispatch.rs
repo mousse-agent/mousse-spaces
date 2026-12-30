@@ -37,6 +37,9 @@ pub(crate) struct Engine {
     pub hooks: crate::hooks::Hooks,
     pub turns: Turns,
     pub work: Work,
+    /// Echo `parts-v1` (Stage L) beside `files-v1`. On for every server;
+    /// only tests turn it off, to act as a server from before it.
+    pub parts: bool,
     /// Echo `unbounded-v1` (Stage W). On for every server; only tests turn it
     /// off, to act as a server from before it.
     pub unbounded: bool,
@@ -1073,7 +1076,8 @@ impl Engine {
                             && names
                                 .iter()
                                 .any(|n| matches!(n, Text(t) if t == wire::FEATURE_FILES)),
-                        parts: crate::files::offered()
+                        parts: self.parts
+                            && crate::files::offered()
                             && names
                                 .iter()
                                 .any(|n| matches!(n, Text(t) if t == wire::FEATURE_FILES))
@@ -1147,7 +1151,9 @@ impl Engine {
                 if crate::files::offered() {
                     echoed.push(Text(wire::FEATURE_FILES.into()));
                     // Long bodies ride files' uploads (Stage L), so only with them.
-                    echoed.push(Text(wire::FEATURE_PARTS.into()));
+                    if self.parts {
+                        echoed.push(Text(wire::FEATURE_PARTS.into()));
+                    }
                 }
                 // Longer names are sent to and taken from this client.
                 if features.long_names {

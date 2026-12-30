@@ -39,6 +39,7 @@ fn fixture() -> Fixture {
         turns: Default::default(),
         work: Default::default(),
         unbounded: true,
+        parts: true,
     };
     Fixture {
         _dir: dir,
