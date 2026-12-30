@@ -451,6 +451,7 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
             first: first.to_vec(),
             epoch: record.epoch,
             record: record.encode(),
+            abilities: None,
         }
         .encode();
         let f = self.private_exchange("private.start", body).await?;
@@ -497,6 +498,7 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
             id,
             epoch: record.epoch,
             record: record.encode(),
+            abilities: None,
         }
         .encode();
         // The server answers with the epoch it stored the record under.

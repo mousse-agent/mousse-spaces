@@ -262,6 +262,7 @@ pub(crate) fn open(
         records: page.keys.into_iter().map(|k| k.record).collect(),
         head: page.head,
         floor: page.floor,
+        abilities: vec![],
     };
     // Cut the oldest-first page to one frame; the reader asks again after
     // its last seq while that is below `head`. Key records are never cut.
