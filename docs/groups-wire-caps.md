@@ -57,7 +57,7 @@ the one before it is in.
 - Legacy admission checks go on every server path first (R0).
 - Over-cap writes happen only on a sending connection whose server echoed the feature. For sealed content, every
   key holder must also have declared it.
-- A monotonic format floor per Group file (W, L, S1, S2) stops any older build from serving data it cannot read
+- A monotonic format floor per Group file (W, files, and each later format) stops any older build from serving data it cannot read
   (section 7.4). It is raised with the first write an older build would read differently (for W, the first
   extended message), and kept through rights and limits initialisation. Rollback after ordinary W traffic stays
   safe.
@@ -535,7 +535,9 @@ reference's own rule:
 
 `files.rs:110-117` accepts only `user_version` 1 and 2..=5. `rights.rs:61` and the limits initialisation
 (`limits.rs:155-157`) rewrite it while keeping only the rights mark. So one mark cannot protect each later format.
-- **A monotonic minimum reader format per Group file**: legacy 0, W 1, L 2, S1 3, S2 4; floors are ordinal, and a later format (files, for one) takes the next value free when it lands. It is stored as
+- **A monotonic minimum reader format per Group file**: legacy 0, W 1, files 2. Each later format (L, S1, S2 and
+  any other) takes the next value at ship time, in the order formats ship; no value is reserved ahead. Floors are
+  ordinal: a build that understands floor N understands every format at or below N. It is stored as
   `user_version = base + 16 × floor`; `base` is today's value, keeping the rights mark.
 - It is raised in the same transaction as the first write that an older build would read differently, and never
   lowered. For W that is the first extended message or over-cap item, not the first W write (section 5, Stage W).

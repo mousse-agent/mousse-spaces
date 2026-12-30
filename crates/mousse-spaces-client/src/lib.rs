@@ -50,6 +50,7 @@ impl From<Error> for Failure {
             Error::ReadersNotReady => Self("readers_not_ready"),
             Error::ReadersChanged => Self("readers_changed"),
             Error::Blocked => Self("blocked_address"),
+            Error::Request => INVALID,
             Error::Gone => Self("gone"),
             Error::StorageUnavailable | Error::Outbox => STORAGE,
             // Named refusals reach only `groups.account`, which keeps them
@@ -221,6 +222,13 @@ pub enum Operation {
     Open,
     #[serde(rename = "groups.send")]
     Send,
+    /// Files in channel messages (`files-v1`).
+    #[serde(rename = "groups.files.begin")]
+    FilesBegin,
+    #[serde(rename = "groups.files.part")]
+    FilesPart,
+    #[serde(rename = "groups.files.read")]
+    FilesRead,
     #[serde(rename = "groups.invite")]
     Invite,
     #[serde(rename = "groups.pending.list")]
@@ -352,7 +360,7 @@ pub const PRIVATE_ONLY: [&str; 8] = [
 ];
 
 /// Every operation, advertised by a version 2 `hello`.
-pub const CAPABILITIES: [&str; 125] = [
+pub const CAPABILITIES: [&str; 128] = [
     "groups.list",
     "groups.info",
     "groups.channels.info",
@@ -410,6 +418,10 @@ pub const CAPABILITIES: [&str; 125] = [
     "groups.send",
     "groups.send.mentions",
     "groups.send.recoverable",
+    // Files (`files-v1`); `groups.features` lists them per Group.
+    "groups.files.begin",
+    "groups.files.part",
+    "groups.files.read",
     "groups.invite",
     "groups.pending.list",
     "groups.pending.decide",
@@ -596,9 +608,27 @@ mod runner_tests {
 mod capability_tests {
     use super::CAPABILITIES;
 
+    /// The joined list with files and reactions, as a desktop without the
+    /// raised limit reads it at startup: the exact count, still within 128.
+    #[test]
+    fn files_and_reactions_together_still_fit_every_desktop() {
+        for name in [
+            "groups.files.begin",
+            "groups.files.part",
+            "groups.files.read",
+            "groups.reactions",
+            "groups.react",
+        ] {
+            let found = CAPABILITIES.iter().filter(|n| **n == name).count();
+            assert_eq!(found, 1, "{name}");
+        }
+        assert_eq!(CAPABILITIES.len(), 128);
+        assert!(CAPABILITIES.len() <= super::MAX_CAPABILITIES);
+    }
+
     /// docs/groups-wire-caps.md 9.3-9.4: one name for both stages, in the
     /// format every desktop accepts, and within the 128 names older desktops
-    /// take, with the three files names still to come.
+    /// take, files and reactions included.
     #[test]
     fn groups_limits_is_one_name_within_the_desktop_budget() {
         let limits = CAPABILITIES.iter().filter(|c| **c == "groups.limits");
@@ -606,7 +636,7 @@ mod capability_tests {
         assert!(!CAPABILITIES
             .iter()
             .any(|c| c.contains("unbounded") || c.contains("long") || c.contains('-')));
-        assert!(CAPABILITIES.len() + 3 <= 128, "{}", CAPABILITIES.len());
+        assert!(CAPABILITIES.len() <= 128, "{}", CAPABILITIES.len());
         let mut unique = CAPABILITIES.to_vec();
         unique.sort_unstable();
         unique.dedup();

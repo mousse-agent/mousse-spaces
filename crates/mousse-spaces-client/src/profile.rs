@@ -515,6 +515,8 @@ pub struct Profile {
     pub(crate) hosted_visible: bool,
     /// A version 1 parent validates pages exactly and has no retention floor.
     pub(crate) floorless: bool,
+    /// Download checks for `groups.files.read`, memory only.
+    pub(crate) file_checks: crate::groups::FileChecks,
     /// Generation of issuer keys set through `groups.issuers.set`, if any.
     pub(crate) issuer_generation: Option<u64>,
     /// Optional platform keystore used only for *new* hosted enrollments.
@@ -1286,6 +1288,7 @@ impl Profile {
             plus_issuers: pins,
             hosted_visible: true,
             floorless: false,
+            file_checks: Default::default(),
             issuer_generation: None,
             hosted_key_store: None,
             secrets: Held::default(),

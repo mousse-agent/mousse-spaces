@@ -895,6 +895,14 @@ pub(super) async fn mentions(profile: &mut Profile, input: &str) -> Result<Value
         Err(e) => return Err(conn.fail(e)),
     };
     conn.finish().await;
+    // The signed hashes of its mentions' files, for `groups.files.read`.
+    for m in &page.rows {
+        if let Some(record) = &m.row.files {
+            profile
+                .file_checks
+                .remember(&req.group_id, m.row.message.id, record);
+        }
+    }
     let mut rows: Vec<Value> = page
         .rows
         .iter()
@@ -902,6 +910,8 @@ pub(super) async fn mentions(profile: &mut Profile, input: &str) -> Result<Value
             let mut row = json!({"cursor":m.cursor.to_string(),"channelId":hex::encode(m.row.message.channel),
                 "messageId":hex::encode(m.row.message.id),"memberId":hex::encode(m.row.message.member),
                 "sequence":m.row.seq.to_string(),"text":m.row.message.text});
+            // The files of the message that asked this bot (`files-v1`).
+            super::files::annotate(&mut row, m.row.files.as_ref());
             // From a server with roles: whether its author may ask this bot now.
             match &personal {
                 Some(Some((body, live))) => {
@@ -1243,6 +1253,45 @@ pub(super) async fn reply_status(profile: &mut Profile, input: &str) -> Result<V
             json!({"state":"purged","messageId":id,"sequence":ack.seq.to_string()})
         }
     })
+}
+
+/// Bytes of a file for a bot this profile runs, read with the bot's own key:
+/// the server serves only the files of a message that mentions the bot, in a
+/// channel it reads now (`groups.files.read` with `botId`).
+pub(super) async fn file_read(
+    profile: &mut Profile,
+    scope: &str,
+    bot: [u8; 16],
+    channel: [u8; 16],
+    message: [u8; 16],
+    index: u64,
+    offset: u64,
+) -> Result<spaces_client::FileBytes> {
+    let key = run_key(profile, scope, &bot)?;
+    let groups = &profile.groups;
+    let mut conn = BotConn::open(groups, scope, &key).await?;
+    let out = match conn
+        .client()
+        .file_read(channel, message, index, offset)
+        .await
+    {
+        Ok(out) => out,
+        Err(e) if conn.is_reused() && !matches!(e, spaces_client::Error::Denied) => {
+            drop(conn);
+            conn = BotConn::open(groups, scope, &key).await?;
+            match conn
+                .client()
+                .file_read(channel, message, index, offset)
+                .await
+            {
+                Ok(out) => out,
+                Err(e) => return Err(conn.fail(e)),
+            }
+        }
+        Err(e) => return Err(conn.fail(e)),
+    };
+    conn.finish().await;
+    Ok(out)
 }
 
 #[cfg(test)]

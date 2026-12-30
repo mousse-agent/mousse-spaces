@@ -4,6 +4,7 @@ mod admin;
 mod approvals;
 mod bot;
 mod dispatch;
+mod files;
 mod gate;
 pub mod gate_config;
 mod genesis;
@@ -28,7 +29,7 @@ pub use live::{
     seal, Denials, DenyError, Issuers, ASSIGNMENTS_FORMAT, DENY_MAX_MS, ISSUER_KEYS_FORMAT,
 };
 use spaces_core::{
-    wire::{Frame, PATH, PROTOCOL},
+    wire::{Frame, FRAME, PATH, PROTOCOL},
     PublicKey,
 };
 use spaces_store::{Service, SoftwareKey};
@@ -64,6 +65,23 @@ const SIGNING_IN: usize = 64;
 /// How long to wait before accepting again when the system has no room for
 /// another socket.
 const ACCEPT_AGAIN: Duration = Duration::from_millis(100);
+/// Largest frame a socket reads, except a file chunk or a send with its file
+/// record (`files-v1`), which may fill a whole `FRAME`.
+const SMALL: usize = spaces_core::wire::SEND;
+
+/// The most bytes read for one frame of `kind` (`None`: undecodable) on a
+/// session in `state`. Only a signed-in session that agreed `files-v1` sends
+/// a file chunk or a send with its file record up to a whole `FRAME`; any
+/// other frame, any frame before sign-in and any frame on a subscribed
+/// socket stays within `SMALL`.
+fn read_bound(state: &State, kind: Option<&str>, subscribed: bool) -> usize {
+    let large = matches!(kind, Some("file.part" | "send"));
+    if large && state.files() && !subscribed {
+        FRAME
+    } else {
+        SMALL
+    }
+}
 /// How long one event may wait for a subscriber's socket. A subscriber that
 /// falls further behind loses its connection and resumes from its cursors.
 const EVENT_SEND: Duration = Duration::from_secs(2);
@@ -90,11 +108,11 @@ pub struct Server {
     hooks: hooks::Hooks,
 }
 
-/// A frame read from a socket, at the default `send` bound
-/// ([`spaces_core::wire::SEND`]). Anything larger is refused here, before any
-/// handler decodes or verifies what it carries.
-fn inbound(raw: &[u8]) -> Option<Frame> {
-    Frame::decode_with(raw, spaces_core::wire::SEND).ok()
+/// A frame read from a socket at the session's `send` bound: [`spaces_core::wire::SEND`],
+/// or [`spaces_core::wire::FRAME`] on a signed-in `files-v1` session ([`read_bound`]).
+/// Anything larger is refused here, before any handler decodes or verifies what it carries.
+fn inbound(raw: &[u8], send: usize) -> Option<Frame> {
+    Frame::decode_with(raw, send).ok()
 }
 
 /// Whether accepting can go on after `e`: that one peer left, or the system
@@ -687,8 +705,8 @@ async fn session(
     let config = WebSocketConfig::default()
         .read_buffer_size(8192)
         .write_buffer_size(8192)
-        .max_frame_size(Some(spaces_core::wire::SEND))
-        .max_message_size(Some(spaces_core::wire::SEND))
+        .max_frame_size(Some(FRAME))
+        .max_message_size(Some(FRAME))
         .max_write_buffer_size(1024 * 1024);
     let Ok(Ok(tls)) = timeout(DEADLINE, tls.accept(stream)).await else {
         return;
@@ -801,7 +819,22 @@ async fn session(
             continue;
         }
         let frame = match msg {
-            Message::Binary(raw) => inbound(&raw),
+            Message::Binary(raw) => {
+                let frame = inbound(&raw, spaces_core::wire::send_bound(state.files()));
+                let kind = frame.as_ref().map(|f| f.kind.as_str());
+                if raw.len() > read_bound(&state, kind, false) {
+                    let _ = timeout(
+                        DEADLINE,
+                        socket.close(Some(CloseFrame {
+                            code: CloseCode::Size,
+                            reason: "frame too large".into(),
+                        })),
+                    )
+                    .await;
+                    return;
+                }
+                frame
+            }
             _ => None,
         };
         let Some(frame) = frame.filter(|f| served(&f.kind)) else {
@@ -1347,8 +1380,14 @@ async fn live_with_keepalive<S>(
                     ping = tokio::time::Instant::now() + keepalive;
                 }
                 Some(Ok(Message::Binary(raw))) if state.live_reauth() => {
-                    let frame = match inbound(&raw) {
-                        Some(f) if f.kind == "reauth" && f.group == Some(sub.group()) => f,
+                    let frame = match inbound(&raw, spaces_core::wire::SEND) {
+                        Some(f)
+                            if raw.len() <= read_bound(&state, Some(&f.kind), true)
+                                && f.kind == "reauth"
+                                && f.group == Some(sub.group()) =>
+                        {
+                            f
+                        }
                         _ => {
                             let reason = close(CloseCode::Protocol, "subscribed");
                             let _ = timeout(DEADLINE, socket.close(Some(reason))).await;
@@ -1459,6 +1498,10 @@ fn served(kind: &str) -> bool {
             | "read.advance"
             | "reactions"
             | "react"
+            // Files (`files-v1`).
+            | "file.begin"
+            | "file.part"
+            | "file.read"
             | "private.list"
             | "private.start"
             | "private.send"
@@ -1559,8 +1602,8 @@ mod tests {
             .rev()
             .find(|n| frame(*n).encode().len() == bound)
             .unwrap();
-        assert!(inbound(&frame(n).encode()).is_some());
-        assert!(inbound(&frame(n + 1).encode()).is_none());
+        assert!(inbound(&frame(n).encode(), spaces_core::wire::SEND).is_some());
+        assert!(inbound(&frame(n + 1).encode(), spaces_core::wire::SEND).is_none());
     }
 
     use super::*;
@@ -1818,21 +1861,38 @@ mod tests {
         group: spaces_core::Id,
         declare_private: bool,
     ) -> State {
+        let features: &[&str] = if declare_private {
+            &[spaces_core::wire::FEATURE_PRIVATE]
+        } else {
+            &[]
+        };
+        let mut state = State::New;
+        session_declaring(engine, owner, group, features, &mut state, true);
+        state
+    }
+
+    /// Say hello on `state` declaring `features` (none: no field 3), then
+    /// sign in as `owner` when `sign_in`.
+    fn session_declaring(
+        engine: &Engine,
+        owner: &SoftwareKey,
+        group: spaces_core::Id,
+        features: &[&str],
+        state: &mut State,
+        sign_in: bool,
+    ) {
         use spaces_core::wire::{bytes, pack, Value};
         let client_id = [9u8; 32];
         let mut hello = vec![
             (1, bytes(&client_id)),
             (2, Value::Array(vec![Value::Uint(1)])),
         ];
-        if declare_private {
-            hello.push((
-                3,
-                Value::Array(vec![Value::Text(spaces_core::wire::FEATURE_PRIVATE.into())]),
-            ));
+        if !features.is_empty() {
+            let names = features.iter().map(|f| Value::Text((*f).into())).collect();
+            hello.push((3, Value::Array(names)));
         }
-        let mut state = State::New;
         let reply = engine.respond(
-            &mut state,
+            state,
             Frame {
                 id: [1; 16],
                 group: None,
@@ -1841,6 +1901,9 @@ mod tests {
             },
         );
         assert_eq!(reply.kind, "challenge");
+        if !sign_in {
+            return;
+        }
         let signed = spaces_core::wire::Fields::decode(&reply.body)
             .unwrap()
             .bytes(1)
@@ -1857,7 +1920,7 @@ mod tests {
         )
         .unwrap();
         let auth = engine.respond(
-            &mut state,
+            state,
             Frame {
                 id: [2; 16],
                 group: Some(group),
@@ -1866,7 +1929,98 @@ mod tests {
             },
         );
         assert_eq!(auth.kind, "ok");
-        state
+    }
+
+    /// A frame over `SMALL` is read only as a file chunk or a send with its
+    /// file record, on a signed-in session that agreed `files-v1`, and never
+    /// on a subscribed socket. Before sign-in, a hello declaring `files-v1`
+    /// changes nothing; a legacy peer keeps the old bound.
+    #[test]
+    fn only_a_signed_in_files_session_reads_a_chunk_or_a_record_up_to_a_frame() {
+        use spaces_core::wire::{bytes, files::CHUNK, pack, Value::Uint, FEATURE_FILES};
+        let dir = tempfile::tempdir().unwrap();
+        let owner = SoftwareKey::from_secret_bytes(&[2; 32]).unwrap();
+        let signing = SoftwareKey::from_secret_bytes(&[1; 32]).unwrap();
+        let mut store = Service::open(dir.path()).unwrap();
+        let group = store
+            .create(&owner, [1; 16], "Atlas", "Mina")
+            .unwrap()
+            .group;
+        drop(store);
+        let engine = Engine {
+            backend: Backend::standalone(Service::open(dir.path()).unwrap(), None),
+            signing,
+            closed: tokio::sync::broadcast::channel(4).0,
+            hooks: Default::default(),
+            turns: Default::default(),
+            work: Default::default(),
+            unbounded: false,
+        };
+        const KINDS: [&str; 9] = [
+            "file.part",
+            "send",
+            "file.begin",
+            "file.read",
+            "history",
+            "command",
+            "hello",
+            "auth",
+            "reauth",
+        ];
+        assert_eq!(SMALL, spaces_core::wire::SEND);
+        let small_everywhere = |state: &State, why: &str| {
+            assert_eq!(read_bound(state, None, false), SMALL, "{why}: undecodable");
+            for kind in KINDS {
+                for subscribed in [false, true] {
+                    assert_eq!(
+                        read_bound(state, Some(kind), subscribed),
+                        SMALL,
+                        "{why}: {kind}"
+                    );
+                }
+            }
+        };
+
+        // Before hello, and after a hello declaring files-v1 but before auth.
+        let mut state = State::New;
+        small_everywhere(&state, "before hello");
+        session_declaring(&engine, &owner, group, &[FEATURE_FILES], &mut state, false);
+        assert!(matches!(state, State::Challenged(..)));
+        small_everywhere(&state, "before auth");
+
+        // A legacy peer, signed in without files-v1.
+        let mut legacy = State::New;
+        session_declaring(&engine, &owner, group, &[], &mut legacy, true);
+        assert!(matches!(legacy, State::Active { .. }) && !legacy.files());
+        small_everywhere(&legacy, "legacy");
+
+        // Signed in with files-v1: only a chunk or a send, and not live.
+        let mut files = State::New;
+        session_declaring(&engine, &owner, group, &[FEATURE_FILES], &mut files, true);
+        assert!(files.files());
+        for kind in KINDS {
+            let want = if matches!(kind, "file.part" | "send") {
+                FRAME
+            } else {
+                SMALL
+            };
+            assert_eq!(read_bound(&files, Some(kind), false), want, "{kind}");
+            assert_eq!(read_bound(&files, Some(kind), true), SMALL, "live {kind}");
+        }
+        assert_eq!(read_bound(&files, None, false), SMALL);
+        // A whole chunk, framed, is within that bound and over the small one.
+        let chunk = Frame {
+            id: [3; 16],
+            group: Some(group),
+            kind: "file.part".into(),
+            body: pack(vec![
+                (1, bytes(&[4; 16])),
+                (2, Uint(0)),
+                (3, bytes(&vec![0; CHUNK])),
+            ]),
+        }
+        .encode();
+        assert!(chunk.len() > SMALL && chunk.len() <= FRAME);
     }
 
     /// A `hello` takes any number of feature names that fits a `CONTROL`

@@ -413,6 +413,9 @@ pub(crate) struct Features {
     /// The client declared `unbounded-v1` and this server echoed it: it may
     /// send and is served the mentions extension (Stage W).
     pub(crate) unbounded: bool,
+    /// Files (`files-v1`): `file.*` frames, `send` fields 3 and 4, and the
+    /// file record on history and mention rows.
+    pub(crate) files: bool,
     /// The client declared `long-names-v1`: it reads names past the old
     /// limits. Any other gets them [`spaces_core::shortened`].
     pub(crate) long_names: bool,
@@ -491,6 +494,10 @@ impl State {
             State::Active { read_member, .. } => *read_member,
             _ => None,
         }
+    }
+    /// Whether this signed-in session negotiated `files-v1`.
+    pub fn files(&self) -> bool {
+        matches!(self, State::Active { features, .. } if features.files)
     }
     /// Whether this session negotiated `reauth` on subscribed sockets.
     pub fn live_reauth(&self) -> bool {
@@ -771,6 +778,9 @@ fn failure(
         Some(Error::Unconfirmed) => ("unconfirmed", 1),
         // Account devices answer each refusal by name; nothing was stored.
         Some(Error::Account(refusal)) => (refusal.code(), 0),
+        // Files (`files-v1`): a request to fix, or an upload or message gone.
+        Some(Error::Request) => ("invalid_request", 0),
+        Some(Error::Gone) => ("gone", 0),
         // Preserve policy outcomes such as a valid invite reaching capacity.
         // Storage conditions (including disk faults) are private until the
         // session is established so a fault cannot reveal whether a Group
@@ -1036,6 +1046,10 @@ impl Engine {
                         private: names
                             .iter()
                             .any(|n| matches!(n, Text(t) if t == wire::FEATURE_PRIVATE)),
+                        files: crate::files::offered()
+                            && names
+                                .iter()
+                                .any(|n| matches!(n, Text(t) if t == wire::FEATURE_FILES)),
                         reactions: names.iter().any(
                             |n| matches!(n, Text(t) if t == wire::reactions::FEATURE_REACTIONS),
                         ),
@@ -1098,6 +1112,10 @@ impl Engine {
                 }
                 if self.unbounded {
                     echoed.push(Text(wire::FEATURE_UNBOUNDED.into()));
+                }
+                // Files, only where the store can raise its format floor.
+                if crate::files::offered() {
+                    echoed.push(Text(wire::FEATURE_FILES.into()));
                 }
                 // Longer names are sent to and taken from this client.
                 if features.long_names {
@@ -1806,14 +1824,35 @@ impl Engine {
                         pack(result)
                     }
                     "send" => {
-                        let (signed, meta, extension) =
+                        let (signed, meta, extension, files) =
                             crate::bot::send_body(&r.body, features.unbounded)?;
-                        let ack = session.send_extended(
-                            &signed,
-                            meta.as_deref(),
-                            extension.as_deref(),
-                            now,
-                        )?;
+                        let ack = match files {
+                            None => session.send_extended(
+                                &signed,
+                                meta.as_deref(),
+                                extension.as_deref(),
+                                now,
+                            )?,
+                            // Only a connection that negotiated files sends them.
+                            Some(_) if !features.files => {
+                                return Err(spaces_store::Error::Request.into())
+                            }
+                            // The format bound, and the only `limit` for files.
+                            Some((record, _)) if record.len() > wire::files::RECORD => {
+                                return Err(
+                                    spaces_store::Error::from(spaces_core::Error::Limit).into()
+                                )
+                            }
+
+                            Some((record, uploads)) => session.send_files_with(
+                                &signed,
+                                meta.as_deref(),
+                                extension.as_deref(),
+                                &record,
+                                &uploads,
+                                now,
+                            )?,
+                        };
                         pack(vec![
                             (1, bytes(&ack.id)),
                             (2, Uint(ack.seq)),
@@ -1843,6 +1882,12 @@ impl Engine {
                             body
                         }
                     }
+                    "file.begin" | "file.part" | "file.read" if features.files => {
+                        crate::files::respond(&session, kind, &r.body, now)?
+                    }
+                    "file.begin" | "file.part" | "file.read" => {
+                        return Err(spaces_store::Error::Request.into())
+                    }
                     "history" => {
                         let mut f = Fields::decode(&r.body)?;
                         let channel = f.fixed(1)?;
@@ -1853,7 +1898,10 @@ impl Engine {
                         };
                         let limit = count(&mut f, 3)?;
                         f.finish()?;
-                        let page = session.history(channel, before, limit)?;
+                        let mut page = session.history(channel, before, limit)?;
+                        page.rows = crate::bot::fit(page.rows, |r| {
+                            crate::bot::entry_size(r, features.unbounded, features.files)
+                        });
                         // A client that cannot read a page with a retention gap
                         // gets a clear error, never a page it rejects.
                         if page.floor > 0 && !features.floor {
@@ -1869,7 +1917,7 @@ impl Engine {
                         let rows = page
                             .rows
                             .into_iter()
-                            .map(|r| crate::bot::history_row(r, features.unbounded))
+                            .map(|r| crate::bot::history_row(r, features.unbounded, features.files))
                             .collect();
                         result.push((1, Array(rows)));
                         pack(result)

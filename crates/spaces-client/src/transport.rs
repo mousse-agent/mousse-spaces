@@ -60,6 +60,8 @@ pub(crate) struct Transport {
     pub(crate) server_personal: bool,
     /// The server keeps reactions and sends their live event (`reactions-v1`).
     pub(crate) server_reactions: bool,
+    /// The server keeps files in channel messages (`files-v1`).
+    pub(crate) server_files: bool,
     /// The server echoed `account-devices`.
     pub(crate) server_account: bool,
     /// The request in flight is an account-device frame or login: its named
@@ -558,6 +560,7 @@ impl Transport {
             server_owner_stream: false,
             server_personal: false,
             server_reactions: false,
+            server_files: false,
             server_account: false,
             named: false,
             features_asked: false,
@@ -601,6 +604,7 @@ impl Transport {
             server_owner_stream: false,
             server_personal: false,
             server_reactions: false,
+            server_files: false,
             server_account: false,
             named: false,
             features_asked: false,
@@ -660,6 +664,7 @@ impl Transport {
             t.server_private && has_feature(spaces_core::wire::owner::FEATURE_OWNER_STREAM);
         t.server_personal = has_feature(spaces_core::wire::FEATURE_PERSONAL);
         t.server_reactions = has_feature(spaces_core::wire::reactions::FEATURE_REACTIONS);
+        t.server_files = has_feature(spaces_core::wire::FEATURE_FILES);
         t.server_account = has_feature(spaces_core::wire::account::FEATURE_ACCOUNT_DEVICES);
         // An account-device login goes only to a server that serves it.
         if account_login(&login) && !t.server_account {
@@ -749,6 +754,7 @@ impl Transport {
                 "pairing_failed" => Error::Pairing,
                 "update_required" => Error::UpdateRequired,
                 "reset_required" => Error::ResetRequired,
+                "invalid_request" => Error::Request,
                 "gone" => Error::Gone,
                 code => match account_code(code) {
                     Some(code) if self.named => Error::Account(code),
@@ -946,6 +952,7 @@ pub(crate) mod names {
         wire::FEATURE_UNBOUNDED,
         wire::FEATURE_DEVICE_REQUEST_PAGES,
         wire::FEATURE_WATCH_CHANGES,
+        wire::FEATURE_FILES,
         wire::reactions::FEATURE_REACTIONS,
         wire::account::FEATURE_ACCOUNT_DEVICES,
     ];
@@ -965,6 +972,7 @@ pub(crate) mod names {
         wire::FEATURE_UNBOUNDED,
         wire::FEATURE_DEVICE_REQUEST_PAGES,
         wire::FEATURE_WATCH_CHANGES,
+        wire::FEATURE_FILES,
         wire::reactions::FEATURE_REACTIONS,
         wire::account::FEATURE_ACCOUNT_DEVICES,
         wire::FEATURE_LONG_NAMES,
@@ -1321,15 +1329,22 @@ mod tests {
         assert_eq!(hellos, [Some(names::ORDER.len()), None]);
     }
 
-    /// `long-names-v1` is [`names::ORDER`] plus one name at the end, and
-    /// still reaches old servers in the first `hello`.
+    /// `long-names-v1` is [`names::ORDER`] plus one name at the end. With
+    /// `files-v1` that is 17 names: the first `hello` carries [`names::ORDER`]
+    /// whole (16), and `long-names-v1` rides the second `hello`, sent only
+    /// to a server that echoed `hello-names-v1`. A server older than that
+    /// has no long names to offer, so it loses nothing.
     #[test]
     fn long_names_only_add_one_name_at_the_end() {
         let (last, rest) = names::ORDER_LONG_NAMES.split_last().unwrap();
         assert_eq!(*last, spaces_core::wire::FEATURE_LONG_NAMES);
         assert_eq!(rest, names::ORDER);
         assert!(!names::ORDER.contains(last));
-        assert!(names::ORDER_LONG_NAMES.len() <= spaces_core::wire::OLD_HELLO_NAMES);
+        assert!(names::ORDER.len() <= spaces_core::wire::OLD_HELLO_NAMES);
+        assert_eq!(
+            &names::ORDER_LONG_NAMES[..spaces_core::wire::OLD_HELLO_NAMES],
+            names::ORDER
+        );
         assert_eq!(names::chosen(false), names::ORDER);
         assert_eq!(names::chosen(true), names::ORDER_LONG_NAMES);
     }

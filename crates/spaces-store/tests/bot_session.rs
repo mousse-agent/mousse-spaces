@@ -1154,3 +1154,71 @@ fn a_non_editor_runner_and_a_demoted_editor_see_no_holders() {
     assert_eq!(demoted.right, Some(AnswerRight::default()));
     assert_eq!(demoted.allowed, Some(true));
 }
+
+#[test]
+fn a_bot_reads_the_files_of_the_message_that_mentions_it_and_no_others() {
+    use sha2::{Digest, Sha256};
+    use spaces_core::wire::files::{File, MessageFiles};
+    let a = atlas();
+    let jo = a.person(JO);
+    let bytes = b"build log".to_vec();
+    let sha: [u8; 32] = Sha256::digest(&bytes).into();
+    let with_file = |id: u8, mentions: Vec<Id>| {
+        let up = jo
+            .file_begin(
+                a.design,
+                "log.txt",
+                "text/plain",
+                bytes.len() as u64,
+                sha,
+                1,
+            )
+            .unwrap();
+        jo.file_part(up.id, 0, &bytes, 1).unwrap();
+        let (raw, meta) = a.signed(a.message(JO, a.design, id), JO, mentions, None);
+        let file = File {
+            name: "log.txt".into(),
+            r#type: "text/plain".into(),
+            size: bytes.len() as u64,
+            sha256: sha,
+        };
+        let record = MessageFiles::for_message(&raw, vec![file], false)
+            .unwrap()
+            .signed_with(&key(JO))
+            .unwrap();
+        jo.send_files(&raw, meta.as_deref(), &record, &[up.id], 1)
+            .unwrap();
+        record
+    };
+    let asked = with_file(20, vec![a.build]);
+    with_file(21, vec![]);
+    let build = a
+        .store
+        .bot(&proof(a.group, &key(BUILD), Login::Bot))
+        .unwrap();
+    let rows = build.mentions(0, 12).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].files.as_deref(), Some(&asked[..]));
+    let now = 2;
+    let read = build.file_read(a.design, [20; 16], 0, 0, now).unwrap();
+    assert_eq!((read.data, read.more), (bytes.clone(), false));
+    // The message that did not ask it stays closed, though Build reads the
+    // channel's history.
+    assert!(denied(build.file_read(a.design, [21; 16], 0, 0, now)));
+    // In its history too, only the message that asked it carries its file
+    // record; the other one's file metadata stays hidden.
+    let seen = build.history(a.design, None, 12).unwrap();
+    let records: Vec<bool> = seen.rows.iter().map(|r| r.files.is_some()).collect();
+    assert_eq!(records.len(), 2);
+    let asked_row = seen
+        .rows
+        .iter()
+        .find(|r| r.files.is_some())
+        .expect("the mention's record");
+    assert_eq!(asked_row.files.as_deref(), Some(&asked[..]));
+    assert_eq!(records.iter().filter(|r| **r).count(), 1);
+    // History rows carry each record; a person reads both files.
+    let page = jo.history(a.design, None, 12).unwrap();
+    assert!(page.rows.iter().all(|r| r.files.is_some()));
+    assert!(jo.file_read(a.design, [21; 16], 0, 0, now).is_ok());
+}
