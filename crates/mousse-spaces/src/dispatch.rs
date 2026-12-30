@@ -37,7 +37,8 @@ pub(crate) struct Engine {
     pub hooks: crate::hooks::Hooks,
     pub turns: Turns,
     pub work: Work,
-    /// Echo `unbounded-v1` (Stage W). Off until every part of Stage W is in.
+    /// Echo `unbounded-v1` (Stage W). On for every server; only tests turn it
+    /// off, to act as a server from before it.
     pub unbounded: bool,
 }
 pub(crate) enum Backend {

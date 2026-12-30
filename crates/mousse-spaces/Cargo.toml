@@ -37,15 +37,15 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Securit
 # A keeper and witness in the test process, for integration tests only.
 # Enabled by dev-dependencies, never in a release build.
 test-keeper = []
-# Echo `unbounded-v1` before all of Stage W is in, for integration tests only.
-# Enabled by dev-dependencies, never in a release build.
-unbounded-preview = []
+# Act as a server from before Stage W (no `unbounded-v1` echo), for
+# integration tests only. Enabled by dev-dependencies, never in a release build.
+test-legacy-server = []
 # A stand-in for the Mousse Net account checks on a test server.
 # Never in a release build.
 test-verifier = ["spaces-store/test-verifier"]
 
 [dev-dependencies]
-mousse-spaces = { path = ".", features = ["test-keeper", "unbounded-preview"] }
+mousse-spaces = { path = ".", features = ["test-keeper", "test-legacy-server"] }
 spaces-store = { workspace = true, features = ["test-verifier"] }
 spaces-client = { path = "../spaces-client", features = ["test-hooks"] }
 tempfile.workspace = true

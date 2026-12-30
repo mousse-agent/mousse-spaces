@@ -90,6 +90,13 @@ pub struct Server {
     hooks: hooks::Hooks,
 }
 
+/// A frame read from a socket, at the default `send` bound
+/// ([`spaces_core::wire::SEND`]). Anything larger is refused here, before any
+/// handler decodes or verifies what it carries.
+fn inbound(raw: &[u8]) -> Option<Frame> {
+    Frame::decode_with(raw, spaces_core::wire::SEND).ok()
+}
+
 /// Whether accepting can go on after `e`: that one peer left, or the system
 /// has no room for another socket until one closes.
 fn can_accept_again(e: &io::Error) -> bool {
@@ -476,7 +483,7 @@ impl Server {
                 hooks,
                 turns: Default::default(),
                 work: Default::default(),
-                unbounded: false,
+                unbounded: true,
             }),
             public,
             pin,
@@ -497,15 +504,15 @@ impl Server {
             files: None,
         })
     }
-    /// Echo `unbounded-v1` and serve the mentions extension to connections
-    /// that declare it. A server echoes the feature only once all of Stage W
-    /// is in (`docs/groups-wire-caps.md`, section 3), so until then only
-    /// integration tests turn it on.
-    #[cfg(feature = "unbounded-preview")]
-    pub fn with_unbounded_echo(mut self) -> Self {
+    /// Act as a server from before Stage W: never echo `unbounded-v1`, so
+    /// every connection keeps the old admission and reads. Every server echoes
+    /// it (`docs/groups-wire-caps.md`, section 3); integration tests use this
+    /// to check what older servers and their clients do.
+    #[cfg(feature = "test-legacy-server")]
+    pub fn without_unbounded_echo(mut self) -> Self {
         Arc::get_mut(&mut self.engine)
             .expect("before serving")
-            .unbounded = true;
+            .unbounded = false;
         self
     }
     /// Tighten or relax the slow-subscriber bounds.
@@ -794,7 +801,7 @@ async fn session(
             continue;
         }
         let frame = match msg {
-            Message::Binary(raw) => Frame::decode_with(&raw, spaces_core::wire::SEND).ok(),
+            Message::Binary(raw) => inbound(&raw),
             _ => None,
         };
         let Some(frame) = frame.filter(|f| served(&f.kind)) else {
@@ -1332,8 +1339,8 @@ async fn live_with_keepalive<S>(
                     ping = tokio::time::Instant::now() + keepalive;
                 }
                 Some(Ok(Message::Binary(raw))) if state.live_reauth() => {
-                    let frame = match Frame::decode_with(&raw, spaces_core::wire::SEND) {
-                        Ok(f) if f.kind == "reauth" && f.group == Some(sub.group()) => f,
+                    let frame = match inbound(&raw) {
+                        Some(f) if f.kind == "reauth" && f.group == Some(sub.group()) => f,
                         _ => {
                             let reason = close(CloseCode::Protocol, "subscribed");
                             let _ = timeout(DEADLINE, socket.close(Some(reason))).await;
@@ -1527,6 +1534,25 @@ mod tests {
         assert!(super::can_accept_again(&ConnectionAborted.into()));
         assert!(!super::can_accept_again(&InvalidInput.into()));
         assert!(!super::can_accept_again(&PermissionDenied.into()));
+    }
+
+    /// A `send` frame of exactly `wire::SEND` bytes is read from the socket;
+    /// one byte more is refused before any handler sees it.
+    #[test]
+    fn the_socket_refuses_a_send_frame_over_the_bound() {
+        let frame = |n: usize| Frame {
+            kind: "send".into(),
+            id: [1; 16],
+            group: Some([2; 16]),
+            body: vec![0; n],
+        };
+        let bound = spaces_core::wire::SEND;
+        let n = (0..bound)
+            .rev()
+            .find(|n| frame(*n).encode().len() == bound)
+            .unwrap();
+        assert!(inbound(&frame(n).encode()).is_some());
+        assert!(inbound(&frame(n + 1).encode()).is_none());
     }
 
     use super::*;
