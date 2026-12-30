@@ -211,7 +211,9 @@ Existing, reused:
     (`files-v1`; never for a bot's mention, whose message has no files the bot may read). History rows: 5 the
     extension, 6 reserved for the long body (`long-body-v1`, not served yet), 7 the files record. A page is cut
     so its rows fit one reply frame, always keeping its first row; the size counts the message, annotation,
-    extension, root message, root annotation and files record of each row;
+    extension, root message, root annotation and files record of each row (`wire::row_fits`). A bot's reply
+    that would start a bot is refused with `limit` at commit when its row, with the root, could not fit a
+    page alone, so no row ever blocks a bot's feed;
   - `max_read` is stripped without `read-sync` (`dispatch.rs:1192`);
   - a retention floor without `retention-floor` gets `update_required` (`dispatch.rs:1583`);
   - large rosters page, or get `update_required` (`dispatch.rs:1221`).
