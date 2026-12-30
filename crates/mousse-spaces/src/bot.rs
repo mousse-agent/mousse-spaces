@@ -26,15 +26,18 @@ pub(crate) fn respond(
     kind: &str,
     r: &Frame,
     now: u64,
-    floor_ok: bool,
-    roles_ok: bool,
-    unbounded: bool,
+    features: &crate::dispatch::Features,
 ) -> Result<Vec<u8>> {
+    let (floor_ok, roles_ok, unbounded) = (features.floor, features.roles, features.unbounded);
     Ok(match kind {
         "channel.list" => {
             let (list, after, limit) = List::parse(kind, &r.body)?;
             ensure(list == List::Channels)?;
-            session.channel_list(after, limit)?.encode()
+            let mut page = session.channel_list(after, limit)?;
+            for item in &mut page.items {
+                features.shown(&mut item.name);
+            }
+            page.encode()
         }
         "history" => {
             let mut f = Fields::decode(&r.body)?;
