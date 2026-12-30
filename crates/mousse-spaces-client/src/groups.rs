@@ -985,9 +985,31 @@ pub(crate) async fn dispatch(profile: &mut Profile, op: Operation, input: &str) 
             Ok(supplied)
         }
         Operation::IssuersSet => hosted::issuers(profile, input),
+        Operation::Names => names(input),
         Operation::HostedSync => hosted::sync(profile, input),
         Operation::HostedClear => hosted::clear(profile, input),
     }
+}
+
+/// `groups.names`: only `{"long":true}`. The host reads names of any length
+/// that a Group can hold, so connections opened from now on declare
+/// `long-names-v1` and their servers may send such names. There is no way
+/// back for this process.
+fn names(input: &str) -> Result<Value> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Names {
+        long: bool,
+    }
+    if !input.trim_start().starts_with('{') {
+        return Err(INVALID);
+    }
+    let req: Names = serde_json::from_str(input).map_err(|_| INVALID)?;
+    if !req.long {
+        return Err(INVALID);
+    }
+    spaces_client::declare_long_names();
+    Ok(json!({"long": true}))
 }
 
 #[derive(Deserialize)]
