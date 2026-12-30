@@ -725,7 +725,8 @@ impl super::approvals::Ports for ApprovalIo<'_, '_> {
             .iter()
             .find(|s| s.client.bot() == bot && s.client.owner() == self.io.owner())
             .ok_or(CHECK)?;
-        let signed = check(spaces_client::owner::approval_message(
+        // Words past one message are `limit`: the card closes at too long.
+        let signed = spaces_client::owner::approval_message(
             &seat.key,
             self.io.group(),
             self.io.owner(),
@@ -735,7 +736,11 @@ impl super::approvals::Ports for ApprovalIo<'_, '_> {
             id,
             d.issued,
             &d.text,
-        ))?;
+        )
+        .map_err(|e| match e {
+            spaces_client::Error::Limit => Failure("limit"),
+            _ => CHECK,
+        })?;
         let p = Publication {
             id,
             owner: self.io.owner(),
