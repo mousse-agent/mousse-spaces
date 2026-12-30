@@ -9726,3 +9726,45 @@ async fn a_personal_record_past_one_frame_is_refused_as_limit_and_nothing_change
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
 }
+
+/// A desktop declares in `hello` what its readers take past old caps; the
+/// reply names the abilities this build announces (known ones only). A
+/// hello without them answers exactly as before, and version 1 cannot
+/// declare.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hello_declares_the_known_abilities_only() {
+    let data = Box::leak(Box::new(tempfile::tempdir().unwrap()));
+    let mut store = Service::open(data.path()).unwrap();
+    let g = store.create(&key(3), [1; 16], "Atlas", "Mina").unwrap();
+    let (e, stop, task) = serve(store).await;
+    let root = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    protect(root.path(), 0o700);
+    provision(root.path(), &e, 9, &[(g.group, 3)]);
+    let mut p = Pipe::start(root.path());
+    let reply = p.call(
+        "hello",
+        &json!({"version":2,"abilities":["bot-text-uncapped","later-v9","approvals-uncapped"]}),
+    );
+    assert_eq!(
+        reply["result"]["abilities"],
+        json!(["approvals-uncapped", "bot-text-uncapped"]),
+        "{reply}"
+    );
+    p.0.stdin.take();
+    p.finish();
+    let mut v1 = Pipe::start(root.path());
+    let refused = v1.call(
+        "hello",
+        &json!({"version":1,"abilities":["approvals-uncapped"]}),
+    );
+    assert_eq!(refused["error"], "unsupported", "{refused}");
+    v1.0.stdin.take();
+    v1.finish();
+    let mut plain = Pipe::start(root.path());
+    plain.hello();
+    plain.0.stdin.take();
+    plain.finish();
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}

@@ -31,6 +31,8 @@ mod servers;
 pub(crate) use files::FileChecks;
 pub use join::preview_hosted_join;
 #[cfg(test)]
+mod abilities_live;
+#[cfg(test)]
 mod approval_trigger_live;
 #[cfg(test)]
 mod approvals_live;
