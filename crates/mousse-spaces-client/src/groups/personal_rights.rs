@@ -376,6 +376,29 @@ mod tests {
     }
 
     #[test]
+    fn a_save_keeps_a_stored_name_of_any_length() {
+        let now = live(&[(3, 2)]);
+        let abilities = design();
+        let change = Change {
+            about: "",
+            skills: &[],
+            abilities: &abilities,
+            private_answers: None,
+        };
+        // Past the 64 new admissions keep to, and ten times that.
+        for n in [65, 650] {
+            let mut prev = admitted();
+            prev.name = "n".repeat(n);
+            let body = next(&prev, &change, &now).unwrap();
+            assert_eq!(body.name, prev.name);
+        }
+        // Still checked: a blank name.
+        let mut blank = admitted();
+        blank.name = "  ".into();
+        assert!(next(&blank, &change, &now).is_err());
+    }
+
+    #[test]
     fn a_save_keeps_every_choice_and_refuses_what_it_cannot_keep() {
         let now = live(&[(3, 2)]);
         let abilities = design();
