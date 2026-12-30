@@ -1015,12 +1015,13 @@ pub(crate) fn check_unbounded(transport: &Transport, draft: &Draft) -> Result<()
     Ok(())
 }
 
-/// Refuse locally a `send` whose whole encoded frame would pass
-/// [`wire::SEND`]: a server closes the socket on it before reading it. A
-/// format bound, so `limit`, and nothing is sent.
-pub(crate) fn check_send_frame(group: Id, body: &[u8]) -> Result<()> {
-    // No session negotiates a wider `send` bound before files exist.
-    if !wire::send_fits(group, body, wire::send_bound(false)) {
+/// Refuse locally a `send` whose whole encoded frame would pass the
+/// session's `send` bound ([`wire::send_bound`]: [`wire::SEND`], or
+/// [`wire::FRAME`] for a send with files on a `files-v1` connection): a server
+/// closes the socket on it before reading it. A format bound, so `limit`, and
+/// nothing is sent.
+pub(crate) fn check_send_frame(group: Id, body: &[u8], files: bool) -> Result<()> {
+    if !wire::send_fits(group, body, wire::send_bound(files)) {
         return Err(Error::Limit);
     }
     Ok(())
@@ -1757,7 +1758,7 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
         self.check_draft(draft)?;
         let request = random()?;
         let body = draft.send_body();
-        check_send_frame(self.group, &body)?;
+        check_send_frame(self.group, &body, false)?;
         let transport = self.ready().await?;
         check_unbounded(transport, draft)?;
         transport.write("send", request, body).await?;

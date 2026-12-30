@@ -204,15 +204,41 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
         }
         body.push((3, bytes(record)));
         body.push((4, Array(uploads.iter().map(|id| bytes(id)).collect())));
+        // The mentions extension rides along as on any send (Stage W).
+        if let Some(raw) = draft.extension() {
+            body.push((5, bytes(raw)));
+        }
+        let body = pack(body);
+        crate::check_send_frame(self.group, &body, true)?;
         let request = random()?;
-        self.ready()
-            .await?
-            .write("send", request, pack(body))
-            .await?;
+        let transport = self.ready().await?;
+        crate::check_unbounded(transport, draft)?;
+        transport.write("send", request, body).await?;
         Ok(InFlight {
             transport: &mut self.transport,
             request,
             id: draft.id(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use spaces_core::wire::{self, bytes, pack};
+
+    /// A send with its file record may pass `SEND` only on a `files-v1`
+    /// connection, and never `FRAME`; a plain send keeps `SEND`.
+    #[test]
+    fn only_a_send_with_files_takes_the_wider_bound() {
+        let group = [1; 16];
+        let body = |n: usize| pack(vec![(1, bytes(&vec![0; n]))]);
+        let over_send = body(wire::SEND);
+        assert!(crate::check_send_frame(group, &over_send, false).is_err());
+        assert!(crate::check_send_frame(group, &over_send, true).is_ok());
+        let over_frame = body(wire::FRAME);
+        assert!(matches!(
+            crate::check_send_frame(group, &over_frame, true),
+            Err(crate::Error::Limit)
+        ));
     }
 }
