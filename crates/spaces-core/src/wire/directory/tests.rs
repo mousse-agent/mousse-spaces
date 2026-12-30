@@ -181,3 +181,47 @@ fn a_roster_bot_reads_kind_only_as_one() {
         assert!(Bot::decode(fields(&pack(items))).is_err());
     }
 }
+
+#[test]
+fn names_past_the_old_writer_limit_read_in_every_list() {
+    let long = "n".repeat(crate::MAX_LABEL_CHARS + 1);
+    assert!(crate::label(&long).is_err());
+    let channel = |name: &str| ChannelSummary {
+        id: [1; 16],
+        name: name.into(),
+        is_general: false,
+        head: 0,
+        floor: 0,
+        max_read: None,
+    };
+    let member = |name: &str| Member {
+        id: [1; 16],
+        name: name.into(),
+        role: "member".into(),
+    };
+    let bot = |name: &str| Bot {
+        id: [1; 16],
+        name: name.into(),
+        owner_member_id: [5; 16],
+        online: false,
+        look: None,
+        inactive: false,
+        personal: false,
+    };
+    let row = |v: Value| Fields::from_value(v).unwrap();
+    assert_eq!(
+        ChannelSummary::decode(row(channel(&long).encode())).unwrap(),
+        channel(&long)
+    );
+    assert_eq!(
+        Member::decode(row(member(&long).encode())).unwrap(),
+        member(&long)
+    );
+    assert_eq!(Bot::decode(row(bot(&long).encode())).unwrap(), bot(&long));
+    let over = "n".repeat(crate::MAX_LABEL_BYTES + 1);
+    for bad in ["", "a\nb", " padded", over.as_str()] {
+        assert!(ChannelSummary::decode(row(channel(bad).encode())).is_err());
+        assert!(Member::decode(row(member(bad).encode())).is_err());
+        assert!(Bot::decode(row(bot(bad).encode())).is_err());
+    }
+}

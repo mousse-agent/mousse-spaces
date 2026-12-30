@@ -1413,7 +1413,7 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
             members_can_invite: wire::flag(&mut f, 5)?,
         };
         if info.revision < self.revision
-            || spaces_core::label(&info.name).as_ref() != Ok(&info.name)
+            || spaces_core::read_label(&info.name).as_ref() != Ok(&info.name)
         {
             return Err(Error::Invalid);
         }
