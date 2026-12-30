@@ -270,6 +270,9 @@ pub enum Operation {
     PassSupply,
     #[serde(rename = "groups.issuers.set")]
     IssuersSet,
+    /// The host reads names past the old limits (`long-names-v1`).
+    #[serde(rename = "groups.names")]
+    Names,
     #[serde(rename = "groups.devices")]
     Devices,
     /// The private servers a person added from links: list and remove.
@@ -341,7 +344,7 @@ pub const PRIVATE_ONLY: [&str; 8] = [
 ];
 
 /// Every operation, advertised by a version 2 `hello`.
-pub const CAPABILITIES: [&str; 123] = [
+pub const CAPABILITIES: [&str; 124] = [
     "groups.list",
     "groups.info",
     "groups.channels.info",
@@ -459,6 +462,9 @@ pub const CAPABILITIES: [&str; 123] = [
     // send past the old caps goes where that connection's server allows it
     // (docs/groups-wire-caps.md 9.3). One name for Stages W and L.
     "groups.limits",
+    // `groups.names {"long":true}`: the host reads names of any length, and
+    // connections opened from then on declare `long-names-v1`.
+    "groups.names",
     "groups.request.parts",
     "groups.owner.publication.lookup",
     "groups.owner.publication.commit",
