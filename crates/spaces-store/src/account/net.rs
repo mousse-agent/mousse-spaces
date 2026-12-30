@@ -344,4 +344,51 @@ mod tests {
         assert_eq!(NetVerifier.chain(None, &chain), Some(chain));
         assert!(!NetVerifier.available());
     }
+
+    /// Net's positive vector: a Plus-signed list naming one computer and
+    /// that computer's binding verify through the server's path, in order
+    /// (`verify_list_for_account`, then `verify_groups_device`). Signatures
+    /// are randomized, so they are verified, never compared.
+    #[test]
+    fn the_groups_device_vector_is_accepted() {
+        let v = vectors()["groupsDevice"].clone();
+        let chain: Vec<Vec<u8>> = v["chain"].as_array().unwrap().iter().map(bytes).collect();
+        let net = NetVerifier;
+        let list = bytes(&v["listEnvelope"]);
+        let binding = bytes(&v["bindingEnvelope"]);
+        let account = hex::<16>(&v["account"]);
+        let endpoint = hex::<16>(&v["endpoint"]);
+        let group = hex::<16>(&v["group"]);
+        let device = PublicKey::from_sec1(&bytes(&v["deviceKey"])).unwrap();
+        let now = v["now"].as_u64().unwrap() * 1000;
+        assert_eq!(net.chain(None, &chain), Some(chain.clone()));
+        assert_eq!(net.binding_account(&binding), Some(account));
+        let evidence = net
+            .list_for_account(&list, &chain, account, None, now)
+            .unwrap();
+        assert!(evidence
+            .endpoints
+            .iter()
+            .any(|(e, kind)| *e == endpoint && *kind == crate::COMPUTER));
+        assert_eq!(
+            net.groups_device(&binding, &list, &chain, account, now, group, device),
+            Some(endpoint)
+        );
+        // Another Group, another device key or another account: refused.
+        assert_eq!(
+            net.groups_device(&binding, &list, &chain, account, now, [0; 16], device),
+            None
+        );
+        let other = SoftwareKey::from_secret_bytes(&[8; 32])
+            .unwrap()
+            .public_key();
+        assert_eq!(
+            net.groups_device(&binding, &list, &chain, account, now, group, other),
+            None
+        );
+        assert_eq!(
+            net.groups_device(&binding, &list, &chain, [0; 16], now, group, device),
+            None
+        );
+    }
 }
