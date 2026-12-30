@@ -1,3 +1,11 @@
+mod abilities;
+
+/// What the desktop says its readers take (`hello` `abilities`): this
+/// device announces the known ones in its owner stream, so writers may pass
+/// old caps once every device of the member does. Returns what is announced.
+pub fn declare_abilities(declared: &[String]) -> Vec<String> {
+    abilities::declare(declared).into_iter().collect()
+}
 mod agree;
 mod agreements;
 mod approval_source;
@@ -22,6 +30,8 @@ mod join;
 mod servers;
 pub(crate) use files::FileChecks;
 pub use join::preview_hosted_join;
+#[cfg(test)]
+mod abilities_live;
 #[cfg(test)]
 mod approval_trigger_live;
 #[cfg(test)]
@@ -1477,6 +1487,7 @@ pub(crate) async fn watch(profile: &mut Profile, input: &str) -> Result<(Value, 
     // This device can be sealed to from its first verified watch on.
     if has_private {
         private::enroll(&profile.db, &req.group_id, &mut client).await;
+        abilities::on_start(&profile.db, &profile.groups, &req.group_id).await;
     }
     let reactions = req.reactions && reactions::offered(&client);
     let opts_channels: Vec<(Id, Option<u64>)> = channels

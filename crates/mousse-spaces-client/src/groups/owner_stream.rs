@@ -271,6 +271,56 @@ impl<'a, 'b> OwnerIo<'a, 'b> {
         }
     }
 
+    /// Every committed entry of a named stream with the device that sealed
+    /// it and the devices it was sealed to, and its plaintext when this
+    /// device can open it. An entry whose author is not enrolled now, one
+    /// this device cannot open (sealed before it enrolled) and an effect
+    /// entry have none; only a stream that does not follow on fails. With
+    /// the devices enrolled now, and its head.
+    pub(crate) async fn read_attributed(
+        &mut self,
+        name: &str,
+    ) -> Result<(Hash, Vec<PublicKey>, Vec<super::abilities::Entry>)> {
+        let authors = self.authors().await?;
+        let stream = named_stream(self.group(), name);
+        let mut pages = spaces_client::OwnerPages::new(self.group(), self.owner(), stream);
+        let mut out = Vec::new();
+        loop {
+            let (entries, head) = check(self.client.owner_page(&mut pages).await)?;
+            for e in &entries {
+                let Ok(entry) = SealedEntry::decode(&e.sealed) else {
+                    continue;
+                };
+                let Ok(record) = spaces_seal::KeyRecord::decode(&entry.record) else {
+                    continue;
+                };
+                if record.verify().is_err() {
+                    continue;
+                }
+                let plain = if e.effect || !authors.contains(&record.author) {
+                    None
+                } else {
+                    self.open(stream, e, &authors).ok().flatten()
+                };
+                out.push(super::abilities::Entry {
+                    seq: e.seq,
+                    author: record.author,
+                    recipients: record.sealed.iter().map(|(d, _)| *d).collect(),
+                    plain,
+                });
+            }
+            if let Some(head) = head {
+                self.heads.insert(stream, head.head);
+                return Ok((head.head, authors, out));
+            }
+        }
+    }
+
+    /// The seal key this device seals and opens with.
+    pub(crate) fn seal_public(&self) -> PublicKey {
+        self.seal.public_key()
+    }
+
     /// The committed plaintext under `intent`, in any of this member's streams.
     pub(crate) async fn find(&mut self, intent: &Hash) -> Result<Option<Vec<u8>>> {
         let Some(found) = check(self.client.owner_lookup(intent).await)? else {

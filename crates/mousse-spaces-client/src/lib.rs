@@ -7,7 +7,7 @@ mod paths;
 mod profile;
 mod scrub;
 
-pub use groups::{preview_hosted_join, Watch};
+pub use groups::{declare_abilities, preview_hosted_join, Watch};
 pub use mousse_net_core::identity::{RawSignature, SignerError};
 pub use profile::{Enrollment, HostedKeyStore, PrivateServer, Profile};
 use serde::Deserialize;
