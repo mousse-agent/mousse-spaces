@@ -867,6 +867,7 @@ async fn session(
             frame.kind.as_str(),
             "send"
                 | "command"
+                | "react"
                 | "account.remove"
                 | "private.start"
                 | "private.send"
@@ -1427,6 +1428,8 @@ fn served(kind: &str) -> bool {
             | "mentions"
             | "send.status"
             | "read.advance"
+            | "reactions"
+            | "react"
             | "private.list"
             | "private.start"
             | "private.send"

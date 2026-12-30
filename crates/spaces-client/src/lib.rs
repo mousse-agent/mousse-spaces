@@ -13,6 +13,7 @@ mod outline;
 pub mod owner;
 mod pairing;
 pub mod private;
+mod reactions;
 mod renew;
 pub use bot::{BotClient, Mention, Mentions, ReplyStatus};
 pub use outline::Outline;
@@ -90,6 +91,9 @@ pub enum Error {
     /// A trusted host name resolved to no address the link address rules allow.
     #[error("blocked_address")]
     Blocked,
+    /// The message expired, was deleted or is not in that channel.
+    #[error("gone")]
+    Gone,
 }
 impl From<wire::Invalid> for Error {
     fn from(_: wire::Invalid) -> Self {
@@ -120,6 +124,13 @@ pub fn set_feature_probe_interval(interval: std::time::Duration) {
 #[cfg(feature = "test-hooks")]
 pub fn set_hello_names_on_this_thread(names: Option<&'static [&'static str]>) {
     transport::names::set_test_order(names);
+}
+
+/// Tests only (feature `test-hooks`): every feature name this client
+/// declares in `hello`, in order.
+#[cfg(feature = "test-hooks")]
+pub fn hello_names() -> &'static [&'static str] {
+    transport::names::ORDER
 }
 
 pub fn now() -> Result<u64> {

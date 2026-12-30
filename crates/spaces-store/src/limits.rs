@@ -174,7 +174,10 @@ pub(crate) fn measure(db: &Connection) -> Result<GroupUsage> {
     };
     Ok(db.query_row(
         include_str!("usage_v1.sql"),
-        [approvals, crate::bots::usage_bytes(db)?],
+        [
+            approvals,
+            crate::bots::usage_bytes(db)? + crate::reactions::usage_bytes(db)?,
+        ],
         |r| {
             Ok(GroupUsage {
                 accounting_version: 1,

@@ -49,6 +49,7 @@ impl From<Error> for Failure {
             Error::ReadersNotReady => Self("readers_not_ready"),
             Error::ReadersChanged => Self("readers_changed"),
             Error::Blocked => Self("blocked_address"),
+            Error::Gone => Self("gone"),
             Error::StorageUnavailable | Error::Outbox => STORAGE,
             _ => Self("unavailable"),
         }
@@ -227,6 +228,10 @@ pub enum Operation {
     ChannelCreate,
     #[serde(rename = "groups.channels.update")]
     ChannelUpdate,
+    #[serde(rename = "groups.reactions")]
+    Reactions,
+    #[serde(rename = "groups.react")]
+    React,
     #[serde(rename = "groups.history")]
     History,
     #[serde(rename = "groups.permissions")]
@@ -336,7 +341,7 @@ pub const PRIVATE_ONLY: [&str; 8] = [
 ];
 
 /// Every operation, advertised by a version 2 `hello`.
-pub const CAPABILITIES: [&str; 121] = [
+pub const CAPABILITIES: [&str; 123] = [
     "groups.list",
     "groups.info",
     "groups.channels.info",
@@ -401,6 +406,9 @@ pub const CAPABILITIES: [&str; 121] = [
     "groups.channels.create",
     "groups.channels.update",
     "groups.history",
+    // Per Group only where its server echoed `reactions-v1` (`groups.features`).
+    "groups.reactions",
+    "groups.react",
     "groups.permissions",
     "groups.join.preview",
     "groups.join",
@@ -551,6 +559,10 @@ pub fn runner_asked(input: &str) -> bool {
         .is_some_and(|v| v.get("includeRunner").is_some())
 }
 
+/// Desktops refuse a capability list longer than this.
+const MAX_CAPABILITIES: usize = 128;
+const _: () = assert!(CAPABILITIES.len() <= MAX_CAPABILITIES);
+
 #[cfg(test)]
 mod runner_tests {
     #[test]
@@ -571,7 +583,7 @@ mod capability_tests {
 
     /// docs/groups-wire-caps.md 9.3-9.4: one name for both stages, in the
     /// format every desktop accepts, and within the 128 names older desktops
-    /// take, with the five files and reactions names still to come.
+    /// take, with the three files names still to come.
     #[test]
     fn groups_limits_is_one_name_within_the_desktop_budget() {
         let limits = CAPABILITIES.iter().filter(|c| **c == "groups.limits");
@@ -579,7 +591,7 @@ mod capability_tests {
         assert!(!CAPABILITIES
             .iter()
             .any(|c| c.contains("unbounded") || c.contains("long") || c.contains('-')));
-        assert!(CAPABILITIES.len() + 5 <= 128, "{}", CAPABILITIES.len());
+        assert!(CAPABILITIES.len() + 3 <= 128, "{}", CAPABILITIES.len());
         let mut unique = CAPABILITIES.to_vec();
         unique.sort_unstable();
         unique.dedup();

@@ -40,6 +40,8 @@ pub(crate) enum Mark {
     Read(Id, u64),
     /// A private conversation as this reader was told of it.
     Private(Id, (u64, u64)),
+    /// The Group's reaction change sequence this reader was told up to.
+    Reaction(u64),
 }
 
 /// Visible channel IDs a `watch-resume` subscription keeps to tell changes.
@@ -75,6 +77,9 @@ pub(crate) struct Subscription {
     /// For a client that reads `private` events: each private conversation
     /// this reader was told of, at (epoch, head). `None` for older clients.
     private: Option<BTreeMap<Id, (u64, u64)>>,
+    /// For a client that declared `reactions-v1`: the reaction change
+    /// sequence told up to. Starts at the subscription; a gap is not replayed.
+    reactions: Option<u64>,
 }
 
 impl State {
@@ -152,6 +157,11 @@ impl Subscription {
                     told.insert(conversation, at);
                 }
             }
+            Mark::Reaction(seq) => {
+                if let Some(told) = self.reactions.as_mut() {
+                    *told = (*told).max(seq);
+                }
+            }
         }
     }
 }
@@ -215,7 +225,7 @@ impl Engine {
     fn try_subscribe(&self, state: &State, r: &Frame) -> Result<(Vec<u8>, Subscription)> {
         let now = u64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis())?;
         let group = r.group.ok_or(wire::Invalid)?;
-        let (read_sync, watch_resume, private, watch_changes) = match state {
+        let (read_sync, watch_resume, private, watch_changes, reactions) = match state {
             State::Active {
                 proof, features, ..
             } if proof.group() == Some(group) => (
@@ -223,6 +233,7 @@ impl Engine {
                 features.watch_resume,
                 features.private,
                 features.watch_resume && features.watch_changes,
+                features.reactions,
             ),
             _ => return Err(wire::Invalid.into()),
         };
@@ -351,6 +362,11 @@ impl Engine {
         } else {
             None
         };
+        let reactions = if reactions {
+            Some(session.reaction_head()?)
+        } else {
+            None
+        };
         let body = pack(vec![(1, Uint(revision)), (2, Array(heads))]);
         Ok((
             body,
@@ -367,6 +383,7 @@ impl Engine {
                 visible_channels,
                 log,
                 private,
+                reactions,
             },
         ))
     }
@@ -593,6 +610,32 @@ impl Engine {
                         }
                     }
                 }
+            }
+        }
+        // Messages in the watched channels whose reactions changed: which
+        // message and its version only, never emojis or people.
+        if let Some(after) = sub.reactions {
+            let watched: Vec<Id> = sub
+                .channels
+                .iter()
+                .map(|(id, _)| *id)
+                .filter(|id| !removed_now.contains(id))
+                .collect();
+            let changes = session.reaction_changes(&watched, after, BATCH)?;
+            more |= changes.len() as u64 == BATCH;
+            for (channel, message, version, seq) in changes {
+                let event = wire::reactions::Event {
+                    channel,
+                    message,
+                    version,
+                };
+                let encoded = frame(event.encode());
+                if bytes_out + encoded.len() > BATCH_BYTES && !out.is_empty() {
+                    more = true;
+                    break;
+                }
+                bytes_out += encoded.len();
+                out.push((encoded, Mark::Reaction(seq)));
             }
         }
         // Private conversations of this reader that changed since it was

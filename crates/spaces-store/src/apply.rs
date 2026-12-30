@@ -342,6 +342,7 @@ impl Session<'_> {
                         db.execute("DELETE FROM person_refs WHERE member_id=?", [target])?;
                     }
                     crate::read_state::clear(db, Some(target))?;
+                    crate::reactions::forget_member(db, target)?;
                     crate::rights::forget_member(db, target)?;
                     crate::private::forget_member(db, target)?;
                     crate::requests::forget_member(db, target)?;
@@ -579,7 +580,13 @@ impl Session<'_> {
                     bot
                 }
                 Create(spec) => save_channel(db, id, None, spec)?,
-                Update(channel, spec) => save_channel(db, id, Some(channel), spec)?,
+                Update(channel, spec) => {
+                    // Whoever is taken out loses their reactions there.
+                    let before = crate::reactions::channel_readers(db, channel)?;
+                    let saved = save_channel(db, id, Some(channel), spec)?;
+                    crate::reactions::forget_left_channel(db, channel, &before)?;
+                    saved
+                }
             };
             if let Some(key) = bound {
                 crate::exchange::forget_applicant(db, key.as_bytes().as_slice())?;

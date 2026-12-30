@@ -11,6 +11,7 @@ pub mod local;
 pub mod mentions;
 pub mod owner;
 pub mod private;
+pub mod reactions;
 pub mod requests;
 mod signer;
 pub mod unread;
