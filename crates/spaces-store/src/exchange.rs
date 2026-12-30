@@ -383,6 +383,19 @@ impl Service {
         signed: &[u8],
         now: u64,
     ) -> Result<Created> {
+        self.create_signed_as(proof, creator, signed, now, NameRule::Whole)
+    }
+
+    /// [`Self::create_signed`] under the name rules of `names`: a
+    /// [`NameRule::Shortened`] creator stays within the writer limits.
+    pub fn create_signed_as(
+        &self,
+        proof: &Proof,
+        creator: PublicKey,
+        signed: &[u8],
+        now: u64,
+        names: NameRule,
+    ) -> Result<Created> {
         if !matches!(proof.login(), Login::Creator) || proof.actor() != creator {
             return Err(Denied.into());
         }
@@ -390,6 +403,10 @@ impl Service {
         let Action::Create(owner) = mutation.action else {
             return Err(Denied.into());
         };
+        let over = |n: &str| n.chars().count() > spaces_core::MAX_LABEL_CHARS;
+        if names == NameRule::Shortened && (over(&owner.name) || over(&owner.display)) {
+            return Err(spaces_core::Error::InvalidName.into());
+        }
         self.bootstrap(
             (creator, owner.device, Some(owner.intent(mutation.op))),
             mutation.op,
@@ -960,7 +977,7 @@ impl RemoteSession<'_> {
     }
 
     pub fn apply_signed(&self, signed: &[u8], now: u64) -> Result<(Receipt, Action)> {
-        self.0.signed_command(signed, Some(now), NameRule::Limited)
+        self.0.signed_command(signed, Some(now), NameRule::Whole)
     }
 
     /// [`Self::apply_signed`] under the name rules of `names`.
@@ -989,7 +1006,7 @@ impl RemoteSession<'_> {
     }
 
     pub fn command_status(&self, signed: &[u8]) -> Result<(Receipt, Action)> {
-        self.0.signed_command(signed, None, NameRule::Limited)
+        self.0.signed_command(signed, None, NameRule::Whole)
     }
 
     /// [`Self::command_status`] under the name rules of `names`.
@@ -1149,7 +1166,7 @@ impl Session<'_> {
     }
 
     pub fn apply_signed(&self, signed: &[u8], now: u64) -> Result<(Receipt, Action)> {
-        self.signed_command(signed, Some(now), NameRule::Limited)
+        self.signed_command(signed, Some(now), NameRule::Whole)
     }
 
     pub(crate) fn signed_command(

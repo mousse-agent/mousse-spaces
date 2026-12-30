@@ -1,6 +1,7 @@
 //! A writer without `long-names-v1` reads names shortened. Sending one back
 //! unchanged while editing something else keeps the whole name; anything
-//! else it sends is taken as sent, and the writer limits still hold.
+//! else it sends is taken as sent, within the old writer limits. A writer
+//! with `long-names-v1` (and the local operator) has no such limits.
 use crate::{NameRule, Service, Session, SoftwareKey};
 use spaces_core::{
     rights::MAX_ROLE_NAME, shortened, Command, Error as Policy, Id, Selection, MAX_LABEL_CHARS,
@@ -87,7 +88,7 @@ fn rule(legacy: bool) -> NameRule {
     if legacy {
         NameRule::Shortened
     } else {
-        NameRule::Limited
+        NameRule::Whole
     }
 }
 
@@ -184,20 +185,21 @@ fn any_other_name_is_taken_as_sent() {
 }
 
 #[test]
-fn writer_limits_and_name_rules_still_hold() {
+fn only_a_shortened_writer_keeps_the_limits_and_every_writer_the_name_rules() {
     let f = fixture();
     let store = f.store();
     let s = store.session(f.group, &key(1)).unwrap();
     let long = "n".repeat(MAX_LABEL_CHARS + 1);
     let role = "r".repeat(MAX_ROLE_NAME + 1);
+    for (n, command) in edits(&f, &long, &long, &role).into_iter().enumerate() {
+        let err = apply(&s, 40 + n as u8, command, true).unwrap_err();
+        assert!(
+            matches!(err, crate::Error::Policy(Policy::InvalidName)),
+            "{err:?}"
+        );
+    }
+    assert_eq!(names(&s, f.channel), f.names);
     for legacy in [true, false] {
-        for (n, command) in edits(&f, &long, &long, &role).into_iter().enumerate() {
-            let err = apply(&s, 40 + n as u8, command, legacy).unwrap_err();
-            assert!(
-                matches!(err, crate::Error::Policy(Policy::InvalidName)),
-                "{err:?}"
-            );
-        }
         for bad in ["", "  ", "a\nb", "a\u{7f}"] {
             for (n, command) in edits(&f, bad, bad, bad).into_iter().enumerate() {
                 let err = apply(&s, 50 + n as u8, command, legacy).unwrap_err();
@@ -208,5 +210,8 @@ fn writer_limits_and_name_rules_still_hold() {
             }
         }
     }
-    assert_eq!(names(&s, f.channel), f.names);
+    for (n, command) in edits(&f, &long, &long, &role).into_iter().enumerate() {
+        apply(&s, 60 + n as u8, command, false).unwrap();
+    }
+    assert_eq!(names(&s, f.channel), [long.clone(), long, role]);
 }
