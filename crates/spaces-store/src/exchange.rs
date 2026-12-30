@@ -1,8 +1,8 @@
 //! The listener owns challenges and creator provisioning. No remote path
 //! accepts an acting member id, a local key file, or an arbitrary store command.
 use crate::{
-    apply::{capacity, new_key},
-    files, random_id, Connection, Created, Error, Id, Principal, Receipt, Result, Service, Session,
+    apply::new_key, files, random_id, Connection, Created, Error, Id, Principal, Receipt, Result,
+    Service, Session,
 };
 use rusqlite::{
     params, OptionalExtension,
@@ -103,6 +103,85 @@ pub(super) fn set_permissions(db: &Connection, channels: bool, invites: bool) ->
     )?;
     // Delete dependent requests and invitations before authority can return.
     prune(db, 0)
+}
+
+/// What a request or a page cleans up: requests and invitations that have
+/// expired, by the expiry index, and the caller's own requests once its key
+/// is bound. Each costs what it removes. The rest of [`prune`] runs at the
+/// commands that end an invitation or bind a key, and reads skip what it
+/// would remove until then.
+pub(super) fn prune_expired(db: &Connection, now: u64, applicant: Option<&[u8]>) -> Result<()> {
+    if !supports_enrollment(db)? {
+        return Ok(());
+    }
+    db.execute_batch(
+        "CREATE INDEX IF NOT EXISTS invites_by_expiry ON invites(expires);
+         CREATE INDEX IF NOT EXISTS pending_by_applicant ON pending(applicant);",
+    )?;
+    let doomed = "SELECT p.id FROM pending p JOIN invites i ON i.id=p.invite WHERE i.expires<=?1
+        UNION ALL SELECT id FROM pending WHERE applicant=?2
+            AND (EXISTS(SELECT 1 FROM devices WHERE pub=?2) OR EXISTS(SELECT 1 FROM bots WHERE pub=?2))";
+    let args = params![integer(now)?, applicant];
+    for refs in ["pending_person_refs", "pending_endpoint_refs"] {
+        if crate::bots::has_table(db, refs)? {
+            db.execute(
+                &format!("DELETE FROM {refs} WHERE pending IN ({doomed})"),
+                args,
+            )?;
+        }
+    }
+    db.execute(&format!("DELETE FROM pending WHERE id IN ({doomed})"), args)?;
+    db.execute("DELETE FROM invites WHERE expires<=?", [integer(now)?])?;
+    Ok(())
+}
+
+/// A page of open join requests by ID. A next page is its own statement:
+/// with a cursor that may be NULL, SQLite would read the pages before it
+/// again.
+pub(crate) fn pending_page_sql(continued: bool) -> String {
+    let from = if continued { "AND p.id>?3" } else { "" };
+    format!(
+        "SELECT p.id,p.applicant,p.display,i.expires FROM pending p
+        JOIN live_invites i ON p.invite=i.id WHERE NOT p.denied AND i.expires>?1
+        AND NOT EXISTS(SELECT 1 FROM devices WHERE pub=p.applicant)
+        AND NOT EXISTS(SELECT 1 FROM bots WHERE pub=p.applicant)
+        {from} ORDER BY p.id LIMIT ?2"
+    )
+}
+
+/// A key was just bound to a device or bot: its join and device requests go,
+/// by the applicant indexes, instead of a sweep of every request.
+pub(crate) fn forget_applicant(db: &Connection, key: &[u8]) -> Result<()> {
+    if supports_enrollment(db)? {
+        db.execute_batch("CREATE INDEX IF NOT EXISTS pending_by_applicant ON pending(applicant);")?;
+        forget_pending(db, "applicant=?", key)?;
+    }
+    if crate::bots::has_table(db, "device_requests")? {
+        db.execute("DELETE FROM device_requests WHERE applicant=?", [key])?;
+    }
+    Ok(())
+}
+
+/// An invitation was used up: it goes with its requests and denials.
+pub(crate) fn forget_invite(db: &Connection, invite: Id) -> Result<()> {
+    forget_pending(db, "invite=?", &invite)?;
+    db.execute("DELETE FROM invites WHERE id=?", [invite])?;
+    Ok(())
+}
+
+fn forget_pending(db: &Connection, which: &str, arg: &[u8]) -> Result<()> {
+    for refs in ["pending_person_refs", "pending_endpoint_refs"] {
+        if crate::bots::has_table(db, refs)? {
+            db.execute(
+                &format!(
+                    "DELETE FROM {refs} WHERE pending IN (SELECT id FROM pending WHERE {which})"
+                ),
+                [arg],
+            )?;
+        }
+    }
+    db.execute(&format!("DELETE FROM pending WHERE {which}"), [arg])?;
+    Ok(())
 }
 
 // Call inside a write transaction. Registered keys can never apply again,
@@ -463,7 +542,7 @@ impl Service {
             let first = lookup(db, invite, key)?;
             if first != Lookup::None && !matches!(first, Lookup::Unknown) {
                 let tx = db.transaction_with_behavior(Immediate)?;
-                prune(&tx, now)?;
+                prune_expired(&tx, now, Some(key))?;
                 let found = lookup(&tx, invite, key)?;
                 tx.commit()?;
                 return Ok(found);
@@ -498,8 +577,8 @@ pub(crate) fn pending_request(
         // Check the caller's authority before any write; on failure the
         // transaction rolls back with nothing changed.
         live()?;
-        prune(&tx, now)?;
         let key = applicant.as_bytes().as_slice();
+        prune_expired(&tx, now, Some(key))?;
         let row: Option<(bool, Id)> = tx
             .query_row(
                 "SELECT denied,invite FROM pending WHERE id=? AND applicant=?",
@@ -604,7 +683,7 @@ pub(crate) fn request_join(
         let cleanup = db.transaction_with_behavior(Immediate)?;
         // Not even the prune runs once the caller's authority has ended.
         live()?;
-        prune(&cleanup, now)?;
+        prune_expired(&cleanup, now, Some(applicant.as_bytes().as_slice()))?;
         // The lease can end while pruning; then nothing is committed.
         live()?;
         cleanup.commit()?;
@@ -642,15 +721,11 @@ pub(crate) fn request_join(
             Some((id, prior, false)) if prior == display => id,
             Some(_) => return Err(Denied.into()),
             None => {
-                capacity(&tx, "SELECT count(*) FROM pending WHERE NOT denied", 4096)?;
-                // Never evict a denial to make room for another applicant.
-                capacity(&tx, "SELECT count(*) FROM pending", 8192)?;
                 let id = random_id()?;
                 tx.execute(
                     "INSERT INTO pending(id,invite,applicant,display) VALUES(?,?,?,?)",
                     params![id, invite, key, display],
                 )?;
-                crate::limits::check_growth(&tx)?;
                 id
             }
         };
@@ -971,9 +1046,24 @@ impl RemoteSession<'_> {
             .transaction(Deferred, |db, _| crate::view::revision(db))
     }
 
-    /// Every channel ID currently visible to this session, sorted.
-    pub fn visible_channel_ids(&self) -> Result<Vec<Id>> {
-        self.0.visible_channel_ids()
+    /// The channel IDs visible to this session, sorted, or `None` past `most`.
+    pub fn visible_channel_ids(&self, most: usize) -> Result<Option<Vec<Id>>> {
+        self.0.visible_channel_ids(most)
+    }
+
+    /// See [`Session::visibility_floor`].
+    pub fn visibility_floor(&self) -> Result<u64> {
+        self.0.visibility_floor()
+    }
+
+    /// See [`Session::visibility_changes`].
+    pub fn visibility_changes(
+        &self,
+        since: u64,
+        upto: Option<u64>,
+        after: Option<Id>,
+    ) -> Result<Option<crate::VisibilityChanges>> {
+        self.0.visibility_changes(since, upto, after)
     }
 
     /// Send with a signed annotation carrying bot mentions.
@@ -1022,13 +1112,13 @@ impl Session<'_> {
         }
         self.transaction(Immediate, |db, actor| {
             moderator(actor)?;
-            prune(db, now)?;
-            let mut query = db.prepare(
-                "SELECT p.id,p.applicant,p.display,i.expires FROM pending p
-                JOIN live_invites i ON p.invite=i.id WHERE NOT p.denied AND i.expires>?1
-                AND (?2 IS NULL OR p.id>?2) ORDER BY p.id LIMIT ?3",
-            )?;
-            let mut rows = query.query(params![integer(now)?, after, integer(limit)?])?;
+            prune_expired(db, now, None)?;
+            // A key bound since it asked is no longer waiting.
+            let mut query = db.prepare(&pending_page_sql(after.is_some()))?;
+            let mut rows = match after {
+                Some(after) => query.query(params![integer(now)?, integer(limit)?, after])?,
+                None => query.query(params![integer(now)?, integer(limit)?])?,
+            };
             let mut out = Vec::new();
             while let Some(row) = rows.next()? {
                 out.push(Pending {
@@ -1382,10 +1472,9 @@ impl Session<'_> {
             if m.created > now.saturating_add(120_000) {
                 return Err(Denied.into());
             }
-            // Only a host policy bounds retained messages, by their signed
-            // bytes and metadata. Expired messages free room first.
+            // Retention is what bounds retained messages: expired ones go
+            // with each send.
             crate::retention::purge(db, now)?;
-            let policy = crate::limits::current(db)?;
             let seq = crate::retention::head(db, m.channel)?
                 .checked_add(1)
                 .ok_or(Limit)?;
@@ -1410,9 +1499,6 @@ impl Session<'_> {
                 crate::bots::record_extension(db, x, raw, &actor)?;
             }
             crate::identity::record(db, m.id, &digest, &records)?;
-            if let Some(policy) = policy {
-                policy.check(db)?;
-            }
             Ok(Ack {
                 id: m.id,
                 seq: counter(seq)?,

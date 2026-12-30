@@ -2,9 +2,8 @@
 //! of the same member approves. Requests are short-lived and never grant
 //! access on their own.
 use crate::{
-    apply::{capacity, new_key},
-    exchange::RemoteSession,
-    Connection, Error, Id, Principal, Result, Service, Session,
+    apply::new_key, exchange::RemoteSession, Connection, Error, Id, Principal, Result, Service,
+    Session,
 };
 use rusqlite::{params, OptionalExtension, TransactionBehavior::Immediate};
 use spaces_core::{
@@ -15,9 +14,13 @@ use spaces_core::{
 
 /// A request is open for ten minutes.
 pub const REQUEST_LIFETIME: u64 = 600_000;
-const MAX_REQUESTS: usize = 64;
 /// Devices listed for one member, including revoked ones.
 pub const MAX_LISTED: u64 = 64;
+/// Open requests in one `device.list` reply. A client that declares
+/// `device-request-pages` pages through all of them by ID. An older client
+/// has no cursor for them and gets the member's newest: older ones show as
+/// newer ones are approved or expire, within ten minutes.
+pub const LISTED_REQUESTS: u64 = spaces_core::wire::DEVICE_REQUEST_PAGE;
 
 /// One of the caller's own devices.
 #[derive(Clone, Debug, PartialEq)]
@@ -34,6 +37,8 @@ pub struct Devices {
     pub requests: Vec<DeviceRequest>,
     /// Pass as `after` for the next page of the same kind.
     pub next: Option<Id>,
+    /// Pass as `requests_after` for the next page of requests, when paged.
+    pub requests_next: Option<Id>,
 }
 
 fn integer(n: u64) -> Result<i64> {
@@ -48,7 +53,9 @@ pub(crate) fn ensure_table(db: &Connection) -> Result<()> {
             member BLOB NOT NULL REFERENCES members(id),
             applicant BLOB NOT NULL UNIQUE CHECK(length(applicant)=65),
             expires INTEGER NOT NULL CHECK(expires>0)
-         ) STRICT;",
+         ) STRICT;
+         CREATE INDEX IF NOT EXISTS device_requests_by_member ON device_requests(member,id);
+         CREATE INDEX IF NOT EXISTS device_requests_by_expiry ON device_requests(expires);",
     )?;
     Ok(())
 }
@@ -60,6 +67,41 @@ fn tracked(db: &Connection) -> Result<bool> {
         [],
         |r| r.get(0),
     )?)
+}
+
+/// Open requests of one member: `None` for an older client's newest, else a
+/// page by ID, `Some(true)` for a next page. A next page is its own
+/// statement, so it starts at its cursor.
+pub(crate) fn requests_sql(paged: Option<bool>) -> String {
+    let unbound = "NOT EXISTS(SELECT 1 FROM devices WHERE pub=r.applicant)
+         AND NOT EXISTS(SELECT 1 FROM bots WHERE pub=r.applicant)";
+    match paged {
+        Some(true) => format!(
+            "SELECT id,applicant,expires FROM device_requests r WHERE member=?1
+             AND id>?3 AND {unbound} ORDER BY id LIMIT ?2"
+        ),
+        Some(false) => format!(
+            "SELECT id,applicant,expires FROM device_requests r WHERE member=?1
+             AND {unbound} ORDER BY id LIMIT ?2"
+        ),
+        None => format!(
+            "SELECT id,applicant,expires FROM (SELECT * FROM device_requests r
+             WHERE member=?1 AND {unbound} ORDER BY expires DESC,id LIMIT ?2) ORDER BY id"
+        ),
+    }
+}
+
+/// What a request or a listing cleans up: expired requests, by the expiry
+/// index. Requests of a member who left, or of a key bound since, go at the
+/// commands that do that ([`prune`]); listings skip them until then.
+fn prune_expired(db: &Connection, now: u64) -> Result<()> {
+    if tracked(db)? {
+        db.execute(
+            "DELETE FROM device_requests WHERE expires<=?",
+            [integer(now)?],
+        )?;
+    }
+    Ok(())
 }
 
 pub(crate) fn prune(db: &Connection, now: u64) -> Result<()> {
@@ -94,7 +136,9 @@ pub(crate) fn approve(
     now: u64,
 ) -> Result<Id> {
     ensure_table(db)?;
-    prune(db, now)?;
+    // An expired request is not found. The key is checked as unbound below,
+    // and the command removes its other requests once bound.
+    prune_expired(db, now)?;
     let key = applicant.as_bytes().as_slice();
     let found: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM device_requests WHERE id=? AND applicant=? AND member=?)",
@@ -123,7 +167,7 @@ impl Service {
         self.with_remote(proof.group().ok_or(Denied)?, |db| {
             let tx = db.transaction_with_behavior(Immediate)?;
             ensure_table(&tx)?;
-            prune(&tx, now)?;
+            prune_expired(&tx, now)?;
             let applicant = proof.actor();
             // Revoked keys stay bound to their old device, so they can never reapply.
             new_key(&tx, applicant)?;
@@ -148,14 +192,12 @@ impl Service {
                 Some((id, owner, expires)) if owner == *member => (id, expires),
                 Some(_) => return Err(Denied.into()),
                 None => {
-                    capacity(&tx, "SELECT count(*) FROM device_requests", MAX_REQUESTS)?;
                     let id = crate::random_id()?;
                     let expires = integer(now.checked_add(REQUEST_LIFETIME).ok_or(Limit)?)?;
                     tx.execute(
                         "INSERT INTO device_requests VALUES(?,?,?,?)",
                         params![id, member, key, expires],
                     )?;
-                    crate::limits::check_growth(&tx)?;
                     (id, expires)
                 }
             };
@@ -171,29 +213,50 @@ impl Service {
 
 impl Session<'_> {
     /// One page of the caller's own active (or revoked) devices after `after`,
-    /// ordered by ID, and the open requests to join its member.
+    /// ordered by ID, and the newest open requests to join its member.
     pub fn devices(&self, now: u64, after: Option<Id>, revoked: bool) -> Result<Devices> {
+        self.devices_with(now, after, revoked, None)
+    }
+
+    /// [`Self::devices`]. With `requests` set, the requests are a page by
+    /// ID after its cursor instead, and `requests_next` names the next one.
+    pub fn devices_with(
+        &self,
+        now: u64,
+        after: Option<Id>,
+        revoked: bool,
+        requests: Option<Option<Id>>,
+    ) -> Result<Devices> {
         self.transaction(Immediate, |db, actor| {
             let Principal::Person { id, device, .. } = actor else {
                 return Err(Denied.into());
             };
             // A read never adds the table to an older file.
-            prune(db, now)?;
+            prune_expired(db, now)?;
             let has_added: bool = db.query_row(
                 "SELECT EXISTS(SELECT 1 FROM pragma_table_info('devices') WHERE name='added_at')",
                 [],
                 |r| r.get(0),
             )?;
-            let sql = if has_added {
-                "SELECT id,revoked,added_at FROM devices WHERE member_id=?1 AND revoked=?2
-                 AND (?3 IS NULL OR id>?3) ORDER BY id LIMIT ?4"
-            } else {
-                "SELECT id,revoked,NULL FROM devices WHERE member_id=?1 AND revoked=?2
-                 AND (?3 IS NULL OR id>?3) ORDER BY id LIMIT ?4"
-            };
-            let mut query = db.prepare(sql)?;
+            // Each next page is its own statement, starting at its cursor.
+            let added = if has_added { "added_at" } else { "NULL" };
+            let from = if after.is_some() { "AND id>?4" } else { "" };
+            let mut query = db.prepare(&format!(
+                "SELECT id,revoked,{added} FROM devices WHERE member_id=?1 AND revoked=?2
+                 {from} ORDER BY id LIMIT ?3"
+            ))?;
+            let take = integer(MAX_LISTED + 1)?;
+            let args: Vec<rusqlite::types::Value> = [
+                Some(id.to_vec().into()),
+                Some(revoked.into()),
+                Some(take.into()),
+                after.map(|a| a.to_vec().into()),
+            ]
+            .into_iter()
+            .flatten()
+            .collect();
             let mut devices: Vec<Device> = query
-                .query_map(params![id, revoked, after, integer(MAX_LISTED + 1)?], |r| {
+                .query_map(rusqlite::params_from_iter(args), |r| {
                     let row: Id = r.get(0)?;
                     let added_at: Option<i64> = r.get(2)?;
                     Ok(Device {
@@ -210,18 +273,22 @@ impl Session<'_> {
             } else {
                 None
             };
+            let paged = requests;
             let mut requests = Vec::new();
             if !tracked(db)? {
                 return Ok(Devices {
                     devices,
                     requests,
                     next,
+                    requests_next: None,
                 });
             }
-            let mut query = db.prepare(
-                "SELECT id,applicant,expires FROM device_requests WHERE member=? ORDER BY id",
-            )?;
-            let mut rows = query.query([id])?;
+            let take = integer(LISTED_REQUESTS + u64::from(paged.is_some()))?;
+            let mut query = db.prepare(&requests_sql(paged.map(|p| p.is_some())))?;
+            let mut rows = match paged.flatten() {
+                Some(after) => query.query(params![id, take, after])?,
+                None => query.query(params![id, take])?,
+            };
             while let Some(row) = rows.next()? {
                 requests.push(DeviceRequest {
                     id: row.get(0)?,
@@ -230,10 +297,17 @@ impl Session<'_> {
                     expires: u64::try_from(row.get::<_, i64>(2)?).map_err(|_| Error::Invalid)?,
                 });
             }
+            let requests_next = if requests.len() as u64 > LISTED_REQUESTS {
+                requests.truncate(LISTED_REQUESTS as usize);
+                requests.last().map(|r| r.id)
+            } else {
+                None
+            };
             Ok(Devices {
                 devices,
                 requests,
                 next,
+                requests_next,
             })
         })
     }
@@ -264,6 +338,17 @@ impl Session<'_> {
 impl RemoteSession<'_> {
     pub fn devices(&self, now: u64, after: Option<Id>, revoked: bool) -> Result<Devices> {
         self.0.devices(now, after, revoked)
+    }
+
+    /// See [`Session::devices_with`].
+    pub fn devices_with(
+        &self,
+        now: u64,
+        after: Option<Id>,
+        revoked: bool,
+        requests: Option<Option<Id>>,
+    ) -> Result<Devices> {
+        self.0.devices_with(now, after, revoked, requests)
     }
 
     /// See [`Session::device_key`].

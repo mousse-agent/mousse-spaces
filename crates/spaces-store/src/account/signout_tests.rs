@@ -452,3 +452,53 @@ fn a_sign_out_between_prepare_and_commit_makes_the_other_wait() {
     ));
     assert_eq!(f.r_joins([32; 16]).unwrap().state, Linked::Active);
 }
+
+/// An account device revoked by its statement can never sign again: its
+/// mute receipts and tombstones go, and another device keeps its own.
+#[test]
+fn a_revoked_account_device_forgets_its_mute_operations() {
+    let f = Fixture::new();
+    f.register(&key(1), [10; 16], [7; 16]).unwrap();
+    let w2 = key(2);
+    f.account_device(&w2, [11; 16]);
+    let db = f.db();
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS mute_receipts (
+            actor BLOB NOT NULL, op BLOB NOT NULL, intent BLOB NOT NULL,
+            at INTEGER NOT NULL, PRIMARY KEY(actor,op)) STRICT;
+         CREATE TABLE IF NOT EXISTS retired_ops (
+            actor BLOB NOT NULL, op BLOB NOT NULL, kind TEXT NOT NULL,
+            PRIMARY KEY(actor,op)) STRICT;",
+    )
+    .unwrap();
+    for (k, op) in [(&w2, 1u8), (&key(1), 2)] {
+        let actor = k.public_key();
+        let actor = actor.as_bytes().as_slice();
+        db.execute(
+            "INSERT INTO mute_receipts VALUES(?,?,zeroblob(32),1)",
+            rusqlite::params![actor, [op; 16]],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO retired_ops VALUES(?,?,'channel.mute')",
+            rusqlite::params![actor, [op + 10; 16]],
+        )
+        .unwrap();
+    }
+    drop(db);
+    let rows = |k: &SoftwareKey| {
+        let actor = k.public_key();
+        f.db()
+            .query_row(
+                "SELECT (SELECT count(*) FROM mute_receipts WHERE actor=?1)
+                      + (SELECT count(*) FROM retired_ops WHERE actor=?1)",
+                [actor.as_bytes().as_slice()],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap()
+    };
+    assert_eq!((rows(&w2), rows(&key(1))), (2, 2));
+    f.revoke(f.statement(&w2), false, false, Plan::None)
+        .unwrap();
+    assert_eq!((rows(&w2), rows(&key(1))), (0, 2));
+}

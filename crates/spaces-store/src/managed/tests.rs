@@ -1840,3 +1840,240 @@ fn stage_recovers_after_post_commit_durability_failures() {
     assert_eq!(store.assignment(req.space_id).unwrap(), Some(receipt));
     assert_eq!(store.stage(req).unwrap(), receipt);
 }
+
+/// A managed Group staged with a small policy, frozen or not, initializes,
+/// takes many more people than `max_people` and far more bytes than
+/// `max_bytes`, and keeps its policy as staged. The grant must still name it.
+#[test]
+fn a_managed_group_takes_people_and_bytes_past_its_staged_policy() {
+    use spaces_core::{wire::Message, Command};
+    for (n, limits) in [
+        // The old Free plan's 3 people, with 1 KiB standing in for 100 MB.
+        GroupLimits {
+            version: 1,
+            max_people: 3,
+            max_bytes: 1024,
+            read_only: false,
+        },
+        GroupLimits {
+            version: 1,
+            max_people: 0,
+            max_bytes: 0,
+            read_only: true,
+        },
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("volume");
+        fs::create_dir(&root).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let store = ManagedStore::open(&root).unwrap();
+        let req = StageRequest {
+            limits,
+            ..request()
+        };
+        let receipt = store.stage(req).unwrap();
+        let grant = |k: &crate::SoftwareKey, limits| ManagedGrant {
+            receipt,
+            limits,
+            device: k.public_key(),
+            deadline: std::time::Instant::now() + std::time::Duration::from_secs(60),
+            person_ref: [0x70; 32],
+            endpoint_ref: [k.public_key().as_bytes()[1]; 32],
+        };
+        let owner = key(5);
+        let created = store
+            .initialize(grant(&owner, limits), [3; 16], "Team", "Ada")
+            .unwrap();
+        let session = |k: &crate::SoftwareKey| crate::Session {
+            source: crate::Source::Managed(&store, grant(k, limits)),
+            group: req.space_id,
+            key: k.public_key(),
+        };
+        let mut revision = 1;
+        for p in 0..10u8 {
+            let admit = Command::Admit {
+                display: format!("Person {p}"),
+                key: key(20 + p).public_key(),
+                admin: false,
+            };
+            revision = session(&owner)
+                .apply([40 + p; 16], revision, admit)
+                .unwrap()
+                .revision;
+        }
+        for m in 0..60u8 {
+            let raw = Message {
+                group: req.space_id,
+                channel: created.general,
+                member: created.owner,
+                author: owner.public_key(),
+                id: [m; 16],
+                created: 1,
+                text: "x".repeat(2000),
+            }
+            .signed(&owner)
+            .unwrap();
+            session(&owner).send(&raw, 1).unwrap();
+        }
+        let path = root
+            .join("spaces")
+            .join(hex::encode(req.space_id))
+            .join("space.sqlite");
+        let db = Connection::open(&path).unwrap();
+        let (people, messages): (i64, i64) = db
+            .query_row(
+                "SELECT (SELECT count(*) FROM members WHERE active),
+                        (SELECT sum(length(signed)) FROM messages)",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(people, 11, "{n}");
+        assert!(messages > 100 * 1024, "{n}");
+        // No policy rewrite: the file keeps what was staged.
+        assert_eq!(super::limits::current(&db).unwrap(), Some(limits), "{n}");
+        drop(db);
+        // A grant naming another policy is still refused, and so is a key
+        // that is nobody's.
+        let other = GroupLimits {
+            max_bytes: limits.max_bytes + 1,
+            ..limits
+        };
+        let stray = crate::Session {
+            source: crate::Source::Managed(&store, grant(&owner, other)),
+            group: req.space_id,
+            key: owner.public_key(),
+        };
+        assert!(matches!(
+            stray.apply([90; 16], revision, Command::Rename("Other".into())),
+            Err(crate::Error::Policy(spaces_core::Error::Denied))
+        ));
+        assert!(matches!(
+            session(&key(99)).apply([91; 16], revision, Command::Rename("Other".into())),
+            Err(crate::Error::Policy(spaces_core::Error::Denied))
+        ));
+    }
+}
+
+/// Revoking an endpoint revokes its devices for good: their mute receipts
+/// and tombstones go with them, and other devices keep theirs.
+#[test]
+fn revoking_an_endpoint_forgets_its_devices_mute_operations() {
+    use spaces_core::{
+        wire::{Action, Mutation},
+        Command,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("volume");
+    fs::create_dir(&root).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let store = ManagedStore::open(&root).unwrap();
+    let req = request();
+    let receipt = store.stage(req).unwrap();
+    let grant = |k: &crate::SoftwareKey, person: [u8; 32], ep: [u8; 32]| ManagedGrant {
+        receipt,
+        limits: req.limits,
+        device: k.public_key(),
+        deadline: std::time::Instant::now() + std::time::Duration::from_secs(60),
+        person_ref: person,
+        endpoint_ref: ep,
+    };
+    let owner = key(20);
+    let created = store
+        .initialize(
+            grant(&owner, [0x70; 32], [0xe1; 32]),
+            [1; 16],
+            "Atlas",
+            "Ada",
+        )
+        .unwrap();
+    let session = |k: &crate::SoftwareKey, person, ep| crate::Session {
+        source: crate::Source::Managed(&store, grant(k, person, ep)),
+        group: req.space_id,
+        key: k.public_key(),
+    };
+    let invite = session(&owner, [0x70; 32], [0xe1; 32])
+        .apply(
+            [3; 16],
+            1,
+            Command::Issue {
+                expires: 100_000,
+                now: 1_000,
+            },
+        )
+        .unwrap();
+    let cam = key(22);
+    let pending = store
+        .request_join(grant(&cam, [0x72; 32], [0xe2; 32]), invite.id, "Cam", 2_000)
+        .unwrap();
+    let approved = session(&owner, [0x70; 32], [0xe1; 32])
+        .apply(
+            [4; 16],
+            2,
+            Command::Decide {
+                id: pending.id,
+                applicant: cam.public_key(),
+                approve: true,
+                expires: 100_000,
+                now: 2_500,
+            },
+        )
+        .unwrap();
+    let mute = |k: &crate::SoftwareKey, member: Id, op: u8| {
+        Mutation {
+            op: [op; 16],
+            revision: Some(approved.revision),
+            action: Action::Mute {
+                channel: created.general,
+                muted: true,
+            },
+        }
+        .signed(k, Some(req.space_id), Some(member), 1_700_000_060_000)
+    };
+    let now = 1_700_000_000_000;
+    session(&cam, [0x72; 32], [0xe2; 32])
+        .apply_signed(&mute(&cam, approved.id, 0x51), now)
+        .unwrap();
+    session(&owner, [0x70; 32], [0xe1; 32])
+        .apply_signed(&mute(&owner, created.owner, 0x52), now)
+        .unwrap();
+    let path = root
+        .join("spaces")
+        .join(hex::encode(req.space_id))
+        .join("space.sqlite");
+    let db = Connection::open(&path).unwrap();
+    // Tombstones of earlier mutes, as pruning leaves them.
+    for (k, op) in [(&cam, 0x61u8), (&cam, 0x62), (&owner, 0x63)] {
+        db.execute(
+            "INSERT INTO retired_ops VALUES(?,?,'channel.mute')",
+            params![k.public_key().as_bytes().as_slice(), [op; 16]],
+        )
+        .unwrap();
+    }
+    let rows = |k: &crate::SoftwareKey| -> i64 {
+        db.query_row(
+            "SELECT (SELECT count(*) FROM retired_ops WHERE actor=?1)
+                  + (SELECT count(*) FROM mute_receipts WHERE actor=?1)",
+            [k.public_key().as_bytes().as_slice()],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    assert_eq!((rows(&cam), rows(&owner)), (3, 2));
+    let out = store
+        .revoke_endpoint(req.space_id, [0xe2; 32], 3_000)
+        .unwrap();
+    assert_eq!(out.revoked_devices, 1);
+    assert_eq!((rows(&cam), rows(&owner)), (0, 2));
+}

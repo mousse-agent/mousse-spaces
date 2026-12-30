@@ -8,7 +8,7 @@ use rusqlite::{params, OptionalExtension, TransactionBehavior};
 use spaces_core::{
     Command::{self, *},
     Error::*,
-    PublicKey, Selection, MAX_CHANNELS,
+    PublicKey, Selection,
 };
 
 #[derive(Debug, PartialEq)]
@@ -20,8 +20,10 @@ pub struct Receipt {
 
 impl Session<'_> {
     pub fn apply(&self, op: Id, expected: u64, command: Command) -> Result<Receipt> {
-        // A rejected or stale decision must not undo observed expiry. The
-        // command below still rechecks authority and records its own receipt.
+        // A rejected or stale decision must not undo observed expiry. Only
+        // what expired goes here, by index; the command below still
+        // rechecks authority, cleans up after the key it binds and records
+        // its own receipt.
         if let Issue { now, .. } | Decide { now, .. } = &command {
             self.transaction(TransactionBehavior::Immediate, |db, actor| {
                 if matches!(command, Decide { .. }) {
@@ -29,7 +31,7 @@ impl Session<'_> {
                 } else if !can_invite(db, &actor)? {
                     return Err(Denied.into());
                 }
-                prune(db, *now)
+                crate::exchange::prune_expired(db, *now, None)
             })?;
         }
         self.resolve(op, expected, command, false)
@@ -196,14 +198,25 @@ impl Session<'_> {
             }
             let next = expected.checked_add(1).ok_or(Limit)?;
             let stored_revision = i64::try_from(next).map_err(|_| Limit)?;
-            let limits = crate::limits::command_limits(db, &actor, &command)?;
 
+            // A command that binds a key cleans up only that key's requests;
+            // one that ends invitations or access sweeps them all.
+            let bound = match &command {
+                Admit { key, .. }
+                | RegisterBot { key, .. }
+                | RegisterBotFor { key, .. }
+                | RegisterPersonalBot { key, .. }
+                | ApproveBotWithKey { key, .. } => Some(*key),
+                ApproveDevice { applicant, .. } | Decide { applicant, approve: true, .. } => {
+                    Some(*applicant)
+                }
+                _ => None,
+            };
             let invalidates_enrollment = matches!(
                 command,
-                Admit { .. } | RegisterBot { .. } | RegisterBotFor { .. } | RegisterPersonalBot { .. } | WithdrawPersonalBot(_) | ApproveBot(_) | ApproveBotWithKey { .. } | RemoveMember(_) | RevokeDevice(_)
-                    | ApproveDevice { .. }
+                WithdrawPersonalBot(_) | ApproveBot(_) | RemoveMember(_) | RevokeDevice(_)
                     | RevokeBound { .. } | SetAdmin { admin: false, .. } | Withdraw(_)
-                    | Decide { approve: true, .. } | DeleteGroup
+                    | DeleteGroup
             );
             // Ownership moves: the owner's term starts at this revision, and
             // the authenticated transfer is recorded with it (`genesis`).
@@ -312,6 +325,7 @@ impl Session<'_> {
                     db.execute("DELETE FROM channel_members WHERE member_id=?", [target])?;
                     db.execute("UPDATE channels SET creator=NULL WHERE creator=?", [target])?;
                     db.execute("UPDATE devices SET revoked=1 WHERE member_id=?", [target])?;
+                    crate::channel_prefs::forget_signer(db, "member_id=?", target)?;
                     // Their pending bots are withdrawn and stop counting toward the limit.
                     pending_table(db)?;
                     db.execute(
@@ -438,6 +452,7 @@ impl Session<'_> {
                         record_approval(db, id, applicant)?;
                         record_person(db, id, member)?;
                         crate::managed::record_invite_endpoint(db, id, member, dev_id, now)?;
+                        crate::exchange::forget_invite(db, invite)?;
                         member
                     } else {
                         changed(db.execute("UPDATE pending SET denied=1,display='' WHERE id=?", [id])?)?;
@@ -463,6 +478,7 @@ impl Session<'_> {
                     crate::managed::record_device_revoked(db, target)?;
                     crate::private::forget_device(db, target)?;
                     crate::account::device_revoked(db, target)?;
+                    crate::channel_prefs::forget_signer(db, "id=?", target)?;
                     target
                 }
                 SetAdmin { member, admin } => {
@@ -572,11 +588,15 @@ impl Session<'_> {
                     saved
                 }
             };
+            if let Some(key) = bound {
+                crate::exchange::forget_applicant(db, key.as_bytes().as_slice())?;
+            }
             if invalidates_enrollment {
                 prune(db, 0)?;
                 crate::devices::prune(db, 0)?;
             }
             db.execute("UPDATE space SET revision=?", [stored_revision])?;
+            crate::visibility::prune(db, next)?;
             if owner_moved {
                 crate::genesis::set_owner_term(db, next)?;
                 let (previous, successor, acceptance, accepting) = transfer.ok_or(Denied)?;
@@ -597,9 +617,6 @@ impl Session<'_> {
                 "INSERT INTO receipts VALUES(?,?,?,?,?)",
                 params![key, op, intent, result, stored_revision],
             )?;
-            if let Some(limits) = limits {
-                limits.check(db)?;
-            }
             Ok(Receipt {
                 group: self.group,
                 id: result,
@@ -695,14 +712,6 @@ pub(crate) fn disable_orphans(db: &Connection) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn capacity(db: &Connection, query: &str, max: usize) -> Result<()> {
-    let count: i64 = db.query_row(query, [], |r| r.get(0))?;
-    if usize::try_from(count).map_err(|_| crate::Error::Invalid)? >= max {
-        return Err(Limit.into());
-    }
-    Ok(())
-}
-
 pub(super) fn new_key(db: &Connection, key: PublicKey) -> Result<()> {
     let used: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM devices WHERE pub=?1
@@ -738,7 +747,6 @@ fn save_channel(db: &Connection, actor: Id, current: Option<Id>, spec: Selection
         db.execute("DELETE FROM channel_bots WHERE channel_id=?", [channel])?;
         channel
     } else {
-        capacity(db, "SELECT count(*) FROM channels", MAX_CHANNELS)?;
         let channel = random_id()?;
         db.execute(
             "INSERT INTO channels(id,name,is_general,creator) VALUES(?,?,0,?)",

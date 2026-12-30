@@ -770,37 +770,28 @@ fn the_mention_head_separates_catch_up_from_live_mentions() {
 }
 
 #[test]
-fn storage_admission_counts_annotations_mentions_and_receipts() {
+fn usage_counts_annotations_mentions_and_receipts_past_any_budget() {
     use spaces_store::GroupLimits;
     let a = atlas();
     let build = a
         .store
         .bot(&proof(a.group, &key(BUILD), Login::Bot))
         .unwrap();
-    let limits = |version, max_bytes| GroupLimits {
-        version,
-        max_people: 10,
-        max_bytes,
-        read_only: false,
-    };
     let used = || a.store.usage(a.group).unwrap().logical_bytes;
     a.grant(a.build, 30);
     let start = used();
     let (raw, meta) = a.signed(a.message(JO, a.general, 1), JO, vec![a.build], None);
     let meta = meta.unwrap();
     let base = 169 + raw.len() as u64;
-    // The base message alone fits, but not with its annotation and mention.
-    a.store
-        .set_limits(a.group, limits(1, start + base))
-        .unwrap();
-    assert!(matches!(
-        a.person(JO).send_with(&raw, Some(&meta), 1),
-        Err(Policy(Limit))
-    ));
-    assert_eq!(a.person(MINA).history(a.general, None, 12).unwrap().head, 0);
-    assert_eq!(used(), start);
-
-    a.store.set_limits(a.group, limits(2, 1 << 20)).unwrap();
+    // A budget of only the base message, frozen: the annotated message and
+    // the bot's reply are still kept, and counted in full.
+    let tiny = GroupLimits {
+        version: 1,
+        max_people: 1,
+        max_bytes: start + base,
+        read_only: true,
+    };
+    a.store.set_limits(a.group, tiny).unwrap();
     a.person(JO).send_with(&raw, Some(&meta), 1).unwrap();
     // Message, annotation (message and bot IDs plus its bytes) and one mention.
     let annotated = start + base + 32 + meta.len() as u64 + 40;
@@ -811,6 +802,7 @@ fn storage_admission_counts_annotations_mentions_and_receipts() {
     let cost = 169 + reply.len() as u64 + 32 + reply_meta.len() as u64 + 80;
     build.send(&reply, &reply_meta, Some([1; 16]), 1).unwrap();
     assert_eq!(used(), annotated + cost);
+    assert_eq!(a.store.limits(a.group).unwrap(), Some(tiny));
 }
 
 // ---- Roles and the `answer` right (permissions plan, stage 3) ----------------

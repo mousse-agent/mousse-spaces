@@ -41,6 +41,7 @@ pub use managed::{
     Initialization, ManagedGrant, ManagedRoster, ManagedStore, RevokeEndpointOutcome, RosterPart,
     Settlement, StageReceipt, StageRequest,
 };
+pub use visibility::Changes as VisibilityChanges;
 mod owner;
 pub use owner::{Commit, Confirm, ConfirmError};
 mod private;
@@ -56,12 +57,15 @@ pub use rights::Answers;
 #[cfg(test)]
 mod disk_full_tests;
 #[cfg(test)]
+mod prune_tests;
+#[cfg(test)]
 mod side_by_side;
 mod unread;
 pub use retention::MAX_DAYS as MAX_RETENTION_DAYS;
 mod usage;
 mod version;
 mod view;
+mod visibility;
 
 pub use apply::{PendingBot, Receipt};
 pub use view::{Bot, Channel, Info, Person, Roster, View};
@@ -412,15 +416,10 @@ impl Service {
             Some((group, intent)) if intent == hash => group,
             Some(_) => return Err(Conflict.into()),
             None => {
+                // Never reserve an unpublished catalog slot for a policy
+                // the file cannot store.
                 if let Some(policy) = limits {
-                    policy.check_initial(&name, &display)?;
-                }
-                if intent.is_some()
-                    && catalog
-                        .query_row("SELECT count(*) FROM groups", [], |r| r.get::<_, i64>(0))?
-                        >= 64
-                {
-                    return Err(Limit.into());
+                    policy.validate()?;
                 }
                 let id = random_id()?;
                 catalog.execute(
@@ -467,7 +466,6 @@ impl Service {
                 seed(&tx, group, actor, op, hash, &name, &display)?;
                 if let Some(policy) = limits {
                     policy.install(&tx)?;
-                    policy.check(&tx)?;
                 }
                 tx.commit()?;
             }

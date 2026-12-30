@@ -13,7 +13,6 @@ use sha2::{Digest, Sha256};
 use unicode_normalization::UnicodeNormalization;
 
 pub type Id = [u8; 16];
-pub const MAX_CHANNELS: usize = 256;
 pub const MAX_LABEL_BYTES: usize = 4096;
 pub const BOT_LOOK_MAX: usize = 64;
 
