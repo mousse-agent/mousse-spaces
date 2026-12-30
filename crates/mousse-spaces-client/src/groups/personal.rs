@@ -371,8 +371,9 @@ pub(super) fn only_me(a: &mut Admission, live: &Snapshot) {
 /// Check the admission against the live roster it was built on. Anything
 /// that names a person, role, join or office not exactly as it is now is
 /// stale: the owner reviews it again.
+/// The name has no length here: an edit keeps the stored name as it is.
 pub(super) fn check(a: &Admission, live: &Snapshot) -> Result<()> {
-    if a.owner != live.owner || a.name.trim().is_empty() || a.name.chars().count() > 64 {
+    if a.owner != live.owner || a.name.trim().is_empty() {
         return Err(INVALID);
     }
     let mut seen = std::collections::BTreeSet::new();
@@ -525,6 +526,8 @@ impl Origin {
 /// A phone reservation's fixed deadline.
 pub(super) const RESERVATION_MS: u64 = 10 * 60 * 1000;
 const LIMIT: Failure = Failure("limit");
+/// Characters in a new admission's name (writer only; see [`start`]).
+const NEW_NAME: usize = 64;
 const STARTED: &str = "('registering','recording','approving','granting')";
 
 struct Row {
@@ -1000,6 +1003,12 @@ async fn start<P: Ports>(
         return Err(STALE);
     }
     check(&add.admission, &live)?;
+    // A new admission's name stays within 64 characters until every reader
+    // takes a longer one: desktop runners refuse it (`validRunner`), and
+    // there is no announcement yet that the owner's devices read more.
+    if add.admission.name.chars().count() > NEW_NAME {
+        return Err(INVALID);
+    }
     // Every new ability starts at Only me: an admission with no grants at
     // all gets `answer` at Only me in its first sealed record, written from
     // the roster just checked; any other is kept as given. Only here, when
