@@ -920,6 +920,14 @@ impl RemoteSession<'_> {
         self.0.roles()
     }
 
+    pub fn roles_after(
+        &self,
+        after: Option<Id>,
+        take: usize,
+    ) -> Result<(Vec<spaces_core::rights::Role>, u64)> {
+        self.0.roles_after(after, take)
+    }
+
     // Private conversations: the server's view of `Session`'s private_* calls.
     pub fn private_list(
         &self,

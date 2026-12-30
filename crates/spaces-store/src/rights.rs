@@ -236,12 +236,21 @@ fn ids(db: &Connection, sql: &str, key: &Id) -> Result<Vec<Id>> {
 
 /// Every role, ordered by ID, with its members ordered by ID.
 pub(crate) fn roles(db: &Connection) -> Result<Vec<Role>> {
+    roles_after(db, None, i64::MAX)
+}
+
+/// At most `take` roles past `after` by ID (keyset), ordered by ID, with
+/// their members ordered by ID.
+pub(crate) fn roles_after(db: &Connection, after: Option<Id>, take: i64) -> Result<Vec<Role>> {
     if !marked(db)? {
         return Ok(Vec::new());
     }
-    let mut q = db.prepare("SELECT id,name FROM roles ORDER BY id")?;
+    let mut q =
+        db.prepare("SELECT id,name FROM roles WHERE id>ifnull(?1,x'') ORDER BY id LIMIT ?2")?;
     let heads = q
-        .query_map([], |r| Ok((r.get::<_, Id>(0)?, r.get::<_, String>(1)?)))?
+        .query_map(params![after, take], |r| {
+            Ok((r.get::<_, Id>(0)?, r.get::<_, String>(1)?))
+        })?
         .collect::<std::result::Result<Vec<_>, _>>()?;
     heads
         .into_iter()
@@ -607,6 +616,22 @@ impl crate::Session<'_> {
                 revision: crate::view::revision(db)?,
                 roles: roles(db)?,
             })
+        })
+    }
+
+    /// At most `take` roles past `after` by ID, and the revision they were
+    /// read at. Members only, as [`Self::roles`].
+    pub fn roles_after(
+        &self,
+        after: Option<Id>,
+        take: usize,
+    ) -> Result<(Vec<spaces_core::rights::Role>, u64)> {
+        self.transaction(rusqlite::TransactionBehavior::Deferred, |db, actor| {
+            if !matches!(actor, crate::Principal::Person { .. }) {
+                return Err(Denied.into());
+            }
+            let take = i64::try_from(take).unwrap_or(i64::MAX);
+            Ok((roles_after(db, after, take)?, crate::view::revision(db)?))
         })
     }
 
