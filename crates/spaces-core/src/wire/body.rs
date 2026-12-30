@@ -121,3 +121,191 @@ impl Body {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::wire::{identity, send_bound, send_fits, Meta};
+    use mousse_net_core::identity::SoftwareKey;
+
+    fn key(n: u8) -> SoftwareKey {
+        SoftwareKey::from_secret_bytes(&[n; 32]).unwrap()
+    }
+
+    /// A body of `n` bytes mixing one-, two- and four-byte characters, so a
+    /// cut at a fixed byte offset would often split one.
+    fn body(n: usize) -> String {
+        let mut s = String::new();
+        let mut i = 0;
+        while s.len() < n {
+            s.push(['a', 'é', '😀', ' '][i % 4]);
+            i += 1;
+        }
+        s
+    }
+
+    fn lead(k: &SoftwareKey, body: &str) -> Vec<u8> {
+        Message {
+            group: [1; 16],
+            channel: [2; 16],
+            id: [3; 16],
+            member: [5; 16],
+            author: k.public_key(),
+            created: 1,
+            text: lead_in(body).unwrap(),
+        }
+        .signed(k)
+        .unwrap()
+    }
+
+    /// The frozen check of a reader from before Stage L: an ordinary message
+    /// of at most `MESSAGE` text bytes.
+    fn old_reader_shows(raw: &[u8]) -> Option<String> {
+        let (m, _) = Message::verify(raw).ok()?;
+        (raw.len() <= MESSAGE + 512 && m.text.len() <= MESSAGE).then_some(m.text)
+    }
+
+    #[test]
+    fn a_short_body_is_an_ordinary_message() {
+        assert_eq!(lead_in(&"x".repeat(MESSAGE)), None);
+        assert!(lead_in(&"x".repeat(MESSAGE + 1)).is_some());
+    }
+
+    #[test]
+    fn the_lead_in_is_a_canonical_bounded_prefix() {
+        for n in [MESSAGE + 1, MESSAGE + 3, 40_000, 1 << 20] {
+            let b = body(n);
+            let l = lead_in(&b).unwrap();
+            assert!(l.len() <= MESSAGE, "{n}");
+            assert!(l.ends_with(CONTINUATION));
+            let prefix = &l[..l.len() - CONTINUATION.len()];
+            assert!(b.starts_with(prefix));
+            // Longest: one more character would not fit.
+            let next = b[prefix.len()..].chars().next().unwrap();
+            assert!(prefix.len() + next.len_utf8() + CONTINUATION.len() > MESSAGE);
+        }
+    }
+
+    /// A long body round-trips between new peers: the reader verifies the
+    /// record against the lead-in and the assembled bytes against the record.
+    /// An older reader verifies the same lead-in and shows the bounded form.
+    #[test]
+    fn a_long_body_round_trips_and_an_old_reader_gets_the_lead_in() {
+        let k = key(4);
+        let b = body(100_000);
+        let raw = lead(&k, &b);
+        let record = Body::for_message(&raw, &b)
+            .unwrap()
+            .signed_with(&k)
+            .unwrap();
+
+        let (m, digest) = Message::verify(&raw).unwrap();
+        let got = Body::verify(&record, &m, digest).unwrap();
+        assert_eq!(got.check(&m.text, b.as_bytes()).unwrap(), b);
+
+        let shown = old_reader_shows(&raw).unwrap();
+        assert!(
+            shown.ends_with(CONTINUATION)
+                && b.starts_with(&shown[..shown.len() - CONTINUATION.len()])
+        );
+    }
+
+    #[test]
+    fn a_record_or_body_that_does_not_match_is_refused() {
+        let k = key(4);
+        let b = body(40_000);
+        let raw = lead(&k, &b);
+        let (m, digest) = Message::verify(&raw).unwrap();
+        let rec = Body::for_message(&raw, &b).unwrap();
+        // A lead-in that is not this body's.
+        let other = body(50_000).replace('a', "b");
+        assert!(Body::for_message(&raw, &other).is_err());
+        // Another signer, another message digest.
+        let stranger = key(8);
+        let forged = Body {
+            author: stranger.public_key(),
+            ..rec.clone()
+        }
+        .signed_with(&stranger)
+        .unwrap();
+        assert!(Body::verify(&forged, &m, digest).is_err());
+        let signed = rec.signed_with(&k).unwrap();
+        assert!(Body::verify(&signed, &m, [0; 32]).is_err());
+        // Assembled bytes that are short, changed or not this lead-in's body.
+        let got = Body::verify(&signed, &m, digest).unwrap();
+        assert!(got.check(&m.text, &b.as_bytes()[1..]).is_err());
+        let mut changed = b.clone().into_bytes();
+        *changed.last_mut().unwrap() ^= 1;
+        assert!(got.check(&m.text, &changed).is_err());
+        // No record for a body that fits one message.
+        let short = Body {
+            length: MESSAGE as u64,
+            ..rec
+        };
+        assert!(short.signed_with(&k).is_err());
+    }
+
+    /// A retry signs the same records again: the identity is the same, so the
+    /// server commits once. Another body is another identity.
+    #[test]
+    fn a_retry_keeps_the_identity_and_another_body_does_not() {
+        let k = key(4);
+        let b = body(40_000);
+        let raw = lead(&k, &b);
+        let (_, digest) = Message::verify(&raw).unwrap();
+        let record = Body::for_message(&raw, &b)
+            .unwrap()
+            .signed_with(&k)
+            .unwrap();
+        let id = |rec: &[u8]| {
+            identity::identity(
+                &digest,
+                &identity::Records::of(None, None, Some(rec), None).unwrap(),
+            )
+        };
+        // The same content under another signature (a platform signer).
+        let mut env = SignedEnvelope::decode(&record).unwrap();
+        env.signature = k.sign_raw(b"another signature");
+        assert_eq!(id(&env.encode()), id(&record));
+        let other = Body {
+            sha256: [9; 32],
+            ..Body::for_message(&raw, &b).unwrap()
+        }
+        .signed_with(&k)
+        .unwrap();
+        assert_ne!(id(&other), id(&record));
+        assert!(identity::Records::of(None, None, Some(&record), None)
+            .unwrap()
+            .extended());
+    }
+
+    /// The `send` frame carries the lead-in, an annotation and the body record,
+    /// and fits the default bound; the body itself would not, so it never rides
+    /// inline and an oversized frame is still refused.
+    #[test]
+    fn the_send_frame_fits_and_the_body_inline_would_not() {
+        let k = key(4);
+        let b = body(1 << 20);
+        let raw = lead(&k, &b);
+        let meta = Meta::for_message(&raw, vec![[6; 16]], None)
+            .unwrap()
+            .signed_with(&k)
+            .unwrap();
+        let record = Body::for_message(&raw, &b)
+            .unwrap()
+            .signed_with(&k)
+            .unwrap();
+        let frame = pack(vec![
+            (1, super::super::bytes(&raw)),
+            (2, super::super::bytes(&meta)),
+            (6, super::super::bytes(&record)),
+            (7, super::super::bytes(&[1; 32])),
+        ]);
+        assert!(send_fits([1; 16], &frame, send_bound(false)));
+        let inline = pack(vec![
+            (1, super::super::bytes(&raw)),
+            (6, super::super::bytes(b.as_bytes())),
+        ]);
+        assert!(!send_fits([1; 16], &inline, send_bound(false)));
+        assert!(!send_fits([1; 16], &inline, send_bound(true)));
+    }
+}
