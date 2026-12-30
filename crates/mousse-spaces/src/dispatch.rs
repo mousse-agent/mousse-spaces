@@ -418,6 +418,25 @@ pub(crate) struct Features {
     pub(crate) long_names: bool,
 }
 
+/// Keep the leading `rows` that fit `budget` bytes encoded, with room for
+/// the page's other fields; at least one. Returns them and, when rows were
+/// left out, the ID of the last one kept: the page's cursor.
+fn fill(rows: Vec<(Id, wire::Value)>, budget: usize) -> (Vec<wire::Value>, Option<Id>) {
+    let mut total = 64;
+    let mut kept = Vec::with_capacity(rows.len());
+    let mut last = None;
+    for (id, row) in rows {
+        let size = mousse_net_core::cbor::encode(&row).len();
+        if !kept.is_empty() && total + size > budget {
+            return (kept, last);
+        }
+        total += size;
+        kept.push(row);
+        last = Some(id);
+    }
+    (kept, None)
+}
+
 impl Features {
     /// Shorten `name` for a client without `long-names-v1`.
     pub(crate) fn shown(&self, name: &mut String) {
@@ -1767,13 +1786,21 @@ impl Engine {
                             .into_iter()
                             .map(|mut b| {
                                 features.shown(&mut b.name);
-                                Map(vec![
+                                let row = Map(vec![
                                     (1, bytes(&b.id)),
                                     (2, Text(b.name)),
                                     (3, bytes(&b.owner)),
-                                ])
+                                ]);
+                                (b.id, row)
                             })
                             .collect();
+                        // A paged reader reads a page that ends early at its
+                        // cursor; an older one gets the whole list or none.
+                        let (rows, cut) = fill(rows, wire::FRAME - 1024);
+                        if cut.is_some() && limit.is_none() {
+                            return Err(UpdateRequired.into());
+                        }
+                        let next = cut.or(next);
                         let mut fields = vec![(1, Array(rows))];
                         fields.extend(next.map(|id: Id| (2, bytes(&id))));
                         fields.extend(limit.map(|_| (3, Uint(revision))));
@@ -2474,6 +2501,8 @@ mod failure_tests {
 
 #[cfg(test)]
 mod long_names_tests;
+#[cfg(test)]
+mod pages_tests;
 #[cfg(test)]
 mod unbounded_tests;
 
