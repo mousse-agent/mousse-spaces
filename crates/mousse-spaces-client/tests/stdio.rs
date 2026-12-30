@@ -10112,3 +10112,93 @@ async fn hello_declares_the_known_abilities_only() {
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
 }
+
+/// A personal bot's about and skills pass the old limits (2,000 UTF-16
+/// units, 256 skills) once every device of the member announced
+/// `bot-text-uncapped`: the desktop declares it in `hello`, the first watch
+/// publishes the record, and saves past the limits go through. A record
+/// past one frame is still `limit`. Before the announcement they are refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bot_text_passes_the_old_limits_once_every_device_announced_it() {
+    let root = Box::leak(Box::new(tempfile::tempdir().unwrap()));
+    let mut store = Service::open(root.path()).unwrap();
+    let g = store.create(&key(3), [1; 16], "Atlas", "Mina").unwrap();
+    local_genesis(&store, g.group, g.owner, 3);
+    let (e, stop, task) = serve(store).await;
+    let profile = tempfile::tempdir().unwrap();
+    let dir = profile.path();
+    #[cfg(unix)]
+    protect(dir, 0o700);
+    provision(dir, &e, 9, &[(g.group, 3)]);
+    let general = hex::encode(g.general);
+    let skills: Vec<Value> = (0..300)
+        .map(|i| json!({"id": format!("s{i}"), "text": "t"}))
+        .collect();
+    let chosen: Vec<String> = (0..300).map(|i| format!("s{i}")).collect();
+    let mut p = Pipe::start(dir);
+    p.hello();
+    let handle = p.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
+    let group = json!({"groupId":handle});
+    let me = p.call("groups.info", &group)["result"]["myMemberId"].clone();
+    let roster = p.call("groups.personal.list", &group)["result"].clone();
+    let add = json!({"groupId":handle,"channelId":general,"mousseBotId":"bot-long",
+        "opId":"add-1","snapshotId":roster["snapshotId"],"rolesVersion":roster["rolesVersion"],
+        "digest":"d".repeat(64),
+        "admission":{"owner":me,"name":"Notes","about":"","skills":skills,"grants":[]}});
+    let added = p.call("groups.personal.add", &add);
+    let bot = added["result"]["botId"].clone();
+    assert!(bot.is_string(), "{added}");
+    let at = json!({"groupId":handle,"botId":bot});
+    let save = |p: &mut Pipe, op: &str, about: &str, skills: &[String]| {
+        let r = p.call("groups.rights.read", &at)["result"].clone();
+        p.call(
+            "groups.rights.save",
+            &json!({"groupId":handle,"opId":op,"expectedVersion":r["version"],"botId":bot,
+                "rolesVersion":r["rolesVersion"],"about":about,"skills":skills,
+                "abilities":[{"abilityId":"answer","version":1,"to":[]}]}),
+        )
+    };
+    // Nothing announced: the old limits hold.
+    let refused = save(&mut p, "save-1", &"語".repeat(2001), &[]);
+    assert_eq!(refused["error"], "invalid_request", "{refused}");
+    let refused = save(&mut p, "save-2", "", &chosen[..257]);
+    assert_eq!(refused["error"], "invalid_request", "{refused}");
+    p.0.stdin.take();
+    p.finish();
+
+    // A desktop whose readers take more declares it; the first watch
+    // announces it in the owner stream.
+    let mut p = Pipe::start(dir);
+    let hello = p.call(
+        "hello",
+        &json!({"version":2,"abilities":["bot-text-uncapped"]}),
+    );
+    assert_eq!(
+        hello["result"]["abilities"],
+        json!(["bot-text-uncapped"]),
+        "{hello}"
+    );
+    let watch = json!({"groupId":handle,"channelIds":[general]});
+    assert!(p.call("groups.watch", &watch)["result"].is_object());
+    p.0.stdin.take();
+    p.finish();
+    // The record stays in the owner stream: a later session, with no watch
+    // running, reads it.
+    let mut p = Pipe::start(dir);
+    p.hello();
+    // Past the old limits (2,001 non-Latin units and 257 skills), then
+    // three times the about and every skill: saved and read back whole.
+    for (op, long, k) in [
+        ("save-3", "語".repeat(2001), 257),
+        ("save-4", "a".repeat(6000), 300),
+    ] {
+        let saved = save(&mut p, op, &long, &chosen[..k]);
+        assert_eq!(saved["result"]["about"], json!(long), "{saved}");
+    }
+    // Still bounded by one frame.
+    let huge = save(&mut p, "save-5", &"語".repeat(20_000), &[]);
+    assert_eq!(huge["error"], "limit", "{huge}");
+    close(p);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}

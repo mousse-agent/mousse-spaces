@@ -473,6 +473,9 @@ pub(super) trait Ports {
     async fn publish(&mut self, op: &str, bot: Id, expected: u64) -> Step<()>;
     /// Whether `bot` is now an active personal bot of this member.
     async fn mine(&mut self, bot: Id) -> Result<bool>;
+    /// Whether every device of this member enrolled now announced
+    /// `bot-text-uncapped` (`abilities`). Any doubt: no.
+    async fn bot_text_uncapped(&mut self) -> bool;
 }
 
 /// Who asked. Each caller's opIds live in their own space: the same opId
@@ -526,7 +529,8 @@ impl Origin {
 /// A phone reservation's fixed deadline.
 pub(super) const RESERVATION_MS: u64 = 10 * 60 * 1000;
 const LIMIT: Failure = Failure("limit");
-/// Characters in a new admission's name (writer only; see [`start`]).
+/// Characters in a new admission's name unless every device announced
+/// `bot-text-uncapped` (writer only; see [`start`]).
 const NEW_NAME: usize = 64;
 const STARTED: &str = "('registering','recording','approving','granting')";
 
@@ -1003,10 +1007,10 @@ async fn start<P: Ports>(
         return Err(STALE);
     }
     check(&add.admission, &live)?;
-    // A new admission's name stays within 64 characters until every reader
-    // takes a longer one: desktop runners refuse it (`validRunner`), and
-    // there is no announcement yet that the owner's devices read more.
-    if add.admission.name.chars().count() > NEW_NAME {
+    // A new admission's name passes 64 characters only when every device
+    // of this member announced it reads more: older desktop runners refuse
+    // a longer name (`validRunner`). Asked only past the old cap.
+    if add.admission.name.chars().count() > NEW_NAME && !ports.bot_text_uncapped().await {
         return Err(INVALID);
     }
     // Every new ability starts at Only me: an admission with no grants at
