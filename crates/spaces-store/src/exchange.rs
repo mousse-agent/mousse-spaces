@@ -1665,7 +1665,7 @@ impl Session<'_> {
                 crate::bots::record(db, a, raw, &actor, digest, seq, integer(now)?, root)?;
             }
             if let (Some(x), Some(raw)) = (&extension, extra.extension) {
-                crate::bots::record_extension(db, x, raw, &actor)?;
+                crate::bots::record_extension(db, x, raw, &actor, root)?;
             }
             crate::identity::record(db, m.id, &digest, &records)?;
             if let Some(files) = &files {

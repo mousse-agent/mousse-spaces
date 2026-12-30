@@ -554,14 +554,17 @@ pub(crate) fn extension_column(db: &Connection) -> Result<&'static str> {
     })
 }
 
-/// Keep a message's mentions extension (`wire::mentions`) and record a
-/// person's mentions in it. The extension is disjoint from the annotation, so
-/// each bot is recorded, and invoked, once per message.
+/// Keep a message's mentions extension (`wire::mentions`) and record its
+/// mentions as [`record`] does the annotation's: a person's all invoke, and
+/// a bot's reply invokes under `root` through the same path. The extension
+/// is disjoint from the annotation, so each bot is recorded, and invoked,
+/// once per message.
 pub(crate) fn record_extension(
     db: &Connection,
     extension: &spaces_core::wire::mentions::Mentions,
     raw: &[u8],
     actor: &Principal,
+    root: Option<Id>,
 ) -> Result<()> {
     // Added with the first extension; `record` made `mentions` already.
     db.execute_batch(
@@ -578,7 +581,10 @@ pub(crate) fn record_extension(
         "INSERT INTO message_mentions VALUES(?,?)",
         params![extension.message, raw],
     )?;
-    if let Principal::Bot(_) = actor {
+    if let Principal::Bot(bot) = actor {
+        if let Some(root) = root {
+            invoke(db, extension.message, &extension.mentions, *bot, root)?;
+        }
         return Ok(());
     }
     for target in &extension.mentions {
@@ -653,27 +659,8 @@ pub(crate) fn record(
             "INSERT INTO bot_receipts VALUES(?,?,?,?,?)",
             params![meta.message, bot, digest, seq, committed],
         )?;
-        let Some(root) = root else {
-            return Ok(());
-        };
-        for target in &meta.mentions {
-            if target == bot || invoked(db, root, *target)? {
-                continue;
-            }
-            asks_table(db)?;
-            // Take the next mention cursor and keep the row only in
-            // `bot_asks`: AUTOINCREMENT never hands that number out again,
-            // and a build that reads only `mentions` never sees it.
-            db.execute(
-                "INSERT INTO mentions(message,bot) VALUES(?,?)",
-                params![meta.message, target],
-            )?;
-            let seq = db.last_insert_rowid();
-            db.execute("DELETE FROM mentions WHERE seq=?", [seq])?;
-            db.execute(
-                "INSERT INTO bot_asks(seq,message,bot,root,caller) VALUES(?,?,?,?,?)",
-                params![seq, meta.message, target, root, bot],
-            )?;
+        if let Some(root) = root {
+            invoke(db, meta.message, &meta.mentions, *bot, root)?;
         }
         return Ok(());
     }
@@ -681,6 +668,33 @@ pub(crate) fn record(
         db.execute(
             "INSERT INTO mentions(message,bot) VALUES(?,?)",
             params![meta.message, target],
+        )?;
+    }
+    Ok(())
+}
+
+/// Record a bot's reply `message` naming `targets` (from its annotation or
+/// its mentions extension) as invocations under `root`: each bot at most
+/// once per root, never a bot the root itself named (in either record), and
+/// never the replying bot `caller`. A skipped one stays in the signed record.
+fn invoke(db: &Connection, message: Id, targets: &[Id], caller: Id, root: Id) -> Result<()> {
+    for target in targets {
+        if *target == caller || invoked(db, root, *target)? {
+            continue;
+        }
+        asks_table(db)?;
+        // Take the next mention cursor and keep the row only in `bot_asks`:
+        // AUTOINCREMENT never hands that number out again, and a build that
+        // reads only `mentions` never sees it.
+        db.execute(
+            "INSERT INTO mentions(message,bot) VALUES(?,?)",
+            params![message, target],
+        )?;
+        let seq = db.last_insert_rowid();
+        db.execute("DELETE FROM mentions WHERE seq=?", [seq])?;
+        db.execute(
+            "INSERT INTO bot_asks(seq,message,bot,root,caller) VALUES(?,?,?,?,?)",
+            params![seq, message, target, root, caller],
         )?;
     }
     Ok(())
@@ -715,7 +729,8 @@ pub(crate) fn asks_table(db: &Connection) -> Result<()> {
 }
 
 /// Whether `bot` was already invoked under `root`: named by the root itself
-/// or by a reply that descends from it.
+/// (in its annotation or its extension, both kept in `mentions`) or by a
+/// reply that descends from it.
 fn invoked(db: &Connection, root: Id, bot: Id) -> Result<bool> {
     let named: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM mentions WHERE message=? AND bot=?)",
