@@ -110,6 +110,12 @@ pub const OLD_HELLO_NAMES: usize = 16;
 /// `mentions` row field 8). A server echoes it only once every part of Stage W
 /// is in; a client writes over an old cap only on a connection that got it.
 pub const FEATURE_UNBOUNDED: &str = "unbounded-v1";
+/// Declared by a client whose host reads names past the old writer limits
+/// (120 characters, 64 for roles) and directory pages shorter than their
+/// limit that still end at their cursor. `unbounded-v1` does not imply it:
+/// clients that declare that one still refuse such names. A server sends
+/// such a name only to a connection that declared this.
+pub const FEATURE_LONG_NAMES: &str = "long-names-v1";
 pub type Hash = [u8; 32];
 #[derive(Debug, thiserror::Error)]
 #[error("invalid_record")]
