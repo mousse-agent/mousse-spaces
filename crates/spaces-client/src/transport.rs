@@ -877,7 +877,8 @@ pub(crate) mod names {
     /// `hello-names-v1`. A new name joins the end, after these in this order
     /// (docs/groups-wire-caps.md section 3): `unbounded-v1`,
     /// `device-request-pages`, the watch-changes feature, `long-body-v1`,
-    /// `files-v1`, `reactions-v1`, `sealed-unbounded-v1`, `sealed-long-v1`.
+    /// `files-v1`, `reactions-v1`, `long-names-v1` (only for a host that
+    /// opted in, [`ORDER_LONG_NAMES`]), `sealed-unbounded-v1`, `sealed-long-v1`.
     pub(crate) const ORDER: &[&str] = &[
         wire::FEATURE_RETENTION_FLOOR,
         wire::FEATURE_LIVE_ANNOTATIONS,
@@ -895,6 +896,32 @@ pub(crate) mod names {
         wire::reactions::FEATURE_REACTIONS,
     ];
 
+    /// [`ORDER`] and `long-names-v1`, for a host that reads long names.
+    pub(crate) const ORDER_LONG_NAMES: &[&str] = &[
+        wire::FEATURE_RETENTION_FLOOR,
+        wire::FEATURE_LIVE_ANNOTATIONS,
+        wire::FEATURE_DEVICE_ADDED_AT,
+        wire::FEATURE_READ_SYNC,
+        wire::FEATURE_INACTIVE_BOTS,
+        wire::FEATURE_LIVE_REAUTH,
+        wire::FEATURE_WATCH_RESUME,
+        wire::FEATURE_ROLES,
+        wire::FEATURE_PRIVATE,
+        wire::FEATURE_PERSONAL,
+        wire::FEATURE_UNBOUNDED,
+        wire::FEATURE_DEVICE_REQUEST_PAGES,
+        wire::FEATURE_WATCH_CHANGES,
+        wire::reactions::FEATURE_REACTIONS,
+        wire::FEATURE_LONG_NAMES,
+    ];
+
+    /// Set once this process's host reads long names (`declare_long_names`).
+    static LONG_NAMES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+    pub(crate) fn declare_long_names() {
+        LONG_NAMES.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
     #[cfg(feature = "test-hooks")]
     thread_local! {
         static TEST_ORDER: std::cell::Cell<Option<&'static [&'static str]>> =
@@ -908,13 +935,22 @@ pub(crate) mod names {
         TEST_ORDER.set(order);
     }
 
-    /// The names this connection declares: always [`ORDER`] outside tests.
+    /// The names this connection declares: [`ORDER`], or
+    /// [`ORDER_LONG_NAMES`] once the host reads long names.
     pub(crate) fn order() -> &'static [&'static str] {
         #[cfg(feature = "test-hooks")]
         if let Some(order) = TEST_ORDER.get() {
             return order;
         }
-        ORDER
+        chosen(LONG_NAMES.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    pub(crate) fn chosen(long_names: bool) -> &'static [&'static str] {
+        if long_names {
+            ORDER_LONG_NAMES
+        } else {
+            ORDER
+        }
     }
 
     /// A `hello` answered with a verified challenge.
@@ -1207,6 +1243,19 @@ mod tests {
         }
         let (hellos, _) = negotiate_with(names::ORDER, Fake::BeforeNames).await;
         assert_eq!(hellos, [Some(names::ORDER.len()), None]);
+    }
+
+    /// `long-names-v1` is [`names::ORDER`] plus one name at the end, and
+    /// still reaches old servers in the first `hello`.
+    #[test]
+    fn long_names_only_add_one_name_at_the_end() {
+        let (last, rest) = names::ORDER_LONG_NAMES.split_last().unwrap();
+        assert_eq!(*last, spaces_core::wire::FEATURE_LONG_NAMES);
+        assert_eq!(rest, names::ORDER);
+        assert!(!names::ORDER.contains(last));
+        assert!(names::ORDER_LONG_NAMES.len() <= spaces_core::wire::OLD_HELLO_NAMES);
+        assert_eq!(names::chosen(false), names::ORDER);
+        assert_eq!(names::chosen(true), names::ORDER_LONG_NAMES);
     }
 
     #[tokio::test]
