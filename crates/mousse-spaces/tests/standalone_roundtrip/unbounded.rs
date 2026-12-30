@@ -363,9 +363,13 @@ async fn a_bots_reply_naming_40_bots_reaches_each_once_with_its_root_only() {
         let origin = row.ask.as_ref().unwrap();
         assert_eq!((origin.caller, origin.root.id), (caller, ask.id()));
         assert!(row.row.files.is_none());
-        assert!(asked.file_read(general, ask.id(), 0, 0).await.is_err());
         let history = asked.history(general, None).await.unwrap();
         assert!(history.rows.iter().all(|r| r.files.is_none()), "bot {n}");
+        // Last on this session: the server closes it after a refusal.
+        assert!(matches!(
+            asked.file_read(general, ask.id(), 0, 0).await,
+            Err(Error::Denied)
+        ));
     }
 
     // A person's message naming all 40 with a file: fields 8 and 10.
