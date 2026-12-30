@@ -9,9 +9,6 @@ publish = false
 workspace = true
 
 [features]
-# Offer files before the format floor exists (`files_floor_available`), for
-# tests only. Enabled by dev-dependencies, never in a release build.
-files-unfloored = []
 # A stand-in for the Mousse Net account checks, for tests only
 # (TODO(mousse-net#231)). Never in a release build.
 test-verifier = []
