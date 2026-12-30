@@ -26,10 +26,11 @@
 //! - Expiry. Rows older than 90 days by this device's clock are not shown.
 //!   They are not erased (an owner stream can't be), and without trusted
 //!   time the clock is this device's own.
-//! - A receipt is written with up to [`READERS`] readers; a larger audience
-//!   is `limit`. Older devices refuse more, so the write cap stays until
-//!   every reader accepts more. Reading accepts any number: a receipt is
-//!   bounded by the owner entry size, not by a reader count.
+//! - A receipt is written with up to [`READERS`] readers and [`BOTS`] bot
+//!   IDs; more is `limit`. Older devices refuse more, so the write caps stay
+//!   until every device of this owner announces `receipts-uncapped`
+//!   (`abilities`, 8.1a), and then a receipt is bounded only by the owner
+//!   entry size. Reading accepts any number of either.
 use super::policy::{PlaceKind, PolicyState};
 use super::requests::Appended;
 use crate::{Failure, Result, INVALID};
@@ -44,6 +45,7 @@ const INTENT: &[u8] = b"mousse-groups-receipt-v0";
 const KIND: &str = "receipt";
 pub(crate) const PAGE: usize = 50;
 pub(crate) const READERS: usize = 256;
+pub(crate) const BOTS: usize = 3;
 const LIFETIME: u64 = 90 * 86_400_000;
 
 const ID_CONFLICT: Failure = Failure("id_conflict");
@@ -103,7 +105,7 @@ fn token(s: &str) -> bool {
 }
 
 /// Exactly the receipt shapes the desktop reader accepts, and nothing else.
-/// Any number of readers: the write cap is [`writable`]'s.
+/// Any number of readers and bot IDs: the write caps are [`within_old_caps`].
 fn valid(r: &Receipt) -> Result<()> {
     let unique = |v: &[String]| {
         let mut s = v.to_vec();
@@ -123,7 +125,7 @@ fn valid(r: &Receipt) -> Result<()> {
     .iter()
     .all(|s| token(s))
         && hex32(&r.asker_id)
-        && (1..=3).contains(&r.bot_ids.len())
+        && !r.bot_ids.is_empty()
         && r.bot_ids.iter().all(|b| hex32(b))
         && unique(&r.bot_ids)
         && ABILITIES.contains(&r.ability.as_str())
@@ -140,14 +142,10 @@ fn valid(r: &Receipt) -> Result<()> {
     Ok(())
 }
 
-/// A receipt this device may write: older devices refuse a page with more
-/// than [`READERS`] readers.
-fn writable(r: &Receipt) -> Result<()> {
-    valid(r)?;
-    if r.readers.len() > READERS {
-        return Err(LIMIT);
-    }
-    Ok(())
+/// Whether a receipt passes the caps older devices read: at most
+/// [`READERS`] readers and [`BOTS`] bot IDs.
+fn within_old_caps(r: &Receipt) -> bool {
+    r.readers.len() <= READERS && r.bot_ids.len() <= BOTS
 }
 
 pub(crate) fn intent(group: &str, request: &str, step: &str) -> Hash {
@@ -171,15 +169,21 @@ pub(crate) trait Ports {
     /// The verified current policy state for this reader, or `cannot_check`.
     async fn current(&mut self) -> Result<PolicyState>;
     fn now(&self) -> Result<u64>;
+    /// Whether every device of this owner announces `receipts-uncapped`.
+    async fn uncapped(&mut self) -> bool;
 }
 
 /// `groups.owner.receipt`: record one receipt. Answers `{}`.
 pub(crate) async fn record<P: Ports>(p: &mut P, input: &str) -> Result<Value> {
     let r: Receipt = crate::object(input)?;
-    writable(&r)?;
+    valid(&r)?;
     // Only a bot this profile runs leaves a receipt in its owner's stream.
     if !r.bot_ids.iter().any(|b| p.runs(b).unwrap_or(false)) {
         return Err(NOT_AVAILABLE);
+    }
+    // Past the old caps only when every device of this owner reads it.
+    if !within_old_caps(&r) && !p.uncapped().await {
+        return Err(LIMIT);
     }
     let key = intent(&r.group_id, &r.request_id, &r.step);
     let want = r.clone();
@@ -484,6 +488,12 @@ impl Ports for Native<'_> {
         };
         Ok(super::policy::state(&mut source, &self.handle).await?.0)
     }
+    async fn uncapped(&mut self) -> bool {
+        // Any doubt (no seal key, no connection, a stream that can't be
+        // read) keeps the old caps.
+        let ability = super::abilities::RECEIPTS_UNCAPPED;
+        super::abilities::uncapped_in(&mut *self.profile, &self.handle, ability).await
+    }
 }
 
 impl Native<'_> {
@@ -561,6 +571,7 @@ mod tests {
         lose: bool,
         not_mine: bool,
         policy: Option<PolicyState>,
+        uncapped: bool,
     }
 
     fn policy() -> PolicyState {
@@ -658,6 +669,9 @@ mod tests {
         fn now(&self) -> Result<u64> {
             Ok(self.now)
         }
+        async fn uncapped(&mut self) -> bool {
+            self.uncapped
+        }
         async fn current(&mut self) -> Result<PolicyState> {
             Ok(self.policy.clone().unwrap_or_else(policy))
         }
@@ -711,13 +725,35 @@ mod tests {
         hidden_asker["readers"] = json!([ME]);
         let mut many = receipt("s1", "read");
         many["botIds"] = json!([BOT, KIM, ME, "dddddddddddddddddddddddddddddddd"]);
-        for bad in [with_text, sent, hidden_asker, many] {
+        // Malformed bot IDs stay `invalid_request`, past the caps or not.
+        let with_bots = |ids: Value| {
+            let mut r = receipt("s1", "read");
+            r["botIds"] = ids;
+            r
+        };
+        let repeated = with_bots(json!([BOT, BOT]));
+        let repeated_many = with_bots(json!([BOT, KIM, ME, BOT]));
+        let short = with_bots(json!([BOT, "b0b0"]));
+        let upper = with_bots(json!([BOT.to_uppercase()]));
+        let none = with_bots(json!([]));
+        for bad in [
+            with_text,
+            sent,
+            hidden_asker,
+            repeated,
+            repeated_many,
+            short,
+            upper,
+            none,
+        ] {
             assert_eq!(
                 record(&mut f, &bad.to_string()).await,
                 Err(INVALID),
                 "{bad}"
             );
         }
+        // More than 3 bots before every device announces `receipts-uncapped`.
+        assert_eq!(record(&mut f, &many.to_string()).await, Err(LIMIT));
         assert!(f.entries.is_empty());
     }
 
@@ -837,6 +873,81 @@ mod tests {
             .collect();
         // Not among a wide row's readers: still not shown.
         assert_eq!(ids.len(), 3, "{read}");
+    }
+
+    /// `bots` bot IDs (this profile's first) and `readers` readers (the
+    /// asker and this reader first).
+    fn big(step: &str, bots: usize, readers: usize) -> Value {
+        let mut r = receipt(step, "read");
+        let mut ids = vec![BOT.to_owned()];
+        ids.extend((1..bots).map(|n| format!("{n:032x}")));
+        let mut people = vec![KIM.to_owned(), ME.to_owned()];
+        people.extend((2..readers).map(|n| format!("{n:032x}")));
+        r["botIds"] = json!(ids);
+        r["readers"] = json!(people);
+        r
+    }
+
+    #[test]
+    fn past_the_old_caps_waits_for_every_device_and_commits_once() {
+        let mut f = Fake {
+            now: 10 * DAY,
+            ..Fake::default()
+        };
+        let at_caps = big("s0", BOTS, READERS).to_string();
+        assert_eq!(futures_lite(record(&mut f, &at_caps)), Ok(json!({})));
+        // Until every device announces `receipts-uncapped`: `limit`, unwritten.
+        for (step, bots, readers) in [("s1", BOTS + 1, 2), ("s2", 1, READERS + 1)] {
+            let r = big(step, bots, readers).to_string();
+            assert_eq!(futures_lite(record(&mut f, &r)), Err(LIMIT));
+        }
+        assert_eq!(f.entries.len(), 1);
+        // Once they do, a stale head retries and the receipt goes in once.
+        f.uncapped = true;
+        f.refuse = Some(Appended::Stale);
+        for (step, bots, readers) in [("s1", BOTS + 1, 2), ("s3", 40, 10 * READERS + 2)] {
+            let r = big(step, bots, readers).to_string();
+            assert_eq!(futures_lite(record(&mut f, &r)), Ok(json!({})));
+            assert_eq!(futures_lite(record(&mut f, &r)), Ok(json!({})));
+        }
+        assert_eq!(f.entries.len(), 3);
+        // A device withdraws it, or one is added without it: the next
+        // receipt past the caps is `limit` again, and nothing is written.
+        f.uncapped = false;
+        let lost = big("s7", BOTS + 1, 2).to_string();
+        assert_eq!(futures_lite(record(&mut f, &lost)), Err(LIMIT));
+        assert_eq!(f.entries.len(), 3);
+        f.uncapped = true;
+        // Another outcome for the same step still conflicts.
+        let mut other = big("s3", 40, 10 * READERS + 2);
+        other["result"] = json!("done");
+        assert_eq!(
+            futures_lite(record(&mut f, &other.to_string())),
+            Err(ID_CONFLICT)
+        );
+        // The ability grants no permission: a bot this profile doesn't run
+        // is refused, and a receipt with no bot is invalid.
+        f.not_mine = true;
+        let r = big("s4", 40, 2).to_string();
+        assert_eq!(futures_lite(record(&mut f, &r)), Err(NOT_AVAILABLE));
+        f.not_mine = false;
+        let mut none = big("s5", 1, 2);
+        none["botIds"] = json!([]);
+        assert_eq!(
+            futures_lite(record(&mut f, &none.to_string())),
+            Err(INVALID)
+        );
+        // A full owner stream is still `limit`.
+        f.refuse = Some(Appended::Limit);
+        let r = big("s6", 40, 2).to_string();
+        assert_eq!(futures_lite(record(&mut f, &r)), Err(LIMIT));
+        assert_eq!(f.entries.len(), 3);
+        // The owner reads all three, wide rows included.
+        let read = page(&mut f, None).unwrap();
+        let lines = read["receipts"].as_array().unwrap();
+        assert_eq!(lines.len(), 3, "{read}");
+        assert_eq!(lines[0]["botIds"].as_array().unwrap().len(), 40);
+        assert_eq!(lines[1]["botIds"].as_array().unwrap().len(), BOTS + 1);
     }
 
     #[test]

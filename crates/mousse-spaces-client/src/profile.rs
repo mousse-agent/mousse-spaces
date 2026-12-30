@@ -1442,10 +1442,10 @@ impl Profile {
     }
 
     /// What the host's readers take past old caps (`approvals-uncapped`,
-    /// `bot-text-uncapped`), for a library host (Android); `hello`
-    /// `abilities` does the same over stdio. This device announces the known
-    /// names in each Group's owner stream at that Group's next watch, and
-    /// returns them, sorted. Declare before watching, and only once the
+    /// `bot-text-uncapped`, `receipts-uncapped`), for a library host
+    /// (Android); `hello` `abilities` does the same over stdio. This device
+    /// announces the known names in each Group's owner stream at that
+    /// Group's next watch, and returns them, sorted. Declare before watching, and only once the
     /// host's readers take larger values; declaring again (fewer names
     /// withdraws them) applies at each Group's next watch. Memory only:
     /// declare again after opening the profile.
