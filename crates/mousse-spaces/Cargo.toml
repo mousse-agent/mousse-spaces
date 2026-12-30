@@ -40,9 +40,11 @@ test-keeper = []
 # Echo `unbounded-v1` before all of Stage W is in, for integration tests only.
 # Enabled by dev-dependencies, never in a release build.
 unbounded-preview = []
+# Echo files-v1 before the format floor exists, for tests only.
+files-unfloored = ["spaces-store/files-unfloored"]
 
 [dev-dependencies]
-mousse-spaces = { path = ".", features = ["test-keeper", "unbounded-preview"] }
+mousse-spaces = { path = ".", features = ["test-keeper", "unbounded-preview", "files-unfloored"] }
 spaces-store = { workspace = true, features = ["test-verifier"] }
 spaces-client = { path = "../spaces-client", features = ["test-hooks"] }
 tempfile.workspace = true

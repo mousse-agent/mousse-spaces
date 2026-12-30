@@ -8,6 +8,14 @@ publish = false
 [lints]
 workspace = true
 
+[features]
+# Offer files before the format floor exists (`files_floor_available`), for
+# tests only. Enabled by dev-dependencies, never in a release build.
+files-unfloored = []
+# A stand-in for the Mousse Net account checks, for tests only
+# (TODO(mousse-net#231)). Never in a release build.
+test-verifier = []
+
 [dependencies]
 spaces-core.workspace = true
 mousse-net-core.workspace = true
@@ -18,10 +26,6 @@ thiserror.workspace = true
 rusqlite = { version = "0.38", features = ["bundled"] }
 tempfile.workspace = true
 
-[features]
-# A stand-in for the Mousse Net account checks, for tests only
-# (TODO(mousse-net#231)). Never in a release build.
-test-verifier = []
 
 [target.'cfg(windows)'.dependencies]
 winapi-util = "0.1.11"

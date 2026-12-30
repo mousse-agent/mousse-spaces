@@ -26,6 +26,22 @@ use spaces_core::{
     Error::*,
 };
 
+/// Whether a Group file can be raised to the format floor that keeps
+/// older builds from opening a file with message files (#152, Stage W lane,
+/// which owns the mechanism and its value). Until then no file record is
+/// written outside tests: the server offers `files-v1` only when this is
+/// true. The `files-unfloored` feature, for tests only, says yes.
+pub fn files_floor_available() -> bool {
+    cfg!(feature = "files-unfloored")
+}
+
+/// Raise the Group file to the files format floor, in the transaction that
+/// stores its first file record. A no-op until the W lane's floor lands;
+/// its single call site is [`attach`].
+fn raise_files_floor(_db: &Connection) -> Result<()> {
+    Ok(())
+}
+
 /// An upload with no progress for this long goes (D6).
 pub const UPLOAD_TTL: u64 = 24 * 60 * 60 * 1000;
 
@@ -546,6 +562,7 @@ pub(crate) fn attach(
             params![message.id, integer(idx as u64)?, upload],
         )?;
     }
+    raise_files_floor(db)?;
     db.execute(
         "INSERT INTO message_files VALUES(?,?)",
         params![message.id, files.signed],

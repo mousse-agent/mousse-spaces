@@ -22,6 +22,17 @@ use spaces_store::{FileBytes, RemoteSession, Upload};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
+/// Whether this server offers `files-v1`: only once the store can raise a
+/// Group file to the format floor that keeps older builds out of it
+/// ([`spaces_store::files_floor_available`]).
+pub(crate) fn offered() -> bool {
+    offered_with(spaces_store::files_floor_available())
+}
+
+fn offered_with(floor: bool) -> bool {
+    floor
+}
+
 fn upload_body(up: Upload) -> Vec<u8> {
     pack(vec![
         (1, bytes(&up.id)),
@@ -80,4 +91,15 @@ pub(crate) fn respond(
         "file.read" => read(body, |c, m, i, o| Ok(session.file_read(c, m, i, o, now)?))?,
         _ => return Err(wire::Invalid.into()),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn without_the_format_floor_files_are_not_offered() {
+        assert!(!super::offered_with(false));
+        assert!(super::offered_with(true));
+        // Tests build with `files-unfloored`, so the file tests still run.
+        assert!(super::offered());
+    }
 }
