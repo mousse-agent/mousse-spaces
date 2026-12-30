@@ -34,6 +34,11 @@ pub(crate) enum Mark {
     Private(Id, (u64, u64)),
 }
 
+/// Visible channel IDs a `watch-resume` subscription keeps to tell changes.
+/// Added and removed together are at most twice this, 17 bytes each, well
+/// inside one event frame. Keeping more per watch would not scale.
+pub(crate) const TRACKED: usize = 1024;
+
 /// Encoded event frames with what each moves forward once sent.
 pub(crate) type Events = Vec<(Vec<u8>, Mark)>;
 
@@ -48,9 +53,11 @@ pub(crate) struct Subscription {
     watch_resume: bool,
     /// Round-robin cursor so a busy channel cannot starve later channels.
     next_channel: usize,
-    /// Channels visible to this principal at the last acknowledged revision
-    /// (populated for `watch-resume` subscriptions to compute visibility diffs).
-    visible_channels: BTreeSet<Id>,
+    /// Channels visible to this principal at the last acknowledged revision,
+    /// for a `watch-resume` subscription to tell what was added or removed.
+    /// `None` when there are more than [`TRACKED`]: such a watch is reset on
+    /// the next change instead, and the client lists its channels again.
+    visible_channels: Option<BTreeSet<Id>>,
     /// For a client that reads `private` events: each private conversation
     /// this reader was told of, at (epoch, head). `None` for older clients.
     private: Option<BTreeMap<Id, (u64, u64)>>,
@@ -87,11 +94,13 @@ impl Subscription {
                 removed,
             } => {
                 self.revision = revision;
-                for id in added {
-                    self.visible_channels.insert(id);
+                if let Some(visible) = self.visible_channels.as_mut() {
+                    visible.extend(added);
+                    for id in &removed {
+                        visible.remove(id);
+                    }
                 }
                 for id in &removed {
-                    self.visible_channels.remove(id);
                     if let Some(pos) = self.channels.iter().position(|(c, _)| c == id) {
                         self.channels.remove(pos);
                         if pos < self.last_reads.len() {
@@ -269,9 +278,11 @@ impl Engine {
             heads.push(Map(item));
         }
         let visible_channels = if watch_resume {
-            session.visible_channel_ids()?.into_iter().collect()
+            session
+                .visible_channel_ids(TRACKED)?
+                .map(|ids| ids.into_iter().collect())
         } else {
-            BTreeSet::new()
+            Some(BTreeSet::new())
         };
         // What this reader already knows of: conversations read through
         // their head. Any with an unread reply, also one sent while this
@@ -332,17 +343,16 @@ impl Engine {
         let mut removed_now: BTreeSet<Id> = BTreeSet::new();
         if revision != sub.revision {
             let (added, removed) = if sub.watch_resume {
-                let visible_now: BTreeSet<Id> =
-                    session.visible_channel_ids()?.into_iter().collect();
-                let added: Vec<Id> = visible_now
-                    .difference(&sub.visible_channels)
-                    .copied()
-                    .collect();
-                let removed: Vec<Id> = sub
-                    .visible_channels
-                    .difference(&visible_now)
-                    .copied()
-                    .collect();
+                // More channels than one event can name: start over.
+                let (Some(before), Some(now)) = (
+                    sub.visible_channels.as_ref(),
+                    session.visible_channel_ids(TRACKED)?,
+                ) else {
+                    return Err(super::ResetRequired.into());
+                };
+                let visible_now: BTreeSet<Id> = now.into_iter().collect();
+                let added: Vec<Id> = visible_now.difference(before).copied().collect();
+                let removed: Vec<Id> = before.difference(&visible_now).copied().collect();
                 for id in &removed {
                     removed_now.insert(*id);
                 }

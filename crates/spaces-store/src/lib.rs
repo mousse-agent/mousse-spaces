@@ -52,6 +52,8 @@ pub use rights::Answers;
 #[cfg(test)]
 mod disk_full_tests;
 #[cfg(test)]
+mod prune_tests;
+#[cfg(test)]
 mod side_by_side;
 mod unread;
 pub use retention::MAX_DAYS as MAX_RETENTION_DAYS;

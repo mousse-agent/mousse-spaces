@@ -179,9 +179,10 @@ A member can add another device. On the new device, call
 existing device. It returns a `DeviceRequest` that lasts ten minutes and
 opens no session. On an existing active device of the same member,
 `Client::devices(after, revoked)` lists one page of up to 64 of that member's
-active (or revoked) devices, and up to 64 of its newest open requests. A
-member may have any number of open requests; older ones show as newer ones
-are approved or expire. Follow `next` until absent. Compare
+active (or revoked) devices, and up to 64 of its open requests. A member may
+have any number of open requests: follow `requests_next` with
+`Client::devices_with` to list them all. An older server lists only the
+newest 64. Follow `next` until absent. Compare
 `DeviceRequest::comparison(group, member)` on both devices, then send
 `Action::ApproveDevice { request, applicant }`. The reply carries the new
 device ID. The new key can then `open`. Nobody else can approve, including
@@ -196,6 +197,10 @@ and applicant key at keys 1 and 2 and returns revision and device ID.
 `device.list` takes an optional cursor at key 1 and a revoked flag at key 2.
 It returns `([device], [request], next?)`, where a device is
 `(deviceId, revoked, current)` and a request `(requestId, applicant, expires)`.
+A client that declares `device-request-pages`, when the server echoes it,
+gets up to 64 requests by ID after the optional request cursor at key 3,
+with the next request cursor at key 4. Other clients get the member's 64
+newest requests and no key 4.
 
 ### Checking or cancelling a join
 
@@ -374,7 +379,9 @@ and a retry of a message that already committed still gets its receipt.
 caller's preference, never the Group revision, and replies `{1:muted}`.
 `channel.info` keys 6 and 7 report both. Mutes and other commands share one
 operation ID space per device; pruned mute receipts leave a permanent
-tombstone. A device may make any number of mutes.
+tombstone. A device may make any number of mutes. A device keeps its last
+64 mute receipts and those of the last ten minutes; tombstones last while
+the device can sign, and go when it is revoked or its member removed.
 
 ### Sending messages
 

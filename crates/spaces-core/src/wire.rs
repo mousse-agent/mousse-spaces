@@ -41,6 +41,13 @@ pub const FEATURE_LIVE_ANNOTATIONS: &str = "live-annotations";
 /// Declared in `hello` field 3 by clients that accept optional `addedAt`
 /// timestamps on `device.list` items (field 4).
 pub const FEATURE_DEVICE_ADDED_AT: &str = "device-added-at";
+/// Declared in `hello` field 3, and echoed in `challenge` field 2 by servers
+/// that page `device.list` requests: such a client may send the request
+/// cursor (field 3), and gets the requests by ID after it, at most
+/// [`DEVICE_REQUEST_PAGE`], with the next cursor in field 4.
+pub const FEATURE_DEVICE_REQUEST_PAGES: &str = "device-request-pages";
+/// Open device requests in one `device.list` reply.
+pub const DEVICE_REQUEST_PAGE: u64 = 64;
 /// Declared in `hello` field 3 by clients that accept inactive bot entries
 /// (field 6 set to 1) in `group.roster` bot pages.
 pub const FEATURE_INACTIVE_BOTS: &str = "inactive-bots";
