@@ -9469,3 +9469,56 @@ async fn a_host_opts_in_to_long_names_only_with_long_true() {
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
 }
+
+/// A long name round-trips between peers that read long names: only after
+/// `groups.names` does the bridge write one, and a bridge that did not opt
+/// in reads it shortened.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_long_channel_name_round_trips_only_for_hosts_that_opted_in() {
+    let profile = tempfile::tempdir().unwrap();
+    let dir = profile.path();
+    #[cfg(unix)]
+    protect(dir, 0o700);
+    let (_e, stop, task, _group, _ids) = one_group(dir, 1).await;
+    let long = format!("Plans {}", "\u{1f980}".repeat(300));
+    let create = |p: &mut Pipe, op: &str, name: &str| {
+        let handle = p.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
+        let info = p.call("groups.info", &json!({"groupId":handle}))["result"].clone();
+        let input = json!({"groupId":handle,"opId":op,"expectedRevision":info["revision"],
+            "name":name,"memberIds":[info["myMemberId"]],"botIds":[]});
+        (handle, p.call("groups.channels.create", &input))
+    };
+
+    // Without the opt-in: refused before sending, and the session goes on.
+    let mut p = Pipe::start(dir);
+    p.hello();
+    let (_, refused) = create(&mut p, "long-0", &"n".repeat(121));
+    assert_eq!(refused["error"], "invalid_name", "{refused}");
+    assert!(p.call("groups.list", &json!({}))["result"]["groups"].is_array());
+    p.0.stdin.take();
+    p.finish();
+
+    // With it: written, and read back whole.
+    let mut p = Pipe::start(dir);
+    p.hello();
+    p.call("groups.names", &json!({"long": true}));
+    let (handle, created) = create(&mut p, "long-1", &long);
+    let channel = created["result"]["channelId"].clone();
+    assert!(channel.is_string(), "{created}");
+    let target = json!({"groupId":handle,"channelId":channel});
+    let seen = p.call("groups.channels.info", &target)["result"].clone();
+    assert_eq!(seen["name"], long);
+    p.0.stdin.take();
+    p.finish();
+
+    // A host that did not opt in reads it within the old limit.
+    let mut p = Pipe::start(dir);
+    p.hello();
+    let seen = p.call("groups.channels.info", &target)["result"].clone();
+    assert_eq!(seen["name"], spaces_core::shortened(&long, 120));
+    p.0.stdin.take();
+    p.finish();
+
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}

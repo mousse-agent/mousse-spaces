@@ -66,6 +66,9 @@ pub(crate) struct Transport {
     /// refusals (`spaces_core::wire::account::CODES`) stay named. Any other
     /// request reads them as `access_denied`, as before.
     pub(crate) named: bool,
+    /// The server echoed `long-names-v1`: it sends and takes names past the
+    /// old limits on this connection.
+    pub(crate) server_long_names: bool,
     /// This session asked the server which features it has: without that,
     /// a missing feature says nothing.
     pub(crate) features_asked: bool,
@@ -545,6 +548,7 @@ impl Transport {
             large_commands: false,
             unread_own: false,
             server_unbounded: false,
+            server_long_names: false,
             server_live_reauth: false,
             server_watch_resume: false,
             server_device_request_pages: false,
@@ -587,6 +591,7 @@ impl Transport {
             large_commands: false,
             unread_own: false,
             server_unbounded: false,
+            server_long_names: false,
             server_live_reauth: false,
             server_watch_resume: false,
             server_device_request_pages: false,
@@ -667,6 +672,12 @@ impl Transport {
         t.large_commands = has_feature(spaces_core::wire::FEATURE_LARGE_COMMANDS);
         t.unread_own = has_feature(spaces_core::wire::FEATURE_UNREAD);
         t.server_unbounded = has_feature(spaces_core::wire::FEATURE_UNBOUNDED);
+        t.server_long_names = has_feature(spaces_core::wire::FEATURE_LONG_NAMES);
+        // A longer name only to a server that takes it: any other would
+        // refuse the login and close the socket.
+        if !t.server_long_names && login.within_name_limits().is_err() {
+            return Err(Error::InvalidName);
+        }
         t.group = group;
         let request = random()?;
         let body = proof(&login, &challenge, request)?;

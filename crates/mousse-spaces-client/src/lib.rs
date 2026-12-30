@@ -41,6 +41,7 @@ impl From<Error> for Failure {
             Error::Trust => Self("trust_failed"),
             Error::Limit => FULL,
             Error::Stale => Self("stale_revision"),
+            Error::InvalidName => Self("invalid_name"),
             Error::Busy => Self("busy"),
             Error::Conflict => Self("id_conflict"),
             Error::Pairing => Self("pairing_failed"),

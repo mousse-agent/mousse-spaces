@@ -117,7 +117,7 @@ pub(super) async fn save(profile: &mut Profile, input: &str) -> Result<Value> {
         None => derived_role(&req.group_id, &req.op_id),
     };
     let members = ids(&req.member_ids)?;
-    let name = spaces_core::rights::role_name(&req.name).map_err(|_| Failure("invalid_name"))?;
+    let name = spaces_core::read_label(&req.name).map_err(|_| Failure("invalid_name"))?;
     let request = json!({"kind":"roles.save","expectedVersion":expected,"roleId":hex::encode(role),
         "name":name,"memberIds":members.iter().map(hex::encode).collect::<Vec<_>>()});
     commands::execute(

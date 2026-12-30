@@ -326,8 +326,11 @@ pub(super) async fn create(profile: &mut Profile, input: &str) -> Result<Value> 
         }
         Destination::Hosted(_) => return Err(INVALID),
     };
-    let name = spaces_core::label(&req.name).map_err(|_| Failure("invalid_name"))?;
-    let display = spaces_core::label(&req.display_name).map_err(|_| Failure("invalid_name"))?;
+    // Past the old limits only where the server echoes `long-names-v1`:
+    // spaces-client checks that once connected.
+    let name = spaces_core::read_label(&req.name).map_err(|_| Failure("invalid_name"))?;
+    let display =
+        spaces_core::read_label(&req.display_name).map_err(|_| Failure("invalid_name"))?;
     // The handle names the server it was claimed on, if the profile has it.
     let here: String = profile
         .db
