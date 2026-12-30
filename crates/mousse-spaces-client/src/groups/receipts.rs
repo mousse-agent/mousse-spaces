@@ -134,6 +134,9 @@ const ABILITIES: [&str; 8] = [
     "private_answers",
 ];
 const RESULTS: [&str; 5] = ["read", "done", "refused", "unknown", "sent_with_ok"];
+/// The most bots a receipt names for older readers (`receipts-uncapped`).
+pub const BOTS: usize = 3;
+const LIMIT: Failure = Failure("limit");
 
 /// Desktop `execute.ts` `AbilityReceipt`: content-free.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -194,6 +197,9 @@ pub struct Context {
     pub source_version: String,
     pub position: u64,
     pub now: u64,
+    /// Every device of this member announces `receipts-uncapped`
+    /// (`abilities`): only then may a receipt name more than [`BOTS`] bots.
+    pub uncapped: bool,
 }
 
 /// The intent a receipt is appended under: one per Group and opId.
@@ -210,7 +216,8 @@ pub fn intent(group: &spaces_core::Id, op: &str) -> spaces_core::wire::Hash {
 /// Check a receipt against verified state and make its row, or refuse:
 /// another Group or request, a step not in the chain, a bot this profile no
 /// longer runs (`not_available`), an owner change or versions that moved
-/// (`cannot_check`).
+/// (`cannot_check`), or more than [`BOTS`] bots before every device of this
+/// member reads them (`limit`).
 pub fn row(ctx: &Context, op: &str, r: &AbilityReceipt) -> Result<Row> {
     if !token(op) || op.len() > 128 {
         return Err(INVALID);
@@ -225,9 +232,11 @@ pub fn row(ctx: &Context, op: &str, r: &AbilityReceipt) -> Result<Row> {
         || !ABILITIES.contains(&r.ability.as_str())
         || !RESULTS.contains(&r.result.as_str())
         || r.bot_ids.is_empty()
-        || r.bot_ids.len() > 3
     {
         return Err(INVALID);
+    }
+    if r.bot_ids.len() > BOTS && !ctx.uncapped {
+        return Err(LIMIT);
     }
     // The one bot of this profile's that the request was with.
     let mut mine = r.bot_ids.iter().filter(|b| ctx.bots.contains(b));
@@ -439,6 +448,7 @@ mod store_tests {
             source_version: "sv".into(),
             position: 7,
             now,
+            uncapped: false,
         }
     }
 
@@ -568,6 +578,30 @@ mod store_tests {
         let mut r = receipt("done");
         r.step = "s9".into();
         assert_eq!(row(&ctx(100), "op1", &r).err(), Some(INVALID));
+    }
+
+    #[test]
+    fn more_than_three_bots_wait_for_every_device() {
+        let mut r = receipt("done");
+        r.bot_ids = (0..40).map(|n| format!("b{n}")).collect();
+        let mut c = ctx(100);
+        let three = AbilityReceipt {
+            bot_ids: r.bot_ids[..BOTS].to_vec(),
+            ..r.clone()
+        };
+        assert_eq!(row(&c, "op1", &three).unwrap().bot_id, "b1");
+        assert_eq!(row(&c, "op1", &r).err(), Some(LIMIT));
+        c.uncapped = true;
+        assert_eq!(row(&c, "op1", &r).unwrap().bot_id, "b1");
+        // A device withdraws it, or one is added without it: `limit` again.
+        c.uncapped = false;
+        assert_eq!(row(&c, "op1", &r).err(), Some(LIMIT));
+        c.uncapped = true;
+        // Still one of this profile's bots, and at least one bot.
+        c.bots = vec!["b99".into()];
+        assert_eq!(row(&c, "op1", &r).err(), Some(NOT_AVAILABLE));
+        r.bot_ids.clear();
+        assert_eq!(row(&c, "op1", &r).err(), Some(INVALID));
     }
 
     #[test]
