@@ -580,7 +580,8 @@ away from the person's other devices. Three modes:
   even if no other device of the member ever comes online; a person who uses
   one computer alone keeps access as long as that computer reaches Plus.
   Cost: the server learns the account id and the whole Plus list (every
-  member statement and platform of the account, up to 64 devices), which
+  member statement and platform of the account, however many devices it
+  has: Net lists have no member cap), which
   links the person across Groups and servers, and trusts Plus's key for
   freshness (never for admission); a Plus outage longer than 24 h plus the
   grace suspends the member's account devices in every Group, as it ends
@@ -904,7 +905,8 @@ Settled by §§1-7; listed here only to size the work.
   binding against that list, and only then pins the account and the list's
   checkpoint; every later list is checked for the pinned account. The
   server runs these through `NetVerifier` at the pinned Net revision,
-  tested against Net's `spec/vectors/groups.json`; it reports itself not
+  tested against Net's `spec/vectors/groups.json` (including the positive
+  `groupsDevice` vector) and with a list of 100 computers; it reports itself not
   ready, so nothing is echoed, until account lists of any size follow the
   login (#197).
 
