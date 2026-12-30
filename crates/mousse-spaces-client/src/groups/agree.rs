@@ -287,7 +287,7 @@ pub(crate) async fn term_waits(
         profile,
         handle: handle.to_owned(),
     };
-    let waiting = ports.waiting(handle, bot).await?;
+    let waiting = ports.waiting(handle, bot, None).await?;
     Ok(waiting.iter().any(|a| {
         a["kind"] == "new_group_owner"
             && a["abilityIds"]
@@ -339,8 +339,10 @@ impl Native<'_> {
     }
 }
 
-impl Ports for Native<'_> {
-    async fn live(&mut self, group: &str, bot: &str) -> Result<Live> {
+impl Native<'_> {
+    /// The verified policy state in the Group owner's current term, and the
+    /// owner's stay: [`Ports::live`] without the bot's rights version.
+    async fn live_state(&mut self, group: &str) -> Result<(PolicyState, String)> {
         if group != self.handle {
             return Err(CANNOT_CHECK);
         }
@@ -362,12 +364,20 @@ impl Ports for Native<'_> {
             return Err(CANNOT_CHECK);
         }
         in_term(&mut state, before);
+        Ok((state, access.reader.stay))
+    }
+}
+
+impl Ports for Native<'_> {
+    async fn live(&mut self, group: &str, bot: &str) -> Result<Live> {
+        let (state, owner) = self.live_state(group).await?;
+        // A decision is checked against a version read now, never one kept.
         let read = serde_json::json!({"groupId": group, "botId": bot}).to_string();
         let rights = super::roles::read(self.profile, &read).await?;
         let version = rights["version"].as_u64().ok_or(CANNOT_CHECK)?;
         Ok(Live {
             state,
-            owner: access.reader.stay,
+            owner,
             version,
         })
     }
@@ -460,8 +470,10 @@ impl Native<'_> {
         if rights["personal"] == true {
             let waiting = if rights["canEdit"] == true {
                 // Shown only when it can be checked: an agreement not shown
-                // gives nobody anything.
-                self.waiting(group, bot).await.unwrap_or_default()
+                // gives nobody anything. Judged at the version this read
+                // shows, not one read again.
+                let version = rights["version"].as_u64();
+                self.waiting(group, bot, version).await.unwrap_or_default()
             } else {
                 Vec::new()
             };
@@ -471,14 +483,29 @@ impl Native<'_> {
     }
 
     /// What still waits on this owner for `bot`, after every committed
-    /// decision: desktop `RightAgreement`s.
-    async fn waiting(&mut self, group: &str, bot: &str) -> Result<Vec<Value>> {
+    /// decision: desktop `RightAgreement`s. `version` is the bot's rights
+    /// version from a read made in this same operation; `None` reads it.
+    async fn waiting(
+        &mut self,
+        group: &str,
+        bot: &str,
+        version: Option<u64>,
+    ) -> Result<Vec<Value>> {
         let (_, records) = self.load().await?;
         let decided = settled(group, records)?;
-        let mut live = self.live(group, bot).await?;
-        let answered = agreements::settle(&mut live.state, &live.owner, &decided)?;
-        let versions = [(bot.to_owned(), live.version)].into();
-        let pending = agreements::pending(&live.state, &live.owner, &versions, &answered)?;
+        let (mut state, owner, version) = match version {
+            Some(v) => {
+                let (state, owner) = self.live_state(group).await?;
+                (state, owner, v)
+            }
+            None => {
+                let live = self.live(group, bot).await?;
+                (live.state, live.owner, live.version)
+            }
+        };
+        let answered = agreements::settle(&mut state, &owner, &decided)?;
+        let versions = [(bot.to_owned(), version)].into();
+        let pending = agreements::pending(&state, &owner, &versions, &answered)?;
         Ok(pending
             .into_iter()
             .filter(|p| p.bot_id == bot)

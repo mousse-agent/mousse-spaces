@@ -267,13 +267,44 @@ pub async fn serve_lan_relayed(
     tokio::task::JoinHandle<std::io::Result<()>>,
     Relay,
 ) {
-    use std::net::{Ipv4Addr, SocketAddr};
+    relayed_at(store, ip, std::net::Ipv4Addr::LOCALHOST.into()).await
+}
+
+/// [`serve`] behind a [`Relay`], all on this machine: the relay at
+/// 127.0.0.1 and the server at [::1] on the same port. Its
+/// [`Relay::connections`] counts what a client opens.
+#[allow(dead_code)]
+pub async fn serve_relayed(
+    store: Service,
+) -> (
+    Endpoint,
+    oneshot::Sender<()>,
+    tokio::task::JoinHandle<std::io::Result<()>>,
+    Relay,
+) {
+    let inner = IpAddr::V6(std::net::Ipv6Addr::LOCALHOST);
+    relayed_at(store, Ipv4Addr::LOCALHOST.into(), inner).await
+}
+
+/// A relay at `ip` before a server at `inner` that clients reach as `ip`.
+#[allow(dead_code)]
+async fn relayed_at(
+    store: Service,
+    ip: std::net::IpAddr,
+    inner: std::net::IpAddr,
+) -> (
+    Endpoint,
+    oneshot::Sender<()>,
+    tokio::task::JoinHandle<std::io::Result<()>>,
+    Relay,
+) {
+    use std::net::SocketAddr;
     use tokio::net::TcpListener;
     // The server checks the port that clients name: both listen at the same.
     for _ in 0..20 {
         let listener = TcpListener::bind((ip, 0)).await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let inner = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+        let inner = SocketAddr::new(inner, port);
         if std::net::TcpListener::bind(inner).is_err() {
             continue;
         }
@@ -288,6 +319,8 @@ pub async fn serve_lan_relayed(
 #[allow(dead_code)]
 pub struct Relay {
     plan: std::sync::Arc<std::sync::Mutex<Plan>>,
+    /// Connections accepted from clients so far.
+    accepted: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -308,15 +341,26 @@ impl Relay {
 
     fn start(listener: tokio::net::TcpListener, server: std::net::SocketAddr) -> Self {
         let plan = std::sync::Arc::<std::sync::Mutex<Plan>>::default();
-        let shared = plan.clone();
+        let accepted = std::sync::Arc::<std::sync::atomic::AtomicUsize>::default();
+        let (shared, count) = (plan.clone(), accepted.clone());
         let task = tokio::spawn(async move {
             let mut open = tokio::task::JoinSet::new();
             while let Ok((client, _)) = listener.accept().await {
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 let server = tokio::net::TcpStream::connect(server).await.unwrap();
                 open.spawn(pass(client, server, shared.clone()));
             }
         });
-        Self { plan, task }
+        Self {
+            plan,
+            accepted,
+            task,
+        }
+    }
+
+    /// How many connections clients have opened through this relay.
+    pub fn connections(&self) -> usize {
+        self.accepted.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Hold this answer back, on the next connection that gets that far.
