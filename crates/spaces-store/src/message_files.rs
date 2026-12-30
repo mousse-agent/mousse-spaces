@@ -26,6 +26,20 @@ use spaces_core::{
     Error::*,
 };
 
+/// Whether a Group file can be raised to the format floor that keeps
+/// older builds from opening a file with message files
+/// ([`crate::version::FLOOR_FILES`]): always, now that floors exist. The
+/// server offers `files-v1` only when this is true.
+pub fn files_floor_available() -> bool {
+    true
+}
+
+/// Raise the Group file to the files format floor, in the transaction that
+/// stores its first file record; its single call site is [`attach`].
+fn raise_files_floor(db: &Connection) -> Result<()> {
+    crate::version::raise(db, crate::version::FLOOR_FILES)
+}
+
 /// An upload with no progress for this long goes (D6).
 pub const UPLOAD_TTL: u64 = 24 * 60 * 60 * 1000;
 
@@ -546,6 +560,7 @@ pub(crate) fn attach(
             params![message.id, integer(idx as u64)?, upload],
         )?;
     }
+    raise_files_floor(db)?;
     db.execute(
         "INSERT INTO message_files VALUES(?,?)",
         params![message.id, files.signed],

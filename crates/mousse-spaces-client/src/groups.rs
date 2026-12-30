@@ -19,6 +19,7 @@ mod genesis;
 mod hosted;
 mod join;
 mod servers;
+pub(crate) use files::FileChecks;
 pub use join::preview_hosted_join;
 #[cfg(test)]
 mod approval_trigger_live;
@@ -494,6 +495,15 @@ fn counter(s: &str) -> Result<u64> {
     Ok(n)
 }
 
+/// The signed hashes of the file records on a page, for `groups.files.read`.
+fn remember_files(checks: &mut FileChecks, scope: &str, rows: &[spaces_client::Row]) {
+    for row in rows {
+        if let Some(record) = &row.files {
+            checks.remember(scope, row.message.id, record);
+        }
+    }
+}
+
 fn message_json(row: &spaces_client::Row, include_meta: bool, sent: Option<&&str>) -> Value {
     let mut message = json!({
         "messageId": hex::encode(row.message.id),
@@ -582,6 +592,7 @@ async fn open(profile: &mut Profile, req: Open) -> Result<Value> {
     }
     let mut size = 1 + serde_json::to_vec(&frame).map_err(|_| FULL)?.len();
     let sent = outbox::sent(&profile.db, &client, &group_id, id, asked, &history.rows)?;
+    remember_files(&mut profile.file_checks, &group_id, &history.rows);
     let mut messages = Vec::new();
     for row in history.rows {
         if row.seq <= after.unwrap_or_default() {
@@ -668,6 +679,7 @@ async fn history(profile: &mut Profile, req: Older) -> Result<Value> {
         .map_err(|_| FULL)?
         .len();
     let sent = outbox::sent(&profile.db, &client, &req.group_id, id, asked, &page.rows)?;
+    remember_files(&mut profile.file_checks, &req.group_id, &page.rows);
     let mut messages = Vec::new();
     // Rows arrive newest first. Keep the contiguous run that fits next to `before`.
     for row in page.rows {
@@ -922,8 +934,8 @@ pub(crate) async fn dispatch(profile: &mut Profile, op: Operation, input: &str) 
         Operation::PhonePersonalRevoke => Box::pin(personal_io::phone_revoke(profile, input)).await,
         Operation::PrivateDraftsList => Box::pin(drafts::list(profile, input)).await,
         Operation::PrivateDraftsSave => Box::pin(drafts::save(profile, input)).await,
-        Operation::Open => open(profile, object(input)?).await,
-        Operation::Send => outbox::send(profile, input).await,
+        Operation::Open => Box::pin(open(profile, object(input)?)).await,
+        Operation::Send => Box::pin(outbox::send(profile, input)).await,
         Operation::FilesBegin => Box::pin(files::begin(profile, input)).await,
         Operation::FilesPart => Box::pin(files::part(profile, input)).await,
         Operation::FilesRead => Box::pin(files::read(profile, input)).await,
