@@ -357,3 +357,43 @@ pub(crate) fn history_row(r: spaces_store::Entry, unbounded: bool, files_ok: boo
     }
     Map(row)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::fit;
+    use spaces_core::wire::FRAME;
+
+    /// A page of twelve large rows (message, annotation, extension, root
+    /// message, root annotation and file record each counted) is cut where
+    /// the next row would pass the budget, and paging on from the last kept
+    /// cursor reads every row once, in order.
+    #[test]
+    fn fit_cuts_at_the_budget_and_the_next_page_goes_on_from_there() {
+        // (cursor, bytes): a mix of small rows and rows near a third of a frame.
+        let rows: Vec<(u64, usize)> = (1..=30u64)
+            .map(|c| (c, if c % 3 == 0 { FRAME / 3 } else { 20 * 1024 }))
+            .collect();
+        let size = |r: &(u64, usize)| r.1;
+        let budget = FRAME - 8 * 1024;
+        let mut after = 0;
+        let mut seen = Vec::new();
+        while let Some(start) = rows.iter().position(|r| r.0 > after) {
+            let page: Vec<_> = rows[start..].iter().take(12).copied().collect();
+            let kept = fit(page.clone(), size);
+            assert!(!kept.is_empty());
+            assert_eq!(kept[..], page[..kept.len()]);
+            let used: usize = kept.iter().map(|r| r.1 + 64).sum();
+            assert!(used <= budget || kept.len() == 1);
+            // The next row would not have fit.
+            if let Some(next) = page.get(kept.len()) {
+                assert!(used + next.1 + 64 > budget);
+            }
+            seen.extend(kept.iter().map(|r| r.0));
+            after = kept.last().unwrap().0;
+        }
+        assert_eq!(seen, (1..=30).collect::<Vec<_>>());
+        // One row too large alone still comes, on its own page.
+        let huge = vec![(1u64, FRAME), (2, 10)];
+        assert_eq!(fit(huge, size), [(1, FRAME)]);
+    }
+}
