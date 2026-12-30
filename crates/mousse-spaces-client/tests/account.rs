@@ -65,6 +65,12 @@ fn open(
     Profile::open(root, [id; 16], e.clone(), enrolled).unwrap()
 }
 
+enum Server {
+    Double,
+    Off,
+    Default,
+}
+
 struct World {
     _data: tempfile::TempDir,
     _dirs: Vec<tempfile::TempDir>,
@@ -77,16 +83,30 @@ struct World {
 }
 
 impl World {
+    /// With the Net stand-in, or (`false`) with no account checks at all.
     async fn new(accounts: bool) -> Self {
+        Self::on(if accounts {
+            Server::Double
+        } else {
+            Server::Off
+        })
+        .await
+    }
+
+    async fn on(server: Server) -> Self {
         let data = tempfile::tempdir().unwrap();
         let mut store = Service::open(data.path()).unwrap();
         let atlas = store.create(&key(3), [1; 16], "Atlas", "Mina").unwrap();
-        let (e, stop, _task) = if accounts {
-            Loopback::new()
-                .serve_accounts(store, key(2).public_key())
-                .await
-        } else {
-            serve(store).await
+        let creator = key(2).public_key();
+        let (e, stop, _task) = match server {
+            Server::Double => Loopback::new().serve_accounts(store, creator).await,
+            Server::Off => {
+                Loopback::new()
+                    .serve_verifier(store, creator, Box::new(spaces_store::Unavailable))
+                    .await
+            }
+            // The server's default configuration: the real Net checks.
+            Server::Default => serve(store).await,
         };
         let desk = tempfile::tempdir().unwrap();
         let mut desktop = open(
@@ -502,4 +522,193 @@ async fn suspended_and_revoked_are_the_error_code() {
     );
     let input = json!({"action":"refresh","groupId":handle,"list":b64(&later),"chain":chain()});
     assert_eq!(call(&mut p2, input).await.unwrap_err(), "revoked");
+}
+
+/// The server's default configuration runs the real Net checks and echoes
+/// `account-devices`: a computer of a Plus-signed list links through
+/// `groups.account` end to end, and one the list does not name is refused.
+mod real {
+    use super::*;
+    use mousse_net_core::{
+        account::{
+            fresh::Fresh, key_id, AccountId, AccountKind, DeviceList, EndpointId, KeyLink,
+            ListMember, MemberStatement, Order, SignedMember,
+        },
+        groups_device::{GroupsDevice, SignedGroupsDevice},
+        identity::{IdentitySigner, SoftwareKey},
+        time::UnixTime,
+    };
+    use sha2::{Digest, Sha256};
+
+    const ACCOUNT: [u8; 16] = [0xA1; 16];
+
+    struct Plus {
+        key: SoftwareKey,
+        chain: Vec<Vec<u8>>,
+        list: Vec<u8>,
+        now: u64,
+    }
+
+    fn identity(i: u8) -> SoftwareKey {
+        let mut secret = [0x40; 32];
+        secret[31] = i;
+        SoftwareKey::from_secret_bytes(&secret).unwrap()
+    }
+
+    fn endpoint(i: u8) -> [u8; 16] {
+        let mut e = [0x10; 16];
+        e[15] = i;
+        e
+    }
+
+    impl Plus {
+        /// A list of computers 0..n.
+        fn new(n: u8) -> Self {
+            let key = SoftwareKey::from_secret_bytes(&[0x31; 32]).unwrap();
+            let public = key.public_key();
+            let now = now() / 1000;
+            let chain = vec![KeyLink {
+                signer: key_id(&public),
+                generation: 1,
+                key: public,
+                issued_at: UnixTime(now - 3600),
+                previous_until: UnixTime(now - 3600),
+            }
+            .sign(&key)];
+            let members = (0..n)
+                .map(|i| {
+                    let k = identity(i);
+                    ListMember {
+                        member: SignedMember::sign(
+                            MemberStatement {
+                                account: AccountId(ACCOUNT),
+                                endpoint: EndpointId(endpoint(i)),
+                                plus_key: k.public_key(),
+                                identity: IdentitySigner::public_key(&k),
+                                agreement: k.public_key(),
+                                kind: AccountKind::Computer,
+                                issued_at: UnixTime(now - 600),
+                            },
+                            &k,
+                        )
+                        .unwrap(),
+                        platform: "test".into(),
+                    }
+                })
+                .collect();
+            let list = DeviceList {
+                key_id: key_id(&public),
+                account: AccountId(ACCOUNT),
+                order: Order {
+                    epoch: 1,
+                    sequence: 1,
+                },
+                issued_at: UnixTime(now - 60),
+                not_after: UnixTime(now + 20 * 3600),
+                members,
+            }
+            .sign(&key);
+            Self {
+                key,
+                chain,
+                list,
+                now,
+            }
+        }
+
+        fn binding(&self, i: u8, group: [u8; 16], device: PublicKey) -> String {
+            let k = identity(i);
+            b64(SignedGroupsDevice::sign(
+                GroupsDevice {
+                    account: AccountId(ACCOUNT),
+                    endpoint: EndpointId(endpoint(i)),
+                    identity: IdentitySigner::public_key(&k),
+                    device_key: device,
+                    group,
+                },
+                &k,
+            )
+            .unwrap()
+            .envelope())
+        }
+
+        fn chain(&self) -> Vec<String> {
+            self.chain.iter().map(|l| b64(l)).collect()
+        }
+
+        fn fresh(&self, challenge: [u8; 32], i: u8) -> String {
+            b64(&Fresh {
+                key_id: key_id(&self.key.public_key()),
+                challenge,
+                list_digest: Sha256::digest(&self.list).into(),
+                issued_at: UnixTime(self.now),
+                endpoint: EndpointId(endpoint(i)),
+            }
+            .sign(&self.key))
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn groups_account_links_through_the_real_checks() {
+        let mut w = World::on(Server::Default).await;
+        let plus = Plus::new(3);
+        // The owner's computer 0 registers its device and opens with the list.
+        let input = json!({"action":"register","groupId":w.handle,"tag":hex::encode([10; 16]),
+            "tagKeyId":hex::encode([7; 16]),
+            "binding":plus.binding(0, w.group, key(3).public_key()),
+            "list":b64(&plus.list),"chain":plus.chain()});
+        let reply = call(&mut w.desktop, input).await.unwrap();
+        assert_eq!(
+            reply["freshUntil"],
+            json!((plus.now + 20 * 3600) * 1000 + GRACE)
+        );
+        for (tag, ticket, secret) in [([20u8; 16], TICKET, SECRET), ([21; 16], [32; 16], [33; 32])]
+        {
+            let input = json!({"action":"issue","groupId":w.handle,"tag":hex::encode(tag),
+                "ticketId":hex::encode(ticket),"secret":hex::encode(secret)});
+            call(&mut w.desktop, input).await.unwrap();
+        }
+        let link = |w: &World,
+                    op: &str,
+                    computer: u8,
+                    ticket: [u8; 16],
+                    secret: [u8; 32],
+                    challenge: &Value| {
+            let device = PublicKey::from_sec1(
+                &BASE64URL_NOPAD
+                    .decode(challenge["deviceKey"].as_str().unwrap().as_bytes())
+                    .unwrap(),
+            )
+            .unwrap();
+            let c: [u8; 32] = hex::decode(challenge["challenge"].as_str().unwrap())
+                .unwrap()
+                .try_into()
+                .unwrap();
+            json!({"action":"redeem","operationId":op,"group":hex::encode(w.group),
+                "member":hex::encode(w.desktop_member()),"server":w.fingerprint(),
+                "ticketId":hex::encode(ticket),"secret":hex::encode(secret),
+                "list":b64(&plus.list),"chain":plus.chain(),
+                "binding":plus.binding(computer, w.group, device),
+                "envelope":plus.fresh(c, computer)})
+        };
+        // Computer 1 is on the list: it links.
+        let mut r = w.newcomer();
+        let c = call(&mut r, w.challenge_input("link-1", TICKET))
+            .await
+            .unwrap();
+        let linked = call(&mut r, link(&w, "link-1", 1, TICKET, SECRET, &c))
+            .await
+            .unwrap();
+        assert_eq!(linked["state"], json!("active"));
+        assert_eq!(linked["member"], json!(hex::encode(w.desktop_member())));
+        // Computer 9 is not: refused by name, with a valid proof.
+        let mut x = w.newcomer();
+        let c = call(&mut x, w.challenge_input("link-2", [32; 16]))
+            .await
+            .unwrap();
+        let err = call(&mut x, link(&w, "link-2", 9, [32; 16], [33; 32], &c))
+            .await
+            .unwrap_err();
+        assert_eq!(err, "fresh_proof_invalid");
+    }
 }
