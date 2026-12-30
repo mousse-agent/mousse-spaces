@@ -9579,7 +9579,7 @@ async fn forty_mentions_send_once_and_every_reader_gets_one_merged_list() {
         let ack = p.call("groups.watch", &watch);
         assert_eq!(
             ack["result"]["limits"],
-            json!({"unbounded":true,"longBody":false}),
+            json!({"unbounded":true,"longBody":true}),
             "{ack}"
         );
 
@@ -9646,7 +9646,7 @@ async fn an_old_server_gets_no_send_over_32_mentions() {
         let ack = p.call("groups.watch", &watch);
         assert_eq!(
             ack["result"]["limits"],
-            json!({"unbounded":false,"longBody":false}),
+            json!({"unbounded":false,"longBody":true}),
             "{ack}"
         );
         let send = json!({"groupId":handle,"channelId":general,"clientMessageId":"too-many",
@@ -9721,7 +9721,7 @@ async fn limits_and_their_changes_go_only_to_a_watch_that_asks() {
     let (events, reply) = answer(&mut asking, "groups.watch", &asking_watch);
     assert_eq!(
         reply["result"]["limits"],
-        json!({"unbounded":false,"longBody":false})
+        json!({"unbounded":false,"longBody":true})
     );
     assert!(!capabilities(&events), "nothing changed yet");
 
@@ -9740,7 +9740,7 @@ async fn limits_and_their_changes_go_only_to_a_watch_that_asks() {
     let (events, reply) = answer(&mut asking, "groups.watch", &asking_watch);
     assert_eq!(
         reply["result"]["limits"],
-        json!({"unbounded":true,"longBody":false}),
+        json!({"unbounded":true,"longBody":true}),
         "{reply}"
     );
     assert!(!capabilities(&events), "{events:?}");
@@ -9751,7 +9751,7 @@ async fn limits_and_their_changes_go_only_to_a_watch_that_asks() {
     assert_eq!(
         *changed,
         json!({"ev":"groups.changed","reason":"capabilities","groupId":asking_handle,
-            "limits":{"unbounded":true,"longBody":false},"watchId":watch_id})
+            "limits":{"unbounded":true,"longBody":true},"watchId":watch_id})
     );
     // The watch that did not ask never gets it.
     let (events, _) = answer(&mut plain, "groups.list", &json!({}));
@@ -10198,6 +10198,93 @@ async fn bot_text_passes_the_old_limits_once_every_device_announced_it() {
     // Still bounded by one frame.
     let huge = save(&mut p, "save-5", &"語".repeat(20_000), &[]);
     assert_eq!(huge["error"], "limit", "{huge}");
+    close(p);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+/// Long texts over stdio (`parts-v1`, Stage L, #208). A server without long
+/// bodies gets `limit` before anything is sent and the connection stays up;
+/// once the same server echoes `parts-v1`, an opted-in watch reports
+/// `longBody` and the change, a long text commits once even when sent again,
+/// `groups.open` shows it whole, and an older reader sees the lead-in.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_long_text_round_trips_once_and_old_peers_see_the_lead_in() {
+    let profile = tempfile::tempdir().unwrap();
+    let dir = profile.path();
+    #[cfg(unix)]
+    protect(dir, 0o700);
+    let data = tempfile::tempdir().unwrap();
+    let g = atlas_with_jo(data.path());
+    let server = Loopback::new();
+    let store = || Service::open(data.path()).unwrap();
+    let (e, stop, task) = server
+        .serve_without_parts("127.0.0.1:0".parse().unwrap(), store(), key(2).public_key())
+        .await;
+    let addr = e.address.loopback().unwrap();
+    provision(dir, &e, 9, &[(g.group, 3)]);
+    let general = hex::encode(g.general);
+    let mut body = String::new();
+    while body.len() <= 40_000 {
+        body.push_str("Long line é 😀\n");
+    }
+    let mut p = Pipe::start(dir);
+    p.hello();
+    let handle =
+        answer(&mut p, "groups.list", &json!({})).1["result"]["groups"][0]["groupId"].clone();
+    let watch = json!({"groupId":handle,"channelIds":[general],"limits":true});
+    let send = |id: &str, text: &str| {
+        json!({"groupId":handle,"channelId":general,"clientMessageId":id,"text":text,
+            "mentions":[]})
+    };
+
+    // No long bodies yet: refused locally; the connection still sends.
+    let (_, reply) = answer(&mut p, "groups.watch", &watch);
+    assert_eq!(reply["result"]["limits"]["longBody"], false, "{reply}");
+    assert_eq!(
+        answer(&mut p, "groups.send", &send("long-0", &body)).1["error"],
+        "limit"
+    );
+    let (_, sent) = answer(&mut p, "groups.send", &send("short-1", "Hi"));
+    assert_eq!(sent["result"]["sequence"], "1", "{sent}");
+
+    // The same server comes back with long bodies.
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    let (_, stop, task) = server.serve(addr, store(), key(2).public_key()).await;
+    let (_, reply) = answer(&mut p, "groups.watch", &watch);
+    assert_eq!(reply["result"]["limits"]["longBody"], true, "{reply}");
+    let changed = events_until(&mut p, |e| e["reason"] == "capabilities");
+    assert_eq!(
+        changed.last().unwrap()["limits"],
+        json!({"unbounded":true,"longBody":true})
+    );
+
+    let (_, first) = answer(&mut p, "groups.send", &send("long-1", &body));
+    assert_eq!(first["result"]["sequence"], "2", "{first}");
+    // Sent again (a lost reply): rebuilt from the outbox, the same message.
+    let (_, again) = answer(&mut p, "groups.send", &send("long-1", &body));
+    assert_eq!(again["result"], first["result"]);
+
+    let open = json!({"groupId":handle,"channelId":general,"includeMeta":true});
+    let (_, page) = answer(&mut p, "groups.open", &open);
+    let messages = page["result"]["messages"].as_array().unwrap().clone();
+    assert_eq!(messages.len(), 2, "{page}");
+    assert_eq!(messages[1]["text"], json!(body));
+
+    // An older reader: the bounded lead-in.
+    let mut old = e.clone();
+    old.declare_features = false;
+    let mina = key(3);
+    let mut reader = old.open(&mina, g.group).await.unwrap();
+    let rows = reader.history(g.general, None).await.unwrap().rows;
+    let lead = rows.iter().find(|r| r.seq == 2).unwrap();
+    assert!(lead.body.is_none());
+    let text = &lead.message.text;
+    assert!(text.len() <= spaces_core::wire::MESSAGE);
+    assert!(text.ends_with(spaces_core::wire::body::CONTINUATION));
+    assert!(body.starts_with(&text[..text.len() - spaces_core::wire::body::CONTINUATION.len()]));
+
     close(p);
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();

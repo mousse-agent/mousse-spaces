@@ -503,6 +503,7 @@ impl Server {
                 turns: Default::default(),
                 work: Default::default(),
                 unbounded: true,
+                parts: true,
             }),
             public,
             pin,
@@ -532,6 +533,16 @@ impl Server {
         Arc::get_mut(&mut self.engine)
             .expect("before serving")
             .unbounded = false;
+        self
+    }
+    /// Act as a server from before Stage L: never echo `parts-v1`, so no
+    /// connection sends or reads long bodies and every reader gets lead-ins.
+    /// Integration tests only, like [`Self::without_unbounded_echo`].
+    #[cfg(feature = "test-legacy-server")]
+    pub fn without_parts_echo(mut self) -> Self {
+        Arc::get_mut(&mut self.engine)
+            .expect("before serving")
+            .parts = false;
         self
     }
     /// Tighten or relax the slow-subscriber bounds.
@@ -1763,6 +1774,7 @@ mod tests {
             turns: Default::default(),
             work: Default::default(),
             unbounded: false,
+            parts: true,
         };
         let mut state = State::New;
         let client_id = [9u8; 32];
@@ -1958,6 +1970,7 @@ mod tests {
             turns: Default::default(),
             work: Default::default(),
             unbounded: false,
+            parts: true,
         };
         const KINDS: [&str; 9] = [
             "file.part",
@@ -2044,6 +2057,7 @@ mod tests {
             turns: Default::default(),
             work: Default::default(),
             unbounded: false,
+            parts: true,
         };
         let hello = |names: Vec<Value>| {
             let mut state = State::New;
@@ -2135,6 +2149,7 @@ mod tests {
             turns: Default::default(),
             work: Default::default(),
             unbounded: false,
+            parts: true,
         };
         let ask = |state: &mut State, n: u8, kind: &str, body: Vec<u8>| {
             engine.respond(

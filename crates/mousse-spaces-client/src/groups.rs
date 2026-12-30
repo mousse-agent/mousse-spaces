@@ -513,12 +513,30 @@ fn remember_files(checks: &mut FileChecks, scope: &str, rows: &[spaces_client::R
     }
 }
 
-fn message_json(row: &spaces_client::Row, include_meta: bool, sent: Option<&&str>) -> Value {
+/// The text to show for `row`: a long message's whole body (`parts-v1`),
+/// read and checked against its record, else the message's own text (for a
+/// long one read without `parts-v1`, its bounded lead-in).
+async fn full_text<K: spaces_client::SpaceSigner + ?Sized>(
+    client: &mut spaces_client::Client<'_, K>,
+    row: &spaces_client::Row,
+) -> Result<Option<String>> {
+    if row.body.is_none() || !client.supports_parts() {
+        return Ok(None);
+    }
+    Ok(Some(client.long_text(row).await?))
+}
+
+fn message_json(
+    row: &spaces_client::Row,
+    text: Option<String>,
+    include_meta: bool,
+    sent: Option<&&str>,
+) -> Value {
     let mut message = json!({
         "messageId": hex::encode(row.message.id),
         "sequence": row.seq.to_string(),
         "memberId": hex::encode(row.message.member),
-        "text": row.message.text
+        "text": text.as_deref().unwrap_or(&row.message.text)
     });
     if let Some(token) = sent {
         message["clientMessageId"] = json!(token);
@@ -607,7 +625,8 @@ async fn open(profile: &mut Profile, req: Open) -> Result<Value> {
         if row.seq <= after.unwrap_or_default() {
             break;
         }
-        let message = message_json(&row, req.include_meta, sent.get(&row.seq));
+        let text = full_text(&mut client, &row).await?;
+        let message = message_json(&row, text, req.include_meta, sent.get(&row.seq));
         let with = size
             + serde_json::to_vec(&message).map_err(|_| FULL)?.len()
             + usize::from(!messages.is_empty());
@@ -692,7 +711,8 @@ async fn history(profile: &mut Profile, req: Older) -> Result<Value> {
     let mut messages = Vec::new();
     // Rows arrive newest first. Keep the contiguous run that fits next to `before`.
     for row in page.rows {
-        let message = message_json(&row, req.include_meta, sent.get(&row.seq));
+        let text = full_text(&mut client, &row).await?;
+        let message = message_json(&row, text, req.include_meta, sent.get(&row.seq));
         size += serde_json::to_vec(&message).map_err(|_| FULL)?.len()
             + usize::from(!messages.is_empty());
         if size > crate::FRAME {
@@ -1548,6 +1568,8 @@ pub(crate) async fn watch(profile: &mut Profile, input: &str) -> Result<(Value, 
         .collect();
     // Read before the connection becomes the subscription.
     let unbounded = client.supports_unbounded();
+    // Long bodies (`parts-v1`, Stage L) on this watch's connection.
+    let long_body = client.supports_parts();
     let subscribed = client
         .subscribe_with(spaces_client::SubscribeOptions {
             channels: &opts_channels,
@@ -1588,7 +1610,7 @@ pub(crate) async fn watch(profile: &mut Profile, input: &str) -> Result<(Value, 
     // What this watch's own connection allows (docs/groups-wire-caps.md 9.3),
     // only for a parent that asked: a hint for the composer; the send on its
     // connection decides.
-    let limits = json!({"unbounded": unbounded, "longBody": false});
+    let limits = json!({"unbounded": unbounded, "longBody": long_body});
     if req.limits {
         reply["limits"] = limits.clone();
     }
@@ -1598,9 +1620,9 @@ pub(crate) async fn watch(profile: &mut Profile, input: &str) -> Result<(Value, 
     let mut pending = std::collections::VecDeque::new();
     if req.limits
         && profile
-            .unbounded
-            .insert(req.group_id.clone(), unbounded)
-            .is_some_and(|before| before != unbounded)
+            .limits
+            .insert(req.group_id.clone(), (unbounded, long_body))
+            .is_some_and(|before| before != (unbounded, long_body))
     {
         pending.push_back(json!({"ev":"groups.changed","reason":"capabilities",
             "groupId":req.group_id,"limits":limits}));

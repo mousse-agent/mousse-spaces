@@ -2,7 +2,7 @@
 //! section 6). A text over [`MESSAGE`] goes as its canonical lead-in, a signed
 //! body record, and the body's bytes as one files upload. Readers get the
 //! record with the row and read the bytes with `body.read`.
-use crate::{random, Client, Draft, Error, InFlight, Result};
+use crate::{random, Client, Draft, Error, InFlight, Outline, Result};
 use sha2::{Digest, Sha256};
 use spaces_core::{
     wire::{
@@ -62,6 +62,20 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
     ) -> Result<LongDraft> {
         let lead = lead_in(text).ok_or(Error::Invalid)?;
         let draft = self.prepare_as(id, created, channel, &lead, mentions)?;
+        let record = Body::for_message(&draft.signed, text)?.signed_with(self.device)?;
+        Ok(LongDraft {
+            draft,
+            record,
+            body: text.to_owned(),
+        })
+    }
+
+    /// The same long message again, from its [`Outline`] (the lead-in
+    /// draft's) and the whole text this retry brings along: the same lead-in
+    /// and body record content, so the server answers the first receipt.
+    pub fn rebuild_long(&self, outline: Outline, channel: Id, text: &str) -> Result<LongDraft> {
+        let lead = lead_in(text).ok_or(Error::Invalid)?;
+        let draft = self.rebuild_draft(outline, channel, &lead)?;
         let record = Body::for_message(&draft.signed, text)?.signed_with(self.device)?;
         Ok(LongDraft {
             draft,

@@ -531,9 +531,10 @@ pub struct Profile {
     pub(crate) silent: Vec<Address>,
     /// `groups.changed` notices raised by the last request, written before its reply.
     pub(crate) permission_events: Vec<serde_json::Value>,
-    /// Each Group's last watched `limits.unbounded`, to tell the parent when
-    /// it flips (`groups.changed` reason `capabilities`). Memory only.
-    pub(crate) unbounded: HashMap<String, bool>,
+    /// Each Group's last watched `limits` (`unbounded`, `longBody`), to tell
+    /// the parent when they change (`groups.changed` reason `capabilities`).
+    /// Memory only.
+    pub(crate) limits: HashMap<String, (bool, bool)>,
     /// Each Group's last watched `uncapped` (approvals, bot text), to tell
     /// the parent when it changes (`groups.changed` reason `uncapped`).
     pub(crate) uncapped: HashMap<String, (bool, bool)>,
@@ -1309,10 +1310,10 @@ impl Profile {
             secrets: Held::default(),
             candidates: Held::default(),
             server_candidates: Held::default(),
-            unbounded: HashMap::new(),
             uncapped: HashMap::new(),
             declared: Default::default(),
             announced_in: Default::default(),
+            limits: HashMap::new(),
             silent: Vec::new(),
             permission_events: Vec::new(),
             login_epoch: spaces_client::random::<32>()?,
