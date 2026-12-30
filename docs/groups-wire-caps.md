@@ -43,10 +43,10 @@ the one before it is in.
 | Request chain inside sealed handoffs: values (32), steps (8) | S1 (larger handoff bodies: S2) |
 | Bridge: catch-up more than one page behind | W |
 | Client-local logs: requests (4,096), policy (65,536), handoff (4,096) | R |
-| Approval card text (4,000) and files (10) | now, up to one entry; beyond it, S2 |
+| Approval card text (4,000) and files (10) | owner device ability `approvals-uncapped` (8.1a), up to one entry; beyond it, S2 |
 | Private reply mentions (32) | S1 |
 | Receipt readers (256) and bot IDs (3) | S1 |
-| Personal bot about (2,000) and skills (256) | S1 within one entry; beyond it, S2 |
+| Personal bot name (64), about (2,000) and skills (256) | owner device ability `bot-text-uncapped` (8.1a), up to one entry; beyond it, S2 |
 | Private reply length inside the seal (16 KiB), owner entry size (32 KiB) | S2 |
 | Group bot about / skills (4,096 B / 64) | R (dead check; Group bot descriptions are not stored, decision 8) |
 | Visible names (120 characters), role names (64) | Names stage, `long-names-v1` (section 5, decided: cap, goes) |
@@ -675,6 +675,34 @@ Facts this rests on:
     and can ask for just the current epoch. Without the move, an empty read would return no keys and sending after
     a rekey would fail.
   - Old readers get today's inline forms, or `update_required` when those cannot fit.
+
+### 8.1a Owner device abilities (built first)
+
+Old desktops refuse an approval card past 4,000 characters or 10 files (the whole approvals list fails), a
+personal bot name past 64 characters (the bot stays silent) and an about past 2,000 UTF-16 units (the rights
+sheet fails). The readers are the owner's own devices, and the Rust readers on every pin already take larger
+values. So the gate is per owner, in the owner stream, ahead of the server-stored declarations of 8.1:
+
+- **Record.** Each device appends `{kind: "device.abilities", version: 1, seal, abilities}` to the owner
+  stream `devices.abilities`, sealed like every owner entry. `seal` must be the key that signed the entry's
+  key record, so no device speaks for another. `abilities` is sorted, known names only:
+  `approvals-uncapped` (approval cards) and `bot-text-uncapped` (personal bot name, about and skills).
+- **Who announces.** The desktop declares the abilities in `hello` (`abilities`, version 2) once its readers
+  take larger values; the helper announces the known ones and names them in its reply. A desktop that
+  declares nothing writes nothing. A device writes on a Group's first verified watch in each process, and
+  only when its latest record says something else or was sealed to other devices than the ones enrolled now.
+- **Reading.** A device's latest entry is what it says now: a newer record with fewer abilities withdraws
+  them, and a newer one this device cannot open hides the older one.
+- **The gate.** A writer passes an owner-side cap only when every device enrolled now (`private.devices`
+  lists unrevoked devices) has a latest record listing the ability. Each of these counts as not announcing:
+  no record, a record this device cannot open (sealed before it enrolled), a record from an earlier seal
+  key, or a stream that cannot be read. So a device added without the ability pulls writers back to the old
+  caps until it announces, and revoking it restores them.
+- **Still bounded.** Entries past one `send` frame or one `ENTRY` stay `limit`. An approval card that cannot
+  go out closes at "too long".
+- **Known gap.** A device rolled back to a build that never writes records keeps its last record. 8.1's
+  server-held counters close that gap; until then a desktop never declares an ability its readers would
+  lose on rollback within the same install.
 
 ### 8.2 Rules
 
