@@ -8,6 +8,7 @@ use super::{
     personal::{
         self, AddInput, Member, Origin, Ports, Role, Snapshot, StatusInput, Step, CANNOT_CHECK,
     },
+    private::Session,
     Profile,
 };
 use crate::{Failure, Result, INVALID};
@@ -24,26 +25,37 @@ pub(super) struct Live<'p> {
     pub me: Id,
 }
 
+/// Whether personal bots of Group `scope` are offered on this profile.
+fn visible(profile: &Profile, scope: &str) -> Result<()> {
+    let entry = profile
+        .groups
+        .iter()
+        .find(|g| g.handle == scope)
+        .ok_or(personal::NOT_AVAILABLE)?;
+    // Plus-hosted Groups too, through the member's own hosted session,
+    // and only where a version 2 parent sees them. Admission needs no
+    // bot pass; running the bot afterwards does (`bots.rs` BotConn).
+    if entry.hosted().is_some() && !profile.hosted_visible {
+        return Err(personal::NOT_AVAILABLE);
+    }
+    Ok(())
+}
+
+/// This member's ID, on a server that records bot kinds and keeps roles.
+async fn member_on(client: &mut Session<'_>) -> Result<Id> {
+    if !client.supports_personal() || !client.supports_roles() {
+        return Err(Failure("update_required"));
+    }
+    Ok(client.group_directory().await?.my_member_id)
+}
+
 impl<'p> Live<'p> {
     /// Bound to this member of a self-hosted Group that records bot kinds.
     pub(super) async fn open(profile: &'p mut Profile, scope: &str) -> Result<Self> {
-        let entry = profile
-            .groups
-            .iter()
-            .find(|g| g.handle == scope)
-            .ok_or(personal::NOT_AVAILABLE)?;
-        // Plus-hosted Groups too, through the member's own hosted session,
-        // and only where a version 2 parent sees them. Admission needs no
-        // bot pass; running the bot afterwards does (`bots.rs` BotConn).
-        if entry.hosted().is_some() && !profile.hosted_visible {
-            return Err(personal::NOT_AVAILABLE);
-        }
+        visible(profile, scope)?;
         let me = {
             let mut client = connect(&profile.groups, scope).await?;
-            if !client.supports_personal() || !client.supports_roles() {
-                return Err(Failure("update_required"));
-            }
-            client.group_directory().await?.my_member_id
+            member_on(&mut client).await?
         };
         personal::tables(&profile.db)?;
         Ok(Self {
@@ -163,7 +175,7 @@ fn confirmed_joins(
 /// `RoleMembership { role, stay, join_id }` → `personal::Join`. That source
 /// fails closed without the witness's fresh head (its D6 gap 1). Here no
 /// verified log is available: `cannot_check`, never the server's revision.
-async fn verified_joins(_profile: &mut Profile, _scope: &str) -> Result<Vec<personal::Join>> {
+async fn verified_joins(_scope: &str) -> Result<Vec<personal::Join>> {
     Err(CANNOT_CHECK)
 }
 
@@ -185,67 +197,7 @@ impl Ports for Live<'_> {
     }
     async fn snapshot(&mut self) -> Result<Snapshot> {
         let mut client = connect(&self.profile.groups, &self.scope).await?;
-        if !client.supports_personal() || !client.supports_roles() {
-            return Err(CANNOT_CHECK);
-        }
-        let d = client.group_directory().await?;
-        if d.my_member_id != self.me {
-            return Err(personal::ACCESS_DENIED);
-        }
-        // The verified genesis decides the mode. None, or one the owner or
-        // creating device has moved away from: no verified authority.
-        let genesis = client.genesis_status().await?.ok_or(CANNOT_CHECK)?;
-        if !super::authority::owner_verified(&genesis) {
-            return Err(CANNOT_CHECK);
-        }
-        let list = client.roles().await?;
-        let owner = d
-            .members
-            .iter()
-            .find(|m| m.role == "owner")
-            .ok_or(CANNOT_CHECK)?;
-        // The owner the verified genesis reaches: the creating owner in the
-        // original term, else the active owner after attested transfers.
-        if super::authority::active_owner(&genesis) != Some(owner.id) {
-            return Err(CANNOT_CHECK);
-        }
-        use spaces_core::wire::genesis::Authority;
-        let roles = match genesis.record.authority() {
-            // An older or partial record: neither mode, nothing runs.
-            Authority::Unspecified => return Err(CANNOT_CHECK),
-            // Local mode, as the owner signed it: the Group's one server is
-            // its authority. A join is the server revision at which the
-            // member was last added to the role (`role.list` key 4),
-            // readable by every member.
-            Authority::Local => local_joins(&d.group_id, &list)?,
-            // Keeper mode: only the keeper log's confirmed history, never
-            // the server's revision.
-            Authority::Keepers(_) => {
-                // RELEASE BLOCKER, not a scope decision: an ordinary member
-                // has no verified view of the log's role joins to consent
-                // to (limited-disclosure review). Until then: cannot_check.
-                if !matches!(d.role.as_str(), "owner" | "admin") {
-                    return Err(CANNOT_CHECK);
-                }
-                let verified = verified_joins(self.profile, &self.scope).await?;
-                confirmed_joins(&list, &verified)?
-            }
-        };
-        Ok(Snapshot {
-            group_id: self.scope.clone(),
-            roles_version: list.revision,
-            owner: hex::encode(self.me),
-            group_owner: hex::encode(owner.id),
-            members: d
-                .members
-                .iter()
-                .map(|m| Member {
-                    member_id: hex::encode(m.id),
-                    admin: m.role == "admin",
-                })
-                .collect(),
-            roles,
-        })
+        snapshot_on(&mut client, &self.scope, self.me).await
     }
 
     fn me(&self) -> Id {
@@ -465,11 +417,81 @@ impl Ports for Live<'_> {
 
     async fn mine(&mut self, bot: Id) -> Result<bool> {
         let mut client = connect(&self.profile.groups, &self.scope).await?;
-        let d = client.group_directory().await?;
-        Ok(d.bots
-            .iter()
-            .any(|b| b.id == bot && b.personal && !b.inactive && b.owner_member_id == self.me))
+        mine_on(&mut client, self.me, bot).await
     }
+}
+
+/// Whether `bot` is `me`'s own active personal bot, read on `client`.
+async fn mine_on(client: &mut Session<'_>, me: Id, bot: Id) -> Result<bool> {
+    let d = client.group_directory().await?;
+    Ok(d.bots
+        .iter()
+        .any(|b| b.id == bot && b.personal && !b.inactive && b.owner_member_id == me))
+}
+
+/// The live roster and role joins a decision needs, read on `client`.
+async fn snapshot_on(client: &mut Session<'_>, scope: &str, me: Id) -> Result<Snapshot> {
+    if !client.supports_personal() || !client.supports_roles() {
+        return Err(CANNOT_CHECK);
+    }
+    let d = client.group_directory().await?;
+    if d.my_member_id != me {
+        return Err(personal::ACCESS_DENIED);
+    }
+    // The verified genesis decides the mode. None, or one the owner or
+    // creating device has moved away from: no verified authority.
+    let genesis = client.genesis_status().await?.ok_or(CANNOT_CHECK)?;
+    if !super::authority::owner_verified(&genesis) {
+        return Err(CANNOT_CHECK);
+    }
+    let list = client.roles().await?;
+    let owner = d
+        .members
+        .iter()
+        .find(|m| m.role == "owner")
+        .ok_or(CANNOT_CHECK)?;
+    // The owner the verified genesis reaches: the creating owner in the
+    // original term, else the active owner after attested transfers.
+    if super::authority::active_owner(&genesis) != Some(owner.id) {
+        return Err(CANNOT_CHECK);
+    }
+    use spaces_core::wire::genesis::Authority;
+    let roles = match genesis.record.authority() {
+        // An older or partial record: neither mode, nothing runs.
+        Authority::Unspecified => return Err(CANNOT_CHECK),
+        // Local mode, as the owner signed it: the Group's one server is
+        // its authority. A join is the server revision at which the
+        // member was last added to the role (`role.list` key 4),
+        // readable by every member.
+        Authority::Local => local_joins(&d.group_id, &list)?,
+        // Keeper mode: only the keeper log's confirmed history, never
+        // the server's revision.
+        Authority::Keepers(_) => {
+            // RELEASE BLOCKER, not a scope decision: an ordinary member
+            // has no verified view of the log's role joins to consent
+            // to (limited-disclosure review). Until then: cannot_check.
+            if !matches!(d.role.as_str(), "owner" | "admin") {
+                return Err(CANNOT_CHECK);
+            }
+            let verified = verified_joins(scope).await?;
+            confirmed_joins(&list, &verified)?
+        }
+    };
+    Ok(Snapshot {
+        group_id: scope.to_owned(),
+        roles_version: list.revision,
+        owner: hex::encode(me),
+        group_owner: hex::encode(owner.id),
+        members: d
+            .members
+            .iter()
+            .map(|m| Member {
+                member_id: hex::encode(m.id),
+                admin: m.role == "admin",
+            })
+            .collect(),
+        roles,
+    })
 }
 
 // ---- Operations. ----
@@ -677,8 +699,7 @@ pub const PERSONAL_METHODS: [&str; 10] = [
 
 /// The server's current rights version of a personal bot (`right.read`
 /// key 9). None yet: `cannot_check`, never a guess.
-async fn rights_version(live: &mut Live<'_>, bot: Id) -> Result<u64> {
-    let mut client = connect(&live.profile.groups, &live.scope).await?;
+async fn rights_version_on(client: &mut Session<'_>, bot: Id) -> Result<u64> {
     let read = client.answer_right(bot).await?;
     if !read.personal {
         return Err(CANNOT_CHECK);
@@ -686,40 +707,66 @@ async fn rights_version(live: &mut Live<'_>, bot: Id) -> Result<u64> {
     read.personal_version.ok_or(CANNOT_CHECK)
 }
 
+/// The verified plaintexts of the owner stream "personal", read on
+/// `client` with this device's seal key `seal`.
+async fn sealed_on(
+    client: &mut Session<'_>,
+    scope: &str,
+    seal: SoftwareKey,
+) -> Result<Vec<Vec<u8>>> {
+    if !client.supports_private() {
+        return Err(CANNOT_CHECK);
+    }
+    super::private::enroll_with(&seal, scope, client).await;
+    let place = super::owner_ops::general(client).await?;
+    // A read only: no authority confirms anything here.
+    let mut io = OwnerIo::new(
+        client,
+        scope.to_owned(),
+        seal,
+        place,
+        super::authority::Authority::Unknown,
+    );
+    Ok(io.read(personal::STREAM).await?.1)
+}
+
+/// [`Live::rights`], every phase on `client`. `seal` is this device's seal
+/// key, read before any await (a `&Connection` is not `Send`) and needed
+/// only once the bot is known to be `me`'s.
+async fn rights_on(
+    client: &mut Session<'_>,
+    scope: &str,
+    me: Id,
+    bot: Id,
+    seal: Result<SoftwareKey>,
+) -> Result<(u64, personal::Admission)> {
+    if !mine_on(client, me, bot).await? {
+        return Err(personal::ACCESS_DENIED);
+    }
+    let plains = sealed_on(client, scope, seal?).await?;
+    let (version, body) =
+        super::personal_rights::latest(&plains, &hex::encode(bot))?.ok_or(CANNOT_CHECK)?;
+    // The sealed record and the server's version must be the same one.
+    if rights_version_on(client, bot).await? != version {
+        return Err(CANNOT_CHECK);
+    }
+    Ok((version, body))
+}
+
 impl Live<'_> {
     /// The verified plaintexts of the owner stream "personal".
     async fn sealed(&mut self) -> Result<Vec<Vec<u8>>> {
         let seal = super::private::seal_key(&self.profile.db, &self.scope)?;
         let mut client = connect(&self.profile.groups, &self.scope).await?;
-        if !client.supports_private() {
-            return Err(CANNOT_CHECK);
-        }
-        super::private::enroll(&self.profile.db, &self.scope, &mut client).await;
-        let place = super::owner_ops::general(&mut client).await?;
-        // A read only: no authority confirms anything here.
-        let mut io = OwnerIo::new(
-            &mut client,
-            self.scope.clone(),
-            seal,
-            place,
-            super::authority::Authority::Unknown,
-        );
-        Ok(io.read(personal::STREAM).await?.1)
+        sealed_on(&mut client, &self.scope, seal).await
     }
 
-    /// The owner's own personal bot: its rights version and sealed body.
+    /// The owner's own personal bot: its rights version and sealed body,
+    /// read on one connection.
     async fn rights(&mut self, bot: Id) -> Result<(u64, personal::Admission)> {
-        if !self.mine(bot).await? {
-            return Err(personal::ACCESS_DENIED);
-        }
-        let plains = self.sealed().await?;
-        let (version, body) =
-            super::personal_rights::latest(&plains, &hex::encode(bot))?.ok_or(CANNOT_CHECK)?;
-        // The sealed record and the server's version must be the same one.
-        if rights_version(self, bot).await? != version {
-            return Err(CANNOT_CHECK);
-        }
-        Ok((version, body))
+        let seal = super::private::seal_key(&self.profile.db, &self.scope);
+        let mut client = connect(&self.profile.groups, &self.scope).await?;
+        rights_on(&mut client, &self.scope, self.me, bot, seal).await
     }
 }
 
@@ -744,16 +791,47 @@ pub(super) async fn sealed_rights(
 /// `groups.rights.read` of the owner's own personal bot: the owner
 /// projection of the verified sealed record. Never a server holder list.
 pub(super) async fn owner_read(profile: &mut Profile, group: &str, bot: &str) -> Result<Value> {
-    let id = super::fixed::<16>(bot)?;
-    let mut live = Live::open(profile, group).await?;
-    let (version, body) = live.rights(id).await?;
-    // The live role revision, so the desktop sees a concurrent edit
-    // before it saves.
-    let now = live.snapshot().await?;
-    let roles_version = now.roles_version;
-    let mut read = super::personal_rights::project(group, bot, version, &body, &now.group_owner)?;
-    read["rolesVersion"] = serde_json::json!(roles_version);
-    Ok(read)
+    let read = OwnerRead::prepare(profile, group)?;
+    let mut client = connect(&profile.groups, group).await?;
+    read.run(&mut client, group, bot).await
+}
+
+/// One [`owner_read`] on a connection the caller already holds. What it
+/// needs from the profile is read first, before any await: a `&Connection`
+/// is not `Send`.
+pub(super) struct OwnerRead {
+    seal: Result<SoftwareKey>,
+}
+
+impl OwnerRead {
+    pub(super) fn prepare(profile: &Profile, group: &str) -> Result<Self> {
+        visible(profile, group)?;
+        personal::tables(&profile.db)?;
+        Ok(Self {
+            seal: super::private::seal_key(&profile.db, group),
+        })
+    }
+
+    /// Every phase asks the server again on `client`, and any failure ends
+    /// the read: nothing is kept past it, and no part of a read is returned.
+    pub(super) async fn run(
+        self,
+        client: &mut Session<'_>,
+        group: &str,
+        bot: &str,
+    ) -> Result<Value> {
+        let id = super::fixed::<16>(bot)?;
+        let me = member_on(client).await?;
+        let (version, body) = rights_on(client, group, me, id, self.seal).await?;
+        // The live role revision, so the desktop sees a concurrent edit
+        // before it saves.
+        let now = snapshot_on(client, group, me).await?;
+        let roles_version = now.roles_version;
+        let mut read =
+            super::personal_rights::project(group, bot, version, &body, &now.group_owner)?;
+        read["rolesVersion"] = serde_json::json!(roles_version);
+        Ok(read)
+    }
 }
 
 /// What an answer authorization is decided on.
@@ -1057,7 +1135,10 @@ pub(crate) async fn agree_join(
     let plains = live.sealed().await?;
     let (sealed, mut body) =
         super::personal_rights::latest(&plains, &bot_hex)?.ok_or(CANNOT_CHECK)?;
-    let server = rights_version(&mut live, bot).await?;
+    let server = {
+        let mut client = connect(&live.profile.groups, &live.scope).await?;
+        rights_version_on(&mut client, bot).await?
+    };
     let join = personal::Join {
         role: role.into(),
         stay: stay.into(),
