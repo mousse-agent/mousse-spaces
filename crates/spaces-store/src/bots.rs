@@ -27,6 +27,9 @@ pub struct Mention {
     /// The signed file record (`files-v1`), if the message has files. The
     /// bot reads them with [`BotSession::file_read`].
     pub files: Option<Vec<u8>>,
+    /// The signed body record (`parts-v1`) when the message is a long one;
+    /// its text is then the lead-in.
+    pub body: Option<Vec<u8>>,
     /// Whether its author may ask this bot now. A reply to it is refused
     /// otherwise; with no right saved, always true. For a bot's mention: its
     /// root's author and the calling bot's owner both may.
@@ -352,11 +355,13 @@ impl BotSession<'_> {
             let extension = extension_column(db)?.replace("messages.id", "m.id");
             let record = crate::message_files::record_column(db, "m")?;
             let asked = crate::message_files::record_column_for(db, "m", &actor)?;
+            // A long message's body record (`parts-v1`), last in both selects.
+            let body = crate::message_body::record_column(db, "m")?;
             let asks = if bots && has_table(db, "bot_asks")? {
                 format!(
                     " UNION ALL
                  SELECT k.seq,m.channel,m.seq,m.committed,m.signed,a.signed,m.member,{extension},
-                 {asked},k.root,k.caller
+                 {asked},k.root,k.caller,{body}
                  FROM bot_asks k JOIN messages m ON m.id=k.message
                  JOIN message_meta a ON a.message=m.id WHERE k.bot=?1 AND k.seq>?2"
                 )
@@ -365,7 +370,7 @@ impl BotSession<'_> {
             };
             let mut q = db.prepare(&format!(
                 "SELECT x.seq,m.channel,m.seq,m.committed,m.signed,a.signed,m.member,{extension},
-                 {record},NULL,NULL
+                 {record},NULL,NULL,{body}
                  FROM mentions x JOIN messages m ON m.id=x.message
                  JOIN message_meta a ON a.message=m.id WHERE x.bot=?1 AND x.seq>?2{asks}
                  ORDER BY 1",
@@ -419,6 +424,7 @@ impl BotSession<'_> {
                     extension,
                     in_annotation,
                     files: r.get(8)?,
+                    body: r.get(11)?,
                     allowed,
                     ask,
                 });
