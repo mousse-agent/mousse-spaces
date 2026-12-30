@@ -496,7 +496,7 @@ pub(super) async fn record_receipt(profile: &mut Profile, input: &str) -> Result
     // A retry of a receipt already stored gives the first row, before any
     // re-check against versions that may have moved since (the member pass
     // is still needed to read this member's own stream).
-    {
+    let uncapped = {
         let seal = super::private::seal_key(&profile.db, &handle)?;
         let mut client = connect(&profile.groups, &handle).await?;
         if !client.supports_private() {
@@ -510,7 +510,10 @@ pub(super) async fn record_receipt(profile: &mut Profile, input: &str) -> Result
         {
             return Ok(row);
         }
-    }
+        // Read only when the receipt needs it.
+        req.receipt.bot_ids.len() <= super::receipts::BOTS
+            || super::abilities::uncapped(&mut io, super::abilities::RECEIPTS_UNCAPPED).await
+    };
     let request: Id = hex::decode(&req.receipt.request_id)
         .ok()
         .and_then(|b| b.try_into().ok())
@@ -554,6 +557,7 @@ pub(super) async fn record_receipt(profile: &mut Profile, input: &str) -> Result
         source_version: state.source_version.clone(),
         position,
         now,
+        uncapped,
     };
     let row = super::receipts::row(&ctx, &req.op_id, &req.receipt)?;
     let seal = super::private::seal_key(&profile.db, &handle)?;
