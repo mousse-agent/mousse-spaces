@@ -282,8 +282,8 @@ pub async fn serve_relayed(
     tokio::task::JoinHandle<std::io::Result<()>>,
     Relay,
 ) {
-    use std::net::{Ipv4Addr, Ipv6Addr};
-    relayed_at(store, Ipv4Addr::LOCALHOST.into(), Ipv6Addr::LOCALHOST.into()).await
+    let inner = IpAddr::V6(std::net::Ipv6Addr::LOCALHOST);
+    relayed_at(store, Ipv4Addr::LOCALHOST.into(), inner).await
 }
 
 /// A relay at `ip` before a server at `inner` that clients reach as `ip`.
