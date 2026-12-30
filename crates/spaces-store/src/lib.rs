@@ -57,6 +57,8 @@ pub use rights::Answers;
 #[cfg(test)]
 mod disk_full_tests;
 #[cfg(test)]
+mod long_names_tests;
+#[cfg(test)]
 mod prune_tests;
 #[cfg(test)]
 mod side_by_side;
@@ -67,7 +69,7 @@ mod version;
 mod view;
 mod visibility;
 
-pub use apply::{PendingBot, Receipt};
+pub use apply::{NameRule, PendingBot, Receipt};
 pub use view::{Bot, Channel, Info, Person, Roster, View};
 
 pub use mousse_net_core::identity::SoftwareKey;

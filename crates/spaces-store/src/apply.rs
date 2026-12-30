@@ -11,6 +11,18 @@ use spaces_core::{
     PublicKey, Selection,
 };
 
+/// The name rules a writer's commands get, by what names it reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NameRule {
+    /// The local operator, or a writer that reads names whole: names are
+    /// taken as sent, within the writer limits.
+    Limited,
+    /// A writer the server sends names shortened (no `long-names-v1`):
+    /// within the writer limits, and the shortened form of a longer Group,
+    /// channel or role name sent back keeps the whole name.
+    Shortened,
+}
+
 #[derive(Debug, PartialEq)]
 pub struct Receipt {
     pub group: Id,
@@ -20,6 +32,17 @@ pub struct Receipt {
 
 impl Session<'_> {
     pub fn apply(&self, op: Id, expected: u64, command: Command) -> Result<Receipt> {
+        self.apply_named(op, expected, command, NameRule::Limited)
+    }
+
+    /// [`Self::apply`] under the name rules of `names`.
+    pub(crate) fn apply_named(
+        &self,
+        op: Id,
+        expected: u64,
+        command: Command,
+        names: NameRule,
+    ) -> Result<Receipt> {
         // A rejected or stale decision must not undo observed expiry. Only
         // what expired goes here, by index; the command below still
         // rechecks authority, cleans up after the key it binds and records
@@ -34,7 +57,7 @@ impl Session<'_> {
                 crate::exchange::prune_expired(db, *now, None)
             })?;
         }
-        self.resolve(op, expected, command, false)
+        self.resolve(op, expected, command, false, names)
     }
 
     pub(super) fn resolve(
@@ -43,6 +66,7 @@ impl Session<'_> {
         expected: u64,
         mut command: Command,
         receipt_only: bool,
+        names: NameRule,
     ) -> Result<Receipt> {
         let mode = if receipt_only {
             TransactionBehavior::Deferred
@@ -133,6 +157,10 @@ impl Session<'_> {
                 return Err(Denied.into());
             }
 
+            command.within_name_limits()?;
+            if names == NameRule::Shortened {
+                keep_long_names(db, &mut command)?;
+            }
             let intent = command.intent(expected)?;
             let member_intent = command.member_invite_intent(intent);
             let key = self.key.as_bytes().as_slice();
@@ -865,4 +893,45 @@ impl Session<'_> {
             Ok((rows.collect::<rusqlite::Result<_>>()?, revision))
         })
     }
+}
+
+/// A writer that reads names shortened (no `long-names-v1`) sends back the
+/// shortened form of a longer name when it edits something else about a
+/// Group, channel or role: keep the whole name. Any other name it sends is
+/// taken as it is.
+fn keep_long_names(db: &Connection, command: &mut Command) -> Result<()> {
+    use spaces_core::{read_label, rights::MAX_ROLE_NAME, shortened, MAX_LABEL_CHARS};
+    let (sent, current, limit) = match command {
+        Rename(name) => {
+            let current = db
+                .query_row("SELECT name FROM space", [], |r| r.get::<_, String>(0))
+                .optional()?;
+            (name, current, MAX_LABEL_CHARS)
+        }
+        Update(channel, selection) => {
+            let current = db
+                .query_row("SELECT name FROM channels WHERE id=?", [&*channel], |r| {
+                    r.get::<_, String>(0)
+                })
+                .optional()?;
+            (&mut selection.name, current, MAX_LABEL_CHARS)
+        }
+        SaveRole { role, name, .. } if crate::rights::marked(db)? => {
+            let current = db
+                .query_row("SELECT name FROM roles WHERE id=?", [&*role], |r| {
+                    r.get::<_, String>(0)
+                })
+                .optional()?;
+            (name, current, MAX_ROLE_NAME)
+        }
+        _ => return Ok(()),
+    };
+    if let Some(current) = current {
+        if current.chars().count() > limit
+            && read_label(sent).is_ok_and(|s| s == shortened(&current, limit))
+        {
+            *sent = current;
+        }
+    }
+    Ok(())
 }

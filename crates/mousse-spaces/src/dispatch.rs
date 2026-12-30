@@ -413,6 +413,18 @@ pub(crate) struct Features {
     /// The client declared `unbounded-v1` and this server echoed it: it may
     /// send and is served the mentions extension (Stage W).
     pub(crate) unbounded: bool,
+    /// The client declared `long-names-v1`: it reads names past the old
+    /// limits. Any other gets them [`spaces_core::shortened`].
+    pub(crate) long_names: bool,
+}
+
+impl Features {
+    /// Shorten `name` for a client without `long-names-v1`.
+    pub(crate) fn shown(&self, name: &mut String) {
+        if !self.long_names {
+            *name = spaces_core::shortened(name, spaces_core::MAX_LABEL_CHARS);
+        }
+    }
 }
 
 pub(crate) enum State {
@@ -1010,6 +1022,9 @@ impl Engine {
                             && names
                                 .iter()
                                 .any(|n| matches!(n, Text(t) if t == wire::FEATURE_UNBOUNDED)),
+                        long_names: names
+                            .iter()
+                            .any(|n| matches!(n, Text(t) if t == wire::FEATURE_LONG_NAMES)),
                     },
                     _ => return Err(wire::Invalid.into()),
                 };
@@ -1209,15 +1224,8 @@ impl Engine {
                             return Ok(("ok", body));
                         }
                         if live.purpose == "bot" {
-                            let body = crate::bot::respond(
-                                m.store.bot(grant)?,
-                                kind,
-                                r,
-                                now,
-                                features.floor,
-                                features.roles,
-                                features.unbounded,
-                            )?;
+                            let body =
+                                crate::bot::respond(m.store.bot(grant)?, kind, r, now, features)?;
                             return Ok(("ok", body));
                         }
                         m.store.authorized(grant)?
@@ -1240,15 +1248,7 @@ impl Engine {
                     (Backend::Standalone { store, .. }, None)
                         if matches!(proof.login(), Login::Bot) =>
                     {
-                        let body = crate::bot::respond(
-                            store.bot(proof)?,
-                            kind,
-                            r,
-                            now,
-                            features.floor,
-                            features.roles,
-                            features.unbounded,
-                        )?;
+                        let body = crate::bot::respond(store.bot(proof)?, kind, r, now, features)?;
                         return Ok(("ok", body));
                     }
                     (Backend::Standalone { store, creator, .. }, None) => {
@@ -1321,10 +1321,19 @@ impl Engine {
                                         item.max_read = None;
                                     }
                                 }
+                                for item in &mut page.items {
+                                    features.shown(&mut item.name);
+                                }
                                 *channel_cursor = page.next.map(|id| (id, page.revision));
                                 page.encode()
                             }
-                            List::Members => session.members(after, limit)?.encode(),
+                            List::Members => {
+                                let mut page = session.members(after, limit)?;
+                                for member in &mut page.items {
+                                    features.shown(&mut member.name);
+                                }
+                                page.encode()
+                            }
                             List::Bots => {
                                 let mut page = session.bots_with_inactive(
                                     after,
@@ -1336,6 +1345,9 @@ impl Engine {
                                     for bot in &mut page.items {
                                         bot.personal = false;
                                     }
+                                }
+                                for bot in &mut page.items {
+                                    features.shown(&mut bot.name);
                                 }
                                 page.encode()
                             }
@@ -1351,6 +1363,7 @@ impl Engine {
                         if !features.read_sync {
                             info.summary.max_read = None;
                         }
+                        features.shown(&mut info.summary.name);
                         info.encode(lists)
                     }
                     "role.list" => {
@@ -1360,6 +1373,14 @@ impl Engine {
                         if !features.personal {
                             for role in &mut list.roles {
                                 role.joined.clear();
+                            }
+                        }
+                        if !features.long_names {
+                            for role in &mut list.roles {
+                                role.name = spaces_core::shortened(
+                                    &role.name,
+                                    spaces_core::rights::MAX_ROLE_NAME,
+                                );
                             }
                         }
                         let body = list.encode();
@@ -1495,7 +1516,8 @@ impl Engine {
                     "group.info" => {
                         Fields::decode(&r.body)?.finish()?;
                         let view = session.view()?;
-                        let people = view.people.ok_or(wire::Invalid)?;
+                        let mut people = view.people.ok_or(wire::Invalid)?;
+                        features.shown(&mut people.name);
                         let mut info = vec![
                             (1, Text(people.name)),
                             (2, Uint(view.revision)),
@@ -1520,10 +1542,16 @@ impl Engine {
                     }
                     "command" | "status" => {
                         let signed = Upload::signed(upload, &r.body)?;
-                        let (receipt, action) = if kind == "status" {
-                            session.command_status(&signed)?
+                        // A writer sent names shortened keeps longer ones it sends back.
+                        let names = if features.long_names {
+                            spaces_store::NameRule::Limited
                         } else {
-                            session.apply_signed(&signed, now)?
+                            spaces_store::NameRule::Shortened
+                        };
+                        let (receipt, action) = if kind == "status" {
+                            session.command_status_as(&signed, names)?
+                        } else {
+                            session.apply_signed_as(&signed, now, names)?
                         };
                         // The store forgot the member's private state as it
                         // applied the removal; the gate refuses them too
@@ -1700,7 +1728,8 @@ impl Engine {
                         let next = pending.last().filter(|_| more).map(|b| b.id);
                         let rows = pending
                             .into_iter()
-                            .map(|b| {
+                            .map(|mut b| {
+                                features.shown(&mut b.name);
                                 Map(vec![
                                     (1, bytes(&b.id)),
                                     (2, Text(b.name)),
@@ -1725,7 +1754,8 @@ impl Engine {
                         }
                         let rows = pending
                             .into_iter()
-                            .map(|p| {
+                            .map(|mut p| {
+                                features.shown(&mut p.display);
                                 Map(vec![
                                     (1, bytes(&p.id)),
                                     (2, text("join")),
@@ -2405,6 +2435,8 @@ mod failure_tests {
     }
 }
 
+#[cfg(test)]
+mod long_names_tests;
 #[cfg(test)]
 mod unbounded_tests;
 

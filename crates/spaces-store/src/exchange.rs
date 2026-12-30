@@ -1,8 +1,8 @@
 //! The listener owns challenges and creator provisioning. No remote path
 //! accepts an acting member id, a local key file, or an arbitrary store command.
 use crate::{
-    apply::new_key, files, random_id, Connection, Created, Error, Id, Principal, Receipt, Result,
-    Service, Session,
+    apply::new_key, files, random_id, Connection, Created, Error, Id, NameRule, Principal, Receipt,
+    Result, Service, Session,
 };
 use rusqlite::{
     params, OptionalExtension,
@@ -960,7 +960,17 @@ impl RemoteSession<'_> {
     }
 
     pub fn apply_signed(&self, signed: &[u8], now: u64) -> Result<(Receipt, Action)> {
-        self.0.apply_signed(signed, now)
+        self.0.signed_command(signed, Some(now), NameRule::Limited)
+    }
+
+    /// [`Self::apply_signed`] under the name rules of `names`.
+    pub fn apply_signed_as(
+        &self,
+        signed: &[u8],
+        now: u64,
+        names: NameRule,
+    ) -> Result<(Receipt, Action)> {
+        self.0.signed_command(signed, Some(now), names)
     }
 
     /// How many people and bots the Group has or had: no selection it ever
@@ -979,7 +989,12 @@ impl RemoteSession<'_> {
     }
 
     pub fn command_status(&self, signed: &[u8]) -> Result<(Receipt, Action)> {
-        self.0.signed_command(signed, None)
+        self.0.signed_command(signed, None, NameRule::Limited)
+    }
+
+    /// [`Self::command_status`] under the name rules of `names`.
+    pub fn command_status_as(&self, signed: &[u8], names: NameRule) -> Result<(Receipt, Action)> {
+        self.0.signed_command(signed, None, names)
     }
 
     pub fn send(&self, signed: &[u8], now: u64) -> Result<Ack> {
@@ -1134,10 +1149,15 @@ impl Session<'_> {
     }
 
     pub fn apply_signed(&self, signed: &[u8], now: u64) -> Result<(Receipt, Action)> {
-        self.signed_command(signed, Some(now))
+        self.signed_command(signed, Some(now), NameRule::Limited)
     }
 
-    fn signed_command(&self, signed: &[u8], execute_at: Option<u64>) -> Result<(Receipt, Action)> {
+    pub(crate) fn signed_command(
+        &self,
+        signed: &[u8],
+        execute_at: Option<u64>,
+        names: NameRule,
+    ) -> Result<(Receipt, Action)> {
         let member = self.transaction(Deferred, |_, actor| match actor {
             Principal::Person { id, .. } => Ok(id),
             _ => Err(Denied.into()),
@@ -1259,8 +1279,8 @@ impl Session<'_> {
         };
         let expected = m.revision.ok_or(Denied)?;
         let receipt = match execute_at {
-            Some(_) => self.apply(m.op, expected, command)?,
-            None => self.resolve(m.op, expected, command, true)?,
+            Some(_) => self.apply_named(m.op, expected, command, names)?,
+            None => self.resolve(m.op, expected, command, true, names)?,
         };
         Ok((receipt, m.action))
     }
