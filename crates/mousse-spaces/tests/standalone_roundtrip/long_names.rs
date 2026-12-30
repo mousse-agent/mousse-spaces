@@ -3,7 +3,9 @@
 //! that does not gets them shortened and is kept within the old limits
 //! locally, its connection still usable; an older client reads them too.
 use super::*;
-use spaces_core::{shortened, wire::FEATURE_LONG_NAMES, Selection, MAX_LABEL_CHARS};
+use spaces_core::{
+    rights::MAX_ROLE_NAME, shortened, wire::FEATURE_LONG_NAMES, Selection, MAX_LABEL_CHARS,
+};
 
 /// Every name this client declares, and `long-names-v1`.
 fn long_names() -> &'static [&'static str] {
@@ -91,4 +93,54 @@ async fn a_long_name_round_trips_between_peers_that_read_long_names() {
         old.group_info().await.unwrap().name,
         shortened(&group_name, MAX_LABEL_CHARS)
     );
+}
+
+/// Role names have no character limit for peers with `long-names-v1`, like
+/// every other name. Without it a writer stays within 64 characters, reads
+/// role names shortened to 64, and saving one back shortened keeps it whole.
+#[tokio::test]
+async fn a_long_role_name_round_trips_between_peers_that_read_long_names() {
+    let root = tempfile::tempdir().unwrap();
+    let (group, mina_id, jo_id) = seed(root.path());
+    let server = Keys::generate().start(root.path()).await;
+    let e = &server.endpoint;
+    let (mina_key, jo_key) = (key(3), key(4));
+    let role_name = format!("Reviewers {}", "\u{1f980}".repeat(300));
+    let role = [7; 16];
+    let save = |name: &str, members: Vec<Id>| Action::SaveRole {
+        role,
+        name: name.into(),
+        members,
+    };
+
+    spaces_client::set_hello_names_on_this_thread(Some(long_names()));
+    let mut mina = e.open(&mina_key, group).await.unwrap();
+    mina.command([20; 16], save(&role_name, vec![mina_id]))
+        .await
+        .unwrap();
+    let mut jo = e.open(&jo_key, group).await.unwrap();
+    let read = jo.roles().await.unwrap();
+    assert_eq!(read.roles[0].name, role_name);
+
+    spaces_client::set_hello_names_on_this_thread(None);
+    let mut mina = e.open(&mina_key, group).await.unwrap();
+    let shown = mina.roles().await.unwrap().roles[0].name.clone();
+    assert_eq!(shown, shortened(&role_name, MAX_ROLE_NAME));
+    let refused = mina
+        .command(
+            [21; 16],
+            save(&"r".repeat(MAX_ROLE_NAME + 1), vec![mina_id]),
+        )
+        .await;
+    assert_eq!(refused, Err(Error::InvalidName));
+    // Adding Jo from here sends the name back shortened: it stays whole.
+    mina.command([22; 16], save(&shown, vec![mina_id, jo_id]))
+        .await
+        .unwrap();
+    spaces_client::set_hello_names_on_this_thread(Some(long_names()));
+    let mut jo = e.open(&jo_key, group).await.unwrap();
+    let read = jo.roles().await.unwrap();
+    assert_eq!(read.roles[0].name, role_name);
+    assert_eq!(read.roles[0].members.len(), 2);
+    spaces_client::set_hello_names_on_this_thread(None);
 }

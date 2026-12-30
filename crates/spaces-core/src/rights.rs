@@ -5,12 +5,15 @@
 //! no right saved is not restricted by the server; one with a right saved
 //! and nobody in it answers nobody.
 
-use crate::{label, Error, Id};
+use crate::{Error, Id};
 
 /// The most roles a Group holds, and members a role or right names.
 pub const MAX_ROLES: usize = 64;
 pub const MAX_NAMED: usize = 1024;
-/// Role names are shorter than other labels.
+/// The longest role name a writer without `long-names-v1` may send, and the
+/// length a reader without it is sent role names shortened to. With
+/// `long-names-v1` a role name is any label ([`crate::read_label`]), as
+/// every other name is.
 pub const MAX_ROLE_NAME: usize = 64;
 
 /// Who may ask one bot for an answer. Lists are sorted and without repeats.
@@ -27,15 +30,6 @@ impl AnswerRight {
         normalize_ids(&mut self.roles, MAX_ROLES)?;
         normalize_ids(&mut self.people, MAX_NAMED)
     }
-}
-
-/// A role's normalized name: a label of at most [`MAX_ROLE_NAME`] characters.
-pub fn role_name(raw: &str) -> Result<String, Error> {
-    let name = label(raw)?;
-    if name.chars().count() > MAX_ROLE_NAME {
-        return Err(Error::InvalidName);
-    }
-    Ok(name)
 }
 
 /// Sort `ids`, refusing repeats and more than `limit`.
