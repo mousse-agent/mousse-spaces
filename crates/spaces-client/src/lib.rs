@@ -2,6 +2,8 @@
 //! Each connection is bound to one Group and one fresh authentication proof.
 mod account;
 pub use account::{Redeemed, RevokeAnswer};
+mod body;
+pub use body::{is_long, LongDraft};
 mod bot;
 mod bot_keys;
 mod directory;
@@ -146,7 +148,7 @@ pub fn set_hello_names_on_this_thread(names: Option<&'static [&'static str]>) {
 /// declares in `hello`, in order.
 #[cfg(feature = "test-hooks")]
 pub fn hello_names() -> &'static [&'static str] {
-    transport::names::ORDER
+    transport::names::ORDER_ALL
 }
 
 /// From now on, every connection this process opens declares
@@ -1231,6 +1233,9 @@ pub struct Row {
     pub extension: Option<Extension>,
     /// The verified file record (`files-v1`), if the message has files.
     pub files: Option<wire::files::MessageFiles>,
+    /// The verified body record (`parts-v1`) of a long message: the text is
+    /// its lead-in, and [`Client::long_text`] reads the whole body.
+    pub body: Option<Box<wire::body::Body>>,
     pub seq: u64,
     pub committed: u64,
 }
@@ -1907,6 +1912,7 @@ pub(crate) fn decode_history(
         };
         let signed = row.bytes(3)?;
         let extension = optional_bytes(&mut row, 5)?;
+        let body = body::verified_body(&signed, optional_bytes(&mut row, 6)?)?;
         let record = match (files, row.optional(7)) {
             (_, None) => None,
             (true, Some(Bytes(raw))) => Some(raw),
@@ -1922,6 +1928,7 @@ pub(crate) fn decode_history(
             meta,
             extension,
             files: attached,
+            body,
             seq,
             committed,
         });

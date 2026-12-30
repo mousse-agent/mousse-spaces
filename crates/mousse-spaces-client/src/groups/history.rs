@@ -144,6 +144,7 @@ pub(crate) mod tests {
                     meta: None,
                     extension: None,
                     files: None,
+                    body: None,
                     seq,
                     committed: seq,
                 })

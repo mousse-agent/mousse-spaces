@@ -316,6 +316,9 @@ impl BotClient<'_> {
                     meta,
                     extension,
                     files,
+                    // Bot mention rows carry no body record yet: read the
+                    // message by history for it.
+                    body: None,
                     seq,
                     committed,
                 },

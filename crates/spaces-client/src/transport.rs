@@ -62,6 +62,8 @@ pub(crate) struct Transport {
     pub(crate) server_reactions: bool,
     /// The server keeps files in channel messages (`files-v1`).
     pub(crate) server_files: bool,
+    /// The server echoed `parts-v1` (Stage L long bodies).
+    pub(crate) server_parts: bool,
     /// The server echoed `account-devices`.
     pub(crate) server_account: bool,
     /// The request in flight is an account-device frame or login: its named
@@ -564,6 +566,7 @@ impl Transport {
             server_personal: false,
             server_reactions: false,
             server_files: false,
+            server_parts: false,
             server_account: false,
             named: false,
             server_bot_asks: false,
@@ -609,6 +612,7 @@ impl Transport {
             server_personal: false,
             server_reactions: false,
             server_files: false,
+            server_parts: false,
             server_account: false,
             named: false,
             server_bot_asks: false,
@@ -670,6 +674,7 @@ impl Transport {
         t.server_personal = has_feature(spaces_core::wire::FEATURE_PERSONAL);
         t.server_reactions = has_feature(spaces_core::wire::reactions::FEATURE_REACTIONS);
         t.server_files = has_feature(spaces_core::wire::FEATURE_FILES);
+        t.server_parts = has_feature(spaces_core::wire::FEATURE_PARTS);
         t.server_account = has_feature(spaces_core::wire::account::FEATURE_ACCOUNT_DEVICES);
         // An account-device login goes only to a server that serves it.
         if account_login(&login) && !t.server_account {
@@ -940,10 +945,12 @@ pub(crate) mod names {
     /// connection carries them. The first ten were declared before
     /// `hello-names-v1`. A new name joins the end, after these in this order
     /// (docs/groups-wire-caps.md section 3): `unbounded-v1`,
-    /// `device-request-pages`, the watch-changes feature, `parts-v1`,
-    /// `files-v1`, `reactions-v1`, `account-devices`, `long-names-v1` (only
-    /// for a host that opted in, [`ORDER_LONG_NAMES`]), `sealed-unbounded-v1`,
-    /// `sealed-long-v1`.
+    /// `device-request-pages`, the watch-changes feature, `files-v1`,
+    /// `reactions-v1`, `account-devices`, then the names that ride only the
+    /// second `hello` ([`ORDER_ALL`]): `parts-v1`, `long-names-v1` (only for
+    /// a host that opted in, [`ORDER_LONG_NAMES`]), `sealed-unbounded-v1`,
+    /// `sealed-long-v1`. This first list stays within [`OLD_HELLO_NAMES`], so
+    /// today's names reach an old server unchanged.
     pub(crate) const ORDER: &[&str] = &[
         wire::FEATURE_RETENTION_FLOOR,
         wire::FEATURE_LIVE_ANNOTATIONS,
@@ -963,7 +970,35 @@ pub(crate) mod names {
         wire::account::FEATURE_ACCOUNT_DEVICES,
     ];
 
-    /// [`ORDER`] and `long-names-v1`, for a host that reads long names.
+    // The first `hello` toward a server not known to take more carries the
+    // first [`OLD_HELLO_NAMES`] names: all of [`ORDER`], so none of today's
+    // first names is ever left out for an old server.
+    const _: () = assert!(ORDER.len() == OLD_HELLO_NAMES && ORDER_ALL.len() == ORDER.len() + 1);
+
+    /// [`ORDER`] and `parts-v1` (Stage L long bodies): the names a server
+    /// that echoed `hello-names-v1` gets in the second `hello`. A server older
+    /// than that predates files, so it has no long bodies to lose.
+    pub(crate) const ORDER_ALL: &[&str] = &[
+        wire::FEATURE_RETENTION_FLOOR,
+        wire::FEATURE_LIVE_ANNOTATIONS,
+        wire::FEATURE_DEVICE_ADDED_AT,
+        wire::FEATURE_READ_SYNC,
+        wire::FEATURE_INACTIVE_BOTS,
+        wire::FEATURE_LIVE_REAUTH,
+        wire::FEATURE_WATCH_RESUME,
+        wire::FEATURE_ROLES,
+        wire::FEATURE_PRIVATE,
+        wire::FEATURE_PERSONAL,
+        wire::FEATURE_UNBOUNDED,
+        wire::FEATURE_DEVICE_REQUEST_PAGES,
+        wire::FEATURE_WATCH_CHANGES,
+        wire::FEATURE_FILES,
+        wire::reactions::FEATURE_REACTIONS,
+        wire::account::FEATURE_ACCOUNT_DEVICES,
+        wire::FEATURE_PARTS,
+    ];
+
+    /// [`ORDER_ALL`] and `long-names-v1`, for a host that reads long names.
     pub(crate) const ORDER_LONG_NAMES: &[&str] = &[
         wire::FEATURE_RETENTION_FLOOR,
         wire::FEATURE_LIVE_ANNOTATIONS,
@@ -981,6 +1016,7 @@ pub(crate) mod names {
         wire::FEATURE_FILES,
         wire::reactions::FEATURE_REACTIONS,
         wire::account::FEATURE_ACCOUNT_DEVICES,
+        wire::FEATURE_PARTS,
         wire::FEATURE_LONG_NAMES,
     ];
 
@@ -1004,8 +1040,9 @@ pub(crate) mod names {
         TEST_ORDER.set(order);
     }
 
-    /// The names this connection declares: [`ORDER`], or
-    /// [`ORDER_LONG_NAMES`] once the host reads long names.
+    /// The names this connection declares: [`ORDER_ALL`], or
+    /// [`ORDER_LONG_NAMES`] once the host reads long names. Either begins
+    /// with [`ORDER`], all an old server gets.
     pub(crate) fn order() -> &'static [&'static str] {
         #[cfg(feature = "test-hooks")]
         if let Some(order) = TEST_ORDER.get() {
@@ -1018,7 +1055,7 @@ pub(crate) mod names {
         if long_names {
             ORDER_LONG_NAMES
         } else {
-            ORDER
+            ORDER_ALL
         }
     }
 
@@ -1344,14 +1381,17 @@ mod tests {
     fn long_names_only_add_one_name_at_the_end() {
         let (last, rest) = names::ORDER_LONG_NAMES.split_last().unwrap();
         assert_eq!(*last, spaces_core::wire::FEATURE_LONG_NAMES);
-        assert_eq!(rest, names::ORDER);
+        assert_eq!(rest, names::ORDER_ALL);
+        let (parts, base) = names::ORDER_ALL.split_last().unwrap();
+        assert_eq!(*parts, spaces_core::wire::FEATURE_PARTS);
+        assert_eq!(base, names::ORDER);
         assert!(!names::ORDER.contains(last));
         assert!(names::ORDER.len() <= spaces_core::wire::OLD_HELLO_NAMES);
         assert_eq!(
             &names::ORDER_LONG_NAMES[..spaces_core::wire::OLD_HELLO_NAMES],
             names::ORDER
         );
-        assert_eq!(names::chosen(false), names::ORDER);
+        assert_eq!(names::chosen(false), names::ORDER_ALL);
         assert_eq!(names::chosen(true), names::ORDER_LONG_NAMES);
     }
 
