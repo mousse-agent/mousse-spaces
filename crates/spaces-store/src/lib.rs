@@ -127,6 +127,17 @@ pub enum Error {
 }
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// Tests of dependents only (feature `test-spawn-guard`): hold this while
+/// starting a child process. Until the child calls `exec` it holds a copy of
+/// every file the test process has open, another test's service lock too;
+/// no service lock is taken in this process while it is held. Keep it across
+/// `Command::spawn`, which returns once the child has called `exec`, or
+/// across `status` and `output`.
+#[cfg(feature = "test-spawn-guard")]
+pub fn starting_children() -> std::sync::RwLockWriteGuard<'static, ()> {
+    files::SPAWNING.write().unwrap_or_else(|e| e.into_inner())
+}
+
 impl Error {
     /// A full disk or a failing one: SQLite's `SQLITE_FULL` or `SQLITE_IOERR`,
     /// or a file operation that failed with a disk-full, quota, or I/O error.
