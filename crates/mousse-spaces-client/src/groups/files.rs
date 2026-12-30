@@ -19,6 +19,7 @@ use spaces_core::{
     wire::files::{fallback_text, valid_name, valid_type, File, MessageFiles, CHUNK},
     Id,
 };
+use std::collections::HashMap;
 
 pub(super) const METHODS: [&str; 3] = [
     "groups.files.begin",
@@ -64,20 +65,14 @@ fn tables(db: &Connection) -> Result<()> {
     if !has_column(db, "file_uploads", "touched")? {
         db.execute_batch("ALTER TABLE file_uploads ADD COLUMN touched INTEGER NOT NULL DEFAULT 0")?;
     }
-    // A name is text: a new row means the next open wipes the file
-    // (`scrub::remove_text`), as a stored message does.
-    if has_table(db, "wiped")? {
-        db.execute_batch(
-            "CREATE TRIGGER IF NOT EXISTS text_in_file_upload AFTER INSERT ON file_uploads
-             BEGIN UPDATE wiped SET clean=0; END;",
-        )?;
-    }
+    // Names of unsent uploads go at every profile open
+    // (`scrub::remove_upload_names`).
     expire(db, now_ms())
 }
 
 /// A row begun here with no progress for this long goes, as its upload
 /// does on the server.
-const IDLE: u64 = 24 * 60 * 60 * 1000;
+pub(super) const IDLE: u64 = 24 * 60 * 60 * 1000;
 
 fn now_ms() -> u64 {
     std::time::SystemTime::now()
@@ -87,14 +82,6 @@ fn now_ms() -> u64 {
 
 fn now_i64() -> i64 {
     i64::try_from(now_ms()).unwrap_or(i64::MAX)
-}
-
-fn has_table(db: &Connection, name: &str) -> Result<bool> {
-    Ok(db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?)",
-        [name],
-        |r| r.get(0),
-    )?)
 }
 
 /// Drop rows with no progress for [`IDLE`]. Rows of acknowledged sends are
@@ -113,9 +100,13 @@ fn has_column(db: &Connection, table: &str, column: &str) -> Result<bool> {
     )?)
 }
 
-fn text_digest(text: &str) -> [u8; 32] {
+/// The signed text and whether it is the fallback line (blank text sent
+/// with files): blank text with a file, and the same sentence typed out,
+/// are two different messages.
+fn text_digest(text: &str, fallback: bool) -> [u8; 32] {
     Sha256::new()
-        .chain_update(b"mousse-bridge-draft-text-v1")
+        .chain_update(b"mousse-bridge-draft-text-v2")
+        .chain_update([u8::from(fallback)])
         .chain_update(text)
         .finalize()
         .into()
@@ -230,42 +221,127 @@ pub(super) async fn part(profile: &mut Profile, input: &str) -> Result<Value> {
     Ok(upload_json(client.file_part(upload, offset, &data).await?))
 }
 
-/// `groups.files.read`: bytes of one file of one message.
+/// Download checks kept in memory: the running hash of each file being read
+/// in order, and the signed hashes of the file records this bridge served
+/// on `groups.open`, `groups.history` and `groups.bots.mentions`.
+#[derive(Default)]
+pub(crate) struct FileChecks {
+    reads: HashMap<ReadKey, (u64, Sha256)>,
+    signed: HashMap<(String, Id), Vec<[u8; 32]>>,
+}
+
+/// Group handle, message, file index and the bot read for, if any.
+type ReadKey = (String, Id, u64, Option<Id>);
+/// Reads in progress kept at once; more start over from the beginning.
+const READS: usize = 64;
+/// Messages whose signed hashes are kept at once.
+const SIGNED: usize = 4096;
+
+impl FileChecks {
+    /// A verified record this bridge just served.
+    pub(crate) fn remember(&mut self, scope: &str, message: Id, record: &MessageFiles) {
+        if self.signed.len() >= SIGNED {
+            self.signed.clear();
+        }
+        self.signed.insert(
+            (scope.to_owned(), message),
+            record.files.iter().map(|f| f.sha256).collect(),
+        );
+    }
+}
+
+/// One piece of a file, read by this device or, with `bot`, by that bot.
+#[allow(clippy::too_many_arguments)]
+async fn piece(
+    profile: &mut Profile,
+    scope: &str,
+    channel: Id,
+    message: Id,
+    index: u64,
+    offset: u64,
+    bot: Option<Id>,
+) -> Result<spaces_client::FileBytes> {
+    let mut client = connect(&profile.groups, scope).await?;
+    if !client.supports_files() {
+        return Err(Failure("update_required"));
+    }
+    Ok(match bot {
+        // This device reads it; the server checks the channel, the message
+        // and the retention floor.
+        None => client.file_read(channel, message, index, offset).await?,
+        Some(bot) => {
+            // This device's own access to the channel, then the bot's read,
+            // which the server serves only for a message that mentions it.
+            client.channel_state(channel).await?;
+            drop(client);
+            super::bots::file_read(profile, scope, bot, channel, message, index, offset).await?
+        }
+    })
+}
+
+/// `groups.files.read`: bytes of one file of one message. The bridge hashes
+/// what it reads; the last piece goes out only once the whole file matches
+/// its SHA-256 (the signed one, when this bridge served its record), else
+/// `invalid_request`.
 pub(super) async fn read(profile: &mut Profile, input: &str) -> Result<Value> {
     let req: Read = object(input)?;
     let channel: Id = fixed(&req.channel_id)?;
     let message: Id = fixed(&req.message_id)?;
     let offset = counter(&req.offset)?;
     let bot = req.bot_id.as_deref().map(fixed::<16>).transpose()?;
-    let mut client = connect(&profile.groups, &req.group_id).await?;
-    if !client.supports_files() {
-        return Err(Failure("update_required"));
+    let scope = req.group_id.clone();
+    let out = piece(profile, &scope, channel, message, req.index, offset, bot).await?;
+    let signed = profile
+        .file_checks
+        .signed
+        .get(&(scope.clone(), message))
+        .and_then(|hashes| hashes.get(usize::try_from(req.index).ok()?))
+        .copied();
+    if signed.is_some_and(|signed| signed != out.sha256) {
+        return Err(INVALID);
     }
-    let out = match bot {
-        // This device reads it; the server checks the channel, the message
-        // and the retention floor.
-        None => {
-            client
-                .file_read(channel, message, req.index, offset)
-                .await?
-        }
-        Some(bot) => {
-            // This device's own access to the channel, then the bot's read,
-            // which the server serves only for a message that mentions it.
-            client.channel_state(channel).await?;
-            drop(client);
-            super::bots::file_read(
-                profile,
-                &req.group_id,
-                bot,
-                channel,
-                message,
-                req.index,
-                offset,
-            )
-            .await?
-        }
+    let key = (scope.clone(), message, req.index, bot);
+    let running = profile.file_checks.reads.remove(&key);
+    let mut hash = if offset == 0 {
+        Some(Sha256::new())
+    } else {
+        running.filter(|(next, _)| *next == offset).map(|(_, h)| h)
     };
+    if out.more {
+        if let Some(mut h) = hash.take() {
+            h.update(&out.data);
+            let reads = &mut profile.file_checks.reads;
+            if reads.len() >= READS {
+                reads.clear();
+            }
+            reads.insert(key, (offset + out.data.len() as u64, h));
+        }
+    } else {
+        // The last piece: with no running hash (another order, or a
+        // restart), read what came before again.
+        let mut h = match hash {
+            Some(h) => h,
+            None => {
+                let mut h = Sha256::new();
+                let mut at = 0;
+                while at < offset {
+                    let earlier =
+                        piece(profile, &scope, channel, message, req.index, at, bot).await?;
+                    if earlier.data.is_empty() || earlier.sha256 != out.sha256 {
+                        return Err(INVALID);
+                    }
+                    let end = (at + earlier.data.len() as u64).min(offset);
+                    h.update(&earlier.data[..usize::try_from(end - at).map_err(|_| INVALID)?]);
+                    at = end;
+                }
+                h
+            }
+        };
+        h.update(&out.data);
+        if <[u8; 32]>::from(h.finalize()) != signed.unwrap_or(out.sha256) {
+            return Err(INVALID);
+        }
+    }
     Ok(
         json!({"offset":out.offset.to_string(),"size":out.size.to_string(),
         "sha256":hex::encode(out.sha256),"data":encode(&out.data),"more":out.more}),
@@ -386,7 +462,12 @@ pub(super) fn save(
         tables(db)?;
         db.execute(
             "INSERT INTO draft_files(scope,client_id,digest,text) VALUES(?,?,?,?)",
-            params![scope, token, files.digest(), text_digest(text)],
+            params![
+                scope,
+                token,
+                files.digest(),
+                text_digest(text, files.fallback)
+            ],
         )?;
     }
     Ok(())
@@ -442,12 +523,13 @@ pub(super) fn same_acknowledged(
     let Some((digest, signed_text, uploads)) = stored else {
         return Ok(false);
     };
-    let effective = if text.trim().is_empty() {
+    let fallback = text.trim().is_empty();
+    let effective = if fallback {
         fallback_text(raw.len())
     } else {
         text.to_owned()
     };
-    if signed_text.is_some_and(|t| t != text_digest(&effective)) {
+    if signed_text.is_some_and(|t| t != text_digest(&effective, fallback)) {
         return Ok(false);
     }
     let ids = raw
@@ -463,6 +545,20 @@ pub(super) fn same_acknowledged(
         Ok(None) | Err(INVALID) => Ok(false),
         Err(e) => Err(e),
     }
+}
+
+/// After a retry of an acknowledged send is answered: drop the names of
+/// the uploads it named, which a restart may have begun anew.
+pub(super) fn drop_names(db: &Connection, scope: &str, raw: &[String]) -> Result<()> {
+    tables(db)?;
+    for entry in raw {
+        let id: Id = fixed(entry)?;
+        db.execute(
+            "DELETE FROM file_uploads WHERE upload=? AND scope=?",
+            params![id, scope],
+        )?;
+    }
+    Ok(())
 }
 
 /// Whether a retry carries the same file list (or none) as its draft.

@@ -97,8 +97,28 @@ fn is_wiped(db: &Connection) -> Result<bool> {
     Ok(clean && full == 1 && free == 0)
 }
 
+/// File names of uploads begun but not sent (`groups/files.rs`), removed
+/// at every open. Only that table: drafts, outlines, receipts and every
+/// other row stay. It needs no rewrite of the file: `secure_delete` (set by
+/// [`leave_no_traces`]) overwrites what a delete frees, so the file is not
+/// marked for the whole-file wipe below. The desktop begins those uploads
+/// again and the server resumes each one.
+fn remove_upload_names(db: &Connection) -> Result<()> {
+    let uploads: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='file_uploads')",
+        [],
+        |r| r.get(0),
+    )?;
+    if uploads {
+        // Builds before this one marked the file for a full wipe instead.
+        db.execute_batch("DROP TRIGGER IF EXISTS text_in_file_upload; DELETE FROM file_uploads;")?;
+    }
+    Ok(())
+}
+
 /// Needs [`watch`] first, and the lock it was called under.
 pub(crate) fn remove_text(db: &mut Connection) -> Result<()> {
+    remove_upload_names(db)?;
     if is_wiped(db)? {
         return Ok(());
     }
@@ -136,16 +156,6 @@ pub(crate) fn remove_text(db: &mut Connection) -> Result<()> {
         "UPDATE bot_replies SET text=NULL WHERE text IS NOT NULL",
         [],
     )?;
-    // File names of uploads begun but not yet sent (`groups/files.rs`). The
-    // desktop begins them again, and the server resumes each one.
-    let uploads: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='file_uploads')",
-        [],
-        |r| r.get(0),
-    )?;
-    if uploads {
-        tx.execute("DELETE FROM file_uploads", [])?;
-    }
     tx.commit()?;
     // Writes the whole file anew: what an earlier version deleted is still in its unused parts. A stop anywhere before
     // the mark is set has all of this done again.

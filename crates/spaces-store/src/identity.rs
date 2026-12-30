@@ -324,8 +324,54 @@ mod tests {
         assert_eq!(g.identities(), 1);
     }
 
+    /// A send with files stores its identity with the files slot filled:
+    /// the record's content digest, as `Records::of` computes it.
     #[test]
-    fn a_send_carrying_a_files_record_is_refused_until_files_exist() {
+    fn a_send_with_files_stores_its_identity_with_the_files_slot() {
+        use spaces_core::wire::files::{File, MessageFiles};
+        use spaces_core::wire::identity::{identity, Records};
+        let g = group();
+        let session = g.store.session(g.group, &g.key).unwrap();
+        let raw = g.signed(1, 1);
+        let bytes = "Grüße".as_bytes().to_vec();
+        let sha: [u8; 32] = <sha2::Sha256 as sha2::Digest>::digest(&bytes).into();
+        let size = bytes.len() as u64;
+        let up = session
+            .file_begin(g.general, "a.txt", "text/plain", size, sha, 1)
+            .unwrap();
+        session.file_part(up.id, 0, &bytes, 1).unwrap();
+        let entry = File {
+            name: "a.txt".into(),
+            r#type: "text/plain".into(),
+            size,
+            sha256: sha,
+        };
+        let record = MessageFiles::for_message(&raw, vec![entry], false)
+            .unwrap()
+            .signed_with(&g.key)
+            .unwrap();
+        session
+            .send_files(&raw, None, &record, &[up.id], 1)
+            .unwrap();
+        assert_eq!(g.identities(), 1);
+        let (_, digest) = Message::verify(&raw).unwrap();
+        let records = Records::of(None, None, None, Some(&record)).unwrap();
+        let stored: [u8; 32] = g
+            .file()
+            .query_row("SELECT identity FROM message_identity", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(stored, identity(&digest, &records));
+        assert_ne!(stored, identity(&digest, &Records::default()));
+        // The first file record raises the floor to files, past W: a build
+        // that reads only W refuses the file, this one opens it.
+        let (_, floor) = crate::version::read(&g.file()).unwrap();
+        assert_eq!(floor, crate::version::FLOOR_FILES);
+        assert!(floor > crate::version::FLOOR_W && !old_build_opens(g.version()));
+        assert!(crate::version::readable(g.version()));
+    }
+
+    #[test]
+    fn a_files_record_without_its_uploads_is_refused() {
         let g = group();
         let before = g.version();
         let session = g.store.session(g.group, &g.key).unwrap();
