@@ -200,3 +200,40 @@ async fn a_send_frame_over_the_bound_is_refused_before_sending() {
     assert_eq!(person.history(general, None).await.unwrap().head, 0);
     server.shutdown().await;
 }
+
+/// A client that declares no `unbounded-v1` (an older one) reads a 40-mention
+/// message from today's server as before: the v1 annotation with its first 32
+/// mentions, and no extension.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_old_reader_gets_the_annotation_alone() {
+    let root = tempfile::tempdir().unwrap();
+    let (group, general, jo_id) = seed(root.path());
+    let server = Keys::generate().start(root.path()).await;
+    let bots = register(&server, group, jo_id, 40).await;
+    let ids: Vec<Id> = bots.iter().map(|(id, _)| *id).collect();
+    let jo = key(4);
+    let mut person = server.endpoint.open(&jo, group).await.unwrap();
+    let draft = person
+        .prepare_mentioning(general, "All hands", ids.clone())
+        .unwrap();
+    person
+        .transmit(&draft)
+        .await
+        .unwrap()
+        .acknowledge()
+        .await
+        .unwrap();
+
+    let mut old = server.endpoint.clone();
+    old.declare_features = false;
+    let mina = key(3);
+    let mut reader = old.open(&mina, group).await.unwrap();
+    assert!(!reader.supports_unbounded());
+    let page = reader.history(general, None).await.unwrap();
+    assert_eq!(page.rows.len(), 1);
+    let row = &page.rows[0];
+    assert!(row.extension.is_none());
+    assert_eq!(row.meta.as_ref().unwrap().mentions, ids[..32].to_vec());
+    assert_eq!(row.mentions(), ids[..32].to_vec());
+    server.shutdown().await;
+}
