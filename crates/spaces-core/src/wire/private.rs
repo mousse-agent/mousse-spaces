@@ -14,6 +14,7 @@ use super::{
 };
 use crate::rights::MAX_NAMED;
 use crate::{Id, PublicKey};
+use sha2::{Digest, Sha256};
 use Value::*;
 
 /// People or bots named in one conversation.
@@ -29,6 +30,14 @@ fn blob(f: &mut Fields, n: u64) -> Result<Vec<u8>> {
     let b = f.bytes(n)?;
     ensure(!b.is_empty())?;
     Ok(b)
+}
+
+fn optional_blob(f: &mut Fields, n: u64) -> Result<Option<Vec<u8>>> {
+    match f.optional(n) {
+        None => Ok(None),
+        Some(Bytes(b)) if !b.is_empty() => Ok(Some(b)),
+        Some(_) => Err(Invalid),
+    }
 }
 
 fn items(f: &mut Fields, n: u64) -> Result<Vec<Fields>> {
@@ -65,7 +74,8 @@ impl List {
 
 /// `private.start`: 1 id, 2 channel, 3 under (absent when started from the
 /// message box, with no parent), 4 with (sorted), 5 bots (sorted), 6 first
-/// (signed message), 7 record (key record), 8 epoch of that record.
+/// (signed message), 7 record (key record), 8 epoch of that record, and 9
+/// that epoch's abilities record ([`sign_epoch`]) for a capable epoch.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Start {
     pub id: Id,
@@ -76,6 +86,7 @@ pub struct Start {
     pub first: Vec<u8>,
     pub epoch: u64,
     pub record: Vec<u8>,
+    pub abilities: Option<Vec<u8>>,
 }
 
 impl Start {
@@ -92,6 +103,9 @@ impl Start {
         if let Some(under) = &self.under {
             fields.push((3, id(under)));
         }
+        if let Some(abilities) = &self.abilities {
+            fields.push((9, Bytes(abilities.clone())));
+        }
         pack(fields)
     }
 
@@ -106,6 +120,7 @@ impl Start {
             first: blob(&mut f, 6)?,
             record: blob(&mut f, 7)?,
             epoch: positive(&mut f, 8)?,
+            abilities: optional_blob(&mut f, 9)?,
         };
         f.finish()?;
         Ok(s)
@@ -211,21 +226,27 @@ impl Remove {
     }
 }
 
-/// `private.rekey`: 1 id, 2 epoch, 3 record.
+/// `private.rekey`: 1 id, 2 epoch, 3 record, and 4 that epoch's abilities
+/// record ([`sign_epoch`]) for a capable epoch.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Rekey {
     pub id: Id,
     pub epoch: u64,
     pub record: Vec<u8>,
+    pub abilities: Option<Vec<u8>>,
 }
 
 impl Rekey {
     pub fn encode(&self) -> Vec<u8> {
-        pack(vec![
+        let mut fields = vec![
             (1, id(&self.id)),
             (2, Uint(self.epoch)),
             (3, Bytes(self.record.clone())),
-        ])
+        ];
+        if let Some(abilities) = &self.abilities {
+            fields.push((4, Bytes(abilities.clone())));
+        }
+        pack(fields)
     }
 
     pub fn decode(body: &[u8]) -> Result<Self> {
@@ -234,6 +255,7 @@ impl Rekey {
             id: f.fixed(1)?,
             epoch: positive(&mut f, 2)?,
             record: blob(&mut f, 3)?,
+            abilities: optional_blob(&mut f, 4)?,
         };
         f.finish()?;
         Ok(s)
@@ -451,7 +473,9 @@ pub struct Entry {
 }
 
 /// The `private.open` reply: 1 entries (ascending seq), 2 records (the key
-/// records this reader may use, oldest epoch first), 3 head, 4 floor.
+/// records this reader may use, oldest epoch first), 3 head, 4 floor, and
+/// for a connection that declared [`SEALED_UNBOUNDED`], 5 the abilities
+/// records of those epochs that have one (absent when none do).
 /// Entries may be cut to fit one frame: while the last seq is below `head`,
 /// ask again after it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -460,6 +484,7 @@ pub struct Opened {
     pub records: Vec<Vec<u8>>,
     pub head: u64,
     pub floor: u64,
+    pub abilities: Vec<Vec<u8>>,
 }
 
 impl Opened {
@@ -476,12 +501,17 @@ impl Opened {
             })
             .collect();
         let records = self.records.iter().map(|r| Bytes(r.clone())).collect();
-        pack(vec![
+        let mut fields = vec![
             (1, Array(entries)),
             (2, Array(records)),
             (3, Uint(self.head)),
             (4, Uint(self.floor)),
-        ])
+        ];
+        if !self.abilities.is_empty() {
+            let abilities = self.abilities.iter().map(|r| Bytes(r.clone())).collect();
+            fields.push((5, Array(abilities)));
+        }
+        pack(fields)
     }
 
     pub fn decode(fields: Fields) -> Result<Self> {
@@ -508,12 +538,27 @@ impl Opened {
         let head = count(&mut f, 3)?;
         let floor = count(&mut f, 4)?;
         ensure(entries.last().is_none_or(|last| last.seq <= head))?;
+        let mut abilities = Vec::new();
+        if let Some(listed) = f.optional(5) {
+            let Array(listed) = listed else {
+                return Err(Invalid);
+            };
+            for r in listed {
+                let Bytes(r) = r else {
+                    return Err(Invalid);
+                };
+                ensure(!r.is_empty())?;
+                abilities.push(r);
+            }
+            ensure(!abilities.is_empty())?;
+        }
         f.finish()?;
         Ok(Self {
             entries,
             records,
             head,
             floor,
+            abilities,
         })
     }
 }
@@ -717,6 +762,130 @@ impl Declare {
         };
         f.finish()?;
         Ok(s)
+    }
+}
+
+/// Domain of the record that binds an epoch's key record to the abilities
+/// its content needs (`docs/groups-wire-caps.md` 8.1).
+pub const EPOCH_DOMAIN: &str = "mousse.spaces.private.epoch.v1";
+
+/// SHA-256 of the seal keys a key record is sealed to, sorted, each with
+/// its length: what an epoch record names as field 7.
+pub fn devices_digest(devices: &[Vec<u8>]) -> super::Hash {
+    let mut sorted: Vec<&Vec<u8>> = devices.iter().collect();
+    sorted.sort();
+    let mut h = Sha256::new();
+    for d in sorted {
+        h.update((d.len() as u64).to_be_bytes());
+        h.update(d);
+    }
+    h.finalize().into()
+}
+
+/// The canonical epoch abilities record: 1 domain, 2 group, 3
+/// conversation, 4 epoch, 5 SHA-256 of the key record, 6 abilities (the
+/// whole set the epoch's content needs, sorted), 7 [`devices_digest`] of the
+/// seal keys it is sealed to.
+pub fn epoch_record(
+    group: Id,
+    conversation: Id,
+    epoch: u64,
+    record: &super::Hash,
+    abilities: &[String],
+    devices: &super::Hash,
+) -> Vec<u8> {
+    pack(vec![
+        (1, text(EPOCH_DOMAIN)),
+        (2, id(&group)),
+        (3, id(&conversation)),
+        (4, Uint(epoch)),
+        (5, Bytes(record.to_vec())),
+        (
+            6,
+            Array(abilities.iter().map(|a| Text(a.clone())).collect()),
+        ),
+        (7, Bytes(devices.to_vec())),
+    ])
+}
+
+/// What a checked epoch abilities record says.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EpochAbilities {
+    pub conversation: Id,
+    pub epoch: u64,
+    /// SHA-256 of the key record.
+    pub record: super::Hash,
+    pub abilities: Vec<String>,
+    /// [`devices_digest`] of the seal keys.
+    pub devices: super::Hash,
+}
+
+/// The key record's author signs the epoch record for `record` (the
+/// encoded key record of `epoch` in `conversation`), sealed to `devices`,
+/// whose content needs `abilities`.
+pub fn sign_epoch(
+    signer: &(impl SpaceSigner + ?Sized),
+    group: Id,
+    conversation: Id,
+    epoch: u64,
+    record: &[u8],
+    abilities: &[String],
+    devices: &[Vec<u8>],
+) -> Result<Vec<u8>> {
+    let ok = ability_names(abilities) && !abilities.is_empty() && epoch <= super::MAX;
+    ensure(ok)?;
+    let digest: super::Hash = Sha256::digest(record).into();
+    let canonical = epoch_record(
+        group,
+        conversation,
+        epoch,
+        &digest,
+        abilities,
+        &devices_digest(devices),
+    );
+    let author = signer.public_key();
+    super::signer::envelope(signer, author, group, Purpose::Enroll, canonical)
+}
+
+/// Check `signed` is `author`'s canonical epoch abilities record in
+/// `group`, and return what it says. The caller checks the conversation,
+/// epoch and both digests against the key record it goes with.
+pub fn epoch_abilities(signed: &[u8], group: Id, author: PublicKey) -> Result<EpochAbilities> {
+    let record = super::checked(signed, author)?;
+    let mut f = Fields::decode(&record)?;
+    ensure(f.text(1)? == EPOCH_DOMAIN)?;
+    let conversation: Id = f.fixed(3)?;
+    let epoch = positive(&mut f, 4)?;
+    let key: super::Hash = f.fixed(5)?;
+    let abilities = names(&mut f, 6)?;
+    ensure(!abilities.is_empty())?;
+    let devices: super::Hash = f.fixed(7)?;
+    let canonical = epoch_record(group, conversation, epoch, &key, &abilities, &devices);
+    ensure(record == canonical)?;
+    Ok(EpochAbilities {
+        conversation,
+        epoch,
+        record: key,
+        abilities,
+        devices,
+    })
+}
+
+impl EpochAbilities {
+    /// Whether this record goes with `key_record` (encoded), sealed to
+    /// exactly `devices`, for `epoch` of `conversation`.
+    pub fn matches(
+        &self,
+        conversation: Id,
+        epoch: u64,
+        key_record: &[u8],
+        devices: &[Vec<u8>],
+    ) -> bool {
+        let digest: super::Hash = Sha256::digest(key_record).into();
+        self.conversation == conversation
+            && self.epoch == epoch
+            && self.record == digest
+            && self.devices == devices_digest(devices)
     }
 }
 
@@ -950,6 +1119,7 @@ mod tests {
             first: vec![1, 2],
             epoch: 1,
             record: vec![3],
+            abilities: None,
         }
     }
 
@@ -985,12 +1155,20 @@ mod tests {
             member: [4; 16],
         };
         assert_eq!(Remove::decode(&remove.encode()).unwrap(), remove);
-        let rekey = Rekey {
+        let mut rekey = Rekey {
             id: [1; 16],
             epoch: 4,
             record: vec![7],
+            abilities: None,
         };
         assert_eq!(Rekey::decode(&rekey.encode()).unwrap(), rekey);
+        rekey.abilities = Some(vec![8]);
+        assert_eq!(Rekey::decode(&rekey.encode()).unwrap(), rekey);
+        let mut capable = start(None);
+        capable.abilities = Some(vec![9]);
+        // People are sent sorted: compare with the canonical form.
+        capable.with.sort();
+        assert_eq!(Start::decode(&capable.encode()).unwrap(), capable);
         let devices = Devices {
             members: vec![[4; 16], [6; 16]],
             place: [2; 16],
@@ -1027,6 +1205,7 @@ mod tests {
             records: vec![vec![3], vec![4]],
             head: 5,
             floor: 1,
+            abilities: vec![],
         };
         assert_eq!(Opened::decode(fields(&opened.encode())).unwrap(), opened);
         let group = [7; 16];
@@ -1144,6 +1323,53 @@ mod tests {
         assert_eq!(Declare::decode(&declare.encode()).unwrap(), declare);
         assert!(Declare::decode(&pack(vec![(1, Bytes(vec![]))])).is_err());
         assert!(Declare::decode(&pack(vec![(1, Bytes(vec![1])), (2, Uint(0))])).is_err());
+    }
+
+    #[test]
+    fn an_epoch_record_binds_its_key_record_devices_and_abilities() {
+        let group = [7; 16];
+        let conv = [3; 16];
+        let author = SoftwareKey::from_secret_bytes(&[1; 32]).unwrap();
+        let other = SoftwareKey::from_secret_bytes(&[2; 32]).unwrap();
+        let devices = vec![vec![5; 65], vec![4; 65]];
+        let need = list(&[SEALED_UNBOUNDED]);
+        let signed = sign_epoch(&author, group, conv, 2, &[9, 9], &need, &devices).unwrap();
+        let e = epoch_abilities(&signed, group, author.public_key()).unwrap();
+        assert_eq!(
+            (e.conversation, e.epoch, e.abilities.clone()),
+            (conv, 2, need.clone())
+        );
+        // The devices in any order give the same digest.
+        let swapped = vec![vec![4; 65], vec![5; 65]];
+        assert!(e.matches(conv, 2, &[9, 9], &swapped));
+        // Another key record, device list, epoch or conversation does not.
+        assert!(!e.matches(conv, 2, &[9, 8], &devices));
+        assert!(!e.matches(conv, 2, &[9, 9], &devices[..1]));
+        assert!(!e.matches(conv, 3, &[9, 9], &devices));
+        assert!(!e.matches([4; 16], 2, &[9, 9], &devices));
+        // Another Group, another author, or a declaration in its place.
+        assert!(epoch_abilities(&signed, [8; 16], author.public_key()).is_err());
+        assert!(epoch_abilities(&signed, group, other.public_key()).is_err());
+        let declaration = sign_abilities(&author, group, [4; 16], pk(3), &need, 1).unwrap();
+        assert!(epoch_abilities(&declaration, group, author.public_key()).is_err());
+        assert!(declared(&signed, group, author.public_key()).is_err());
+        // An epoch needs at least one ability, as sorted names.
+        assert!(sign_epoch(&author, group, conv, 2, &[9], &[], &devices).is_err());
+        let unsorted = list(&[SEALED_UNBOUNDED, SEALED_LONG]);
+        assert!(sign_epoch(&author, group, conv, 2, &[9], &unsorted, &devices).is_err());
+        // Opened carries the records only when there are some.
+        let opened = |abilities: Vec<Vec<u8>>| Opened {
+            entries: vec![],
+            records: vec![vec![1]],
+            head: 0,
+            floor: 0,
+            abilities,
+        };
+        for o in [opened(vec![]), opened(vec![signed.clone()])] {
+            assert_eq!(Opened::decode(fields(&o.encode())).unwrap(), o);
+        }
+        let mut empty = fields(&opened(vec![]).encode());
+        assert!(empty.optional(5).is_none());
     }
 
     #[test]
@@ -1305,6 +1531,7 @@ mod tests {
             records: vec![],
             head: 5,
             floor: 1,
+            abilities: vec![],
         };
         assert!(Opened::decode(fields(&opened.encode())).is_err());
         // Devices out of order.

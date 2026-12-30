@@ -237,6 +237,7 @@ impl Atlas {
             bots: bots.to_vec(),
             devices,
             record: vec![1; 8],
+            abilities: None,
         };
         self.person(n).private_start(
             conv,
@@ -271,6 +272,7 @@ impl Atlas {
                 &row.readers,
             ),
             record: vec![tag; 8],
+            abilities: None,
         }
     }
     fn epoch(&self, conv: Id) -> u64 {
@@ -427,6 +429,7 @@ fn a_key_record_is_stored_once_by_a_reader_and_only_for_the_current_readers() {
         bots: vec![],
         devices: Vec::new(),
         record: vec![1; 8],
+        abilities: None,
     };
     assert!(denied(a.person(JO).private_start(
         conv,
@@ -742,6 +745,7 @@ fn only_people_who_read_the_channel_and_a_real_parent_make_a_private_conversatio
         bots: vec![],
         devices: Vec::new(),
         record: vec![1; 8],
+        abilities: None,
     };
     let first = a.reply(JO, a.jo, conv, conv[0]);
     assert!(denied(a.person(JO).private_start(
@@ -908,6 +912,7 @@ fn a_conversation_started_from_the_message_box_has_no_parent_message() {
         bots: vec![],
         devices: Vec::new(),
         record: vec![1; 8],
+        abilities: None,
     };
     let start = |under| {
         a.person(JO)
@@ -1361,6 +1366,59 @@ fn a_declaration_rises_is_withdrawn_and_comes_back_only_newer() {
     let fresh = jo.private_declare(&[4; 65], a.jo, &[4; 8], 1, &both);
     assert!(fresh.is_ok());
     assert_eq!(listed().unwrap().effective, both);
+}
+
+/// An epoch whose content needs abilities takes its record only when every
+/// device it is sealed to has them, keeps it beside the key record, and
+/// refuses sends once a device withdraws one.
+#[test]
+fn a_capable_epoch_needs_every_sealed_device_and_rechecks_at_send() {
+    use spaces_store::EpochMark;
+    let a = atlas();
+    a.parent(a.general, 1);
+    let conv = [70; 16];
+    a.start(JO, a.jo, conv, a.general, &[], &[]).unwrap();
+    let (jo, mina) = (a.person(JO), a.person(MINA));
+    jo.private_enroll(&[2; 65], &[2; 8]).unwrap();
+    mina.private_enroll(&[3; 65], &[3; 8]).unwrap();
+    let need = vec!["sealed-unbounded-v1".to_string()];
+    let mark = EpochMark {
+        signed: vec![7; 8],
+        required: need.clone(),
+    };
+    let capable = |tag: u8| EpochKey {
+        abilities: Some(mark.clone()),
+        ..a.sealed_now(conv, a.general, tag)
+    };
+    let epoch = a.epoch(conv);
+    // Nobody declared it, then only Jo: no capable epoch.
+    let early = jo.private_rekey(conv, epoch, &capable(4));
+    assert!(readers_changed(early));
+    let declared = jo.private_declare(&[2; 65], a.jo, &[1; 8], 1, &need);
+    assert!(declared.is_ok());
+    let half = jo.private_rekey(conv, epoch, &capable(4));
+    assert!(readers_changed(half));
+    let declared = mina.private_declare(&[3; 65], a.owner, &[1; 8], 1, &need);
+    assert!(declared.is_ok());
+    jo.private_rekey(conv, epoch, &capable(4)).unwrap();
+    // The same record again is the same store; without its mark, a conflict.
+    jo.private_rekey(conv, epoch, &capable(4)).unwrap();
+    let plain = a.sealed_now(conv, a.general, 4);
+    let conflict = jo.private_rekey(conv, epoch, &plain);
+    assert!(matches!(conflict, Err(StoreError::Policy(Conflict))));
+    // Readers get the abilities record with its key record.
+    let keys = jo.private_open(conv, 0, Some(&mut Cleared)).unwrap().keys;
+    let current = keys.iter().find(|k| k.epoch == epoch).unwrap();
+    assert_eq!(current.abilities.as_deref(), Some(&[7u8; 8][..]));
+    let send = |id: u8| {
+        let reply = a.reply(JO, a.jo, conv, id);
+        jo.private_send(conv, epoch, &reply, Some(&mut Keeper))
+    };
+    send(10).unwrap();
+    // Mina's device connects without the ability: the epoch no longer
+    // covers it, so the next send must seal again.
+    assert!(mina.private_withdraw(&[]).unwrap());
+    assert!(readers_changed(send(11)));
 }
 
 /// Where a conversation stands is seen by its current readers only: the

@@ -1237,6 +1237,7 @@ impl StoreSide {
                 // No device enrolled a seal key in this store.
                 devices: vec![],
                 record: vec![1],
+                abilities: None,
             },
             Some(&mut Releasing),
         )
