@@ -44,6 +44,9 @@ const STALE: Failure = Failure("stale_revision");
 const EXPIRED: Failure = Failure("expired");
 const CONFLICT: Failure = Failure("id_conflict");
 const NOT_AVAILABLE: Failure = Failure("not_available");
+/// Past one owner entry or one message: refused before anything is stored
+/// or sent.
+const LIMIT: Failure = Failure("limit");
 
 // ——— Records: the sealed plaintext of owner-stream entries (desktop `OwnerRecord`) ———
 
@@ -1258,6 +1261,28 @@ impl<'p, P: Ports> Approvals<'p, P> {
         Ok(produced)
     }
 
+    /// What the owner chose cannot go out: it does not fit one message, or
+    /// the entry that allows it does not fit one owner entry. Nothing was
+    /// stored or sent, so the card closes at "too long" (a Today repeat is
+    /// dropped and the allowance stays), never retried as it is.
+    async fn too_long(&mut self, row: Record, p: &Pending) -> Result<Record> {
+        let mut next = row;
+        next.pending = None;
+        if p.repeat.is_some() {
+            self.write(next, None).await?;
+            return Err(LIMIT);
+        }
+        next.state = State::Nothing;
+        next.answer = empty(Nothing::TooLong);
+        next.issued = None;
+        next.until = None;
+        next.consent = None;
+        if let Some(d) = next.draft.as_mut() {
+            d.state = JobState::Failed;
+        }
+        self.write(next, None).await
+    }
+
     /// `groups.approvals.end`: stop a Today allowance.
     pub(crate) async fn end(&mut self, input: &Value) -> Result<Value> {
         let e: End = serde_json::from_value(input.clone()).map_err(|_| INVALID)?;
@@ -1449,13 +1474,19 @@ impl<'p, P: Ports> Approvals<'p, P> {
                             },
                             context,
                         };
-                        let bytes = self.ports.prepare(&delivery).await?;
-                        let mut allowed = row;
+                        let bytes = match self.ports.prepare(&delivery).await {
+                            Err(LIMIT) => return self.too_long(row, &p).await,
+                            r => r?,
+                        };
+                        let mut allowed = row.clone();
                         allowed.pending = Some(Pending {
                             publication: Some(hex::encode(&bytes)),
                             ..p.clone()
                         });
-                        row = self.write(allowed, Some(&bytes)).await?;
+                        row = match self.write(allowed, Some(&bytes)).await {
+                            Err(LIMIT) => return self.too_long(row, &p).await,
+                            r => r?,
+                        };
                         bytes
                     }
                 };
@@ -1645,8 +1676,8 @@ impl<'p, P: Ports> Approvals<'p, P> {
     /// Checked again first. It only opens the card with these words: it
     /// never sends anything, and the owner still decides. The same words
     /// again answer `{}`; other words for a supplied job, `id_conflict`.
-    /// Words that cannot be offered (too long, hidden characters) leave the
-    /// card at nothing.
+    /// Words that cannot be offered (too long, hidden characters, or a card
+    /// past one owner entry) leave the card at nothing.
     pub(crate) async fn supply(&mut self, input: &Value) -> Result<Value> {
         let s: Supply = serde_json::from_value(input.clone()).map_err(|_| INVALID)?;
         let words = words_digest(&s.text, &s.files)?;
@@ -1662,8 +1693,8 @@ impl<'p, P: Ports> Approvals<'p, P> {
         }
         let (row, _) = self.live(row).await?;
         let answer = answer_of(s.text, s.files);
-        let mut next = row;
         let failed = answer.nothing.is_some();
+        let mut next = row.clone();
         next.state = if failed { State::Nothing } else { State::Open };
         next.answer = answer;
         next.draft = Some(DraftJob {
@@ -1672,10 +1703,26 @@ impl<'p, P: Ports> Approvals<'p, P> {
             } else {
                 JobState::Supplied
             },
-            words: Some(words),
-            ..d
+            words: Some(words.clone()),
+            ..d.clone()
         });
-        let written = self.write(next, None).await?;
+        let written = match self.write(next, None).await {
+            // The card would not fit one owner entry: it stays at nothing,
+            // and the same words again answer `{}`.
+            Err(LIMIT) => {
+                let mut short = row;
+                short.state = State::Nothing;
+                short.answer = empty(Nothing::TooLong);
+                short.draft = Some(DraftJob {
+                    state: JobState::Failed,
+                    words: Some(words),
+                    ..d
+                });
+                self.write(short, None).await?;
+                return Ok(json!({}));
+            }
+            r => r?,
+        };
         // A verified owner-only card goes out once, under the owner-only
         // rule: supply itself grants nothing, and everything is checked
         // again first. One that can't go now is tried again at the next
@@ -1898,6 +1945,12 @@ mod tests {
         runs: bool,
         /// The next publication fails before it is sent (a crash, say).
         fail_publish: bool,
+        /// The owner entry bound: a larger record is refused, `limit`.
+        entry: Option<usize>,
+        /// The message bound: longer words are refused, `limit`.
+        message: Option<usize>,
+        /// Files are not carried (as `approval.publish` today): `limit`.
+        no_files: bool,
     }
 
     fn fake() -> Fake {
@@ -1931,6 +1984,12 @@ mod tests {
             if self.lose_sent_write && row.sent_as.is_some() {
                 self.lose_sent_write = false;
                 return Err(Failure("storage_unavailable"));
+            }
+            if self
+                .entry
+                .is_some_and(|max| serde_json::to_vec(row).unwrap().len() > max)
+            {
+                return Err(LIMIT);
             }
             let head = self
                 .rows
@@ -1977,6 +2036,11 @@ mod tests {
         }
         async fn prepare(&mut self, d: &Delivery) -> Result<Vec<u8>> {
             self.prepared.push(d.clone());
+            if self.message.is_some_and(|max| d.text.len() > max)
+                || (self.no_files && !d.files.is_empty())
+            {
+                return Err(LIMIT);
+            }
             Ok(serde_json::to_vec(&json!({"id": d.id, "text": d.text, "files": d.files})).unwrap())
         }
         async fn lookup(&mut self, id: &str) -> Result<Looked> {
@@ -2904,6 +2968,153 @@ mod tests {
             }
             assert_eq!(f.publishes, 0);
             assert_eq!(f.rows["r1"].state, State::Open);
+        });
+    }
+
+    /// Supply `text` and `files` for `request`'s pending draft.
+    async fn supply(f: &mut Fake, request: &str, text: &str, files: &Value) -> Result<Value> {
+        let input = json!({"jobId": job(f, request), "text": text, "files": files});
+        call(&mut *f, "groups.approvals.draft.supply", &input.to_string())
+            .await
+            .map(|(v, _)| v)
+    }
+
+    async fn drawn(f: &mut Fake, request: &str) {
+        Approvals::new(&mut *f).propose(request).await.unwrap();
+    }
+
+    fn size(row: &Record) -> usize {
+        serde_json::to_vec(row).unwrap().len()
+    }
+
+    #[test]
+    fn a_card_past_one_owner_entry_stays_at_nothing() {
+        run(async {
+            let mut f = fake();
+            drawn(&mut f, "r1").await;
+            // Words within the old caps whose card still would not fit.
+            f.entry = Some(size(&f.rows["r1"]) + 1_000);
+            let text = "a".repeat(3_000);
+            supply(&mut f, "r1", &text, &json!([])).await.unwrap();
+            let row = f.rows["r1"].clone();
+            assert_eq!(row.state, State::Nothing);
+            assert_eq!(row.answer.nothing, Some(Nothing::TooLong));
+            assert_eq!(row.draft.as_ref().unwrap().state, JobState::Failed);
+            // The same words again answer `{}` and store nothing new.
+            assert_eq!(supply_again(&mut f, &row, &text).await.unwrap(), json!({}));
+            assert_eq!(f.rows["r1"].revision, row.revision);
+            assert_eq!(f.publishes, 0);
+        });
+    }
+
+    async fn supply_again(f: &mut Fake, row: &Record, text: &str) -> Result<Value> {
+        let input = json!({"jobId": row.draft.as_ref().unwrap().job, "text": text, "files": []});
+        call(&mut *f, "groups.approvals.draft.supply", &input.to_string())
+            .await
+            .map(|(v, _)| v)
+    }
+
+    /// Decide "once" on `request`'s open card: the card answered.
+    async fn once(f: &mut Fake, request: &str) -> Value {
+        let card = card(&f.rows[request]).unwrap();
+        assert_eq!(card["state"], "open");
+        call(
+            &mut *f,
+            "groups.approvals.decide",
+            &decide(&card, "op1", "once"),
+        )
+        .await
+        .unwrap()
+        .0
+    }
+
+    /// Closed at too long with no consent left; nothing allowed or sent,
+    /// and never tried again.
+    async fn closed_too_long(f: &mut Fake, answered: &Value) {
+        assert_eq!(answered["state"], "nothing");
+        let row = f.rows["r1"].clone();
+        assert_eq!(row.answer.nothing, Some(Nothing::TooLong));
+        assert!(row.pending.is_none() && row.consent.is_none() && row.issued.is_none());
+        assert!(f.effects.is_empty());
+        assert_eq!(f.publishes, 0);
+        let prepared = f.prepared.len();
+        call(&mut *f, "groups.approvals.list", "{}").await.unwrap();
+        assert_eq!(f.prepared.len(), prepared);
+        assert_eq!(f.publishes, 0);
+    }
+
+    #[test]
+    fn words_past_one_message_close_at_too_long_and_nothing_goes_out() {
+        run(async {
+            let mut f = fake();
+            f.message = Some(1_000);
+            drawn(&mut f, "r1").await;
+            supply(&mut f, "r1", &"a".repeat(2_000), &json!([]))
+                .await
+                .unwrap();
+            let answered = once(&mut f, "r1").await;
+            closed_too_long(&mut f, &answered).await;
+        });
+    }
+
+    #[test]
+    fn files_that_cannot_go_out_close_at_too_long_instead_of_waiting() {
+        run(async {
+            let mut f = fake();
+            f.no_files = true;
+            open_card(&mut f).await;
+            let answered = once(&mut f, "r1").await;
+            closed_too_long(&mut f, &answered).await;
+        });
+    }
+
+    #[test]
+    fn an_allowing_entry_past_one_owner_entry_closes_at_too_long() {
+        run(async {
+            let mut f = fake();
+            drawn(&mut f, "r1").await;
+            supply(&mut f, "r1", &"a".repeat(1_500), &json!([]))
+                .await
+                .unwrap();
+            // The card and its consent fit; with the publication it allows,
+            // the entry does not.
+            f.entry = Some(size(&f.rows["r1"]) + 1_000);
+            let answered = once(&mut f, "r1").await;
+            assert_eq!(f.prepared.len(), 1);
+            closed_too_long(&mut f, &answered).await;
+        });
+    }
+
+    #[test]
+    fn a_today_repeat_that_cannot_go_out_is_dropped_and_the_allowance_stays() {
+        run(async {
+            let mut f = fake();
+            let card = open_card(&mut f).await;
+            let (today, _) = call(
+                &mut f,
+                "groups.approvals.decide",
+                &decide(&card, "op1", "today"),
+            )
+            .await
+            .unwrap();
+            assert_eq!(f.publishes, 1);
+            f.contexts.insert("r2".into(), context("r1"));
+            f.message = Some(1);
+            let approval = today["approvalId"].as_str().unwrap().to_owned();
+            let refused = Approvals::new(&mut f).repeat(&approval, "r2").await;
+            assert_eq!(refused.unwrap_err(), LIMIT);
+            let row = &f.rows["r1"];
+            assert_eq!(row.state, State::Today);
+            assert!(row.pending.is_none());
+            assert_eq!(f.publishes, 1);
+            // It fits again: the next repeat goes out.
+            f.message = None;
+            f.contexts.insert("r3".into(), context("r1"));
+            Approvals::new(&mut f)
+                .repeat(&approval, "r3")
+                .await
+                .unwrap();
+            assert_eq!(f.publishes, 2);
         });
     }
 }
