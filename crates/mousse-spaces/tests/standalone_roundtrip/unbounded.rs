@@ -237,3 +237,167 @@ async fn an_old_reader_gets_the_annotation_alone() {
     assert_eq!(row.mentions(), ids[..32].to_vec());
     server.shutdown().await;
 }
+
+/// A bot's reply naming 40 bots over the wire. Jo's message names Caller and
+/// carries a file; Caller's reply, sent again after a lost acknowledgement,
+/// names the other 40 across both records. Each starts once: its row
+/// carries the extension (field 8) and the root (field 9), never the root's
+/// file (field 10), and the bot can't read that file or see its record in
+/// history. A person's message naming them all with a file brings fields 8
+/// and 10 together.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_bots_reply_naming_40_bots_reaches_each_once_with_its_root_only() {
+    use sha2::{Digest, Sha256};
+    use spaces_core::wire::files::File;
+    let root = tempfile::tempdir().unwrap();
+    let (group, general, jo_id) = seed(root.path());
+    let server = Keys::generate().start(root.path()).await;
+    let mut bots = register(&server, group, jo_id, 41).await;
+    let (caller, caller_key) = bots.pop().unwrap();
+    let ids: Vec<Id> = bots.iter().map(|(id, _)| *id).collect();
+    let e = &server.endpoint;
+    let mut owner = e.open(&key(3), group).await.unwrap();
+    let everyone = spaces_core::rights::AnswerRight {
+        everyone: true,
+        ..Default::default()
+    };
+    owner
+        .command(
+            [90; 16],
+            Action::SetAnswerRight {
+                bot: caller,
+                right: everyone,
+            },
+        )
+        .await
+        .unwrap();
+
+    // Jo's message with a file, naming Caller.
+    let jo = key(4);
+    let mut person = e.open(&jo, group).await.unwrap();
+    let with_file = |bytes: &[u8]| File {
+        name: "root.txt".into(),
+        r#type: "text/plain".into(),
+        size: bytes.len() as u64,
+        sha256: Sha256::digest(bytes).into(),
+    };
+    let bytes = b"the root's file".to_vec();
+    let up = person
+        .file_begin(
+            general,
+            "root.txt",
+            "text/plain",
+            bytes.len() as u64,
+            Sha256::digest(&bytes).into(),
+        )
+        .await
+        .unwrap();
+    person.file_part(up.id, 0, &bytes).await.unwrap();
+    let ask = person
+        .prepare_mentioning(general, "Caller, ask everyone", vec![caller])
+        .unwrap();
+    let record = person
+        .sign_files(&ask, vec![with_file(&bytes)], false)
+        .unwrap();
+    person
+        .transmit_files(&ask, &record, &[up.id])
+        .await
+        .unwrap()
+        .acknowledge()
+        .await
+        .unwrap();
+
+    // Caller names all 40; the acknowledgement is lost and the reply is
+    // rebuilt from its outline.
+    let mut bot = e.open_bot(&key(caller_key), group).await.unwrap();
+    assert!(bot.bot_asks());
+    let reply = bot
+        .prepare_reply(general, "Over to you", ids.clone())
+        .unwrap();
+    assert!(reply.needs_unbounded());
+    let outline = reply.outline().encode();
+    {
+        let _lost = bot.transmit_reply(&reply, Some(ask.id())).await.unwrap();
+    }
+    drop(bot);
+    let mut bot = e.open_bot(&key(caller_key), group).await.unwrap();
+    let outline = spaces_client::Outline::decode(&outline).unwrap();
+    let rebuilt = bot.rebuild_reply(outline, general, "Over to you").unwrap();
+    assert_eq!(
+        (rebuilt.id(), rebuilt.mentions().to_vec()),
+        (reply.id(), ids.clone())
+    );
+    let mut status = spaces_client::ReplyStatus::NotCommitted;
+    for _ in 0..50 {
+        status = bot.reply_status(&rebuilt).await.unwrap();
+        if status != spaces_client::ReplyStatus::NotCommitted {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let spaces_client::ReplyStatus::Committed(first) = status else {
+        panic!("the reply committed");
+    };
+    let again = bot
+        .transmit_reply(&rebuilt, Some(ask.id()))
+        .await
+        .unwrap()
+        .acknowledge()
+        .await
+        .unwrap();
+    assert_eq!(again, first);
+
+    for (_, n) in &bots {
+        let mut asked = e.open_bot(&key(*n), group).await.unwrap();
+        // A bot that did not ask for bots' mentions pages past them.
+        assert!(asked.mentions(None).await.unwrap().rows.is_empty());
+        let rows = asked.mentions_with(None, true).await.unwrap().rows;
+        assert_eq!(rows.len(), 1, "bot {n}");
+        let row = &rows[0];
+        assert_eq!(row.row.message.id, reply.id());
+        assert_eq!(row.row.mentions(), ids);
+        assert!(row.row.extension.is_some());
+        let origin = row.ask.as_ref().unwrap();
+        assert_eq!((origin.caller, origin.root.id), (caller, ask.id()));
+        assert!(row.row.files.is_none());
+        assert!(asked.file_read(general, ask.id(), 0, 0).await.is_err());
+        let history = asked.history(general, None).await.unwrap();
+        assert!(history.rows.iter().all(|r| r.files.is_none()), "bot {n}");
+    }
+
+    // A person's message naming all 40 with a file: fields 8 and 10.
+    let up = person
+        .file_begin(
+            general,
+            "root.txt",
+            "text/plain",
+            bytes.len() as u64,
+            Sha256::digest(&bytes).into(),
+        )
+        .await
+        .unwrap();
+    person.file_part(up.id, 0, &bytes).await.unwrap();
+    let all = person
+        .prepare_mentioning(general, "Everyone, see the file", ids.clone())
+        .unwrap();
+    let record = person
+        .sign_files(&all, vec![with_file(&bytes)], false)
+        .unwrap();
+    person
+        .transmit_files(&all, &record, &[up.id])
+        .await
+        .unwrap()
+        .acknowledge()
+        .await
+        .unwrap();
+    let (_, n) = bots.last().unwrap();
+    let mut asked = e.open_bot(&key(*n), group).await.unwrap();
+    let rows = asked.mentions(None).await.unwrap().rows;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].row.message.id, all.id());
+    assert!(rows[0].row.extension.is_some());
+    assert_eq!(rows[0].row.mentions(), ids);
+    assert!(rows[0].row.files.is_some());
+    assert!(rows[0].ask.is_none());
+    server.shutdown().await;
+}
