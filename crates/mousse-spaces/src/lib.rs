@@ -927,6 +927,7 @@ async fn session(
             None => None,
         };
         let turn = engine.turn(&state, &frame).await;
+        let signed_in = state.member_of().is_some();
         let responded = engine.run(move |engine| {
             let reply = engine.respond(&mut state, frame);
             let committed = reply.kind == "ok";
@@ -940,6 +941,13 @@ async fn session(
             return;
         };
         state = next;
+        // Just signed in, still in the Group's turn: a deletion announced
+        // before it (also one that committed before and is why this session
+        // is departed) is not this session's to close on. One after it, made
+        // in a later turn, is.
+        if !signed_in && state.member_of().is_some() {
+            closed = closed.resubscribe();
+        }
         if matches!(state, State::Active { .. } | State::Departed(..)) {
             drop(place.take());
         }
