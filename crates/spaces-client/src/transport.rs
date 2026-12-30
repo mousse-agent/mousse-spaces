@@ -62,6 +62,15 @@ pub(crate) struct Transport {
     pub(crate) server_reactions: bool,
     /// The server keeps files in channel messages (`files-v1`).
     pub(crate) server_files: bool,
+    /// The server echoed `account-devices`.
+    pub(crate) server_account: bool,
+    /// The request in flight is an account-device frame or login: its named
+    /// refusals (`spaces_core::wire::account::CODES`) stay named. Any other
+    /// request reads them as `access_denied`, as before.
+    pub(crate) named: bool,
+    /// The server echoed `long-names-v1`: it sends and takes names past the
+    /// old limits on this connection.
+    pub(crate) server_long_names: bool,
     /// This session asked the server which features it has: without that,
     /// a missing feature says nothing.
     pub(crate) features_asked: bool,
@@ -541,6 +550,7 @@ impl Transport {
             large_commands: false,
             unread_own: false,
             server_unbounded: false,
+            server_long_names: false,
             server_live_reauth: false,
             server_watch_resume: false,
             server_device_request_pages: false,
@@ -551,6 +561,8 @@ impl Transport {
             server_personal: false,
             server_reactions: false,
             server_files: false,
+            server_account: false,
+            named: false,
             features_asked: false,
         })
     }
@@ -582,6 +594,7 @@ impl Transport {
             large_commands: false,
             unread_own: false,
             server_unbounded: false,
+            server_long_names: false,
             server_live_reauth: false,
             server_watch_resume: false,
             server_device_request_pages: false,
@@ -592,6 +605,8 @@ impl Transport {
             server_personal: false,
             server_reactions: false,
             server_files: false,
+            server_account: false,
+            named: false,
             features_asked: false,
         };
         let mut hello = vec![(1, bytes(&client)), (2, Array(vec![Uint(1)]))];
@@ -650,6 +665,11 @@ impl Transport {
         t.server_personal = has_feature(spaces_core::wire::FEATURE_PERSONAL);
         t.server_reactions = has_feature(spaces_core::wire::reactions::FEATURE_REACTIONS);
         t.server_files = has_feature(spaces_core::wire::FEATURE_FILES);
+        t.server_account = has_feature(spaces_core::wire::account::FEATURE_ACCOUNT_DEVICES);
+        // An account-device login goes only to a server that serves it.
+        if account_login(&login) && !t.server_account {
+            return Err(Error::Unsupported);
+        }
         // A known-legacy server, or one that refused the feature list, has no
         // private-v0: that is an answer too.
         t.features_asked = endpoint.declare_features;
@@ -657,16 +677,25 @@ impl Transport {
         t.large_commands = has_feature(spaces_core::wire::FEATURE_LARGE_COMMANDS);
         t.unread_own = has_feature(spaces_core::wire::FEATURE_UNREAD);
         t.server_unbounded = has_feature(spaces_core::wire::FEATURE_UNBOUNDED);
+        t.server_long_names = has_feature(spaces_core::wire::FEATURE_LONG_NAMES);
+        // A longer name only to a server that takes it: any other would
+        // refuse the login and close the socket.
+        if !t.server_long_names && login.within_name_limits().is_err() {
+            return Err(Error::InvalidName);
+        }
         t.group = group;
         let request = random()?;
         let body = proof(&login, &challenge, request)?;
+        t.named = account_login(&login);
         t.write(login.request_kind(), request, body).await?;
         let expected = if matches!(login, Login::Join { .. } | Login::ManagedJoin { .. }) {
             "pending"
         } else {
             "ok"
         };
-        let response = t.read(request, expected).await?;
+        let response = t.read(request, expected).await;
+        t.named = false;
+        let response = response?;
         // Only a fallback whose signed challenge and login both verified
         // marks the server as older, and only for a while.
         if fell_back {
@@ -727,7 +756,11 @@ impl Transport {
                 "reset_required" => Error::ResetRequired,
                 "invalid_request" => Error::Request,
                 "gone" => Error::Gone,
-                _ => Error::Invalid,
+                code => match account_code(code) {
+                    Some(code) if self.named => Error::Account(code),
+                    Some(_) => Error::Denied,
+                    None => Error::Invalid,
+                },
             }),
             kind if kind == expected => Ok(fields),
             _ => Err(Error::Invalid),
@@ -850,13 +883,32 @@ where
                     "limit" => Error::Limit,
                     "pairing_failed" => Error::Pairing,
                     "update_required" => Error::UpdateRequired,
-                    _ => Error::Invalid,
+                    code => account_code(code).map_or(Error::Invalid, |_| Error::Denied),
                 }),
                 _ => Err(Error::Invalid),
             };
         }
         return Err(Error::Invalid);
     }
+}
+
+/// A login only a server that echoes `account-devices` takes.
+fn account_login(login: &Login) -> bool {
+    matches!(
+        login,
+        Login::TicketChallenge { .. }
+            | Login::DeviceTicket(_)
+            | Login::AccountOpen(_)
+            | Login::RevokeStatement(_)
+    )
+}
+
+/// The account-device refusals a server names, as their own codes.
+pub(crate) fn account_code(code: &str) -> Option<&'static str> {
+    spaces_core::wire::account::CODES
+        .iter()
+        .find(|c| **c == code)
+        .copied()
 }
 
 /// Whether a `challenge` field 2 echo names `name`.
@@ -883,7 +935,9 @@ pub(crate) mod names {
     /// `hello-names-v1`. A new name joins the end, after these in this order
     /// (docs/groups-wire-caps.md section 3): `unbounded-v1`,
     /// `device-request-pages`, the watch-changes feature, `long-body-v1`,
-    /// `files-v1`, `reactions-v1`, `sealed-unbounded-v1`, `sealed-long-v1`.
+    /// `files-v1`, `reactions-v1`, `account-devices`, `long-names-v1` (only
+    /// for a host that opted in, [`ORDER_LONG_NAMES`]), `sealed-unbounded-v1`,
+    /// `sealed-long-v1`.
     pub(crate) const ORDER: &[&str] = &[
         wire::FEATURE_RETENTION_FLOOR,
         wire::FEATURE_LIVE_ANNOTATIONS,
@@ -900,7 +954,36 @@ pub(crate) mod names {
         wire::FEATURE_WATCH_CHANGES,
         wire::FEATURE_FILES,
         wire::reactions::FEATURE_REACTIONS,
+        wire::account::FEATURE_ACCOUNT_DEVICES,
     ];
+
+    /// [`ORDER`] and `long-names-v1`, for a host that reads long names.
+    pub(crate) const ORDER_LONG_NAMES: &[&str] = &[
+        wire::FEATURE_RETENTION_FLOOR,
+        wire::FEATURE_LIVE_ANNOTATIONS,
+        wire::FEATURE_DEVICE_ADDED_AT,
+        wire::FEATURE_READ_SYNC,
+        wire::FEATURE_INACTIVE_BOTS,
+        wire::FEATURE_LIVE_REAUTH,
+        wire::FEATURE_WATCH_RESUME,
+        wire::FEATURE_ROLES,
+        wire::FEATURE_PRIVATE,
+        wire::FEATURE_PERSONAL,
+        wire::FEATURE_UNBOUNDED,
+        wire::FEATURE_DEVICE_REQUEST_PAGES,
+        wire::FEATURE_WATCH_CHANGES,
+        wire::FEATURE_FILES,
+        wire::reactions::FEATURE_REACTIONS,
+        wire::account::FEATURE_ACCOUNT_DEVICES,
+        wire::FEATURE_LONG_NAMES,
+    ];
+
+    /// Set once this process's host reads long names (`declare_long_names`).
+    static LONG_NAMES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+    pub(crate) fn declare_long_names() {
+        LONG_NAMES.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
 
     #[cfg(feature = "test-hooks")]
     thread_local! {
@@ -915,13 +998,22 @@ pub(crate) mod names {
         TEST_ORDER.set(order);
     }
 
-    /// The names this connection declares: always [`ORDER`] outside tests.
+    /// The names this connection declares: [`ORDER`], or
+    /// [`ORDER_LONG_NAMES`] once the host reads long names.
     pub(crate) fn order() -> &'static [&'static str] {
         #[cfg(feature = "test-hooks")]
         if let Some(order) = TEST_ORDER.get() {
             return order;
         }
-        ORDER
+        chosen(LONG_NAMES.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    pub(crate) fn chosen(long_names: bool) -> &'static [&'static str] {
+        if long_names {
+            ORDER_LONG_NAMES
+        } else {
+            ORDER
+        }
     }
 
     /// A `hello` answered with a verified challenge.
@@ -1051,6 +1143,27 @@ fn diag(code: String) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// Each account-device refusal a server names stays that code; any other
+    /// unknown code is still an invalid answer.
+    #[test]
+    fn account_codes_keep_their_names() {
+        for code in spaces_core::wire::account::CODES {
+            assert_eq!(super::account_code(code), Some(*code));
+        }
+        assert_eq!(super::account_code("something_else"), None);
+    }
+
+    /// The account-device logins go only to a server that serves them.
+    #[test]
+    fn account_logins_are_recognized() {
+        use spaces_core::wire::Login;
+        assert!(super::account_login(&Login::TicketChallenge {
+            member: [1; 16],
+            ticket: [2; 16],
+        }));
+        assert!(!super::account_login(&Login::Open));
+    }
+
     use super::*;
     use tokio::net::TcpListener;
     use tokio_tungstenite::{accept_async, client_async};
@@ -1214,6 +1327,26 @@ mod tests {
         }
         let (hellos, _) = negotiate_with(names::ORDER, Fake::BeforeNames).await;
         assert_eq!(hellos, [Some(names::ORDER.len()), None]);
+    }
+
+    /// `long-names-v1` is [`names::ORDER`] plus one name at the end. With
+    /// `files-v1` that is 17 names: the first `hello` carries [`names::ORDER`]
+    /// whole (16), and `long-names-v1` rides the second `hello`, sent only
+    /// to a server that echoed `hello-names-v1`. A server older than that
+    /// has no long names to offer, so it loses nothing.
+    #[test]
+    fn long_names_only_add_one_name_at_the_end() {
+        let (last, rest) = names::ORDER_LONG_NAMES.split_last().unwrap();
+        assert_eq!(*last, spaces_core::wire::FEATURE_LONG_NAMES);
+        assert_eq!(rest, names::ORDER);
+        assert!(!names::ORDER.contains(last));
+        assert!(names::ORDER.len() <= spaces_core::wire::OLD_HELLO_NAMES);
+        assert_eq!(
+            &names::ORDER_LONG_NAMES[..spaces_core::wire::OLD_HELLO_NAMES],
+            names::ORDER
+        );
+        assert_eq!(names::chosen(false), names::ORDER);
+        assert_eq!(names::chosen(true), names::ORDER_LONG_NAMES);
     }
 
     #[tokio::test]

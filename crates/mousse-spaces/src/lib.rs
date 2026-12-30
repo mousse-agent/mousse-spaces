@@ -108,6 +108,13 @@ pub struct Server {
     hooks: hooks::Hooks,
 }
 
+/// A frame read from a socket at the session's `send` bound: [`spaces_core::wire::SEND`],
+/// or [`spaces_core::wire::FRAME`] on a signed-in `files-v1` session ([`read_bound`]).
+/// Anything larger is refused here, before any handler decodes or verifies what it carries.
+fn inbound(raw: &[u8], send: usize) -> Option<Frame> {
+    Frame::decode_with(raw, send).ok()
+}
+
 /// Whether accepting can go on after `e`: that one peer left, or the system
 /// has no room for another socket until one closes.
 fn can_accept_again(e: &io::Error) -> bool {
@@ -348,6 +355,20 @@ fn chain(raw: &[u8]) -> Result<Vec<CertificateDer<'static>>, rustls::Error> {
 }
 
 impl Server {
+    /// Use `verifier` for account devices on this not yet running server.
+    /// Tests only until the Net functions exist (TODO(mousse-net#231)).
+    #[cfg(feature = "test-verifier")]
+    pub fn with_account_verifier(
+        mut self,
+        verifier: Box<dyn spaces_store::AccountVerifier>,
+    ) -> Self {
+        Arc::get_mut(&mut self.engine)
+            .expect("a server that is not running yet")
+            .backend
+            .set_account_verifier(verifier);
+        self
+    }
+
     pub async fn bind(
         addr: SocketAddr,
         store: Service,
@@ -480,7 +501,7 @@ impl Server {
                 hooks,
                 turns: Default::default(),
                 work: Default::default(),
-                unbounded: false,
+                unbounded: true,
             }),
             public,
             pin,
@@ -501,15 +522,15 @@ impl Server {
             files: None,
         })
     }
-    /// Echo `unbounded-v1` and serve the mentions extension to connections
-    /// that declare it. A server echoes the feature only once all of Stage W
-    /// is in (`docs/groups-wire-caps.md`, section 3), so until then only
-    /// integration tests turn it on.
-    #[cfg(feature = "unbounded-preview")]
-    pub fn with_unbounded_echo(mut self) -> Self {
+    /// Act as a server from before Stage W: never echo `unbounded-v1`, so
+    /// every connection keeps the old admission and reads. Every server echoes
+    /// it (`docs/groups-wire-caps.md`, section 3); integration tests use this
+    /// to check what older servers and their clients do.
+    #[cfg(feature = "test-legacy-server")]
+    pub fn without_unbounded_echo(mut self) -> Self {
         Arc::get_mut(&mut self.engine)
             .expect("before serving")
-            .unbounded = true;
+            .unbounded = false;
         self
     }
     /// Tighten or relax the slow-subscriber bounds.
@@ -799,8 +820,7 @@ async fn session(
         }
         let frame = match msg {
             Message::Binary(raw) => {
-                let frame =
-                    Frame::decode_with(&raw, spaces_core::wire::send_bound(state.files())).ok();
+                let frame = inbound(&raw, spaces_core::wire::send_bound(state.files()));
                 let kind = frame.as_ref().map(|f| f.kind.as_str());
                 if raw.len() > read_bound(&state, kind, false) {
                     let _ = timeout(
@@ -947,6 +967,7 @@ async fn session(
             None => None,
         };
         let turn = engine.turn(&state, &frame).await;
+        let signed_in = state.member_of().is_some();
         let responded = engine.run(move |engine| {
             let reply = engine.respond(&mut state, frame);
             let committed = reply.kind == "ok";
@@ -960,6 +981,13 @@ async fn session(
             return;
         };
         state = next;
+        // Just signed in, still in the Group's turn: a deletion announced
+        // before it (also one that committed before and is why this session
+        // is departed) is not this session's to close on. One after it, made
+        // in a later turn, is.
+        if !signed_in && state.member_of().is_some() {
+            closed = closed.resubscribe();
+        }
         if matches!(state, State::Active { .. } | State::Departed(..)) {
             drop(place.take());
         }
@@ -1352,8 +1380,8 @@ async fn live_with_keepalive<S>(
                     ping = tokio::time::Instant::now() + keepalive;
                 }
                 Some(Ok(Message::Binary(raw))) if state.live_reauth() => {
-                    let frame = match Frame::decode_with(&raw, spaces_core::wire::SEND) {
-                        Ok(f)
+                    let frame = match inbound(&raw, spaces_core::wire::SEND) {
+                        Some(f)
                             if raw.len() <= read_bound(&state, Some(&f.kind), true)
                                 && f.kind == "reauth"
                                 && f.group == Some(sub.group()) =>
@@ -1557,6 +1585,25 @@ mod tests {
         assert!(super::can_accept_again(&ConnectionAborted.into()));
         assert!(!super::can_accept_again(&InvalidInput.into()));
         assert!(!super::can_accept_again(&PermissionDenied.into()));
+    }
+
+    /// A `send` frame of exactly `wire::SEND` bytes is read from the socket;
+    /// one byte more is refused before any handler sees it.
+    #[test]
+    fn the_socket_refuses_a_send_frame_over_the_bound() {
+        let frame = |n: usize| Frame {
+            kind: "send".into(),
+            id: [1; 16],
+            group: Some([2; 16]),
+            body: vec![0; n],
+        };
+        let bound = spaces_core::wire::SEND;
+        let n = (0..bound)
+            .rev()
+            .find(|n| frame(*n).encode().len() == bound)
+            .unwrap();
+        assert!(inbound(&frame(n).encode(), spaces_core::wire::SEND).is_some());
+        assert!(inbound(&frame(n + 1).encode(), spaces_core::wire::SEND).is_none());
     }
 
     use super::*;

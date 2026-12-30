@@ -10,7 +10,7 @@ for signed messages and explicit invitation approval.
 Use Rust 1.96, Cargo, a C compiler for bundled SQLite and the build tools
 for AWS-LC (including CMake on Windows). Check out
 [mousse-net](https://github.com/mousse-agent/mousse-net) beside this repository
-at `8230f2da447d8bef8a006c600f2223288b6ecf57`. Cargo resolves the sibling
+at `dc7b0ee5076c1ff6cf005f1d1706a75e6bae400d`. Cargo resolves the sibling
 `mousse-net-core` by path, so check the revision separately. Both endpoints
 use the AWS-LC provider in Rustls for TLS 1.3.
 
@@ -492,9 +492,13 @@ empty and disjoint from the annotation's; a server records and invokes each bot
 once per message. Digests are of the signed records, not of their envelopes.
 
 - A client declares `unbounded-v1` in `hello` field 3 (after today's names, in
-  the `hello-names-v1` order). A server echoes it only once all of Stage W is
-  in (`docs/groups-wire-caps.md`, section 3); until then only integration tests
-  turn it on (`Server::with_unbounded_echo`, feature `unbounded-preview`).
+  the `hello-names-v1` order). A server's echo means it enforces no count
+  caps: mentions past 32 in the extension, no store count caps, and rosters and
+  device requests read by page (`docs/groups-wire-caps.md`, section 3). Every
+  server echoes it. Records still fit one `send` frame (`wire::SEND`); records
+  larger than a frame will use parts, under their own future feature
+  `parts-v1`. Integration tests can act as an older server without the echo
+  (`Server::without_unbounded_echo`, feature `test-legacy-server`).
 - `send` field 5 (person or bot) carries the extension, accepted only on a
   connection that declared the feature to a server that echoed it. Clients
   refuse such a draft locally (`update_required`) on any other connection.

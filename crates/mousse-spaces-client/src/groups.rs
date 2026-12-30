@@ -9,6 +9,7 @@ mod drafts;
 mod private;
 mod roles;
 pub use roles::METHODS as PERMISSION_METHODS;
+mod account;
 mod bot_binds;
 mod bots;
 mod commands;
@@ -706,6 +707,7 @@ async fn owned(profile: &mut Profile, op: Operation, input: &str) -> Result<Valu
     match op {
         Operation::Create => Box::pin(create(profile, input)).await,
         Operation::Devices => Box::pin(devices::devices(profile, input)).await,
+        Operation::Account => Box::pin(account::account(profile, input)).await,
         Operation::ServersList => servers::list(profile, input),
         Operation::ServersRemove => servers::remove(profile, input),
         Operation::ServerReview => Box::pin(servers::review(profile, input)).await,
@@ -975,6 +977,7 @@ pub(crate) async fn dispatch(profile: &mut Profile, op: Operation, input: &str) 
         // Kept out of this frame: the main thread's stack is small in debug builds.
         Operation::Create
         | Operation::Devices
+        | Operation::Account
         | Operation::ServersList
         | Operation::ServersRemove
         | Operation::ServerReview
@@ -1012,9 +1015,31 @@ pub(crate) async fn dispatch(profile: &mut Profile, op: Operation, input: &str) 
             Ok(supplied)
         }
         Operation::IssuersSet => hosted::issuers(profile, input),
+        Operation::Names => names(input),
         Operation::HostedSync => hosted::sync(profile, input),
         Operation::HostedClear => hosted::clear(profile, input),
     }
+}
+
+/// `groups.names`: only `{"long":true}`. The host reads names of any length
+/// that a Group can hold, so connections opened from now on declare
+/// `long-names-v1` and their servers may send such names. There is no way
+/// back for this process.
+fn names(input: &str) -> Result<Value> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Names {
+        long: bool,
+    }
+    if !input.trim_start().starts_with('{') {
+        return Err(INVALID);
+    }
+    let req: Names = serde_json::from_str(input).map_err(|_| INVALID)?;
+    if !req.long {
+        return Err(INVALID);
+    }
+    spaces_client::declare_long_names();
+    Ok(json!({"long": true}))
 }
 
 #[derive(Deserialize)]
@@ -1030,6 +1055,11 @@ struct WatchRequest {
     /// echoed `reactions-v1` sends any.
     #[serde(default)]
     reactions: bool,
+    /// Opt in to `limits: {unbounded, longBody}` in the reply and to
+    /// `groups.changed` with reason `capabilities`. Without it the reply keeps
+    /// its earlier shape, which strict readers check key by key.
+    #[serde(default)]
+    limits: bool,
     /// Opt in to the resumable watch reply shape (`revision`, per-channel
     /// `floor` / `maxRead`, and explicit `reason: "reset"` floor events).
     #[serde(default)]
@@ -1495,16 +1525,25 @@ pub(crate) async fn watch(profile: &mut Profile, input: &str) -> Result<(Value, 
     if has_private {
         reply["private"] = json!(true);
     }
-    // What this watch's own connection allows (docs/groups-wire-caps.md 9.3):
-    // a hint for the composer; the send on its connection decides.
-    reply["limits"] = json!({"unbounded": unbounded, "longBody": false});
-    if profile
-        .unbounded
-        .insert(req.group_id.clone(), unbounded)
-        .is_some_and(|before| before != unbounded)
+    // What this watch's own connection allows (docs/groups-wire-caps.md 9.3),
+    // only for a parent that asked: a hint for the composer; the send on its
+    // connection decides.
+    let limits = json!({"unbounded": unbounded, "longBody": false});
+    if req.limits {
+        reply["limits"] = limits.clone();
+    }
+    // A change since this Group's last opted-in watch goes on this watch's own
+    // event stream, with the new values, so a host that reads only watch
+    // events (Android) sees it without watching again.
+    let mut pending = std::collections::VecDeque::new();
+    if req.limits
+        && profile
+            .unbounded
+            .insert(req.group_id.clone(), unbounded)
+            .is_some_and(|before| before != unbounded)
     {
-        profile.permission_events.push(json!({"ev":"groups.changed",
-            "reason":"capabilities","groupId":req.group_id}));
+        pending.push_back(json!({"ev":"groups.changed","reason":"capabilities",
+            "groupId":req.group_id,"limits":limits}));
     }
     if resumable {
         reply["revision"] = json!(ack.revision.to_string());
@@ -1534,7 +1573,7 @@ pub(crate) async fn watch(profile: &mut Profile, input: &str) -> Result<(Value, 
             reactions,
             resumable,
             hosted_renewal,
-            pending: std::collections::VecDeque::new(),
+            pending,
             private: verified,
         },
     ))

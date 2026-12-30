@@ -36,6 +36,8 @@ mod legacy;
 mod lifecycle;
 #[path = "standalone_roundtrip/live.rs"]
 mod live;
+#[path = "standalone_roundtrip/long_names.rs"]
+mod long_names;
 #[path = "standalone_roundtrip/management.rs"]
 mod management;
 #[path = "standalone_roundtrip/many_devices.rs"]
@@ -98,8 +100,8 @@ impl Keys {
         self.serve(addr, root, Default::default()).await
     }
 
-    /// A server that echoes `unbounded-v1` (Stage W, tests only).
-    async fn start_unbounded(&self, root: &Path) -> Running {
+    /// A server from before Stage W: no `unbounded-v1` echo (tests only).
+    async fn start_legacy(&self, root: &Path) -> Running {
         self.serve_with(
             "127.0.0.1:0".parse().unwrap(),
             root,
@@ -123,7 +125,7 @@ impl Keys {
         addr: SocketAddr,
         root: &Path,
         live: mousse_spaces::LiveLimits,
-        unbounded: bool,
+        legacy: bool,
     ) -> Running {
         let signing = key(1);
         let server = Server::bind(
@@ -137,8 +139,8 @@ impl Keys {
         .await
         .unwrap()
         .with_live_limits(live);
-        let server = if unbounded {
-            server.with_unbounded_echo()
+        let server = if legacy {
+            server.without_unbounded_echo()
         } else {
             server
         };

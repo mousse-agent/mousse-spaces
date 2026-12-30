@@ -16,6 +16,7 @@ spaces-seal = { path = "../spaces-seal" }
 groups-log = { path = "../groups-log" }
 mousse-net-core.workspace = true
 hex.workspace = true
+data-encoding = "2"
 sha2.workspace = true
 tokio.workspace = true
 zeroize.workspace = true
@@ -29,8 +30,8 @@ winapi-util = "0.1.11"
 [dev-dependencies]
 # A test names what a trusted host name resolves to.
 spaces-client = { path = "../spaces-client", features = ["test-names"] }
-mousse-spaces = { path = "../mousse-spaces", features = ["test-keeper", "unbounded-preview"] }
-spaces-store.workspace = true
+mousse-spaces = { path = "../mousse-spaces", features = ["test-keeper", "test-legacy-server", "test-verifier"] }
+spaces-store = { workspace = true, features = ["test-verifier"] }
 tempfile.workspace = true
 rcgen = { version = "0.14", default-features = false, features = ["ring"] }
 

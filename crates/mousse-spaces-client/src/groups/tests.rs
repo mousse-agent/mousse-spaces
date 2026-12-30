@@ -1082,3 +1082,88 @@ async fn a_message_with_more_reactors_than_one_frame_comes_back_whole() {
     stop.send(()).unwrap();
     server.await.unwrap().unwrap();
 }
+
+/// The two watch opt-ins stay apart: a watch with neither gets today's reply
+/// and events, `reactions` adds only reaction notices, `limits` adds only the
+/// reply's `limits`, and both together give both, each nothing of the other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_reactions_and_limits_opt_ins_each_add_only_their_own() {
+    let (_root, _dir, mut profile, endpoint, a, running) = reaction_group(false).await;
+    let (_, stop, server) = running;
+    let handle = profile.groups[0].handle.clone();
+    let general = hex::encode(a.general);
+    let input = |reactions: bool, limits: bool| {
+        let mut input = json!({"groupId":handle,"channelIds":[general]});
+        if reactions {
+            input["reactions"] = json!(true);
+        }
+        if limits {
+            input["limits"] = json!(true);
+        }
+        input.to_string()
+    };
+    let keys = |reply: &serde_json::Value| {
+        let mut keys: Vec<String> = reply.as_object().unwrap().keys().cloned().collect();
+        keys.sort();
+        keys
+    };
+    let (neither_reply, mut neither) = profile.watch(&input(false, false)).await.unwrap();
+    let (reactions_reply, mut reactions) = profile.watch(&input(true, false)).await.unwrap();
+    let (limits_reply, mut limits) = profile.watch(&input(false, true)).await.unwrap();
+    let (both_reply, mut both) = profile.watch(&input(true, true)).await.unwrap();
+
+    // Replies: only `limits` adds a field.
+    assert!(neither_reply.get("limits").is_none());
+    assert_eq!(keys(&reactions_reply), keys(&neither_reply));
+    let mut with_limits = keys(&neither_reply);
+    with_limits.push("limits".into());
+    with_limits.sort();
+    assert_eq!(keys(&limits_reply), with_limits);
+    assert_eq!(keys(&both_reply), with_limits);
+    for reply in [&limits_reply, &both_reply] {
+        assert_eq!(reply["limits"], json!({"unbounded":true,"longBody":false}));
+    }
+
+    // Events: a message reaches every watch; a reaction only those that asked.
+    let mina_key = key(3);
+    let mut mina = endpoint.open(&mina_key, a.group).await.unwrap();
+    let draft = mina.prepare(a.general, "Hej").unwrap();
+    let message = hex::encode(draft.id());
+    mina.transmit(&draft)
+        .await
+        .unwrap()
+        .acknowledge()
+        .await
+        .unwrap();
+    let react = json!({"groupId":handle,"channelId":general,"messageId":message,"emoji":"👍"});
+    profile
+        .request(Operation::React, &react.to_string())
+        .await
+        .unwrap();
+    for watch in [&mut reactions, &mut both] {
+        let event = notice(watch, "reaction").await;
+        assert_eq!(event["messageId"], json!(message));
+        assert!(event.get("limits").is_none(), "{event}");
+    }
+    for watch in [&mut neither, &mut limits] {
+        notice(watch, "message").await;
+        while let Ok(event) =
+            tokio::time::timeout(std::time::Duration::from_millis(300), watch.next()).await
+        {
+            let event = event.unwrap();
+            assert_ne!(event["reason"], "reaction", "{event}");
+            assert_ne!(event["reason"], "capabilities", "{event}");
+        }
+    }
+    // Nothing changed, so no watch hears of capabilities.
+    for watch in [&mut reactions, &mut both] {
+        while let Ok(event) =
+            tokio::time::timeout(std::time::Duration::from_millis(300), watch.next()).await
+        {
+            assert_ne!(event.unwrap()["reason"], "capabilities");
+        }
+    }
+    drop((neither, reactions, limits, both, mina));
+    stop.send(()).unwrap();
+    server.await.unwrap().unwrap();
+}

@@ -41,6 +41,7 @@ impl From<Error> for Failure {
             Error::Trust => Self("trust_failed"),
             Error::Limit => FULL,
             Error::Stale => Self("stale_revision"),
+            Error::InvalidName => Self("invalid_name"),
             Error::Busy => Self("busy"),
             Error::Conflict => Self("id_conflict"),
             Error::Pairing => Self("pairing_failed"),
@@ -52,6 +53,10 @@ impl From<Error> for Failure {
             Error::Request => INVALID,
             Error::Gone => Self("gone"),
             Error::StorageUnavailable | Error::Outbox => STORAGE,
+            // Named refusals reach only `groups.account`, which keeps them
+            // (`groups::account`); every other operation answers as before.
+            Error::Account(_) => DENIED,
+            Error::Unsupported => Self("unsupported"),
             _ => Self("unavailable"),
         }
     }
@@ -278,8 +283,14 @@ pub enum Operation {
     PassSupply,
     #[serde(rename = "groups.issuers.set")]
     IssuersSet,
+    /// The host reads names past the old limits (`long-names-v1`).
+    #[serde(rename = "groups.names")]
+    Names,
     #[serde(rename = "groups.devices")]
     Devices,
+    /// Account devices: registration, tickets and sign-out.
+    #[serde(rename = "groups.account")]
+    Account,
     /// The private servers a person added from links: list and remove.
     #[serde(rename = "groups.servers.list")]
     ServersList,
@@ -349,7 +360,7 @@ pub const PRIVATE_ONLY: [&str; 8] = [
 ];
 
 /// Every operation, advertised by a version 2 `hello`.
-pub const CAPABILITIES: [&str; 126] = [
+pub const CAPABILITIES: [&str; 128] = [
     "groups.list",
     "groups.info",
     "groups.channels.info",
@@ -435,6 +446,7 @@ pub const CAPABILITIES: [&str; 126] = [
     "groups.watch.resume",
     "groups.unwatch",
     "groups.devices",
+    "groups.account",
     "groups.servers.list",
     "groups.servers.remove",
     "groups.server.review",
@@ -471,6 +483,9 @@ pub const CAPABILITIES: [&str; 126] = [
     // send past the old caps goes where that connection's server allows it
     // (docs/groups-wire-caps.md 9.3). One name for Stages W and L.
     "groups.limits",
+    // `groups.names {"long":true}`: the host reads names of any length, and
+    // connections opened from then on declare `long-names-v1`.
+    "groups.names",
     "groups.request.parts",
     "groups.owner.publication.lookup",
     "groups.owner.publication.commit",
@@ -607,7 +622,7 @@ mod capability_tests {
             let found = CAPABILITIES.iter().filter(|n| **n == name).count();
             assert_eq!(found, 1, "{name}");
         }
-        assert_eq!(CAPABILITIES.len(), 126);
+        assert_eq!(CAPABILITIES.len(), 128);
         assert!(CAPABILITIES.len() <= super::MAX_CAPABILITIES);
     }
 

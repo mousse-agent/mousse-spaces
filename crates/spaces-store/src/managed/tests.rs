@@ -61,11 +61,15 @@ fn interrupted_stage() {
         let tmp = tempfile::tempdir().unwrap();
         fs::write(tmp.path().join(control), point).unwrap();
         let root = tmp.path().join("volume");
+        // No other test takes a service lock while the child may still hold
+        // copies of this process's files (see `files::SPAWNING`).
+        let spawning = files::SPAWNING.write().unwrap_or_else(|e| e.into_inner());
         let status = Command::new(env::current_exe().unwrap())
             .args(["--exact", "managed::tests::interrupted_stage"])
             .current_dir(tmp.path())
             .status()
             .unwrap();
+        drop(spawning);
         assert_eq!(status.code(), Some(73));
         let store = ManagedStore::open(&root).unwrap();
         let (handle, complete) = state(&store);

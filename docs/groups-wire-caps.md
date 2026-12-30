@@ -49,7 +49,7 @@ the one before it is in.
 | Personal bot about (2,000) and skills (256) | S1 within one entry; beyond it, S2 |
 | Private reply length inside the seal (16 KiB), owner entry size (32 KiB) | S2 |
 | Group bot about / skills (4,096 B / 64) | R (dead check; Group bot descriptions are not stored, decision 8) |
-| **Visible names (120 characters), role names (64)** | **Remain: product rule or cap? (decision 5)** |
+| Visible names (120 characters), role names (64) | Names stage, `long-names-v1` (section 5, decided: cap, goes) |
 
 **Compatibility.**
 - Old readers never get an item their decoder refuses. They get a legacy-readable form, "unreadable", or
@@ -85,7 +85,7 @@ the one before it is in.
 2. The degrade rule (section 4).
 3. Messages over 16 KiB: Option A (recommended), B or C (section 6).
 4. The format floor per stage and its rollback consequence (section 7.4).
-5. 120-character names and 64-character role names: product rule (stay) or cap (go).
+5. 120-character names and 64-character role names: decided, a cap; it goes (section 5, Names).
 6. Sealed records: device and epoch abilities records, with an epoch-level marker and no per-reply marker
    (section 8.1).
 7. Recovery policy for old devices in sealed conversations: rekey to legacy (recommended) or exclude until
@@ -211,18 +211,27 @@ Existing, reused:
   its own Group (`dispatch.rs:874-879`).
 
 Added, beside the other names in `spaces-core/src/wire.rs:30-75`:
-- `FEATURE_UNBOUNDED = "unbounded-v1"`. A client declares it once all its Stage R decoders are in. A server echoes
-  it only once all of Stage W is in: admission lifted, every read path degrading, parts, paging.
+- `FEATURE_UNBOUNDED = "unbounded-v1"`. A client declares it once all its Stage R decoders are in. A server's echo
+  means **this server enforces no count caps**:
+  - mentions past 32 are accepted and served in the mentions extension;
+  - the store keeps no count caps;
+  - rosters and device requests are read by page.
+
+  Every server that has all three echoes it; it is not a setting. Records still fit one `send` frame
+  (`wire::SEND`): a record larger than one frame needs parts, which get their own feature, `parts-v1`, later. That
+  is not part of `unbounded-v1`, and a client never needs this echo to know whether parts exist, because
+  `send_fits` refuses an oversized frame locally.
 - `FEATURE_LONG_BODY = "long-body-v1"`. Declared and echoed only once Stage L is complete on that end. A server may
   echo `unbounded-v1` without it, never the reverse.
 
 **Hello name budget.** Old servers refuse a `hello` with more than 16 names (`dispatch.rs:820`).
-- **Count once all planned features exist: 18.**
+- **Count once all planned features exist: 19.**
   - 10 declared today (`spaces-client/src/transport.rs:573-588`).
   - 4 from this plan: `unbounded-v1`, `long-body-v1`, `sealed-unbounded-v1`, `sealed-long-v1`.
   - `device-request-pages` (store PR #165).
   - 1 watch-changes feature (being designed).
   - `files-v1` and `reactions-v1` (#166).
+  - `account-devices` (#156, `docs/groups-account-devices.md`).
 - **Rule: never send more than 16 to a server that has not just echoed `hello-names-v1`.**
   - **Relaxed bound ships first.** The first server release that adds any new name also replaces the 16-name
     check with the `CONTROL` frame bound (Stage R list), and echoes `hello-names-v1`. Echoes have no count limit on
@@ -238,8 +247,9 @@ Added, beside the other names in `spaces-core/src/wire.rs:30-75`:
     4. `long-body-v1`
     5. `files-v1`
     6. `reactions-v1`
-    7. `sealed-unbounded-v1`
-    8. `sealed-long-v1`
+    7. `account-devices`
+    8. `sealed-unbounded-v1`
+    9. `sealed-long-v1`
   - **Echo on that same `hello`:** if names were dropped and its challenge echoes `hello-names-v1`, the client
     reconnects once at once with the full list, so a dropped feature costs one handshake, not a session. If that
     second `hello` is refused (a rollback in between), the client uses the first connection's answer, with 16
@@ -413,6 +423,34 @@ What the server sends a connection without `unbounded-v1`:
 | Requests chain over the old step or receiver counts | `update_required` |
 | `role.list` / `right.read` over 64 roles or 1,024 names; `private.list` over 1,024 people | `update_required`; declared readers get the paged form |
 | `channel.info` lists or unpaged `bot.pending` over 256 | unchanged: `update_required` (already) |
+
+### Names: no character limit (`long-names-v1`)
+
+Owner decision 5: the 120-character name limit (Group, channel, display and bot names) and the 64-character role
+name limit go. What stays: a name is trimmed, NFC, not empty, has no control characters and is at most
+`MAX_LABEL_BYTES` (4,096 B), which keeps a row inside its frame.
+
+Old readers refuse a longer name for the whole reply: `wire::name` in channel, member and bot rows, `role.list`,
+and `group.info` (**reply**; on the bridge the call fails). Desktop's own reader also refuses one
+(`src/mms/groups/validation.ts`, `name`), and a refused reply there stops the session, as the watch `limits`
+field did (#206). Old readers also refuse a directory page with a cursor and fewer rows than asked, so a server
+cannot shorten a page for them. So, in order:
+
+1. Readers (Rust): any `read_label` name in replies; a directory page may be short if it ends at its cursor.
+   Writers and server-side request checks keep the old limits. No behaviour change.
+2. The bridge declares `long-names-v1` in `hello` only for a host that opted in (a session-level flag, like
+   `limits` in section 9.3). A host opts in once its own readers and inputs take long names.
+3. Server, old readers: to a connection without `long-names-v1`, a name over the old limit goes shortened
+   (`spaces_core::shortened`: the first characters and `…`, 120 in all, 64 for roles), so its pages keep the
+   old byte bound and full length. Such a connection writing back exactly the shortened form of the current
+   Group, channel or role name keeps the whole name (no silent rename from an old client's edit), and it keeps
+   the old writer limits.
+4. Server, new readers and writers: to a `long-names-v1` connection, directory pages fill only as far as their
+   frame holds, and its longer names are accepted on every write (commands, create, initialize, join). The
+   server echoes `long-names-v1` to it, so the echo always means both. A server never echoes it before it
+   accepts longer names: a newer client writing one to a server that refuses it would lose its socket.
+5. Clients: a client writes a longer name only on a connection whose server echoed `long-names-v1`.
+   `unbounded-v1` is not reused: today's `unbounded-v1` clients still refuse long names.
 
 ## 6. Messages over 16 KiB (Stage L, `long-body-v1`)
 
@@ -809,10 +847,14 @@ Each of L, S1 and S2 needs its own approval.
   matches `^groups(\.[a-z][a-z0-9_]*)+$`, is at most 64 characters and is unique. So client capabilities never
   contain hyphens (`groups.limits`, never `groups.long-body`). Server `hello` feature names (`unbounded-v1`,
   `long-body-v1`, ...) are a separate namespace and are not affected.
-- **Per-Group signal.** EVERY `groups.watch` reply (first open, restarts and reopens) carries
-  `limits: {unbounded, longBody}` from that watch's own connection. Each flag is `false` when that connection got no
-  echo, including after a server downgrade. Apps drop the signal when the watch ends. It follows the same pattern as
-  `private: true` (`groups.rs:1326`), and a `groups.changed` with reason `capabilities` is sent when it flips.
+- **Per-Group signal, opt-in.** A `groups.watch` that asks with `limits: true` (like `mentions` and `readSync`) gets
+  `limits: {unbounded, longBody}` from that watch's own connection on every reply (first open, restarts and reopens),
+  and, when the values changed since the Group's last opted-in watch, a `groups.changed` with reason `capabilities`
+  carrying the new `limits`. The event comes on that watch's own event stream, so hosts that read only watch events
+  see it without watching again. Each flag is `false` when that connection got no
+  echo, including after a server downgrade. Apps drop the signal when the watch ends. A watch that does not ask gets
+  the reply shape from before this plan and no `capabilities` event: strict readers check watch replies and events
+  key by key, and an unknown key or reason ends their session (desktop, mousse-agent/mousse#4414).
 - **Authority.** The signal is a UI hint only. The send-time check on the sending connection decides (section 3),
   and the app treats a refusal as final for that draft.
 - **Mentions to the app (Stage W client contract).** The bundled client gives the app ONE `mentions` array per
@@ -924,7 +966,6 @@ Run focused tests first; reuse `spaces-store/tests/old_client.rs` (frozen old ch
 | `PURPOSE_MAX`, `ENVELOPE_MAX`, pass lifetime and skew | Auth bounds on a pass signed by the issuer |
 | `answer::MAX` 1,024 B | Fixed fields of one signed envelope |
 | `MAX_ABILITY` 32 B, `BOT_LOOK_MAX` 64 B, `MAX_LABEL_BYTES` 4,096 B | Identifier formats |
-| 120-character visible name, 64-character role name | Owner decision 5: product rule or cap |
 | Locator `MAX_INPUT` 4,096 B | Input format, not protocol |
 | `hello` field 2 `[1]`, Frame field 1 = 1, `mousse.spaces.v1` | Version markers; behaviour changes go through feature names |
 | Creator pairing `MAX_ATTEMPTS` 5 | Anti-guessing bound on a short secret |

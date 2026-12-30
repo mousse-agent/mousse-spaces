@@ -5,7 +5,7 @@ mod account;
 #[cfg(any(test, feature = "test-verifier"))]
 pub use account::testing;
 pub use account::{
-    AccountVerifier, Endpoint, Last, Linked, ListEvidence, ListRefusal, Redemption,
+    AccountVerifier, Endpoint, Last, Linked, ListEvidence, ListRefusal, NetVerifier, Redemption,
     Refusal as AccountRefusal, Revoked, Unavailable, CHALLENGE_LIFETIME, COMPUTER, GRACE,
 };
 mod apply;
@@ -59,6 +59,8 @@ pub use rights::Answers;
 #[cfg(test)]
 mod disk_full_tests;
 #[cfg(test)]
+mod long_names_tests;
+#[cfg(test)]
 mod prune_tests;
 #[cfg(test)]
 mod side_by_side;
@@ -69,12 +71,12 @@ mod version;
 mod view;
 mod visibility;
 
-pub use apply::{PendingBot, Receipt};
+pub use apply::{NameRule, PendingBot, Receipt};
 pub use view::{Bot, Channel, Info, Person, Roster, View};
 
 pub use mousse_net_core::identity::SoftwareKey;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
-use spaces_core::{bootstrap_hash, label, Error::*, Id, PublicKey};
+use spaces_core::{bootstrap_hash, read_label, Error::*, Id, PublicKey};
 use std::{
     fs::File,
     path::{Path, PathBuf},
@@ -399,8 +401,8 @@ impl Service {
         limits: Option<GroupLimits>,
         mut sync_directory: impl FnMut(&Path) -> Result<()>,
     ) -> Result<Created> {
-        let name = label(name)?;
-        let display = label(display)?;
+        let name = read_label(name)?;
+        let display = read_label(display)?;
         let hash = match limits {
             Some(policy) => spaces_core::limited_bootstrap_hash(
                 &name,

@@ -18,7 +18,7 @@ mod signer;
 pub mod unread;
 pub use signer::{Purpose, SpaceRecord, SpaceSigner};
 
-use crate::{label, Id, PublicKey, Selection};
+use crate::{read_label, Id, PublicKey, Selection};
 pub use mousse_net_core::cbor::{Fields, Value};
 use mousse_net_core::{
     cbor::{encode, FieldError},
@@ -108,8 +108,11 @@ pub const FEATURE_HELLO_NAMES: &str = "hello-names-v1";
 pub const OLD_HELLO_NAMES: usize = 16;
 /// Stage W (`docs/groups-wire-caps.md`, section 3). Declared by clients that
 /// read the mentions extension (history row field 5, live event field 7, bot
-/// `mentions` row field 8). A server echoes it only once every part of Stage W
-/// is in; a client writes over an old cap only on a connection that got it.
+/// `mentions` row field 8). A server's echo means it enforces no count caps:
+/// mentions past 32 in the extension, no store count caps, and rosters and
+/// device requests read by page. Records still fit one `send` frame
+/// ([`SEND`]); larger ones need parts, a separate future feature (`parts-v1`).
+/// A client writes over an old cap only on a connection that got the echo.
 pub const FEATURE_UNBOUNDED: &str = "unbounded-v1";
 /// Files in Group channel messages (`wire::files`): declared in `hello`
 /// field 3 and echoed in `challenge` field 2 by servers that keep them. Only
@@ -117,6 +120,12 @@ pub const FEATURE_UNBOUNDED: &str = "unbounded-v1";
 /// a `send` with files, and only a declared connection gets file records on
 /// history and mention rows.
 pub const FEATURE_FILES: &str = "files-v1";
+/// Declared by a client whose host reads names past the old writer limits
+/// (120 characters, 64 for roles) and directory pages shorter than their
+/// limit that still end at their cursor. `unbounded-v1` does not imply it:
+/// clients that declare that one still refuse such names. A server sends
+/// such a name only to a connection that declared this.
+pub const FEATURE_LONG_NAMES: &str = "long-names-v1";
 pub type Hash = [u8; 32];
 #[derive(Debug, thiserror::Error)]
 #[error("invalid_record")]
@@ -176,9 +185,12 @@ pub fn flag(f: &mut Fields, n: u64) -> Result<bool> {
         _ => Err(Invalid),
     }
 }
-fn name(f: &mut Fields, n: u64) -> Result<String> {
+/// A name on the wire: any [`read_label`], so a longer name still reads. A
+/// server checks the writer limits for a client without `long-names-v1`
+/// ([`Login::within_name_limits`], [`crate::Command::within_name_limits`]).
+fn shown(f: &mut Fields, n: u64) -> Result<String> {
     let s = f.text(n)?;
-    ensure(label(&s).map_err(|_| Invalid)? == s)?;
+    ensure(read_label(&s).map_err(|_| Invalid)? == s)?;
     Ok(s)
 }
 fn sign(record: Vec<u8>, k: &SoftwareKey) -> Vec<u8> {
@@ -399,7 +411,42 @@ pub enum Login {
     /// may be any key: the statement is the authority. Never opens a session.
     RevokeStatement(account::Revocation),
 }
+impl Action {
+    /// Refuse a name past the writer limits ([`crate::MAX_LABEL_CHARS`],
+    /// [`crate::rights::MAX_ROLE_NAME`] for a role): what a client checks
+    /// before writing to a server that did not echo `long-names-v1`.
+    pub fn within_name_limits(&self) -> Result<()> {
+        let over = |n: &String, limit| n.chars().count() > limit;
+        let label = crate::MAX_LABEL_CHARS;
+        ensure(!match self {
+            Self::Create(o) => over(&o.name, label) || over(&o.display, label),
+            Self::Private(name)
+            | Self::Rename(name)
+            | Self::RegisterBot { name, .. }
+            | Self::RegisterPersonalBot { name, .. } => over(name, label),
+            Self::CreateChannel(s) | Self::UpdateChannel(_, s) => over(&s.name, label),
+            Self::SaveRole { name, .. } => over(name, crate::rights::MAX_ROLE_NAME),
+            _ => false,
+        })
+    }
+}
+
 impl Login {
+    /// Refuse a Group or display name past [`crate::MAX_LABEL_CHARS`]: what
+    /// a server asks of a client without `long-names-v1`.
+    pub fn within_name_limits(&self) -> Result<()> {
+        let names: &[&String] = match self {
+            Self::Join { display, .. } | Self::ManagedJoin { display, .. } => &[display],
+            Self::Initialize { name, display, .. } => &[name, display],
+            _ => &[],
+        };
+        ensure(
+            names
+                .iter()
+                .all(|n| n.chars().count() <= crate::MAX_LABEL_CHARS),
+        )
+    }
+
     pub fn request_kind(&self) -> &'static str {
         match self {
             Self::PendingStatus(_)
@@ -598,8 +645,8 @@ impl Proof {
             ("initialize", Some(_)) => Login::Initialize {
                 pass: f.bytes(9)?,
                 op: f.fixed(10)?,
-                name: name(&mut f, 11)?,
-                display: name(&mut f, 12)?,
+                name: shown(&mut f, 11)?,
+                display: shown(&mut f, 12)?,
             },
             ("bot", Some(_)) => match f.optional(9) {
                 None => Login::Bot,
@@ -635,7 +682,7 @@ impl Proof {
             }
             ("join", Some(_)) => {
                 let invite = f.fixed(6)?;
-                let display = name(&mut f, 7)?;
+                let display = shown(&mut f, 7)?;
                 match f.optional(9) {
                     None => Login::Join { invite, display },
                     Some(Bytes(pass)) => Login::ManagedJoin {
@@ -1104,8 +1151,8 @@ impl Action {
         let action = match verb {
             "create" if member.is_none() => {
                 let o = Owner {
-                    name: name(&mut p, 1)?,
-                    display: name(&mut p, 2)?,
+                    name: shown(&mut p, 1)?,
+                    display: shown(&mut p, 2)?,
                     device: public(&mut p, 3)?,
                     proof: p.bytes(4)?,
                 };
@@ -1846,6 +1893,85 @@ mod tests {
     }
 
     #[test]
+    fn an_action_within_the_old_limits_is_checked_only_on_its_names() {
+        let long = "a".repeat(crate::MAX_LABEL_CHARS + 1);
+        let ok = "a".repeat(crate::MAX_LABEL_CHARS);
+        let selection = |name: &str| Selection {
+            name: name.into(),
+            members: vec![],
+            bots: vec![],
+        };
+        let role = |name: &str| Action::SaveRole {
+            role: [1; 16],
+            name: name.into(),
+            members: vec![],
+        };
+        for (n, (fits, action)) in [
+            (true, Action::Rename(ok.clone())),
+            (false, Action::Rename(long.clone())),
+            (false, Action::Private(long.clone())),
+            (false, Action::CreateChannel(selection(&long))),
+            (false, Action::UpdateChannel([1; 16], selection(&long))),
+            (true, Action::UpdateChannel([1; 16], selection(&ok))),
+            (true, role(&"r".repeat(crate::rights::MAX_ROLE_NAME))),
+            (false, role(&"r".repeat(crate::rights::MAX_ROLE_NAME + 1))),
+            (true, Action::Invite(1)),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_eq!(action.within_name_limits().is_ok(), fits, "{n}");
+        }
+    }
+
+    #[test]
+    fn a_login_within_the_old_limits_is_checked_only_on_its_names() {
+        let long = "j".repeat(crate::MAX_LABEL_CHARS + 1);
+        let ok = "j".repeat(crate::MAX_LABEL_CHARS);
+        let join = |display: &str| Login::Join {
+            invite: [1; 16],
+            display: display.into(),
+        };
+        let init = |name: &str, display: &str| Login::Initialize {
+            pass: vec![],
+            op: [1; 16],
+            name: name.into(),
+            display: display.into(),
+        };
+        assert!(join(&ok).within_name_limits().is_ok());
+        assert!(join(&long).within_name_limits().is_err());
+        let managed = Login::ManagedJoin {
+            pass: vec![],
+            invite: [1; 16],
+            display: long.clone(),
+        };
+        assert!(managed.within_name_limits().is_err());
+        assert!(init(&ok, &ok).within_name_limits().is_ok());
+        assert!(init(&long, &ok).within_name_limits().is_err());
+        assert!(init(&ok, &long).within_name_limits().is_err());
+        assert!(Login::Open.within_name_limits().is_ok());
+    }
+
+    #[test]
+    fn names_on_the_wire_take_any_length_within_the_byte_bound() {
+        let field = |s: &str| Fields::decode(&pack(vec![(1, text(s))])).unwrap();
+        let long = "a".repeat(crate::MAX_LABEL_CHARS + 1);
+        assert_eq!(shown(&mut field(&long), 1).unwrap(), long);
+        let widest = "🦀".repeat(crate::MAX_LABEL_BYTES / 4);
+        assert_eq!(shown(&mut field(&widest), 1).unwrap(), widest);
+        // Not trimmed, not NFC, empty, control characters or over the byte bound.
+        for bad in [
+            " a",
+            "Cafe\u{301}",
+            "",
+            "a\u{1b}b",
+            &"a".repeat(crate::MAX_LABEL_BYTES + 1),
+        ] {
+            assert!(shown(&mut field(bad), 1).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
     fn applicant_proof_binds_id_and_operation_even_if_both_labels_are_rewritten() {
         let k = SoftwareKey::from_secret_bytes(&[1; 32]).unwrap();
         let challenge = |n| Challenge {
@@ -1963,7 +2089,7 @@ mod tests {
 /// that echo [`FEATURE_ROLES`].
 pub mod roles {
     use super::{bytes, ensure, pack, read_ids, sorted_ids, text, Fields, Invalid, Result, Value};
-    use crate::rights::{role_name, AnswerRight, Role, MAX_NAMED, MAX_ROLES};
+    use crate::rights::{AnswerRight, Role, MAX_NAMED, MAX_ROLES};
     use crate::Id;
     use Value::*;
 
@@ -2015,7 +2141,7 @@ pub mod roles {
             for item in items {
                 let mut r = Fields::from_value(item).map_err(|_| Invalid)?;
                 let id = r.fixed(1)?;
-                let name = role_name(&r.text(2)?).map_err(|_| Invalid)?;
+                let name = crate::read_label(&r.text(2)?).map_err(|_| Invalid)?;
                 let members = read_ids(&mut r, 3, MAX_NAMED)?;
                 // One join revision per member, in the members' order.
                 let joined = match r.optional(4) {
@@ -2153,6 +2279,31 @@ pub mod roles {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn a_role_name_past_the_old_writer_limit_reads() {
+            let long = "r".repeat(crate::rights::MAX_ROLE_NAME + 1);
+            assert!(crate::rights::role_name(&long).is_err());
+            let list = |name: String| RoleList {
+                revision: 1,
+                roles: vec![Role {
+                    id: [1; 16],
+                    name,
+                    members: vec![],
+                    joined: vec![],
+                }],
+            };
+            let read =
+                |name: String| RoleList::decode(Fields::decode(&list(name).encode()).unwrap());
+            assert_eq!(read(long.clone()).unwrap(), list(long));
+            for bad in [
+                String::new(),
+                "a\u{0}b".into(),
+                "a".repeat(crate::MAX_LABEL_BYTES + 1),
+            ] {
+                assert!(read(bad).is_err());
+            }
+        }
 
         #[test]
         fn replies_read_back_and_unset_differs_from_nobody() {

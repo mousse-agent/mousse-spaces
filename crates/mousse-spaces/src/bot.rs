@@ -21,22 +21,25 @@ pub(crate) fn opened(session: &BotSession<'_>) -> Result<Vec<u8>> {
 /// Answer one request on a bot socket. Kept out of line so the dispatch
 /// frame stays small in debug builds.
 #[inline(never)]
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn respond(
     session: BotSession<'_>,
     kind: &str,
     r: &Frame,
     now: u64,
-    floor_ok: bool,
-    roles_ok: bool,
-    unbounded: bool,
-    files_ok: bool,
+    features: &crate::dispatch::Features,
 ) -> Result<Vec<u8>> {
+    let (floor_ok, roles_ok, unbounded) = (features.floor, features.roles, features.unbounded);
+    let files_ok = features.files;
     Ok(match kind {
         "channel.list" => {
             let (list, after, limit) = List::parse(kind, &r.body)?;
             ensure(list == List::Channels)?;
-            session.channel_list(after, limit)?.encode()
+            let mut page = session.channel_list(after, limit)?;
+            for item in &mut page.items {
+                features.shown(&mut item.name);
+            }
+            features.fit(&mut page, wire::CONTROL);
+            page.encode()
         }
         "history" => {
             let mut f = Fields::decode(&r.body)?;
