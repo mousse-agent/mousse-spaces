@@ -130,24 +130,57 @@ fn fits(body: Vec<u8>) -> Result<Vec<u8>> {
 
 /// Whom `record` was sealed for, once it is signed and names this Group,
 /// conversation and epoch. The store checks they are the readers and bots,
-/// and that the devices it was sealed to are exactly theirs.
-fn sealed_for(group: Id, id: Id, epoch: u64, record: Vec<u8>) -> Result<EpochKey> {
+/// and that the devices it was sealed to are exactly theirs. An epoch
+/// abilities record must be signed by the key record's author and name
+/// exactly this record and its devices; the store checks every device has
+/// its abilities.
+fn sealed_for(
+    group: Id,
+    id: Id,
+    epoch: u64,
+    record: Vec<u8>,
+    abilities: Option<Vec<u8>>,
+) -> Result<EpochKey> {
     let r = spaces_seal::KeyRecord::decode(&record).map_err(|_| InvalidRecord)?;
     r.verify().map_err(|_| InvalidRecord)?;
     if r.group != group || r.conversation != id || r.epoch != epoch {
         return Err(InvalidRecord.into());
     }
+    let devices: Vec<Vec<u8>> = r
+        .sealed
+        .iter()
+        .map(|(device, _)| device.as_bytes().to_vec())
+        .collect();
+    let abilities = match abilities {
+        None => None,
+        Some(signed) => {
+            let e = wire::private::epoch_abilities(&signed, group, r.author)
+                .map_err(|_| InvalidRecord)?;
+            if !e.matches(id, epoch, &record, &devices) {
+                return Err(InvalidRecord.into());
+            }
+            Some(spaces_store::EpochMark {
+                signed,
+                required: e.abilities,
+            })
+        }
+    };
     Ok(EpochKey {
         readers: r.readers,
         bots: r.bots,
-        devices: r
-            .sealed
-            .iter()
-            .map(|(device, _)| device.as_bytes().to_vec())
-            .collect(),
+        devices,
         record,
-        abilities: None,
+        abilities,
     })
+}
+
+/// An epoch abilities record only from a connection that declared
+/// `sealed-unbounded-v1`.
+fn capable(abilities: bool, features: crate::dispatch::Features) -> Result<()> {
+    if abilities && !features.sealed_unbounded {
+        return Err(wire::Invalid.into());
+    }
+    Ok(())
 }
 
 pub(crate) fn list(
@@ -196,12 +229,14 @@ pub(crate) fn list(
 pub(crate) fn start(
     session: &RemoteSession<'_>,
     mode: Mode<'_>,
+    features: crate::dispatch::Features,
     group: Id,
     body: &[u8],
 ) -> Result<Vec<u8>> {
     open_gate(mode)?;
     let r = Start::decode(body)?;
-    let key = sealed_for(group, r.id, r.epoch, r.record)?;
+    capable(r.abilities.is_some(), features)?;
+    let key = sealed_for(group, r.id, r.epoch, r.record, r.abilities)?;
     // The bots chosen are the bots the key was sealed for.
     if r.epoch != 1 || key.bots != r.bots {
         return Err(InvalidRecord.into());
@@ -243,6 +278,7 @@ pub(crate) fn find(
 pub(crate) fn open(
     session: &RemoteSession<'_>,
     mode: Mode<'_>,
+    features: crate::dispatch::Features,
     device: groups_log::DeviceId,
     body: &[u8],
 ) -> Result<Vec<u8>> {
@@ -260,10 +296,16 @@ pub(crate) fn open(
                 epoch: e.epoch,
             })
             .collect(),
+        // Epoch abilities records only to a connection that reads them.
+        abilities: page
+            .keys
+            .iter()
+            .filter(|_| features.sealed_unbounded)
+            .filter_map(|k| k.abilities.clone())
+            .collect(),
         records: page.keys.into_iter().map(|k| k.record).collect(),
         head: page.head,
         floor: page.floor,
-        abilities: vec![],
     };
     // Cut the oldest-first page to one frame; the reader asks again after
     // its last seq while that is below `head`. Key records are never cut.
@@ -293,12 +335,14 @@ pub(crate) fn remove(session: &RemoteSession<'_>, mode: Mode<'_>, body: &[u8]) -
 pub(crate) fn rekey(
     session: &RemoteSession<'_>,
     mode: Mode<'_>,
+    features: crate::dispatch::Features,
     group: Id,
     body: &[u8],
 ) -> Result<Vec<u8>> {
     open_gate(mode)?;
     let r = Rekey::decode(body)?;
-    let key = sealed_for(group, r.id, r.epoch, r.record)?;
+    capable(r.abilities.is_some(), features)?;
+    let key = sealed_for(group, r.id, r.epoch, r.record, r.abilities)?;
     session.private_rekey(r.id, r.epoch, &key)?;
     Ok(Changed { epoch: r.epoch }.encode())
 }
@@ -449,5 +493,76 @@ mod bot_key_tests {
         assert!(local_only(Mode::Local(&key)).is_ok());
         // A keeper-named Group is refused even where the keeper gate is open.
         assert!(local_only(Mode::Keeper).is_err());
+    }
+}
+
+#[cfg(test)]
+mod epoch_tests {
+    use super::*;
+    use spaces_core::wire::private::{sign_epoch, SEALED_UNBOUNDED};
+    use spaces_store::SoftwareKey;
+
+    fn key(n: u8) -> SoftwareKey {
+        SoftwareKey::from_secret_bytes(&[n; 32]).unwrap()
+    }
+
+    /// A key record of epoch 2 by key 1, sealed to the seal keys 5 and 6.
+    fn record(group: Id, conv: Id) -> (Vec<u8>, Vec<Vec<u8>>) {
+        let seals = [key(5).public_key(), key(6).public_key()];
+        let conversation_key = spaces_seal::ConversationKey::generate().unwrap();
+        let r = spaces_seal::seal(
+            &conversation_key,
+            group,
+            conv,
+            2,
+            &[[4; 16]],
+            &[],
+            &seals,
+            &key(1),
+        )
+        .unwrap();
+        let devices = r
+            .sealed
+            .iter()
+            .map(|(d, _)| d.as_bytes().to_vec())
+            .collect();
+        (r.encode(), devices)
+    }
+
+    #[test]
+    fn an_epoch_record_must_name_its_key_record_devices_and_author() {
+        let (group, conv) = ([7; 16], [3; 16]);
+        let (raw, devices) = record(group, conv);
+        let need = vec![SEALED_UNBOUNDED.to_owned()];
+        let signed = |by: u8, record: &[u8], devices: &[Vec<u8>]| {
+            sign_epoch(&key(by), group, conv, 2, record, &need, devices).unwrap()
+        };
+        // None: a legacy epoch, as before.
+        let legacy = sealed_for(group, conv, 2, raw.clone(), None).unwrap();
+        assert_eq!(legacy.abilities, None);
+        // By the key record's author, for exactly it and its devices.
+        let good = signed(1, &raw, &devices);
+        let capable_key = sealed_for(group, conv, 2, raw.clone(), Some(good.clone())).unwrap();
+        assert_eq!(
+            capable_key.abilities,
+            Some(spaces_store::EpochMark {
+                signed: good,
+                required: need.clone(),
+            })
+        );
+        // Another author, key record or device list: refused.
+        for bad in [
+            signed(2, &raw, &devices),
+            signed(1, &[1, 2, 3], &devices),
+            signed(1, &raw, &devices[..1]),
+        ] {
+            assert!(sealed_for(group, conv, 2, raw.clone(), Some(bad)).is_err());
+        }
+        // Only from a connection that declared `sealed-unbounded-v1`.
+        let mut features = crate::dispatch::Features::default();
+        assert!(capable(false, features).is_ok());
+        assert!(capable(true, features).is_err());
+        features.sealed_unbounded = true;
+        assert!(capable(true, features).is_ok());
     }
 }

@@ -1564,12 +1564,16 @@ impl Engine {
                     }
                     "private.start" => {
                         let group = proof.group().ok_or(wire::Invalid)?;
-                        crate::private::start(&session, mode, group, &r.body)?
+                        crate::private::start(&session, mode, *features, group, &r.body)?
                     }
                     "private.send" => crate::private::send(&session, mode, &r.body)?,
-                    "private.open" => {
-                        crate::private::open(&session, mode, proof.actor().fingerprint(), &r.body)?
-                    }
+                    "private.open" => crate::private::open(
+                        &session,
+                        mode,
+                        *features,
+                        proof.actor().fingerprint(),
+                        &r.body,
+                    )?,
                     "private.find" => {
                         crate::private::find(&session, mode, proof.actor().fingerprint(), &r.body)?
                     }
@@ -1577,7 +1581,7 @@ impl Engine {
                     "private.remove" => crate::private::remove(&session, mode, &r.body)?,
                     "private.rekey" => {
                         let group = proof.group().ok_or(wire::Invalid)?;
-                        crate::private::rekey(&session, mode, group, &r.body)?
+                        crate::private::rekey(&session, mode, *features, group, &r.body)?
                     }
                     "private.devices" => {
                         crate::private::devices(&session, mode, *features, &r.body)?
