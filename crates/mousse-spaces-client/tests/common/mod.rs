@@ -80,6 +80,18 @@ impl Loopback {
         (endpoint, stop, task)
     }
 
+    /// [`Self::serve`] with a server that echoes `unbounded-v1`.
+    #[allow(dead_code)]
+    pub async fn serve_unbounded(
+        &self,
+        addr: SocketAddr,
+        store: Service,
+        creator: PublicKey,
+    ) -> Running {
+        let server = self.bind(addr, store, Some(creator)).await;
+        self.run(server.with_unbounded_echo())
+    }
+
     /// Serve at `addr` with a known creator.
     pub async fn serve(&self, addr: SocketAddr, store: Service, creator: PublicKey) -> Running {
         self.run(self.bind(addr, store, Some(creator)).await)

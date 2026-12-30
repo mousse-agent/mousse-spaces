@@ -1000,6 +1000,11 @@ struct WatchRequest {
     /// echoed `reactions-v1` sends any.
     #[serde(default)]
     reactions: bool,
+    /// Opt in to `limits: {unbounded, longBody}` in the reply and to
+    /// `groups.changed` with reason `capabilities`. Without it the reply keeps
+    /// its earlier shape, which strict readers check key by key.
+    #[serde(default)]
+    limits: bool,
     /// Opt in to the resumable watch reply shape (`revision`, per-channel
     /// `floor` / `maxRead`, and explicit `reason: "reset"` floor events).
     #[serde(default)]
@@ -1465,16 +1470,25 @@ pub(crate) async fn watch(profile: &mut Profile, input: &str) -> Result<(Value, 
     if has_private {
         reply["private"] = json!(true);
     }
-    // What this watch's own connection allows (docs/groups-wire-caps.md 9.3):
-    // a hint for the composer; the send on its connection decides.
-    reply["limits"] = json!({"unbounded": unbounded, "longBody": false});
-    if profile
-        .unbounded
-        .insert(req.group_id.clone(), unbounded)
-        .is_some_and(|before| before != unbounded)
+    // What this watch's own connection allows (docs/groups-wire-caps.md 9.3),
+    // only for a parent that asked: a hint for the composer; the send on its
+    // connection decides.
+    let limits = json!({"unbounded": unbounded, "longBody": false});
+    if req.limits {
+        reply["limits"] = limits.clone();
+    }
+    // A change since this Group's last opted-in watch goes on this watch's own
+    // event stream, with the new values, so a host that reads only watch
+    // events (Android) sees it without watching again.
+    let mut pending = std::collections::VecDeque::new();
+    if req.limits
+        && profile
+            .unbounded
+            .insert(req.group_id.clone(), unbounded)
+            .is_some_and(|before| before != unbounded)
     {
-        profile.permission_events.push(json!({"ev":"groups.changed",
-            "reason":"capabilities","groupId":req.group_id}));
+        pending.push_back(json!({"ev":"groups.changed","reason":"capabilities",
+            "groupId":req.group_id,"limits":limits}));
     }
     if resumable {
         reply["revision"] = json!(ack.revision.to_string());
@@ -1504,7 +1518,7 @@ pub(crate) async fn watch(profile: &mut Profile, input: &str) -> Result<(Value, 
             reactions,
             resumable,
             hosted_renewal,
-            pending: std::collections::VecDeque::new(),
+            pending,
             private: verified,
         },
     ))

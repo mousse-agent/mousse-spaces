@@ -807,10 +807,14 @@ Each of L, S1 and S2 needs its own approval.
   matches `^groups(\.[a-z][a-z0-9_]*)+$`, is at most 64 characters and is unique. So client capabilities never
   contain hyphens (`groups.limits`, never `groups.long-body`). Server `hello` feature names (`unbounded-v1`,
   `long-body-v1`, ...) are a separate namespace and are not affected.
-- **Per-Group signal.** EVERY `groups.watch` reply (first open, restarts and reopens) carries
-  `limits: {unbounded, longBody}` from that watch's own connection. Each flag is `false` when that connection got no
-  echo, including after a server downgrade. Apps drop the signal when the watch ends. It follows the same pattern as
-  `private: true` (`groups.rs:1326`), and a `groups.changed` with reason `capabilities` is sent when it flips.
+- **Per-Group signal, opt-in.** A `groups.watch` that asks with `limits: true` (like `mentions` and `readSync`) gets
+  `limits: {unbounded, longBody}` from that watch's own connection on every reply (first open, restarts and reopens),
+  and, when the values changed since the Group's last opted-in watch, a `groups.changed` with reason `capabilities`
+  carrying the new `limits`. The event comes on that watch's own event stream, so hosts that read only watch events
+  see it without watching again. Each flag is `false` when that connection got no
+  echo, including after a server downgrade. Apps drop the signal when the watch ends. A watch that does not ask gets
+  the reply shape from before this plan and no `capabilities` event: strict readers check watch replies and events
+  key by key, and an unknown key or reason ends their session (desktop, mousse-agent/mousse#4414).
 - **Authority.** The signal is a UI hint only. The send-time check on the sending connection decides (section 3),
   and the app treats a refusal as final for that draft.
 - **Mentions to the app (Stage W client contract).** The bundled client gives the app ONE `mentions` array per
