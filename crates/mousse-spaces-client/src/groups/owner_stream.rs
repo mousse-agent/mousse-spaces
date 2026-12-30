@@ -330,8 +330,11 @@ impl<'a, 'b> OwnerIo<'a, 'b> {
         if effect && !self.authority.known() {
             return Outcome::Unconfirmed;
         }
-        let Ok(sealed) = self.seal(stream, intent, plain).await else {
-            return Outcome::Unknown;
+        let sealed = match self.seal(stream, intent, plain).await {
+            Ok(sealed) => sealed,
+            // Past one owner entry: nothing was sent.
+            Err(Failure("limit")) => return Outcome::Limit,
+            Err(_) => return Outcome::Unknown,
         };
         let append = Append {
             owner: self.owner(),

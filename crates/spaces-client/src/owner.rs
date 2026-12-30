@@ -21,6 +21,19 @@ use spaces_core::wire::{
 };
 use spaces_core::Id;
 
+/// Whether an `owner.append` frame with `body` fits [`wire::SEND`], the
+/// bound a server reads every frame at (counting a Group, as a Group
+/// session sends one). A format bound, not a count: the entry has to fit.
+fn append_fits(body: &[u8]) -> bool {
+    let frame = spaces_core::wire::Frame {
+        kind: "owner.append".into(),
+        id: [0; 16],
+        group: Some([0; 16]),
+        body: body.to_vec(),
+    };
+    frame.encode().len() <= spaces_core::wire::SEND
+}
+
 /// One owner stream read page by page from the empty head, each page
 /// checked to follow on from the one before. Nothing is kept between
 /// pages: each page's entries go to the caller as they are checked, and
@@ -115,11 +128,17 @@ impl<K: SpaceSigner + ?Sized> Client<'_, K> {
 
     /// `owner.append`: add after `expected`. An effect entry comes back
     /// recorded only with a receipt, which the caller must verify.
+    /// An entry past one `send` frame is refused here, `limit`: a server
+    /// closes the socket on it before reading it, and nothing is sent.
     pub async fn owner_append(&mut self, append: &Append) -> Result<Appended> {
+        let body = append.encode();
+        if !append_fits(&body) {
+            return Err(Error::Limit);
+        }
         let f = self
             .ready()
             .await?
-            .exchange("owner.append", append.encode(), "ok")
+            .exchange("owner.append", body, "ok")
             .await?;
         let out = Appended::decode(&raw(f, 5)?)?;
         if let Appended::Recorded { receipt, .. } = &out {
@@ -349,5 +368,43 @@ mod tests {
             assert!(read.push(page).unwrap().1.is_none());
         }
         assert_eq!(read.push(p.remove(0)), Err(Error::Invalid));
+    }
+}
+
+#[cfg(test)]
+mod append_frame_tests {
+    use super::*;
+
+    fn append(sealed: usize) -> Append {
+        Append {
+            owner: [1; 16],
+            stream: [2; 16],
+            expected: [3; 32],
+            intent: [4; 32],
+            sealed: vec![5; sealed],
+            effect: false,
+        }
+    }
+
+    /// The largest sealed entry whose frame still fits.
+    fn largest() -> usize {
+        (0..spaces_core::wire::SEND)
+            .rev()
+            .find(|&n| append_fits(&append(n).encode()))
+            .unwrap()
+    }
+
+    #[test]
+    fn an_entry_fits_up_to_one_send_frame_and_no_further() {
+        let n = largest();
+        // Most of the frame is the entry: framing costs little.
+        assert!(n > spaces_core::wire::SEND - 256, "{n}");
+        assert!(append_fits(&append(n).encode()));
+        assert!(!append_fits(&append(n + 1).encode()));
+        // Past the owner entry bound, and well past the frame: refused.
+        assert!(!append_fits(
+            &append(spaces_core::wire::owner::ENTRY).encode()
+        ));
+        assert!(!append_fits(&append(1 << 20).encode()));
     }
 }

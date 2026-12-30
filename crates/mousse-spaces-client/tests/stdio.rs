@@ -9662,3 +9662,67 @@ async fn a_damaged_file_is_refused_on_its_last_read_and_the_session_goes_on() {
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
 }
+
+/// A personal bot record past one owner `send` frame is refused cleanly,
+/// `limit`, on add and on save: nothing is stored, the session stays up,
+/// and a record that fits still saves.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_personal_record_past_one_frame_is_refused_as_limit_and_nothing_changes() {
+    let root = Box::leak(Box::new(tempfile::tempdir().unwrap()));
+    let mut store = Service::open(root.path()).unwrap();
+    let g = store.create(&key(3), [1; 16], "Atlas", "Mina").unwrap();
+    local_genesis(&store, g.group, g.owner, 3);
+    let (e, stop, task) = serve(store).await;
+    let profile = tempfile::tempdir().unwrap();
+    let dir = profile.path();
+    #[cfg(unix)]
+    protect(dir, 0o700);
+    provision(dir, &e, 9, &[(g.group, 3)]);
+    let mut p = Pipe::start(dir);
+    p.hello();
+    let handle = p.call("groups.list", &json!({}))["result"]["groups"][0]["groupId"].clone();
+    let group = json!({"groupId":handle});
+    let me = p.call("groups.info", &group)["result"]["myMemberId"].clone();
+    let add = |p: &mut Pipe, op: &str, mousse: &str, skill: &str| {
+        let roster = p.call("groups.personal.list", &group)["result"].clone();
+        let add = json!({"groupId":handle,"channelId":hex::encode(g.general),"mousseBotId":mousse,
+            "opId":op,"snapshotId":roster["snapshotId"],"rolesVersion":roster["rolesVersion"],
+            "digest":"d".repeat(64),
+            "admission":{"owner":me,"name":"Notes","about":"","skills":[{"id":"s1","text":skill}],
+                "grants":[]}});
+        p.call("groups.personal.add", &add)
+    };
+    // A skill text past one frame (and three times one): `limit`, never
+    // `uncertain`, and the session still answers.
+    for (op, n) in [("add-1", 20_000), ("add-2", 60_000)] {
+        let refused = add(&mut p, op, &format!("bot-{op}"), &"s".repeat(n));
+        assert_eq!(refused["error"], "limit", "{refused}");
+        assert!(p.call("groups.info", &group)["result"].is_object());
+    }
+    // One that fits is added; a save that grows it past one frame is
+    // refused, `limit`, and its version stays.
+    let added = add(&mut p, "add-3", "bot-ok", &"s".repeat(12_000));
+    let bot = added["result"]["botId"].clone();
+    assert!(bot.is_string(), "{added}");
+    let at = json!({"groupId":handle,"botId":bot});
+    let r = p.call("groups.rights.read", &at)["result"].clone();
+    let save = |p: &mut Pipe, op: &str, r: &Value, about: &str| {
+        p.call(
+            "groups.rights.save",
+            &json!({"groupId":handle,"opId":op,"expectedVersion":r["version"],"botId":bot,
+                "rolesVersion":r["rolesVersion"],"about":about,"skills":["s1"],
+                "abilities":[{"abilityId":"answer","version":1,"to":[]}]}),
+        )
+    };
+    let refused = save(&mut p, "save-1", &r, &"語".repeat(2000));
+    assert_eq!(refused["error"], "limit", "{refused}");
+    assert_eq!(
+        p.call("groups.rights.read", &at)["result"]["version"],
+        r["version"]
+    );
+    let saved = save(&mut p, "save-2", &r, "Short.");
+    assert_eq!(saved["result"]["about"], "Short.", "{saved}");
+    close(p);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
