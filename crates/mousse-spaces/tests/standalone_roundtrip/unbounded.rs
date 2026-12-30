@@ -256,7 +256,8 @@ async fn a_bots_reply_naming_40_bots_reaches_each_once_with_its_root_only() {
     let (caller, caller_key) = bots.pop().unwrap();
     let ids: Vec<Id> = bots.iter().map(|(id, _)| *id).collect();
     let e = &server.endpoint;
-    let mut owner = e.open(&key(3), group).await.unwrap();
+    let mina = key(3);
+    let mut owner = e.open(&mina, group).await.unwrap();
     let everyone = spaces_core::rights::AnswerRight {
         everyone: true,
         ..Default::default()
@@ -309,7 +310,8 @@ async fn a_bots_reply_naming_40_bots_reaches_each_once_with_its_root_only() {
 
     // Caller names all 40; the acknowledgement is lost and the reply is
     // rebuilt from its outline.
-    let mut bot = e.open_bot(&key(caller_key), group).await.unwrap();
+    let caller_device = key(caller_key);
+    let mut bot = e.open_bot(&caller_device, group).await.unwrap();
     assert!(bot.bot_asks());
     let reply = bot
         .prepare_reply(general, "Over to you", ids.clone())
@@ -320,7 +322,7 @@ async fn a_bots_reply_naming_40_bots_reaches_each_once_with_its_root_only() {
         let _lost = bot.transmit_reply(&reply, Some(ask.id())).await.unwrap();
     }
     drop(bot);
-    let mut bot = e.open_bot(&key(caller_key), group).await.unwrap();
+    let mut bot = e.open_bot(&caller_device, group).await.unwrap();
     let outline = spaces_client::Outline::decode(&outline).unwrap();
     let rebuilt = bot.rebuild_reply(outline, general, "Over to you").unwrap();
     assert_eq!(
@@ -348,7 +350,8 @@ async fn a_bots_reply_naming_40_bots_reaches_each_once_with_its_root_only() {
     assert_eq!(again, first);
 
     for (_, n) in &bots {
-        let mut asked = e.open_bot(&key(*n), group).await.unwrap();
+        let asked_key = key(*n);
+        let mut asked = e.open_bot(&asked_key, group).await.unwrap();
         // A bot that did not ask for bots' mentions pages past them.
         assert!(asked.mentions(None).await.unwrap().rows.is_empty());
         let rows = asked.mentions_with(None, true).await.unwrap().rows;
@@ -391,7 +394,8 @@ async fn a_bots_reply_naming_40_bots_reaches_each_once_with_its_root_only() {
         .await
         .unwrap();
     let (_, n) = bots.last().unwrap();
-    let mut asked = e.open_bot(&key(*n), group).await.unwrap();
+    let last_key = key(*n);
+    let mut asked = e.open_bot(&last_key, group).await.unwrap();
     let rows = asked.mentions(None).await.unwrap().rows;
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].row.message.id, all.id());
