@@ -124,3 +124,74 @@ async fn a_long_body_round_trips_once_and_old_readers_get_the_lead_in() {
     assert_eq!(old.history(general, None).await.unwrap().head, 1);
     server.shutdown().await;
 }
+
+/// A bot mentioned in a long message gets the body record on its mention row
+/// (field 11) and reads the whole body itself; an older bot sees the lead-in.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_bot_mentioned_in_a_long_message_gets_the_body_record() {
+    let root = tempfile::tempdir().unwrap();
+    let (mina, jo) = (key(3), key(4));
+    let mut store = Service::open(root.path()).unwrap();
+    let g = store.create(&mina, [1; 16], "Atlas", "Mina").unwrap();
+    let jo_id = store
+        .session(g.group, &mina)
+        .unwrap()
+        .apply(
+            [2; 16],
+            1,
+            Command::Admit {
+                display: "Jo".into(),
+                admin: false,
+                key: jo.public_key(),
+            },
+        )
+        .unwrap()
+        .id;
+    drop(store);
+    let server = Keys::generate().start(root.path()).await;
+    let e = &server.endpoint;
+    let mut person = e.open(&jo, g.group).await.unwrap();
+    let bot_key = key(30);
+    let bot = person
+        .command(
+            [3; 16],
+            Action::RegisterBot {
+                name: "Helper".into(),
+                key: bot_key.public_key(),
+                owner: jo_id,
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let body = text(60_000);
+    let long = person
+        .prepare_long([7; 16], now().unwrap(), g.general, &body, vec![bot])
+        .unwrap();
+    person
+        .transmit_long(&long)
+        .await
+        .unwrap()
+        .acknowledge()
+        .await
+        .unwrap();
+
+    let mut runner = e.open_bot(&bot_key, g.group).await.unwrap();
+    let rows = runner.mentions(None).await.unwrap().rows;
+    assert_eq!(rows.len(), 1);
+    let row = &rows[0].row;
+    assert!(
+        row.body.is_some(),
+        "the mention row carries the body record"
+    );
+    assert!(row.message.text.ends_with(CONTINUATION));
+    assert_eq!(runner.long_text(row).await.unwrap(), body);
+
+    let mut old_endpoint = e.clone();
+    old_endpoint.declare_features = false;
+    let mut old = old_endpoint.open_bot(&bot_key, g.group).await.unwrap();
+    let rows = old.mentions(None).await.unwrap().rows;
+    assert!(rows[0].row.body.is_none());
+    assert!(rows[0].row.message.text.len() <= MESSAGE);
+    server.shutdown().await;
+}

@@ -114,6 +114,11 @@ pub(crate) fn respond(
                     } else {
                         0
                     }
+                    + if parts_ok {
+                        m.body.as_ref().map_or(0, Vec::len)
+                    } else {
+                        0
+                    }
             });
             // The newest cursor lets a fresh runner skip catch-up mentions.
             let mut result = vec![(3, Uint(session.mention_head()?))];
@@ -148,6 +153,11 @@ pub(crate) fn respond(
                     // The file record, as on history rows (`files-v1`).
                     if let (true, Some(files)) = (files_ok, m.files) {
                         row.push((10, Bytes(files)));
+                    }
+                    // A long message's body record (`parts-v1`): the bot
+                    // reads the body with `body.read`.
+                    if let (true, Some(body)) = (parts_ok, m.body) {
+                        row.push((11, Bytes(body)));
                     }
                     Map(row)
                 })
