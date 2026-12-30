@@ -1,5 +1,5 @@
 //! `groups.approvals.*`: the approval card, for the bot's owner alone
-//! (permissions plan §3 "The approval card", §7), matching desktop
+//! (permissions plan Â§3 "The approval card", Â§7), matching desktop
 //! `src/shared/groupPermissions.ts` and `src/mms/groups/approvals` at 2742782c.
 //!
 //! Profile-routed: no `groupId`. Every card lives in the owner's own sealed
@@ -50,7 +50,7 @@ const NOT_AVAILABLE: Failure = Failure("not_available");
 /// or sent.
 const LIMIT: Failure = Failure("limit");
 
-// ——— Records: the sealed plaintext of owner-stream entries (desktop `OwnerRecord`) ———
+// â€”â€”â€” Records: the sealed plaintext of owner-stream entries (desktop `OwnerRecord`) â€”â€”â€”
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -327,7 +327,7 @@ pub(crate) trait Ports {
     async fn publish(&mut self, publication: &[u8]) -> Result<Delivered>;
 }
 
-// ——— Digests: SHA-256 hex of canonical JSON (sorted keys, no spaces) ———
+// â€”â€”â€” Digests: SHA-256 hex of canonical JSON (sorted keys, no spaces) â€”â€”â€”
 
 fn canonical(v: &Value, out: &mut String) {
     match v {
@@ -372,7 +372,7 @@ fn random_id() -> Result<String> {
     ))
 }
 
-// ——— Plain text only ———
+// â€”â€”â€” Plain text only â€”â€”â€”
 
 fn hidden(c: char) -> bool {
     let n = c as u32;
@@ -445,7 +445,7 @@ fn answer_of(text: String, files: Vec<File>, uncapped: bool) -> Answer {
     }
 }
 
-// ——— Checks ———
+// â€”â€”â€” Checks â€”â€”â€”
 
 /// Every reader bound to exactly one membership; the asker, the owner and
 /// the bot among them.
@@ -744,7 +744,7 @@ fn agreement(raw: &Value) -> Result<Value> {
     Ok(v)
 }
 
-// ——— The engine ———
+// â€”â€”â€” The engine â€”â€”â€”
 
 pub(crate) struct Approvals<'p, P: Ports> {
     ports: &'p mut P,
@@ -3134,6 +3134,103 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(f.publishes, 2);
+        });
+    }
+
+    fn files(n: usize) -> Value {
+        Value::Array(
+            (0..n)
+                .map(|i| json!({"name": format!("f{i}.txt"), "base64": "cGxhbg==", "photo": false}))
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn past_the_old_caps_only_when_every_device_announced() {
+        run(async {
+            // Past 4,000 characters and 10 files, and ten times that.
+            for (chars, count) in [(4_001, 11), (40_000, 110)] {
+                let text = "Ã©".repeat(chars);
+                // A device without the ability: the old caps hold.
+                let mut held = fake();
+                drawn(&mut held, "r1").await;
+                supply(&mut held, "r1", &text, &files(count)).await.unwrap();
+                assert_eq!(held.rows["r1"].state, State::Nothing);
+                assert_eq!(held.rows["r1"].answer.nothing, Some(Nothing::TooLong));
+                // Every device announced it: the words open and go out whole.
+                let mut f = fake();
+                f.uncapped = true;
+                drawn(&mut f, "r1").await;
+                supply(&mut f, "r1", &text, &files(count)).await.unwrap();
+                assert_eq!(f.rows["r1"].state, State::Open, "{chars}");
+                once(&mut f, "r1").await;
+                assert_eq!(f.publishes, 1);
+                let sent = f.prepared.last().unwrap();
+                assert_eq!(
+                    (sent.text.as_str(), sent.files.len()),
+                    (text.as_str(), count)
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn a_revise_past_the_old_caps_follows_the_gate_and_the_checks_still_refuse() {
+        run(async {
+            let long = "a".repeat(4_001);
+            let mut held = fake();
+            let card = open_card(&mut held).await;
+            let refused = call(
+                &mut held,
+                "groups.approvals.revise",
+                &revise(&card, "rv1", &long),
+            )
+            .await;
+            assert_eq!(refused.unwrap_err(), VOID);
+            let mut f = fake();
+            f.uncapped = true;
+            let card = open_card(&mut f).await;
+            let (a, _) = call(
+                &mut f,
+                "groups.approvals.revise",
+                &revise(&card, "rv1", &long),
+            )
+            .await
+            .unwrap();
+            assert_eq!(a["text"], long.as_str());
+            // Hidden characters, at any length, still refused.
+            let hidden = format!("{}\u{202E}", "a".repeat(40_000));
+            let bad = call(
+                &mut f,
+                "groups.approvals.revise",
+                &revise(&a, "rv2", &hidden),
+            )
+            .await;
+            assert_eq!(bad.unwrap_err(), VOID);
+            // And bad answers stay failed, not too long.
+            let mut g = fake();
+            g.uncapped = true;
+            drawn(&mut g, "r1").await;
+            let named = json!([{"name": "../x", "base64": "eA==", "photo": false}]);
+            supply(&mut g, "r1", &"a".repeat(40_000), &named)
+                .await
+                .unwrap();
+            assert_eq!(g.rows["r1"].answer.nothing, Some(Nothing::Failed));
+        });
+    }
+
+    #[test]
+    fn uncapped_words_still_close_at_too_long_past_one_message() {
+        run(async {
+            let mut f = fake();
+            f.uncapped = true;
+            f.message = Some(16 * 1024);
+            drawn(&mut f, "r1").await;
+            supply(&mut f, "r1", &"a".repeat(20_000), &json!([]))
+                .await
+                .unwrap();
+            let answered = once(&mut f, "r1").await;
+            closed_too_long(&mut f, &answered).await;
         });
     }
 }
