@@ -112,8 +112,10 @@ impl<T: Item> Page<T> {
             }
             items.push(item);
         }
+        // A page with more after it ends at its cursor. It may hold fewer than
+        // `limit` rows: a server fills a page only as far as its frame allows.
         if let Some(id) = next {
-            ensure(items.len() as u64 == limit && items.last().map(T::id) == Some(id))?;
+            ensure(items.last().map(T::id) == Some(id))?;
         }
         Ok(Self {
             items,

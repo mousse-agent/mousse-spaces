@@ -81,6 +81,9 @@ fn page_bounds_progress_and_response_extensions() {
     assert!(decode(vec![row(1), row(1)], 1).is_err());
     assert!(decode(vec![row(1), row(2), row(3)], 3).is_err());
     assert!(decode(vec![], 1).is_err());
+    // A short page still ends at its cursor (a server fills to its frame).
+    assert!(decode(vec![row(1)], 1).is_ok());
+    assert!(decode(vec![row(1)], 2).is_err());
     let max_look = format!(
         "v1|{}|{}|{}|{}|{}",
         "a".repeat(12),
