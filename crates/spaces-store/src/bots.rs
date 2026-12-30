@@ -918,3 +918,126 @@ pub(crate) fn usage_bytes(db: &Connection) -> Result<i64> {
     }
     Ok(total)
 }
+
+#[cfg(test)]
+mod row_tests {
+    use super::{has_table, ROWS_FOR_TESTS};
+    use crate::{Error::Policy, Id, Service, SoftwareKey};
+    use spaces_core::{
+        rights::AnswerRight,
+        wire::{Message, Meta},
+        Command::{RegisterBot, SetAnswerRight},
+        Error::Limit,
+    };
+
+    fn key(n: u8) -> SoftwareKey {
+        SoftwareKey::from_secret_bytes(&[n; 32]).unwrap()
+    }
+
+    /// Mina's message `id` (device 1, member `member`) in `channel`, signed
+    /// by `n`, naming `mentions`, as bot `bot`'s if given.
+    #[allow(clippy::too_many_arguments)]
+    fn signed(
+        group: Id,
+        channel: Id,
+        member: Id,
+        n: u8,
+        id: u8,
+        mut mentions: Vec<Id>,
+        bot: Option<Id>,
+    ) -> (Vec<u8>, Vec<u8>) {
+        mentions.sort();
+        let raw = Message {
+            group,
+            channel,
+            id: [id; 16],
+            member,
+            author: key(n).public_key(),
+            created: 1,
+            text: format!("Message {id}"),
+        }
+        .signed(&key(n))
+        .unwrap();
+        let meta = Meta::for_message(&raw, mentions, bot)
+            .unwrap()
+            .signed_with(&key(n))
+            .unwrap();
+        (raw, meta)
+    }
+
+    /// With the page budget lowered so the row can't fit, a bot's reply that
+    /// would start another bot is refused and leaves nothing: no message, no
+    /// invocation, no cursor, no receipt. One that starts nobody commits, and
+    /// an exact resend of one that committed is answered from its receipt.
+    #[test]
+    fn a_reply_whose_row_could_not_fit_is_refused_and_leaves_nothing() {
+        let root = tempfile::tempdir().unwrap();
+        let mut store = Service::open(root.path()).unwrap();
+        let g = store.create(&key(1), [1; 16], "Atlas", "Mina").unwrap();
+        let mina = store.session(g.group, &key(1)).unwrap();
+        let rev = |s: &crate::Session<'_>| s.view().unwrap().revision;
+        let register = |op: u8, n: u8| {
+            mina.apply(
+                [op; 16],
+                rev(&mina),
+                RegisterBot {
+                    name: format!("Bot {n}"),
+                    key: key(n).public_key(),
+                },
+            )
+            .unwrap()
+            .id
+        };
+        let (a, b) = (register(2, 10), register(3, 11));
+        for (op, bot) in [(4, a), (5, b)] {
+            let right = AnswerRight {
+                everyone: true,
+                ..Default::default()
+            };
+            mina.apply([op; 16], rev(&mina), SetAnswerRight { bot, right })
+                .unwrap();
+        }
+        let (raw, meta) = signed(g.group, g.general, g.owner, 1, 1, vec![a], None);
+        mina.send_with(&raw, Some(&meta), 1).unwrap();
+        let bot_a = store.session(g.group, &key(10)).unwrap();
+        let state = || {
+            store
+                .with(g.group, |db| {
+                    let head: i64 = db.query_row(
+                        "SELECT coalesce((SELECT seq FROM sqlite_sequence WHERE name='mentions'),0)",
+                        [],
+                        |r| r.get(0),
+                    )?;
+                    let messages: i64 =
+                        db.query_row("SELECT count(*) FROM messages", [], |r| r.get(0))?;
+                    let asks: i64 = if has_table(db, "bot_asks")? {
+                        db.query_row("SELECT count(*) FROM bot_asks", [], |r| r.get(0))?
+                    } else {
+                        0
+                    };
+                    Ok((head, messages, asks))
+                })
+                .unwrap()
+        };
+        let before = state();
+        let reply = |id: u8, mentions: Vec<Id>| {
+            let (raw, meta) = signed(g.group, g.general, g.owner, 10, id, mentions, Some(a));
+            bot_a.send_reply_full(&raw, Some(&meta), Some([1; 16]), None, None, 1)
+        };
+        ROWS_FOR_TESTS.set(Some(spaces_core::wire::ROW_OVERHEAD + 100));
+        assert!(matches!(reply(2, vec![b]), Err(Policy(Limit))));
+        assert_eq!(state(), before);
+        assert_eq!(bot_a.sent([2; 16]).unwrap(), None);
+        // A reply that starts nobody, at the same budget, commits.
+        reply(3, vec![]).unwrap();
+        // At the real budget the reply starting B commits; its exact resend
+        // is answered from its receipt even at the lowered one.
+        ROWS_FOR_TESTS.set(None);
+        let ack = reply(4, vec![b]).unwrap();
+        ROWS_FOR_TESTS.set(Some(spaces_core::wire::ROW_OVERHEAD + 100));
+        assert_eq!(reply(4, vec![b]).unwrap(), ack);
+        ROWS_FOR_TESTS.set(None);
+        let after = state();
+        assert_eq!((after.1, after.2), (before.1 + 2, 1));
+    }
+}
